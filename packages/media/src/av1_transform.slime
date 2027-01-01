@@ -1,0 +1,211 @@
+//! Integer inverse transforms for 8-bit AV1 intra blocks, section 7.13.
+//! Each butterfly rounds separately. Row and column precision is 16 bits.
+use super.av1_tables.{AC_Q, DC_Q, COSINE, weight}
+
+fn clamp16(value: i32) -> i32 {
+    if value < -32768i32 { -32768i32 } else if value > 32767i32 { 32767i32 } else { value }
+}
+
+fn index(value: i32) -> usize {
+    if value < 0i32 { 0usize } else if value > 255i32 { 255usize } else { value.to_usize() }
+}
+
+pub fn dequantize(value: i32, position: usize, width: usize, height: usize, quant: i32, matrix: usize, chroma: bool) -> i32 {
+    let mut q = if position == 0usize { DC_Q[index(quant)] } else { AC_Q[index(quant)] }
+    if matrix < 15usize {
+        let w = if width > 32usize { 32usize } else { width }
+        let h = if height > 32usize { 32usize } else { height }
+        q = (q * weight(matrix, chroma, w, h, position) + 16i32) >> 5u32
+    }
+    let area = width * height
+    let divisor = if area > 1024usize { 4i32 } else if area > 256usize { 2i32 } else { 1i32 }
+    let magnitude = if value < 0i32 { -value } else { value }
+    let scaled = ((magnitude.to_i64() * q.to_i64()) & 16777215i64).to_i32() / divisor
+    clamp16(if value < 0i32 { -scaled } else { scaled })
+}
+
+fn reverse(bits: usize, input: usize) -> usize {
+    let mut reversed = 0usize
+    let mut value = input
+    for i in 0usize..bits {
+        reversed = reversed * 2usize + value % 2usize
+        value /= 2usize
+    }
+    reversed
+}
+
+fn cosine(angle: usize) -> i32 {
+    let v = angle % 256usize
+    if v <= 64usize { COSINE[v] }
+    else if v <= 128usize { -COSINE[128usize - v] }
+    else if v <= 192usize { -COSINE[v - 128usize] }
+    else { COSINE[256usize - v] }
+}
+
+fn round12(x: i32) -> i32 { (x + 2048i32) >> 12u32 }
+
+fn rotate(mut t: [i32; 64], a: usize, b: usize, angle: usize, flip: bool) {
+    let c = cosine(angle)
+    let s = cosine(angle + 192usize)
+    let x = round12(t[a] * c - t[b] * s)
+    let y = round12(t[a] * s + t[b] * c)
+    t[a] = if flip { y } else { x }
+    t[b] = if flip { x } else { y }
+}
+
+fn butterfly(mut t: [i32; 64], offset: usize, length: usize, count: usize) {
+    for i in 0usize..count {
+        let first = offset + i * length
+        for j in 0usize..(length / 2usize) {
+            let a = first + (if i % 2usize == 0usize { j } else { length - 1usize - j })
+            let b = first + (if i % 2usize == 0usize { length - 1usize - j } else { j })
+            let x = t[a]
+            let y = t[b]
+            t[a] = clamp16(x + y)
+            t[b] = clamp16(x - y)
+        }
+    }
+}
+
+fn dct(mut t: [i32; 64], n: usize) {
+    let original = t
+    let size = 1usize << n.to_u32()
+    for i in 0usize..size { t[i] = original[reverse(n, i)] }
+    // Rotate odd frequencies first, descending through the sub-transforms.
+    if size == 64usize {
+        for i in 0usize..16usize { rotate(mut t, 32usize + i, 63usize - i, 63usize - 4usize * reverse(4usize, i), false) }
+        butterfly(mut t, 32usize, 2usize, 16usize)
+        for i in 0usize..4usize {
+            for j in 0usize..2usize {
+                rotate(mut t, 62usize - 4usize * i - j, 33usize + 4usize * i + j,
+                       60usize - 16usize * reverse(2usize, i) + 64usize * j, true)
+            }
+        }
+        butterfly(mut t, 32usize, 4usize, 8usize)
+        for i in 0usize..2usize {
+            for j in 0usize..4usize {
+                rotate(mut t, 61usize - 8usize * i - j, 34usize + 8usize * i + j,
+                       56usize - i * 32usize + (j / 2usize) * 64usize, true)
+            }
+        }
+        butterfly(mut t, 32usize, 8usize, 4usize)
+        for i in 0usize..8usize { rotate(mut t, 59usize - i, 36usize + i, if i < 4usize { 48usize } else { 112usize }, true) }
+        butterfly(mut t, 32usize, 16usize, 2usize)
+        for i in 0usize..8usize { rotate(mut t, 55usize - i, 40usize + i, 32usize, true) }
+    }
+    if size >= 32usize {
+        for i in 0usize..8usize { rotate(mut t, 16usize + i, 31usize - i, 6usize + 8usize * reverse(3usize, 7usize - i), false) }
+        butterfly(mut t, 16usize, 2usize, 8usize)
+        for i in 0usize..2usize {
+            for j in 0usize..2usize {
+                rotate(mut t, 30usize - 4usize * i - j, 17usize + 4usize * i + j,
+                       56usize + 64usize * j - 32usize * i, true)
+            }
+        }
+        butterfly(mut t, 16usize, 4usize, 4usize)
+        for i in 0usize..4usize { rotate(mut t, 29usize - i, 18usize + i, 48usize + (i / 2usize) * 64usize, true) }
+        butterfly(mut t, 16usize, 8usize, 2usize)
+        for i in 0usize..4usize { rotate(mut t, 27usize - i, 20usize + i, 32usize, true) }
+    }
+    if size >= 16usize {
+        for i in 0usize..4usize { rotate(mut t, 8usize + i, 15usize - i, 12usize + 16usize * reverse(2usize, 3usize - i), false) }
+        butterfly(mut t, 8usize, 2usize, 4usize)
+        for i in 0usize..2usize { rotate(mut t, 14usize - i, 9usize + i, 48usize + 64usize * i, true) }
+        butterfly(mut t, 8usize, 4usize, 2usize)
+        for i in 0usize..2usize { rotate(mut t, 13usize - i, 10usize + i, 32usize, true) }
+    }
+    if size >= 8usize {
+        rotate(mut t, 4usize, 7usize, 56usize, false)
+        rotate(mut t, 5usize, 6usize, 24usize, false)
+        butterfly(mut t, 4usize, 2usize, 2usize)
+        rotate(mut t, 6usize, 5usize, 32usize, true)
+    }
+    rotate(mut t, 0usize, 1usize, 32usize, true)
+    rotate(mut t, 2usize, 3usize, 48usize, false)
+    for i in 2usize..(n + 1usize) { butterfly(mut t, 0usize, 1usize << i.to_u32(), 1usize) }
+}
+
+fn adst(mut t: [i32; 64], n: usize) {
+    if n == 2usize {
+        let a = 1321i32 * t[0usize] + 3803i32 * t[2usize] + 2482i32 * t[3usize]
+        let b = 2482i32 * t[0usize] - 1321i32 * t[2usize] - 3803i32 * t[3usize]
+        let c = 3344i32 * t[1usize]
+        let d = 3344i32 * (t[0usize] - t[2usize] + t[3usize])
+        t[0usize] = round12(a + c)
+        t[1usize] = round12(b + c)
+        t[2usize] = round12(d)
+        t[3usize] = round12(a + b - c)
+        return
+    }
+    let size = 1usize << n.to_u32()
+    let copy = t
+    for i in 0usize..(size / 2usize) {
+        t[2usize * i] = copy[size - 2usize * i - 1usize]
+        t[2usize * i + 1usize] = copy[2usize * i]
+        rotate(mut t, 2usize * i, 2usize * i + 1usize, 64usize - (32usize + i * 128usize) / size, true)
+    }
+    let mut step = size / 2usize
+    while step >= 2usize {
+        for block in 0usize..(size / (step * 2usize)) {
+            let start = block * 2usize * step
+            for i in start..(start + step) {
+                let a = t[i]
+                let b = t[i + step]
+                t[i] = clamp16(a + b)
+                t[i + step] = clamp16(a - b)
+            }
+            let p = start + step
+            if step == 8usize {
+                rotate(mut t, p, p + 1usize, 56usize, true)
+                rotate(mut t, p + 2usize, p + 3usize, 24usize, true)
+                rotate(mut t, p + 5usize, p + 4usize, 8usize, true)
+                rotate(mut t, p + 7usize, p + 6usize, 40usize, true)
+            } else if step == 4usize {
+                rotate(mut t, p, p + 1usize, 48usize, true)
+                rotate(mut t, p + 3usize, p + 2usize, 16usize, true)
+            } else { rotate(mut t, p, p + 1usize, 32usize, true) }
+        }
+        step /= 2usize
+    }
+    let output = t
+    for i in 0usize..size {
+        let value = output[reverse(n, i ^ (i / 2usize))]
+        t[i] = if i % 2usize == 0usize { value } else { -value }
+    }
+}
+
+fn transform(mut t: [i32; 64], n: usize, kind: usize) {
+    if kind == 0usize { dct(mut t, n) }
+    else if kind == 1usize { adst(mut t, n) }
+    else {
+        let factors = [5793i32,8192i32,11586i32,16384i32]
+        let scale = factors[n - 2usize]
+        for i in 0usize..(1usize << n.to_u32()) { t[i] = round12(t[i] * scale) }
+    }
+}
+
+pub fn inverse(mut block: [i32; 4096], logw: usize, logh: usize, kind: usize) {
+    let width = 1usize << logw.to_u32()
+    let height = 1usize << logh.to_u32()
+    let rows = if kind == 9usize || kind == 10usize { 2usize } else if kind == 2usize || kind == 3usize { 1usize } else { 0usize }
+    let cols = if kind == 9usize || kind == 11usize { 2usize } else if kind == 1usize || kind == 3usize { 1usize } else { 0usize }
+    let rectangular = width == 2usize * height || height == 2usize * width
+    let area = width * height
+    let shift = if area <= 32usize { 0u32 } else if area == 128usize || area == 64usize || rectangular { 1u32 } else { 2u32 }
+    let mut line = [0i32; 64]
+    for y in 0usize..height {
+        for x in 0usize..width {
+            let v = block[y * width + x]
+            line[x] = if rectangular { round12(v * 2896i32) } else { v }
+        }
+        transform(mut line, logw, rows)
+        for x in 0usize..width {
+            block[y * width + x] = clamp16((line[x] + ((1i32 << shift) >> 1u32)) >> shift)
+        }
+    }
+    for x in 0usize..width {
+        for y in 0usize..height { line[y] = block[y * width + x] }
+        transform(mut line, logh, cols)
+        for y in 0usize..height { block[y * width + x] = (line[y] + 8i32) >> 4u32 }
+    }
+}

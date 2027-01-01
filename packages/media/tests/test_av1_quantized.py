@@ -10,6 +10,14 @@ from test_av1_lossless import run
 
 
 def sample(kind, w, h):
+    pictures = {
+        "slime": "site/art/slime.jpg",
+        "harbor": "bench/asset_3d/harbor/golden/apple-m5-max-quay.png",
+        "charts": "bench/ui_kit/golden/04-charts.png",
+    }
+    if kind in pictures:
+        with Image.open(Path(__file__).resolve().parents[3] / pictures[kind]) as source:
+            return source.convert("RGB").resize((w, h))
     if kind == "noise":
         return Image.frombytes("RGB", (w, h), random.Random(2).randbytes(w*h*3))
     image = Image.new("RGB", (w, h), (150, 40, 90))
@@ -59,3 +67,6 @@ if __name__ == "__main__":
             for kind in ("noise", "gradient"):
                 for w in (8, 16, 32):
                     check(cli, Path(tmp), kind, w, w, 70, sub)
+        for kind in ("slime", "harbor"):
+            for w, h, quality in ((64, 64, 75), (128, 96, 50), (216, 139, 68), (256, 256, 85)):
+                check(cli, Path(tmp), kind, w, h, quality, "4:2:0")

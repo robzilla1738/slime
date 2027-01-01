@@ -1,6 +1,12 @@
-//! AV1 reduced still-picture profiles, lossless 8-bit path.
+//! AV1 reduced still-picture profiles with 8-bit intra reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
+use super.av1_tables.{
+    TX_CDF, setup_coefficients, TXB_SKIP, EOB_PT_16, EOB_PT_32,
+    EOB_PT_64, EOB_PT_128, EOB_PT_256, EOB_PT_512, EOB_PT_1024, EOB_EXTRA, DC_SIGN,
+    COEFF_BASE_EOB, COEFF_BASE, COEFF_BR, SMOOTH,
+}
+use super.av1_transform.{dequantize, inverse}
 use super.common.{MediaError, MediaLimits, media_err, validate_image_rgba_bytes}
 
 
@@ -383,6 +389,15 @@ impl Bits {
 
     fn flag(mut self, data: [u8]) -> bool { self.read(data, 1usize) != 0usize }
 
+    fn signed(mut self, data: [u8]) -> i32 {
+        let value = self.read(data, 7usize).to_i32()
+        if value >= 64i32 { value - 128i32 } else { value }
+    }
+
+    fn delta(mut self, data: [u8]) -> i32 {
+        if self.flag(data) { self.signed(data) } else { 0i32 }
+    }
+
     fn align(mut self, data: [u8], trailing: bool) -> Result<(), MediaError> {
         if trailing && !self.flag(data) { return Err(media_err(.InvalidData, self.pos / 8usize, 1700u32)) }
         while self.pos % 8usize != 0usize && !self.truncated {
@@ -406,6 +421,8 @@ struct Sequence {
     edge: bool,
     separate: bool,
     superres: bool,
+    cdef: bool,
+    restoration: bool,
 }
 
 fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
@@ -422,8 +439,8 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let filter = r.flag(data)
     let edge = r.flag(data)
     let superres = r.flag(data)
-    let _cdef = r.flag(data)
-    let _restoration = r.flag(data)
+    let cdef = r.flag(data)
+    let restoration = r.flag(data)
     if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1704u32)) }
     let mono = profile != 1usize && r.flag(data)
     let mut matrix = 2usize
@@ -442,7 +459,8 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     r.align(data, true)?
     if r.pos / 8usize != data.len() { return Err(media_err(.InvalidHeader, 0usize, 1706u32)) }
     Ok(Sequence { width: width, height: height, sb: sb, mono: mono, sub: sub,
-                  full: full, matrix: matrix, filter: filter, edge: edge, separate: separate, superres: superres })
+                  full: full, matrix: matrix, filter: filter, edge: edge, separate: separate, superres: superres,
+                  cdef: cdef, restoration: restoration })
 }
 
 @copy
@@ -451,6 +469,19 @@ struct Header {
     screen: bool,
     copy: bool,
     offset: usize,
+    lossless: bool,
+    base: i32,
+    delta: i32,
+    dc: [i32; 3],
+    ac: [i32; 3],
+    qm: [usize; 3],
+    levels: [i32; 4],
+    sharp: usize,
+    damping: usize,
+    cdef_bits: usize,
+    strengths: [usize; 16],
+    select: bool,
+    reduced: bool,
 }
 
 fn frame_header(data: [u8], seq: Sequence, split: bool) -> Result<Header, MediaError> {
@@ -466,17 +497,80 @@ fn frame_header(data: [u8], seq: Sequence, split: bool) -> Result<Header, MediaE
        (seq.width > sb && r.flag(data)) || (seq.height > sb && r.flag(data)) {
         return Err(media_err(.UnsupportedFeature, 0usize, 1709u32))
     }
-    if r.read(data, 8usize) != 0usize || r.flag(data) { return Err(media_err(.UnsupportedCodec, 0usize, 1710u32)) }
+    let base = r.read(data, 8usize).to_i32()
+    let mut dc = [0i32; 3]
+    let mut ac = [0i32; 3]
+    dc[0usize] = r.delta(data)
     if !seq.mono {
         let different = seq.separate && r.flag(data)
-        if r.flag(data) || r.flag(data) || (different && (r.flag(data) || r.flag(data))) {
-            return Err(media_err(.UnsupportedCodec, 0usize, 1711u32))
+        dc[1usize] = r.delta(data)
+        ac[1usize] = r.delta(data)
+        dc[2usize] = if different { r.delta(data) } else { dc[1usize] }
+        ac[2usize] = if different { r.delta(data) } else { ac[1usize] }
+    }
+    let mut qm = [15usize; 3]
+    if r.flag(data) {
+        qm[0usize] = r.read(data, 4usize)
+        qm[1usize] = r.read(data, 4usize)
+        qm[2usize] = if seq.separate { r.read(data, 4usize) } else { qm[1usize] }
+    }
+    if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1712u32)) }
+    let mut delta = 0i32
+    if base > 0i32 && r.flag(data) {
+        delta = 1i32 << r.read(data, 2usize).to_u32()
+        if !copy && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1730u32)) }
+    }
+    let mut lossless = base == 0i32
+    for p in 0usize..3usize {
+        if dc[p] != 0i32 || ac[p] != 0i32 { lossless = false }
+    }
+    let mut levels = [0i32; 4]
+    let mut sharp = 0usize
+    let mut damping = 3usize
+    let mut cdef_bits = 0usize
+    let mut strengths = [0usize; 16]
+    if !lossless && !copy {
+        levels[0usize] = r.read(data, 6usize).to_i32()
+        levels[1usize] = r.read(data, 6usize).to_i32()
+        if !seq.mono && (levels[0usize] != 0i32 || levels[1usize] != 0i32) {
+            levels[2usize] = r.read(data, 6usize).to_i32()
+            levels[3usize] = r.read(data, 6usize).to_i32()
+        }
+        sharp = r.read(data, 3usize)
+        if r.flag(data) {
+            let mut intra = 1i32
+            if r.flag(data) {
+                if r.flag(data) { intra = r.signed(data) }
+                for i in 1usize..10usize { let _unused = r.delta(data) }
+            }
+            for i in 0usize..4usize {
+                if levels[i] != 0i32 {
+                    let scale = if levels[i] < 32i32 { 1i32 } else { 2i32 }
+                    levels[i] = min(63usize, clip(levels[i] + intra * scale).to_usize()).to_i32()
+                }
+            }
+        }
+        if seq.cdef {
+            damping += r.read(data, 2usize)
+            cdef_bits = r.read(data, 2usize)
+            for i in 0usize..(1usize << cdef_bits.to_u32()) {
+                strengths[i] = r.read(data, 6usize)
+                if !seq.mono { strengths[i + 8usize] = r.read(data, 6usize) }
+            }
+        }
+        if seq.restoration {
+            let planes = if seq.mono { 1usize } else { 3usize }
+            for i in 0usize..planes {
+                if r.read(data, 2usize) != 0usize { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1731u32)) }
+            }
         }
     }
-    if r.flag(data) || r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1712u32)) }
-    let _reduced_tx_set = r.flag(data)
+    let select = !lossless && r.flag(data)
+    let reduced = r.flag(data)
     r.align(data, split)?
-    Ok(Header { adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize })
+    Ok(Header { adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
+                base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
+                damping: damping, cdef_bits: cdef_bits, strengths: strengths, select: select, reduced: reduced })
 }
 
 // The arithmetic coder may read up to fourteen zero bits beyond the
@@ -485,15 +579,24 @@ struct Entropy {
     pos: usize,
     value: u32,
     width: u32,
-    cdf: [u32; 2572],
+    cdf: Vec<u32>,
     adapt: bool,
     invalid: bool,
 }
 
 impl Entropy {
-    fn new(data: [u8], adapt: bool) -> Entropy {
+    fn initialize(mut self, values: [u32]) {
+        for i in 0usize..values.len() { self.cdf.push(values[i]) }
+    }
+
+    fn new(data: [u8], header: Header) -> Entropy {
         let mut r = Entropy { pos: 0usize, value: 0u32, width: 32768u32,
-                              cdf: DEFAULT_CDF, adapt: adapt, invalid: false }
+                              cdf: Vec.with_capacity(if header.lossless { 2572usize } else { 7063usize }), adapt: header.adapt, invalid: false }
+        r.initialize(DEFAULT_CDF)
+        if !header.lossless {
+            r.initialize(TX_CDF)
+            setup_coefficients(mut r.cdf, header.base)
+        }
         for i in 0usize..15usize { r.value = r.value * 2u32 + 1u32 - r.bit(data) }
         r
     }
@@ -578,6 +681,7 @@ fn wht(mut v: [i32; 16], start: usize, step: usize) {
 @copy
 struct Context {
     extent: usize,
+    tx: usize,
     mode: usize,
     uv: usize,
     skip: usize,
@@ -588,7 +692,7 @@ struct Context {
 }
 
 fn empty() -> Context {
-    Context { extent: 0usize, mode: 0usize, uv: 0usize, skip: 0usize, level: 0usize, sign: 0i32,
+    Context { extent: 0usize, tx: 0usize, mode: 0usize, uv: 0usize, skip: 0usize, level: 0usize, sign: 0i32,
               palette: no_palette(), palette_u: no_palette() }
 }
 
@@ -746,13 +850,13 @@ fn filter_intra(top: [i32; 9], left: [i32; 9], filter: usize) -> [i32; 16] {
 
 @copy
 struct Edge {
-    values: [i32; 17],
+    values: [i32; 129],
     factor: i32,
     last: usize,
 }
 
 fn edge(src: [i32; 9], len: usize, angle: i32, adjacent: bool, enabled: bool, exists: bool) -> Edge {
-    let mut values = [0i32; 17]
+    let mut values = [0i32; 129]
     let d = abs_i(angle)
     if enabled && d > 0i32 && d < 40i32 {
         values[0usize] = src[0usize]
@@ -958,6 +1062,11 @@ struct Plane {
     top: Vec<Context>,
     left: Vec<Context>,
     seen: Vec<u8>,
+    // Chroma from luma reads the full final transform, including samples
+    // outside the visible grid. CFL blocks never exceed 32x32 luma samples.
+    edge_samples: [u8; 1024],
+    max_luma_w: usize,
+    max_luma_h: usize,
 }
 
 impl Plane {
@@ -970,7 +1079,8 @@ impl Plane {
         for i in 0usize..(w * h) { seen.push(0u8) }
         for i in 0usize..w { top.push(empty()) }
         for i in 0usize..h { left.push(empty()) }
-        Plane { pixels: pixels, width: w, height: h, top: top, left: left, seen: seen }
+        Plane { pixels: pixels, width: w, height: h, top: top, left: left, seen: seen,
+                edge_samples: [0u8; 1024], max_luma_w: 0usize, max_luma_h: 0usize }
     }
 
     fn paint(mut self, x: usize, y: usize, w: usize, h: usize, map: [u8], palette: Palette) {
@@ -1070,7 +1180,423 @@ fn alpha(mut r: Entropy, data: [u8], sign: usize, other: usize) -> i32 {
     if sign == 1usize { -v } else { v }
 }
 
+@copy
+struct Transform {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    bw: usize,
+    bh: usize,
+    plane: usize,
+}
+
+fn zigzag(mut scan: [usize; 1024], w: usize, h: usize, kind: usize) {
+    if kind == 10usize || kind == 11usize {
+        for i in 0usize..(w * h) {
+            scan[i] = if kind == 10usize { i } else { i % h * w + i / h }
+        }
+        return
+    }
+    let mut next = 0usize
+    for diagonal in 0usize..(w + h - 1usize) {
+        let first = diagonal.saturating_sub(w - 1usize)
+        let last = min(diagonal, h - 1usize)
+        let descending = w > h || (w == h && diagonal % 2usize == 0usize)
+        for i in first..(last + 1usize) {
+            let row = if descending { last - i + first } else { i }
+            scan[next] = row * w + diagonal - row
+            next += 1usize
+        }
+    }
+}
+
+fn magnitude_context(pos: usize, values: [i32], width: usize, height: usize, kind: usize, high: bool) -> usize {
+    let row = pos / width
+    let col = pos % width
+    let mut score = 0usize
+    let mut dx = [1usize,0usize,1usize,2usize,0usize]
+    let mut dy = [0usize,1usize,1usize,0usize,2usize]
+    let vertical = kind == 10usize
+    let horizontal = kind == 11usize
+    if vertical || horizontal {
+        for i in 2usize..5usize {
+            dx[i] = if horizontal { i } else { 0usize }
+            dy[i] = if vertical { i } else { 0usize }
+        }
+    }
+    let count = if high { 3usize } else { 5usize }
+    let limit = if high { 15usize } else { 3usize }
+    for i in 0usize..count {
+        let x = col + dx[i]
+        let y = row + dy[i]
+        if x < width && y < height { score += min(limit, values[y * width + x].to_usize()) }
+    }
+    score = (score + 1usize) / 2usize
+    if high {
+        let near = if vertical { row == 0usize } else if horizontal { col == 0usize } else { row < 2usize && col < 2usize }
+        let offset = if pos == 0usize { 0usize } else if near { 7usize } else { 14usize }
+        return offset + min(6usize, score)
+    }
+    score = min(4usize, score)
+    if vertical || horizontal {
+        let axis = if vertical { row } else { col }
+        return 26usize + min(2usize, axis) * 5usize + score
+    }
+    if pos == 0usize { return 0usize }
+    if height > width && row < 2usize { return 11usize + score }
+    if width > height && col < 2usize { return 16usize + score }
+    score + (if row + col == 1usize { 1usize } else if row + col <= 3usize { 6usize } else { 21usize })
+}
+
+impl Entropy {
+    fn tx_size(mut self, data: [u8], select: bool, bw: usize, bh: usize, top: Context, left: Context) -> (usize, usize) {
+        let mut w = min(16usize, bw)
+        let mut h = min(16usize, bh)
+        let level = log2_size(max(w, h))
+        if select && level > 0usize {
+            let mut ctx = 0usize
+            if top.tx >= w { ctx += 1usize }
+            if left.tx >= h { ctx += 1usize }
+            let base = [2577usize,2586usize,2598usize,2610usize]
+            let count = if level == 1usize { 2usize } else { 3usize }
+            let depth = self.symbol(data, base[level - 1usize] + (count + 1usize) * ctx, count)
+            for i in 0usize..depth {
+                let prev = w
+                if w >= h { w /= 2usize }
+                if h >= prev { h /= 2usize }
+            }
+        }
+        (w * 4usize, h * 4usize)
+    }
+
+    fn tx_type(mut self, data: [u8], t: Transform, mode: Mode, header: Header) -> usize {
+        if max(t.w, t.h) >= 32usize { return 0usize }
+        if t.plane != 0usize {
+            let types = [0usize,1usize,2usize,0usize,3usize,1usize,2usize,2usize,1usize,3usize,1usize,2usize,3usize,0usize]
+            return types[mode.id]
+        }
+        if header.base == 0i32 { return 0usize }
+        let filtered = [0usize,1usize,2usize,6usize,0usize]
+        let id = if mode.filter == 0usize { mode.id } else { filtered[mode.filter - 1usize] }
+        let size = log2_size(min(t.w, t.h)) - 2usize
+        let key = size * 13usize + id
+        if header.reduced || size == 2usize {
+            let types = [9usize,0usize,3usize,1usize,2usize]
+            return types[self.symbol(data, 2830usize + key * 6usize, 5usize)]
+        }
+        let types = [9usize,0usize,10usize,11usize,3usize,1usize,2usize]
+        types[self.symbol(data, 2622usize + key * 8usize, 7usize)]
+    }
+
+    fn end_position(mut self, data: [u8], size: usize, color: usize, ctx: usize, kind: usize) -> usize {
+        let offsets = [EOB_PT_16,EOB_PT_32,EOB_PT_64,EOB_PT_128,EOB_PT_256,EOB_PT_512,EOB_PT_1024]
+        let class = if kind >= 10usize { 1usize } else { 0usize }
+        let group = if size < 5usize { 2usize * color + class } else { color }
+        let base = offsets[size] + group * (size + 6usize)
+        let point = self.symbol(data, base, size + 5usize) + 1usize
+        if point < 3usize { return point }
+        let shift = point - 3usize
+        let extra = self.symbol(data, EOB_EXTRA + (ctx * 2usize + color) * 27usize + shift * 3usize, 2usize)
+        ((2usize + extra) << shift.to_u32()) + 1usize + self.literals(data, shift)
+    }
+
+    fn coefficients(mut self, data: [u8], t: Transform, mode: Mode, header: Header, quant: i32,
+                    skip_ctx: usize, sign: i32, mut ctx: Context, mut block: [i32; 4096]) {
+        let lw = log2_size(t.w)
+        let lh = log2_size(t.h)
+        let size = (lw + lh + 1usize) / 2usize - 2usize
+        if ctx.skip != 0usize || self.symbol(data, TXB_SKIP + (size * 13usize + skip_ctx) * 3usize, 2usize) != 0usize { return }
+        let kind = self.tx_type(data, t, mode, header)
+        let w = min(32usize, t.w)
+        let h = min(32usize, t.h)
+        let color = min(1usize, t.plane)
+        let group = 2usize * size + color
+        let mut levels = [0i32; 1024]
+        let mut scan = [0usize; 1024]
+        zigzag(mut scan, w, h, kind)
+        let end = self.end_position(data, log2_size(w * h) - 4usize, color, size, kind)
+        for j in 0usize..end {
+            let i = end - 1usize - j
+            let pos = scan[i]
+            let mut level = 0usize
+            if j == 0usize {
+                let c = if i == 0usize { 0usize } else if i <= w * h / 8usize { 1usize } else if i <= w * h / 4usize { 2usize } else { 3usize }
+                level = self.symbol(data, COEFF_BASE_EOB + group * 16usize + c * 4usize, 3usize) + 1usize
+            } else {
+                let c = magnitude_context(pos, levels, w, h, kind, false)
+                level = self.symbol(data, COEFF_BASE + group * 210usize + c * 5usize, 4usize)
+            }
+            if level > 2usize {
+                let c = magnitude_context(pos, levels, w, h, kind, true)
+                let base = COEFF_BR + (2usize * min(3usize, size) + color) * 105usize + c * 5usize
+                for k in 0usize..4usize {
+                    let v = self.symbol(data, base, 4usize)
+                    level += v
+                    if v != 3usize { break }
+                }
+            }
+            levels[pos] = level.to_i32()
+        }
+        let matrix = if kind >= 9usize { 15usize } else { header.qm[t.plane] }
+        for i in 0usize..end {
+            let pos = scan[i]
+            let mut value = levels[pos]
+            if value == 0i32 { continue }
+            let mut negative = false
+            if pos == 0usize {
+                let c = if sign < 0i32 { 1usize } else if sign > 0i32 { 2usize } else { 0usize }
+                negative = self.symbol(data, DC_SIGN + 9usize * color + c * 3usize, 2usize) != 0usize
+                ctx.sign = if negative { -1i32 } else { 1i32 }
+            } else { negative = self.literal(data) }
+            if value == 15i32 {
+                let mut count = 0usize
+                while !self.literal(data) {
+                    count += 1usize
+                    if count > 19usize { self.invalid = true; return }
+                }
+                value = 14i32 + (1i32 << count.to_u32()) + self.literals(data, count).to_i32()
+            }
+            ctx.level = min(63usize, ctx.level + value.to_usize())
+            if negative { value = -value }
+            let delta = if pos == 0usize { header.dc[t.plane] } else { header.ac[t.plane] }
+            block[(pos / w) * t.w + pos % w] = dequantize(value, pos, t.w, t.h, quant + delta, matrix, color != 0usize)
+        }
+        inverse(mut block, lw, lh, kind)
+    }
+}
+
+fn edge_strength(length: usize, d: i32, smooth: bool) -> usize {
+    if smooth {
+        if length <= 8usize { return if d >= 64i32 { 2usize } else if d >= 40i32 { 1usize } else { 0usize } }
+        if length <= 16usize { return if d >= 48i32 { 2usize } else if d >= 20i32 { 1usize } else { 0usize } }
+        return if length <= 24usize && d < 4i32 { 0usize } else { 3usize }
+    }
+    if length <= 8usize { return if d >= 56i32 { 1usize } else { 0usize } }
+    if length <= 16usize { return if d >= 40i32 { 1usize } else { 0usize } }
+    if length > 32usize || d >= 32i32 { return 3usize }
+    if length <= 24usize { return if d >= 16i32 { 2usize } else if d >= 8i32 { 1usize } else { 0usize } }
+    if d >= 4i32 { 2usize } else { 1usize }
+}
+
+fn prepare_edge(samples: [i32; 129], side: usize, ext: usize, visible: usize, total: usize,
+                angle: i32, smooth: bool, enabled: bool, exists: bool) -> Edge {
+    let d = abs_i(angle)
+    let len = side + ext
+    let mut values = samples
+    if enabled && exists {
+        let strength = edge_strength(total, d, smooth)
+        let kernels = [0i32,4i32,8i32,4i32,0i32, 0i32,5i32,6i32,5i32,0i32, 2i32,4i32,4i32,4i32,2i32]
+        if strength != 0usize {
+            let end = min(visible, side) + ext
+            for i in 1usize..(end + 1usize) {
+                let mut sum = 0i32
+                for j in 0usize..5usize {
+                    let index = min(end, (i + j).saturating_sub(2usize))
+                    sum += samples[index] * kernels[(strength - 1usize) * 5usize + j]
+                }
+                values[i] = (sum + 8i32) >> 4u32
+            }
+        }
+    }
+    if enabled && d > 0i32 && d < 40i32 && total <= 16usize && (!smooth || total <= 8usize) {
+        let src = values
+        for i in 1usize..(len + 1usize) {
+            let px = 9i32 * (src[i - 1usize] + src[i]) - src[i.saturating_sub(2usize)] - src[min(len, i + 1usize)]
+            values[2usize * i - 1usize] = clip((px + 8i32) >> 4u32)
+            values[2usize * i] = src[i]
+        }
+        return Edge { values: values, factor: 2i32, last: 2usize * len }
+    }
+    Edge { values: values, factor: 1i32, last: len }
+}
+
+fn recursive_prediction(mut block: [i32; 4096], above: [i32; 129], left: [i32; 129], t: Transform, filter: usize) {
+    for y in 0usize..(t.h / 2usize) {
+        for x in 0usize..(t.w / 4usize) {
+            let base = y * 2usize * t.w + x * 4usize
+            let mut input = [0i32; 7]
+            for i in 0usize..5usize {
+                input[i] = if y == 0usize { above[4usize * x + i] }
+                    else if x == 0usize && i == 0usize { left[2usize * y] }
+                    else { block[base - t.w + i - 1usize] }
+            }
+            for i in 0usize..2usize {
+                input[i + 5usize] = if x == 0usize { left[2usize * y + i + 1usize] }
+                                    else { block[base - 1usize + i * t.w] }
+            }
+            for j in 0usize..8usize {
+                let mut sum = 0i32
+                for i in 0usize..7usize { sum += input[i] * FILTER_TAPS[(filter - 1usize) * 56usize + 7usize * j + i] }
+                block[base + j / 4usize * t.w + j % 4usize] = clip((sum + 8i32) >> 4u32)
+            }
+        }
+    }
+}
+
+impl Plane {
+    fn predict_block(self, t: Transform, mode: Mode, enabled: bool, mut block: [i32; 4096]) {
+        let stride = self.width * 4usize
+        let pos = t.y * 4usize * stride + t.x * 4usize
+        let right_x = t.x + t.w / 4usize
+        let below_y = t.y + t.h / 4usize
+        let right = t.y > 0usize && right_x < self.width && self.seen[(t.y - 1usize) * self.width + right_x] != 0u8
+        let below = t.x > 0usize && below_y < self.height && self.seen[below_y * self.width + t.x - 1usize] != 0u8
+        let mut corner = if t.x > 0usize && t.y > 0usize { self.pixels[pos - stride - 1usize].to_i32() }
+            else if t.y > 0usize { self.pixels[pos - stride].to_i32() }
+            else if t.x > 0usize { self.pixels[pos - 1usize].to_i32() } else { 128i32 }
+        let mut top = [127i32; 129]
+        let mut left = [129i32; 129]
+        let visible_x = (self.width - t.x) * 4usize
+        let visible_y = (self.height - t.y) * 4usize
+        let top_count = min(visible_x, if right { t.w * 2usize } else { t.w })
+        let left_count = min(visible_y, if below { t.h * 2usize } else { t.h })
+        for i in 0usize..(t.w + t.h) {
+            if t.y > 0usize { top[i + 1usize] = self.pixels[pos - stride + min(i, top_count - 1usize)].to_i32() }
+            else if t.x > 0usize { top[i + 1usize] = corner }
+            if t.x > 0usize { left[i + 1usize] = self.pixels[pos - 1usize + stride * min(i, left_count - 1usize)].to_i32() }
+            else if t.y > 0usize { left[i + 1usize] = corner }
+        }
+        if mode.id == 0usize && mode.filter == 0usize || mode.id == 13usize {
+            let mut sum = 0i32
+            let mut count = 0i32
+            if t.x > 0usize {
+                for i in 1usize..(t.h + 1usize) { sum += left[i] }
+                count += t.h.to_i32()
+            }
+            if t.y > 0usize {
+                for i in 1usize..(t.w + 1usize) { sum += top[i] }
+                count += t.w.to_i32()
+            }
+            let dc = if count == 0i32 { 128i32 } else { (sum + count / 2i32) / count }
+            for k in 0usize..(t.w * t.h) { block[k] = dc }
+            return
+        }
+        let total = t.w + t.h
+        if enabled && total >= 24usize && mode.angle > 90i32 && mode.angle < 180i32 {
+            corner = (5i32 * (top[1usize] + left[1usize]) + 6i32 * corner + 8i32) >> 4u32
+        }
+        top[0usize] = corner
+        left[0usize] = corner
+        if mode.filter != 0usize { recursive_prediction(mut block, top, left, t, mode.filter); return }
+        let a = prepare_edge(top, t.w, if mode.angle < 90i32 { t.h } else { 0usize }, visible_x, total,
+                             mode.angle - 90i32, mode.smooth, enabled, t.y > 0usize)
+        let b = prepare_edge(left, t.h, if mode.angle > 180i32 { t.w } else { 0usize }, visible_y, total,
+                             mode.angle - 180i32, mode.smooth, enabled, t.x > 0usize)
+        for y in 0usize..t.h {
+            for x in 0usize..t.w {
+                let u = top[x + 1usize]
+                let l = left[y + 1usize]
+                block[y * t.w + x] = if mode.angle == 90i32 { u } else if mode.angle == 180i32 { l }
+                    else if mode.angle != 0i32 { directional(a, b, mode.angle, x.to_i32(), y.to_i32()) }
+                    else if mode.id == 12usize {
+                        let dl = abs_i(u - corner)
+                        let du = abs_i(l - corner)
+                        let dt = abs_i(u + l - 2i32 * corner)
+                        if dl <= du && dl <= dt { l } else if du <= dt { u } else { corner }
+                    } else {
+                        let wx = SMOOTH[t.w - 4usize + x]
+                        let wy = SMOOTH[t.h - 4usize + y]
+                        let vert = wy * u + (256i32 - wy) * left[t.h]
+                        let horz = wx * l + (256i32 - wx) * top[t.w]
+                        if mode.id == 10usize { (vert + 128i32) >> 8u32 }
+                        else if mode.id == 11usize { (horz + 128i32) >> 8u32 }
+                        else { (horz + vert + 256i32) >> 9u32 }
+                    }
+            }
+        }
+    }
+
+    fn sampled(self, t: Transform, sub: usize, mut luma: [i32; 1024]) {
+        let mut sum = 0i32
+        for y in 0usize..t.h {
+            let row = min((t.y * 4usize + y) * sub, self.max_luma_h - sub)
+            for x in 0usize..t.w {
+                let col = min((t.x * 4usize + x) * sub, self.max_luma_w - sub)
+                let mut value = 0i32
+                for j in 0usize..sub {
+                    for i in 0usize..sub {
+                        let px = col + i
+                        let py = row + j
+                        if px < self.width * 4usize && py < self.height * 4usize {
+                            value += self.pixels[py * self.width * 4usize + px].to_i32()
+                        } else {
+                            value += self.edge_samples[(py % 32usize) * 32usize + px % 32usize].to_i32()
+                        }
+                    }
+                }
+                value *= if sub == 2usize { 2i32 } else { 8i32 }
+                luma[y * t.w + x] = value
+                sum += value
+            }
+        }
+        let count = t.w * t.h
+        let avg = (sum + count.to_i32() / 2i32) / count.to_i32()
+        for i in 0usize..count { luma[i] -= avg }
+    }
+
+    fn quantized(mut self, mut r: Entropy, data: [u8], t: Transform, mode: Mode, header: Header, quant: i32,
+                 context: Context, enabled: bool, luma: [i32; 1024]) {
+        let xmax = min(self.width, t.x + t.w / 4usize)
+        let ymax = min(self.height, t.y + t.h / 4usize)
+        let mut top = 0usize
+        let mut left = 0usize
+        let mut sign = 0i32
+        for i in t.x..xmax { top = max(top, self.top[i].level); sign += self.top[i].sign }
+        for i in t.y..ymax { left = max(left, self.left[i].level); sign += self.left[i].sign }
+        let whole = t.bw * 4usize == t.w && t.bh * 4usize == t.h
+        let skip_ctx = zero_context(top, left, t.plane != 0usize, whole)
+        let mut residual = [0i32; 4096]
+        let mut ctx = context
+        r.coefficients(data, t, mode, header, quant, skip_ctx, sign, mut ctx, mut residual)
+        let painted = if t.plane == 0usize { ctx.palette.n != 0usize } else { ctx.palette_u.n != 0usize }
+        let mut pred = [0i32; 4096]
+        let stride = self.width * 4usize
+        if painted {
+            // Extend the palette before adding any residuals at the crop.
+            for y in 0usize..t.h {
+                let row = min(t.y * 4usize + y, self.height * 4usize - 1usize)
+                for x in 0usize..t.w {
+                    let col = min(t.x * 4usize + x, stride - 1usize)
+                    pred[y * t.w + x] = self.pixels[row * stride + col].to_i32()
+                }
+            }
+        } else { self.predict_block(t, mode, enabled, mut pred) }
+        if t.plane == 0usize {
+            self.max_luma_w = t.x * 4usize + t.w
+            self.max_luma_h = t.y * 4usize + t.h
+        }
+        for y in 0usize..t.h {
+            let py = t.y * 4usize + y
+            for x in 0usize..t.w {
+                let px = t.x * 4usize + x
+                let k = y * t.w + x
+                let mut value = pred[k]
+                if mode.alpha != 0i32 {
+                    let delta = luma[k] * mode.alpha
+                    value = clip(value + (if delta < 0i32 { -((32i32 - delta) >> 6u32) } else { (delta + 32i32) >> 6u32 }))
+                }
+                let sample = clip(value + residual[k]).to_u8()
+                if px < stride && py < self.height * 4usize { self.pixels[py * stride + px] = sample }
+                else if t.plane == 0usize { self.edge_samples[(py % 32usize) * 32usize + px % 32usize] = sample }
+            }
+        }
+        ctx.extent = t.bw
+        ctx.tx = t.w / 4usize
+        for i in t.x..xmax { self.top[i] = ctx }
+        ctx.extent = t.bh
+        ctx.tx = t.h / 4usize
+        for i in t.y..ymax { self.left[i] = ctx }
+        let tag = log2_size(t.w) + log2_size(t.h) * 8usize + ctx.skip * 64usize
+        for j in t.y..ymax {
+            for i in t.x..xmax { self.seen[j * self.width + i] = tag.to_u8() }
+        }
+    }
+}
+
 struct Tile {
+    quant: i32,
+    cdef: Vec<u8>,
     seq: Sequence,
     header: Header,
     r: Entropy,
@@ -1088,6 +1614,32 @@ impl Tile {
         let left = self.y.left[y]
         let mut ctx = empty()
         ctx.skip = self.r.symbol(data, SKIP + 3usize * (top.skip + left.skip), 2usize)
+        if !self.header.lossless {
+            let stride = (self.y.width + 15usize) / 16usize
+            let k = (y / 16usize) * stride + x / 16usize
+            if ctx.skip == 0usize && self.cdef[k] == 255u8 {
+                let idx = self.r.literals(data, self.header.cdef_bits).to_u8()
+                for j in (y / 16usize)..((min(y + bh, self.y.height) + 15usize) / 16usize) {
+                    for i in (x / 16usize)..((min(x + bw, self.y.width) + 15usize) / 16usize) {
+                        self.cdef[j * stride + i] = idx
+                    }
+                }
+            }
+            if self.header.delta != 0i32 && x % self.seq.sb == 0usize && y % self.seq.sb == 0usize &&
+               !(bw == self.seq.sb && bh == self.seq.sb && ctx.skip != 0usize) {
+                let mut amount = self.r.symbol(data, 2572usize, 4usize)
+                if amount == 3usize {
+                    let bits = self.r.literals(data, 3usize) + 1usize
+                    amount = self.r.literals(data, bits) + (1usize << bits.to_u32()) + 1usize
+                }
+                if amount > 0usize {
+                    let change = amount.to_i32() * self.header.delta
+                    let delta = if self.r.literal(data) { -change } else { change }
+                    self.quant = clip(self.quant + delta)
+                    if self.quant == 0i32 { self.quant = 1i32 }
+                }
+            }
+        }
         if self.header.copy && self.r.symbol(data, INTRA_BC, 2usize) != 0usize {
             return Err(media_err(.UnsupportedFeature, self.r.pos / 8usize, 1720u32))
         }
@@ -1099,7 +1651,7 @@ impl Tile {
         let mut u = luma
         let mut v = luma
         if chroma {
-            let cfl = bw <= sub && bh <= sub
+            let cfl = if self.header.lossless { bw <= sub && bh <= sub } else { max(bw, bh) <= 8usize }
             ctx.uv = if cfl { self.r.symbol(data, UV_CFL + ctx.mode * 15usize, 14usize) }
                      else { self.r.symbol(data, UV + ctx.mode * 14usize, 13usize) }
             let adjacent = smooth(self.u.top[x / sub].uv) || smooth(self.u.left[y / sub].uv)
@@ -1144,6 +1696,7 @@ impl Tile {
             self.u.paint(x / sub, y / sub, w, h, map.as_slice(), ctx.palette_u)
             self.v.paint(x / sub, y / sub, w, h, map.as_slice(), palette_v)
         }
+        let (txw, txh) = self.r.tx_size(data, self.header.select, bw, bh, top, left)
         for cy in 0usize..max(1usize, bh / 16usize) {
             for cx in 0usize..max(1usize, bw / 16usize) {
                 let x0 = x + cx * 16usize
@@ -1155,6 +1708,26 @@ impl Tile {
                     let h = max(1usize, bh / s)
                     let endx = min(self.y.width / s, x0 / s + min(16usize / s, w))
                     let endy = min(self.y.height / s, y0 / s + min(16usize / s, h))
+                    if !self.header.lossless {
+                        let tw = if p == 0usize { txw } else { min(w * 4usize, 32usize) }
+                        let th = if p == 0usize { txh } else { min(h * 4usize, 32usize) }
+                        let mut j = y0 / s
+                        while j < endy {
+                            let mut i = x0 / s
+                            while i < endx {
+                                if self.r.invalid { return Err(media_err(.Truncated, self.r.pos / 8usize, 1722u32)) }
+                                let tx = Transform { x: i, y: j, w: tw, h: th, bw: w, bh: h, plane: p }
+                                let mut ac = [0i32; 1024]
+                                if p != 0usize && ctx.uv == 13usize { self.y.sampled(tx, sub, mut ac) }
+                                if p == 0usize { self.y.quantized(mut self.r, data, tx, luma, self.header, self.quant, ctx, self.seq.edge, ac) }
+                                else if p == 1usize { self.u.quantized(mut self.r, data, tx, u, self.header, self.quant, ctx, self.seq.edge, ac) }
+                                else { self.v.quantized(mut self.r, data, tx, v, self.header, self.quant, ctx, self.seq.edge, ac) }
+                                i += tw / 4usize
+                            }
+                            j += th / 4usize
+                        }
+                        continue
+                    }
                     for j in (y0 / s)..endy {
                         for i in (x0 / s)..endx {
                             if self.r.invalid { return Err(media_err(.Truncated, self.r.pos / 8usize, 1722u32)) }
@@ -1228,6 +1801,236 @@ pub struct Av1Still {
     pub pixels: Vec<u8>,
 }
 
+// Deblocking operates in-place, first across vertical edges, then horizontal.
+// seen packs the log2 transform dimensions and the skip flag per 4x4 cell.
+fn signed_clip(x: i32) -> i32 { clip(x + 128i32) - 128i32 }
+
+impl Plane {
+    fn filter_line(mut self, pos: usize, step: usize, size: usize, chroma: bool, level: i32, limit: i32) {
+        let p0 = self.pixels[pos - step].to_i32()
+        let p1 = self.pixels[pos - step * 2usize].to_i32()
+        let q0 = self.pixels[pos].to_i32()
+        let q1 = self.pixels[pos + step].to_i32()
+        let boundary = 2i32 * (level + 2i32) + limit
+        if abs_i(p0 - q0) * 2i32 + abs_i(p1 - q1) / 2i32 > boundary { return }
+        let depth = if size == 4usize { 1usize } else if chroma { 2usize } else { 3usize }
+        let mut flat = depth > 1usize
+        let mut prev_p = p0
+        let mut prev_q = q0
+        for i in 1usize..(depth + 1usize) {
+            let p = self.pixels[pos - (i + 1usize) * step].to_i32()
+            let q = self.pixels[pos + i * step].to_i32()
+            if abs_i(p - prev_p) > limit || abs_i(q - prev_q) > limit { return }
+            if abs_i(p - p0) > 1i32 || abs_i(q - q0) > 1i32 { flat = false }
+            prev_p = p
+            prev_q = q
+        }
+        if !flat {
+            let threshold = level >> 4u32
+            let hev = abs_i(p1 - p0) > threshold || abs_i(q1 - q0) > threshold
+            let outer = if hev { signed_clip(p1 - q1) } else { 0i32 }
+            let f = signed_clip(outer + 3i32 * (q0 - p0))
+            let right = signed_clip(f + 4i32) >> 3u32
+            let left = signed_clip(f + 3i32) >> 3u32
+            self.pixels[pos - step] = clip(p0 + left).to_u8()
+            self.pixels[pos] = clip(q0 - right).to_u8()
+            if !hev {
+                let adjustment = (right + 1i32) >> 1u32
+                self.pixels[pos - 2usize * step] = clip(p1 + adjustment).to_u8()
+                self.pixels[pos + step] = clip(q1 - adjustment).to_u8()
+            }
+            return
+        }
+        let mut radius = depth
+        if !chroma && size >= 16usize {
+            radius = 6usize
+            for i in 4usize..7usize {
+                let p = self.pixels[pos - (i + 1usize) * step].to_i32()
+                let q = self.pixels[pos + i * step].to_i32()
+                if abs_i(p - p0) > 1i32 || abs_i(q - q0) > 1i32 { radius = 3usize }
+            }
+        }
+        let width = radius * 2usize
+        let base = pos - (radius + 1usize) * step
+        let denom = if radius == 6usize { 16i32 } else { 8i32 }
+        let mut buffer = [0u8; 12]
+        for i in 0usize..width {
+            let mut total = denom / 2i32
+            for j in 0usize..(width + 1usize) {
+                let index = min(width + 1usize, (i + j + 1usize).saturating_sub(radius))
+                let tap = if j == radius || (radius != 3usize && (j + 1usize == radius || j == radius + 1usize)) { 2i32 } else { 1i32 }
+                total += self.pixels[base + index * step].to_i32() * tap
+            }
+            buffer[i] = (total / denom).to_u8()
+        }
+        for i in 0usize..width { self.pixels[base + (i + 1usize) * step] = buffer[i] }
+    }
+
+    fn deblock(mut self, seq: Sequence, header: Header, plane: usize) {
+        let sub = if plane == 0usize { 1usize } else { seq.sub }
+        let stride = 4usize * self.width
+        for pass in 0usize..2usize {
+            let level = header.levels[if plane == 0usize { pass } else { plane + 1usize }]
+            if level == 0i32 { continue }
+            let mut limit = level
+            if header.sharp > 0usize {
+                limit = limit >> (if header.sharp > 4usize { 2u32 } else { 1u32 })
+                if limit > 9i32 - header.sharp.to_i32() { limit = 9i32 - header.sharp.to_i32() }
+            }
+            if limit < 1i32 { limit = 1i32 }
+            let step = if pass == 0usize { 1usize } else { stride }
+            let offset = if pass == 0usize { stride } else { 1usize }
+            let prev = if pass == 0usize { 1usize } else { self.width }
+            let shift = if pass == 0usize { 0u32 } else { 3u32 }
+            for y in 0usize..self.height {
+                for x in 0usize..self.width {
+                    let at = y * self.width + x
+                    let axis = if pass == 0usize { x } else { y }
+                    if axis == 0usize || x * 4usize * sub >= seq.width || y * 4usize * sub >= seq.height { continue }
+                    let current = (self.seen[at].to_u32() >> shift) & 7u32
+                    if current < 2u32 || (axis * 4usize) % (1usize << current) != 0usize { continue }
+                    let previous = (self.seen[at - prev].to_u32() >> shift) & 7u32
+                    let size = min(1usize << current, 1usize << previous)
+                    let after = (if pass == 0usize { self.width - x } else { self.height - y }) * 4usize
+                    let safe = if after < 7usize || axis * 4usize < 7usize { min(size, 8usize) } else { size }
+                    for k in 0usize..4usize {
+                        self.filter_line(y * 4usize * stride + 4usize * x + k * offset, step, safe, plane != 0usize, level, limit)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Estimate the least varying direction of each 8x8 luma block. Counting
+// samples on each line gives the exact integer cost scale 840 / length.
+fn direction(samples: [u8], stride: usize, x: usize, y: usize) -> (usize, usize) {
+    let mut sums = [0i32; 120]
+    let mut count = [0i32; 120]
+    for row in 0usize..8usize {
+        for col in 0usize..8usize {
+            let value = samples[(y + row) * stride + x + col].to_i32() - 128i32
+            let lines = [row + col, row + col / 2usize, row, row + 3usize - col / 2usize,
+                         7usize + row - col, 3usize + col - row / 2usize, col, row / 2usize + col]
+            for k in 0usize..8usize {
+                let index = k * 15usize + lines[k]
+                sums[index] += value
+                count[index] += 1i32
+            }
+        }
+    }
+    let mut costs = [0i32; 8]
+    let mut best = 0usize
+    for k in 0usize..8usize {
+        for line in 0usize..15usize {
+            let index = k * 15usize + line
+            if count[index] != 0i32 { costs[k] += sums[index] * sums[index] * (840i32 / count[index]) }
+        }
+        if costs[k] > costs[best] { best = k }
+    }
+    (best, ((costs[best] - costs[(best + 4usize) % 8usize]) >> 10u32).to_usize())
+}
+
+fn constrain(value: i32, threshold: usize, damping: usize) -> i32 {
+    if threshold == 0usize { return 0i32 }
+    let shift = damping.saturating_sub(log2_size(threshold)).to_u32()
+    let magnitude = abs_i(value).to_usize()
+    let amount = min(magnitude, threshold.saturating_sub(magnitude >> shift)).to_i32()
+    if value < 0i32 { -amount } else { amount }
+}
+
+impl Plane {
+    fn enhance(mut self, samples: [u8], x0: usize, y0: usize, side: usize, chroma: bool,
+               strength: usize, damping: usize, dir: usize, variance: usize) {
+        if strength == 0usize { return }
+        let mut primary = strength / 4usize
+        let secondary = if strength % 4usize == 3usize { 4usize } else { strength % 4usize }
+        let orientation = if primary == 0usize { 0usize } else { dir }
+        if !chroma {
+            let scale = min(log2_size(variance / 64usize), 12usize)
+            primary = if variance == 0usize { 0usize } else { (primary * (4usize + scale) + 8usize) / 16usize }
+        }
+        let stride = self.width * 4usize
+        let dx = [1i32,2i32,1i32,2i32,1i32,2i32,1i32,2i32,1i32,2i32,0i32,1i32,0i32,0i32,0i32,-1i32]
+        let dy = [-1i32,-2i32,0i32,-1i32,0i32,0i32,0i32,1i32,1i32,2i32,1i32,2i32,1i32,2i32,1i32,2i32]
+        for y in y0..(y0 + side) {
+            for x in x0..(x0 + side) {
+                let at = y * stride + x
+                let center = samples[at].to_i32()
+                let mut low = center
+                let mut high = center
+                let mut sum = 0i32
+                for axis in 0usize..3usize {
+                    let offset = if axis == 0usize { 0usize } else if axis == 1usize { 2usize } else { 6usize }
+                    let angle = (orientation + offset) % 8usize
+                    let threshold = if axis == 0usize { primary } else { secondary }
+                    for k in 0usize..2usize {
+                        let tap = if axis != 0usize { 2i32 - k.to_i32() }
+                            else if primary % 2usize == 1usize { 3i32 } else { 4i32 - 2i32 * k.to_i32() }
+                        for i in 0usize..2usize {
+                            let sign = if i == 0usize { 1i32 } else { -1i32 }
+                            let sx = x.to_i32() + sign * dx[angle * 2usize + k]
+                            let sy = y.to_i32() + sign * dy[angle * 2usize + k]
+                            if sx < 0i32 || sy < 0i32 || sx.to_usize() >= stride || sy.to_usize() >= self.height * 4usize { continue }
+                            let sample = samples[sy.to_usize() * stride + sx.to_usize()].to_i32()
+                            if sample < low { low = sample }
+                            if sample > high { high = sample }
+                            sum += tap * constrain(sample - center, threshold, damping)
+                        }
+                    }
+                }
+                let v = center + ((sum + (if sum < 0i32 { 7i32 } else { 8i32 })) >> 4u32)
+                self.pixels[at] = (if v < low { low } else if v > high { high } else { v }).to_u8()
+            }
+        }
+    }
+
+    fn snapshot(self) -> Vec<u8> {
+        let mut pixels: Vec<u8> = Vec.with_capacity(self.pixels.len())
+        for k in 0usize..self.pixels.len() { pixels.push(self.pixels[k]) }
+        pixels
+    }
+}
+
+impl Tile {
+    fn postprocess(mut self) {
+        self.y.deblock(self.seq, self.header, 0usize)
+        if !self.seq.mono {
+            self.u.deblock(self.seq, self.header, 1usize)
+            self.v.deblock(self.seq, self.header, 2usize)
+        }
+        let mut active = false
+        for i in 0usize..16usize {
+            if self.header.strengths[i] != 0usize { active = true }
+        }
+        if !active { return }
+        // The direction and every neighborhood read must see the same
+        // deblocked picture, never another pixel's enhanced result.
+        let luma = self.y.snapshot()
+        let u = self.u.snapshot()
+        let v = self.v.snapshot()
+        let stride = self.y.width
+        let side = 8usize / self.seq.sub
+        let damping = self.header.damping
+        for y in 0usize..(self.y.height / 2usize) {
+            for x in 0usize..(self.y.width / 2usize) {
+                let idx = self.cdef[y / 8usize * ((stride + 15usize) / 16usize) + x / 8usize].to_usize()
+                if idx == 255usize { continue }
+                let at = y * 2usize * stride + x * 2usize
+                if self.y.seen[at] >= 64u8 && self.y.seen[at + 1usize] >= 64u8 &&
+                   self.y.seen[at + stride] >= 64u8 && self.y.seen[at + stride + 1usize] >= 64u8 { continue }
+                let (dir, variance) = direction(luma.as_slice(), stride * 4usize, x * 8usize, y * 8usize)
+                self.y.enhance(luma.as_slice(), x * 8usize, y * 8usize, 8usize, false, self.header.strengths[idx], damping, dir, variance)
+                if !self.seq.mono {
+                    let strength = self.header.strengths[idx + 8usize]
+                    self.u.enhance(u.as_slice(), x * side, y * side, side, true, strength, damping - 1usize, dir, variance)
+                    self.v.enhance(v.as_slice(), x * side, y * side, side, true, strength, damping - 1usize, dir, variance)
+                }
+            }
+        }
+    }
+}
+
 fn append_plane(mut pixels: Vec<u8>, plane: Plane, w: usize, h: usize) {
     for y in 0usize..h {
         let pos = y * plane.width * 4usize
@@ -1241,7 +2044,9 @@ fn tile(data: [u8], seq: Sequence, header: Header) -> Result<Av1Still, MediaErro
     let h = (seq.height + 7usize) / 8usize * 2usize
     let cw = if seq.mono { 0usize } else { w / seq.sub }
     let ch = if seq.mono { 0usize } else { h / seq.sub }
-    let mut decoder = Tile { seq: seq, header: header, r: Entropy.new(data, header.adapt),
+    let mut cdef: Vec<u8> = Vec.new()
+    for i in 0usize..(((w + 15usize) / 16usize) * ((h + 15usize) / 16usize)) { cdef.push(255u8) }
+    let mut decoder = Tile { seq: seq, header: header, quant: header.base, cdef: cdef, r: Entropy.new(data, header),
                              y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
     for j in 0usize..((h + seq.sb - 1usize) / seq.sb) {
         for i in 0usize..((w + seq.sb - 1usize) / seq.sb) {
@@ -1249,6 +2054,7 @@ fn tile(data: [u8], seq: Sequence, header: Header) -> Result<Av1Still, MediaErro
         }
     }
     decoder.r.finish(data)?
+    if !header.lossless { decoder.postprocess() }
     let mut pixels: Vec<u8> = Vec.new()
     append_plane(mut pixels, decoder.y, seq.width, seq.height)
     if !seq.mono {
