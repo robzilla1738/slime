@@ -3212,3 +3212,37 @@ for suite in native_map_moves native_order_lifetime native_table_lifetime scoped
     python3 -B "compiler/tests/$suite.py"
 done
 ```
+
+### Cleanup on tail loop exits
+
+Proof 79de50fc, implementation aaae8a7c. At b11b85f9 a break from the last
+loop left one String allocated. The branch case skipped both deferred prints,
+whereas returning an owned value directly from the loop already worked. A
+statement-only tail now has a normal scope epilogue wherever execution can
+reach it. Transfers retain their existing unwind paths.
+
+On macOS 27.3.1 arm64, LLVM Clang 23.1.8, Rust 1.100.1, Python 3.15.3.
+SLIME points to the release seed built from 44fc823d, TABLE_SEED to the Rust
+debug CLI at 0f02d33e.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/loops/$d; done
+root=target/z03/loops
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/loop_lifetime.py
+python3 -B compiler/tests/scoped_cleanup.py
+```
+
+All three lifetime cases and eleven scope cases passed in 1.06 and 2.77 s.
+Builds took 16.48, 7.98 and 7.40 s. Stages two and three matched byte for byte
+in C and executable form. Generated C grew from 3,871,614 to 3,879,777 bytes.
+The binary stayed at 1,306,280 bytes. The earlier size miss remains open.

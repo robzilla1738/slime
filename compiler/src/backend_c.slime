@@ -813,7 +813,9 @@ fn is_struct_ty(prog: ResolvedProgram, name: str) -> bool {
     false
 }
 
-fn is_diverging_expr(ast: Ast, eid: u32) -> bool {
+/// A tail emitted entirely as statements needs no value assignment.
+/// A loop can still finish via break, so this says nothing about fallthrough.
+fn omits_tail_value(ast: Ast, eid: u32) -> bool {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
     let eu = eid.to_usize()
     match ast.exprs[eu].kind {
@@ -823,10 +825,10 @@ fn is_diverging_expr(ast: Ast, eid: u32) -> bool {
         .Loop => true,
         .Block => {
             let bid = ast.exprs[eu].a.to_usize()
-            bid < ast.blocks.len() && ast.blocks[bid].tail != NO_NODE && is_diverging_expr(ast, ast.blocks[bid].tail)
+            bid < ast.blocks.len() && ast.blocks[bid].tail != NO_NODE && omits_tail_value(ast, ast.blocks[bid].tail)
         }
         .If => {
-            ast.exprs[eu].c != NO_NODE && is_diverging_expr(ast, ast.exprs[eu].b) && is_diverging_expr(ast, ast.exprs[eu].c)
+            ast.exprs[eu].c != NO_NODE && omits_tail_value(ast, ast.exprs[eu].b) && omits_tail_value(ast, ast.exprs[eu].c)
         }
         .Match => {
             let ell = ast.exprs[eu].list_len.to_usize()
@@ -834,7 +836,7 @@ fn is_diverging_expr(ast: Ast, eid: u32) -> bool {
             let mut ai = ast.exprs[eu].list_start.to_usize()
             let ae = ai + ell
             while ai < ae {
-                if !is_diverging_expr(ast, ast.match_arms[ai].body) { return false }
+                if !omits_tail_value(ast, ast.match_arms[ai].body) { return false }
                 ai += 1usize
             }
             true
@@ -2458,7 +2460,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
     let res = if tail != NO_NODE {
         let tv = emit_expr(prog, ast, mut cg, tail, expected)
         if expected == "()" {
-            if tv.len() > 0usize && tv.as_str() != "0" && !is_diverging_expr(ast, tail) {
+            if tv.len() > 0usize && tv.as_str() != "0" && !omits_tail_value(ast, tail) {
                 let mut line = String.from("  (void)(")
                 line.push_str(tv.as_str())
                 line.push_str(");\n")
@@ -2472,9 +2474,11 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
         String.from("0")
     }
     let mut result = res
-    if cg.cleanup_count > mark && !is_diverging_expr(ast, tail) {
+    if cg.cleanup_count > mark {
         let mut ty = String.from(expected)
-        if tail == NO_NODE { ty = String.from("()") }
+        // Direct transfers unwind before leaving. On fallthrough the epilogue
+        // must also run for statement tails, even inside a compound expression.
+        if tail == NO_NODE || omits_tail_value(ast, tail) { ty = String.from("()") }
         else if expected == "unknown" { ty = infer_ty(prog, ast, cg, tail, expected) }
         result = finish_scope(mut cg, mark, ty.as_str(), result.as_str())
     }
@@ -3627,10 +3631,10 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                 let d0 = cg.depth
                 emit_pat_binds(prog, ast, mut cg, eu32, stmp.as_str(), st.as_str())
                 let tv = emit_expr(prog, ast, mut cg, eb, if want_val { res_ty.as_str() } else { "()" })
-                if want_val && tv.len() > 0usize && !is_diverging_expr(ast, eb) {
+                if want_val && tv.len() > 0usize && !omits_tail_value(ast, eb) {
                     let mut a = String.from("  "); a.push_str(tmp.as_str()); a.push_str(" = "); a.push_str(tv.as_str()); a.push_str(";\n")
                     emit_stmt(mut cg, a.as_str())
-                } else if !want_val && tv.len() > 0usize && tv.as_str() != "0" && !is_diverging_expr(ast, eb) {
+                } else if !want_val && tv.len() > 0usize && tv.as_str() != "0" && !omits_tail_value(ast, eb) {
                     let mut a = String.from("  (void)("); a.push_str(tv.as_str()); a.push_str(");\n")
                     emit_stmt(mut cg, a.as_str())
                 }
@@ -3644,10 +3648,10 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                 hdr.push_str(") {\n")
                 emit_stmt(mut cg, hdr.as_str())
                 let tv = emit_expr(prog, ast, mut cg, eb, if want_val { res_ty.as_str() } else { "()" })
-                if want_val && tv.len() > 0usize && !is_diverging_expr(ast, eb) {
+                if want_val && tv.len() > 0usize && !omits_tail_value(ast, eb) {
                     let mut a = String.from("  "); a.push_str(tmp.as_str()); a.push_str(" = "); a.push_str(tv.as_str()); a.push_str(";\n")
                     emit_stmt(mut cg, a.as_str())
-                } else if !want_val && tv.len() > 0usize && tv.as_str() != "0" && !is_diverging_expr(ast, eb) {
+                } else if !want_val && tv.len() > 0usize && tv.as_str() != "0" && !omits_tail_value(ast, eb) {
                     let mut a = String.from("  (void)("); a.push_str(tv.as_str()); a.push_str(");\n")
                     emit_stmt(mut cg, a.as_str())
                 }
@@ -3656,10 +3660,10 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
             if ec != NO_NODE {
                 emit_stmt(mut cg, " else {\n")
                 let ev = emit_expr(prog, ast, mut cg, ec, if want_val { res_ty.as_str() } else { "()" })
-                if want_val && ev.len() > 0usize && !is_diverging_expr(ast, ec) {
+                if want_val && ev.len() > 0usize && !omits_tail_value(ast, ec) {
                     let mut a = String.from("  "); a.push_str(tmp.as_str()); a.push_str(" = "); a.push_str(ev.as_str()); a.push_str(";\n")
                     emit_stmt(mut cg, a.as_str())
-                } else if !want_val && ev.len() > 0usize && ev.as_str() != "0" && !is_diverging_expr(ast, ec) {
+                } else if !want_val && ev.len() > 0usize && ev.as_str() != "0" && !omits_tail_value(ast, ec) {
                     let mut a = String.from("  (void)("); a.push_str(ev.as_str()); a.push_str(");\n")
                     emit_stmt(mut cg, a.as_str())
                 }
@@ -3737,10 +3741,10 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                     emit_stmt(mut cg, ml.as_str())
                 }
                 let bv = emit_expr(prog, ast, mut cg, ab, if want_val { res_ty.as_str() } else { "()" })
-                if want_val && bv.len() > 0usize && !is_diverging_expr(ast, ab) {
+                if want_val && bv.len() > 0usize && !omits_tail_value(ast, ab) {
                     let mut a = String.from("  "); a.push_str(tmp.as_str()); a.push_str(" = "); a.push_str(bv.as_str()); a.push_str(";\n")
                     emit_stmt(mut cg, a.as_str())
-                } else if !want_val && bv.len() > 0usize && bv.as_str() != "0" && !is_diverging_expr(ast, ab) {
+                } else if !want_val && bv.len() > 0usize && bv.as_str() != "0" && !omits_tail_value(ast, ab) {
                     let mut a = String.from("  (void)("); a.push_str(bv.as_str()); a.push_str(");\n")
                     emit_stmt(mut cg, a.as_str())
                 }
@@ -5414,7 +5418,7 @@ fn emit_fn_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, mut out: String, it
     let tail = emit_block_stmts(prog, ast, mut cg, body_id, ret_ty.as_str())
     out.push_str(cg.stmt_buf.as_str())
     if ret_ty.as_str() != "()" && ret_ty.as_str() != "never" {
-        if is_diverging_expr(ast, tail_id) {
+        if omits_tail_value(ast, tail_id) {
             out.push_str("  slime_trap(\"unreachable\");\n")
         } else {
             out.push_str("  return ")
