@@ -125,6 +125,30 @@ class CopyBounds(unittest.TestCase):
                                      capture_output=True, text=True, timeout=10)
                 self.assertEqual(run.returncode, 0, run.stdout)
 
+    def test_check_child_keeps_declared_parent_context(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            (root / "lib.slime").write_text("mod common\nmod decoder")
+            (root / "common.slime").write_text("pub fn size() -> usize { 8usize }")
+            path = root / "decoder.slime"
+            source = "use super.common.size\nfn length() -> usize { let n = size(); let m = n; n + m }"
+            for body, ok in ((source, True), (source.replace("n + m", "true"), False)):
+                path.write_text(body)
+                proc = subprocess.run([os.environ["Z03_SLIMEC"], "check", path],
+                                      capture_output=True, text=True, timeout=10)
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["modules"], 3)
+                if ok:
+                    self.assertEqual(proc.returncode, 0, report)
+                else:
+                    self.assertIn("E0301", [e["code"] for e in report["diags"]])
+            stray = root / "other.slime"
+            stray.write_text("use super.common.size\nfn f() -> usize { true }")
+            proc = subprocess.run([os.environ["Z03_SLIMEC"], "check", stray],
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(json.loads(proc.stdout)["modules"], 1)
+            self.assertGreater(proc.returncode, 0)
+
     def test_grouped_super_import(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)
