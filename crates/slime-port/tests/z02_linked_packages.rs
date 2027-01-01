@@ -2600,3 +2600,43 @@ test "distinct receiver arguments" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_record_positionals_local_namespace_and_frontier_math() {
+    let source = r#"namespace frontier
+@derive(Copy, Eq)
+pub enum Fault { Missing, Mark { slot:u64 } }
+pub struct Pair { pub left:Vec<u64>, pub right:Vec<u64> }
+priv fn mark(n:u64) -> Fault { .Mark(n) }
+pub fn Pair.pop_left(move p:Pair) -> u64 {
+    std.mem.swap(mut p.left, mut p.right)
+    p.left[0]
+}
+test "frontier markers" {
+    let f = frontier.mark(7u64)
+    let assert .Mark(index) = f
+    assert index == 7u64
+    assert f == Fault.Mark { slot:7u64 }
+    assert std.u64.trailing_zeros(0u64) == 64u64
+    assert std.u64.trailing_zeros(0x8000000000000000u64) == 63u64
+    assert std.u64.isqrt(18446744073709551615u64) == 4294967295u64
+    assert std.u64.isqrt(0u64) == 0u64
+    assert std.u64.isqrt(80u64) == 8u64
+    assert std.f64.MIN == -std.f64.MAX
+    assert std.f64.MIN_POSITIVE > 0.0
+    let p = Pair { left:Vec.filled(1u64, 1u64), right:Vec.filled(1u64, 3u64) }
+    assert p.pop_left() == 3u64
+}
+"#;
+    let dir = source_tree(
+        "frontier_positionals",
+        &[
+            ("package.blood", "Package { name: \"frontier\", caps: [] }\n"),
+            ("frontier.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
