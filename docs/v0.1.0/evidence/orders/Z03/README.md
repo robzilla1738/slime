@@ -2932,3 +2932,50 @@ byte for byte. Local elapsed times were 18.03, 6.65 and 5.88 seconds.
 Stage two was 1,070,136 bytes (+96 relative to 424261bd), generated C
 2,859,063 (+6,530). These runs qualify local path resolution in the
 tested packages only. Registry transport and release timing remain open.
+
+### Parallel expressions and dataframe execution
+
+Proofs 4fc71a9e and 535d4d4a. Implementations 3bec3b43 and f30237b3.
+On macOS 27.3.1 arm64 with Rust 1.100.1, Clang 23.1.8 and Python 3.15.3,
+set SLIME to the release seed from 44fc823d and TABLE_SEED to the
+reference CLI at 0f02d33e. The latter includes the independent
+[narrow-sum and worker-storage repair](reduction-seed.md).
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/parallel-final/$d; done
+root=target/z03/parallel-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/parallel.py
+python3 -B compiler/tests/collection_storage.py
+python3 -B compiler/tests/module_calls.py
+python3 -B compiler/tests/scoped_cleanup.py
+```
+
+The prior compiler discarded contributions (unit on VM, zero in C),
+failed to bind the index and value separately and accepted overlapping
+output accesses. The VM now visits elements deterministically and
+groups floating partials with the midpoint tree. C runs up to four
+workers per outer reduction, joins them and merges sibling results in
+tree order. Nested reductions keep their caller's worker. Signed and
+unsigned sums wrap at their declared width. Field-free disjoint writes
+use the lexical index binding, and captured overlapping slices fail.
+Array-backed views retain the element type even when empty.
+
+Eight parallel cases, three collection storage cases, four module controls
+and eleven cleanup cases passed. The dataframe package test ran on VM
+and native, covering filtering, grouped sums, stable sorting and empty
+inputs. Stage two and three binaries and generated C were byte-identical.
+Build times were 19.57, 6.95 and 6.25 seconds. Stage two was 1,087,416
+bytes (+1.61% since 7bed378d), generated C 2,908,303 bytes (+49,240).
+Track compiler size in qualification. This host proof does not cover
+all worker capabilities, columns projections or other targets. A separate
+parser discrepancy on bare assignment after a match arrow remains open.
