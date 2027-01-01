@@ -1527,3 +1527,25 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 80 additional runs matched HarfBuzz glyph IDs, advances, byte clusters and offsets exactly. The output limit applies before composing or merging marks. Latin, Arabic, malformed font, legacy kerning, locked resolution and 21 VM controls passed. The local Unicode 17 text library supplies combining classes and canonical pairs with no grants. Native build 48.67 s, driver 4,181,672 bytes (+17,744), new comparisons 2.39 s, legacy 0.09 s, Arabic 1.25 s, Latin 0.21 s and VM 3.76 s. Full normalization, mixed-direction itemization, contextual GSUB/GPOS lookups, hardware and D09 throughput and fuzz qualification remain open.
+
+### Hebrew mark ordering and contextual GPOS repair
+
+Proof 0e278546, implementation e16303d3, returned review case 687c3e1f. The original layout put both qamats and meteg at x=365 on Arial dalet. The single vowel control passed. Format 3 chained lookups now read the font's context coverages and referenced operations. The two marks land at 570 and 100 in either input order. The script order also puts sheva after qamats. Single value and anchor operations check coordinates, offsets and record indices. Nested recursive positioning, contextual formats 1 and 2, and lookup filtering sets remain outside this implementation.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+FONT_DIR=/System/Library/Fonts/Supplemental
+git show 687c3e1f:packages/media/tests/test_review_hebrew_marks.py > "$OUT/review.py"
+time python3 -B "$OUT/review.py" "$MCLI" "$FONT_DIR/Arial.ttf"
+time python3 -B packages/media/tests/test_hebrew_context.py "$MCLI" "$FONT_DIR/Arial.ttf"
+for t in test_script_marks test_arabic_layout; do
+    time python3 -B packages/media/tests/$t.py "$MCLI" "$FONT_DIR/Arial.ttf" "$FONT_DIR/Tahoma.ttf" "$FONT_DIR/Times New Roman.ttf" "$FONT_DIR/Courier New.ttf"
+done
+time python3 -B packages/media/tests/test_font_shaping.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+Same machine and versions as above. The unmodified reviewer case passed all 14 inputs in 0.35 s. All 40 new mark order comparisons matched HarfBuzz and corrupt lookup references were rejected in 0.71 s. Four-font controls passed in 1.24 and 1.29 s, Latin in 0.32 s, all 21 VM cases in 3.98 s. Incremental native build 13.10 s, driver 4,182,008 bytes (+336). Speed, hardware and fuzz qualification remain open.
