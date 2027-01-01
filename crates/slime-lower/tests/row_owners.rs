@@ -31,3 +31,8 @@ fn independent_snapshot() {
 fn full_table() {
     check(include_str!("row_rejected.slime"));
 }
+
+#[test]
+fn replace_and_stale() {
+    check(include_str!("row_set.slime"));
+}

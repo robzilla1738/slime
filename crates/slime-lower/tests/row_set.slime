@@ -1,0 +1,10 @@
+struct Item { text: String }
+pub fn main() -> i32 {
+    let mut t = table.<Item>.new()
+    let k = t.insert(Item { text: String.from("first") })
+    if !t.set(k, Item { text: String.from("second") }) { return 1i32 }
+    let record = t.remove(k).unwrap()
+    if record.text.as_str() != "second" { return 2i32 }
+    if t.set(k, Item { text: String.from("stale") }) { return 3i32 }
+    0i32
+}
