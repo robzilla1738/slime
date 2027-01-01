@@ -1762,3 +1762,29 @@ test "escaped text, key order and invalid input" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_record_codec_skips_only_well_formed_unknown_values() {
+    let source = r#"namespace labels
+@derive(std.Json, std.Eq)
+pub struct Label {
+    pub id: str,
+    pub kind: str = "plain",
+}
+test "unknown nested records and defaults" {
+    let text = "{\"ignored\":[0,true,null,{\"nested\":[-1.25e2]}],\"id\":\"ok\",\"ignored\":{}}"
+    let item = std.json.decode<Label>(text)?
+    assert item == Label { id: "ok" }
+    assert (try std.json.decode<Label>("{\"id\":\"x\",\"extra\":[1,]}")) is .Err(std.json.Bad { .. })
+    assert (try std.json.decode<Label>("{\"kind\":\"plain\"}")) is .Err(std.json.Bad { .. })
+}
+"#;
+    let dir = source_tree("labels", &[
+        ("package.blood", "Package { name: \"labels\", caps: [] }\n"),
+        ("labels.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
