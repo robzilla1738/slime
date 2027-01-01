@@ -4,7 +4,7 @@
 use super.avc_transform.{add8}
 use super.avc_tables.{SCAN8}
 use super.avc_cabac.{Reader, SCAN}
-use super.nal.{cabac_end, Bits, rbsp, NalStream}
+use super.nal.{picture_order, display_order, cabac_end, Bits, rbsp, NalStream}
 use super.mp4.{Span, avc_track}
 use super.common.{MediaError, MediaLimits, media_err, alloc_zeroed_bytes}
 
@@ -758,17 +758,6 @@ struct Reference {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
-}
-
-// Picture order type 0 counts modulo the SPS interval. Only reference
-// pictures advance the prediction for the next least-significant part.
-fn picture_order(prev: i64, low: i32, bits: u32) -> i64 {
-    let range = 1i64 << bits
-    let last = prev & (range - 1i64)
-    let mut step = low.to_i64() - last
-    if step <= -(range / 2i64) { step += range }
-    else if step > range / 2i64 { step -= range }
-    prev + step
 }
 
 fn separation(later: i64, earlier: i64) -> i32 {
@@ -1846,27 +1835,7 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
         }
         finish_frame(mut frame, seq, mut pixels)?
         if !indexed && seq.poc_type == 0u32 {
-            // Annex B has no sample table. Insert the newly decoded picture
-            // within the bounded H.264 display reorder window since the IDR.
-            let mut i = orders.len()
-            orders.push(frame.order)
-            while i > 0usize && orders[i - 1usize] > frame.order {
-                if orders.len() - i > 16usize { return Err(media_err(.InvalidData, stream.pos, 2017u32)) }
-                orders[i] = orders[i - 1usize]
-                i -= 1usize
-            }
-            orders[i] = frame.order
-            let mut offset = frame_bytes
-            while offset > 0usize && i + 1usize < orders.len() {
-                offset -= 1usize
-                let mut end = count * frame_bytes + offset
-                let v = pixels[end]
-                for j in (i + 1usize)..orders.len() {
-                    pixels[end] = pixels[end - frame_bytes]
-                    end -= frame_bytes
-                }
-                pixels[end] = v
-            }
+            display_order(mut pixels, mut orders, frame.order, frame_bytes)?
         }
         if retained {
             previous = frame.top

@@ -1157,3 +1157,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 149 Annex B pictures matched FFmpeg in display order, including the 37-picture open GOP. The remux matched all 33 MP4 pictures in packet order using ffprobe positions. Truncation preserved the old file. Both entropy modes, spatial and temporal direct prediction, hierarchical short-term references, MMCO 1, implicit weights, multi-slice and IDR refresh were exercised. Five prior controls, locked resolution and 19 VM tests passed. Final cached build 6.35 s (20.86 s before comment changes), driver 3,456,520 bytes (+18,064). Comparisons 2.65 s, controls 9.08 s combined, VM 3.86 s. B pictures currently require picture order type 0 and 8×8 direct inference. Explicit B weight tables, long-term marking, other MMCO operations and interlaced playback remain open. Performance and billion-run fuzz qualification remain outstanding.
+
+### HEVC multiple active references and bidirectional pictures
+
+Proof `b94e6f85`, implementation and open-GOP comparison `4d522bc6`. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, x265 4.4. The prior decoder matched the one-reference control and rejected a four-reference P sequence with code 2015. The new path resolves inline short-term sets against retained picture order counts, projects scaled spatial and temporal motion, and combines two directions at six-bit fractional precision before rounding. Only the co-located 16×16 motion samples stay in the reference pool. AVC and HEVC now share bounded display order insertion.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc_lists.py "$MCLI"
+for t in test_hevc_inter test_hevc_mp4 test_hevc test_avc_b; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+All 155 Annex B pictures matched FFmpeg byte for byte. This includes open and closed GOPs, hierarchical B pictures, weighted prediction and synchronized wavefront rows. The MP4 remux matched 24 pictures in packet order, and truncation preserved prior output. Four related control scripts, locked resolution and 19 VM tests passed. Build 19.79 s, driver 3,507,672 bytes (+51,152), new comparisons 1.82 s, controls 3.97 s combined, VM 3.41 s. SPS reference sets, long-term references, multi-slice pictures, tiles, high bit depth and custom scaling lists remain open. This is functional evidence only. D09 performance and billion-run fuzz qualification remain outstanding.

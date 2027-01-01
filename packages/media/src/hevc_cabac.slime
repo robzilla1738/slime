@@ -1,4 +1,4 @@
-//! H.265 (08/2021), clauses 9.3.2 and 9.3.4. I and P slice probability
+//! H.265 (08/2021), clauses 9.3.2 and 9.3.4. I, P and B slice probability
 //! initialization (Tables 9-5 to 9-31) and arithmetic transitions (9-52/53).
 use super.cabac.{Arithmetic}
 use super.nal.{Bits}
@@ -28,6 +28,10 @@ pub const GROUP: usize = 72usize
 pub const SIG: usize = 76usize
 pub const GT1: usize = 118usize
 pub const GT2: usize = 142usize
+
+pub const REF_IDX: usize = 148usize
+pub const DIRECTION: usize = 150usize
+const INTER: [u8; 7] = [153u8, 153u8, 95u8, 79u8, 63u8, 31u8, 31u8]
 
 // Rows indexed by initType, including the alternate initialization for P slices.
 const INIT: [u8; 444] = [
@@ -74,16 +78,16 @@ const INIT: [u8; 444] = [
 
 pub struct Cabac {
     pub bits: Bits,
-    state: [u8; 148],
-    synchronized: [u8; 148],
+    state: [u8; 155],
+    synchronized: [u8; 155],
     engine: Arithmetic,
 }
 
 impl Cabac {
     pub fn start(take input: Bits, qp: i32, table: usize) -> Cabac {
-        let mut states = [0u8; 148]
+        let mut states = [0u8; 155]
         for i in 0usize..states.len() {
-            let value = INIT[table * 148usize + i]
+            let value = if i < 148usize { INIT[table * 148usize + i] } else { INTER[i - 148usize] }
             let m = (value / 16u8).to_i32() * 5i32 - 45i32
             let n = (value % 16u8).to_i32() * 8i32 - 16i32
             let raw = ((m * qp) >> 4u32) + n
