@@ -2123,6 +2123,11 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
+            Expr::Match { arms,.. } => {
+                let mut types = arms.iter().filter_map(|arm|self.infer_expr_type(&arm.body));
+                let first = types.next()?;
+                types.all(|ty|ty == first).then_some(first)
+            }
             Expr::Unary("!", _, _) => Some("bool".to_owned()),
             Expr::Unary("-" | "~", inner, _) | Expr::Paren(inner, _) => self.infer_expr_type(inner),
             Expr::Binary(op, lhs, rhs, _) => {

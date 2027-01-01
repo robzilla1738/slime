@@ -1098,6 +1098,10 @@ impl BloodCtx<'_> {
                 "{}.count_ones().to_u64()",
                 self.render_expr(owner, None)
             )),
+            (mask, "any", []) if mask.starts_with("_Blood_boolx") => {
+                let width = if mask == "_Blood_boolx64" { "u64" } else { "u32" };
+                Some(format!("({} != 0{width})", self.render_expr(owner,None)))
+            }
             ("u64", "clear_lowest", []) => {
                 self.declare(
                     "clear_lowest",
