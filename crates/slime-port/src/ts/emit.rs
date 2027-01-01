@@ -813,7 +813,11 @@ impl TsCtx {
                 }
                 let b = self.render_expr(base, None);
                 if field == "length" {
-                    return format!("{b}.len()");
+                    return if matches!(expected_ty, Some("f64")) {
+                        format!("{b}.len().to_f64()")
+                    } else {
+                        format!("{b}.len()")
+                    };
                 }
                 format!("{b}.{}", safe_ident(field))
             }
@@ -843,14 +847,24 @@ impl TsCtx {
                     }
                 }
             }
-            if matches!(base.as_ref(), Expr::Ident(n, _) if n == "Math") && args.len() == 1 {
-                let a = self.render_expr(&args[0], Some("f64"));
-                match field.as_str() {
-                    "floor" | "ceil" | "round" | "sqrt" | "abs" | "sin" | "cos" => {
-                        return format!("{a}.{field}()");
+            if matches!(base.as_ref(), Expr::Ident(n, _) if n == "Math") {
+                if args.len() == 1 {
+                    let a = self.render_expr(&args[0], Some("f64"));
+                    match field.as_str() {
+                        "floor" | "ceil" | "round" | "sqrt" | "abs" | "sin" | "cos" => {
+                            return format!("{a}.{field}()");
+                        }
+                        "trunc" => return format!("{a}.trunc_i32()"),
+                        _ => {}
                     }
-                    "trunc" => return format!("{a}.trunc_i32()"),
-                    _ => {}
+                } else if args.len() == 2 {
+                    let a = self.render_expr(&args[0], Some("f64"));
+                    let b = self.render_expr(&args[1], Some("f64"));
+                    match field.as_str() {
+                        "max" => return format!("if {a} > {b} {{ {a} }} else {{ {b} }}"),
+                        "min" => return format!("if {a} < {b} {{ {a} }} else {{ {b} }}"),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -895,6 +909,27 @@ fn collect_ts_mut_locals(stmts: &[Stmt]) -> BTreeSet<String> {
             Stmt::Expr(Expr::Postfix("++post" | "--post", inner, _), _) => {
                 if let Expr::Ident(n, _) = inner.as_ref() {
                     out.insert(safe_ident(n));
+                }
+            }
+            Stmt::Expr(Expr::Call(callee, _, _), _) => {
+                if let Expr::Member { base, field, .. } = callee.as_ref() {
+                    if matches!(
+                        field.as_str(),
+                        "push"
+                            | "pop"
+                            | "shift"
+                            | "unshift"
+                            | "splice"
+                            | "sort"
+                            | "reverse"
+                            | "set"
+                            | "delete"
+                            | "clear"
+                    ) {
+                        if let Expr::Ident(n, _) = base.as_ref() {
+                            out.insert(safe_ident(n));
+                        }
+                    }
                 }
             }
             _ => {}

@@ -232,6 +232,8 @@ pub enum Pattern {
 pub struct MatchArm {
     /// Arm pattern.
     pub pat: Pattern,
+    /// Optional `if` guard expression.
+    pub guard: Option<Expr>,
     /// Arm body expression or block.
     pub body: Expr,
 }
@@ -385,6 +387,15 @@ pub enum Expr {
     Paren(Box<Expr>, usize),
     /// Block expression `{ stmts }`.
     Block(Vec<Stmt>, usize),
+    /// Closure expression `|params| body`.
+    Closure {
+        /// Parameter patterns.
+        params: Vec<Pattern>,
+        /// Closure body statements.
+        body: Vec<Stmt>,
+        /// Line number.
+        line: usize,
+    },
     /// `handler` / `resume` / `unsafe` / `comptime` block preserved with diagnostic.
     SpecialBlock {
         /// Keyword (`handler`, `resume`, `unsafe`, `comptime`).
@@ -422,6 +433,7 @@ impl Expr {
             | Self::Match { line: l, .. }
             | Self::Paren(_, l)
             | Self::Block(_, l)
+            | Self::Closure { line: l, .. }
             | Self::SpecialBlock { line: l, .. } => *l,
         }
     }

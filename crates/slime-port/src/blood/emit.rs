@@ -1265,12 +1265,22 @@ impl BloodCtx {
                         Expr::Block(bstmts, _) => format!("{{ {} }}", self.render_inline_block(bstmts)),
                         other => self.render_expr(other, expected_ty),
                     };
-                    parts.push(format!("{p} => {b}"));
+                    if let Some(g) = &arm.guard {
+                        let gs = self.render_expr(g, Some("bool"));
+                        parts.push(format!("{p} if {gs} => {b}"));
+                    } else {
+                        parts.push(format!("{p} => {b}"));
+                    }
                 }
                 format!("match {s} {{ {} }}", parts.join(", "))
             }
             Expr::Paren(inner, _) => format!("({})", self.render_expr(inner, expected_ty)),
             Expr::Block(stmts, _) => format!("{{ {} }}", self.render_inline_block(stmts)),
+            Expr::Closure { params, body, .. } => {
+                let ps: Vec<String> = params.iter().map(|p| self.render_pattern(p)).collect();
+                let bs = self.render_inline_block(body);
+                format!("|{}| {{ {bs} }}", ps.join(", "))
+            }
             Expr::SpecialBlock { kind, body, line } => {
                 let code = match kind.as_str() {
                     "handler" | "resume" => "M_BLOOD_HANDLER",
@@ -1658,7 +1668,9 @@ fn scan_expr_mut(expr: &Expr, out: &mut BTreeSet<String>) {
                 scan_expr_mut(&arm.body, out);
             }
         }
-        Expr::Block(stmts, _) | Expr::SpecialBlock { body: stmts, .. } => {
+        Expr::Block(stmts, _)
+        | Expr::Closure { body: stmts, .. }
+        | Expr::SpecialBlock { body: stmts, .. } => {
             for s in stmts {
                 scan_stmt_mut(s, out);
             }
