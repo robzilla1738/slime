@@ -215,6 +215,11 @@ impl Emitter {
                 self.out.push('\n');
             }
             Stmt::Item(item) => {
+                if let syn::Item::Use(u) = item {
+                    if !u.attrs.is_empty() || !crate::emit::is_collection_import(&u.tree) {
+                        self.flag("M_BLOCK_IMPORT", u.use_token.span.start().line, "block import needs name resolution");
+                    }
+                }
                 self.emit_item(item);
             }
             Stmt::Macro(sm) => {
@@ -2694,10 +2699,10 @@ impl syn::parse::Parse for VecRepeat {
     }
 }
 
-struct MatchesArgs {
-    expr: Expr,
-    pat: Pat,
-    guard: Option<Expr>,
+pub(crate) struct MatchesArgs {
+    pub(crate) expr: Expr,
+    pub(crate) pat: Pat,
+    pub(crate) guard: Option<Expr>,
 }
 
 impl syn::parse::Parse for MatchesArgs {

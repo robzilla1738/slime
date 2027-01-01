@@ -1,5 +1,6 @@
 //! Checked Rust-to-Slime module translator, obligation annotator, and differential verifier.
 
+mod block_imports;
 pub mod comments;
 mod emit;
 pub mod emit_expr;
@@ -343,6 +344,9 @@ fn translate_source_with_context(
     };
 
     if source.contains("size_of") || macros_expanded > 0 { layout::fold(&mut file.items); }
+    let mut symbols = block_imports::Symbols::default();
+    symbols.collect("crate", "src/lib.rs", &file);
+    symbols.lower("src/lib.rs", source, &mut file);
     emit_parsed_file(
         source,
         source_path,
@@ -614,11 +618,30 @@ fn translate_crate_with_active(
         }
     }
 
+    let mut symbols = block_imports::Symbols::default();
+    for (rel, _, parsed, _) in &expanded_files {
+        if let Some(file) = parsed {
+            symbols.collect("crate", rel, file);
+        }
+    }
+    crate_index.glob_modules = glob_modules::index(&expanded_files, &known_modules);
+    // Keep dependency signatures out of cycle planning, but resolve imported
+    // variants before the planner examines module dependencies.
+    let mut emit_index = crate_index.clone();
+    if opts.emit_slime_toml && depth < 3 {
+        let mut dep_seen = visited.clone();
+        collect_local_dep_indices(&manifest, crate_dir, &mut emit_index, depth, &mut dep_seen, &mut symbols);
+    }
+    for (rel, source, parsed, _) in &mut expanded_files {
+        if let Some(file) = parsed {
+            symbols.lower(rel, source, file);
+        }
+    }
+
     // Break `crate -> submod -> crate`, `mod.rs -> child -> mod`, and sibling/external cycles
     // via direct re-export forwarding and extracted `_crate_root` / `_<mod>_shared` modules.
     // Keep submodule `_crate_root` rewrites scoped to descendants so external callers never
     // trigger `E0210: cannot import through private module`.
-    crate_index.glob_modules = glob_modules::index(&expanded_files, &known_modules);
     let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name, &known_modules);
     let mut submod_plans = plan_submod_cycle_breaks(&expanded_files, &crate_index, &final_name, &known_modules);
     if cycle_plan.extracted_module.is_some() {
@@ -656,13 +679,6 @@ fn translate_crate_with_active(
     }
     let recursive = glob_cycles::plan(&expanded_files, &mut glob_imports, &mut sibling_res, &mut known_modules);
     let mut shared_sources = BTreeMap::<PathBuf, String>::new();
-    // Enrich `crate_index` conservatively with local Cargo path dependency signatures so
-    // cross-crate field/method/ref types resolve without guessing (conflicts degrade to `None`).
-    let mut emit_index = crate_index.clone();
-    if opts.emit_slime_toml && depth < 3 {
-        let mut dep_seen = visited.clone();
-        collect_local_dep_indices(&manifest, crate_dir, &mut emit_index, depth, &mut dep_seen);
-    }
     let dep_names: BTreeSet<String> = if opts.emit_slime_toml && depth < 3 {
         parse_local_path_deps(&manifest, crate_dir)
             .into_iter()
@@ -1546,11 +1562,12 @@ fn collect_local_dep_indices(
     out: &mut CrateIndex,
     depth: usize,
     seen: &mut BTreeSet<PathBuf>,
+    symbols: &mut block_imports::Symbols,
 ) {
     if depth >= 3 {
         return;
     }
-    for (_dep_name, dep_dir) in parse_local_path_deps(manifest, crate_dir) {
+    for (dep_name, dep_dir) in parse_local_path_deps(manifest, crate_dir) {
         let dep_manifest_path = dep_dir.join("Cargo.toml");
         if !dep_manifest_path.is_file() {
             continue;
@@ -1579,12 +1596,13 @@ fn collect_local_dep_indices(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
                     dep_idx.collect_file_with_mod(&pf, mod_leaf.as_deref());
+                    symbols.collect(&sanitize_pkg_name(&dep_name), &rel, &pf);
                 }
             }
         }
         out.merge_from(&dep_idx);
         if let Ok(dep_manifest) = fs::read_to_string(&dep_manifest_path) {
-            collect_local_dep_indices(&dep_manifest, &dep_dir, out, depth + 1, seen);
+            collect_local_dep_indices(&dep_manifest, &dep_dir, out, depth + 1, seen, symbols);
         }
     }
 }
