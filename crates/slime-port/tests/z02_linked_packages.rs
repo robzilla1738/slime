@@ -3704,3 +3704,39 @@ test "search keeps decoded strings owned across inline and spill" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_qualified_tags() {
+    let source = r#"namespace qualified_tags
+@derive(std.Eq, Copy, std.Show)
+pub enum Status { Ready, Bad { at:u64 } }
+pub fn status(bad:bool) -> Option<Status> {
+    if bad { Option.Some(Status.Bad(31)) } else { Option.None }
+}
+pub fn label(bad:bool) -> Option<str> {
+    let result:Option<str> = Option.None
+    if status(bad) is .Some(e) { result = Option.Some(std.text.show(e)) }
+    result
+}
+test "qualified tags own their assigned text" {
+    let value = match label(true) { .Some(s) => s, .None => "" }
+    assert value.contains("Bad")
+    assert label(false) is .None
+    assert std.text.show(Status.Ready).contains("Ready")
+    assert std.text.show(Status.Bad(17)).contains("17")
+    let shown = match status(false) { .Some(e) => std.text.show(e), .None => "Ok" }
+    assert shown == "Ok"
+}
+"#;
+    let dir = source_tree(
+        "qualified_tags",
+        &[
+            ("package.blood", "Package { name: \"qualified_tags\", caps: [] }\n"),
+            ("qualified_tags.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
