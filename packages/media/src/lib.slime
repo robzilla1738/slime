@@ -624,3 +624,27 @@ test "VP9 superframe budgets include hidden coded pictures" {
     assert result.frame_count == 2usize && result.pixels.len() == 768usize
     assert result.pixels[0usize] == 81u8 && result.pixels[767usize] == 240u8
 }
+
+test "AV1 projects a later source onto both signed compound references" {
+    let mut source = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    let mut v = av1_motion.blank(2usize, 2usize)
+    v.reference = 1u8
+    v.second = 2u8
+    v.dx = 64i32
+    v.sx = 128i32
+    v.sy = -12i32
+    source.record(4usize, 4usize, v)
+    let saved = source.save([2usize; 7])
+    let mut current = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    current.set_bias([false,false,false,false,false,true,true,true], 128usize)
+    current.prepare([3usize,3usize,3usize,3usize,127usize,127usize,127usize], true, false)
+    // Project the second stored vector forward one cell from the next
+    // picture. The block references pictures three before and one after it.
+    current.overlay(saved.as_slice(), 127usize)
+    let mut target = av1_motion.blank(2usize, 2usize)
+    target.reference = 1u8
+    target.second = 5u8
+    let stack = current.stack(6usize, 4usize, target)
+    assert stack.list[0usize].dx == 192i32 && stack.list[0usize].dy == -18i32
+    assert stack.list[0usize].sx == -64i32 && stack.list[0usize].sy == 6i32
+}

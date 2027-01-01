@@ -843,10 +843,6 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     let mut skip = skip_pair(ages, 1usize << seq.hint_bits.to_u32())
     if !select_ref || skip[0usize] == 0u8 || !r.flag(data) { skip = [0u8; 2] }
     let warped = inter && (seq.tools & 2usize) != 0usize && r.flag(data)
-    if temporal && (future[1usize] || future[2usize] || future[3usize] || future[4usize] ||
-                    future[5usize] || future[6usize] || future[7usize]) {
-        return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2025u32))
-    }
     let reduced = r.flag(data)
     if inter {
         for i in 0usize..7usize {
@@ -3233,16 +3229,27 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
         }
     }
-    decoder.motion.set_bias(header.future)
+    decoder.motion.set_bias(header.future, 1usize << seq.hint_bits.to_u32())
     if header.temporal {
         decoder.motion.prepare(header.ages, header.high, header.integer)
-        // The header excludes future references. Of the projection sources in
-        // §7.9.1 only LAST and LAST2 can therefore contribute, in that order.
+        // §7.9.1 gives LAST a separate projection, followed by two
+        // eligible future references in BWDREF, ALTREF2, ALTREF order.
+        // LAST2 fills any remaining slot. Later projections overwrite.
         let last = header.refs[0usize]
         if slots[last].alt_hint != slots[header.refs[3usize]].hint {
             decoder.motion.overlay(slots[last].saved.as_slice(), header.ages[0usize])
         }
-        decoder.motion.overlay(slots[header.refs[1usize]].saved.as_slice(), header.ages[1usize])
+        let mut used = 0usize
+        for i in 4usize..7usize {
+            let slot = header.refs[i]
+            if !header.future[i + 1usize] || slots[slot].saved.len() == 0usize { continue }
+            decoder.motion.overlay(slots[slot].saved.as_slice(), header.ages[i])
+            used += 1usize
+            if used == 2usize { break }
+        }
+        if used < 2usize {
+            decoder.motion.overlay(slots[header.refs[1usize]].saved.as_slice(), header.ages[1usize])
+        }
     }
     let mut restoration = Restoration.new(seq.width, seq.height, seq.sub, header.lr_type, header.lr_size)
     decoder.r.inherit(header, slots.as_slice())?
