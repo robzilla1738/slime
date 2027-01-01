@@ -442,3 +442,111 @@ void test_score(void) {{ assert(score(8,5,3) == -78); }}
         check(lang, &dir.join(folder), 1, 1, 1);
     }
 }
+
+#[test]
+fn c_header_guards_can_reenter_and_share_nested_types() {
+    let dir = source_tree(
+        "pricing",
+        &[
+            (
+                "pkg/price.h",
+                r#"#ifndef PRICE_H
+#define PRICE_H
+#include "price_detail.h"
+typedef struct { Rate rate; int count; } Invoice;
+int total(Invoice invoice);
+#endif
+"#,
+            ),
+            (
+                "pkg/price_detail.h",
+                r#"#if !defined(RATE_H)
+#define RATE_H
+#include "price.h"
+typedef struct { int cents; } Rate;
+#endif
+"#,
+            ),
+            (
+                "pkg/price.c",
+                r#"#include "price.h"
+int total(Invoice invoice) { return invoice.rate.cents * invoice.count; }
+"#,
+            ),
+            (
+                "pkg/test_price.c",
+                r#"#include <assert.h>
+/*
+#include "ignored-comment.h"
+*/
+#include "price.h"
+#if 0
+#include "disabled.h"
+#elif defined(PRICE_H)
+#define ITEMS 5
+#else
+#error "missing price"
+#endif
+void test_invoice(void) {
+    Rate rate = {4};
+    Invoice invoice = {rate, ITEMS};
+    assert(total(invoice) == 20);
+}
+"#,
+            ),
+            (
+                "runner.c",
+                "void test_invoice(void); int main(void) { test_invoice(); return 0; }",
+            ),
+        ],
+    );
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/price.c",
+            "pkg/test_price.c",
+            "runner.c",
+            "-o",
+            "pricing",
+        ],
+    );
+    run(&dir, "./pricing", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 1, 1);
+}
+
+#[test]
+fn invalid_local_includes_and_ambiguous_blood_exports_are_rejected() {
+    let dir = source_tree(
+        "includes",
+        &[
+            ("outer.h", "int outside(void);"),
+            ("pkg/outside.c", "#include \"../outer.h\"\n"),
+            ("pkg/recursive.c", "#include \"loop.h\"\n"),
+            ("pkg/loop.h", "#include \"loop.h\"\n"),
+            (
+                "blood/one.blood",
+                "namespace common; pub const UNIT:i32 = 1;",
+            ),
+            (
+                "blood/two.blood",
+                "namespace common; pub const UNIT:i32 = 2;",
+            ),
+        ],
+    );
+    let report = port_package(
+        SourceLang::C,
+        &dir.join("pkg"),
+        &dir.join("out"),
+        &PortOptions::default(),
+    )
+    .expect("report malformed includes");
+    assert_eq!(report.parse_errors, 2);
+    assert!(port_package(
+        SourceLang::Blood,
+        &dir.join("blood"),
+        &dir.join("out-blood"),
+        &PortOptions::default()
+    )
+    .is_err());
+}
