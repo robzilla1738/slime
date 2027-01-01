@@ -6,7 +6,7 @@
 //! VP8, VP9 and AV1 video decoding for WebM. AVC, HEVC and AV1 decoding for MP4.
 
 pub use super.avi.{decode_avi_video}
-pub use super.hevc.{decode_mp4_hevc, decode_mp4_hevc_timed}
+pub use super.hevc.{decode_mp4_hevc, decode_mp4_hevc_timed, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
 pub use super.h264.{decode_mp4_h264, decode_mp4_h264_timed}
 pub use super.av1.{decode_mp4_av1, decode_mp4_av1_timed}
 pub use super.mp4.{Mp4FrameTime, Mp4Timeline, Mp4Edit, Mp4Codec, Mp4MovieClock, mp4_movie_clock}

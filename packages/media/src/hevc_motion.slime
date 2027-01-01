@@ -1,7 +1,7 @@
 //! H.265 §8.5, short-term prediction from L0 and L1. Vectors
 //! are in quarter-luma units, including when addressing chroma samples.
 use super.hevc_header.{Sequence, Params, Lists}
-use super.hevc_intra.{Plane, clip8}
+use super.hevc_intra.{Plane}
 use super.hevc_cabac.{Cabac, MERGE, MERGE_IDX, PART, MVP, MVD, ROOT_CBF, REF_IDX, DIRECTION}
 use super.common.{MediaError, media_err}
 
@@ -38,7 +38,7 @@ pub struct Picture {
 pub struct Cell {
     pub depth: u8,
     pub mode: u8,
-    pub qp: u8,
+    pub qp: i32,
     pub bypass: bool,
     pub left: bool,
     pub top: bool,
@@ -356,9 +356,9 @@ fn interpolate(src: Plane, x: i32, y: i32, fx: usize, fy: usize, taps: usize, fi
         let mut part = 0i32
         for i in 0usize..taps {
             let h = filter[fx * taps + i]
-            if h != 0i32 { part += src.pixels[row + clamp(x + i.to_i32() - center, src.width)].to_i32() * h }
+            if h != 0i32 { part += src.read(row + clamp(x + i.to_i32() - center, src.width)) * h }
         }
-        sum += part * v
+        sum += (part >> src.extra) * v
     }
     sum >> 6u32
 }
@@ -371,12 +371,12 @@ fn sample(src: Plane, px: usize, py: usize, mv: Vector, color: bool) -> i32 {
     let fx = (mv.x & mask).to_usize()
     let fy = (mv.y & mask).to_usize()
     if fx == 0usize && fy == 0usize {
-        src.pixels[clamp(sy, src.height) * src.width + clamp(sx, src.width)].to_i32() * 64i32
+        src.read(clamp(sy, src.height) * src.width + clamp(sx, src.width)) << (6u32 - src.extra)
     } else if color { interpolate(src, sx, sy, fx, fy, 4usize, CHROMA) }
       else { interpolate(src, sx, sy, fx, fy, 8usize, LUMA) }
 }
 
-// Keep six fractional bits until both predictors are combined. Rounding
+// Keep 14 bits of internal precision until both predictors are combined. Rounding
 // each direction individually introduces drift in later reference pictures.
 pub fn compensate(mut plane: Plane, refs: [Picture], lists: Lists, grid: [Cell],
                   x: usize, y: usize, size: usize, component: usize) {
@@ -399,13 +399,13 @@ pub fn compensate(mut plane: Plane, refs: [Picture], lists: Lists, grid: [Cell],
                           else { sample(refs[slot].v, px, py, v, true) }
                 let w = lists.weights[list][v.index][component]
                 value += w.factor * raw
-                offset += w.offset
-                shift = 6u32 + w.shift
+                offset += w.offset << plane.extra
+                shift = 6u32 - plane.extra + w.shift
             }
             let both = mv.lanes[0usize].dist != 0i32 && mv.lanes[1usize].dist != 0i32
             let result = if both { (value + ((offset + 1i32) << shift)) >> (shift + 1u32) }
                          else { ((value + (1i32 << (shift - 1u32))) >> shift) + offset }
-            plane.pixels[py * plane.width + px] = clip8(result)
+            plane.write(py * plane.width + px, result)
         }
     }
     plane.mark(x / sub, y / sub, n)

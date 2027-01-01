@@ -271,19 +271,19 @@ fn clip(value: i32) -> i32 {
 }
 
 pub fn residual(mut r: Cabac, lists: [Scaling], log: usize, channel: usize, mode: usize, hide: bool,
-                bypass: bool, skip_enabled: bool, inter: bool, qp: usize, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
+                bypass: bool, skip_enabled: bool, inter: bool, qp: usize, extra: u32, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
     let color = channel != 0usize
     let skip = !bypass && skip_enabled && log == 2usize && r.bin(if color { SKIP + 1usize } else { SKIP })
     coefficients(mut r, log, color, mode, hide && !bypass, mut matrix)?
     if bypass { return Ok(()) }
     let n = 1usize << log.to_u32()
     let scale = SCALE[qp % 6usize] << (qp / 6usize).to_u32()
-    let add = 1i64 << (log + 2usize).to_u32()
+    let add = 1i64 << ((log + 2usize).to_u32() + extra)
     for i in 0usize..(n * n) {
         let factor = scale.to_i64() * weight(lists, log, channel, inter, i)
-        let value = (matrix[i].to_i64() * factor + add) >> (log + 3usize).to_u32()
+        let value = (matrix[i].to_i64() * factor + add) >> ((log + 3usize).to_u32() + extra)
         let d = value.clamp(-32768i64, 32767i64).to_i32()
-        matrix[i] = if skip { (d + 16i32) >> 5u32 } else { d }
+        matrix[i] = if skip { (d + (16i32 >> extra)) >> (5u32 - extra) } else { d }
     }
     if skip { return Ok(()) }
     let dst = !inter && !color && n == 4usize
@@ -299,9 +299,9 @@ pub fn residual(mut r: Cabac, lists: [Scaling], log: usize, channel: usize, mode
     for i in 0usize..(n * n) { temp[i] = clip((temp[i] + 64i32) >> 7u32) }
     for y in 0usize..n {
         for x in 0usize..n {
-            let mut sum = 2048i32
+            let mut sum = 2048i32 >> extra
             for k in 0usize..n { sum += temp[y * n + k] * transform(k, x, n, dst) }
-            matrix[y * n + x] = sum >> 12u32
+            matrix[y * n + x] = sum >> (12u32 - extra)
         }
     }
     Ok(())
