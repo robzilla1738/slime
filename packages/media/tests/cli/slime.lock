@@ -8,10 +8,12 @@ type_projection_version = 1
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "sha256:f6843446dcfb1dd0eefe16092d56499e0f94d624f2208cc62e366de59506f7d5"
-sha256 = "f6843446dcfb1dd0eefe16092d56499e0f94d624f2208cc62e366de59506f7d5"
+source = "sha256:cd3412aad6b67791baa801a11822bccadc0b4eb7745d0fd4f995917305166657"
+sha256 = "cd3412aad6b67791baa801a11822bccadc0b4eb7745d0fd4f995917305166657"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "media_cli"

@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "scene_3d"
 version = "0.1.0"
-source = "sha256:41d682fc8e4cd3499a9e7956548a0a95409d120f352995ef3f2ec3a8018e4904"
-sha256 = "41d682fc8e4cd3499a9e7956548a0a95409d120f352995ef3f2ec3a8018e4904"
+source = "sha256:3b64cb16811dbd629dc2bcedc73e849686e283651d585f8ad3c53e72eb51fde9"
+sha256 = "3b64cb16811dbd629dc2bcedc73e849686e283651d585f8ad3c53e72eb51fde9"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

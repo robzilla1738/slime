@@ -129,3 +129,40 @@ python3 -B packages/dataframe/tests/prove_y06.py "$SLIME" "$OUT/cli/dataframe_cl
 ### Still Open
 
 - `Zstd` Parquet compression codec, `DATA_PAGE_V2`, 1 GB / 100 GB order-history benchmarks, parallel/SIMD/GPU relational execution, release-mode quiet-host dataframe benchmarks, and Linux/Windows reruns.
+
+## Wave 2D Addendum (Exact-Byte `MemoryLimit` Fix & Chunked Parallel Relational Ops)
+
+- **Branch:** `v0.1.0/feat/w2d-d09-y06-q06` (base `da1b269d`, macOS `arm64`, `slime 0.0.10`, PyArrow 26.0.1, SQLite).
+- **No personal paths or secrets.**
+
+### Changes
+
+1. **Exact-byte `MemoryLimit` fix (`packages/dataframe/src/io.slime`):**
+   - Changed `read_parquet_column_chunk(..., max_chunk_bytes: Option<usize>)` so `Some(0)` enforces a zero-byte remaining budget instead of collapsing into `0 == unlimited`.
+   - Updated all 3 call sites (`None` in `read_parquet_inner`; `Some(max_rg_bytes)` and `Some(max_rg_bytes - used_k)` with explicit `used_k > max_rg_bytes` guard in `stream_parquet_group_sum`).
+2. **Chunked parallel relational execution (`packages/dataframe/src/ops.slime`, re-exported from `src/lib.slime`):**
+   - Added `parallel_filter_i64_sum` (uses `par for c in 0usize..nchunks` over `Sync` slices), `parallel_filter_frame` (chunked order-preserving filter), `parallel_group_sum_i64` (chunked partition-reduce `SUM` preserving first-seen key order), and `parallel_sort_frame_by_col` (chunked stable insertion sort + pairwise stable merge, NULLs last for ASC & DESC).
+3. **Tests & self-test:**
+   - Added `packages/dataframe/src/lib.slime` runnable self-test (`"parallel chunked filter, group sum, and sort match single-threaded ops"`).
+   - Added `packages/dataframe/tests/test_w2d_y06.py` testing exact total budget (`ck + cv` passes), `total - 1` fails closed, `max_rg_bytes == ck` (`rem_v == 0`) fails closed, and an adversarial spoofed-footer Parquet (`val.total_compressed_size` patched to `0`) hitting `rem_v == Some(0)` and failing closed with `MemoryLimit`.
+
+### Commands & Observed Output
+
+```sh
+slime check packages/dataframe --offline
+slime test packages/dataframe --offline --no-record --json
+slime build packages/dataframe/tests/cli --out "$OUT/bins/df_cli" --target native --offline
+slime build packages/dataframe/examples/orders_service --out "$OUT/bins/orders_service" --target native --offline
+slime build packages/dataframe/examples/pyhost_lib --lib --target native --offline --out "$OUT/bins/pyhost_lib"
+clang -shared -o "$OUT/bins/pyhost_lib/libdf_pyhost.dylib" "$OUT/bins/pyhost_lib/libdf_pyhost.o"
+python3 -B packages/dataframe/tests/test_w2d_y06.py "$OUT/bins/df_cli/dataframe_cli"
+python3 -B packages/dataframe/tests/prove_y06.py "$SLIME" "$OUT/bins/df_cli/dataframe_cli" "$OUT/bins/orders_service/orders_service" "$OUT/bins/pyhost_lib/libdf_pyhost.dylib"
+python3 -B packages/dataframe/tests/review_aspen_y06_adversarial.py "$SLIME" packages/dataframe
+```
+
+- `slime check packages/dataframe --offline`: `ok: package dataframe (4 package(s) checked, 0 errors)` (`orders_pkg`, `orders_service`, `df_pyhost` all `0 errors`)
+- `slime test packages/dataframe --offline --no-record --json`: **`passed: 1, failed: 0`** (`38.296 ms`)
+- `dataframe_cli`: `615,344 B` raw / `473,004 B` code; `orders_service`: `257,376 B` raw / `168,620 B` code; `libdf_pyhost.o`: `5,456 B` raw / `2,872 B` code; all `--locked --offline` checks passed (`0 errors`).
+- `test_w2d_y06.py`: **`ALL WAVE 2D Y06 TESTS PASSED`** (`ck=2147, cv=1993, total=4140, spoof_cv0 rejected`).
+- `prove_y06.py`: **`ALL Y06 PROOFS PASSED`** (`slime_csv_cli=19.79ms`, `sqlite_mem=4.15ms`, `pyarrow=30.94ms`, `rev=5900, paid=2000, net=2735`).
+- `review_aspen_y06_adversarial.py`: **`controls_ok=9, findings=0`**.

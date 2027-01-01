@@ -4,7 +4,7 @@
 //! - Huffman meta-prefix codes, single/two-symbol direct codes, normal code-length codes
 //! - Color cache (1..11 bits) and LZ77 backward references with 2D distance map
 //! - Strict bounds, recursion, pixel, and memory limits.
-//! Lossy `VP8 ` keyframes are probed & validated and return explicit `UnsupportedCodec`.
+//! Supports lossless `VP8L`, lossy `VP8 ` intra/keyframes, and animated `ANMF` (`VP8L`/`VP8 `).
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -12,6 +12,7 @@ use super.common.{
     read_u24_le, read_u32_le, match_fourcc, alloc_zeroed_bytes,
 }
 use super.gpu.{composite_over_u8}
+use super.vp8.{decode_vp8_keyframe}
 
 /// One composited RGBA8 frame decoded from an animated WebP (`ANIM` + `ANMF`) file.
 pub struct WebpAnimFrame {
@@ -991,8 +992,15 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
                     }
                     decoded_frame = img
                     saw_frame_img = true
+                } else if match_fourcc(data, sp, 65u8, 76u8, 80u8, 72u8) {
+                    return Err(media_err(.UnsupportedFeature, sbody, 683u32))
                 } else if match_fourcc(data, sp, 86u8, 80u8, 56u8, 32u8) {
-                    return Err(media_err(.UnsupportedCodec, sbody, 679u32))
+                    let img = decode_vp8_keyframe(data[sbody..(sbody + ssize)], limits)?
+                    if img.width.to_usize() != fw || img.height.to_usize() != fh {
+                        return Err(media_err(.InvalidDimensions, sbody, 678u32))
+                    }
+                    decoded_frame = img
+                    saw_frame_img = true
                 }
                 sp = checked_add_usize(sbody, checked_add_usize(ssize, ssize & 1usize, sp)?, sp)?
             }
@@ -1052,8 +1060,9 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
     Ok(frames)
 }
 
-/// Decodes lossless `VP8L` WebP images (standalone, inside `VP8X`, or first frame of
-/// animated lossless `ANMF`). Returns `UnsupportedCodec` for lossy `VP8 ` bitstreams.
+/// Decodes lossless `VP8L` and lossy `VP8 ` keyframe WebP images (standalone, inside `VP8X`,
+/// or first frame of animated `ANMF`). Returns `UnsupportedFeature` if lossy `VP8 ` is paired
+/// with an `ALPH` chunk (separate alpha bitstream not yet decoded).
 pub fn decode_webp(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     let info = probe_webp(data, limits)?
     if info.has_animation {
@@ -1069,6 +1078,12 @@ pub fn decode_webp(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
     let img_pos = info.image_offset
     if match_fourcc(data, img_pos - 8usize, 86u8, 80u8, 56u8, 76u8) {
         return decode_vp8l_payload(data[img_pos..(img_pos + info.image_size)], limits)
+    }
+    if match_fourcc(data, img_pos - 8usize, 86u8, 80u8, 56u8, 32u8) {
+        if info.has_alpha {
+            return Err(media_err(.UnsupportedFeature, img_pos, 683u32))
+        }
+        return decode_vp8_keyframe(data[img_pos..(img_pos + info.image_size)], limits)
     }
     Err(media_err(.UnsupportedCodec, img_pos, 672u32))
 }
