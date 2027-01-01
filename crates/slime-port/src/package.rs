@@ -60,7 +60,9 @@ pub(crate) fn dotted(module: &Path) -> String {
 pub(crate) struct Package {
     modules: BTreeMap<PathBuf, String>,
     has_main: bool,
+    pub(crate) separate_programs: bool,
     c_definitions: BTreeMap<String, Option<PathBuf>>,
+    bin_names: BTreeSet<String>,
     c_declarations: Vec<(PathBuf, String)>,
 }
 
@@ -77,7 +79,9 @@ impl Package {
             .any(|f| f.name == "main" && !f.is_test);
         let path = if module.lang == SourceLang::Go {
             module_path(rel)
-        } else if (main && (report.files_total == 1 || rel.components().count() == 1))
+        } else if (main
+            && !self.separate_programs
+            && (report.files_total == 1 || rel.components().count() == 1))
             || (report.files_total == 1
                 && rel.components().count() == 1
                 && matches!(
@@ -122,6 +126,48 @@ impl Package {
         }
         self.modules.insert(path.clone(), module.slime_source);
         Ok(path)
+    }
+
+    pub(crate) fn write_program(
+        &mut self,
+        output: &Path,
+        dependency: &str,
+        module: &Path,
+        link: &crate::c::Link,
+        dependency_effects: &BTreeSet<String>,
+    ) -> Result<(), PortError> {
+        if !link.unit.has_main() {
+            return Ok(());
+        }
+        let name = dotted(module)
+            .trim_start_matches("crate.")
+            .replace('.', "_");
+        let root = output.join("bin").join(&name);
+        if !self.bin_names.insert(name.clone()) {
+            return Err(PortError::InvalidInput(format!(
+                "duplicate C binary {name}"
+            )));
+        }
+        fs::create_dir_all(root.join("src"))?;
+        let dep = sanitize_pkg_name(dependency);
+        let mut manifest =
+            crate::common::render_slime_toml(&name, "unknown", true, false, &link.caps);
+        let grants = dependency_effects
+            .iter()
+            .map(|cap| format!("\"{cap}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        manifest.push_str(&format!(
+            "\n[dependencies]\n{dep} = {{ path = \"../..\", capabilities = [{grants}] }}\n"
+        ));
+        fs::write(root.join("slime.toml"), manifest)?;
+        let path = dotted(module).replacen("crate", &dep, 1);
+        let uses = crate::c::emit::effects(&link.caps);
+        fs::write(
+            root.join("src/main.slime"),
+            format!("use {path}.main as launch\npub fn main(){uses} {{ launch() }}\n"),
+        )?;
+        Ok(())
     }
 
     pub(crate) fn link_c(&mut self, path: PathBuf, link: &crate::c::Link) {

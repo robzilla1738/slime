@@ -130,3 +130,39 @@ int main(int argc, char **argv) {
     assert!(module.diagnostics.iter().any(|d| d.code == "M_C_PRINTF"));
     assert!(module.diagnostics.iter().any(|d| d.code == "M_C_ADDR_OF"));
 }
+
+#[test]
+fn opaque_salts_do_not_enable_raw_pointer_returns_or_unbounded_borrows() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("salts_{}", std::process::id()));
+    let src = root.join("src");
+    fs::create_dir_all(&src).expect("fixture");
+    fs::write(
+        src.join("raw.c"),
+        r#"
+struct Cell { unsigned n; };
+struct Pair { struct Cell cells[2]; };
+void reset(struct Cell *c) { c->n = 0u; }
+void invalid(struct Pair *p, int n) {
+    reset(p->cells + 2);
+    reset(p->cells + n);
+}
+int main(int argc, char **argv) {
+    int code = 4;
+    return (intptr_t)&code;
+}
+"#,
+    )
+    .expect("source");
+    let report = port_package(
+        SourceLang::C,
+        &src,
+        &root.join("out"),
+        &PortOptions {
+            c_opaque_addresses: true,
+            ..PortOptions::default()
+        },
+    )
+    .expect("translate");
+    assert_eq!(report.diag_counts["M_C_RAW_PTR"], 2, "{report:?}");
+    assert_eq!(report.diag_counts["M_C_ADDR_OF"], 1, "{report:?}");
+}

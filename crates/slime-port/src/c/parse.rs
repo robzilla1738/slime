@@ -802,6 +802,11 @@ impl<'a> Parser<'a> {
 
     fn parse_local_decl(&mut self, line: usize) -> Result<Stmt, (usize, String)> {
         let (mut base_ty, _, _) = self.parse_decl_specs()?;
+        if base_ty.is_enum && self.check_sym("{") {
+            let variants = self.parse_enum_body()?;
+            self.expect_sym(";")?;
+            return Ok(Stmt::Enum(variants, line));
+        }
         if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
             let _fields = self.parse_struct_body()?;
             if base_ty.base.is_empty() {
@@ -849,7 +854,7 @@ impl<'a> Parser<'a> {
         if decls.len() == 1 {
             Ok(decls.into_iter().next().unwrap_or(Stmt::Empty(line)))
         } else {
-            Ok(Stmt::Block(decls, line))
+            Ok(Stmt::Declarations(decls))
         }
     }
 

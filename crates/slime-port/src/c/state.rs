@@ -14,6 +14,10 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub effects: BTreeMap<String, BTreeSet<String>>,
+    pub opaque_addresses: bool,
+    pub addresses: BTreeSet<String>,
+    pub address_only: BTreeSet<String>,
     pub indexed: BTreeMap<String, BTreeSet<usize>>,
     pub globals: BTreeMap<String, State>,
     pub functions: BTreeMap<String, BTreeSet<String>>,
@@ -88,6 +92,7 @@ fn resolve(unit: &CUnit, ty: &CType, init: &Expr, slot: String) -> Option<State>
 #[derive(Default)]
 struct Uses {
     names: BTreeSet<String>,
+    addresses: BTreeSet<String>,
     locals: BTreeSet<String>,
     calls: BTreeSet<String>,
     indexed: BTreeSet<String>,
@@ -113,6 +118,15 @@ impl Uses {
                 for e in items {
                     self.expr(e);
                 }
+            }
+            Expr::Cast(ty, addr, _) if matches!(ty.base.as_str(), "intptr_t" | "uintptr_t") => {
+                if let Expr::Unary("&", inner, _) = addr.as_ref() {
+                    if let Expr::Ident(name, _) = inner.as_ref() {
+                        self.addresses.insert(name.clone());
+                        return;
+                    }
+                }
+                self.expr(addr);
             }
             Expr::Designated(_, e, _)
             | Expr::Cast(_, e, _)
@@ -148,7 +162,15 @@ impl Uses {
                     self.expr(e);
                 }
             }
-            Stmt::Block(body, _) => {
+            Stmt::Enum(variants, _) => {
+                for (name, init) in variants {
+                    self.locals.insert(name.clone());
+                    if let Some(e) = init {
+                        self.expr(e);
+                    }
+                }
+            }
+            Stmt::Declarations(body) | Stmt::Block(body, _) => {
                 for s in body {
                     self.stmt(s);
                 }
@@ -268,12 +290,27 @@ pub(super) fn analyze(units: &[(&str, &CUnit)]) -> Vec<Plan> {
             }
         }
     }
-    if providers.is_empty() {
-        return plans;
-    }
+
     let mut edges = Vec::new();
     for ((i, f), usage) in &graph {
         let plan = &mut plans[*i];
+        let effects = plan.effects.entry(f.clone()).or_default();
+        if usage.calls.contains("printf") {
+            effects.insert("Console".into());
+        }
+        if usage.calls.contains("time") {
+            effects.insert("Clock".into());
+        }
+        if f == "main" {
+            plan.addresses.clone_from(&usage.addresses);
+            plan.address_only.extend(
+                usage
+                    .addresses
+                    .iter()
+                    .filter(|name| !graph.values().any(|uses| uses.names.contains(*name)))
+                    .cloned(),
+            );
+        }
         let needs = plan.functions.entry(f.clone()).or_default();
         for name in &usage.names {
             if let Some(state) = plan.globals.get(name) {
@@ -296,6 +333,11 @@ pub(super) fn analyze(units: &[(&str, &CUnit)]) -> Vec<Plan> {
     loop {
         let mut changed = false;
         for &(i, f, owner, call) in &edges {
+            let effects = plans[owner].effects[call].clone();
+            let caller = plans[i].effects.get_mut(f).expect("function definition");
+            for effect in effects {
+                changed |= caller.insert(effect);
+            }
             let required = plans[owner].functions[call].clone();
             if i != owner {
                 plans[i].functions.insert(call.clone(), required.clone());
