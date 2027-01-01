@@ -197,6 +197,7 @@ impl BloodCtx<'_> {
                 || matches!(
                     expr,
                     Expr::Call { .. }
+                        | Expr::StructLit { .. }
                         | Expr::Unary(..)
                         | Expr::Paren(..)
                         | Expr::Format(..)
