@@ -6,22 +6,26 @@ fn check(name: &str, rust: &str, expected_clean: bool) {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let source = root.join(format!("review_{name}.rs"));
     let bin = source.with_extension(std::env::consts::EXE_EXTENSION);
-    fs::write(&source, rust).unwrap();
+    fs::write(&source, rust).expect("write Rust oracle");
     assert!(Command::new("rustc")
         .arg("--edition=2021")
         .arg(&source)
         .arg("-o")
         .arg(&bin)
         .status()
-        .unwrap()
+        .expect("compile Rust oracle")
         .success());
-    assert!(Command::new(bin).status().unwrap().success());
-    let module = translate_source(rust, "src/lib.rs", &MigrateOptions::default()).unwrap();
+    assert!(Command::new(bin)
+        .status()
+        .expect("execute Rust oracle")
+        .success());
+    let module = translate_source(rust, "src/lib.rs", &MigrateOptions::default())
+        .expect("translate sequence reads");
     let sample = module
         .functions
         .iter()
         .find(|f| f.name == "sample")
-        .unwrap();
+        .expect("sample function record");
     assert_eq!(
         sample.clean, expected_clean,
         "{:?}\n{}",
