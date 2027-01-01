@@ -129,6 +129,10 @@ impl BloodCtx<'_> {
                                 | "shuffle"
                                 | "range_u64"
                                 | "update"
+                                | "pick"
+                                | "show"
+                                | "uint_span"
+                                | "bool"
                                 | "below"
                                 | "push"
                                 | "pop"
@@ -142,6 +146,10 @@ impl BloodCtx<'_> {
                                 | "truncate"
                                 | "clear"
                                 | "insert"
+                                | "append_copy"
+                                | "insert_copy"
+                                | "remove_copy"
+                                | "push_u64"
                                 | "remove"
                                 | "swap_remove"
                                 | "view_of_mut"
@@ -207,6 +215,13 @@ impl BloodCtx<'_> {
                 for s in stmts {
                     self.scan_stmt_mut(s, out);
                 }
+            }
+            Expr::Comprehension(value, name, input, _) => {
+                self.scan_expr_mut(input, out);
+                let mut writes = BTreeSet::new();
+                self.scan_expr_mut(value, &mut writes);
+                writes.remove(&safe_ident(name));
+                out.extend(writes);
             }
             Expr::Binary(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r, _) => {
                 self.scan_expr_mut(l, out);

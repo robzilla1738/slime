@@ -203,7 +203,9 @@ pub struct ConstDecl {
 pub struct TestDecl {
     /// Test label.
     pub name: String,
-    /// A u64 test seed, run over Blood's default eight cases.
+    /// Generator attributes for `prop` campaigns. Ordinary tests use the seed ring.
+    pub campaign: Option<Vec<Attr>>,
+    /// A u64 test seed, or the first generated input for a property.
     pub seed: Option<String>,
     /// Blood `needs { ... }` capabilities.
     pub needs: Vec<String>,
@@ -407,6 +409,8 @@ pub enum Expr {
     Array(Vec<Expr>, usize),
     /// Repeated element initialized once.
     Repeat(Box<Expr>, Box<Expr>, usize),
+    /// List comprehension with one scoped input.
+    Comprehension(Box<Expr>, String, Box<Expr>, usize),
     /// Struct literal `Name { field: expr, ... }`.
     StructLit {
         /// Type path segments.
@@ -510,6 +514,7 @@ impl Expr {
             | Self::Tuple(_, l)
             | Self::Array(_, l)
             | Self::Repeat(_, _, l)
+            | Self::Comprehension(_, _, _, l)
             | Self::StructLit { line: l, .. }
             | Self::Field(_, _, l)
             | Self::Index(_, _, l)

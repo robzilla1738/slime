@@ -271,6 +271,75 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
         }
         if class == "std.bytes" {
             match (method, args) {
+                ("count_byte", [b, val]) => {
+                    self.declare(
+                        "count_byte",
+                        "fn _blood_count_byte(b:[u8], byte:u8) -> u64 {
+    let mut count = 0u64
+    for i in 0usize..b.len() { if b[i] == byte { count += 1u64 } }
+    count
+}",
+                    );
+                    return Some(format!(
+                        "_blood_count_byte({}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&val.2, Some("u8"))
+                    ));
+                }
+                ("rfind_byte", [b, val]) => {
+                    self.declare(
+                        "rfind_byte",
+                        "fn _blood_rfind_byte(b:[u8], byte:u8) -> Option<u64> {
+    let mut i = b.len()
+    while i > 0usize {
+        i -= 1usize
+        if b[i] == byte { return Some(i.to_u64()) }
+    }
+    None
+}",
+                    );
+                    return Some(format!(
+                        "_blood_rfind_byte({}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&val.2, Some("u8"))
+                    ));
+                }
+                ("find_any2", [b, a, z]) => {
+                    self.declare("find", FIND);
+                    self.declare(
+                        "find_any2",
+                        "fn _blood_find_any2(b: [u8], x:u8, y:u8) -> Option<u64> {
+    let at = _blood_find(b, 0u64, b.len().to_u64(), x, true, y)
+    if at < b.len().to_u64() { Some(at) } else { None }
+}",
+                    );
+                    return Some(format!(
+                        "_blood_find_any2({}, {}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&a.2, Some("u8")),
+                        self.render_expr(&z.2, Some("u8"))
+                    ));
+                }
+                ("find", [b, start, end, needle]) => {
+                    self.declare_bytes_eq();
+                    self.declare("find_bytes","fn _blood_find_bytes(b: [u8], start:u64, end:u64, needle:[u8]) -> u64 {
+    assert start <= end && end <= b.len().to_u64()
+    if needle.len() == 0usize { return start }
+    let mut i = start.to_usize()
+    while needle.len() <= end.to_usize() - i {
+        if b[i] == needle[0usize] && _blood_bytes_eq(b[i..i + needle.len()], needle) { return i.to_u64() }
+        i += 1usize
+    }
+    end
+}");
+                    return Some(format!(
+                        "_blood_find_bytes({}, {}, {}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&start.2, Some("u64")),
+                        self.render_expr(&end.2, Some("u64")),
+                        self.render_expr(&needle.2, Some("[u8]"))
+                    ));
+                }
                 ("find_byte", [b, start, end, val]) | ("find_byte2", [b, start, end, val, _]) => {
                     self.declare("find", FIND);
                     let extra = if args.len() == 5 {

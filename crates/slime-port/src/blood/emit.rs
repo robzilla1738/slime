@@ -11,6 +11,9 @@ mod forwarding;
 mod checked;
 mod json;
 mod buffers;
+mod budgets;
+mod generator;
+mod comprehension;
 mod intrinsics;
 mod text;
 mod scalars;
@@ -362,6 +365,9 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
             } else {
                 segments.iter().map(|s| safe_ident(s)).collect::<Vec<_>>().join(".")
             };
+            if base == "verify.Proof" && matches!(args.as_slice(), [TypeExpr::Unit]) {
+                return "_BloodProof".into();
+            }
             let base = match base.as_str() {
                 "text.Char" => "u32".into(),
                 "text.Decoded" => "_BloodDecoded".into(),
@@ -371,6 +377,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 "bigint.BigInt" => "BigInt".into(),
                 "buf" => "Vec".to_owned(),
                 "bytes.SpareWriter" => "_BloodSpareWriter".to_owned(),
+                "Tape" if segments.first().is_some_and(|s| s == "std") => "_BloodTape".into(),
                 "rand.Rng" => "_BloodRng".to_owned(),
                 "BitSet" if segments.first().is_some_and(|s| s == "std") => "_BloodBitSet".into(),
                 "Bytes" | "bytes.Bytes" => "Vec<u8>".to_owned(),
@@ -621,7 +628,9 @@ impl BloodCtx<'_> {
                 ));
                 self.em.indent += 1;
                 self.local_types.push(BTreeMap::new());
-                if let Some(seed) = &t.seed {
+                if let Some(attrs) = &t.campaign {
+                    self.emit_campaign(t, attrs, &uses_clause);
+                } else if let Some(seed) = &t.seed {
                     // Keep cases isolated, including returns from early exits.
                     let name = format!("_blood_seeded_{}", self.em.fn_records.len());
                     let param = safe_ident(seed);
@@ -831,38 +840,6 @@ impl BloodCtx<'_> {
         format!(" uses {{ {} }}", mapped.join(", "))
     }
 
-    fn heap_budget(&mut self, f: &FnDecl) -> Option<u64> {
-        let budget = f.attrs.iter().find(|a| a.name == "budget")?;
-        let mut limit = None;
-        // Blood 0.0.27 budgets on functions measure executed paths by
-        // default. A warmed vector may push without growing its backing.
-        let mut runtime = true;
-        for arg in &budget.args {
-            match arg.as_str() {
-                "runtime:true" => runtime = true,
-                "runtime:false" => runtime = false,
-                _ if arg.starts_with("max_heap_allocs:") => {
-                    limit = arg.strip_prefix("max_heap_allocs:")?.replace('_', "").parse().ok();
-                }
-                _ => self.em.diag("M_BLOOD_BUDGET", f.line, format!("unsupported budget {arg}")),
-            }
-        }
-        if runtime && (self.own.contains("heap_allocs") || f.params.iter().any(|p| p.name == "heap_allocs")) {
-            self.em.diag("M_BLOOD_BUDGET", f.line, "heap_allocs is shadowed at the runtime budget");
-        }
-        match (limit, runtime) {
-            (Some(n), true) => Some(n),
-            (Some(0), false) => {
-                self.em.writeln("@no_alloc");
-                None
-            }
-            _ => {
-                self.em.diag("M_BLOOD_BUDGET", f.line, "cannot enforce this static heap limit");
-                None
-            }
-        }
-    }
-
     fn emit_fn(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
         let in_impl = receiver_type.is_some();
         let required = receiver_type == Some("Self") && f.body.is_none();
@@ -909,7 +886,7 @@ impl BloodCtx<'_> {
         if has_attr(&f.attrs, "export") && !in_impl {
             self.em.writeln("@export");
         }
-        let budget = self.heap_budget(f);
+        let limits = self.runtime_limits(f);
 
         let vis = if f.is_pub { "pub " } else { "" };
         // The calling benchmark harness owns the clock and decides when
@@ -1072,7 +1049,7 @@ impl BloodCtx<'_> {
             return;
         }
         self.em.writeln(&format!("{vis}fn {fname}{signature} {{"));
-        if let Some(limit) = budget {
+        if !limits.is_empty() {
             // A wrapper covers every exit, including ? propagation and early returns.
             let inner = format!("_blood_budget_body_{fname}");
             let call = if receiver.is_some() {
@@ -1083,9 +1060,13 @@ impl BloodCtx<'_> {
                 inner.clone()
             };
             self.em.indent += 1;
-            self.em.writeln("let _blood_before = heap_allocs()");
+            for limit in &limits {
+                self.em.writeln(&limit.start());
+            }
             self.em.writeln(&format!("let _blood_out = {call}({})", forward.join(", ")));
-            self.em.writeln(&format!("assert heap_allocs() - _blood_before <= {limit}u64"));
+            for limit in &limits {
+                self.em.writeln(&limit.check());
+            }
             self.em.writeln("_blood_out");
             self.em.indent -= 1;
             self.em.writeln("}");
@@ -1952,6 +1933,7 @@ impl BloodCtx<'_> {
                 Some(format!("({})",fields.join(", ")))
             }
             Expr::Array(values, _) => values.iter().find_map(|v| self.infer_expr_type(v)).map(|ty| format!("[{ty}]")),
+            Expr::Comprehension(value, _, _, _) => self.infer_expr_type(value).map(|ty| format!("Vec<{ty}>")),
             Expr::Repeat(value, _, _) => self.infer_expr_type(value).map(|ty| format!("[{ty}]")),
             Expr::Catch(inner,..) | Expr::TryQ(inner, _) => {
                 let t = self.infer_expr_type(inner)?;
@@ -1965,9 +1947,22 @@ impl BloodCtx<'_> {
                         .into(),
                 )
             }
-            Expr::If { then_body, .. } => match then_body.last() {
-                Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
-                _ => None,
+            Expr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let ty = match then_body.last() {
+                    Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
+                    _ => None,
+                };
+                ty.or_else(|| match else_body.as_deref()? {
+                    Expr::Block(stmts, _) => match stmts.last()? {
+                        Stmt::Expr(value) => self.infer_expr_type(value),
+                        _ => None,
+                    },
+                    other => self.infer_expr_type(other),
+                })
             },
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
@@ -2527,6 +2522,7 @@ impl BloodCtx<'_> {
                 }
                 format!("({})", out.join(", "))
             }
+            Expr::Comprehension(value, name, input, _) => self.comprehension(value,name,input,expected_ty),
             Expr::Repeat(elem, count, _) => {
                 let value = self.render_expr(elem, None);
                 let size = self.render_expr(count, None);
@@ -3012,6 +3008,18 @@ impl BloodCtx<'_> {
 
     fn render_as_usize(&mut self, expr: &Expr) -> String {
         let ty = self.infer_expr_type(expr);
+        if matches!(expr, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..)) {
+            let width = ty
+                .as_deref()
+                .filter(|t| is_int_type_name(t))
+                .unwrap_or("u64");
+            let value = self.render_expr(expr, Some(width));
+            return if width == "usize" {
+                format!("({value})")
+            } else {
+                format!("({value}).to_usize()")
+            };
+        }
         if ty.as_deref().is_some_and(|t| t != "usize" && is_int_type_name(t)) ||
             (ty.is_none() && matches!(expr, Expr::Ident(..) | Expr::Field(..) | Expr::Binary(..) | Expr::Call { .. })) {
             let s = self.render_expr(expr, ty.as_deref());
@@ -3058,6 +3066,7 @@ impl BloodCtx<'_> {
             }
         }
         if let Some(call) = self.json_call(callee,type_args,args) { return call; }
+        if let Some(call) = self.verify_call(callee, args) {return call;}
         if let Some(call) = self.standard_call(callee,type_args,args) {return call;}
         if let Some(call) = self.render_builtin(callee, args) { return call; }
         let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));

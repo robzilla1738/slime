@@ -112,7 +112,7 @@ impl<'a> Parser<'a> {
     fn expect_ident(&mut self) -> Result<String, (usize, String)> {
         match &self.cur().kind {
             TokKind::Ident(s) => {
-                let s = s.clone();
+                let s = s.strip_prefix("r#").unwrap_or(s).to_owned();
                 self.pos += 1;
                 Ok(s)
             }
@@ -299,7 +299,8 @@ impl<'a> Parser<'a> {
             self.eat_sym(";");
             return Ok(Item::Use { is_pub, targets, line });
         }
-        if self.eat_kw("test") {
+        let generated = self.eat_kw("prop");
+        if generated || self.eat_kw("test") {
             let name = self.parse_test_name()?;
             let seed = if self.eat_sym("(") {
                 let seed = self.expect_ident()?;
@@ -313,6 +314,7 @@ impl<'a> Parser<'a> {
             let needs = self.parse_cap_clause("needs")?;
             let body = self.parse_block()?;
             return Ok(Item::Test(TestDecl {
+                campaign: generated.then_some(attrs),
                 seed,
                 name,
                 needs,
@@ -325,6 +327,7 @@ impl<'a> Parser<'a> {
             let needs = self.parse_cap_clause("needs")?;
             let body = self.parse_block()?;
             return Ok(Item::Property(TestDecl {
+                campaign: None,
                 seed: None,
                 name,
                 needs,
@@ -993,7 +996,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("assert") {
             let cond = self.parse_expr(true)?;
             let arm_end=self.check_sym(",") && (self.peek(1).is_some_and(|next|next.line>self.line() || matches!(next.kind,TokKind::Sym("}"))) ||
-                self.peek(2).is_some_and(|t|matches!(t.kind,TokKind::Sym("=>"))));
+                self.followed_by_match_arm());
             let msg = if !arm_end && self.eat_sym(",") {
                 Some(self.parse_expr(true)?)
             } else {
@@ -1169,7 +1172,7 @@ impl<'a> Parser<'a> {
                 Ok(Pattern::Wild)
             }
             TokKind::Ident(s) => {
-                let mut segs = vec![s.clone()];
+                let mut segs = vec![s.strip_prefix("r#").unwrap_or(s).to_owned()];
                 self.pos += 1;
                 while self.eat_sym(".") || self.eat_sym("::") {
                     segs.push(self.expect_ident()?);
@@ -1754,6 +1757,20 @@ impl<'a> Parser<'a> {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("]") {
                 let elem = self.parse_expr(true)?;
+                if elems.is_empty() && self.eat_kw("for") {
+                    let name = self.expect_ident()?;
+                    if !self.eat_kw("in") {
+                        return Err((line, "expected in after comprehension variable".into()));
+                    }
+                    let input = self.parse_expr(true)?;
+                    self.expect_sym("]")?;
+                    return Ok(Expr::Comprehension(
+                        Box::new(elem),
+                        name,
+                        Box::new(input),
+                        line,
+                    ));
+                }
                 if elems.is_empty() && self.eat_sym(";") {
                     let count = self.parse_expr(true)?;
                     self.expect_sym("]")?;
@@ -1808,6 +1825,7 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Bool(false, line))
             }
             TokKind::Ident(s) => {
+                let s = s.strip_prefix("r#").unwrap_or(&s).to_owned();
                 self.pos += 1;
                 if allow_struct
                     && s.starts_with(char::is_uppercase)
@@ -1870,6 +1888,22 @@ impl<'a> Parser<'a> {
             base,
             line,
         })
+    }
+
+    fn followed_by_match_arm(&self) -> bool {
+        let mut next = Parser {
+            toks: self.toks,
+            pos: self.pos + 1,
+            pending_gt: false,
+        };
+        loop {
+            if next.parse_pattern().is_err() {
+                return false;
+            }
+            if !next.eat_sym("|") {
+                return next.check_sym("=>") || next.check_kw("if");
+            }
+        }
     }
 
     fn parse_match_arms(&mut self, catch: bool) -> Result<Vec<MatchArm>, (usize, String)> {

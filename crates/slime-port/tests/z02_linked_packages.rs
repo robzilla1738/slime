@@ -3181,3 +3181,526 @@ test "match arms preserve high vector mask" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_branch_bounds() {
+    let source = r#"namespace branch_bounds
+pub fn choose(bytes: [u8], count: u64, take_left:bool) -> u64 {
+    let a = bytes[0..if take_left { count } else { 0 }]
+    let b = bytes[0..if take_left { 0 } else { count }]
+    a.len() * 4 + b.len()
+}
+test "opposite branch bounds retain width" {
+    let x:[u8; 3] = [7u8; 3]
+    assert choose(x, 2u64, true) == 8u64
+    assert choose(x, 3u64, false) == 3u64
+}
+"#;
+    let dir = source_tree(
+        "branch_bounds",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"branch_bounds\", caps: [] }\n",
+            ),
+            ("branch_bounds.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_counter_mix() {
+    let source = r#"namespace counter_mix
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 100000)
+pub fn total(items: [u32]) -> u64 {
+    let sum = 0u64
+    for n in items { sum += n.to_u64() }
+    sum
+}
+pub fn check_total(items: [u32]) needs { std.r#test.Asserts } {
+    if total(items) != 19u64 { std.r#test.fail_msg("wrong sum") }
+}
+test "pure loop checks all three bounds" {
+    let xs: [u32; 3] = [1u32,5u32,13u32]
+    let before = std.perf.buffer_copies()
+    check_total(xs)
+    assert std.perf.buffer_copies() == before
+}
+"#;
+    let dir = source_tree(
+        "counter_mix",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"counter_mix\", caps: [] }\n",
+            ),
+            ("counter_mix.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_copy_cost() {
+    let source = r#"namespace copy_cost
+@budget(max_buffer_copies: 1)
+pub fn changed(input:Vec<u32>) -> u32 {
+    let other = input.clone()
+    other[0] = 17u32
+    other[0] + input[0]
+}
+test "one nonempty independent clone" {
+    let words:Vec<u32> = Vec.filled<u32>(2u64, 9u32)
+    let before = std.perf.buffer_copies()
+    assert changed(words) == 26u32
+    assert std.perf.buffer_copies() - before == 1u64
+}
+"#;
+    let dir = source_tree(
+        "copy_cost",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"copy_cost\", caps: [] }\n",
+            ),
+            ("copy_cost.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_counter_overruns_fail_on_return() {
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    for counter in ["max_buffer_copies", "max_steps"] {
+        let source = format!(
+            r#"namespace zero
+@budget({counter}: 0)
+pub fn changed(input:Vec<u32>) -> u32 {{
+    let other = input.clone()
+    other[0] = 11u32
+    return other[0] - input[0]
+}}
+test "reject the overrun" {{
+    let words:Vec<u32> = Vec.filled<u32>(4u64, 2u32)
+    assert changed(words) == 9u32
+}}
+"#
+        );
+        let dir = source_tree(
+            counter,
+            &[
+                ("package.blood", "Package { name: \"zero\", caps: [] }\n"),
+                ("zero.blood", &source),
+            ],
+        );
+        let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("out"), &opts)
+            .expect("convert");
+        let run = report.slime_check.expect("checked test");
+        assert!(run.check_ok, "{run:?}");
+        assert_eq!(run.tests_failed, 1, "{counter} {run:?}");
+    }
+}
+
+#[test]
+fn blood_range_derived() {
+    let source = r#"namespace range_derived
+pub fn counted(mut calls:u64) -> u64 {
+    calls += 1
+    5u64
+}
+test "computed ranges evaluate bounds once" {
+    let calls = 0u64
+    let a = [if i == 2 { (7 + i).to_u32() } else { (i + 1).to_u32() } for i in 1..counted(mut calls)]
+    assert calls == 1u64
+    assert a.len() == 4u64
+    assert a[0] == 2u32 && a[1] == 9u32 && a[3] == 5u32
+}
+"#;
+    let dir = source_tree(
+        "range_derived",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"range_derived\", caps: [] }\n",
+            ),
+            ("range_derived.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_arm_commas() {
+    let source = r#"namespace arm_commas
+pub enum Issue { Bad(u64), Wrong(u64), Fine }
+pub fn check_issue(it:Option<Issue>) needs { std.r#test.Asserts } {
+    match it { .Some(.Bad(x)) | .Some(.Wrong(x)) => assert x < 3u64, .Some(.Fine) | .None => {} }
+}
+test "an arm separator stays separate from an assertion message" {
+    check_issue(.Some(Issue.Wrong(2u64)))
+    check_issue(.Some(Issue.Fine))
+    check_issue(.None)
+}
+"#;
+    let dir = source_tree(
+        "arm_commas",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"arm_commas\", caps: [] }\n",
+            ),
+            ("arm_commas.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_generated_draws() {
+    let source = r#"namespace generated_draws
+@trials(13)
+@seed(42)
+prop "explicit seed and isolated draws" (seed: u64) {
+    let first = std.Gen.below(10007)
+    let second = std.Gen.below(11)
+    if seed == 0 {
+        assert first == 0 && second == 0
+        return
+    }
+    match seed {
+        2949826092126892291u64 => assert first == 5427 && second == 1,
+        127u64 => assert first == 5147 && second == 3,
+        10446164177184317730u64 => assert first == 3138 && second == 7,
+        18114124049019561668u64 => assert first == 1033 && second == 9,
+        3272027361880317973u64 => assert first == 8932 && second == 5,
+        5336698626316487531u64 => assert first == 4246 && second == 3,
+        12236848000085267009u64 => assert first == 9923 && second == 4,
+        2147483647u64 => assert first == 6073 && second == 7,
+        10658717428816962167u64 => assert first == 1703 && second == 1,
+        1u64 => assert first == 1706 && second == 0,
+        4024040214347306988u64 => assert first == 8531 && second == 7,
+        57561873003207442u64 => assert first == 7298 && second == 2,
+        _ => assert false
+    }
+}
+"#;
+    let dir = source_tree(
+        "generated_draws",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"generated_draws\", caps: [] }\n",
+            ),
+            ("generated_draws.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_last_property_trial_must_execute() {
+    let dir = source_tree(
+        "last_draw",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"last_draw\", caps: [] }\n",
+            ),
+            (
+                "last_draw.blood",
+                r#"namespace last_draw
+@trials(13)
+@seed(42)
+prop "last draw" (n: u64) {
+    assert n != 57561873003207442u64
+}
+"#,
+            ),
+        ],
+    );
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report =
+        port_package(SourceLang::Blood, &dir, &dir.with_extension("out"), &opts).expect("convert");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+}
+
+#[test]
+fn blood_record_draws() {
+    let source = r#"namespace record_draws
+pub fn draw(mut t: std.Tape) -> u64 {
+    let n = t.uint_span(10, 300)
+    if t.bool() { n } else { n + t.pick(111) }
+}
+test "recorded choices are offsets with advancing cursor" {
+    let t = std.tape.fresh(42u64)
+    let rng: std.rand.Rng = std.rand.seeded(42u64)
+    let first = rng.below(291)
+    let odd = rng.below(2)
+    let expected = 10 + first + if odd != 0 { 0 } else { rng.below(111) }
+    assert draw(mut t) == expected
+    assert t.at == t.draws.len()
+    assert t.draws[0] == first && t.draws[1] == odd
+    assert t.uint_span(0u64, std.u64.MAX) == rng.next()
+}
+"#;
+    let dir = source_tree(
+        "record_draws",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"record_draws\", caps: [] }\n",
+            ),
+            ("record_draws.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_vector_edits() {
+    let source = r#"namespace vector_edits
+test "ordered edits preserve the source and reject invalid slots" {
+    let base:Vec<u64> = [1, 2, 3]
+    let rows:Vec<u64> = [5]
+    rows.append_copy(base)
+    assert rows.view_of()[1..].eq(base.view_of())
+    assert rows.remove_copy(1)? == 1
+    rows.insert_copy(2, 9)?
+    assert rows[0] == 5 && rows[1] == 2 && rows[2] == 9 && rows[3] == 3
+    assert base.len() == 3 && base[0] == 1
+    assert !(rows.view_of().eq(base.view_of()))
+    match try rows.remove_copy(4) { .Ok(_) => assert false, .Err => assert true }
+    assert rows.len() == 4
+}
+"#;
+    let dir = source_tree(
+        "vector_edits",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"vector_edits\", caps: [] }\n",
+            ),
+            ("vector_edits.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_byte_edits() {
+    let source = r#"namespace byte_edits
+test "decimal boundaries and ranged byte queries" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64(0)
+    bytes.push_u64(std.u64.MAX)
+    let data = bytes.view_of()
+    assert data.eq("018446744073709551615")
+    assert !data.eq("018446744073709551616")
+    assert std.bytes.count_byte(data, '0') == 3
+    assert std.bytes.find(data, 1, data.len(), "44") == 3
+    assert std.bytes.find(data, 1, 3, "44") == 3
+    assert std.bytes.find(data, 2, 7, "") == 2
+    assert std.bytes.rfind_byte(data, '0') == .Some(13)
+    assert std.bytes.find_any2(data,'4','8') == .Some(2)
+    assert std.bytes.find_any2(data,'a','b') == .None
+}
+"#;
+    let dir = source_tree(
+        "byte_edits",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"byte_edits\", caps: [] }\n",
+            ),
+            ("byte_edits.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_mask_operations() {
+    let source = r#"namespace mask_operations
+test "lane boundaries and exact scalar arithmetic" {
+    let bytes:[u8] = "AZ@[]az}{!00000Y012345678901234Z"
+    let v = std.simd.u8x32.load(bytes,0)
+    let lower = std.simd.u8x32.to_ascii_lower(v)
+    let mixed = std.simd.u8x32.in_range(v,65u8,90u8)
+    let expected = std.simd.u8x32.load("az@[]az}{!00000y012345678901234z",0)
+    assert !(lower != expected).any()
+    assert mixed.bitmask() == 0x8000_8003u32
+    assert mixed.bitmask().popcount() == 4u32
+    assert std.u8.isqrt(255u8) == 15u8
+    assert std.u16.isqrt(65534u16) == 255u16
+    assert std.u32.isqrt(65535u32*65535u32 - 1u32) == 65534u32
+    assert std.u64.saturating_mul(std.u64.MAX,2) == std.u64.MAX
+    assert std.u64.saturating_mul(0,std.u64.MAX) == 0
+    assert std.u64.saturating_add(std.u64.MAX,1) == std.u64.MAX
+    assert std.rand.splitmix_word(42u64,1u64) == 2949826092126892291u64
+}
+"#;
+    let dir = source_tree(
+        "mask_operations",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"mask_operations\", caps: [] }\n",
+            ),
+            ("mask_operations.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_verify_campaign() {
+    // Captured from the pinned dependency's VM, including all 14 shrinking
+    // evaluations and one final strict tracing replay, in execution order.
+    let source = r#"namespace campaign
+priv fn check_points(move name: str, limit: u64, mut calls: u64, mut trace: u64) -> verify.Proof<()> {
+    verify.check(name: name, seed: 17u64, trials: 21u64, shrink_replays: 14u64) { mut t =>
+        calls += 1
+        let n = t.uint_span(3,53)
+        let step = t.pick(11)
+        t.show("n", n)
+        t.show("step", step)
+        trace = trace.wrapping_mul(31u64).wrapping_add(n + 100u64 * step)
+        n + step <= limit
+    }
+}
+test "sample shrink replay and exact failure filter" {
+    let calls = 0u64
+    let trace = 0u64
+    check_points("sound",63,mut calls,mut trace).assert_ok()
+    assert calls == 21
+    let bad = check_points("bad",19,mut calls,mut trace)
+    verify.assert_all_break([
+        verify.breaks("high",bad,op: .Some("property"), kind: .Some(.Custom("falsified"))),
+    ])
+    assert calls == 37
+    assert trace == 9175259178303411586u64
+}
+"#;
+    let dir = source_tree(
+        "campaign",
+        &[
+            (
+                "package.blood",
+                r#"Package { name:"campaign", src:".", caps:[], deps:[Dep { name:"verify" }] }"#,
+            ),
+            ("campaign.blood", source),
+        ],
+    );
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    for (expected, wrong) in [("property", "wrong_op"), ("falsified", "wrong_kind")] {
+        fs::write(dir.join("campaign.blood"), source.replace(expected, wrong)).expect("bad filter");
+        let report = port_package(SourceLang::Blood, &dir, &dir.with_extension(wrong), &opts)
+            .expect("negative case");
+        let run = report.slime_check.expect("checked test");
+        assert!(run.check_ok, "{run:?}");
+        assert_eq!(run.tests_failed, 1, "{run:?}");
+    }
+}
+
+#[test]
+fn blood_derived_bounds() {
+    let source = r#"namespace derived_bounds
+test "an outer name survives range construction" {
+    let _blood_sequence_end = 13u64
+    let _blood_sequence_start = 19u64
+    let derived = [i + _blood_sequence_start + _blood_sequence_end for i in 1..3]
+    assert derived.len() == 2
+    assert derived[0] == 33 && derived[1] == 34
+}
+"#;
+    let dir = source_tree(
+        "derived_bounds",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"derived_bounds\", caps: [] }\n",
+            ),
+            ("derived_bounds.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_signed_spans() {
+    let source = r#"namespace signed_spans
+test "narrow signed capacity is the distance across zero" {
+    let lo = -127i8
+    let hi = 126i8
+    let ns = [n for n in lo..hi]
+    assert ns.len() == 253 && ns[0] == lo && ns[127] == 0 && ns[252] == 125i8
+    let lower = -15i16
+    let end = -9i16
+    let neg = [n + 1i16 for n in lower..end]
+    let none = [n for n in end..lower]
+    assert neg.len() == 6 && neg[0] == -14i16 && neg[5] == -9i16
+    assert none.len() == 0
+}
+"#;
+    let dir = source_tree(
+        "signed_spans",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"signed_spans\", caps: [] }\n",
+            ),
+            ("signed_spans.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
