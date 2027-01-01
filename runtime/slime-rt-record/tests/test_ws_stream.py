@@ -39,6 +39,19 @@ class WebSocketStream(unittest.TestCase):
     def test_interleaved(self):
         self.complete("split")
 
+    def test_long_length(self):
+        data = self.record("large")
+        self.assertIn(b'"opcode":2,"masked":1,"len":65536', data)
+        self.assertEqual(data.count(b'"ws":true'), 2)
+        self.assertNotIn(b"truncated_ws_frame", data)
+
+    def test_failed_direction(self):
+        for mode, reason in [("invalid", b"invalid_ws_frame"), ("eof", b"truncated_ws_frame")]:
+            data = self.record(mode)
+            self.assertIn(reason, data)
+            self.assertEqual(data.count(b'"ws":true'), 1)
+            self.assertIn(b'"opcode":9,', data)
+
     def test_incomplete(self):
         for boundary in ("partial", "flush"):
             data = self.record(boundary)

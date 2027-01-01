@@ -177,27 +177,20 @@ static rec_conn_t *find_or_alloc_conn_locked(uint64_t h, int create) {
     return NULL;
 }
 
-static void conn_append_buf_locked(
-    uint8_t **buf, size_t *len, size_t *cap, int *overflow, const uint8_t *src, size_t n) {
-    if (*overflow || n == 0u) return;
-    if (n > SLIME_REC_HTTP_CAP - *len) {
-        *overflow = 1;
-        return;
+static void conn_append_buf_locked(http_buffer *buf, const uint8_t *src, size_t n) {
+    if (buf->overflow || !n) return;
+    if (n > SLIME_REC_HTTP_CAP - buf->len) { buf->overflow = 1; return; }
+    if (buf->len + n > buf->cap) {
+        size_t cap = buf->cap ? buf->cap : 1024u;
+        while (cap < buf->len + n) cap *= 2u;
+        if (cap > SLIME_REC_HTTP_CAP) cap = SLIME_REC_HTTP_CAP;
+        uint8_t *data = realloc(buf->data, cap);
+        if (!data) { buf->overflow = 1; return; }
+        buf->data = data;
+        buf->cap = cap;
     }
-    if (*len + n > *cap) {
-        size_t ncap = (*cap) ? (*cap * 2u) : 1024u;
-        while (ncap < *len + n) ncap *= 2u;
-        if (ncap > SLIME_REC_HTTP_CAP) ncap = SLIME_REC_HTTP_CAP;
-        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
-        if (!nb) {
-            *overflow = 1;
-            return;
-        }
-        *buf = nb;
-        *cap = ncap;
-    }
-    memcpy(*buf + *len, src, n);
-    *len += n;
+    memcpy(buf->data + buf->len, src, n);
+    buf->len += n;
 }
 
 static const uint8_t *find_hdr_end(const uint8_t *buf, size_t len) {
@@ -267,7 +260,7 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len, int respons
  * no buffered or overlapping exchange. Keep the same size limit as the
  * assembly buffers. Partial messages and pipelines still use their FIFO. */
 static size_t whole_http_header(const rec_conn_t *c, const uint8_t *buf, size_t n, int response) {
-    if (n > SLIME_REC_HTTP_CAP || c->rx_len || c->tx_len || c->rx_overflow || c->tx_overflow ||
+    if (n > SLIME_REC_HTTP_CAP || c->rx.len || c->tx.len || c->rx.overflow || c->tx.overflow ||
         c->next || c->pipelined || c->overlapping_tail || c->req_emitted != response ||
         (response && !c->reusable)) return 0;
     const uint8_t *end = find_hdr_end(buf, n);
@@ -558,9 +551,9 @@ static void http_gap_locked(const char *reason) {
 static void next_request_locked(rec_conn_t *c) {
     *c = (rec_conn_t){
         .used = 1, .handle = c->handle,
-        .rx = c->rx, .rx_cap = c->rx_cap, .rx_len = c->rx_len,
+        .rx = { .data = c->rx.data, .cap = c->rx.cap, .len = c->rx.len },
         .overlapping_tail = c->overlapping_tail,
-        .tx = c->tx, .tx_cap = c->tx_cap,
+        .tx = { .data = c->tx.data, .cap = c->tx.cap },
     };
 }
 

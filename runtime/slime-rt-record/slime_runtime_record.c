@@ -501,26 +501,18 @@ typedef struct {
 } heap_snap_t;
 #endif
 
+typedef struct { uint8_t *data; size_t len, cap; int overflow; } http_buffer;
+typedef struct { uint8_t header[10], have, failed; uint64_t payload, remaining; } ws_cursor;
+
 typedef struct rec_conn {
     struct rec_conn *next;
     int pipeline_ok, pipelined, overlapping_tail;
     int used;
     uint64_t handle;
-    uint8_t *rx;
-    size_t rx_len;
-    size_t rx_cap;
-    int rx_overflow;
-    int req_emitted;
-    int active;
-    int reusable;
-    int private_target;
-    int peer_eof;
-    uint8_t *tx;
-    size_t tx_len;
-    size_t tx_cap;
-    int tx_overflow;
-    int resp_emitted;
-    int ws_upgraded;
+    http_buffer rx, tx;
+    int req_emitted, active, reusable, private_target, peer_eof;
+    int resp_emitted, ws_upgraded;
+    ws_cursor ws[2];
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
@@ -2427,6 +2419,7 @@ static void flush_archive_locked(void) {
     if (s_rec_mode == 1 && !s_rec_failed) return;
     for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
         const rec_conn_t *c = &s_conns[i];
+        if (c->ws[0].have || c->ws[1].have) mark_incomplete_locked("truncated_ws_frame", 0);
         if (c->overlapping_tail || (c->pipelined && c->active))
             mark_incomplete_locked("incomplete_http_pipeline", 0);
     }
@@ -2955,7 +2948,7 @@ static void on_exit_flush(void) {
     clear_prefixes_locked();
 #endif
     free(s_frames); s_frames = NULL; s_frames_len = s_frames_cap = 0u;
-    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) { free(s_conns[i].rx); free(s_conns[i].tx); memset(&s_conns[i], 0, sizeof(s_conns[i])); }
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) { free(s_conns[i].rx.data); free(s_conns[i].tx.data); memset(&s_conns[i], 0, sizeof(s_conns[i])); }
 #ifdef SLIME_RECORD_HEAP
     s_window_count = 0; heap_clear_locked();
 #endif
@@ -3149,27 +3142,20 @@ static rec_conn_t *find_or_alloc_conn_locked(uint64_t h, int create) {
     return NULL;
 }
 
-static void conn_append_buf_locked(
-    uint8_t **buf, size_t *len, size_t *cap, int *overflow, const uint8_t *src, size_t n) {
-    if (*overflow || n == 0u) return;
-    if (n > SLIME_REC_HTTP_CAP - *len) {
-        *overflow = 1;
-        return;
+static void conn_append_buf_locked(http_buffer *buf, const uint8_t *src, size_t n) {
+    if (buf->overflow || !n) return;
+    if (n > SLIME_REC_HTTP_CAP - buf->len) { buf->overflow = 1; return; }
+    if (buf->len + n > buf->cap) {
+        size_t cap = buf->cap ? buf->cap : 1024u;
+        while (cap < buf->len + n) cap *= 2u;
+        if (cap > SLIME_REC_HTTP_CAP) cap = SLIME_REC_HTTP_CAP;
+        uint8_t *data = realloc(buf->data, cap);
+        if (!data) { buf->overflow = 1; return; }
+        buf->data = data;
+        buf->cap = cap;
     }
-    if (*len + n > *cap) {
-        size_t ncap = (*cap) ? (*cap * 2u) : 1024u;
-        while (ncap < *len + n) ncap *= 2u;
-        if (ncap > SLIME_REC_HTTP_CAP) ncap = SLIME_REC_HTTP_CAP;
-        uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
-        if (!nb) {
-            *overflow = 1;
-            return;
-        }
-        *buf = nb;
-        *cap = ncap;
-    }
-    memcpy(*buf + *len, src, n);
-    *len += n;
+    memcpy(buf->data + buf->len, src, n);
+    buf->len += n;
 }
 
 static const uint8_t *find_hdr_end(const uint8_t *buf, size_t len) {
@@ -3239,7 +3225,7 @@ static long parse_content_length(const uint8_t *buf, size_t hdr_len, int respons
  * no buffered or overlapping exchange. Keep the same size limit as the
  * assembly buffers. Partial messages and pipelines still use their FIFO. */
 static size_t whole_http_header(const rec_conn_t *c, const uint8_t *buf, size_t n, int response) {
-    if (n > SLIME_REC_HTTP_CAP || c->rx_len || c->tx_len || c->rx_overflow || c->tx_overflow ||
+    if (n > SLIME_REC_HTTP_CAP || c->rx.len || c->tx.len || c->rx.overflow || c->tx.overflow ||
         c->next || c->pipelined || c->overlapping_tail || c->req_emitted != response ||
         (response && !c->reusable)) return 0;
     const uint8_t *end = find_hdr_end(buf, n);
@@ -3530,9 +3516,9 @@ static void http_gap_locked(const char *reason) {
 static void next_request_locked(rec_conn_t *c) {
     *c = (rec_conn_t){
         .used = 1, .handle = c->handle,
-        .rx = c->rx, .rx_cap = c->rx_cap, .rx_len = c->rx_len,
+        .rx = { .data = c->rx.data, .cap = c->rx.cap, .len = c->rx.len },
         .overlapping_tail = c->overlapping_tail,
-        .tx = c->tx, .tx_cap = c->tx_cap,
+        .tx = { .data = c->tx.data, .cap = c->tx.cap },
     };
 }
 
@@ -3747,9 +3733,9 @@ static void consume_requests_locked(rec_conn_t *head, uint64_t ns) {
     rec_conn_t *last = head;
     while (last->next) last = last->next;
     size_t pos = 0;
-    while (pos < head->rx_len) {
-        const uint8_t *rx = head->rx + pos;
-        size_t left = head->rx_len - pos;
+    while (pos < head->rx.len) {
+        const uint8_t *rx = head->rx.data + pos;
+        size_t left = head->rx.len - pos;
         if (last->req_emitted) head->overlapping_tail = 1;
         const uint8_t *hend = find_hdr_end(rx, left);
         if (!hend) break;
@@ -3788,23 +3774,44 @@ static void consume_requests_locked(rec_conn_t *head, uint64_t ns) {
         pos += hlen + clen;
         if (!exact) return;
     }
-    head->rx_len -= pos;
-    if (pos && head->rx_len) memmove(head->rx, head->rx + pos, head->rx_len);
+    head->rx.len -= pos;
+    if (pos && head->rx.len) memmove(head->rx.data, head->rx.data + pos, head->rx.len);
 }
 
+/* One header per direction. Count mask and payload bytes without saving either. */
 static void ws_scan_frames_locked(rec_conn_t *c, const uint8_t *buf, size_t n, int is_tx, uint64_t ns) {
-    size_t pos = 0u;
-    while (pos < n) {
-        if (n - pos < 2u) { http_gap_locked("truncated_ws_frame"); return; }
-        uint8_t b0 = buf[pos], b1 = buf[pos + 1u];
-        if ((b0 & 0x70u) != 0u) { http_gap_locked("invalid_ws_rsv"); return; }
-        uint8_t fin = (uint8_t)((b0 & 0x80u) != 0u), op = (uint8_t)(b0 & 0x0fu), masked = (uint8_t)((b1 & 0x80u) != 0u);
-        uint64_t plen = (uint64_t)(b1 & 0x7fu); size_t hdr = 2u;
-        if (plen == 126u) { if (n - pos < 4u) { http_gap_locked("truncated_ws_frame"); return; } plen = ((uint64_t)buf[pos+2u]<<8)|buf[pos+3u]; hdr = 4u; }
-        else if (plen == 127u) { if (n - pos < 10u || (buf[pos+2u] & 0x80u)) { http_gap_locked("invalid_ws_frame"); return; } plen = 0u; for (size_t i = 0u; i < 8u; i++) plen = (plen<<8)|buf[pos+2u+i]; hdr = 10u; }
-        if (op >= 8u && (!fin || plen > 125u)) { http_gap_locked("invalid_ws_control"); return; }
-        hdr += masked ? 4u : 0u;
-        if (hdr > n - pos || plen > (uint64_t)(n - pos - hdr)) { http_gap_locked("truncated_ws_frame"); return; }
+    ws_cursor *w = &c->ws[is_tx];
+    if (w->failed) return;
+    if (n > SLIME_REC_HTTP_CAP) {
+        *w = (ws_cursor){.failed = 1};
+        http_gap_locked("ws_capture_limit");
+        return;
+    }
+    while (n) {
+        while (w->have < 2 && n) { w->header[w->have++] = *buf++; n--; }
+        if (w->have < 2) return;
+        uint8_t b0 = w->header[0], b1 = w->header[1], tag = b1 & 127u;
+        uint8_t fin = b0 >> 7, op = b0 & 15u, masked = b1 >> 7;
+        unsigned hdr = tag == 127 ? 10 : tag == 126 ? 4 : 2;
+        if (!w->remaining) {
+            while (w->have < hdr && n) { w->header[w->have++] = *buf++; n--; }
+            if (w->have < hdr) return;
+            w->payload = hdr == 2 ? tag : 0;
+            for (unsigned i = 2; i < hdr; ++i) w->payload = (w->payload << 8) | w->header[i];
+            const char *error = NULL;
+            if (b0 & 0x70u) error = "invalid_ws_rsv";
+            else if ((op >= 3 && op < 8) || op > 10 || w->payload >> 63 ||
+                     (hdr == 4 && w->payload < 126) || (hdr == 10 && w->payload < 65536))
+                error = "invalid_ws_frame";
+            else if (op >= 8 && (!fin || tag > 125)) error = "invalid_ws_control";
+            if (error) { *w = (ws_cursor){.failed = 1}; http_gap_locked(error); return; }
+            w->remaining = w->payload + 4u * masked;
+        }
+        if (w->remaining > n) { w->remaining -= n; return; }
+        buf += w->remaining;
+        n -= w->remaining;
+        uint64_t plen = w->payload;
+        w->have = w->remaining = 0;
         if (!recording_full()) {
             json_buf frame = {0}; uint8_t ev = is_tx ? SLIME_EV_RESPONSE_SENT : SLIME_EV_REQUEST_START;
             begin_event(&frame, ev, is_tx ? "ResponseSent" : "RequestStart", c->handle, 1, ns);
@@ -3812,7 +3819,6 @@ static void ws_scan_frames_locked(rec_conn_t *c, const uint8_t *buf, size_t n, i
             json_kv_u(&frame, ",\"opcode\":", op); json_kv_u(&frame, ",\"masked\":", masked); json_kv_u(&frame, ",\"len\":", plen); json_char(&frame, '}');
             finish_handle_event_locked(&frame, ev, c->req_id);
         }
-        pos += hdr + (size_t)plen;
     }
 }
 static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t ns) {
@@ -3820,6 +3826,7 @@ static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t
     rec_conn_t *c = find_or_alloc_conn_locked(handle, n > 0u);
     if (c && c->ws_upgraded && n > 0u) { ws_scan_frames_locked(c, buf, n, 0, ns); return; }
     if (n == 0u) {
+        if (c && c->ws[0].have) { c->ws[0] = (ws_cursor){0}; http_gap_locked("truncated_ws_frame"); }
         if (c && c->next) http_gap_locked("ambiguous_pipeline_disconnect");
         if (c && c->req_emitted && !c->resp_emitted && !c->peer_eof) {
             c->peer_eof = 1;
@@ -3838,8 +3845,8 @@ static void enc_net_read(uint64_t handle, const uint8_t *buf, size_t n, uint64_t
         record_request_locked(c, c, buf, hlen, n - hlen, 1, ns);
         return;
     }
-    conn_append_buf_locked(&c->rx, &c->rx_len, &c->rx_cap, &c->rx_overflow, buf, n);
-    if (c->rx_overflow) {
+    conn_append_buf_locked(&c->rx, buf, n);
+    if (c->rx.overflow) {
         c->req_emitted = 1;
         c->reusable = 0;
         mark_incomplete_locked("http_rx_limit_exceeded", 1);
@@ -3913,12 +3920,8 @@ static void advance_response_locked(rec_conn_t *head) {
     pthread_mutex_lock(&s_heap_mu);
 #endif
     next->rx = head->rx;
-    next->rx_cap = head->rx_cap;
-    next->rx_len = head->rx_len;
     next->overlapping_tail = head->overlapping_tail;
     next->tx = head->tx;
-    next->tx_cap = head->tx_cap;
-    next->tx_len = head->tx_len;
     *head = *next;
     *next = (rec_conn_t){0};
 #ifdef SLIME_RECORD_HEAP
@@ -3929,9 +3932,9 @@ static void advance_response_locked(rec_conn_t *head) {
 
 static void consume_responses_locked(rec_conn_t *head, uint64_t ns) {
     size_t pos = 0;
-    while (pos < head->tx_len) {
-        const uint8_t *tx = head->tx + pos;
-        size_t left = head->tx_len - pos;
+    while (pos < head->tx.len) {
+        const uint8_t *tx = head->tx.data + pos;
+        size_t left = head->tx.len - pos;
         const uint8_t *hend = find_hdr_end(tx, left);
         if (!hend) break;
         size_t hlen = (size_t)(hend - tx);
@@ -3942,15 +3945,15 @@ static void consume_responses_locked(rec_conn_t *head, uint64_t ns) {
             break;
         }
         pos += hlen + clen;
-        if (!head->next && pos < head->tx_len) exact = 0;
+        if (!head->next && pos < head->tx.len) exact = 0;
         if (head->pipelined && (hlen < 9 || memcmp(tx, "HTTP/1.1 ", 9))) exact = 0;
         record_response_locked(head, tx, hlen, clen, exact, ns);
-        if (head->ws_upgraded && pos < head->tx_len) { ws_scan_frames_locked(head, head->tx + pos, head->tx_len - pos, 1, ns); pos = head->tx_len; }
+        if (head->ws_upgraded && pos < head->tx.len) { ws_scan_frames_locked(head, head->tx.data + pos, head->tx.len - pos, 1, ns); pos = head->tx.len; }
         if (!head->reusable || !head->next) break;
         advance_response_locked(head);
     }
-    head->tx_len -= pos;
-    if (pos && head->tx_len) memmove(head->tx, head->tx + pos, head->tx_len);
+    head->tx.len -= pos;
+    if (pos && head->tx.len) memmove(head->tx.data, head->tx.data + pos, head->tx.len);
 }
 
 static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_t ns) {
@@ -3966,8 +3969,8 @@ static void enc_net_write(uint64_t handle, const uint8_t *buf, size_t n, uint64_
         record_response_locked(c, buf, hlen, n - hlen, 1, ns);
         return;
     }
-    conn_append_buf_locked(&c->tx, &c->tx_len, &c->tx_cap, &c->tx_overflow, buf, n);
-    if (c->tx_overflow) {
+    conn_append_buf_locked(&c->tx, buf, n);
+    if (c->tx.overflow) {
         c->resp_emitted = 1;
         c->reusable = 0;
         end_request_locked(c);
@@ -3989,6 +3992,7 @@ static void enc_net_close(uint64_t handle, uint64_t ns) {
     if (!s_rec_enabled) return;
     rec_conn_t *c = find_or_alloc_conn_locked(handle, 0);
     const char *rid = c ? c->req_id : "";
+    if (c && (c->ws[0].have || c->ws[1].have)) http_gap_locked("truncated_ws_frame");
     if (c && (c->overlapping_tail || (c->pipelined && c->active)))
         http_gap_locked("incomplete_http_pipeline");
     if (c && c->req_emitted && !c->resp_emitted)
@@ -4004,8 +4008,8 @@ static void enc_net_close(uint64_t handle, uint64_t ns) {
             end_request_locked(next);
             *next = (rec_conn_t){0};
         }
-        free(c->rx);
-        free(c->tx);
+        free(c->rx.data);
+        free(c->tx.data);
         memset(c, 0, sizeof(*c));
     }
 }

@@ -26,7 +26,22 @@ int main(int argc, char **argv) {
     memcpy(batch + prefix, frame, sizeof(frame));
     slime_runtime_record_net_accept(7);
     slime_runtime_record_net_read(7, req, sizeof(req)-1);
-    if (strcmp(argv[3], "whole") == 0) {
+    if (!strcmp(argv[3], "large") || !strcmp(argv[3], "eof") || !strcmp(argv[3], "invalid")) {
+        uint8_t hdr[10] = {0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 0};
+        uint8_t body[8192] = {0};
+        slime_runtime_record_net_write(7, reply, prefix);
+        if (!strcmp(argv[3], "invalid")) hdr[2] = 128;
+        for (size_t i = 0; i < sizeof(hdr); ++i) slime_runtime_record_net_read(7, hdr+i, 1);
+        if (!strcmp(argv[3], "invalid")) {
+            slime_runtime_record_net_read(7, r, sizeof(r));
+        } else if (!strcmp(argv[3], "eof")) {
+            slime_runtime_record_net_read(7, body, 2);
+            slime_runtime_record_net_read(7, NULL, 0);
+        } else {
+            slime_runtime_record_net_read(7, body, 4);
+            for (int i = 0; i < 8; ++i) slime_runtime_record_net_read(7, body, sizeof(body));
+        }
+    } else if (strcmp(argv[3], "whole") == 0) {
         slime_runtime_record_net_write(7, batch, prefix + sizeof(frame));
         slime_runtime_record_net_read(7, r, sizeof(r));
     } else {
