@@ -11,7 +11,12 @@ impl BloodCtx<'_> {
     ) -> String {
         let index = safe_ident(name);
         let mut base = "_blood_sequence".to_owned();
-        while base == index || self.lookup_type(&base).is_some() {
+        while ["", "_start", "_end"].iter().any(|suffix| {
+            let candidate = format!("{base}{suffix}");
+            candidate == index
+                || self.lookup_type(&candidate).is_some()
+                || self.own.contains(&candidate)
+        }) {
             base.push('_');
         }
         let inner = self.infer_for_var_type(input);

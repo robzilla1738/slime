@@ -3660,7 +3660,10 @@ test "an outer name survives range construction" {
     let dir = source_tree(
         "derived_bounds",
         &[
-            ("package.blood", "Package { name: \"derived_bounds\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"derived_bounds\", caps: [] }\n",
+            ),
             ("derived_bounds.blood", source),
         ],
     );
