@@ -5,6 +5,7 @@ mod emit;
 pub mod emit_expr;
 mod emit_item;
 mod glob_cycles;
+mod layout;
 pub mod index;
 pub mod json;
 pub mod keywords;
@@ -338,6 +339,7 @@ fn translate_source_with_context(
         0
     };
 
+    if source.contains("size_of") || macros_expanded > 0 { layout::fold(&mut file.items); }
     emit_parsed_file(
         source,
         source_path,
@@ -589,6 +591,7 @@ fn translate_crate_with_active(
                 } else {
                     0
                 };
+                if src.contains("size_of") || expanded > 0 { layout::fold(&mut pf.items); }
                 let mod_dot = module_dot_path_for_rel(&rel);
                 let mod_leaf = mod_dot
                     .rsplit('.')
