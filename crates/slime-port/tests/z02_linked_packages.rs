@@ -4265,3 +4265,31 @@ test "dependent constants see the computed local" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_concat_bytes() {
+    let source = r#"namespace concat_bytes
+pub fn joined(prefix:str, suffix:str) -> Vec<u8> {
+    std.bytes.of_str(prefix.concat(suffix).concat("!"))
+}
+test "a retained byte vector owns its UTF-8 content and a view uses a byte range" {
+    let v=joined("π","漢")
+    assert v.len()==6u64
+    assert v.view_range(2u64,5u64)[2u64]==0xa2u8
+    v.push(0u8)
+    assert v[6u64]==0u8
+    assert std.bytes.of_str("").len()==0u64
+}
+"#;
+    let dir = source_tree(
+        "concat_bytes",
+        &[
+            ("package.blood", "Package { name: \"concat_bytes\", caps: [] }\n"),
+            ("concat_bytes.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
