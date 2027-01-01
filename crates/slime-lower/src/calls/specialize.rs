@@ -773,7 +773,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
-        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32

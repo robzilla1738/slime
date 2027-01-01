@@ -199,6 +199,7 @@ fn is_coro_safe_intrinsic(intr: &MirIntrinsic) -> bool {
             | MirIntrinsic::SharedDrop { .. }
             | MirIntrinsic::HeapAllocs
             | MirIntrinsic::VmSteps
+            | MirIntrinsic::BufferCopies
             | MirIntrinsic::HeapBytes
             | MirIntrinsic::SharedRefCount { .. }
             | MirIntrinsic::WeakDowngrade { .. }

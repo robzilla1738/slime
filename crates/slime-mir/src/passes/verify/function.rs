@@ -455,7 +455,7 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
     }
     if let Some(intr) = &func.intrinsic {
         match intr {
-            crate::ir::MirIntrinsic::VmSteps | crate::ir::MirIntrinsic::HeapAllocs | crate::ir::MirIntrinsic::HeapBytes => {
+            crate::ir::MirIntrinsic::VmSteps | crate::ir::MirIntrinsic::HeapAllocs | crate::ir::MirIntrinsic::HeapBytes | crate::ir::MirIntrinsic::BufferCopies => {
                 if func.param_count != 0 || func.ret_ty != Type::U64 {
                     diags.push(err(
                         "E_BAD_INTRINSIC",

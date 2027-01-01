@@ -425,6 +425,8 @@ pub struct Vm<'m> {
     pub alloc_count: u64,
     /// Sum of successful allocation requests in the current VM execution.
     pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub(crate) max_memory_bytes: u64,
@@ -486,6 +488,7 @@ impl<'m> Vm<'m> {
             steps: 0,
             alloc_count: 0,
             alloc_bytes: 0,
+            buffer_copies: 0,
             free_count: 0,
             drop_count: 0,
             max_memory_bytes: u64::MAX,
@@ -632,6 +635,7 @@ impl<'m> Vm<'m> {
         let (dst, next, span) = site;
         match intr {
             MirIntrinsic::VmSteps => Ok(Ok(Value::U64(self.steps))),
+            MirIntrinsic::BufferCopies => Ok(Ok(Value::U64(self.buffer_copies))),
             MirIntrinsic::HeapBytes => Ok(Ok(Value::U64(self.alloc_bytes))),
             MirIntrinsic::HeapAllocs => Ok(Ok(Value::U64(self.alloc_count))),
             intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),

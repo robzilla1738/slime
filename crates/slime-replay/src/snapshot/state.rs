@@ -19,6 +19,8 @@ pub struct RuntimeCounters {
     pub virtual_now_ns: u64,
     pub alloc_count: u64,
     pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub max_memory_bytes: u64,

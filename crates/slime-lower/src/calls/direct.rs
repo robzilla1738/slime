@@ -315,6 +315,13 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(tmp));
                 }
+                BuiltinSym::FnBufferCopies => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__buffer_copies".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::BufferCopies, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
+                }
                 BuiltinSym::FnVmSteps => {
                     let fid = self.get_or_add_conc_stub(
                         "__vm_steps".into(), Vec::new(), Type::U64,

@@ -275,6 +275,10 @@ pub fn encode_snapshot_bin(snap: &ProgramSnapshot) -> Result<Vec<u8>, SnapshotEr
         body.extend_from_slice(b"HBY1");
         body.extend_from_slice(&c.alloc_bytes.to_le_bytes());
     }
+    if c.buffer_copies != 0 {
+        body.extend_from_slice(b"BCP1");
+        body.extend_from_slice(&c.buffer_copies.to_le_bytes());
+    }
 
     let total = 8usize
         .checked_add(body.len())
@@ -352,6 +356,7 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
         virtual_now_ns: cur.u64()?,
         alloc_count: cur.u64()?,
         alloc_bytes: 0,
+        buffer_copies: 0,
         free_count: cur.u64()?,
         drop_count: cur.u64()?,
         max_memory_bytes: cur.u64()?,
@@ -633,6 +638,13 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
         counters.alloc_bytes = cur.u64()?;
         if counters.alloc_bytes == 0 {
             return Err(SnapshotError::InvalidData("redundant allocation counter".into()));
+        }
+    }
+    if cur.data[cur.pos..].starts_with(b"BCP1") {
+        cur.pos += 4;
+        counters.buffer_copies = cur.u64()?;
+        if counters.buffer_copies == 0 {
+            return Err(SnapshotError::InvalidData("redundant copy counter".into()));
         }
     }
     if cur.pos != cur.data.len() {

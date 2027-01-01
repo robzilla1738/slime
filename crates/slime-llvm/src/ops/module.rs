@@ -516,6 +516,10 @@ pub(crate) fn emit_module_inner(
     if observers.events {
         out.push_str("@__slime_heap_events = internal global i64 0, align 8\n");
     }
+    if m.functions.iter().any(|f| f.intrinsic == Some(slime_mir::MirIntrinsic::BufferCopies)) {
+        let storage = if options.target == Target::Native { "thread_local " } else { "" };
+        let _ = writeln!(out, "@__slime_buffer_copies = internal {storage}global i64 0, align 8");
+    }
     if observers.bytes {
         let storage = if options.target == Target::Native { "thread_local " } else { "" };
         let _ = writeln!(out, "@__slime_heap_bytes = internal {storage}global i64 0, align 8");

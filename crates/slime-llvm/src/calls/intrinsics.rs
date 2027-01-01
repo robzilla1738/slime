@@ -236,6 +236,9 @@ pub(crate) fn emit_intrinsic_function(
             }
         }
         MirIntrinsic::VmSteps => out.push_str("  ret i64 0\n"),
+        MirIntrinsic::BufferCopies => {
+            out.push_str("  %copies = load i64, ptr @__slime_buffer_copies, align 8\n  ret i64 %copies\n");
+        }
         MirIntrinsic::HeapBytes => {
             out.push_str("  %bytes = load i64, ptr @__slime_heap_bytes, align 8\n  ret i64 %bytes\n");
         }

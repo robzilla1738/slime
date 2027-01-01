@@ -417,6 +417,19 @@ impl<'a> FnEmitter<'a> {
                     "  {} = call {} @__slime_tbl{}_new(i32 {}, i32 {})",
                     t, llvm_type(self.m, &Type::Table(td.elem_type)), td.elem_type.0, tid_arg, cap
                 );
+                if self.m.is_buffer_copy(*table_id)
+                    && self.m.functions.iter().any(|f| f.intrinsic == Some(slime_mir::MirIntrinsic::BufferCopies))
+                {
+                    let old = self.next_tmp();
+                    let nonempty = self.next_tmp();
+                    let step = self.next_tmp();
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.out, "  {old} = load i64, ptr @__slime_buffer_copies, align 8");
+                    let _ = writeln!(self.out, "  {nonempty} = icmp ne i32 {cap}, 0");
+                    let _ = writeln!(self.out, "  {step} = zext i1 {nonempty} to i64");
+                    let _ = writeln!(self.out, "  {next} = call i64 @llvm.uadd.sat.i64(i64 {old}, i64 {step})");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr @__slime_buffer_copies, align 8");
+                }
                 Ok(t)
             }
             Rvalue::SliceOffset { base, sub } => {
