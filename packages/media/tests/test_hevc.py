@@ -49,6 +49,12 @@ def exercise(cli, root):
         encode(path, source, qp, opts, frames)
         compare(cli, path)
     data = path.read_bytes()
+    for size in (16, 32):
+        groups = root / f"group{size}.hevc"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=180x118:rate=9", "-pix_fmt", "yuv420p",
+               "-c:v", "libx265", "-x265-params", "log-level=error:pools=none:frame-threads=1:wpp=0:"
+               f"keyint=1:ctu=64:qg-size={size}", "-crf", "24", "-frames:v", "5", groups)
+        compare(cli, groups)
     bad = root / "invalid.hevc"
     target = root / "prior.raw"
     target.write_bytes(b"prior")
