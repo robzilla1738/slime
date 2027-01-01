@@ -87,6 +87,7 @@ impl<'a> MirLowerCtx<'a> {
             t10: t10::T10State::default(),
             t12: conc::T12State::default(),
             math_stubs: HashMap::new(),
+            comparison_helpers: HashMap::new(),
             grad_stubs: HashMap::new(),
             pending_grads: Vec::new(),
             extern_call_stubs: HashMap::new(),
