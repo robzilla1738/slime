@@ -1,0 +1,48 @@
+//! Expand MIDI channel messages that use running status.
+
+@copy
+pub enum MidiStatusError { InvalidData, Capacity }
+
+@no_alloc
+pub fn expand(src: [u8], mut dst: [u8]) -> Result<usize, MidiStatusError> {
+    let mut written = 0usize
+    for pass in 0usize..2usize {
+        let mut status = 0u8
+        let mut at = 0usize
+        written = 0usize
+        while at < src.len() {
+            if src[at] >= 128u8 {
+                status = src[at]
+                at += 1usize
+            }
+            if status == 0u8 || status >= 240u8 { return Err(.InvalidData) }
+            let n = if status >= 192u8 && status < 224u8 { 1usize } else { 2usize }
+            if n > src.len() - at { return Err(.InvalidData) }
+            for i in 0usize..n {
+                if src[at + i] >= 128u8 { return Err(.InvalidData) }
+            }
+            if n + 1usize > dst.len() - written { return Err(.Capacity) }
+            if pass == 1usize {
+                dst[written] = status
+                for i in 0usize..n { dst[written + 1usize + i] = src[at + i] }
+            }
+            written += n + 1usize
+            at += n
+        }
+    }
+    Ok(written)
+}
+
+test "example" {
+    let mut bytes = [0u8; 4]
+    assert expand([195u8,7u8,8u8], mut bytes)? == 4usize
+    assert bytes[2usize] == 195u8 && bytes[3usize] == 8u8
+}
+
+test "boundaries" {
+    let mut dst = [88u8; 4]
+    assert expand([1u8,2u8], mut dst).is_err()
+    assert expand([144u8,1u8,2u8,3u8], mut dst).is_err()
+    assert expand([144u8,1u8,2u8,3u8,4u8], mut dst).is_err()
+    assert expand([195u8,8u8,255u8], mut dst).is_err() && dst[0usize] == 88u8
+}

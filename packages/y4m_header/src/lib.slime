@@ -1,0 +1,63 @@
+//! Read dimensions and exact frame rate from a YUV4MPEG2 stream header.
+
+@copy
+pub enum Y4mHeaderError { InvalidData, Overflow }
+
+@no_alloc
+fn positive(data: [u8], start: usize, end: usize) -> Result<u32, Y4mHeaderError> {
+    let mut result = 0u32
+    for i in start..end {
+        if data[i] < 48u8 || data[i] > 57u8 { return Err(.InvalidData) }
+        let digit = (data[i] - 48u8).to_u32()
+        if result > (4294967295u32 - digit) / 10u32 { return Err(.Overflow) }
+        result = result * 10u32 + digit
+    }
+    if result == 0u32 { return Err(.InvalidData) }
+    Ok(result)
+}
+
+@no_alloc
+pub fn parse(line: str) -> Result<(u32,u32,u32,u32), Y4mHeaderError> {
+    if !line.starts_with("YUV4MPEG2 ") { return Err(.InvalidData) }
+    let data = line.as_bytes()
+    let mut pos = 10usize
+    let mut w = 0u32
+    let mut h = 0u32
+    let mut num = 0u32
+    let mut den = 0u32
+    while pos < data.len() {
+        let tag = data[pos]
+        if tag < 33u8 || tag > 126u8 { return Err(.InvalidData) }
+        pos += 1usize
+        let start = pos
+        while pos < data.len() && data[pos] != 32u8 {
+            if data[pos] < 33u8 || data[pos] > 126u8 { return Err(.InvalidData) }
+            pos += 1usize
+        }
+        if tag == 87u8 && w == 0u32 { w = positive(data,start,pos)? }
+        else if tag == 72u8 && h == 0u32 { h = positive(data,start,pos)? }
+        else if tag == 70u8 && num == 0u32 {
+            let mut split = start
+            while split < pos && data[split] != 58u8 { split += 1usize }
+            if split == pos { return Err(.InvalidData) }
+            num = positive(data,start,split)?
+            den = positive(data,split + 1usize,pos)?
+        } else if tag == 87u8 || tag == 72u8 || tag == 70u8 { return Err(.InvalidData) }
+        while pos < data.len() && data[pos] == 32u8 { pos += 1usize }
+    }
+    if w == 0u32 || h == 0u32 || den == 0u32 { return Err(.InvalidData) }
+    Ok((w,h,num,den))
+}
+
+test "example" {
+    let (w,h,n,d) = parse("YUV4MPEG2 W1920 H1080 F30000:1001 Ip C420jpeg")?
+    assert w == 1920u32 && h == 1080u32 && n == 30000u32 && d == 1001u32
+}
+
+test "boundaries" {
+    assert parse("YUV4MPEG2 W1 W2 H8 F24:1").is_err()
+    assert parse("YUV4MPEG2 W1 H8 F24:0").is_err()
+    assert parse("YUV4MPEG2 W1 H4294967296 F24:1").is_err()
+    assert parse("YUV4MPEG2 W1 H1 F1:1:1").is_err()
+    assert parse("YUV4MPEG2 W1 H1 F1:1 Xbadé").is_err()
+}

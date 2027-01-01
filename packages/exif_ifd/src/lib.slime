@@ -1,0 +1,67 @@
+//! Locate one tag in the first directory of a classic TIFF or Exif payload.
+
+@copy
+pub enum ExifIfdError { InvalidData, NotFound }
+
+@no_alloc
+fn read(src: [u8], at: usize, n: usize, little: bool) -> u32 {
+    let mut value = 0u32
+    for i in 0usize..n {
+        let pos = if little { at + n - 1usize - i } else { at + i }
+        value = (value << 8u32) | src[pos].to_u32()
+    }
+    value
+}
+
+@no_alloc
+pub fn locate(src: [u8], tag: u16) -> Result<(usize,usize), ExifIfdError> {
+    if src.len() < 8usize || src[0usize] != src[1usize] { return Err(.InvalidData) }
+    let little = src[0usize] == 73u8
+    if (!little && src[0usize] != 77u8) || read(src,2usize,2usize,little) != 42u32 {
+        return Err(.InvalidData)
+    }
+    let dir = read(src,4usize,4usize,little).to_usize()
+    if dir < 8usize || dir > src.len() - 6usize { return Err(.InvalidData) }
+    let count = read(src,dir,2usize,little).to_usize()
+    if count > (src.len() - dir - 6usize) / 12usize { return Err(.InvalidData) }
+    let widths = [1usize,1usize,2usize,4usize,8usize,1usize,1usize,2usize,4usize,8usize,4usize,8usize]
+    let mut start = 0usize
+    let mut length = 0usize
+    for i in 0usize..count {
+        let at = dir + 2usize + i * 12usize
+        let kind = read(src,at + 2usize,2usize,little).to_usize()
+        if kind == 0usize || kind > widths.len() { return Err(.InvalidData) }
+        let n = read(src,at + 4usize,4usize,little).to_usize()
+        let width = widths[kind - 1usize]
+        if n == 0usize || n > src.len() / width { return Err(.InvalidData) }
+        let size = n * width
+        let storage = at + 8usize
+        let value = if size <= 4usize { storage } else { read(src,storage,4usize,little).to_usize() }
+        if value > src.len() - size { return Err(.InvalidData) }
+        if read(src,at,2usize,little) == tag.to_u32() {
+            if length > 0usize { return Err(.InvalidData) }
+            start = value
+            length = size
+        }
+    }
+    if length == 0usize { return Err(.NotFound) }
+    Ok((start,length))
+}
+
+test "example" {
+    let src = [73u8,73u8,42u8,0u8,8u8,0u8,0u8,0u8,1u8,0u8,
+               18u8,1u8,3u8,0u8,1u8,0u8,0u8,0u8,6u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]
+    let (at,size) = locate(src,274u16)?
+    assert size == 2usize && src[at] == 6u8
+}
+
+test "boundaries" {
+    let mut src = [73u8,73u8,42u8,0u8,8u8,0u8,0u8,0u8,1u8,0u8,
+                   18u8,1u8,1u8,0u8,5u8,0u8,0u8,0u8,26u8,0u8,0u8,0u8,
+                   0u8,0u8,0u8,0u8,1u8,2u8,3u8,4u8,5u8]
+    let (at,n) = locate(src,274u16)?
+    assert at == 26usize && n == 5usize
+    assert locate(src,99u16).is_err()
+    src[18usize] = 27u8
+    assert locate(src,274u16).is_err()
+}

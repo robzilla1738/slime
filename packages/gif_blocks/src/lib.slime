@@ -1,0 +1,61 @@
+//! Join or split a complete GIF data sub-block sequence.
+
+@copy
+pub enum GifBlocksError { InvalidData, Capacity }
+
+@no_alloc
+pub fn join(src: [u8], mut dst: [u8]) -> Result<usize, GifBlocksError> {
+    let mut at = 0usize
+    let mut total = 0usize
+    while at < src.len() && src[at] != 0u8 {
+        let n = src[at].to_usize()
+        at += 1usize
+        if n > src.len() - at { return Err(.InvalidData) }
+        at += n
+        total += n
+    }
+    if src.len() - at != 1usize { return Err(.InvalidData) }
+    if dst.len() < total { return Err(.Capacity) }
+    at = 0usize
+    let mut out = 0usize
+    while src[at] != 0u8 {
+        let n = src[at].to_usize()
+        for i in 0usize..n { dst[out + i] = src[at + 1usize + i] }
+        at += 1usize + n
+        out += n
+    }
+    Ok(total)
+}
+
+@no_alloc
+pub fn split(src: [u8], mut dst: [u8]) -> Result<usize, GifBlocksError> {
+    let mut blocks = src.len() / 255usize
+    if src.len() % 255usize != 0usize { blocks += 1usize }
+    if dst.len() < src.len() || dst.len() - src.len() <= blocks { return Err(.Capacity) }
+    let mut at = 0usize
+    let mut out = 0usize
+    while at < src.len() {
+        let n = if src.len() - at < 255usize { src.len() - at } else { 255usize }
+        dst[out] = n.to_u8()
+        for i in 0usize..n { dst[out + 1usize + i] = src[at + i] }
+        out += n + 1usize
+        at += n
+    }
+    dst[out] = 0u8
+    Ok(out + 1usize)
+}
+
+test "example" {
+    let mut bytes = [0u8; 3]
+    assert join([1u8,7u8,2u8,8u8,9u8,0u8],mut bytes)? == 3usize
+    let mut blocks = [0u8; 5]
+    assert split(bytes,mut blocks)? == 5usize && blocks[0usize] == 3u8
+}
+
+test "boundaries" {
+    let mut dst = [11u8; 259]
+    assert join([1u8,2u8],mut dst).is_err()
+    assert join([0u8,0u8],mut dst).is_err() && dst[0usize] == 11u8
+    assert split([42u8;256],mut dst)? == 259usize
+    assert dst[0usize] == 255u8 && dst[256usize] == 1u8 && dst[258usize] == 0u8
+}

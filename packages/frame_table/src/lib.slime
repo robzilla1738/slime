@@ -1,0 +1,42 @@
+//! Locate sorted playback queries in a variable-duration frame sequence.
+
+@copy
+pub enum FrameTableError { InvalidData, Capacity, Overflow }
+
+@no_alloc
+pub fn lookup(durations: [u32], ticks: [u64], mut dst: [usize]) -> Result<usize, FrameTableError> {
+    if dst.len() < ticks.len() { return Err(.Capacity) }
+    let mut total = 0u64
+    for i in 0usize..durations.len() {
+        let duration = durations[i].to_u64()
+        if duration == 0u64 { return Err(.InvalidData) }
+        if duration > 18446744073709551615u64 - total { return Err(.Overflow) }
+        total += duration
+    }
+    for i in 0usize..ticks.len() {
+        if i > 0usize && ticks[i] < ticks[i - 1usize] { return Err(.InvalidData) }
+    }
+    let mut frame = 0usize
+    let mut start = 0u64
+    for i in 0usize..ticks.len() {
+        while frame < durations.len() && ticks[i] - start >= durations[frame].to_u64() {
+            start += durations[frame].to_u64()
+            frame += 1usize
+        }
+        dst[i] = frame
+    }
+    Ok(ticks.len())
+}
+
+test "example" {
+    let mut ids = [0usize; 3]
+    assert lookup([8u32,5u32],[7u64,8u64,13u64],mut ids)? == 3usize
+    assert ids[0usize] == 0usize && ids[1usize] == 1usize && ids[2usize] == 2usize
+}
+
+test "boundaries" {
+    let mut ids = [99usize; 2]
+    assert lookup([1u32,0u32],[0u64],mut ids).is_err()
+    assert lookup([7u32],[1u64,0u64],mut ids).is_err() && ids[0usize] == 99usize
+    assert lookup([1u32;0],[0u64,1u64],mut ids)? == 2usize && ids[1usize] == 0usize
+}
