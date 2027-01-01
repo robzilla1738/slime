@@ -107,6 +107,7 @@ class Anonymous(unittest.TestCase):
             for signature, body in [
                 ("fn(i32)->i32", "let f=|x:i32| x+n; let alias=f; alias"),
                 ("Option<fn(i32)->i32>", "Some(|x:i32| x+n)"),
+                ("fn(i32)->i32", "match n { 1 => |x:i32| n+x, _ => |x:i32| x, }"),
             ]:
                 path.write_text(f"fn make(n:i32)->{signature} {{ {body} }} pub fn main() {{}}")
                 self.reject(path, "E0409")
