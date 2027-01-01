@@ -46,8 +46,76 @@ impl Bits {
     }
 }
 
+// Feature values persist across pictures, including pictures with
+// segmentation disabled. The tree probabilities belong to one map update.
+@copy
+struct Feature {
+    q: i32,
+    level: i32,
+    reference: usize,
+    skip: bool,
+}
+
+const NO_ADJUSTMENT: i32 = 256i32
+const NO_REFERENCE: usize = 4usize
+fn plain() -> Feature {
+    Feature { q: NO_ADJUSTMENT, level: NO_ADJUSTMENT, reference: NO_REFERENCE, skip: false }
+}
+
+@copy
+struct Segments {
+    enabled: bool,
+    update: bool,
+    temporal: bool,
+    absolute: bool,
+    tree: [u8; 7],
+    prediction: [u8; 3],
+    features: [Feature; 8],
+}
+
+fn defaults() -> Segments {
+    Segments { enabled: false, update: false, temporal: false, absolute: false,
+               tree: [255u8; 7], prediction: [255u8; 3], features: [plain(); 8] }
+}
+
+impl Bits {
+    fn probability(mut self, data: [u8]) -> u8 {
+        if self.flag(data) { self.read(data, 8usize).to_u8() } else { 255u8 }
+    }
+
+    fn segments(mut self, data: [u8], previous: Segments) -> Segments {
+        let mut seg = previous
+        seg.enabled = self.flag(data)
+        seg.update = seg.enabled && self.flag(data)
+        seg.temporal = false
+        if seg.update {
+            for i in 0usize..7usize { seg.tree[i] = self.probability(data) }
+            seg.temporal = self.flag(data)
+            if seg.temporal {
+                for i in 0usize..3usize { seg.prediction[i] = self.probability(data) }
+            }
+        }
+        if seg.enabled && self.flag(data) {
+            seg.absolute = self.flag(data)
+            for i in 0usize..8usize {
+                let q = self.delta(data, 8usize, NO_ADJUSTMENT)
+                let level = self.delta(data, 6usize, NO_ADJUSTMENT)
+                let reference = if self.flag(data) { self.read(data, 2usize) } else { NO_REFERENCE }
+                seg.features[i] = Feature { q: q, level: level, reference: reference, skip: self.flag(data) }
+            }
+        }
+        seg
+    }
+}
+
+fn adjusted(base: i32, value: i32, absolute: bool) -> i32 {
+    if value == NO_ADJUSTMENT { base } else if absolute { clip(value) } else { clip(base + value) }
+}
+
 @copy
 struct Header {
+    segments: Segments,
+    independent: bool,
     shown: bool,
     key: bool,
     refresh: usize,
@@ -64,8 +132,10 @@ struct Header {
     level: i32,
     sharp: usize,
     lossless: bool,
-    dc: [i32; 2],
-    ac: [i32; 2],
+    q: i32,
+    ydc: i32,
+    udc: i32,
+    uac: i32,
     cols: usize,
     rows: usize,
     offset: usize,
@@ -77,6 +147,8 @@ const DEFAULT_DELTA: [i32; 6] = [1i32, 0i32, -1i32, -1i32, 0i32, 0i32]
 // A reference slot points at an immutable prefix of the caller's final
 // output. Multiple slots may alias one picture without copying its pixels.
 struct Stream {
+    segments: Segments,
+    map: Vec<u8>,
     width: usize,
     height: usize,
     slots: [usize; 8],
@@ -91,7 +163,7 @@ struct Stream {
 fn stream(width: usize, height: usize) -> Stream {
     let mut contexts: Vec<Model> = Vec.new()
     for i in 0usize..4usize { contexts.push(Model.defaults()) }
-    Stream { width: width, height: height, slots: [0usize; 8], deltas: DEFAULT_DELTA,
+    Stream { segments: defaults(), map: Vec.new(), width: width, height: height, slots: [0usize; 8], deltas: DEFAULT_DELTA,
              contexts: contexts, previous_key: true, previous_shown: false,
              previous: Field.new(0usize, 0usize), pixels: Vec.new() }
 }
@@ -159,7 +231,8 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     let udc = r.delta(data, 4usize, 0i32)
     let uac = r.delta(data, 4usize, 0i32)
     let lossless = q == 0i32 && ydc == 0i32 && udc == 0i32 && uac == 0i32
-    if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1826u32)) }
+    let independent = key || resilient
+    let segments = r.segments(data, if independent { defaults() } else { state.segments })
     let sb = (width + 63usize) / 64usize
     let mut col_bits = 0usize
     while (64usize << col_bits.to_u32()) < sb { col_bits += 1usize }
@@ -178,8 +251,7 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     }
     Ok(Header { shown: shown, key: key, refresh: refresh, reset: reset, context: context, save: save, parallel: parallel,
                 params: params, refs: refs, deltas: deltas, apply_delta: apply_delta, width: width, height: height, level: level, sharp: sharp, lossless: lossless,
-                dc: [DC[clip(q + ydc).to_usize()], DC[clip(q + udc).to_usize()]],
-                ac: [AC[q.to_usize()], AC[clip(q + uac).to_usize()]],
+                q: q, ydc: ydc, udc: udc, uac: uac, segments: segments, independent: independent,
                 cols: cols, rows: rows, offset: offset, end: offset + count })
 }
 
@@ -244,6 +316,9 @@ const TX_TYPE: [usize; 10] = [0usize, 1usize, 2usize, 0usize, 3usize, 1usize, 2u
 
 @copy
 struct Block {
+    dc: [i32; 2],
+    ac: [i32; 2],
+    level: i32,
     motion: Motion,
     x: usize,
     y: usize,
@@ -303,9 +378,9 @@ impl Plane {
         let plane_offset = if p == 0usize { 0usize } else { hdr.width * hdr.height + (plane - 1usize) * width * height }
         let refs = [block.motion.reference, block.motion.second]
         let passes = if block.motion.second > 0usize { 2usize } else { 1usize }
-        let mut level = hdr.level
-        if level != 0i32 && hdr.apply_delta {
-            let shift = (level / 32i32).to_u32()
+        let mut level = block.level
+        if hdr.level != 0i32 && hdr.apply_delta {
+            let shift = (hdr.level / 32i32).to_u32()
             let mut delta = hdr.deltas[block.motion.reference]
             if inter { delta += hdr.deltas[if block.motion.mode == 2usize { 4usize } else { 5usize }] }
             level = min(63usize, clip(level + (delta << shift)).to_usize()).to_i32()
@@ -337,7 +412,7 @@ impl Plane {
                     if r.coefficients(data, model, p != 0usize, inter, tx, kind, (top + left).to_usize(), mut values) {
                         has_coefficients = true
                         nonzero = 1u8
-                        inverse(mut values, tx, kind, hdr.lossless, hdr.dc[p], hdr.ac[p])?
+                        inverse(mut values, tx, kind, hdr.lossless, block.dc[p], block.ac[p])?
                     }
                     if r.invalid { return Err(media_err(.Truncated, 0usize, 1830u32)) }
                 }
@@ -389,15 +464,17 @@ impl Plane {
 
 @copy
 struct Neighbor {
+    predicted: usize,
     size: usize,
     mode: usize,
     skip: bool,
     tx: usize,
 }
 
-fn empty() -> Neighbor { Neighbor { size: 16usize, mode: 0usize, skip: false, tx: 0usize } }
+fn empty() -> Neighbor { Neighbor { predicted: 0usize, size: 16usize, mode: 0usize, skip: false, tx: 0usize } }
 
 struct Picture {
+    map: Vec<u8>,
     field: Field,
     tile_end: usize,
     hdr: Header,
@@ -410,6 +487,36 @@ struct Picture {
 }
 
 impl Picture {
+    // §6.4.12. A temporal prediction is the minimum ID over all the 8x8
+    // cells covered in the previous map. Keep it intact while decoding.
+    fn segment(mut self, data: [u8], mut r: Range, previous: [u8], reg: Region, ctx: usize) -> (Feature, usize) {
+        let seg = self.hdr.segments
+        if !seg.enabled { return (plain(), 0usize) }
+        let predicted = !self.hdr.key && seg.update && seg.temporal && r.read(data, seg.prediction[ctx])
+        let stride = self.y.width / 2usize
+        let right = min(stride, reg.x + reg.w)
+        let bottom = min(self.y.height / 2usize, reg.y + reg.h)
+        let mut id = 0usize
+        if seg.update && !predicted {
+            for depth in 0usize..3usize {
+                let node = (1usize << depth.to_u32()) - 1usize + id
+                id = 2usize * id + (if r.read(data, seg.tree[node]) { 1usize } else { 0usize })
+            }
+        } else if previous.len() > 0usize {
+            id = 7usize
+            for row in reg.y..bottom {
+                for col in reg.x..right { id = min(id, previous[row * stride + col].to_usize()) }
+            }
+        }
+        if seg.update {
+            for row in reg.y..bottom {
+                for col in reg.x..right { self.map[row * stride + col] = id.to_u8() }
+            }
+        }
+        (seg.features[id], if predicted { 1usize } else { 0usize })
+    }
+
+
     fn block(mut self, state: Stream, data: [u8], mut r: Range, x: usize, y: usize, bw: usize, bh: usize, start: usize) -> Result<(), MediaError> {
         if x >= self.y.width || y >= self.y.height { return Ok(()) }
         if r.invalid { return Err(media_err(.Truncated, 0usize, 1831u32)) }
@@ -418,7 +525,6 @@ impl Picture {
         let mut ctx = 0usize
         if top.skip { ctx += 1usize }
         if left.skip { ctx += 1usize }
-        let mut skip = r.skip(data, self.model, ctx)
         let mut maximum = 0usize
         while maximum < 3usize && (2usize << maximum.to_u32()) <= min(bw, bh) { maximum += 1usize }
         let mut a = if y == 0usize || top.skip { maximum } else { top.tx }
@@ -431,13 +537,18 @@ impl Picture {
                     else if bw < bh { maximum * 3usize + 1usize } else { maximum * 3usize + 2usize }
         let reg = Region { x: x / 2usize, y: y / 2usize, w: w / 2usize, h: h / 2usize,
                            start: start / 2usize, end: self.tile_end, shape: if bw == 16usize && bh == 16usize { 12usize } else { shape } }
-        let inter = !self.hdr.key && self.field.inter(data, mut r, self.model, reg)
+        let (feature, predicted) = self.segment(data, mut r, state.map.as_slice(), reg, top.predicted + left.predicted)
+        let mut skip = feature.skip || r.skip(data, self.model, ctx)
+        let inter = !self.hdr.key && (if feature.reference == NO_REFERENCE {
+            self.field.inter(data, mut r, self.model, reg)
+        } else { feature.reference != 0usize })
         let tx = if inter && skip { min(self.model.mode, maximum) } else { r.tx_size(data, self.model, maximum, a + b > maximum) }
         let mut modes = [0usize; 4]
         let mut motion = intra()
         let mut uv = 0usize
         if inter {
-            motion = self.field.read(data, mut r, self.model, reg, state.previous.cells.as_slice(), self.hdr.params)?
+            motion = self.field.read(data, mut r, self.model, reg, state.previous.cells.as_slice(),
+                                     self.hdr.params, feature.reference, feature.skip)?
         } else {
             for j in 0usize..(h / bh) {
                 for i in 0usize..(w / bw) {
@@ -455,7 +566,14 @@ impl Picture {
             uv = r.chroma(data, self.model, self.hdr.key, modes[3usize])
         }
         self.field.store(reg, motion)
-        let block = Block { motion: motion, x: x, y: y, w: w, h: h, tx: tx, skip: skip, modes: modes, uv: uv, tile_x: start }
+        let q = adjusted(self.hdr.q, feature.q, self.hdr.segments.absolute)
+        let level = adjusted(self.hdr.level, feature.level, self.hdr.segments.absolute)
+        let block = Block {
+            dc: [DC[clip(q + self.hdr.ydc).to_usize()], DC[clip(q + self.hdr.udc).to_usize()]],
+            ac: [AC[q.to_usize()], AC[clip(q + self.hdr.uac).to_usize()]],
+            level: min(63usize, level.to_usize()).to_i32(),
+            motion: motion, x: x, y: y, w: w, h: h, tx: tx, skip: skip, modes: modes, uv: uv, tile_x: start,
+        }
         let has_y = self.y.decode(data, mut r, self.model, self.hdr, block, 0usize, state.pixels.as_slice())?
         let has_u = self.u.decode(data, mut r, self.model, self.hdr, block, 1usize, state.pixels.as_slice())?
         let has_v = self.v.decode(data, mut r, self.model, self.hdr, block, 2usize, state.pixels.as_slice())?
@@ -468,10 +586,10 @@ impl Picture {
             self.v.mark_skip(block, 2usize)
         }
         for i in x..min(x + w, self.y.width) {
-            self.top[i] = Neighbor { size: bw, mode: modes[2usize + i % 2usize], skip: skip, tx: tx }
+            self.top[i] = Neighbor { predicted: predicted, size: bw, mode: modes[2usize + i % 2usize], skip: skip, tx: tx }
         }
         for j in y..min(y + h, self.y.height) {
-            self.left[j] = Neighbor { size: bh, mode: modes[1usize + 2usize * (j % 2usize)], skip: skip, tx: tx }
+            self.left[j] = Neighbor { predicted: predicted, size: bh, mode: modes[1usize + 2usize * (j % 2usize)], skip: skip, tx: tx }
         }
         Ok(())
     }
@@ -534,7 +652,9 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
     let mut left: Vec<Neighbor> = Vec.new()
     for i in 0usize..(2usize * w) { top.push(empty()) }
     for i in 0usize..(2usize * h) { left.push(empty()) }
-    let mut pic = Picture { field: Field.new(w, h), tile_end: w, hdr: hdr, model: model, top: top, left: left,
+    if hdr.independent { state.map = Vec.new() }
+    let map = if hdr.segments.update { alloc_zeroed_bytes(w * h) } else { Vec.new() }
+    let mut pic = Picture { map: map, field: Field.new(w, h), tile_end: w, hdr: hdr, model: model, top: top, left: left,
                             y: Plane.new(2usize * w, 2usize * h), u: Plane.new(w, h), v: Plane.new(w, h) }
     let mut pos = hdr.end
     for j in 0usize..hdr.rows {
@@ -554,6 +674,8 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
         if hdr.parallel { state.contexts[hdr.context] = pic.model.snapshot() }
         else { state.contexts[hdr.context].adapt(r, pic.model, hdr.key, state.previous_key) }
     }
+    state.segments = hdr.segments
+    if hdr.segments.update { state.map = pic.map }
     state.previous_key = hdr.key
     state.previous_shown = hdr.shown
     if hdr.level > 0i32 {

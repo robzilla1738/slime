@@ -205,12 +205,13 @@ impl Field {
     }
 
     pub fn read(self, data: [u8], mut r: Range, model: Model, reg: Region,
-                prev: [Motion], params: Parameters) -> Result<Motion, MediaError> {
+                prev: [Motion], params: Parameters, forced: usize, skip: bool) -> Result<Motion, MediaError> {
         let pos = reg.y * self.width + reg.x
         let a = if reg.y > 0usize { self.cells[pos - self.width] } else { intra() }
         let b = if reg.x > reg.start { self.cells[pos - 1usize] } else { intra() }
         let available = bit(reg.x > reg.start) + bit(reg.y > 0usize)
-        let refs = references(data, mut r, model, params.signs, a, b, available)
+        let refs = if forced < 4usize { [forced, 0usize] }
+                   else { references(data, mut r, model, params.signs, a, b, available) }
         let list = self.search(reg, prev, params, refs[0usize], 4usize)
         let mut nearest = [zero(); 2]
         let mut near = [zero(); 2]
@@ -222,7 +223,8 @@ impl Field {
             near[1usize] = precision(other.second, params.hp)
         }
         let small = reg.shape < 3usize
-        let mut mode = if small { 0usize } else { read_mode(data, mut r, model, list.context) }
+        if skip && small { return Err(media_err(.InvalidData, pos, 1858u32)) }
+        let mut mode = if skip { 2usize } else if small { 0usize } else { read_mode(data, mut r, model, list.context) }
         let filter = if params.filter < 4usize { params.filter } else {
             let ctx = if a.filter == b.filter || b.filter == 3usize { a.filter }
                       else if a.filter == 3usize { b.filter } else { 3usize }
