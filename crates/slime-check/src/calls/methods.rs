@@ -778,24 +778,10 @@ impl Checker<'_> {
                             self.record_call_edge(mid, call_span);
                             self.require_callee_caps(mid, &sig.needs, call_span);
                             let tp_ty = Ty::TypeParam(tp_idx, tp_name);
-                            let sig = subst_trait_self_sig(&sig, trait_id, &tp_ty);
-                            let g_vars: Vec<Ty> = (0..sig.num_generics)
-                                .map(|i| {
-                                    type_args
-                                        .get(i)
-                                        .map(|t| self.lower_hir_type(t))
-                                        .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
-                                })
-                                .collect();
-                            self.check_call_against_sig(m, &sig, &g_vars, args, false, None, call_span);
-                            self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
-                            self.call_trait_ids.insert(call_id, trait_id);
-                            if !g_vars.is_empty() {
-                                self.generic_call(call_id, mid, call_span, g_vars.clone());
-                            }
-                            let ret = subst_ty(&sig.ret, &g_vars);
-                            self.reject_t10_in_restricted_fn(&ret, call_span);
-                            return ret;
+                            return self.finish_bound_call(
+                                call_id, None, &tp_ty, trait_id, mid, m, type_args, args,
+                                call_span, &sig,
+                            );
                         }
                     }
                     return Ty::Error;

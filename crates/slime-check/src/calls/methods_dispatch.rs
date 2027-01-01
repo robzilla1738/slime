@@ -223,7 +223,25 @@ impl Checker<'_> {
             self.mark_moved_if_non_copy(base, resolved);
         }
         self.require_capabilities(&sig.needs, call_span);
-        let sig = subst_trait_self_sig(&sig, trait_id, resolved);
+        self.finish_bound_call(
+            call_id, Some(base), resolved, trait_id, mid, method, type_args, args, call_span, &sig,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_bound_call(
+        &mut self,
+        call_id: HirId,
+        base: Option<&HirExpr>,
+        resolved: &Ty,
+        trait_id: DefId,
+        mid: DefId,
+        method: &str,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        call_span: Span,
+        sig: &FnSigInfo,
+    ) -> Ty {
         // Trait arguments belong to the receiver bound. Explicit arguments
         // on the call instantiate only the method's own type parameters.
         let bound_args = match resolved {
@@ -246,13 +264,22 @@ impl Checker<'_> {
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
             })
             .collect();
-        self.check_call_against_sig(method, &sig, &g_vars, args, true, Some(base), call_span);
+        // Self is a caller type and can have the same index as the
+        // callee's first generic argument. Substitute both in a single
+        // pass, reserving the last position for Self in this call only.
+        let self_slot = Ty::TypeParam(sig.num_generics as u32, "Self".into());
+        let instantiated = subst_trait_self_sig(sig, trait_id, &self_slot);
+        let mut substitutions = g_vars.clone();
+        substitutions.push(resolved.clone());
+        self.check_call_against_sig(
+            method, &instantiated, &substitutions, args, base.is_some(), base, call_span,
+        );
         self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
         self.call_trait_ids.insert(call_id, trait_id);
         if !g_vars.is_empty() {
-            self.generic_call(call_id, mid, call_span, g_vars.clone());
+            self.generic_call(call_id, mid, call_span, g_vars);
         }
-        let ret = subst_ty(&sig.ret, &g_vars);
+        let ret = subst_ty(&instantiated.ret, &substitutions);
         self.reject_t10_in_restricted_fn(&ret, call_span);
         ret
     }
