@@ -3240,3 +3240,90 @@ test "pure loop checks all three bounds" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_copy_cost() {
+    let source = r#"namespace copy_cost
+@budget(max_buffer_copies: 1)
+pub fn changed(input:Vec<u32>) -> u32 {
+    let other = input.clone()
+    other[0] = 17u32
+    other[0] + input[0]
+}
+test "one nonempty independent clone" {
+    let words:Vec<u32> = Vec.filled<u32>(2u64, 9u32)
+    let before = std.perf.buffer_copies()
+    assert changed(words) == 26u32
+    assert std.perf.buffer_copies() - before == 1u64
+}
+"#;
+    let dir = source_tree(
+        "copy_cost",
+        &[
+            ("package.blood", "Package { name: \"copy_cost\", caps: [] }\n"),
+            ("copy_cost.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_counter_overruns_fail_on_return() {
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    for counter in ["max_buffer_copies","max_steps"] {
+        let source = format!(r#"namespace zero
+@budget({counter}: 0)
+pub fn changed(input:Vec<u32>) -> u32 {{
+    let other = input.clone()
+    other[0] = 11u32
+    return other[0] - input[0]
+}}
+test "reject the overrun" {{
+    let words:Vec<u32> = Vec.filled<u32>(4u64, 2u32)
+    assert changed(words) == 9u32
+}}
+"#);
+        let dir = source_tree(counter, &[
+            ("package.blood","Package { name: \"zero\", caps: [] }\n"),
+            ("zero.blood",&source),
+        ]);
+        let report = port_package(SourceLang::Blood,&dir,&dir.with_extension("out"),&opts).expect("convert");
+        let run = report.slime_check.expect("checked test");
+        assert!(run.check_ok, "{run:?}");
+        assert_eq!(run.tests_failed,1,"{counter} {run:?}");
+    }
+}
+
+#[test]
+fn blood_range_derived() {
+    let source = r#"namespace range_derived
+pub fn counted(mut calls:u64) -> u64 {
+    calls += 1
+    5u64
+}
+test "computed ranges evaluate bounds once" {
+    let calls = 0u64
+    let a = [if i == 2 { (7 + i).to_u32() } else { (i + 1).to_u32() } for i in 1..counted(mut calls)]
+    assert calls == 1u64
+    assert a.len() == 4u64
+    assert a[0] == 2u32 && a[1] == 9u32 && a[3] == 5u32
+}
+"#;
+    let dir = source_tree(
+        "range_derived",
+        &[
+            ("package.blood", "Package { name: \"range_derived\", caps: [] }\n"),
+            ("range_derived.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
