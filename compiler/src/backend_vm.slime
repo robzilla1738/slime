@@ -901,6 +901,11 @@ pub fn run_mir_main(m: MirModule) -> VmResult {
             let mut stdout = String.new()
             let mut empty: Vec<Val> = Vec.new()
             let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32)
+            if ok && m.funcs[fi].ret_ty != "()" {
+                let line = val_to_string(clone_val(rv))
+                stdout.push_str(line.as_str())
+                stdout.push_str("\n")
+            }
             VmResult {
                 ok: ok,
                 ret: rv.i,
