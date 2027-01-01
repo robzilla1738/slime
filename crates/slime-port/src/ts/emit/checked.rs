@@ -3,7 +3,7 @@
 use super::*;
 use crate::ts::parse;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Scope {
     locals: BTreeSet<String>,
     borrowed: BTreeSet<String>,
@@ -53,12 +53,33 @@ impl TsCtx {
         self.scope = Scope::default();
     }
 
+    fn checked_scope(&mut self, body: &[Stmt]) {
+        let outer = self.scope.clone();
+        self.local_types.push(BTreeMap::new());
+        for stmt in body {
+            self.checked_stmt(stmt);
+        }
+        self.local_types.pop();
+        self.scope = outer;
+    }
+
+    // Branch syntax supplies its own braces. Explicit blocks need another
+    // lexical boundary in both the output and the emitter's binding tables.
+    fn checked_branch(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Block(body, _) => self.checked_scope(body),
+            other => self.checked_scope(std::slice::from_ref(other)),
+        }
+    }
+
     fn checked_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Block(body, _) => {
-                for s in body {
-                    self.checked_stmt(s)
-                }
+                self.em.writeln("{");
+                self.em.indent += 1;
+                self.checked_scope(body);
+                self.em.indent -= 1;
+                self.em.writeln("}");
             }
             Stmt::Var {
                 name,
@@ -73,6 +94,8 @@ impl TsCtx {
                             .diag("M_TS_ANY", *line, "dynamic guarded local type");
                     }
                 }
+                self.scope.borrowed.remove(name);
+                self.scope.groups.remove(name);
                 let value = self
                     .checked_match(name, expr)
                     .unwrap_or_else(|| self.value(expr));
@@ -113,7 +136,11 @@ impl TsCtx {
                                     safe_ident(key),
                                     safe_ident(name)
                                 ));
+                                self.scope.borrowed.remove(key);
                                 self.scope.locals.insert(key.clone());
+                            }
+                            for (key, _) in fields {
+                                self.scope.groups.remove(key);
                             }
                             return;
                         }
@@ -131,12 +158,12 @@ impl TsCtx {
                 let code = self.value(cond);
                 self.em.writeln(&format!("if ({code}).truthy() {{"));
                 self.em.indent += 1;
-                self.checked_stmt(then_s);
+                self.checked_branch(then_s);
                 self.em.indent -= 1;
                 if let Some(no) = else_s {
                     self.em.writeln("} else {");
                     self.em.indent += 1;
-                    self.checked_stmt(no);
+                    self.checked_branch(no);
                     self.em.indent -= 1;
                 }
                 self.em.writeln("}");
@@ -163,9 +190,7 @@ impl TsCtx {
                         self.em
                             .diag("M_TS_FALLTHROUGH", *line, "switch arm must terminate");
                     }
-                    for s in &case.body {
-                        self.checked_stmt(s);
-                    }
+                    self.checked_scope(&case.body);
                     if case.expr.is_some() {
                         self.em.indent -= 1;
                         self.em.writeln("}");
