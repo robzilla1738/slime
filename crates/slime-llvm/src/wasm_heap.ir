@@ -53,6 +53,7 @@ finish:
   %header = getelementptr %slime.Block, ptr %base, i32 0, i32 1
   store i32 %length, ptr %header, align 4
   %data = getelementptr %slime.Block, ptr %base, i32 1
+COUNT_HEAP
   ret ptr %data
 oom:
   call void @__slime_trap(i32 OOM_CODE)

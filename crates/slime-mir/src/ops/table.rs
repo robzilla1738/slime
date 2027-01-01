@@ -562,6 +562,7 @@ complex_ops!(
         (56, MirIntrinsic::ChanSelectWait, "intrinsic.chan_select_wait", "(&U64, U64, U64) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Wait across channels for readiness, close, deadline, or cancellation.", BackendSupportMatrix::ALL, "s07_select"),
         (57, MirIntrinsic::SecretMarkBuf, "intrinsic.secret_mark_buf", "(&mut Table) -> ()", &[], EFF_WRITE_NO_TRAP, "Mark a heap buffer as carrying secret bytes for volatile zeroing on free/realloc/remove.", BackendSupportMatrix::ALL, "d05_secret_closure"),
         (58, MirIntrinsic::TaskScopeStat, "intrinsic.task_scope_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read task scope snapshot field (active/parked/completed/cancelled/is_cancelled/is_timed_out/limit/deadline_ns).", BackendSupportMatrix::ALL, "s07_task_scope_inspect"),
+        (59, MirIntrinsic::HeapAllocs, "intrinsic.heap_allocs", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe runtime heap allocation count in program order.", BackendSupportMatrix::ALL, "heap_allocs"),
     ]
 );
 

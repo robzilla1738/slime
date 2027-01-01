@@ -70,6 +70,10 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::HeapAllocs => {
+            let st = self.call_helper(Helper::HeapAllocs, &[self.ctx_ptr, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
         MirIntrinsic::SharedRefCount { .. } => {
             let s_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
             let h = self.fb.ins().load(types::I64, MemFlagsData::new(), s_ptr, 0);

@@ -347,6 +347,13 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(tmp));
                 }
+                BuiltinSym::FnHeapAllocs => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__heap_allocs".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::HeapAllocs, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
+                }
                 BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
                     let newline = *sym == BuiltinSym::FnPrintln;
                     return self.lower_print_or_println(bc, args, newline, span);

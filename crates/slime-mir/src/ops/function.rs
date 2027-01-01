@@ -52,6 +52,8 @@ pub struct VtableDef {
 /// Backend runtime intrinsic attached to a `Function` stub (preserves existing MIR enums).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirIntrinsic {
+    /// Successful allocation events since the current execution context was created.
+    HeapAllocs,
     /// Allocate & freeze `take val: T` into an atomic refcounted `Shared<T>` handle.
     SharedNew { inner_ty: Type, shared_struct: StructId },
     /// Atomic `fetch_add(1)` clone returning the same `Shared<T>` handle.
@@ -330,6 +332,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
+        | MirIntrinsic::HeapAllocs
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
@@ -419,6 +422,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
+        | MirIntrinsic::HeapAllocs
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32

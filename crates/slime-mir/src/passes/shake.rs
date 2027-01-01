@@ -335,6 +335,7 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                     | MirIntrinsic::TaskScopeSetDeadline
                     | MirIntrinsic::TaskScopeCancel
                     | MirIntrinsic::TaskScopeStat
+                    | MirIntrinsic::HeapAllocs
                     | MirIntrinsic::ChanSelectWait
                     | MirIntrinsic::TaskScopeJoin
                     | MirIntrinsic::FAsinF32

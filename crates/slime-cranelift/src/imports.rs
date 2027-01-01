@@ -115,6 +115,7 @@ runtime_api! {
     SharedNew => shared_new(ptr, ptr, I32, I32, ptr) -> I32,
     SharedClone => shared_clone(ptr, I64, ptr) -> I32,
     SharedGet => shared_get(ptr, I64, ptr, I32) -> I32,
+    HeapAllocs => heap_allocs(ptr, ptr) -> I32,
     SharedRc => shared_rc(ptr, I64, ptr) -> I32,
     SharedDropTake => shared_drop_take(ptr, I64, ptr, I32, ptr) -> I32,
     WeakDowngrade => weak_downgrade(ptr, I64, ptr) -> I32,

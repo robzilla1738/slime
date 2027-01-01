@@ -258,6 +258,7 @@ pub(super) fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Ve
                 | MirIntrinsic::AtomicBoolLoad
                 | MirIntrinsic::AtomicBoolStore
                 | MirIntrinsic::AtomicBoolSwap
+                | MirIntrinsic::HeapAllocs
                 | MirIntrinsic::SecretMarkBuf => {}
                 MirIntrinsic::ExternCall { .. }
                 | MirIntrinsic::TaskScopeRun { .. }

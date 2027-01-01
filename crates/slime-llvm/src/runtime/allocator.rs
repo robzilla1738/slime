@@ -1,8 +1,16 @@
 use super::super::*;
 
-pub(crate) fn emit_allocator(out: &mut String, target: Target) {
+// Only programs that observe their own heap pay for event tracking. Both
+// trapping and fallible allocation paths count successes, including free-list
+// reuse. Do not count a second event for growing the backing memory.
+const WASM_COUNT: &str = "  %old_count = load i64, ptr @__slime_heap_events, align 8
+  %new_count = add i64 %old_count, 1
+  store i64 %new_count, ptr @__slime_heap_events, align 8";
+
+pub(crate) fn emit_allocator(out: &mut String, target: Target, count_heap: bool) {
     match target {
         Target::Wasm32 => {
+            let count = if count_heap { WASM_COUNT } else { "" };
             // All heap users share one cursor. Compute the exclusive end in i64
             // so the final wasm32 page and alignment padding cannot wrap.
             let _ = writeln!(out, r#"
@@ -116,6 +124,7 @@ fail:
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
             out.push_str(
                 &crate::runtime_embeds::gunzip_str(crate::runtime_embeds::blobs::WASM_HEAP_IR_GZ)
+                    .replace("COUNT_HEAP", count)
                     .replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()),
             );
             let _ = writeln!(out, r#"
@@ -168,6 +177,7 @@ finish:
   %header = getelementptr %slime.Block, ptr %base, i32 0, i32 1
   store i32 %length, ptr %header, align 4
   %data = getelementptr %slime.Block, ptr %base, i32 1
+{count}
   ret ptr %data
 fail:
   ret ptr null
@@ -175,13 +185,13 @@ fail:
 "#);
         }
         Target::Native => {
-            emit_native_allocator(out, false);
-            emit_native_try_alloc(out);
+            emit_native_allocator(out, false, count_heap);
+            emit_native_try_alloc(out, count_heap);
         }
     }
 }
 
-fn emit_native_try_alloc(out: &mut String) {
+fn emit_native_try_alloc(out: &mut String, count_heap: bool) {
     let _ = writeln!(out, "define internal ptr @__slime_try_alloc(i64 %bytes) nounwind #0 {{");
     let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 9223372036854775807");
     let _ = writeln!(out, "  br i1 %too_big, label %fail, label %ok");
@@ -191,12 +201,17 @@ fn emit_native_try_alloc(out: &mut String) {
     let _ = writeln!(out, "  %sz_is_z = icmp eq i64 %bytes, 0");
     let _ = writeln!(out, "  %sz = select i1 %sz_is_z, i64 8, i64 %bytes");
     let _ = writeln!(out, "  %p = call ptr @malloc(i64 %sz)");
+    if count_heap {
+        out.push_str("  %success = icmp ne ptr %p, null\n");
+        out.push_str("  %increment = zext i1 %success to i64\n");
+        out.push_str("  %prev = atomicrmw add ptr @__slime_heap_events, i64 %increment monotonic, align 8\n");
+    }
     let _ = writeln!(out, "  ret ptr %p");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 }
 
-pub(crate) fn emit_native_allocator(out: &mut String, record: bool) {
+pub(crate) fn emit_native_allocator(out: &mut String, record: bool, count_heap: bool) {
     let _ = writeln!(out, "declare ptr @malloc(i64)");
     let _ = writeln!(out, "declare void @free(ptr)");
     if record {
@@ -215,6 +230,9 @@ pub(crate) fn emit_native_allocator(out: &mut String, record: bool) {
     let _ = writeln!(out, "  %null = icmp eq ptr %p, null");
     let _ = writeln!(out, "  br i1 %null, label %oom, label %ok");
     let _ = writeln!(out, "ok:");
+    if count_heap {
+        out.push_str("  %prev = atomicrmw add ptr @__slime_heap_events, i64 1 monotonic, align 8\n");
+    }
     if record {
         out.push_str("  %ra = load atomic i8, ptr @slime_record_heap_active monotonic, align 1\n");
         out.push_str("  %rn = icmp ne i8 %ra, 0\n");

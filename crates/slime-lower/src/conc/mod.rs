@@ -39,7 +39,7 @@ mod forks;
 pub(crate) mod env;
 
 impl<'a> MirLowerCtx<'a> {
-    fn get_or_add_conc_stub(
+    pub(super) fn get_or_add_conc_stub(
         &mut self,
         key: String,
         params: Vec<(&str, Type, bool)>,

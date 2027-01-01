@@ -369,6 +369,13 @@ pub(crate) extern "C" fn rt_shared_get(
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
+pub(crate) extern "C" fn rt_heap_allocs(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if write_raw_u64(out, host.alloc_count) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
 pub(crate) extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let rc = host
