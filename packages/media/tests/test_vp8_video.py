@@ -1,4 +1,5 @@
 """Byte-exact decoded planes from synthetic VP8 video, compared with FFmpeg."""
+import os
 import struct
 import subprocess
 import sys
@@ -8,6 +9,12 @@ from pathlib import Path
 
 def ffmpeg(*args):
     return subprocess.check_output(["ffmpeg", "-loglevel", "error", *args])
+
+
+def decode(cli, cmd, src, dest, check=True):
+    return subprocess.run([cli, cmd, src.name, dest.name], check=check, cwd=src.parent,
+                          env={**os.environ, "SLIME_GRANT_FS_ROOT": str(src.parent)},
+                          capture_output=True)
 
 
 def check(cli, root, name, source, frames, *opts):
@@ -26,10 +33,11 @@ def check(cli, root, name, source, frames, *opts):
         payload = b"WEBPVP8 " + struct.pack("<I", size) + first + bytes(size % 2)
         webp = root / "key.webp"
         webp.write_bytes(b"RIFF" + struct.pack("<I", len(payload)) + payload)
-        subprocess.run([cli, "webp-decode", webp, root / "key.rgba"], check=True)
+        decode(cli, "webp-decode", webp, root / "key.rgba")
+        print("WebP control passed")
     reference = ffmpeg("-c:v", "vp8", "-i", str(path), "-pix_fmt", "yuv420p",
                        "-f", "rawvideo", "-")
-    subprocess.run([cli, "vp8-ivf", path, out], check=True)
+    decode(cli, "vp8-ivf", path, out)
     actual = out.read_bytes()
     assert len(actual) == len(reference), (name, len(actual), len(reference))
     if actual != reference:
@@ -55,11 +63,11 @@ def main(cli, root):
         "missing frame": ivf[:44+size],
     }.items():
         bad.write_bytes(data)
-        result = subprocess.run([cli, "vp8-ivf", bad, root / "bad.yuv"], capture_output=True)
+        result = decode(cli, "vp8-ivf", bad, root / "bad.yuv", check=False)
         assert result.returncode == 1 and b"ERR " in result.stderr, (name, result)
     print("invalid inputs rejected")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tempdir:
-        main(sys.argv[1], Path(tempdir))
+        main(Path(sys.argv[1]).resolve(), Path(tempdir))
