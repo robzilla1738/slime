@@ -35,6 +35,26 @@ class Streams(unittest.TestCase):
             }
         """)
 
+    def test_trait_payload(self):
+        self.compare("""
+            trait Chunks { fn get(self) -> Option<Vec<u8>> }
+            struct Cursor { byte: u8 }
+            impl Chunks for Cursor {
+                fn get(self) -> Option<Vec<u8>> {
+                    let mut bytes: Vec<u8> = Vec.new()
+                    bytes.push(self.byte)
+                    Some(bytes)
+                }
+            }
+            test "method result matched directly" {
+                let c = Cursor { byte: 42u8 }
+                match c.get() {
+                    Some(data) => { assert data[0usize] == 42u8 }
+                    None => { assert false }
+                }
+            }
+        """)
+
     def test_streams(self):
         self.assertEqual(len(self.compare(Path("std/io_stream.slime"))), 1)
 
