@@ -894,9 +894,15 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         for (step, projected) in steps.into_iter().rev() {
+            // Field and index access auto-dereference the current base.
+            // Leave a final reference intact when the caller needs the loan itself.
+            let mut ty = self.place_ty(&bc.func, &place);
+            while let Type::Ref { inner, .. } = ty {
+                place = place.deref();
+                ty = *inner;
+            }
             match step {
                 Step::Field(i) => {
-                    let ty = self.place_ty(&bc.func, &place);
                     if let Type::ColumnsView { mutable: vmut, elem_type, fields } = ty {
                         let span = Self::mir_span(projected.span);
                         let &fi = fields.get(i as usize)?;
@@ -948,7 +954,7 @@ impl<'a> MirLowerCtx<'a> {
                         rvalue: Rvalue::Use(op),
                         span,
                     });
-                    if let Type::Table(id) = self.place_ty(&bc.func, &place) {
+                    if let Type::Table(id) = ty {
                         if self.module.table_types[id.index()].buffer.is_some() {
                             place = Place::local(self.buffer_view(bc, place, mutable, span));
                         }
