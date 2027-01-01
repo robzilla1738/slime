@@ -2431,3 +2431,48 @@ reproduced on that parent. The affected mixed layout example compiled
 in 72 fresh directories, with the same C hash every time and a zero
 status on all direct executable runs. The cause remains open. These
 changes expose failures without changing exit codes or retrying tests.
+
+### Generic reachability, reflected defaults and native serde
+
+Proof `5c1b82d4`, `3afeee75`, `cbf960dd`. Implementation `020d6a22`
+and `99581ee0`. The optional-field control passed before changes.
+An unused generic call from a discarded branch produced an invalid C
+layout for a row with no option fields. Nested defaults and type mismatch
+failed in the interpreter. The C backend treated FmtError.BufferTooSmall
+as a field of an integer. The independent Rust seed passed all seven
+small clients. The native backend now queues concrete bodies on demand.
+MIR and C construct the same typed field and variant defaults.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/defaults/$d; done
+root=target/z03/defaults
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_specialization.py
+python3 -B compiler/tests/native_defaults.py
+python3 -B compiler/tests/native_default_values.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/native_records.py
+python3 -B compiler/tests/reflection_checks.py
+```
+
+Same machine and tools as above. Stages took 17.01, 6.06 and 5.67 seconds.
+Stage two and three matched, including generated C. Relative to
+`8efcd6e4`, binary size rose from 984,392 to 1,001,576 bytes (+1.75%),
+generated C from 2,630,762 to 2,671,668 bytes. Track the size increase
+against the original 1% target during qualification.
+
+All 27 selected driver tests passed. These include defaulting a nested
+record, constructing enum payloads and arrays, full standard serde and
+a successful JSON decode into a new record. Cumulative native coverage
+is 123 of 131 tests in 52 of 57 standard files. Remaining files are
+option, result, vec, HTTP and stream I/O. Imported schemas and the full
+matrix of recursive and owning default layouts remain unqualified.
