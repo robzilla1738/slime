@@ -3508,3 +3508,37 @@ test "decimal boundaries and ranged byte queries" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_mask_operations() {
+    let source = r#"namespace mask_operations
+test "lane boundaries and exact scalar arithmetic" {
+    let bytes:[u8] = "AZ@[]az}{!00000Y012345678901234Z"
+    let v = std.simd.u8x32.load(bytes,0)
+    let lower = std.simd.u8x32.to_ascii_lower(v)
+    let mixed = std.simd.u8x32.in_range(v,65u8,90u8)
+    let expected = std.simd.u8x32.load("az@[]az}{!00000y012345678901234z",0)
+    assert !(lower != expected).any()
+    assert mixed.bitmask() == 0x8000_8003u32
+    assert mixed.bitmask().popcount() == 4u32
+    assert std.u8.isqrt(255u8) == 15u8
+    assert std.u16.isqrt(65534u16) == 255u16
+    assert std.u32.isqrt(65535u32*65535u32 - 1u32) == 65534u32
+    assert std.u64.saturating_mul(std.u64.MAX,2) == std.u64.MAX
+    assert std.u64.saturating_mul(0,std.u64.MAX) == 0
+    assert std.u64.saturating_add(std.u64.MAX,1) == std.u64.MAX
+    assert std.rand.splitmix_word(42u64,1u64) == 2949826092126892291u64
+}
+"#;
+    let dir = source_tree(
+        "mask_operations",
+        &[
+            ("package.blood", "Package { name: \"mask_operations\", caps: [] }\n"),
+            ("mask_operations.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
