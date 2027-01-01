@@ -4357,3 +4357,34 @@ test "evaluate the selected range endpoints once and retain mutable storage" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_mixed_windows() {
+    let source = r#"namespace mixed_windows
+pub fn sum(data:Vec<u8>) -> u64 {
+    let slices:[[u8];4]=[b"",b"\xff\0",data,b"abcd"]
+    let total=0u64
+    for bytes in slices {
+        total+=bytes.len()
+        if bytes.len()>0u64 { total+=bytes[0u64].to_u64() }
+    }
+    total
+}
+test "mixed byte windows borrow their owners" {
+    let bytes=Vec.filled(3u64,17u8)
+    assert sum(bytes)==378u64
+    assert bytes[0u64]==17u8
+}
+"#;
+    let dir = source_tree(
+        "mixed_windows",
+        &[
+            ("package.blood", "Package { name: \"mixed_windows\", caps: [] }\n"),
+            ("mixed_windows.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
