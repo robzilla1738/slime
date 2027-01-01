@@ -36,9 +36,9 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "11059136ab97b72376edd999a5307fc7b09d13be",
-    "note": "Wave 1F PR #558 + Wave 2D PR #572 + Wave 3B PR #578 completed pure-Slime RFC 9649 ALPH+VP8 alpha-channel lossy WebP & ANMF blending (verified vs cwebp/dwebp), GSUB/GPOS, SVG style/clip/filter/gradients/text, prog JPEG, and PNG/WebP-lossless. AV1 pixel synth, MP3 Layer III, Opus SILK/CELT, H.264/HEVC/VP9/AV1 video, and VP8 inter-frames remain UnsupportedCodec/UnsupportedFeature.",
-    "proof": "https://github.com/robzilla1738/slime/pull/578",
+    "commit": "6ec73d1f977e747bbdcac404e4c352af50c70ff0",
+    "note": "Waves 1F/2D/3B completed RFC 9649 ALPH+VP8 alpha lossy WebP & ANMF blending, SVG, prog JPEG, PNG/WebP-lossless; Wave 4G PR #593 added pure-Slime ISO/IEC 11172-3 MPEG-1 Layer III (MP3) PCM decoder (corr=1.000000 vs ffmpeg & CoreAudio afconvert, mid-stream ch/sr & max_samples guards) + verified OpenType cmap fmt 12 / GPOS fmt 1 / GSUB type 1. AV1 pixel synth, Opus SILK/CELT, H.264/HEVC/VP9/AV1 video, and VP8 inter-frames remain UnsupportedCodec/UnsupportedFeature.",
+    "proof": "https://github.com/robzilla1738/slime/pull/593",
     "state": "Missing functionality"
   },
   "E01": {
@@ -66,9 +66,9 @@
     "state": "Implemented"
   },
   "G01": {
-    "commit": "008f06d712e374b3192fd17f9c2ff7a3db71c42d",
-    "note": "PR #539 swept std GPU modules (0 lower_err across 57 files) and Wave 1B PR #566 wired slime check --gpu-target (legacy/portable/metal) bypassing legacy E0510. Upstream Naga 24.0.0 HLSL struct-array writer limit remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/566",
+    "commit": "a625d69cb5c26bf3533df32129924db25d4b54b5",
+    "note": "PR #539 swept std GPU modules, Wave 1B PR #566 wired slime check --gpu-target, and Wave 4E PR #595 closed the Naga 24.0.0 HLSL storage struct-array limitation (emit_hlsl_split_storage_store; g01_std_56_gpu_sweep: 501/501 build_ok, lower_err=0, naga_err=0 across WGSL/SPIR-V/MSL/HLSL). Cross-OS GPU runs remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/595",
     "state": "Implemented"
   },
   "G04": {
@@ -84,9 +84,9 @@
     "state": "Implemented"
   },
   "G07": {
-    "commit": "7ce5995f56d707090ed4202be5abc6da26689dcc",
-    "note": "PR #516 added transfer telemetry, Wave 2B PR #568 extended synthesize_fused_mir to Filter/Reduce/PrefixScan/Scatter, and Wave 3A PR #579 wired stage.fused_mir_fn execution in crates/slime-vm/src/compute_graph_plan.rs. Discrete GPU perf checks remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/579",
+    "commit": "a625d69cb5c26bf3533df32129924db25d4b54b5",
+    "note": "PR #516 added transfer telemetry, Wave 2B PR #568 extended synthesize_fused_mir, Wave 3A PR #579 wired stage.fused_mir_fn in slime-vm, and Wave 4E PR #595 proved live Apple M5 Max Metal 4 execution parity across all 5 fused ComputeGraph stage patterns (Elementwise, Filter+short-circuit post_map, Reduce, PrefixScan, Scatter).",
+    "proof": "https://github.com/robzilla1738/slime/pull/595",
     "state": "Implemented"
   },
   "G08": {
@@ -162,9 +162,9 @@
     "state": "Implemented"
   },
   "M04": {
-    "commit": "17ddb5c3f6628daa05830bf50dfdea254bbbc50e",
-    "note": "Wave 1E PR #560 shipped SLMCLST2 authenticated multi-process TCP; Wave 3E PR #581 promoted crates/slime-cluster into the root Cargo workspace (33 crates, #![forbid(unsafe_code)]) and wired place_mir_compute_graph directly to slime-mir::compute_graph::ComputeGraph with live multi-worker fault-injected recovery. 4 physical GPU machines on one network and quiet-host 80% scale remain hardware/external.",
-    "proof": "https://github.com/robzilla1738/slime/pull/581",
+    "commit": "fae8121a35d5efd7b9c5f7b59921d9c55e73ff66",
+    "note": "Wave 1E PR #560 shipped SLMCLST2, Wave 3E PR #581 promoted slime-cluster into the root Cargo workspace (33 crates) and wired place_mir_compute_graph, and Wave 4D PR #594 wired top-level slime cluster {plan,worker,run,verify} (cli=52) to compiler MIR placement & live multi-OS-process SLMCLST2 TCP execution with real SIGKILL worker kill/checkpoint recovery + packages/cluster topology JSON (ChildGuard Drop reaping, env: secret, UTF-8 JSON validation). 4 physical GPU machines and quiet-host 80% scale remain hardware/perf.",
+    "proof": "https://github.com/robzilla1738/slime/pull/594",
     "state": "Implemented"
   },
   "P03": {
@@ -234,9 +234,9 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "c7b3cfcc3939676b955fb372270f2ff449334bb6",
-    "note": "Waves 1I/2D/2F + PR #575 brought 66/66 in-tree packages to 0 ecosystem_audit --strict-trusted issues (121 tests, license/compat/README). Raised-bar 300-package ecosystem count and 5 outside projects/maintainers remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/575",
+    "commit": "9b4a15e927cbd6f0dc91302354f5f4e3787d5db7",
+    "note": "Wave 4H PR #592 added 15 new zero-grant, zero-trusted everyday Slime packages (toml_config, yaml_lite, cbor_wire, proto_wire, regex_nfa, uuid_ulid, datetime_tz, decimal_money, xml_html, template_engine, jwt_jose, tar_zip, graph_algo, diff_patch, markdown_ast), bringing ecosystem_audit.py --strict-trusted to 81/81 PASS (153 tests, 75 grant-free, 0 failed, trusted_unverified_self=[]). Raised-bar 300-package ecosystem and 5 external projects/maintainers remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/592",
     "state": "Missing functionality"
   },
   "Q08": {
@@ -366,10 +366,10 @@
     "state": "Implemented"
   },
   "X04": {
-    "commit": "ced0a325a4ecdf54339d9a7d950cb294deddfe50",
-    "note": "PR #525 wired slime run --device, 5 Android JNI bindings, and self-contained iOS sim build. Android SDK/Gradle/NDK absent on host (build_android.sh exits BLOCKED) and physical iOS/Android devices remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/525",
-    "state": "Missing functionality"
+    "commit": "262f50c528e3d7018ca00bbfd2efd7b204d921c3",
+    "note": "PR #525 wired slime run --device, Android JNI, and iOS sim build; Wave 4F PR #591 verified live iOS 27.0 Simulator (iPhone 18 Pro) install/launch/self-check (doc=13, rotation, suspend/resume, SLMRUN02 2,872 B crash-replay export) plus real Android --host-jni live JVM execution of compiled Slime mobile_core (JNI_HOST_CHECK_OK layout=51 ticks=1 replay_bytes=1209; default APK mode fails closed). Physical iPhone/Android devices, Android SDK/Gradle APK, and App Store/Play Store accounts remain strictly external/hardware (OWNER-LIST.md).",
+    "proof": "https://github.com/robzilla1738/slime/pull/591",
+    "state": "Implemented"
   },
   "X05": {
     "commit": "b4511a939015db4b5ceb57eac0f76c457385e578",
@@ -438,9 +438,9 @@
     "state": "Implemented"
   },
   "Y07": {
-    "commit": "a3323f7d1c95da96856c6a5ab591bc54181b097a",
-    "note": "Wave 1H PR #574 verified Chrome slime_editor vs LSP; Wave 3D PR #580 shipped hardware ray-query IR, Metal 2.4+/3.0 MSL (xcrun metal-verified), Vulkan 1.4 SPV_KHR_ray_query SPIR-V (Khronos spirv-val --target-env vulkan1.3 on E2B Debian 12 Linux x86-64), and Naga-validated WGSL software-BVH fallback. Physical mid-range GPU 1M instances @ 60 fps and 4-machine multiplayer remain hardware/external.",
-    "proof": "https://github.com/robzilla1738/slime/pull/580",
+    "commit": "a625d69cb5c26bf3533df32129924db25d4b54b5",
+    "note": "Wave 3D PR #580 shipped ray-query IR/MSL/Vulkan SPIR-V/WGSL fallback and Wave 4E PR #595 executed the emitted Metal ray-query MSL live on Apple M5 Max Metal 4 hardware (MTLAccelerationStructure, all 4 flag variants, matching trace_ray_cpu & scene_3d BVH). 1M instances @ 60 fps on mid-range GPU and 4-machine multiplayer remain hardware/perf.",
+    "proof": "https://github.com/robzilla1738/slime/pull/595",
     "state": "Implemented"
   },
   "Y08": {
@@ -474,21 +474,21 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "e51be7f263bf83099cfc4f23246fbdfc95896f84",
-    "note": "Wave 1J PR #562 passed 98/98 tests with strict RFC 8259 diagnostic parser (72.61% prod / 67.77% test M-clean). >=90% unedited fns and 0/26 (0/100) whole-package slime check remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/562",
+    "commit": "a527e79fd7141b46d71940c1de6fc0f2ed445a5a",
+    "note": "Wave 4B PR #596 cut M_AMBIGUOUS_NOT -64.8% (1,443->508), raised SLIME-26 strict M-clean prod fns 72.68%->73.94% (slime-syntax 93.68%), and fixed compute_super_glob_lines + sibling re-exports. >=90% unedited fns and 0/26 (0/100) whole-package slime check remain open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/596",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "e51be7f263bf83099cfc4f23246fbdfc95896f84",
-    "note": "Wave 1J PR #562 added real LP64 C sizeof and Blood v0.0.27 parser (if let/turbofish >>). >=85% across 80 external open packages and 0/80 whole-package check remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/562",
+    "commit": "261577a61a51050ac642a2fba98baefb50e0432f",
+    "note": "Wave 4C PR #589 lowered Blood if let/while let/closures/match guards/::, Go zero-prefix ?, TS single-eval NaN-safe Math.max/min + mutating receivers (29/29 parity tests vs clang/go/node). >=85% across 80 external open packages remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/589",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "e51be7f263bf83099cfc4f23246fbdfc95896f84",
-    "note": "Wave 1J PR #562 verified self-hosted compiler/ (stage2 == stage3, examples 8/8, std 30/57, packages 99/133). Full 285k-LOC Rust parity (non-C backends, LSP, incremental DB, remaining std/packages) remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/562",
+    "commit": "c0506c6e78006f49b200eb2855531b8f7810a22e",
+    "note": "Wave 4A PR #590 + Wave 4A-2 PR #597 added payload enums + match guards + for-in lowering on both VM & C backends, sound comptime for f in T.fields, and module-scoped E0406, raising std parse 56/57 & check 49/57 (86.0%), packages check 131/150 (87.3%), examples 8/8, with byte-for-byte stage2 == stage3 (6b1063e5...). Full 285k-LOC Rust parity (non-C backends, LSP, incremental DB A17, remaining 8 std + 19 packages files) remains open.",
+    "proof": "https://github.com/robzilla1738/slime/pull/597",
     "state": "Missing functionality"
   },
   "Z04": {
