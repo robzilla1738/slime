@@ -1175,3 +1175,20 @@ SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-migrate/tests/test_r
 ```
 
 The exact worktree, tool versions, measured cost and open limits are in each order's evidence page. These checks target the changed behavior. Qualification and independent package-wide coverage remain open.
+
+## Staging merges 252–254
+
+- cbe2fa26 lets explicitly provided task capabilities reach the test MIR wrapper. An independent nested provider test confirmed calls outside the scope remain denied.
+- 35eec71a decodes Adobe YCCK JPEG scans. Twelve independent codec comparisons and a separate restart challenge passed. The neutral chroma oracle was corrected using JPEG round trips while retaining exact equality. Physical GPU dispatch remains open.
+- a4d79c18 adds streaming BLAKE3. Twenty-one vectors and four invalid-size controls passed across the relevant engines, with 19 independent boundary prefixes against locked Rust. The pinned Blood Merkle checks passed 28/28.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test -q --offline --locked -p slime-lower --test test_provider_scope
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-cli/tests/review_dynamic_providers.py
+slime build packages/media/tests/cli --out target/media_cli --target native --offline
+python3 -B packages/media/tests/test_jpeg_ycck.py target/media_cli/media_cli
+python3 -B crates/slime-port/tests/hash_vectors/review_prefix.py
+```
+
+The order evidence records exact setup, compiler revisions, checks and remaining limits. These are implementation checks, with formal qualification still open.
