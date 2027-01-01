@@ -9,7 +9,7 @@ from PIL import Image
 from test_av1_video import compare, encode
 
 
-def encode_sequence(root, speed, masked):
+def encode_sequence(root, speed, masked, *, overlap=False):
     size = 176, 120
     count = 17
     rgb = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
@@ -17,7 +17,7 @@ def encode_sequence(root, speed, masked):
                                    "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
     n = size[0] * size[1] * 3
     images = [Image.frombytes("RGB", size, rgb[i*n:(i+1)*n]) for i in range(count)]
-    options = {"enable-obmc": "0", "enable-global-motion": "0", "enable-restoration": "0",
+    options = {"enable-obmc": str(int(overlap)), "enable-global-motion": "0", "enable-restoration": "0",
                "enable-warped-motion": "0", "enable-masked-comp": str(int(masked)),
                "enable-dist-wtd-comp": "1"}
     clip = root / f"play{speed}.avif"
@@ -32,6 +32,8 @@ def encode_sequence(root, speed, masked):
     if masked:
         assert re.search(r"enable_masked_compound\s+1 = 1", trace)
         assert re.search(r"reference_select\s+1 = 1", trace)
+    if overlap:
+        assert re.search(r"is_motion_mode_switchable\s+1 = 1", trace)
     if speed == 0:
         assert re.search(r"enable_jnt_comp\s+1 = 1", trace)
     return video
