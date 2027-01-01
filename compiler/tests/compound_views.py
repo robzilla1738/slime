@@ -64,6 +64,33 @@ class CompoundViews(unittest.TestCase):
             assert items.len() == 1usize
         """)
 
+    def test_nested_and_wrapped_tuples(self):
+        self.check("""
+            let p = Some((view,String.from("owned")))
+            if let Some(q) = p {
+                assert q.0.as_str() == "hi"
+                assert q.1.as_str() == "owned"
+            }
+        """)
+        self.check("""
+            let bag = [(view,String.from("owned"))]
+            assert bag[0usize].0.as_str() == "hi"
+        """)
+
+    def test_destructured(self):
+        self.check("""
+            let (x, y) = (view, String.from("own"))
+            assert x.as_str() == "hi"
+            items.clear()
+            assert y.as_str() == "own"
+        """)
+        self.check("""
+            let p = (view, String.from("own"))
+            let (x, y) = p
+            items.clear()
+            assert x.len() == 2usize
+        """, invalid=True)
+
     def test_mutation(self):
         for expr, access in (("[view]", "p[0usize]"), ("(view,1i32)", "p.0")):
             with self.subTest(expr=expr):
