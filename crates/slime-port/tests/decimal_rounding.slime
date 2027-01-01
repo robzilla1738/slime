@@ -16,7 +16,9 @@ test "direct binary32 conversion preserves both sides of a midpoint" {
     assert narrow("-1.00000017881393432617187499") == 0xbf800001u32
     assert narrow("1.000000178813934326171875") == 0x3f800002u32
     assert narrow("3.4028235677973366e38") == 0x7f7fffffu32
-    assert narrow("7.0064923216240854e-46") == 0u32
+    // 2^-150 = 7.00649232162408535461864791644958...e-46.
+    assert narrow("7.0064923216240853e-46") == 0u32
+    assert narrow("7.0064923216240854e-46") == 1u32
     assert narrow("7.0064923216240855e-46") == 1u32
     assert narrow("-1e-200") == 0x80000000u32
 }
