@@ -93,7 +93,9 @@ def exercise(cli, root):
     reject(data[:17] + b"\x03" + data[18:], b"InvalidHeader")
     reject(data[:2] + adobe[:-1] + b"\x00" + data[2:], b"InvalidHeader")
     reject(data[:data.index(b"\xff\xda")] + b"\xff\xda\x00\x02", b"InvalidHeader")
-    print("black scaling, gray neutrality and four malformed scan controls passed")
+    for frame in (rgb, data[:17] + b"\0" + data[18:]):
+        reject(frame[:frame.index(b"\xff\xda")] + b"\xff\xda\x00\x02", b"InvalidHeader")
+    print("black scaling, gray neutrality and six malformed scan controls passed")
 
 
 if __name__ == "__main__":
