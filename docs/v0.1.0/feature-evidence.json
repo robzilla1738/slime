@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "82bdb80f6ec9a43cb679c283840f942ab2cf4841",
-    "note": "VP9 inter and WebM, VP8 inter, AVC I/P, Opus, AV1 keyframes and AVIF alpha decode. AV1 inter, compound VP9, additional profiles, HEVC and conformance remain open.",
+    "commit": "de63df2cd522c59592a27daad677913fefd118d3",
+    "note": "AV1 keyframes in IVF and WebM, VP9 and VP8 inter, MP4 AVC and AV1, Opus and AVIF alpha decode. AV1 inter, presentation timing, compound VP9, additional profiles, HEVC and conformance remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "0ae6ca28b3db6c57c634ca69198f73e21d6df73c",
-    "note": "50 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "18fc0a3fe83fcef6f838a2a3167634998f183c2a",
+    "note": "57 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "9d72460fd65d6fe8f370a1ac5d52aa3285184ba8",
-    "note": "Borrowed sequence reads pass Rust differentials and retain diagnostics for ambiguous dispatch. Earlier SLIME-26 coverage was 75.14%. Whole crates, 90% target and 100 open crates remain open.",
+    "commit": "c154b1de02467a62ffc82727493c41e5d0750b79",
+    "note": "Checked sequence and map lookups share one dispatch rule. Earlier SLIME-26 coverage was 75.14%. Whole crates, 90% target and 100 open crates remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "337c361231a71661f5961065cf04175445f92b06",
-    "note": "All seven functions and 167 configured vercel/ms tests match Jest. Six PCG functions agree with Clang. C demos, tooling inputs, the full 80-package corpus and generator support remain open.",
+    "commit": "9a17a009d14fcd795eb1fc7cfe5d3d8d58012046",
+    "note": "The configured ms project matches Jest on 167 tests. PCG demos match Clang on 18 argument vectors per engine with explicit process salts. Tooling files, full corpus and generator support remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "325ac3985a9a8b18bdefd531ba87bb0906254c10",
-    "note": "Integer expressions, dimensions, Option and Result propagation and concrete conversions execute. Stage two and three match. Optional methods, cleanup and wider parity remain open.",
+    "commit": "18fc0a3fe83fcef6f838a2a3167634998f183c2a",
+    "note": "Lexical cleanup, integer expressions, dimensions and eager Option and Result methods execute. Stages two and three match. Running test items, projected ownership, higher-order methods and broader parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

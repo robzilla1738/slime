@@ -12,7 +12,7 @@ The following measurements guide optimization. They do not waive the 2% time and
 
 - Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
 - The self-hosted compiler grew from 424,456 through 457,992 to 475,352 bytes. The media development client grew from 1,431,784 to 1,466,856 bytes with predictive AVC.
-- The stage-two compiler now measures 613,512 bytes. The VP9 WebM client measures 3,041,080 bytes. The C port reader grew 6.45% to 1,783,808 bytes. These are development observations.
+- At 325ac398 the stage-two compiler measured 613,512 bytes. The VP9 WebM client measures 3,041,080 bytes. The C port reader grew 6.45% to 1,783,808 bytes. These are development observations.
 - Keep cross-platform CI, hardware, device, external project, maintainer and signing evidence separate from implementation. The owner has authorized no release.
 
 - The development migrator went from 9,770,096 to 10,089,552 bytes. The optimized port tool went from 1,451,088 to 1,544,176 to 1,582,992 bytes.
@@ -22,6 +22,8 @@ The following measurements guide optimization. They do not waive the 2% time and
 
 - The Go match depth test passed on native Slime and took 3.24 seconds on JIT against the original one-second bound. Keep the JIT timing miss open. The port tool grew to 1,675,776 bytes (+2.37% over the preceding ANSI build).
 - At e1e7d199 the latest individual builds measured 562,728 bytes for stage two, 2,537,416 for the media development client and 14,484,520 for the JIT archive. WebSocket stream capture added 577 bytes of object text and 9,216 bytes of static data. Measure the combined guarded artifacts against the qualified baseline.
+
+- The latest individual measurements through 18fc0a3f are 664,296 bytes for stage two, 3,093,032 for the MP4 client, 1,897,296 for the optimized C reader and 10,240,992 for the development Rust reader. The [local CI checks](evidence/orders/Q10/combined-checks.md) passed after fixing two cumulative failures. They do not establish other host or final candidate results.
 
 ## December 31 history
 

@@ -230,3 +230,41 @@ SLIME_TEXT_DIR="$PWD/std/text" python3 -B crates/slime-port/tests/compare_ts_pro
 SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_graph_docs.py
 SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_graph_edges.py
 ```
+
+## Changes 51 through 57
+
+| Staged merge | Work | Focused proof and remaining scope |
+| --- | --- | --- |
+| e769daa9, de63df2c | #660, #662 [D09](../D09/README.md) | Five cropped AV1 keyframes in IVF and remuxed WebM matched libdav1d. An audio-first MP4 with 15 fractional-rate AVC frames matched FFmpeg. MP4 sample indexing covers self-contained tracks with one description. Presentation timing, fragmented layouts and additional codecs remain open. |
+| ec91ccaf, 18fc0a3f | #661, #664 [Z03](../Z03/README.md) | Lexical cleanup ran in the same order on success and error as the Rust seed. The previously unsupported conditional Option example now prints 34, 2 and 26. Eleven cleanup and thirteen wrapped-value checks passed. Owned fallback handling in the Rust seed still needs repair. |
+| 53441cd2 | [Combined CI checks](combined-checks.md) | Fixed the cumulative recorder budget and clock fixture Clippy errors. Independent wide counter tests exercise carry, overflow and snapshot flags. Local evidence has its own revisions. Other OS and hardware jobs remain open. |
+| 9a17a009 | #663 [Z02](../Z02/README.md) | Three C demo programs matched 15,036 bytes from Clang on 18 argument vectors for each engine. Five independent native CLI cases cover empty input, Unicode and braces. Opaque process salts are opt-in. The default keeps three address-dependent diagnostics. |
+| c154b1de | [Z01 combined lookups](../Z01/combined-lookups.md) | An older rewrite bypassed the trait dispatch check after integration. Both paths now share one inference and dispatch rule. All 26 combined and two additional independent checks passed. |
+
+Use the seed, stage-two compiler, pinned PCG input and native media client in the linked proofs. Run each independent case on the corresponding staged merge.
+
+```sh
+python3 -B packages/media/tests/review_av1_remux.py "$MCLI"
+python3 -B packages/media/tests/review_mp4_clock.py "$MCLI"
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD"
+for input in compiler/tests/review_defer_exit.slime compiler/tests/review_option_branches.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/wrapped_values.py
+clang -std=c11 -DSLIME_STORE_RECORDING -DSLIME_RECORD_HEAP -Wall -Wextra -Werror -pthread runtime/slime-rt-record/tests/review_wide_snapshot.c runtime/slime-rt-record/slime_record.c -o target/wide && target/wide
+SLIME_BIN="$SLIME" cargo test --locked --offline -p slime-migrate --test review_dispatch_boundaries --test z01_review_checked_sequences --test z01_dispatch_coherence
+cargo build --locked --offline -p slime-port
+python3 -B crates/slime-port/tests/compare_pcg_demos.py "$PCG" "$PWD/target/debug/slime-port" "$TS_SLIME"
+clang -std=c11 -Wall -Werror -pedantic crates/slime-port/tests/review_argv/label.c -o target/ref_label
+target/debug/slime-port pkg c crates/slime-port/tests/review_argv -o target/labels --json
+"$SLIME" build target/labels --target native -o target/output --offline
+python3 - <<'PY'
+import subprocess
+for args in [[], ['--label'], ['--label','slime','  -42x'], ['ß🎲','+0013'], ['{}','0']]:
+    a,b = [subprocess.check_output([exe,*args]) for exe in ['target/ref_label','target/output/review_argv']]
+    assert a == b
+PY
+```
