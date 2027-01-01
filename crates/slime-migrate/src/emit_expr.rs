@@ -1895,7 +1895,7 @@ impl Emitter {
             return None;
         }
         let Expr::MethodCall(access) = outer.receiver.as_ref() else { return None };
-        if access.turbofish.is_some() {
+        if access.turbofish.is_some() || !self.dispatch.known(&access.method) {
             return None;
         }
         let ty = self.infer_simple_expr_type(&access.receiver)?;
