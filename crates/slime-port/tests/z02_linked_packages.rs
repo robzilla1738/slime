@@ -4235,3 +4235,473 @@ test "non-periodic suffix cannot trigger repeated scans" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_const_blocks() {
+    let source = r#"namespace const_blocks
+priv const COUNT: u64 = {
+    let pairs: [(u64, u64); 3] = [(1,4), (2,5), (3,6)]
+    let sum:u64 = 0u64
+    for (i,j) in pairs {
+        if i != 2u64 { sum += i+j }
+    }
+    sum
+}
+priv const TOTAL:u64 = COUNT+8u64
+pub fn constant() -> u64 { TOTAL }
+test "dependent constants see the computed local" {
+    assert constant()==22u64
+}
+"#;
+    let dir = source_tree(
+        "const_blocks",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"const_blocks\", caps: [] }\n",
+            ),
+            ("const_blocks.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_concat_bytes() {
+    let source = r#"namespace concat_bytes
+pub fn joined(prefix:str, suffix:str) -> Vec<u8> {
+    std.bytes.of_str(prefix.concat(suffix).concat("!"))
+}
+test "a retained byte vector owns its UTF-8 content and a view uses a byte range" {
+    let v=joined("π","漢")
+    assert v.len()==6u64
+    assert v.view_range(2u64,5u64)[2u64]==0xa2u8
+    v.push(0u8)
+    assert v[6u64]==0u8
+    assert std.bytes.of_str("").len()==0u64
+}
+"#;
+    let dir = source_tree(
+        "concat_bytes",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"concat_bytes\", caps: [] }\n",
+            ),
+            ("concat_bytes.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_bit_edges() {
+    let source = r#"namespace bit_edges
+pub fn mask(n:u64, k:u64) -> bool { n.mask_below().bit(k) }
+test "saturate at word width and read the sign position" {
+    assert !mask(0u64,0u64)
+    assert mask(63u64,62u64)
+    assert !mask(63u64,63u64)
+    assert mask(64u64,63u64)
+    assert mask(std.u64.MAX,63u64)
+    assert std.u64.mask_below(7u64)==127u64
+    assert std.u64.bit(2u64,1u64)
+}
+"#;
+    let dir = source_tree(
+        "bit_edges",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"bit_edges\", caps: [] }\n",
+            ),
+            ("bit_edges.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_mut_choice() {
+    let source = r#"namespace mut_choice
+priv struct Pool { items:Vec<u8> }
+priv fn mark(mut buf:[u8]) {
+    if buf.len()>0u64 { buf[0u64]=88u8 }
+}
+priv fn visit(mut p:Pool,yes:bool,mut n:u64) {
+    let row:[u8]=if yes {
+        n+=1u64
+        p.items.slice_mut(n,3u64)
+    } else { p.items.slice_mut(0u64,0u64) }
+    mark(mut row)
+}
+test "evaluate the selected range endpoints once and retain mutable storage" {
+    let n:u64=0u64
+    let p=Pool {items:Vec.filled(4u64,0u8)}
+    visit(mut p,false,mut n)
+    assert n==0u64
+    visit(mut p,true,mut n)
+    assert n==1u64
+    assert p.items[1u64]==88u8
+}
+"#;
+    let dir = source_tree(
+        "mut_choice",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"mut_choice\", caps: [] }\n",
+            ),
+            ("mut_choice.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_mixed_windows() {
+    let source = r#"namespace mixed_windows
+pub fn sum(data:Vec<u8>) -> u64 {
+    let slices:[[u8];4]=[b"",b"\xff\0",data,b"abcd"]
+    let total=0u64
+    for bytes in slices {
+        total+=bytes.len()
+        if bytes.len()>0u64 { total+=bytes[0u64].to_u64() }
+    }
+    total
+}
+test "mixed byte windows borrow their owners" {
+    let bytes=Vec.filled(3u64,17u8)
+    assert sum(bytes)==378u64
+    assert bytes[0u64]==17u8
+}
+"#;
+    let dir = source_tree(
+        "mixed_windows",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"mixed_windows\", caps: [] }\n",
+            ),
+            ("mixed_windows.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_result_owners() {
+    let source = r#"namespace result_owners
+@derive(Copy,Eq)
+pub struct Count { n:u64 }
+@derive(Copy,Eq)
+pub enum Bad { Empty { pos:u64 }, Long { pos:u64 } }
+pub fn Count.checked(c:Count) -> Count fails { Bad } {
+    if c.n==0u64 { fail Bad.Empty { pos:3u64 } }
+    c
+}
+test "catch uses the enum type and try retains both result arms" {
+    let c=Count { n:0u64 }
+    let left=try c.checked()
+    let right=try c.checked()
+    assert left == right
+    let value:u64=try {c.checked()?.n} catch {
+        Bad.Empty { .. } => 5u64,
+        Bad.Long { .. } => 9u64,
+    }
+    assert value==5u64
+}
+"#;
+    let dir = source_tree(
+        "result_owners",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"result_owners\", caps: [] }\n",
+            ),
+            ("result_owners.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_impl_self() {
+    let source = r#"namespace impl_self
+@derive(Copy)
+priv struct Segment { size:u64 }
+priv fn Segment.part(s:Segment,data:[u8]) -> [u8] { data[0u64..s.size] }
+priv struct Log { spans:Vec<Segment>, stored:Vec<Vec<u8>> }
+priv trait Match { fn check(mut log:Self, bytes:[u8]) -> bool }
+impl Match for Log {
+    fn check(mut log:Self, bytes:[u8]) -> bool {
+        let span=log.spans[0u64]
+        span.part(bytes).eq(log.stored[0u64])
+    }
+}
+test "Self receiver fields keep concrete types in impl bodies" {
+    let list=Log { spans:Vec.new<Segment>(), stored:Vec.new<Vec<u8>>() }
+    list.spans.push(Segment {size:2u64})
+    list.stored.push(std.bytes.of_str("ab"))
+    assert list.check(b"abc")
+}
+"#;
+    let dir = source_tree(
+        "impl_self",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"impl_self\", caps: [] }\n",
+            ),
+            ("impl_self.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_branch_text() {
+    let source = r#"namespace branch_text
+pub fn count(s:str, yes:bool) -> u64 {
+    let head = if yes { "" } else { s.concat("x") }
+    let cases:[(str,u64);3]=[("a$head",2u64), (s.clone(),3u64), (s.concat("b"),4u64)]
+    let n=0u64
+    for (name,k) in cases { n+=name.len*k }
+    n
+}
+test "tuple rows retain dynamic text through the loop" {
+    assert count("foo",true)==27u64
+    assert count("foo",false)==35u64
+}
+"#;
+    let dir = source_tree(
+        "branch_text",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"branch_text\", caps: [] }\n",
+            ),
+            ("branch_text.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_sibling_call() {
+    let source = r#"namespace sibling_call
+priv struct Store { data:Vec<u64>, tally:u64, count:u64 }
+priv fn bump(mut s:Store, n:u64){s.count+=n}
+priv fn record(mut s:Store, input:[u64]){
+    bump(mut s,input.len)
+    if input.len>0u64 {s.tally+=input[0u64]}
+}
+test "borrowed data outlives sibling writes through a private helper" {
+    let s=Store {data:Vec.filled(3u64,7u64), tally:0u64,count:0u64}
+    let row=s.data.view_of()
+    record(mut s,row)
+    record(mut s,s.data.view_of())
+    assert s.tally==14u64
+    assert s.count==6u64
+    assert row[1u64]==7u64
+}
+"#;
+    let dir = source_tree(
+        "sibling_call",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"sibling_call\", caps: [] }\n",
+            ),
+            ("sibling_call.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_early_visitor() {
+    let source = r#"namespace early_visitor
+@derive(Copy)
+pub struct Empty {}
+@derive(Copy)
+pub struct Stop {pub n:u64}
+@inline
+pub fn each(row:[u64], visit:(u64)->()) fails { Empty } {
+    if row.len==0 {fail Empty {}}
+    for x in row {visit(x)}
+}
+pub fn stop_on_four(row:[u64]) fails {Empty, Stop} {
+    let count:u64=0
+    each(row) {x =>
+        count+=1
+        if x==4u64 {fail Stop {n:count}}
+        if x==0u64 {fail Empty {}}
+    }?
+}
+test "visitor fails before reading later entries and preserves the payload" {
+    let row=[8u64,4u64,0u64]
+    let index:u64=try {stop_on_four(row)?;0u64} catch {
+        Stop {n}=>n,
+        e=>fail e,
+    }
+    assert index==2u64
+    let visits:u64=0
+    each(row) {x => visits+=x }?
+    assert visits==12u64
+}
+"#;
+    let dir = source_tree(
+        "early_visitor",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"early_visitor\", caps: [] }\n",
+            ),
+            ("early_visitor.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_qualified_slots() {
+    let source = r#"namespace qualified_slots
+pub trait Append {
+    fn add(mut row:Self, n:u64)
+}
+impl Append for Vec<u64> {
+    fn add(mut row:Self, n:u64) { row.push(n+1u64) }
+}
+pub struct Bucket {pub total:u64}
+impl Append for Bucket {
+    fn add(mut row:Self,n:u64) { row.total+=n }
+}
+test "direct qualified calls use the selected concrete receiver type" {
+    let row=Vec.new<u64>()
+    let box1=Bucket {total:2u64}
+    Append.add(mut row, 7u64)
+    Append.add(mut box1, 9u64)
+    assert box1.total==11u64
+    assert row[0u64]==8u64
+}
+"#;
+    let dir = source_tree(
+        "qualified_slots",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"qualified_slots\", caps: [] }\n",
+            ),
+            ("qualified_slots.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_repeated_choice() {
+    let source = r#"namespace repeated_choice
+pub enum Choice { All, Limited(Vec<u64>) }
+pub struct Filter {pub choice:Choice, pub seen:u64}
+pub fn scan(move filter:Filter) -> Filter {
+    let f=move filter
+    for i in 0u64..6u64 {
+        let pass=match f.choice {
+            .All => true,
+            .Limited(indices) => f.seen<indices.len() && indices[f.seen]==i,
+        }
+        if pass {f.seen+=1u64}
+    }
+    move f
+}
+test "repeat selection while keeping the vector in its owner" {
+    let entries = Vec.new<u64>()
+    entries.push(2u64)
+    entries.push(5u64)
+    let got=scan(Filter{choice:.Limited(move entries), seen:0u64})
+    assert got.seen==2u64
+    assert got.choice is .Limited(cols) && cols[1u64]==5u64
+}
+"#;
+    let dir = source_tree(
+        "repeated_choice",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"repeated_choice\", caps: [] }\n",
+            ),
+            ("repeated_choice.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_selected_transfer() {
+    let source = r#"namespace selected_transfer
+pub enum Choice { Empty, Full(Vec<u64>) }
+pub struct Store { pub choice:Choice }
+pub fn release(move items:Store)->Vec<u64> {
+    match items.choice {
+        .Empty=>Vec.new<u64>(),
+        .Full(data)=>data,
+    }
+}
+test "return transfers a payload from the consumed field" {
+    let values=Vec.filled(2u64,39u64)
+    let out=release(Store{choice:.Full(move values)})
+    assert out[0u64]==39u64
+}
+"#;
+    let dir = source_tree(
+        "selected_transfer",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"selected_transfer\", caps: [] }\n",
+            ),
+            ("selected_transfer.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

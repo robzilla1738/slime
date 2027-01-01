@@ -54,6 +54,7 @@ struct BloodCtx<'a> {
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
     current_failure: Option<String>,
+    visitors: attempts::Visitors,
     error_union: Option<(String, Vec<String>)>,
     /// Local bindings known to be mutated (reassigned, compound-assigned, passed `mut`, or mutated via field/index/push/truncate).
     mut_locals: BTreeSet<String>,
@@ -142,6 +143,7 @@ pub(super) fn emit_linked(
         uses_workers: file.uses_workers,
         in_fails_fn: false,
         current_failure: None,
+        visitors: attempts::Visitors::discover(items()),
         error_union: None,
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
@@ -221,6 +223,15 @@ pub(super) fn emit_linked(
         }
     }
 
+    for projection in ctx
+        .projections
+        .values()
+        .filter(|p| !p.method)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
+        ctx.index_item(&Item::Fn(projection.helper), None);
+    }
     ctx.index_writeback(items());
     // Slime's constant declaration grammar cannot refer to a comptime
     // accessor. Carry the binding mode to dependent constants, in any order.
@@ -255,6 +266,7 @@ pub(super) fn emit_linked(
         }
         ctx.em.flush_remaining_comments();
     }
+    ctx.emit_visitors();
     if ctx.em.out.contains("_BloodUnit")
         || ctx.helpers.values().any(|body| body.contains("_BloodUnit"))
     {
@@ -296,7 +308,7 @@ fn derives_copy(attrs: &[Attr]) -> bool {
 fn computed_constant(expr:&Expr,calls:&BTreeSet<String>)->bool {
     match expr {
         Expr::Ident(name,_)=> calls.contains(&safe_ident(name)),
-        Expr::Call{..}=>true,
+        Expr::Call{..} | Expr::Block(..) => true,
         Expr::Paren(inner,_)|Expr::Unary(_,inner,_)=>computed_constant(inner,calls),
         Expr::Binary(_,lhs,rhs,_)=>computed_constant(lhs,calls) || computed_constant(rhs,calls),
         Expr::Array(values,_)|Expr::Tuple(values,_)=>values.iter().any(|expr|computed_constant(expr,calls)),
@@ -570,7 +582,19 @@ impl BloodCtx<'_> {
             Item::Fn(f) => {
                 self.em.flush_comments_before(f.line);
                 if let Some(projection) = self.projections.get(&f.name).cloned() {
-                    self.emit_fn(&projection.helper, None);
+                    if projection.method {
+                        self.emit_fn(&projection.helper, None);
+                    } else {
+                        // Both forms belong to the same source item. Keep the
+                        // full signature for function values and computed places.
+                        self.em.enter_fn(safe_ident(&f.name));
+                        self.emit_definition(f, None);
+                        let comments = std::mem::take(&mut self.em.comments);
+                        self.emit_definition(&projection.helper, None);
+                        self.em.comments = comments;
+                        self.em
+                            .exit_fn(f.line, self.in_test_file && f.name.starts_with("test_"));
+                    }
                 } else {
                     if let Some(expanded) = self.forwarding.remove(&f.name) {
                         // The callee retains its own source comments. Its
@@ -587,7 +611,12 @@ impl BloodCtx<'_> {
                 self.em.flush_comments_before(c.line);
                 let vis = if c.is_pub { "pub " } else { "" };
                 let ty_s = self.fmt_type(&c.ty);
+                let outer_mut = std::mem::take(&mut self.mut_locals);
+                if let Expr::Block(statements, _) = &c.value {
+                    self.mut_locals = self.collect_mut_locals(statements);
+                }
                 let val_s = self.render_expr(&c.value, Some(&ty_s));
+                self.mut_locals = outer_mut;
                 let id = safe_ident(&c.name);
                 if self.enum_tables.contains(&id) {
                     // The Slime constant evaluator accepts aggregate arrays but
@@ -849,6 +878,19 @@ impl BloodCtx<'_> {
     }
 
     fn emit_fn(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
+        let required = receiver_type == Some("Self") && f.body.is_none();
+        if !required {
+            self.em.enter_fn(safe_ident(&f.name));
+        }
+        self.emit_definition(f, receiver_type);
+        if !required {
+            let name = f.name.rsplit('.').next().unwrap_or(&f.name);
+            self.em
+                .exit_fn(f.line, self.in_test_file && name.starts_with("test_"));
+        }
+    }
+
+    fn emit_definition(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
         let in_impl = receiver_type.is_some();
         let required = receiver_type == Some("Self") && f.body.is_none();
         let method = f.name.rsplit_once('.').filter(|(owner, _)| {
@@ -858,9 +900,6 @@ impl BloodCtx<'_> {
         });
         let fname = safe_ident(method.map_or(&f.name, |(_, name)| name));
         let mut receiver = None;
-        if !required {
-            self.em.enter_fn(safe_ident(&f.name));
-        }
         let mut generics = f.generics.clone();
         let mut owner_ty = None;
         if let Some((owner, _)) = method {
@@ -939,7 +978,12 @@ impl BloodCtx<'_> {
                     pmut = true;
                 }
                 self.declare_type(&ts);
-                scope.insert(pname.clone(), ts.clone());
+                let concrete = if ts == "Self" {
+                    receiver_type.unwrap_or(&ts).to_owned()
+                } else {
+                    ts.clone()
+                };
+                scope.insert(pname.clone(), concrete);
                 let kw = if p.is_take {
                     "take "
                 } else if pmut {
@@ -947,7 +991,11 @@ impl BloodCtx<'_> {
                 } else {
                     ""
                 };
-                if idx == 0 && (receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts)) {
+                if idx == 0
+                    && (receiver_type.is_some() && ts == "Self"
+                        || receiver_type == Some(&ts)
+                        || owner_ty.as_ref() == Some(&ts))
+                {
                     params_out.push(format!("{kw}self"));
                     receiver = Some(pname);
                 } else {
@@ -1156,7 +1204,7 @@ impl BloodCtx<'_> {
         }
         self.error_union=None;
         self.current_failure=None;
-        self.em.exit_fn(f.line, self.in_test_file && fname.starts_with("test_"));
+
     }
 
     fn result_type(&self, ty:&TypeExpr, view:bool) -> String {
@@ -1289,6 +1337,16 @@ impl BloodCtx<'_> {
                     if self.cursor_init(&id,init) {return;}
                     if self.bind_receiver_view(&id,init) || self.bind_index_loan(&id, init, *line) || self.bind_range_choice(&id, init, *line) { return; }
                     if let Expr::Array(values,_) = init {
+                        if let Some(annotation @ TypeExpr::Array(elem,_)) = ty {
+                            if let TypeExpr::Tuple(cols)=elem.as_ref() {
+                                if self.bind_tuple_text(&id,annotation,cols,values) { return; }
+                            }
+                            if matches!(elem.as_ref(), TypeExpr::Slice(_))
+                                && self.bind_slice_row(&id, annotation, elem, values)
+                            {
+                                return;
+                            }
+                        }
                         if ty.is_none() && !self.mut_locals.contains(&id) {
                             if let Some((storage,refs))=self.text_row(&id, values) {
                                 for binding in storage {self.em.writeln(&binding);}
@@ -1730,7 +1788,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                let s = self.render_expr(scrutinee, None);
+                let s = self.match_subject(scrutinee, self.infer_expr_type(expr).as_deref());
                 let is_checked_opt = is_checked_int_expr(scrutinee);
                 let scrut_ty = self.infer_expr_type(scrutinee);
                 self.em.writeln(&format!("match {s} {{"));
@@ -1994,14 +2052,22 @@ impl BloodCtx<'_> {
                     Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
                     _ => None,
                 };
-                ty.or_else(|| match else_body.as_deref()? {
+                if ty.is_some() && ty.as_deref() != Some("str") {
+                    return ty;
+                }
+                let other = else_body.as_deref().and_then(|arm| match arm {
                     Expr::Block(stmts, _) => match stmts.last()? {
                         Stmt::Expr(value) => self.infer_expr_type(value),
                         _ => None,
                     },
                     other => self.infer_expr_type(other),
-                })
-            },
+                });
+                if matches!(other.as_deref(), Some("String" | "_BloodText")) {
+                    other
+                } else {
+                    ty.or(other)
+                }
+            }
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
                 if let Some((owner, _)) = self.qualified_variant(expr) {
@@ -2172,7 +2238,23 @@ impl BloodCtx<'_> {
                 }
                 None
             }
-            Expr::Unary("try", inner, _) => self.infer_expr_type(inner),
+            Expr::Unary("try", inner, _) => {
+                let ty = self.infer_expr_type(inner)?;
+                if let Expr::Call { callee, .. } = inner.as_ref() {
+                    let target = match callee.as_ref() {
+                        Expr::Field(base, name, _) => self
+                            .infer_expr_type(base)
+                            .map(|owner| format!("{owner}.{name}"))
+                            .or_else(|| intrinsics::path(callee)),
+                        other => intrinsics::path(other),
+                    };
+                    if let Some(error) = target.and_then(|key| self.failures.get(&safe_ident(&key)))
+                    {
+                        return Some(format!("Result<{ty}, {error}>"));
+                    }
+                }
+                Some(ty)
+            }
             Expr::Match {
                 scrutinee, arms, ..
             } => {
@@ -2855,7 +2937,9 @@ impl BloodCtx<'_> {
                 let value = self
                     .buffer_call(callee, type_args, args, expected_ty)
                     .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
-                if self.borrowed_scalar(callee).is_some()
+                if self.forwarding_failure(callee) {
+                    format!("{value}?")
+                } else if self.borrowed_scalar(callee).is_some()
                     && !expected_ty.is_some_and(|ty| ty.starts_with("view "))
                 {
                     format!("{value}.copied()")
@@ -2898,6 +2982,9 @@ impl BloodCtx<'_> {
             }
             Expr::TryQ(inner, _) if self.in_test_body => format!("{}.unwrap()", self.fallible_expr(inner)),
             Expr::TryQ(inner, _) => {
+                if let Some(call) = self.inline_visitor(inner) {
+                    return format!("{call}?");
+                }
                 self.propagate_errors(inner);
                 format!("{}?", self.fallible_expr(inner))
             },
@@ -2935,7 +3022,15 @@ impl BloodCtx<'_> {
                             _ => {
                                 if let Some(name)=arms.iter().find_map(|arm| {
                                     match &arm.pat {
-                                        Pattern::Record{path,..}=>self.record_name(path,None),
+                                        Pattern::Record{path,..}=> {
+                                            let key = self.record_name(path,None)?;
+                                            if let Some((owner,variant))=key.rsplit_once('.') {
+                                                if self.variants.get(variant).is_some_and(|set|set.contains(owner)){
+                                                    return Some(owner.to_owned());
+                                                }
+                                            }
+                                            Some(key)
+                                        },
                                         Pattern::Ident(name) if self.defaults.contains_key(name)=>Some(safe_ident(name)),
                                         _=>None,
                                     }
@@ -3009,6 +3104,13 @@ impl BloodCtx<'_> {
                     self.bind_record_fields(pat,ty.as_deref(),&mut scope);
                 }
                 self.local_types.push(scope);
+                let text_owner = if expected_ty.is_none() && else_body.is_some() {
+                    self.infer_expr_type(expr)
+                        .filter(|ty| matches!(ty.as_str(), "String" | "_BloodText"))
+                } else {
+                    None
+                };
+                let expected_ty = expected_ty.or(text_owner.as_deref());
                 let t = self.render_block_with_type(then_body, expected_ty);
                 self.local_types.pop();
                 match else_body {
@@ -3022,8 +3124,13 @@ impl BloodCtx<'_> {
                     None => format!("if {c} {{ {t} }}"),
                 }
             }
-            Expr::Match { scrutinee, arms, .. } => {
-                let s = self.render_expr(scrutinee, None);
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let s = self.match_subject(
+                    scrutinee,
+                    expected_ty.or(self.infer_expr_type(expr).as_deref()),
+                );
                 let ty = self.infer_expr_type(scrutinee);
                 let mut parts = Vec::with_capacity(arms.len());
                 let owned = if expected_ty.is_none() {
@@ -3096,7 +3203,7 @@ impl BloodCtx<'_> {
                 let visitor = expected_ty
                     .is_some_and(|t| t.starts_with("fn(") && t.contains(") -> Result<(), "));
                 let rendered = if visitor {
-                    self.visitor_closure(body, &ps, &reads)
+                    self.visitor_closure(body, &ps, &reads, expected_ty)
                 } else {
                     let bs = self.render_inline_block(body);
                     format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
@@ -3289,6 +3396,11 @@ impl BloodCtx<'_> {
             }
         }
 
+        if type_args.is_empty() {
+            if let Some(value) = self.qualified_call(callee, args) {
+                return value;
+            }
+        }
         // A trait-qualified call on a constrained type parameter carries
         // its receiver explicitly. Slime selects the bound at the receiver.
         let dispatch;
@@ -3341,8 +3453,14 @@ impl BloodCtx<'_> {
             let ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
             format!(".<{}>", ts.join(", "))
         };
-        let call = self.projected_call(callee,&out_args).unwrap_or_else(||format!("{callee_s}{ta}({})", out_args.join(", ")));
-        if loans.is_empty() { call } else { format!("{{ {}\n{call} }}", loans.join("\n")) }
+        let call = self
+            .projected_call(callee, args, &out_args)
+            .unwrap_or_else(|| format!("{callee_s}{ta}({})", out_args.join(", ")));
+        if loans.is_empty() {
+            call
+        } else {
+            format!("{{ {}\n{call} }}", loans.join("\n"))
+        }
     }
 
     fn render_shift_count(&mut self, expr: &Expr) -> String {

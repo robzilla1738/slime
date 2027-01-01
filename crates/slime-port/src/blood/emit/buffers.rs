@@ -72,6 +72,63 @@ impl BloodCtx<'_> {
         }
     }
 
+    // A fixed array of views needs independent backing storage for each
+    // literal, including empty literals and rows of different lengths.
+    pub(super) fn bind_slice_row(
+        &mut self,
+        id: &str,
+        annotation: &TypeExpr,
+        elem: &TypeExpr,
+        values: &[Expr],
+    ) -> bool {
+        let TypeExpr::Slice(item) = elem else {
+            return false;
+        };
+        let item_ty = self.fmt_type(item);
+        let ty = self.fmt_type(annotation);
+        let mut rows = Vec::new();
+        for (i, v) in values.iter().enumerate() {
+            let mut temp = format!("_blood_row_{id}_{i}");
+            while self.lookup_type(&temp).is_some() {
+                temp.push('_')
+            }
+            let value = match v {
+                Expr::Array(elements, _) => {
+                    let storage = format!("[{item_ty}; {}]", elements.len());
+                    let init = self.render_expr(v, Some(&storage));
+                    self.em.writeln(&format!("let {temp}: {storage} = {init}"));
+                    format!("{temp}.as_slice()")
+                }
+                _ if self
+                    .infer_expr_type(v)
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Vec<") || t.contains(';')) =>
+                {
+                    let owner = self.render_expr(v, None);
+                    if path(v).is_some() {
+                        format!("{owner}.as_slice()")
+                    } else {
+                        self.em.writeln(&format!("let {temp} = {owner}"));
+                        format!("{temp}.as_slice()")
+                    }
+                }
+                _ => self.render_expr(v, Some(&self.fmt_type(elem))),
+            };
+            let view = format!("{temp}_view");
+            self.em.writeln(&format!("let {view} = {value}"));
+            rows.push(view)
+        }
+        let kw = if self.mut_locals.contains(id) {
+            "mut "
+        } else {
+            ""
+        };
+        self.em
+            .writeln(&format!("let {kw}{id}: {ty} = [{}]", rows.join(", ")));
+        self.bind_local(id, ty);
+        true
+    }
+
     /// Keep every interpolated string alive for as long as the row of views.
     /// Existing named text is borrowed in place, never moved into a new array.
     pub(super) fn text_row(&mut self, id: &str, values: &[Expr]) -> Option<(Vec<String>, String)> {
@@ -386,6 +443,69 @@ impl BloodCtx<'_> {
         ))
     }
 
+    // If both arms select a slice of the same owner, compute only the
+    // chosen arm's bounds and setup. Open the mutable view afterwards.
+    fn selected_range(
+        &mut self,
+        name: &str,
+        cond: &Expr,
+        yes: &[Stmt],
+        no: &[Stmt],
+    ) -> Option<(String, View, String)> {
+        fn bounds(branch: &[Stmt]) -> Option<(&Expr, Vec<Stmt>)> {
+            let (
+                Stmt::Expr(Expr::Call {
+                    callee, args, line, ..
+                }),
+                prefix,
+            ) = branch.split_last()?
+            else {
+                return None;
+            };
+            let Expr::Field(owner, method, _) = callee.as_ref() else {
+                return None;
+            };
+            let [lo, hi] = args.as_slice() else {
+                return None;
+            };
+            if !matches!(method.as_str(), "slice_mut" | "slice_u8_mut")
+                || prefix.iter().any(|s| matches!(s, Stmt::Let { .. }))
+            {
+                return None;
+            }
+            let typed = |value: &Expr| Expr::Call {
+                callee: Box::new(Expr::Field(
+                    Box::new(value.clone()),
+                    "to_usize".into(),
+                    *line,
+                )),
+                args: Vec::new(),
+                type_args: Vec::new(),
+                line: *line,
+            };
+            let mut stmts = prefix.to_vec();
+            stmts.push(Stmt::Expr(Expr::Tuple(
+                vec![typed(&lo.2), typed(&hi.2)],
+                *line,
+            )));
+            Some((owner, stmts))
+        }
+        let (owner, left) = bounds(yes)?;
+        let (other, right) = bounds(no)?;
+        if path(owner)? != path(other)? {
+            return None;
+        }
+        let ty = self.infer_expr_type(owner)?;
+        let item = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+        let source = self.render_expr(owner, None);
+        let test = self.render_expr(cond, Some("bool"));
+        let a = self.render_block_with_type(&left, Some("(usize, usize)"));
+        let b = self.render_block_with_type(&right, Some("(usize, usize)"));
+        let prefix = format!("_blood_loan_{name}");
+        let setup=format!("let ({prefix}_lo, {prefix}_hi) = if {test} {{ {a} }} else {{ {b} }}\nlet mut {prefix} = {source}.as_mut_slice()\nassert {prefix}_lo <= {prefix}_hi && {prefix}_hi <= {prefix}.len()");
+        Some((setup, View::Range(prefix), format!("[{item}]")))
+    }
+
     // A named range is shared in Slime. Capture a writable whole view and
     // evaluate the endpoints once, then reborrow the range at the call.
     pub(super) fn mutable_range(
@@ -393,6 +513,17 @@ impl BloodCtx<'_> {
         name: &str,
         init: &Expr,
     ) -> Option<(String, View, String)> {
+        if let Expr::If {
+            cond,
+            then_body,
+            else_body: Some(other),
+            ..
+        } = init
+        {
+            if let Expr::Block(no, _) = other.as_ref() {
+                return self.selected_range(name, cond, then_body, no);
+            }
+        }
         let Expr::Call {
             callee,
             args,
@@ -482,7 +613,7 @@ impl BloodCtx<'_> {
         }
         if !matches!(
             method.as_str(),
-            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
+            "slice" | "slice_mut" | "view_range" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
         ) {
             return None;
         }
@@ -508,6 +639,16 @@ impl BloodCtx<'_> {
         };
         let class = path(receiver);
         let method = method.as_str();
+        if let ("view_range", [lo, hi]) = (method, args) {
+            if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
+                return Some(format!(
+                    "{}[{}..{}]",
+                    self.render_expr(receiver, None),
+                    self.render_as_usize(&lo.2),
+                    self.render_as_usize(&hi.2)
+                ));
+            }
+        }
         if let ("byte", [index]) = (method, args) {
             if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
                 return Some(format!(
