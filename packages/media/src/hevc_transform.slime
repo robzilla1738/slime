@@ -178,7 +178,7 @@ fn clip(value: i32) -> i32 {
 }
 
 pub fn residual(mut r: Cabac, log: usize, color: bool, mode: usize, hide: bool,
-                bypass: bool, skip_enabled: bool, qp: usize, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
+                bypass: bool, skip_enabled: bool, inter: bool, qp: usize, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
     let skip = !bypass && skip_enabled && log == 2usize && r.bin(if color { SKIP + 1usize } else { SKIP })
     coefficients(mut r, log, color, mode, hide && !bypass, mut matrix)?
     if bypass { return Ok(()) }
@@ -190,7 +190,7 @@ pub fn residual(mut r: Cabac, log: usize, color: bool, mode: usize, hide: bool,
         matrix[i] = if skip { (d + 16i32) >> 5u32 } else { d }
     }
     if skip { return Ok(()) }
-    let dst = !color && n == 4usize
+    let dst = !inter && !color && n == 4usize
     let mut temp = [0i32; 1024]
     for y in 0usize..n {
         for k in 0usize..n {

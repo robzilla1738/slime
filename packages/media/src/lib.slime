@@ -22,6 +22,7 @@ mod avc_transform
 mod avc_cabac
 pub mod h264
 mod hevc_cabac
+mod hevc_motion
 mod hevc_transform
 mod hevc_intra
 mod hevc_header
