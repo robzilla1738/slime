@@ -56,6 +56,8 @@ pub enum MirIntrinsic {
     HeapAllocs,
     /// Cumulative successful heap allocation requests, without subtracting frees.
     HeapBytes,
+    /// Steps executed by this interpreter. Compiled code reports zero.
+    VmSteps,
     /// Allocate & freeze `take val: T` into an atomic refcounted `Shared<T>` handle.
     SharedNew { inner_ty: Type, shared_struct: StructId },
     /// Atomic `fetch_add(1)` clone returning the same `Shared<T>` handle.
@@ -334,7 +336,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
-        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
@@ -424,7 +426,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
-        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32

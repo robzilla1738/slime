@@ -1,0 +1,15 @@
+fn advance() -> u64 {
+    let mut n = 0u64
+    for i in 0u64..32u64 { n += i }
+    n
+}
+
+pub fn main() -> i32 {
+    let a = vm_steps()
+    if advance() != 496u64 { return 2i32 }
+    let b = vm_steps()
+    let c = vm_steps()
+    if a == 0u64 && b == 0u64 && c == 0u64 { return 0i32 }
+    if a > 0u64 && b > a + 32u64 && c > b { return 1i32 }
+    3i32
+}

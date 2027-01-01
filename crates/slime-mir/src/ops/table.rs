@@ -566,6 +566,7 @@ complex_ops!(
         (58, MirIntrinsic::TaskScopeStat, "intrinsic.task_scope_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read task scope snapshot field (active/parked/completed/cancelled/is_cancelled/is_timed_out/limit/deadline_ns).", BackendSupportMatrix::ALL, "s07_task_scope_inspect"),
         (59, MirIntrinsic::HeapAllocs, "intrinsic.heap_allocs", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe runtime heap allocation count in program order.", BackendSupportMatrix::ALL, "heap_allocs"),
         (60, MirIntrinsic::HeapBytes, "intrinsic.heap_bytes", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe successful heap allocation bytes in program order.", BackendSupportMatrix::ALL, "heap_bytes"),
+        (61, MirIntrinsic::VmSteps, "intrinsic.vm_steps", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe interpreter steps in program order or zero in compiled code.", BackendSupportMatrix::ALL, "vm_steps"),
     ]
 );
 

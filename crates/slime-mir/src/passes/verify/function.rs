@@ -455,11 +455,15 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
     }
     if let Some(intr) = &func.intrinsic {
         match intr {
-            crate::ir::MirIntrinsic::HeapAllocs | crate::ir::MirIntrinsic::HeapBytes => {
+            crate::ir::MirIntrinsic::VmSteps | crate::ir::MirIntrinsic::HeapAllocs | crate::ir::MirIntrinsic::HeapBytes => {
                 if func.param_count != 0 || func.ret_ty != Type::U64 {
                     diags.push(err(
                         "E_BAD_INTRINSIC",
-                        "heap allocation snapshot requires () -> u64".to_owned(),
+                        if matches!(intr, crate::ir::MirIntrinsic::VmSteps) {
+                            "VM step snapshot requires () -> u64"
+                        } else {
+                            "heap allocation snapshot requires () -> u64"
+                        }.to_owned(),
                         func.span,
                     ));
                 }
