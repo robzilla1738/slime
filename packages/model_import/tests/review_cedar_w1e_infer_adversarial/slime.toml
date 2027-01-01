@@ -1,0 +1,11 @@
+[package]
+name = "review_cedar_w1e_infer_adversarial"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "suite.slime"
+
+[dependencies]
+model_import = { path = "../..", capabilities = [] }
+ml = { path = "../../../ml", capabilities = [] }
