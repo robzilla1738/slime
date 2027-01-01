@@ -494,7 +494,17 @@ impl BloodCtx<'_> {
                 ));
             }
         }
-        if matches!(method, "swap_remove" | "find_index" | "any" | "to_vec" | "eq" | "remove_copy" | "insert_copy" | "append_copy") {
+        if matches!(
+            method,
+            "swap_remove"
+                | "find_index"
+                | "any"
+                | "to_vec"
+                | "eq"
+                | "remove_copy"
+                | "insert_copy"
+                | "append_copy"
+        ) {
             let ty = self.infer_expr_type(receiver)?;
             let vector = ty.starts_with("Vec<");
             if vector || ty.starts_with('[') {
@@ -508,7 +518,11 @@ impl BloodCtx<'_> {
                         };
                         let slice = format!("[{element}]");
                         let rhs = self.render_expr(&other.2, Some(&slice));
-                        let lhs = if vector { format!("{base}.as_slice()") } else { base };
+                        let lhs = if vector {
+                            format!("{base}.as_slice()")
+                        } else {
+                            base
+                        };
                         if element == "u8" {
                             self.declare_bytes_eq();
                             return Some(format!("_blood_bytes_eq({lhs}, {rhs})"));
@@ -517,12 +531,18 @@ impl BloodCtx<'_> {
                         return Some(format!("_blood_eq_slice({lhs}, {rhs})"));
                     }
                     ("append_copy", [other]) if vector => {
-                        self.declare("append_copy","fn _blood_append_copy<T: Copy>(mut dst: Vec<T>, src: Vec<T>) {
+                        self.declare(
+                            "append_copy",
+                            "fn _blood_append_copy<T: Copy>(mut dst: Vec<T>, src: Vec<T>) {
     if src.len() == 0usize { return }
     dst.reserve(src.len())
     for i in 0usize..src.len() { dst.push(src[i]) }
-}");
-                        return Some(format!("_blood_append_copy(mut {base}, {})",self.render_expr(&other.2, Some(&ty))));
+}",
+                        );
+                        return Some(format!(
+                            "_blood_append_copy(mut {base}, {})",
+                            self.render_expr(&other.2, Some(&ty))
+                        ));
                     }
                     ("remove_copy", [at]) if vector => {
                         self.standard_error("std.NotFound");
@@ -535,9 +555,12 @@ impl BloodCtx<'_> {
     }
     Ok(v.pop().unwrap())
 }");
-                        return Some(format!("_blood_remove_copy(mut {base}, {})",self.render_expr(&at.2, Some("u64"))));
+                        return Some(format!(
+                            "_blood_remove_copy(mut {base}, {})",
+                            self.render_expr(&at.2, Some("u64"))
+                        ));
                     }
-                    ("insert_copy", [at,value]) if vector => {
+                    ("insert_copy", [at, value]) if vector => {
                         self.standard_error("std.NotFound");
                         self.declare("insert_copy","fn _blood_insert_copy<T: Copy>(mut v: Vec<T>, i: u64, x: T) -> Result<(),NotFound> {
     if i > v.len().to_u64() { return Err(NotFound {}) }
@@ -545,7 +568,11 @@ impl BloodCtx<'_> {
     Ok(())
 }");
                         let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
-                        return Some(format!("_blood_insert_copy(mut {base}, {}, {})",self.render_expr(&at.2, Some("u64")),self.render_expr(&value.2, Some(elem))));
+                        return Some(format!(
+                            "_blood_insert_copy(mut {base}, {}, {})",
+                            self.render_expr(&at.2, Some("u64")),
+                            self.render_expr(&value.2, Some(elem))
+                        ));
                     }
                     ("swap_remove", [at]) if vector => {
                         self.standard_error("std.NotFound");

@@ -7,11 +7,15 @@ struct _BloodTape {
     bias: bool,
     strict: bool,
     drift: bool,
+    drift_at: usize,
+    tracing: bool,
+    notes: Vec<u8>,
 }
 
 fn _blood_fresh(seed: u64, zeros: bool, bias: bool) -> _BloodTape {
     _BloodTape { rng: _BloodRng { state: seed }, draws: Vec.with_capacity(0usize),
-        at: 0u64, rejected: false, zeros: zeros, bias: bias, strict: false, drift: false }
+        at: 0u64, rejected: false, zeros: zeros, bias: bias, strict: false, drift: false, drift_at: 0usize,
+        tracing: false, notes: Vec.with_capacity(0usize) }
 }
 
 // Centering, endpoint order and deduplication affect the replay stream.
@@ -45,8 +49,12 @@ fn _blood_draw(mut t: _BloodTape, span: u64, edges: bool) -> u64 {
     let mut x = 0u64
     if t.at < t.draws.len().to_u64() {
         let old = t.draws[t.at.to_usize()]
-        if old <= span { x = old } else if t.strict { t.drift = true }
+        if old <= span { x = old } else if t.strict && !t.drift {
+            t.drift = true
+            t.drift_at = t.at.to_usize()
+        }
     } else if t.strict {
+        if !t.drift { t.drift_at = t.at.to_usize() }
         t.drift = true
     } else {
         if !t.zeros {

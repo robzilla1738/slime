@@ -2,29 +2,52 @@
 use super::{safe_ident, BTreeMap, BloodCtx, Expr};
 
 impl BloodCtx<'_> {
-    pub(super) fn comprehension(&mut self,value:&Expr,name:&str,input:&Expr,expected:Option<&str>)->String {
+    pub(super) fn comprehension(
+        &mut self,
+        value: &Expr,
+        name: &str,
+        input: &Expr,
+        expected: Option<&str>,
+    ) -> String {
         let index = safe_ident(name);
-        let mut base="_blood_sequence".to_owned();
-        while base==index || self.lookup_type(&base).is_some(){base.push('_');}
-        let inner=self.infer_for_var_type(input);
-        let (preamble,capacity,iter)=if let Expr::Binary("..",lo,hi,_) = input {
-            let low=self.render_expr(lo, inner.as_deref());
-            let high=self.render_expr(hi, inner.as_deref());
-            let lo=format!("{base}_start");
-            let hi=format!("{base}_end");
-            let width = if inner.as_deref()==Some("usize"){""}else{".to_usize()"};
-            (format!("let {lo} = {low}\nlet {hi} = {high}\n"),
-             format!("if {hi} > {lo} {{ ({hi} - {lo}){width} }} else {{ 0usize }}"),
-             format!("{lo}..{hi}"))
+        let mut base = "_blood_sequence".to_owned();
+        while base == index || self.lookup_type(&base).is_some() {
+            base.push('_');
+        }
+        let inner = self.infer_for_var_type(input);
+        let (preamble, capacity, iter) = if let Expr::Binary("..", lo, hi, _) = input {
+            let low = self.render_expr(lo, inner.as_deref());
+            let high = self.render_expr(hi, inner.as_deref());
+            let lo = format!("{base}_start");
+            let hi = format!("{base}_end");
+            let width = if inner.as_deref() == Some("usize") {
+                ""
+            } else {
+                ".to_usize()"
+            };
+            (
+                format!("let {lo} = {low}\nlet {hi} = {high}\n"),
+                format!("if {hi} > {lo} {{ ({hi} - {lo}){width} }} else {{ 0usize }}"),
+                format!("{lo}..{hi}"),
+            )
         } else {
-            (String::new(),"0usize".to_owned(),self.render_for_iter(input,inner.as_deref()))
+            (
+                String::new(),
+                "0usize".to_owned(),
+                self.render_for_iter(input, inner.as_deref()),
+            )
         };
         self.local_types.push(BTreeMap::new());
-        if let Some(ty)=inner {self.bind_local(&index,ty);}
-        let elem=expected.and_then(|t|t.strip_prefix("Vec<")?.strip_suffix('>')).map(str::to_owned).or_else(||self.infer_expr_type(value));
-        let body=self.render_expr(value,elem.as_deref());
+        if let Some(ty) = inner {
+            self.bind_local(&index, ty);
+        }
+        let elem = expected
+            .and_then(|t| t.strip_prefix("Vec<")?.strip_suffix('>'))
+            .map(str::to_owned)
+            .or_else(|| self.infer_expr_type(value));
+        let body = self.render_expr(value, elem.as_deref());
         self.local_types.pop();
-        let annotation=elem.map(|t|format!(": Vec<{t}>")).unwrap_or_default();
+        let annotation = elem.map(|t| format!(": Vec<{t}>")).unwrap_or_default();
         format!("{{ {preamble}let mut {base}{annotation} = Vec.with_capacity({capacity})\nfor {index} in {iter} {{ {base}.push({body}) }}\n{base} }}")
     }
 }

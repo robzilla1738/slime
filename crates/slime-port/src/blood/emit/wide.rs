@@ -187,11 +187,14 @@ impl BloodCtx<'_> {
 }",
                 );
                 if op == "splitmix_word" {
-                    self.declare(op,"fn _blood_splitmix_word(seed:u64, index:u64) -> u64 {
+                    self.declare(
+                        op,
+                        "fn _blood_splitmix_word(seed:u64, index:u64) -> u64 {
     let pos = index.wrapping_add(1u64).wrapping_mul(11400714819323198485u64)
     _blood_splitmix_mix(seed.wrapping_add(pos))
-}");
-                    &["u64","u64"]
+}",
+                    );
+                    &["u64", "u64"]
                 } else {
                     &["u64"]
                 }
@@ -210,7 +213,11 @@ impl BloodCtx<'_> {
 }}"));
                 &["_BloodWide", "u64"]
             }
-            ("std.u32" | "std.u64", "wrapping_sub" | "wrapping_add" | "wrapping_mul" | "saturating_add" | "saturating_sub" | "saturating_mul") => {
+            (
+                "std.u32" | "std.u64",
+                "wrapping_sub" | "wrapping_add" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul",
+            ) => {
                 let [a, b] = args else { return None };
                 let ty = Some(&owner[4..]);
                 return Some(format!(

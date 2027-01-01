@@ -130,6 +130,7 @@ impl BloodCtx<'_> {
                                 | "range_u64"
                                 | "update"
                                 | "pick"
+                                | "show"
                                 | "uint_span"
                                 | "bool"
                                 | "below"
@@ -216,9 +217,9 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Comprehension(value, name, input, _) => {
-                self.scan_expr_mut(input,out);
+                self.scan_expr_mut(input, out);
                 let mut writes = BTreeSet::new();
-                self.scan_expr_mut(value,&mut writes);
+                self.scan_expr_mut(value, &mut writes);
                 writes.remove(&safe_ident(name));
                 out.extend(writes);
             }

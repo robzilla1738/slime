@@ -365,6 +365,9 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
             } else {
                 segments.iter().map(|s| safe_ident(s)).collect::<Vec<_>>().join(".")
             };
+            if base == "verify.Proof" && matches!(args.as_slice(), [TypeExpr::Unit]) {
+                return "_BloodProof".into();
+            }
             let base = match base.as_str() {
                 "text.Char" => "u32".into(),
                 "text.Decoded" => "_BloodDecoded".into(),
@@ -1944,7 +1947,11 @@ impl BloodCtx<'_> {
                         .into(),
                 )
             }
-            Expr::If { then_body, else_body, .. } => {
+            Expr::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 let ty = match then_body.last() {
                     Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
                     _ => None,
@@ -1953,7 +1960,7 @@ impl BloodCtx<'_> {
                     Expr::Block(stmts, _) => match stmts.last()? {
                         Stmt::Expr(value) => self.infer_expr_type(value),
                         _ => None,
-                    }
+                    },
                     other => self.infer_expr_type(other),
                 })
             },
@@ -3001,10 +3008,17 @@ impl BloodCtx<'_> {
 
     fn render_as_usize(&mut self, expr: &Expr) -> String {
         let ty = self.infer_expr_type(expr);
-        if matches!(expr,Expr::If{..}|Expr::Match{..}|Expr::Block(..)) {
-            let width = ty.as_deref().filter(|t|is_int_type_name(t)).unwrap_or("u64");
-            let value = self.render_expr(expr,Some(width));
-            return if width == "usize" { format!("({value})") } else { format!("({value}).to_usize()") };
+        if matches!(expr, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..)) {
+            let width = ty
+                .as_deref()
+                .filter(|t| is_int_type_name(t))
+                .unwrap_or("u64");
+            let value = self.render_expr(expr, Some(width));
+            return if width == "usize" {
+                format!("({value})")
+            } else {
+                format!("({value}).to_usize()")
+            };
         }
         if ty.as_deref().is_some_and(|t| t != "usize" && is_int_type_name(t)) ||
             (ty.is_none() && matches!(expr, Expr::Ident(..) | Expr::Field(..) | Expr::Binary(..) | Expr::Call { .. })) {
@@ -3052,6 +3066,7 @@ impl BloodCtx<'_> {
             }
         }
         if let Some(call) = self.json_call(callee,type_args,args) { return call; }
+        if let Some(call) = self.verify_call(callee, args) {return call;}
         if let Some(call) = self.standard_call(callee,type_args,args) {return call;}
         if let Some(call) = self.render_builtin(callee, args) { return call; }
         let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));

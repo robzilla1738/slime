@@ -1764,7 +1764,12 @@ impl<'a> Parser<'a> {
                     }
                     let input = self.parse_expr(true)?;
                     self.expect_sym("]")?;
-                    return Ok(Expr::Comprehension(Box::new(elem), name, Box::new(input), line));
+                    return Ok(Expr::Comprehension(
+                        Box::new(elem),
+                        name,
+                        Box::new(input),
+                        line,
+                    ));
                 }
                 if elems.is_empty() && self.eat_sym(";") {
                     let count = self.parse_expr(true)?;
@@ -1886,10 +1891,18 @@ impl<'a> Parser<'a> {
     }
 
     fn followed_by_match_arm(&self) -> bool {
-        let mut next = Parser { toks: self.toks, pos: self.pos + 1, pending_gt: false };
+        let mut next = Parser {
+            toks: self.toks,
+            pos: self.pos + 1,
+            pending_gt: false,
+        };
         loop {
-            if next.parse_pattern().is_err() { return false; }
-            if !next.eat_sym("|") { return next.check_sym("=>") || next.check_kw("if"); }
+            if next.parse_pattern().is_err() {
+                return false;
+            }
+            if !next.eat_sym("|") {
+                return next.check_sym("=>") || next.check_kw("if");
+            }
         }
     }
 
