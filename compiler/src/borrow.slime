@@ -28,8 +28,9 @@ struct LocalState {
 
 struct BorrowCtx {
     locals: Vec<LocalState>,
-    copy_params: Vec<String>,
+    type_params: Vec<(String, bool)>,
     cur_mod: String,
+    mod_index: usize,
     scope_depth: u32,
     loop_depth: u32,
     diags: Vec<Diag>,
@@ -38,46 +39,100 @@ struct BorrowCtx {
 fn collect_copy_bounds(ast: Ast, mut ctx: BorrowCtx, item: usize) {
     let start = ast.items[item].ty_params_start
     let end = start + ast.items[item].ty_params_len
-    let mut i = 0usize
-    while i < ast.copy_params.len() {
-        let slot = ast.copy_params[i]
-        if slot >= start && slot < end { ctx.copy_params.push(ast.strs[slot.to_usize()].clone()) }
-        i += 1usize
+    let mut slot = start
+    while slot < end {
+        let mut copy = false
+        let mut i = 0usize
+        while i < ast.copy_params.len() {
+            if ast.copy_params[i] == slot { copy = true; break }
+            i += 1usize
+        }
+        ctx.type_params.push((ast.strs[slot.to_usize()].clone(), copy))
+        slot += 1u32
     }
 }
 
-fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
-    if is_copy_primitive(ty) { return true }
-    let mut p = 0usize
-    while p < ctx.copy_params.len() {
-        if ctx.copy_params[p].as_str() == ty { return true }
-        p += 1usize
-    }
-    let base = base_type_head(ty)
-    let mut i = 0usize
-    while i < prog.syms.len() {
-        let is_type = match prog.syms[i].kind { .Struct => true, .Enum => true, _ => false }
-        if is_type && prog.syms[i].name.as_str() == base {
-            let mut mi = 0usize
-            while mi < prog.mods.len() {
-                if prog.mods[mi].name.as_str() == prog.syms[i].mod_name.as_str() {
-                    let item = prog.syms[i].item_id.to_usize()
-                    if !prog.mods[mi].ast.items[item].is_copy { return false }
-                    let args = split_top_comma(generic_inner(ty))
-                    if args.len() != prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return false }
-                    let mut k = 0usize
-                    while k < args.len() {
-                        if !is_copy_type_name(prog, ctx, args[k].as_str()) { return false }
-                        k += 1usize
+// Return the declaring module and item together. A name shared by a
+// sibling is never a reason to assume its Copy attribute.
+fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: str) -> Option<(usize, usize)> {
+    let mut si = 0usize
+    while si < prog.syms.len() {
+        if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
+            let nominal = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
+            if nominal && (module_name == requester || prog.syms[si].is_pub) {
+                let mut mi = 0usize
+                while mi < prog.mods.len() {
+                    if prog.mods[mi].name.as_str() == module_name {
+                        return Some((mi, prog.syms[si].item_id.to_usize()))
                     }
-                    return true
+                    mi += 1usize
                 }
-                mi += 1usize
             }
         }
-        i += 1usize
+        si += 1usize
     }
-    false
+    None
+}
+
+fn resolve_type(prog: ResolvedProgram, ctx: BorrowCtx, name: str) -> Option<(usize, usize)> {
+    let current = ctx.cur_mod.as_str()
+    let (module_name, leaf) = split_use_leaf(name, current)
+    let local = declared_type(prog, module_name.as_str(), leaf.as_str(), current)
+    if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
+    let mut found: Option<(usize, usize)> = None
+    let mut named = false
+    let mut ambiguous = false
+    let mut ti = 0usize
+    while ti < prog.mods[ctx.mod_index].ast.top_items.len() {
+        let iu = prog.mods[ctx.mod_index].ast.top_items[ti].to_usize()
+        if match prog.mods[ctx.mod_index].ast.items[iu].kind { .Use => true, _ => false } {
+            let paths = expand_use_paths(prog.mods[ctx.mod_index].ast.items[iu].name.as_str())
+            let mut pi = 0usize
+            while pi < paths.len() {
+                let (src, imported) = split_use_leaf(paths[pi].as_str(), current)
+                let explicit = imported.as_str() == name
+                if explicit || (!named && imported == "*") {
+                    match declared_type(prog, src.as_str(), name, current) {
+                        Some((mi, item)) => {
+                            if explicit && !named { found = None; ambiguous = false; named = true }
+                            match found {
+                                Some((prev_m, prev_item)) => {
+                                    if mi != prev_m || item != prev_item { ambiguous = true }
+                                }
+                                None => { found = Some((mi, item)) }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                pi += 1usize
+            }
+        }
+        ti += 1usize
+    }
+    if ambiguous { None } else { found }
+}
+
+fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
+    let mut p = ctx.type_params.len()
+    while p > 0usize {
+        p -= 1usize
+        if ctx.type_params[p].0.as_str() == ty { return ctx.type_params[p].1 }
+    }
+    if is_copy_primitive(ty) { return true }
+    let (mi, item) = match resolve_type(prog, ctx, base_type_head(ty)) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    if !prog.mods[mi].ast.items[item].is_copy { return false }
+    let args = split_top_comma(generic_inner(ty))
+    if args.len() != prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return false }
+    let mut k = 0usize
+    while k < args.len() {
+        if !is_copy_type_name(prog, ctx, args[k].as_str()) { return false }
+        k += 1usize
+    }
+    true
 }
 
 fn find_local(ctx: BorrowCtx, name: str) -> Option<usize> {
@@ -802,7 +857,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
     let body = ast.items[iu].body
     if body == NO_NODE { return }
     ctx.locals.clear()
-    ctx.copy_params.clear()
+    ctx.type_params.clear()
     if impl_id != NO_NODE { collect_copy_bounds(ast, mut ctx, impl_id.to_usize()) }
     collect_copy_bounds(ast, mut ctx, iu)
     ctx.scope_depth = 1u32
@@ -833,10 +888,11 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
 }
 
 pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { locals: Vec.new(), copy_params: Vec.new(), cur_mod: String.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
+    let mut ctx = BorrowCtx { locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
+        ctx.mod_index = mi
         let mod_off = if mi < checked.mod_type_offsets.len() { checked.mod_type_offsets[mi].to_usize() } else { 0usize }
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
