@@ -3327,3 +3327,29 @@ test "computed ranges evaluate bounds once" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_arm_commas() {
+    let source = r#"namespace arm_commas
+pub enum Issue { Bad(u64), Wrong(u64), Fine }
+pub fn check_issue(it:Option<Issue>) needs { std.r#test.Asserts } {
+    match it { .Some(.Bad(x)) | .Some(.Wrong(x)) => assert x < 3u64, .Some(.Fine) | .None => {} }
+}
+test "an arm separator stays separate from an assertion message" {
+    check_issue(.Some(Issue.Wrong(2u64)))
+    check_issue(.Some(Issue.Fine))
+    check_issue(.None)
+}
+"#;
+    let dir = source_tree(
+        "arm_commas",
+        &[
+            ("package.blood", "Package { name: \"arm_commas\", caps: [] }\n"),
+            ("arm_commas.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
