@@ -115,6 +115,31 @@ class BufferLifetime(unittest.TestCase):
             }
         """)
 
+    def test_copy_from_owned_string(self):
+        self.check_balance("""
+            pub fn main() {
+                let src = String.from("alpha")
+                let mut copy = String.from(src)
+                copy.push_str("bet")
+                assert src.as_str() == "alpha"
+                assert copy.as_str() == "alphabet"
+            }
+        """)
+
+    def test_specialized_return(self):
+        self.check_balance("""
+            fn singleton<T: Copy>(item: T) -> Vec<T> {
+                let mut row: Vec<T> = Vec.new()
+                row.push(item)
+                row
+            }
+            pub fn main() {
+                let letters = singleton(7u8)
+                let numbers = singleton(13i32)
+                assert letters[0usize] == 7u8 && numbers[0usize] == 13i32
+            }
+        """)
+
     def test_empty_buffers(self):
         self.check_balance("""
             pub fn main() {
