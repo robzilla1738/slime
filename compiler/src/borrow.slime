@@ -145,6 +145,16 @@ fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
     true
 }
 
+/// Slices remain views even if their elements are themselves fixed arrays.
+/// Only a fixed array of independent Copy elements detaches from the owner.
+fn detached_element(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
+    if ty == "str" || ty == "unknown" { return false }
+    if !ty.starts_with("[") { return true }
+    let elem = array_elem_ty(ty)
+    elem.len() + 2usize < ty.len() && is_copy_type_name(prog, ctx, elem.as_str()) &&
+        detached_element(prog, ctx, elem.as_str())
+}
+
 fn find_local(ctx: BorrowCtx, name: str) -> Option<usize> {
     let mut i = ctx.locals.len()
     while i > 0usize {
@@ -1270,7 +1280,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                 copy_array_projection(prog, checked, mod_off, ast, mut ctx, init_u, ty_name.as_str())
                         }
                         let is_idx_copy = match init_k {
-                            .Index => copy_flag && ty_name.as_str() != "unknown" && ty_name.as_str() != "str" && !ty_name.starts_with("["),
+                            .Index => copy_flag && detached_element(prog, ctx, ty_name.as_str()),
                             _ => false,
                         }
                         let text_loan = text_owners(ctx, s_ex)
