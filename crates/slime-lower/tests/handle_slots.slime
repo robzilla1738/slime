@@ -1,0 +1,41 @@
+struct State { data: Vec<u8> }
+struct Other { data: Vec<u8> }
+
+fn publish() -> u64 {
+    let mut data: Vec<u8> = Vec.new()
+    data.push(23u8)
+    let mut slot: Option<State> = .Some(State { data: data })
+    Box.publish(mut slot)
+}
+
+fn update(key: u64) -> bool {
+    let mut slot: Option<State> = .None
+    if !Box.lease(key, mut slot) { return false }
+    let mut second: Option<State> = .None
+    if Box.lease(key, mut second) || Box.retire(key, mut second) { return false }
+    let .Some(mut state) = slot else { return false }
+    state.data.push(79u8)
+    let mut value: Option<State> = .Some(state)
+    if Box.restore(0u64, mut value) { return false }
+    Box.restore(key, mut value)
+}
+
+pub fn main() -> i32 {
+    let key = publish()
+    if key == 0u64 { return 1i32 }
+    let mut wrong: Option<Other> = .None
+    if Box.lease(key, mut wrong) || Box.retire(key, mut wrong) { return 2i32 }
+    let mut another: Option<State> = .Some(State { data: Vec.new() })
+    if Box.restore(key, mut another) || Box.lease(key, mut another) { return 3i32 }
+    let before = heap_allocs()
+    if !update(key) || before != heap_allocs() { return 4i32 }
+    let mut slot: Option<State> = .None
+    if !Box.retire(key, mut slot) { return 5i32 }
+    let .Some(done) = slot else { return 6i32 }
+    if done.data[0usize] != 23u8 || done.data[1usize] != 79u8 { return 7i32 }
+    let next = Box.publish(mut another)
+    if next == 0u64 || next == key { return 8i32 }
+    if Box.retire(key, mut another) || Box.lease(key, mut another) { return 9i32 }
+    if !Box.retire(next, mut another) { return 10i32 }
+    0i32
+}
