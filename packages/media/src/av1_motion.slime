@@ -37,6 +37,7 @@ pub struct Sample {
 fn empty() -> Sample { Sample { dx: 0i16, dy: 0i16, age: 0u8 } }
 
 pub struct Field {
+    affine: [bool; 8],
     future: [bool; 8],
     range: usize,
     temporal: Vec<Sample>,
@@ -58,6 +59,9 @@ fn clamp(value: i32, pos: usize, length: usize, total: usize, scale: i32) -> i32
 }
 
 pub struct Candidates {
+    origin: Motion,
+    affine: bool,
+    other_affine: bool,
     pub list: [Motion; 8],
     weights: [usize; 8],
     pub count: usize,
@@ -79,6 +83,10 @@ impl Candidates {
         }
         if v.second != self.second { return }
         if v.reference != self.reference || (v.reference == 0u8 && v.dx == 0i32 && v.dy == 0i32) { return }
+        if v.global && (v.second != 0u8 || min(v.w.to_usize(), v.h.to_usize()) >= 2usize) {
+            if self.affine { v.dx = self.origin.dx; v.dy = self.origin.dy }
+            if self.other_affine { v.sx = self.origin.sx; v.sy = self.origin.sy }
+        }
         self.found = true
         self.fresh = self.fresh || v.fresh
         for i in 0usize..self.count {
@@ -104,7 +112,7 @@ impl Field {
                 cells.push(blank(1usize, 1usize))
             }
         }
-        Field { range: 256usize, future: [false; 8], cols: cols, rows: rows, sb: sb, cells: cells, temporal: Vec.new(),
+        Field { affine: [false; 8], range: 256usize, future: [false; 8], cols: cols, rows: rows, sb: sb, cells: cells, temporal: Vec.new(),
                 ages: [0usize; 7], high: false, integer: false }
     }
 
@@ -209,7 +217,7 @@ pub fn blank(w: usize, h: usize) -> Motion {
 }
 
 fn candidates(seed: Motion) -> Candidates {
-    Candidates { list: [seed; 8], weights: [0usize; 8], count: 0usize, reference: seed.reference, second: seed.second,
+    Candidates { origin: seed, affine: false, other_affine: false, list: [seed; 8], weights: [0usize; 8], count: 0usize, reference: seed.reference, second: seed.second,
                  found: false, fresh: false, close: 0usize, zero_ctx: 0usize, new_ctx: 0usize, ref_ctx: 0usize }
 }
 
@@ -245,6 +253,8 @@ impl Field {
         let w = target.w.to_usize()
         let h = target.h.to_usize()
         let mut c = candidates(target)
+        c.affine = self.affine[target.reference.to_usize()]
+        c.other_affine = self.affine[target.second.to_usize()]
         self.scan(mut c, x, y, w, 1usize, false)
         let above = c.found
         c.found = false
@@ -417,8 +427,8 @@ impl Field {
             if list == 0usize { mv.dx = dx; mv.dy = dy }
             else { mv.sx = dx; mv.sy = dy }
         }
-        if origin && mv.dx > -16i32 && mv.dx < 16i32 && mv.dy > -16i32 && mv.dy < 16i32 &&
-           mv.sx > -16i32 && mv.sx < 16i32 && mv.sy > -16i32 && mv.sy < 16i32 {
+        if origin && close(mv.dx, c.origin.dx) && close(mv.dy, c.origin.dy) &&
+           close(mv.sx, c.origin.sx) && close(mv.sy, c.origin.sy) {
             c.zero_ctx = 0usize
         }
         c.add(mv, 2usize)
@@ -477,6 +487,7 @@ impl Extra {
 
 fn signed_mv(v: Motion, target: u8, future: [bool; 8]) -> Motion {
     let mut mv = v
+    mv.global = false
     if future[v.reference.to_usize()] != future[target.to_usize()] { mv.dx = -v.dx; mv.dy = -v.dy }
     mv.reference = target
     mv.second = 0u8
@@ -494,11 +505,15 @@ fn component(v: Motion, second: bool) -> Motion {
     mv
 }
 
+fn close(a: i32, b: i32) -> bool { a - b > -16i32 && a - b < 16i32 }
+
 fn same_motion(a: Motion, b: Motion) -> bool {
     a.dx == b.dx && a.dy == b.dy && a.sx == b.sx && a.sy == b.sy
 }
 
 impl Field {
+    pub fn set_affine(mut self, reference: usize) { self.affine[reference] = true }
+
     pub fn set_bias(mut self, future: [bool; 8], range: usize) {
         self.future = future
         self.range = range
@@ -509,8 +524,9 @@ impl Field {
             if c.count == 2usize { break }
             let mut v = first.get(i)
             let s = second.get(i)
-            v.sx = s.dx
-            v.sy = s.dy
+            if i >= first.count + first.alt { v.dx = c.origin.dx; v.dy = c.origin.dy }
+            v.sx = if i < second.count + second.alt { s.dx } else { c.origin.sx }
+            v.sy = if i < second.count + second.alt { s.dy } else { c.origin.sy }
             if i == 0usize && c.count == 1usize && same_motion(v, c.list[0usize]) { continue }
             c.list[c.count] = v
             c.weights[c.count] = 2usize

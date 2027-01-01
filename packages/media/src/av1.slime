@@ -5,7 +5,7 @@ use super.av1_restore.{Restoration, Unit, initial_unit}
 use super.mp4.{av1_track, Track}
 use super.ivf.{Ivf}
 use super.av1_blend.{Wedge, intra_weight}
-use super.av1_warp.{Warp}
+use super.av1_warp.{Global, Warp}
 use super.av1_motion.{Candidates, Field, Motion, Sample, blank}
 use super.av1_inter_tables.{COMPOUND_INDEX, GROUP_INDEX, COMPOUND_TYPE, MASK_CDF,
                              INTER_INTRA, INTER_INTRA_MODE, WEDGE_INDEX, WEDGE_INTER_INTRA, BLEND_CDF,
@@ -625,6 +625,7 @@ impl Grid {
 // Reference slots point into the bounded decoded picture vector. Only
 // adaptation state and subsampled motion need separate storage.
 struct Slot {
+    models: [Global; 8],
     filter_deltas: [i32; 10],
     showable: bool,
     alt_hint: usize,
@@ -638,6 +639,7 @@ struct Slot {
 @copy
 struct Header {
     filter_adjust: bool,
+    models: [Global; 8],
     filter_deltas: [i32; 10],
     shown: bool,
     showable: bool,
@@ -696,6 +698,51 @@ fn skip_pair(ages: [usize; 7], range: usize) -> [u8; 2] {
     }
     if future == 7usize { return [0u8; 2] }
     [min(past, future).to_u8() + 1u8, max(past, future).to_u8() + 1u8]
+}
+
+// AV1 §5.9.24. Global motion residuals use the raw header bit reader,
+// in contrast to the entropy-coded subexponential restoration values.
+fn global_residual(mut r: Bits, data: [u8], size: usize) -> i32 {
+    let mut start = 0usize
+    let mut bits = 3usize
+    loop {
+        let width = 1usize << bits.to_u32()
+        if size - start <= 3usize * width {
+            return (start + uneven(mut r, data, size - start)).to_i32()
+        }
+        if !r.flag(data) { return (start + r.read(data, bits)).to_i32() }
+        if start > 0usize { bits += 1usize }
+        start += width
+    }
+}
+
+fn global_parameter(mut r: Bits, data: [u8], prior: Global, kind: u8, high: bool, i: usize) -> i32 {
+    let simple = i < 2usize && kind == 1u8
+    let max_abs = if simple { if high { 512i32 } else { 256i32 } } else { 4096i32 }
+    let shift = if i >= 2usize { 1u32 } else if !simple { 10u32 } else if high { 13u32 } else { 14u32 }
+    let center = if i == 2usize || i == 5usize { 65536i32 } else { 0i32 }
+    let reference = (prior.params[i] - center) >> shift
+    let value = global_residual(mut r, data, (2i32 * max_abs + 1i32).to_usize())
+    let result = if reference <= 0i32 { recenter(max_abs + reference, value) - max_abs }
+                 else { max_abs - recenter(max_abs - reference, value) }
+    (result << shift) + center
+}
+
+fn global_motion(mut r: Bits, data: [u8], prior: Global, high: bool) -> Global {
+    let mut model = Global.identity()
+    if !r.flag(data) { return model }
+    model.kind = if r.flag(data) { 2u8 } else if r.flag(data) { 1u8 } else { 3u8 }
+    if model.kind >= 2u8 {
+        for i in 2usize..(if model.kind == 2u8 { 4usize } else { 6usize }) {
+            model.params[i] = global_parameter(mut r, data, prior, model.kind, high, i)
+        }
+        if model.kind == 2u8 {
+            model.params[4usize] = -model.params[3usize]
+            model.params[5usize] = model.params[2usize]
+        }
+    }
+    for i in 0usize..2usize { model.params[i] = global_parameter(mut r, data, prior, model.kind, high, i) }
+    model
 }
 
 fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slots: [Slot]) -> Result<Header, MediaError> {
@@ -845,14 +892,16 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     if !select_ref || skip[0usize] == 0u8 || !r.flag(data) { skip = [0u8; 2] }
     let warped = inter && (seq.tools & 2usize) != 0usize && r.flag(data)
     let reduced = r.flag(data)
+    let mut models = [Global.identity(); 8]
     if inter {
-        for i in 0usize..7usize {
-            if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2026u32)) }
+        for i in 1usize..8usize {
+            let prior = if primary < 8usize { slots[primary].models[i] } else { Global.identity() }
+            models[i] = global_motion(mut r, data, prior, high)
         }
     }
     if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
-    Ok(Header { shown: shown, showable: showable, switchable: switchable, warped: warped,
+    Ok(Header { models: models, shown: shown, showable: showable, switchable: switchable, warped: warped,
                 skip_pair: skip, future: future, lr_type: lr_type, lr_size: lr_size, inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
                 temporal: temporal, refs: refs, ages: ages, indices: indices, hint: hint, refresh: refresh, update: update,
                 adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
@@ -2302,6 +2351,16 @@ impl Entropy {
             mv.reference = first
             mv.second = second
         } else { mv.reference = self.single(data, a, l) }
+        let first = header.models[mv.reference.to_usize()]
+        let second = header.models[mv.second.to_usize()]
+        let cx = x * 4usize + bw * 2usize - 1usize
+        let cy = y * 4usize + bh * 2usize - 1usize
+        let (gx, gy) = first.projected(cx, cy, header.high, header.integer)
+        let (hx, hy) = second.projected(cx, cy, header.high, header.integer)
+        mv.dx = gx
+        mv.dy = gy
+        mv.sx = hx
+        mv.sy = hy
         let stack = field.stack(x, y, mv)
         let mut global = false
         if mv.second != 0u8 {
@@ -2343,9 +2402,11 @@ impl Entropy {
                 }
             }
         }
-        let mut model = Warp.none()
+        let projected = global && !header.integer && first.kind > 1u8
+        let translation = first.kind == 1u8 || second.kind == 1u8
+        let mut model = if projected && large { first.warp() } else { Warp.none() }
         let mut warped = false
-        if mv.second == 0u8 && mv.blend == 0u8 && header.switchable && large && field.overlap(x, y, bw, bh) {
+        if !projected && mv.second == 0u8 && mv.blend == 0u8 && header.switchable && large && field.overlap(x, y, bw, bh) {
             let id = block_id(bw, bh)
             let table = self.video_base + MOTION_MODE + id * 4usize
             let samples = field.warp_samples(x, y, bw, bh, mv)
@@ -2359,7 +2420,7 @@ impl Entropy {
             self.compound_blend(data, seq, header, size, a, l, mut mv)
         }
         if header.filter != 4usize { mv.filters = [header.filter.to_u8(); 2] }
-        else if !skip && !warped && (!global || !large) {
+        else if !skip && !warped && (!global || !large || translation) {
             for d in 0usize..2usize {
                 if d == 1usize && seq.tools % 2usize == 0usize { mv.filters[1usize] = mv.filters[0usize]; break }
                 let left = if l.reference == mv.reference || l.second == mv.reference { l.filters[d] } else { 3u8 }
@@ -2489,9 +2550,18 @@ fn subsample_mask(mask: [u8], x: usize, y: usize, w: usize, sub: usize) -> i32 {
     (row + mask[i + stride].to_i32() + mask[i + stride + 1usize].to_i32() + 2i32) >> 2u32
 }
 
+// Return the vertical filter sums before final rounding. Single-reference
+// prediction discards eleven bits, compound prediction initially drops seven.
+fn warp_block(src: Av1Still, p: usize, model: Warp, x: usize, y: usize, sub: usize) -> [i32; 64] {
+    let width = (src.width + sub - 1usize) / sub
+    let height = (src.height + sub - 1usize) / sub
+    let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
+    model.block(src.pixels.as_slice(), base, width, height, x, y, sub)
+}
+
 impl Plane {
     // Preserve four fractional bits from each predictor before averaging.
-    fn combine(mut self, first: Av1Still, second: Av1Still, mv: Motion, x: usize, y: usize, p: usize, mut mask: Vec<u8>) {
+    fn combine(mut self, first: Av1Still, second: Av1Still, mv: Motion, model: Warp, other: Warp, x: usize, y: usize, p: usize, mut mask: Vec<u8>) {
         let sub = if p == 0usize { 1usize } else { first.sub }
         let w = mv.w.to_usize() * 4usize / sub
         let h = mv.h.to_usize() * 4usize / sub
@@ -2501,28 +2571,43 @@ impl Plane {
                     else { Some(Wedge.new(w * sub, h * sub, mv.wedge.to_usize() - 1usize, mv.invert)) }
         let share = if mv.distance == 0u8 { 32i32 } else { mv.distance.to_i32() * 4i32 }
         let stride = self.width * 4usize
-        for j in y0..min(y0 + h, self.height * 4usize) {
-            for i in x0..min(x0 + w, stride) {
-                let a = (predicted(first, p, mv, false, w, h, i, j) + 64i32) >> 7u32
-                let b = (predicted(second, p, mv, true, w, h, i, j) + 64i32) >> 7u32
-                let weight = if !mv.masked { share } else { match wedge {
-                    Some(edge) => edge.weight(i - x0, j - y0, sub),
-                    None => if p == 0usize {
-                        let diff = (abs_i(a - b) + 8i32) >> 4u32
-                        let raw = min(64usize, 38usize + (diff / 16i32).to_usize()).to_i32()
-                        let m = if mv.invert { 64i32 - raw } else { raw }
-                        mask[(j - y0) * w + i - x0] = m.to_u8()
-                        m
-                    } else { subsample_mask(mask, i - x0, j - y0, w, sub) },
-                } }
-                self.pixels[j * stride + i] = clip((weight * a + (64i32 - weight) * b + 512i32) >> 10u32).to_u8()
+        let warp_a = model.valid && min(w, h) >= 8usize
+        let warp_b = other.valid && min(w, h) >= 8usize
+        let mut left = [0i32; 64]
+        let mut right = [0i32; 64]
+        for row in 0usize..((min(y0 + h, self.height * 4usize) - y0 + 7usize) / 8usize) {
+            let y1 = y0 + row * 8usize
+            for col in 0usize..((min(x0 + w, stride) - x0 + 7usize) / 8usize) {
+                let x1 = x0 + col * 8usize
+                if warp_a { left = warp_block(first, p, model, x1, y1, sub) }
+                if warp_b { right = warp_block(second, p, other, x1, y1, sub) }
+                for j in y1..min(y1 + 8usize, min(y0 + h, self.height * 4usize)) {
+                    for i in x1..min(x1 + 8usize, min(x0 + w, stride)) {
+                        let k = (j - y1) * 8usize + i - x1
+                        let first_sum = if warp_a { left[k] } else { predicted(first, p, mv, false, w, h, i, j) }
+                        let second_sum = if warp_b { right[k] } else { predicted(second, p, mv, true, w, h, i, j) }
+                        let a = (first_sum + 64i32) >> 7u32
+                        let b = (second_sum + 64i32) >> 7u32
+                        let weight = if !mv.masked { share } else { match wedge {
+                            Some(edge) => edge.weight(i - x0, j - y0, sub),
+                            None => if p == 0usize {
+                                let diff = (abs_i(a - b) + 8i32) >> 4u32
+                                let raw = min(64usize, 38usize + (diff / 16i32).to_usize()).to_i32()
+                                let m = if mv.invert { 64i32 - raw } else { raw }
+                                mask[(j - y0) * w + i - x0] = m.to_u8()
+                                m
+                            } else { subsample_mask(mask, i - x0, j - y0, w, sub) },
+                        } }
+                        self.pixels[j * stride + i] = clip((weight * a + (64i32 - weight) * b + 512i32) >> 10u32).to_u8()
+                    }
+                }
             }
         }
     }
 }
 
 impl Plane {
-    fn blend_intra(mut self, src: Av1Still, mv: Motion, x: usize, y: usize, p: usize) {
+    fn blend_intra(mut self, src: Av1Still, mv: Motion, model: Warp, x: usize, y: usize, p: usize) {
         let sub = if p == 0usize { 1usize } else { src.sub }
         let w = mv.w.to_usize() * 4usize / sub
         let h = mv.h.to_usize() * 4usize / sub
@@ -2535,7 +2620,7 @@ impl Plane {
                           filter: 0usize, smooth: false, alpha: 0i32 }
         let mut block = [0i32; 4096]
         self.predict_block(t, mode, false, mut block)
-        self.compensate(src, mv, x0, y0, w, h, p)
+        self.warped(src, mv, model, x, y, p)
         let wedge = if mv.wedge == 0u8 { None }
                     else { Some(Wedge.new(w * sub, h * sub, mv.wedge.to_usize() - 1usize, false)) }
         let stride = self.width * 4usize
@@ -2554,9 +2639,6 @@ impl Plane {
 
     fn warped(mut self, src: Av1Still, mv: Motion, model: Warp, x: usize, y: usize, p: usize) {
         let scale = if p == 0usize { 1usize } else { src.sub }
-        let width = (src.width + scale - 1usize) / scale
-        let height = (src.height + scale - 1usize) / scale
-        let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
         let w = mv.w.to_usize() * 4usize / scale
         let h = mv.h.to_usize() * 4usize / scale
         let x0 = x * 4usize / scale
@@ -2574,10 +2656,10 @@ impl Plane {
             for i in 0usize..(w / 8usize) {
                 let col = x0 + i * 8usize
                 if col >= stride { break }
-                let pixels = model.block(src.pixels.as_slice(), base, width, height, col, row, scale)
+                let pixels = warp_block(src, p, model, col, row, scale)
                 for v in 0usize..min(8usize, self.height * 4usize - row) {
                     for u in 0usize..min(8usize, stride - col) {
-                        self.pixels[(row + v) * stride + col + u] = pixels[v * 8usize + u]
+                        self.pixels[(row + v) * stride + col + u] = clip((pixels[v * 8usize + u] + 1024i32) >> 11u32).to_u8()
                     }
                 }
             }
@@ -2780,14 +2862,14 @@ impl Tile {
     fn video_prediction(mut self, frames: [Av1Still], mv: Motion, model: Warp, x: usize, y: usize, chroma: bool) {
         let index = self.header.indices[mv.reference.to_usize() - 1usize]
         if mv.blend > 0u8 {
-            self.y.blend_intra(frames[index], mv, x, y, 0usize)
+            self.y.blend_intra(frames[index], mv, model, x, y, 0usize)
             if chroma {
-                self.u.blend_intra(frames[index], mv, x, y, 1usize)
-                self.v.blend_intra(frames[index], mv, x, y, 2usize)
+                self.u.blend_intra(frames[index], mv, model, x, y, 1usize)
+                self.v.blend_intra(frames[index], mv, model, x, y, 2usize)
             }
             return
         }
-        if model.valid {
+        if model.valid && mv.second == 0u8 {
             self.y.warped(frames[index], mv, model, x, y, 0usize)
             if chroma {
                 self.u.warped(frames[index], mv, model, x, y, 1usize)
@@ -2797,15 +2879,17 @@ impl Tile {
         }
         if mv.second > 0u8 {
             let second = self.header.indices[mv.second.to_usize() - 1usize]
+            let other = if mv.global && !self.header.integer { self.header.models[mv.second.to_usize()].warp() }
+                        else { Warp.none() }
             // Both chroma planes share the luma difference mask, at most 128 x 128.
             let mut mask: Vec<u8> = Vec.new()
             if mv.masked && mv.wedge == 0u8 {
                 for k in 0usize..(mv.w.to_usize() * mv.h.to_usize() * 16usize) { mask.push(0u8) }
             }
-            self.y.combine(frames[index], frames[second], mv, x, y, 0usize, mut mask)
+            self.y.combine(frames[index], frames[second], mv, model, other, x, y, 0usize, mut mask)
             if chroma {
-                self.u.combine(frames[index], frames[second], mv, x, y, 1usize, mut mask)
-                self.v.combine(frames[index], frames[second], mv, x, y, 2usize, mut mask)
+                self.u.combine(frames[index], frames[second], mv, model, other, x, y, 1usize, mut mask)
+                self.v.combine(frames[index], frames[second], mv, model, other, x, y, 2usize, mut mask)
             }
             return
         }
@@ -3462,6 +3546,9 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
         }
     }
     decoder.motion.set_bias(header.future, 1usize << seq.hint_bits.to_u32())
+    for ref in 1usize..8usize {
+        if header.models[ref].kind > 1u8 { decoder.motion.set_affine(ref) }
+    }
     if header.temporal {
         decoder.motion.prepare(header.ages, header.high, header.integer)
         // §7.9.1 gives LAST a separate projection, followed by two
@@ -3528,7 +3615,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
             let mut saved: Vec<Sample> = Vec.new()
             if seq.use_mvs && header.inter { saved = decoder.motion.save(header.ages) }
-            slots[i] = Slot { filter_deltas: header.filter_deltas, showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
+            slots[i] = Slot { models: header.models, filter_deltas: header.filter_deltas, showable: header.showable, alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
     if !header.lossless { decoder.postprocess(restoration) }
@@ -3578,7 +3665,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
     let mut order: Vec<usize> = Vec.new()
     let mut shown = 0usize
     let mut slots: Vec<Slot> = Vec.new()
-    for i in 0usize..8usize { slots.push(Slot { filter_deltas: [0i32; 10], showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
+    for i in 0usize..8usize { slots.push(Slot { models: [Global.identity(); 8], filter_deltas: [0i32; 10], showable: false, alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
     let mut i = 0usize
@@ -3810,4 +3897,23 @@ test "AV1 temporal weights switch at the specified distance ratios" {
     let weights = [17u8, 34u8, 55u8, 62u8, 59u8, 54u8, 35u8, 37u8]
     assert subsample_mask(weights, 0usize, 0usize, 2usize, 2usize) == 41i32
     assert subsample_mask(weights, 1usize, 0usize, 2usize, 2usize) == 47i32
+}
+
+test "AV1 global parameters preserve signed translations and the previous reference matrix" {
+    // Translation mode followed by subexponential codes 2 and 1.
+    let mut r = Bits { pos: 0usize, truncated: false }
+    let shift = global_motion(mut r, [0xa4u8, 0x20u8], Global.identity(), true)
+    assert r.pos == 11usize && !r.truncated
+    let (dx, dy) = shift.projected(100usize, 80usize, true, false)
+    assert dx == 1i32 && dy == -1i32
+    let mut previous = shift
+    previous.kind = 3u8
+    previous.params[2usize] = 66560i32
+    previous.params[4usize] = 512i32
+    // Six zero residuals in affine mode inherit the full matrix.
+    r.pos = 0usize
+    let affine = global_motion(mut r, [0x80u8, 0u8, 0u8, 0u8], previous, true)
+    assert r.pos == 27usize && !r.truncated && affine.warp().valid
+    let (ax, ay) = affine.projected(32usize, 16usize, true, false)
+    assert ax == 5i32 && ay == 1i32
 }

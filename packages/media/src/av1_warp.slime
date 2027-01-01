@@ -138,15 +138,63 @@ impl Samples {
         let y0 = self.center.y
         model.tx = clamp(self.center.dx * 8192i64 - x0 * (model.xx - 65536i64) - y0 * model.xy, -8388608i64, 8388607i64)
         model.ty = clamp(self.center.dy * 8192i64 - x0 * model.yx - y0 * (model.yy - 65536i64), -8388608i64, 8388607i64)
-        let div = divisor(model.xx, 0u32)
-        model.a = reduce(model.xx - 65536i64)
-        model.b = reduce(model.xy)
-        model.c = reduce(round(model.yx * 65536i64 * div.factor, div.shift))
-        model.d = reduce(model.yy - 65536i64 - round(model.xy * model.yx * div.factor, div.shift))
-        model.valid = 4i64 * abs(model.a) + 7i64 * abs(model.b) < 65536i64 &&
-                      4i64 * abs(model.c) + 4i64 * abs(model.d) < 65536i64
-        model
+        shear(model)
     }
+}
+
+fn shear(raw: Warp) -> Warp {
+    let mut model = raw
+    let div = divisor(model.xx, 0u32)
+    model.a = reduce(model.xx - 65536i64)
+    model.b = reduce(model.xy)
+    model.c = reduce(round(model.yx * 65536i64 * div.factor, div.shift))
+    model.d = reduce(model.yy - 65536i64 - round(model.xy * model.yx * div.factor, div.shift))
+    model.valid = 4i64 * abs(model.a) + 7i64 * abs(model.b) < 65536i64 &&
+                  4i64 * abs(model.c) + 4i64 * abs(model.d) < 65536i64
+    model
+}
+
+// Six signed fixed-point parameters per reference slot. A block's
+// translational candidate is evaluated at its own center, even when
+// its global predictor came from an adjacent block.
+@copy
+pub struct Global {
+    pub kind: u8,
+    pub params: [i32; 6],
+}
+
+impl Global {
+    pub fn identity() -> Global {
+        Global { kind: 0u8, params: [0i32, 0i32, 65536i32, 0i32, 0i32, 65536i32] }
+    }
+
+    pub fn warp(self) -> Warp {
+        if self.kind < 2u8 { return Warp.none() }
+        let mut model = Warp.none()
+        model.tx = self.params[0usize].to_i64()
+        model.ty = self.params[1usize].to_i64()
+        model.xx = self.params[2usize].to_i64()
+        model.xy = self.params[3usize].to_i64()
+        model.yx = self.params[4usize].to_i64()
+        model.yy = self.params[5usize].to_i64()
+        shear(model)
+    }
+
+    pub fn projected(self, x: usize, y: usize, high: bool, integer: bool) -> (i32, i32) {
+        if self.kind == 0u8 { return (0i32, 0i32) }
+        let dx = self.params[0usize].to_i64() +
+                 (self.params[2usize].to_i64() - 65536i64) * x.to_i64() + self.params[3usize].to_i64() * y.to_i64()
+        let dy = self.params[1usize].to_i64() + self.params[4usize].to_i64() * x.to_i64() +
+                 (self.params[5usize].to_i64() - 65536i64) * y.to_i64()
+        (precision(dx, high, integer), precision(dy, high, integer))
+    }
+}
+
+fn precision(value: i64, high: bool, integer: bool) -> i32 {
+    let n = if high { round(value, 13u32) } else { 2i64 * round(value, 14u32) }
+    if !integer { return n.to_i32() }
+    let v = (abs(n) + 3i64) / 8i64 * 8i64
+    if n < 0i64 { -v.to_i32() } else { v.to_i32() }
 }
 
 fn kernel(phase: i64) -> usize { (((phase + 512i64) >> 10u32) + 64i64).to_usize() * 8usize }
@@ -157,7 +205,7 @@ impl Warp {
                a: 0i64, b: 0i64, c: 0i64, d: 0i64 }
     }
 
-    pub fn block(self, src: [u8], offset: usize, w: usize, h: usize, x: usize, y: usize, sub: usize) -> [u8; 64] {
+    pub fn block(self, src: [u8], offset: usize, w: usize, h: usize, x: usize, y: usize, sub: usize) -> [i32; 64] {
         let mid_x = ((x + 4usize) * sub).to_i64()
         let mid_y = ((y + 4usize) * sub).to_i64()
         let shift = (sub - 1usize).to_u32()
@@ -178,13 +226,13 @@ impl Warp {
                 rows[j * 8usize + i] = (sum + 4i32) >> 3u32
             }
         }
-        let mut pixels = [0u8; 64]
+        let mut pixels = [0i32; 64]
         for j in 0usize..8usize {
             for i in 0usize..8usize {
                 let base = kernel((dy & 65535i64) + self.c * (i.to_i64() - 4i64) + self.d * (j.to_i64() - 4i64))
                 let mut sum = 0i32
                 for k in 0usize..8usize { sum += WARP[base + k] * rows[(j + k) * 8usize + i] }
-                pixels[j * 8usize + i] = clamp(((sum + 1024i32) >> 11u32).to_i64(), 0i64, 255i64).to_u8()
+                pixels[j * 8usize + i] = sum
             }
         }
         pixels
