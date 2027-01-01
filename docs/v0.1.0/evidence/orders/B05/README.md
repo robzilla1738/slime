@@ -182,3 +182,11 @@ Re-measured on exact Candidate #3 `f5646d35` (E2B `slime-linux-x64-v2`, `ig7h7g1
   - Runs `opt -passes=mergefunc -S` into a separate `module.merged.ll` on release non-debug builds (`opt_level != O0`, `!PgoMode::Generate`, when `opt` is available; preserves symbols as thunks and falls back safely on non-zero exit).
   - Enables `-Wl,--icf=safe` on `wasm-ld` release builds and on Linux `ld.lld` release builds.
 - **Verified (`Darwin arm64`, LLVM 23.1.8):** `opt -passes=mergefunc -S` verified collapsing identical functions to tail-call thunks; `slime-llvm` `p08_targets` **5/5**, `v04_pgo` **5/5**, `clippy --no-deps -p slime-llvm --lib -- -D warnings` **0w/0e**.
+
+## Addendum — Wave 2C (`v0.1.0/feat/w2c-s05-w03-b05-q04`)
+
+- **First-run download manifest (`apps/slime_asteroids/`):**
+  - Added `assets/neon_theme.json`, `assets/audio_banks.json`, `manifest.download.json` (`slime.first_run_manifest.v1`, `total_download_bytes: 607`, compatible with `slime size --attribution --manifest`), `verify_manifest.py` (strict duplicate-key, symlink, traversal, size, SHA-256, byte-conservation, and unmanifested-file checks), and `tests/test_manifest.py`.
+- **Verified (macOS `arm64`, exit `0`):**
+  - `python3 -B apps/slime_asteroids/verify_manifest.py --write --slime <slime>`: `ok: true`, `asset_count: 2`, `total_download_bytes: 607`, `wasm_bytes: 29696`, `first_run_download_bytes: 607`.
+  - `python3 -B apps/slime_asteroids/tests/test_manifest.py -v`: **2/2 OK** (all 8 negative controls: 1-byte tamper, missing file, wrong size, negative bytes, `../` traversal, symlink, duplicate key, unmanifested stray file).

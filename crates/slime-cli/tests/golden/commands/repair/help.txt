@@ -1,0 +1,2 @@
+slime repair <file|pkg> [--dry-run] [--edition 0.4|0.5] [--recording PATH] [--max-steps N] [--json]
+                                                 Check, plan/apply safe fixes, verify, and report step costs

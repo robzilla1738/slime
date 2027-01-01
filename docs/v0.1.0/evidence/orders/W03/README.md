@@ -84,6 +84,16 @@ Measured against 1-core release Rust scalar (`step_physics_world_scalar`):
 - **Other OSes/backends:** Vulkan/D3D12/WebGPU GPU fork kernels, Linux x86-64 AVX2/AVX-512, and Windows runs were not executed on this macOS arm64 host.
 - **Guarded binary size/speed:** Adds standalone crate `crates/slime-forks` and `std/forks.slime`; does not modify `slime-cli` or existing compiler crates/runtimes.
 
+## Addendum — Wave 2C (`v0.1.0/feat/w2c-s05-w03-b05-q04`)
+
+- **Portable WGSL/WebGPU & Vulkan compute plumbing (`crates/slime-forks/src/{gpu,lib}.rs`, `tests/w2c_webgpu_vulkan.rs`):**
+  - Added `PHYSICS_WGSL_SOURCE` and `PHYSICS_WGSL_FMA_MUTANT` using pure-`u32` (two-word `vec2<u32>` 64-bit) IEEE-754 binary32 round-to-nearest-even arithmetic (zero `f64`/`u64` extensions, zero fast-math drift), plus `run_physics_webgpu_chrome` (headless Chrome CDP runner over a loopback secure context, validating `getCompilationInfo()` even for empty batches; zero silent CPU fallback).
+  - Extracted shared `run_physics_native_gpu` enforcing backend identity and added `run_physics_vulkan_gpu` (validates SPIR-V magic `0x07230203` + length/4-byte alignment + `GpuBackendKind::Vulkan`).
+- **Verified (macOS `arm64`, Apple M5 Max, Chrome WebGPU `vendor=apple arch=metal-3`):**
+  - `cargo test --locked --offline --release -p slime-forks -- --nocapture`: `w03_forks` **6/6**, `w03_review_spruce_adversarial` **7/7**, `w2c_webgpu_vulkan` **2/2** (**0/1,000** bit mismatches across scalar CPU, Metal GPU, and Chrome WebGPU × 240 ticks; `1,000/1,000` pull-outs; subnormal & `+Inf` collision edge cases exact; `ShaderInvalid` rejected on empty & non-empty batches; WGSL FMA mutant diverges; bad SPIR-V & Metal-as-Vulkan rejected; `webgpu_ok wall_ms=6963.70`).
+  - `cargo clippy --locked --offline --no-deps -p slime-forks --all-targets -- -D warnings`: **0w/0e**.
+- **Still open:** Live Vulkan driver execution requires a host with Vulkan headers/ICD (`glslangValidator`/`vulkaninfo` absent on this macOS host); discrete mid-range GPU 100× figure and `forks(...)` syntax remain open.
+
 ## Wave 2E Addendum — `forks(start, count) |mut world, i| { ... }` Syntax & Lowering
 
 - Parsed contextual `forks(start, count) |mut world, i| { ... }` in `crates/slime-syntax/src/forms/expression/primary.rs` (ordinary `forks(...)` calls without trailing `|...|` stay unchanged) via reserved `BuiltinSym::FnForks` (`__slime_forks`) without modifying `slime-pkg`/`slime-db`/`slime-cli`.

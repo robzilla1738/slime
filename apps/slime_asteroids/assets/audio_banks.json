@@ -1,0 +1,9 @@
+{
+  "schema": "slime.asteroids.audio.v1",
+  "sample_rate_hz": 48000,
+  "voices": {
+    "thrust": { "waveform": "noise_lowpass", "cutoff_hz": 420.0, "gain": 0.18 },
+    "laser": { "waveform": "saw_sweep", "start_hz": 980.0, "end_hz": 180.0, "duration_ms": 95 },
+    "explosion": { "waveform": "noise_decay", "decay_ms": 360, "gain": 0.42 }
+  }
+}
