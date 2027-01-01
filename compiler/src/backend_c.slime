@@ -3162,7 +3162,8 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                         if !cg.checked.receivers[site].has_self {
                             return emit_fn_call(prog, ast, mut cg, id, ast.exprs[eu].list_start, ast.exprs[eu].list_len)
                         }
-                        let base = emit_borrowed(prog, ast, mut cg, ast.exprs[eu].a, "unknown")
+                        let ty = cg.fns[id].param_tys[0usize].clone()
+                        let base = read_operand(prog, ast, mut cg, ast.exprs[eu].a, ty.as_str())
                         return emit_receiver(prog, ast, mut cg, id, base.as_str(), ast.exprs[eu].list_start, ast.exprs[eu].list_len)
                     }
                     None => return emit_fn_call(prog, ast, mut cg, id, ast.exprs[eu].list_start, ast.exprs[eu].list_len),
@@ -3565,7 +3566,8 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                             if !cg.checked.receivers[site].has_self {
                                 return emit_fn_call(prog, ast, mut cg, si, els, ell)
                             }
-                            let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
+                            let ty = cg.fns[si].param_tys[0usize].clone()
+                            let base = read_operand(prog, ast, mut cg, ea, ty.as_str())
                             return emit_receiver(prog, ast, mut cg, si, base.as_str(), els, ell)
                         }
                         None => return String.from("SLIME_UNRESOLVED_METHOD"),
@@ -5378,7 +5380,12 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
         owner_reference(cg.owners.as_slice(), cg.fns[si].param_tys[0usize].as_str(), cg.fns[si].param_modes[0usize]) || match cg.fns[si].param_modes[0usize] { .Mut => true, _ => false }
     } else { false }
     if self_mut { o.push_str("&("); o.push_str(base); o.push_str(")") }
-    else { o.push_str(base) }
+    else if cg.fns[si].param_modes.len() > 0usize &&
+        match cg.fns[si].param_modes[0usize] { .Take => true, _ => false } &&
+        requires_drop(cg.owners.as_slice(), cg.fns[si].param_tys[0usize].as_str()) {
+        // The caller retains the guard but the callee now owns the value.
+        o.push_str(moved_slot(cg.fns[si].param_tys[0usize].as_str(), base).as_str())
+    } else { o.push_str(base) }
     let mut i = 0u32
     while i < ell {
         o.push_str(", ")
