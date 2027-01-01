@@ -82,6 +82,13 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
     }
     let op_origin = |origins: &Origins, op: &Operand| match op {
         Operand::Copy(p) | Operand::Move(p) => {
+            // A projected scalar (such as an error offset copied from a
+            // mutable cursor) carries no loan from the containing aggregate.
+            if !p.is_plain_local() && place_type(module, func, p)
+                .is_ok_and(|(ty, _)| ty.is_scalar_comparable() && !contains_borrow(module, &ty))
+            {
+                return LoanOrigin::default();
+            }
             origins.get(&p.local.index()).copied().unwrap_or_default()
         }
         Operand::Const(_) | Operand::FuncRef(_) => LoanOrigin::default(),

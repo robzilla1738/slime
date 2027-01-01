@@ -63,7 +63,7 @@ impl Checker<'_> {
             span: body.span,
         };
         let mut muts = Vec::new();
-        collect_expr_mut_free_locals(&body_expr, &bound, &mut muts);
+        collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), &body_expr, &bound, &mut muts);
         let mut disjoint_writes: Vec<(LocalId, Span)> = Vec::new();
         if !muts.is_empty() {
             let mut analysis = ParDisjointAnalysis {
