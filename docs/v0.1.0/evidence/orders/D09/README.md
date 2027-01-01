@@ -1321,3 +1321,20 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Stereo, 3.0, quad, 5.1 and 7.1 returned the exact 4,800 frames per channel with minimum channel SNR 98.05 dB against libopus multistream at 48 kHz. Verified explicit duplicate and silent outputs, padded self-delimited streams, four invalid headers and three malformed elementary packets with valid Ogg checksums. The malformed inputs preserved prior PCM. Previous framing, CELT, Hybrid and mode transitions, locked resolution and 21 VM tests passed. Build 41.07 s, test driver 4,026,824 bytes (+380,352, a size optimization opportunity), new proof 0.71 s, prior controls 1.80 s, VM 3.70 s. Chained streams, ambisonics, concealment, hardware testing and D09 fuzz and speed qualification remain open.
+
+## Fragmented MP4 playback
+
+Proof 07b785c1, implementation 70764a0a. macOS 27.3.1 arm64, Slime 0.0.10, FFmpeg 9.1, Python 3.15.3. The indexed control passed before the change and identical video packaged with fragments stopped at code 1920.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+for t in test_mp4_fragments test_mp4_video test_hevc_mp4 test_av1_containers; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+Four audio-first AVC layouts, two video-only layouts and the indexed original each produced the same 12 pictures as FFmpeg. Covered initial indexed samples, explicit and inherited bases, empty initialization, separate track fragments, negative data offsets, multiple runs and sample sizes inherited from track and fragment defaults. Four HEVC and four AV1 pictures matched FFmpeg and libdav1d exactly. Fourteen damaged inputs failed without replacing prior output. Indexed controls, locked resolution and 21 VM tests passed. Build 50.47 s, test driver 4,027,896 bytes (+1,072), fragment proof 0.88 s, previous comparisons 1.52 s, VM 3.55 s. External initialization, encrypted fragments, presentation timestamps, edit lists, hardware verification and D09 fuzz and speed qualification remain open.
