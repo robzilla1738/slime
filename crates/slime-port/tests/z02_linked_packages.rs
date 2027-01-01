@@ -2631,7 +2631,10 @@ test "frontier markers" {
     let dir = source_tree(
         "frontier_positionals",
         &[
-            ("package.blood", "Package { name: \"frontier\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"frontier\", caps: [] }\n",
+            ),
             ("frontier.blood", source),
         ],
     );
@@ -2663,7 +2666,10 @@ test "read after write" {
     let dir = source_tree(
         "option_read",
         &[
-            ("package.blood", "Package { name: \"option_read\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"option_read\", caps: [] }\n",
+            ),
             ("option_read.blood", source),
         ],
     );
@@ -2697,7 +2703,10 @@ test "missing search and checked sums" {
     let dir = source_tree(
         "search_remove",
         &[
-            ("package.blood", "Package { name: \"search_remove\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"search_remove\", caps: [] }\n",
+            ),
             ("search_remove.blood", source),
         ],
     );
@@ -2729,7 +2738,10 @@ test "instantiate closure views and nested payload" {
     let dir = source_tree(
         "nested_inputs",
         &[
-            ("package.blood", "Package { name: \"nested_inputs\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"nested_inputs\", caps: [] }\n",
+            ),
             ("nested_inputs.blood", source),
         ],
     );
@@ -2779,7 +2791,10 @@ test "subrange stays live through a generic sink and a cursor" {
     let dir = source_tree(
         "writeback",
         &[
-            ("package.blood", "Package { name: \"writeback\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"writeback\", caps: [] }\n",
+            ),
             ("writeback.blood", source),
         ],
     );
@@ -2811,7 +2826,10 @@ test "unit payloads occupy slots, void returns remain void" {
     let dir = source_tree(
         "unit_nodes",
         &[
-            ("package.blood", "Package { name: \"unit_nodes\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"unit_nodes\", caps: [] }\n",
+            ),
             ("unit_nodes.blood", source),
         ],
     );
@@ -2837,7 +2855,10 @@ test "read from constrained identity" {
     let dir = source_tree(
         "identity_inputs",
         &[
-            ("package.blood", "Package { name: \"identity_inputs\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"identity_inputs\", caps: [] }\n",
+            ),
             ("identity_inputs.blood", source),
         ],
     );

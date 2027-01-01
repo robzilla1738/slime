@@ -140,7 +140,10 @@ impl BloodCtx<'_> {
     ) -> (Vec<String>, Vec<bool>) {
         let (owner, mut args) = split_application(receiver).unwrap_or((receiver, vec![]));
         let key = safe_ident(&format!("{owner}.{method}"));
-        let explicit = types.iter().map(|t| self.type_argument(t)).collect::<Vec<_>>();
+        let explicit = types
+            .iter()
+            .map(|t| self.type_argument(t))
+            .collect::<Vec<_>>();
         args.extend(explicit.iter().map(String::as_str));
         let inputs = self
             .fn_param_types
@@ -174,7 +177,10 @@ impl BloodCtx<'_> {
             format!("{owner}.{method}")
         });
         let ty = self.fn_ret_types.get(&key)?;
-        let explicit = types.iter().map(|t| self.type_argument(t)).collect::<Vec<_>>();
+        let explicit = types
+            .iter()
+            .map(|t| self.type_argument(t))
+            .collect::<Vec<_>>();
         let mut args = args;
         args.extend(explicit.iter().map(String::as_str));
         Some(self.borrowed_methods.specialize(&key, &args, ty))

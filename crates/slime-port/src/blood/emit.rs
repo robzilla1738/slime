@@ -136,14 +136,16 @@ pub(super) fn emit_linked(
         error_union: None,
         mut_locals: BTreeSet::new(),
         display_types: BTreeSet::new(),
-        nested: items().filter_map(|item| match item {
-            Item::Struct(s) if s.name.contains('.') => Some(s.name.clone()),
-            _ => None,
-        }).collect(),
+        nested: items()
+            .filter_map(|item| match item {
+                Item::Struct(s) if s.name.contains('.') => Some(s.name.clone()),
+                _ => None,
+            })
+            .collect(),
         projections: receiver::discover(items()),
         borrowed_methods: borrowed::Methods::default(),
-        writeback:BTreeMap::new(),
-        writing_sink:false,
+        writeback: BTreeMap::new(),
+        writing_sink: false,
         forwarding: forwarding::discover(items()),
         derived_show: BTreeMap::new(),
         mutable_methods: items().filter_map(|item| {
@@ -240,8 +242,10 @@ pub(super) fn emit_linked(
         }
         ctx.em.flush_remaining_comments();
     }
-    if ctx.em.out.contains("_BloodUnit") || ctx.helpers.values().any(|body|body.contains("_BloodUnit")) {
-        ctx.declare("unit","@copy\nstruct _BloodUnit {}");
+    if ctx.em.out.contains("_BloodUnit")
+        || ctx.helpers.values().any(|body| body.contains("_BloodUnit"))
+    {
+        ctx.declare("unit", "@copy\nstruct _BloodUnit {}");
     }
     for body in ctx.helpers.values() {
         ctx.em.writeln(body);
@@ -323,15 +327,25 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 format!("view {ty}")
             }
         }
-        TypeExpr::Mutable(inner)=>format!("mut {}",fmt_scoped_type(inner, namespace, nested)),
-        TypeExpr::Callback(params, ret)=>{
-            let params=params.iter().map(|p|fmt_scoped_type(p, namespace, nested)).collect::<Vec<_>>().join(", ");
-            format!("fn({params}) -> {}",fmt_scoped_type(ret, namespace, nested))
+        TypeExpr::Mutable(inner) => format!("mut {}", fmt_scoped_type(inner, namespace, nested)),
+        TypeExpr::Callback(params, ret) => {
+            let params = params
+                .iter()
+                .map(|p| fmt_scoped_type(p, namespace, nested))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "fn({params}) -> {}",
+                fmt_scoped_type(ret, namespace, nested)
+            )
         }
         TypeExpr::Unit => "()".to_owned(),
         TypeExpr::Slice(elem) => format!("[{}]", fmt_scoped_type(elem, namespace, nested)),
         TypeExpr::Tuple(elems) => {
-            let parts: Vec<String> = elems.iter().map(|t| fmt_scoped_type(t, namespace, nested)).collect();
+            let parts: Vec<String> = elems
+                .iter()
+                .map(|t| fmt_scoped_type(t, namespace, nested))
+                .collect();
             format!("({})", parts.join(", "))
         }
         TypeExpr::Path { segments, args } => {
@@ -362,11 +376,16 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
             if args.is_empty() {
                 base
             } else {
-                let a: Vec<String> = args.iter().map(|t| {
-                    if matches!(t,TypeExpr::Unit) && base!="Result" {
-                        "_BloodUnit".to_owned()
-                    } else {fmt_scoped_type(t,namespace,nested)}
-                }).collect();
+                let a: Vec<String> = args
+                    .iter()
+                    .map(|t| {
+                        if matches!(t, TypeExpr::Unit) && base != "Result" {
+                            "_BloodUnit".to_owned()
+                        } else {
+                            fmt_scoped_type(t, namespace, nested)
+                        }
+                    })
+                    .collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec",[elem]) if elem=="str" => "Vec<String>".into(),
                     ("simd", [elem, lanes]) if elem == "i16" && lanes == "16" => "_Blood_i16x16".into(),
@@ -648,10 +667,17 @@ impl BloodCtx<'_> {
                 let arguments: Vec<_> = imp.trait_args.iter().map(|ty| self.fmt_type(ty)).collect();
                 let gens = type_args(&imp.generics);
                 let owner = self.fmt_type(&imp.target);
-                let sink=self.writeback.get(&owner).and_then(|plan|plan.sink_type(imp.trait_name.as_deref()?));
-                self.writing_sink=sink.is_some();
+                let sink = self
+                    .writeback
+                    .get(&owner)
+                    .and_then(|plan| plan.sink_type(imp.trait_name.as_deref()?));
+                self.writing_sink = sink.is_some();
                 let header = match &imp.trait_name {
-                    Some(tr) => format!("impl{gens} {tr}{} for {} {{", type_args(&arguments),sink.unwrap_or(&owner)),
+                    Some(tr) => format!(
+                        "impl{gens} {tr}{} for {} {{",
+                        type_args(&arguments),
+                        sink.unwrap_or(&owner)
+                    ),
                     None => format!("impl{gens} {owner} {{"),
                 };
                 self.em.writeln(&header);
@@ -659,7 +685,7 @@ impl BloodCtx<'_> {
                 for m in &imp.methods {
                     self.emit_fn(m, Some(&owner));
                 }
-                self.writing_sink=false;
+                self.writing_sink = false;
                 self.em.indent -= 1;
                 self.em.writeln("}");
                 self.em.writeln("");
@@ -722,7 +748,9 @@ impl BloodCtx<'_> {
         self.em.writeln(&format!("{vis}{qualifier}struct {name}{gens} {{"));
         self.em.indent += 1;
         for f in &st.fields {
-            if self.writeback.get(&name).is_some_and(|p|p.omits(&f.name)){continue;}
+            if self.writeback.get(&name).is_some_and(|p| p.omits(&f.name)) {
+                continue;
+            }
             let fvis = if f.is_pub { "pub " } else { "" };
             self.em
                 .writeln(&format!("{fvis}{}: {},", safe_ident(&f.name), self.owned_type(&f.ty)));
@@ -832,8 +860,9 @@ impl BloodCtx<'_> {
         let in_impl = receiver_type.is_some();
         let required = receiver_type == Some("Self") && f.body.is_none();
         let method = f.name.rsplit_once('.').filter(|(owner, _)| {
-            !in_impl && (self.defaults.contains_key(&safe_ident(owner)) ||
-                self.variants.values().any(|owners| owners.contains(*owner)))
+            !in_impl
+                && (self.defaults.contains_key(&safe_ident(owner))
+                    || self.variants.values().any(|owners| owners.contains(*owner)))
         });
         let fname = safe_ident(method.map_or(&f.name, |(_, name)| name));
         let mut receiver = None;
@@ -845,11 +874,16 @@ impl BloodCtx<'_> {
         if let Some((owner, _)) = method {
             let mut params = Vec::new();
             let mut instance = safe_ident(owner);
-            if let Some(ty @ TypeExpr::Path { segments, args }) = f.params.first().and_then(|p|p.ty.as_ref()) {
+            if let Some(ty @ TypeExpr::Path { segments, args }) =
+                f.params.first().and_then(|p| p.ty.as_ref())
+            {
                 if segments.join(".") == owner {
                     instance = self.fmt_type(ty);
                     owner_ty = Some(instance.clone());
-                    let arguments = args.iter().map(|arg| self.fmt_type(arg)).collect::<BTreeSet<_>>();
+                    let arguments = args
+                        .iter()
+                        .map(|arg| self.fmt_type(arg))
+                        .collect::<BTreeSet<_>>();
                     generics.retain(|param| {
                         let name = param.split(':').next().unwrap_or(param);
                         if arguments.contains(name) {
@@ -860,7 +894,8 @@ impl BloodCtx<'_> {
                     });
                 }
             }
-            self.em.writeln(&format!("impl{} {instance} {{", type_args(&params)));
+            self.em
+                .writeln(&format!("impl{} {instance} {{", type_args(&params)));
             self.em.indent += 1;
         }
 
@@ -920,9 +955,7 @@ impl BloodCtx<'_> {
                 } else {
                     ""
                 };
-                if idx == 0
-                    && (receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts))
-                {
+                if idx == 0 && (receiver_type == Some(&ts) || owner_ty.as_ref() == Some(&ts)) {
                     params_out.push(format!("{kw}self"));
                     receiver = Some(pname);
                 } else {
@@ -1017,7 +1050,12 @@ impl BloodCtx<'_> {
         };
         let uses_clause = self.map_needs_clause(&f.needs);
 
-        let cursor=self.cursor_arg(owner_ty.as_deref().or(receiver_type),receiver.as_deref(),&mut params_out,&mut forward);
+        let cursor = self.cursor_arg(
+            owner_ty.as_deref().or(receiver_type),
+            receiver.as_deref(),
+            &mut params_out,
+            &mut forward,
+        );
         let signature = format!("{gens}({}){ret_clause}{uses_clause}", params_out.join(", "));
         if required {
             self.em.writeln(&format!("fn {fname}{signature}"));
@@ -1061,15 +1099,24 @@ impl BloodCtx<'_> {
             let prev_ret = self.cur_ret_ty.replace(ok_ty);
             self.borrowed_methods.set_bounds(&f.generics);
             let prev_aliases = std::mem::take(&mut self.view_aliases);
-            if let Some((key,loan))=cursor { self.view_aliases.insert(key,loan); }
-            if let Some(name) = receiver { self.view_aliases.insert(name, View::Alias("self".into())); }
+            if let Some((key, loan)) = cursor {
+                self.view_aliases.insert(key, loan);
+            }
+            if let Some(name) = receiver {
+                self.view_aliases.insert(name, View::Alias("self".into()));
+            }
             for p in &f.params {
                 let name=safe_ident(&p.name);
                 if !p.is_take && !p.is_mut { self.read_params.insert(name.clone()); }
                 if p.is_take && self.mut_locals.contains(&name) {
-                    let source = self.view_aliases.get(&name).map_or_else(|| name.clone(), View::value);
-                    self.em.writeln(&format!("let mut _blood_owned_{name} = {source}"));
-                    self.view_aliases.insert(name.clone(),View::Alias(format!("_blood_owned_{name}")));
+                    let source = self
+                        .view_aliases
+                        .get(&name)
+                        .map_or_else(|| name.clone(), View::value);
+                    self.em
+                        .writeln(&format!("let mut _blood_owned_{name} = {source}"));
+                    self.view_aliases
+                        .insert(name.clone(), View::Alias(format!("_blood_owned_{name}")));
                 }
             }
             self.wrapping_ops = is_overflow_wrap(&f.attrs);
@@ -1130,7 +1177,11 @@ impl BloodCtx<'_> {
     // Plain () is the return of a procedure. Slime forbids it in a Vec,
     // so give data-bearing generic slots a distinct singleton type.
     fn type_argument(&self, ty: &TypeExpr) -> String {
-        if matches!(ty,TypeExpr::Unit) { "_BloodUnit".to_owned() } else { self.fmt_type(ty) }
+        if matches!(ty, TypeExpr::Unit) {
+            "_BloodUnit".to_owned()
+        } else {
+            self.fmt_type(ty)
+        }
     }
 
     fn fmt_type(&self, ty: &TypeExpr) -> String {
@@ -1850,10 +1901,19 @@ impl BloodCtx<'_> {
 
     fn infer_expr_type(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::StructLit { path, fields, type_args, .. } => {
+            Expr::StructLit {
+                path,
+                fields,
+                type_args,
+                ..
+            } => {
                 let name = self.record_constructor(path, fields, None)?;
                 if !type_args.is_empty() {
-                    let args = type_args.iter().map(|t| self.type_argument(t)).collect::<Vec<_>>().join(", ");
+                    let args = type_args
+                        .iter()
+                        .map(|t| self.type_argument(t))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     return Some(format!("{name}<{args}>"));
                 }
                 if let Some((owner, variant)) = name.rsplit_once('.') {
@@ -1893,7 +1953,12 @@ impl BloodCtx<'_> {
                 if let Some(values) = t.strip_prefix("Result<").and_then(|s| s.strip_suffix('>')) {
                     return type_components(values).next().map(str::to_owned)
                 }
-                Some(t.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(&t).into())
+                Some(
+                    t.strip_prefix("Option<")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .unwrap_or(&t)
+                        .into(),
+                )
             }
             Expr::If { then_body, .. } => match then_body.last() {
                 Some(Stmt::Expr(expr)) => self.infer_expr_type(expr),
@@ -1901,9 +1966,17 @@ impl BloodCtx<'_> {
             },
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
-                if let Some(path)=intrinsics::path(expr) {
-                    if let Some((ty, field)) = path.strip_prefix("std.").and_then(|path|path.split_once('.')) {
-                        if is_float_type_name(ty) && blood_std_const(ty,field).is_some() && field!="SIGN" {return Some(ty.into());}
+                if let Some(path) = intrinsics::path(expr) {
+                    if let Some((ty, field)) = path
+                        .strip_prefix("std.")
+                        .and_then(|path| path.split_once('.'))
+                    {
+                        if is_float_type_name(ty)
+                            && blood_std_const(ty, field).is_some()
+                            && field != "SIGN"
+                        {
+                            return Some(ty.into());
+                        }
                     }
                     let id=safe_ident(path.strip_prefix(&format!("{}.",self.namespace.join("."))).unwrap_or(&path));
                     if self.enum_tables.contains(&id) {return self.lookup_type(&id)}
@@ -1917,7 +1990,7 @@ impl BloodCtx<'_> {
                     }
                     if bt=="_BloodWide" && matches!(field.as_str(),"hi"|"lo") {return Some("u64".into());}
                     let clean = bt.strip_suffix("SoA").unwrap_or(&bt);
-                    if let Some(ft) = self.field_type(clean,field) {
+                    if let Some(ft) = self.field_type(clean, field) {
                         return if bt.ends_with("SoA") {
                             Some(format!("Vec<{ft}>"))
                         } else {
@@ -1982,7 +2055,7 @@ impl BloodCtx<'_> {
                         }.into());
                     }
                     if let Some(ty) = owner.as_deref() {
-                        if let Some(ret) = self.call_result(ty,meth,type_args) {
+                        if let Some(ret) = self.call_result(ty, meth, type_args) {
                             return Some(ret);
                         }
                     }
@@ -2042,7 +2115,7 @@ impl BloodCtx<'_> {
                     }
                 }
                 if let Expr::Ident(name, _) = callee.as_ref() {
-                    return self.call_result("",name,type_args);
+                    return self.call_result("", name, type_args);
                 }
                 None
             }
@@ -2076,14 +2149,14 @@ impl BloodCtx<'_> {
                     .filter(|_| found.len() == 1)
                     .map(String::as_str)
             });
-            if let ("Some" | "Err" | "Ok",[sub])=(name.as_str(),args.as_slice()) {
-                self.bind_record_fields(sub,variant_input(name,expected),scope);
+            if let ("Some" | "Err" | "Ok", [sub]) = (name.as_str(), args.as_slice()) {
+                self.bind_record_fields(sub, variant_input(name, expected), scope);
             }
-            if let Some((owner,fields))=self.positional_record(name,owner,args.len()){
-                for (p,field) in args.iter().zip(fields) {
-                    let ty=self.field_type(&format!("{owner}.{name}"),&field);
-                    bind_match_pat_type(p,ty.as_deref(),scope);
-                    self.bind_record_fields(p,ty.as_deref(),scope);
+            if let Some((owner, fields)) = self.positional_record(name, owner, args.len()) {
+                for (p, field) in args.iter().zip(fields) {
+                    let ty = self.field_type(&format!("{owner}.{name}"), &field);
+                    bind_match_pat_type(p, ty.as_deref(), scope);
+                    self.bind_record_fields(p, ty.as_deref(), scope);
                 }
             }
             if let Some(types)=owner.and_then(|t|self.tuple_payloads.get(&(t.trim_start_matches("view ").to_owned(),id))) {
@@ -2105,15 +2178,31 @@ impl BloodCtx<'_> {
 
     // Blood permits positional construction and matching in declaration
     // order even when the enum payload is a named record.
-    fn positional_record(&self, name: &str, expected: Option<&str>, count: usize) -> Option<(String,Vec<String>)> {
+    fn positional_record(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+        count: usize,
+    ) -> Option<(String, Vec<String>)> {
         let id = safe_ident(name);
         let owners = self.variants.get(&id)?;
-        let owner = expected.and_then(|ty| owners.get(ty))
+        let owner = expected
+            .and_then(|ty| owners.get(ty))
             .or_else(|| owners.first().filter(|_| owners.len() == 1))?;
-        let fields = &self.aggregates.get(owner)?.variants.iter()
-            .find(|v|safe_ident(&v.name)==id)?.struct_fields;
-        if fields.is_empty() || fields.len()!=count { return None; }
-        Some((owner.clone(), fields.iter().map(|f| safe_ident(&f.name)).collect()))
+        let fields = &self
+            .aggregates
+            .get(owner)?
+            .variants
+            .iter()
+            .find(|v| safe_ident(&v.name) == id)?
+            .struct_fields;
+        if fields.is_empty() || fields.len() != count {
+            return None;
+        }
+        Some((
+            owner.clone(),
+            fields.iter().map(|f| safe_ident(&f.name)).collect(),
+        ))
     }
 
     fn render_pattern(&self, pat: &Pattern) -> String {
@@ -2126,7 +2215,11 @@ impl BloodCtx<'_> {
             Pattern::Wild => "_".to_owned(),
             Pattern::Ident(s) => safe_ident(s),
             Pattern::Tuple(elems) => {
-                if elems.is_empty() && expected.is_some_and(|t|t.trim_start_matches("view ")=="_BloodUnit") {return "_BloodUnit {}".into();}
+                if elems.is_empty()
+                    && expected.is_some_and(|t| t.trim_start_matches("view ") == "_BloodUnit")
+                {
+                    return "_BloodUnit {}".into();
+                }
                 let parts: Vec<String> = elems.iter().map(|e| self.render_pattern(e)).collect();
                 format!("({})", parts.join(", "))
             }
@@ -2150,11 +2243,20 @@ impl BloodCtx<'_> {
                     }) { return format!("{head} {{ .. }}"); }
                     head
                 } else {
-                    if let Some((owner, fields))=self.positional_record(name,prefix.as_deref().or(expected),args.len()){
-                        let parts=fields.into_iter().zip(args).map(|(field,pat)|format!("{field}: {}",self.render_pattern(pat))).collect::<Vec<_>>();
-                        return format!("{owner}.{} {{ {} }}",safe_ident(name),parts.join(", "));
+                    if let Some((owner, fields)) =
+                        self.positional_record(name, prefix.as_deref().or(expected), args.len())
+                    {
+                        let parts = fields
+                            .into_iter()
+                            .zip(args)
+                            .map(|(field, pat)| format!("{field}: {}", self.render_pattern(pat)))
+                            .collect::<Vec<_>>();
+                        return format!("{owner}.{} {{ {} }}", safe_ident(name), parts.join(", "));
                     }
-                    let parts: Vec<String> = args.iter().map(|e| self.pattern_at(e,variant_input(name,expected))).collect();
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|e| self.pattern_at(e, variant_input(name, expected)))
+                        .collect();
                     format!("{head}({})", parts.join(", "))
                 }
             }
@@ -2200,15 +2302,23 @@ impl BloodCtx<'_> {
         path.push(root.clone());
         path.reverse();
         let joined = path.strip_prefix(self.namespace).unwrap_or(&path).join(".");
-        if self.nested.contains(&joined) { return Some(safe_ident(&joined)); }
-        if joined.contains('.') && self.own.contains(&joined) && self.enum_tables.contains(&safe_ident(&joined)) {
+        if self.nested.contains(&joined) {
+            return Some(safe_ident(&joined));
+        }
+        if joined.contains('.')
+            && self.own.contains(&joined)
+            && self.enum_tables.contains(&safe_ident(&joined))
+        {
             return Some(format!("{}()", safe_ident(&joined)));
         }
         if matches!(joined.as_str(),"std.hash.FNV_BASIS" | "std.hash.FNV_PRIME") {
             return Some(if joined.ends_with("BASIS") {"14695981039346656037u64"} else {"1099511628211u64"}.into());
         }
         if let Some([name]) = path.strip_prefix(self.namespace) {
-            if self.own.contains(name) || self.defaults.contains_key(name) || self.variants.values().any(|owners| owners.contains(name)) {
+            if self.own.contains(name)
+                || self.defaults.contains_key(name)
+                || self.variants.values().any(|owners| owners.contains(name))
+            {
                 return Some(safe_ident(name));
             }
         }
@@ -2361,13 +2471,17 @@ impl BloodCtx<'_> {
                 } else {format!(".{}", safe_ident(name))};
                 match args {
                     Some(list) => {
-                        if let Some((owner, fields))=self.positional_record(name,expected_ty,list.len()){
+                        if let Some((owner, fields)) =
+                            self.positional_record(name, expected_ty, list.len())
+                        {
                             let record = Expr::StructLit {
                                 path: vec![owner, name.clone()],
                                 fields: fields.into_iter().zip(list.iter().cloned()).collect(),
-                                type_args: Vec::new(), base: None, line: expr.line(),
+                                type_args: Vec::new(),
+                                base: None,
+                                line: expr.line(),
                             };
-                            return self.render_expr(&record,expected_ty);
+                            return self.render_expr(&record, expected_ty);
                         }
                         let id=safe_ident(name);
                         let payload=expected_ty.and_then(|owner|self.tuple_payloads.get(&(owner.to_owned(),id.clone())))
@@ -2391,7 +2505,9 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Tuple(elems, _) => {
-                if elems.is_empty() && expected_ty == Some("_BloodUnit") {return "_BloodUnit {}".into();}
+                if elems.is_empty() && expected_ty == Some("_BloodUnit") {
+                    return "_BloodUnit {}".into();
+                }
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
                     out.push(self.render_expr(e, None));
@@ -2446,7 +2562,9 @@ impl BloodCtx<'_> {
                 let omitted = defaults.iter().filter(|(name, _)| !fields.iter().any(|(n, _)| n == name));
                 let mut out = Vec::with_capacity(fields.len());
                 for (fname, val) in fields.iter().chain(omitted) {
-                    if self.writeback.get(&sname).is_some_and(|p|p.omits(fname)){continue;}
+                    if self.writeback.get(&sname).is_some_and(|p| p.omits(fname)) {
+                        continue;
+                    }
                     let field = (sname.clone(), fname.clone());
                     let is_default = !fields.iter().any(|(n, _)| n == fname);
                     if is_default && !self.expanding.insert(field.clone()) {
@@ -2454,8 +2572,10 @@ impl BloodCtx<'_> {
                         continue;
                     }
                     let sfn = safe_ident(fname);
-                    let owner = self.infer_expr_type(expr).unwrap_or_else(||sname.clone());
-                    let fty = self.field_type(&owner,&sfn).or_else(||self.field_type(&sname,&sfn));
+                    let owner = self.infer_expr_type(expr).unwrap_or_else(|| sname.clone());
+                    let fty = self
+                        .field_type(&owner, &sfn)
+                        .or_else(|| self.field_type(&sname, &sfn));
                     let val_ty = self.infer_expr_type(val);
                     let mut vs = self.render_expr(val, fty.as_deref());
                     if fty.as_deref().is_some_and(|t| t.starts_with('[') && !t.contains(';')) {
@@ -2489,8 +2609,11 @@ impl BloodCtx<'_> {
                 )
             }
             Expr::Field(base, field, _) => {
-                if let Expr::Ident(owner,_)=base.as_ref() {
-                    if let Some(loan)=self.view_aliases.get(&format!("{}.{}",safe_ident(owner),field)){
+                if let Expr::Ident(owner, _) = base.as_ref() {
+                    if let Some(loan) =
+                        self.view_aliases
+                            .get(&format!("{}.{}", safe_ident(owner), field))
+                    {
                         return loan.value();
                     }
                 }
@@ -2550,11 +2673,16 @@ impl BloodCtx<'_> {
                 args,
                 line,
             } => {
-                let value = self.buffer_call(callee, type_args, args, expected_ty)
+                let value = self
+                    .buffer_call(callee, type_args, args, expected_ty)
                     .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
-                if self.borrowed_scalar(callee).is_some() && !expected_ty.is_some_and(|ty|ty.starts_with("view ")) {
+                if self.borrowed_scalar(callee).is_some()
+                    && !expected_ty.is_some_and(|ty| ty.starts_with("view "))
+                {
                     format!("{value}.copied()")
-                } else { self.read_optional(expr,value,expected_ty) }
+                } else {
+                    self.read_optional(expr, value, expected_ty)
+                }
             }
             Expr::Unary(op, inner, line) => match *op {
                 "try" => {
@@ -2745,17 +2873,19 @@ impl BloodCtx<'_> {
                 let mut scope = BTreeMap::new();
                 // A generic view passed straight through an identity closure
                 // gets its concrete scalar width from the callback's result.
-                if let ([Pattern::Ident(arg)], [Stmt::Expr(Expr::Ident(value,_))], [input])=(params.as_slice(),body.as_slice(),inputs.as_slice()) {
-                    if arg==value && input.starts_with("view ") {
-                        if let Some((_,ret))=expected_ty.and_then(|ty|ty.rsplit_once(") -> ")) {
-                            if is_int_type_name(ret) || is_float_type_name(ret) || ret=="bool" {
-                                let id=safe_ident(arg);
+                if let ([Pattern::Ident(arg)], [Stmt::Expr(Expr::Ident(value, _))], [input]) =
+                    (params.as_slice(), body.as_slice(), inputs.as_slice())
+                {
+                    if arg == value && input.starts_with("view ") {
+                        if let Some((_, ret)) = expected_ty.and_then(|ty| ty.rsplit_once(") -> ")) {
+                            if is_int_type_name(ret) || is_float_type_name(ret) || ret == "bool" {
+                                let id = safe_ident(arg);
                                 return format!("|{id}: view {ret}| {{ {id}.copied() }}");
                             }
                         }
                     }
                 }
-                let mut reads=String::new();
+                let mut reads = String::new();
                 let ps: Vec<String> = params
                     .iter()
                     .enumerate()
@@ -2765,7 +2895,7 @@ impl BloodCtx<'_> {
                         if let (Some(inner),Pattern::Ident(name))=(value.strip_prefix("view ").filter(|t|is_int_type_name(t)||is_float_type_name(t)||*t=="bool"),p) {
                             let id=safe_ident(name);
                             reads.push_str(&format!("let {id} = {id}.copied()\n"));
-                            bind_match_pat_type(p,Some(inner),&mut scope);
+                            bind_match_pat_type(p, Some(inner), &mut scope);
                         } else if !value.is_empty() {
                             bind_match_pat_type(p, Some(value), &mut scope);
                         }
@@ -2872,9 +3002,14 @@ impl BloodCtx<'_> {
                 return format!("{}.trunc_i32().{method}()", self.render_expr(base, None));
             }
         }
-        if let Expr::Field(owner,method,_) = callee {
-            if method=="to_owned" && args.is_empty() && self.infer_expr_type(owner).is_some_and(|t|is_float_type_name(&t)||is_int_type_name(&t)||t=="bool") {
-                return self.render_expr(owner,None);
+        if let Expr::Field(owner, method, _) = callee {
+            if method == "to_owned"
+                && args.is_empty()
+                && self
+                    .infer_expr_type(owner)
+                    .is_some_and(|t| is_float_type_name(&t) || is_int_type_name(&t) || t == "bool")
+            {
+                return self.render_expr(owner, None);
             }
             if method=="clone" && args.is_empty() {
                 if let Some(ty) = self.infer_expr_type(owner) {
@@ -2964,7 +3099,7 @@ impl BloodCtx<'_> {
                         }
                     }
                 }
-                self.method_inputs(&ty,method,type_args)
+                self.method_inputs(&ty, method, type_args)
             }
             Expr::Ident(n, _) => {
                 let sn = safe_ident(n);
@@ -2976,8 +3111,8 @@ impl BloodCtx<'_> {
             _ => (Vec::new(), Vec::new()),
         };
 
-        let (loans,mut out_args)=self.call_inputs(callee,args,&ptypes,&pmuts);
-        self.extend_cursor_call(callee,&mut out_args);
+        let (loans, mut out_args) = self.call_inputs(callee, args, &ptypes, &pmuts);
+        self.extend_cursor_call(callee, &mut out_args);
         let ta = if type_args.is_empty() {
             String::new()
         } else {
@@ -3204,13 +3339,14 @@ fn split_and<'a>(expr: &'a Expr,out:&mut Vec<&'a Expr>) {
     } else {out.push(expr)}
 }
 
-fn variant_input<'a>(name:&str, expected:Option<&'a str>)->Option<&'a str> {
-    let types=match name {
-        "Some"=>expected?.strip_prefix("Option<"),
-        "Ok" | "Err"=>expected?.strip_prefix("Result<"),
-        _=>None,
-    }?.strip_suffix('>')?;
-    type_components(types).nth(usize::from(name=="Err"))
+fn variant_input<'a>(name: &str, expected: Option<&'a str>) -> Option<&'a str> {
+    let types = match name {
+        "Some" => expected?.strip_prefix("Option<"),
+        "Ok" | "Err" => expected?.strip_prefix("Result<"),
+        _ => None,
+    }?
+    .strip_suffix('>')?;
+    type_components(types).nth(usize::from(name == "Err"))
 }
 
 fn bind_match_pat_type(pat: &Pattern, scrut_ty: Option<&str>, scope: &mut BTreeMap<String, String>) {
@@ -3226,7 +3362,7 @@ fn bind_match_pat_type(pat: &Pattern, scrut_ty: Option<&str>, scope: &mut BTreeM
             }
         }
         Pattern::Variant { name, args, .. } if args.len() == 1 => {
-            bind_match_pat_type(&args[0], variant_input(name,Some(st)), scope);
+            bind_match_pat_type(&args[0], variant_input(name, Some(st)), scope);
         }
         _ => {}
     }
