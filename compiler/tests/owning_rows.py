@@ -1,4 +1,8 @@
 """Table reads return independent snapshots. Removals transfer their row."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import buffer_lifetime
@@ -50,6 +54,27 @@ class OwnedRows(unittest.TestCase):
                 assert rows.get(b).unwrap().label.as_str() == "keep"
             }
         """)
+
+    def test_nested_table_identity_is_not_duplicable(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                struct Row { items: table<i32> }
+                pub fn main() {
+                    let mut rows: table<Row> = table.new()
+                    let mut items: table<i32> = table.new()
+                    let id = items.insert(42i32)
+                    let key = rows.insert(Row { items: items })
+                    let snapshot = rows.get(key).unwrap()
+                    assert snapshot.items.get(id).unwrap() == 42i32
+                }
+            """)
+            for engine, command in (("SLIME", "run"), ("Z03_SLIMEC", "check")):
+                with self.subTest(engine=engine):
+                    run = subprocess.run([os.environ[engine], command, path],
+                                         capture_output=True, text=True, timeout=12)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("E0401", run.stdout + run.stderr)
 
     def test_nested_snapshot_and_transfer(self):
         self.check_balance("""
