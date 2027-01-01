@@ -45,6 +45,20 @@ SCAN = """
     }
 """
 
+FIELD = """
+    struct Buffer { data: [i32; COUNT], saved: i32 }
+    pub fn main() {
+        let mut buf = Buffer { data: [3i32; COUNT], saved: 7i32 }
+        let mut total = 0i32
+        for i in 0usize..COUNT {
+            buf.data[i] += 2i32
+            total += buf.data[i]
+        }
+        assert buf.saved == 7i32
+        println(total)
+    }
+"""
+
 PUSH = """
     pub fn main() {
         let mut data: Vec<i32> = Vec.new()
@@ -71,6 +85,27 @@ class ProjectionCost(unittest.TestCase):
                 println(data[0usize])
             }
         """, "5\n91\n")
+
+    def test_evaluate_once(self):
+        self.compare("""
+            struct Bag { data: [i32; 3], other: [i32; 3] }
+            fn next(mut counter: usize) -> usize {
+                counter += 1usize
+                counter
+            }
+            fn mix(mut a: i32, mut b: i32) {
+                b += a
+                a += b
+            }
+            pub fn main() {
+                let mut bag = Bag { data: [3i32; 3], other: [4i32; 3] }
+                let mut count = 0usize
+                mix(mut bag.data[next(mut count)], mut bag.other[1usize])
+                println(bag.data[1usize])
+                println(bag.other[1usize])
+                println(count)
+            }
+        """, "10\n7\n1\n")
 
     def test_slice_still_borrows(self):
         with tempfile.TemporaryDirectory(dir=".") as td:
@@ -112,7 +147,7 @@ class ProjectionCost(unittest.TestCase):
                             "-I", stage.parent, "-o", binary, "-lm", "-pthread"],
                            check=True, timeout=20, capture_output=True)
             source = root / "scan.slime"
-            for name, program, unit in [("scan", SCAN, 4), ("push", PUSH, 3)]:
+            for name, program, unit in [("scan", SCAN, 4), ("push", PUSH, 3), ("field", FIELD, 5)]:
                 with self.subTest(name=name):
                     requests = []
                     for count in [64, 128, 256]:
