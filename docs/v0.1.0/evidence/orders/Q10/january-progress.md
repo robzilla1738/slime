@@ -740,3 +740,46 @@ target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json >"$O
 tail -2 "$OUT/jit.log"
 "$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend vm --filter review >"$OUT/vm.log" 2>&1; tail -2 "$OUT/vm.log"
 ```
+
+## Checkpoint at fb5f0204
+
+These ten reviewed increments bring the staging total to 151. No order
+changed acceptance state. These are local focused results at each merge.
+
+- 6fee673a and 90dcc823 cover projected mutable callback fields and
+  [fork inputs](../W03/borrowed-inputs.md). The independent fork probe
+  checked a subrange and balanced three allocations and frees with one drop.
+- 97be3289, 49fa7d45 and a4549de1 cover [media](../D09/README.md).
+  A stereo comparison at 24 kHz matched 9,917 LAME and 10,446 Lavc frames
+  with relative RMS error below 0.000001 on both channels. Packed palettes,
+  partial frames, malformed images and WebP canvas limits passed.
+- 2009c90d brings the [native standard tests](../Z03/README.md) to 98 of
+  131. The new width conflict case first exposed an invalid C pointer
+  conversion. The compiler now diagnoses it and still accepts shadowing.
+- e1a376cd, 513ec815 and e1c4a85c cover [copied cursors](../Z02/copy-view.md),
+  [loop exits](../Z02/loop-moves.md) and [recursive comparison](../Z02/tree-eq.md).
+  The nested-loop reviewer rejected use of a moved parent. Recursive sibling
+  tests checked unequal capacities, later mismatches and repeated reads on
+  four engines. Full MessagePack translation remains open.
+- fb5f0204 adds [ten geometry packages](../Q06/geometry.md). All ten new
+  independent edge and ten docs-only clients passed. The 225 top-level
+  packages leave 75 to build. External use remains unverified.
+
+Run the linked author commands to build the media CLI and self-hosted
+stage two. Use their absolute paths as MCLI and Z03_SLIMEC.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo build --offline --locked -p slime-cli
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo test --offline --locked -p slime-lower --test review_fork_offsets
+python3 -B crates/slime-lower/tests/review_token_origins.py "$SLIME_BIN"
+python3 -B crates/slime-check/tests/review_nested_break.py
+python3 -B compiler/tests/review_float_shadow.py "$Z03_SLIMEC"
+python3 -B packages/media/tests/review_mp3_gapless_short.py "$MCLI"
+python3 -B packages/media/tests/test_review_apng_palette.py "$MCLI"
+python3 -B packages/media/tests/test_review_webp_extremes.py "$MCLI"
+python3 -B bench/v008/packages/tests/test_review_geometry_docs.py
+python3 -B bench/v008/packages/tests/test_review_geometry_edges.py
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```

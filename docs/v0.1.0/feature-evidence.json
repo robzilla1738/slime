@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "2df46ac1f1f2851cc10eaeb9cbaa534addded3d9",
-    "note": "Fragmented MP4, Arabic single-script shaping, WebM Opus and AVI Motion JPEG passed additional independent checks. Broader profiles, bidi, devices and qualification remain open.",
+    "commit": "a4549de19a6032c6f7c503e683b9c03fd2d6d1d8",
+    "note": "Gapless MP3, animated PNG and animated WebP passed independent encoder, palette and frame boundary checks. Other formats, broader profiles, bidi and device proof remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "946666d4f16bfdd64df06aa55f92a198f3a43c98",
-    "note": "215 top-level packages. The audit verified 223 manifests including 217 grant-free, 222 consumer imports and 454 tests. The remaining 85, independent external usage and qualification stay open.",
+    "commit": "fb5f0204faf71659cdae0e184ae9af90d742214c",
+    "note": "225 top-level packages. The audit verified 233 manifests, 227 grant-free, 232 independent imports and 474 tests. The remaining 75, external projects and qualification stay open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "2df46ac1f1f2851cc10eaeb9cbaa534addded3d9",
-    "note": "141 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "fb5f0204faf71659cdae0e184ae9af90d742214c",
+    "note": "151 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -354,8 +354,8 @@
     "state": "Implemented"
   },
   "W03": {
-    "commit": "f44e9357d82579f6fbd80cb431af7ad3dd19e27b",
-    "note": "Outer writes rejected. Plain worlds and projections execute in parallel. Owned and borrowed state, column layout and GPU dispatch remain open.",
+    "commit": "90dcc823ba5c4b8f44593b87aac00aaa03c20127",
+    "note": "Read-only borrowed slices can run in parallel alongside plain inputs. Owned state, nested input shapes, column layout and GPU work remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -486,14 +486,14 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "036e4cf916d24ae9bc2c79ee851900a4e808646c",
-    "note": "Eight of 20 pinned Blood packages passed their suites. CBOR passed 48 original and one added test on Blood and Slime JIT. The other 12 and broader migration targets remain open.",
+    "commit": "e1c4a85c81515a70a5a7f0e04cd341e6b1d0f6c5",
+    "note": "Eight of 20 pinned Blood packages passed. Cursor copies, loop move handling and recursive structural comparisons pass independent checks. MessagePack still needs mutable closure captures, slice coercions and return loan fixes.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "6b560f1c149697f49eb4b177e16c29b6f0202a27",
-    "note": "Self-hosted standard tests reached 131/131 in VM and 82/131 in native execution. Stages two and three match. Native compilation for 25 standard files, broader coverage and qualification remain open.",
+    "commit": "2009c90d8e8d7e00c83981b75a1631621a5fa5ae",
+    "note": "Self-hosted standard tests reached 131/131 in VM and 98/131 in native execution. Stages two and three agree. Remaining native tests, broader coverage and qualification are open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
