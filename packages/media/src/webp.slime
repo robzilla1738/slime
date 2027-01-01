@@ -9,7 +9,7 @@
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
     checked_add_usize, checked_mul_u64, validate_image_rgba_bytes,
-    read_u24_le, read_u32_le, match_fourcc, alloc_zeroed_bytes,
+    read_u16_le, read_u24_le, read_u32_le, match_fourcc, alloc_zeroed_bytes,
 }
 use super.gpu.{composite_over_u8}
 use super.vp8.{decode_vp8_keyframe}
@@ -38,6 +38,9 @@ pub struct WebpInfo {
     pub has_exif: bool,
     pub has_xmp: bool,
     pub frame_count: usize,
+    /// Zero means repeat indefinitely when has_animation is true.
+    pub loop_count: u16,
+    pub background_argb: u32,
     pub image_offset: usize,
     pub image_size: usize,
 }
@@ -900,10 +903,13 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
         has_exif: false,
         has_xmp: false,
         frame_count: 0usize,
+        loop_count: 0u16,
+        background_argb: 0u32,
         image_offset: 0usize,
         image_size: 0usize,
     }
     let mut saw_header = false
+    let mut saw_animation = false
     while pos < end {
         chunks += 1usize
         if chunks > limits.max_chunks {
@@ -914,7 +920,7 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
         }
         let csize = read_u32_le(data, pos + 4usize)?.to_usize()
         let body = pos + 8usize
-        if end.saturating_sub(body) < csize {
+        if end.saturating_sub(body) < csize || end - body - csize < (csize & 1usize) {
             return Err(media_err(.Truncated, body, 657u32))
         }
         if match_fourcc(data, pos, 86u8, 80u8, 56u8, 88u8) {
@@ -932,7 +938,15 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
             info.height = read_u24_le(data, body + 7usize)? + 1u32
             validate_image_rgba_bytes(info.width, info.height, limits, body + 4usize)?
             saw_header = true
+        } else if match_fourcc(data, pos, 65u8, 78u8, 73u8, 77u8) {
+            if !info.has_animation || saw_animation || csize != 6usize {
+                return Err(media_err(.InvalidHeader, body, 673u32))
+            }
+            saw_animation = true
+            info.background_argb = read_u32_le(data, body)?
+            info.loop_count = read_u16_le(data, body + 4usize)?
         } else if match_fourcc(data, pos, 86u8, 80u8, 56u8, 76u8) {
+            if info.has_animation { return Err(media_err(.InvalidHeader, body, 673u32)) }
             if csize < 5usize || data[body] != 0x2fu8 {
                 return Err(media_err(.InvalidHeader, body, 659u32))
             }
@@ -955,6 +969,7 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
                 info.frame_count += 1usize
             }
         } else if match_fourcc(data, pos, 86u8, 80u8, 56u8, 32u8) {
+            if info.has_animation { return Err(media_err(.InvalidHeader, body, 673u32)) }
             if csize < 10usize {
                 return Err(media_err(.InvalidHeader, body, 660u32))
             }
@@ -978,6 +993,7 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
                 info.frame_count += 1usize
             }
         } else if match_fourcc(data, pos, 65u8, 78u8, 77u8, 70u8) {
+            if !saw_animation { return Err(media_err(.InvalidHeader, pos, 673u32)) }
             info.frame_count += 1usize
             if info.frame_count > limits.max_frames {
                 return Err(media_err(.LimitExceeded, pos, 662u32))
@@ -986,7 +1002,7 @@ pub fn probe_webp(data: [u8], limits: MediaLimits) -> Result<WebpInfo, MediaErro
         let pad = csize & 1usize
         pos = checked_add_usize(body, checked_add_usize(csize, pad, pos)?, pos)?
     }
-    if !saw_header {
+    if !saw_header || (info.has_animation && info.frame_count == 0usize) {
         return Err(media_err(.InvalidHeader, pos, 663u32))
     }
     Ok(info)
@@ -1009,7 +1025,7 @@ fn fill_rect_bgra(canvas: mut [u8], cw: usize, x0: usize, y0: usize, rw: usize, 
     }
 }
 
-/// Decodes all frames of an animated lossless WebP (`VP8X` + `ANIM` + `ANMF` + `VP8L`)
+/// Decodes all frames of an animated WebP (VP8L or VP8 with optional ALPH)
 /// into composited RGBA8 canvas frames using `media.gpu::composite_over_u8` for alpha blending.
 pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<WebpAnimFrame>, MediaError> {
     let info = probe_webp(data, limits)?
@@ -1019,32 +1035,35 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
         one.push(WebpAnimFrame { image: single, duration_ms: 0u32 })
         return Ok(one)
     }
+    playback(data, info, limits, true)
+}
+
+// Even when only the first frame is requested, validate the rest of the
+// stream. Only retained snapshots count towards the caller's output budget.
+fn playback(data: [u8], info: WebpInfo, limits: MediaLimits, all_frames: bool) -> Result<Vec<WebpAnimFrame>, MediaError> {
     let riff_size = read_u32_le(data, 4usize)?.to_usize()
     let end = checked_add_usize(riff_size, 8usize, 4usize)?
     let cw = info.width.to_usize()
     let ch = info.height.to_usize()
     let canvas_bytes = validate_image_rgba_bytes(info.width, info.height, limits, 12usize)?
+    if all_frames && info.frame_count > limits.max_output_bytes / canvas_bytes {
+        return Err(media_err(.LimitExceeded, 12usize, 681u32))
+    }
     let mut canvas = alloc_zeroed_bytes(canvas_bytes)
-    let mut bg_r = 0u8
-    let mut bg_g = 0u8
-    let mut bg_b = 0u8
-    let mut bg_a = 0u8
+    let bg_r = ((info.background_argb >> 16u32) & 255u32).to_u8()
+    let bg_g = ((info.background_argb >> 8u32) & 255u32).to_u8()
+    let bg_b = (info.background_argb & 255u32).to_u8()
+    let bg_a = (info.background_argb >> 24u32).to_u8()
+    fill_rect_bgra(mut canvas.as_mut_slice(), cw, 0usize, 0usize, cw, ch, bg_r, bg_g, bg_b, bg_a)
     let mut frames: Vec<WebpAnimFrame> = Vec.new()
     let mut pos = 12usize
+    let mut chunks = 0usize
     while pos < end {
+        chunks += 1usize
+        if chunks > limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 655u32)) }
         let csize = read_u32_le(data, pos + 4usize)?.to_usize()
         let body = pos + 8usize
-        if match_fourcc(data, pos, 65u8, 78u8, 73u8, 77u8) {
-            if csize < 6usize {
-                return Err(media_err(.InvalidHeader, body, 673u32))
-            }
-            // RFC 9649 ANIM Background Color is stored in BGRA byte order.
-            bg_b = data[body]
-            bg_g = data[body + 1usize]
-            bg_r = data[body + 2usize]
-            bg_a = data[body + 3usize]
-            fill_rect_bgra(mut canvas.as_mut_slice(), cw, 0usize, 0usize, cw, ch, bg_r, bg_g, bg_b, bg_a)
-        } else if match_fourcc(data, pos, 65u8, 78u8, 77u8, 70u8) {
+        if match_fourcc(data, pos, 65u8, 78u8, 77u8, 70u8) {
             if csize < 16usize {
                 return Err(media_err(.Truncated, body, 674u32))
             }
@@ -1061,9 +1080,6 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
             if x_end > cw || y_end > ch {
                 return Err(media_err(.InvalidDimensions, body, 675u32))
             }
-            if frames.len() >= limits.max_frames {
-                return Err(media_err(.LimitExceeded, body, 681u32))
-            }
             let fend = checked_add_usize(body, csize, body)?
             let mut sp = body + 16usize
             let mut decoded_frame = ImageRgba { width: 0u32, height: 0u32, pixels: Vec.new() }
@@ -1073,15 +1089,18 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
             let mut alph_len = 0usize
             let mut saw_alph = false
             while sp < fend {
+                chunks += 1usize
+                if chunks > limits.max_chunks { return Err(media_err(.LimitExceeded, sp, 655u32)) }
                 if fend.saturating_sub(sp) < 8usize {
                     return Err(media_err(.Truncated, sp, 676u32))
                 }
                 let ssize = read_u32_le(data, sp + 4usize)?.to_usize()
                 let sbody = sp + 8usize
-                if fend.saturating_sub(sbody) < ssize {
+                if fend.saturating_sub(sbody) < ssize || fend - sbody - ssize < (ssize & 1usize) {
                     return Err(media_err(.Truncated, sbody, 677u32))
                 }
                 if match_fourcc(data, sp, 86u8, 80u8, 56u8, 76u8) {
+                    if saw_frame_img || saw_alph { return Err(media_err(.InvalidHeader, sbody, 683u32)) }
                     let img = decode_vp8l_payload(data[sbody..(sbody + ssize)], limits)?
                     if img.width.to_usize() != fw || img.height.to_usize() != fh {
                         return Err(media_err(.InvalidDimensions, sbody, 678u32))
@@ -1089,13 +1108,14 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
                     decoded_frame = img
                     saw_frame_img = true
                 } else if match_fourcc(data, sp, 65u8, 76u8, 80u8, 72u8) {
-                    if saw_alph {
+                    if saw_alph || saw_frame_img {
                         return Err(media_err(.InvalidHeader, sbody, 683u32))
                     }
                     alph_off = sbody
                     alph_len = ssize
                     saw_alph = true
                 } else if match_fourcc(data, sp, 86u8, 80u8, 56u8, 32u8) {
+                    if saw_frame_img { return Err(media_err(.InvalidHeader, sbody, 683u32)) }
                     let img = decode_vp8_keyframe(data[sbody..(sbody + ssize)], limits)?
                     if img.width.to_usize() != fw || img.height.to_usize() != fh {
                         return Err(media_err(.InvalidDimensions, sbody, 678u32))
@@ -1147,16 +1167,18 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
                 }
                 py += 1usize
             }
-            let mut snap: Vec<u8> = Vec.with_capacity(canvas_bytes)
-            let mut bi = 0usize
-            while bi < canvas_bytes {
-                snap.push(canvas[bi])
-                bi += 1usize
+            if all_frames || frames.is_empty() {
+                let mut snap: Vec<u8> = Vec.with_capacity(canvas_bytes)
+                let mut bi = 0usize
+                while bi < canvas_bytes {
+                    snap.push(canvas[bi])
+                    bi += 1usize
+                }
+                frames.push(WebpAnimFrame {
+                    image: ImageRgba { width: info.width, height: info.height, pixels: snap },
+                    duration_ms: dur,
+                })
             }
-            frames.push(WebpAnimFrame {
-                image: ImageRgba { width: info.width, height: info.height, pixels: snap },
-                duration_ms: dur,
-            })
             if dispose_bg {
                 fill_rect_bgra(mut canvas.as_mut_slice(), cw, fx, fy, fw, fh, bg_r, bg_g, bg_b, bg_a)
             }
@@ -1174,7 +1196,7 @@ pub fn decode_webp_animation(data: [u8], limits: MediaLimits) -> Result<Vec<Webp
 pub fn decode_webp(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     let info = probe_webp(data, limits)?
     if info.has_animation {
-        let mut frames = decode_webp_animation(data, limits)?
+        let mut frames = playback(data, info, limits, false)?
         match frames.remove(0usize) {
             Some(first) => return Ok(first.image),
             None => return Err(media_err(.InvalidData, 12usize, 682u32)),
