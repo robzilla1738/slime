@@ -313,19 +313,22 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  ret i1 false");
     let _ = writeln!(out, "}}");
 
-    // 3. grow_slots(ptr %t) — atomic two-phase allocation of slots and free list.
+    // 3. grow_slots(ptr %t, i32 %minimum) — atomic two-phase allocation of slots and free list.
     let _ = writeln!(
         out,
-        "define internal void @__slime_tbl{}_grow_slots(ptr %t) nounwind #0 {{",
+        "define internal void @__slime_tbl{}_grow_slots(ptr %t, i32 %minimum) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %scap_p = getelementptr %slime.Table, ptr %t, i32 0, i32 5");
     let _ = writeln!(out, "  %scap = load i32, ptr %scap_p");
     let _ = writeln!(out, "  %sc_res = call {{ i32, i1 }} @llvm.umul.with.overflow.i32(i32 %scap, i32 2)");
-    let _ = writeln!(out, "  %nscap = extractvalue {{ i32, i1 }} %sc_res, 0");
+    let _ = writeln!(out, "  %double = extractvalue {{ i32, i1 }} %sc_res, 0");
     let _ = writeln!(out, "  %sc_ovf = extractvalue {{ i32, i1 }} %sc_res, 1");
-    let _ = writeln!(out, "  br i1 %sc_ovf, label %gs_oom, label %gs_ok");
+    let _ = writeln!(out, "  %automatic = icmp eq i32 %minimum, 0");
+    let _ = writeln!(out, "  %nscap = select i1 %automatic, i32 %double, i32 %minimum");
+    let _ = writeln!(out, "  %failed = and i1 %automatic, %sc_ovf");
+    let _ = writeln!(out, "  br i1 %failed, label %gs_oom, label %gs_ok");
     let _ = writeln!(out, "gs_oom:");
     if trap_mode == TrapMode::TrapSite {
         let _ = writeln!(out, "  %gs_s64 = zext i32 %scap to i64");
@@ -582,7 +585,7 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %need_sg = icmp uge i32 %slen, %scap1");
     let _ = writeln!(out, "  br i1 %need_sg, label %gs, label %ns_ok");
     let _ = writeln!(out, "gs:");
-    let _ = writeln!(out, "  call void @__slime_tbl{}_grow_slots(ptr %t)", etid);
+    let _ = writeln!(out, "  call void @__slime_tbl{}_grow_slots(ptr %t, i32 0)", etid);
     let _ = writeln!(out, "  br label %ns_ok");
     let _ = writeln!(out, "ns_ok:");
     let _ = writeln!(out, "  %slots_p1 = getelementptr %slime.Table, ptr %t, i32 0, i32 6");
@@ -892,9 +895,29 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  br i1 %ovf, label %oom, label %chk");
     let _ = writeln!(out, "chk:");
     let _ = writeln!(out, "  %need_g = icmp ugt i32 %needed, %cap");
-    let _ = writeln!(out, "  br i1 %need_g, label %grow, label %done");
+    let _ = writeln!(out, "  br i1 %need_g, label %grow, label %slots");
     let _ = writeln!(out, "grow:");
     let _ = writeln!(out, "  call void @__slime_tbl{}_grow(ptr %t, i32 %needed)", etid);
+    let _ = writeln!(out, "  br label %slots");
+    // A retired slot cannot be reused. Only live and permanently retired
+    // slots count against a new reservation, never entries on the free list.
+    let _ = writeln!(out, "slots:");
+    let _ = writeln!(out, "  %slen_p = getelementptr %slime.Table, ptr %t, i32 0, i32 4");
+    let _ = writeln!(out, "  %slen = load i32, ptr %slen_p");
+    let _ = writeln!(out, "  %free_p = getelementptr %slime.Table, ptr %t, i32 0, i32 11");
+    let _ = writeln!(out, "  %free = load i32, ptr %free_p");
+    let _ = writeln!(out, "  %occupied = sub i32 %slen, %free");
+    let _ = writeln!(out, "  %sr = call {{ i32, i1 }} @llvm.uadd.with.overflow.i32(i32 %occupied, i32 %add)");
+    let _ = writeln!(out, "  %required = extractvalue {{ i32, i1 }} %sr, 0");
+    let _ = writeln!(out, "  %sover = extractvalue {{ i32, i1 }} %sr, 1");
+    let _ = writeln!(out, "  br i1 %sover, label %oom, label %check_slots");
+    let _ = writeln!(out, "check_slots:");
+    let _ = writeln!(out, "  %scap_p = getelementptr %slime.Table, ptr %t, i32 0, i32 5");
+    let _ = writeln!(out, "  %scap = load i32, ptr %scap_p");
+    let _ = writeln!(out, "  %more = icmp ugt i32 %required, %scap");
+    let _ = writeln!(out, "  br i1 %more, label %grow_slots, label %done");
+    let _ = writeln!(out, "grow_slots:");
+    let _ = writeln!(out, "  call void @__slime_tbl{etid}_grow_slots(ptr %t, i32 %required)");
     let _ = writeln!(out, "  br label %done");
     let _ = writeln!(out, "oom:");
     if trap_mode == TrapMode::TrapSite {

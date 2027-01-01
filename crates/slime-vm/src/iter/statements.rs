@@ -25,7 +25,7 @@ impl<'m> Vm<'m> {
                         if needed > t.capacity {
                             let grow = (needed - t.capacity) as u64;
                             let row = Self::vm_cols_row_bytes(&t.columns)
-                                .saturating_add(std::mem::size_of::<u32>() as u64);
+                                .saturating_add(Self::VM_TABLE_SLOT_BYTES);
                             grow.checked_mul(row).ok_or(TrapCode::OutOfMemory)
                         } else {
                             Ok(0)

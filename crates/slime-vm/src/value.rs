@@ -439,6 +439,13 @@ impl TableInstance {
             .len()
             .checked_add(additional)
             .ok_or(TrapCode::IntegerOverflow)?;
+        let fresh = (additional as usize).saturating_sub(self.free_list.len());
+        let required = self.slots.len().checked_add(fresh)
+            .filter(|n| *n <= u32::MAX as usize).ok_or(TrapCode::IntegerOverflow)?;
+        let grew_slots = required > self.slots.capacity();
+        if grew_slots {
+            self.slots.try_reserve_exact(fresh).map_err(|_| TrapCode::OutOfMemory)?;
+        }
         if needed > self.capacity {
             let grow = (needed - self.len()) as usize;
             let has_heap = !self.columns.iter().all(ColumnData::is_zst);
@@ -454,7 +461,7 @@ impl TableInstance {
             }
             Ok(true)
         } else {
-            Ok(false)
+            Ok(grew_slots)
         }
     }
 
@@ -493,25 +500,13 @@ impl TableInstance {
     /// Inserts a row, returning `(HandleValue, did_allocate)`.
     pub fn insert(&mut self, val: Value) -> Result<(HandleValue, bool), TrapCode> {
         let parts = self.split_row(val)?;
-        let mut did_alloc = false;
         let len = self.len();
-        if len >= self.capacity {
-            let new_cap = if self.capacity == 0 {
-                4
-            } else {
-                self.capacity.checked_mul(2).ok_or(TrapCode::OutOfMemory)?
-            };
-            let grow = (new_cap - len) as usize;
-            for col in &mut self.columns {
-                col.try_reserve(grow)?;
-            }
-            self.dense_to_slot
-                .try_reserve(grow)
-                .map_err(|_| TrapCode::OutOfMemory)?;
-            self.capacity = new_cap;
-            self.alloc_events += 1;
-            did_alloc = true;
-        }
+        let additional = if len >= self.capacity {
+            if len == 0 { 4 } else { len }
+        } else {
+            1
+        };
+        let did_alloc = self.try_reserve(additional)?;
 
         let dense_idx = len;
         for (col, v) in self.columns.iter_mut().zip(parts) {
@@ -525,7 +520,6 @@ impl TableInstance {
             entry.alive = true;
             (free_slot, entry.gen)
         } else {
-            self.slots.try_reserve(1).map_err(|_| TrapCode::OutOfMemory)?;
             let slot_idx = self.slots.len() as u32;
             self.slots.push(SlotEntry {
                 gen: 1,
@@ -553,7 +547,7 @@ impl TableInstance {
         if len >= self.capacity {
             return Ok(None);
         }
-        if self.free_list.is_empty() && (self.slots.len() as u32) >= self.capacity {
+        if self.free_list.is_empty() && self.slots.len() >= self.slots.capacity().max(self.capacity as usize) {
             return Ok(None);
         }
         let parts = self.split_row(val)?;
