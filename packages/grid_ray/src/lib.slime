@@ -1,0 +1,44 @@
+//! Traverse cells crossed by a segment connecting two cell centers. Emit flat i16 x,y pairs including both endpoints. Exact corner crossings advance both axes and omit grazing cells. Return the number of coordinates, twice the cell count. A short destination retains whole cells only.
+
+@copy
+pub enum GridRayError {
+    Capacity,
+}
+
+@no_alloc
+pub fn traverse(x: i16, y: i16, end_x: i16, end_y: i16, mut dst: [i16]) -> Result<usize, GridRayError> {
+    let mut dx = end_x.to_i64() - x.to_i64()
+    let mut dy = end_y.to_i64() - y.to_i64()
+    let mut sx = 1i64
+    let mut sy = 1i64
+    if dx < 0i64 { dx = -dx; sx = -1i64 }
+    if dy < 0i64 { dy = -dy; sy = -1i64 }
+    let mut i = 0i64
+    let mut j = 0i64
+    let mut n = 0usize
+    loop {
+        if dst.len() - n < 2usize { return Err(.Capacity) }
+        dst[n] = (x.to_i64() + sx * i).to_i16()
+        dst[n + 1usize] = (y.to_i64() + sy * j).to_i16()
+        n += 2usize
+        if i == dx && j == dy { break }
+        let a = (2i64 * i + 1i64) * dy
+        let b = (2i64 * j + 1i64) * dx
+        if a <= b { i += 1i64 }
+        if a >= b { j += 1i64 }
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0i16; 6]
+    assert traverse(2i16,0i16, 0i16,2i16, mut out)? == 6usize
+    assert out[2usize] == 1i16 && out[3usize] == 1i16
+}
+
+test "boundaries" {
+    let mut out = [7i16; 3]
+    assert traverse(0i16,0i16, 0i16,1i16, mut out).is_err()
+    assert out[2usize] == 7i16
+    assert traverse(-4i16,4i16, -4i16,4i16, mut out)? == 2usize
+}

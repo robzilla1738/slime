@@ -1,0 +1,64 @@
+//! Report the segment indices of a flat i16 x,y polyline that touch or cross a closed query segment. Include point contacts and collinear overlap. Return the number written in travel order. Odd input fails. Capacity errors preserve a prefix.
+
+@copy
+pub enum SegmentHitsError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn side(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+@no_alloc
+fn separate(a: i64, b: i64, c: i64, d: i64) -> bool {
+    (a < c && a < d && b < c && b < d) || (c < a && c < b && d < a && d < b)
+}
+
+@no_alloc
+fn hit(p: [i16], i: usize, j: usize, x: i16, y: i16, u: i16, v: i16) -> bool {
+    let ax = p[i * 2usize].to_i64()
+    let ay = p[i * 2usize + 1usize].to_i64()
+    let bx = p[j * 2usize].to_i64()
+    let by = p[j * 2usize + 1usize].to_i64()
+    let cx = x.to_i64()
+    let cy = y.to_i64()
+    let dx = u.to_i64()
+    let dy = v.to_i64()
+    if separate(ax, bx, cx, dx) || separate(ay, by, cy, dy) { return false }
+    let a = side(ax, ay, bx, by, cx, cy)
+    let b = side(ax, ay, bx, by, dx, dy)
+    if (a > 0i64 && b > 0i64) || (a < 0i64 && b < 0i64) { return false }
+    let c = side(cx, cy, dx, dy, ax, ay)
+    let d = side(cx, cy, dx, dy, bx, by)
+    c == 0i64 || d == 0i64 || (c < 0i64) != (d < 0i64)
+}
+
+@no_alloc
+pub fn contacts(p: [i16], x: i16, y: i16, u: i16, v: i16, mut dst: [usize]) -> Result<usize, SegmentHitsError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    let mut count = 0usize
+    for j in 1usize..n {
+        let i = j - 1usize
+        if !hit(p, i, j, x, y, u, v) { continue }
+        if count == dst.len() { return Err(.Capacity) }
+        dst[count] = i
+        count += 1usize
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut ids = [0usize; 2]
+    assert contacts([0i16,0i16, 3i16,3i16, 6i16,0i16], 0i16,2i16, 6i16,2i16, mut ids)? == 2usize
+    assert ids[1usize] == 1usize
+}
+
+test "boundaries" {
+    let mut ids = [0usize; 1]
+    let line = [2i16,2i16, 4i16,4i16]
+    assert contacts(line, 3i16,3i16, 3i16,3i16, mut ids)? == 1usize
+    assert contacts(line, 5i16,5i16, 7i16,7i16, mut ids)? == 0usize
+}

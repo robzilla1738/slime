@@ -1,0 +1,67 @@
+//! Exact covered area of half-open i16 rectangles stored as left,right,bottom,top quadruples. Overlap counts once. Zero width or height contributes nothing. Reject reversed bounds and incomplete rectangles. Uses endpoint sweeps with constant scratch space for small sets.
+
+@copy
+pub enum RectangleUnionError {
+    InvalidShape,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn area(rects: [i16]) -> Result<u64, RectangleUnionError> {
+    if rects.len() % 4usize != 0usize { return Err(.InvalidShape) }
+    let n = rects.len() / 4usize
+    let mut x = 32768i32
+    for i in 0usize..n {
+        let k = i * 4usize
+        if rects[k] > rects[k + 1usize] || rects[k + 2usize] > rects[k + 3usize] {
+            return Err(.InvalidInput)
+        }
+        if rects[k].to_i32() < x { x = rects[k].to_i32() }
+    }
+    let mut total = 0u64
+    while x < 32768i32 {
+        let mut right = 32768i32
+        let mut y = 32768i32
+        for i in 0usize..n {
+            let k = i * 4usize
+            let a = rects[k].to_i32()
+            let b = rects[k + 1usize].to_i32()
+            if a > x && a < right { right = a }
+            if b > x && b < right { right = b }
+            if a <= x && x < b && rects[k + 2usize].to_i32() < y {
+                y = rects[k + 2usize].to_i32()
+            }
+        }
+        while y < 32768i32 {
+            let mut upper = y
+            let mut next = 32768i32
+            for j in 0usize..n {
+                let k = j * 4usize
+                if rects[k].to_i32() > x || rects[k + 1usize].to_i32() <= x { continue }
+                let low = rects[k + 2usize].to_i32()
+                let high = rects[k + 3usize].to_i32()
+                if low <= y && high > upper { upper = high }
+                if low > y && low < next { next = low }
+            }
+            if upper > y {
+                total += (upper - y).to_u64() * (right - x).to_u64()
+                y = upper
+            } else {
+                y = next
+            }
+        }
+        x = right
+    }
+    Ok(total)
+}
+
+test "example" {
+    let boxes = [0i16,4i16,0i16,3i16, 2i16,6i16,1i16,4i16]
+    assert area(boxes)? == 20u64
+}
+
+test "boundaries" {
+    assert area([3i16,3i16,0i16,1i16])? == 0u64
+    assert area([-10i16,1i16,-4i16,0i16, -10i16,1i16,-4i16,0i16])? == 44u64
+    assert area([3i16,2i16,0i16,1i16]).is_err()
+}

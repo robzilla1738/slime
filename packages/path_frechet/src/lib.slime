@@ -1,0 +1,51 @@
+//! Compute discrete Fréchet distance using the Chebyshev metric. Both paths are nonempty flat i16 x,y pairs in traversal order. Return u32 maximum separation along the best monotone coupling. Provide u32 scratch with one entry per point of the second path.
+
+@copy
+pub enum PathFrechetError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn gap(a: i16, b: i16) -> u32 {
+    let delta = a.to_i32() - b.to_i32()
+    if delta < 0i32 { return (-delta).to_u32() }
+    delta.to_u32()
+}
+
+@no_alloc
+pub fn distance(p: [i16], q: [i16], mut row: [u32]) -> Result<u32, PathFrechetError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    let m = q.len() / 2usize
+    if n == 0usize || m == 0usize || q.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    if row.len() < m { return Err(.Capacity) }
+    for i in 0usize..n {
+        let mut diagonal = 65536u32
+        for j in 0usize..m {
+            let mut cost = gap(p[2usize * i], q[2usize * j])
+            let y = gap(p[2usize * i + 1usize], q[2usize * j + 1usize])
+            if y > cost { cost = y }
+            let mut previous = diagonal
+            if i == 0usize && j == 0usize { previous = 0u32 }
+            if j > 0usize && row[j - 1usize] < previous { previous = row[j - 1usize] }
+            if i > 0usize && row[j] < previous { previous = row[j] }
+            diagonal = row[j]
+            if i == 0usize { diagonal = 65536u32 }
+            if previous > cost { cost = previous }
+            row[j] = cost
+        }
+    }
+    Ok(row[m - 1usize])
+}
+
+test "example" {
+    let mut row = [0u32; 2]
+    assert distance([0i16,0i16, 1i16,1i16, 2i16,2i16], [0i16,0i16, 2i16,2i16], mut row)? == 1u32
+}
+
+test "boundaries" {
+    let mut row = [9u32; 1]
+    assert distance([-32767i16,1i16], [32767i16,1i16], mut row)? == 65534u32
+    assert distance([1i16,1i16], [0i16,0i16, 1i16,1i16], mut row).is_err()
+}
