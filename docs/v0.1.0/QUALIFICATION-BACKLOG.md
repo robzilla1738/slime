@@ -2,9 +2,9 @@
 
 [Feature progress](FEATURES.md) · [Acceptance targets](SCORECARD.md) · [Previous measurements](STABILIZATION.md) · [Handoff](HANDOFF.md)
 
-The owner prioritized complete, honest functionality on December 31, 2026. Keep one [integration / development line](https://github.com/robzilla1738/slime/tree/v0.1.0/integration). Focused checks gate each merge; the unified post-Wave-4 cross-component sweep runs next before locking the immutable `Q10` candidate.
+The [Q10 review draft](evidence/orders/Q10/README.md) records the candidate source and scoped results. The [ledger snapshot](https://github.com/robzilla1738/slime/commit/9ad5a5901fcc98af33c584079f48318067ae077a) has 94 accepted, 82 provisional and Q10 active. The feature tracker counts 171 of 177 confirmed implementations. Five provisional orders still need software or ecosystem work. The remaining 77 require qualification. No public release is authorized.
 
-Live snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
+Keep each new measurement tied to its source. The previous platform results and misses remain historical evidence. [Owner and hardware dependencies](OWNER-LIST.md) stay open until demonstrated.
 
 ## Merged Wave 4 PRs (after `Q09` `965616a1`)
 
@@ -25,7 +25,7 @@ Earlier merged batches also on `c0506c6e7800`: `Q09` (#587 `965616a1`), **5/5 Wa
 
 ## Section A · Remaining multi-year moonshot gaps (5 provisional orders)
 
-Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.md](FEATURES.md).
+These five orders are marked **Missing functionality** in [FEATURES.md](FEATURES.md).
 
 | Order | Landed | Remaining software or raised-bar gap |
 | --- | --- | --- |

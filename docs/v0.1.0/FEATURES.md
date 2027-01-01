@@ -4,12 +4,13 @@
 
 **171 of 177 orders have confirmed implementations.** This is a lower bound. Existing provisional work stays visible while its functionality is checked against the brief. An implementation can have focused proof and still need release qualification.
 
-Ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588) records 94 accepted, 82 provisional, 0 building, 0 in review, 0 held and 1 unclaimed.
+Ledger [`9ad5a5901fcc`](https://github.com/robzilla1738/slime/commit/9ad5a5901fcc98af33c584079f48318067ae077a) records 94 accepted, 82 provisional, 1 building, 0 in review, 0 held and 0 unclaimed.
 
 Use focused checks for each change. Fix correctness, safety and data loss before dependents use that path. Reserve full cross-platform CI and exhaustive performance comparisons for major integrations and final qualification. The existing acceptance criteria apply throughout.
 
 | Order | Deliverable | Implementation | Qualification |
 | --- | --- | --- | --- |
+| [Q10](work/Q10.md) | Decide v0.1.0 on one immutable candidate | [In progress](evidence/orders/Q10/README.md) · Draft audit in progress. Five feature areas and same-source qualification remain open. No release authorized. | Open |
 | [B05](work/B05.md) | Make binary ownership visible | [Implemented](https://github.com/robzilla1738/slime/pull/584) · PR #532 gated -lm/size workflow, Wave 1D PR #559 added mergefunc/--icf=safe, Wave 2C PR #567 added apps/slime_asteroids SHA-256 first-run download manifest (607 B), and PR #584 fixed wasm-ld --icf=safe guard (--target web --release clean). Quiet-host size/perf CI remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C01](work/C01.md) | Shrink and fence the code that must be trusted | [Implemented](https://github.com/robzilla1738/slime/pull/573) · Wave 2E PR #573 wired runtime/slime-rt-c/slime_safe_core.slime verification into slime-mir/src/trusted; Wave 2G PR #576 synced c01_trusted_inventory (810/653) inside FULL_RUNTIME_RATCHET_LINES=46,397. Windows TSan portability and whole-runtime line goal remain open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [C05](work/C05.md) | Prove your own code, one step at a time | [Implemented](https://github.com/robzilla1738/slime/pull/566) · PR #505 wired slime verify-contracts and Wave 1B PR #566 added slime check --verify-contracts (fail-closed, zero unregistered codes). Windows 9,000 ms proof budget remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
@@ -92,7 +93,6 @@ Use focused checks for each change. Fix correctness, safety and data loss before
 | [Z04](work/Z04.md) | Prove the compiler built itself honestly | [Implemented](https://github.com/robzilla1738/slime/pull/586) · PR #521 shipped DDC verifier, Wave 1H PR #574 added --target c seed, and E2B Debian 12 Linux x86-64 proved cross-OS/cross-arch/cross-compiler DDC fixed point (macOS ARM64 Clang 23 == Linux x86-64 GCC 12.2 == Linux x86-64 Clang 14.0.6, SHA-256 851643af5ed36824bba156c1819713ea7da9a9bce0fb6981a5f29420f2fd03f5). Windows MSVC bootstrap check remains open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [Z05](work/Z05.md) | Move a whole real product | [Implemented](https://github.com/robzilla1738/slime/pull/574) · PR #510 migrated durable rust_order service and Wave 1H PR #574 added --history replay in verify_migration.py + RUNBOOK.md. Real-service access and quiet-host parity remain open. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
 | [Z06](work/Z06.md) | Drive every stretch target | [Implemented](https://github.com/robzilla1738/slime/pull/557) · PR #557 shipped moonshot protocol, macOS ARM64 results, verifier, and OWNER-DECISION-DOSSIER.md. Owner decision and non-macOS reruns remain external. | [Provisional](QUALIFICATION-BACKLOG.md#open-orders) |
-| [Q10](work/Q10.md) | Decide v0.1.0 on one immutable candidate | Ready | Open |
 | [B01](work/B01.md) | Keep unused features out of the artifact | Implemented | Accepted |
 | [B02](work/B02.md) | Make builds scale with the edit | Implemented | Accepted |
 | [B03](work/B03.md) | Make optimizer changes independently checkable | Implemented | Accepted |

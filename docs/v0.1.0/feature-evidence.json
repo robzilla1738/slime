@@ -251,6 +251,12 @@
     "proof": "https://github.com/robzilla1738/slime/pull/587",
     "state": "Implemented"
   },
+  "Q10": {
+    "commit": "d94a44cefa13a0151ee7932a6b45fec43adc049c",
+    "note": "Draft audit in progress. Five feature areas and same-source qualification remain open. No release authorized.",
+    "proof": "evidence/orders/Q10/README.md",
+    "state": "In progress"
+  },
   "R02": {
     "commit": "fb965ddf275394060c5ef2b8f359743ae4251647",
     "note": "Implemented on integration with focused evidence. Cross-OS and release qualification checks remain open.",
