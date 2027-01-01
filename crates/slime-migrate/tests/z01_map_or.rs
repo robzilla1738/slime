@@ -68,3 +68,19 @@ fn callback_return_stays_inside_its_closure() {
     .expect("translation");
     assert!(out.slime_source.contains("|n|"));
 }
+
+#[test]
+fn typed_callback_parameter_is_a_pattern_in_the_match() {
+    let out = translate_source(
+        "fn check(v: Option<&str>) -> bool { v.map_or(false, |s: &str| s.contains('x')) }",
+        "lib.rs",
+        &MigrateOptions::default(),
+    )
+    .expect("translation");
+    assert!(out.slime_source.contains("Some(s)"), "{}", out.slime_source);
+    assert!(
+        out.slime_source.contains("s.contains(\"x\")"),
+        "{}",
+        out.slime_source
+    );
+}
