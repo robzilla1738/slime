@@ -1,6 +1,6 @@
 //! Worker loops use Slime's structured parallel execution. Keep the
 //! scheduling permission in signatures and bind it at the pool boundary.
-use super::{safe_ident, BloodCtx, Expr, Pattern, TypeExpr};
+use super::{safe_ident, BloodCtx, Expr, Pattern, Stmt, TypeExpr, View};
 use std::collections::BTreeMap;
 
 impl BloodCtx<'_> {
@@ -20,14 +20,63 @@ impl BloodCtx<'_> {
         self.needs_pool.contains(&name)
     }
 
+    fn chunk_loop(
+        &mut self,
+        types: &[TypeExpr],
+        args: &[(bool, bool, Expr)],
+    ) -> Option<String> {
+        let [item]=types else{return None};
+        let [(_,_,source),(_,_,size),(_,_,Expr::Closure{params,body,line,..})]=args else{return None};
+        let [Pattern::Ident(group),Pattern::Ident(part)]=params.as_slice() else{return None};
+        let [Stmt::Expr(Expr::Block(stmts,_))]=body.as_slice() else{return None};
+        // A whole-chunk callback cannot be split into individual operations
+        // in general. Accept only a direct, independent call per element.
+        let [Stmt::For{is_mut:true, consuming:false, var:Pattern::Ident(row), iter:Expr::Ident(chunk,_),body,exhausted:None,..}]=stmts.as_slice() else{return None};
+        if chunk!=part || !matches!(body.as_slice(),[Stmt::Expr(Expr::Call{..})]) {
+            return None;
+        }
+        let mut id=format!("_blood_chunk_{line}");
+        while self.local_types.iter().any(|s|s.keys().any(|n|n.starts_with(&id))) || [group,row,part].iter().any(|s|s.starts_with(&id)) {
+            id.push('_');
+        }
+        let element=self.fmt_type(item);
+        let width=self.render_expr(size,Some("u64"));
+        let place=self.render_expr(source,None);
+        let (setup,data)=if matches!(source,Expr::Ident(..)) {
+            (String::new(),place)
+        }else{
+            (format!("let mut {id}_data={place}\n"),format!("{id}_data"))
+        };
+        let row=safe_ident(row);
+        let group=safe_ident(group);
+        self.local_types.push(BTreeMap::from([(group.clone(),"u64".into()),(row.clone(),element)]));
+        let old=self.view_aliases.insert(row.clone(),View::Alias(format!("{data}[{id}_i]")));
+        let action=self.render_inline_block(body);
+        self.local_types.pop();
+        self.view_aliases.remove(&row);
+        if let Some(alias)=old{ self.view_aliases.insert(row,alias); }
+        self.task_scope();
+        Some(format!("match _blood_scheduler {{ .Pool => {{
+{setup}let {id}_width={width}
+assert {id}_width>0u64
+let {id}_n={data}.len()
+par for {id}_i in 0usize..{id}_n {{
+    let {group}={id}_i.to_u64()/{id}_width
+    {action}
+}}
+}} }}"))
+    }
+
     pub(super) fn worker_call(
         &mut self,
         callee: &Expr,
         types: &[TypeExpr],
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
-        if super::intrinsics::path(callee).as_deref() != Some("std.tasks.par_map") {
-            return None;
+        match super::intrinsics::path(callee)?.as_str() {
+            "std.tasks.par_for_chunks_mut" => return self.chunk_loop(types,args),
+            "std.tasks.par_map"=>{},
+            _=>return None,
         }
         let [item, result] = types else { return None };
         let [(_, _, source), (
