@@ -5,6 +5,18 @@ use crate::trace::*;
 use crate::value::*;
 use crate::vm::*;
 
+fn push_step(target: &mut RefTarget, step: RefStep) {
+    match target {
+        RefTarget::StaticBytes { steps, .. }
+        | RefTarget::Local { steps, .. }
+        | RefTarget::TableRow { row_steps: steps, .. }
+        | RefTarget::Temp { steps, .. }
+        | RefTarget::Heap { steps, .. }
+        | RefTarget::Shared { steps, .. }
+        | RefTarget::ColumnSlice { steps, .. } => steps.push(step),
+    }
+}
+
 impl<'m> Vm<'m> {
     pub(crate) fn make_ref_target(
         &self,
@@ -12,97 +24,85 @@ impl<'m> Vm<'m> {
         place: &Place,
         span: Span,
     ) -> Result<RefTarget, VmError> {
-        let frame = &self.frames[frame_idx];
-        let decl = &self.module.functions[frame.func_id.index()].locals[place.local.index()];
-        let (mut target, ty, projections) = match place.projections.split_first() {
-            Some((Projection::Deref, rest)) => {
-                let (Some(Value::Ref(target)), Type::Ref { inner, .. }) =
-                    (&frame.locals[place.local.index()], &decl.ty)
-                else {
-                    return Err(VmError::Runtime("cannot deref non-ref".into()));
-                };
-                (target.clone(), inner.as_ref(), rest)
-            }
-            _ => (RefTarget::Local { frame: frame_idx, local: place.local.0, steps: Vec::new() },
-                &decl.ty, place.projections.as_slice()),
+        let mut target = RefTarget::Local {
+            frame: frame_idx,
+            local: place.local.0,
+            steps: Vec::new(),
         };
-        let mut tail = self.eval_steps(frame_idx, projections, span)?;
-        let slice_index_pos = if ty.is_slice() && matches!(tail.first(), Some(RefStep::Index(_))) {
-            Some(0)
-        } else if tail.len() > 1 {
-            tail.iter().position(|s| matches!(s, RefStep::Index(_)))
-        } else {
-            None
-        };
-        if let Some(pos) = slice_index_pos {
-            let prefix_target = if pos == 0 {
-                target.clone()
-            } else {
-                let mut pt = target.clone();
-                match &mut pt {
-                    RefTarget::StaticBytes { steps, .. }
-                    | RefTarget::Local { steps, .. }
-                    | RefTarget::TableRow { row_steps: steps, .. }
-                    | RefTarget::Temp { steps, .. }
-                    | RefTarget::Heap { steps, .. }
-                    | RefTarget::Shared { steps, .. }
-                    | RefTarget::ColumnSlice { steps, .. } => steps.extend_from_slice(&tail[..pos]),
-                }
-                pt
-            };
-            if let (Some(storage), start, len) = self.slice_window(&prefix_target, span)? {
-                let RefStep::Index(index) = &mut tail[pos] else {
-                    unreachable!("checked index step");
-                };
-                if *index >= len {
-                    return Err(trap(
-                        TrapCode::OutOfBounds,
-                        &format_trap_detail(
-                            TrapOperandKind::Bounds,
-                            *index as u64,
-                            len as u64,
-                            TrapCode::OutOfBounds,
-                            "",
-                        ),
-                        span,
-                    ));
-                }
-                *index += start;
-                if !matches!(
-                    storage,
-                    RefTarget::StaticBytes { .. } | RefTarget::ColumnSlice { .. }
-                ) {
-                    let slot = self.inspect_target(&storage, span, |root, path| {
-                        let Value::Table(t) = step_ref(root, path, span)? else {
-                            return Ok(None);
-                        };
-                        t.handle_at(*index as u32)
-                            .map(|h| Some(h.slot))
-                            .map_err(|code| trap(code, "invalid buffer index", span))
+        // References can occur anywhere in an aggregate path. Resolve each
+        // indirection against the prefix already traversed, retaining the
+        // storage identity (including a table slot) for subsequent writes.
+        for projection in &place.projections {
+            let step = match projection {
+                Projection::Deref => {
+                    target = self.inspect_target(&target, span, |root, path| {
+                        match step_ref(root, path, span)? {
+                            Value::Ref(next) => Ok(next.clone()),
+                            _ => Err(VmError::Runtime("cannot deref non-ref".into())),
+                        }
                     })?;
-                    if let Some(slot) = slot {
-                        return Ok(RefTarget::TableRow {
-                            owner: Box::new(storage),
-                            slot,
-                            row_steps: tail[pos + 1..].to_vec(),
-                        });
-                    }
+                    continue;
                 }
-                target = storage;
-                tail.drain(..pos);
-            }
-        }
-        match &mut target {
-            RefTarget::StaticBytes { steps, .. }
-            | RefTarget::Local { steps, .. }
-            | RefTarget::TableRow { row_steps: steps, .. }
-            | RefTarget::Temp { steps, .. }
-            | RefTarget::Heap { steps, .. }
-            | RefTarget::Shared { steps, .. }
-            | RefTarget::ColumnSlice { steps, .. } => steps.extend(tail),
+                Projection::Field(field) => RefStep::Field(*field),
+                Projection::Downcast(tag) => RefStep::Downcast(*tag),
+                Projection::Index(local) => {
+                    let index = self.eval_index(frame_idx, *local, span)?;
+                    target = self.index_target(target, index, span)?;
+                    continue;
+                }
+            };
+            push_step(&mut target, step);
         }
         Ok(target)
     }
+
+    fn index_target(
+        &self,
+        mut target: RefTarget,
+        mut index: usize,
+        span: Span,
+    ) -> Result<RefTarget, VmError> {
+        if let (Some(storage), start, len) = self.slice_window(&target, span)? {
+            if index >= len {
+                return Err(trap(
+                    TrapCode::OutOfBounds,
+                    &format_trap_detail(
+                        TrapOperandKind::Bounds,
+                        index as u64,
+                        len as u64,
+                        TrapCode::OutOfBounds,
+                        "",
+                    ),
+                    span,
+                ));
+            }
+            index = start.checked_add(index)
+                .ok_or_else(|| trap(TrapCode::OutOfBounds, "slice offset overflow", span))?;
+            if !matches!(storage, RefTarget::StaticBytes { .. } | RefTarget::ColumnSlice { .. }) {
+                let slot = self.inspect_target(&storage, span, |root, path| {
+                    let Value::Table(t) = step_ref(root, path, span)? else {
+                        return Ok(None);
+                    };
+                    let dense = u32::try_from(index)
+                        .map_err(|_| trap(TrapCode::OutOfBounds, "invalid buffer index", span))?;
+                    t.handle_at(dense)
+                        .map(|h| Some(h.slot))
+                        .map_err(|code| trap(code, "invalid buffer index", span))
+                })?;
+                if let Some(slot) = slot {
+                    return Ok(RefTarget::TableRow {
+                        owner: Box::new(storage),
+                        slot,
+                        row_steps: Vec::new(),
+                    });
+                }
+            }
+            target = storage;
+        }
+        push_step(&mut target, RefStep::Index(index));
+        Ok(target)
+    }
+
     fn initialized_local(&self, frame: usize, local: usize) -> Result<&Value, VmError> {
         self.frames[frame].locals[local]
             .as_ref()
@@ -472,27 +472,6 @@ impl<'m> Vm<'m> {
         }
     }
 
-    pub(crate) fn eval_steps(
-        &self,
-        frame_idx: usize,
-        projs: &[Projection],
-        span: Span,
-    ) -> Result<Vec<RefStep>, VmError> {
-        let mut steps = Vec::with_capacity(projs.len());
-        for p in projs {
-            match p {
-                Projection::Field(i) => steps.push(RefStep::Field(*i)),
-                Projection::Downcast(v) => steps.push(RefStep::Downcast(*v)),
-                Projection::Index(local) => {
-                    steps.push(RefStep::Index(self.eval_index(frame_idx, *local, span)?));
-                }
-                Projection::Deref => {
-                    return Err(VmError::Runtime("unexpected Deref in eval_steps".into()));
-                }
-            }
-        }
-        Ok(steps)
-    }
     pub(crate) fn eval_operand(
         &mut self,
         frame_idx: usize,
