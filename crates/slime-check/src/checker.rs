@@ -225,6 +225,28 @@ fn exclusive_slice_init(hir: &HirModule, types: &HirIdMap<Ty>, expr: &HirExpr) -
 }
 
 impl CheckResult {
+    /// Resolve a checked bound after monomorphization, using the same
+    /// coherence rules as the checker. Parameterized traits require their
+    /// separate trait arguments and cannot be selected by receiver alone.
+    pub fn concrete_bound_method(
+        &self,
+        hir: &HirModule,
+        call: HirId,
+        receiver: &Ty,
+        method: &str,
+    ) -> Option<(DefId, Vec<Ty>)> {
+        let trait_id = *self.call_trait_ids.get(&call)?;
+        if !hir.traits.get(&trait_id)?.generics.is_empty() {
+            return None;
+        }
+        let (implementation, args) = traits::coherence::find_matching_impl(
+            hir, receiver, trait_id, &[], &Default::default(),
+        )?;
+        let id = implementation.methods.iter().copied()
+            .find(|mid| hir.fns.get(mid).is_some_and(|f| f.name == method))?;
+        Some((id, args))
+    }
+
     /// Whether the initializer produces a built-in exclusive slice loan.
     pub fn is_exclusive_slice_init(&self, hir: &HirModule, expr: &HirExpr) -> bool {
         exclusive_slice_init(hir, &self.expr_types, expr)

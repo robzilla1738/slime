@@ -13,6 +13,9 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let Some(value) = self.lower_builtin_bound(bc, base, method, args, call_hir_id, span) {
+            return value;
+        }
         if method == "clone" && args.is_empty() {
             if let Some(value) = self.lower_derived_clone(bc, base, span) {
                 return value;
