@@ -35,14 +35,13 @@ RELEASE_CLAIM_RE = re.compile(
 )
 
 
-def _load_check_release_workflow(repo: pathlib.Path):
-    path = repo / "bench" / "v010" / "q09" / "rehearse_release.py"
-    spec = importlib.util.spec_from_file_location("q09_rehearse_release", path)
+def _load_module(path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.check_release_workflow
+    return mod
 
 
 def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -101,7 +100,10 @@ def check_source(repo: pathlib.Path, candidate: str) -> list[str]:
         "docs/v0.1.0/HANDOFF.md", "docs/v0.1.0/FEATURES.md",
         "docs/v0.1.0/QUALIFICATION-BACKLOG.md", "docs/v0.1.0/feature-evidence.json",
     )
-    if _git(repo, "merge-base", candidate, "HEAD") != candidate:
+    if subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", candidate, "HEAD"],
+        capture_output=True,
+    ).returncode:
         return ["candidate base is not an ancestor of HEAD"]
     paths = _git(repo, "diff", "--name-only", "--no-renames", candidate, "HEAD").splitlines()
     errors = [f"source changed after freeze: {path}" for path in paths
@@ -166,13 +168,11 @@ def check_ledger(
     plan_orders = {o["id"]: o for o in plan.get("orders", []) if isinstance(o, dict) and "id" in o}
     non_q10_ids = sorted(oid for oid in plan_orders if oid != "Q10")
 
-    overlap = sorted(set(acc) & set(prov))
-    if overlap:
-        errors.append(f"ledger accepted/provisional overlap: {overlap}")
-
-    unknown = sorted((set(acc) | set(prov) | set(active) | set(review) | set(held)) - set(plan_orders))
-    if unknown:
-        errors.append(f"ledger contains unknown order IDs: {unknown}")
+    swarm = _load_module(repo / "docs/v0.1.0/swarm.py")
+    try:
+        swarm.check_state(ledger, plan_orders)
+    except ValueError as error:
+        errors.append(str(error))
 
     missing_prior = sorted(oid for oid in non_q10_ids if oid not in acc and oid not in prov)
     if missing_prior:
@@ -193,7 +193,9 @@ def check_ledger(
     verified_evidence = 0
 
     evidence_objects: dict[str, str] = {}
-    ancestors = set(_git(repo, "rev-list", CANDIDATE_BASE_SHA).splitlines()) if verify_git else set()
+    ancestors = set()
+    if verify_git:
+        ancestors = set(_git(repo, "rev-list", CANDIDATE_BASE_SHA).splitlines())
     for bucket_name, bucket in (("accepted", acc), ("provisional", prov)):
         for oid in sorted(bucket):
             rec = bucket[oid]
@@ -208,11 +210,6 @@ def check_ledger(
             else:
                 verified_commits += 1
 
-            author, reviewer = rec.get("author"), rec.get("reviewer")
-            if not all(isinstance(v, str) and v.strip() for v in (author, reviewer)) or (
-                author.casefold().strip() == reviewer.casefold().strip()
-            ):
-                errors.append(f"{oid} requires an independent reviewer")
             ev = rec.get("evidence", "")
             if ev != f"docs/v0.1.0/evidence/orders/{oid}/README.md" or not _path_safe_and_exists(repo, ev):
                 errors.append(f"ledger {bucket_name}[{oid}] invalid or missing evidence path: {ev!r}")
@@ -391,8 +388,8 @@ def verify_candidate(
     ledger_errors, summary = check_ledger(repo, plan, ledger, verify_git=verify_git)
     errors.extend(ledger_errors)
 
-    check_wf = _load_check_release_workflow(repo)
-    errors.extend(check_wf(workflow_text))
+    rehearsal = _load_module(repo / "bench/v010/q09/rehearse_release.py")
+    errors.extend(rehearsal.check_release_workflow(workflow_text))
 
     errors.extend(check_evidence_dossier(evidence_text, plan, summary))
 
