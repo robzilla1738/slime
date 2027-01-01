@@ -869,7 +869,7 @@ pub struct CeltDecoder {
     previous: Filter,
 }
 
-fn window(i: usize) -> f64 {
+pub fn window(i: usize) -> f64 {
     let w = sin((i.to_f64() + 0.5f64) * 0.01308996938995747f64)
     sin(1.5707963267948966f64 * w * w)
 }

@@ -70,6 +70,10 @@ impl Range {
         self.normalize()
         (n - 1u64 - reversed).to_usize()
     }
+    pub fn restrict(mut self, len: usize) {
+        while self.bytes.len() > len { let _ = self.bytes.pop() }
+    }
+
     pub fn budget(self) -> i32 { self.bytes.len().to_i32() * 8i32 }
 
     pub fn tell(self) -> i32 {
