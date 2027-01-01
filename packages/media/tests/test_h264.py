@@ -71,13 +71,20 @@ def run(cli, root):
     other = root / "cabac.h264"
     ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x64", "-c:v", "libx264", "-threads", "1",
            "-profile:v", "main", "-x264-params", "cabac=1", "-frames:v", "1", str(other))
+    # This is a valid Main-profile IDR. It used to exercise an unsupported
+    # entropy mode. Compare the same picture and reject its truncated form.
+    cabac = other.read_bytes()
+    planes = ffmpeg("-c:v", "h264", "-i", other, "-pix_fmt", "yuv420p", "-f", "rawvideo", "-")
+    assert len(planes) == 64 * 64 * 3 // 2
+    result = decode(cli, other, root / "main.yuv")
+    assert result.returncode == 0 and (root / "main.yuv").read_bytes() == planes, result
     stripes = (root / "stripes.h264").read_bytes()
     slices = [m.start() for m in re.finditer(b"\x00\x00\x01\x65", stripes)]
     assert len(slices) == 3
     omitted = stripes[:slices[1]] + stripes[slices[2]:]
     repeated = stripes[:slices[2]] + stripes[slices[1]:]
     for stream in [omitted, repeated, stripes[:slices[2]], data[:15], data[:-9], data[9:], b"\x00\x00\x01\xe5\xff",
-                   other.read_bytes(), data + data]:
+                   cabac[:-9], data + data]:
         bad.write_bytes(stream)
         result = decode(cli, bad, root / "bad.yuv")
         assert result.returncode == 1 and b"ERR " in result.stderr, result
