@@ -380,19 +380,25 @@ fn compile_body_inner(
         Some(builder.ins().load(ptr_ty, MemFlagsData::new(), roots, offset))
     };
     let locals = &mir_func.locals[..mir_func.locals.len() - edit_words];
-    let mut local_slots: Vec<StackSlot> = Vec::with_capacity(locals.len());
-    let mut local_sizes: Vec<u32> = Vec::with_capacity(locals.len());
-    for local in locals {
-        let sz = type_size_abi(mir_module, &local.ty)?;
-        let alloc_sz = stack_slot_size(mir_module, &local.ty)?;
-        let ss = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            alloc_sz,
-            4,
-        ));
-        local_slots.push(ss);
-        local_sizes.push(sz);
-    }
+    // Failure returns skip the normal successor and its drops. Use the
+    // verified ownership state *after* argument moves, excluding the result.
+    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
+        || matches!(l.ty, Type::Ref { mutable: true, .. }))
+    {
+        let calls = mir_func.blocks.iter().filter_map(|bb| {
+            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
+        }).collect();
+        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
+    } else {
+        Default::default()
+    };
+    let local_sizes = locals.iter().map(|l| type_size_abi(mir_module, &l.ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sizes = local_sizes.iter().map(|&s| s.max(1)).collect::<Vec<_>>();
+    let local_slots = frame::local_slots(
+        &mut builder, mir_func, &sizes, &failures,
+        !verify_memory && osr_entry.is_none() && coro_spec.is_none() && edit_words == 0,
+    );
 
     let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
     let is_coro = coro_spec.is_some();
@@ -481,6 +487,8 @@ fn compile_body_inner(
         alloc_type_ids,
         verify_memory,
         current_span: mir_func.span,
+        scratch: Vec::new(),
+        scratch_cursor: 0,
         temp_slots: Vec::new(),
         coro_layout: None,
         coro_suspend_blocks: HashMap::new(),
@@ -519,18 +527,6 @@ fn compile_body_inner(
         lowerer.coro_layout = Some((fp, layout));
     }
 
-    // Failure returns skip the normal successor and its drops. Use the
-    // verified ownership state *after* argument moves, excluding the result.
-    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
-        || matches!(l.ty, Type::Ref { mutable: true, .. }))
-    {
-        let calls = mir_func.blocks.iter().filter_map(|bb| {
-            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
-        }).collect();
-        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
-    } else {
-        Default::default()
-    };
     for (bi, bb) in mir_func.blocks.iter().enumerate() {
         let cl_bb = lowerer.mir_blocks[bi];
         lowerer.builder.switch_to_block(cl_bb);
@@ -540,6 +536,7 @@ fn compile_body_inner(
         }
         let mut terminated = false;
         for (si, stmt) in bb.stmts.iter().enumerate() {
+            lowerer.scratch_cursor = 0;
             if lowerer.lower_stmt(bb, si, stmt)? {
                 terminated = true;
                 break;
@@ -547,6 +544,7 @@ fn compile_body_inner(
         }
         if !terminated {
             let drops = failures.get(&bb.id).map_or(&[][..], Vec::as_slice);
+            lowerer.scratch_cursor = 0;
             lowerer.lower_terminator(bb, drops)?;
         }
     }
@@ -585,6 +583,9 @@ pub(crate) struct FnLowerer<'a, 'f> {
     pub(crate) alloc_type_ids: HashMap<Type, u32>,
     pub(crate) verify_memory: bool,
     pub(crate) current_span: Span,
+    // Instruction-local copies, distinct from addressable MIR locals.
+    scratch: Vec<StackSlot>,
+    scratch_cursor: usize,
     pub(crate) temp_slots: Vec<(StackSlot, u32)>,
     pub(crate) coro_layout: Option<(ClValue, std::sync::Arc<crate::conc::coro::CoroFrameLayout>)>,
     pub(crate) coro_suspend_blocks:
@@ -819,11 +820,28 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
 
     pub(crate) fn temp_slot(&mut self, bytes: u32) -> (StackSlot, ClValue) {
         let size = bytes.max(1);
+        // A statement completes all reads of its operands, argument buffer
+        // and result staging area before control passes to its successor.
+        // Simultaneously live operands still require disjoint slots. Shadow
+        // memory tracks exact bounds, and suspended calls keep separate state.
+        let reuse = !self.verify_memory && self.coro_layout.is_none();
+        if reuse {
+            let index = self.scratch_cursor;
+            self.scratch_cursor += 1;
+            if let Some(&ss) = self.scratch.get(index) {
+                let slot = &mut self.builder.func.sized_stack_slots[ss];
+                slot.size = slot.size.max(size);
+                return (ss, self.builder.ins().stack_addr(self.ptr_ty, ss, 0));
+            }
+        }
         let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             size,
             4,
         ));
+        if reuse {
+            self.scratch.push(ss);
+        }
         if self.verify_memory {
             self.temp_slots.push((ss, size));
         }
