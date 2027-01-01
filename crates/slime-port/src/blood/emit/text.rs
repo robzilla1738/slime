@@ -1,0 +1,193 @@
+//! Blood strings own their data. Slime text parameters and slices are views,
+//! so make ownership explicit at record and return boundaries.
+use super::{BloodCtx, Expr};
+
+impl BloodCtx<'_> {
+    pub(super) fn string_literal(&mut self, text: &str, line: usize) -> String {
+        let mut remaining = text;
+        let mut result = String::from("\"");
+        while let Some((literal, rest)) = remaining.split_once("${") {
+            let escaped = super::escape_slime_string(literal);
+            result.push_str(&escaped[1..escaped.len() - 1]);
+            let Some((name, tail)) = rest.split_once('}') else {
+                self.em
+                    .diag("M_BLOOD_FORMAT", line, "unclosed string interpolation");
+                return super::escape_slime_string(text);
+            };
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                self.em.diag(
+                    "M_BLOOD_FORMAT",
+                    line,
+                    "interpolated expression needs evaluation",
+                );
+                return super::escape_slime_string(text);
+            }
+            result.push_str(&format!("{{{}}}", super::safe_ident(name)));
+            remaining = tail;
+        }
+        result.push_str(&super::escape_slime_string(remaining)[1..]);
+        result
+    }
+
+    pub(super) fn text_call(
+        &mut self,
+        owner: &Expr,
+        class: &str,
+        method: &str,
+        args: &[(bool, bool, Expr)],
+    ) -> Option<String> {
+        if class == "std.text" {
+            match (method, args) {
+                ("from_utf8_slice", [src]) => {
+                    return Some(format!(
+                        "str.from_utf8({})",
+                        self.render_expr(&src.2, Some("[u8]"))
+                    ))
+                }
+                ("repeat", [text, count]) => {
+                    self.declare(
+                        "repeat",
+                        "fn _blood_repeat(s: str, n: u64) -> String {
+    let mut value = String.from(\"\")
+    for i in 0u64..n { value.push_str(s) }
+    value
+}",
+                    );
+                    return Some(format!(
+                        "_blood_repeat({}, {})",
+                        self.render_expr(&text.2, Some("str")),
+                        self.render_expr(&count.2, Some("u64"))
+                    ));
+                }
+                (op, [a]) => {
+                    let (ret, value) = match op {
+                        "is_ascii_lower" => ("bool", "x >= 97u8 && x <= 122u8"),
+                        "is_ascii_upper" => ("bool", "x >= 65u8 && x <= 90u8"),
+                        "is_ascii_digit" => ("bool", "x >= 48u8 && x <= 57u8"),
+                        "is_ascii_alpha" => ("bool", "(x | 32u8) >= 97u8 && (x | 32u8) <= 122u8"),
+                        "ascii_lower" => {
+                            ("u8", "if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }")
+                        }
+                        "ascii_upper" => {
+                            ("u8", "if x >= 97u8 && x <= 122u8 { x - 32u8 } else { x }")
+                        }
+                        _ => return None,
+                    };
+                    let name = format!("_blood_{op}");
+                    self.declare(&name, &format!("fn {name}(x: u8) -> {ret} {{ {value} }}"));
+                    return Some(format!("{name}({})", self.render_expr(&a.2, Some("u8"))));
+                }
+                _ => return None,
+            }
+        }
+        if class == "std.bytes" {
+            match (method, args) {
+                ("find_byte", [b, start, end, val]) | ("find_byte2", [b, start, end, val, _]) => {
+                    self.declare("find", FIND);
+                    let extra = if args.len() == 5 {
+                        self.render_expr(&args[4].2, Some("u8"))
+                    } else {
+                        "0u8".into()
+                    };
+                    return Some(format!(
+                        "_blood_find({}, {}, {}, {}, {}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&start.2, Some("u64")),
+                        self.render_expr(&end.2, Some("u64")),
+                        self.render_expr(&val.2, Some("u8")),
+                        args.len() == 5,
+                        extra
+                    ));
+                }
+                ("eq_ignore_ascii_case", [b, start, end, other]) => {
+                    self.declare("ascii_eq", EQ);
+                    return Some(format!(
+                        "_blood_ascii_eq({}[{}..{}], {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_as_usize(&start.2),
+                        self.render_as_usize(&end.2),
+                        self.render_expr(&other.2, Some("[u8]"))
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        if !matches!(
+            method,
+            "next_word" | "byte" | "trim_view" | "find_byte_in" | "eq_ignore_ascii_case" | "clone"
+        ) || !matches!(
+            self.infer_expr_type(owner).as_deref(),
+            Some("str" | "String")
+        ) {
+            return None;
+        }
+        let text = self.render_expr(owner, Some("str"));
+        match (method, args) {
+            ("byte", [i]) => Some(format!("{text}.as_bytes()[{}]", self.render_as_usize(&i.2))),
+            ("clone", []) => Some(format!("String.from({text})")),
+            ("next_word", [i]) => {
+                self.declare("word", WORD);
+                Some(format!(
+                    "_blood_word({text}, {})",
+                    self.render_expr(&i.2, Some("u64"))
+                ))
+            }
+            ("trim_view", []) => {
+                self.declare("trim", TRIM);
+                Some(format!("_blood_trim({text})"))
+            }
+            ("find_byte_in", [start, end, val]) => {
+                self.declare("find", FIND);
+                Some(format!(
+                    "_blood_find({text}.as_bytes(), {}, {}, {}, false, 0u8)",
+                    self.render_expr(&start.2, Some("u64")),
+                    self.render_expr(&end.2, Some("u64")),
+                    self.render_expr(&val.2, Some("u8"))
+                ))
+            }
+            ("eq_ignore_ascii_case", [other]) => {
+                self.declare("ascii_eq", EQ);
+                Some(format!(
+                    "_blood_ascii_eq({text}.as_bytes(), {})",
+                    self.render_expr(&other.2, Some("[u8]"))
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+const FIND: &str =
+    "fn _blood_find(b: [u8], start: u64, end: u64, x: u8, pair: bool, y: u8) -> u64 {
+    for i in start..end {
+        let c = b[i.to_usize()]
+        if c == x || (pair && c == y) { return i }
+    }
+    end
+}";
+const EQ: &str = "fn _blood_ascii_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] {
+            let x = a[i] | 32u8
+            if x < 97u8 || x > 122u8 || x != (b[i] | 32u8) { return false }
+        }
+    }
+    true
+}";
+const WORD: &str = "fn _blood_word(s: str, offset: u64) -> (u64, u64) {
+    let bytes = s.as_bytes()
+    let mut at = offset.to_usize()
+    while at < bytes.len() && (bytes[at] == 32u8 || (bytes[at] >= 9u8 && bytes[at] <= 13u8)) { at += 1usize }
+    let start = at
+    while at < bytes.len() && bytes[at] != 32u8 && (bytes[at] < 9u8 || bytes[at] > 13u8) { at += 1usize }
+    (start.to_u64(), at.to_u64())
+}";
+const TRIM: &str = "fn _blood_trim(s: str) -> str from s {
+    let b = s.as_bytes()
+    let mut start = 0usize
+    let mut end = b.len()
+    while start < end && (b[start] == 32u8 || (b[start] >= 9u8 && b[start] <= 13u8)) { start += 1usize }
+    while end > start && (b[end-1usize] == 32u8 || (b[end-1usize] >= 9u8 && b[end-1usize] <= 13u8)) { end -= 1usize }
+    s[start..end]
+}";

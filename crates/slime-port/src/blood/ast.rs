@@ -77,6 +77,8 @@ pub struct FieldDecl {
     pub name: String,
     /// Field type.
     pub ty: TypeExpr,
+    /// Value to insert when a record literal omits this field.
+    pub default: Option<Expr>,
 }
 
 /// Struct declaration.
@@ -243,6 +245,15 @@ pub enum Pattern {
         /// Optional payload patterns.
         args: Vec<Pattern>,
     },
+    /// Record or enum payload matched by name, with optional rest.
+    Record {
+        /// A leading empty segment represents an inferred enum qualifier.
+        path: Vec<String>,
+        /// Bindings in source order.
+        fields: Vec<(String, Pattern)>,
+        /// True for a trailing rest pattern.
+        rest: bool,
+    },
     /// Literal pattern.
     Lit(Expr),
 }
@@ -269,6 +280,8 @@ pub enum Stmt {
         ty: Option<TypeExpr>,
         /// Initializer expression.
         init: Expr,
+        /// Diverging alternative of a checked binding.
+        fallback: Option<Vec<Stmt>>,
         /// 1-based line number.
         line: usize,
     },
@@ -299,8 +312,8 @@ pub enum Stmt {
     For {
         /// True for `for x in mut xs`.
         is_mut: bool,
-        /// Loop variable name.
-        var: String,
+        /// Loop binding, potentially nested tuple or record pattern.
+        var: Pattern,
         /// Iterator or range expression.
         iter: Expr,
         /// Loop body statements.
@@ -357,6 +370,8 @@ pub enum Expr {
         path: Vec<String>,
         /// Fields `(name, value)`.
         fields: Vec<(String, Expr)>,
+        /// Optional base evaluated once after the supplied fields.
+        base: Option<Box<Expr>>,
         /// Line number.
         line: usize,
     },
