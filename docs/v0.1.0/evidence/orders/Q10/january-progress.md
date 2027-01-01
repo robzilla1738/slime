@@ -347,3 +347,45 @@ python3 -B packages/media/tests/test_h264_cabac.py "$MCLI"
 python3 -B packages/media/tests/test_h264.py "$MCLI"
 python3 -B packages/media/tests/test_hevc.py "$MCLI"
 ```
+
+## Staged follow-ups 71–78
+
+- 3385f93e and 801d43fc [self-hosted math and named calls](../Z03/README.md). A nonsymmetric matrix applied twice and noncommuting callbacks in both orders passed on the seed, stage VM and generated C. Six tests in each focused driver passed.
+- 1506a7b2 [Blood color](../Z02/README.md). The migrated package passed all 50 tests on VM and JIT. Ten reader tests and four-engine decimal checks passed. Review forced decisive decimal digits more than 900 places beyond a midpoint and tested a strict grammar rejection. Only two of 20 Blood packages have demonstrated full test parity.
+- 4afcb27c [Rust casts](../Z01/float-casts.md). Review exposed E0406 when a cast called a function with a mutable argument. The fix respects parameter modes. All seven review and author cases now pass, including NaNs, both sides of 128-bit boundaries and once-only side effects.
+- 625f4bd2 [#670](https://github.com/robzilla1738/slime/pull/670) and 0cabaef8 [#671](https://github.com/robzilla1738/slime/pull/671) [predictive playback](../D09/README.md). Independent interleaved MP4 cases matched FFmpeg byte for byte, with 15 AVC High frames and 18 HEVC frames spanning a refresh.
+- 608eb1c2 [allocation diagnostic](../Z02/heap-observation.md). The missing E_BAD_INTRINSIC explanation now appears in the generated catalog, including the expected signature. The ten focused catalog checks passed.
+- cdc81598 [numerical packages](../Q06/numerics.md). All 12 documentation clients and 12 independent edge clients pass after fixing variance at a large coordinate offset. Independent tests caught this failure after all 84 seeded consumer cases passed.
+
+Use the same arm64 host and prior stage build commands. For the Blood package, BLOOD_PKG points to the pinned source directory containing color and SLIME_BIN is the combined CLI described in the Blood reader evidence. The media driver uses each reviewed checkout.
+
+```sh
+export SLIMEC_CC=clang SLIME_GRANT_FS_ROOT="$PWD" Z03_SLIMEC="$PWD/target/stage2/slimec"
+for input in compiler/tests/review_matrix_orientation.slime compiler/tests/review_function_composition.slime; do
+  "$SLIME" run "$input" --no-record
+  "$Z03_SLIMEC" run "$input"
+  "$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+done
+python3 -B compiler/tests/vector_math.py
+python3 -B compiler/tests/callables.py
+cargo build --offline --locked -p slime-port
+target/debug/slime-port pkg blood "$BLOOD_PKG/color" -o target/color --json
+for be in vm jit; do
+  "$SLIME_BIN" test crates/slime-port/tests/review_decimal_sticky.slime --backend "$be" --no-record
+  "$SLIME_BIN" test target/color --backend "$be" --offline --no-record
+done
+python3 -B crates/slime-port/tests/blood_decimal_reference.py
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+SLIME_BIN="$SLIME" cargo test --locked --offline -p slime-migrate --test review_wide_rounding --test z01_float_bounds --test z01_forward_mut
+"$SLIME" build packages/media/tests/cli --out target/media_cli --target native --offline
+MCLI="$PWD/target/media_cli/media_cli"
+python3 -B packages/media/tests/review_high_interleave.py "$MCLI"
+python3 -B packages/media/tests/test_h264_high.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_refresh.py "$MCLI"
+python3 -B packages/media/tests/test_hevc_inter.py "$MCLI"
+python3 -B -m unittest tools.tests.test_review_intrinsic_catalog tools.tests.test_spec_facts
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_numerics_docs.py
+SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_numerics_edges.py
+```

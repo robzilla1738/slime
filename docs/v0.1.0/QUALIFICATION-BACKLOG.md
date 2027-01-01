@@ -96,3 +96,7 @@ Recheck the 10,402,848-byte development migrator, 680,904-byte stage-two compile
 ### Follow-ups 65–70
 
 Stage two reached 697,720 bytes. Check Clang unsigned 128-bit support on each target and retain signed 128-bit execution as implementation work. The media driver measured 3,232,680 bytes. The allocation observer grew the debug CLI by 1,072 bytes. Verify execution context boundaries and measure observer overhead on the qualified hosts. See [results](evidence/orders/Q10/january-progress.md#staged-follow-ups-6570).
+
+### Follow-ups 71–78
+
+The release port reader measured 1,989,376 bytes, up 4.85% from 1,897,296. The debug Rust migrator measured 10,511,584 bytes, the self-hosted compiler 731,512 bytes and the media driver 3,284,280 bytes. Measure these against qualified artifacts before any acceptance decision. Keep the 18 unfinished Blood packages, anonymous closures, remaining codec profiles and 135 additional top-level packages visible as implementation work. [Evidence](evidence/orders/Q10/january-progress.md#staged-follow-ups-7178)
