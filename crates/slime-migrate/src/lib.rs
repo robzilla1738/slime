@@ -6,6 +6,7 @@ mod emit;
 pub mod emit_expr;
 mod emit_item;
 mod forward;
+mod generated;
 mod parent_imports;
 mod glob_cycles;
 mod glob_modules;
@@ -30,7 +31,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Errors returned by `slime-migrate` when reading, checking, parsing, or writing crates.
 #[derive(Debug)]
@@ -481,8 +481,13 @@ pub fn translate_crate(
     opts: &MigrateOptions,
 ) -> Result<CrateReport, MigrateError> {
     let mut visited = BTreeSet::new();
-    let mut translated_deps = BTreeMap::new();
-    translate_crate_inner(crate_dir, out_dir, opts, &mut visited, None, &mut translated_deps, 0)
+    translate_crate_inner(crate_dir, out_dir, opts, &mut visited, None, &mut TranslationState::default(), 0)
+}
+
+#[derive(Default)]
+struct TranslationState {
+    translated_deps: BTreeMap<PathBuf, String>,
+    outputs: generated::Outputs,
 }
 
 fn translate_crate_inner(
@@ -491,7 +496,7 @@ fn translate_crate_inner(
     opts: &MigrateOptions,
     visited: &mut BTreeSet<PathBuf>,
     deps_root: Option<&Path>,
-    translated_deps: &mut BTreeMap<PathBuf, String>,
+    state: &mut TranslationState,
     depth: usize,
 ) -> Result<CrateReport, MigrateError> {
     let manifest_path = crate_dir.join("Cargo.toml");
@@ -511,7 +516,7 @@ fn translate_crate_inner(
         opts,
         visited,
         deps_root,
-        translated_deps,
+        state,
         depth,
     );
     if let Some(c) = canon_self {
@@ -526,7 +531,7 @@ fn translate_crate_with_active(
     opts: &MigrateOptions,
     visited: &mut BTreeSet<PathBuf>,
     deps_root: Option<&Path>,
-    translated_deps: &mut BTreeMap<PathBuf, String>,
+    state: &mut TranslationState,
     depth: usize,
 ) -> Result<CrateReport, MigrateError> {
     let manifest_path = crate_dir.join("Cargo.toml");
@@ -538,20 +543,13 @@ fn translate_crate_with_active(
         .unwrap_or_else(|| sanitize_pkg_name(&pkg_name));
 
     let rust_check_ok = if opts.check_rust {
-        let ok = Command::new("cargo")
-            .args(["check", "--offline", "--manifest-path"])
-            .arg(&manifest_path)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            return Err(MigrateError::RustCheckFailed(crate_dir.display().to_string()));
-        }
+        state.outputs = generated::Outputs::check(&manifest_path)?;
         Some(true)
     } else {
         None
     };
 
+    let generated = state.outputs.for_manifest(&manifest_path).filter(|_| opts.expand_macros);
     let mut rs_files = Vec::new();
     collect_rs_files(&crate_dir.join("src"), &mut rs_files);
     if opts.translate_tests {
@@ -571,7 +569,10 @@ fn translate_crate_with_active(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let src = fs::read_to_string(path)?;
+        let mut src = fs::read_to_string(path)?;
+        if let Some(root) = generated {
+            src = generated::expand(src, root);
+        }
         let parsed = syn::parse_file(&src).map_err(|e| e.to_string());
         if let Ok(ref pf) = parsed {
             if opts.expand_macros {
@@ -919,7 +920,7 @@ fn translate_crate_with_active(
             if visited.contains(&canon) {
                 continue;
             }
-            if let Some(existing_pkg) = translated_deps.get(&canon) {
+            if let Some(existing_pkg) = state.translated_deps.get(&canon) {
                 if seen_dep_pkgs.insert(existing_pkg.clone()) {
                     slime_deps.push((existing_pkg.clone(), format!("{rel_prefix}/{existing_pkg}")));
                 }
@@ -942,12 +943,12 @@ fn translate_crate_with_active(
                 &dep_opts,
                 visited,
                 Some(eff_deps_root),
-                translated_deps,
+                state,
                 depth + 1,
             )
             .is_ok()
             {
-                translated_deps.insert(canon, dep_pkg.clone());
+                state.translated_deps.insert(canon, dep_pkg.clone());
                 if seen_dep_pkgs.insert(dep_pkg.clone()) {
                     slime_deps.push((dep_pkg.clone(), format!("{rel_prefix}/{dep_pkg}")));
                 }
