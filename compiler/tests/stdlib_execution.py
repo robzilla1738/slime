@@ -1,0 +1,70 @@
+"""Real standard library clients with test discovery confined to their own unit."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import generic_calls
+
+
+class LibraryExecution(unittest.TestCase):
+    compare = generic_calls.GenericCalls.compare
+
+    def evaluate(self, source, names):
+        p = subprocess.run([os.environ["Z03_SLIMEC"], "test", source, "--json", "--no-record"],
+                           capture_output=True, timeout=30, text=True)
+        suite = json.loads(p.stdout)
+        self.assertEqual(p.returncode, 0, suite)
+        self.assertEqual(suite["executed"], len(names))
+        self.assertEqual(suite["passed"], len(names))
+        self.assertEqual([t["name"] for t in suite["tests"]], names)
+
+    def test_control(self):
+        self.compare("pub fn main() { println((-2.5f64).to_i32()) }", "-2\n")
+
+    def test_explicit_truncation(self):
+        self.compare("""
+            pub fn main() {
+                println((-3.875f32).trunc_i32())
+                println(8.75f64.trunc_i64())
+            }
+        """, "-3\n8\n")
+
+    def test_std_module_does_not_pull_in_its_own_suite(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            source = Path(work) / "use_utf8.slime"
+            source.write_text("""
+                use std.utf8.{Utf8Decoder, Utf8Policy, to_lower_ascii}
+                test "client" {
+                    let decoder = Utf8Decoder.new(Utf8Policy.Replace)
+                    assert decoder.policy == Utf8Policy.Replace
+                    assert to_lower_ascii(90u8) == 122u8
+                }
+            """)
+            self.evaluate(source, ["client"])
+
+    def test_ui(self):
+        self.evaluate("std/ui.slime", [
+            "ui layout hit-testing and widgets emit flat quads",
+            "text box inserts a physical space once and composes over selection",
+            "text box handles utf8, french, arabic rtl, japanese ime, undo, selection, and clipboard",
+            "multiline text box, virtualized 10k list, keyboard focus, themes, and named controls",
+            "all desktop controls, keyboard shortcuts, ime cancel, menu bar, context menu, and message box",
+            "confirm dialog offers Save, Discard and Cancel choices",
+            "TextBoxState edits and navigates extended grapheme clusters intact",
+        ])
+
+    def test_iterator(self):
+        self.evaluate("std/iter.slime", ["std range and repeat iterators"])
+
+    def test_simd(self):
+        self.evaluate("std/simd.slime", ["arbitrary lane count masks shuffles and ordered reductions"])
+
+    def test_serde(self):
+        self.evaluate("std/serde.slime", ["serde comptime eq hash json sql"])
+
+
+if __name__ == "__main__":
+    unittest.main()
