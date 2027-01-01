@@ -755,6 +755,7 @@ impl JitHostState {
             ("slime_rt_buffer_view", rt_buffer_view as *const u8),
             ("slime_rt_table_len", crate::iter::table::rt_table_len as *const u8),
             ("slime_rt_buffer_capacity", crate::iter::table::rt_buffer_capacity as *const u8),
+            ("slime_rt_table_metric", crate::iter::table::rt_table_metric as *const u8),
             ("slime_rt_table_reserve", crate::iter::table::rt_table_reserve as *const u8),
             ("slime_rt_table_contains", crate::iter::table::rt_table_contains as *const u8),
             ("slime_rt_table_insert", crate::iter::table::rt_table_insert as *const u8),

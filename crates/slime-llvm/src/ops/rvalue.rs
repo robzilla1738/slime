@@ -525,6 +525,42 @@ impl<'a> FnEmitter<'a> {
                 };
                 Ok(self.make_view(elem, buf_shape.as_ref(), None, &data, &length))
             }
+            Rvalue::TableMetric { table, metric } => {
+                use slime_mir::TableMetric;
+                let (ptr, _) = self.emit_place_ptr(table)?;
+                let mut load = |field: u32, ty: &str| {
+                    let addr = self.next_tmp();
+                    let value = self.next_tmp();
+                    let _ = writeln!(self.out, "  {addr} = getelementptr %slime.Table, ptr {ptr}, i32 0, i32 {field}");
+                    let _ = writeln!(self.out, "  {value} = load {ty}, ptr {addr}");
+                    value
+                };
+                match metric {
+                    TableMetric::Capacity => Ok(load(2, "i32")),
+                    TableMetric::Holes => Ok(load(11, "i32")),
+                    TableMetric::Retired => {
+                        let slots = load(4, "i32");
+                        let free = load(11, "i32");
+                        let live = load(1, "i32");
+                        let occupied = self.next_tmp();
+                        let retired = self.next_tmp();
+                        let _ = writeln!(self.out, "  {occupied} = sub i32 {slots}, {free}");
+                        let _ = writeln!(self.out, "  {retired} = sub i32 {occupied}, {live}");
+                        Ok(retired)
+                    }
+                    TableMetric::Growth => {
+                        let cap = load(2, "i32");
+                        let d2s = load(7, "ptr");
+                        let index = self.next_tmp();
+                        let addr = self.next_tmp();
+                        let count = self.next_tmp();
+                        let _ = writeln!(self.out, "  {index} = zext i32 {cap} to i64");
+                        let _ = writeln!(self.out, "  {addr} = getelementptr i32, ptr {d2s}, i64 {index}");
+                        let _ = writeln!(self.out, "  {count} = load i32, ptr {addr}");
+                        Ok(count)
+                    }
+                }
+            }
             Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
                 let field = if matches!(rv, Rvalue::BufferCapacity { .. }) { 2 } else { 1 };
                 let (tptr, _) = self.emit_place_ptr(table)?;

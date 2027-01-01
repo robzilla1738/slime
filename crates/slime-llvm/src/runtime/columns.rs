@@ -648,7 +648,7 @@ pub(crate) fn emit_helpers_for_type(
         let _ = writeln!(out, "  %sb = mul i64 %cap64, 12");
         let _ = writeln!(out, "  %slots = call ptr @__slime_alloc(i64 %sb)");
         let _ = writeln!(out, "  %db = mul i64 %cap64, 4");
-        let _ = writeln!(out, "  %d2s = call ptr @__slime_alloc(i64 %db)");
+        super::tables::emit_new_reverse_index(out);
         let _ = writeln!(out, "  %fl = call ptr @__slime_alloc(i64 %db)");
         let _ = writeln!(out, "  br label %init_hdr");
         let _ = writeln!(out, "init_hdr:");

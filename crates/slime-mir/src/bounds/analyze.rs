@@ -562,7 +562,7 @@ fn stmt_cost_and_alloc(
             Rvalue::Subslice { .. } | Rvalue::SliceOffset { .. } => {
                 cycles = c.alu + c.trap_check;
             }
-            Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. }
+            Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::TableMetric { .. }
             | Rvalue::BufferView { .. }
             | Rvalue::FreezeBuffer { .. }
             | Rvalue::ColumnsLen { .. }

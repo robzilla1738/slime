@@ -528,7 +528,7 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                             | Rvalue::HandleParts(_)
                             | Rvalue::Len(_)
                             | Rvalue::SliceOffset { .. }
-                            | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. }
+                            | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::TableMetric { .. }
                             | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
                             | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
                             | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. } => {}

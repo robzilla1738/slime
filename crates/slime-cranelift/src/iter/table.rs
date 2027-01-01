@@ -101,14 +101,31 @@ pub(crate) extern "C" fn rt_buffer_capacity(ctx: *mut JitContext, handle: u64, o
         if let Err(st) = host.shadow_check_write(out, 4) {
             return st;
         }
-        let capacity = if let Some(table) = host.tables.get(&handle) {
-            table.instance.capacity
-        } else if let Some(buf) = host.read_buffer(handle) {
-            buf.capacity
-        } else {
+        let Some(buf) = host.read_buffer(handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        if write_raw_u32(out, capacity) { ok() } else { err_code(TrapCode::Panic) }
+        if write_raw_u32(out, buf.capacity) { ok() } else { err_code(TrapCode::Panic) }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(crate) extern "C" fn rt_table_metric(ctx: *mut JitContext, handle: u64, metric: u32, out: *mut u8) -> u32 {
+    use slime_mir::TableMetric;
+    let metric = match metric {
+        0 => TableMetric::Capacity,
+        1 => TableMetric::Holes,
+        2 => TableMetric::Retired,
+        3 => TableMetric::Growth,
+        _ => return err_code(TrapCode::Panic),
+    };
+    with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out, 4) {
+            return st;
+        }
+        let Some(table) = host.tables.get(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if write_raw_u32(out, table.instance.metric(metric)) { ok() } else { err_code(TrapCode::Panic) }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }

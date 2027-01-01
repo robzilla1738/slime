@@ -191,6 +191,9 @@ fn remap_stmt(stmt: &Statement, map: &HashMap<LocalId, LocalId>) -> Statement {
                     table_id: *table_id,
                     capacity: remap_operand(capacity, map),
                 },
+                Rvalue::TableMetric { table, metric } => Rvalue::TableMetric { metric: *metric,
+                    table: remap_place(table, map),
+                },
                 Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity {
                     table: remap_place(table, map),
                 },

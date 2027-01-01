@@ -907,6 +907,11 @@ fn hash_rvalue_canonical(h: &mut Sha256, module: &Module, rv: &Rvalue) {
             h.update_u64(base + u64::from(*mutable));
             hash_place(h, place);
         }
+        Rvalue::TableMetric { table, metric } => {
+            h.update_u64(41);
+            h.update_u64(*metric as u64);
+            hash_place(h, table);
+        }
         Rvalue::EnumTag(p)
         | Rvalue::Len(p)
         | Rvalue::TableLen { table: p }

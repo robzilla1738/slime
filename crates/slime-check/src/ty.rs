@@ -519,6 +519,10 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// Public snapshot field order shared by type checking and lowering.
+    pub const TABLE_STATS_FIELDS: [&'static str; 6] =
+        ["len", "capacity", "holes", "retired_slots", "growth_count", "bytes_used"];
+
     /// Stable I/O and database discriminants from contracts/v007_ops.toml.
     /// Field access, constant lowering and formatting share this mapping.
     pub fn error_variants(&self) -> &'static [(u32, &'static str)] {

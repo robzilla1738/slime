@@ -65,6 +65,7 @@ runtime_api! {
     TableNew => table_new(ptr, I32, I32, ptr) -> I32,
     TableLen => table_len(ptr, I64, ptr) -> I32,
     BufferCapacity => buffer_capacity(ptr, I64, ptr) -> I32,
+    TableMetric => table_metric(ptr, I64, I32, ptr) -> I32,
     BufferView => buffer_view(ptr, I64, I32, ptr) -> I32,
     TableReserve => table_reserve(ptr, I64, I32) -> I32,
     TableContains => table_contains(ptr, I64, ptr, ptr) -> I32,

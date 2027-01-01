@@ -667,6 +667,7 @@ fn collect_rvalue_uses(rv: &Rvalue, uses: &mut BTreeSet<LocalId>, addr_taken: &m
         | Rvalue::EnumTag(p)
         | Rvalue::TableLen { table: p }
         | Rvalue::BufferCapacity { table: p }
+        | Rvalue::TableMetric { table: p, .. }
         | Rvalue::BufferView { table: p, .. }
         | Rvalue::FreezeBuffer { table: p }
         | Rvalue::TableIntoColumns { table: p }

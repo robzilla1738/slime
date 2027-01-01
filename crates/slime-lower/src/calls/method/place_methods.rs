@@ -89,6 +89,33 @@ impl<'a> MirLowerCtx<'a> {
         self.module.add_function(bc.func)
     }
 
+    fn table_stats(&mut self, bc: &mut BodyCtx, place: Place, id: ElemTypeId, span: MirSpan) -> Option<Operand> {
+        use slime_mir::TableMetric;
+        let layout = slime_mir::compute_table_soa_layout(&self.module, id)?;
+        let width = layout.row_logical_bytes;
+        let stats = self.ensure_table_stats();
+        let word = self.lower_checked_ty(&Ty::Int(IntTy::Usize));
+        let mut operands = Vec::with_capacity(6);
+        for metric in [None, Some(TableMetric::Capacity), Some(TableMetric::Holes),
+                       Some(TableMetric::Retired), Some(TableMetric::Growth)] {
+            let read = match metric {
+                None => Rvalue::TableLen { table: place.clone() },
+                Some(metric) => Rvalue::TableMetric { table: place.clone(), metric },
+            };
+            let value = bc.value(Type::U32, read, span);
+            operands.push(if word == Type::U64 {
+                emit_cast(bc, CastKind::U32ToU64, value, Type::U64, span)
+            } else {
+                value
+            });
+        }
+        let stride = if word == Type::U64 { ConstValue::U64(u64::from(width)) } else { ConstValue::U32(width) };
+        operands.push(bc.value(word, Rvalue::BinaryOp {
+            op: BinOp::CheckedMul, lhs: operands[0].clone(), rhs: Operand::Const(stride),
+        }, span));
+        Some(bc.value(Type::Struct(stats), Rvalue::Aggregate { kind: AggregateKind::Struct(stats), operands }, span))
+    }
+
     pub(super) fn lower_place_method(
         &mut self,
         bc: &mut BodyCtx,
@@ -131,7 +158,9 @@ impl<'a> MirLowerCtx<'a> {
                 || (matches!(method, "len" | "is_empty") && matches!(bty, Type::Array(_, _) | Type::Slice { .. } | Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. }))
             {
                 let len = match bty {
-                    Type::Table(_) if method == "capacity" => Rvalue::BufferCapacity { table: place },
+                    Type::Table(_) if method == "capacity" => Rvalue::TableMetric {
+                        table: place, metric: slime_mir::TableMetric::Capacity,
+                    },
                     Type::Table(_) => Rvalue::TableLen { table: place },
                     Type::Columns(_) => Rvalue::ColumnsLen { columns: place },
                     Type::ColumnsView { .. } => Rvalue::ColumnsViewLen { view: place },
@@ -150,6 +179,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             if let Type::Table(etid) = bty {
                 match method {
+                    "stats" => return self.table_stats(bc, place, etid, span),
                     "insert" => {
                         let elem = self.module.table_types[etid.index()].elem_ty.clone();
                         let (_, tid) = self.ensure_table_type(elem);

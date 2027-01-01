@@ -4587,6 +4587,17 @@ doc = "Returns the number of rows that fit in the current allocation."
 
 [[builtins]]
 receiver = "table"
+method = "stats"
+kind = "method"
+signature = "table<T>.stats(self) -> TableStats"
+params = []
+returns = "TableStats"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); let snapshot = t.stats(); let _ = t.remove(a); assert snapshot.bytes_used == 4usize; assert t.stats().holes == 1usize }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Copies a snapshot of live len, reserved capacity, reusable holes, permanently retired_slots, increases in row capacity (growth_count) and live logical column bytes (bytes_used). Bytes exclude spare capacity, handle metadata and indirect payloads."
+
+[[builtins]]
+receiver = "table"
 method = "reserve"
 kind = "method"
 signature = "table<T>.reserve(mut self, additional: usize)"

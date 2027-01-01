@@ -8,7 +8,7 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"SLMWLD01";
 
 /// Canonical, pointer-free `@world` snapshot containing exact bit patterns
 /// and full SoA table state (dense columns, slot map, generations, exhausted flags,
-/// reverse index, FIFO free list, capacity).
+/// reverse index, FIFO free list, capacity and growth counter).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldSnapshot {
     pub bytes: Vec<u8>,
@@ -160,7 +160,9 @@ fn encode_value(val: &Value, out: &mut Vec<u8>) -> Result<(), TrapCode> {
             encode_u32(h.gen, out);
         }
         Value::Table(t) => {
-            encode_u8(17, out);
+            // Tag 17 remains byte-for-byte compatible for tables without
+            // any growth. Tag 19 includes observable growth history.
+            encode_u8(if t.growth_count == 0 { 17 } else { 19 }, out);
             encode_u32(t.table_id, out);
             match t.struct_id {
                 Some(sid) => {
@@ -170,6 +172,9 @@ fn encode_value(val: &Value, out: &mut Vec<u8>) -> Result<(), TrapCode> {
                 None => encode_u8(0, out),
             }
             encode_u32(t.capacity, out);
+            if t.growth_count != 0 {
+                encode_u32(t.growth_count, out);
+            }
             encode_u32(t.col_names.len() as u32, out);
             for (name, col) in t.col_names.iter().zip(&t.columns) {
                 encode_str(name, out);
@@ -436,7 +441,7 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
             slot: cur.read_u32()?,
             gen: cur.read_u32()?,
         }),
-        17 => {
+        17 | 19 => {
             let table_id = cur.read_u32()?;
             let has_sid = cur.read_u8()? != 0;
             let struct_id = if has_sid {
@@ -445,6 +450,10 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
                 None
             };
             let capacity = cur.read_u32()?;
+            let growth_count = if tag == 19 { cur.read_u32()? } else { 0 };
+            if growth_count > capacity {
+                return Err("table growth count exceeds capacity".into());
+            }
             let col_count = cur.read_u32()? as usize;
             let mut col_names = Vec::with_capacity(col_count);
             let mut columns = Vec::with_capacity(col_count);
@@ -487,7 +496,8 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
                 dense_to_slot,
                 free_list,
                 capacity,
-                alloc_events: 0,
+                alloc_events: u64::from(capacity > 0) + u64::from(growth_count),
+                growth_count,
                 frozen: None,
             })
         }

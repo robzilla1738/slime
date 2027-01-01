@@ -991,6 +991,7 @@ pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                         | Rvalue::Subslice { place: p, .. }
                         | Rvalue::TableLen { table: p }
                         | Rvalue::BufferCapacity { table: p }
+                        | Rvalue::TableMetric { table: p, .. }
                         | Rvalue::BufferView { table: p, .. }
                         | Rvalue::FreezeBuffer { table: p } => p.local != row_local
                             && !p.projections.iter().any(|pr| matches!(pr, Projection::Index(l) if *l == row_local)),

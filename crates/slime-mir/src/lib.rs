@@ -41,7 +41,7 @@ pub use gpu::{
 pub use ir::{
     AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, ExternArgMode, ExternFnDef, FatPtrDef,
     ForallParam, ForallType, ForallVariantDef, Function, GlobalDef, LocalDecl, MirIntrinsic,
-    Module, Operand, ParIndexBase, ParWriteMeta, Place, PrintFormat, Projection, Rvalue, Statement,
+    Module, Operand, ParIndexBase, ParWriteMeta, Place, PrintFormat, Projection, Rvalue, Statement, TableMetric,
     Terminator, UnOp, VtableDef,
 };
 pub use layout::{

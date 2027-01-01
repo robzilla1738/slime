@@ -83,6 +83,19 @@ pub(crate) fn physical_columns(m: &Module, elem_ty: &Type, target: Target, flatt
     cols
 }
 
+/// Commit a growth event only once allocation succeeds. The counter fits
+/// in u32 because increasing capacity always consumes at least one row.
+fn emit_advance_growth(out: &mut String) {
+    let _ = writeln!(out, "  %prev_cap_ptr = getelementptr %slime.Table, ptr %t, i32 0, i32 2");
+    let _ = writeln!(out, "  %prev_cap = load i32, ptr %prev_cap_ptr");
+    let _ = writeln!(out, "  %prev_cap64 = zext i32 %prev_cap to i64");
+    let _ = writeln!(out, "  %prev_count_ptr = getelementptr i32, ptr %old_d2s, i64 %prev_cap64");
+    let _ = writeln!(out, "  %prev_count = load i32, ptr %prev_count_ptr");
+    let _ = writeln!(out, "  %next_count = add i32 %prev_count, 1");
+    let _ = writeln!(out, "  %next_count_ptr = getelementptr i32, ptr %new_d2s, i64 %ncap64");
+    let _ = writeln!(out, "  store i32 %next_count, ptr %next_count_ptr");
+}
+
 pub(crate) fn emit_table_helpers_for_type(
     out: &mut String,
     m: &Module,
@@ -136,12 +149,10 @@ pub(crate) fn emit_table_helpers_for_type(
     // 1. new(table_id, cap) -> %slime.Table
     let _ = writeln!(
         out,
-        "define internal %slime.Table @__slime_tbl{}_new(i32 %tid, i32 %cap0) nounwind #0 {{",
+        "define internal %slime.Table @__slime_tbl{}_new(i32 %tid, i32 %cap) nounwind #0 {{",
         etid
     );
     let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %is_z = icmp eq i32 %cap0, 0");
-    let _ = writeln!(out, "  %cap = select i1 %is_z, i32 4, i32 %cap0");
     let _ = writeln!(out, "  %cap64 = zext i32 %cap to i64");
     if has_nonzero_col {
         let _ = writeln!(out, "  %cols = call ptr @__slime_alloc(i64 {})", col_count * 8);
@@ -160,7 +171,7 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %sb = mul i64 %cap64, 12");
     let _ = writeln!(out, "  %slots = call ptr @__slime_alloc(i64 %sb)");
     let _ = writeln!(out, "  %db = mul i64 %cap64, 4");
-    let _ = writeln!(out, "  %d2s = call ptr @__slime_alloc(i64 %db)");
+    super::emit_new_reverse_index(out);
     let _ = writeln!(out, "  %fl = call ptr @__slime_alloc(i64 %db)");
     let _ = writeln!(out, "  %t0 = insertvalue %slime.Table undef, ptr {cols_val}, 0");
     let _ = writeln!(out, "  %t1 = insertvalue %slime.Table %t0, i32 0, 1");
@@ -201,7 +212,8 @@ pub(crate) fn emit_table_helpers_for_type(
     }
     let _ = writeln!(out, "  %d2s_p = getelementptr %slime.Table, ptr %t, i32 0, i32 7");
     let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p{hdr_tbaa}");
-    let _ = writeln!(out, "  %ndb = mul i64 %ncap64, 4");
+    let _ = writeln!(out, "  %index_bytes = mul i64 %ncap64, 4");
+    let _ = writeln!(out, "  %ndb = add i64 %index_bytes, 4");
     let _ = writeln!(out, "  %new_d2s = call ptr @__slime_alloc(i64 %ndb)");
     // Phase 2: commit copies, frees, and pointer updates.
     for &(ci, sz) in &nz_cols {
@@ -219,6 +231,7 @@ pub(crate) fn emit_table_helpers_for_type(
         out,
         "  call void @__slime_memcpy(ptr %new_d2s, ptr %old_d2s, i64 %odb)"
     );
+    emit_advance_growth(out);
     let _ = writeln!(out, "  call void @__slime_free(ptr %old_d2s)");
     let _ = writeln!(out, "  store ptr %new_d2s, ptr %d2s_p{hdr_tbaa}");
     let _ = writeln!(out, "  %cap_p = getelementptr %slime.Table, ptr %t, i32 0, i32 2");
@@ -280,7 +293,8 @@ pub(crate) fn emit_table_helpers_for_type(
         let _ = writeln!(out, "  br label %alloc_d2s");
     }
     let _ = writeln!(out, "alloc_d2s:");
-    let _ = writeln!(out, "  %ndb = mul i64 %ncap64, 4");
+    let _ = writeln!(out, "  %index_bytes = mul i64 %ncap64, 4");
+    let _ = writeln!(out, "  %ndb = add i64 %index_bytes, 4");
     let _ = writeln!(out, "  %new_d2s = call ptr @__slime_try_alloc(i64 %ndb)");
     let _ = writeln!(out, "  %null_d2s = icmp eq ptr %new_d2s, null");
     let _ = writeln!(out, "  br i1 %null_d2s, label %rb_d2s, label %commit");
@@ -303,6 +317,7 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p{hdr_tbaa}");
     let _ = writeln!(out, "  %odb = mul i64 %len64, 4");
     let _ = writeln!(out, "  call void @__slime_memcpy(ptr %new_d2s, ptr %old_d2s, i64 %odb)");
+    emit_advance_growth(out);
     let _ = writeln!(out, "  call void @__slime_free(ptr %old_d2s)");
     let _ = writeln!(out, "  store ptr %new_d2s, ptr %d2s_p{hdr_tbaa}");
     let _ = writeln!(out, "  store i32 %needed, ptr %cap_p{hdr_tbaa}");
@@ -326,7 +341,9 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %double = extractvalue {{ i32, i1 }} %sc_res, 0");
     let _ = writeln!(out, "  %sc_ovf = extractvalue {{ i32, i1 }} %sc_res, 1");
     let _ = writeln!(out, "  %automatic = icmp eq i32 %minimum, 0");
-    let _ = writeln!(out, "  %nscap = select i1 %automatic, i32 %double, i32 %minimum");
+    let _ = writeln!(out, "  %first_slots = icmp eq i32 %scap, 0");
+    let _ = writeln!(out, "  %next_slots = select i1 %first_slots, i32 4, i32 %double");
+    let _ = writeln!(out, "  %nscap = select i1 %automatic, i32 %next_slots, i32 %minimum");
     let _ = writeln!(out, "  %failed = and i1 %automatic, %sc_ovf");
     let _ = writeln!(out, "  br i1 %failed, label %gs_oom, label %gs_ok");
     let _ = writeln!(out, "gs_oom:");
@@ -532,7 +549,9 @@ pub(crate) fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  br i1 %need_g, label %do_grow, label %write");
     let _ = writeln!(out, "do_grow:");
     let _ = writeln!(out, "  %nc_res = call {{ i32, i1 }} @llvm.umul.with.overflow.i32(i32 %cap, i32 2)");
-    let _ = writeln!(out, "  %ncap = extractvalue {{ i32, i1 }} %nc_res, 0");
+    let _ = writeln!(out, "  %double_cap = extractvalue {{ i32, i1 }} %nc_res, 0");
+    let _ = writeln!(out, "  %first = icmp eq i32 %cap, 0");
+    let _ = writeln!(out, "  %ncap = select i1 %first, i32 4, i32 %double_cap");
     let _ = writeln!(out, "  %nc_ovf = extractvalue {{ i32, i1 }} %nc_res, 1");
     let _ = writeln!(out, "  br i1 %nc_ovf, label %ins_oom, label %ins_grow");
     let _ = writeln!(out, "ins_oom:");

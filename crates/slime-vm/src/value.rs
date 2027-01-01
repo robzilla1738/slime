@@ -367,12 +367,24 @@ pub struct TableInstance {
     pub free_list: VecDeque<u32>,
     pub capacity: u32,
     pub alloc_events: u64,
+    /// Strict increases of row capacity since construction.
+    pub(crate) growth_count: u32,
     /// Cached immutable byte snapshot created by `Rvalue::FreezeBuffer` for `Owned<V>`.
     /// Cloning preserves `Arc::as_ptr` provenance across moves in the VM.
     pub frozen: Option<std::sync::Arc<[u8]>>,
 }
 
 impl TableInstance {
+    pub fn metric(&self, metric: slime_mir::TableMetric) -> u32 {
+        use slime_mir::TableMetric;
+        match metric {
+            TableMetric::Capacity => self.capacity,
+            TableMetric::Holes => self.free_list.len() as u32,
+            TableMetric::Retired => (self.slots.len() - self.free_list.len()) as u32 - self.len(),
+            TableMetric::Growth => self.growth_count,
+        }
+    }
+
     pub fn try_new(
         table_id: u32,
         struct_id: Option<StructId>,
@@ -413,6 +425,7 @@ impl TableInstance {
             free_list: VecDeque::new(),
             capacity,
             alloc_events: if capacity > 0 { 1 } else { 0 },
+            growth_count: 0,
             frozen: None,
         })
     }
@@ -456,6 +469,7 @@ impl TableInstance {
                 .try_reserve(grow)
                 .map_err(|_| TrapCode::OutOfMemory)?;
             self.capacity = needed;
+            self.growth_count += 1;
             if has_heap || !self.dense_to_slot.is_empty() || needed > 0 {
                 self.alloc_events += 1;
             }
@@ -1082,6 +1096,7 @@ impl ColumnsInstance {
             free_list: VecDeque::new(),
             capacity: cap,
             alloc_events: if cap > 0 { 1 } else { 0 },
+            growth_count: 0,
             frozen: None,
         }
     }
