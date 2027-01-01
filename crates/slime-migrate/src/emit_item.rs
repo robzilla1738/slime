@@ -548,6 +548,10 @@ impl Emitter {
         };
         let best_match = crate::lookup_crate_use_rewrite(&lookup_path, &self.crate_use_rewrites);
         if let Some((key, target)) = best_match {
+            if target.is_empty() && key.ends_with(".*") {
+                // The entire glob is shadowed by explicit bindings.
+                return Vec::new();
+            }
             let tail = lookup_path.strip_prefix(key).and_then(|t| t.strip_prefix('.'));
             let target = if tail.is_some() || alias.is_some() {
                 target.split_once(" as ").map_or(target, |(s, _)| s)

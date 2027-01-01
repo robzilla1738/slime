@@ -110,6 +110,62 @@ pub(super) fn plan(
         }
     }
     for (module, (rel, items)) in &modules {
+        // Explicit Rust bindings take precedence over glob imports. Slime
+        // treats duplicate bindings as ambiguous. Only enumerate a glob
+        // when all exported names can be established from the source.
+        let imports = leaves(items, false);
+        let explicit: BTreeSet<_> = imports
+            .iter()
+            .chain(&leaves(items, true))
+            .map(|line| binding(line).1.to_owned())
+            .filter(|name| name != "*" && name != "_")
+            .chain(super::collect_file_local_names(items))
+            .collect();
+        for line in &imports {
+            let Some(source) = line
+                .strip_prefix("crate.")
+                .and_then(|v| v.strip_suffix(".*"))
+            else {
+                continue;
+            };
+            let Some((_, origin)) = modules.get(source) else {
+                continue;
+            };
+            if origin.iter().any(|item| {
+                let vis = match item {
+                    Item::Struct(i) => &i.vis,
+                    Item::Enum(i) => &i.vis,
+                    Item::Fn(i) => &i.vis,
+                    Item::Type(i) => &i.vis,
+                    Item::Const(i) => &i.vis,
+                    Item::Trait(i) => &i.vis,
+                    Item::Use(i) => return !matches!(i.vis, Visibility::Inherited),
+                    Item::Impl(_) => return false,
+                    // Modules, macros and other declarations can add
+                    // bindings that this export table does not describe.
+                    _ => return true,
+                };
+                matches!(vis, Visibility::Restricted(_))
+            }) {
+                continue;
+            }
+            let names = &exports[source];
+            if names.is_disjoint(&explicit) {
+                continue;
+            }
+            let keep = names.difference(&explicit).cloned().collect::<Vec<_>>();
+            let target = if keep.is_empty() {
+                String::new()
+            } else {
+                format!("crate.{source}.{{{}}}", keep.join(", "))
+            };
+            result
+                .rewrites_by_rel
+                .entry((*rel).clone())
+                .or_default()
+                .insert(format!("{source}.*"), target);
+        }
+
         let Some((parent, _)) = module.rsplit_once('.') else {
             continue;
         };

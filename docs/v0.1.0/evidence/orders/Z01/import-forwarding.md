@@ -77,3 +77,22 @@ wc -c target/debug/slime-migrate
 target/debug/slime-migrate crate crates/slime-hir -o target/parent-bindings --json >target/parent-bindings.json
 "$SLIME_BIN" check target/parent-bindings --offline
 ```
+
+### Explicit imports shadow wildcard names
+
+At a8646545 the independent Rust client selected the explicit function,
+but Slime diagnosed two competing imports. For a local wildcard whose
+entire export set is known, the translator now imports only names left
+after explicit bindings. It leaves opaque exports alone. Both earlier
+clients, the independent shadowing case (0.225 s) and strict library
+Clippy passed here. Debug size was 11,014,800 bytes. Cases with opaque
+reexports still need separate name resolution.
+
+```sh
+cargo build -q --offline --locked -p slime-migrate
+python3 -B crates/slime-migrate/tests/test_parent_bindings.py -v
+git show 2ebfdb32:crates/slime-migrate/tests/test_review_shadowed_import.py >target/check_shadow.py
+SLIME_MIGRATE_BIN="$PWD/target/debug/slime-migrate" python3 -B target/check_shadow.py
+cargo clippy -q --locked --offline --no-deps -p slime-migrate --lib -- -D warnings
+wc -c target/debug/slime-migrate
+```
