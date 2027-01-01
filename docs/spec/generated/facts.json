@@ -3478,6 +3478,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/cidr_cover/slime.toml",
+      "name": "cidr_cover",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/circular_deque/slime.toml",
       "name": "circular_deque",
       "raw_edition": "0.5",
@@ -3842,6 +3855,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/dhcp_options/slime.toml",
+      "name": "dhcp_options",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/diff_patch/slime.toml",
       "name": "diff_patch",
       "raw_edition": "0.5",
@@ -3909,6 +3935,19 @@
       "links": [],
       "manifest": "packages/dns_name/slime.toml",
       "name": "dns_name",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/dns_txt/slime.toml",
+      "name": "dns_txt",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4295,6 +4334,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/inet_checksum/slime.toml",
+      "name": "inet_checksum",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/ini_env/slime.toml",
@@ -4377,6 +4429,32 @@
       "links": [],
       "manifest": "packages/ip_cidr/slime.toml",
       "name": "ip_cidr",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/ip_fragment/slime.toml",
+      "name": "ip_fragment",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/ipv6_text/slime.toml",
+      "name": "ipv6_text",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4572,6 +4650,19 @@
       "links": [],
       "manifest": "packages/lzss/slime.toml",
       "name": "lzss",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/mac_text/slime.toml",
+      "name": "mac_text",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5335,6 +5426,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/route_lookup/slime.toml",
+      "name": "route_lookup",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/rpc/slime.toml",
@@ -5727,6 +5831,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/tcp_ack/slime.toml",
+      "name": "tcp_ack",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/template_engine/slime.toml",
       "name": "template_engine",
       "raw_edition": "0.5",
@@ -5977,6 +6094,19 @@
       "manifest": "packages/varint_wire/slime.toml",
       "name": "varint_wire",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/vlan_stack/slime.toml",
+      "name": "vlan_stack",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
