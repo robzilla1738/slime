@@ -36,6 +36,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _reject_constant(val: str) -> Any:
+    raise ValueError(f"non-standard JSON constant not allowed: {val}")
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -93,7 +97,11 @@ def verify_manifest(app_dir: Path, manifest_path: Path) -> dict[str, Any]:
     mst = manifest_path.lstat()
     if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
         raise ValueError(f"manifest must be a regular non-symlink file: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_constant,
+    )
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"unexpected manifest schema: {manifest.get('schema')!r}")
     if manifest.get("app") != APP_NAME:
@@ -199,8 +207,8 @@ def verify_with_slime_size(slime_bin: Path, app_dir: Path, manifest_path: Path) 
         )
         if s.returncode != 0:
             raise RuntimeError(f"slime size --manifest failed:\n{s.stderr}{s.stdout}")
-        report = json.loads(s.stdout)
-        want = json.loads(manifest_path.read_text(encoding="utf-8"))["total_download_bytes"]
+        report = json.loads(s.stdout, parse_constant=_reject_constant)
+        want = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=_reject_constant)["total_download_bytes"]
         got = report.get("first_run_download_bytes")
         if got != want:
             raise RuntimeError(f"slime size reported first_run_download_bytes={got}, want {want}")

@@ -105,6 +105,16 @@ class AsteroidsManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unmanifested"):
                 vm.verify_manifest(dst, dst / "manifest.download.json")
 
+        # 9. Non-standard JSON constants (NaN / Infinity / -Infinity).
+        for bad_const in ("NaN", "Infinity", "-Infinity"):
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = self._copy_app(tmp)
+                mpath = dst / "manifest.download.json"
+                raw = mpath.read_text(encoding="utf-8").rstrip()
+                mpath.write_text(raw[:-1] + f', "extra": {bad_const}}}', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "non-standard JSON constant"):
+                    vm.verify_manifest(dst, mpath)
+
 
 if __name__ == "__main__":
     unittest.main()

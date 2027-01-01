@@ -2,10 +2,11 @@
 """Scripted offline GUI-walk runner for Q04 qualification.
 
 Supports two real modes (zero mocks, zero personal paths):
-1. `--mode web`: launches headless Chrome/Chromium via Node CDP pipe, disables
-   network (`offline: true`), runs a type -> paste -> save -> close -> reopen
-   round-trip (or custom `--html`), asserts zero JS runtime exceptions and zero
-   unexpected external network requests, and optionally saves a PNG screenshot.
+1. `--mode web`: launches headless Chrome/Chromium via Node CDP pipe, intercepts
+   and aborts non-loopback requests via `Fetch.failRequest` before sending,
+   runs a type -> paste -> save -> close -> reopen round-trip (or custom
+   `--html`), asserts zero JS runtime exceptions and zero external network
+   requests, and optionally saves a PNG screenshot.
 2. `--mode app --app-binary <exe>`: launches a desktop/CLI binary with a clean
    environment, verifies launch stability or clean exit code, terminates cleanly
    when `--hold-ms > 0`, and rejects crash signals or missing binaries.
@@ -83,6 +84,7 @@ let seq = 0, buf = "", sessionId;
 const pending = new Map();
 const errors = [];
 const requests = [];
+const blockedExternal = [];
 browser.stdio[4].setEncoding("utf8").on("data", chunk => {
   buf += chunk;
   const parts = buf.split("\0");
@@ -92,6 +94,18 @@ browser.stdio[4].setEncoding("utf8").on("data", chunk => {
     const msg = JSON.parse(raw);
     if (msg.method === "Runtime.exceptionThrown") errors.push(msg.params.exceptionDetails?.text || "exception");
     if (msg.method === "Network.requestWillBeSent") requests.push(msg.params.request?.url || "");
+    if (msg.method === "Fetch.requestPaused") {
+      const reqUrl = msg.params.request?.url || "";
+      const requestId = msg.params.requestId;
+      const allowed = !reqUrl || reqUrl.startsWith(baseUrl) || reqUrl.startsWith("data:") || reqUrl.startsWith("about:");
+      if (allowed) {
+        browser.stdio[3].write(JSON.stringify({ id: ++seq, method: "Fetch.continueRequest", params: { requestId }, sessionId }) + "\0");
+      } else {
+        blockedExternal.push(reqUrl);
+        browser.stdio[3].write(JSON.stringify({ id: ++seq, method: "Fetch.failRequest", params: { requestId, errorReason: "BlockedByClient" }, sessionId }) + "\0");
+      }
+      continue;
+    }
     const job = pending.get(msg.id);
     if (!job) continue;
     clearTimeout(job.timer);
@@ -120,6 +134,7 @@ try {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
+  await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   const waitLoaded = () => evalJs(`new Promise((resolve, reject) => {
     const start = Date.now();
     (function poll() {
@@ -160,6 +175,7 @@ try {
     await send("Runtime.enable");
     await send("Page.enable");
     await send("Network.enable");
+    await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await send("Page.navigate", { url: baseUrl });
     await waitLoaded();
     const restored = await evalJs("document.getElementById('editor').value");
@@ -178,7 +194,10 @@ try {
     writeFileSync(shotPath, Buffer.from(data, "base64"));
     steps.push("screenshot");
   }
-  const external = requests.filter(u => u && !u.startsWith(baseUrl) && !u.startsWith("data:") && !u.startsWith("about:"));
+  const external = [...new Set([
+    ...blockedExternal,
+    ...requests.filter(u => u && !u.startsWith(baseUrl) && !u.startsWith("data:") && !u.startsWith("about:")),
+  ])];
   const ok = errors.length === 0 && external.length === 0;
   console.log(JSON.stringify({ ok, steps, runtime_errors: errors, external_requests: external, request_count: requests.length }));
   if (!ok) process.exit(2);
@@ -273,11 +292,13 @@ def run_app_walk(binary: Path, *, args: list[str] | None = None, hold_ms: int = 
             proc.terminate()
             try:
                 rc = proc.wait(timeout=5)
+                terminated_cleanly = True
+                ok = True
             except subprocess.TimeoutExpired:
                 proc.kill()
                 rc = proc.wait(timeout=5)
-            terminated_cleanly = True
-            ok = True
+                terminated_cleanly = False
+                ok = False
         else:
             ok = rc == 0
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)

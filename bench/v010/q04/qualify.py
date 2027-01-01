@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import platform
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -70,7 +71,11 @@ def parse_ldd_non_system(ldd_stdout: str) -> tuple[list[str], list[str]]:
         if not path:
             continue
         libs.append(path)
-        if path.startswith("/lib/ld-linux") or path.startswith("/lib64/ld-linux") or path.startswith(sys_prefixes):
+        norm = posixpath.normpath(path)
+        if ".." in path.split("/"):
+            non_system.append(f"{path} (traversal)")
+            continue
+        if norm.startswith("/lib/ld-linux") or norm.startswith("/lib64/ld-linux") or norm.startswith(sys_prefixes):
             continue
         non_system.append(path)
     return libs, non_system
@@ -91,6 +96,7 @@ def parse_windows_non_system_dlls(dump_stdout: str) -> tuple[list[str], list[str
         "crypt32.dll",
         "ucrtbase.dll",
         "msvcrt.dll",
+        # Standard MSVC C runtime redistributable DLLs permitted for `/MD` Windows builds.
         "vcruntime140.dll",
         "vcruntime140_1.dll",
     }

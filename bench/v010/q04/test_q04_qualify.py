@@ -209,9 +209,13 @@ class Q04QualificationTests(unittest.TestCase):
             "linux-vdso.so.1 (0x1)\n"
             "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x2)\n"
             "\tlibfoo.so => /opt/custom/libfoo.so (0x3)\n"
+            "\tlibevil.so => /usr/lib/../opt/libevil.so (0x4)\n"
             "\tlibmissing.so => not found\n"
         )
-        self.assertEqual(lin_bad, ["/opt/custom/libfoo.so", "libmissing.so (not found)"])
+        self.assertEqual(
+            lin_bad,
+            ["/opt/custom/libfoo.so", "/usr/lib/../opt/libevil.so (traversal)", "libmissing.so (not found)"],
+        )
 
         _, win_bad = qualify.parse_windows_non_system_dlls(
             "    KERNEL32.dll\n"
@@ -231,6 +235,13 @@ class Q04QualificationTests(unittest.TestCase):
         self.assertFalse(bad_exit["ok"])
         missing = gui_walk.run_app_walk(Path("/nonexistent/slime_gui_missing"))
         self.assertFalse(missing["ok"])
+        hung = gui_walk.run_app_walk(
+            Path(sys.executable),
+            args=["-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+            hold_ms=100,
+        )
+        self.assertFalse(hung["ok"])
+        self.assertFalse(hung["terminated_cleanly"])
 
         # Web mode: live headless Chrome type/paste/save/close/reopen round-trip when Chrome is installed.
         if gui_walk.find_chrome():
