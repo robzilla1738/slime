@@ -436,16 +436,16 @@ impl Emitter {
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
                         return Some(ret.to_owned());
                     }
+                    if let Some(elem) = lookup_value_type(&recv_ty, &m, mc.args.len()) {
+                        return Some(format!("Option<{elem}>"));
+                    }
                     if recv_ty.starts_with("Set<") && matches!(m.as_str(), "insert" | "remove") && mc.args.len() == 1 {
                         return Some("bool".to_owned());
                     }
                     if recv_ty.starts_with("Map<") && m == "insert" && mc.args.len() == 2 {
                         return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
                     }
-                    if recv_ty.starts_with("Map<")
-                        && matches!(m.as_str(), "get" | "get_mut")
-                        && mc.args.len() == 1
-                    {
+                    if recv_ty.starts_with("Map<") && m == "get_mut" && mc.args.len() == 1 {
                         return extract_map_val_type(&recv_ty).map(|v| format!("Option<{v}>"));
                     }
                     if matches!(recv_ty.as_str(), "str" | "String") {
@@ -1978,9 +1978,35 @@ impl Emitter {
             None => String::new(),
         };
 
+        if method == "unwrap_or"
+            && targs.is_empty()
+            && emc.args.len() == 1
+            && matches!(&emc.args[0], Expr::Lit(syn::ExprLit { lit: Lit::Int(n), .. }) if n.suffix().is_empty())
+        {
+            let ty = self.infer_simple_expr_type(&emc.receiver);
+            if let Some(inner) = ty.as_deref().and_then(extract_option_or_result_ok).filter(|t| is_concrete_int_ty(t)) {
+                return format!("{recv}.unwrap_or({}{inner})", args[0]);
+            }
+        }
+
         // Direct idiomatic method rewrites for everyday Rust -> Slime (only when type-sound!).
         if args.is_empty() && targs.is_empty() {
             match method.as_str() {
+                "first" | "last" => {
+                    if let Some(raw) = self.infer_simple_expr_type(&emc.receiver) {
+                        let ty = self.index.resolve_type_alias(&raw);
+                        if ty.starts_with('[') && extract_elem_type(ty).is_some_and(|e| self.is_safe_copy_type(e)) {
+                            if method == "first" {
+                                return format!("{recv}.get(0usize)");
+                            }
+                            // Empty slices map to None via an out-of-bounds lookup.
+                            // Snapshot the receiver so a call is evaluated only once.
+                            let tmp = self.fresh_slice_tmp("_lookup", &[]);
+                            return format!("({{ let {tmp} = {recv}; {tmp}.get({tmp}.len().wrapping_sub(1usize)) }})");
+                        }
+                    }
+                }
+                "copied" | "cloned" if self.returns_copy_value(&emc.receiver, &method) => return recv,
                 "to_owned" => {
                     let is_text = matches!(
                         self.infer_simple_expr_type(&emc.receiver).as_deref(),
@@ -3458,6 +3484,16 @@ fn extract_map_kv_types(ty: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn lookup_value_type<'a>(ty: &'a str, method: &str, arity: usize) -> Option<&'a str> {
+    match (method, arity) {
+        ("get", 1) if ty.starts_with("Map<") => extract_map_val_type(ty),
+        ("get", 1) | ("first" | "last", 0) if ty.starts_with("Vec<") || ty.starts_with('[') => {
+            extract_elem_type(ty)
+        }
+        _ => None,
+    }
+}
+
 fn extract_map_val_type(ty: &str) -> Option<&str> {
     extract_map_kv_types(ty).map(|(_, v)| v)
 }
@@ -3682,6 +3718,21 @@ impl Emitter {
             return true;
         }
         self.is_safe_non_ptr_ty(resolved) && self.index.is_known_copy_type(resolved)
+    }
+
+    // Slime collection lookups return Option<T> for Copy values, whereas
+    // Rust returns Option<&T>. A user-defined Clone can still have effects.
+    fn returns_copy_value(&self, expr: &Expr, method: &str) -> bool {
+        let Expr::MethodCall(call) = unwrap_parens(expr) else { return false };
+        if self.in_unsafe || call.turbofish.is_some() {
+            return false;
+        }
+        let Some(raw) = self.infer_simple_expr_type(&call.receiver) else { return false };
+        let ty = self.index.resolve_type_alias(&raw);
+        lookup_value_type(ty, &call.method.to_string(), call.args.len()).is_some_and(|elem| {
+            let resolved = self.index.resolve_type_alias(elem);
+            is_copy_scalar(resolved) || (method == "copied" && self.is_safe_copy_type(resolved))
+        })
     }
 
     fn is_safe_noop_copied_receiver(&self, expr: &Expr) -> bool {
