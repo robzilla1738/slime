@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T11:30:57Z",
+   "until": "2027-01-02T11:32:11Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
@@ -712,6 +712,7 @@
     "crates/slime-diagnostics/src/explain.rs",
     "crates/slime-forks",
     "crates/slime-hir/src",
+    "crates/slime-hir/src/hash.rs",
     "crates/slime-hir/src/hir/mod.rs",
     "crates/slime-hir/src/relower.rs",
     "crates/slime-interop/src",
