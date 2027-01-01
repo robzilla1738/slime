@@ -5113,13 +5113,20 @@ pub fn broadcast(mut rows:[u64]) needs { std.tasks.Tasks } {
     let dir = source_tree(
         "boundary_rows",
         &[
-            ("package.blood", "Package { name: \"boundary_rows\", caps: [.Scheduler] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"boundary_rows\", caps: [.Scheduler] }\n",
+            ),
             ("edge.blood", source),
         ],
     );
     let report = port_package(
-        SourceLang::Blood, &dir, &dir.with_extension("out"), &PortOptions::default()
-    ).expect("translation report");
+        SourceLang::Blood,
+        &dir,
+        &dir.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect("translation report");
     assert_eq!(report.parse_errors, 0);
     assert_eq!(report.prod_fns_clean, 0);
     assert_eq!(report.diag_counts.get("M_BLOOD_WORKER"), Some(&1));
@@ -5144,7 +5151,10 @@ test "associated operation uses a scalar receiver bound inferred from a slice" {
     let dir = source_tree(
         "associated_projection",
         &[
-            ("package.blood", "Package { name: \"associated_projection\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"associated_projection\", caps: [] }\n",
+            ),
             ("associated_projection.blood", source),
         ],
     );
@@ -5174,7 +5184,10 @@ test "an indexed row borrows its vector field and evaluates its index once" {
     let dir = source_tree(
         "read_row",
         &[
-            ("package.blood", "Package { name: \"read_row\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"read_row\", caps: [] }\n",
+            ),
             ("read_row.blood", source),
         ],
     );
