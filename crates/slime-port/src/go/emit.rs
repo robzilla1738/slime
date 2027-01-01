@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 struct GoCtx {
     em: PortEmitter,
+    local_imports: BTreeMap<String, String>,
+    imported_members: BTreeSet<String>,
     /// Local variable simplified Slime types.
     local_types: Vec<BTreeMap<String, String>>,
     /// Function return types for inference.
@@ -40,8 +42,21 @@ pub fn emit_file(
     path_label: &str,
     is_test_file: bool,
 ) -> PortModule {
+    emit_linked(file, comments, capacity_hint, path_label, is_test_file, BTreeMap::new())
+}
+
+pub(crate) fn emit_linked(
+    file: &GoFile,
+    comments: Vec<SourceComment>,
+    capacity_hint: usize,
+    path_label: &str,
+    is_test_file: bool,
+    local_imports: BTreeMap<String, String>,
+) -> PortModule {
     let comments_total = comments.len();
     let mut ctx = GoCtx {
+        local_imports,
+        imported_members: BTreeSet::new(),
         em: PortEmitter::new(comments, capacity_hint),
         local_types: vec![BTreeMap::new()],
         fn_ret_types: BTreeMap::new(),
@@ -189,6 +204,8 @@ pub fn emit_file(
         ctx.em.writeln("");
     }
     ctx.em.flush_remaining_comments();
+    let imports = ctx.imported_members.into_iter().collect::<String>();
+    ctx.em.out.insert_str(0, &imports);
 
     PortModule {
         lang: SourceLang::Go,
@@ -994,6 +1011,14 @@ impl GoCtx {
                 other => safe_ident(other),
             },
             Expr::Selector(base, sel, _) => {
+                if let Expr::Ident(pkg, _) = base.as_ref() {
+                    if let Some(module) = self.local_imports.get(pkg).filter(|_| self.lookup_type(&safe_ident(pkg)).is_none()) {
+                        let name = safe_ident(sel);
+                        let local = format!("_pkg_{}_{name}", safe_ident(pkg));
+                        self.imported_members.insert(format!("use {module}.{name} as {local}\n"));
+                        return local;
+                    }
+                }
                 format!("{}.{}", self.render_expr(base, None), safe_ident(sel))
             }
             Expr::Index(base, idx, _) => {
@@ -1061,6 +1086,8 @@ impl GoCtx {
                     .collect();
                 let mut sub = GoCtx {
                     em: PortEmitter::new(Vec::new(), 64),
+                    local_imports: self.local_imports.clone(),
+                    imported_members: BTreeSet::new(),
                     local_types: self.local_types.clone(),
                     fn_ret_types: self.fn_ret_types.clone(),
                     fn_param_types: self.fn_param_types.clone(),
@@ -1076,6 +1103,7 @@ impl GoCtx {
                 for s in body {
                     sub.emit_stmt(s);
                 }
+                self.imported_members.extend(sub.imported_members);
                 let bs = sub
                     .em
                     .out

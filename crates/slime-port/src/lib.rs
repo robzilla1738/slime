@@ -450,14 +450,14 @@ pub fn port_package(
 
     report.files_total = files.len();
     let mut package = package::Package::default();
-    let mut go_groups = BTreeMap::<PathBuf, go::PackageFiles>::new();
+    let mut go_groups = go::Packages::default();
     for rel in &files {
         let text = fs::read_to_string(src_dir.join(rel))?;
         let label = rel.to_string_lossy().replace('\\', "/");
         let is_test = lang.is_test_file(rel);
         if lang == SourceLang::Go {
-            let dir = rel.parent().unwrap_or(Path::new("")).to_path_buf();
-            if let Err(err) = go_groups.entry(dir).or_default().push(&text, &label) {
+            let dir = rel.parent().unwrap_or(Path::new(""));
+            if let Err(err) = go_groups.push(dir, &text, &label) {
                 match err {
                     PortError::Parse { .. } => report.parse_errors += 1,
                     other => return Err(other),
@@ -481,9 +481,10 @@ pub fn port_package(
             Err(other) => return Err(other),
         }
     }
-    for (dir, group) in go_groups {
-        let module = group.emit(&dir.to_string_lossy());
-        package.add_file(&dir, module, &mut report)?;
+    if lang == SourceLang::Go {
+        for (dir, module) in go_groups.emit(src_dir) {
+            package.add_file(&dir, module, &mut report)?;
+        }
     }
     let has_main = package.write(out_dir)?;
 

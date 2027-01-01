@@ -10,6 +10,8 @@ pub mod lex;
 pub mod parse;
 
 use crate::{PortError, PortModule, SourceLang};
+use std::collections::BTreeMap;
+use std::path::{Path,PathBuf};
 
 /// Translates one Go source file into readable Slime source text.
 pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<PortModule, PortError> {
@@ -34,12 +36,17 @@ pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<Port
 pub(crate) struct PackageFiles {
     file: ast::GoFile,
     comments: Vec<crate::SourceComment>,
-    lines: usize,
     bytes: usize,
 }
 
-impl PackageFiles {
-    pub(crate) fn push(&mut self, src: &str, label: &str) -> Result<(), PortError> {
+#[derive(Default)]
+pub(crate) struct Packages {
+    groups: BTreeMap<PathBuf, PackageFiles>,
+    lines: usize,
+}
+
+impl Packages {
+    pub(crate) fn push(&mut self, dir: &Path, src: &str, label: &str) -> Result<(), PortError> {
         let error = |(line, message)| PortError::Parse {
             lang: SourceLang::Go, file: label.to_owned(), line, message,
         };
@@ -48,22 +55,53 @@ impl PackageFiles {
             token.line += self.lines;
         }
         let parsed = parse::parse(&lexed.tokens).map_err(|(line, msg)| error((line.saturating_sub(self.lines), msg)))?;
-        if !self.file.package.is_empty() && parsed.package != self.file.package {
+        // Go external tests use a separate namespace and can see only exports.
+        let path = if label.ends_with("_test.go") && parsed.package.ends_with("_test") {
+            dir.join(&parsed.package)
+        } else {
+            dir.to_owned()
+        };
+        let group = self.groups.entry(path).or_default();
+        if !group.file.package.is_empty() && parsed.package != group.file.package {
             return Err(PortError::InvalidInput(format!("distinct Go packages in the same source directory at {label}")));
         }
         for comment in &mut lexed.comments {
             comment.line += self.lines;
         }
         self.lines += src.lines().count() + 1;
-        self.bytes += src.len();
-        self.comments.extend(lexed.comments);
-        self.file.package = parsed.package;
-        self.file.imports.extend(parsed.imports);
-        self.file.decls.extend(parsed.decls);
+        group.bytes += src.len();
+        group.comments.extend(lexed.comments);
+        group.file.package = parsed.package;
+        group.file.imports.extend(parsed.imports);
+        group.file.decls.extend(parsed.decls);
         Ok(())
     }
 
-    pub(crate) fn emit(self, label: &str) -> PortModule {
-        emit::emit_file(&self.file, self.comments, self.bytes, label, false)
+    pub(crate) fn emit(self, root: &Path) -> Vec<(PathBuf, PortModule)> {
+        let manifest = std::fs::read_to_string(root.join("go.mod")).ok();
+        let module = manifest.as_ref().and_then(|text| text.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next()? == "module" { words.next() } else { None }
+        }));
+        let paths: BTreeMap<_, _> = self.groups.iter().map(|(dir, group)| {
+            let suffix = dir.to_string_lossy().replace('\\', "/");
+            let key = match module {
+                Some(m) if !suffix.is_empty() => format!("{m}/{suffix}"),
+                Some(m) => m.to_owned(),
+                None => String::new(),
+            };
+            (key, (group.file.package.clone(), crate::package::go_module(dir)))
+        }).collect();
+        self.groups.into_iter().map(|(dir, group)| {
+            let mut imports = BTreeMap::new();
+            for (alias, path, _) in &group.file.imports {
+                if let Some((pkg, target)) = paths.get(path) {
+                    let local = alias.as_ref().unwrap_or(pkg);
+                    imports.insert(local.clone(), target.clone());
+                }
+            }
+            let module = emit::emit_linked(&group.file, group.comments, group.bytes, &dir.to_string_lossy(), false, imports);
+            (dir, module)
+        }).collect()
     }
 }

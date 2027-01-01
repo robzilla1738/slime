@@ -37,6 +37,10 @@ pub(crate) fn relative_module(source: &str, specifier: &str) -> Option<String> {
     Some(dotted(&module_path(&path)))
 }
 
+pub(crate) fn go_module(dir: &Path) -> String {
+    dotted(&module_path(dir))
+}
+
 fn dotted(module: &Path) -> String {
     let mut path = String::from("crate");
     for segment in module {
@@ -59,7 +63,10 @@ impl Package {
         let main = module.functions.iter().any(|f| f.name == "main" && !f.is_test);
         let path = if module.lang == SourceLang::Go {
             module_path(rel)
-        } else if main && (report.files_total == 1 || rel.components().count() == 1) {
+        } else if (main && (report.files_total == 1 || rel.components().count() == 1))
+            || (report.files_total == 1 && rel.components().count() == 1
+                && matches!(rel.file_stem().and_then(|s| s.to_str()), Some("lib" | "main" | "index" | "mod")))
+        {
             PathBuf::new()
         } else {
             module_path(&rel.with_extension(""))
