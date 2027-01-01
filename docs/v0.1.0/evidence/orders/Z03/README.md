@@ -1092,3 +1092,53 @@ and 8/8 example paths.
 Open work includes task cancellation, full path-sensitive capture and
 projection ownership, guards inside unspecialized generic code, test
 execution, all-target equivalence and guarded size and speed targets.
+
+#### Option and Result methods
+
+`5aa5fc33` established an explicit-match control. The original VM reported
+an unsupported unwrap_or, while C emitted zero instead of the payload.
+`9b811e9f` and `8c337100` added conversions, direct constructors and
+consumption of move-only data. `4dbc7242` snapshots the receiver, then
+evaluates the eager fallback exactly once before selecting the payload.
+Both engines run cleanup when unwrap or expect fails. Predicates borrow,
+while conversions consume move-only inputs.
+
+The independent branch-selection program returned 34, 2 and 26 as expected
+on the seed, VM and generated C. The seed rejected a separate non-Copy
+String fallback with E_COPY_NON_COPY at the selection temporary. Its
+stage-only test uses independent outputs ready and other. Repair of the
+Rust seed is tracked separately.
+
+On the same Darwin arm64 host, seed and tools as the scope proof, run
+from the repository root with SLIME set to the absolute Rust seed.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/payload/$d; done
+root=target/z03/payload
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/mutable_places.py
+python3 -B compiler/tests/package_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/scoped_cleanup.py
+python3 -B compiler/tests/wrapped_values.py
+```
+
+54 focused methods passed including six invalid calls and four ownership
+errors. The builds took 8.925, 4.365 and 3.561 seconds. Stages two and
+three had identical C and binaries. The executable grew from 647,432 to
+664,296 bytes and C from 1,832,432 to 1,860,454 bytes. Track the
+16,864-byte compiler increase in final qualification. The aggregate
+source check at `53441cd2` passed 57/57 standard library, 225/225 package
+and 8/8 example paths.
+
+Higher-order combinators, precise projected moves, exact trap wording,
+all-target equivalence and guarded size and performance remain open.
