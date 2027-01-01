@@ -129,12 +129,34 @@ if (( stage_http )); then
   fi
   cargo build --offline --locked --release --manifest-path "$ffi/Cargo.toml" --target-dir "$target"
   mkdir -p "$data/lib"
-  archive=libslime_net_ffi.a
-  if [[ "$(uname -s)" == Darwin ]]; then
-    # Darwin strip rewrites ar member dates and owner IDs on each invocation.
-    # Keep identical runtime payloads byte-comparable across compiler profiles.
-    ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$archive" "$target/release/$archive"
-  else
-    strip --strip-debug --discard-locals -o "$data/lib/$archive" "$target/release/$archive"
-  fi
+  # Keep the no_std parser archive independent. Only programs using h3
+  # link the combined Rust transport and HTTP parser archive.
+  stage_archive() {
+    local input="$1" output="$2"
+    if [[ "$(uname -s)" == Darwin ]]; then
+      # Darwin strip rewrites ar member dates and owner IDs on each invocation.
+      # Keep identical runtime payloads byte-comparable across compiler profiles.
+      ZERO_AR_DATE=1 /usr/bin/strip -S -x -o "$data/lib/$output" "$input"
+    else
+      strip --strip-debug --discard-locals -o "$data/lib/$output" "$input"
+    fi
+  }
+  stage_archive "$target/release/libslime_net_ffi.a" libslime_net_ffi.a
+  (
+    # Source paths occur in panic messages and C assertions as well as debug sections.
+    if [[ -z ${CARGO_ENCODED_RUSTFLAGS+x} && -n ${RUSTFLAGS:-} ]]; then
+      read -r -a flags <<< "$RUSTFLAGS"
+      CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; printf '%s' "${flags[*]}")
+    fi
+    for mapping in "$HOME=/home/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$(pwd -P)=/src/slime"; do
+      CARGO_ENCODED_RUSTFLAGS+="${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}--remap-path-prefix=$mapping"
+    done
+    export CARGO_ENCODED_RUSTFLAGS
+    export CFLAGS="${CFLAGS:-} -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+    cargo build --offline --locked --release --features secure-h3 --manifest-path "$ffi/Cargo.toml" --target-dir "$target/h3"
+    # The Darwin system strip rewrites assembler relocations in this archive.
+    # Preserve local symbols used by the linker and normalize member metadata.
+    llvm-strip --strip-debug --enable-deterministic-archives \
+      -o "$data/lib/libslime_net_h3_ffi.a" "$target/h3/release/libslime_net_ffi.a"
+  )
 fi

@@ -36,6 +36,10 @@ impl<'a> FnEmitter<'a> {
         let Some(sym) = native_cap_symbol(cap, method) else {
             return Ok(false);
         };
+        if sym.starts_with("slime_cap_net_h3_") {
+            self.emit_h3_call(sym, args, dst)?;
+            return Ok(true);
+        }
         match (cap, method) {
             ("Clock", "now_ns" | "unix_ms" | "poll_ready_timers") => {
                 let r = self.next_tmp();
@@ -1374,6 +1378,56 @@ impl<'a> FnEmitter<'a> {
             }
         }
         Ok(true)
+    }
+
+    fn emit_h3_call(&mut self, sym: &str, args: &[Operand], dst: Option<&Place>) -> Result<(), CodegenError> {
+        use super::cap_symbols::{h3_signature, H3Arg, H3Output};
+        let (inputs, result) = h3_signature(sym).ok_or_else(|| CodegenError::new("unknown HTTP/3 operation"))?;
+        if inputs.len() != args.len() {
+            return Err(CodegenError::new("wrong HTTP/3 argument count"));
+        }
+        let mut parts = Vec::new();
+        for (arg, ty) in args.iter().zip(inputs) {
+            match ty {
+                H3Arg::Slice => {
+                    let (ptr, len) = self.cap_slice_parts(arg)?;
+                    parts.push(format!("ptr {ptr}, i64 {len}"));
+                }
+                H3Arg::Id | H3Arg::Status => {
+                    let (value, _) = self.eval_operand(arg)?;
+                    parts.push(format!("{} {value}", ty.llvm()));
+                }
+            }
+        }
+        let rc = self.next_tmp();
+        match result {
+            H3Output::Unit => {
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}({})", parts.join(", "));
+                if let Some(d) = dst {
+                    self.cap_store_result_unit(d, &rc)?;
+                }
+            }
+            H3Output::Handle => {
+                let handle = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}({}, ptr {handle})", parts.join(", "));
+                if let Some(d) = dst {
+                    self.cap_store_result_scalar(d, &rc, &handle, "i64")?;
+                }
+            }
+            H3Output::Bytes => {
+                let ptr = self.cap_alloc_slot("ptr");
+                let len = self.cap_alloc_slot("i64");
+                let _ = writeln!(self.out, "  {rc} = call i32 @{sym}({}, ptr {ptr}, ptr {len})", parts.join(", "));
+                if let Some(d) = dst {
+                    self.cap_store_result_bytes_free(d, &rc, &ptr, &len, "slime_cap_net_h3_free")?;
+                } else {
+                    let buf = self.next_tmp();
+                    let _ = writeln!(self.out, "  {buf} = load ptr, ptr {ptr}");
+                    let _ = writeln!(self.out, "  call void @slime_cap_net_h3_free(ptr {buf})");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn place_ty_for_cap(&self, dst: &Place) -> Result<Type, CodegenError> {

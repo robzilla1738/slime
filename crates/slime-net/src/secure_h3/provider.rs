@@ -7,8 +7,10 @@ use super::{
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
 use slime_io::NetGrant;
+use std::sync::{Arc, Mutex};
 use std::{collections::HashMap, io, time::Duration};
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{Mutex as ResourceLock, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 const MAX_HANDLES: usize = 1024;
 const MAX_FIELDS: usize = 64 * 1024;
@@ -63,6 +65,9 @@ fn encode(mut out: Vec<u8>, fields: &HeaderMap) -> Vec<u8> {
 
 #[derive(Default)]
 struct Exchange {
+    // H3 closes a connection when its last sender drops. A child exchange
+    // may outlive the connection handle that created it.
+    client: Option<ClientSession>,
     writer: Option<BodyWriter>,
     reader: Option<BodyReader>,
     reply: Option<Reply>,
@@ -81,15 +86,44 @@ fn wrong() -> io::Error {
     invalid("invalid HTTP/3 operation for this handle")
 }
 
-/// Handles are never reused in a provider. An absent handle is stale.
-pub struct Provider {
-    items: HashMap<u64, Resource>,
+struct Entry {
+    item: Arc<ResourceLock<Resource>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct Registry {
+    items: HashMap<u64, Entry>,
     next: u64,
+}
+
+/// Clones share the connection budget, reactor and non-recycling handles.
+/// An operation locks only its own resource while waiting for the network.
+#[derive(Clone)]
+pub struct Provider {
+    registry: Arc<Mutex<Registry>>,
+    slots: Arc<Semaphore>,
     network: Network,
-    reactor: Runtime,
+    reactor: Arc<Runtime>,
 }
 
 impl Provider {
+    /// Use the same transport error mapping across all host engines.
+    pub fn error_kind(kind: io::ErrorKind) -> slime_io::IoErrorKind {
+        use io::ErrorKind;
+        use slime_io::IoErrorKind;
+        match kind {
+            ErrorKind::PermissionDenied => IoErrorKind::PermissionDenied,
+            ErrorKind::NotFound => IoErrorKind::StaleHandle,
+            ErrorKind::InvalidInput | ErrorKind::InvalidData => IoErrorKind::InvalidInput,
+            ErrorKind::WouldBlock => IoErrorKind::WouldBlock,
+            ErrorKind::ConnectionRefused => IoErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset => IoErrorKind::ConnectionReset,
+            ErrorKind::TimedOut => IoErrorKind::TimedOut,
+            ErrorKind::BrokenPipe => IoErrorKind::Closed,
+            ErrorKind::UnexpectedEof => IoErrorKind::Eof,
+            _ => IoErrorKind::Io,
+        }
+    }
     /// One reactor and one shared connection grant for the host.
     pub fn new(grant: NetGrant, deadline: Duration) -> io::Result<Self> {
         let limits = Limits::new(deadline, MAX_FIELDS, Limits::default().body)?;
@@ -98,43 +132,72 @@ impl Provider {
             .enable_all()
             .build()?;
         Ok(Self {
-            items: HashMap::new(),
-            next: 1,
+            registry: Arc::new(Mutex::new(Registry {
+                items: HashMap::new(),
+                next: 1,
+            })),
+            slots: Arc::new(Semaphore::new(MAX_HANDLES)),
             network: Network::new(grant, limits),
-            reactor,
+            reactor: Arc::new(reactor),
         })
     }
 
-    fn vacancy(&self) -> io::Result<()> {
-        if self.items.len() >= MAX_HANDLES || self.next == u64::MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "HTTP/3 handle limit",
-            ));
-        }
-        Ok(())
+    fn registry(&self) -> io::Result<std::sync::MutexGuard<'_, Registry>> {
+        self.registry
+            .lock()
+            .map_err(|_| io::Error::other("HTTP/3 registry unavailable"))
     }
-    fn insert(&mut self, item: Resource) -> u64 {
-        let id = self.next;
-        self.items.insert(id, item);
-        self.next += 1;
-        id
+
+    fn reserve(&self) -> io::Result<OwnedSemaphorePermit> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "HTTP/3 handle limit"))
     }
-    fn get(&mut self, id: u64) -> io::Result<&mut Resource> {
-        self.items
-            .get_mut(&id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stale HTTP/3 handle"))
+
+    fn insert(&self, permit: OwnedSemaphorePermit, item: Resource) -> io::Result<u64> {
+        let mut registry = self.registry()?;
+        let id = registry.next;
+        registry.next = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("HTTP/3 handle space exhausted"))?;
+        registry.items.insert(
+            id,
+            Entry {
+                item: Arc::new(ResourceLock::new(item)),
+                _permit: permit,
+            },
+        );
+        Ok(id)
     }
-    fn exchange(&mut self, id: u64) -> io::Result<&mut Exchange> {
-        let Resource::Exchange(ex) = self.get(id)? else {
-            return Err(wrong());
-        };
-        Ok(ex)
+
+    fn get(&self, id: u64) -> io::Result<OwnedMutexGuard<Resource>> {
+        let registry = self.registry()?;
+        let entry = registry
+            .items
+            .get(&id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stale HTTP/3 handle"))?;
+        entry
+            .item
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "HTTP/3 handle busy"))
+    }
+
+    fn exchange(
+        &self,
+        id: u64,
+    ) -> io::Result<tokio::sync::OwnedMappedMutexGuard<Resource, Exchange>> {
+        OwnedMutexGuard::try_map(self.get(id)?, |r| match r {
+            Resource::Exchange(ex) => Some(ex.as_mut()),
+            _ => None,
+        })
+        .map_err(|_| wrong())
     }
 
     /// Start listening with a DER certificate and a DER private key.
     pub fn listen(&mut self, addr: &str, cert: Vec<u8>, key: Vec<u8>) -> io::Result<u64> {
-        self.vacancy()?;
+        let permit = self.reserve()?;
         if cert.len() > MAX_CREDENTIAL || key.len() > MAX_CREDENTIAL {
             return Err(invalid("credential too large"));
         }
@@ -145,28 +208,28 @@ impl Provider {
             let _guard = self.reactor.enter();
             self.network.listen(addr, &[cert], key)?
         };
-        Ok(self.insert(Resource::Listener(Box::new(listener))))
+        self.insert(permit, Resource::Listener(Box::new(listener)))
     }
     /// Local address including a dynamically assigned port.
     pub fn address(&mut self, id: u64) -> io::Result<String> {
-        let Resource::Listener(l) = self.get(id)? else {
+        let Resource::Listener(l) = &mut *self.get(id)? else {
             return Err(wrong());
         };
         Ok(l.local_addr()?.to_string())
     }
     /// Authenticate an incoming connection and obtain a server session.
     pub fn accept(&mut self, id: u64) -> io::Result<u64> {
-        self.vacancy()?;
+        let permit = self.reserve()?;
         let rt = self.reactor.handle().clone();
-        let Resource::Listener(l) = self.get(id)? else {
+        let Resource::Listener(l) = &mut *self.get(id)? else {
             return Err(wrong());
         };
         let session = rt.block_on(l.accept())?;
-        Ok(self.insert(Resource::Server(Box::new(session))))
+        self.insert(permit, Resource::Server(Box::new(session)))
     }
     /// Resolve and connect only through the host's grant. Never retry in cleartext.
     pub fn connect(&mut self, authority: &str, anchor: Vec<u8>) -> io::Result<u64> {
-        self.vacancy()?;
+        let permit = self.reserve()?;
         if anchor.len() > MAX_CREDENTIAL {
             return Err(invalid("trust anchor too large"));
         }
@@ -176,12 +239,12 @@ impl Provider {
         let session = self
             .reactor
             .block_on(self.network.connect(authority, &[anchor]))?;
-        Ok(self.insert(Resource::Client(session)))
+        self.insert(permit, Resource::Client(session))
     }
 
     /// Open a request against the authenticated authority, preserving repeated fields.
     pub fn open(&mut self, id: u64, method: &str, path: &str, headers: &[u8]) -> io::Result<u64> {
-        self.vacancy()?;
+        let permit = self.reserve()?;
         if !path.starts_with('/')
             || path.contains('#')
             || path.len() > MAX_FIELDS
@@ -190,7 +253,7 @@ impl Provider {
             return Err(invalid("expected an origin-form HTTP/3 request"));
         }
         let rt = self.reactor.handle().clone();
-        let Resource::Client(client) = self.get(id)? else {
+        let Resource::Client(client) = &mut *self.get(id)? else {
             return Err(wrong());
         };
         let mut request = Request::builder()
@@ -200,18 +263,22 @@ impl Provider {
             .map_err(|_| invalid("invalid HTTP/3 request"))?;
         *request.headers_mut() = fields(headers, false)?;
         let (writer, response) = rt.block_on(client.open(request))?;
-        Ok(self.insert(Resource::Exchange(Box::new(Exchange {
-            writer: Some(writer),
-            response: Some(response),
-            ..Default::default()
-        }))))
+        self.insert(
+            permit,
+            Resource::Exchange(Box::new(Exchange {
+                client: Some(client.clone()),
+                writer: Some(writer),
+                response: Some(response),
+                ..Default::default()
+            })),
+        )
     }
 
     /// Accept one request from the connection, leaving its body unread.
     pub fn receive(&mut self, id: u64) -> io::Result<u64> {
-        self.vacancy()?;
+        let permit = self.reserve()?;
         let rt = self.reactor.handle().clone();
-        let Resource::Server(server) = self.get(id)? else {
+        let Resource::Server(server) = &mut *self.get(id)? else {
             return Err(wrong());
         };
         let (req, reply) = rt
@@ -221,18 +288,21 @@ impl Provider {
             format!("{} {}\0", req.method(), req.uri()).into_bytes(),
             req.headers(),
         );
-        Ok(self.insert(Resource::Exchange(Box::new(Exchange {
-            reader: Some(req.into_body()),
-            head: Some(head),
-            reply: Some(reply),
-            ..Default::default()
-        }))))
+        self.insert(
+            permit,
+            Resource::Exchange(Box::new(Exchange {
+                reader: Some(req.into_body()),
+                head: Some(head),
+                reply: Some(reply),
+                ..Default::default()
+            })),
+        )
     }
 
     /// Start the server's response, retaining the request reader.
     pub fn respond(&mut self, id: u64, status: u16, headers: &[u8]) -> io::Result<()> {
         let rt = self.reactor.handle().clone();
-        let ex = self.exchange(id)?;
+        let mut ex = self.exchange(id)?;
         if !(200..=599).contains(&status) {
             return Err(invalid("expected final HTTP status"));
         }
@@ -249,7 +319,7 @@ impl Provider {
     /// Wait for final response headers. The request upload can remain open.
     pub fn response(&mut self, id: u64) -> io::Result<()> {
         let rt = self.reactor.handle().clone();
-        let ex = self.exchange(id)?;
+        let mut ex = self.exchange(id)?;
         let pending = ex.response.take().ok_or_else(wrong)?;
         let resp = rt.block_on(pending.receive())?;
         ex.head = Some(encode(
@@ -268,7 +338,8 @@ impl Provider {
     /// None only signals a verified end. Empty DATA frames do not signal EOF.
     pub fn read(&mut self, id: u64) -> io::Result<Option<Vec<u8>>> {
         let rt = self.reactor.handle().clone();
-        let reader = self.exchange(id)?.reader.as_mut().ok_or_else(wrong)?;
+        let mut ex = self.exchange(id)?;
+        let reader = ex.reader.as_mut().ok_or_else(wrong)?;
         loop {
             match rt.block_on(reader.chunk())? {
                 None => return Ok(None),
@@ -280,8 +351,8 @@ impl Provider {
 
     /// Read trailers only after verified end-of-stream.
     pub fn trailers(&mut self, id: u64) -> io::Result<Vec<u8>> {
-        let reader = self
-            .exchange(id)?
+        let ex = self.exchange(id)?;
+        let reader = ex
             .reader
             .as_ref()
             .filter(|r| r.finished)
@@ -293,7 +364,8 @@ impl Provider {
     /// Write a chunk against the remaining message budget.
     pub fn write(&mut self, id: u64, bytes: Vec<u8>) -> io::Result<()> {
         let rt = self.reactor.handle().clone();
-        let writer = self.exchange(id)?.writer.as_mut().ok_or_else(wrong)?;
+        let mut ex = self.exchange(id)?;
+        let writer = ex.writer.as_mut().ok_or_else(wrong)?;
         rt.block_on(writer.write(bytes.into()))
     }
     /// End this direction with optional trailers.
@@ -309,8 +381,26 @@ impl Provider {
     }
     /// Retire this handle. Other directions retain their original grant leases.
     pub fn close(&mut self, id: u64) -> io::Result<()> {
-        self.get(id)?;
-        self.items.remove(&id);
+        let resource = self.get(id)?;
+        self.registry()?.items.remove(&id);
+        let client = match &*resource {
+            Resource::Client(client) => Some(client),
+            Resource::Exchange(ex) => ex.client.as_ref(),
+            _ => None,
+        };
+        let drain = client.map(|c| (c.endpoint.clone(), c.limits.duration));
+        drop(resource);
+        // The last sender queues CONNECTION_CLOSE. Keep its endpoint alive
+        // until the reactor transmits that close, even if main exits next.
+        if let Some((endpoint, duration)) = drain {
+            if let Some(endpoint) = Arc::into_inner(endpoint) {
+                self.reactor.block_on(async {
+                    tokio::time::timeout(duration, endpoint.wait_idle())
+                        .await
+                        .map_err(super::expired)
+                })?;
+            }
+        }
         Ok(())
     }
 }

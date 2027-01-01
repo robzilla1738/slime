@@ -206,7 +206,9 @@ fn add_capability_fallback_symbols(
             let reason = format!("{origin} -> uses {{ {cap} }} (compile failed: AST fallback)");
             let mut matched = false;
             for entry in inventory {
-                if entry.symbol.starts_with(prefix) {
+                if entry.symbol.starts_with(prefix)
+                    || (cap == "Net" && entry.symbol == "slime_net_ffi_exports")
+                {
                     sym_reasons
                         .entry(entry.symbol.clone())
                         .or_default()

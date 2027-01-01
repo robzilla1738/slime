@@ -6436,7 +6436,7 @@ signature = "Net.h3_listen(addr: str, cert: [u8], key: [u8]) -> Result<u64, IoEr
 params = ["Str","[u8]","[u8]"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_listen(\"\", \"\".as_bytes(), \"\".as_bytes()) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Bind an explicitly granted HTTP/3 endpoint with a DER certificate and private key."
 
 [[builtins]]
@@ -6448,7 +6448,7 @@ signature = "Net.h3_address(listener: u64) -> Result<Vec<u8>, IoError>"
 params = ["U64"]
 returns = "Result<Vec<U8>, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_address(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Read the bound address and port as UTF-8 bytes."
 
 [[builtins]]
@@ -6460,7 +6460,7 @@ signature = "Net.h3_accept(listener: u64) -> Result<u64, IoError>"
 params = ["U64"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_accept(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Accept a QUIC connection with negotiated h3 and TLS."
 
 [[builtins]]
@@ -6472,7 +6472,7 @@ signature = "Net.h3_connect(authority: str, anchor: [u8]) -> Result<u64, IoError
 params = ["Str","[u8]"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_connect(\"\", \"\".as_bytes()) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Connect to an explicitly granted HTTPS authority using a DER trust anchor."
 
 [[builtins]]
@@ -6484,7 +6484,7 @@ signature = "Net.h3_open(connection: u64, method: str, path: str, fields: [u8]) 
 params = ["U64","Str","Str","[u8]"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_open(0u64, \"\", \"\", \"\".as_bytes()) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Open a request on a reusable client session. Fields are pairs of NUL-terminated names and values."
 
 [[builtins]]
@@ -6496,7 +6496,7 @@ signature = "Net.h3_receive(connection: u64) -> Result<u64, IoError>"
 params = ["U64"]
 returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_receive(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Receive a request on a server connection before reading the body."
 
 [[builtins]]
@@ -6508,7 +6508,7 @@ signature = "Net.h3_respond(exchange: u64, status: u32, fields: [u8]) -> Result<
 params = ["U64","U32","[u8]"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_respond(0u64, 200u32, \"\".as_bytes()) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Start a final response with NUL-terminated field pairs."
 
 [[builtins]]
@@ -6520,7 +6520,7 @@ signature = "Net.h3_response(exchange: u64) -> Result<(), IoError>"
 params = ["U64"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_response(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Await final response headers independently of request upload."
 
 [[builtins]]
@@ -6532,7 +6532,7 @@ signature = "Net.h3_head(exchange: u64) -> Result<Vec<u8>, IoError>"
 params = ["U64"]
 returns = "Result<Vec<U8>, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_head(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Read the request method and URI or status, NUL, and NUL-terminated field pairs."
 
 [[builtins]]
@@ -6544,7 +6544,7 @@ signature = "Net.h3_read(exchange: u64) -> Result<Vec<u8>, IoError>"
 params = ["U64"]
 returns = "Result<Vec<U8>, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_read(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Read a binary chunk. Empty means verified end of stream."
 
 [[builtins]]
@@ -6556,7 +6556,7 @@ signature = "Net.h3_trailers(exchange: u64) -> Result<Vec<u8>, IoError>"
 params = ["U64"]
 returns = "Result<Vec<U8>, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_trailers(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Read NUL-terminated trailer pairs after verified end of stream."
 
 [[builtins]]
@@ -6568,7 +6568,7 @@ signature = "Net.h3_write(exchange: u64, data: [u8]) -> Result<(), IoError>"
 params = ["U64","[u8]"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_write(0u64, \"\".as_bytes()) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Send a binary body chunk within the stream budget."
 
 [[builtins]]
@@ -6580,7 +6580,7 @@ signature = "Net.h3_finish(exchange: u64, trailers: [u8]) -> Result<(), IoError>
 params = ["U64","[u8]"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_finish(0u64, \"\".as_bytes()) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Finish one body with optional NUL-terminated trailer pairs."
 
 [[builtins]]
@@ -6592,7 +6592,7 @@ signature = "Net.h3_close(handle: u64) -> Result<(), IoError>"
 params = ["U64"]
 returns = "Result<Unit, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_close(0u64) } }"
-targets = ["vm", "jit"]
+targets = ["vm", "jit", "native"]
 doc = "Retire an HTTP/3 handle and cancel unfinished directions."
 
 [[builtins]]

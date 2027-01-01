@@ -6,14 +6,19 @@
 //! - Explicit caller-owned buffer lifetimes (parsed header/target/method fields
 //!   are `(offset, len)` spans into the caller's `in_buf`; decoded bodies are copied
 //!   into the caller's `out_body[..body_cap]`).
-//! - Panic-free `no_std` + `alloc` boundary (`panic = "abort"`, fallible allocations,
+//! - Default parser archive uses a panic-free `no_std` + `alloc` boundary (`panic = "abort"`, fallible allocations,
 //!   checked lengths/arithmetic; zero `std`/DWARF/backtrace unwind machinery linked).
 //! - Generational logical handles (`u64((gen << 32) | slot)`) for stateful parsers.
 
 #![deny(unsafe_code)]
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "secure-h3")), no_std)]
 
 extern crate alloc;
+
+// The optional HTTP/3 archive also includes the parser surface, so programs
+// using both protocols link one allocator and one panic runtime.
+#[cfg(feature = "secure-h3")]
+mod h3;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,11 +29,11 @@ use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 use core::alloc::{GlobalAlloc, Layout};
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 use core::panic::PanicInfo;
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 use core::ptr;
 
 use slime_net::{
@@ -42,11 +47,11 @@ const WS_UPGRADE_RESP_PREFIX: &[u8] =
     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ";
 const WS_UPGRADE_RESP_SUFFIX: &[u8] = b"\r\n\r\n";
 
-#[cfg(all(not(test), unix))]
+#[cfg(all(not(any(test, feature = "secure-h3")), unix))]
 #[link(name = "c")]
 extern "C" {}
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 extern "C" {
     fn malloc(size: usize) -> *mut u8;
     fn realloc(ptr: *mut u8, size: usize) -> *mut u8;
@@ -59,13 +64,13 @@ extern "C" {
 /// `malloc`/`realloc` on supported 32- and 64-bit platforms align to `2 * size_of::<usize>()`.
 /// Larger alignments store the original `malloc` pointer in the word immediately preceding the
 /// returned address so `dealloc` can always release the exact base allocation.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 struct LibcAlloc;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 const MALLOC_ALIGN: usize = 2 * size_of::<usize>();
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for LibcAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -131,11 +136,11 @@ unsafe impl GlobalAlloc for LibcAlloc {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 #[global_allocator]
 static ALLOC: LibcAlloc = LibcAlloc;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "secure-h3")))]
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     #[allow(unsafe_code)]
