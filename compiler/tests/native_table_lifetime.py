@@ -16,6 +16,8 @@ PROGRAM = """
     fn read(rows: table<i32>) -> usize { rows.len() }
     fn grow(mut rows: table<i32>) { rows.reserve(20usize) }
     pub fn main() {
+        assert true || read(make(0)) == 0usize
+        assert false || read(make(2)) == 1usize
         for n in 1..9 {
             let mut rows = make(n)
             grow(mut rows)
@@ -56,6 +58,26 @@ int main(int argc, char **argv) {
 
 
 class NativeLifetime(unittest.TestCase):
+    def test_forwarded_owner(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            src = Path(work) / "moved.slime"
+            src.write_text("""
+                pub fn main() {
+                    let a: table<i32> = table.new()
+                    let b = pass(a)
+                    println(a.len())
+                    println(b.len())
+                }
+                fn pass(input: table<i32>) -> table<i32> { relay(input) }
+                fn relay(rows: table<i32>) -> table<i32> { rows }
+            """)
+            for tool in ("SLIME", "Z03_SLIMEC"):
+                with self.subTest(tool=tool):
+                    result = subprocess.run([os.environ[tool], "check", src],
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stdout + result.stderr, "E0401|E_USE_AFTER_MOVE")
+
     def test_table_transfers(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             root = Path(work)
