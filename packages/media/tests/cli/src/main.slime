@@ -5,6 +5,7 @@ use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, Audi
 use media.png.{decode_png, probe_png, encode_png_rgba}
 use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
+use media.av1.{decode_av1_still}
 use media.avif.{decode_avif, probe_avif}
 use media.svg.{render_svg}
 use media.opentype.{probe_font, shape_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
@@ -534,9 +535,23 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
+    if cmd == "av1-still" && Process.arg_count() >= 4u32 {
+        match decode_av1_still(sl, lim) {
+            Ok(img) => {
+                if !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
+                print_img_ok(img.width.to_u32(), img.height.to_u32())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "avif-decode" {
         match decode_avif(sl, lim) {
-            Ok(img) => { print_img_ok(img.width, img.height); return 0i32 }
+            Ok(img) => {
+                if Process.arg_count() >= 4u32 && !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
+                print_img_ok(img.width, img.height)
+                return 0i32
+            }
             Err(e) => { print_err(e); return 1i32 }
         }
     }
