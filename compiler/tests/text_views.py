@@ -91,6 +91,27 @@ class TextViews(unittest.TestCase):
                     self.assertNotEqual(check.returncode, 0)
                     self.assertIn(code, check.stdout + check.stderr)
 
+    def test_rewrapped_and_copied_storage_cannot_escape(self):
+        for text in [
+            """fn leak() -> Option<str> {
+                let local = [97u8]
+                let Some(payload) = str.view_utf8(local) else { return None }
+                Some(payload)
+            }""",
+            """fn leak(bytes: [u8; 2]) -> Option<str> from bytes {
+                str.view_utf8(bytes)
+            }""",
+        ]:
+            with tempfile.TemporaryDirectory(dir=".") as work:
+                path = Path(work) / "main.slime"
+                path.write_text(text)
+                for tool, code in [("SLIME", "E0409"), ("Z03_SLIMEC", "E_BORROW_ESCAPE")]:
+                    with self.subTest(tool=tool, text=text):
+                        check = subprocess.run([os.environ[tool], "check", path], text=True,
+                                               capture_output=True, timeout=15)
+                        self.assertNotEqual(check.returncode, 0)
+                        self.assertIn(code, check.stdout + check.stderr)
+
     def test_invalid_loans(self):
         for code, text in [
             ("E_BORROW_ESCAPE", """fn leak() -> Option<str> {
