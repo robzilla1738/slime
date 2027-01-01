@@ -1853,3 +1853,37 @@ AV1 timestamp and picture controls passed in 1.16 s and 26 VM tests in
 3.71 s. Build 44.71 s, driver 4,452,488 bytes (+49,840 or 1.13% over
 9ba48241). Record this size increase for qualification. Other edit
 rates, encrypted tracks and physical-device costs remain open.
+
+### Compressed WAV playback
+
+Proof 37366435 against 3a3d4452 passed the PCM16 control and stopped at
+A-law with UnsupportedCodec 310. Implementation 0f9276ec adds G.711
+and bounded Microsoft and IMA WAV ADPCM reconstruction in safe Slime.
+macOS 27.3.1 arm64, Slime 0.0.10 release seed 44fc823d, Python 3.15.3
+and FFmpeg 9.1.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+time python3 -B packages/media/tests/test_wave_blocks.py "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from differential import test_wav_and_flac
+with TemporaryDirectory() as folder:
+    test_wav_and_flac(str(Path(sys.argv[1]).resolve()), Path(folder))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+18 mono and stereo comparisons matched FFmpeg exactly, including every
+G.711 code, ADPCM block boundaries and fact-trimmed tails. All 30
+malformed inputs preserved prior output (1.00 s). Locked check passed,
+the existing WAV and FLAC differential passed in 0.17 s, and all 26 VM
+tests passed in 3.67 s. Driver build 46.23 s, 4,469,304 bytes (+16,816).
+ADPCM scope is four-bit mono and stereo. IMA requires complete
+four-byte packets per channel. Encoding stays PCM16.

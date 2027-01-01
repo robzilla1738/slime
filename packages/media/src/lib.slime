@@ -40,6 +40,7 @@ pub mod avif
 pub mod svg
 mod arabic
 pub mod opentype
+mod wav_block
 pub mod wav
 pub mod flac
 pub mod mp3_tables
