@@ -102,6 +102,18 @@ func TestPublic(t *testing.T) {
 "#,
             ),
             (
+                "alias_test.go",
+                r#"package units_test
+import (
+    "testing"
+    digits "example.org/units/nested"
+)
+func TestAlias(t *testing.T) {
+    if digits.Scale(6) != 102 { t.Fatal("aliases are file scoped") }
+}
+"#,
+            ),
+            (
                 "nested/scale.go",
                 "package nested\nfunc Scale(x int32) int32 { return x*17 }\n",
             ),
@@ -117,7 +129,7 @@ func TestScale(t *testing.T) {
         ],
     );
     run(&dir, "go", &["test", "./..."]);
-    check(SourceLang::Go, &dir, 6, 3, 3);
+    check(SourceLang::Go, &dir, 7, 3, 4);
 }
 
 #[test]
