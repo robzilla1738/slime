@@ -10,9 +10,6 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: slime_hir::HirId,
         span: MirSpan,
     ) -> Operand {
-        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
-            return Operand::Const(ConstValue::Unit);
-        };
         let out_chk = self
             .check
             .expr_types
@@ -20,6 +17,22 @@ impl<'a> MirLowerCtx<'a> {
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             .unwrap_or(Ty::Unit);
         let elem_ty = self.lower_checked_ty(&out_chk);
+        let sum = self.lower_par_for_carrier(bc, for_expr, elem_ty, span);
+        // Each merge adds modulo the carrier width. Projecting once at the
+        // end preserves the low bits of every intermediate wrapping sum.
+        crate::mir_lower::wrap_to_source_width(bc, Some(&out_chk), sum, span)
+    }
+
+    fn lower_par_for_carrier(
+        &mut self,
+        bc: &mut BodyCtx,
+        for_expr: &HirExpr,
+        elem_ty: Type,
+        span: MirSpan,
+    ) -> Operand {
+        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
+            return Operand::Const(ConstValue::Unit);
+        };
         let is_float = elem_ty.is_float();
         let zero = match elem_ty {
             Type::F64 => ConstValue::F64(0.0),
