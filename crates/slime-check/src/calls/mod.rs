@@ -646,7 +646,14 @@ impl Checker<'_> {
         }
         let got = self.check_expr(&arg.value, Some(pty));
 
-        if matches!(self.tctx.resolve(pty), Ty::Slice(_)) {
+        // A fresh generic parameter does not yet carry the argument's
+        // shape. Apply the same alias checks before unification either way.
+        let slice = match self.tctx.resolve(pty) {
+            Ty::Slice(_) => true,
+            Ty::Infer(_) => matches!(self.tctx.resolve(&got), Ty::Slice(_)),
+            _ => false,
+        };
+        if slice {
             let computed = matches!(arg.value.kind, HirExprKind::If { .. } | HirExprKind::Block(_));
             if pmode == ParamMode::Mut && computed {
                 self.diagnostics.push(Diagnostic::error("a conditional slice is a shared view")
@@ -681,7 +688,7 @@ impl Checker<'_> {
             // An inferred range local remains shared even with let mut.
             let borrowed = match &arg.value.kind {
                 HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
-                    && matches!(self.tctx.resolve(pty), Ty::Slice(_)) => base.as_ref(),
+                    && slice => base.as_ref(),
                 HirExprKind::MethodCall { base, method, .. } if method == "project"
                     && matches!(self.tctx.resolve(pty), Ty::ColumnsView { .. }) => base.as_ref(),
                 _ => &arg.value,
