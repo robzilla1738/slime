@@ -1,0 +1,1 @@
+{"schema_version":1,"path":"ok.slime","dry_run":true,"repaired":true,"initial_errors":0,"final_errors":0,"total_elapsed_ms":0,"total_est_tokens":8,"next_step":"ok","steps":[{"step":"check_initial","status":"ok","elapsed_ms":0,"bytes_read":31,"est_tokens":8,"detail":"0 error(s), 0 warning(s)"}]}

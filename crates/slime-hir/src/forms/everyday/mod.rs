@@ -39,6 +39,7 @@ pub(crate) fn flatten_inline_modules(
         "",
         module.span,
         &module.items,
+        None,
         true,
         &mut flat_items,
         &mut nodes,
@@ -200,11 +201,104 @@ fn mangle(prefix: &str, name: &str) -> String {
     }
 }
 
+fn item_when_expr(attrs: &[Attribute]) -> Option<Expr> {
+    let mut acc: Option<Expr> = None;
+    for attr in attrs {
+        if attr.name.name != "when" || !attr.has_parens || attr.args.len() != 1 {
+            continue;
+        }
+        let arg = &attr.args[0];
+        if arg.name.is_some() || arg.op.is_some() {
+            continue;
+        }
+        acc = Some(match acc {
+            Some(lhs) => {
+                let span = lhs.span;
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(arg.value.clone()),
+                    },
+                    span,
+                }
+            }
+            None => arg.value.clone(),
+        });
+    }
+    acc
+}
+
+fn conjoin_when_expr(outer: Option<&Expr>, own: Option<Expr>) -> Option<Expr> {
+    match (outer, own) {
+        (Some(o), Some(i)) => Some(Expr {
+            kind: ExprKind::Binary {
+                op: BinaryOp::And,
+                lhs: Box::new(o.clone()),
+                rhs: Box::new(i),
+            },
+            span: o.span,
+        }),
+        (Some(o), None) => Some(o.clone()),
+        (None, Some(i)) => Some(i),
+        (None, None) => None,
+    }
+}
+
+fn attach_outer_when(attrs: &mut Vec<Attribute>, outer_when: Option<&Expr>) {
+    let Some(outer) = outer_when else { return };
+    let when_indices: Vec<usize> = attrs
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.name.name == "when")
+        .map(|(idx, _)| idx)
+        .collect();
+    match when_indices.as_slice() {
+        [] => {
+            attrs.push(Attribute {
+                name: Ident {
+                    name: "when".to_owned(),
+                    span: outer.span,
+                },
+                args: vec![AttrArg {
+                    name: None,
+                    op: None,
+                    value: outer.clone(),
+                    span: outer.span,
+                }],
+                has_parens: true,
+                span: outer.span,
+            });
+        }
+        [idx] => {
+            let attr = &mut attrs[*idx];
+            if attr.has_parens
+                && attr.args.len() == 1
+                && attr.args[0].name.is_none()
+                && attr.args[0].op.is_none()
+            {
+                let inner = attr.args[0].value.clone();
+                let span = inner.span;
+                attr.args[0].value = Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::And,
+                        lhs: Box::new(outer.clone()),
+                        rhs: Box::new(inner),
+                    },
+                    span,
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_module_items(
     prefix: &str,
     span: Span,
     items: &[Item],
+    outer_when: Option<&Expr>,
     is_root: bool,
     flat_items: &mut Vec<Item>,
     nodes: &mut BTreeMap<String, ModNode>,
@@ -236,11 +330,13 @@ fn collect_module_items(
                     } else {
                         format!("{prefix}.{name}")
                     };
+                    let child_when = conjoin_when_expr(outer_when, item_when_expr(&item.attrs));
                     children.push(name.clone());
                     collect_module_items(
                         &child_prefix,
                         item.span,
                         body,
+                        child_when.as_ref(),
                         false,
                         flat_items,
                         nodes,
@@ -249,6 +345,7 @@ fn collect_module_items(
                     );
                     if is_root {
                         let mut shell = item.clone();
+                        attach_outer_when(&mut shell.attrs, outer_when);
                         shell.kind = ItemKind::Mod(ModItem {
                             name: m.name.clone(),
                             body: None,
@@ -256,7 +353,9 @@ fn collect_module_items(
                         flat_items.push(shell);
                     }
                 } else {
-                    flat_items.push(item.clone());
+                    let mut cloned = item.clone();
+                    attach_outer_when(&mut cloned.attrs, outer_when);
+                    flat_items.push(cloned);
                 }
             }
             ItemKind::Use(u) => {
@@ -268,6 +367,7 @@ fn collect_module_items(
             }
             ItemKind::Fn(f) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 let mangled = mangle(prefix, &f.name.name);
                 bindings.insert(f.name.name.clone(), mangled.clone());
                 if is_pub {
@@ -285,6 +385,7 @@ fn collect_module_items(
             }
             ItemKind::Struct(s) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 let mangled = mangle(prefix, &s.name.name);
                 bindings.insert(s.name.name.clone(), mangled.clone());
                 if is_pub {
@@ -300,6 +401,7 @@ fn collect_module_items(
             }
             ItemKind::Enum(e) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 let mangled = mangle(prefix, &e.name.name);
                 bindings.insert(e.name.name.clone(), mangled.clone());
                 if is_pub {
@@ -315,6 +417,7 @@ fn collect_module_items(
             }
             ItemKind::Trait(t) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 let mangled = mangle(prefix, &t.name.name);
                 bindings.insert(t.name.name.clone(), mangled.clone());
                 if is_pub {
@@ -330,6 +433,7 @@ fn collect_module_items(
             }
             ItemKind::TypeAlias(t) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 let mangled = mangle(prefix, &t.name.name);
                 bindings.insert(t.name.name.clone(), mangled.clone());
                 if is_pub {
@@ -345,6 +449,7 @@ fn collect_module_items(
             }
             ItemKind::Const(c) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 let mangled = mangle(prefix, &c.name.name);
                 bindings.insert(c.name.name.clone(), mangled.clone());
                 if is_pub {
@@ -368,6 +473,7 @@ fn collect_module_items(
                     }
                 }
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 if !is_root {
                     cloned.vis = Visibility::Private;
                     if let ItemKind::Extern(ref mut ne) = cloned.kind {
@@ -384,6 +490,7 @@ fn collect_module_items(
             }
             ItemKind::Impl(_) => {
                 let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
                 if !is_root {
                     cloned.vis = Visibility::Private;
                     if let ItemKind::Impl(ref mut imp) = cloned.kind {
@@ -394,7 +501,12 @@ fn collect_module_items(
                 }
                 flat_items.push(cloned);
             }
-            ItemKind::Test(_) | ItemKind::Error(_) => {
+            ItemKind::Test(_) => {
+                let mut cloned = item.clone();
+                attach_outer_when(&mut cloned.attrs, outer_when);
+                flat_items.push(cloned);
+            }
+            ItemKind::Error(_) => {
                 flat_items.push(item.clone());
             }
         }
