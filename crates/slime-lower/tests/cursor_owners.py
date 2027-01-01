@@ -68,3 +68,6 @@ fn bad(other: [u8]) -> Cursor from other {
     let c = Cursor.new([42u8])
     c
 }""", {"E0409"})
+reject("""fn borrow(data: str) -> str from data { data }
+fn make() -> String { String.from("local") }
+fn bad() -> str { borrow(make().as_str()) }""", {"E0409"})
