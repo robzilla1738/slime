@@ -368,7 +368,28 @@ struct FnSigInfo {
 
 pub(super) type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
 
-type LoopEntry = (Option<String>, Option<(Ty, bool)>);
+struct LoopEntry {
+    label: Option<String>,
+    result: Option<(Ty, bool)>,
+    /// The iteration's binders and body locals do not survive a jump.
+    outer_scope: usize,
+    /// Branch joins discard diverging arms. Keep the moves that reach
+    /// this loop's exit or next iteration, even across nested matches.
+    break_moves: HashMap<LocalId, Span>,
+    continue_moves: HashMap<LocalId, Span>,
+}
+
+impl LoopEntry {
+    fn new(label: Option<String>, result: Option<Ty>, outer_scope: usize) -> Self {
+        Self {
+            label,
+            result: result.map(|ty| (ty, false)),
+            outer_scope,
+            break_moves: HashMap::new(),
+            continue_moves: HashMap::new(),
+        }
+    }
+}
 
 struct Checker<'a> {
     calls: Option<Box<DirectCalls>>,
@@ -461,7 +482,7 @@ struct Checker<'a> {
     split_owners: Vec<(LocalId, Span)>,
     shared_slices: HashSet<LocalId>,
     closure_depth: usize,
-    /// Active loops: `(optional label, Some((result type, saw break)) for value-producing loops)`.
+    /// Active loops, from outermost to innermost.
     loops: Vec<LoopEntry>,
     /// Active `defer`/`errdefer` bodies storing enclosing loop depth.
     defer_scopes: Vec<usize>,

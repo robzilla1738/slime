@@ -285,9 +285,9 @@ impl Checker<'_> {
                 self.record_pattern_view_aliases(pat, &iter_aliases, true);
             }
         }
-        self.loops.push((label.map(str::to_owned), None));
+        self.loops.push(LoopEntry::new(label.map(str::to_owned), None, saved_scope));
         let _ = self.check_block(body, Some(&Ty::Unit));
-        self.loops.pop();
+        self.finish_loop();
         self.in_scope_locals.truncate(saved_scope);
         if pushed_mut_iter {
             let _ = self.active_mut_iters.pop();
