@@ -11,7 +11,7 @@
 use crate.ast.{NO_NODE}
 use crate.check.{arithmetic_method, float_method, generic_inner, math_arity}
 use crate.integer.{arithmetic, ready}
-use crate.token.{Diag, diag_new, strip_underscores}
+use crate.token.{Diag, IntBase, diag_new, strip_underscores, wide_magnitude}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
 }
@@ -21,6 +21,7 @@ pub enum ValKind {
     Unit,
     Int,
     UInt,
+    Wide,
     F32,
     F64,
     Bool,
@@ -32,6 +33,7 @@ pub enum ValKind {
 pub struct Val {
     pub kind: ValKind,
     pub i: i64,
+    pub wide: u128,
     pub f: f64,
     pub b: bool,
     pub s: String,     // `Str` text; `Agg` struct name or enum variant name
@@ -46,12 +48,12 @@ pub struct VmResult {
     pub error: String,
 }
 
-pub fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-pub fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-pub fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
-fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
-fn val_agg(name: str) -> Val { Val { kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
+pub fn val_unit() -> Val { Val { wide: 0u128, kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_int(v: i64) -> Val { Val { wide: 0u128, kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_bool(v: bool) -> Val { Val { wide: 0u128, kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_str(v: str) -> Val { Val { wide: 0u128, kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
+fn val_char(v: u32) -> Val { Val { wide: 0u128, kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
+fn val_agg(name: str) -> Val { Val { wide: 0u128, kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
 
 fn val_f32(value: f32) -> Val {
     let mut v = val_unit()
@@ -91,7 +93,7 @@ pub fn clone_val(v: Val) -> Val {
         ks.push(clone_val(v.kids[k]))
         k += 1usize
     }
-    Val { kind: v.kind, i: v.i, f: v.f, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
+    Val { wide: v.wide, kind: v.kind, i: v.i, f: v.f, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
 }
 
 // UInt stores all 64 bits in the existing integer slot. High-bit values
@@ -108,6 +110,47 @@ fn unsigned_bits(v: i64) -> u64 {
 }
 
 fn wide_uint(ty: str) -> bool { ty == "u64" || ty == "usize" }
+
+fn val_wide(x: u128) -> Val {
+    let mut v = val_unit()
+    v.kind = .Wide
+    v.wide = x
+    v
+}
+
+fn unsigned_value(v: Val) -> u128 {
+    match v.kind {
+        .Wide => v.wide,
+        _ => unsigned_bits(v.i).to_u128(),
+    }
+}
+
+fn wide_literal(text: str) -> Val {
+    let base = if text.starts_with("0x") { IntBase.Hex }
+        else if text.starts_with("0b") { IntBase.Binary }
+        else if text.starts_with("0o") { IntBase.Octal }
+        else { IntBase.Decimal }
+    // The checker has validated the token and its full width.
+    val_wide(wide_magnitude(base, text[base.prefix().len()..text.len()]).unwrap())
+}
+
+fn wide_decimal(x: u128) -> String {
+    let mut digits = [0u64; 39]
+    let mut n = x
+    let mut count = 0usize
+    loop {
+        digits[count] = (n % 10u128).to_u64()
+        count += 1usize
+        n = n / 10u128
+        if n == 0u128 { break }
+    }
+    let mut out = String.new()
+    while count > 0usize {
+        count -= 1usize
+        out.push_u64_dec(digits[count])
+    }
+    out
+}
 
 fn parse_magnitude(txt: str) -> u64 {
     let b = txt.as_bytes()
@@ -138,6 +181,7 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
     let oi = oid.to_usize()
     match m.funcs[fi].ops[oi].kind {
         .IntLit => {
+            if m.funcs[fi].ops[oi].suffix == "u128" { return wide_literal(m.funcs[fi].ops[oi].text.as_str()) }
             let magnitude = parse_magnitude(m.funcs[fi].ops[oi].text.as_str())
             if wide_uint(m.funcs[fi].ops[oi].suffix.as_str()) { val_uint(magnitude) }
             else { val_int(magnitude.to_i64()) }
@@ -209,6 +253,7 @@ pub fn val_to_string(v: Val) -> String {
         }
         .F32 => v.f.to_f32().to_string(),
         .F64 => v.f.to_string(),
+        .Wide => wide_decimal(v.wide),
         .UInt => {
             let mut o = String.new()
             o.push_u64_dec(unsigned_bits(v.i))
@@ -329,6 +374,16 @@ fn conv_int(m_name: str, source: Val) -> (bool, Val, String) {
         }
         return (false, val_unit(), String.from("floating cast overflow"))
     }
+    if target == "u128" {
+        if source.i < 0i64 && match source.kind { .Int => true, _ => false } {
+            return (false, val_unit(), String.from("u128 cast overflow"))
+        }
+        return (true, val_wide(unsigned_value(source)), String.new())
+    }
+    if match source.kind { .Wide => true, _ => false } {
+        if source.wide > 18446744073709551615u128 { return (false, val_unit(), String.from("integer cast overflow")) }
+        return conv_int(m_name, val_uint(source.wide.to_u64()))
+    }
     let v = source.i
     let unsigned = match source.kind { .UInt => true, _ => false }
     if unsigned && !wide_uint(target) && v < 0i64 {
@@ -429,6 +484,13 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
                 return (true, err, String.new())
             }
         }
+    }
+    if mname == "to_bits" && is_float_value(recv) {
+        let out = match recv.kind {
+            .F32 => val_int(recv.f.to_f32().to_bits().to_i64()),
+            _ => val_uint(recv.f.to_bits()),
+        }
+        return (true, out, String.new())
     }
     if mname == "to_string" && is_float_value(recv) {
         return (true, val_str(val_to_string(recv).as_str()), String.new())
@@ -648,9 +710,9 @@ fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
     return (false, val_unit(), vm_err("unimplemented math function", name))
 }
 
-fn unsigned_binary(op: u32, x: u64, y: u64) -> (bool, Val, String) {
-    let max = 18446744073709551615u64
-    let mut result = 0u64
+fn unsigned_binary(op: u32, x: u128, y: u128, wide: bool) -> (bool, Val, String) {
+    let max = if wide { 340282366920938463463374607431768211455u128 } else { 18446744073709551615u128 }
+    let mut result = 0u128
     if op == 2u32 { return (true, val_bool(x == y), String.new()) }
     else if op == 3u32 { return (true, val_bool(x != y), String.new()) }
     else if op == 4u32 { return (true, val_bool(x < y), String.new()) }
@@ -661,25 +723,26 @@ fn unsigned_binary(op: u32, x: u64, y: u64) -> (bool, Val, String) {
     else if op == 9u32 { result = x ^ y }
     else if op == 10u32 { result = x & y }
     else if op == 11u32 || op == 12u32 {
-        if y >= 64u64 { return (false, val_unit(), String.from("u64 shift overflow")) }
+        let width = if wide { 128u128 } else { 64u128 }
+        if y >= width { return (false, val_unit(), String.from(if wide { "u128 shift overflow" } else { "u64 shift overflow" })) }
         result = if op == 11u32 { x << y.to_u32() } else { x >> y.to_u32() }
     } else if op == 13u32 {
-        if x > max - y { return (false, val_unit(), String.from("u64 add overflow")) }
+        if x > max - y { return (false, val_unit(), String.from(if wide { "u128 add overflow" } else { "u64 add overflow" })) }
         result = x + y
     } else if op == 14u32 {
-        if x < y { return (false, val_unit(), String.from("u64 sub overflow")) }
+        if x < y { return (false, val_unit(), String.from(if wide { "u128 sub overflow" } else { "u64 sub overflow" })) }
         result = x - y
     } else if op == 15u32 {
-        if y != 0u64 && x > max / y { return (false, val_unit(), String.from("u64 mul overflow")) }
+        if y != 0u128 && x > max / y { return (false, val_unit(), String.from(if wide { "u128 mul overflow" } else { "u64 mul overflow" })) }
         result = x * y
     } else if op == 16u32 {
-        if y == 0u64 { return (false, val_unit(), String.from("divide by zero")) }
+        if y == 0u128 { return (false, val_unit(), String.from("divide by zero")) }
         result = x / y
     } else if op == 17u32 {
-        if y == 0u64 { return (false, val_unit(), String.from("remainder by zero")) }
+        if y == 0u128 { return (false, val_unit(), String.from("remainder by zero")) }
         result = x % y
     } else { return (false, val_unit(), String.from("invalid unsigned operation")) }
-    (true, val_uint(result), String.new())
+    (true, if wide { val_wide(result) } else { val_uint((result & max).to_u64()) }, String.new())
 }
 
 @copy
@@ -797,13 +860,15 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 out_v = val_int(r)
                             }
                             else if oc == 1u32 { out_v = val_bool(!a.b) }
+                            else if match a.kind { .Wide => true, _ => false } { out_v = val_wide(~a.wide) }
                             else if match a.kind { .UInt => true, _ => false } { out_v = val_uint(~unsigned_bits(a.i)) }
                             else { out_v = val_int(~a.i) }
                         }
                         .Binary => {
                             let a = eval_op(m, fi, os, locals.as_slice())
                             let b = eval_op(m, fi, os + 1u32, locals.as_slice())
-                            let au = match a.kind { .UInt => true, _ => false }
+                            let wide = match a.kind { .Wide => true, _ => false }
+                            let au = match a.kind { .UInt => true, .Wide => true, _ => false }
                             let bu = match b.kind { .UInt => true, _ => false }
                             if is_float_value(a) || is_float_value(b) {
                                 if !is_float_value(a) || !is_float_value(b) {
@@ -814,7 +879,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 out_v = rv
                             }
                             else if au || (bu && oc != 11u32 && oc != 12u32) {
-                                let (ok, rv, err) = unsigned_binary(oc, unsigned_bits(a.i), unsigned_bits(b.i))
+                                let (ok, rv, err) = unsigned_binary(oc, unsigned_value(a), unsigned_value(b), wide)
                                 if !ok { return (false, val_unit(), err) }
                                 out_v = rv
                             }
@@ -1027,6 +1092,10 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
                                 }
+                            } else if cname == "f64.from_bits" && cargs.len() == 1usize {
+                                out_v = val_f64(f64.from_bits(unsigned_bits(cargs[0usize].i)))
+                            } else if cname == "f32.from_bits" && cargs.len() == 1usize {
+                                out_v = val_f32(f32.from_bits(cargs[0usize].i.to_u32()))
                             } else if cname == "String.from" || cname == "String.new" {
                                 out_v = if cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
                             } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
