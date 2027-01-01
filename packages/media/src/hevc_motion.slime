@@ -1,18 +1,38 @@
-//! H.265 §8.5, list 0 with one active short-term reference. Vectors
+//! H.265 §8.5, short-term prediction from L0 and L1. Vectors
 //! are in quarter-luma units, including when addressing chroma samples.
-use super.hevc_header.{Sequence, Params, Weight}
+use super.hevc_header.{Sequence, Params, Lists}
 use super.hevc_intra.{Plane, clip8}
-use super.hevc_cabac.{Cabac, MERGE, MERGE_IDX, PART, MVP, MVD, ROOT_CBF}
+use super.hevc_cabac.{Cabac, MERGE, MERGE_IDX, PART, MVP, MVD, ROOT_CBF, REF_IDX, DIRECTION}
 use super.common.{MediaError, media_err}
+
+@copy
+struct Vector {
+    index: usize,
+    // Zero denotes an unused list. A short-term reference never has the
+    // current picture's POC, so this also identifies the source for filtering.
+    dist: i32,
+    x: i32,
+    y: i32,
+}
+
+fn absent() -> Vector { Vector { index: 0usize, dist: 0i32, x: 0i32, y: 0i32 } }
 
 @copy
 pub struct Motion {
     pub available: bool,
-    pub x: i32,
-    pub y: i32,
+    lanes: [Vector; 2],
 }
 
-pub fn zero(available: bool) -> Motion { Motion { available: available, x: 0i32, y: 0i32 } }
+pub fn zero(available: bool) -> Motion { Motion { available: available, lanes: [absent(); 2] } }
+
+pub struct Picture {
+    pub active: bool,
+    pub order: i64,
+    pub y: Plane,
+    pub u: Plane,
+    pub v: Plane,
+    pub field: Vec<Motion>,
+}
 
 @copy
 pub struct Cell {
@@ -62,8 +82,25 @@ fn partition(x: usize, y: usize, n: usize, kind: usize, i: usize) -> Region {
     } else { Region { x: x + i * split, y: y, w: size, h: n } }
 }
 
+fn equal(a: Vector, b: Vector) -> bool {
+    a.dist == b.dist && a.x == b.x && a.y == b.y
+}
+
 fn same(a: Motion, b: Motion) -> bool {
-    a.available && b.available && a.x == b.x && a.y == b.y
+    if !a.available || !b.available { return false }
+    for i in 0usize..2usize {
+        if !equal(a.lanes[i], b.lanes[i]) || a.lanes[i].index != b.lanes[i].index { return false }
+    }
+    true
+}
+
+fn similar(a: Vector, b: Vector) -> bool {
+    a.dist == b.dist && a.x - b.x > -4i32 && a.x - b.x < 4i32 && a.y - b.y > -4i32 && a.y - b.y < 4i32
+}
+
+pub fn continuous(a: Motion, b: Motion) -> bool {
+    (similar(a.lanes[0usize], b.lanes[0usize]) && similar(a.lanes[1usize], b.lanes[1usize])) ||
+    (similar(a.lanes[0usize], b.lanes[1usize]) && similar(a.lanes[1usize], b.lanes[0usize]))
 }
 
 fn neighbor(grid: [Cell], seq: Sequence, x: usize, y: usize) -> Motion {
@@ -71,23 +108,7 @@ fn neighbor(grid: [Cell], seq: Sequence, x: usize, y: usize) -> Motion {
     grid[y / 4usize * (seq.width / 4usize) + x / 4usize].mv
 }
 
-fn temporal(ref_grid: [Cell], seq: Sequence, region: Region) -> Motion {
-    let x = region.x + region.w
-    let y = region.y + region.h
-    let ctu = 1usize << seq.ctu.to_u32()
-    // The collocated candidate may cross a CTU column but not a row.
-    // Both picture distances are one, so scaling leaves the MV unchanged.
-    if x < seq.width && y < seq.height && y / ctu == region.y / ctu {
-        let br = neighbor(ref_grid, seq, x / 16usize * 16usize, y / 16usize * 16usize)
-        if br.available { return br }
-    }
-    let cx = (region.x + region.w / 2usize) / 16usize * 16usize
-    let cy = (region.y + region.h / 2usize) / 16usize * 16usize
-    neighbor(ref_grid, seq, cx, cy)
-}
-
-fn predictor(grid: [Cell], ref_grid: [Cell], seq: Sequence, p: Params, region: Region,
-             merge: bool, index: usize, kind: usize, part: usize) -> Motion {
+fn neighbors(grid: [Cell], seq: Sequence, region: Region, kind: usize, part: usize, merge: bool) -> [Motion; 5] {
     let x = region.x
     let y = region.y
     let right = x + region.w
@@ -98,36 +119,124 @@ fn predictor(grid: [Cell], ref_grid: [Cell], seq: Sequence, p: Params, region: R
     let a0 = if x > 0usize { neighbor(grid, seq, x - 1usize, bottom) } else { zero(false) }
     let b2 = if x > 0usize && y > 0usize { neighbor(grid, seq, x - 1usize, y - 1usize) } else { zero(false) }
     if kind == 3usize && part == 2usize { b0 = zero(false) }
-    let mut candidates = [zero(false); 5]
-    if merge {
-        if part == 1usize {
-            if kind == 2usize || kind == 6usize || kind == 7usize { a1 = zero(false) }
-            if kind == 1usize || kind == 4usize || kind == 5usize { b1 = zero(false) }
-        }
-        candidates[0usize] = a1
-        if !same(b1, a1) { candidates[1usize] = b1 }
-        if !same(b0, b1) { candidates[2usize] = b0 }
-        if !same(a0, a1) { candidates[3usize] = a0 }
-        if !same(b2, a1) && !same(b2, b1) { candidates[4usize] = b2 }
-    } else {
-        let left = if a0.available { a0 } else { a1 }
-        let top = if b0.available { b0 } else if b1.available { b1 } else { b2 }
-        candidates[0usize] = left
-        if !same(left, top) { candidates[1usize] = top }
+    if merge && part == 1usize {
+        if kind == 2usize || kind == 6usize || kind == 7usize { a1 = zero(false) }
+        if kind == 1usize || kind == 4usize || kind == 5usize { b1 = zero(false) }
     }
+    [a1, b1, b0, a0, b2]
+}
+
+fn bounded(value: i32, low: i32, high: i32) -> i32 {
+    if value < low { low } else if value > high { high } else { value }
+}
+
+fn scaled_component(product: i32) -> i32 {
+    let value = if product < 0i32 { -((-product + 127i32) >> 8u32) } else { (product + 127i32) >> 8u32 }
+    bounded(value, -32768i32, 32767i32)
+}
+
+fn scaled(v: Vector, dist: i32) -> Vector {
+    if v.dist == 0i32 || v.dist == dist { return v }
+    let td = bounded(v.dist, -128i32, 127i32)
+    let tb = bounded(dist, -128i32, 127i32)
+    let tx = (16384i32 + (if td < 0i32 { -td } else { td }) / 2i32) / td
+    let factor = bounded((tb * tx + 32i32) >> 6u32, -4096i32, 4095i32)
+    Vector { index: 0usize, dist: dist, x: scaled_component(factor * v.x), y: scaled_component(factor * v.y) }
+}
+
+fn temporal(field: [Motion], seq: Sequence, region: Region) -> Motion {
+    let x = region.x + region.w
+    let y = region.y + region.h
+    let ctu = 1usize << seq.ctu.to_u32()
+    let width = (seq.width + 15usize) / 16usize
+    if x < seq.width && y < seq.height && y / ctu == region.y / ctu {
+        let br = field[y / 16usize * width + x / 16usize]
+        if br.available { return br }
+    }
+    let cx = (region.x + region.w / 2usize) / 16usize
+    let cy = (region.y + region.h / 2usize) / 16usize
+    field[cy * width + cx]
+}
+
+fn projected(col: Motion, lists: Lists, list: usize, dist: i32) -> Vector {
+    let i = if col.lanes[0usize].dist == 0i32 { 1usize } else if col.lanes[1usize].dist == 0i32 { 0usize }
+            else if lists.past_only { list } else { 1usize - lists.col_list }
+    let mut v = scaled(col.lanes[i], dist)
+    v.index = 0usize
+    v
+}
+
+fn merge_candidate(adj: [Motion; 5], col: Motion, lists: Lists, index: usize, bi: bool) -> Motion {
+    let mut candidates = [zero(false); 5]
     let mut count = 0usize
     for i in 0usize..5usize {
+        if !adj[i].available { continue }
+        if (i == 1usize && same(adj[i], adj[0usize])) || (i == 2usize && same(adj[i], adj[1usize])) ||
+           (i == 3usize && same(adj[i], adj[0usize])) ||
+           (i == 4usize && (same(adj[i], adj[0usize]) || same(adj[i], adj[1usize]))) { continue }
+        if count == index { return adj[i] }
+        candidates[count] = adj[i]
+        count += 1usize
         if count == 4usize { break }
-        if candidates[i].available {
-            if index == count { return candidates[i] }
+    }
+    let total = if bi { 2usize } else { 1usize }
+    if col.available {
+        let mut mv = zero(true)
+        for i in 0usize..total { mv.lanes[i] = projected(col, lists, i, lists.distance[i][0usize]) }
+        if index == count { return mv }
+        candidates[count] = mv
+        count += 1usize
+    }
+    if bi && count >= 2usize {
+        // Table 8-7 combines only the original spatial and temporal candidates.
+        let l0 = [0usize,1usize,0usize,2usize,1usize,2usize,0usize,3usize,1usize,3usize,2usize,3usize]
+        let l1 = [1usize,0usize,2usize,0usize,2usize,1usize,3usize,0usize,3usize,1usize,3usize,2usize]
+        let pairs = count * (count - 1usize)
+        for i in 0usize..pairs {
+            let a = candidates[l0[i]].lanes[0usize]
+            let b = candidates[l1[i]].lanes[1usize]
+            if a.dist == 0i32 || b.dist == 0i32 || equal(a, b) { continue }
+            if count == index { return Motion { available: true, lanes: [a, b] } }
             count += 1usize
         }
     }
-    if p.temporal && index == count {
-        let mv = temporal(ref_grid, seq, region)
-        if mv.available { return mv }
+    let mut slot = index - count
+    if slot >= lists.count[0usize] || (bi && slot >= lists.count[1usize]) { slot = 0usize }
+    let mut result = zero(true)
+    for i in 0usize..total {
+        result.lanes[i].index = slot
+        result.lanes[i].dist = lists.distance[i][slot]
     }
-    zero(true)
+    result
+}
+
+fn spatial(group: [Motion; 3], list: usize, dist: i32, rescale: bool) -> Vector {
+    for i in 0usize..3usize {
+        for j in 0usize..2usize {
+            let v = group[i].lanes[(list + j) % 2usize]
+            if v.dist == dist { return v }
+            if rescale && v.dist != 0i32 { return scaled(v, dist) }
+        }
+    }
+    absent()
+}
+
+fn predictor(adj: [Motion; 5], col: Motion, lists: Lists, list: usize, dist: i32, second: bool) -> Vector {
+    let left = [adj[3usize], adj[0usize], zero(false)]
+    let top = [adj[2usize], adj[1usize], adj[4usize]]
+    let mut a = spatial(left, list, dist, false)
+    let mut b = spatial(top, list, dist, false)
+    if a.dist == 0i32 { a = spatial(left, list, dist, true) }
+    if a.dist == 0i32 {
+        a = b
+        b = spatial(top, list, dist, true)
+    }
+    if a.dist == 0i32 { a = b; b = absent() }
+    if equal(a, b) { b = absent() }
+    if !second && a.dist != 0i32 { return a }
+    if second && b.dist != 0i32 { return b }
+    if col.available && (second == (a.dist != 0i32)) { return projected(col, lists, list, dist) }
+    absent()
 }
 
 fn component(mut r: Cabac, big: bool) -> Result<i32, MediaError> {
@@ -147,7 +256,15 @@ fn component(mut r: Cabac, big: bool) -> Result<i32, MediaError> {
 
 fn wrap(value: i32) -> i32 { ((value + 32768i32) & 65535i32) - 32768i32 }
 
-pub fn motion(mut r: Cabac, mut grid: [Cell], ref_grid: [Cell], seq: Sequence, p: Params,
+fn ref_index(mut r: Cabac, count: usize) -> usize {
+    if count < 2usize || !r.bin(REF_IDX) { return 0usize }
+    if count == 2usize || !r.bin(REF_IDX + 1usize) { return 1usize }
+    let mut index = 2usize
+    while index + 1usize < count && r.bypass() { index += 1usize }
+    index
+}
+
+pub fn motion(mut r: Cabac, mut grid: [Cell], refs: [Picture], lists: Lists, seq: Sequence, p: Params,
               x: usize, y: usize, log: usize, skip: bool, bypass: bool) -> Result<(bool, bool), MediaError> {
     let kind = if skip { 0usize } else { shape(mut r, seq, log) }
     let count = if kind == 0usize { 1usize } else if kind == 3usize { 4usize } else { 2usize }
@@ -155,25 +272,42 @@ pub fn motion(mut r: Cabac, mut grid: [Cell], ref_grid: [Cell], seq: Sequence, p
     for part in 0usize..count {
         let region = partition(x, y, 1usize << log.to_u32(), kind, part)
         merged = skip || r.bin(MERGE)
-        let mut index = 0usize
-        let mut dx = 0i32
-        let mut dy = 0i32
+        let adj = neighbors(grid, seq, region, kind, part, merged)
+        let col = if p.temporal {
+            let slot = lists.slots[lists.col_list][lists.col_index]
+            temporal(refs[slot].field.as_slice(), seq, region)
+        } else { zero(false) }
+        let mut mv = zero(true)
+        let narrow = region.w + region.h == 12usize
         if merged {
+            let mut index = 0usize
             if p.merge_count > 1usize && r.bin(MERGE_IDX) {
                 index = 1usize
                 while index + 1usize < p.merge_count && r.bypass() { index += 1usize }
             }
+            mv = merge_candidate(adj, col, lists, index, p.bi)
+            if narrow && mv.lanes[0usize].dist != 0i32 { mv.lanes[1usize] = absent() }
         } else {
-            let has_x = r.bin(MVD)
-            let has_y = r.bin(MVD)
-            let big_x = has_x && r.bin(MVD + 1usize)
-            let big_y = has_y && r.bin(MVD + 1usize)
-            if has_x { dx = component(mut r, big_x)? }
-            if has_y { dy = component(mut r, big_y)? }
-            if r.bin(MVP) { index = 1usize }
+            let both = p.bi && !narrow && r.bin(DIRECTION + seq.ctu - log)
+            let backward = !both && p.bi && r.bin(DIRECTION + 4usize)
+            for i in 0usize..2usize {
+                if !both && backward != (i == 1usize) { continue }
+                let index = ref_index(mut r, lists.count[i])
+                let dist = lists.distance[i][index]
+                let mut dx = 0i32
+                let mut dy = 0i32
+                if !(i == 1usize && both && lists.zero_l1) {
+                    let has_x = r.bin(MVD)
+                    let has_y = r.bin(MVD)
+                    let big_x = has_x && r.bin(MVD + 1usize)
+                    let big_y = has_y && r.bin(MVD + 1usize)
+                    if has_x { dx = component(mut r, big_x)? }
+                    if has_y { dy = component(mut r, big_y)? }
+                }
+                let base = predictor(adj, col, lists, i, dist, r.bin(MVP))
+                mv.lanes[i] = Vector { index: index, dist: dist, x: wrap(base.x + dx), y: wrap(base.y + dy) }
+            }
         }
-        let base = predictor(grid, ref_grid, seq, p, region, merged, index, kind, part)
-        let mv = Motion { available: true, x: wrap(base.x + dx), y: wrap(base.y + dy) }
         for j in 0usize..(region.h / 4usize) {
             let first = (region.y / 4usize + j) * (seq.width / 4usize) + region.x / 4usize
             for i in 0usize..(region.w / 4usize) {
@@ -229,27 +363,49 @@ fn interpolate(src: Plane, x: i32, y: i32, fx: usize, fy: usize, taps: usize, fi
     sum >> 6u32
 }
 
-pub fn compensate(mut plane: Plane, src: Plane, grid: [Cell], x: usize, y: usize, size: usize,
-                  color: bool, weight: Weight) {
-    let sub = if color { 2usize } else { 1usize }
+fn sample(src: Plane, px: usize, py: usize, mv: Vector, color: bool) -> i32 {
     let bits = if color { 3u32 } else { 2u32 }
     let mask = (1i32 << bits) - 1i32
+    let sx = px.to_i32() + (mv.x >> bits)
+    let sy = py.to_i32() + (mv.y >> bits)
+    let fx = (mv.x & mask).to_usize()
+    let fy = (mv.y & mask).to_usize()
+    if fx == 0usize && fy == 0usize {
+        src.pixels[clamp(sy, src.height) * src.width + clamp(sx, src.width)].to_i32() * 64i32
+    } else if color { interpolate(src, sx, sy, fx, fy, 4usize, CHROMA) }
+      else { interpolate(src, sx, sy, fx, fy, 8usize, LUMA) }
+}
+
+// Keep six fractional bits until both predictors are combined. Rounding
+// each direction individually introduces drift in later reference pictures.
+pub fn compensate(mut plane: Plane, refs: [Picture], lists: Lists, grid: [Cell],
+                  x: usize, y: usize, size: usize, component: usize) {
+    let sub = if component == 0usize { 1usize } else { 2usize }
     let n = size / sub
-    let round = 1i32 << (weight.shift + 5u32)
     for j in 0usize..n {
         for i in 0usize..n {
             let px = x / sub + i
             let py = y / sub + j
             let mv = grid[py * sub / 4usize * (plane.width * sub / 4usize) + px * sub / 4usize].mv
-            let sx = px.to_i32() + (mv.x >> bits)
-            let sy = py.to_i32() + (mv.y >> bits)
-            let fx = (mv.x & mask).to_usize()
-            let fy = (mv.y & mask).to_usize()
-            let sample = if fx == 0usize && fy == 0usize {
-                src.pixels[clamp(sy, src.height) * src.width + clamp(sx, src.width)].to_i32() * 64i32
-            } else if color { interpolate(src, sx, sy, fx, fy, 4usize, CHROMA) }
-              else { interpolate(src, sx, sy, fx, fy, 8usize, LUMA) }
-            plane.pixels[py * plane.width + px] = clip8(((sample * weight.factor + round) >> (weight.shift + 6u32)) + weight.offset)
+            let mut value = 0i32
+            let mut offset = 0i32
+            let mut shift = 0u32
+            for list in 0usize..2usize {
+                let v = mv.lanes[list]
+                if v.dist == 0i32 { continue }
+                let slot = lists.slots[list][v.index]
+                let raw = if component == 0usize { sample(refs[slot].y, px, py, v, false) }
+                          else if component == 1usize { sample(refs[slot].u, px, py, v, true) }
+                          else { sample(refs[slot].v, px, py, v, true) }
+                let w = lists.weights[list][v.index][component]
+                value += w.factor * raw
+                offset += w.offset
+                shift = 6u32 + w.shift
+            }
+            let both = mv.lanes[0usize].dist != 0i32 && mv.lanes[1usize].dist != 0i32
+            let result = if both { (value + ((offset + 1i32) << shift)) >> (shift + 1u32) }
+                         else { ((value + (1i32 << (shift - 1u32))) >> shift) + offset }
+            plane.pixels[py * plane.width + px] = clip8(result)
         }
     }
     plane.mark(x / sub, y / sub, n)

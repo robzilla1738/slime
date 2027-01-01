@@ -149,3 +149,42 @@ impl NalStream {
         Ok(Span { start: start, end: end })
     }
 }
+
+// AVC type 0 and HEVC picture order counts modulo the SPS interval. Only reference
+// pictures advance the prediction for the next least-significant part.
+pub fn picture_order(prev: i64, low: i32, bits: u32) -> i64 {
+    let range = 1i64 << bits
+    let last = prev & (range - 1i64)
+    let mut step = low.to_i64() - last
+    if step <= -(range / 2i64) { step += range }
+    else if step > range / 2i64 { step -= range }
+    prev + step
+}
+
+// Move a newly decoded picture into Annex B display order. The two
+// codecs bound reordering to at most 16 buffered pictures after an IDR.
+// The byte rotation needs no second copy of a potentially large picture.
+pub fn display_order(mut pixels: Vec<u8>, mut orders: Vec<i64>, order: i64, size: usize) -> Result<(), MediaError> {
+    if orders.len() == 17usize {
+        if order < orders[0usize] { return Err(media_err(.InvalidData, 0usize, 2017u32)) }
+        for j in 0usize..16usize { orders[j] = orders[j + 1usize] }
+        orders[16usize] = order
+    } else { orders.push(order) }
+    let mut i = orders.len() - 1usize
+    while i > 0usize && orders[i - 1usize] > order {
+        orders[i] = orders[i - 1usize]
+        i -= 1usize
+    }
+    orders[i] = order
+    if i + 1usize == orders.len() { return Ok(()) }
+    for offset in 0usize..size {
+        let mut end = pixels.len() - size + offset
+        let v = pixels[end]
+        for j in (i + 1usize)..orders.len() {
+            pixels[end] = pixels[end - size]
+            end -= size
+        }
+        pixels[end] = v
+    }
+    Ok(())
+}

@@ -22,6 +22,7 @@ def exercise(cli, root):
         ("low", src, 11, "ref=1:bframes=1:b-adapt=0:b-pyramid=0:temporal-mvp=0"),
         ("hierarchy", src, 19, "ref=3:bframes=4:b-adapt=0:b-pyramid=1"),
         ("scroll", "testsrc=size=158x98,scroll=h=0.02:v=0.01", 15, "ref=3:bframes=3:rect=1"),
+        ("open", src, 37, "ref=3:bframes=4:open-gop=1:keyint=12"),
         ("refresh", src, 24, "ref=3:bframes=3:weightb=1:keyint=11:pools=2:wpp=1"),
     ]
     for name, source, frames, opts in cases:
@@ -31,6 +32,8 @@ def exercise(cli, root):
                                 "-f", "null", "-"], check=True, text=True, capture_output=True).stderr
         if name == "multi":
             assert re.search(r"num_ref_idx_l0_active_minus1\s+\d+ = 3", trace)
+        if name == "open":
+            assert re.search(r"nal_unit_type\s+\d+ = 21", trace)
         if "bframes" in opts:
             assert re.search(r"slice_type\s+1 = 0", trace)
         compare(cli, path)
