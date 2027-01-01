@@ -659,7 +659,26 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Q09": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Q09-rehearse-a-complete-release-locally",
+   "commit": "c90758df46ed58625b4596a246d82e941ef7d30f",
+   "evidence": "docs/v0.1.0/evidence/orders/Q09/README.md",
+   "returned": "bench/v010/q09/rehearse_release.py has 3 defects: (1) check_release_workflow (lines 98-102) only rejects push: and accepts schedule:/release:/pull_request:/pull_request_target:/workflow_run:/repository_dispatch: auto-triggers; (2) verify_sha256sums (lines 217-225) does not enforce resolved path containment inside base dir, accepting nested/../../outside.txt; (3) run_rehearsal ok predicate (lines 747-762) omits native_sha256_match and upgrade/rollback test_passed >= 1 checks.",
+   "since": "2027-01-01T02:09:54Z",
+   "submitted": "2027-01-01T02:25:42Z",
+   "until": "2027-01-01T14:31:11Z",
+   "writes": [
+    ".github/workflows/release.yml",
+    "Cargo.lock",
+    "bench/v010/q09",
+    "crates/slime-cluster/Cargo.toml",
+    "docs/v0.1.0/evidence/orders/Q09",
+    "docs/v0.1.0/release-notes-v0.1.0-draft.md"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
@@ -1421,22 +1440,5 @@
    "second": "helium-spruce"
   }
  },
- "review": {
-  "Q09": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Q09-rehearse-a-complete-release-locally",
-   "commit": "c90758df46ed58625b4596a246d82e941ef7d30f",
-   "evidence": "docs/v0.1.0/evidence/orders/Q09/README.md",
-   "since": "2027-01-01T02:09:54Z",
-   "submitted": "2027-01-01T02:25:42Z",
-   "writes": [
-    ".github/workflows/release.yml",
-    "Cargo.lock",
-    "bench/v010/q09",
-    "crates/slime-cluster/Cargo.toml",
-    "docs/v0.1.0/evidence/orders/Q09",
-    "docs/v0.1.0/release-notes-v0.1.0-draft.md"
-   ]
-  }
- }
+ "review": {}
 }
