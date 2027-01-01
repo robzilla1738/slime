@@ -15,6 +15,7 @@ mod budgets;
 mod generator;
 mod comprehension;
 mod intrinsics;
+mod handles;
 mod text;
 mod scalars;
 mod mutations;
@@ -2026,6 +2027,10 @@ impl BloodCtx<'_> {
             }
             Expr::Call { callee, type_args, args, .. } => {
                 match intrinsics::path(callee).as_deref() {
+                    Some("std.hot.try_box_new_shared") => return Some(format!("Result<u64, {}>",self.fmt_type(type_args.first()?))),
+                    Some("std.hot.try_box_take" | "std.hot.try_box_put" | "std.hot.try_box_into_inner") =>
+                        return Some(format!("Option<{}>",self.fmt_type(type_args.first()?))),
+                    Some("std.hot.try_box_drop") => return Some("bool".into()),
                     Some("std.json.encode") => return Some("String".into()),
                     Some("std.json.get_str") => return Some("Result<String, _BloodJsonBad>".into()),
                     Some("std.json.decode") => return Some(format!("Result<{}, _BloodJsonBad>",self.fmt_type(type_args.first()?))),
@@ -3111,6 +3116,7 @@ impl BloodCtx<'_> {
                 }
             }
         }
+        if let Some(call) = self.handle_call(callee, type_args, args) { return call; }
         if let Some(call) = self.json_call(callee,type_args,args) { return call; }
         if let Some(call) = self.verify_call(callee, args) {return call;}
         if let Some(call) = self.standard_call(callee,type_args,args) {return call;}

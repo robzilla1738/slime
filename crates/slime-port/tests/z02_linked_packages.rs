@@ -3881,3 +3881,46 @@ test "shared cache survives deferred release" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_return_slot() {
+    let source = r#"namespace return_slot
+@derive(Copy)
+pub struct Stop { pub at: u64 }
+pub struct Cache { pub data: Vec<u8> }
+
+@budget(max_buffer_copies: 0, max_steps: 100000)
+pub fn change(key: u64, n: u8) fails { Stop } {
+    let .Some(item) = std.hot.try_box_take<Cache>(key) else { fail Stop { at: 0u64 } }
+    defer { std.hot.box_put<Cache>(key, move item) }
+    item.data.push(n)
+    if n == 15u8 { return }
+    fail Stop { at: item.data.len() }
+}
+test "restore final owned state on early return and error" {
+    let data:Vec<u8> = []
+    let item = Cache { data: move data }
+    let .Ok(key) = std.hot.try_box_new_shared<Cache>(move item) else { assert false; return }
+    let before = std.perf.buffer_copies()
+    change(key, 15u8)?
+    let stopped: bool = try { change(key, 16u8)?; false } catch { Stop { at } => at == 2u64 }
+    assert stopped
+    let .Some(saved) = std.hot.try_box_into_inner<Cache>(key) else { assert false; return }
+    assert saved.data.len() == 2u64
+    assert saved.data[0] == 15u8
+    assert saved.data[1] == 16u8
+    assert std.perf.buffer_copies() == before
+}
+"#;
+    let dir = source_tree(
+        "return_slot",
+        &[
+            ("package.blood", "Package { name: \"return_slot\", caps: [] }\n"),
+            ("return_slot.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
