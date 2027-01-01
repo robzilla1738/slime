@@ -27,7 +27,10 @@ class NativeTesting(unittest.TestCase):
                     cmd += ["--backend", "native", "--rt", "compiler/rt/slime_selfhost_rt.c",
                             "-o", root / "suite"]
                 run = subprocess.run(cmd, text=True, capture_output=True, timeout=25)
-                self.assertEqual(run.returncode, exit_code, run.stderr)
+                self.assertEqual(
+                    run.returncode, exit_code,
+                    f"{engine} failed\nstdout: {run.stdout}\nstderr: {run.stderr}",
+                )
                 report = json.loads(run.stdout)
                 self.assertEqual(report["backend"], engine)
                 self.assertEqual(len(report["tests"]), report["executed"])

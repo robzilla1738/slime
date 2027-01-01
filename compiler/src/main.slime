@@ -436,8 +436,17 @@ fn compile_native(c_src: str, out_path: str) uses { Process, Console, Fs } {
     }
     let ec = Process.child_pipe_exit_code(pipe_h)
     if ec != 0 {
+        if ec < 0 {
+            Console.eprintln("invalid C compiler process handle")
+        } else {
+            let mut status = String.from("C compiler exited with status ")
+            status.push_u64_dec(ec.to_u64())
+            Console.eprintln(status.as_str())
+        }
         let err_txt = Process.child_pipe_stderr(pipe_h)
-        Console.eprintln(err_txt.as_str())
+        if err_txt.len() > 0usize { Console.eprintln(err_txt.as_str()) }
+        let out_txt = Process.child_pipe_stdout(pipe_h)
+        if out_txt.len() > 0usize { Console.eprintln(out_txt.as_str()) }
         let _ = Process.child_pipe_free(pipe_h)
         let _ = Process.child_scope_close(scope, 1000u64)
         Process.exit(1)
