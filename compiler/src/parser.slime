@@ -1105,6 +1105,34 @@ fn parse_struct_lit(toks: [Token], mut p: Parser, path: String, start: u32) -> u
     push_expr(mut p, node)
 }
 
+fn parse_assignment(toks: [Token], mut p: Parser, start: u32, lhs: u32, op: AssignOp, arm: bool) -> u32 {
+    let rhs = parse_expr(toks, mut p, true)
+    let semi = !arm && eat(toks, mut p, .Semi)
+    let end = prev_end(toks, p)
+    push_stmt(mut p, StmtNode {
+        kind: .Assign, is_mut: false, has_semi: semi, op: op,
+        pat: NO_NODE, ty: NO_NODE, expr: lhs, value: rhs, else_blk: NO_NODE,
+        start: start, end: end,
+    })
+}
+
+// A bare assignment arm has the semantics and unit result of a one-statement
+// block. Append the statement index only after any nested RHS blocks.
+fn assignment_arm(toks: [Token], mut p: Parser, lhs: u32, op: AssignOp) -> u32 {
+    let start = p.ast.exprs[lhs.to_usize()].start
+    let stmt = parse_assignment(toks, mut p, start, lhs, op, true)
+    let end = prev_end(toks, p)
+    let first = p.ast.stmt_ids.len().to_u32()
+    p.ast.stmt_ids.push(stmt)
+    let block = p.ast.blocks.len().to_u32()
+    p.ast.blocks.push(BlockNode {
+        stmts_start: first, stmts_len: 1u32, tail: NO_NODE, start: start, end: end,
+    })
+    let mut node = make_expr(.Block, start, end)
+    node.a = block
+    push_expr(mut p, node)
+}
+
 fn parse_block(toks: [Token], mut p: Parser) -> u32 {
     let start = cur_start(toks, p)
     if !enter_rec(toks, mut p) {
@@ -1181,16 +1209,7 @@ fn parse_block(toks: [Token], mut p: Parser) -> u32 {
             let es = cur_start(toks, p)
             let ex = parse_expr(toks, mut p, true)
             match eat_assign_op(toks, mut p) {
-                Some(aop) => {
-                    let val = parse_expr(toks, mut p, true)
-                    let has_semi = eat(toks, mut p, .Semi)
-                    let _pe = prev_end(toks, p)
-                    sids.push(push_stmt(mut p, StmtNode {
-                        kind: .Assign, is_mut: false, has_semi: has_semi, op: aop,
-                        pat: NO_NODE, ty: NO_NODE, expr: ex, value: val, else_blk: NO_NODE,
-                        start: es, end: _pe,
-                    }))
-                }
+                Some(aop) => sids.push(parse_assignment(toks, mut p, es, ex, aop, false)),
                 None => {
                     if eat(toks, mut p, .Semi) {
                         let _pe = prev_end(toks, p)
@@ -1297,7 +1316,7 @@ fn parse_match_expr(toks: [Token], mut p: Parser) -> u32 {
         } else {
             let lhs = parse_expr(toks, mut p, true)
             match eat_assign_op(toks, mut p) {
-                Some(_) => { let _rhs = parse_expr(toks, mut p, true); lhs }
+                Some(op) => assignment_arm(toks, mut p, lhs, op),
                 None => lhs,
             }
         }

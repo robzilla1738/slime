@@ -2979,3 +2979,36 @@ bytes (+1.61% since 7bed378d), generated C 2,908,303 bytes (+49,240).
 Track compiler size in qualification. This host proof does not cover
 all worker capabilities, columns projections or other targets. A separate
 parser discrepancy on bare assignment after a match arrow remains open.
+
+### Match arm assignments
+
+Proof e26864b1 and implementation 531dfa08 on arm64 macOS 27.3.1,
+Rust 1.100.1, Clang 23.1.8 and Python 3.15.3. Use the release seed
+44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/arms-final/$d; done
+root=target/z03/arms-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/match_assignments.py
+python3 -B compiler/tests/scoped_cleanup.py
+```
+
+Braced assignments worked before the change. An unbraced arm dropped
+the RHS and operator, left [8, 9] unchanged and accepted a boolean
+assigned to i32. The parser now uses a normal assignment inside a
+single-statement block. VM and native return [13, 36], evaluate the
+selected RHS once and reject a mismatched type with E0301. Four
+assignment tests and eleven cleanup tests passed. Stages two and
+three produced identical binaries and C (19.04, 6.66 and 5.88 s).
+Binary size stayed at 1,087,416 bytes. Generated C grew 2,086 bytes
+to 2,910,389. Other parser forms and release qualification remain open.
