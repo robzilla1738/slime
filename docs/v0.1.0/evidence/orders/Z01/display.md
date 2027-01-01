@@ -12,3 +12,10 @@ wc -c target/debug/slime-migrate
 21 tests passed, including all five format tests. Final format tests finished in 0.01 seconds and strict Clippy passed. Debug translator size increased from 10,541,520 bytes at c37c104e to 10,541,936 at 4949c733. No release-size or speed claim.
 
 This covers direct standard Display writes and types inferred through the declaration index. Custom traits retain their names. Stateful formatters, custom flags, complex expressions, aliases outside the current import scope, ambiguous names, more crate-level integration and full migration targets remain open. The order stays provisional.
+
+Independent case 24a774bf failed at 3c39a1a4 with E0211 on the alias inside a grouped core import. At 7a3f53ff resolution uses the original import leaves. The Rust and Slime output both read `first={42/7} second={42/7}`. The five tests passed in 0.02 seconds, strict Clippy in 1.15 seconds and the development reader was 10,542,944 bytes. Reproduce in the staging checkout containing the independent case.
+
+```sh
+SLIME_BIN="$SLIME" cargo test --locked --offline -p slime-migrate --test z01_display --test review_display_edges
+cargo clippy --offline --locked -p slime-migrate --no-deps --all-targets -- -D warnings
+```
