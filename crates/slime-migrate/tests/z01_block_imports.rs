@@ -22,8 +22,20 @@ pub fn another() -> i32 {
         &MigrateOptions::default(),
     )
     .expect("valid syntax");
-    assert_eq!(module.clean_prod_fn_count(), 0, "{module:#?}");
-    assert!(module.diagnostics.iter().all(|d| d.code == "M_BLOCK_IMPORT"));
+    let records: Vec<_> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.clean))
+        .collect();
+    assert_eq!(
+        records,
+        [("value", true), ("answer", false), ("another", false)]
+    );
+    assert_eq!(module.diagnostics.len(), 3);
+    assert!(module
+        .diagnostics
+        .iter()
+        .all(|d| d.code == "M_BLOCK_IMPORT"));
     assert!(module.slime_source.contains("use dep.other"));
     assert!(!module.slime_source.contains("__block_"));
 }
