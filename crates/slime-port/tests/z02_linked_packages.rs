@@ -2867,3 +2867,34 @@ test "read from constrained identity" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_fallible_visitors() {
+    let source = r#"namespace fallible_visitors
+pub struct Stop { pub at:u32 }
+pub fn visit(row:[u32], f:|u32| -> () fails E) fails E {
+    for n in row { f(n)? }
+}
+pub fn stop(n:u32) fails { Stop } {
+    if n == 5u32 { fail Stop { at:n } }
+}
+test "callback failure propagates after one successful element" {
+    let seen:Vec<u32> = Vec.new<u32>()
+    visit([2u32,5u32,9u32], |n| { seen.push(n) })
+    assert seen.len() == 3u64
+    let got = try visit([2u32,5u32,9u32], |n| { stop(n)? })
+    assert got is .Err(_)
+}
+"#;
+    let dir = source_tree(
+        "fallible_visitors",
+        &[
+            ("package.blood", "Package { name: \"fallible_visitors\", caps: [] }\n"),
+            ("fallible_visitors.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
