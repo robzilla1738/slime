@@ -1,0 +1,44 @@
+//! Group sorted i32 timestamps by fixed-width windows relative to a signed anchor, including times before the anchor. Emit flat i64 pairs of window start and count, skipping empty windows. Returns number of entries written, twice the groups. Reject descending times or a nonpositive width. Errors may leave complete pairs.
+
+@copy
+pub enum TimeBucketError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn rollup(times: [i32], anchor: i32, width: i32, mut dst: [i64]) -> Result<usize, TimeBucketError> {
+    if width <= 0i32 { return Err(.InvalidInput) }
+    let step = width.to_i64()
+    let mut n = 0usize
+    let mut i = 0usize
+    while i < times.len() {
+        let t = times[i].to_i64()
+        let offset = ((t - anchor.to_i64()) % step + step) % step
+        let start = t - offset
+        let begin = i
+        while i < times.len() && times[i].to_i64() < start + step {
+            if i > 0usize && times[i] < times[i - 1usize] { return Err(.InvalidInput) }
+            i += 1usize
+        }
+        if dst.len() - n < 2usize { return Err(.Capacity) }
+        dst[n] = start
+        dst[n + 1usize] = (i - begin).to_i64()
+        n += 2usize
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut dst = [0i64; 4]
+    assert rollup([-3i32,0i32,1i32],1i32,5i32,mut dst)? == 4usize
+    assert dst[0usize] == -4i64 && dst[1usize] == 2i64
+}
+
+test "boundaries" {
+    let mut dst = [0i64; 2]
+    assert rollup([9i32,8i32],1i32,2i32,mut dst).is_err()
+    assert rollup([1i32],1i32,0i32,mut dst).is_err()
+    assert rollup([-2147483647i32],1i32,2147483647i32,mut dst)? == 2usize
+    assert dst[0usize] == -4294967293i64
+}

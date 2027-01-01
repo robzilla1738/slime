@@ -1,0 +1,53 @@
+//! Generate n calendar dates from a Gregorian i32 YYYYMMDD anchor inclusive, stepping by positive u32 months. Clamp each term independently to month end. Years 1 through 9999. Return count. Invalid dates, overflow and capacity errors leave output untouched.
+
+@copy
+pub enum MonthScheduleError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn days(y: i32, m: i32) -> i32 {
+    if m == 2i32 {
+        if y % 4i32 == 0i32 && (y % 100i32 != 0i32 || y % 400i32 == 0i32) { return 29i32 }
+        return 28i32
+    }
+    if m == 4i32 || m == 6i32 || m == 9i32 || m == 11i32 { return 30i32 }
+    31i32
+}
+
+@no_alloc
+pub fn schedule(date: i32, step: u32, n: usize, mut dst: [i32]) -> Result<usize, MonthScheduleError> {
+    let y = date / 10000i32
+    let m = date / 100i32 % 100i32
+    let d = date % 100i32
+    if y < 1i32 || y > 9999i32 || m < 1i32 || m > 12i32 || d < 1i32 || d > days(y,m) || step == 0u32 {
+        return Err(.InvalidInput)
+    }
+    if n > dst.len() { return Err(.Capacity) }
+    let start = (12i32 * y + m - 1i32).to_u32()
+    if n > 0usize && (n - 1usize).to_u64() > ((119999u32 - start) / step).to_u64() { return Err(.Overflow) }
+    for i in 0usize..n {
+        let index = (start + i.to_u32() * step).to_i32()
+        let year = index / 12i32
+        let month = index % 12i32 + 1i32
+        let last = days(year,month)
+        let day = if d < last { d } else { last }
+        dst[i] = year * 10000i32 + month * 100i32 + day
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut dst = [0i32; 3]
+    assert schedule(20240131i32,1u32,3usize,mut dst)? == 3usize
+    assert dst[1usize] == 20240229i32 && dst[2usize] == 20240331i32
+}
+
+test "boundaries" {
+    let mut out = [7i32; 2]
+    assert schedule(99991201i32,1u32,2usize,mut out).is_err()
+    assert schedule(19000229i32,1u32,1usize,mut out).is_err()
+    assert out[0usize] == 7i32
+}
