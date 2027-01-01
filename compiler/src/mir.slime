@@ -1,6 +1,7 @@
 //! Typed CFG Middle Intermediate Representation (MIR), AST->MIR lowering,
 //! CFG verifier, constant folding, and canonical deterministic printer.
 
+use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
     AssignOp, Ast, BlockNode, ExprKind, ItemKind, ItemNode, NO_NODE,
@@ -155,6 +156,7 @@ pub struct MirModule {
 }
 
 struct LowerCtx {
+    descriptors: Vec<Descriptor>,
     f: MirFunc,
     cur_bb: u32,
     loop_breaks: Vec<u32>,
@@ -388,9 +390,10 @@ fn lower_place(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid:
     }
     let os = copy_op(mut c, base)
     if indexed { let _ = copy_op(mut c, idx) }
+    let name = if indexed { String.new() } else { projection(ast, eu, c.descriptors.as_slice()) }
     let child = emit_assign_rval(mut c, expr_ty(checked, off, eid).as_str(), MirRval {
         kind: if indexed { RvalKind.Index } else { RvalKind.Field },
-        op_code: 0u32, name: ast.exprs[eu].text.clone(),
+        op_code: 0u32, name: name.clone(),
         ops_start: os, ops_len: if indexed { 2u32 } else { 1u32 }, modes_start: 0u32, names_start: 0u32,
     })
     let value = push_rval(mut c, MirRval {
@@ -399,7 +402,7 @@ fn lower_place(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid:
     })
     stores.push(MirStmt {
         kind: if indexed { MStmtKind.StoreIndex } else { MStmtKind.StoreField },
-        dst: parent, idx_op: idx, field: ast.exprs[eu].text.clone(), rval: value,
+        dst: parent, idx_op: idx, field: name.clone(), rval: value,
     })
     child
 }
@@ -990,6 +993,20 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             })
         }
         .Field => {
+            if c.descriptors.len() > 0usize {
+                match property(ast, eu, c.descriptors.as_slice()) {
+                    Some((ty, text)) => {
+                        if ty == "bool" { return op_bool(mut c, text == "true") }
+                        return push_op(mut c, MirOp {
+                            kind: if ty == "str" { OpKind.StrLit } else { OpKind.IntLit },
+                            text: text, suffix: ty, bool_val: false, u32_val: 0u32,
+                        })
+                    }
+                    None => {}
+                }
+            }
+            let field = projection(ast, eu, c.descriptors.as_slice())
+
             match enum_path_name(c, ast, ea) {
                 Some(en) => {
                     // `Enum.Variant` (no payload).
@@ -1007,7 +1024,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let os = c.f.ops.len().to_u32()
             let _ = copy_op(mut c, base_op)
             emit_assign_rval(mut c, ety.as_str(), MirRval {
-                kind: .Field, op_code: 0u32, name: etext,
+                kind: .Field, op_code: 0u32, name: field,
                 ops_start: os, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
             })
         }
@@ -1341,10 +1358,26 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     let pat = ast.exprs[eu].u32_val
     let label = ast.exprs[eu].text.clone()
     if ast.exprs[eu].bool_val {
+        match expand_schema(ast, eu, c.descriptors.as_slice()) {
+            Some(items) => {
+                let mut pending = items
+                while pending.len() > 0usize {
+                    match pending.pop() {
+                        Some(desc) => c.descriptors.push(take desc),
+                        None => { assert false }
+                    }
+                    let _ = lower_block(ast, checked, off, mut c, eb)
+                    let _ = c.descriptors.pop()
+                }
+                return op_unit(mut c)
+            }
+            None => {}
+        }
+
         let cur = c.cur_bb
         set_term(mut c, cur, MirTerm {
             kind: .Trap, cond_op: NO_NODE, target_a: 0u32, target_b: 0u32,
-            msg: String.from("`comptime for` needs compile-time unrolling, which slimec does not implement"),
+            msg: String.from("`comptime for` requires a fully resolved concrete schema"),
         })
         let dead = new_block(mut c)
         c.cur_bb = dead
@@ -1500,6 +1533,7 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
     }
     let ret_ty = ty_to_str(ast, ast.items[it_idx].ret_ty)
     let mut c = LowerCtx {
+        descriptors: Vec.new(),
         f: new_func(mangled.as_str(), orig.as_str(), owner, mod_name, ret_ty.as_str()),
         cur_bb: 0u32,
         loop_breaks: Vec.new(),

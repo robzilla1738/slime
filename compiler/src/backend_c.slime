@@ -4,6 +4,7 @@
 //! value types (`Vec<T>`, `[T]`, `Option<T>`, `Result<T, E>`, tuples, arrays),
 //! tagged enums, methods, `mut` pass-by-pointer, and `Fs`/`Process`/`Console`.
 
+use crate.reflection.{Descriptor, expand_schema, projection, property}
 use crate.token.{IntBase, strip_underscores}
 use crate.ast.{
     AssignOp, Ast, BlockNode, ExprKind, ItemKind, ItemNode, NO_NODE,
@@ -41,6 +42,7 @@ struct FnSig {
 }
 
 struct Cg {
+    descriptors: Vec<Descriptor>,
     checked: CheckResult,
     mod_off: usize,
     reg: GenReg,
@@ -1079,8 +1081,15 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             infer_ty(prog, ast, cg, ast.exprs[eu].a, expected)
         }
         .Field => {
+            if cg.descriptors.len() > 0usize {
+                match property(ast, eu, cg.descriptors.as_slice()) {
+                    Some((ty, _)) => return ty,
+                    None => {}
+                }
+            }
+
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
-            let fnm_s = ast.exprs[eu].text.clone()
+            let fnm_s = projection(ast, eu, cg.descriptors.as_slice())
             let fnm = fnm_s.as_str()
             if bt.starts_with("(") && bt.ends_with(")") {
                 let parts = split_top_comma(bt[1usize..bt.len() - 1usize])
@@ -1342,7 +1351,25 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
     let eb = ast.exprs[eu].b
     let pat = ast.exprs[eu].u32_val
     if ast.exprs[eu].bool_val {
-        emit_stmt(mut cg, "  slime_trap(\"`comptime for` needs compile-time unrolling, which slimec does not implement\");\n")
+        match expand_schema(ast, eu, cg.descriptors.as_slice()) {
+            Some(items) => {
+                let mut pending = items
+                while pending.len() > 0usize {
+                    match pending.pop() {
+                        Some(desc) => cg.descriptors.push(take desc),
+                        None => { assert false }
+                    }
+                    emit_stmt(mut cg, "  {\n")
+                    let _ = emit_block_stmts(prog, ast, mut cg, eb, "()")
+                    emit_stmt(mut cg, "  }\n")
+                    let _ = cg.descriptors.pop()
+                }
+                return String.from("0")
+            }
+            None => {}
+        }
+
+        emit_stmt(mut cg, "  slime_trap(\"`comptime for` requires a fully resolved concrete schema\");\n")
         return String.from("0")
     }
     let is_range = ea != NO_NODE && ea.to_usize() < ast.exprs.len() && match ast.exprs[ea.to_usize()].kind { .Range => true, _ => false }
@@ -1967,10 +1994,21 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             emit_bin_op_c(eu32, lv.as_str(), rv.as_str(), lt.as_str(), rt.as_str())
         }
         .Field => {
+            if cg.descriptors.len() > 0usize {
+                match property(ast, eu, cg.descriptors.as_slice()) {
+                    Some((ty, text)) => {
+                        if ty == "str" { return c_str_lit(text.as_str()) }
+                        return text
+                    }
+                    None => {}
+                }
+            }
+            let field = projection(ast, eu, cg.descriptors.as_slice())
+
             let bt = infer_ty(prog, ast, cg, ea, "unknown")
             if is_enum_ty(prog, bt.as_str()) {
                 let mut tag = 0u32
-                match find_enum_tag(prog, bt.as_str(), etext.as_str()) {
+                match find_enum_tag(prog, bt.as_str(), field.as_str()) {
                     Some(t) => { tag = t }
                     None => {}
                 }
@@ -1983,7 +2021,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             }
             if bt == "IoError" {
                 let mut tag = 8u32
-                match find_enum_tag(prog, "IoError", etext.as_str()) {
+                match find_enum_tag(prog, "IoError", field.as_str()) {
                     Some(t) => { tag = t }
                     None => {}
                 }
@@ -1997,10 +2035,10 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             o.push_str(").")
             if bt.starts_with("(") && bt.ends_with(")") {
                 o.push_str("f")
-                o.push_str(etext.as_str())
+                o.push_str(field.as_str())
             } else {
                 o.push_str("f_")
-                o.push_str(mangle_ty(etext.as_str()).as_str())
+                o.push_str(mangle_ty(field.as_str()).as_str())
             }
             o
         }
@@ -3017,6 +3055,7 @@ fn emit_fn_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, mut out: String, it
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
 pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str) -> String {
     let mut cg = Cg {
+        descriptors: Vec.new(),
         checked: checked, mod_off: 0usize,
         reg: GenReg {
             vecs: Vec.new(), slices: Vec.new(), opts: Vec.new(),

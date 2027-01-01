@@ -713,6 +713,25 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
     tail_ty
 }
 
+fn descriptor_property(variant: bool, key: str) -> Option<String> {
+    if key == "name" { return Some(String.from("str")) }
+    if key == "index" { return Some(String.from(if variant { "u32" } else { "usize" })) }
+    if key == "is_struct" { return Some(String.from("bool")) }
+    if variant {
+        if key == "field_count" { return Some(String.from("usize")) }
+        if key == "is_tuple" { return Some(String.from("bool")) }
+        return None
+    }
+    if key == "ty" || key == "element_ty" || key == "key_ty" { return Some(String.from("str")) }
+    if key == "attrs" { return Some(String.from("[str]")) }
+    if key == "offset" || key == "size" || key == "align" || key == "gpu_offset" || key == "gpu_size" || key == "gpu_align" {
+        return Some(String.from("usize"))
+    }
+    if key == "is_pub" || key == "is_copy" || key == "is_enum" || key == "is_option" ||
+        key == "is_vector" || key == "is_array" || key == "is_map" { return Some(String.from("bool")) }
+    None
+}
+
 fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let eu = eid.to_usize()
@@ -747,7 +766,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 ty = if expected.starts_with("Option<") { String.from(expected) } else { String.from("Option<unknown>") }
             } else {
                 match lookup_var(ctx, ns) {
-                    Some(vt) => { ty = vt }
+                    Some(vt) => {
+                        if (vt == "ComptimeField" || vt == "ComptimeVariant") && expected != "<descriptor>" {
+                            ctx.diags.push(diag_new("E0313", "reflection descriptor cannot escape its loop", est, een))
+                        }
+                        ty = vt
+                    }
                     None => match is_const_name(prog, ns) {
                         Some(ct) => { ty = ct }
                         None => {
@@ -921,7 +945,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 set_expr_ty(mut ctx, eid, ty.as_str())
                 return ty
             }
-            let base_ty = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" } else { "unknown" }
+            let base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
             while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
@@ -955,11 +980,18 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Field => {
-            let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
+            let bt = check_expr(prog, ast, mut ctx, ea, "<descriptor>")
             let fnm = etext.as_str()
-            if (bt.as_str() == "ComptimeField" && (fnm == "name" || fnm == "ty")) || (bt == "ComptimeVariant" && fnm == "name") {
-                set_expr_ty(mut ctx, eid, "str")
-                return String.from("str")
+            if bt == "ComptimeField" || bt == "ComptimeVariant" {
+                let prop = match descriptor_property(bt == "ComptimeVariant", fnm) {
+                    Some(t) => t,
+                    None => {
+                        ctx.diags.push(diag_new("E0306", "unknown descriptor property", est, een))
+                        String.from("unknown")
+                    }
+                }
+                set_expr_ty(mut ctx, eid, prop.as_str())
+                return prop
             }
             match lookup_struct_field(prog, bt.as_str(), fnm) {
                 Some(ft) => { ty = ft }
@@ -1251,6 +1283,14 @@ fn reflection_element(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u
             }
         }
         _ => return None,
+    }
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        if ast.items[iu].name == ast.exprs[bu].text && ast.items[iu].fields_len > 1024u32 {
+            ctx.diags.push(diag_new("E0313", "reflection exceeds the 1024 member fuel limit", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        ti += 1usize
     }
     set_expr_ty(mut ctx, eid, if variants { "ComptimeVariants" } else { "ComptimeFields" })
     Some(String.from(if variants { "ComptimeVariant" } else { "ComptimeField" }))
