@@ -112,6 +112,7 @@ impl Emitter {
             }
             self.emit_item(item);
         }
+        self.emit_float_helpers();
         if only_set.is_none() {
             self.flush_eof_comments();
         }
@@ -519,6 +520,7 @@ impl Emitter {
         self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
+            let parent_casts = std::mem::take(&mut self.float_casts);
             let prev_test = self.in_test_context;
             if is_cfg_test {
                 self.in_test_context = true;
@@ -532,6 +534,8 @@ impl Emitter {
                 self.flush_comments_before(line, false);
                 self.emit_item(sub);
             }
+            self.emit_float_helpers();
+            self.float_casts = parent_casts;
             let end_line = im
                 .content
                 .as_ref()

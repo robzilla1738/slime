@@ -1,5 +1,6 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
+pub(crate) mod float_cast;
 mod mutable_iteration;
 
 use crate::emit::Emitter;
@@ -1835,6 +1836,28 @@ impl Emitter {
             .collect()
     }
 
+    // Rust reborrows an existing mutable reference implicitly only when
+    // the called signature calls for it. Shared and by-value uses differ.
+    fn forward_reborrows(
+        &self,
+        key: (String, String),
+        receiver: bool,
+        raw: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+        args: &mut [String],
+    ) {
+        let Some(Some(modes)) = self.index.call_modes.get(&key) else { return };
+        let skip = usize::from(receiver);
+        if modes.len() != raw.len() + skip { return; }
+        for ((expr, arg), needs_mut) in raw.iter().zip(args).zip(&modes[skip..]) {
+            if !needs_mut { continue; }
+            let Expr::Path(path) = unwrap_parens(expr) else { continue };
+            let Some(id) = path.path.get_ident() else { continue };
+            if self.lookup_local_info(&escape_ident(&id.to_string())).is_some_and(|local| local.mut_reference) {
+                arg.insert_str(0, "mut ");
+            }
+        }
+    }
+
     fn is_default_call(&self, expr: &Expr) -> bool {
         let Expr::Call(call) = unwrap_parens(expr) else { return false };
         let Expr::Path(func) = call.func.as_ref() else { return false };
@@ -1848,11 +1871,23 @@ impl Emitter {
 
     fn render_call(&mut self, ec: &syn::ExprCall) -> String {
         let line = ec.paren_token.span.open().start().line;
-        let args = self.render_call_args(&ec.args);
+        let mut args = self.render_call_args(&ec.args);
 
         if let Expr::Path(ep) = ec.func.as_ref() {
             let segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
             let joined = segs.join("::");
+            if ep.qself.is_none() {
+                if let Some((name, owners)) = segs.split_last() {
+                    let name = escape_ident(name);
+                    if !owners.is_empty() || self.lookup_local_info(&name).is_none() {
+                        let owner = match owners.last().map(String::as_str) {
+                            Some("Self") => self.self_ty_name.as_deref().unwrap_or("Self"),
+                            other => other.unwrap_or_default(),
+                        };
+                        self.forward_reborrows((owner.to_owned(), name), false, &ec.args, &mut args);
+                    }
+                }
+            }
             // Map well-known Rust constructors onto Slime idioms.
             match joined.as_str() {
                 "String::from" | "std::string::String::from" => {
@@ -2028,7 +2063,7 @@ impl Emitter {
                 "any" | "all" | "find" | "filter" | "position" | "rposition"
                     | "take_while" | "skip_while" | "partition" | "retain"
             );
-        let args = if let Some(Expr::Closure(cl)) = emc.args.first().filter(|_| emc.args.len() == 1) {
+        let mut args = if let Some(Expr::Closure(cl)) = emc.args.first().filter(|_| emc.args.len() == 1) {
             if iter_closure_hint.is_some() || is_bool_pred {
                 vec![self.render_closure_with_hint(cl, iter_closure_hint, is_bool_pred)]
             } else {
@@ -2037,6 +2072,12 @@ impl Emitter {
         } else {
             self.render_call_args(&emc.args)
         };
+        if !args.is_empty() {
+            if let Some(ty) = self.infer_simple_expr_type(&emc.receiver) {
+                let owner = self.index.resolve_type_alias(&ty).to_owned();
+                self.forward_reborrows((owner, escape_ident(&method)), true, &emc.args, &mut args);
+            }
+        }
         let targs = match &emc.turbofish {
             Some(tf) => {
                 let (rendered, note) = translate_path_args(
@@ -2138,14 +2179,11 @@ impl Emitter {
                     }
                     return format!("if {wrapped} {{ 1{target} }} else {{ 0{target} }}");
                 }
-                let is_float_src = matches!(src_ty.as_deref(), Some("f32" | "f64"));
-                if is_float_src && target == "i32" {
-                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i32` truncates in Rust; `.trunc_i32()` traps if out of range");
-                    return format!("{wrapped}.trunc_i32()");
-                }
-                if is_float_src && target == "i64" {
-                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i64` truncates in Rust; `.trunc_i64()` traps if out of range");
-                    return format!("{wrapped}.trunc_i64()");
+                if let Some(source @ ("f32" | "f64")) = src_ty.as_deref() {
+                    if is_concrete_int_ty(&target) {
+                        self.flag("M_LOSSY_CAST", line, format!("Rust `as {target}` discards fractions, saturates at the limits and maps NaN to zero"));
+                        return self.float_cast(&wrapped, source, &target);
+                    }
                 }
                 let widening_safe = int_lit_fits_target(expr, &target)
                     || src_ty.as_deref().is_some_and(|s| is_widening_cast_safe(s, &target));
