@@ -1014,6 +1014,16 @@
    "reviewer": "helium-aspen",
    "second": "helium-birch"
   },
+  "Q09": {
+   "at": "2027-01-01T02:34:29Z",
+   "author": "helium-z03",
+   "commit": "965616a16f9c89d3fe5547b8822d0cb00fd9845f",
+   "evidence": "docs/v0.1.0/evidence/orders/Q09/README.md",
+   "missed": true,
+   "open": "MISSED TARGET: Raised bar ('Builds anyone can repeat') asks for every app built twice byte-for-byte on different machines, folders and users, and compact SDK tarball (package-kit.sh --run-kit); macOS ARM64 local rehearsal verified 3-folder byte-for-byte parity for 2 Wasm examples + hello_exe (warm 0.903 s < 5 s) and package_toolchain.sh --verify (14.50 MiB). Still open: cross-OS second-machine reproducibility (Linux x86-64/macOS Intel/Windows MSVC), compact SDK kit (package-kit.sh --run-kit), owner production Ed25519 signing key (SLIME_RELEASE_SIGNING_KEY), slime-test-allocator license field, and Q07 hold (2,015 open obligations; publication_authorized: false).",
+   "reviewer": "helium-spruce",
+   "second": "helium-birch"
+  },
   "R02": {
    "at": "2026-12-29T05:58:44Z",
    "author": "onyx",
@@ -1421,23 +1431,5 @@
    "second": "helium-spruce"
   }
  },
- "review": {
-  "Q09": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Q09-rehearse-a-complete-release-locally",
-   "commit": "d31d4f86c5c22e8e5925e88e81b8032a0a7a427f",
-   "evidence": "docs/v0.1.0/evidence/orders/Q09/README.md",
-   "returned": "bench/v010/q09/rehearse_release.py has 3 defects: (1) check_release_workflow (lines 98-102) only rejects push: and accepts schedule:/release:/pull_request:/pull_request_target:/workflow_run:/repository_dispatch: auto-triggers; (2) verify_sha256sums (lines 217-225) does not enforce resolved path containment inside base dir, accepting nested/../../outside.txt; (3) run_rehearsal ok predicate (lines 747-762) omits native_sha256_match and upgrade/rollback test_passed >= 1 checks.",
-   "since": "2027-01-01T02:09:54Z",
-   "submitted": "2027-01-01T02:32:07Z",
-   "writes": [
-    ".github/workflows/release.yml",
-    "Cargo.lock",
-    "bench/v010/q09",
-    "crates/slime-cluster/Cargo.toml",
-    "docs/v0.1.0/evidence/orders/Q09",
-    "docs/v0.1.0/release-notes-v0.1.0-draft.md"
-   ]
-  }
- }
+ "review": {}
 }
