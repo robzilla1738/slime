@@ -1,0 +1,11 @@
+enum Decision { Stop, Count { n:i32 } }
+
+fn count(d: Decision) -> i32 {
+    match d { .Stop => 0i32, .Count { n } => n }
+}
+
+test "non-Copy does not require a heap-bearing payload" {
+    let source = Box.new(Decision.Count { n:7i32 })
+    assert count(source.get()) == 7i32
+    assert count(source.get()) == 7i32
+}
