@@ -485,7 +485,7 @@ fn slime_test_and_run_jit_verify_on_real_packages_and_faults() {
 
     for (rel, expected_passed) in [
         ("examples/cartridge_demo", 2),
-        ("packages/dsp_ring", 0),
+        ("packages/dsp_ring", 2), // Q06 (157f2023) added 2 unit tests to packages/dsp_ring/src/lib.slime
         ("apps/slime_studio/core", 6),
     ] {
         let pkg = root.join(rel);

@@ -2,3 +2,4 @@ catalog
 list
 --root
 pkg
+--json

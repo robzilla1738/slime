@@ -13,7 +13,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     about: r##"Check toolchain and lockfile against a signed security advisory feed"##,
     help: &[
         HelpBlock {
-            order: 127,
+            order: 129,
             text: r##"  upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
                                                  Check compiler and slime.lock against a security advisory feed"##,
         },
