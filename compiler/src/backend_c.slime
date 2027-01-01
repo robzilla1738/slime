@@ -1931,6 +1931,26 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
             let lv = emit_expr(prog, ast, mut cg, ea, lt.as_str())
+            if eu32 == 0u32 || eu32 == 1u32 {
+                // A match or block emits statements. Guard those statements
+                // as well as the final expression of the right operand.
+                let tmp = fresh_tmp(mut cg)
+                emit_stmt(mut cg, "  bool ")
+                emit_stmt(mut cg, tmp.as_str())
+                emit_stmt(mut cg, " = ")
+                emit_stmt(mut cg, lv.as_str())
+                emit_stmt(mut cg, ";\n  if (")
+                if eu32 == 0u32 { emit_stmt(mut cg, "!") }
+                emit_stmt(mut cg, tmp.as_str())
+                emit_stmt(mut cg, ") {\n")
+                let rhs = emit_expr(prog, ast, mut cg, eb, "bool")
+                emit_stmt(mut cg, "    ")
+                emit_stmt(mut cg, tmp.as_str())
+                emit_stmt(mut cg, " = ")
+                emit_stmt(mut cg, rhs.as_str())
+                emit_stmt(mut cg, ";\n  }\n")
+                return tmp
+            }
             let rv = emit_expr(prog, ast, mut cg, eb, rt.as_str())
             emit_bin_op_c(eu32, lv.as_str(), rv.as_str(), lt.as_str(), rt.as_str())
         }
