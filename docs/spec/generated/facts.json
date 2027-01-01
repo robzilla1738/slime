@@ -3569,6 +3569,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/convex_hull/slime.toml",
+      "name": "convex_hull",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/core_numbers/slime.toml",
       "name": "core_numbers",
       "raw_edition": "0.5",
@@ -4089,6 +4102,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/grid_ray/slime.toml",
+      "name": "grid_ray",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/group_sum/slime.toml",
       "name": "group_sum",
       "raw_edition": "0.5",
@@ -4453,6 +4479,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/line_reduce/slime.toml",
+      "name": "line_reduce",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/linear_fit/slime.toml",
       "name": "linear_fit",
       "raw_edition": "0.5",
@@ -4635,6 +4674,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/nearest_site/slime.toml",
+      "name": "nearest_site",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/netstring/slime.toml",
       "name": "netstring",
       "raw_edition": "0.5",
@@ -4765,8 +4817,34 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/pareto_front/slime.toml",
+      "name": "pareto_front",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/partition_rank/slime.toml",
       "name": "partition_rank",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/path_frechet/slime.toml",
+      "name": "path_frechet",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4908,8 +4986,34 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/point_polygon/slime.toml",
+      "name": "point_polygon",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/poly_eval/slime.toml",
       "name": "poly_eval",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/polygon_simple/slime.toml",
+      "name": "polygon_simple",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5064,6 +5168,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/rectangle_union/slime.toml",
+      "name": "rectangle_union",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/regex_nfa/slime.toml",
       "name": "regex_nfa",
       "raw_edition": "0.5",
@@ -5197,6 +5314,19 @@
       "manifest": "packages/sdf_2d/slime.toml",
       "name": "sdf_2d",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/segment_hits/slime.toml",
+      "name": "segment_hits",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
