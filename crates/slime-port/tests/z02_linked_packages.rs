@@ -296,7 +296,7 @@ fn blood_single_file_control_and_unresolved_dependency() {
     );
     check(SourceLang::Blood, &dir, 1, 1, 1);
     let source = "import foreign::math::scale as adjust; pub fn go(x:i32)->i32 { adjust(x) }";
-    let module = slime_port::blood::translate(source, "go.blood", false).unwrap();
+    let module = slime_port::blood::translate(source, "go.blood", false).expect("parse import");
     assert!(module
         .diagnostics
         .iter()
@@ -362,6 +362,6 @@ fn c_missing_local_header_is_not_silently_ignored() {
         &dir.with_extension("out"),
         &PortOptions::default(),
     )
-    .unwrap();
+    .expect("report diagnostic");
     assert_eq!(report.parse_errors, 1);
 }

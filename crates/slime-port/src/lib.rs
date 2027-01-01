@@ -451,13 +451,17 @@ pub fn port_package(
     report.files_total = files.len();
     let mut package = package::Package::default();
     let mut go_groups = go::Packages::default();
+    let mut blood_package = blood::Package::default();
     for rel in &files {
         let text = fs::read_to_string(src_dir.join(rel))?;
         let label = rel.to_string_lossy().replace('\\', "/");
         let is_test = lang.is_test_file(rel);
-        if lang == SourceLang::Go {
-            let dir = rel.parent().unwrap_or(Path::new(""));
-            if let Err(err) = go_groups.push(dir, &text, &label) {
+        if matches!(lang, SourceLang::Go | SourceLang::Blood) {
+            let result = match lang {
+                SourceLang::Go => go_groups.push(rel.parent().unwrap_or(Path::new("")), &text, &label),
+                _ => blood_package.push(&text, &label, is_test),
+            };
+            if let Err(err) = result {
                 match err {
                     PortError::Parse { .. } => report.parse_errors += 1,
                     other => return Err(other),
@@ -484,6 +488,11 @@ pub fn port_package(
     if lang == SourceLang::Go {
         for (dir, module) in go_groups.emit(src_dir) {
             package.add_file(&dir, module, &mut report)?;
+        }
+    }
+    if lang == SourceLang::Blood {
+        for (path, module) in blood_package.emit()? {
+            package.add_file(&path, module, &mut report)?;
         }
     }
     let has_main = package.write(out_dir)?;

@@ -13,7 +13,7 @@ fn module_name(raw: &str) -> String {
     name
 }
 
-fn module_path(relative: &Path) -> PathBuf {
+pub(crate) fn module_path(relative: &Path) -> PathBuf {
     relative
         .components()
         .map(|s| module_name(&s.as_os_str().to_string_lossy()))
@@ -47,7 +47,7 @@ pub(crate) fn go_module(dir: &Path) -> String {
     dotted(&module_path(dir))
 }
 
-fn dotted(module: &Path) -> String {
+pub(crate) fn dotted(module: &Path) -> String {
     let mut path = String::from("crate");
     for segment in module {
         path.push('.');
