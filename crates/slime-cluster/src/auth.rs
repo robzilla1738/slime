@@ -151,7 +151,7 @@ pub fn fresh_session_challenge(rank: u32, extra_salt: u64) -> [u8; 16] {
     material[36..40].copy_from_slice(&rank.to_le_bytes());
     material[40..44].copy_from_slice(&(extra_salt as u32).to_le_bytes());
     let h = sha256_bytes(&material);
-    h[0..16].try_into().unwrap()
+    h[0..16].try_into().expect("16-byte nonce")
 }
 
 fn xor_sha256_ctr(
@@ -243,10 +243,10 @@ pub fn open_frame_v2_expected_dir(
             return Err(WireError::ChecksumMismatch);
         }
     }
-    let epoch = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-    let rank = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-    let seq = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-    let ct_len = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
+    let epoch = u64::from_le_bytes(raw[12..20].try_into().expect("8-byte epoch"));
+    let rank = u32::from_le_bytes(raw[20..24].try_into().expect("4-byte rank"));
+    let seq = u64::from_le_bytes(raw[24..32].try_into().expect("8-byte seq"));
+    let ct_len = u32::from_le_bytes(raw[32..36].try_into().expect("4-byte ct_len")) as usize;
     if ct_len > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge(ct_len));
     }
@@ -324,7 +324,7 @@ pub fn read_frame_v2_expected_dir<R: Read>(
     if hdr[10] > 1 || hdr[11] != 0 {
         return Err(WireError::UnsupportedVersion(hdr[8]));
     }
-    let ct_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
+    let ct_len = u32::from_le_bytes(hdr[32..36].try_into().expect("4-byte ct_len")) as usize;
     if ct_len > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge(ct_len));
     }

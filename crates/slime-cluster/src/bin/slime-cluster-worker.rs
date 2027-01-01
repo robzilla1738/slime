@@ -40,7 +40,9 @@ fn serve_stream(mut stream: TcpStream, rank: u32, auth: Option<SessionKey>) {
             std::process::exit(4);
         }
         min_epoch = hs.epoch;
-        let challenge: [u8; 16] = hs.payload[0..16].try_into().unwrap();
+        let challenge: [u8; 16] = hs.payload[0..16]
+            .try_into()
+            .expect("handshake challenge length verified");
         let proof = &hs.payload[16..48];
         if verify_peer_auth_proof(master_key, &format!("coord->rank-{rank}"), &challenge, proof).is_err() {
             eprintln!("auth handshake coordinator identity mismatch");

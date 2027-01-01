@@ -2,8 +2,17 @@
 name = "slime-cluster"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0 OR MIT"
+license.workspace = true
 
-[workspace]
+[lints]
+workspace = true
 
 [dependencies]
+slime-mir = { path = "../slime-mir" }
+
+[dev-dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+slime-hir = { path = "../slime-hir" }
+slime-check = { path = "../slime-check" }
+slime-lower = { path = "../slime-lower" }

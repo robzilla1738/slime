@@ -105,10 +105,11 @@ impl Frame {
         if raw[10] != 0 || raw[11] != 0 {
             return Err(WireError::UnsupportedVersion(raw[8]));
         }
-        let epoch = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-        let rank = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-        let seq = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-        let payload_len = u32::from_le_bytes(raw[32..36].try_into().unwrap()) as usize;
+        let epoch = u64::from_le_bytes(raw[12..20].try_into().expect("8-byte epoch"));
+        let rank = u32::from_le_bytes(raw[20..24].try_into().expect("4-byte rank"));
+        let seq = u64::from_le_bytes(raw[24..32].try_into().expect("8-byte seq"));
+        let payload_len =
+            u32::from_le_bytes(raw[32..36].try_into().expect("4-byte payload_len")) as usize;
         if payload_len > MAX_FRAME_BYTES {
             return Err(WireError::FrameTooLarge(payload_len));
         }
@@ -226,7 +227,8 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<(Frame, usize), WireError> {
     if hdr[10] != 0 || hdr[11] != 0 {
         return Err(WireError::UnsupportedVersion(hdr[8]));
     }
-    let payload_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
+    let payload_len =
+        u32::from_le_bytes(hdr[32..36].try_into().expect("4-byte payload_len")) as usize;
     if payload_len > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge(payload_len));
     }

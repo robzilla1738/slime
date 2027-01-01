@@ -1,3 +1,5 @@
+#![allow(missing_docs, clippy::unwrap_used)]
+
 use slime_cluster::{
     all_gather_f64, all_reduce_exact_sum_i128, all_reduce_rank_ordered_f64, broadcast_f64,
     f64_to_fixed, reduce_scatter_f64, run_cluster_training_with_faults, sha256_bytes, sha256_hex,
