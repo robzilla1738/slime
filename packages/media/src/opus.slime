@@ -95,17 +95,26 @@ fn parse_opus_head(pkt: [u8], offset: usize) -> Result<OpusHead, MediaError> {
 }
 
 struct Layout {
+    used: usize,
     start: usize,
     sizes: [usize; 48],
 }
 
 /// Parses an RFC 6716 Opus packet TOC and frame-packing header with full bounds validation.
 pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, MediaError> {
-    let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
-    packet_layout(pkt, offset, mut layout)
+    let mut layout = Layout { used: 0usize, start: 0usize, sizes: [0usize; 48] }
+    packet_layout(pkt, offset, false, mut layout)
 }
 
-fn packet_layout(pkt: [u8], offset: usize, mut layout: Layout) -> Result<OpusPacketInfo, MediaError> {
+fn frame_size(pkt: [u8], pos: usize, end: usize, offset: usize) -> Result<(usize, usize), MediaError> {
+    if pos >= end { return Err(media_err(.Truncated, offset, 1018u32)) }
+    let first = pkt[pos].to_usize()
+    if first < 252usize { return Ok((first, pos + 1usize)) }
+    if pos + 1usize >= end { return Err(media_err(.Truncated, offset, 1018u32)) }
+    Ok((first + 4usize * pkt[pos + 1usize].to_usize(), pos + 2usize))
+}
+
+fn packet_layout(pkt: [u8], offset: usize, delimited: bool, mut layout: Layout) -> Result<OpusPacketInfo, MediaError> {
     if pkt.len() == 0usize {
         return Err(media_err(.Empty, offset, 1010u32))
     }
@@ -186,27 +195,39 @@ fn packet_layout(pkt: [u8], offset: usize, mut layout: Layout) -> Result<OpusPac
         }
     }
     if dur * fc.to_u32() > 120000u32 { return Err(media_err(.InvalidData, offset, 1017u32)) }
+    let mut total = 0usize
     if is_vbr {
-        let mut total = 0usize
         for i in 0usize..(fc - 1usize) {
-            if p >= end { return Err(media_err(.Truncated, offset, 1018u32)) }
-            let mut length = pkt[p].to_usize()
-            p += 1usize
-            if length >= 252usize {
-                if p >= end { return Err(media_err(.Truncated, offset, 1018u32)) }
-                length += 4usize * pkt[p].to_usize()
-                p += 1usize
-            }
+            let (length, next) = frame_size(pkt, p, end, offset)?
+            p = next
             total += length
             layout.sizes[i] = length
         }
+    }
+    // RFC 6716 Appendix B. All but the final stream in a multistream
+    // packet supply the last frame length explicitly, after any VBR sizes.
+    let mut last = 0usize
+    if delimited {
+        let (length, next) = frame_size(pkt, p, end, offset)?
+        p = next
+        last = length
+    } else if is_vbr {
         if total > end - p { return Err(media_err(.Truncated, offset, 1018u32)) }
-        layout.sizes[fc - 1usize] = end - p - total
+        last = end - p - total
     } else {
         if (end - p) % fc != 0usize { return Err(media_err(.InvalidData, offset, 1019u32)) }
-        for i in 0usize..fc { layout.sizes[i] = (end - p) / fc }
+        last = (end - p) / fc
     }
-    if layout.sizes[fc - 1usize] > 1275usize { return Err(media_err(.InvalidData, offset, 1019u32)) }
+    if last > 1275usize { return Err(media_err(.InvalidData, offset, 1019u32)) }
+    if is_vbr {
+        layout.sizes[fc - 1usize] = last
+        total += last
+    } else {
+        for i in 0usize..fc { layout.sizes[i] = last }
+        total = fc * last
+    }
+    if total > end - p { return Err(media_err(.Truncated, offset, 1018u32)) }
+    layout.used = p + total + (pkt.len() - end)
     layout.start = p
     Ok(OpusPacketInfo {
         config: config.to_u8(),
@@ -238,6 +259,12 @@ struct Decoder {
 }
 
 impl Decoder {
+    fn observe(mut self, info: OpusPacketInfo) {
+        let rate = if info.config >= 12u8 { 48usize } else { info.bandwidth_khz.to_usize() * 2usize }
+        if self.khz == 0usize { self.khz = rate }
+        else if self.khz != rate { self.khz = 48usize }
+    }
+
     fn new() -> Decoder {
         Decoder { silk: SilkDecoder.new(), celt: CeltDecoder.new(), up: Wideband.new(), previous: 0u8, primed: false, khz: 0usize, samples: Vec.new() }
     }
@@ -322,9 +349,109 @@ impl Decoder {
     }
 }
 
+// RFC 7845 §5.1.1. Decoded stream channels use coupled pairs first,
+// followed by one channel per uncoupled stream. Keep one independent
+// decoder state per stream and at most one packet of intermediate PCM.
+struct Streams {
+    count: usize,
+    coupled: usize,
+    map: [u8; 255],
+    states: Vec<Decoder>,
+}
+
+impl Streams {
+    fn configure(mut self, packet: [u8], head: OpusHead, limits: MediaLimits,
+                 decode: bool, khz: usize, offset: usize) -> Result<(), MediaError> {
+        if head.channels.to_u32() > limits.max_channels {
+            return Err(media_err(.LimitExceeded, offset, 1050u32))
+        }
+        if head.mapping_family == 0u8 { return Ok(()) }
+        if head.mapping_family == 1u8 && head.channels > 8u8 {
+            return Err(media_err(.InvalidHeader, offset, 1051u32))
+        }
+        if decode && head.mapping_family != 1u8 && head.mapping_family != 255u8 {
+            return Err(media_err(.UnsupportedFeature, offset, 1040u32))
+        }
+        self.count = packet[19usize].to_usize()
+        self.coupled = packet[20usize].to_usize()
+        let decoded = self.count + self.coupled
+        if self.count == 0usize || self.coupled > self.count || decoded > 255usize {
+            return Err(media_err(.InvalidHeader, offset, 1052u32))
+        }
+        if decoded > limits.max_channels.to_usize() { return Err(media_err(.LimitExceeded, offset, 1053u32)) }
+        for i in 0usize..head.channels.to_usize() {
+            let index = packet[21usize + i]
+            if index != 255u8 && index.to_usize() >= decoded { return Err(media_err(.InvalidHeader, offset, 1054u32)) }
+            self.map[i] = index
+        }
+        if decode {
+            self.states = Vec.with_capacity(self.count)
+            for i in 0usize..self.count {
+                let mut state = Decoder.new()
+                state.khz = khz
+                self.states.push(take state)
+            }
+        }
+        Ok(())
+    }
+
+    fn mix(self, channels: usize, frames: usize, mut pcm: Vec<f32>) {
+        for t in 0usize..frames {
+            for c in 0usize..channels {
+                let index = self.map[c].to_usize()
+                if index == 255usize { pcm.push(0.0f32) }
+                else if index < 2usize * self.coupled {
+                    pcm.push(self.states[index / 2usize].samples[t * 2usize + index % 2usize])
+                } else { pcm.push(self.states[index - self.coupled].samples[t]) }
+            }
+        }
+    }
+
+    fn packet(mut self, bytes: [u8], head: OpusHead, limits: MediaLimits, offset: usize,
+              decode: bool, mut output: Decoder) -> Result<(), MediaError> {
+        let channels = head.channels.to_usize()
+        let mut cursor = 0usize
+        let mut duration = 0usize
+        let mut frames = 0usize
+        for stream in 0usize..self.count {
+            let mut layout = Layout { start: 0usize, sizes: [0usize; 48], used: 0usize }
+            let packet = bytes[cursor..bytes.len()]
+            let info = packet_layout(packet, offset, stream + 1usize < self.count, mut layout)?
+            let micros = info.frame_duration_us.to_usize() * info.frame_count
+            if stream == 0usize {
+                duration = micros
+                if decode {
+                    frames = micros * output.khz / 1000usize
+                    let total = checked_add_usize(output.samples.len() / channels, frames, offset)?
+                    validate_audio_samples(output.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, offset)?
+                    validate_audio_samples(output.khz.to_u32() * 1000u32, (self.count + self.coupled).to_u32(),
+                                           frames.to_u64(), limits, offset)?
+                }
+            } else if micros != duration { return Err(media_err(.InvalidData, offset, 1055u32)) }
+            if decode {
+                let width = if stream < self.coupled { 2usize } else { 1usize }
+                self.states[stream].samples.clear()
+                let mut start = layout.start
+                for i in 0usize..info.frame_count {
+                    let end = start + layout.sizes[i]
+                    self.states[stream].decode(packet[start..end], info, width)?
+                    start = end
+                }
+                if self.states[stream].samples.len() != frames * width {
+                    return Err(media_err(.InvalidData, offset, 1056u32))
+                }
+            } else { output.observe(info) }
+            cursor += layout.used
+        }
+        if cursor != bytes.len() { return Err(media_err(.InvalidData, offset, 1057u32)) }
+        if decode { self.mix(channels, frames, mut output.samples) }
+        Ok(())
+    }
+}
+
 fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: Decoder) -> Result<(), MediaError> {
-    let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
-    let info = packet_layout(packet, offset, mut layout)?
+    let mut layout = Layout { used: 0usize, start: 0usize, sizes: [0usize; 48] }
+    let info = packet_layout(packet, offset, false, mut layout)?
     if head.mapping_family != 0u8 {
         return Err(media_err(.UnsupportedFeature, offset, 1040u32))
     }
@@ -369,6 +496,7 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
     let mut last_granule = 0u64
     let mut total_pages = 0usize
     let mut pending_pkt: Vec<u8> = Vec.new()
+    let mut streams = Streams { count: 0usize, coupled: 0usize, map: [0u8; 255], states: Vec.new() }
     while pos < data.len() {
         total_pages += 1usize
         if total_pages > limits.max_frames {
@@ -468,19 +596,20 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
                 }
                 if !saw_head {
                     head = parse_opus_head(pending_pkt.as_slice(), bp)?
+                    streams.configure(pending_pkt.as_slice(), head, limits, decode, decoder.khz, bp)?
                     saw_head = true
                 } else if !saw_tags {
                     if !match_bytes8(pending_pkt.as_slice(), 0usize, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8) {
                         return Err(media_err(.InvalidHeader, bp, 1031u32))
                     }
                     saw_tags = true
+                } else if streams.count != 0usize {
+                    streams.packet(pending_pkt.as_slice(), head, limits, bp, decode, mut decoder)?
                 } else if decode {
                     decode_packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
                 } else {
                     let info = parse_opus_packet(pending_pkt.as_slice(), bp)?
-                    let rate = if info.config >= 12u8 { 48usize } else { info.bandwidth_khz.to_usize() * 2usize }
-                    if decoder.khz == 0usize { decoder.khz = rate }
-                    else if decoder.khz != rate { decoder.khz = 48usize }
+                    decoder.observe(info)
                 }
                 pending_pkt = Vec.new()
             }
