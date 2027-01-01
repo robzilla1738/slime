@@ -169,6 +169,22 @@ fn side_bytes(version: u8, channels: u32) -> usize {
     } else if channels == 1u32 { 9usize } else { 17usize }
 }
 
+// LAME places the marker at a fixed distance from the frame header,
+// even in CRC-protected files. Other writers place it after the CRC.
+fn xing_offset(data: [u8], pos: usize, end: usize, header: Mp3FrameHeader) -> Option<usize> {
+    let skip = 4usize + side_bytes(header.version, header.channels)
+    if end.saturating_sub(pos) < skip + 8usize { return None }
+    for i in 0usize..2usize {
+        if i == 1usize && (!header.has_crc || end - pos < skip + 10usize) { break }
+        let marker = pos + skip + i * 2usize
+        if match_fourcc(data, marker, 88u8, 105u8, 110u8, 103u8) ||
+           match_fourcc(data, marker, 73u8, 110u8, 102u8, 111u8) {
+            return Some(marker)
+        }
+    }
+    None
+}
+
 /// Validates ID3 tags, MPEG audio frames, side-info headers, and Xing/Info VBR headers.
 pub fn probe_mp3(data: [u8], limits: MediaLimits) -> Result<Mp3Info, MediaError> {
     if data.len() == 0usize {
@@ -223,15 +239,11 @@ pub fn probe_mp3(data: [u8], limits: MediaLimits) -> Result<Mp3Info, MediaError>
         }
         if frames == 0usize {
             first = hdr
-            let side_len = side_bytes(hdr.version, hdr.channels)
-            let xoff = pos + 4usize + (if hdr.has_crc { 2usize } else { 0usize }) + side_len
-            if next_pos.saturating_sub(xoff) >= 12usize &&
-                (match_fourcc(data, xoff, 88u8, 105u8, 110u8, 103u8) ||
-                 match_fourcc(data, xoff, 73u8, 110u8, 102u8, 111u8))
-            {
+            if let Some(xoff) = xing_offset(data, pos, next_pos, hdr) {
                 has_xing = true
                 let flags = read_u32_be(data, xoff + 4usize)?
                 if (flags & 1u32) != 0u32 {
+                    if next_pos - xoff < 12usize { return Err(media_err(.Truncated, xoff, 1148u32)) }
                     xing_frames = read_u32_be(data, xoff + 8usize)?
                 }
             }
@@ -1177,6 +1189,71 @@ fn synth_granule(mut qmf_state: Vec<f32>, mut grbuf: Vec<f32>, nch: usize, mut p
 /// Other MPEG audio layers return explicit `UnsupportedFeature`.
 pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
     let info = probe_mp3(data, limits)?
+    decode_frames(data, limits, info)
+}
+
+// Return leading and trailing PCM frame counts. Decode delay moves
+// samples from the end to the front and leaves the total trim unchanged.
+fn gapless_bounds(data: [u8], info: Mp3Info) -> Result<(usize, usize), MediaError> {
+    if !info.has_xing { return Ok((0usize, 0usize)) }
+    let start = info.audio_offset
+    let first = parse_mp3_frame_header(data, start)?
+    let end = checked_add_usize(start, first.frame_bytes, start)?
+    let Some(xing) = xing_offset(data, start, end, first) else {
+        return Err(media_err(.InvalidHeader, start, 1149u32))
+    }
+    let flags = read_u32_be(data, xing + 4usize)?
+    if flags > 15u32 { return Err(media_err(.UnsupportedFeature, xing, 1150u32)) }
+    let mut fields = 8usize
+    if flags & 1u32 != 0u32 {
+        if info.xing_frames.to_usize() != info.frame_count - 1usize {
+            return Err(media_err(.InvalidHeader, xing, 1151u32))
+        }
+        fields += 4usize
+    }
+    if flags & 2u32 != 0u32 { fields += 4usize }
+    if flags & 4u32 != 0u32 { fields += 100usize }
+    if flags & 8u32 != 0u32 { fields += 4usize }
+    if fields > end - xing { return Err(media_err(.Truncated, xing, 1152u32)) }
+    let tag = xing + fields
+    if end - tag < 4usize ||
+       !(match_fourcc(data, tag, 76u8, 65u8, 77u8, 69u8) ||
+         match_fourcc(data, tag, 76u8, 97u8, 118u8, 99u8) ||
+         match_fourcc(data, tag, 76u8, 97u8, 118u8, 102u8)) {
+        return Ok((0usize, 0usize))
+    }
+    if end - tag < 24usize { return Err(media_err(.Truncated, tag, 1153u32)) }
+    let high = data[tag + 21usize].to_usize()
+    let mid = data[tag + 22usize].to_usize()
+    let low = data[tag + 23usize].to_usize()
+    let delay = high * 16usize + mid / 16usize
+    let padding = (mid % 16usize) * 256usize + low
+    if delay == 0usize && padding == 0usize { return Ok((0usize, 0usize)) }
+    let synthesis_delay = 529usize
+    if padding < synthesis_delay { return Err(media_err(.InvalidData, tag + 22usize, 1154u32)) }
+    Ok((delay + synthesis_delay, padding - synthesis_delay))
+}
+
+/// Return the audio interval described by an optional LAME-compatible
+/// extension. With no gapless metadata, keep the full decoded granules.
+pub fn decode_mp3_gapless(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let info = probe_mp3(data, limits)?
+    let (leading, trailing) = gapless_bounds(data, info)?
+    let mut pcm = decode_frames(data, limits, info)?
+    if (leading + trailing).to_u64() > pcm.frames {
+        return Err(media_err(.InvalidData, info.audio_offset, 1155u32))
+    }
+    pcm.frames -= (leading + trailing).to_u64()
+    let skip = leading * pcm.channels.to_usize()
+    let keep = pcm.frames.to_usize() * pcm.channels.to_usize()
+    if skip > 0usize {
+        for i in 0usize..keep { pcm.samples[i] = pcm.samples[i + skip] }
+    }
+    while pcm.samples.len() > keep { let _ = pcm.samples.pop() }
+    Ok(pcm)
+}
+
+fn decode_frames(data: [u8], limits: MediaLimits, info: Mp3Info) -> Result<AudioPcm, MediaError> {
     if info.layer != 3u8 {
         return Err(media_err(.UnsupportedFeature, info.audio_offset, 1140u32))
     }
