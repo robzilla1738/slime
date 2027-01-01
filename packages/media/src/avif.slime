@@ -984,8 +984,12 @@ fn parse_avif(data: [u8], limits: MediaLimits) -> Result<Metadata, MediaError> {
                   premultiplied: premultiplied, unsupported: unsupported })
 }
 
-fn rounded(v: f64) -> u8 {
-    if v <= 0.0f64 { 0u8 } else if v >= 255.0f64 { 255u8 } else { (v + 0.5f64).to_i32().to_u8() }
+// Round the normalized colour once, including exact half-way values.
+// Denominators are at most 1023^2 * 10000^2 for a 10-bit channel.
+fn channel(value: i64, range: i64) -> u8 {
+    if value <= 0i64 { return 0u8 }
+    if value >= range { return 255u8 }
+    ((value * 255i64 + range / 2i64) / range).to_u8()
 }
 
 /// Decode an 8-bit or 10-bit AV1 primary item and return straight alpha in display orientation.
@@ -1016,40 +1020,47 @@ fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits) -> Res
     let stride = (frame.width + frame.sub - 1usize) / frame.sub
     let plane = stride * ((frame.height + frame.sub - 1usize) / frame.sub)
     let size = frame.width * frame.height
-    let mut kr = 0.299f64
-    let mut kb = 0.114f64
-    if frame.matrix == 1usize { kr = 0.2126f64; kb = 0.0722f64 }
-    else if frame.matrix == 9usize { kr = 0.2627f64; kb = 0.0593f64 }
+    let mut kr = 2990i64
+    let mut kb = 1140i64
+    if frame.matrix == 1usize { kr = 2126i64; kb = 722i64 }
+    else if frame.matrix == 9usize { kr = 2627i64; kb = 593i64 }
     else if !frame.mono && frame.matrix != 0usize && frame.matrix != 2usize && frame.matrix != 5usize && frame.matrix != 6usize {
         return Err(media_err(.UnsupportedFeature, offset, 752u32))
     }
-    // Limited range scales its black and white points by four at ten
-    // bits. Full range spans all 1024 values. Round only after conversion.
+    // Express each matrix coefficient in ten-thousandths. Green uses
+    // the same exact luma as red and blue, without floating cancellation.
+    let kg = 10000i64 - kr - kb
     let extra = meta.colour_grid.extra
-    let unit = (1i32 << extra).to_f64()
-    let full = 255.0f64 / (256.0f64 * unit - 1.0f64)
-    let center = 128.0f64 * unit
-    let scale = if frame.full { full } else { 255.0f64 / (224.0f64 * unit) }
+    let unit = 1i64 << extra
+    let full = 256i64 * unit - 1i64
+    let center = 128i64 * unit
+    let black = if frame.full { 0i64 } else { 16i64 * unit }
+    let yrange = if frame.full { full } else { 219i64 * unit }
+    let crange = if frame.full { full } else { 224i64 * unit }
+    let range = yrange * crange * 10000i64
     let alpha_extra = meta.alpha_grid.extra
     let alpha_max = (256u32 << alpha_extra) - 1u32
     for dest in 0usize..(n / 4usize) {
         let i = meta.layout.source(dest, info.width.to_usize(), info.height.to_usize())
-        let luma = read_sample(frame.pixels.as_slice(), i, extra).to_f64()
-        let y = if frame.full { luma * full } else { (luma - 16.0f64 * unit) * 255.0f64 / (219.0f64 * unit) }
+        let luma = read_sample(frame.pixels.as_slice(), i, extra).to_i64()
+        let y = luma - black
         if frame.mono {
-            let gray = rounded(y)
+            let gray = channel(y, yrange)
             pixels.push(gray); pixels.push(gray); pixels.push(gray)
         } else {
             let index = size + (i / frame.width / frame.sub) * stride + i % frame.width / frame.sub
-            let u = read_sample(frame.pixels.as_slice(), index, extra).to_f64()
-            let v = read_sample(frame.pixels.as_slice(), index + plane, extra).to_f64()
+            let u = read_sample(frame.pixels.as_slice(), index, extra).to_i64()
+            let v = read_sample(frame.pixels.as_slice(), index + plane, extra).to_i64()
             if frame.matrix == 0usize {
-                pixels.push(rounded(v * full)); pixels.push(rounded(luma * full)); pixels.push(rounded(u * full))
+                pixels.push(channel(v, full)); pixels.push(channel(luma, full)); pixels.push(channel(u, full))
             } else {
-                let red = y + 2.0f64 * (1.0f64 - kr) * (v - center) * scale
-                let blue = y + 2.0f64 * (1.0f64 - kb) * (u - center) * scale
-                let green = (y - kr * red - kb * blue) / (1.0f64 - kr - kb)
-                pixels.push(rounded(red)); pixels.push(rounded(green)); pixels.push(rounded(blue))
+                let base = y * crange * 10000i64
+                let red = 2i64 * (10000i64 - kr) * (v - center) * yrange
+                let blue = 2i64 * (10000i64 - kb) * (u - center) * yrange
+                let green = base * kg - kr * red - kb * blue
+                pixels.push(channel(base + red, range))
+                pixels.push(channel(green, range * kg))
+                pixels.push(channel(base + blue, range))
             }
         }
         let alpha = if info.has_alpha_item {
