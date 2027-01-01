@@ -70,6 +70,27 @@ pub fn answer() -> i32 {
 }
 """)
 
+    def test_explicit_variant_beats_glob_in_macro(self):
+        self.check_rust_and_slime("""
+use crate::left::Kind as Left;
+pub fn answer() -> i32 {
+    use crate::left::Kind::Begin;
+    use crate::right::Kind::*;
+    if matches!(Left::Begin, Begin) { 42 } else { 0 }
+}
+""")
+
+    def test_restores_binding_after_match_arm_and_nested_import(self):
+        self.check_rust_and_slime("""
+pub fn answer() -> i32 {
+    use crate::left::value;
+    let __block_value_0 = 2;
+    let a = match 7 { value => value };
+    let b = { use crate::right::value; value() };
+    a + b + value() + __block_value_0
+}
+""")
+
     def test_import_lifetime_and_local_shadow(self):
         self.check_rust_and_slime("""
 fn value() -> i32 { 9 }
