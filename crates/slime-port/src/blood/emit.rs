@@ -6,6 +6,7 @@ mod branches;
 mod attempts;
 mod display;
 mod receiver;
+mod borrowed;
 mod forwarding;
 mod checked;
 mod json;
@@ -53,6 +54,7 @@ struct BloodCtx<'a> {
     display_types: BTreeSet<String>,
     forwarding: BTreeMap<String, FnDecl>,
     nested: BTreeSet<String>,
+    borrowed_methods: borrowed::Methods,
     projections: BTreeMap<String,receiver::Projection>,
     derived_show: BTreeMap<String,display::Fields>,
     read_params: BTreeSet<String>,
@@ -136,6 +138,7 @@ pub(super) fn emit_linked(
             _ => None,
         }).collect(),
         projections: receiver::discover(items()),
+        borrowed_methods: borrowed::Methods::default(),
         forwarding: forwarding::discover(items()),
         derived_show: BTreeMap::new(),
         mutable_methods: items().filter_map(|item| {
@@ -365,6 +368,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
 
 impl BloodCtx<'_> {
     fn index_item(&mut self, item: &Item, alias: Option<&str>) {
+        self.index_borrowed_method(item);
         match item {
             Item::Const(c) => {
                 let id = safe_ident(alias.unwrap_or(&c.name));
@@ -1037,6 +1041,7 @@ impl BloodCtx<'_> {
             let prev_reads=std::mem::take(&mut self.read_params);
             let prev_mut = std::mem::replace(&mut self.mut_locals, pre_mut);
             let prev_ret = self.cur_ret_ty.replace(ok_ty);
+            self.borrowed_methods.set_bounds(&f.generics);
             let prev_aliases = std::mem::take(&mut self.view_aliases);
             if let Some(name) = receiver { self.view_aliases.insert(name, View::Alias("self".into())); }
             for p in &f.params {
@@ -1065,6 +1070,7 @@ impl BloodCtx<'_> {
             self.mut_locals = prev_mut;
             self.cur_ret_ty = prev_ret;
             self.view_aliases = prev_aliases;
+            self.borrowed_methods.set_bounds(&[]);
         }
 
         self.em.indent -= 1;
@@ -1818,8 +1824,12 @@ impl BloodCtx<'_> {
 
     fn infer_expr_type(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::StructLit { path, fields, .. } => {
+            Expr::StructLit { path, fields, type_args, .. } => {
                 let name = self.record_constructor(path, fields, None)?;
+                if !type_args.is_empty() {
+                    let args = type_args.iter().map(|t| self.fmt_type(t)).collect::<Vec<_>>().join(", ");
+                    return Some(format!("{name}<{args}>"));
+                }
                 if let Some((owner, variant)) = name.rsplit_once('.') {
                     if self.variants.get(variant).is_some_and(|names| names.contains(owner)) {
                         return Some(owner.to_owned());
@@ -1924,6 +1934,7 @@ impl BloodCtx<'_> {
                     Some("std.json.decode") => return Some(format!("Result<{}, _BloodJsonBad>",self.fmt_type(type_args.first()?))),
                     _ => {}
                 }
+                if let Some(ty) = self.borrowed_scalar(callee) { return Some(ty); }
                 if let Some(ty) = self.buffer_type(callee, type_args, args, None) { return Some(ty); }
                 if let Some(ty) = self.builtin_type(callee) { return Some(ty); }
                 if let Expr::Field(base, meth, _) = callee.as_ref() {
@@ -2499,8 +2510,13 @@ impl BloodCtx<'_> {
                 type_args,
                 args,
                 line,
-            } => self.buffer_call(callee, type_args, args, expected_ty)
-                .unwrap_or_else(|| self.render_call(callee, type_args, args, *line)),
+            } => {
+                let value = self.buffer_call(callee, type_args, args, expected_ty)
+                    .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
+                if self.borrowed_scalar(callee).is_some() && !expected_ty.is_some_and(|ty|ty.starts_with("view ")) {
+                    format!("{value}.copied()")
+                } else { value }
+            }
             Expr::Unary(op, inner, line) => match *op {
                 "try" => {
                     if let Expr::Block(body,_)=inner.as_ref() {
