@@ -292,6 +292,9 @@ fn payload_view(prog: ResolvedProgram, ast: Ast, checked: CheckResult, off: usiz
             let op = ast.exprs[eu].text.clone()
             if op == "unwrap" || op == "expect" { return projects(ctx, off, base) }
             if op != "get" && op != "first" && op != "last" && op != "get_mut" { return false }
+            // Table reads produce independent snapshots. Map and vector
+            // lookups retain a view into the original collection.
+            if checked.expr_types[off + base.to_usize()].starts_with("table<") { return false }
             if checked.module_calls[off + eu] || receiver_call(checked, off + eu).is_some() { return false }
             let ty = checked.expr_types[off + eu].clone()
             ty.starts_with("Option<") && !is_copy_type_name(prog, ctx, generic_inner(ty.as_str()))

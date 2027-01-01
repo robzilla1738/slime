@@ -4,8 +4,8 @@
 //! value types (`Vec<T>`, `[T]`, `Option<T>`, `Result<T, E>`, tuples, arrays),
 //! tagged enums, methods, `mut` pass-by-pointer, and `Fs`/`Process`/`Console`.
 
-use crate.instantiate.{concrete_type, const_argument, specialize_type}
-use crate.table_layout.{stat_width}
+use crate.instantiate.{concrete_type, const_argument}
+use crate.table_layout.{concrete_field, nominal_fields, stat_width}
 use crate.reflection.{split_array_ty, DefaultNode, DefaultKind, descriptor_default, Descriptor, dispatch, expand_schema, projection, property, metadata_condition}
 use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
@@ -512,13 +512,6 @@ fn find_fn_sig(cg: Cg, name: str, owner: str) -> Option<usize> {
         i += 1usize
     }
     None
-}
-
-fn concrete_field(ast: Ast, item: usize, field: usize, record: str) -> String {
-    let ty = ty_to_str(ast, ast.fields[field].ty)
-    if ast.items[item].ty_params_len == 0u32 { return ty }
-    let args = split_top_comma(generic_inner(record))
-    specialize_type(ast, item, args.as_slice(), ty.as_str())
 }
 
 fn find_struct_field_ty(prog: ResolvedProgram, st_name: str, field: str) -> String {
@@ -2640,6 +2633,7 @@ fn order_walkers(prog: ResolvedProgram, mut cg: Cg, mut out: String) {
             bodies.push_str("  if (mode == SL_DUP) *a = slime_order_clone(a);\n")
             bodies.push_str("  else if (mode == SL_FREE) slime_order_drop((void *[]){ a });\n")
         } else if ty.starts_with("table<") {
+            bodies.push_str("  if (mode == SL_DUP) slime_trap(\"table identity cannot be cloned\");\n")
             bodies.push_str("  if (mode == SL_FREE) slime_table_drop((void *[]){ a });\n")
         } else if structured_equality(prog, ty.as_str()) {
             if ty.starts_with("Vec<") {
@@ -3345,7 +3339,7 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                 o.push_u64_dec(tag.to_u64())
                 return o
             }
-            let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
+            let base = read_operand(prog, ast, mut cg, ea, bt.as_str())
             let mut o = String.from("(")
             o.push_str(base.as_str())
             o.push_str(").")
@@ -4594,7 +4588,7 @@ fn emit_table_callback(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, p
         line.push_str(table_dense_loop(ptr, i.as_str(), "0").as_str())
         line.push_str("    if ("); line.push_str(call.as_str()); line.push_str(") slime_table_relocate(")
         line.push_str(ptr); line.push_str(", "); line.push_str(j.as_str()); line.push_str("++, ")
-        line.push_str(i.as_str()); line.push_str(");\n    else slime_table_release_slot(")
+        line.push_str(i.as_str()); line.push_str(");\n    else slime_table_discard(")
         line.push_str(ptr); line.push_str(", "); line.push_str(i.as_str()); line.push_str(");\n  }\n  ")
         line.push_str(ptr); line.push_str("->len = "); line.push_str(j.as_str()); line.push_str(";\n")
     }
@@ -4804,6 +4798,10 @@ fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, sourc
         init.push_str(c_ty(row).as_str()); init.push_str("), ")
         if name == "with_capacity" { init.push_str(table_arg(prog, ast, mut cg, eu, 0usize).as_str()) }
         else { init.push_str("8") }
+        init.push_str(", ")
+        if requires_drop(cg.owners.as_slice(), row) {
+            init.push_str(walker(mut cg.walks, row).as_str())
+        } else { init.push_str("NULL") }
         init.push_str(")")
         return init
     }
@@ -5802,30 +5800,7 @@ fn def_dep_tys(prog: ResolvedProgram, kind: u32, mi: usize, iid: usize, key: str
     if kind == 5u32 {
         return split_top_comma(unwrap_gen(key, "Result<").as_str())
     }
-    if kind == 0u32 {
-        let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
-        let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
-        let mut fi = 0usize
-        while fi < fl {
-            out.push(concrete_field(prog.mods[mi].ast, iid, fs + fi, key))
-            fi += 1usize
-        }
-        return out
-    }
-    let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
-    let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
-    let mut vi = 0usize
-    while vi < vl {
-        let f0 = prog.mods[mi].ast.variants[vs + vi].fields_start.to_usize()
-        let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
-        let mut fi = 0usize
-        while fi < fl {
-            out.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, key))
-            fi += 1usize
-        }
-        vi += 1usize
-    }
-    out
+    nominal_fields(prog, mi, iid, key)
 }
 
 fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: usize, iid: usize, key: str) {
