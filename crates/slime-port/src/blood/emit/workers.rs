@@ -121,14 +121,26 @@ par for {id}_i in 0usize..{id}_n {{
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
         let path = super::intrinsics::path(callee)?;
-        if path.starts_with("std.tasks.par_") {
-            self.require_pool(callee.line());
+        if !path.starts_with("std.tasks.par_") {
+            return None;
         }
-        match path.as_str() {
-            "std.tasks.par_for_chunks_mut" => return self.chunk_loop(types, args),
-            "std.tasks.par_map" => {}
-            _ => return None,
+        self.require_pool(callee.line());
+        let rendered = match path.as_str() {
+            "std.tasks.par_for_chunks_mut" => self.chunk_loop(types, args),
+            "std.tasks.par_map" => self.ordered_map(types, args),
+            _ => None,
+        };
+        if rendered.is_none() {
+            self.em.diag(
+                "M_BLOOD_WORKER",
+                callee.line(),
+                "worker callback needs a checked disjoint or ordered-map translation",
+            );
         }
+        rendered
+    }
+
+    fn ordered_map(&mut self, types: &[TypeExpr], args: &[(bool, bool, Expr)]) -> Option<String> {
         let [item, result] = types else { return None };
         let [(_, _, source), (
             _,
@@ -143,6 +155,9 @@ par for {id}_i in 0usize..{id}_n {{
         let [Pattern::Ident(param)] = params.as_slice() else {
             return None;
         };
+        if !matches!(body.as_slice(), [Stmt::Expr(_)]) {
+            return None;
+        }
         let item = self.fmt_type(item);
         let output = self.owned_type(result);
         let mut id = format!("_blood_map_{line}");
