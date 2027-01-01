@@ -46,6 +46,16 @@ class Tables(unittest.TestCase):
             println(b.get(other).unwrap().n)
         """, "8\n9\n3\n")
 
+    def test_capacity_word(self):
+        self.compare("""
+            let cap = 2u32
+            let mut t = table.<Row>.with_capacity(cap)
+            assert t.try_insert(Row { n: 4 }).is_ok()
+            assert t.try_insert(Row { n: 8 }).is_ok()
+            assert t.try_insert(Row { n: 12 }).is_err()
+            println(t.len())
+        """, "2\n")
+
     def test_capacity(self):
         self.compare("""
             let mut t = table.<Row>.with_capacity(1usize)
