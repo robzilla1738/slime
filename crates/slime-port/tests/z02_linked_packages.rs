@@ -1854,3 +1854,38 @@ test "sixteen lanes and narrowing" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 2);
 }
+
+#[test]
+fn blood_predicate_bindings_and_loop_results_keep_scope_and_order() {
+    let source = r#"namespace predicates
+pub enum Side { Left, Right, Both }
+pub fn ready(word: [u8], side: Side) -> bool {
+    if side is .Left | .Both {
+        for i in 0..word.len() {
+            if word[i] == 122u8 { break false }
+        } else { true }
+    } else { false }
+}
+pub fn accepts(words: [str]) -> bool {
+    words.len() == 2 && ready(words[0], .Left) && !ready(words[1], .Both)
+}
+test "predicate scope and early break" {
+    let code: Option<u64> = .Some(21)
+    assert code is .Some { .. }
+    assert code is .Some(v) && v * 2 == 42
+    let prefix = "blue"
+    let words = ["$prefix", "${prefix}z"]
+    assert accepts(words)
+    assert !ready("blue", .Right)
+    assert ready("", .Both)
+}
+"#;
+    let dir = source_tree("predicates", &[
+        ("package.blood", "Package { name: \"predicates\", caps: [] }\n"),
+        ("predicates.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
