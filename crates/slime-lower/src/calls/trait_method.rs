@@ -34,20 +34,14 @@ impl MirLowerCtx<'_> {
         Some(self.lower_known_call_with_recv(bc, hfn, &actual, call, Some(&impl_args), span))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn lower_named_method_call(
-        &mut self,
-        bc: &mut BodyCtx,
+    fn resolve_named_overload(
+        &self,
         call_hir_id: HirId,
         did: DefId,
-        recv_args: &[Ty],
-        base: &HirExpr,
         method: &str,
         args: &[HirCallArg],
-        span: MirSpan,
-    ) -> Option<Operand> {
-        let resolved_mid = self
-            .check
+    ) -> Option<DefId> {
+        self.check
             .call_trait_ids
             .get(&call_hir_id)
             .and_then(|&tid| {
@@ -82,7 +76,30 @@ impl MirLowerCtx<'_> {
                 }
             })
             .or_else(|| self.resolve_method_def_id(did, method, call_hir_id))
-            .copied();
+            .copied()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_named_method_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        call_hir_id: HirId,
+        did: DefId,
+        recv_args: &[Ty],
+        base: &HirExpr,
+        method: &str,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Option<Operand> {
+        // Distinct specializations of one nominal receiver share its DefId.
+        // Select using the full instantiated type before considering method
+        // arguments (which may be identical or absent).
+        let concrete = Ty::Named(did, recv_args.to_vec());
+        let bound = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method);
+        let impl_args = bound.as_ref().map_or(recv_args, |(_, args)| args.as_slice());
+        let resolved_mid = bound.as_ref().map(|(id, _)| *id).or_else(|| {
+            self.resolve_named_overload(call_hir_id, did, method, args)
+        });
         if let Some(mid) = resolved_mid {
             if let Some(hfn) = self.hir.fns.get(&mid) {
                 if self.lookup_func(&mid).is_some()
@@ -101,7 +118,7 @@ impl MirLowerCtx<'_> {
                         hfn,
                         &actual,
                         call_hir_id,
-                        Some(recv_args),
+                        Some(impl_args),
                         span,
                     ));
                 }
@@ -109,7 +126,7 @@ impl MirLowerCtx<'_> {
             return None;
         }
         let &trait_id = self.check.call_trait_ids.get(&call_hir_id)?;
-        let conc_ty = Ty::Named(did, recv_args.to_vec());
+        let conc_ty = concrete;
         let blanket_fn = self.hir.impls.iter().find_map(|imp| {
             if imp.trait_id != Some(trait_id) {
                 return None;
