@@ -4,7 +4,7 @@
 //! to the audited scoped helpers in [`crate::trampoline`].
 
 use crate::iter::buffer::{
-    fetch_table_with_cols, insert_buffer_tree, rt_buffer_view, rt_secret_mark_buf,
+    fetch_columns_with_tables, fetch_table_with_cols, insert_buffer_tree, rt_buffer_view, rt_secret_mark_buf,
 };
 #[path = "collection_trace.rs"]
 pub(crate) mod collection_trace;
@@ -43,27 +43,54 @@ pub(crate) struct PendingRowBorrow {
 /// Persistent table entry owned by [`JitHostState`].
 pub(crate) struct HostTable {
     pub(crate) instance: TableInstance,
+    /// Only columns -> table allocates slot metadata independently of row storage.
+    pub(crate) separate_slots: bool,
     pub(crate) elem_ty: Type,
     pub(crate) charged_bytes: u64,
 }
 
-impl HostTable {
+impl RowHandles for HostTable {
+    fn row_type(&self) -> &Type { &self.elem_ty }
+    fn row_count(&self) -> u32 { self.instance.len() }
+    fn row(&self, dense: u32) -> Result<Value, TrapCode> { self.instance.get_at(dense) }
+    fn store_row(&mut self, dense: u32, val: Value) -> Result<(), TrapCode> {
+        self.instance.set_at(dense, val)
+    }
+}
+
+impl RowHandles for HostColumns {
+    fn row_type(&self) -> &Type { &self.elem_ty }
+    fn row_count(&self) -> u32 { self.instance.len }
+    fn row(&self, dense: u32) -> Result<Value, TrapCode> { self.instance.get_at(dense) }
+    fn store_row(&mut self, dense: u32, val: Value) -> Result<(), TrapCode> {
+        self.instance.set_at(dense, val)
+    }
+}
+
+/// Layout conversions move an unchanged set of dense rows. Both layouts
+/// use the same rules for finding and transferring their owning handles.
+pub(crate) trait RowHandles {
+    fn row_type(&self) -> &Type;
+    fn row_count(&self) -> u32;
+    fn row(&self, dense: u32) -> Result<Value, TrapCode>;
+    fn store_row(&mut self, dense: u32, val: Value) -> Result<(), TrapCode>;
+
     /// Enumerate live nested owners in dense row order, respecting enum
     /// discriminants. Reuse the same slot descriptors as contiguous buffers.
-    pub(crate) fn owned_handles(
+    fn owned_handles(
         &self,
         module: &Module,
         rows: impl IntoIterator<Item = u32>,
         out: &mut Vec<CollectionHandle>,
     ) -> Result<(), TrapCode> {
-        if self.instance.is_empty() || !type_contains_table(module, &self.elem_ty) {
+        if self.row_count() == 0 || !type_contains_table(module, self.row_type()) {
             return Ok(());
         }
         let mut slots = Vec::new();
-        collection_slots(module, &self.elem_ty, 0, &mut slots);
-        let mut data = vec![0; type_size_abi(module, &self.elem_ty).map_err(|_| TrapCode::Panic)? as usize];
+        collection_slots(module, self.row_type(), 0, &mut slots);
+        let mut data = vec![0; type_size_abi(module, self.row_type()).map_err(|_| TrapCode::Panic)? as usize];
         for dense in rows {
-            encode_row(module, &self.elem_ty, &self.instance.get_at(dense)?, &mut data)?;
+            encode_row(module, self.row_type(), &self.row(dense)?, &mut data)?;
             for slot in &slots {
                 slot.collect(&data, out)?;
             }
@@ -71,23 +98,23 @@ impl HostTable {
         Ok(())
     }
 
-    pub(crate) fn remap_handles(
+    fn remap_handles(
         &mut self,
         module: &Module,
         remap: &HashMap<CollectionHandle, u64>,
     ) -> Result<(), TrapCode> {
-        if self.instance.is_empty() || !type_contains_table(module, &self.elem_ty) {
+        if self.row_count() == 0 || !type_contains_table(module, self.row_type()) {
             return Ok(());
         }
         let mut slots = Vec::new();
-        collection_slots(module, &self.elem_ty, 0, &mut slots);
-        let mut data = vec![0; type_size_abi(module, &self.elem_ty).map_err(|_| TrapCode::Panic)? as usize];
-        for dense in 0..self.instance.len() {
-            encode_row(module, &self.elem_ty, &self.instance.get_at(dense)?, &mut data)?;
+        collection_slots(module, self.row_type(), 0, &mut slots);
+        let mut data = vec![0; type_size_abi(module, self.row_type()).map_err(|_| TrapCode::Panic)? as usize];
+        for dense in 0..self.row_count() {
+            encode_row(module, self.row_type(), &self.row(dense)?, &mut data)?;
             for slot in &slots {
                 slot.rewrite(&mut data, remap)?;
             }
-            self.instance.set_at(dense, decode_row(module, &self.elem_ty, &data)?)?;
+            self.store_row(dense, decode_row(module, self.row_type(), &data)?)?;
         }
         Ok(())
     }
@@ -407,28 +434,15 @@ impl JitHostState {
         let mut built_buffers = HashMap::new();
         let mut built_tables = HashMap::new();
         let mut built_cols = HashMap::new();
-        for (nid, nt, nt_ty) in new_tables {
-            insert_buffer_tree(
-                &self.module,
-                nid,
-                nt,
-                nt_ty,
-                &mut next_tbl,
-                &mut next_col,
-                &mut built_buffers,
-                &mut built_tables,
-                &mut built_cols,
-                &mut self.shadow,
-            )?;
-        }
+        insert_buffer_tree(
+            &self.module, new_tables, new_cols, &mut next_tbl, &mut next_col,
+            &mut built_buffers, &mut built_tables, &mut built_cols, &mut self.shadow,
+        )?;
         self.next_table_handle = next_tbl;
         self.buffers.extend(built_buffers);
         self.tables.extend(built_tables);
         self.next_columns_handle = next_col;
         self.columns.extend(built_cols);
-        for (cid, nc, n_et) in new_cols {
-            self.columns.insert(cid, HostColumns::new(&self.module, nc, n_et));
-        }
         Ok(())
     }
 
@@ -447,26 +461,28 @@ impl JitHostState {
         // allocate neither stack.
         enum Parent {
             Buffer(Buffer),
-            Table(u32),
+            Rows(u32),
         }
-        let mut parents: Vec<(usize, u64, Parent)> = Vec::new();
+        let mut parents: Vec<(usize, CollectionHandle, Parent)> = Vec::new();
         let mut pending = Vec::new();
         let mut roots = roots.into_iter();
         let mut first_error = ok();
         loop {
             let capacity;
             let released = if parents.last().is_some_and(|p| p.0 == pending.len()) {
-                let (_, id, parent) = parents.pop().expect("parent ready");
+                let (_, handle, parent) = parents.pop().expect("parent ready");
                 capacity = match parent {
                     Parent::Buffer(buf) => {
                         self.memory_budget.release(buf.charged_bytes);
                         self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                         buf.capacity
                     }
-                    Parent::Table(cap) => cap,
+                    Parent::Rows(cap) => cap,
                 };
-                self.drop_pending_for(id, None);
-                CollectionHandle::Table(id)
+                if let CollectionHandle::Table(id) = handle {
+                    self.drop_pending_for(id, None);
+                }
+                handle
             } else if let Some(handle) = pending.pop().or_else(|| roots.next()) {
                 match handle {
                     CollectionHandle::Table(id) => {
@@ -483,7 +499,7 @@ impl JitHostState {
                             }
                             if pending.len() > start {
                                 pending[start..].reverse();
-                                parents.push((start, id, Parent::Buffer(buf)));
+                                parents.push((start, handle, Parent::Buffer(buf)));
                                 continue;
                             }
                             capacity = buf.capacity;
@@ -491,6 +507,7 @@ impl JitHostState {
                             self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                         } else if let Some(tbl) = self.tables.remove(&id) {
                             capacity = tbl.instance.capacity;
+                            if count && tbl.separate_slots { self.free_count += 1; }
                             self.memory_budget.release(tbl.charged_bytes);
                             let start = pending.len();
                             if let Err(code) = tbl.owned_handles(&self.module, 0..tbl.instance.len(), &mut pending) {
@@ -498,7 +515,7 @@ impl JitHostState {
                             }
                             if pending.len() > start {
                                 pending[start..].reverse();
-                                parents.push((start, id, Parent::Table(capacity)));
+                                parents.push((start, handle, Parent::Rows(capacity)));
                                 continue;
                             }
                         } else {
@@ -510,9 +527,18 @@ impl JitHostState {
                         let Some(mut cols) = self.columns.remove(&id) else { continue };
                         capacity = cols.instance.capacity;
                         self.memory_budget.release(cols.charged_bytes);
+                        let start = pending.len();
+                        let handles = cols.flush_dirty(&self.module).and_then(|()| {
+                            cols.owned_handles(&self.module, 0..cols.instance.len, &mut pending)
+                        });
                         let status = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
                         if first_error == 0 {
-                            first_error = status;
+                            first_error = handles.map_or_else(err_code, |()| status);
+                        }
+                        if pending.len() > start {
+                            pending[start..].reverse();
+                            parents.push((start, handle, Parent::Rows(capacity)));
+                            continue;
                         }
                     }
                 }
@@ -543,9 +569,9 @@ impl JitHostState {
         cols: &slime_vm::ColumnsInstance,
     ) -> Result<u64, TrapCode> {
         let id = self.next_columns_handle;
-        self.next_columns_handle += 1;
-        self.columns
-            .insert(id, HostColumns::new(&self.module, cols.clone(), elem_ty.clone()));
+        self.commit_nested_handles(
+            self.next_table_handle, Vec::new(), id + 1, vec![(id, cols.clone(), elem_ty.clone())],
+        )?;
         Ok(id)
     }
 
@@ -556,7 +582,7 @@ impl JitHostState {
 
     /// Clones a `ColumnsInstance` out by opaque handle (for marshalling return values).
     pub fn fetch_columns(&self, id: u64) -> Option<slime_vm::ColumnsInstance> {
-        self.columns.get(&id).map(|c| c.instance.clone())
+        fetch_columns_with_tables(&self.module, id, &self.buffers, &self.tables, &self.columns)
     }
 
     /// Marshals `val` into `dst`, registering any nested tables/columns only if encoding succeeds.
@@ -591,27 +617,9 @@ impl JitHostState {
                 Ok(id)
             },
         )?;
-        self.next_table_handle = next_tbl;
-        self.next_columns_handle = next_col;
-        for (id, tbl, elem_ty) in new_tables {
-            insert_buffer_tree(
-                module,
-                id,
-                tbl,
-                elem_ty,
-                &mut self.next_table_handle,
-                &mut self.next_columns_handle,
-                &mut self.buffers,
-                &mut self.tables,
-                &mut self.columns,
-                &mut self.shadow,
-            )?;
-            arg_table_ids.push(id);
-        }
-        for (id, cols, elem_ty) in new_cols {
-            self.columns
-                .insert(id, HostColumns::new(module, cols, elem_ty));
-        }
+        let ids = new_tables.iter().map(|entry| entry.0).collect::<Vec<_>>();
+        self.commit_nested_handles(next_tbl, new_tables, next_col, new_cols)?;
+        arg_table_ids.extend(ids);
         Ok(())
     }
 
@@ -660,7 +668,7 @@ impl JitHostState {
         let keys: Vec<u64> = self.columns.keys().copied().collect();
         for k in keys {
             if let Some(mut c) = self.columns.remove(&k) {
-                let f = c.flush_dirty(&self.module, &self.tables, &self.buffers, &self.columns);
+                let f = c.flush_dirty(&self.module);
                 self.columns.insert(k, c);
                 f?;
             }
@@ -1209,4 +1217,21 @@ extern "C" fn rt_shadow_mark_slot(
         0
     })
     .unwrap_or(JIT_VERIFY_TRAP_CODE)
+}
+
+/// Both try_push and try_insert consume the row even on a full collection.
+pub(crate) fn release_rejected_row(
+    host: &mut JitHostState, elem_ty: &Type, val_ptr: *const u8, val_len: u32,
+) -> u32 {
+    let mut slots = Vec::new();
+    crate::layout::collection_slots(&host.module, elem_ty, 0, &mut slots);
+    let mut discarded = Vec::new();
+    match crate::trampoline::with_bytes(val_ptr, val_len as usize, |bytes| {
+        slots.iter().try_for_each(|slot| slot.collect(bytes, &mut discarded))
+    }) {
+        Some(Ok(())) => {}
+        Some(Err(code)) => return err_code(code),
+        None => return err_code(TrapCode::Panic),
+    }
+    host.release_collections(discarded, true)
 }

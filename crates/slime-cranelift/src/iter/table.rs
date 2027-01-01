@@ -80,6 +80,7 @@ pub(crate) extern "C" fn rt_table_new(
             };
             inst.arena_id = id as u32;
             host.tables.insert(id, HostTable {
+                separate_slots: false,
                 instance: inst,
                 elem_ty,
                 charged_bytes: charged,
@@ -408,17 +409,7 @@ pub(crate) extern "C" fn rt_table_try_insert(
         if maybe_h.is_none() && crate::layout::type_contains_table(&host.module, &elem_ty) {
             // try_insert consumes its input even when no slot is available.
             // The error result carries a code, not the rejected owner.
-            let mut slots = Vec::new();
-            crate::layout::collection_slots(&host.module, &elem_ty, 0, &mut slots);
-            let mut discarded = Vec::new();
-            match with_bytes(val_ptr, val_len as usize, |bytes| {
-                slots.iter().try_for_each(|slot| slot.collect(bytes, &mut discarded))
-            }) {
-                Some(Ok(())) => {}
-                Some(Err(code)) => return err_code(code),
-                None => return err_code(TrapCode::Panic),
-            }
-            let status = host.release_collections(discarded, true);
+            let status = release_rejected_row(host, &elem_ty, val_ptr, val_len);
             if status != ok() { return status; }
         }
         let eid = slime_mir::EnumId(result_enum_id);

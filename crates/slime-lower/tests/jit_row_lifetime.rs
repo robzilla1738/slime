@@ -145,3 +145,22 @@ fn repeated_layout_change_releases_each_set_of_slot_metadata() {
         }"#,
     );
 }
+
+#[test]
+fn columns_drop_rejected_removed_and_cleared_children() {
+    exercise(
+        r#"
+        struct Tag { name: String, index: i32 }
+        pub fn run() -> i32 {
+            let mut cols = columns.<Tag>.with_capacity(2u32)
+            cols.push(Tag { name: String.from("first"), index: 0 })
+            cols.push(Tag { name: String.from("second"), index: 1 })
+            let full = cols.try_push(Tag { name: String.from("third"), index: 2 })
+            if full.is_ok() { return 4 }
+            cols.retain_mut(|mut r| { r.index == 1 })
+            if cols.len() != 1usize { return 5 }
+            cols.clear()
+            27
+        }"#,
+    );
+}

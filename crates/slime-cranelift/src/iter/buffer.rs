@@ -382,6 +382,32 @@ impl Buffer {
     }
 }
 
+/// Cross the host boundary one row at a time. Children stay registered while
+/// projecting rows, and only become full VM values when exported.
+fn export_rows(
+    module: &Module,
+    source: &impl RowHandles,
+    buffers: &HashMap<u64, Buffer>,
+    tables: &HashMap<u64, HostTable>,
+    columns: &HashMap<u64, HostColumns>,
+    mut write: impl FnMut(u32, slime_vm::Value) -> Result<(), TrapCode>,
+) -> Option<()> {
+    let ty = source.row_type();
+    if type_contains_table(module, ty) {
+        let mut row = vec![0; type_size_abi(module, ty).ok()? as usize];
+        for i in 0..source.row_count() {
+            encode_row(module, ty, &source.row(i).ok()?, &mut row).ok()?;
+            let value = unmarshal_value_with_cols(
+                module, ty, &row,
+                &|nested| fetch_table_with_cols(module, nested, buffers, tables, columns),
+                &|nested| fetch_columns_with_tables(module, nested, buffers, tables, columns),
+            ).ok()?;
+            write(i, value).ok()?;
+        }
+    }
+    Some(())
+}
+
 pub(crate) fn fetch_table_with_cols(
     module: &Module,
     id: u64,
@@ -394,33 +420,34 @@ pub(crate) fn fetch_table_with_cols(
             .to_host_with_cols(
                 module,
                 &|nid| fetch_table_with_cols(module, nid, buffers, tables, columns),
-                &|cid| columns.get(&cid).map(|c| c.instance.clone()),
+                &|cid| fetch_columns_with_tables(module, cid, buffers, tables, columns),
             )
             .ok();
     }
     let table = tables.get(&id)?;
     let mut result = table.instance.clone();
-    if type_contains_table(module, &table.elem_ty) {
-        let mut row = vec![0; type_size_abi(module, &table.elem_ty).ok()? as usize];
-        for i in 0..result.len() as usize {
-            encode_row(module, &table.elem_ty, &result.read_row(i), &mut row).ok()?;
-            let value = unmarshal_value_with_cols(
-                module, &table.elem_ty, &row,
-                &|nested| fetch_table_with_cols(module, nested, buffers, tables, columns),
-                &|nested| columns.get(&nested).map(|c| c.instance.clone()),
-            ).ok()?;
-            result.write_row(i, value).ok()?;
-        }
-    }
+    export_rows(module, table, buffers, tables, columns, |i, value| result.set_at(i, value))?;
+    Some(result)
+}
+
+pub(crate) fn fetch_columns_with_tables(
+    module: &Module,
+    id: u64,
+    buffers: &HashMap<u64, Buffer>,
+    tables: &HashMap<u64, HostTable>,
+    columns: &HashMap<u64, HostColumns>,
+) -> Option<slime_vm::ColumnsInstance> {
+    let table = columns.get(&id)?;
+    let mut result = table.instance.clone();
+    export_rows(module, table, buffers, tables, columns, |i, value| result.set_at(i, value))?;
     Some(result)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_buffer_tree(
     module: &Module,
-    id: u64,
-    tbl: TableInstance,
-    elem_ty: Type,
+    mut pending: Vec<(u64, TableInstance, Type)>,
+    mut pending_columns: Vec<(u64, slime_vm::ColumnsInstance, Type)>,
     next_table_handle: &mut u64,
     next_columns_handle: &mut u64,
     buffers: &mut HashMap<u64, Buffer>,
@@ -428,8 +455,11 @@ pub(crate) fn insert_buffer_tree(
     columns: &mut HashMap<u64, HostColumns>,
     shadow: &mut ShadowVerifier,
 ) -> Result<(), TrapCode> {
-    let mut pending = vec![(id, tbl, elem_ty)];
-    while let Some((cur_id, mut cur_tbl, cur_ty)) = pending.pop() {
+    // Drain both queues before publishing handles. A column can contain
+    // tables which in turn contain columns, just as a buffer can.
+    while !pending.is_empty() || !pending_columns.is_empty() {
+        let table = pending.pop();
+        let column = if table.is_none() { pending_columns.pop() } else { None };
         let mut reg_table = |nested: &TableInstance| {
             let (_, _, ty) = table_elem_ty_for_id(module, nested.table_id)?;
             let id = *next_table_handle;
@@ -440,24 +470,41 @@ pub(crate) fn insert_buffer_tree(
         let mut reg_columns = |elem: &Type, nested: &slime_vm::ColumnsInstance| {
             let id = *next_columns_handle;
             *next_columns_handle += 1;
-            columns.insert(id, HostColumns::new(module, nested.clone(), elem.clone()));
+            pending_columns.push((id, nested.clone(), elem.clone()));
             Ok(id)
         };
-        if is_buffer(module, cur_tbl.table_id) {
-            let buf = Buffer::from_host_with_cols(
-                module, &cur_tbl, cur_ty, shadow, &mut reg_table, &mut reg_columns,
-            )?;
-            buffers.insert(cur_id, buf);
-        } else {
-            if type_contains_table(module, &cur_ty) {
-                let mut row = vec![0; type_size_abi(module, &cur_ty).map_err(|_| TrapCode::Panic)? as usize];
-                for i in 0..cur_tbl.len() as usize {
-                    marshal_value_with_cols(module, &cur_ty, &cur_tbl.read_row(i), &mut row,
-                        &mut reg_table, &mut reg_columns)?;
-                    cur_tbl.write_row(i, decode_row(module, &cur_ty, &row)?)?;
-                }
+        if let Some((id, instance, elem_ty)) = table {
+            if is_buffer(module, instance.table_id) {
+                let buf = Buffer::from_host_with_cols(
+                    module, &instance, elem_ty, shadow, &mut reg_table, &mut reg_columns,
+                )?;
+                buffers.insert(id, buf);
+            } else {
+                let mut entry = HostTable { separate_slots: false, instance, elem_ty, charged_bytes: 0 };
+                import_rows(module, &mut entry, &mut reg_table, &mut reg_columns)?;
+                tables.insert(id, entry);
             }
-            tables.insert(cur_id, HostTable { instance: cur_tbl, elem_ty: cur_ty, charged_bytes: 0 });
+        } else if let Some((id, instance, elem_ty)) = column {
+            let mut entry = HostColumns::new(module, instance, elem_ty);
+            import_rows(module, &mut entry, &mut reg_table, &mut reg_columns)?;
+            columns.insert(id, entry);
+        }
+    }
+    Ok(())
+}
+
+fn import_rows(
+    module: &Module,
+    dest: &mut impl RowHandles,
+    reg_table: &mut impl FnMut(&TableInstance) -> Result<u64, TrapCode>,
+    reg_columns: &mut impl FnMut(&Type, &slime_vm::ColumnsInstance) -> Result<u64, TrapCode>,
+) -> Result<(), TrapCode> {
+    if type_contains_table(module, dest.row_type()) {
+        let mut row = vec![0; type_size_abi(module, dest.row_type()).map_err(|_| TrapCode::Panic)? as usize];
+        for i in 0..dest.row_count() {
+            marshal_value_with_cols(module, dest.row_type(), &dest.row(i)?, &mut row,
+                reg_table, reg_columns)?;
+            dest.store_row(i, decode_row(module, dest.row_type(), &row)?)?;
         }
     }
     Ok(())

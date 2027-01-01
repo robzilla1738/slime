@@ -17,7 +17,7 @@ use crate::layout::{
     array_elem_stride, collection_slots, type_contains_table, CollectionHandle, CollectionSlot,
 };
 use crate::limits::charge_host_memory;
-use crate::runtime::{HostTable, JitHostState};
+use crate::runtime::{HostTable, JitHostState, RowHandles};
 use crate::shadow::{RegionKind, RetireReason};
 use crate::trampoline::{with_bytes, with_bytes_mut};
 
@@ -140,7 +140,7 @@ fn flush_all_dirty_columns(host: &mut JitHostState) -> Result<(), u32> {
     let col_ids: Vec<u64> = host.columns.keys().copied().collect();
     for id in col_ids {
         if let Some(mut cols) = host.columns.remove(&id) {
-            let res = cols.flush_dirty(&host.module, &host.tables, &host.buffers, &host.columns);
+            let res = cols.flush_dirty(&host.module);
             host.columns.insert(id, cols);
             if let Err(code) = res {
                 return Err(code as u32);
@@ -351,6 +351,11 @@ pub(super) fn prepare_par_handles(
                     restore_pending(host, &mut pool);
                     return Err(TrapCode::StaleHandle as u32);
                 };
+                if let Err(code) = cols.owned_handles(&host.module, 0..cols.instance.len, &mut pending) {
+                    host.columns.insert(id, cols);
+                    restore_pending(host, &mut pool);
+                    return Err(code as u32);
+                }
                 let st = cols.invalidate_bufs(&mut host.shadow, &host.module, RetireReason::Freed);
                 if st != 0 {
                     host.columns.insert(id, cols);
@@ -469,6 +474,11 @@ pub(super) fn attach_par_child(
                     rollback_child_to_pool(&mut pool, child);
                     return Err(TrapCode::StaleHandle as u32);
                 };
+                if let Err(code) = cols.owned_handles(&child.module, 0..cols.instance.len, &mut pending) {
+                    pool.pending_columns.insert(id, cols);
+                    rollback_child_to_pool(&mut pool, child);
+                    return Err(code as u32);
+                }
                 if let Some(cid) = pool.pending_owners.remove(&handle) {
                     if let Some(trace) = &mut child.collection_trace {
                         trace.insert_owner(handle, cid);
@@ -522,7 +532,10 @@ pub(super) fn merge_par_child(
                 }
             }
             CollectionHandle::Columns(id) => {
-                if child.columns.contains_key(&id) {
+                if let Some(cols) = child.columns.get(&id) {
+                    if let Err(code) = cols.owned_handles(&child.module, 0..cols.instance.len, &mut pending) {
+                        first_err.get_or_insert(code as u32);
+                    }
                     live.push(handle);
                 } else {
                     first_err.get_or_insert(TrapCode::StaleHandle as u32);
@@ -611,6 +624,9 @@ pub(super) fn merge_par_child(
                 CollectionHandle::Columns(old_id) => {
                     let new_handle = CollectionHandle::Columns(new_id);
                     if let Some(mut cols) = child.columns.remove(&old_id) {
+                        if let Err(code) = cols.remap_handles(&child.module, &remap) {
+                            first_err.get_or_insert(code as u32);
+                        }
                         let st = cols.invalidate_bufs(&mut child.shadow, &child.module, RetireReason::Freed);
                         if st != 0 {
                             first_err.get_or_insert(st);

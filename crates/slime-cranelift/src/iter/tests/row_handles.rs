@@ -68,6 +68,15 @@ fn borrowed_read_does_not_clone_and_take_keeps_the_original_child() {
         .register_table(&returned)
         .expect("external registration");
     assert_eq!(host.buffers.len(), 3);
+    let imported = host
+        .register_columns(&Type::Table(ElemTypeId(0)), &returned.into_columns())
+        .expect("nested column registration");
+    assert_eq!(host.buffers.len(), 4);
+    let exported = host.fetch_columns(imported).expect("nested column export");
+    assert!(matches!(exported.read_row(0), Value::Table(_)));
+    host.release_columns(&[imported]);
+    assert!(host.columns.is_empty());
+    assert_eq!(host.buffers.len(), 3);
     host.release_tables(&[parent, duplicate]);
     assert!(host.tables.is_empty());
     assert_eq!(host.buffers.len(), 1);
