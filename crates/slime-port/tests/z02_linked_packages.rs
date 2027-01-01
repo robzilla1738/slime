@@ -2738,3 +2738,53 @@ test "instantiate closure views and nested payload" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_writeback() {
+    let source = r#"namespace writeback
+priv struct Sink { entries:[u32] }
+priv trait Write { fn write(mut s:Self, value:u32) }
+impl Write for Sink {
+    fn write(mut s:Sink, value:u32) { s.entries[0] = value }
+}
+priv fn apply<S:Write>(mut target:S) { target.write(45u32) }
+priv struct Window { entries:[u32], index:u64 }
+priv fn Window.new(mut entries:[u32], start:u64) -> Window {
+    entries[start] = 4u32
+    Window { entries, index:start }
+}
+priv fn Window.step(mut item:Window, inc:u32) {
+    item.entries[item.index] += inc
+    item.index += 1u64
+}
+test "subrange stays live through a generic sink and a cursor" {
+    let xs=Vec.filled(5u64, 0u32)
+    {
+        let s=Sink { entries:xs.slice_mut(2u64, 4u64) }
+        apply(mut s)
+    }
+    assert xs[2] == 45u32
+    {
+        let data=xs.slice_mut(1u64, 4u64)
+        let w=Window.new(mut data, 0u64)
+        w.step(5u32)
+        w.step(20u32)
+    }
+    assert xs[0] == 0u32
+    assert xs[1] == 9u32
+    assert xs[2] == 65u32
+    assert xs[3] == 0u32
+}
+"#;
+    let dir = source_tree(
+        "writeback",
+        &[
+            ("package.blood", "Package { name: \"writeback\", caps: [] }\n"),
+            ("writeback.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 4, 1);
+}
