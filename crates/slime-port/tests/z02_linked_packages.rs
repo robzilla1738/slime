@@ -4174,3 +4174,36 @@ test "copied view methods keep receiver lifetime" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_repeated_search() {
+    let source = r#"namespace repeated_search
+@budget(max_steps: 1_000_000, max_heap_allocs: 0)
+pub fn locate(data:[u8], base:u64, end:u64, what:[u8]) -> u64 {
+    std.bytes.find(data,base,end,what)
+}
+test "long repeated prefixes stay bounded with no scratch allocation" {
+    let bytes=Vec.filled(512u64,82u8)
+    let needle=Vec.filled(190u64,82u8)
+    needle[189u64] = 67u8
+    assert locate(bytes.view_of(),0u64,512u64,needle.view_of()) == 512u64
+    bytes[511u64] = 67u8
+    assert locate(bytes.view_of(),9u64,512u64,needle.view_of()) == 322u64
+    assert locate(bytes.view_of(),9u64,511u64,needle.view_of()) == 511u64
+    assert locate("cbbababbabax",1u64,10u64,"babb") == 4u64
+    assert locate("abbbabababa",0u64,11u64,"abababa") == 4u64
+    assert locate("",0u64,0u64,"") == 0u64
+}
+"#;
+    let dir = source_tree(
+        "repeated_search",
+        &[
+            ("package.blood", "Package { name: \"repeated_search\", caps: [] }\n"),
+            ("repeated_search.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
