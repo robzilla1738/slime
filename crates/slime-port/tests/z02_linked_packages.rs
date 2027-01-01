@@ -5459,3 +5459,39 @@ test "named text rows and indexed appends stay live" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_hex_slices() {
+    let source = r#"namespace hex_slices
+pub fn first_bad(s:str,mut out:[u8])->u64 {
+    let n=std.enc.hex_decode(s,mut out) catch {
+        std.Malformed {at} => return at
+    }
+    n + 100u64
+}
+test "hex decode honors prefix writes and length checks" {
+    let a:[u8;3]=[12u8,13u8,14u8]
+    assert first_bad("0aBx",mut a)==3u64
+    assert a[0u64]==10u8 && a[1u64]==13u8
+    assert first_bad("ABC",mut a)==3u64
+    assert first_bad("deadbeef",mut a)==6u64
+    assert a[0u64]==10u8
+    assert first_bad("Ff11",mut a)==102u64
+    let bytes=std.slice.to_vec(a)
+    let out:str = "p"
+    std.enc.push_hex(mut out,bytes.view_of(),2u64)
+    assert out=="pff11"
+}
+"#;
+    let dir = source_tree(
+        "hex_slices",
+        &[
+            ("package.blood", "Package { name: \"hex_slices\", caps: [] }\n"),
+            ("hex_slices.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
