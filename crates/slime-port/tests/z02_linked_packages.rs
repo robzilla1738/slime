@@ -2137,7 +2137,7 @@ test "sort a view by captured key" {
     assert rows[0] == 100 && rows[1] == 3 && rows[2] == 2 && rows[3] == 1
 }
 "#;
-    let dir = source_tree("records", &[
+    let dir = source_tree("records_display", &[
         ("package.blood", "Package { name: \"records\", caps: [] }\n"),
         ("records.blood", source),
     ]);
@@ -2174,7 +2174,7 @@ test "nonoverlapping receiver paths" {
     assert mail.dest.len() == 1 && mail.dest[0] == 42
 }
 "#;
-    let dir = source_tree("writes", &[
+    let dir = source_tree("writes_projection", &[
         ("package.blood", "Package { name: \"writes\", caps: [] }\n"),
         ("writes.blood", source),
     ]);
