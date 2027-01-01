@@ -1067,7 +1067,126 @@ int main(int argc, char **argv) {
             printf("},\n");
             printf("  \"reduce_1m\": {\"n\":%u,\"groups\":%u,\"ref_sum\":%.9g,\"gpu_sum\":%.9g,\"abs_err\":%.9g,\"readback_bytes\":%u},\n",
                    RN, groups, ref_sum, gpu_sum, fabs(gpu_sum - ref_sum), groups * 4);
-            printf("  \"dft_1024_vs_vdsp\": {\"n\":%d,\"max_abs_err\":%.9g}\n", FN, dft_max);
+            printf("  \"dft_1024_vs_vdsp\": {\"n\":%d,\"max_abs_err\":%.9g},\n", FN, dft_max);
+        }
+
+        /* Wave 1E vendor rows: vDSP_imgfir (512x512), MPSImageConvolution (512x512), BNNS Conv2d (64x64x4). */
+        {
+            const int H = 512, W = 512;
+            const float filt[9] = {
+                0.0625f, 0.125f, 0.0625f,
+                0.125f,  0.25f,  0.125f,
+                0.0625f, 0.125f, 0.0625f
+            };
+            float *img = (float *)malloc((size_t)H * W * 4);
+            float *ref = (float *)malloc((size_t)H * W * 4);
+            float *vdsp_out = (float *)calloc((size_t)H * W, 4);
+            float *mps_out = (float *)calloc((size_t)H * W, 4);
+            for (int i = 0; i < H * W; i++) img[i] = rand_f32();
+            scalar_stencil3x3_f32(img, H, W, W, filt, 0, ref); /* mode 0 = zero-pad */
+            double t0 = now_ms();
+            vDSP_imgfir(img, (vDSP_Length)H, (vDSP_Length)W, filt, vdsp_out, 3, 3);
+            double vdsp_ms = now_ms() - t0;
+            /* Compare interior [1..H-2, 1..W-2] where border convention matches identically. */
+            double vdsp_max = 0.0;
+            for (int y = 1; y < H - 1; y++)
+                for (int x = 1; x < W - 1; x++) {
+                    double d = fabs((double)vdsp_out[y * W + x] - (double)ref[y * W + x]);
+                    if (d > vdsp_max) vdsp_max = d;
+                }
+
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:(NSUInteger)W height:(NSUInteger)H mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            id<MTLTexture> tin = [dev newTextureWithDescriptor:td];
+            id<MTLTexture> tout = [dev newTextureWithDescriptor:td];
+            [tin replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)W, (NSUInteger)H) mipmapLevel:0 withBytes:img bytesPerRow:(NSUInteger)W * 4];
+            MPSImageConvolution *conv = [[MPSImageConvolution alloc] initWithDevice:dev kernelWidth:3 kernelHeight:3 weights:filt];
+            conv.edgeMode = MPSImageEdgeModeZero;
+            id<MTLCommandBuffer> cbm = [queue commandBuffer];
+            [conv encodeToCommandBuffer:cbm sourceTexture:tin destinationTexture:tout];
+            [cbm commit];
+            [cbm waitUntilCompleted];
+            double mps_ms = ([cbm GPUEndTime] - [cbm GPUStartTime]) * 1000.0;
+            [tout getBytes:mps_out bytesPerRow:(NSUInteger)W * 4 fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)W, (NSUInteger)H) mipmapLevel:0];
+            double mps_max = 0.0;
+            for (int y = 1; y < H - 1; y++)
+                for (int x = 1; x < W - 1; x++) {
+                    double d = fabs((double)mps_out[y * W + x] - (double)ref[y * W + x]);
+                    if (d > mps_max) mps_max = d;
+                }
+            free(img); free(ref); free(vdsp_out); free(mps_out);
+
+            /* BNNS 3x3 Conv2d (1x4x64x64 -> 1x8x62x62 valid). */
+            const int BC = 4, BO = 8, BH = 64, BW = 64, BOH = 62, BOW = 62;
+            float *bx = (float *)malloc((size_t)BC * BH * BW * 4);
+            float *bw = (float *)malloc((size_t)BO * BC * 9 * 4);
+            float *bb = (float *)malloc((size_t)BO * 4);
+            float *bref = (float *)malloc((size_t)BO * BOH * BOW * 4);
+            float *bbnns = (float *)calloc((size_t)BO * BOH * BOW, 4);
+            for (int i = 0; i < BC * BH * BW; i++) bx[i] = rand_f32() * 0.25f;
+            for (int i = 0; i < BO * BC * 9; i++) bw[i] = rand_f32() * 0.25f;
+            for (int i = 0; i < BO; i++) bb[i] = rand_f32() * 0.1f;
+            scalar_conv2d_nchw_f32(bx, 1, BC, BH, BW, bw, BO, 3, 3, bb, 1, 1, 0, 0, 1, 1, bref, BOH, BOW);
+
+            double bnns_ms = -1.0, bnns_max = -1.0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            BNNSNDArrayDescriptor inDesc = {
+                .flags = BNNSNDArrayFlagBackpropSet,
+                .layout = BNNSDataLayoutImageCHW,
+                .size = {(size_t)BW, (size_t)BH, (size_t)BC},
+                .stride = {1, (size_t)BW, (size_t)BW * BH},
+                .data = bx,
+                .data_type = BNNSDataTypeFloat32,
+            };
+            BNNSNDArrayDescriptor outDesc = {
+                .flags = BNNSNDArrayFlagBackpropSet,
+                .layout = BNNSDataLayoutImageCHW,
+                .size = {(size_t)BOW, (size_t)BOH, (size_t)BO},
+                .stride = {1, (size_t)BOW, (size_t)BOW * BOH},
+                .data = bbnns,
+                .data_type = BNNSDataTypeFloat32,
+            };
+            BNNSLayerParametersConvolution lp = {
+                .i_desc = inDesc,
+                .w_desc = {
+                    .layout = BNNSDataLayoutConvolutionWeightsOIHW,
+                    .size = {3, 3, (size_t)BC, (size_t)BO},
+                    .stride = {1, 3, 9, (size_t)BC * 9},
+                    .data = bw,
+                    .data_type = BNNSDataTypeFloat32,
+                },
+                .bias = {
+                    .layout = BNNSDataLayoutVector,
+                    .size = {(size_t)BO},
+                    .data = bb,
+                    .data_type = BNNSDataTypeFloat32,
+                },
+                .o_desc = outDesc,
+                .x_stride = 1, .y_stride = 1,
+                .x_dilation_stride = 1, .y_dilation_stride = 1,
+                .x_padding = 0, .y_padding = 0,
+                .groups = 1,
+                .activation = {.function = BNNSActivationFunctionIdentity},
+            };
+            BNNSFilter bf = BNNSFilterCreateLayerConvolution(&lp, NULL);
+            if (bf) {
+                double tb0 = now_ms();
+                int rc = BNNSFilterApply(bf, bx, bbnns);
+                bnns_ms = now_ms() - tb0;
+                BNNSFilterDestroy(bf);
+                if (rc == 0) {
+                    bnns_max = 0.0;
+                    for (int i = 0; i < BO * BOH * BOW; i++) {
+                        double d = fabs((double)bbnns[i] - (double)bref[i]);
+                        if (d > bnns_max) bnns_max = d;
+                    }
+                }
+            }
+#pragma clang diagnostic pop
+            free(bx); free(bw); free(bb); free(bref); free(bbnns);
+            printf("  \"vendor_extra\": {\"vdsp_imgfir_512\":{\"ms\":%.4f,\"interior_max_abs_err\":%.9g},\"mps_image_conv_512\":{\"gpu_ms\":%.4f,\"interior_max_abs_err\":%.9g},\"bnns_conv_64x4x8\":{\"ms\":%.4f,\"max_abs_err\":%.9g}}\n",
+                   vdsp_ms, vdsp_max, mps_ms, mps_max, bnns_ms, bnns_max);
         }
         printf("}\n");
     }

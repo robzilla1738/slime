@@ -172,10 +172,13 @@ impl Conv2d {
         mut dw: Vec<f64>,
         mut db: Vec<f64>,
     ) -> Result<Vec<f64>, MlError> {
+        if batch == 0usize || h < self.kh || w_in < self.kw {
+            return Err(ml_err(.ShapeMismatch, h, 12u32))
+        }
         let ho = h - self.kh + 1usize
         let wo = w_in - self.kw + 1usize
-        if batch == 0usize || h < self.kh || w_in < self.kw ||
-            x.len() != batch * self.cin * h * w_in || dy.len() != batch * self.cout * ho * wo
+        if x.len() != batch * self.cin * h * w_in || dy.len() != batch * self.cout * ho * wo ||
+            dw.len() != self.weight.len() || db.len() != self.bias.len()
         {
             return Err(ml_err(.ShapeMismatch, dy.len(), 12u32))
         }

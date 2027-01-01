@@ -63,6 +63,8 @@ pub struct CppMethod {
     pub is_noexcept: bool,
     /// True when `const`-qualified.
     pub is_const: bool,
+    /// True when declared `static` on a class or struct.
+    pub is_static: bool,
 }
 
 /// Extracted C++ class or template specialization metadata.
@@ -283,6 +285,7 @@ impl CppWalkState<'_> {
                                     params,
                                     is_noexcept: node_is_noexcept(node, qt),
                                     is_const: false,
+                                    is_static: false,
                                 });
                             }
                         }
@@ -318,12 +321,14 @@ impl CppWalkState<'_> {
                                 .and_then(Json::as_str)
                                 .unwrap_or("");
                             let (ret_type, params, is_const) = split_cpp_fn_sig(qt);
+                            let is_static = node.get("storageClass").and_then(Json::as_str) == Some("static");
                             self.classes[ci].methods.push(CppMethod {
                                 name: name.to_owned(),
                                 ret_type,
                                 params,
                                 is_noexcept: node_is_noexcept(node, qt),
                                 is_const,
+                                is_static,
                             });
                         }
                     }
@@ -349,6 +354,7 @@ impl CppWalkState<'_> {
                                 params,
                                 is_noexcept: node_is_noexcept(node, qt),
                                 is_const,
+                                is_static: false,
                             });
                         }
                     }
@@ -440,17 +446,23 @@ pub fn parse_cpp_ast_summary(
             let mname = sanitize_cpp_ident(&m.name);
             let idx = *method_counts.entry(mname.clone()).and_modify(|n| *n += 1).or_insert(0);
             let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_{mname}"), idx);
-            let self_param = if m.is_const { Some("const void *self") } else { Some("void *self") };
-            let self_cast = if m.is_const {
-                format!("static_cast<const {} *>(self)", cls.name)
-            } else {
-                format!("static_cast<{} *>(self)", cls.name)
-            };
             let ret_scalar = cpp_scalar_pair(&m.ret_type).filter(|(c, _)| *c != "void");
-            let c_args = build_shim_params(&m.params, self_param);
-            let call_args = build_shim_call_args(&m.params);
-            let call_expr = format!("{self_cast}->{}({call_args})", m.name);
-            let guards = build_shim_guards(&m.params, true, "return SLIME_ABI_ERR_NULL_PTR;");
+            let (c_args, call_expr, check_self) = if m.is_static {
+                let c_args = build_shim_params(&m.params, None);
+                let call_args = build_shim_call_args(&m.params);
+                (c_args, format!("{}::{}({call_args})", cls.name, m.name), false)
+            } else {
+                let self_param = if m.is_const { Some("const void *self") } else { Some("void *self") };
+                let self_cast = if m.is_const {
+                    format!("static_cast<const {} *>(self)", cls.name)
+                } else {
+                    format!("static_cast<{} *>(self)", cls.name)
+                };
+                let c_args = build_shim_params(&m.params, self_param);
+                let call_args = build_shim_call_args(&m.params);
+                (c_args, format!("{self_cast}->{}({call_args})", m.name), true)
+            };
+            let guards = build_shim_guards(&m.params, check_self, "return SLIME_ABI_ERR_NULL_PTR;");
             let force_try = params_may_throw(&m.params);
             emit_shim_wrapper(&mut shim, &sym, &c_args, &m.ret_type, &call_expr, m.is_noexcept && !force_try, ret_scalar.map(|(c, _)| c), &guards);
         }
@@ -491,12 +503,16 @@ pub fn parse_cpp_ast_summary(
             let idx = *method_counts.entry(mname.clone()).and_modify(|n| *n += 1).or_insert(0);
             let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_{mname}"), idx);
             let zc = m.params.iter().filter(|p| p.zero_copy_view).count();
-            // Slime does not implicitly coerce MutPtr<T> -> Ptr<T>, so keep opaque
-            // handle self parameters as MutPtr while C++ shim enforces constness.
-            let self_slime = format!("self_ptr: MutPtr<{cname}Handle>");
             let ret_slime = cpp_scalar_pair(&m.ret_type).filter(|(c, _)| *c != "void").map(|(_, s)| s);
-            let params_slime = build_slime_params(&m.params, Some(&self_slime), ret_slime);
-            let _ = writeln!(slime, "    // const={}, noexcept={}, zero_copy_views={zc}", m.is_const, m.is_noexcept);
+            let (params_slime, static_note) = if m.is_static {
+                (build_slime_params(&m.params, None, ret_slime), "static=true, ")
+            } else {
+                // Slime does not implicitly coerce MutPtr<T> -> Ptr<T>, so keep opaque
+                // handle self parameters as MutPtr while C++ shim enforces constness.
+                let self_slime = format!("self_ptr: MutPtr<{cname}Handle>");
+                (build_slime_params(&m.params, Some(&self_slime), ret_slime), "")
+            };
+            let _ = writeln!(slime, "    // {static_note}const={}, noexcept={}, zero_copy_views={zc}", m.is_const, m.is_noexcept);
             let _ = writeln!(slime, "    pub fn {sym}({params_slime}) -> i32");
         }
     }

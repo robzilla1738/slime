@@ -88,3 +88,15 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 3. **Speed within `1.5×` of the leading C++ runner:** Not yet achieved or benchmarked in release native Slime mode. On this tiny 60-parameter model, dev JIT ran the entire `ml_tests` suite (3 CNN runs + 2 text runs + checks) in `610 ms` vs `0.079 ms` per run in `-O3` C++20 `f32`; building a matched release native Slime executable and parallelized Metal kernels against a tuned C++ runner remains open.
 4. **Full real-world model weight files & tokenizer/execution bridge:** `packages/model_import` validates synthesized binary files conforming to SafeTensors, GGUF v3, and ONNX protobuf wire specs (not downloaded multi-GB HuggingFace checkpoints); end-to-end forward inference directly on imported weights and real CoreML/ANE hardware execution probes remain follow-up work.
 5. **Downstream scorecard gates:** `A01`, `A24`, and `A32` fleet-wide gates remain with their owning orders.
+
+## Wave 1E Addendum — Conv2d Underflow Fix, Imported-Weight Inference & Exact Cross-Chip Parity
+
+- **Fixed `Conv2d.backward` unsigned underflow (`packages/ml/src/layers.slime`):** guards `batch == 0 || h < kh || w_in < kw` *before* subtracting `h - kh` / `w_in - kw`, and checks `dw.len()` / `db.len()`. Regression added in `packages/ml/tests/ml_suite.slime` (`ml_tests` **7/7 VM & 7/7 JIT**).
+- **End-to-end forward inference on imported weights (`packages/model_import/src/infer.slime`, exported from `src/lib.slime`):**
+  - `decode_f16_le` (exact IEEE-754 binary16 -> binary32 rejecting Inf/NaN), `safetensors_load_f32`, `gguf_load_tensor_f32` (`F32`, `Q4_0`, `Q8_0`), `onnx_load_initializer_f32` (FLOAT `raw_data` field 9 and `float_data` field 4), and `imported_linear_relu_forward` (`f64` accumulation).
+  - Verified in `packages/model_import/tests/import_suite.slime` (`model_import_tests` **5/5 VM `85.57 ms` & 5/5 JIT `run 2.64 ms`**).
+- **Bitwise exact CPU vs Apple M5 Max Metal 4 cross-chip SHA-256 parity (`docs/v0.1.0/evidence/orders/M03/bench/{ml_runner.cpp,ml_metal_train.m}`):**
+  - Replaced libm/MSL transcendental `exp`/`log`/`pow`/`sqrt` divergence with identical pure-`f32` software `soft_exp_f32`, `soft_log_f32`, `soft_pow_u32_f32`, and `soft_sqrt_f32` plus `#pragma clang fp contract(off)` in MSL and `MTLMathModeSafe` / `MTLMathFloatingPointFunctionsPrecise` (matching `-ffp-contract=off` in C++20).
+  - `cpp20`: `loss0=1.446976, lossN=0.002932, acc=1.0000, avg_ms=0.05329, weights_sha256=db7b8fdcc4f4879a0e5a19be0dabae33135dc3cf035830a7ad535d9cea596b17`
+  - `metal4`: `loss0=1.446976, lossN=0.002932, gpu_ms=16.13575, weights_sha256=db7b8fdcc4f4879a0e5a19be0dabae33135dc3cf035830a7ad535d9cea596b17` (**exact 32-byte match!**)
+  - Web build: `gpu_infer.wasm` `8,057 B` raw / `5,117 B` gzip (`total_wasm_js_wgsl = 200,178 B < 1 MB`).

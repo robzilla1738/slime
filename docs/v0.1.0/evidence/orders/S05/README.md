@@ -232,6 +232,18 @@ Undefined dynamic symbols (`nm -D -u` Linux): `abort`, `bcmp`, `free`, `malloc`,
   - **Planned modules once unblocked:** `crates/slime-net/src/quic.rs` (varint, packet headers, CRYPTO/STREAM/ACK/flow-control frames, loss detection & congestion control), `crates/slime-net/src/qpack.rs` (RFC 9204 static/dynamic tables), `crates/slime-net/src/http3.rs` (RFC 9114 control/QPACK/request streams, `SETTINGS`, `GOAWAY`), and `std/http.slime` `Alt-Svc`/`h3` negotiation.
 - **Unchanged external/ignored items:** `live_https_sites_vm_jit_native_parity` stays `#[ignore]`; Wasm/Windows/Linux-ARM64/macOS-x86-64 and `A01-A03/A05-A09/A19/A22` scorecard campaigns remain outside this PR; macOS local builds paused per `#840`.
 
+## Wave 1G addendum — unified protocol facade (`crates/slime-net/src/unified.rs`, `std/http.slime`)
+
+- **Added:** `crates/slime-net/src/unified.rs` (gated under `#[cfg(feature = "std")]` so `#![no_std]` stays intact) exporting `ProtocolVersion { Http1, Http2, Http3 }`, `UnifiedError`, `negotiate_protocol`, `encode_http1_request`, `decode_http1_request`, `decode_http1_response`, `h2_feed_bytes`, `h2_encode_frame`, `h3_encode_request`, `h3_decode_request`, `quic_encode_varint`, `quic_decode_varint`, `ws_encode_frame`, and `ws_decode_frame`, re-exported from `crates/slime-net/src/lib.rs` alongside `http3`, `qpack`, and `quic` items.
+- **Added:** pure-Slime `@no_alloc`-compatible helpers in `std/http.slime`: `ProtocolVersion`, `protocol_alpn`, `parse_protocol_alpn`, and `validate_ws_frame_header`.
+- **Added:** `crates/slime-net/tests/w1g_unified_protocols.rs` (2/2) covering ALPN negotiation + HTTP/1.1, HTTP/2, HTTP/3+QPACK, QUIC varint, and WS frame round-trips plus randomized/boundary malformed-frame trap-free coverage across all 6 parsers.
+- **Verification (macOS ARM64, `rustc` stable, LLVM 23):**
+  - `cargo check --locked --offline -p slime-net --no-default-features`: **PASS**.
+  - `cargo test --locked --offline -p slime-net`: **75 passed, 0 failed, 1 ignored** (`one_billion_multi_protocol_wire_fuzz`), incl. `w1g_unified_protocols` **2/2**.
+  - `cargo test --locked --offline -p slime-stdlib --test stdlib_check`: **5/5 PASS** (including `std/http.slime` parse/format/type-check and bundled tests).
+  - `cargo clippy --locked --offline --no-deps -p slime-net -p slime-interop -- -D warnings`: **0 warnings, 0 errors**.
+- **Honestly remaining outside Wave 1G ownership:** `std/net.slime` does not exist in this repository (`TcpStream` lives in `std/io.slime`, backed by `runtime/slime-rt-io/`). Exposing `TcpStream.peer_addr()` and `Net.resolve_host` requires touching `std/io.slime` and `runtime/slime-rt-io/`, both outside Wave 1G exclusive ownership.
+
 ## Addendum — Wave 2C (`v0.1.0/feat/w2c-s05-w03-b05-q04`)
 
 - **Not modified in `std/io.slime` (honest blocker verification):**

@@ -16,6 +16,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--watch"##], value: None, help: r##"Watch and reload on edits"## },
         OptionSpec { flags: &[r##"--max-reloads"##], value: Some(r##"N"##), help: r##"Maximum watch reloads (0 unlimited)"## },
         OptionSpec { flags: &[r##"--allow-reset"##], value: None, help: r##"Allow fresh JIT session on layout change"## },
+        OptionSpec { flags: &[r##"--record-gpu"##], value: Some(r##"PATH"##), help: r##"Write SLMDEVR1 GPU replay envelope on startup for @gpu/@cpu_gpu modules"## },
         OptionSpec { flags: &[r##"--json"##], value: None, help: r##"Emit JSON telemetry lines"## },
     ],
     json: JsonSpec::Flag { flag: "--json", schema: "event,file,init_ms,gpu_shaders,result" },
@@ -45,13 +46,14 @@ fn dev_revision(
     Ok((mir.clone(), gpu))
 }
 
-/// `slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]`
+/// `slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--record-gpu PATH] [--json]`
 pub fn cmd_dev(
     file: &str,
     func_opt: Option<&str>,
     once: bool,
     max_reloads: usize,
     allow_reset: bool,
+    record_gpu: Option<&str>,
     json: bool,
 ) -> Result<i32, String> {
     let init_t = Instant::now();
@@ -66,6 +68,12 @@ pub fn cmd_dev(
     let edition = Manifest::source_edition(Path::new(file))?;
     let initial = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
     let (mir, mut shaders) = dev_revision(&db, initial.file, file, &source)?;
+    if let Some(gpu_out) = record_gpu {
+        let Some(ref bundle) = shaders else {
+            return Err(format!("`--record-gpu` requires `@gpu` or `@cpu_gpu` functions in `{file}`"));
+        };
+        let _ = write_gpu_replay_envelope(gpu_out, file, source.as_bytes(), &mir, bundle)?;
+    }
     let hash = source_hash(&crate::program_inputs::identity(&mir, source.as_bytes()));
     let mut dev_host = crate::dev_host::DevHost::new(file, &source, hash)?;
     let mut inputs = Inputs::single(file, &source, edition, Some(&mir))?;
@@ -257,6 +265,7 @@ fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let mut once = false;
     let mut max_reloads = 0usize;
     let mut allow_reset = false;
+    let mut record_gpu: Option<String> = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -265,6 +274,7 @@ fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             "--once" => once = true,
             "--watch" => once = false,
             "--allow-reset" => allow_reset = true,
+            "--record-gpu" => record_gpu = Some(next_arg(args, &mut i, "--record-gpu")?),
             "--max-reloads" => {
                 let raw = next_arg(args, &mut i, "--max-reloads")?;
                 max_reloads = raw
@@ -288,13 +298,14 @@ fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         once,
         max_reloads,
         allow_reset,
+        record_gpu,
         json,
     })
 }
 
-struct DevArgs { file: String, func: Option<String>, once: bool, max_reloads: usize, allow_reset: bool, json: bool }
+struct DevArgs { file: String, func: Option<String>, once: bool, max_reloads: usize, allow_reset: bool, record_gpu: Option<String>, json: bool }
 
 pub(crate) fn run(args: &[String]) -> Result<i32, CliError> {
     let a = parse_dev(args).map_err(CliError::usage)?;
-    cmd_dev(&a.file, a.func.as_deref(), a.once, a.max_reloads, a.allow_reset, a.json).map_err(CliError::runtime)
+    cmd_dev(&a.file, a.func.as_deref(), a.once, a.max_reloads, a.allow_reset, a.record_gpu.as_deref(), a.json).map_err(CliError::runtime)
 }

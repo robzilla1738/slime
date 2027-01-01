@@ -1898,6 +1898,13 @@ fn walk_path_in_crate(doc: &CrateDoc, segments: &[String]) -> Option<String> {
                                 matched = Some(tid);
                                 break;
                             }
+                            if is_last
+                                && is_public(child)
+                                && doc.paths.as_ref().is_some_and(|p| p.contains_key(&tid))
+                            {
+                                matched = Some(cid);
+                                break;
+                            }
                         }
                     }
                     continue;

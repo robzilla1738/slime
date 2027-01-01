@@ -621,3 +621,13 @@ wrapped items separately from exported C functions.
 These checks address the nightly lane and the specific Rust bridge cases
 listed here. They do not rerun the top-50 audit, establish performance
 on a quiet host or complete the outstanding cross-platform matrix.
+
+
+## Wave 1G addendum — transitive cross-crate `pub use` re-export resolution (`crates/slime-interop/src/rust_bind.rs`)
+
+- **Root-cause fix (`walk_path_in_crate`):** when resolving a multi-crate re-export chain (`root` -> `mid` -> `leaf`) where `mid` contains `pub use leaf::item as mid_item;` whose target ID resides in `mid.paths` (an external crate) rather than `mid.index`, `walk_path_in_crate` previously required `doc.index.contains_key(&tid)` and returned `None`, breaking transitive chaining even though `resolve_use_chain` already iterates across crates. Returning `Some(cid)` when `is_last && is_public(child) && doc.paths` contains `tid` allows `resolve_use_chain` to hop into `mid`'s `use` item and resolve `leaf`'s definition cleanly while still refusing private re-exports.
+- **Verification (macOS ARM64):**
+  - `crates/slime-interop/tests/w1g_p05_p07.rs`: `rust_bind_resolves_three_crate_transitive_pub_use_reexport` (**failed pre-fix** with `R_BIND_EXTERN_TYPE` / `R_BIND_NO_PUBLIC_ITEMS`, **passes post-fix**).
+  - `p05_closure3_hit45`: **4/4 PASS**.
+  - `p05_reexports`: **7/7 PASS**.
+  - Note: this addendum does not rerun the full 50-crate offline Cargo audit; cached `Serde 1.0.230`, `Clap 4.6.7`, and `Futures 0.3.34` counts remain as recorded above.
