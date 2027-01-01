@@ -1,4 +1,4 @@
-//! RFC 6716 section 4.2 mono SILK decoder, at the native SILK sample rate.
+//! RFC 6716 section 4.2 SILK decoder, at the native SILK sample rate.
 //! All per-frame work is bounded by 320 samples and 20 shell blocks.
 
 use super.common.{MediaError, media_err}
@@ -708,7 +708,7 @@ struct Pitch {
     scale: f64,
 }
 
-fn pitch(mut r: Range, khz: usize, subframes: usize, prev: i32, independent: bool) -> Pitch {
+fn pitch(mut r: Range, khz: usize, subframes: usize, prev: i32, independent: bool, scale_coded: bool) -> Pitch {
     let mut lag = 0i32
     if !independent && prev != 0i32 {
         let delta = r.symbol(PITCH_DELTA, 0usize)
@@ -735,7 +735,7 @@ fn pitch(mut r: Range, khz: usize, subframes: usize, prev: i32, independent: boo
     for i in 0usize..subframes {
         result.taps[i] = (first + r.symbol(FILTER, first)) * 5usize
     }
-    if independent {
+    if scale_coded {
         let scales = [15565.0f64, 12288.0f64, 8192.0f64]
         let pdf = [128u32, 64u32, 64u32]
         result.scale = scales[r.symbol(pdf, 0usize)] / 16384.0f64
@@ -743,9 +743,10 @@ fn pitch(mut r: Range, khz: usize, subframes: usize, prev: i32, independent: boo
     result
 }
 
-pub struct SilkDecoder {
-    pub khz: usize,
-    pub samples: Vec<f32>,
+struct Channel {
+    khz: usize,
+    output: [f64; 320],
+    coded: bool,
     previous_gain: i32,
     previous_lsf: [i32; 16],
     previous_lag: i32,
@@ -757,9 +758,9 @@ fn saturate(x: f64) -> f64 {
     if x < -1.0f64 { -1.0f64 } else if x > 1.0f64 { 1.0f64 } else { x }
 }
 
-impl SilkDecoder {
-    pub fn new() -> SilkDecoder {
-        SilkDecoder { khz: 0usize, samples: Vec.new(), previous_gain: 0i32,
+impl Channel {
+    fn new(rate: usize) -> Channel {
+        Channel { khz: rate, output: [0.0f64; 320], coded: false, previous_gain: 0i32,
                       previous_lsf: [0i32; 16], previous_lag: 0i32,
                       history: [0.0f64; 640], residue: [0.0f64; 640] }
     }
@@ -796,11 +797,12 @@ impl SilkDecoder {
             let mut sample = residual * g
             for k in 0usize..order { sample += self.history[i - 1usize - k] * coeff[k] }
             self.history[i] = sample
-            self.samples.push(saturate(sample).to_f32())
+            self.output[i - 320usize] = saturate(sample)
         }
     }
 
-    fn frame(mut self, mut r: Range, active: bool, independent: bool, subframes: usize) {
+    fn frame(mut self, mut r: Range, active: bool, first_interval: bool, subframes: usize) {
+        let independent = first_interval || !self.coded
         let kind = if active { 2usize + r.symbol(FRAME_TYPE, 8usize) } else { r.symbol(FRAME_TYPE, 0usize) }
         let voiced = kind >= 4usize
         let mut gains = [0.0f64; 4]
@@ -821,9 +823,9 @@ impl SilkDecoder {
         frequencies(mut r, order, voiced, mut current)
         let weights = [13u32,22u32,29u32,11u32,181u32]
         let w = if subframes == 4usize { r.symbol(weights, 0usize).to_i32() } else { 4i32 }
-        let interpolate = w < 4i32 && self.samples.len() > 0usize
+        let interpolate = w < 4i32 && self.coded
         let mut ltp = Pitch { lag: 0i32, delays: [0usize; 4], taps: [0usize; 4], scale: 1.0f64 }
-        if voiced { ltp = pitch(mut r, self.khz, subframes, self.previous_lag, independent) }
+        if voiced { ltp = pitch(mut r, self.khz, subframes, self.previous_lag, independent, first_interval) }
         self.previous_lag = ltp.lag
         let size = self.khz * 5usize * subframes
         let mut exc = [0.0f64; 320]
@@ -837,6 +839,7 @@ impl SilkDecoder {
             }
         }
         self.previous_lsf = current
+        self.coded = true
         lpc(first, order, mut coeff)
         for part in 0usize..subframes {
             if interpolate && part == 2usize { lpc(current, order, mut coeff) }
@@ -845,7 +848,76 @@ impl SilkDecoder {
         for i in 0usize..320usize { self.history[i] = self.history[i + size] }
     }
 
-    pub fn decode(mut self, data: [u8], rate: usize, duration_ms: usize) -> Result<(), MediaError> {
+}
+
+// RFC 6716 section 4.2.7.1, tables 6 and 7.
+fn weight(mut r: Range, coarse: usize) -> f64 {
+    let table = [-13732i32, -10050i32, -8266i32, -7526i32, -6500i32, -5000i32, -2950i32, -820i32,
+                 820i32, 2950i32, 5000i32, 6500i32, 7526i32, 8266i32, 10050i32, 13732i32]
+    let middle = [85u32, 86u32, 85u32]
+    let fine = [51u32, 51u32, 52u32, 51u32, 51u32]
+    let index = 3usize * coarse + r.symbol(middle, 0usize)
+    let fraction = 2i32 * r.symbol(fine, 0usize).to_i32() + 1i32
+    let step = ((table[index + 1usize] - table[index]) * 6554i32) >> 16u32
+    (table[index] + step * fraction).to_f64() / 8192.0f64
+}
+
+fn stereo_weights(mut r: Range) -> [f64; 2] {
+    let joint = [7u32,2u32,1u32,1u32,1u32,10u32,24u32,8u32,1u32,1u32,3u32,23u32,92u32,
+                 23u32,3u32,1u32,1u32,8u32,24u32,10u32,1u32,1u32,1u32,2u32,7u32]
+    let n = r.symbol(joint, 0usize)
+    let first = weight(mut r, n / 5usize)
+    let second = weight(mut r, n % 5usize)
+    [first - second, second]
+}
+
+pub struct SilkDecoder {
+    pub khz: usize,
+    pub samples: Vec<f32>,
+    mid: Channel,
+    side: Channel,
+    previous: [f64; 2],
+    mid_delay: [f64; 2],
+    side_delay: f64,
+}
+
+impl SilkDecoder {
+    pub fn new() -> SilkDecoder {
+        SilkDecoder { khz: 0usize, samples: Vec.new(), mid: Channel.new(0usize), side: Channel.new(0usize),
+                      previous: [0.0f64; 2], mid_delay: [0.0f64; 2], side_delay: 0.0f64 }
+    }
+
+    // Both mono and stereo have one sample of delay so packet channel
+    // transitions preserve alignment. The predictor fades over 8 ms.
+    fn unmix(mut self, weights: [f64; 2], stereo: bool, channels: usize, count: usize) {
+        let ramp = 8usize * self.khz
+        for i in 0usize..count {
+            let mid = self.mid_delay[1usize]
+            let next = self.mid.output[i]
+            let lowpass = (self.mid_delay[0usize] + 2.0f64 * mid + next) * 0.25f64
+            self.mid_delay[0usize] = mid
+            self.mid_delay[1usize] = next
+            let mut side = 0.0f64
+            if stereo {
+                let t = if i < ramp { (i + 1usize).to_f64() / ramp.to_f64() } else { 1.0f64 }
+                let w0 = self.previous[0usize] + t * (weights[0usize] - self.previous[0usize])
+                let w1 = self.previous[1usize] + t * (weights[1usize] - self.previous[1usize])
+                side = self.side_delay + w0 * lowpass + w1 * mid
+                self.side_delay = self.side.output[i]
+            } else {
+                self.side_delay = 0.0f64
+            }
+            if channels == 2usize {
+                self.samples.push(saturate(mid + side).to_f32())
+                self.samples.push(saturate(mid - side).to_f32())
+            } else {
+                self.samples.push(mid.to_f32())
+            }
+        }
+        self.previous = weights
+    }
+
+    pub fn decode(mut self, data: [u8], rate: usize, duration_ms: usize, stereo: bool, channels: usize) -> Result<(), MediaError> {
         if data.len() < 2usize || data.len() > 1275usize { return Err(media_err(.InvalidData, 0usize, 1050u32)) }
         if (rate != 8usize && rate != 12usize && rate != 16usize) ||
            (self.khz != 0usize && self.khz != rate) ||
@@ -853,14 +925,30 @@ impl SilkDecoder {
             return Err(media_err(.UnsupportedFeature, 0usize, 1051u32))
         }
         self.khz = rate
+        self.mid.khz = rate
+        self.side.khz = rate
         let frames = if duration_ms == 10usize { 1usize } else { duration_ms / 20usize }
         let subframes = if duration_ms == 10usize { 2usize } else { 4usize }
         let mut r = Range.new(data)
         let mut vad = [false; 3]
+        let mut side_vad = [false; 3]
         for i in 0usize..frames { vad[i] = r.uniform(2u64) != 0usize }
         if r.uniform(2u64) != 0usize { return Err(media_err(.UnsupportedFeature, 0usize, 1052u32)) }
+        if stereo {
+            for i in 0usize..frames { side_vad[i] = r.uniform(2u64) != 0usize }
+            if r.uniform(2u64) != 0usize { return Err(media_err(.UnsupportedFeature, 0usize, 1052u32)) }
+        }
+        let mid_only = [192u32, 64u32]
         for i in 0usize..frames {
-            self.frame(mut r, vad[i], i == 0usize, subframes)
+            let weights = if stereo { stereo_weights(mut r) } else { [0.0f64; 2] }
+            let coded = stereo && (side_vad[i] || r.symbol(mid_only, 0usize) == 0usize)
+            self.mid.frame(mut r, vad[i], i == 0usize, subframes)
+            if coded {
+                self.side.frame(mut r, side_vad[i], i == 0usize, subframes)
+            } else if self.side.coded {
+                self.side = Channel.new(rate)
+            }
+            self.unmix(weights, stereo, channels, subframes * rate * 5usize)
         }
         Ok(())
     }

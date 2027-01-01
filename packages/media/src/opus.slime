@@ -1,6 +1,6 @@
 //! Ogg container parser (with strict Ogg CRC-32 verification) and RFC 7845 /
 //! RFC 6716 Opus header, `OpusTags`, and TOC packet framing parser.
-//! Native-rate mono SILK synthesis and granule trimming.
+//! Native-rate SILK synthesis and granule trimming.
 
 use super.silk.{SilkDecoder}
 
@@ -228,17 +228,17 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
 fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: SilkDecoder) -> Result<(), MediaError> {
     let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
     let info = packet_layout(packet, offset, mut layout)?
-    if info.config >= 12u8 || info.stereo || head.channels != 1u8 || head.mapping_family != 0u8 || head.output_gain_q8 != 0i16 {
+    if info.config >= 12u8 || head.mapping_family != 0u8 {
         return Err(media_err(.UnsupportedFeature, offset, 1040u32))
     }
     let rate = info.bandwidth_khz.to_usize() * 2usize
     let ms = info.frame_duration_us.to_usize() / 1000usize
-    let count = checked_add_usize(decoder.samples.len(), rate * ms * info.frame_count, offset)?
-    let _ = validate_audio_samples(rate.to_u32() * 1000u32, 1u32, count.to_u64(), limits, offset)?
+    let count = checked_add_usize(decoder.samples.len() / head.channels.to_usize(), rate * ms * info.frame_count, offset)?
+    let _ = validate_audio_samples(rate.to_u32() * 1000u32, head.channels.to_u32(), count.to_u64(), limits, offset)?
     let mut pos = layout.start
     for i in 0usize..info.frame_count {
         let end = pos + layout.sizes[i]
-        decoder.decode(packet[pos..end], rate, ms)?
+        decoder.decode(packet[pos..end], rate, ms, info.stereo, head.channels.to_usize())?
         pos = end
     }
     Ok(())
@@ -382,26 +382,30 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDeco
     })
 }
 
-/// Decodes mono SILK at 8, 12, or 16 kHz. Ogg positions always count 48 kHz ticks.
+/// Decodes SILK at 8, 12, or 16 kHz. Ogg positions always count 48 kHz ticks.
 pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
     let mut decoder = SilkDecoder.new()
     let info = walk_ogg(data, limits, true, mut decoder)?
+    let channels = info.head.channels.to_usize()
     let rate = decoder.khz.to_u64()
-    if rate == 0u64 || info.last_granule > decoder.samples.len().to_u64() * 48u64 / rate ||
+    if rate == 0u64 || info.last_granule > (decoder.samples.len() / channels).to_u64() * 48u64 / rate ||
        info.last_granule < info.head.pre_skip.to_u64() {
         return Err(media_err(.InvalidData, 0usize, 1041u32))
     }
     let start = (info.head.pre_skip.to_u64() * rate / 48u64).to_usize()
     let end = (info.last_granule * rate / 48u64).to_usize()
-    let mut samples: Vec<f32> = Vec.with_capacity(end - start)
-    // RFC 6716 sections 4.2.8-9. One sample of mid-side delay plus
-    // the native-rate delay from the reference resampler.
-    let delay = if rate == 8u64 { 5usize } else if rate == 12u64 { 10usize } else { 13usize }
+    let mut samples: Vec<f32> = Vec.with_capacity((end - start) * channels)
+    // RFC 6716 section 4.2.9, native-rate delay from the reference resampler.
+    let delay = if rate == 8u64 { 4usize } else if rate == 12u64 { 9usize } else { 12usize }
+    let gain = pow(10.0f64, info.head.output_gain_q8.to_f64() / 5120.0f64).to_f32()
     for i in start..end {
-        samples.push(if i >= delay { decoder.samples[i - delay] } else { 0.0f32 })
+        for c in 0usize..channels {
+            let v = if i >= delay { decoder.samples[(i - delay) * channels + c] * gain } else { 0.0f32 }
+            samples.push(if v < -1.0f32 { -1.0f32 } else if v > 1.0f32 { 1.0f32 } else { v })
+        }
     }
     Ok(AudioPcm {
-        sample_rate: rate.to_u32() * 1000u32, channels: 1u32, bits_per_sample: 16u32,
+        sample_rate: rate.to_u32() * 1000u32, channels: channels.to_u32(), bits_per_sample: 16u32,
         frames: (end - start).to_u64(), samples: samples,
     })
 }
