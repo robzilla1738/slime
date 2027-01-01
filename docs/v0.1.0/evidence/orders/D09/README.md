@@ -1199,3 +1199,21 @@ time slime test packages/media --offline --no-record --json
 Each 8, 11.025, 12, 16, 22.05 and 24 kHz transient stream matched FFmpeg's exact 9,792 sample frames, with normalized RMS error below 0.00000042 and no alignment adjustment. All six invalid reservoir backpointers and a short scale partition failed without replacing PCM. Both intensity steps and all four two-bit positions matched a scalar reference using the FFmpeg position-zero signal. For position 3 FFmpeg 9.1 attenuated the left channel and filled the right. [ISO/IEC 13818-3 §2.4](https://ossrs.net/lts/zh-cn/assets/files/ISO_IEC_13818-3-MP3-1997-8bbd47f7cd4e0325f23b9473f6932fa1.pdf#page=33) reserves the maximum position for separate channels when MS is off, so this case explicitly checks that the right stays silent.
 
 Four MPEG-1 FFmpeg and CoreAudio comparisons, both silence files, all nine negative controls, locked resolution and 19 VM tests passed. Build 22.00 s, driver 3,507,832 bytes (+160), low-rate and intensity checks 2.16 s, prior controls 2.40 s, VM 3.38 s. Output includes whole coded granules, with no gapless trim. Layers I and II remain probe-only. Fuzz and speed qualification remain open.
+
+### AVIF locations and display transforms
+
+Proof `d1a3eaf8`, implementation and extra invalid associations `2c30e6ff`. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0, FFmpeg 9.1. The prior decoder passed a contiguous colour and alpha control, then failed with the same two AV1 payloads split into three extents each. The item reader now checks the combined extent lengths against the input budget before reassembly. Contiguous items still borrow the original bytes. Probe and decode share the displayed dimensions. An inverse coordinate mapping applies the clean aperture, quarter-turn and [libavif mirror convention](https://github.com/AOMediaCodec/libavif/blob/main/include/avif/avif.h) to colour and alpha together.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avif_items.py "$MCLI"
+for t in test_avif_alpha test_av1_lossless test_av1_quantized; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+Out-of-file-order spans reconstructed the original RGBA bytes. Twelve rotation and mirror combinations matched independently rearranged pixel rows after a 19×12 clean aperture. Premultiplied colours matched scalar unpremultiplication. Seven malformed span, link or property cases preserved the prior output. Three earlier alpha, 24 lossless and 52 quantized cases passed with locked resolution and 19 VM tests. Build 21.61 s, driver 3,524,680 bytes (+16,848), new tests 0.23 s, earlier controls 7.89 s, VM 3.44 s. Fractional pixel boundaries, derived image grids and higher bit depth remain open. This work does not qualify D09 throughput or fuzz targets.
