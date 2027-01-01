@@ -153,13 +153,16 @@ static void ws_scan_frames_locked(rec_conn_t *c, const uint8_t *buf, size_t n, i
             else if ((op >= 3 && op < 8) || op > 10 || w->payload >> 63 ||
                      (hdr == 4 && w->payload < 126) || (hdr == 10 && w->payload < 65536))
                 error = "invalid_ws_frame";
-            else if (op >= 8 && (!fin || tag > 125)) error = "invalid_ws_control";
+            else if (op >= 8 && (!fin || tag > 125 || (op == 8 && tag == 1))) error = "invalid_ws_control";
+            else if (op < 8 && (op == 0) != w->fragmented) error = "invalid_ws_continuation";
+            else if (masked == is_tx) error = "invalid_ws_mask";
             if (error) { *w = (ws_cursor){.failed = 1}; http_gap_locked(error); return; }
             w->remaining = w->payload + 4u * masked;
         }
         if (w->remaining > n) { w->remaining -= n; return; }
         buf += w->remaining;
         n -= w->remaining;
+        if (op < 8) w->fragmented = !fin;
         uint64_t plen = w->payload;
         w->have = w->remaining = 0;
         if (!recording_full()) {

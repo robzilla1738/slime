@@ -22,7 +22,7 @@ typedef struct {
 #endif
 
 typedef struct { uint8_t *data; size_t len, cap; int overflow; } http_buffer;
-typedef struct { uint8_t header[10], have, failed; uint64_t payload, remaining; } ws_cursor;
+typedef struct { uint8_t header[10], have, failed, fragmented; uint64_t payload, remaining; } ws_cursor;
 
 typedef struct rec_conn {
     struct rec_conn *next;
