@@ -4853,3 +4853,45 @@ test "positive infinity and quiet NaN survive as constants" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_chunk_mut() {
+    let source = r#"namespace chunk_mut
+pub struct Row { cells: Vec<u64> }
+priv fn extend(mut r: Row, key:u64){r.cells.push(key)}
+pub fn update(mut rows:[Row], width:u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<Row>(mut rows,width,{ g:u64, mut part:[Row] => {
+        for item in mut part { extend(mut item,g+1u64) }
+    } })
+}
+pub fn groups(ids:[u64])->Vec<u64> needs { std.tasks.Tasks } {
+    std.tasks.par_map<u64,u64>(ids,{ id:u64 => id*3u64 })
+}
+test "parallel chunk writes preserve nested storage and partial final group" {
+    provide { std.tasks.PoolTasks } {
+        let rows=Vec.new<Row>()
+        for i in 0u64..5u64 {rows.push(Row {cells:Vec.new<u64>()})}
+        update(mut rows.view_of_mut(),2u64)
+        update(mut rows.view_of_mut(),4u64)
+        let counts=groups([1u64,3u64,2u64])
+        assert counts[1u64]==9u64 && counts[2u64]==6u64
+        for i in 0u64..5u64 {
+            assert rows[i].cells.len()==2u64
+            assert rows[i].cells[0u64]==i/2u64+1u64
+            assert rows[i].cells[1u64]==i/4u64+1u64
+        }
+    }
+}
+"#;
+    let dir = source_tree(
+        "chunk_mut",
+        &[
+            ("package.blood", "Package { name: \"chunk_mut\", caps: [.Scheduler] }\n"),
+            ("chunk_mut.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
