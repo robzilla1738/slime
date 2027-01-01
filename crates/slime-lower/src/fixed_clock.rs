@@ -215,7 +215,7 @@ impl MirLowerCtx<'_> {
     }
 }
 
-fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
+pub(super) fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
     let HirExprKind::Call { callee, args, .. } = &provider.kind else {
         return None;
     };
