@@ -167,6 +167,8 @@ pub struct PortOptions {
     pub translate_tests: bool,
     /// Emit `slime.toml` when porting a package directory.
     pub emit_slime_toml: bool,
+    /// Opt in to process-local symbolic address salts for C entry points.
+    pub c_opaque_addresses: bool,
     /// Override package name (otherwise inferred from manifest or directory name).
     pub package_name: Option<String>,
     /// Optional `slime` binary used to run Z01's shared `check_with_slime`.
@@ -180,6 +182,7 @@ impl Default for PortOptions {
         Self {
             translate_tests: true,
             emit_slime_toml: true,
+            c_opaque_addresses: false,
             package_name: None,
             verify_with_slime: None,
             run_slime_tests: true,
@@ -476,9 +479,15 @@ pub fn port_package(
     for (path, module) in ts_package.emit() {
         package.add_file(&path, module, &mut report)?;
     }
-    for (module, unit) in c::link(c_files) {
+    package.separate_programs = c_files.iter().filter(|f| f.has_main()).count() > 1;
+    let linked = c::link(c_files, opts.c_opaque_addresses).collect::<Vec<_>>();
+    let c_caps = linked.iter().flat_map(|(module, _)| module.capabilities.iter().cloned()).collect();
+    for (module, unit) in linked {
         let source = module.source_path.clone();
         let path = package.add_file(Path::new(&source), module, &mut report)?;
+        if package.separate_programs && opts.emit_slime_toml {
+            package.write_program(out_dir, &final_name, &path, &unit, &c_caps)?;
+        }
         package.link_c(path, &unit);
     }
     if lang == SourceLang::Go {

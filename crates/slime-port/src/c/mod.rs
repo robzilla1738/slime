@@ -30,6 +30,7 @@ pub fn translate(src: &str, path_label: &str, is_test_file: bool) -> Result<Port
 
 pub(crate) struct Link {
     pub unit: ast::CUnit,
+    pub caps: std::collections::BTreeSet<String>,
     pub referenced: std::collections::BTreeSet<String>,
 }
 
@@ -62,14 +63,33 @@ pub(crate) fn prepare(
     })
 }
 
-pub(crate) fn link(files: Vec<Translation>) -> impl Iterator<Item = (PortModule, Link)> {
+impl Translation {
+    pub(crate) fn has_main(&self) -> bool {
+        self.unit.has_main()
+    }
+}
+
+impl ast::CUnit {
+    pub(crate) fn has_main(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item,
+            ast::Item::Fn(f) if f.name == "main" && f.body.is_some())
+        })
+    }
+}
+
+pub(crate) fn link(
+    files: Vec<Translation>,
+    opaque_addresses: bool,
+) -> impl Iterator<Item = (PortModule, Link)> {
     let plans = state::analyze(
         &files
             .iter()
             .map(|f| (f.label.as_str(), &f.unit))
             .collect::<Vec<_>>(),
     );
-    files.into_iter().zip(plans).map(|(file, plan)| {
+    files.into_iter().zip(plans).map(move |(file, mut plan)| {
+        plan.opaque_addresses = opaque_addresses;
         let (module, referenced) = emit::emit_linked(
             &file.unit,
             file.comments,
@@ -79,10 +99,12 @@ pub(crate) fn link(files: Vec<Translation>) -> impl Iterator<Item = (PortModule,
             &file.imports,
             plan,
         );
+        let caps = module.capabilities.clone();
         (
             module,
             Link {
                 unit: file.unit,
+                caps,
                 referenced,
             },
         )

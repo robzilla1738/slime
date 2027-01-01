@@ -152,6 +152,10 @@ pub enum Stmt {
         /// 1-based line number.
         line: usize,
     },
+    /// A comma-separated declaration introduces no new lexical scope.
+    Declarations(Vec<Stmt>),
+    /// Integer constants visible until the end of the containing block.
+    Enum(Vec<(String, Option<Expr>)>, usize),
     /// Block `{ ... }`.
     Block(Vec<Stmt>, usize),
     /// `if (cond) then_s [else else_s]`.

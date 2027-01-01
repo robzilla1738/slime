@@ -584,3 +584,66 @@ cargo build --release --offline --locked -p slime-port
 wc -c "$CARGO_TARGET_DIR/release/slime-port"
 python3 -B crates/slime-port/tests/compare_ts_project.py "$MS" "$CARGO_TARGET_DIR/release/slime-port" "$SLIME_BIN"
 ```
+
+## C · three executables in one package
+
+The unmodified four translation units of
+[imneme/pcg-c-basic](https://github.com/imneme/pcg-c-basic/tree/bc39cd76ac3d541e618606bcc6e1e5ba5e5e6aa3)
+include three separate C programs. The reader at `57976a76` missed
+all three, reporting three parse failures despite a clean 6/6 for
+the library. The independent Clang controls at `c4029fa2` passed both
+expected outputs. Translation failed on one source and marked one
+of the other three functions clean. The unsafe format and raw address
+control passed.
+
+At `ab17a03e` each executable has its own manifest under bin, calling
+a module in the common translated library. All four sources parse and
+all 170 comments survive. The default reader still reports eight
+address casts and one mutable global, leaving 9/12 functions clean.
+The demos' optional random mode uses process-local pointer values,
+including a host function address, for seeding. For programs treating
+those values only as opaque numeric salts, the explicit
+`--c-opaque-addresses` option supplies distinct symbol offsets from a
+clock-derived process base. This mode translates 12/12 with zero
+diagnostics, no trusted code and no edits to source or output.
+It cannot preserve physical addresses or pointer ordering. Returning
+an address or borrowing an element through an unproven offset still
+requires review.
+
+macOS 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8, Python 3.15.3,
+Blood 0.0.27 and optimized Slime `497c103d`. Set PCG to the pinned
+checkout, BASE_PORT to the previous release-mode reader, SLIME_BIN and
+BLOOD_BIN to the matching tools and CARGO_TARGET_DIR to an isolated
+directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1
+git -C "$PCG" rev-parse HEAD
+git -C "$PCG" status --short
+"$BASE_PORT" pkg c "$PCG" -o "$CARGO_TARGET_DIR/before" --json
+cargo test --offline --locked -p slime-port --test z02_c_programs
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+/usr/bin/time -p cargo build --offline --locked --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+wc -c "$BASE_PORT" "$PORT"
+"$PORT" pkg c "$PCG" -o "$CARGO_TARGET_DIR/strict" --json
+/usr/bin/time -p python3 -B crates/slime-port/tests/compare_pcg_demos.py "$PCG" "$PORT" "$SLIME_BIN"
+```
+
+All 62 reader tests passed before adding the extra escaping-pointer
+control. The final focused run passed all three executable tests in
+2.34 s. Strict Clippy passed. Release-mode build took 17.33 s. Reader
+size grew from 1,859,216 to 1,897,296 bytes (+2.05%). This growth
+needs qualification alongside earlier size changes.
+
+The external comparison took 4.33 s. Each engine matched all 15,036
+bytes across 18 deterministic runs including default, zero, negative,
+non-numeric and signed decimal prefix counts. Native binaries took
+actual process arguments. VM and JIT called the generated entry points
+with explicit argument vectors. For random mode all engines additionally
+produced valid 65-flip, 33-roll and 52-card rounds. Native launches
+also yielded distinct rounds. No claim of matching host-specific
+random output, arbitrary C pointer arithmetic, locale-specific parsing,
+binary printf output beyond ASCII characters, or complete corpus
+qualification. This is the same package as the library proof above.
