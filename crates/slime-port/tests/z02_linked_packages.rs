@@ -3804,3 +3804,36 @@ test "the borrowed spare writer commits only its written prefix" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_key_owners() {
+    let source = r#"namespace key_owners
+pub struct Labels { pub origin: Option<str> }
+pub fn ordered(left: str, right: str) -> bool {
+    std.text.cmp(left,right) is .Less
+}
+test "owned keys retain their original bytes and support borrowed lookups" {
+    let source = "x-ab+z"
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(source[2..4].clone())
+    let _ = seen.insert("β")
+    let _ = seen.insert("ab")
+    assert seen.len() == 2
+    assert seen.contains_str("ab") && !seen.contains_str("AB")
+    assert seen.contains_str("β")
+    assert ordered("ab", "ab1") && ordered("a", "β")
+    assert !ordered("β", "b") && !ordered("abc", "abc")
+}
+"#;
+    let dir = source_tree(
+        "key_owners",
+        &[
+            ("package.blood", "Package { name: \"key_owners\", caps: [] }\n"),
+            ("key_owners.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
