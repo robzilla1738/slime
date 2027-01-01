@@ -81,6 +81,7 @@ const NEXT_MPS: [u8; 64] = [
 pub struct Cabac {
     pub bits: Bits,
     state: [u8; 135],
+    synchronized: [u8; 135],
     range: u32,
     offset: u32,
 }
@@ -96,10 +97,41 @@ impl Cabac {
             states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
                         else { (2i32 * (pre - 64i32) + 1i32).to_u8() }
         }
-        let mut r = Cabac { bits: input, state: states, range: 510u32, offset: 0u32 }
+        let mut r = Cabac { bits: input, state: states, synchronized: states, range: 510u32, offset: 0u32 }
         r.offset = r.bits.read(9u32)
         if r.offset >= r.range { r.bits.failed = true }
         r
+    }
+
+    // In wavefront mode the second CTU's probability states seed the
+    // following row, while range and offset restart on a byte boundary.
+    pub fn synchronize(mut self) {
+        self.synchronized = self.state
+    }
+
+    pub fn restart(mut self, start: usize, expected: usize) -> bool {
+        if !self.end() || self.bits.failed || self.bits.pos == 0usize { return false }
+        let final_bit = self.bits.pos - 1usize
+        let mask = 128u8 >> (final_bit % 8usize).to_u32()
+        if (self.bits.bytes[final_bit / 8usize] & mask) == 0u8 { return false }
+        while self.bits.pos % 8usize != 0usize {
+            if self.bits.flag() { return false }
+        }
+        // Entry offsets count emulation-prevention bytes, but the reader
+        // stores the unescaped RBSP. Recount only this completed row.
+        let end = self.bits.pos / 8usize
+        let mut bytes = end - start
+        let mut zeros = 0usize
+        for i in start..end {
+            let value = self.bits.bytes[i]
+            if zeros == 2usize && value <= 3u8 { bytes += 1usize; zeros = 0usize }
+            zeros = if value == 0u8 { zeros + 1usize } else { 0usize }
+        }
+        if bytes != expected { return false }
+        self.state = self.synchronized
+        self.range = 510u32
+        self.offset = self.bits.read(9u32)
+        !self.bits.failed && self.offset < self.range
     }
 
     fn normalize(mut self) {

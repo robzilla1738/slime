@@ -241,21 +241,31 @@ impl Frame {
         }
     }
 
-    fn decode(mut self, mut r: Cabac) -> Result<(), MediaError> {
+    fn decode(mut self, mut r: Cabac, entries: [usize]) -> Result<(), MediaError> {
         let mut offsets: Vec<Offsets> = Vec.new()
         let n = 1usize << self.seq.ctu.to_u32()
         let log = self.seq.ctu
         let cols = (self.seq.width + n - 1usize) / n
         let rows = (self.seq.height + n - 1usize) / n
+        if r.bits.failed { return Err(media_err(.Truncated, r.bits.pos / 8usize, 1980u32)) }
+        let mut start = (r.bits.pos - 9usize) / 8usize
         for i in 0usize..(cols * rows) {
             if self.p.sao_y || self.p.sao_c {
                 let item = read_offsets(mut r, offsets.as_slice(), cols, self.p.sao_y, self.p.sao_c)
                 offsets.push(item)
             }
             self.coding(mut r, (i % cols) * n, (i / cols) * n, log)?
+            if self.p.wavefront && i % cols == 1usize { r.synchronize() }
             let last = r.end()
             if r.bits.failed || last != (i + 1usize == cols * rows) {
                 return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1965u32))
+            }
+            if self.p.wavefront && !last && (i + 1usize) % cols == 0usize {
+                if !r.restart(start, entries[i / cols]) {
+                    return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1979u32))
+                }
+                start = (r.bits.pos - 9usize) / 8usize
+                self.qp = self.p.qp
             }
         }
         // In 9.3.4.3.5 the last bit shifted into the arithmetic decoder
@@ -330,7 +340,7 @@ pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, M
         }
         if kind != 19u8 && kind != 20u8 { return Err(media_err(.UnsupportedFeature, at, 1970u32)) }
         let pps = match settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
-        let p = slice_header(mut b, seq, pps)?
+        let (p, entries) = slice_header(mut b, seq, pps)?
         if output.frame_count > 0usize &&
            (output.width.to_usize() != seq.visible_w || output.height.to_usize() != seq.visible_h) {
             return Err(media_err(.InvalidDimensions, at, 1972u32))
@@ -341,7 +351,7 @@ pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, M
         }
         let mut r = Cabac.start(take b, p.qp)
         let mut frame = Frame.create(seq, p)
-        frame.decode(mut r)?
+        frame.decode(mut r, entries.as_slice())?
         crop(frame.y, seq, 1usize, mut output.pixels)
         crop(frame.u, seq, 2usize, mut output.pixels)
         crop(frame.v, seq, 2usize, mut output.pixels)
