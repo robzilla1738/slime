@@ -62,10 +62,25 @@ pub fn sum_opt(v: Option<i32>) -> i32 {
     g
 }
 
+pub fn guard_tail(x: Option<i32>) -> i32 {
+    match x {
+        Some(v) if v > 10 => {
+            v * 2
+        },
+        Some(v) if v > 0 => v + 1,
+        Some(_) => -1,
+        None => 0,
+    }
+}
+
 test "blood w4c constructs" {
     assert sum_opt(Some(5)) == 7;
     assert sum_opt(Some(12)) == 13;
     assert sum_opt(None) == 2;
+    assert guard_tail(Some(12)) == 24;
+    assert guard_tail(Some(5)) == 6;
+    assert guard_tail(Some(-3)) == -1;
+    assert guard_tail(None) == 0;
 }
 "#;
     let m = port_source(SourceLang::Blood, src, "w4c.blood", true).expect("port blood");
@@ -79,14 +94,17 @@ test "blood w4c constructs" {
     assert!(m.slime_source.contains("while true"), "{}", m.slime_source);
     assert!(m.slime_source.contains("|y|"), "{}", m.slime_source);
     assert!(m.slime_source.contains("z if z > 10 =>"), "{}", m.slime_source);
+    assert!(m.slime_source.contains("Some(v) if v > 10"), "{}", m.slime_source);
+    assert!(m.slime_source.contains("Some(v) if v > 0"), "{}", m.slime_source);
     let m_ns = port_source(
         SourceLang::Blood,
-        "pub fn f(x: Opt<i32>) -> i32 { if let Opt::Some(w) = x { w } else { 0 } }",
+        "pub fn f(x: Opt<i32>) -> i32 { if let Opt::Some(w) = x { w } else { 0 } }\npub fn g(x: Opt<i32>) -> i32 { match x { Opt::Some(v) if v > 10 => v * 2, Opt::Some(v) => v, Opt::None => 0 } }",
         "ns.blood",
         false,
     )
     .expect("port blood :: pattern");
     assert!(m_ns.slime_source.contains("Opt.Some(w)"), "{}", m_ns.slime_source);
+    assert!(m_ns.slime_source.contains("Opt.Some(v) if v > 10"), "{}", m_ns.slime_source);
     if let Some(slime) = find_slime_bin() {
         run_slime_test(&slime, "blood_w4c", &m.slime_source);
     }

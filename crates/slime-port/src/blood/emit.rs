@@ -848,9 +848,15 @@ impl BloodCtx {
                     } else {
                         self.render_pattern(&arm.pat)
                     };
+                    let head = if let Some(g) = &arm.guard {
+                        let gs = self.render_expr(g, Some("bool"));
+                        format!("{p} if {gs}")
+                    } else {
+                        p
+                    };
                     match &arm.body {
                         Expr::Block(bstmts, _) => {
-                            self.em.writeln(&format!("{p} => {{"));
+                            self.em.writeln(&format!("{head} => {{"));
                             self.em.indent += 1;
                             let mut arm_scope = BTreeMap::new();
                             bind_match_pat_type(&arm.pat, scrut_ty.as_deref(), &mut arm_scope);
@@ -862,7 +868,7 @@ impl BloodCtx {
                         }
                         other => {
                             let b = self.render_expr(other, tail_ret.as_deref());
-                            self.em.writeln(&format!("{p} => {b},"));
+                            self.em.writeln(&format!("{head} => {b},"));
                         }
                     }
                 }
@@ -1665,6 +1671,9 @@ fn scan_expr_mut(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Match { scrutinee, arms, .. } | Expr::Catch(scrutinee, arms, _) => {
             scan_expr_mut(scrutinee, out);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    scan_expr_mut(g, out);
+                }
                 scan_expr_mut(&arm.body, out);
             }
         }
