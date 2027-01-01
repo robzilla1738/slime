@@ -125,3 +125,8 @@ node tools/validate_editor.mjs
 3. **Production signing key:** Ephemeral Ed25519 key was used and deleted on exit. Real releases require the project owner's offline `SLIME_RELEASE_SIGNING_KEY` and pinned public key.
 4. **Internal test crate license metadata:** `slime-test-allocator` (workspace-only test crate) lacks a `license` field in its `Cargo.toml`; all `149` other Rust crates and all `66/66` Slime packages declare licenses.
 5. **No publication performed:** `Q07` reports `hold` (`2,015` open obligations); `Cargo.toml` stays at `0.0.10` until owner decision in `Q10`.
+
+## Post-Wave-4H Inventory Test Sync Addendum
+
+- Wave 4H (`Q06`, PR `#592`, `9b4a15e9`) legitimately grew in-tree `packages/` from `66` to `81` (`ecosystem_audit.py --strict-trusted`: `81/81` PASS, `153` tests, `0` failed, `81/81` licensed).
+- Updated `bench/v010/q09/tests/test_q09_rehearsal.py` and `bench/v010/q09/tests/test_review_spruce_q09_adversarial.py` to assert both `== 81` and exact equality against independent on-disk `packages/**/slime.toml` discovery (excluding `/tests/` fixtures), keeping `missing_license_count == 0` (`11/11` tests pass).
