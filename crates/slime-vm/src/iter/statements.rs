@@ -50,7 +50,12 @@ impl<'m> Vm<'m> {
             } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.set(h, val))?;
+                let mut releases = Releases::default();
+                self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| {
+                    let index = t.resolve_handle(h)?;
+                    t.replace_row(index, val, |old| releases.consume(old))
+                })?;
+                self.account_releases(releases);
             }
 
             Statement::TableSetAt {
@@ -61,7 +66,21 @@ impl<'m> Vm<'m> {
             } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, dense_index, *span)?, *span)?;
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                self.with_table_mut_diag(frame_idx, table, None, Some(idx as u64), *span, |t| t.set_at(idx, val))?;
+                let mut releases = Releases::default();
+                let module = self.module;
+                self.with_table_mut_diag(frame_idx, table, None, Some(idx as u64), *span, |t| {
+                    let id = module.tables[t.table_id as usize].elem_type;
+                    let elem = &module.table_types[id.index()].elem_ty;
+                    // User drop glue has already handled the replaced value.
+                    if module.type_needs_drop(elem)
+                        && !slime_mir::cleanup::type_has_user_drop(module, &module.user_drops, elem)
+                    {
+                        t.replace_row(idx as usize, val, |old| releases.consume(old))
+                    } else {
+                        t.set_at(idx, val)
+                    }
+                })?;
+                self.account_releases(releases);
             }
 
             Statement::TableRemove {

@@ -504,9 +504,27 @@ impl TableInstance {
     }
 
     pub fn write_row(&mut self, dense_idx: usize, val: Value) -> Result<(), TrapCode> {
+        self.replace_row(dense_idx, val, drop)
+    }
+
+    /// Move previous owner fields out for destruction. Callback writebacks
+    /// use write_row because they preserve the same logical storage.
+    pub(crate) fn replace_row(
+        &mut self,
+        dense_idx: usize,
+        val: Value,
+        mut discard: impl FnMut(Value),
+    ) -> Result<(), TrapCode> {
+        if dense_idx >= self.len() as usize {
+            return Err(TrapCode::OutOfBounds);
+        }
         let parts = self.split_row(val)?;
         for (col, v) in self.columns.iter_mut().zip(parts) {
-            col.set(dense_idx, v)?;
+            if let ColumnData::Generic(values) = col {
+                discard(std::mem::replace(&mut values[dense_idx], v));
+            } else {
+                col.set(dense_idx, v)?;
+            }
         }
         Ok(())
     }
