@@ -17,9 +17,18 @@ impl BloodCtx<'_> {
                 "@copy\npub enum Ordering { Less, Equal, Greater }",
             );
         }
+        if decl.trait_name.as_deref() == Some("std.Ord") {
+            self.declare("ordering_reverse","impl Ordering { pub fn reverse(self) -> Ordering { match self { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } }");
+        }
         for method in &decl.methods {
             let mut f = method.clone();
             f.is_pub = true;
+            if decl.trait_name.as_deref() == Some("std.Ord")
+                && f.name == "cmp"
+                && self.own.contains(&format!("{name}.cmp"))
+            {
+                f.name = "_blood_order_cmp".into();
+            }
             f.name = format!("{name}.{}", f.name);
             for ty in f
                 .params
@@ -41,6 +50,24 @@ impl BloodCtx<'_> {
 
 use super::{intrinsics::path, Expr};
 impl BloodCtx<'_> {
+    pub(super) fn vector_sort(&mut self, elem: &str) -> String {
+        let name = format!("_blood_sort_{elem}");
+        self.declare(
+            &name,
+            &format!(
+                "fn {name}(mut items:Vec<{elem}>) {{
+    for i in 1usize..items.len() {{
+        let mut j=i
+        while j > 0usize && items[j].cmp(items[j - 1usize]) == .Less {{
+            items.swap(j, j - 1usize)
+            j -= 1usize
+        }}
+    }}
+}}"
+            ),
+        );
+        name
+    }
     pub(super) fn standard_call(
         &mut self,
         callee: &Expr,
@@ -50,11 +77,28 @@ impl BloodCtx<'_> {
         let full = path(callee)?;
         match (full.as_str(), args) {
             ("std.Hash.hash", [key]) => Some(format!("{}.hash()", self.render_expr(&key.2, None))),
-            ("std.Ord.cmp", [a, b]) => Some(format!(
-                "{}.cmp({})",
-                self.render_expr(&a.2, None),
-                self.render_expr(&b.2, None)
-            )),
+            ("std.Ord.unordered", [a]) => {
+                Some(format!("{}.unordered()", self.render_expr(&a.2, None)))
+            }
+            ("std.Ord.cmp", [a, b]) => {
+                let ty = self
+                    .infer_expr_type(&a.2)
+                    .or_else(|| self.infer_expr_type(&b.2))
+                    .unwrap_or_default();
+                let lhs = self.render_expr(&a.2, None);
+                let rhs = self.render_expr(&b.2, None);
+                if super::is_int_type_name(&ty) {
+                    let name = format!("_blood_order_{ty}");
+                    self.declare(&name,&format!("fn {name}(a: {ty}, b: {ty}) -> Ordering {{ if a < b {{ .Less }} else if a > b {{ .Greater }} else {{ .Equal }} }}"));
+                    return Some(format!("{name}({lhs}, {rhs})"));
+                }
+                let method = if self.own.contains(&format!("{ty}.cmp")) {
+                    "_blood_order_cmp"
+                } else {
+                    "cmp"
+                };
+                Some(format!("{lhs}.{method}({rhs})"))
+            }
             ("std.Show.show", [value, dst]) => Some(format!(
                 "{}.show(mut {})",
                 self.render_expr(&value.2, None),
@@ -78,21 +122,7 @@ impl BloodCtx<'_> {
             }
             ("std.slice.sort" | "std.slice.sort_unstable", [data]) if types.len() == 1 => {
                 let elem = self.fmt_type(&types[0]);
-                let name = format!("_blood_sort_{elem}");
-                self.declare(
-                    &name,
-                    &format!(
-                        "fn {name}(mut items:Vec<{elem}>) {{
-    for i in 1usize..items.len() {{
-        let mut j=i
-        while j > 0usize && items[j].cmp(items[j - 1usize]) == .Less {{
-            items.swap(j, j - 1usize)
-            j -= 1usize
-        }}
-    }}
-}}"
-                    ),
-                );
+                let name = self.vector_sort(&elem);
                 Some(format!("{name}(mut {})", self.render_expr(&data.2, None)))
             }
             _ => None,
@@ -140,7 +170,7 @@ impl BloodCtx<'_> {
         }
         let id = format!("_blood_clone_{}", safe_ident(ty));
         let call = format!("{id}({value})");
-        if ty == "String" {
+        if ty == "String" || ty == "BigInt" {
             return format!("{value}.clone()");
         }
         if self.helpers.contains_key(&id) || !self.cloning.insert(id.clone()) {
@@ -167,6 +197,28 @@ impl BloodCtx<'_> {
             let mut arms = vec![];
             for v in en.variants {
                 let tag = safe_ident(&v.name);
+                if !v.struct_fields.is_empty() {
+                    let ids = v
+                        .struct_fields
+                        .iter()
+                        .map(|f| safe_ident(&f.name))
+                        .collect::<Vec<_>>();
+                    let vals = v
+                        .struct_fields
+                        .iter()
+                        .zip(&ids)
+                        .map(|(f, n)| {
+                            let clone = self.clone_value(&self.fmt_type(&f.ty), n);
+                            format!("{n}: {clone}")
+                        })
+                        .collect::<Vec<_>>();
+                    arms.push(format!(
+                        "{ty}.{tag} {{ {} }} => {ty}.{tag} {{ {} }}",
+                        ids.join(", "),
+                        vals.join(", ")
+                    ));
+                    continue;
+                }
                 if v.tuple_fields.is_empty() {
                     arms.push(format!(".{tag} => .{tag}"));
                     continue;

@@ -25,11 +25,47 @@ impl BloodCtx<'_> {
                 );
                 return super::escape_slime_string(text);
             }
-            result.push_str(&format!("{{{}{accessor}}}", super::safe_ident(value)));
+            let name = super::safe_ident(value);
+            let access = if accessor.is_empty()
+                && self.lookup_type(&name).as_deref() == Some("_BloodText")
+            {
+                ".as_str()"
+            } else {
+                accessor
+            };
+            result.push_str(&format!("{{{name}{access}}}"));
             remaining = tail;
         }
         result.push_str(&super::escape_slime_string(remaining)[1..]);
         result
+    }
+
+    pub(super) fn decoded_result(&self) -> String {
+        let text = if self.compact_text {
+            "_BloodText"
+        } else {
+            "String"
+        };
+        format!("Result<{text}, Malformed>")
+    }
+
+    pub(super) fn declare_utf8_decode(&mut self) {
+        self.standard_error("std.Malformed");
+        self.required.insert(
+            "std.utf8.validate_utf8_slice".into(),
+            "_blood_validate_utf8".into(),
+        );
+        if self.compact_text {
+            return;
+        }
+        self.declare(
+            "decode",
+            "fn _blood_decode(bytes: [u8]) -> Result<String, Malformed> {
+    if let Some(text) = str.view_utf8(bytes) { return Ok(String.from(text)) }
+    let Err(e) = _blood_validate_utf8(bytes, 0usize, bytes.len()) else { assert false; return Err(Malformed { at: 0u64 }) }
+    Err(Malformed { at: e.byte_offset })
+}",
+        );
     }
 
     pub(super) fn text_call(
@@ -39,9 +75,73 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
+        if !self.compact_text && class == "std.text" {
+            match (method, args) {
+                ("with_capacity", [n]) => {
+                    return Some(format!(
+                        "String.with_capacity({})",
+                        self.render_as_usize(&n.2)
+                    ))
+                }
+                ("decimal_len", [_]) | ("write_decimal", [_, _, _]) => {
+                    self.declare("decimal_digits", include_str!("decimal_digits.slime"));
+                    if method == "decimal_len" {
+                        return Some(format!(
+                            "_blood_decimal_len({})",
+                            self.render_expr(&args[0].2, Some("u64"))
+                        ));
+                    }
+                    return Some(format!(
+                        "_blood_write_decimal(mut {}, {}, {})",
+                        self.render_expr(&args[0].2, None),
+                        self.render_expr(&args[1].2, Some("u64")),
+                        self.render_expr(&args[2].2, Some("u64"))
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if matches!(method, "push" | "push_byte" | "push_u64" | "push_i64")
+            && args.len() == 1
+            && self.infer_expr_type(owner).as_deref() == Some("String")
+        {
+            let dest = self.render_expr(owner, None);
+            let value = &args[0].2;
+            match method {
+                "push" => {
+                    return Some(format!(
+                        "{dest}.push_str({})",
+                        self.render_expr(value, Some("str"))
+                    ))
+                }
+                "push_byte" => {
+                    self.declare("push_ascii","fn _blood_push_ascii(mut text: String, b: u8) { assert b <= 127u8; text.push(b.to_char()) }");
+                    return Some(format!(
+                        "_blood_push_ascii(mut {dest}, {})",
+                        self.render_expr(value, Some("u8"))
+                    ));
+                }
+                "push_u64" => {
+                    return Some(format!(
+                        "{dest}.push_u64_dec({})",
+                        self.render_expr(value, Some("u64"))
+                    ))
+                }
+                "push_i64" => {
+                    self.declare("wide", include_str!("wide.slime"));
+                    self.declare("push_signed","fn _blood_push_signed(mut text: String, i: i64) { if i < 0i64 { text.push('-') }; text.push_u64_dec(_blood_unsigned_abs(i)) }");
+                    return Some(format!(
+                        "_blood_push_signed(mut {dest}, {})",
+                        self.render_expr(value, Some("i64"))
+                    ));
+                }
+                _ => {}
+            }
+        }
         if self.compact_text {
             match (class,method,args) {
-                ("std.text","from_utf8_slice",[src]) => return Some(format!("_BloodText.from_bytes({})",self.render_expr(&src.2,Some("[u8]")))),
+                ("std.text","from_utf8_slice",[src]) => return Some(format!("_blood_decode({})",self.render_expr(&src.2,Some("[u8]")))),
+                ("std.text","with_capacity",[n])=> return Some(format!("_BloodText.with_capacity({})",self.render_as_usize(&n.2))),
                 ("std.text","push_u64",[s,n]) => return Some(format!("{}.push_u64({})",self.render_expr(&s.2,None),self.render_expr(&n.2,Some("u64")))),
                 ("std.text","reserve",[s,n]) => return Some(format!("{}.reserve({})",self.render_expr(&s.2,None),self.render_as_usize(&n.2))),
                 ("std.text","decimal_len",[n]) => return Some(format!("_blood_decimal_len({})",self.render_expr(&n.2,Some("u64")))),
@@ -56,10 +156,11 @@ impl BloodCtx<'_> {
         if class == "std.text" {
             match (method, args) {
                 ("from_utf8_slice", [src]) => {
+                    self.declare_utf8_decode();
                     return Some(format!(
-                        "str.from_utf8({})",
+                        "_blood_decode({})",
                         self.render_expr(&src.2, Some("[u8]"))
-                    ))
+                    ));
                 }
                 ("repeat", [text, count]) => {
                     self.declare(

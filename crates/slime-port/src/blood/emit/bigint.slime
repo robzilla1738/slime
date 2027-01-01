@@ -63,7 +63,7 @@ fn subtract_words(mut dst: Vec<u64>, b: [u64]) {
     trim_words(mut dst)
 }
 
-fn combine_signed(a: BigInt, b: BigInt, subtract: bool) -> BigInt {
+fn combine_signed(a: view BigInt, b: view BigInt, subtract: bool) -> BigInt {
     if a.negative == (b.negative != subtract) {
         return make_integer(a.negative, add_words(a.words.as_slice(), b.words.as_slice()))
     }
@@ -140,7 +140,7 @@ impl BigInt {
         !self.negative && low + 1u64 == self.bit_len()
     }
 
-    pub fn cmp(self, rhs: BigInt) -> Ordering {
+    pub fn cmp(self, rhs: view BigInt) -> Ordering {
         if self.negative != rhs.negative {
             return if self.negative { .Less } else { .Greater }
         }
@@ -148,13 +148,13 @@ impl BigInt {
         else { compare_words(self.magnitude(), rhs.magnitude()) }
     }
 
-    pub fn eq(self, rhs: BigInt) -> bool { self.cmp(rhs) == .Equal }
+    pub fn eq(self, rhs: view BigInt) -> bool { self.cmp(rhs) == .Equal }
     pub fn abs(self) -> BigInt { BigInt { negative: false, words: self.words.clone() } }
     pub fn neg(self) -> BigInt { BigInt { negative: self.is_pos(), words: self.words.clone() } }
-    pub fn add(self, rhs: BigInt) -> BigInt { combine_signed(self, rhs, false) }
-    pub fn sub(self, rhs: BigInt) -> BigInt { combine_signed(self, rhs, true) }
+    pub fn add(self, rhs: view BigInt) -> BigInt { combine_signed(self, rhs, false) }
+    pub fn sub(self, rhs: view BigInt) -> BigInt { combine_signed(self, rhs, true) }
 
-    pub fn mul(self, rhs: BigInt) -> BigInt {
+    pub fn mul(self, rhs: view BigInt) -> BigInt {
         if self.is_zero() || rhs.is_zero() { return BigInt.zero() }
         let mut out = zero_words(self.words.len() + rhs.words.len())
         for i in 0usize..self.words.len() {
@@ -173,7 +173,7 @@ impl BigInt {
         make_integer(self.negative != rhs.negative, out)
     }
 
-    pub fn div_rem(self, rhs: BigInt) -> Result<(BigInt, BigInt), DivByZero> {
+    pub fn div_rem(self, rhs: view BigInt) -> Result<(BigInt, BigInt), DivByZero> {
         if rhs.is_zero() { return Err(DivByZero {}) }
         if self.bit_len() < rhs.bit_len() { return Ok((BigInt.zero(), self.clone())) }
         let negative = self.negative != rhs.negative
@@ -374,6 +374,7 @@ fn integer_digits(s: str, radix: u32) -> Result<BigInt, Malformed> {
     }
     if base == 0u64 { base = 10u64 }
     if start >= bytes.len() { return Err(Malformed { at: start.to_u64() }) }
+    if base == 16u64 { return parse_hex_words(bytes, start, negative) }
     let mut words: Vec<u64> = Vec.with_capacity((bytes.len() - start) / 10usize + 1usize)
     for i in start..bytes.len() {
         let c = bytes[i]
@@ -396,12 +397,12 @@ fn integer_digits(s: str, radix: u32) -> Result<BigInt, Malformed> {
 }
 
 impl BigInt {
-    pub fn div(self, rhs: BigInt) -> Result<BigInt, DivByZero> {
+    pub fn div(self, rhs: view BigInt) -> Result<BigInt, DivByZero> {
         let (q, _) = self.div_rem(rhs)?
         Ok(q)
     }
 
-    pub fn rem(self, rhs: BigInt) -> Result<BigInt, DivByZero> {
+    pub fn rem(self, rhs: view BigInt) -> Result<BigInt, DivByZero> {
         let (_, r) = self.div_rem(rhs)?
         Ok(r)
     }
@@ -414,4 +415,52 @@ impl BigInt {
         }
         hash
     }
+}
+
+// Group exact hex nibbles into words in one pass. The first malformed
+// digit wins, so scan the text left to right and reverse only the words.
+fn parse_hex_words(bytes: [u8], start: usize, negative: bool) -> Result<BigInt, Malformed> {
+    let mut words: Vec<u64> = Vec.with_capacity((bytes.len() - start + 15usize) / 16usize)
+    let mut table = [255u64; 256]
+    for i in 0usize..10usize { table[48usize + i] = i.to_u64() }
+    for i in 0usize..6usize {
+        table[65usize + i] = 10u64 + i.to_u64()
+        table[97usize + i] = 10u64 + i.to_u64()
+    }
+    let mut at = start
+    let prefix = (bytes.len() - start) % 16usize
+    if prefix != 0usize {
+        let mut value = 0u64
+        while at < start + prefix {
+            let digit = table[bytes[at].to_usize()]
+            if digit == 255u64 { return Err(Malformed { at: at.to_u64() }) }
+            value = (value << 4u32) | digit
+            at += 1usize
+        }
+        words.push(value)
+    }
+    while at < bytes.len() {
+        let mut value = 0u64
+        for block in 0usize..2usize {
+            let a = table[bytes[at].to_usize()]
+            let b = table[bytes[at + 1usize].to_usize()]
+            let c = table[bytes[at + 2usize].to_usize()]
+            let d = table[bytes[at + 3usize].to_usize()]
+            let e = table[bytes[at + 4usize].to_usize()]
+            let f = table[bytes[at + 5usize].to_usize()]
+            let g = table[bytes[at + 6usize].to_usize()]
+            let h = table[bytes[at + 7usize].to_usize()]
+            if (a | b | c | d | e | f | g | h) >= 16u64 {
+                for k in at..at + 8usize {
+                    if table[bytes[k].to_usize()] == 255u64 { return Err(Malformed { at: k.to_u64() }) }
+                }
+            }
+            value = (value << 32u32) | (a << 28u32) | (b << 24u32) | (c << 20u32) |
+                (d << 16u32) | (e << 12u32) | (f << 8u32) | (g << 4u32) | h
+            at += 8usize
+        }
+        words.push(value)
+    }
+    words.reverse()
+    Ok(make_integer(negative, words))
 }
