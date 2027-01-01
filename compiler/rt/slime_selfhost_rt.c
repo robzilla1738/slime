@@ -31,6 +31,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <stdatomic.h>
+#include <pthread.h>
 
 /* Each entry and its captures live in the declaring lexical scope.
  * Pop before calling a guard so a trap there unwinds only older entries. */
@@ -136,7 +138,7 @@ static void slime_table_begin(slime_guard *guard, void **captures) {
     slime_push_guard(guard, slime_table_end, captures, false);
 }
 
-static uint32_t slime_table_arena;
+static _Atomic uint32_t slime_table_arena;
 
 static slime_table slime_table_take(slime_table *source) {
     slime_table_require_exclusive(source);
@@ -198,8 +200,11 @@ static void slime_table_grow(slime_table *t, size_t cap) {
 }
 
 static slime_table slime_table_new(size_t width, size_t capacity) {
-    if (slime_table_arena == UINT32_MAX) slime_trap("table arena exhausted");
-    slime_table t = {.width = width, .arena = ++slime_table_arena,
+    uint32_t arena = atomic_load(&slime_table_arena);
+    do {
+        if (arena == UINT32_MAX) slime_trap("table arena exhausted");
+    } while (!atomic_compare_exchange_weak(&slime_table_arena, &arena, arena + 1));
+    slime_table t = {.width = width, .arena = arena + 1,
                      .first = UINT32_MAX, .last = UINT32_MAX};
     slime_table_grow(&t, capacity);
     t.growth = 0;
@@ -542,6 +547,94 @@ static inline int64_t slime_range_signed(slime_range *value) {
     return bits <= INT64_MAX ? (int64_t)bits : -1 - (int64_t)(UINT64_MAX - bits);
 }
 
+
+/* Match the Rust runtime's midpoint tree. Worker ownership is lexical.
+ * The parent computes the left subtree and joins its right sibling.
+ * Each callback gets the same read-only environment and a unique index. */
+typedef union {
+    slime_u128 integer;
+    float single;
+    double real;
+} slime_partial;
+
+enum slime_reduce_kind { SL_INTEGER, SL_F32, SL_F64, SL_BOOL, SL_UNIT };
+typedef slime_partial (*slime_element)(void **, size_t);
+
+typedef struct {
+    void **env;
+    slime_element map;
+    enum slime_reduce_kind kind;
+    size_t leaf;
+} slime_partition;
+
+typedef struct {
+    const slime_partition *plan;
+    size_t start, end;
+    unsigned workers;
+    slime_partial result;
+} slime_half;
+
+static slime_partial slime_merge(enum slime_reduce_kind kind, slime_partial a, slime_partial b) {
+    switch (kind) {
+    case SL_INTEGER: a.integer += b.integer; break;
+    case SL_BOOL: a.integer ^= b.integer; break;
+    case SL_F32: a.single += b.single; break;
+    case SL_F64: a.real += b.real; break;
+    case SL_UNIT: break;
+    }
+    return a;
+}
+
+static _Thread_local unsigned slime_parallel_depth;
+
+static void *slime_solve(void *arg) {
+    slime_half *task = arg;
+    const slime_partition *p = task->plan;
+    size_t n = task->end - task->start;
+    if (n <= p->leaf) {
+        slime_partial sum = {0};
+        if (p->kind == SL_F64) sum.real = 0.0;
+        if (p->kind == SL_F32) sum.single = 0.0f;
+        ++slime_parallel_depth;
+        for (size_t i = task->start; i < task->end; ++i)
+            sum = slime_merge(p->kind, sum, p->map(p->env, i));
+        --slime_parallel_depth;
+        task->result = sum;
+        return NULL;
+    }
+
+    size_t mid = task->start + n / 2;
+    unsigned next = task->workers > 1 ? task->workers / 2 : 1;
+    slime_half left = {p, task->start, mid, next, {0}};
+    slime_half right = {p, mid, task->end, next, {0}};
+    if (task->workers > 1) {
+        pthread_t sibling;
+        if (pthread_create(&sibling, NULL, slime_solve, &right))
+            slime_trap("cannot start parallel worker");
+        slime_solve(&left);
+        if (pthread_join(sibling, NULL))
+            slime_trap("cannot join parallel worker");
+    } else {
+        slime_solve(&left);
+        slime_solve(&right);
+    }
+    task->result = slime_merge(p->kind, left.result, right.result);
+    return NULL;
+}
+
+static slime_partial slime_reduce(void **env, slime_element map, size_t len,
+                                  enum slime_reduce_kind kind) {
+    const slime_partition plan = {env, map, kind, len / 256 + (len % 256 != 0)};
+    slime_half task = {&plan, 0, len, slime_parallel_depth ? 1u : 4u, {0}};
+    slime_solve(&task);
+    return task.result;
+}
+
+static size_t slime_parallel_length(slime_range r) {
+    if (!r.nonempty) return 0;
+    if (r.advances >= SIZE_MAX) slime_trap("parallel range length overflow");
+    return (size_t)r.advances + 1;
+}
 
 /* The overflow intrinsics store the low bits even when the exact result
  * is out of range. Wrapping consumes those bits, checked consumes the flag

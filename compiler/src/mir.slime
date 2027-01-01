@@ -1892,6 +1892,13 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     }
     let parallel = ast.exprs[eu].suffix == "par"
     let result = expr_ty(checked, off, eid)
+    let paired = parallel && ast.pats[pat.to_usize()].kids_len == 2u32
+    let mut position = NO_NODE
+    if paired {
+        position = new_temp(mut c, "usize")
+        let initial = op_int(mut c, "0")
+        assign_to(mut c, position, use_rv(initial))
+    }
     let sum = if parallel && result != "()" { new_temp(mut c, result.as_str()) } else { NO_NODE }
     let is_range = ea != NO_NODE && ea.to_usize() < ast.exprs.len() && match ast.exprs[ea.to_usize()].kind { .Range => true, _ => false }
     let hdr_bb = new_block(mut c)
@@ -2074,7 +2081,15 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     c.cur_bb = body_bb
     let v_o = op_local(mut c, v_l)
     let is_ident = pat != NO_NODE && pat.to_usize() < ast.pats.len() && match ast.pats[pat.to_usize()].kind { .Ident => true, _ => false }
-    if is_ident {
+    if paired {
+        let start = ast.pats[pat.to_usize()].kids_start.to_usize()
+        let item = op_local(mut c, position)
+        bind_pat_val(ast, mut c, ast.pat_ids[start], item, false)
+        bind_pat_val(ast, mut c, ast.pat_ids[start + 1usize], v_o, false)
+        let one = op_int(mut c, "1")
+        let next = bin_local_op(mut c, 13u32, position, one)
+        assign_to(mut c, position, next)
+    } else if is_ident {
         let pn = ast.pats[pat.to_usize()].name.clone()
         let lid = bind_local(mut c, pn.as_str(), et.as_str(), ast.pats[pat.to_usize()].is_mut)
         assign_to(mut c, lid, use_rv(v_o))

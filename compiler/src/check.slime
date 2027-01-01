@@ -103,7 +103,93 @@ struct Forward {
     end: u32,
 }
 
+struct ParallelScope {
+    boundary: usize,
+    index: u32,
+    source: u32,
+    accesses: Vec<(usize, usize)>,
+    writes: Vec<(usize, usize)>,
+}
+
+fn last_binding(ctx: CheckCtx, name: str, end: usize) -> u32 {
+    let mut i = end
+    while i > 0usize {
+        i -= 1usize
+        if ctx.vars[i].name == name { return i.to_u32() }
+    }
+    NO_NODE
+}
+
+// Use declaration identity, so a loop-local shadow never grants access
+// to a captured buffer. Follow projected views through their initializer.
+fn parallel_base(ast: Ast, ctx: CheckCtx, expr: u32, end: usize) -> u32 {
+    let mut id = expr
+    while id != NO_NODE {
+        let eu = id.to_usize()
+        match ast.exprs[eu].kind {
+            .Field | .Index | .MethodCall => { id = ast.exprs[eu].a }
+            .Path => return last_binding(ctx, ast.exprs[eu].text.as_str(), end),
+            _ => return NO_NODE,
+        }
+    }
+    NO_NODE
+}
+
+fn parallel_owner(ast: Ast, ctx: CheckCtx, root: u32) -> u32 {
+    let mut id = root
+    while id != NO_NODE {
+        let iu = id.to_usize()
+        if !ctx.vars[iu].ty.starts_with("[") || ctx.vars[iu].ty.contains(";") { break }
+        let base = parallel_base(ast, ctx, ctx.vars[iu].initializer, iu)
+        if base == NO_NODE { break }
+        id = base
+    }
+    id
+}
+
+fn check_worker_writes(ast: Ast, mut ctx: CheckCtx, result: str, start: u32, end: u32) {
+    let scope = ctx.parallel.pop().unwrap()
+    if scope.writes.len() == 0usize { return }
+    if result != "()" {
+        ctx.diags.push(diag_new("E0301", "parallel disjoint writes must return unit", start, end))
+    }
+    for i in 0usize..scope.writes.len() {
+        let (id, _) = scope.writes[i]
+        let owner = parallel_owner(ast, ctx, id.to_u32())
+        let mut conflict = parallel_owner(ast, ctx, scope.source) == owner
+        for j in 0usize..scope.accesses.len() {
+            let (other, expr) = scope.accesses[j]
+            if parallel_owner(ast, ctx, other.to_u32()) != owner { continue }
+            let mut own = false
+            for k in 0usize..scope.writes.len() {
+                if scope.writes[k].0 == id && scope.writes[k].1 == expr { own = true; break }
+            }
+            if !own { conflict = true; break }
+        }
+        if conflict {
+            ctx.diags.push(diag_new("E0421", "parallel output aliases another capture", start, end))
+            return
+        }
+    }
+}
+
+fn worker_write(ast: Ast, mut ctx: CheckCtx, root: usize, index: usize, target: usize) {
+    for i in 0usize..ctx.parallel.len() {
+        if index >= ctx.parallel[i].boundary { continue }
+        let sub = ast.exprs[target].b
+        let direct = match ast.exprs[target].kind { .Index => true, _ => false } &&
+            ast.exprs[target].a.to_usize() == root && sub != NO_NODE &&
+            match ast.exprs[sub.to_usize()].kind { .Path => true, _ => false }
+        if !direct || ctx.parallel[i].index == NO_NODE ||
+            last_binding(ctx, ast.exprs[sub.to_usize()].text.as_str(), ctx.vars.len()) != ctx.parallel[i].index {
+            ctx.diags.push(diag_new("E0421", "parallel writes require the current index",
+                ast.exprs[target].start, ast.exprs[target].end))
+        } else { ctx.parallel[i].writes.push((index, root)) }
+    }
+}
+
 struct CheckCtx {
+    parallel: Vec<ParallelScope>,
     table_sites: Vec<(usize, usize, String)>,
     exchanges: Vec<usize>,
     origins: Vec<u32>,
@@ -2071,7 +2157,7 @@ fn extend_loan(mut ctx: CheckCtx, eu: usize, end: u32) {
 // A mutable local can still be captured by value. Only writes or
 // reborrowing a projection for mutation require exclusive access.
 fn mark_write(ast: Ast, mut ctx: CheckCtx, target: u32) {
-    if ctx.active_closures.len() == 0usize || target == NO_NODE { return }
+    if (ctx.parallel.len() == 0usize && ctx.active_closures.len() == 0usize) || target == NO_NODE { return }
     let mut root = target.to_usize()
     while match ast.exprs[root].kind { .Field => true, .Index => true, _ => false } {
         root = ast.exprs[root].a.to_usize()
@@ -2082,6 +2168,7 @@ fn mark_write(ast: Ast, mut ctx: CheckCtx, target: u32) {
     while index > 0usize {
         index -= 1usize
         if ctx.vars[index].name.as_str() != name { continue }
+        worker_write(ast, mut ctx, root, index, target.to_usize())
         let mut i = 0usize
         while i < ctx.active_closures.len() {
             let id = ctx.active_closures[i]
@@ -2123,6 +2210,9 @@ fn record_binding(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, name: str
     while index > 0usize {
         index -= 1usize
         if ctx.vars[index].name.as_str() != name { continue }
+        for p in 0usize..ctx.parallel.len() {
+            if index < ctx.parallel[p].boundary { ctx.parallel[p].accesses.push((index, eu)) }
+        }
         ctx.closure_ids[ctx.ty_off + eu] = ctx.vars[index].closure
         ctx.origins[ctx.ty_off + eu] = ctx.vars[index].origin
         extend_loan(mut ctx, eu, end)
@@ -3215,13 +3305,26 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 Some(desc) => desc,
                 None => check_for_iter(prog, ast, mut ctx, eu, ea),
             }
-            bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
+            let parallel = esuf == "par"
+            let pair = parallel && ast.pats[eu32.to_usize()].kids_len == 2u32
+            let boundary = ctx.vars.len()
+            let binding = if pair { table_type("(usize,", elem_ty.as_str(), ")") } else { elem_ty.clone() }
+            bind_pat(prog, ast, mut ctx, eu32, binding.as_str(), false)
+            if parallel {
+                let range = match ast.exprs[ea.to_usize()].kind { .Range => true, _ => false }
+                let source = if range { NO_NODE } else { parallel_base(ast, ctx, ea, boundary) }
+                let pat = if pair { ast.pat_ids[ast.pats[eu32.to_usize()].kids_start.to_usize()] } else { eu32 }
+                let index = if (pair || range) && boundary < ctx.vars.len() &&
+                    ctx.vars[boundary].name == ast.pats[pat.to_usize()].name { boundary.to_u32() } else { NO_NODE }
+                ctx.parallel.push(ParallelScope { boundary: boundary, index: index, source: source,
+                    accesses: Vec.new(), writes: Vec.new() })
+            }
             if (elem_ty == "ComptimeField" || elem_ty == "ComptimeVariant") && ctx.vars.len() > 0usize {
                 let i = ctx.vars.len() - 1usize
                 if ctx.vars[i].name == ast.pats[eu32.to_usize()].name { ctx.vars[i].initializer = eid }
             }
-            let parallel = esuf == "par"
             let body = check_loop(prog, ast, mut ctx, eb, if parallel { expected } else { "()" }, etext.as_str())
+            if parallel { check_worker_writes(ast, mut ctx, body.as_str(), est, een) }
             pop_scope(mut ctx)
             if parallel && body != "()" && body != "bool" && body != "unknown" && body != "float" && !is_num_ty(body.as_str()) {
                 ctx.diags.push(diag_new("E0301", "parallel reduction must yield a number or bool", est, een))
@@ -3842,6 +3945,7 @@ pub fn lift_closures(mut prog: ResolvedProgram, checked: CheckResult) {
 
 pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
     let mut ctx = CheckCtx {
+        parallel: Vec.new(),
         table_sites: Vec.new(),
         exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),

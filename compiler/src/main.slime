@@ -425,6 +425,7 @@ fn compile_native(c_src: str, out_path: str) uses { Process, Console, Fs } {
     push_arg_nul(mut args_nul, "c")
     push_arg_nul(mut args_nul, c_path.as_str())
     push_arg_nul(mut args_nul, "-lm")
+    push_arg_nul(mut args_nul, "-pthread")
     push_arg_nul(mut args_nul, "-o")
     push_arg_nul(mut args_nul, out_path)
     let cc = match Process.env("SLIMEC_CC") {
