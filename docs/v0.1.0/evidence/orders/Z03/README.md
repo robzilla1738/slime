@@ -289,3 +289,87 @@ SLIME="$SEED" Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec" bash compiler/tests/
   - 8 `std` files (`E0403` view false positives in `collections`, `ordered_map`, `ring`, `slotmap`, `smallvec`; `Chan` / `E0401` in `http`; chained comparisons `E0108` in `serde`; `E0406` in `ui`).
   - 19 `packages` files.
 - Full `z03_stage_oracle` corpus re-run, the non-C backends, the incremental DB (`A17`), and Linux/Windows bootstraps are still open.
+
+## January 1, 2027 follow-up on checked execution and module calls
+
+Implementation `8069719d9cda607ce21f935a45b6dfc6ac3b64ba` against
+`68a02adc`. Apple silicon macOS, Clang 23.1.8, Python 3.15.3.
+The Rust seed is the optimized Slime 0.0.10 CLI built from `34fcce2f`.
+This is partial implementation evidence for A01 and A41. A17 and full
+stage parity remain open.
+
+### Changes and controls
+
+- Native indexing and sub-slicing now check bounds for arrays, vectors,
+  strings and slices. Generated code checks UTF-8 boundaries for text.
+  Integer conversions through 64 bits check mathematical range before
+  narrowing. The native backend braces the statements of a short-circuit
+  operand so an untaken match cannot trigger an invalid read.
+- The MIR interpreter supports slices, byte views and mutable local call
+  arguments. Qualified calls resolve to the requested public function,
+  including same-named functions in sibling modules. Local shadowing
+  preserves normal method dispatch. An edition 0.5 package runs on all
+  three engines. The loose-file Rust invocation without that manifest
+  gave E0323, so package-mode comparison matters here.
+- Generic Copy and Ord bounds survive parsing. The borrow checker tracks
+  the bounds by declaration, checks generic arguments for copyable
+  structures, and distinguishes writable view projections from rebinding.
+- Proof commits `50da4b80`, `87919fe8`, `690da167`, `5b68d161` and
+  `aa6dde7f` precede their fixes. Valid index and cast boundaries passed
+  before the changes. The original native backend failed eleven trap
+  cases and could not compile the array slice. Its guarded match trapped
+  even when the right side was unreachable. The original VM rejected
+  qualified calls, while generated C could return zero. The mutable
+  argument case printed 3 instead of 8. The checker rejected five
+  library cases, while the unconstrained and non-copy controls correctly
+  diagnosed live views.
+
+### Reproduction
+
+Run in a fresh checkout with the seed CLI in SLIME. For the optional
+before/after sweep, PREVIOUS names a stage 2 build of the base.
+
+```sh
+"$SLIME" check compiler/src/main.slime
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/.z03_stage_verify/s2/slimec"
+python3 -B -m unittest compiler/tests/copy_bounds.py compiler/tests/module_calls.py compiler/tests/checked_access.py
+bash compiler/tests/w4a2_enums_for_checks.sh
+python3 - <<'PY'
+import glob, os, subprocess
+for pattern in ("std/*.slime", "packages/*/src/*.slime", "examples/*.slime"):
+    files = sorted(glob.glob(pattern))
+    for exe in (os.getenv("PREVIOUS"), os.environ["Z03_SLIMEC"]):
+        if exe:
+            failed = [p for p in files if subprocess.run([exe, "check", p], capture_output=True).returncode]
+            print(pattern, len(files) - len(failed), len(files), failed)
+PY
+```
+
+The Rust check, all 15 new test methods (4.165 s), 34 prior enum/loop
+checks, bootstrap controls, seven differential programs and all 25
+generated cases including three traps passed. Stage 2 and stage 3 each
+checked the compiler without diagnostics. Bootstrap log SHA-256
+`6464bcccd2fc5489dcfcafa971e28e3f329f1977cf12c1be7ee3bc1dce83b3d6`.
+
+| Artifact | Base bytes | New bytes | Stage 2 and 3 SHA-256 |
+| --- | ---: | ---: | --- |
+| C source | 1,067,149 | 1,216,557 | `b10c756b873000011a41949ee7e7bf5e3326c2c0783f975fcc21cb00f5c36294` |
+| Binary | 424,456 | 457,992 | `8272e5ab3f89953a5122dc5a875c115da02cb26fbba720355a48b2ec348de10b` |
+
+The seed build took 5.314 s. The two self-builds took 2.517 s and
+2.503 s. These are single runs, with no performance qualification implied.
+
+### Remaining work
+
+The same checkout improved from 49/57 to 54/57 standard-library files
+and from 132/151 to 134/151 package sources, with 8/8 examples retained.
+No previously passing source regressed. These are check-only counts.
+The remaining standard-library failures are http, serde and ui.
+Seventeen package sources still fail in dataframe, dispatch_live,
+dsp_ring, edge_science, game_sdk, media, scene_3d and tensor.
+The VM still represents integers as i64 and lacks general floating-point
+execution. The largest u64 and floating conversion tests compare native
+output with the Rust VM. General mutable projections in VM calls, generic
+specialization, compile-time field expansion, the full corpus and other
+backend ports, cross-OS proofs and retirement of Rust remain open.
