@@ -1887,3 +1887,34 @@ the existing WAV and FLAC differential passed in 0.17 s, and all 26 VM
 tests passed in 3.67 s. Driver build 46.23 s, 4,469,304 bytes (+16,816).
 ADPCM scope is four-bit mono and stereo. IMA requires complete
 four-byte packets per channel. Encoding stays PCM16.
+
+### Main10 HEVC playback in Annex B and MP4
+
+Proof c315817c on d958cefd passed the 8-bit control and failed at
+the missing Main10 command. x265's qp=-3 crashed before it wrote any
+picture. Proof correction ff532455 codes the same negative QP directly
+in two slice headers and retains a distinct QP zero comparison.
+Implementation 4299e904 shares prediction, transforms and filtering
+with 8-bit playback. Output is planar yuv420p10le with separate
+depth-specific entry points. macOS 27.3.1 arm64, Slime release seed
+44fc823d, Python 3.15.3, FFmpeg 9.1 with x265.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+time python3 -B packages/media/tests/test_hevc_main10.py "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc_slices.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 2,622,156 Main10 samples matched FFmpeg, including negative QP,
+reference pictures, scaling lists, ordered B-frames, multiple wavefront
+slices and indexed and timed MP4. Four truncation and mismatched-depth
+controls kept output unchanged (1.25 s). Locked check, original 8-bit
+slice comparisons (1.32 s) and 26 VM tests (3.55 s) passed.
+Driver build 50.52 s, 4,486,408 bytes (+17,104). Scope stays progressive
+4:2:0. Twelve-bit HEVC, dependent or partial-row slices, tiles and
+long-term references remain open.
