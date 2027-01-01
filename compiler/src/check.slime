@@ -333,6 +333,7 @@ pub fn is_num_ty(t: str) -> bool {
 }
 
 pub fn is_copy_primitive(t: str) -> bool {
+    if t.starts_with("Id<") { return true }
     if t.starts_with("fn<") { return true }
     is_num_ty(t) || t == "bool" || t == "char" || t == "str" || t == "()" ||
     t == "IoError" || t.starts_with("[") || is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4"
@@ -1414,7 +1415,40 @@ fn success_type(ty: str) -> String {
     String.from("unknown")
 }
 
+fn table_type(prefix: str, row: str, suffix: str) -> String {
+    let mut result = String.from(prefix)
+    result.push_str(row)
+    result.push_str(suffix)
+    result
+}
+
+fn table_signature(row: str, name: str, mut params: Vec<String>) -> Option<String> {
+    if name == "len" { return Some(String.from("usize")) }
+    if name == "is_empty" { return Some(String.from("bool")) }
+    if name == "insert" || name == "try_insert" {
+        params.push(String.from(row))
+        if name == "insert" { return Some(table_type("Id<", row, ">")) }
+        return Some(table_type("Result<Id<", row, ">,CapacityError>"))
+    }
+    if name == "get" || name == "remove" || name == "swap_remove" || name == "set" {
+        params.push(table_type("Id<", row, ">"))
+        if name == "set" {
+            params.push(String.from(row))
+            return Some(String.from("bool"))
+        }
+        return Some(table_type("Option<", row, ">"))
+    }
+    if name == "reserve" { params.push(String.from("usize")) }
+    if name == "reserve" || name == "clear" { return Some(String.from("()")) }
+    None
+}
+
 pub fn mutates_receiver(recv: str, method: str) -> bool {
+    if recv.starts_with("table<") {
+        return method == "insert" || method == "try_insert" || method == "set" || method == "remove" ||
+            method == "swap_remove" || method == "reserve" || method == "clear" ||
+            method == "for_each_pair_mut" || method == "retain_mut" || method == "retain_id_mut" || method == "pair_mut"
+    }
     if recv.starts_with("Map<") || recv.starts_with("Set<") {
         return method == "insert" || method == "remove" || method == "swap_remove" || method == "clear" || method == "reserve"
     }
@@ -2247,6 +2281,30 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .MethodCall => {
             // `f32.from_bits(b)`, `str.from_utf8(b)`, `module.func(args)`: the
             // receiver is a type or module namespace, never a runtime value.
+            if etext == "new" || etext == "with_capacity" {
+                let base = ea.to_usize()
+                let applied = match ast.exprs[base].kind { .TypeApply => true, _ => false }
+                let path = if applied { ast.exprs[base].a.to_usize() } else { base }
+                if ast.exprs[path].text == "table" && match ast.exprs[path].kind { .Path => true, _ => false } &&
+                   match lookup_var(ctx, "table") { None => true, _ => false } {
+                    let mut result = String.from("table<unknown>")
+                    if applied && ast.exprs[base].ty_len == 1u32 {
+                        let row = ty_to_str(ast, ast.ty_ids[ast.exprs[base].ty_start.to_usize()])
+                        result = table_type("table<", row.as_str(), ">")
+                    } else if expected.starts_with("table<") { result = String.from(expected) }
+                    let count = if etext == "new" { 0u32 } else { 1u32 }
+                    if ell != count { ctx.diags.push(diag_new("E0309", "wrong table constructor arity", est, een)) }
+                    if ell == 1u32 {
+                        let capacity = check_expr(prog, ast, mut ctx, ast.call_args[els.to_usize()].value, "usize")
+                        if !tys_compatible(prog, "usize", capacity.as_str()) {
+                            ctx.diags.push(diag_new("E0301", "table capacity must be usize", est, een))
+                        }
+                    }
+                    set_expr_ty(mut ctx, ea, "table")
+                    set_expr_ty(mut ctx, eid, result.as_str())
+                    return result
+                }
+            }
             let ns_kind = static_receiver_kind(prog, ast, ctx, ea)
             if ns_kind != 0u32 {
                 let ns = ast.exprs[ea.to_usize()].text.clone()
@@ -2365,6 +2423,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let hint = if pushing { generic_inner(base_ty.as_str()) } else if arithmetic || float_method(base_ty.as_str(), etext.as_str()) { base_ty.as_str() } else { fallback.as_str() }
             let keyed = base_ty.starts_with("Map<") || base_ty.starts_with("Set<")
             let mut storage: Vec<String> = Vec.new()
+            let table_result = if base_ty.starts_with("table<") {
+                table_signature(generic_inner(base_ty.as_str()), etext.as_str(), mut storage)
+            } else { None }
             if keyed && (etext == "insert" || etext == "get" || etext == "contains" || etext == "contains_key" ||
                           etext == "remove" || etext == "swap_remove") {
                 storage = split_top_comma(generic_inner(base_ty.as_str()))
@@ -2394,6 +2455,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 if pushing || fields.len() > 0usize { check_lifetime(ast, mut ctx, arg) }
                 if ai == els.to_usize() { first = actual }
                 ai += 1usize
+            }
+            match table_result {
+                Some(result) => {
+                    if storage.len() != ell.to_usize() { ctx.diags.push(diag_new("E0309", "wrong table method arity", est, een)) }
+                    set_expr_ty(mut ctx, eid, result.as_str())
+                    return result
+                }
+                None => {}
             }
             let m = etext.as_str()
             match receiver_symbol(prog, ctx.caller_mod, base_ty.as_str(), m) {
@@ -3048,6 +3117,12 @@ fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, ea: u32) -
         return if lt.as_str() != "unknown" && lt.as_str() != "int" { lt } else { ht }
     }
     let it = check_expr(prog, ast, mut ctx, ea, "unknown")
+    if it.starts_with("table<") {
+        let row = generic_inner(it.as_str())
+        let mut pair = table_type("(Id<", row, ">,")
+        pair.push_str(row); pair.push_str(")")
+        return pair
+    }
     if it.starts_with("Map<") {
         let mut pair = String.from("(")
         pair.push_str(generic_inner(it.as_str())); pair.push_str(")")

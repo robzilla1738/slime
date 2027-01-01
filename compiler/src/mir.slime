@@ -1250,10 +1250,11 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 None => {}
             }
             let ns_path = ea != NO_NODE && ea.to_usize() < ast.exprs.len() && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false }
-            if ns_path {
-                let ns = ast.exprs[ea.to_usize()].text.clone()
+            let table_ctor = expr_ty(checked, off, ea) == "table" && ety.starts_with("table<")
+            if ns_path || table_ctor {
+                let ns = if table_ctor { String.from("table") } else { ast.exprs[ea.to_usize()].text.clone() }
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (table_ctor || ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -1863,7 +1864,7 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             et = String.from(inner[0usize..semi])
         }
         let c_l = new_temp(mut c, coll_ty.as_str())
-        if coll_ty.starts_with("Map<") || coll_ty.starts_with("Set<") {
+        if coll_ty.starts_with("table<") || coll_ty.starts_with("Map<") || coll_ty.starts_with("Set<") {
             assign_to(mut c, c_l, MirRval {
                 kind: .MethodCall, op_code: 0u32, name: String.from("#rows"),
                 ops_start: coll_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
