@@ -26,25 +26,33 @@ pub fn increment(mut tree: [u64], index: usize, amount: u64) -> Result<(), Fenwi
 
 @no_alloc
 pub fn prefix_sum(tree: [u64], end: usize) -> Result<u64, FenwickTreeError> {
-    if end > tree.len() { return Err(.Index) }
-    let mut pos = end
-    let mut total = 0u64
-    while pos != 0usize {
-        let value = tree[pos - 1usize]
-        if value > 18446744073709551615u64 - total { return Err(.Overflow) }
-        total += value
-        pos = pos & (pos - 1usize)
-    }
-    Ok(total)
+    range_sum(tree, 0usize, end)
 }
 
 @no_alloc
 pub fn range_sum(tree: [u64], start: usize, end: usize) -> Result<u64, FenwickTreeError> {
-    if start > end { return Err(.Index) }
-    let hi = prefix_sum(tree, end)?
-    let lo = prefix_sum(tree, start)?
-    if hi < lo { return Err(.InvalidTree) }
-    Ok(hi - lo)
+    if start > end || end > tree.len() { return Err(.Index) }
+    let mut pos = end
+    let mut total = 0u64
+    while pos > start {
+        let base = pos & (pos - 1usize)
+        let mut value = tree[pos - 1usize]
+        // Only the leftmost block can straddle start. Subtract its excluded
+        // prefix locally so an unrelated earlier block cannot overflow.
+        if base < start {
+            let mut left = start
+            while left > base {
+                let excluded = tree[left - 1usize]
+                if excluded > value { return Err(.InvalidTree) }
+                value -= excluded
+                left = left & (left - 1usize)
+            }
+        }
+        if value > 18446744073709551615u64 - total { return Err(.Overflow) }
+        total += value
+        pos = base
+    }
+    Ok(total)
 }
 
 test "public operations and failure boundaries" {
@@ -66,6 +74,13 @@ test "every prefix matches accumulated inserts" {
         increment(mut tree, i, i.to_u64())?
         expected += i.to_u64()
         assert prefix_sum(tree, i + 1usize)? == expected
+        let mut subtotal = 0u64
+        let mut left = i + 1usize
+        while left > 0usize {
+            left -= 1usize
+            subtotal += left.to_u64()
+            assert range_sum(tree, left, i + 1usize)? == subtotal
+        }
     }
 }
 
