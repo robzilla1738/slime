@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+import generic_calls
+
 
 class Associative(unittest.TestCase):
     def compare(self, source):
@@ -19,6 +21,38 @@ class Associative(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     report = json.loads(proc.stdout)
                     self.assertEqual((report["passed"], report["failed"]), (1, 0))
+
+    def test_exchange(self):
+        generic_calls.GenericCalls.compare(self, """
+            struct Pair { a: i32, b: i32 }
+            pub fn main() {
+                let mut p = Pair { a: 7, b: 3 }
+                swap(mut p.a, mut p.b)
+                let n = replace(mut p.b, take 8)
+                println(n)
+                println(p.a * 10 + p.b)
+                let mut label = String.from("start")
+                let old = replace(mut label, take String.from("finish"))
+                println(old.as_str())
+                println(label.as_str())
+            }
+        """, "7\n38\nstart\nfinish\n")
+
+    def test_exchange_errors(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for command, code in [
+                ("let mut v=7; let old=replace(mut v, 8)", "E0406"),
+                ("let mut a=[1i32,2]; swap(mut a[0usize], mut a[1usize])", "E0405"),
+                ("let mut x=2; swap(mut x, mut x)", "E0404"),
+            ]:
+                path.write_text("pub fn main() { " + command + " }")
+                for env in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(compiler=env, command=command):
+                        run = subprocess.run([os.environ[env], "check", path],
+                                             text=True, capture_output=True, timeout=15)
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertIn(code, run.stdout + run.stderr)
 
     def test_control(self):
         self.compare("""
