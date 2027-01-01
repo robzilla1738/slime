@@ -1,0 +1,20 @@
+@copy
+enum Gap { Equal, Moved(u64), Pair { left:u32, right:u32 } }
+const CASES: [(str, Gap); 3] = [
+    ("a", .Equal),
+    ("b", .Moved(3u64)),
+    ("c", Gap.Pair { left:4u32, right:5u32 }),
+]
+fn read(i:usize) -> u64 {
+    let (s, gap) = CASES[i]
+    if s.len()!=1usize { return 0u64 }
+    match gap {
+        .Equal => 1u64,
+        .Moved(n) => n,
+        .Pair {left, right} => left.to_u64()+right.to_u64(),
+    }
+}
+pub fn main() -> i32 {
+    if read(0usize)!=1u64 || read(1usize)!=3u64 || read(2usize)!=9u64 {return 1i32}
+    0i32
+}

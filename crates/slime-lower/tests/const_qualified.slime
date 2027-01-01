@@ -1,0 +1,14 @@
+@copy
+enum Ticket { Empty, Ready(u32) }
+const PAIRS: [(u32,Ticket); 2] = [(4u32, Ticket.Empty), (7u32, Ticket.Ready(6u32))]
+fn value(i:usize) -> u32 {
+    let (cost, ticket) = PAIRS[i]
+    match ticket {
+        .Empty => cost,
+        .Ready(x) => cost + x,
+    }
+}
+pub fn main() -> i32 {
+    if value(0usize)!=4u32 || value(1usize)!=13u32 { return 1i32 }
+    0i32
+}
