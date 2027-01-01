@@ -18,6 +18,7 @@ fn write_escaped_byte(c: u8, mut out: [u8], pos: usize) -> Result<usize, MdError
     else if c == 60u8 { write_bytes("&lt;".as_bytes(), mut out, pos) }
     else if c == 62u8 { write_bytes("&gt;".as_bytes(), mut out, pos) }
     else if c == 34u8 { write_bytes("&quot;".as_bytes(), mut out, pos) }
+    else if c == 39u8 { write_bytes("&#39;".as_bytes(), mut out, pos) }
     else {
         if pos >= out.len() { return Err(MdError.BufferFull) }
         out[pos] = c
@@ -43,15 +44,22 @@ fn starts_ci(s: [u8], prefix: [u8]) -> bool {
     true
 }
 
-/// Rejects dangerous URI schemes (`javascript:`, `vbscript:`, `data:`).
+/// Rejects dangerous URI schemes even when obfuscated with ASCII controls/whitespace.
 @no_alloc
 pub fn is_safe_url(url: [u8]) -> bool {
-    let mut s = 0usize
-    while s < url.len() && (url[s] == 32u8 || url[s] == 9u8) { s = s + 1usize }
-    let trimmed = url[s..url.len()]
-    if starts_ci(trimmed, "javascript:".as_bytes()) { return false }
-    if starts_ci(trimmed, "vbscript:".as_bytes()) { return false }
-    if starts_ci(trimmed, "data:".as_bytes()) { return false }
+    let mut norm: [u8; 32] = [0u8; 32]
+    let mut nlen = 0usize
+    for i in 0usize..url.len() {
+        let c = url[i]
+        if c <= 32u8 || c == 127u8 { continue }
+        norm[nlen] = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        nlen = nlen + 1usize
+        if nlen >= 32usize { break }
+    }
+    let clean = norm[0usize..nlen]
+    if starts_ci(clean, "javascript:".as_bytes()) { return false }
+    if starts_ci(clean, "vbscript:".as_bytes()) { return false }
+    if starts_ci(clean, "data:".as_bytes()) { return false }
     true
 }
 
@@ -208,6 +216,12 @@ test "renders headings, lists, emphasis, code spans, and fenced blocks" {
 
 test "sanitizes javascript and data URLs" {
     assert !is_safe_url("JavaScript:alert(1)".as_bytes())
+    assert !is_safe_url("java\tscript:alert(1)".as_bytes())
+    let ctrl_js: [u8; 20] = [
+        1u8, 106u8, 97u8, 118u8, 97u8, 115u8, 99u8, 114u8, 105u8, 112u8,
+        116u8, 58u8, 97u8, 108u8, 101u8, 114u8, 116u8, 40u8, 49u8, 41u8,
+    ]
+    assert !is_safe_url(ctrl_js)
     assert !is_safe_url("data:text/html,x".as_bytes())
     assert is_safe_url("https://example.org".as_bytes())
     let mut out: [u8; 128] = [0u8; 128]
@@ -215,4 +229,8 @@ test "sanitizes javascript and data URLs" {
     let expected = "<p><a href=\"#\">x</a></p>".as_bytes()
     assert n == expected.len()
     for i in 0usize..n { assert out[i] == expected[i] }
+    let n2 = render_markdown_html("it's".as_bytes(), mut out).unwrap()
+    let exp2 = "<p>it&#39;s</p>".as_bytes()
+    assert n2 == exp2.len()
+    for i in 0usize..n2 { assert out[i] == exp2[i] }
 }

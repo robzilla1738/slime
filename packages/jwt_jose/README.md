@@ -11,6 +11,7 @@ RFC 7519 JWT / JWS `HS256` encoder, decoder, and constant-time verifier using pu
 - Rejects `alg: "none"` and any algorithm other than exact `HS256`.
 - Constant-time 32-byte HMAC-SHA256 tag comparison (`ct_eq_32`).
 - Explicit `exp` and `nbf` timestamp validation against caller-supplied `now_unix`.
+- Rejects empty signing secrets; `hmac_sha256` message buffer is bounded to `448` bytes (`@no_alloc`).
 
 ## API
 

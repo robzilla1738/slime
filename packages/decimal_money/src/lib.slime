@@ -45,19 +45,29 @@ pub fn money_sub(a: Money, b: Money) -> Result<Money, MoneyError> {
     Ok(Money { units: checked_sub_i64(a.units, b.units)?, scale: a.scale, currency: a.currency })
 }
 
-/// Computes `round_half_even(num / den)` without float error.
+@no_alloc
+fn abs_u64(v: i64) -> u64 {
+    let min_i64 = -9223372036854775807i64 - 1i64
+    if v == min_i64 { 9223372036854775808u64 }
+    else if v < 0i64 { (0i64 - v).to_u64() }
+    else { v.to_u64() }
+}
+
+/// Computes `round_half_even(num / den)` without float error or `i64::MIN` traps.
 @no_alloc
 pub fn div_round_half_even(num: i64, den: i64) -> Result<i64, MoneyError> {
+    let min_i64 = -9223372036854775807i64 - 1i64
     if den == 0i64 { return Err(MoneyError.DivisionByZero) }
+    if num == min_i64 && den == -1i64 { return Err(MoneyError.Overflow) }
     let q = num / den
     let r = num % den
-    let abs_r = if r < 0i64 { 0i64 - r } else { r }
-    let abs_d = if den < 0i64 { 0i64 - den } else { den }
-    let twice_r = if abs_r > 4611686018427387903i64 { return Err(MoneyError.Overflow) } else { abs_r * 2i64 }
+    let abs_r = abs_u64(r)
+    let abs_d = abs_u64(den)
+    let half_d = abs_d >> 1u32
     let same_sign = (num >= 0i64) == (den >= 0i64)
-    let bump = if twice_r > abs_d {
+    let bump = if abs_r > half_d {
         true
-    } else if twice_r == abs_d {
+    } else if abs_r == half_d && (abs_d & 1u64) == 0u64 {
         (q & 1i64) != 0i64
     } else {
         false
@@ -109,8 +119,18 @@ pub fn parse_decimal(src: [u8], scale: u8) -> Result<i64, MoneyError> {
                 if frac_digits >= scale { return Err(MoneyError.BadFormat) }
                 frac_digits = frac_digits + 1u8
             }
-            if acc > 922337203685477580i64 { return Err(MoneyError.Overflow) }
-            acc = acc * 10i64 + ((b - 48u8).to_i64())
+            let d = (b - 48u8).to_i64()
+            let max_last = if neg { 8i64 } else { 7i64 }
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && d > max_last) {
+                return Err(MoneyError.Overflow)
+            }
+            if acc == 922337203685477580i64 && d == 8i64 && neg {
+                if i + 1usize != src.len() || frac_digits != scale {
+                    return Err(MoneyError.Overflow)
+                }
+                return Ok(-9223372036854775807i64 - 1i64)
+            }
+            acc = acc * 10i64 + d
             digits = digits + 1usize
         } else {
             return Err(MoneyError.BadFormat)
@@ -128,17 +148,18 @@ pub fn parse_decimal(src: [u8], scale: u8) -> Result<i64, MoneyError> {
 
 @no_alloc
 pub fn format_decimal(units: i64, scale: u8, mut out: [u8]) -> Result<usize, MoneyError> {
+    if scale > 18u8 { return Err(MoneyError.ScaleMismatch) }
     let neg = units < 0i64
-    let mut mag = if neg { 0i64 - units } else { units }
+    let mut mag = abs_u64(units)
     let mut tmp: [u8; 32] = [0u8; 32]
     let mut len = 0usize
-    while mag > 0i64 || len <= ((scale).to_usize()) {
+    while mag > 0u64 || len <= ((scale).to_usize()) {
         if scale > 0u8 && len == ((scale).to_usize()) {
             tmp[len] = 46u8
             len = len + 1usize
         }
-        tmp[len] = 48u8 + (mag % 10i64).to_u8()
-        mag = mag / 10i64
+        tmp[len] = 48u8 + (mag % 10u64).to_u8()
+        mag = mag / 10u64
         len = len + 1usize
     }
     let total = len + (if neg { 1usize } else { 0usize })
@@ -168,4 +189,12 @@ test "rejects currency mismatch and overflow" {
     let eur = Money { units: 100i64, scale: 2u8, currency: 978u32 }
     assert money_add(usd, eur).is_err()
     assert div_round_half_even(1i64, 0i64).is_err()
+    let min_i64 = -9223372036854775807i64 - 1i64
+    assert div_round_half_even(1i64, min_i64).unwrap() == 0i64
+    assert div_round_half_even(min_i64, -1i64).is_err()
+    assert parse_decimal("9223372036854775808".as_bytes(), 0u8).is_err()
+    assert parse_decimal("-9223372036854775808".as_bytes(), 0u8).unwrap() == min_i64
+    let mut buf: [u8; 32] = [0u8; 32]
+    assert format_decimal(min_i64, 2u8, mut buf).unwrap() == 21usize
+    assert format_decimal(1i64, 32u8, mut buf).is_err()
 }

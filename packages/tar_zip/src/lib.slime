@@ -38,7 +38,8 @@ pub fn is_safe_tar_path(path: [u8]) -> bool {
 }
 
 @no_alloc
-pub fn compute_checksum(hdr: [u8]) -> u32 {
+pub fn compute_checksum(hdr: [u8]) -> Result<u32, TarError> {
+    if hdr.len() < 512usize { return Err(TarError.Truncated) }
     let mut sum = 0u32
     for i in 0usize..512usize {
         if i >= 148usize && i < 156usize {
@@ -47,7 +48,7 @@ pub fn compute_checksum(hdr: [u8]) -> u32 {
             sum = sum + ((hdr[i]).to_u32())
         }
     }
-    sum
+    Ok(sum)
 }
 
 @no_alloc
@@ -93,7 +94,7 @@ pub fn write_ustar_entry(name: [u8], mode: u32, payload: [u8], mut out: [u8]) ->
     let magic = "ustar\0".as_bytes()
     for i in 0usize..6usize { out[257usize + i] = magic[i] }
     out[263] = 48u8; out[264] = 48u8 // version "00"
-    let chk = compute_checksum(out[0usize..512usize])
+    let chk = compute_checksum(out[0usize..512usize])?
     write_octal((chk).to_u64(), mut out, 148usize, 6usize)
     out[154] = 0u8; out[155] = 32u8
     for i in 0usize..payload.len() { out[512usize + i] = payload[i] }
@@ -104,13 +105,24 @@ pub fn write_ustar_entry(name: [u8], mode: u32, payload: [u8], mut out: [u8]) ->
 pub fn parse_ustar_header(src: [u8]) -> Result<TarHeader, TarError> {
     if src.len() < 512usize { return Err(TarError.Truncated) }
     let stored = (parse_octal(src, 148usize, 8usize)?).to_u32()
-    let calc = compute_checksum(src)
+    let calc = compute_checksum(src)?
     if stored != calc { return Err(TarError.BadChecksum) }
+    let magic = "ustar".as_bytes()
+    for i in 0usize..5usize {
+        if src[257usize + i] != magic[i] { return Err(TarError.BadChecksum) }
+    }
     let mut name_len = 0usize
     while name_len < 100usize && src[name_len] != 0u8 { name_len = name_len + 1usize }
     if !is_safe_tar_path(src[0usize..name_len]) { return Err(TarError.UnsafePath) }
+    // Validate POSIX ustar prefix field (`src[345..500]`) when non-empty.
+    let mut pref_len = 0usize
+    while pref_len < 155usize && src[345usize + pref_len] != 0u8 { pref_len = pref_len + 1usize }
+    if pref_len > 0usize && !is_safe_tar_path(src[345usize..345usize + pref_len]) {
+        return Err(TarError.UnsafePath)
+    }
     let typeflag = src[156]
-    if typeflag == 50u8 { return Err(TarError.UnsafePath) } // reject symlinks
+    // Allowlist only regular file ('0' or '\0') and directory ('5'); reject hardlinks/symlinks/devices/PAX.
+    if typeflag != 48u8 && typeflag != 0u8 && typeflag != 53u8 { return Err(TarError.UnsafePath) }
     let mode = (parse_octal(src, 100usize, 8usize)?).to_u32()
     let size = (parse_octal(src, 124usize, 12usize)?).to_usize()
     Ok(TarHeader { name_len: name_len, size: size, mode: mode, typeflag: typeflag })
@@ -132,5 +144,25 @@ test "rejects path traversal, absolute paths, and bad checksum" {
     assert write_ustar_entry("a/../b".as_bytes(), 420u32, "x".as_bytes(), mut tar).is_err()
     let _ = write_ustar_entry("ok.txt".as_bytes(), 420u32, "x".as_bytes(), mut tar).unwrap()
     tar[5] = tar[5] ^ 1u8
+    assert parse_ustar_header(tar[0usize..512usize]).is_err()
+    let short_hdr: [u8; 8] = [0u8; 8]
+    assert compute_checksum(short_hdr).is_err()
+}
+
+test "rejects hardlinks and ustar prefix traversal" {
+    let mut tar: [u8; 1024] = [0u8; 1024]
+    let _ = write_ustar_entry("passwd".as_bytes(), 420u32, "".as_bytes(), mut tar).unwrap()
+    tar[156] = 49u8 // '1' hardlink
+    let chk1 = compute_checksum(tar[0usize..512usize]).unwrap()
+    write_octal(chk1.to_u64(), mut tar, 148usize, 6usize)
+    tar[154] = 0u8; tar[155] = 32u8
+    assert parse_ustar_header(tar[0usize..512usize]).is_err()
+
+    let _ = write_ustar_entry("passwd".as_bytes(), 420u32, "".as_bytes(), mut tar).unwrap()
+    let pref = "../../etc".as_bytes()
+    for i in 0usize..pref.len() { tar[345usize + i] = pref[i] }
+    let chk2 = compute_checksum(tar[0usize..512usize]).unwrap()
+    write_octal(chk2.to_u64(), mut tar, 148usize, 6usize)
+    tar[154] = 0u8; tar[155] = 32u8
     assert parse_ustar_header(tar[0usize..512usize]).is_err()
 }

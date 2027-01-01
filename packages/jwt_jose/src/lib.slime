@@ -194,20 +194,94 @@ pub fn b64url_decode(src: [u8], mut out: [u8]) -> Result<usize, JwtError> {
 }
 
 @no_alloc
-fn contains_sub(hay: [u8], needle: [u8]) -> bool {
-    if needle.len() > hay.len() { return false }
-    for i in 0usize..hay.len() - needle.len() + 1usize {
-        let mut ok = true
-        for k in 0usize..needle.len() {
-            if hay[i + k] != needle[k] { ok = false; break }
-        }
-        if ok { return true }
+fn skip_jws(s: [u8], pos_in: usize) -> usize {
+    let mut i = pos_in
+    while i < s.len() && (s[i] == 32u8 || s[i] == 9u8 || s[i] == 10u8 || s[i] == 13u8) {
+        i = i + 1usize
     }
-    false
+    i
+}
+
+@no_alloc
+fn parse_jstr(s: [u8], pos_in: usize) -> Result<(usize, usize, usize), JwtError> {
+    if pos_in >= s.len() || s[pos_in] != 34u8 { return Err(JwtError.BadFormat) }
+    let start = pos_in + 1usize
+    let mut i = start
+    while i < s.len() {
+        if s[i] == 92u8 { i = i + 2usize; continue }
+        if s[i] == 34u8 { return Ok((start, i, i + 1usize)) }
+        i = i + 1usize
+    }
+    Err(JwtError.BadFormat)
+}
+
+@no_alloc
+fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Parses the top-level JWT header JSON object and requires `alg` exactly once == `"HS256"`.
+@no_alloc
+fn verify_header_alg_hs256(hdr: [u8]) -> Result<(), JwtError> {
+    let mut i = skip_jws(hdr, 0usize)
+    if i >= hdr.len() || hdr[i] != 123u8 { return Err(JwtError.BadFormat) }
+    i = skip_jws(hdr, i + 1usize)
+    let mut alg_count = 0usize
+    let mut alg_is_hs256 = false
+    while i < hdr.len() && hdr[i] != 125u8 {
+        let (ks, ke, next_i) = parse_jstr(hdr, i)?
+        i = skip_jws(hdr, next_i)
+        if i >= hdr.len() || hdr[i] != 58u8 { return Err(JwtError.BadFormat) }
+        i = skip_jws(hdr, i + 1usize)
+        let is_alg = eq_bytes(hdr[ks..ke], "alg".as_bytes())
+        if i < hdr.len() && hdr[i] == 34u8 {
+            let (vs, ve, nv) = parse_jstr(hdr, i)?
+            if is_alg {
+                alg_count = alg_count + 1usize
+                alg_is_hs256 = eq_bytes(hdr[vs..ve], "HS256".as_bytes())
+            }
+            i = skip_jws(hdr, nv)
+        } else {
+            if is_alg { return Err(JwtError.UnsupportedAlg) }
+            // Skip primitive, array, or nested object value.
+            let mut depth = 0usize
+            while i < hdr.len() {
+                let c = hdr[i]
+                if c == 34u8 {
+                    let (_, _, nv) = parse_jstr(hdr, i)?
+                    i = nv
+                    continue
+                }
+                if c == 123u8 || c == 91u8 { depth = depth + 1usize }
+                else if c == 125u8 || c == 93u8 {
+                    if depth == 0usize { break }
+                    depth = depth - 1usize
+                } else if c == 44u8 && depth == 0usize {
+                    break
+                }
+                i = i + 1usize
+            }
+            i = skip_jws(hdr, i)
+        }
+        if i < hdr.len() && hdr[i] == 44u8 {
+            i = skip_jws(hdr, i + 1usize)
+        } else if i < hdr.len() && hdr[i] != 125u8 {
+            return Err(JwtError.BadFormat)
+        }
+    }
+    if i >= hdr.len() || hdr[i] != 125u8 { return Err(JwtError.BadFormat) }
+    if skip_jws(hdr, i + 1usize) != hdr.len() { return Err(JwtError.BadFormat) }
+    if alg_count != 1usize || !alg_is_hs256 { return Err(JwtError.UnsupportedAlg) }
+    Ok(())
 }
 
 @no_alloc
 pub fn sign_jwt_hs256(payload_json: [u8], secret: [u8], mut out: [u8]) -> Result<usize, JwtError> {
+    if secret.len() == 0usize { return Err(JwtError.BadSignature) }
     let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}".as_bytes()
     let p1 = b64url_encode(hdr, mut out)?
     if p1 >= out.len() { return Err(JwtError.BufferFull) }
@@ -223,6 +297,7 @@ pub fn sign_jwt_hs256(payload_json: [u8], secret: [u8], mut out: [u8]) -> Result
 
 @no_alloc
 pub fn verify_jwt_hs256(token: [u8], secret: [u8], mut out_payload: [u8]) -> Result<usize, JwtError> {
+    if secret.len() == 0usize { return Err(JwtError.BadSignature) }
     let mut dot1 = token.len()
     let mut dot2 = token.len()
     for i in 0usize..token.len() {
@@ -238,10 +313,7 @@ pub fn verify_jwt_hs256(token: [u8], secret: [u8], mut out_payload: [u8]) -> Res
     let mut hdr_buf: [u8; 128] = [0u8; 128]
     let hdr_len = b64url_decode(token[0usize..dot1], mut hdr_buf)?
     let hdr = hdr_buf[0usize..hdr_len]
-    // Strictly require HS256 and explicitly reject alg=none.
-    if contains_sub(hdr, "\"none\"".as_bytes()) || !contains_sub(hdr, "\"alg\":\"HS256\"".as_bytes()) {
-        return Err(JwtError.UnsupportedAlg)
-    }
+    verify_header_alg_hs256(hdr)?
     let mut sig_buf: [u8; 32] = [0u8; 32]
     let sig_len = b64url_decode(token[dot2 + 1usize..token.len()], mut sig_buf)?
     if sig_len != 32usize { return Err(JwtError.BadSignature) }
@@ -279,4 +351,9 @@ test "rejects wrong secret and alg none forgery" {
     // Base64url({"alg":"none"}).Base64url({"sub":"admin"}).sig
     let forged = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".as_bytes()
     assert verify_jwt_hs256(forged, "keyA".as_bytes(), mut out).is_err()
+    // Duplicate alg header {"alg":"RS256","alg":"HS256"} and empty secret must fail.
+    assert verify_header_alg_hs256("{\"alg\":\"RS256\",\"alg\":\"HS256\"}".as_bytes()).is_err()
+    assert verify_header_alg_hs256("{\"alg\" : \"HS256\"}".as_bytes()).is_ok()
+    assert sign_jwt_hs256("{\"sub\":\"u1\"}".as_bytes(), "".as_bytes(), mut tok).is_err()
+    assert verify_jwt_hs256(tok[0usize..n], "".as_bytes(), mut out).is_err()
 }
