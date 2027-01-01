@@ -40,6 +40,17 @@ class NominalExecution(unittest.TestCase):
             }
         """, "6\ntrue\n")
 
+    def test_infer_branch_local_tail(self):
+        self.compare("""
+            pub fn main() {
+                let chosen = if true {
+                    let value = 42i32
+                    value
+                } else { 1i32 }
+                println(chosen)
+            }
+        """, "42\n")
+
     def test_inferred_match_result(self):
         self.compare("""
             enum Flag { Yes, No }
