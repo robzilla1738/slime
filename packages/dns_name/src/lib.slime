@@ -1,0 +1,94 @@
+//! Convert absolute ASCII hostnames with a trailing dot to uncompressed DNS wire names and back. Preserve case. Enforce LDH labels, the 63-byte label and 255-byte wire limits. Use a single dot for the root. Reject pointers and trailing data.
+
+@copy
+pub enum DnsNameError {
+    BufferTooSmall,
+    InvalidInput,
+}
+
+@no_alloc
+fn valid_label(src: [u8], start: usize, end: usize) -> bool {
+    if start == end || end - start > 63usize { return false }
+    if src[start] == 45u8 || src[end - 1usize] == 45u8 { return false }
+    for i in start..end {
+        let b = src[i]
+        if (b < 65u8 || b > 90u8) && (b < 97u8 || b > 122u8) &&
+           (b < 48u8 || b > 57u8) && b != 45u8 { return false }
+    }
+    true
+}
+
+@no_alloc
+pub fn encode_dns_name(src: [u8], mut dst: [u8]) -> Result<usize, DnsNameError> {
+    if src.len() == 0usize || src.len() > 254usize || src[src.len() - 1usize] != 46u8 {
+        return Err(.InvalidInput)
+    }
+    if dst.len() == 0usize { return Err(.BufferTooSmall) }
+    if src.len() == 1usize {
+        dst[0usize] = 0u8
+        return Ok(1usize)
+    }
+    if dst.len() <= src.len() { return Err(.BufferTooSmall) }
+    let mut start = 0usize
+    for i in 0usize..src.len() {
+        if src[i] == 46u8 {
+            if !valid_label(src, start, i) { return Err(.InvalidInput) }
+            dst[start] = (i - start).to_u8()
+            for j in start..i { dst[j + 1usize] = src[j] }
+            start = i + 1usize
+        }
+    }
+    dst[start] = 0u8
+    Ok(start + 1usize)
+}
+
+@no_alloc
+pub fn decode_dns_name(src: [u8], mut dst: [u8]) -> Result<usize, DnsNameError> {
+    if src.len() == 0usize || src.len() > 255usize { return Err(.InvalidInput) }
+    let mut pos = 0usize
+    while pos < src.len() {
+        let len = src[pos].to_usize()
+        if len == 0usize {
+            if pos + 1usize != src.len() { return Err(.InvalidInput) }
+            if pos != 0usize { return Ok(pos) }
+            if dst.len() == 0usize { return Err(.BufferTooSmall) }
+            dst[0usize] = 46u8
+            return Ok(1usize)
+        }
+        let end = pos + len + 1usize
+        if end >= src.len() || !valid_label(src, pos + 1usize, end) { return Err(.InvalidInput) }
+        if end > dst.len() { return Err(.BufferTooSmall) }
+        for i in pos..end - 1usize { dst[i] = src[i + 1usize] }
+        dst[end - 1usize] = 46u8
+        pos = end
+    }
+    Err(.InvalidInput)
+}
+
+test "the root and invalid labels" {
+    let mut frame = [0u8; 255]
+    assert encode_dns_name(".".as_bytes(), mut frame)? == 1usize
+    assert frame[0usize] == 0u8
+    assert !encode_dns_name("a..com.".as_bytes(), mut frame).is_ok()
+    assert decode_dns_name([1u8, 45u8, 0u8], mut frame).is_err()
+    assert decode_dns_name([0u8, 0u8], mut frame).is_err()
+}
+
+test "seeded round trips across increasing capacities" {
+    let mut input = [0u8; 256]
+    let mut encoded = [0u8; 768]
+    let mut output = [0u8; 256]
+    let mut state = 117u32
+    let sizes = [1usize, 2usize, 3usize, 9usize, 16usize, 33usize, 63usize, 64usize]
+    for case_idx in 0usize..sizes.len() {
+        let size = sizes[case_idx]
+        for i in 0usize..size {
+            state = (state * 25173u32 + 13849u32) % 65536u32
+            input[i] = 97u8 + (state % 26u32).to_u8()
+        }
+        input[size - 1usize] = 46u8
+        let n = encode_dns_name(input[0usize..size], mut encoded)?
+        assert decode_dns_name(encoded[0usize..n], mut output)? == size
+        for i in 0usize..size { assert output[i] == input[i] }
+    }
+}

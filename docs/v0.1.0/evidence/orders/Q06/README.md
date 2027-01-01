@@ -221,3 +221,38 @@ python3 -B bench/v008/packages/ecosystem_audit.py --repo "$PWD" --slime "$SLIME"
 - `total_source_bytes = 2,026,065`, `total_source_loc = 52,114`.
 - `tools/spec_facts.py --check`: **OK** (`packages=73`); `tools/tests/test_spec_facts.py`: **9/9 OK**; `tools/q05/build_offline_help.py --check`: **OK** (`173,750 bytes, 20 offline sections`).
 - **Honest open items:** raised-bar `300` packages and `5` independently maintained external projects remain open.
+
+## Ten bounded wire libraries
+
+At `5021b2a8` the hex control passed and all ten new dependencies were absent.
+Commit `fb098542` adds ASCII85, Base45, Base58, COBS, DNS host names,
+netstrings, PackBits, percent encoding, SLIP and UTF-16LE. These libraries
+use caller buffers, declare no grants or external dependencies, and contain
+no trusted code. Commit `52d740fc` raises the two Q09 manifest counts
+after both independently discovered 91 instead of 81.
+
+Darwin 27.3 arm64, Python 3.15, Slime 0.0.10 built from `34fcce2f`.
+Set SLIME_BIN to the absolute path of the optimized compiler.
+
+```sh
+python3 -B bench/v008/packages/tests/test_wire_consumers.py -v
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$SLIME_BIN" --strict-trusted
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B bench/v010/q09/tests/test_q09_rehearsal.py Q09RehearsalTests.test_dependency_and_license_inventory_complete
+python3 -B bench/v010/q09/tests/test_review_spruce_q09_adversarial.py ReviewSpruceQ09AdversarialTests.test_inventory_accuracy_and_no_personal_paths
+```
+
+All ten consumers executed three tests each, plus one hex control in a
+separate project, in 0.155 s total. Each consumer checks exact bytes and
+capacities, rejection, its README example and a seeded arbitrary-input
+decoder probe. Package tests replay increasing lengths. The ten sources
+including 14 tests occupy 29,351 bytes. Both inventory checks passed.
+Generated facts list 83 packages. Offline help is 174,605 bytes.
+
+The broader audit checked and verified 91 manifests, with 90 import probes,
+85 grant-free entries and 167 tests across 88 entries. Some manifests are
+nested examples. Imports alone do not establish useful consumption.
+Independent attacks, docs-only third-party programs, compatibility and
+downgrade testing across targets, the full 300 useful packages including
+200 grant-free, maintainers and five permitted external projects remain open.

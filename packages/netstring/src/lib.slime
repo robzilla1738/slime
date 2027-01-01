@@ -1,0 +1,69 @@
+//! Binary-safe netstrings. Decimal lengths count bytes. Decode exactly one frame, rejecting leading zeros, missing commas, truncation and trailing data.
+
+@copy
+pub enum NetstringError {
+    BufferTooSmall,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode_netstring(src: [u8], mut dst: [u8]) -> Result<usize, NetstringError> {
+    let mut len = src.len()
+    let mut digits = 1usize
+    while len >= 10usize {
+        digits += 1usize
+        len /= 10usize
+    }
+    if dst.len() < digits + 2usize || dst.len() - digits - 2usize < src.len() {
+        return Err(.BufferTooSmall)
+    }
+    len = src.len()
+    for i in 0usize..digits {
+        dst[digits - 1usize - i] = 48u8 + (len % 10usize).to_u8()
+        len /= 10usize
+    }
+    dst[digits] = 58u8
+    for i in 0usize..src.len() { dst[digits + 1usize + i] = src[i] }
+    dst[digits + 1usize + src.len()] = 44u8
+    Ok(digits + 2usize + src.len())
+}
+
+@no_alloc
+pub fn decode_netstring(src: [u8], mut dst: [u8]) -> Result<usize, NetstringError> {
+    if src.len() < 3usize || src[src.len() - 1usize] != 44u8 { return Err(.InvalidInput) }
+    if src[0usize] == 48u8 && src[1usize] != 58u8 { return Err(.InvalidInput) }
+    let mut i = 0usize
+    let mut len = 0usize
+    while i < src.len() && src[i] != 58u8 {
+        let b = src[i]
+        if b < 48u8 || b > 57u8 { return Err(.InvalidInput) }
+        let digit = (b - 48u8).to_usize()
+        if digit > src.len() || len > (src.len() - digit) / 10usize { return Err(.InvalidInput) }
+        len = len * 10usize + digit
+        i += 1usize
+    }
+    if i == 0usize || i > src.len() - 2usize || len != src.len() - i - 2usize {
+        return Err(.InvalidInput)
+    }
+    if len > dst.len() { return Err(.BufferTooSmall) }
+    for j in 0usize..len { dst[j] = src[i + 1usize + j] }
+    Ok(len)
+}
+
+test "seeded round trips across increasing capacities" {
+    let mut input = [0u8; 256]
+    let mut encoded = [0u8; 768]
+    let mut output = [0u8; 256]
+    let mut state = 117u32
+    let sizes = [0usize, 1usize, 2usize, 3usize, 4usize, 15usize, 32usize, 63usize, 128usize, 255usize, 256usize]
+    for case_idx in 0usize..sizes.len() {
+        let size = sizes[case_idx]
+        for i in 0usize..size {
+            state = (state * 25173u32 + 13849u32) % 65536u32
+            input[i] = (state >> 8u32).to_u8()
+        }
+        let n = encode_netstring(input[0usize..size], mut encoded)?
+        assert decode_netstring(encoded[0usize..n], mut output)? == size
+        for i in 0usize..size { assert output[i] == input[i] }
+    }
+}

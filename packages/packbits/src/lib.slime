@@ -1,0 +1,81 @@
+//! TIFF PackBits row compression. Runs of three or more use repeat packets. The decoder handles literal and repeat packets, including two-byte repeats and the reserved no-op. Limit expansion with the output slice.
+
+@copy
+pub enum PackbitsError {
+    BufferTooSmall,
+    InvalidInput,
+}
+
+@no_alloc
+fn starts_run(src: [u8], i: usize) -> bool {
+    src.len() - i >= 3usize && src[i] == src[i + 1usize] && src[i] == src[i + 2usize]
+}
+
+@no_alloc
+pub fn encode_packbits(src: [u8], mut dst: [u8]) -> Result<usize, PackbitsError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        let start = i
+        if starts_run(src, i) {
+            if dst.len() - pos < 2usize { return Err(.BufferTooSmall) }
+            while i < src.len() && i - start < 128usize && src[i] == src[start] { i += 1usize }
+            dst[pos] = (257usize - (i - start)).to_u8()
+            dst[pos + 1usize] = src[start]
+            pos += 2usize
+        } else {
+            while i < src.len() && i - start < 128usize && !starts_run(src, i) { i += 1usize }
+            let count = i - start
+            if dst.len() - pos <= count { return Err(.BufferTooSmall) }
+            dst[pos] = (count - 1usize).to_u8()
+            for j in 0usize..count { dst[pos + 1usize + j] = src[start + j] }
+            pos += count + 1usize
+        }
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode_packbits(src: [u8], mut dst: [u8]) -> Result<usize, PackbitsError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        let tag = src[i].to_usize()
+        i += 1usize
+        if tag == 128usize { continue }
+        let count = if tag < 128usize { tag + 1usize } else { 257usize - tag }
+        let bytes = if tag < 128usize { count } else { 1usize }
+        if bytes > src.len() - i { return Err(.InvalidInput) }
+        if count > dst.len() - pos { return Err(.BufferTooSmall) }
+        for j in 0usize..count {
+            dst[pos + j] = if tag < 128usize { src[i + j] } else { src[i] }
+        }
+        pos += count
+        i += bytes
+    }
+    Ok(pos)
+}
+
+test "noop between maximum repeat and pair" {
+    let mut out = [0u8; 130]
+    assert decode_packbits([129u8, 1u8, 128u8, 255u8, 2u8], mut out)? == 130usize
+    assert out[127usize] == 1u8 && out[128usize] == 2u8
+}
+
+test "seeded round trips across increasing capacities" {
+    let mut input = [0u8; 256]
+    let mut encoded = [0u8; 768]
+    let mut output = [0u8; 256]
+    let mut state = 117u32
+    let sizes = [0usize, 1usize, 2usize, 3usize, 4usize, 15usize, 32usize, 63usize, 128usize, 255usize, 256usize]
+    for case_idx in 0usize..sizes.len() {
+        let size = sizes[case_idx]
+        for i in 0usize..size {
+            state = (state * 25173u32 + 13849u32) % 65536u32
+            input[i] = (state >> 8u32).to_u8()
+        }
+        let n = encode_packbits(input[0usize..size], mut encoded)?
+        assert decode_packbits(encoded[0usize..n], mut output)? == size
+        for i in 0usize..size { assert output[i] == input[i] }
+    }
+}
