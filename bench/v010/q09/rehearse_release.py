@@ -78,12 +78,15 @@ def sanitize(text: str, replacements: list[tuple[pathlib.Path, str]]) -> str:
 
 
 def check_release_workflow(text: str) -> list[str]:
-    """Verify release.yml cannot auto-publish on tags and defaults to rehearsal mode."""
+    """Verify release.yml only allows workflow_dispatch and gates draft creation per step."""
     errors: list[str] = []
-    lines = [ln.split("#", 1)[0].rstrip() for ln in text.splitlines()]
+    raw_lines = text.splitlines()
+    lines = [ln.split("#", 1)[0].rstrip() for ln in raw_lines]
 
     in_on = False
+    has_on = False
     has_dispatch = False
+    has_rehearsal_bool = False
     has_rehearsal_default_true = False
     in_rehearsal_input = False
     for ln in lines:
@@ -92,31 +95,93 @@ def check_release_workflow(text: str) -> list[str]:
         indent = len(ln) - len(ln.lstrip(" "))
         stripped = ln.strip()
         if indent == 0:
-            in_on = stripped == "on:"
+            if stripped == "on:":
+                has_on = True
+                in_on = True
+            elif stripped.startswith("on:"):
+                has_on = True
+                in_on = False
+                errors.append(f"release.yml inline `on:` trigger forbidden: {stripped}")
+            else:
+                in_on = False
             in_rehearsal_input = False
             continue
         if in_on:
-            if indent == 2 and stripped.startswith("push:"):
-                errors.append("release.yml enables automatic `push:` trigger")
-            if indent == 2 and stripped.startswith("workflow_dispatch:"):
-                has_dispatch = True
+            if indent == 2 and ":" in stripped:
+                key = stripped.split(":", 1)[0].strip()
+                if key == "workflow_dispatch":
+                    has_dispatch = True
+                    val = stripped.split(":", 1)[1].strip()
+                    if val:
+                        errors.append(f"release.yml unexpected inline workflow_dispatch value: {val}")
+                else:
+                    errors.append(f"release.yml forbids automatic trigger `{key}:`")
             if indent == 6 and stripped == "rehearsal:":
                 in_rehearsal_input = True
             elif indent <= 6 and stripped != "rehearsal:":
                 in_rehearsal_input = False
-            if in_rehearsal_input and indent == 8 and stripped == "default: true":
-                has_rehearsal_default_true = True
+            if in_rehearsal_input and indent == 8:
+                if stripped == "type: boolean":
+                    has_rehearsal_bool = True
+                if stripped == "default: true":
+                    has_rehearsal_default_true = True
 
-    if not has_dispatch:
+    if not has_on or not has_dispatch:
         errors.append("release.yml missing `workflow_dispatch:` trigger")
+    if not has_rehearsal_bool:
+        errors.append("release.yml `workflow_dispatch.inputs.rehearsal` must declare `type: boolean`")
     if not has_rehearsal_default_true:
         errors.append("release.yml `workflow_dispatch.inputs.rehearsal` must default to true")
-    if "if: ${{ inputs.rehearsal == false }}" not in text:
-        errors.append("release.yml release-creation step must require `inputs.rehearsal == false`")
-    if "--draft" not in text:
-        errors.append("release.yml `gh release create` must pass `--draft`")
-    if 'is_draft" != "true"' not in text:
-        errors.append("release.yml must refuse to overwrite a non-draft published release")
+
+    # Split YAML step blocks (indent 6 `- `) and inspect every step invoking `gh release`.
+    steps: list[list[str]] = []
+    current_step: list[str] | None = None
+    in_steps = False
+    steps_indent = 0
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            if current_step is not None:
+                current_step.append(ln)
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if stripped == "steps:":
+            in_steps = True
+            steps_indent = indent
+            current_step = None
+            continue
+        if in_steps:
+            if indent <= steps_indent:
+                in_steps = False
+                current_step = None
+            elif indent == steps_indent + 2 and stripped.startswith("- "):
+                current_step = [ln]
+                steps.append(current_step)
+            elif current_step is not None:
+                current_step.append(ln)
+
+    release_steps = [
+        "\n".join(step)
+        for step in steps
+        if "gh release create" in "\n".join(step) or "gh release upload" in "\n".join(step)
+    ]
+    if not release_steps:
+        errors.append("release.yml missing draft `gh release` step")
+    for idx, step_text in enumerate(release_steps, 1):
+        has_gate = any(
+            ln.strip() == "if: ${{ inputs.rehearsal == false }}"
+            for ln in step_text.splitlines()
+        )
+        if not has_gate:
+            errors.append(
+                f"release.yml `gh release` step #{idx} must carry `if: ${{{{ inputs.rehearsal == false }}}}`"
+            )
+        if "gh release create" in step_text and "--draft" not in step_text:
+            errors.append(f"release.yml `gh release create` step #{idx} must pass `--draft`")
+        if 'is_draft" != "true"' not in step_text:
+            errors.append(
+                f"release.yml `gh release` step #{idx} must refuse to overwrite a non-draft published release"
+            )
     return errors
 
 
@@ -206,7 +271,7 @@ def write_sha256sums(directory: pathlib.Path, names: list[str]) -> pathlib.Path:
 
 def verify_sha256sums(sha_file: pathlib.Path) -> list[str]:
     errors: list[str] = []
-    base = sha_file.parent
+    base = sha_file.parent.resolve()
     for raw in sha_file.read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
@@ -214,12 +279,29 @@ def verify_sha256sums(sha_file: pathlib.Path) -> list[str]:
         if len(parts) != 2:
             errors.append(f"malformed checksum line: {raw!r}")
             continue
-        expected, name = parts[0].lower(), parts[1].lstrip("*./")
+        expected = parts[0].lower()
+        name = parts[1].removeprefix("*").removeprefix("./")
+        if (
+            not name
+            or name.startswith(("/", "\\"))
+            or "\\" in name
+            or ":" in name
+            or any(seg in ("", ".", "..") for seg in name.split("/"))
+        ):
+            errors.append(f"unsafe path in SHA256SUMS: {parts[1]!r}")
+            continue
         target = base / name
-        if not target.is_file():
+        if target.is_symlink():
+            errors.append(f"symlink rejected in SHA256SUMS: {name}")
+            continue
+        resolved = target.resolve()
+        if not resolved.is_relative_to(base):
+            errors.append(f"path escapes checksum directory: {name}")
+            continue
+        if not resolved.is_file():
             errors.append(f"missing file: {name}")
             continue
-        actual = sha256_file(target)
+        actual = sha256_file(resolved)
         if actual != expected:
             errors.append(f"checksum mismatch for {name}: expected {expected}, got {actual}")
     return errors
@@ -601,6 +683,66 @@ def run_reproducibility_and_warm_cache(slime_bin: pathlib.Path, repo: pathlib.Pa
         }
 
 
+def _verify_reused_toolchain_archive(tarball: pathlib.Path, epoch: int) -> bool:
+    """Verify an externally supplied toolchain archive inside an isolated directory."""
+    with tempfile.TemporaryDirectory(prefix="slime-q09-tc-verify-") as td:
+        base = pathlib.Path(td)
+        inst = base / "inst"
+        home = base / "home"
+        tmp = base / "tmp"
+        cache = base / "cache"
+        for d in (inst, home, tmp, cache):
+            d.mkdir(parents=True)
+        with tarfile.open(tarball, "r:*") as tf:
+            tf.extractall(inst, filter="data")
+        roots = [p for p in inst.iterdir() if p.is_dir()]
+        if len(roots) != 1:
+            return False
+        root = roots[0]
+        if verify_sha256sums(root / "SHA256SUMS"):
+            return False
+        env = _isolated_env(home, tmp, cache, epoch)
+        res = run_cmd([str(root / "bin/slime"), "--version"], cwd=inst, env=env, check=False)
+        return res.returncode == 0 and res.stdout.strip().startswith("slime ")
+
+
+def evaluate_rehearsal_ok(report: dict[str, Any], *, run_kit: bool) -> bool:
+    """Strict pass predicate across every required local Q09 rehearsal check."""
+    neg = report["signing"]["negative_controls"]
+    up = report["upgrade_rollback"]
+    inst = report["offline_installs"]
+    examples_ok = True
+    for label in ("install_a", "install_b"):
+        exs = inst[label]["examples"]
+        if not exs or any(v["failed"] != 0 or v["passed"] < 1 for v in exs.values()):
+            examples_ok = False
+    repro = report["reproducibility"]
+    return bool(
+        report["workflow_check"]["ok"]
+        and report["version_check"]["ok"]
+        and report["packaging"]["toolchain_isolated_verify_ok"]
+        and (not run_kit or bool(report["packaging"]["sdk_kit"]))
+        and report["signing"]["ephemeral_sign_verify_ok"]
+        and report["signing"]["private_key_deleted"]
+        and all(neg.values())
+        and examples_ok
+        and inst["examples_match"]
+        and inst["wasm_bytes_match"]
+        and up["plan_exit"] == 0
+        and up["restore_exit"] == 0
+        and up["upgraded_to_011"]
+        and up["v010_test_passed"] >= 1
+        and up["v011_test_passed"] >= 1
+        and up["rollback_test_passed"] >= 1
+        and up["rollback_files_exact_match"]
+        and up["rollback_lock_exact_match"]
+        and repro["build_graph_compare_roots_ok"]
+        and repro["wasm_all_three_roots_match"]
+        and repro["native_sha256_match"]
+        and repro["warm_cache_under_5s"]
+    )
+
+
 def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     repo = args.repo.resolve(strict=True)
     slime_bin = args.slime.resolve(strict=True)
@@ -657,7 +799,8 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             raise RuntimeError(f"toolchain archive checksum mismatch: expected {expected_sha}, got {actual_sha}")
         shutil.copy2(tc_archive, stage / tc_archive.name)
         shutil.copy2(tc_sha, stage / tc_sha.name)
-        tc_iso_ok = True
+        tc_iso_ok = _verify_reused_toolchain_archive(tc_archive, epoch)
+        tc_iso_mode = "reused_archive_verify"
     else:
         tc_out = out_dir / "toolchain"
         if tc_out.exists():
@@ -672,6 +815,7 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         shutil.copy2(tc_archive, stage / tc_archive.name)
         shutil.copy2(tc_out / f"{tc_archive.name}.sha256", stage / f"{tc_archive.name}.sha256")
         tc_iso_ok = "ISOLATED_VERIFY: PASS" in tc_res.stdout
+        tc_iso_mode = "package_toolchain --verify"
     asset_names = [tc_archive.name]
 
     kit_info: dict[str, Any] | None = None
@@ -698,6 +842,7 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "toolchain_bytes": tc_archive.stat().st_size,
         "toolchain_sha256": sha256_file(tc_archive),
         "toolchain_isolated_verify_ok": tc_iso_ok,
+        "toolchain_isolated_verify_mode": tc_iso_mode,
         "sdk_kit": kit_info,
     }
 
@@ -742,24 +887,7 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     report["upgrade_rollback"] = run_staged_upgrade_and_rollback(slime_bin, epoch)
     report["reproducibility"] = run_reproducibility_and_warm_cache(slime_bin, repo, epoch)
 
-    neg = report["signing"]["negative_controls"]
-    up = report["upgrade_rollback"]
-    ok = (
-        report["workflow_check"]["ok"]
-        and report["version_check"]["ok"]
-        and report["packaging"]["toolchain_isolated_verify_ok"]
-        and (not args.run_kit or bool(kit_info))
-        and report["signing"]["ephemeral_sign_verify_ok"]
-        and report["signing"]["private_key_deleted"]
-        and all(neg.values())
-        and report["offline_installs"]["examples_match"]
-        and report["offline_installs"]["wasm_bytes_match"]
-        and up["upgraded_to_011"]
-        and up["rollback_files_exact_match"]
-        and up["rollback_lock_exact_match"]
-        and report["reproducibility"]["build_graph_compare_roots_ok"]
-        and report["reproducibility"]["wasm_all_three_roots_match"]
-    )
+    ok = evaluate_rehearsal_ok(report, run_kit=args.run_kit)
     report["all_required_checks_ok"] = ok
     rendered = sanitize(json.dumps(report, indent=2, sort_keys=True) + "\n", replacements)
     if args.json_out:
