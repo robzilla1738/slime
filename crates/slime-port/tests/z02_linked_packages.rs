@@ -1,0 +1,223 @@
+//! Native and translated packages must run the same tests across file boundaries.
+use slime_port::{port_package, PortOptions, SourceLang};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn source_tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_{}", std::process::id()));
+    for (rel, src) in files {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, src).expect("source file");
+    }
+    dir
+}
+
+fn run(dir: &Path, command: &str, args: &[&str]) {
+    let out = Command::new(command)
+        .args(args)
+        .current_dir(dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("native command");
+    assert!(
+        out.status.success(),
+        "{command}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn compiler() -> PathBuf {
+    if let Some(path) = std::env::var_os("SLIME_BIN") {
+        return path.into();
+    }
+    let name = format!("slime{}", std::env::consts::EXE_SUFFIX);
+    let sibling = PathBuf::from(env!("CARGO_BIN_EXE_slime-port")).with_file_name(&name);
+    if sibling.is_file() {
+        sibling
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/release")
+            .join(name)
+    }
+}
+
+fn check(lang: SourceLang, dir: &Path, files: usize, production: usize, tests: usize) {
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(lang, dir, &dir.with_extension("out"), &opts).expect("port package");
+    assert_eq!(report.files_total, files);
+    assert_eq!(report.parse_errors, 0, "{report:?}");
+    assert_eq!(report.prod_fns_clean, production, "{report:?}");
+    assert_eq!(report.test_fns_clean, tests, "{report:?}");
+    assert!(report.diag_counts.is_empty(), "{report:?}");
+    let run = report.slime_check.expect("shared checker");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 0, "{run:?}");
+    assert_eq!(run.tests_passed, tests, "{run:?}");
+}
+
+#[test]
+fn go_package_shares_private_declarations_and_checks_nested_packages() {
+    let dir = source_tree(
+        "units",
+        &[
+            ("go.mod", "module example.org/units\ngo 1.21\n"),
+            (
+                "parts.go",
+                "package units\nfunc split(x uint8) (uint8, uint8) { return x/10, x%10 }\n",
+            ),
+            (
+                "rank.go",
+                "package units\nfunc Rank(x uint8) uint8 { hi, lo := split(x); return lo*10+hi }\n",
+            ),
+            (
+                "rank_test.go",
+                r#"package units
+import "testing"
+func TestRank(t *testing.T) {
+    if Rank(42) != 24 || Rank(99) != 99 { t.Fatal("decimal digits") }
+}
+"#,
+            ),
+            (
+                "nested/scale.go",
+                "package nested\nfunc Scale(x int32) int32 { return x*17 }\n",
+            ),
+            (
+                "nested/scale_test.go",
+                r#"package nested
+import "testing"
+func TestScale(t *testing.T) {
+    if Scale(3) != 51 { t.Fatal("scale") }
+}
+"#,
+            ),
+        ],
+    );
+    run(&dir, "go", &["test", "./..."]);
+    check(SourceLang::Go, &dir, 5, 3, 2);
+}
+
+#[test]
+fn typescript_relative_imports_aliases_and_barrel_exports() {
+    let dir = source_tree(
+        "prices",
+        &[
+            (
+                "package.json",
+                r#"{"type":"module","name":"prices","version":"0.2.3","license":"MIT"}"#,
+            ),
+            (
+                "src/price.ts",
+                "export function discount(x: number): number { return x * 0.75; }\n",
+            ),
+            (
+                "src/total.ts",
+                r#"import {
+    discount as reduced
+} from "./price.ts"
+export function receipt(cost: number): number { return reduced(cost) + 5; }
+"#,
+            ),
+            (
+                "index.ts",
+                r#"export { receipt as price } from "./src/total.ts";"#,
+            ),
+            (
+                "tests/billing.test.ts",
+                r#"import test from "node:test";
+import assert from "node:assert";
+import { price } from "../index.ts";
+test("receipt", () => { assert.strictEqual(price(20), 20); });
+test("discount", () => { assert.strictEqual(price(40), 35); });
+"#,
+            ),
+        ],
+    );
+    run(&dir, "node", &["--test", "tests/billing.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 4, 2, 2);
+}
+
+#[test]
+fn c_forward_declarations_link_across_translation_units() {
+    let dir = source_tree("volumes", &[
+        ("pkg/src/volume.c", "static int square(int x) { return x*x; }\nint volume(int side) { return square(side)*side; }\n"),
+        ("pkg/tests/test_volume.c", "#include <assert.h>\nint volume(int side);\nvoid test_volume(void) { assert(volume(3) == 27); assert(volume(-2) == -8); }\n"),
+        ("runner.c", "void test_volume(void); int main(void) { test_volume(); return 0; }\n"),
+    ]);
+    run(
+        &dir,
+        "clang",
+        &[
+            "pkg/src/volume.c",
+            "pkg/tests/test_volume.c",
+            "runner.c",
+            "-o",
+            "volume",
+        ],
+    );
+    run(&dir, "./volume", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 2, 2, 1);
+}
+
+#[test]
+fn incomplete_packages_cannot_pass_on_an_empty_generated_root() {
+    let dir = source_tree(
+        "partial",
+        &[
+            ("package.json", r#"{"name":"partial","version":"1.0.0"}"#),
+            ("src/broken.ts", "export function bad( {"),
+        ],
+    );
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(
+        SourceLang::TypeScript,
+        &dir,
+        &dir.with_extension("out"),
+        &opts,
+    )
+    .expect("port");
+    assert_eq!(report.parse_errors, 1);
+    assert!(!report.slime_check.expect("checker").check_ok);
+}
+
+#[test]
+fn normalization_collisions_fail_before_overwriting_output() {
+    let dir = source_tree(
+        "colliding",
+        &[
+            (
+                "zip-name.ts",
+                "export function read(): number { return 1; }",
+            ),
+            (
+                "zip_name.ts",
+                "export function write(): number { return 2; }",
+            ),
+        ],
+    );
+    let output = dir.with_extension("out");
+    let result = port_package(
+        SourceLang::TypeScript,
+        &dir,
+        &output,
+        &PortOptions::default(),
+    );
+    assert!(
+        result.is_err(),
+        "colliding module paths must not overwrite one another"
+    );
+    assert!(!output.join("src/zip_name.slime").exists());
+}
