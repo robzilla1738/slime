@@ -51,9 +51,15 @@ fn run_translation(name: &str, src: &str, tests: usize) {
     let slime = std::env::var_os("SLIME_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/release")
-                .join(format!("slime{}", std::env::consts::EXE_SUFFIX))
+            let exe = format!("slime{}", std::env::consts::EXE_SUFFIX);
+            let sibling = PathBuf::from(env!("CARGO_BIN_EXE_slime-migrate")).with_file_name(&exe);
+            if sibling.is_file() {
+                sibling
+            } else {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/release")
+                    .join(exe)
+            }
         });
     let out = Command::new(slime)
         .arg("test")
