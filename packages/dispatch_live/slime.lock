@@ -16,7 +16,7 @@ origin = "path"
 [[package]]
 name = "dispatch_live"
 version = "0.1.0"
-source = "sha256:15f9f85b056a0a2858b175860007db84970c7e22a52a8a3a7513229e0023b552"
-sha256 = "15f9f85b056a0a2858b175860007db84970c7e22a52a8a3a7513229e0023b552"
+source = "sha256:36325cd404268ab8d8365a5c61dba362d780786f368c6ea3d540f1b07c77aea3"
+sha256 = "36325cd404268ab8d8365a5c61dba362d780786f368c6ea3d540f1b07c77aea3"
 dependencies = ["crypto"]
 origin = "path"

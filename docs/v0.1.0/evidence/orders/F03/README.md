@@ -81,3 +81,28 @@ Round 2 measured results:
 - Browser Chrome verification ran `dispatch_live.wasm` offline (WebGPU browser path on reference GPUs remains part of the open external hardware item).
 - `live_metal_and_parallel.m` executes the matched Metal/NEON/pthreads kernels directly rather than emitting those three native kernels from a single Slime `@gpu` source via `slime-gpu` (`dispatch_live.wasm` and the generated Rust cartridge both compile directly from unmodified `packages/dispatch_live`).
 - `apps/dispatch/live/tests/f02_proof_first.py` and full workspace `tools/ci.sh` were not re-run in this order because `packages/dispatch_live` and `apps/dispatch/live` were not modified.
+
+## Wave 2B Addendum — `@cpu_gpu` `dispatch_live`, Parallel Tree Reduction, GPU Deltas & Live WebGPU
+
+Added in `packages/dispatch_live/src/lib.slime` (refreshed `packages/dispatch_live/slime.lock`), `bench/v010/f03/live_metal_and_parallel.m`, and `bench/v010/f03/verify_f03.mjs` (zero `crates/`, `runtime/`, or `tools/demo/` edits):
+
+- **`@cpu_gpu` kernels in `packages/dispatch_live/src/lib.slime`:** added `dispatch_score_gpu` (`vec4`) and `dispatch_score_exact_u32` (exact integer `u32`, zero `f32` precision loss above `2^24`) plus unit test (`6 passed; 0 failed`), verified emitted directly in `dispatch_live.wgsl` via `--emit-shaders`. `dispatch_live.wasm` stays `16,968 B` and `rust_host_swap.sh` stays `F03_RUST_SWAP_OK`.
+- **Parallel 7-step threadgroup tree reduction (`live_metal_and_parallel.m`):** replaced serial `lid == 0` 128-item scans in `stage_top8_groups` and `stage_top8_reduce` with `stride = 64 -> 1` parallel `merge_top8_t` reductions across all 128 threads. Flagship `1,048,579`-point Metal 4 runtime dropped from **`5.406 ms` -> `0.514 ms` (`10.5x` faster, `2.4x` faster than 4-thread CPU `1.223 ms`, `7.7x` faster than scalar `3.980 ms`)**.
+- **GPU-event delta kernel (`stage_apply_deltas`):** replaced `stage_tick_noop` with real event delta application (`dx`, `dy`, `active`, `reflect_coord`, `version += 1`), verified exact across positive, negative, and period-`65534` wraparound deltas (`F03_GPU_DELTA_EXACT=1`).
+- **Live headless Chrome WebGPU probe (`verify_f03.mjs`):** executes a real `navigator.gpu` WGSL compute shader over the 17-point odd-tile fixture and verifies exact `distance_squared` parity against the oracle (`"webgpu": { "available": true, "matched": true, "vendor": "apple", "arch": "metal-3" }`).
+
+### Wave 2B Commands & Observed Output (Apple M5 Max, macOS ARM64)
+
+```sh
+slime test packages/dispatch_live
+slime check --locked packages/dispatch_live --offline
+SLIME_BIN="$SLIME" F03_OUT="$F03_OUT" node bench/v010/f03/verify_f03.mjs
+```
+
+- `slime test packages/dispatch_live`: `test result: 6 passed; 0 failed (372.07 ms)`
+- `slime check --locked packages/dispatch_live --offline`: `ok: package dispatch_live (2 package(s) checked, 0 errors)`
+- `n=17`: `scalar=0.000ms simd=0.000ms parallel4=0.059ms metal=0.146ms rgb_exact=1 all_exact=1`
+- `n=100,003`: `scalar=0.361ms simd=0.383ms parallel4=0.176ms metal=0.195ms rgb_exact=1 all_exact=1`
+- `n=1,048,579`: `scalar=3.980ms simd=3.911ms parallel4=1.223ms metal=0.514ms rgb_exact=1 all_exact=1`
+- `F03_GPU_DELTA_EXACT=1`, `F03_METAL_ALL_EXACT=1`, `webgpu.available=true webgpu.matched=true (apple metal-3)`, `rustSwapOk=true`, `SLMDEVR1` `case_sha256=d0081b8edac13b4a1ef78bcb7ad3bf5e8131d2ad12db404f5a2d21052937cf6c`, `oddTileDivergence` lane 17 exact.
+- Still open: discrete NVIDIA/AMD/Intel, Linux Vulkan, Windows D3D12, and `1,048,579`-point browser WebGPU timings.

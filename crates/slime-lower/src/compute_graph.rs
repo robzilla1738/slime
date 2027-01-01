@@ -395,11 +395,22 @@ fn lower_pipeline_expr(
                     let uniforms = parse_uniform_literals(&args[1..])?;
                     return Some(emit_filter_node(graph, mir, predicate, input, uniforms, step, prev_node, span));
                 }
-                "scan" if args.is_empty() => {
-                    return Some(emit_scan_node(graph, input, step, prev_node, span));
+                "scan" => {
+                    let op = args.first().and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
+                    let exclusive = args.get(1).and_then(|a| parse_bool_literal(&a.value)).unwrap_or(false);
+                    return Some(emit_scan_node(graph, input, op, exclusive, step, prev_node, span));
                 }
-                "reduce" if args.is_empty() => {
-                    return Some(emit_reduce_node(graph, input, step, prev_node, span));
+                "reduce" => {
+                    let op = args.first().and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
+                    return Some(emit_reduce_node(graph, input, op, step, prev_node, span));
+                }
+                "scatter" if !args.is_empty() => {
+                    let indices = resolve_or_lower_buf_expr(
+                        hir, mir, &args[0].value, graph, env, step, prev_node, visiting,
+                    )?;
+                    let target_len = args.get(1).and_then(|a| parse_u64_literal(&a.value)).unwrap_or(0);
+                    let conflict = args.get(2).and_then(|a| parse_scatter_conflict(&a.value)).unwrap_or(ScatterConflict::KeepLast);
+                    return Some(emit_scatter_node(graph, input, indices, target_len, conflict, step, prev_node, span));
                 }
                 _ => return None,
             }
@@ -465,13 +476,16 @@ fn lower_pipeline_expr(
             let input = resolve_or_lower_buf_expr(
                 hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
             )?;
-            Some(emit_scan_node(graph, input, step, prev_node, span))
+            let op = args.get(1).and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
+            let exclusive = args.get(2).and_then(|a| parse_bool_literal(&a.value)).unwrap_or(false);
+            Some(emit_scan_node(graph, input, op, exclusive, step, prev_node, span))
         }
         "reduce" | "pipeline_reduce" => {
             let input = resolve_or_lower_buf_expr(
                 hir, mir, &args.first()?.value, graph, env, step, prev_node, visiting,
             )?;
-            Some(emit_reduce_node(graph, input, step, prev_node, span))
+            let op = args.get(1).and_then(|a| parse_scan_reduce_op(&a.value)).unwrap_or(ScanReduceOp::Add);
+            Some(emit_reduce_node(graph, input, op, step, prev_node, span))
         }
         "scatter" | "pipeline_scatter" => {
             let values = resolve_or_lower_buf_expr(
@@ -484,44 +498,11 @@ fn lower_pipeline_expr(
                 .get(2)
                 .and_then(|a| parse_u64_literal(&a.value))
                 .unwrap_or(0);
-            let shape = if target_len > 0 {
-                BufferShape::Dense1D(target_len)
-            } else {
-                BufferShape::Dynamic1D { max_len: None }
-            };
-            let elem_ty = graph
-                .buffer(values.id)
-                .map_or(Type::I32, |d| d.elem_ty.clone());
-            let out_h = new_stage_buffer(graph, "scatter", elem_ty, shape.clone(), span);
-            let after = prev_node.iter().copied().collect();
-            let nid = graph.add_node(GraphNode {
-                id: NodeId(0),
-                name: "scatter".into(),
-                step: *step,
-                op: GraphOp::Scatter {
-                    values,
-                    indices,
-                    target_len,
-                    conflict: ScatterConflict::KeepLast,
-                    identity: None,
-                },
-                inputs: vec![
-                    EdgeAccess::read(values, span),
-                    EdgeAccess::read(indices, span),
-                ],
-                outputs: vec![EdgeAccess::write(out_h, span)],
-                after,
-                shape,
-                layout: BufferLayoutKind::Std430,
-                numeric: NumericPolicy::default(),
-                ordering: OrderingPolicy::ConflictResolved(ScatterConflict::KeepLast),
-                traps: TrapPolicy::default(),
-                purity: PurityContract::Pure,
-                lifetime: BufferLifetime::Transient,
-                span,
-            });
-            *prev_node = Some(nid);
-            Some(out_h)
+            let conflict = args
+                .get(3)
+                .and_then(|a| parse_scatter_conflict(&a.value))
+                .unwrap_or(ScatterConflict::KeepLast);
+            Some(emit_scatter_node(graph, values, indices, target_len, conflict, step, prev_node, span))
         }
         "render" | "pipeline_render" => {
             let vertex = resolve_fn_id(&args.first()?.value, hir, mir)?;
@@ -685,6 +666,8 @@ fn emit_filter_node(
 fn emit_scan_node(
     graph: &mut ComputeGraph,
     input: BufferHandle,
+    op: ScanReduceOp,
+    exclusive: bool,
     step: &StepId,
     prev_node: &mut Option<NodeId>,
     span: MirSpan,
@@ -699,7 +682,7 @@ fn emit_scan_node(
         id: NodeId(0),
         name: "prefix_scan".into(),
         step: *step,
-        op: GraphOp::PrefixScan { input, op: ScanReduceOp::Add, exclusive: false, identity },
+        op: GraphOp::PrefixScan { input, op, exclusive, identity },
         inputs: vec![EdgeAccess::read(input, span)],
         outputs: vec![EdgeAccess::write(out_h, span)],
         after,
@@ -719,6 +702,7 @@ fn emit_scan_node(
 fn emit_reduce_node(
     graph: &mut ComputeGraph,
     input: BufferHandle,
+    op: ScanReduceOp,
     step: &StepId,
     prev_node: &mut Option<NodeId>,
     span: MirSpan,
@@ -733,7 +717,7 @@ fn emit_reduce_node(
         id: NodeId(0),
         name: "reduce".into(),
         step: *step,
-        op: GraphOp::Reduce { input, op: ScanReduceOp::Add, identity },
+        op: GraphOp::Reduce { input, op, identity },
         inputs: vec![EdgeAccess::read(input, span)],
         outputs: vec![EdgeAccess::write(out_h, span)],
         after,
@@ -748,6 +732,97 @@ fn emit_reduce_node(
     });
     *prev_node = Some(nid);
     out_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_scatter_node(
+    graph: &mut ComputeGraph,
+    values: BufferHandle,
+    indices: BufferHandle,
+    target_len: u64,
+    conflict: ScatterConflict,
+    step: &StepId,
+    prev_node: &mut Option<NodeId>,
+    span: MirSpan,
+) -> BufferHandle {
+    let shape = if target_len > 0 {
+        BufferShape::Dense1D(target_len)
+    } else {
+        BufferShape::Dynamic1D { max_len: None }
+    };
+    let elem_ty = graph
+        .buffer(values.id)
+        .map_or(Type::I32, |d| d.elem_ty.clone());
+    let out_h = new_stage_buffer(graph, "scatter", elem_ty, shape.clone(), span);
+    let after = prev_node.iter().copied().collect();
+    let nid = graph.add_node(GraphNode {
+        id: NodeId(0),
+        name: "scatter".into(),
+        step: *step,
+        op: GraphOp::Scatter {
+            values,
+            indices,
+            target_len,
+            conflict,
+            identity: None,
+        },
+        inputs: vec![
+            EdgeAccess::read(values, span),
+            EdgeAccess::read(indices, span),
+        ],
+        outputs: vec![EdgeAccess::write(out_h, span)],
+        after,
+        shape,
+        layout: BufferLayoutKind::Std430,
+        numeric: NumericPolicy::default(),
+        ordering: OrderingPolicy::ConflictResolved(conflict),
+        traps: TrapPolicy::default(),
+        purity: PurityContract::Pure,
+        lifetime: BufferLifetime::Transient,
+        span,
+    });
+    *prev_node = Some(nid);
+    out_h
+}
+
+fn parse_bool_literal(expr: &HirExpr) -> Option<bool> {
+    match &expr.kind {
+        HirExprKind::Literal(slime_syntax::ast::Literal::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn parse_scan_reduce_op(expr: &HirExpr) -> Option<ScanReduceOp> {
+    let s = match &expr.kind {
+        HirExprKind::Literal(slime_syntax::ast::Literal::String(s)) => s.as_str(),
+        _ => return None,
+    };
+    Some(match s {
+        "add" => ScanReduceOp::Add,
+        "mul" => ScanReduceOp::Mul,
+        "min" => ScanReduceOp::Min,
+        "max" => ScanReduceOp::Max,
+        "and" | "bit_and" => ScanReduceOp::BitAnd,
+        "or" | "bit_or" => ScanReduceOp::BitOr,
+        "xor" | "bit_xor" => ScanReduceOp::BitXor,
+        _ => return None,
+    })
+}
+
+fn parse_scatter_conflict(expr: &HirExpr) -> Option<ScatterConflict> {
+    let s = match &expr.kind {
+        HirExprKind::Literal(slime_syntax::ast::Literal::String(s)) => s.as_str(),
+        _ => return None,
+    };
+    Some(match s {
+        "keep_first" => ScatterConflict::KeepFirst,
+        "keep_last" => ScatterConflict::KeepLast,
+        "sum" => ScatterConflict::Sum,
+        "min" => ScatterConflict::Min,
+        "max" => ScatterConflict::Max,
+        "trap" | "error_on_duplicate" => ScatterConflict::ErrorOnDuplicate,
+        _ => return None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

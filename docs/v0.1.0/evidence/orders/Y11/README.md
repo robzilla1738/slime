@@ -63,3 +63,20 @@ Zero changes to compiler/runtime code or guarded binary sizes/speeds.
 - **External (`plan.json`):** `people: one outside contributor` remains open (protocol ready in `docs/contributing/outside-contributor-protocol.md`).
 - **Raised bar (`draft S03`):** `docs/spec/11-core-slime-and-frontends.md`, `docs/spec/rules.toml` (`47` rules), and `conformance/table.toml` (`1,090` rows, `5` gaps) exist on the base line; a fresh independent second front-end run passing `>= 98%` of all `1,090` conformance rows is **not** performed or claimed in this PR.
 - **Security contact (`C06`):** `SECURITY.md` still awaits a project-owner-assigned private contact address.
+
+## Wave 2B Addendum — Independent Second Front-End (`tools/s03_frontend/`, `draft S03`)
+
+Added a standalone, clean-room Python Core Slime second front-end under `tools/s03_frontend/` (`lexer.py`, `parser.py`, `checker.py`, `__init__.py`, `run_conformance.py`, `conformance_report.json`) built strictly from `docs/spec/11-core-slime-and-frontends.md`, `docs/spec/01-grammar-and-types.md`, `docs/spec/generated/trap-codes-and-abi.md` (36 keywords), and `contracts/v007_ops.toml`. The front-end never imports `crates/` and never reads `conformance/table.toml` (only `run_conformance.py` compares finished verdicts against `table.toml` afterwards).
+
+```sh
+python3 -B tools/s03_frontend/run_conformance.py
+```
+
+Observed results (`tools/s03_frontend/conformance_report.json`, exit `0`):
+
+- **Total rows:** **`1,080 / 1,090` (`99.08%`, exceeding `>= 98%`)**
+- **`works` accepted:** `1,038 / 1,039` (`99.90%`)
+- **Runtime traps (`refused:TRAP_*`) accepted statically:** `33 / 33` (`100%`)
+- **Static refusals (`refused:E*`) caught:** **`9 / 18`** (honestly disclosed — catches `use_after_move`, `borrow_parent`, `linear_unconsumed`, `no_alloc_heap`, `gpu_divergent_barrier`, `gpu_binding_alias`, `private_effect`, `clock_precision`, `literal_width`; still misses `Net.dns_resolve`, `str` escape into `spawn`, 5 desktop `Window.*` op refusals, and 2 `Gpu.*_barrier` outside `@gpu`)
+- **Independent negative controls:** `10 / 10` (`double_colon`, `unclosed_brace`, `unterminated_str`, `unterminated_comment`, `immutable_assign`, `type_mismatch_int_float`, `type_mismatch_str_int`, `no_alloc_vec`, `missing_console_effect`, `gpu_divergent_barrier`).
+- Still open: full type inference/trait solver/full `E0310`/`E0331` refusal recall (`9/18` remaining) and the external outside-contributor trial.

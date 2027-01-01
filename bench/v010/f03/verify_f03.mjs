@@ -142,9 +142,11 @@ const restoredRun = executeGraph(oddState, { query: { x: 0, y: 0, radius: 30 }, 
 assert.equal(restoredRun.transfers.intermediateReadbackBytes, 0);
 assert.equal(restoredRun.transfers.noReadbackIntermediateRestored, true);
 
-// 3. Build & verify exact Slime Wasm (`dispatch_live.wasm`) in Node AND real headless Chrome.
+// 3. Build & verify exact Slime Wasm (`dispatch_live.wasm`) + emitted @cpu_gpu WGSL shaders in Node AND real headless Chrome.
 const webGen = `${outDir}/web`;
-run(slimeBin, ["build", `${root}/packages/dispatch_live`, "--offline", "--lib", "--target", "web", "--release", "--out", webGen]);
+run(slimeBin, ["build", `${root}/packages/dispatch_live`, "--offline", "--lib", "--target", "web", "--release", "--emit-shaders", "--out", webGen]);
+const wgslText = readFileSync(`${webGen}/dispatch_live.wgsl`, "utf8");
+assert.ok(wgslText.includes("dispatch_score_gpu") && wgslText.includes("dispatch_score_exact_u32"), "missing @cpu_gpu WGSL entries");
 const { loadDispatchLive } = await import(pathToFileURL(`${webGen}/dispatch_live.mjs`).href);
 const wasmBytes = readFileSync(`${webGen}/dispatch_live.wasm`);
 const wasmMod = await loadDispatchLive(wasmBytes, { initialPages: 64, maximumPages: 2048, growable: true });
@@ -188,6 +190,107 @@ const chromeMatch = chromeDom.match(/<pre id="out">(\{[^<]+\})<\/pre>/);
 assert.ok(chromeMatch, `Chrome did not produce JSON result: ${chromeDom.slice(0, 400)}`);
 const chromeRes = JSON.parse(chromeMatch[1]);
 
+// 3b. Live headless Chrome WebGPU compute probe (real navigator.gpu WGSL dispatch over 17-point odd-tile fixture).
+const webgpuHtml = `${outDir}/f03_webgpu.html`;
+writeFileSync(
+  webgpuHtml,
+  `<!doctype html><meta charset="utf-8"><pre id="gpu">PENDING</pre><script type="module">
+const out = document.getElementById("gpu");
+try {
+  if (!navigator.gpu) { out.textContent = JSON.stringify({ available: false, reason: "no_navigator_gpu" }); }
+  else {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) { out.textContent = JSON.stringify({ available: false, reason: "no_adapter" }); }
+    else {
+      const device = await adapter.requestDevice();
+      const shader = device.createShaderModule({ code: \`
+struct Query { x: u32, y: u32, rsq: u32, count: u32 };
+@group(0) @binding(0) var<storage, read> xs: array<u32>;
+@group(0) @binding(1) var<storage, read> ys: array<u32>;
+@group(0) @binding(2) var<storage, read> caps: array<u32>;
+@group(0) @binding(3) var<storage, read> closed: array<u32>;
+@group(0) @binding(4) var<uniform> q: Query;
+@group(0) @binding(5) var<storage, read_write> dists: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= q.count) { return; }
+  let lx = xs[i]; let ly = ys[i];
+  if (lx > 32767u || ly > 32767u || closed[i] != 0u || caps[i] == 0u) {
+    dists[i] = 0xffffffffu; return;
+  }
+  let dx = select(q.x - lx, lx - q.x, lx >= q.x);
+  let dy = select(q.y - ly, ly - q.y, ly >= q.y);
+  let d2 = dx * dx + dy * dy;
+  dists[i] = select(0xffffffffu, d2, d2 <= q.rsq);
+}\` });
+      const n = 17;
+      const xs = new Uint32Array([10, 9, 11, 10, 32767, 0, 10, 5, 20, 10, 12, 8, 10, 10, 10, 10, 10]);
+      const ys = new Uint32Array([10, 10, 10, 10, 32767, 0, 10, 10, 10, 13, 10, 10, 10, 10, 10, 10, 10]);
+      const caps = new Uint32Array([1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+      const cl = new Uint32Array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const mk = (arr, usage) => {
+        const b = device.createBuffer({ size: arr.byteLength, usage, mappedAtCreation: true });
+        new Uint32Array(b.getMappedRange()).set(arr); b.unmap(); return b;
+      };
+      const bX = mk(xs, GPUBufferUsage.STORAGE);
+      const bY = mk(ys, GPUBufferUsage.STORAGE);
+      const bC = mk(caps, GPUBufferUsage.STORAGE);
+      const bL = mk(cl, GPUBufferUsage.STORAGE);
+      const bQ = mk(new Uint32Array([10, 10, 25, n]), GPUBufferUsage.UNIFORM);
+      const bOut = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const bRead = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const pipe = device.createComputePipeline({ layout: "auto", compute: { module: shader, entryPoint: "main" } });
+      const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: bX } }, { binding: 1, resource: { buffer: bY } },
+        { binding: 2, resource: { buffer: bC } }, { binding: 3, resource: { buffer: bL } },
+        { binding: 4, resource: { buffer: bQ } }, { binding: 5, resource: { buffer: bOut } },
+      ]});
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
+      enc.copyBufferToBuffer(bOut, 0, bRead, 0, n * 4);
+      device.queue.submit([enc.finish()]);
+      await bRead.mapAsync(GPUMapMode.READ);
+      const got = Array.from(new Uint32Array(bRead.getMappedRange()));
+      bRead.unmap();
+      const info = adapter.info ?? {};
+      out.textContent = JSON.stringify({ available: true, vendor: info.vendor ?? "", arch: info.architecture ?? "", got });
+    }
+  }
+} catch (e) {
+  out.textContent = JSON.stringify({ available: false, reason: String(e) });
+}
+</script>`,
+);
+let webgpuResult = { available: false, matched: false, reason: "skipped" };
+try {
+  const wgDom = run(chromePath, [
+    "--headless=new",
+    "--enable-unsafe-webgpu",
+    "--no-first-run",
+    "--disable-background-networking",
+    "--virtual-time-budget=10000",
+    "--dump-dom",
+    pathToFileURL(webgpuHtml).href,
+  ]);
+  const m = wgDom.match(/<pre id="gpu">(\{[^<]+\})<\/pre>/);
+  if (m) {
+    const parsed = JSON.parse(m[1]);
+    if (parsed.available) {
+      const want = [0, 1, 1, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 25, 0xffffffff, 9, 4, 4, 0, 0, 0, 0, 0];
+      assert.deepEqual(parsed.got, want, "WebGPU WGSL distance_squared mismatch");
+      webgpuResult = { available: true, matched: true, vendor: parsed.vendor, arch: parsed.arch };
+    } else {
+      webgpuResult = { available: false, matched: false, reason: parsed.reason };
+    }
+  } else {
+    webgpuResult = { available: false, matched: false, reason: "no_pre_output" };
+  }
+} catch (e) {
+  webgpuResult = { available: false, matched: false, reason: String(e).slice(0, 160) };
+}
+
 // 4. Independent Python oracle reference for n in [17, 100003, 1048579].
 const oracleJson = run("python3", [
   "-B",
@@ -224,6 +327,7 @@ run("clang", [
 ]);
 const slmPath = `${outDir}/f03_metal_replay.slimecase`;
 const metalOut = run(metalBin, [slmPath]);
+assert.match(metalOut, /F03_GPU_DELTA_EXACT=1/);
 assert.match(metalOut, /F03_METAL_ALL_EXACT=1/);
 for (const n of ["17", "100003", "1048579"]) {
   const expIds = oracle[n].ids.join(",");
@@ -268,6 +372,7 @@ const summary = {
   wasmFlagshipIds: Array.from(wasmFlagship.ids.slice(0, wasmFlagship.count)),
   chromeFlagshipIds: chromeRes.ids,
   chromeFlagshipDists: chromeRes.dists,
+  webgpu: webgpuResult,
   metalRuns: runLines,
   slmdevr1: envSummary,
   slimeOpen,
