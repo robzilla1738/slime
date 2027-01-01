@@ -1,5 +1,6 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
+pub(crate) mod float_cast;
 mod mutable_iteration;
 
 use crate::emit::Emitter;
@@ -2138,14 +2139,11 @@ impl Emitter {
                     }
                     return format!("if {wrapped} {{ 1{target} }} else {{ 0{target} }}");
                 }
-                let is_float_src = matches!(src_ty.as_deref(), Some("f32" | "f64"));
-                if is_float_src && target == "i32" {
-                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i32` truncates in Rust; `.trunc_i32()` traps if out of range");
-                    return format!("{wrapped}.trunc_i32()");
-                }
-                if is_float_src && target == "i64" {
-                    self.flag("M_LOSSY_CAST", line, "float-to-int `as i64` truncates in Rust; `.trunc_i64()` traps if out of range");
-                    return format!("{wrapped}.trunc_i64()");
+                if let Some(source @ ("f32" | "f64")) = src_ty.as_deref() {
+                    if is_concrete_int_ty(&target) {
+                        self.flag("M_LOSSY_CAST", line, format!("Rust `as {target}` discards fractions, saturates at the limits and maps NaN to zero"));
+                        return self.float_cast(&wrapped, source, &target);
+                    }
                 }
                 let widening_safe = int_lit_fits_target(expr, &target)
                     || src_ty.as_deref().is_some_and(|s| is_widening_cast_safe(s, &target));
