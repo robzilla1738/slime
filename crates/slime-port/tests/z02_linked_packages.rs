@@ -4628,3 +4628,41 @@ test "direct qualified calls use the selected concrete receiver type" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_repeated_choice() {
+    let source = r#"namespace repeated_choice
+pub enum Choice { All, Limited(Vec<u64>) }
+pub struct Filter {pub choice:Choice, pub seen:u64}
+pub fn scan(move filter:Filter) -> Filter {
+    let f=move filter
+    for i in 0u64..6u64 {
+        let pass=match f.choice {
+            .All => true,
+            .Limited(indices) => f.seen<indices.len() && indices[f.seen]==i,
+        }
+        if pass {f.seen+=1u64}
+    }
+    move f
+}
+test "repeat selection while keeping the vector in its owner" {
+    let entries = Vec.new<u64>()
+    entries.push(2u64)
+    entries.push(5u64)
+    let got=scan(Filter{choice:.Limited(move entries), seen:0u64})
+    assert got.seen==2u64
+    assert got.choice is .Limited(cols) && cols[1u64]==5u64
+}
+"#;
+    let dir = source_tree(
+        "repeated_choice",
+        &[
+            ("package.blood", "Package { name: \"repeated_choice\", caps: [] }\n"),
+            ("repeated_choice.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
