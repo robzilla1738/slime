@@ -7,7 +7,7 @@
 //! - E0405: duplicate `mut` argument aliasing the same binding in a single call
 //! - E0406: call-site missing `mut` when callee parameter requires `mut`
 
-use crate.token.{Diag, diag_new}
+use crate.token.{Diag, diag_new, unsigned_magnitude}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
@@ -463,23 +463,7 @@ fn append_place_path(ast: Ast, eid: u32, mut path: Vec<usize>) {
 fn literal_index(ast: Ast, eid: u32) -> Option<u64> {
     let eu = eid.to_usize()
     if !match ast.exprs[eu].kind { .Int => true, _ => false } { return None }
-    let radix = ast.exprs[eu].base.radix().to_u64()
-    let text = ast.exprs[eu].text.clone()
-    let digits = text.as_bytes()
-    let mut n = 0u64
-    let mut i = 0usize
-    while i < digits.len() {
-        let b = digits[i]
-        i += 1usize
-        if b == 95u8 { continue }
-        let d = if b >= 48u8 && b <= 57u8 { b - 48u8 }
-            else if b >= 97u8 && b <= 102u8 { b - 87u8 }
-            else if b >= 65u8 && b <= 70u8 { b - 55u8 }
-            else { return None }
-        if n > (18446744073709551615u64 - d.to_u64()) / radix { return None }
-        n = n * radix + d.to_u64()
-    }
-    Some(n)
+    unsigned_magnitude(ast.exprs[eu].base, ast.exprs[eu].text.as_str())
 }
 
 fn places_overlap(ast: Ast, lhs: [usize], rhs: [usize]) -> bool {

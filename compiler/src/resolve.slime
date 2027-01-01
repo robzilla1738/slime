@@ -2,7 +2,7 @@
 //! Supports `mod name` file loading (relative to entry directory), `use` imports,
 //! cycle detection (`E0212`), duplicate item checks (`E0204`), and undefined names (`E0201`).
 
-use crate.token.{Diag, Edition, diag_new}
+use crate.token.{Diag, Edition, diag_new, unsigned_magnitude}
 use crate.ast.{Ast, ItemKind, ItemNode, NO_NODE, ast_new}
 use crate.parser.{ParseResult, parse_bytes}
 
@@ -289,7 +289,67 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
         diags: diags,
     }
     resolve_nominal_keys(mut program)
+    resolve_array_lengths(mut program)
     program
+}
+
+/// A const generic in the enclosing declaration shadows a same-named
+/// module constant. Its length stays symbolic until specialization.
+fn generic_dimension(ast: Ast, site: u32, name: str) -> bool {
+    let mut prefix = String.from("const ")
+    prefix.push_str(name)
+    prefix.push_str(":")
+    let mut i = 0usize
+    while i < ast.items.len() {
+        if ast.items[i].start <= site && site < ast.items[i].end {
+            let mut j = ast.items[i].ty_params_start.to_usize()
+            let end = j + ast.items[i].ty_params_len.to_usize()
+            while j < end {
+                if ast.strs[j].starts_with(prefix.as_str()) { return true }
+                j += 1usize
+            }
+        }
+        i += 1usize
+    }
+    false
+}
+
+fn declared_width(prog: ResolvedProgram, mi: usize, t: usize) -> Option<u64> {
+    let dimension = prog.mods[mi].ast.tys[t].array_len.clone()
+    let name = dimension.as_str()
+    if name.len() == 0usize { return None }
+    let (owner, item) = match resolve_constant(prog, mi, name) {
+        Some(binding) => binding, None => return None,
+    }
+    if generic_dimension(prog.mods[mi].ast, prog.mods[mi].ast.tys[t].start, name) { return None }
+    let id = prog.mods[owner].ast.items[item].body
+    if id == NO_NODE { return None }
+    let e = id.to_usize()
+    match prog.mods[owner].ast.exprs[e].kind {
+        .Int => unsigned_magnitude(prog.mods[owner].ast.exprs[e].base, prog.mods[owner].ast.exprs[e].text.as_str()),
+        _ => None,
+    }
+}
+
+/// Apply module lookup to declared dimensions before building signatures,
+/// so [T; WIDTH] and [T; 3] share one layout even across module imports.
+fn resolve_array_lengths(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut t = 0usize
+        while t < prog.mods[mi].ast.tys.len() {
+            match declared_width(prog, mi, t) {
+                Some(width) => {
+                    let mut size = String.new()
+                    size.push_u64_dec(width)
+                    prog.mods[mi].ast.tys[t].array_len = size
+                }
+                None => {}
+            }
+            t += 1usize
+        }
+        mi += 1usize
+    }
 }
 
 /// Backend layout keys must distinguish declarations, even when both
