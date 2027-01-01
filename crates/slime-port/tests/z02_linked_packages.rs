@@ -3181,3 +3181,30 @@ test "match arms preserve high vector mask" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_branch_bounds() {
+    let source = r#"namespace branch_bounds
+pub fn choose(bytes: [u8], count: u64, take_left:bool) -> u64 {
+    let a = bytes[0..if take_left { count } else { 0 }]
+    let b = bytes[0..if take_left { 0 } else { count }]
+    a.len() * 4 + b.len()
+}
+test "opposite branch bounds retain width" {
+    let x:[u8; 3] = [7u8; 3]
+    assert choose(x, 2u64, true) == 8u64
+    assert choose(x, 3u64, false) == 3u64
+}
+"#;
+    let dir = source_tree(
+        "branch_bounds",
+        &[
+            ("package.blood", "Package { name: \"branch_bounds\", caps: [] }\n"),
+            ("branch_bounds.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
