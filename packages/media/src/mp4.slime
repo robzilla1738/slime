@@ -10,6 +10,7 @@ const FTYP: u32 = 0x66747970u32
 const MOOV: u32 = 0x6d6f6f76u32
 const MDAT: u32 = 0x6d646174u32
 const MOOF: u32 = 0x6d6f6f66u32
+const MVHD: u32 = 0x6d766864u32
 const MVEX: u32 = 0x6d766578u32
 const TRAK: u32 = 0x7472616bu32
 const MDIA: u32 = 0x6d646961u32
@@ -233,11 +234,15 @@ pub struct Mp4Timeline {
     pub timescale: u32,
     pub frames: Vec<Mp4FrameTime>,
     active: bool,
+    playback: bool,
+    movie_header: Option<Span>,
+    edit_container: Option<Span>,
     next: i64,
 }
 
 fn timeline(active: bool) -> Mp4Timeline {
-    Mp4Timeline { timescale: 0u32, frames: Vec.new(), active: active, next: 0i64 }
+    Mp4Timeline { timescale: 0u32, frames: Vec.new(), active: active, next: 0i64,
+                  playback: false, movie_header: None, edit_container: None }
 }
 
 fn offset_ticks(value: u32, signed: bool) -> i64 {
@@ -451,7 +456,7 @@ impl Reader {
             if kind == MDIA { media = once(media, item)? }
             if kind == TKHD { header = once(header, item)? }
             if picture && kind == TREF { reference_to = once(reference_to, item)? }
-            if picture && kind == EDTS { edits = once(edits, item)? }
+            if (picture || times.playback) && kind == EDTS { edits = once(edits, item)? }
             rest.start = item.end
         }
         let mdia = required(media, trak.start)?
@@ -541,6 +546,7 @@ impl Reader {
             if samples.len() > self.limits.max_output_bytes / 32usize {
                 return Err(media_err(.LimitExceeded, stbl.start, 2065u32))
             }
+            times.edit_container = edits
             times.indexed(data, required(clock, mdia.start)?, required(deltas, stbl.start)?, shifts, samples.len())?
         }
         let mut timing: Option<Timing> = None
@@ -859,6 +865,7 @@ impl Reader {
         let mut extensions: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 1usize)?
+            if times.playback && kind == MVHD { times.movie_header = once(times.movie_header, item)? }
             if kind == MVEX { extensions = once(extensions, item)? }
             if kind == TRAK && track.is_none() { track = self.track(data, item, wanted, false, mut times)? }
             rest.start = item.end
@@ -882,6 +889,135 @@ impl Reader {
         if selected.samples.is_empty() { return Err(media_err(.InvalidData, 0usize, 1956u32)) }
         Ok(selected)
     }
+}
+
+@copy
+pub enum Mp4Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+@copy
+pub struct Mp4Edit {
+    pub start: u64,
+    pub duration: u64,
+    pub media_time: i64,
+    pub dwell: bool,
+}
+
+pub struct Mp4MovieClock {
+    pub timescale: u32,
+    pub media: Mp4Timeline,
+    pub edits: Vec<Mp4Edit>,
+}
+
+impl Mp4MovieClock {
+    // Use division before multiplication. The remainder and both
+    // timescales fit u32, even for a 64-bit movie timestamp.
+    fn media_time(self, tick: u64) -> Option<i64> {
+        let mut start = 0u64
+        let mut elapsed = tick
+        if self.edits.len() != 0usize {
+            let mut lo = 0usize
+            let mut hi = self.edits.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2usize
+                if self.edits[mid].start <= tick { lo = mid + 1usize } else { hi = mid }
+            }
+            if lo == 0usize { return None }
+            let edit = self.edits[lo - 1usize]
+            elapsed = tick - edit.start
+            if elapsed >= edit.duration || edit.media_time < 0i64 { return None }
+            if edit.dwell { return Some(edit.media_time) }
+            start = edit.media_time.to_u64()
+        }
+        let movie = self.timescale.to_u64()
+        let media = self.media.timescale.to_u64()
+        if movie == 0u64 || media == 0u64 { return None }
+        let seconds = elapsed / movie
+        let fraction = ((elapsed % movie) * media) / movie
+        let room = 9223372036854775807u64 - start
+        if fraction > room || seconds > (room - fraction) / media { return None }
+        Some((start + seconds * media + fraction).to_i64())
+    }
+
+    /// Return an index in presentation order. Gaps and times outside the
+    /// selected interval have no picture. The last equal PTS wins.
+    pub fn frame_at(self, movie_tick: u64) -> Option<usize> {
+        let Some(tick) = self.media_time(movie_tick) else { return None }
+        let mut lo = 0usize
+        let mut hi = self.media.frames.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize
+            if self.media.frames[mid].pts <= tick { lo = mid + 1usize } else { hi = mid }
+        }
+        if lo == 0usize { return None }
+        let frame = self.media.frames[lo - 1usize]
+        if tick - frame.duration.to_i64() >= frame.pts { return None }
+        Some(lo - 1usize)
+    }
+}
+
+fn edit_list(data: [u8], item: Span, limit: usize) -> Result<Vec<Mp4Edit>, MediaError> {
+    item.require(8usize)?
+    let flags = read_u32_be(data, item.start)?
+    let wide = flags == 0x01000000u32
+    let count = read_u32_be(data, item.start + 4usize)?.to_usize()
+    let stride = if wide { 20usize } else { 12usize }
+    if (flags != 0u32 && !wide) || count.to_u64() * stride.to_u64() != (item.size() - 8usize).to_u64() {
+        return Err(media_err(.InvalidHeader, item.start, 2080u32))
+    }
+    if count > limit { return Err(media_err(.LimitExceeded, item.start, 2081u32)) }
+    let mut result: Vec<Mp4Edit> = Vec.with_capacity(count)
+    let mut start = 0u64
+    for i in 0usize..count {
+        let at = item.start + 8usize + i * stride
+        let duration = if wide { read_u64_be(data, at)? } else { read_u32_be(data, at)?.to_u64() }
+        let media = if wide {
+            let value = read_u64_be(data, at + 8usize)?
+            if value == 18446744073709551615u64 { -1i64 }
+            else if value > 9223372036854775807u64 { return Err(media_err(.InvalidData, at, 2082u32)) }
+            else { value.to_i64() }
+        } else { offset_ticks(read_u32_be(data, at + 4usize)?, true) }
+        let rate = read_u32_be(data, at + stride - 4usize)?
+        if media < -1i64 { return Err(media_err(.InvalidData, at, 2082u32)) }
+        if rate != 0u32 && rate != 65536u32 { return Err(media_err(.UnsupportedFeature, at, 2083u32)) }
+        if duration > 18446744073709551615u64 - start {
+            return Err(media_err(.IntegerOverflow, at, 2084u32))
+        }
+        result.push(Mp4Edit { start: start, duration: duration, media_time: media, dwell: rate == 0u32 })
+        start += duration
+    }
+    Ok(result)
+}
+
+// Index compressed samples without decoding pixels. The order matches
+// decode_mp4_*_timed so repeated edits can reuse a picture by index.
+pub fn mp4_movie_clock(data: [u8], codec: Mp4Codec, limits: MediaLimits) -> Result<Mp4MovieClock, MediaError> {
+    let tag = match codec { .H264 => AVC1, .Hevc => HVC1, .Av1 => AV01 }
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    let mut times = timeline(true)
+    times.playback = true
+    reader.movie(data, tag, mut times)?
+    let header = required(times.movie_header, 0usize)?
+    header.require(20usize)?
+    let version = read_u32_be(data, header.start)?
+    let wide = version == 0x01000000u32
+    if wide { header.require(32usize)? }
+    let scale = read_u32_be(data, header.start + (if wide { 20usize } else { 12usize }))?
+    if scale == 0u32 || (!wide && version != 0u32) {
+        return Err(media_err(.InvalidHeader, header.start, 2085u32))
+    }
+    let mut edits: Vec<Mp4Edit> = Vec.new()
+    if let Some(container) = times.edit_container {
+        let item = reader.child(data, container, 3usize, ELST)?
+        let room = limits.max_output_bytes / 32usize - times.frames.len()
+        let count = if room < reader.remaining { room } else { reader.remaining }
+        edits = edit_list(data, item, count)?
+    }
+    times.sort()
+    Ok(Mp4MovieClock { media: times, timescale: scale, edits: edits })
 }
 
 pub fn timed_track(data: [u8], codec: u32, limits: MediaLimits) -> Result<(Track, Mp4Timeline, MediaLimits), MediaError> {
