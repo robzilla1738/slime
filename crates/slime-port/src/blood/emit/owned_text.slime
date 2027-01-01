@@ -13,9 +13,16 @@ impl _BloodText {
         text.push_str(s)
         text
     }
-    fn from_bytes(bytes: [u8]) -> Result<_BloodText, ()> {
-        let Some(s) = str.view_utf8(bytes) else { return Err(()) }
-        Ok(_BloodText.from_str(s))
+    fn with_capacity(size: usize) -> _BloodText {
+        let mut text = _BloodText.new()
+        text.reserve(size)
+        text
+    }
+    fn push_i64(mut self, n: i64) {
+        if n < 0i64 {
+            self.push_byte(45u8)
+            self.push_u64((-(n + 1i64)).to_u64() + 1u64)
+        } else { self.push_u64(n.to_u64()) }
     }
     fn len(self) -> usize { self.count }
     fn reserve(mut self, extra: usize) {
@@ -36,7 +43,12 @@ impl _BloodText {
     fn push_str(mut self, text: str) {
         let bytes = text.as_bytes()
         self.reserve(bytes.len())
-        for i in 0usize..bytes.len() { self.push_byte(bytes[i]) }
+        if self.spill.capacity() == 0usize {
+            for i in 0usize..bytes.len() { self.short[self.count + i] = bytes[i] }
+        } else {
+            for i in 0usize..bytes.len() { self.spill.push(bytes[i]) }
+        }
+        self.count += bytes.len()
     }
     fn push_u64(mut self, n: u64) {
         let mut bytes = [0u8; 20]
@@ -53,23 +65,11 @@ impl _BloodText {
     }
     fn duplicate(self) -> _BloodText { _BloodText.from_str(self.as_str()) }
 }
-fn _blood_decimal_len(value: u64) -> u64 {
-    let mut n = value
-    let mut size = 1u64
-    while n > 9u64 { n /= 10u64; size += 1u64 }
-    size
-}
-fn _blood_write_decimal(mut buf: [u8], start: u64, value: u64) -> u64 {
-    let mut n = value
-    let end = start + _blood_decimal_len(value)
-    assert end <= buf.len().to_u64()
-    let mut i = end
-    while i > start {
-        i -= 1u64
-        buf[i.to_usize()] = 48u8 + (n % 10u64).to_u8()
-        n /= 10u64
-    }
-    end
+
+fn _blood_decode(bytes: [u8]) -> Result<_BloodText, Malformed> {
+    if let Some(text) = str.view_utf8(bytes) { return Ok(_BloodText.from_str(text)) }
+    let Err(e) = _blood_validate_utf8(bytes, 0usize, bytes.len()) else { assert false; return Err(Malformed { at: 0u64 }) }
+    Err(Malformed { at: e.byte_offset })
 }
 
 struct _BloodOptionalText { present: bool, text: _BloodText }

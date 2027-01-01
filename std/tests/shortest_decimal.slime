@@ -1,0 +1,39 @@
+use std.io.{fmt_f64_shortest, fmt_u64}
+
+test "offset control" {
+    let mut dst = [42u8; 4]
+    assert fmt_u64(73u64, mut dst, 2usize)? == 2usize
+    assert dst[1usize] == 42u8 && dst[3usize] == 51u8
+}
+
+@no_alloc
+fn exact(x: f64, expected: str) -> bool {
+    let mut dst = [42u8; 32]
+    let Ok(n) = fmt_f64_shortest(x, mut dst, 1usize) else { return false }
+    if n != expected.len() || dst[0usize] != 42u8 || dst[n+1usize] != 42u8 { return false }
+    let bytes = expected.as_bytes()
+    for i in 0usize..n { if dst[i+1usize] != bytes[i] { return false } }
+    true
+}
+
+test "shortest decimal boundaries" {
+    assert exact(-0.0f64, "-0.0")
+    assert exact(1.0f64, "1.0")
+    assert exact(0.00001f64, "0.00001")
+    assert exact(0.000001f64, "1e-6")
+    assert exact(10000000000000000.0f64, "1e+16")
+    assert exact(f64.from_bits(1u64), "5e-324")
+    assert exact(f64.from_bits(0x0010000000000000u64), "2.2250738585072014e-308")
+    assert exact(f64.from_bits(0x7fefffffffffffffu64), "1.7976931348623157e+308")
+    assert exact(f64.from_bits(0x3fefffffffffffffu64), "0.9999999999999999")
+    assert exact(f64.from_bits(0x3ff0000000000001u64), "1.0000000000000002")
+}
+
+test "errors preserve output" {
+    let mut dst = [17u8; 4]
+    assert fmt_f64_shortest(-0.0f64, mut dst, 1usize).is_err()
+    assert fmt_f64_shortest(1.0f64, mut dst, 8usize).is_err()
+    assert fmt_f64_shortest(f64.from_bits(0xfff0000000000000u64), mut dst, 0usize).is_err()
+    assert fmt_f64_shortest(f64.from_bits(0x7ff8000000000000u64), mut dst, 0usize).is_err()
+    for i in 0usize..4usize { assert dst[i] == 17u8 }
+}

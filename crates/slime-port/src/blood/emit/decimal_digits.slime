@@ -1,0 +1,18 @@
+fn _blood_decimal_len(value: u64) -> u64 {
+    let mut n = value
+    let mut size = 1u64
+    while n > 9u64 { n /= 10u64; size += 1u64 }
+    size
+}
+fn _blood_write_decimal(mut buf: [u8], start: u64, value: u64) -> u64 {
+    let mut n = value
+    let end = start + _blood_decimal_len(value)
+    assert end <= buf.len().to_u64()
+    let mut i = end
+    while i > start {
+        i -= 1u64
+        buf[i.to_usize()] = 48u8 + (n % 10u64).to_u8()
+        n /= 10u64
+    }
+    end
+}

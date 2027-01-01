@@ -1250,10 +1250,11 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 None => {}
             }
             let ns_path = ea != NO_NODE && ea.to_usize() < ast.exprs.len() && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false }
-            if ns_path {
-                let ns = ast.exprs[ea.to_usize()].text.clone()
+            let table_ctor = expr_ty(checked, off, ea) == "table" && ety.starts_with("table<")
+            if ns_path || table_ctor {
+                let ns = if table_ctor { String.from("table") } else { ast.exprs[ea.to_usize()].text.clone() }
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (table_ctor || ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -1759,6 +1760,34 @@ fn goto_term(target: u32) -> MirTerm {
     MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: target, target_b: 0u32, msg: String.new() }
 }
 
+// A mutable row binding carries a copy for this iteration. Register its
+// writeback below user guards, so break, continue, return and normal exit all
+// commit the final value after the loop body's own deferred operations.
+fn schedule_row(mut c: LowerCtx, table: u32, pair: u32, row: u32, mut stores: Vec<MirStmt>) {
+    let owner = c.cur_bb
+    let entry = new_block(mut c)
+    let after = new_block(mut c)
+    set_term(mut c, owner, MirTerm {
+        kind: .Schedule, cond_op: 0u32, target_a: entry, target_b: after, msg: String.new(),
+    })
+    c.cur_bb = entry
+    let id = field_rval_of(mut c, pair, "0")
+    let start = copy_op(mut c, table)
+    let _ = copy_op(mut c, id)
+    let _ = op_local(mut c, row)
+    let _ = emit_assign_rval(mut c, "bool", MirRval {
+        kind: .MethodCall, op_code: 0u32, name: String.from("set"),
+        ops_start: start, ops_len: 3u32, modes_start: 0u32, names_start: 0u32,
+    })
+    store_places(mut c, mut stores)
+    let unit = op_unit(mut c)
+    set_term(mut c, entry, MirTerm {
+        kind: .Return, cond_op: unit, target_a: 0u32, target_b: 0u32, msg: String.new(),
+    })
+    c.cur_bb = after
+    c.cleanup_count += 1u32
+}
+
 /// Lowers `for pat in lo..hi`, `for pat in lo..=hi`, and `for pat in coll`
 /// (`Vec<T>`, `[T; N]`, `[T]`). The induction variable is advanced before the
 /// body runs, so `continue` re-enters the header and an inclusive range ending
@@ -1802,6 +1831,9 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     let exit_bb = new_block(mut c)
     push_scope(mut c)
     let mut et = String.from("unknown")
+    let mut table = NO_NODE
+    let mut row_pat = NO_NODE
+    let mut stores: Vec<MirStmt> = Vec.new()
     let mut v_l = 0u32
     if is_range {
         let ru = ea.to_usize()
@@ -1850,8 +1882,15 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             set_term(mut c, pre_bb, goto_term(body_bb))
         }
     } else {
-        let coll_op = lower_expr(ast, checked, off, mut c, ea)
         let coll_ty = expr_ty(checked, off, ea)
+        if coll_ty.starts_with("table<") && pat != NO_NODE && ast.pats[pat.to_usize()].kids_len == 2u32 {
+            let row = ast.pat_ids[ast.pats[pat.to_usize()].kids_start.to_usize() + 1usize]
+            if ast.pats[row.to_usize()].is_mut { row_pat = row }
+        }
+        let coll_op = if row_pat != NO_NODE {
+            table = lower_place(ast, checked, off, mut c, ea, mut stores)
+            table
+        } else { lower_expr(ast, checked, off, mut c, ea) }
         if coll_ty.starts_with("Vec<") && coll_ty.ends_with(">") {
             et = String.from(coll_ty[4usize..coll_ty.len() - 1usize])
         } else if coll_ty.starts_with("[") && coll_ty.ends_with("]") {
@@ -1863,7 +1902,7 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
             et = String.from(inner[0usize..semi])
         }
         let c_l = new_temp(mut c, coll_ty.as_str())
-        if coll_ty.starts_with("Map<") || coll_ty.starts_with("Set<") {
+        if coll_ty.starts_with("table<") || coll_ty.starts_with("Map<") || coll_ty.starts_with("Set<") {
             assign_to(mut c, c_l, MirRval {
                 kind: .MethodCall, op_code: 0u32, name: String.from("#rows"),
                 ops_start: coll_op, ops_len: 1u32, modes_start: 0u32, names_start: 0u32,
@@ -1914,7 +1953,16 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     c.loop_breaks.push(exit_bb)
     c.loop_conts.push(hdr_bb)
     c.loop_labels.push(label)
+    let mark = c.cleanup_count
+    if row_pat != NO_NODE {
+        match lookup_local(c, ast.pats[row_pat.to_usize()].name.as_str()) {
+            Some(row) => schedule_row(mut c, table, v_o, row, mut stores),
+            None => {}
+        }
+    }
     let _ = lower_block(ast, checked, off, mut c, eb)
+    unwind_to(mut c, mark, NO_NODE)
+    c.cleanup_count = mark
     let tail_bb = c.cur_bb
     set_term(mut c, tail_bb, goto_term(hdr_bb))
     let _ = c.loop_cleanups.pop()

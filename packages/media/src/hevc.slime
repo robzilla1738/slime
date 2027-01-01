@@ -1,12 +1,12 @@
-//! H.265 progressive 8-bit 4:2:0 low-delay I/P pictures in Annex B and MP4.
+//! H.265 progressive 8-bit 4:2:0 I/P/B pictures in Annex B and MP4.
 //! ITU-T H.265 (08/2021), clauses 7.3.8, 8.4 and 8.5.
 use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
 use super.mp4.{Span, hevc_track}
-use super.nal.{cabac_end, Bits, NalStream, rbsp}
-use super.hevc_header.{Sequence, Params, video_params, sequence, params, slice_header}
+use super.nal.{cabac_end, Bits, NalStream, rbsp, picture_order, display_order}
+use super.hevc_header.{Sequence, Params, Lists, video_params, sequence, params, slice_header}
 use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
 use super.hevc_cabac.{CU_SKIP, PRED_MODE}
-use super.hevc_motion.{Cell, zero, compensate, motion}
+use super.hevc_motion.{Cell, Motion, Picture, zero, compensate, motion, continuous}
 use super.hevc_filter.{Boundary, Offsets, deblock, read_offsets, apply_offsets}
 use super.hevc_intra.{Plane, clip8}
 use super.hevc_transform.{residual}
@@ -190,7 +190,7 @@ impl Frame {
         block(mut r, mut self.v, cx, cy, c, color, true, v, chroma_qp(self.qp + self.p.cr), self.p, false, bypass, inter)
     }
 
-    fn coding(mut self, mut r: Cabac, refs: [Frame], x: usize, y: usize, log: usize) -> Result<(), MediaError> {
+    fn coding(mut self, mut r: Cabac, refs: [Picture], lists: Lists, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
         if x >= self.seq.width || y >= self.seq.height { return Ok(()) }
         let n = 1usize << log.to_u32()
         let mut split = x + n > self.seq.width || y + n > self.seq.height
@@ -212,7 +212,7 @@ impl Frame {
         if split {
             if log <= self.seq.min_cu { return Err(media_err(.InvalidDimensions, r.bits.pos / 8usize, 1963u32)) }
             for i in 0usize..4usize {
-                self.coding(mut r, refs, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
+                self.coding(mut r, refs, lists, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
             }
         } else {
             let bypass = self.p.bypass && r.bin(BYPASS)
@@ -225,11 +225,11 @@ impl Frame {
                 let color = self.prediction(mut r, x, y, log, parts, bypass)
                 self.transform(mut r, x, y, log, 0usize, parts, color, true, true, bypass)?
             } else {
-                let (coded, parts) = motion(mut r, mut self.grid.as_mut_slice(), refs[0usize].grid.as_slice(),
+                let (coded, parts) = motion(mut r, mut self.grid.as_mut_slice(), refs, lists,
                                             self.seq, self.p, x, y, log, skip, bypass)?
-                compensate(mut self.y, refs[0usize].y, self.grid.as_slice(), x, y, n, false, self.p.weights[0usize])
-                compensate(mut self.u, refs[0usize].u, self.grid.as_slice(), x, y, n, true, self.p.weights[1usize])
-                compensate(mut self.v, refs[0usize].v, self.grid.as_slice(), x, y, n, true, self.p.weights[2usize])
+                compensate(mut self.y, refs, lists, self.grid.as_slice(), x, y, n, 0usize)
+                compensate(mut self.u, refs, lists, self.grid.as_slice(), x, y, n, 1usize)
+                compensate(mut self.v, refs, lists, self.grid.as_slice(), x, y, n, 2usize)
                 if coded { self.transform(mut r, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
             }
         }
@@ -265,9 +265,7 @@ impl Frame {
                 let strong = !q.mv.available || !p.mv.available
                 if !strong {
                     let transform_edge = if vertical { q.transform_left } else { q.transform_top }
-                    let dx = p.mv.x - q.mv.x
-                    let dy = p.mv.y - q.mv.y
-                    if !(transform_edge && (p.coded || q.coded)) && dx > -4i32 && dx < 4i32 && dy > -4i32 && dy < 4i32 {
+                    if !(transform_edge && (p.coded || q.coded)) && continuous(p.mv, q.mv) {
                         continue
                     }
                 }
@@ -285,7 +283,7 @@ impl Frame {
         }
     }
 
-    fn decode(mut self, mut r: Cabac, refs: [Frame], entries: [usize]) -> Result<(), MediaError> {
+    fn decode(mut self, mut r: Cabac, refs: [Picture], lists: Lists, entries: [usize]) -> Result<(), MediaError> {
         let mut offsets: Vec<Offsets> = Vec.new()
         let n = 1usize << self.seq.ctu.to_u32()
         let log = self.seq.ctu
@@ -298,7 +296,7 @@ impl Frame {
                 let item = read_offsets(mut r, offsets.as_slice(), cols, self.p.sao_y, self.p.sao_c)
                 offsets.push(item)
             }
-            self.coding(mut r, refs, (i % cols) * n, (i / cols) * n, log)?
+            self.coding(mut r, refs, lists, (i % cols) * n, (i / cols) * n, log)?
             if self.p.wavefront && i % cols == 1usize { r.synchronize() }
             let last = r.end()
             if r.bits.failed || last != (i + 1usize == cols * rows) {
@@ -335,7 +333,11 @@ fn crop(plane: Plane, seq: Sequence, sub: usize, mut out: Vec<u8>) {
 }
 
 struct State {
-    refs: Vec<Frame>,
+    refs: Vec<Picture>,
+    previous: i64,
+    poc_bits: u32,
+    orders: Vec<i64>,
+    indexed: bool,
     video: Option<u32>,
     current: Option<Sequence>,
     settings: Option<Params>,
@@ -344,7 +346,56 @@ struct State {
 
 impl State {
     fn create() -> State {
-        State { refs: Vec.new(), video: None, current: None, settings: None, pending: false }
+        State { refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
+                video: None, current: None, settings: None, pending: false }
+    }
+
+    fn resolve(mut self, mut lists: Lists, seq: Sequence, order: i64, at: usize) -> Result<(), MediaError> {
+        // A picture absent from the RPS can never be referenced later.
+        // Recycle those slots without copying any sample buffers.
+        for i in 0usize..self.refs.len() {
+            if !self.refs[i].active { continue }
+            let dist = order - self.refs[i].order
+            if dist == 0i64 { return Err(media_err(.InvalidData, at, 2019u32)) }
+            let mut retain = false
+            for j in 0usize..lists.total {
+                if dist == lists.kept[j].to_i64() { retain = true }
+            }
+            self.refs[i].active = retain
+        }
+        for list in 0usize..2usize {
+            for j in 0usize..lists.count[list] {
+                let target = order - lists.distance[list][j].to_i64()
+                let mut slot = 0usize
+                while slot < self.refs.len() {
+                    if self.refs[slot].active && self.refs[slot].order == target { break }
+                    slot += 1usize
+                }
+                if slot == self.refs.len() || self.refs[slot].y.width != seq.width ||
+                   self.refs[slot].y.height != seq.height || self.poc_bits != seq.poc_bits {
+                    return Err(media_err(.InvalidData, at, 2019u32))
+                }
+                lists.slots[list][j] = slot
+            }
+        }
+        Ok(())
+    }
+
+    fn retain(mut self, take frame: Frame, order: i64) -> Result<(), MediaError> {
+        let mut slot = 0usize
+        while slot < self.refs.len() && self.refs[slot].active { slot += 1usize }
+        if slot >= 16usize { return Err(media_err(.InvalidData, 0usize, 2044u32)) }
+        // Temporal MV derivation only addresses the top-left of each
+        // 16x16 block. Discard all other coding and filter metadata.
+        let width = (frame.seq.width + 15usize) / 16usize
+        let height = (frame.seq.height + 15usize) / 16usize
+        let mut field: Vec<Motion> = Vec.with_capacity(width * height)
+        for y in 0usize..height {
+            for x in 0usize..width { field.push(frame.grid[y * frame.seq.width + x * 4usize].mv) }
+        }
+        let picture = Picture { active: true, order: order, y: frame.y, u: frame.u, v: frame.v, field: field }
+        if slot == self.refs.len() { self.refs.push(picture) } else { self.refs[slot] = picture }
+        Ok(())
     }
 
     fn consume(mut self, data: [u8], span: Span, limits: MediaLimits, mut output: HevcVideo) -> Result<(), MediaError> {
@@ -355,7 +406,7 @@ impl State {
         let kind = data[at] / 2u8
         if kind >= 35u8 && kind <= 40u8 { return Ok(()) }
         let idr = kind == 19u8 || kind == 20u8
-        let end = if idr || kind == 1u8 { cabac_end(data, at + 2usize, span.end) } else { span.end }
+        let end = if kind <= 21u8 { cabac_end(data, at + 2usize, span.end) } else { span.end }
         let mut b = rbsp(data, at + 2usize, end)?
         if kind == 32u8 {
             self.video = Some(video_params(mut b)?)
@@ -377,15 +428,25 @@ impl State {
             self.pending = true
             return Ok(())
         }
-        if !idr && kind != 1u8 { return Err(media_err(.UnsupportedFeature, at, 1970u32)) }
+        let cra = kind == 21u8
+        let leading = kind >= 6u8 && kind <= 9u8
+        if !idr && !cra && kind > 1u8 && !leading {
+            return Err(media_err(.UnsupportedFeature, at, 1970u32))
+        }
         let pps = match self.settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
-        let (p, entries) = slice_header(mut b, seq, pps, idr)?
-        if !idr {
-            if self.refs.len() == 0usize || self.refs[0usize].seq.width != seq.width ||
-               self.refs[0usize].seq.height != seq.height || self.refs[0usize].seq.poc_bits != seq.poc_bits ||
-               p.poc != (self.refs[0usize].p.poc + 1u32) % (1u32 << seq.poc_bits) {
-                return Err(media_err(.InvalidData, at, 2019u32))
-            }
+        let mut lists = Lists.empty()
+        let (p, entries) = slice_header(mut b, seq, pps, idr, cra, mut lists)?
+        let order = if idr { 0i64 } else { picture_order(self.previous, p.poc.to_i32(), seq.poc_bits) }
+        if idr {
+            self.refs.clear()
+            self.orders.clear()
+        } else {
+            self.resolve(mut lists, seq, order, at)?
+        }
+        let retained = idr || cra || kind % 2u8 != 0u8
+        if retained && !leading {
+            self.previous = order
+            self.poc_bits = seq.poc_bits
         }
         if output.width > 0u32 &&
            (output.width.to_usize() != seq.visible_w || output.height.to_usize() != seq.visible_h) {
@@ -397,12 +458,14 @@ impl State {
         }
         let mut r = Cabac.start(take b, p.qp, p.table)
         let mut frame = Frame.create(seq, p)
-        frame.decode(mut r, self.refs.as_slice(), entries.as_slice())?
+        frame.decode(mut r, self.refs.as_slice(), lists, entries.as_slice())?
         crop(frame.y, seq, 1usize, mut output.pixels)
         crop(frame.u, seq, 2usize, mut output.pixels)
         crop(frame.v, seq, 2usize, mut output.pixels)
-        self.refs.clear()
-        self.refs.push(take frame)
+        if !self.indexed {
+            display_order(mut output.pixels, mut self.orders, order, seq.visible_w * seq.visible_h * 3usize / 2usize)?
+        }
+        if retained { self.retain(take frame, order)? }
         output.width = seq.visible_w.to_u32()
         output.height = seq.visible_h.to_u32()
         output.frame_count += 1usize
@@ -454,8 +517,8 @@ impl State {
     }
 }
 
-/// Decode progressive IDR and P pictures, each encoded as a single independent
-/// slice. Output is tightly packed planar I420 in coded picture order.
+/// Decode progressive I, P and B pictures, each encoded as a single independent
+/// slice. Output is tightly packed planar I420 in display order.
 pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
     if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1966u32)) }
     let mut stream = NalStream { pos: 0usize, end: data.len(), limit: limits.max_chunks, length_bytes: 0usize,
@@ -470,7 +533,7 @@ pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, M
     Ok(output)
 }
 
-/// Decode one I/P picture per indexed hvc1 or hev1 sample. hvc1 uses
+/// Decode one I/P/B picture in decode order per indexed hvc1 or hev1 sample. hvc1 uses
 /// only the track parameter sets. hev1 can refresh them in each sample.
 pub fn decode_mp4_hevc(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
     let track = hevc_track(data, limits)?
@@ -478,6 +541,7 @@ pub fn decode_mp4_hevc(data: [u8], limits: MediaLimits) -> Result<HevcVideo, Med
                                  length_bytes: 2usize, chunks: 0usize, kind: 0u8 }
     let mut state = State.create()
     let mut output = HevcVideo { width: track.width, height: track.height, frame_count: 0usize, pixels: Vec.new() }
+    state.indexed = true
     state.configure(data, mut stream, limits, track.in_band, mut output)?
     for i in 0usize..track.samples.len() {
         stream.pos = track.samples[i].start

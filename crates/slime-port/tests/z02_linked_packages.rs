@@ -1574,3 +1574,128 @@ test "same hash with replacement and order-sensitive payload" {
     }
     check(SourceLang::Blood, &dir, 2, 3, 1);
 }
+
+#[test]
+fn blood_wide_quotients_carries_and_signed_limb_roundtrip() {
+    let source = r#"namespace widths
+@budget(max_heap_allocs: 0)
+pub fn ratio(n: u64) -> (u64, u64) fails { std.DivByZero, std.Overflow } {
+    let p = std.u64.mul_wide(n, n)
+    std.u64.div_rem_wide(p, n)?
+}
+test "wide independent answers" {
+    let (sum, carry) = std.u64.carrying_add(std.u64.MAX, std.u64.MAX, true)
+    assert sum == std.u64.MAX && carry
+    let (dif, borrow) = std.u64.borrowing_sub(0u64, std.u64.MAX, true)
+    assert dif == 0u64 && borrow
+    let p = std.u64.mul_wide(std.u64.MAX, std.u64.MAX)
+    assert p.hi == 18446744073709551614u64 && p.lo == 1u64
+    let (q, rem) = ratio(std.u64.MAX)?
+    assert q == std.u64.MAX && rem == 0u64
+}
+test "negative multiword dividend" {
+    let base = std.bigint.BigInt.one().shl(128u64)
+    let value = base.add(std.bigint.BigInt.from_u64(7u64)).neg()
+    let (q, r) = value.div_rem(std.bigint.BigInt.from_u64(10u64))?
+    assert q.to_str() == "-34028236692093846346337460743176821146"
+    assert r.to_i64_checked()? == -3i64
+    assert base.bit_len() == 129u64
+}
+"#;
+    let dir = source_tree("widths", &[
+        ("package.blood", "Package { name: \"widths\", caps: [] }\n"),
+        ("widths.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 2);
+}
+
+#[test]
+fn blood_signed_bit_casts_wrap_instead_of_trapping() {
+    let source = r#"namespace bitcasts
+test "signed boundaries" {
+    let n: u64 = std.u64.MAX
+    assert n.to_i64() == -1i64
+    assert (-1i64).to_u64() == n
+    assert std.i64.MIN.to_u64() == 9223372036854775808u64
+    assert std.u64.wrapping_sub(0u64, 11u64).to_i64() == -11i64
+    assert 65535u32.to_i16() == -1i16
+    assert (-257i64).to_i8() == -1i8
+}
+"#;
+    let dir = source_tree("bitcasts", &[
+        ("package.blood", "Package { name: \"bitcasts\", caps: [] }\n"),
+        ("bitcasts.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_typed_union_catches_wrong_radix_and_invalid_denominator() {
+    let source = r#"namespace decode
+pub fn digit(text: str, divisor: u64) -> u64 fails { std.Malformed, std.DivByZero } {
+    if divisor == 0u64 { fail std.DivByZero {} }
+    let n = std.bigint.BigInt.parse_radix(text, 16u32)?
+    n.to_u64_wrapping() / divisor
+}
+pub fn read(text: str, divisor: u64) -> u64 {
+    digit(text, divisor) catch {
+        std.Malformed { at } => 1000u64 + at,
+        std.DivByZero {} => 2000u64,
+    }
+}
+test "typed catch keeps byte offset and priority" {
+    assert read("-1fF", 1u64) == 18446744073709551105u64
+    assert read("bad@", 0u64) == 2000u64
+    assert read("bad@", 1u64) == 1003u64
+    assert read("0123456789abcXeg", 1u64) == 1013u64
+    assert read("FEDCBA987654321000B0", 16u64) == 840351674468990987u64
+}
+"#;
+    let dir = source_tree("decode", &[
+        ("package.blood", "Package { name: \"decode\", caps: [] }\n"),
+        ("decode.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_owned_decode_retains_inline_capacity_across_a_catch() {
+    let source = r#"namespace compact
+pub fn decode(bytes: [u8]) -> Option<str> {
+    let raw: str = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some(move raw)
+}
+@budget(max_heap_allocs: 0)
+pub fn short() -> bool {
+    let bytes: [u8; 23] = [97u8; 23]
+    let value = decode(bytes[0u64..23u64])
+    value == .Some("aaaaaaaaaaaaaaaaaaaaaaa")
+}
+test "inline limit and spill" {
+    assert short()
+    let bytes: [u8; 24] = [98u8; 24]
+    assert decode(bytes[0u64..24u64]) == .Some("bbbbbbbbbbbbbbbbbbbbbbbb")
+    let bad: [u8; 1] = [255u8]
+    assert decode(bad[0u64..1u64]) is .None
+}
+"#;
+    let dir = source_tree("compact", &[
+        ("package.blood", "Package { name: \"compact\", caps: [] }\n"),
+        ("compact.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}

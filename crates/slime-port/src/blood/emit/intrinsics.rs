@@ -39,6 +39,9 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
+        if name.contains("BigInt") {
+            self.declare_bigint();
+        }
         if let Some((n, elem)) = lanes(name) {
             self.declare(name, &format!("type {name} = [{elem}; {n}]"));
         } else if matches!(name, "_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32") {
@@ -54,7 +57,17 @@ impl BloodCtx<'_> {
         };
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
+        if class == "std.bigint.BigInt" {
+            return Some("BigInt".into());
+        }
         match (class, method.as_str()) {
+            ("std.u64" | "std.u32", "wrapping_sub" | "wrapping_mul" | "wrapping_add") => {
+                Some(class[4..].into())
+            }
+            ("std.u64", "mul_wide") => Some("_BloodWide".into()),
+            ("std.u64", "carrying_add" | "borrowing_sub") => Some("(u64, bool)".into()),
+            ("std.u64", "div_rem_wide") => Some("(u64, u64)".into()),
+            ("std.i64", "unsigned_abs") | ("std.f64", "to_bits") => Some("u64".into()),
             ("std.f32" | "std.f64", "is_finite") => Some("bool".into()),
             ("std.f32" | "std.f64", "sin_cos") => {
                 let ty = &class[4..];
@@ -74,10 +87,14 @@ impl BloodCtx<'_> {
                 Some("Result<f32, _BloodNumError>".into())
             }
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
-            ("std.text", "show" | "from_utf8_slice") if self.compact_text => {
-                Some("_BloodText".into())
+            ("std.text", "with_capacity") if self.compact_text => Some("_BloodText".into()),
+            ("std.text", "with_capacity") => Some("String".into()),
+            (_, "to_str") if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") => {
+                Some(self.decoded_result())
             }
-            ("std.text", "repeat" | "from_utf8_slice") => Some("String".into()),
+            ("std.text", "from_utf8_slice") => Some(self.decoded_result()),
+            ("std.text", "show") if self.compact_text => Some("_BloodText".into()),
+            ("std.text", "repeat") => Some("String".into()),
             ("std.simd.f32x4" | "std.simd.f64x4", "splat" | "from_array") => {
                 Some(format!("_Blood_{}", &class[9..]))
             }
@@ -193,6 +210,63 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if class == "std.bigint.BigInt" {
+            self.declare_bigint();
+            let values = args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    let ty = match (method, i) {
+                        ("from_u64", 0) => Some("u64"),
+                        ("from_i64", 0) => Some("i64"),
+                        ("parse" | "parse_radix", 0) => Some("str"),
+                        ("parse_radix", 1) => Some("u32"),
+                        _ => None,
+                    };
+                    self.render_expr(&arg.2, ty)
+                })
+                .collect::<Vec<_>>();
+            return Some(format!("BigInt.{method}({})", values.join(", ")));
+        }
+        if args.is_empty()
+            && matches!(
+                method,
+                "is_finite" | "get" | "sort" | "sort_unstable" | "to_str"
+            )
+        {
+            if let Some(ty) = self.infer_expr_type(owner) {
+                if method == "is_finite" && matches!(ty.as_str(), "f32" | "f64") {
+                    return self.float_call(&ty, method, &[(false, false, owner.as_ref().clone())]);
+                }
+                if method == "get" && ty.starts_with("Option<") {
+                    return Some(self.render_expr(owner, None));
+                }
+                if method == "to_str" && ty == "Vec<u8>" {
+                    self.declare_utf8_decode();
+                    return Some(format!(
+                        "_blood_decode({}.as_slice())",
+                        self.render_expr(owner, None)
+                    ));
+                }
+                if matches!(method, "sort" | "sort_unstable") {
+                    if let Some(elem) = ty.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
+                        if !super::is_int_type_name(elem) {
+                            let sort = self.vector_sort(elem);
+                            return Some(format!("{sort}(mut {})", self.render_expr(owner, None)));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(v) = self.wide_call(class, method, args) {
+            return Some(v);
+        }
+        if class == "std.f64" && method == "to_bits" && args.len() == 1 {
+            return Some(format!(
+                "({}).to_bits()",
+                self.render_expr(&args[0].2, Some("f64"))
+            ));
+        }
         if class == "std.perf" && method == "heap_allocs" && args.is_empty() {
             return Some("heap_allocs()".into());
         }
@@ -449,6 +523,13 @@ impl BloodCtx<'_> {
             _ => {}
         }
         let ty = self.infer_expr_type(owner)?;
+        if args.is_empty() {
+            if let Some(dst) = method.strip_prefix("to_") {
+                if let Some(call) = self.wrapping_cast(owner, &ty, dst) {
+                    return Some(call);
+                }
+            }
+        }
         match (ty.as_str(), method, args) {
             ("u64" | "u32" | "u16", "to_u32" | "to_u16" | "to_u8", []) => {
                 // Blood unsigned narrowing retains the low bits. Slime's
@@ -656,15 +737,13 @@ impl BloodCtx<'_> {
             ("push_u16_le" | "push_u32_le" | "push_u64_le", [v]) => {
                 let t = &method[5..8];
                 let count = t[1..].parse::<usize>().ok()? / 8;
+                let pushes = (0..count)
+                    .map(|i| format!("    out.push(((value >> {}u32) & 255{t}).to_u8())", i * 8))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 self.declare(
                     method,
-                    &format!(
-                        "fn _blood_{method}(mut out: Vec<u8>, value: {t}) {{
-    for i in 0usize..{count}usize {{
-        out.push((value.wrapping_shr(i.to_u32() * 8u32) & 255{t}).to_u8())
-    }}
-}}"
-                    ),
+                    &format!("fn _blood_{method}(mut out: Vec<u8>, value: {t}) {{\n{pushes}\n}}"),
                 );
                 Some(format!(
                     "_blood_{method}(mut {recv}, {})",

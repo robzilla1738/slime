@@ -1,0 +1,52 @@
+// Exact widening arithmetic, using two half-word products for each limb.
+@copy
+pub struct _BloodWide { pub hi: u64, pub lo: u64 }
+
+fn _blood_unsigned_abs(n: i64) -> u64 {
+    if n < 0i64 { (-(n + 1i64)).to_u64() + 1u64 } else { n.to_u64() }
+}
+
+fn _blood_carrying_add(a: u64, b: u64, carry: bool) -> (u64, bool) {
+    let sum = a.wrapping_add(b)
+    let out = if carry { sum.wrapping_add(1u64) } else { sum }
+    (out, sum < a || out < sum)
+}
+
+fn _blood_borrowing_sub(a: u64, b: u64, borrow: bool) -> (u64, bool) {
+    let diff = a.wrapping_sub(b)
+    let out = if borrow { diff.wrapping_sub(1u64) } else { diff }
+    (out, a < b || out > diff)
+}
+
+fn _blood_mul_wide(a: u64, b: u64) -> _BloodWide {
+    let mask = 0xffffffffu64
+    let x = a & mask
+    let y = b & mask
+    let u = a >> 32u32
+    let v = b >> 32u32
+    let low = x * y
+    let mid = u * y + (low >> 32u32)
+    let extra = x * v + (mid & mask)
+    _BloodWide {
+        hi: u * v + (mid >> 32u32) + (extra >> 32u32),
+        lo: ((extra & mask) << 32u32) | (low & mask),
+    }
+}
+
+// The caller has checked high < d, so the quotient fits in a single word.
+fn _blood_div_pair(high: u64, low: u64, d: u64) -> (u64, u64) {
+    if high == 0u64 { return (low / d, low % d) }
+    let mut r = high
+    let mut q = 0u64
+    let mut bit = 64u32
+    while bit > 0u32 {
+        bit -= 1u32
+        let top = r >> 63u32
+        r = (r << 1u32) | ((low >> bit) & 1u64)
+        if top != 0u64 || r >= d {
+            r = r.wrapping_sub(d)
+            q = q | (1u64 << bit)
+        }
+    }
+    (q, r)
+}

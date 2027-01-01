@@ -18,14 +18,14 @@ struct Context {
     pattern: usize,
     dc: u8,
     delta: bool,
-    nonzero_ref: [bool; 4],
-    dx: [u8; 16],
-    dy: [u8; 16],
+    nonzero_ref: [[bool; 4]; 2],
+    dx: [[u8; 16]; 2],
+    dy: [[u8; 16]; 2],
 }
 
 fn empty() -> Context {
     Context { available: false, coded: false, large: false, transform8: false, chroma: false,
-              pattern: 15usize, dc: 0u8, delta: false, nonzero_ref: [false; 4], dx: [0u8; 16], dy: [0u8; 16] }
+              pattern: 15usize, dc: 0u8, delta: false, nonzero_ref: [[false; 4]; 2], dx: [[0u8; 16]; 2], dy: [[0u8; 16]; 2] }
 }
 
 // Clause 9.3.3.1.1.7 distinguishes sums <=2, 3..32 and >32. Store only
@@ -82,7 +82,7 @@ impl Reader {
         self.engine.bin(mut b, mut self.states, ctx)
     }
 
-    pub fn begin(mut self, mut b: Bits, col: usize, predictive: bool) -> bool {
+    pub fn begin(mut self, mut b: Bits, col: usize, predictive: bool, bi: bool) -> bool {
         self.left = if col == 0usize { empty() } else { self.current }
         self.top = self.row[col]
         self.col = col
@@ -90,7 +90,7 @@ impl Reader {
         self.current = empty()
         self.current.available = true
         self.current.pattern = 0usize
-        let ctx = 11usize + number(self.left.coded) + number(self.top.coded)
+        let ctx = (if bi { 24usize } else { 11usize }) + number(self.left.coded) + number(self.top.coded)
         let skip = predictive && self.bin(mut b, ctx)
         self.current.coded = !skip
         skip
@@ -107,17 +107,48 @@ impl Reader {
         self.engine.start(mut b)
     }
 
-    pub fn mb_type(mut self, mut b: Bits, predictive: bool) -> usize {
-        if predictive && !self.bin(mut b, 14usize) {
+    // Tables 9-37/38. Intra macroblocks have a separate suffix, starting
+    // at context 32 in B slices and context 17 in P slices.
+    fn b_prefix(mut self, mut b: Bits) -> usize {
+        let ctx = 27usize + number(self.left.large) + number(self.top.large)
+        if !self.bin(mut b, ctx) { return 0usize }
+        self.current.large = true
+        if !self.bin(mut b, 30usize) { return 1usize + number(self.bin(mut b, 32usize)) }
+        let mut bits = number(self.bin(mut b, 31usize))
+        for i in 0usize..3usize { bits = bits * 2usize + number(self.bin(mut b, 32usize)) }
+        if bits < 8usize { return 3usize + bits }
+        if bits == 13usize { return 23usize }
+        if bits == 14usize { return 11usize }
+        if bits == 15usize { return 22usize }
+        12usize + (bits - 8usize) * 2usize + number(self.bin(mut b, 32usize))
+    }
+
+    pub fn b_sub_type(mut self, mut b: Bits) -> usize {
+        if !self.bin(mut b, 36usize) { return 0usize }
+        if !self.bin(mut b, 37usize) { return 1usize + number(self.bin(mut b, 39usize)) }
+        let mut value = 3usize
+        if self.bin(mut b, 38usize) {
+            if self.bin(mut b, 39usize) { return 11usize + number(self.bin(mut b, 39usize)) }
+            value = 7usize
+        }
+        value += 2usize * number(self.bin(mut b, 39usize))
+        value + number(self.bin(mut b, 39usize))
+    }
+
+    pub fn mb_type(mut self, mut b: Bits, predictive: bool, bi: bool) -> usize {
+        if bi {
+            let prefix = self.b_prefix(mut b)
+            if prefix < 23usize { return prefix }
+        } else if predictive && !self.bin(mut b, 14usize) {
             if self.bin(mut b, 15usize) { return if self.bin(mut b, 17usize) { 1usize } else { 2usize } }
             return if self.bin(mut b, 16usize) { 3usize } else { 0usize }
         }
-        let base = if predictive { 5usize } else { 0usize }
-        let ctx = if predictive { 17usize } else { 3usize + number(self.left.large) + number(self.top.large) }
+        let base = if bi { 23usize } else if predictive { 5usize } else { 0usize }
+        let ctx = if bi { 32usize } else if predictive { 17usize } else { 3usize + number(self.left.large) + number(self.top.large) }
         if !self.bin(mut b, ctx) { return base }
         self.current.large = true
         if self.engine.end(mut b) { return base + 25usize }
-        let offset = if predictive { 18usize } else { 6usize }
+        let offset = if bi { 33usize } else if predictive { 18usize } else { 6usize }
         let step = if predictive { 0usize } else { 1usize }
         let mut kind = 1usize + 12usize * number(self.bin(mut b, offset))
         if self.bin(mut b, offset + 1usize) {
@@ -213,11 +244,11 @@ impl Reader {
 
     // §9.3.3.1.1.6: only whether the neighboring L0 indices exceed zero
     // matters. Each partition covers an integral number of 8x8 cells.
-    pub fn reference(mut self, mut b: Bits, x: usize, y: usize, w: usize, h: usize) -> usize {
-        let left = if x == 0usize { self.left.nonzero_ref[2usize * y + 1usize] }
-                   else { self.current.nonzero_ref[2usize * y] }
-        let top = if y == 0usize { self.top.nonzero_ref[2usize + x] }
-                  else { self.current.nonzero_ref[x] }
+    pub fn reference(mut self, mut b: Bits, list: usize, x: usize, y: usize, w: usize, h: usize) -> usize {
+        let left = if x == 0usize { self.left.nonzero_ref[list][2usize * y + 1usize] }
+                   else { self.current.nonzero_ref[list][2usize * y] }
+        let top = if y == 0usize { self.top.nonzero_ref[list][2usize + x] }
+                  else { self.current.nonzero_ref[list][x] }
         let mut ctx = 54usize + number(left) + 2usize * number(top)
         let mut index = 0usize
         while self.bin(mut b, ctx) {
@@ -227,26 +258,26 @@ impl Reader {
         }
         if index > 0usize {
             for row in y..(y + h) {
-                for col in x..(x + w) { self.current.nonzero_ref[2usize * row + col] = true }
+                for col in x..(x + w) { self.current.nonzero_ref[list][2usize * row + col] = true }
             }
         }
         index
     }
 
-    pub fn motion(mut self, mut b: Bits, x: usize, y: usize, width: usize, height: usize) -> (i32, i32) {
+    pub fn motion(mut self, mut b: Bits, list: usize, x: usize, y: usize, width: usize, height: usize) -> (i32, i32) {
         let pos = y * 4usize + x
         let a = if x == 0usize { y * 4usize + 3usize } else { pos - 1usize }
         let t = if y == 0usize { 12usize + x } else { pos - 4usize }
-        let ax = if x == 0usize { self.left.dx[a] } else { self.current.dx[a] }
-        let ay = if x == 0usize { self.left.dy[a] } else { self.current.dy[a] }
-        let tx = if y == 0usize { self.top.dx[t] } else { self.current.dx[t] }
-        let ty = if y == 0usize { self.top.dy[t] } else { self.current.dy[t] }
+        let ax = if x == 0usize { self.left.dx[list][a] } else { self.current.dx[list][a] }
+        let ay = if x == 0usize { self.left.dy[list][a] } else { self.current.dy[list][a] }
+        let tx = if y == 0usize { self.top.dx[list][t] } else { self.current.dx[list][t] }
+        let ty = if y == 0usize { self.top.dy[list][t] } else { self.current.dy[list][t] }
         let dx = self.difference(mut b, (ax + tx).to_i32(), false)
         let dy = self.difference(mut b, (ay + ty).to_i32(), true)
         for j in 0usize..height {
             for i in 0usize..width {
-                self.current.dx[pos + j * 4usize + i] = magnitude(dx)
-                self.current.dy[pos + j * 4usize + i] = magnitude(dy)
+                self.current.dx[list][pos + j * 4usize + i] = magnitude(dx)
+                self.current.dy[list][pos + j * 4usize + i] = magnitude(dy)
             }
         }
         (dx, dy)

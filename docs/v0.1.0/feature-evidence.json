@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "874ecf934695afd36481e06ba10ed2692149bc01",
-    "note": "175 top-level packages. Audit passed 183 manifests, including 177 without grants, and 370 tests. Ten new developer packages passed independent clients. 300 packages, 200 without grants, external use and full qualification remain open.",
+    "commit": "4202e2eb9541dc22cca28447fd2d0f37b7c9a911",
+    "note": "185 top-level packages. 193 audited manifests, 187 grant-free and 392 package tests. Twenty independent clients passed for the ten new compression libraries. The 300 and 200 targets, broader testing and external use remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "18c1fe3cc722db747aea9209f7f111a42a089e96",
-    "note": "98 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "779fee4e5c2c8730f09e599d31e1cd0cfa448b12",
+    "note": "100 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,8 +486,8 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "38d3c9517aaa3fdc3aa2eb75aed2a2135f536104",
-    "note": "Four of 20 Blood packages run. Packed swap width, ownership on returning fallback and explicit exclusive slices now pass four engines. Rational translation is underway. Remaining languages and project parity stay open.",
+    "commit": "779fee4e5c2c8730f09e599d31e1cd0cfa448b12",
+    "note": "Read arguments preserve owning enums and rejected guards keep payloads alive. Four Blood packages have completed proof. Rational and the other ports remain in progress.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

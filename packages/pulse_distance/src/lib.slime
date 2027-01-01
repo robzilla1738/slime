@@ -1,0 +1,54 @@
+//! Decode pulse-distance traces into MSB-first bytes. Each bit consists of a mark and a space. Pass the nominal mark, zero and one durations and absolute tolerance in the same integer ticks. Durations must be positive. Reject overlapping space ranges, off-spec timings and partial bytes. Return bytes written. Discard partial output on error.
+
+@copy
+pub enum PulseDistanceError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn difference(a: u32, b: u32) -> u32 {
+    if a > b { a-b } else { b-a }
+}
+
+@no_alloc
+pub fn decode(src: [u32], mark: u32, zero: u32, one: u32, tolerance: u32, mut dst: [u8]) -> Result<usize, PulseDistanceError> {
+    if mark == 0u32 || zero == 0u32 || one == 0u32 || difference(zero, one).to_u64() <= tolerance.to_u64()*2u64 {
+        return Err(.InvalidInput)
+    }
+    if src.len()%16usize != 0usize { return Err(.InvalidShape) }
+    let size = src.len()/16usize
+    if size > dst.len() { return Err(.Capacity) }
+    for i in 0usize..size {
+        let mut value = 0u32
+        for j in 0usize..8usize {
+            let k = i*16usize+j*2usize
+            if src[k] == 0u32 || difference(src[k], mark) > tolerance { return Err(.InvalidInput) }
+            let space = src[k+1usize]
+            if space == 0u32 { return Err(.InvalidInput) }
+            value = value*2u32
+            if difference(space, one) <= tolerance { value += 1u32 }
+            else if difference(space, zero) > tolerance { return Err(.InvalidInput) }
+        }
+        dst[i] = value.to_u8()
+    }
+    Ok(size)
+}
+
+test "example" {
+    let mut data = [0u8; 1]
+    let trace = [1u32,3u32,1u32,1u32,1u32,1u32,1u32,1u32,
+                 1u32,1u32,1u32,1u32,1u32,1u32,1u32,3u32]
+    assert decode(trace, 1u32, 1u32, 3u32, 0u32, mut data)? == 1usize
+    assert data[0usize] == 129u8
+}
+
+test "boundaries" {
+    let mut y = [0u8; 1]
+    assert decode([1u32; 16], 1u32, 1u32, 3u32, 1u32, mut y).is_err()
+    assert decode([1u32; 15], 1u32, 1u32, 3u32, 0u32, mut y).is_err()
+    assert decode([1u32; 16], 1u32, 4294967295u32, 1u32, 0u32, mut y)? == 1usize
+    assert y[0usize] == 255u8
+    assert decode([0u32; 16], 1u32, 1u32, 5u32, 1u32, mut y).is_err()
+}
