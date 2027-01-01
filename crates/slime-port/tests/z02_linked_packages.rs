@@ -4486,3 +4486,35 @@ test "tuple rows retain dynamic text through the loop" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_sibling_call() {
+    let source = r#"namespace sibling_call
+priv struct Store { data:Vec<u64>, tally:u64, count:u64 }
+priv fn bump(mut s:Store, n:u64){s.count+=n}
+priv fn record(mut s:Store, input:[u64]){
+    bump(mut s,input.len)
+    if input.len>0u64 {s.tally+=input[0u64]}
+}
+test "borrowed data outlives sibling writes through a private helper" {
+    let s=Store {data:Vec.filled(3u64,7u64), tally:0u64,count:0u64}
+    let row=s.data.view_of()
+    record(mut s,row)
+    record(mut s,s.data.view_of())
+    assert s.tally==14u64
+    assert s.count==6u64
+    assert row[1u64]==7u64
+}
+"#;
+    let dir = source_tree(
+        "sibling_call",
+        &[
+            ("package.blood", "Package { name: \"sibling_call\", caps: [] }\n"),
+            ("sibling_call.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
