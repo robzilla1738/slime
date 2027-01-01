@@ -16,6 +16,7 @@ use crate.resolve.{ResolvedProgram}
 use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_float_ty, is_int_ty,
+    is_float_vector, matrix_width, vector_component, vector_method, vector_width,
     arithmetic_method, float_method, math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
 }
 
@@ -213,6 +214,7 @@ fn mangle_ty(t: str) -> String {
 }
 
 fn c_ty(t: str) -> String {
+    if is_float_vector(t) || matrix_width(t) > 0usize { let mut ty = String.from("slime_"); ty.push_str(t); return ty }
     if t == "()" || t.len() == 0usize || t == "never" || t == "unknown" { return String.from("uint8_t") }
     if t == "bool" { return String.from("bool") }
     if t == "u8" { return String.from("uint8_t") }
@@ -1105,6 +1107,13 @@ fn specialized_signature(ast: Ast, cg: Cg, eu: usize) -> Option<usize> {
 fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("()") }
     let eu = eid.to_usize()
+    let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
+    if is_float_vector(checked.as_str()) || matrix_width(checked.as_str()) > 0usize { return checked }
+    if checked == "f32" {
+        if match ast.exprs[eu].kind { .Field => true, .MethodCall => true, .Call => true, .Float => true, _ => false } {
+            return checked
+        }
+    }
     if match ast.exprs[eu].kind { .Call => true, .MethodCall => true, _ => false } {
         match specialized_signature(ast, cg, eu) {
             Some(id) => return cg.fns[id].ret_ty.clone(),
@@ -2095,7 +2104,84 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
     result
 }
 
+fn vector_expr(ty: str, op: str, lhs: str, rhs: str) -> String {
+    let mut text = c_ty(ty)
+    text.push_str("_")
+    text.push_str(if op == "len" { "length" } else { op })
+    text.push_str("("); text.push_str(lhs)
+    if rhs.len() > 0usize { text.push_str(", "); text.push_str(rhs) }
+    text.push_str(")")
+    text
+}
+
+fn emit_vector_binary(op: u32, l: str, r: str, lt: str, rt: str) -> String {
+    let ty = if is_float_vector(lt) { lt } else { rt }
+    let lhs = if is_float_vector(lt) { String.from(l) } else { vector_expr(ty, "splat", l, "") }
+    let rhs = if is_float_vector(rt) { String.from(r) } else { vector_expr(ty, "splat", r, "") }
+    let op_name = match op {
+        2u32 => "eq", 3u32 => "eq", 13u32 => "add", 14u32 => "sub",
+        15u32 => "mul", 16u32 => "div", _ => "unsupported",
+    }
+    let mut expr = String.from(if op == 3u32 { "!" } else { "" })
+    expr.push_str(vector_expr(ty, op_name, lhs.as_str(), rhs.as_str()).as_str())
+    expr
+}
+
+fn vector_lane(source: str, index: usize) -> String {
+    let mut expr = String.from("(")
+    expr.push_str(source); expr.push_str(").v["); expr.push_u64_dec(index.to_u64())
+    expr.push_str("]")
+    expr
+}
+
+fn vector_init(ty: str) -> String {
+    let mut expr = String.from("((")
+    expr.push_str(c_ty(ty).as_str()); expr.push_str("){{")
+    expr
+}
+
+fn emit_vector_constructor(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, els: u32, ell: u32) -> String {
+    let mut expr = vector_init(ty)
+    let mut i = 0u32
+    while i < ell {
+        let id = ast.call_args[(els + i).to_usize()].value
+        let kind = infer_ty(prog, ast, cg, id, "f32")
+        let width = vector_width(kind.as_str())
+        let arg_ty = if width > 0usize { kind.as_str() } else { "f32" }
+        let arg = emit_expr(prog, ast, mut cg, id, arg_ty)
+        let saved = save_value(mut cg, arg_ty, arg.as_str())
+        if i > 0u32 { expr.push_str(", ") }
+        if width == 0usize {
+            if ell == 1u32 { return vector_expr(ty, "splat", saved.as_str(), "") }
+            expr.push_str(saved.as_str())
+        } else {
+            let mut j = 0usize
+            while j < width {
+                if j > 0usize { expr.push_str(", ") }
+                expr.push_str(vector_lane(saved.as_str(), j).as_str())
+                j += 1usize
+            }
+        }
+        i += 1u32
+    }
+    expr.push_str("}})")
+    expr
+}
+
+fn emit_vector_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: str, receiver: u32, els: u32, ell: u32) -> String {
+    let value = emit_expr(prog, ast, mut cg, receiver, ty)
+    let lhs = save_value(mut cg, ty, value.as_str())
+    let rhs = if ell > 0u32 {
+        emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, ty)
+    } else { String.new() }
+    vector_expr(ty, name, lhs.as_str(), rhs.as_str())
+}
+
 fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
+    if matrix_width(lt) > 0usize && op == 15u32 {
+        return vector_expr(lt, if is_float_vector(rt) { "apply" } else { "mul" }, l, r)
+    }
+    if is_float_vector(lt) || is_float_vector(rt) { return emit_vector_binary(op, l, r, lt, rt) }
     if op == 0u32 {
         let mut o = String.from("("); o.push_str(l); o.push_str(" || "); o.push_str(r); o.push_str(")"); return o
     }
@@ -2276,6 +2362,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 return negated_literal(ast.exprs[ea.to_usize()].base, ast.exprs[ea.to_usize()].text.as_str(), ut.as_str())
             }
             let inner = emit_expr(prog, ast, mut cg, ea, ut.as_str())
+            if eu32 == 0u32 && is_float_vector(ut.as_str()) { return vector_expr(ut.as_str(), "neg", inner.as_str(), "") }
             if eu32 == 0u32 {
                 if ut == "i8" || ut == "i16" || ut == "i32" || ut == "i64" {
                     let mut o = String.from("slime_neg_")
@@ -2294,6 +2381,11 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
             let lv = emit_expr(prog, ast, mut cg, ea, lt.as_str())
+            if matrix_width(lt.as_str()) > 0usize || is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
+                let lhs = save_value(mut cg, lt.as_str(), lv.as_str())
+                let rhs = emit_expr(prog, ast, mut cg, eb, rt.as_str())
+                return emit_bin_op_c(eu32, lhs.as_str(), rhs.as_str(), lt.as_str(), rt.as_str())
+            }
             if eu32 == 0u32 || eu32 == 1u32 {
                 // A match or block emits statements. Guard those statements
                 // as well as the final expression of the right operand.
@@ -2334,6 +2426,20 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             let field = projection(ast, eu, cg.descriptors.as_slice())
 
             let bt = infer_ty(prog, ast, cg, ea, "unknown")
+            if is_float_vector(bt.as_str()) {
+                let base = emit_expr(prog, ast, mut cg, ea, bt.as_str())
+                if field.len() == 1usize { return vector_lane(base.as_str(), vector_component(field.as_bytes()[0usize])) }
+                let source = save_value(mut cg, bt.as_str(), base.as_str())
+                let mut swizzle = vector_init(cg.checked.expr_types[cg.mod_off + eu].as_str())
+                let mut i = 0usize
+                while i < field.len() {
+                    if i > 0usize { swizzle.push_str(", ") }
+                    swizzle.push_str(vector_lane(source.as_str(), vector_component(field.as_bytes()[i])).as_str())
+                    i += 1usize
+                }
+                swizzle.push_str("}})")
+                return swizzle
+            }
             if is_enum_ty(prog, bt.as_str()) {
                 let instance = infer_ty(prog, ast, cg, eid, expected)
                 register_ty(mut cg.reg, instance.as_str())
@@ -2995,6 +3101,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
         .Path => {
             let fnm_s = ast.exprs[ce].text.clone()
             let fnm = fnm_s.as_str()
+            if is_float_vector(fnm) { return emit_vector_constructor(prog, ast, mut cg, fnm, els, ell) }
             if fnm == "println" || fnm == "print" || fnm == "eprintln" {
                 if ell == 0u32 {
                     emit_stmt(mut cg, "  fputc('\\n', stdout);\n")
@@ -3046,6 +3153,13 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
             match find_fn_sig(cg, fnm, "") {
                 Some(si) => return emit_fn_call(prog, ast, mut cg, si, els, ell),
                 None => {
+                    if ell > 0u32 && (fnm == "abs" || fnm == "dot" || fnm == "normalize" || fnm == "cross" || fnm == "length") {
+                        let recv = ast.call_args[els.to_usize()].value
+                        let vector = infer_ty(prog, ast, cg, recv, "unknown")
+                        if is_float_vector(vector.as_str()) {
+                            return emit_vector_call(prog, ast, mut cg, vector.as_str(), fnm, recv, els + 1u32, ell - 1u32)
+                        }
+                    }
                     if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
                     let first = ast.call_args[els.to_usize()].value
                     let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
@@ -3286,6 +3400,25 @@ fn emit_wrapped(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, source: 
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
     let bt = infer_ty(prog, ast, cg, ea, "unknown")
+    if (m == "identity" || m == "from_cols") && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
+        let ty = ast.exprs[ea.to_usize()].text.clone()
+        if matrix_width(ty.as_str()) > 0usize {
+            let mut call = c_ty(ty.as_str())
+            call.push_str("_"); call.push_str(m); call.push_str("(")
+            let mut i = 0u32
+            while i < ell {
+                let id = ast.call_args[(els + i).to_usize()].value
+                let ct = infer_ty(prog, ast, cg, id, "unknown")
+                let arg = emit_expr(prog, ast, mut cg, id, ct.as_str())
+                let col = save_value(mut cg, ct.as_str(), arg.as_str())
+                if i > 0u32 { call.push_str(", ") }
+                call.push_str(col.as_str())
+                i += 1u32
+            }
+            call.push_str(")")
+            return call
+        }
+    }
     if m == "from_bits" && ell == 1u32 && match ast.exprs[ea.to_usize()].kind { .Path => true, _ => false } {
         let ns = ast.exprs[ea.to_usize()].text.clone()
         if ns == "f32" || ns == "f64" {
@@ -3302,6 +3435,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         call.push_str(recv.as_str()); call.push_str(")")
         return call
     }
+    if is_float_vector(bt.as_str()) && vector_method(m) { return emit_vector_call(prog, ast, mut cg, bt.as_str(), m, ea, els, ell) }
     if arithmetic_method(bt.as_str(), m) && ell == 1u32 {
         let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
         let lhs = save_value(mut cg, bt.as_str(), recv.as_str())

@@ -9,7 +9,7 @@
 //! cannot execute fails with an explicit error instead of a silent default.
 
 use crate.ast.{NO_NODE}
-use crate.check.{arithmetic_method, float_method, generic_inner, math_arity}
+use crate.check.{arithmetic_method, float_method, generic_inner, math_arity, is_float_vector, matrix_width, vector_component, vector_method, vector_width}
 use crate.integer.{arithmetic, arithmetic_op, ready}
 use crate.token.{Diag, IntBase, diag_new, strip_underscores, wide_magnitude}
 use crate.mir.{
@@ -303,6 +303,9 @@ fn is_digits(s: str) -> bool {
 /// Index of a named field in the aggregate `agg_name` (struct declared order),
 /// tuple position (`0`, `1`, ...), or enum payload position (`__payloadN`).
 fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
+    if is_float_vector(agg_name) && fname.len() == 1usize {
+        return Some(vector_component(fname.as_bytes()[0usize]))
+    }
     if fname.starts_with("__payload") {
         let digits = fname[9usize..fname.len()]
         if is_digits(digits) { return Some(parse_magnitude(digits).to_usize()) }
@@ -398,6 +401,151 @@ fn conv_int(m_name: str, source: Val) -> (bool, Val, String) {
     }
 }
 
+fn build_matrix(ty: str, columns: [Val]) -> (bool, Val, String) {
+    let n = matrix_width(ty)
+    let mut result = val_agg(ty)
+    let mut j = 0usize
+    while j < n {
+        if columns.len() == 0usize {
+            let mut col = val_agg(if n == 2usize { "vec2" } else if n == 3usize { "vec3" } else { "vec4" })
+            let mut i = 0usize
+            while i < n {
+                col.kids.push(val_f32(if i == j { 1.0f32 } else { 0.0f32 }))
+                i += 1usize
+            }
+            result.kids.push(col)
+        } else if columns.len() == n && vector(columns[j]) && columns[j].kids.len() == n {
+            result.kids.push(clone_val(columns[j]))
+        } else { return (false, val_unit(), String.from("invalid matrix columns")) }
+        j += 1usize
+    }
+    (true, result, String.new())
+}
+
+fn transform(matrix: Val, column: Val) -> Val {
+    let mut out = val_agg(column.s.as_str())
+    let mut i = 0usize
+    while i < column.kids.len() {
+        let mut total = 0.0f32
+        let mut j = 0usize
+        while j < column.kids.len() {
+            let term = component(matrix.kids[j], i) * component(column, j)
+            total = if j == 0usize { term } else { total + term }
+            j += 1usize
+        }
+        out.kids.push(val_f32(total))
+        i += 1usize
+    }
+    out
+}
+
+fn matrix_product(a: Val, b: Val) -> (bool, Val, String) {
+    if b.kids.len() != a.kids.len() {
+        return (false, val_unit(), String.from("matrix dimensions differ"))
+    }
+    if vector(b) { return (true, transform(a, b), String.new()) }
+    if a.s != b.s { return (false, val_unit(), String.from("invalid matrix product")) }
+    let mut result = val_agg(b.s.as_str())
+    let mut j = 0usize
+    while j < b.kids.len() {
+        result.kids.push(transform(a, b.kids[j]))
+        j += 1usize
+    }
+    (true, result, String.new())
+}
+
+fn vector(v: Val) -> bool {
+    match v.kind { .Agg => is_float_vector(v.s.as_str()), _ => false }
+}
+
+fn build_vector(name: str, args: [Val]) -> (bool, Val, String) {
+    let mut result = val_agg(name)
+    let mut i = 0usize
+    while i < args.len() {
+        if vector(args[i]) {
+            let mut j = 0usize
+            while j < args[i].kids.len() {
+                result.kids.push(clone_val(args[i].kids[j]))
+                j += 1usize
+            }
+        } else if is_float_value(args[i]) {
+            result.kids.push(val_f32(args[i].f.to_f32()))
+        } else { return (false, val_unit(), vm_err("invalid vector component", name)) }
+        i += 1usize
+    }
+    if result.kids.len() == 1usize {
+        let scalar = result.kids[0usize].f.to_f32()
+        while result.kids.len() < vector_width(name) { result.kids.push(val_f32(scalar)) }
+    }
+    if result.kids.len() != vector_width(name) { return (false, val_unit(), vm_err("invalid vector width", name)) }
+    (true, result, String.new())
+}
+
+fn component(v: Val, index: usize) -> f32 {
+    if vector(v) { v.kids[index].f.to_f32() } else { v.f.to_f32() }
+}
+
+fn vector_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
+    let ty = if vector(a) { a.s.as_str() } else { b.s.as_str() }
+    if (vector(a) && vector(b) && a.s != b.s) ||
+        (!vector(a) && !is_float_value(a)) || (!vector(b) && !is_float_value(b)) {
+        return (false, val_unit(), String.from("invalid vector operands"))
+    }
+    let mut result = val_agg(ty)
+    let mut equal = true
+    let mut i = 0usize
+    while i < vector_width(ty) {
+        let x = component(a, i)
+        let y = component(b, i)
+        if op == 2u32 || op == 3u32 { equal = equal && x == y }
+        else {
+            let (ok, value, error) = float_binary(op, val_f32(x), val_f32(y))
+            if !ok { return (false, val_unit(), error) }
+            result.kids.push(value)
+        }
+        i += 1usize
+    }
+    if op == 2u32 || op == 3u32 { return (true, val_bool(equal == (op == 2u32)), String.new()) }
+    (true, result, String.new())
+}
+
+fn vector_call(name: str, a: Val, b: Val) -> (bool, Val, String) {
+    let binary = name == "dot" || name == "distance" || name == "cross"
+    if !vector(a) || (binary && (!vector(b) || a.s != b.s)) || (name == "cross" && a.s != "vec3") {
+        return (false, val_unit(), vm_err("invalid vector operands", name))
+    }
+    let mut result = val_agg(a.s.as_str())
+    let mut sum = 0.0f32
+    let mut i = 0usize
+    while i < a.kids.len() {
+        let x = component(a, i)
+        if name == "cross" {
+            let j = (i + 1usize) % 3usize
+            let k = (i + 2usize) % 3usize
+            result.kids.push(val_f32(component(a, j) * component(b, k) - component(a, k) * component(b, j)))
+        } else if name == "neg" { result.kids.push(val_f32(-x)) }
+        else if name == "abs" { result.kids.push(val_f32(abs(x))) }
+        else {
+            let t = if name == "distance" { x - component(b, i) } else { x }
+            let y = if name == "dot" { component(b, i) } else { t }
+            sum = if i == 0usize { t * y } else { sum + t * y }
+        }
+        i += 1usize
+    }
+    if name == "dot" || name == "len_sq" { return (true, val_f32(sum), String.new()) }
+    if name == "length" || name == "len" || name == "distance" { return (true, val_f32(sqrt(sum)), String.new()) }
+    if name == "normalize" {
+        let norm = sqrt(sum)
+        i = 0usize
+        while i < a.kids.len() {
+            result.kids.push(val_f32(if norm == 0.0f32 { 0.0f32 } else { component(a, i) / norm }))
+            i += 1usize
+        }
+    }
+    if result.kids.len() != a.kids.len() { return (false, val_unit(), vm_err("unsupported vector operation", name)) }
+    (true, result, String.new())
+}
+
 fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
     let os = m.funcs[fi].rvals[rvi].ops_start
     let ol = m.funcs[fi].rvals[rvi].ops_len
@@ -405,6 +553,10 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     let mname = mname_s.as_str()
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     let recv = eval_op(m, fi, os, locals.as_slice())
+    if vector(recv) && vector_method(mname) {
+        let rhs = if ol == 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+        return vector_call(mname, recv, rhs)
+    }
     let optional = target.starts_with("Option<")
     let ty = if optional { generic_inner(target) } else { target }
     if ol == 2u32 && arithmetic_method(ty, mname) {
@@ -589,6 +741,15 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
 }
 
 fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
+    if name.len() > 4usize && name.starts_with("mat") && (name.ends_with(".identity") || name.ends_with(".from_cols")) {
+        let ty = name[0usize..4usize]
+        if matrix_width(ty) > 0usize { return build_matrix(ty, args) }
+    }
+    if is_float_vector(name) { return build_vector(name, args) }
+    if args.len() > 0usize && vector(args[0usize]) {
+        let rhs = if args.len() == 2usize { clone_val(args[1usize]) } else { val_unit() }
+        return vector_call(name, args[0usize], rhs)
+    }
     let arity = math_arity(name)
     if arity == 0u32 { return (false, val_unit(), vm_err("unknown VM function", name)) }
     if (name == "min" || name == "max") && args.len() == 2usize {
@@ -858,7 +1019,12 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             let literal = oc == 0u32 && match m.funcs[fi].ops[os.to_usize()].kind { .IntLit => true, _ => false }
                             let a = if literal { val_uint(parse_magnitude(m.funcs[fi].ops[os.to_usize()].text.as_str())) }
                                 else { eval_op(m, fi, os, locals.as_slice()) }
-                            if oc == 0u32 && is_float_value(a) {
+                            if oc == 0u32 && vector(a) {
+                                let (ok, result, err) = vector_call("neg", a, val_unit())
+                                if !ok { return (false, val_unit(), err) }
+                                out_v = result
+                            }
+                            else if oc == 0u32 && is_float_value(a) {
                                 out_v = match a.kind { .F32 => val_f32(-a.f.to_f32()), _ => val_f64(-a.f) }
                             }
                             else if oc == 0u32 {
@@ -885,7 +1051,18 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             let wide = match a.kind { .Wide => true, _ => false }
                             let au = match a.kind { .UInt => true, .Wide => true, _ => false }
                             let bu = match b.kind { .UInt => true, _ => false }
-                            if is_float_value(a) || is_float_value(b) {
+                            if matrix_width(a.s.as_str()) > 0usize && match a.kind { .Agg => true, _ => false } {
+                                if oc != 15u32 { return (false, val_unit(), String.from("invalid matrix operation")) }
+                                let (ok, result, err) = matrix_product(a, b)
+                                if !ok { return (false, val_unit(), err) }
+                                out_v = result
+                            }
+                            else if vector(a) || vector(b) {
+                                let (ok, result, err) = vector_binary(oc, a, b)
+                                if !ok { return (false, val_unit(), err) }
+                                out_v = result
+                            }
+                            else if is_float_value(a) || is_float_value(b) {
                                 if !is_float_value(a) || !is_float_value(b) {
                                     return (false, val_unit(), String.from("invalid mixed numeric operation"))
                                 }
@@ -1046,13 +1223,23 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             let fname = m.funcs[fi].rvals[rvi].name.clone()
                             let is_agg = match base.kind { .Agg => true, _ => false }
                             if !is_agg { return (false, val_unit(), vm_err("VM field access on non-aggregate:", fname.as_str())) }
-                            match field_index(m, base.s.as_str(), fname.as_str()) {
+                            if vector(base) && fname.len() > 1usize {
+                                let mut v = val_agg(m.funcs[fi].locals[dst].ty.as_str())
+                                let mut j = 0usize
+                                while j < fname.len() {
+                                    let index = vector_component(fname.as_bytes()[j])
+                                    if index >= base.kids.len() { return (false, val_unit(), vm_err("invalid swizzle", fname.as_str())) }
+                                    v.kids.push(clone_val(base.kids[index]))
+                                    j += 1usize
+                                }
+                                out_v = v
+                            } else { match field_index(m, base.s.as_str(), fname.as_str()) {
                                 Some(p) => {
                                     if p >= base.kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
                                     out_v = clone_val(base.kids[p])
                                 }
                                 None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
-                            }
+                            } }
                         }
                         .Slice => {
                             let base = eval_op(m, fi, os, locals.as_slice())

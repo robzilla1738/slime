@@ -1318,3 +1318,69 @@ increase for qualification. Generated C uses the Clang/GCC unsigned
 128-bit extension. Targets without it, signed 128-bit execution, the
 full intrinsic set, non-scalar math, performance and other hosts remain
 open. Checking a source is separate from executing all of its tests.
+
+## Float vectors and column-major matrices
+
+178ccbdd passed a scalar control and reproduced ten failed subcases across
+construction, malformed input, swizzle reads, component mutation and geometry.
+0ce25d05 added the checker, VM and generated C support. Noncommuting
+column transforms at 6e059bcd then reproduced six more failures. 781fb7da
+implements mat2, mat3 and mat4 identity, construction, composition and
+vector transforms. macOS 27.3.1 arm64, Rust 1.100.1, Slime 0.0.10 seed,
+Clang 23.1.8 and Python 3.15.3. The sibling aggregate was a629dcc1.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/vectors/$d; done
+root=target/z03/vectors
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/wide_unsigned.py
+python3 -B compiler/tests/math_calls.py
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/vector_math.py
+for lib in math color; do "$Z03_SLIMEC" test ../integrator/std/$lib.slime --json; done
+cat ../integrator/std/math.slime >target/z03/transform.slime
+cat >>target/z03/transform.slime <<'SRC'
+pub fn main() {
+    let m = mat4_translate_scale(3.0, 5.0, -1.0, 2.0, 4.0, 8.0)
+    println(m * vec4(2.0, 1.0, 3.0, 1.0) == vec4(7.0, 9.0, 23.0, 1.0))
+    println(circle_overlaps(vec2(1.0, 2.0), 1.0, vec2(4.0, 6.0), 4.0))
+    println(cbrt_f64(2.0f64).to_bits() == 0x3ff428a2f98d728bu64)
+}
+SRC
+"$SLIME" run target/z03/transform.slime
+"$Z03_SLIMEC" run target/z03/transform.slime
+"$Z03_SLIMEC" build target/z03/transform.slime --rt compiler/rt/slime_selfhost_rt.c -o target/z03/transform && target/z03/transform
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+26 focused methods passed. Builds took 10.735, 4.213 and 3.993 seconds.
+The last two C files and executables were byte-identical. Stage two grew
+from 697,720 to 714,952 bytes, generated C from 1,954,558 to 2,018,294
+bytes. Track the 17,232-byte binary increase for final qualification.
+Aggregate source checks passed 57/57 standard, 256/256 package and 8/8
+example files. Stage two executed all five standard math and both standard
+color tests successfully. All three execution paths returned three true
+results for the complete standard math file with the transform probe.
+
+Open work includes integer vectors, broader vector intrinsics, table
+storage for the physics example, callable values, full corpus and stage
+parity, guarded performance and cross-platform checks.
