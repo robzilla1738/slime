@@ -93,6 +93,20 @@ fn contains_str(list: [String], target: str) -> bool {
     false
 }
 
+// Standard sources can be referenced from standalone clients or from
+// siblings in an installed standard library. Resolve a single module name
+// from parsed import tokens, never an arbitrary path supplied by a program.
+fn std_path(current_dir: str, module_name: str) -> Option<String> uses { Fs } {
+    let mut leaf = String.from(module_name)
+    leaf.push_str(".slime")
+    let base = if current_dir == "std" || current_dir.ends_with("/std") { current_dir } else { "std" }
+    let path = join_path(base, leaf.as_str())
+    match Fs.exists(path.as_str()) {
+        Ok(true) => Some(path),
+        _ => None,
+    }
+}
+
 fn load_module_rec(
     mod_name: str,
     parent: str,
@@ -149,6 +163,21 @@ fn load_module_rec(
     while ti < parsed.ast.top_items.len() {
         let iid = parsed.ast.top_items[ti].to_usize()
         match parsed.ast.items[iid].kind {
+            .Use => {
+                let path = parsed.ast.items[iid].name.as_str()
+                if path.starts_with("std.") {
+                    let b = path.as_bytes()
+                    let mut end = 4usize
+                    while end < b.len() && b[end] != 46u8 { end += 1usize }
+                    if end > 4usize {
+                        match std_path(cur_dir.as_str(), path[4usize..end]) {
+                            Some(src) => load_module_rec(path[0usize..end], "std", src.as_str(), edition,
+                                mut stack, mut loaded, mut mods, mut diags),
+                            None => {}
+                        }
+                    }
+                }
+            }
             .Mod => {
                 if parsed.ast.items[iid].items_len == 0u32 {
                     let mut child_rel = parsed.ast.items[iid].name.clone()
@@ -759,6 +788,9 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
     }
     if last == b.len() { return (String.from(cur_mod), String.from(path)) }
     let leaf = String.from(path[last + 1usize..b.len()])
+    if path.starts_with("std.") && last > 4usize {
+        return (String.from(path[0usize..last]), leaf)
+    }
     let ms = if prev == b.len() { 0usize } else { prev + 1usize }
     let m = path[ms..last]
     if m == "self" { return (String.from(cur_mod), leaf) }

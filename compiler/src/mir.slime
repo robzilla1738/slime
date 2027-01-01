@@ -2198,7 +2198,7 @@ pub fn lower_program(prog: ResolvedProgram, checked: CheckResult, tests_enabled:
                     })
                 }
                 .Test => {
-                    if tests_enabled {
+                    if tests_enabled && prog.mods[mi].parent != "std" {
                         tests.push(TestEntry {
                             name: prog.mods[mi].ast.items[iid].name.clone(), function: funcs.len(),
                         })

@@ -1152,6 +1152,8 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if mname == "to_string" && is_float_value(recv) {
         return (true, val_str(val_to_string(recv).as_str()), String.new())
     }
+    if mname == "trunc_i32" { return conv_int("to_i32", recv) }
+    if mname == "trunc_i64" { return conv_int("to_i64", recv) }
     if mname == "round_i32" {
         return conv_int("to_i32", val_f64(round(recv.f)))
     }

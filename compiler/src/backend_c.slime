@@ -1349,8 +1349,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if m == "to_usize" { return String.from("usize") }
             if m == "to_i8" { return String.from("i8") }
             if m == "to_i16" { return String.from("i16") }
-            if m == "to_i32" || m == "round_i32" { return String.from("i32") }
-            if m == "to_i64" { return String.from("i64") }
+            if m == "to_i32" || m == "round_i32" || m == "trunc_i32" { return String.from("i32") }
+            if m == "to_i64" || m == "trunc_i64" { return String.from("i64") }
             if m == "to_isize" { return String.from("isize") }
             if m == "to_f32" { return String.from("f32") }
             if m == "to_f64" { return String.from("f64") }
@@ -3929,6 +3929,14 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         return String.from("0")
     }
     let base = emit_expr(prog, ast, mut cg, ea, "unknown")
+    if m == "trunc_i32" || m == "trunc_i64" {
+        let mut call = String.from("SLIME_CAST(")
+        call.push_str(m[6usize..m.len()])
+        call.push_str(", (")
+        call.push_str(base.as_str())
+        call.push_str("))")
+        return call
+    }
     if m == "round_i32" {
         let mut call = String.from("SLIME_CAST(i32, round(")
         call.push_str(base.as_str())

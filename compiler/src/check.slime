@@ -1506,8 +1506,8 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if method == "to_usize" { return Some(String.from("usize")) }
     if method == "to_i8" { return Some(String.from("i8")) }
     if method == "to_i16" { return Some(String.from("i16")) }
-    if method == "to_i32" || method == "round_i32" { return Some(String.from("i32")) }
-    if method == "to_i64" { return Some(String.from("i64")) }
+    if method == "to_i32" || method == "round_i32" || method == "trunc_i32" { return Some(String.from("i32")) }
+    if method == "to_i64" || method == "trunc_i64" { return Some(String.from("i64")) }
     if method == "to_isize" { return Some(String.from("isize")) }
     if method == "to_f32" { return Some(String.from("f32")) }
     if method == "to_f64" { return Some(String.from("f64")) }
