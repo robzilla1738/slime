@@ -4,7 +4,7 @@
 //! `Result<T, E>`, `Map<K, V>`, `Set<T>`, `String`/`str`, `impl` methods,
 //! and capability calls (`Fs`, `Process`, `Console`, `Stdio`).
 
-use crate.token.{Diag, IntBase, diag_new}
+use crate.token.{Diag, IntBase, diag_new, unsigned_magnitude}
 use crate.ast.{
     nominal_name, type_key,
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind, TyKind,
@@ -921,12 +921,33 @@ fn bind_constant(ast: Ast, item: usize, mut ctx: CheckCtx, eu: usize) -> String 
 }
 
 pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
-    let mut i = 0usize
-    while i < checked.constants.len() {
-        if checked.constants[i].site == site { return Some(i) }
-        i += 1usize
+    constant_position(checked.constants.as_slice(), site)
+}
+
+fn constant_position(values: [ScalarConstant], site: usize) -> Option<usize> {
+    let mut i = values.len()
+    while i > 0usize {
+        i -= 1usize
+        if values[i].site == site { return Some(i) }
     }
     None
+}
+
+fn repeat_width(ast: Ast, count: usize, ctx: CheckCtx) -> Option<u64> {
+    match ast.exprs[count].kind {
+        .Int => unsigned_magnitude(ast.exprs[count].base, ast.exprs[count].text.as_str()),
+        .Path => {
+            let i = match constant_position(ctx.constants.as_slice(), ctx.ty_off + count) {
+                Some(pos) => pos, None => return None,
+            }
+            if ctx.constants[i].negative { return None }
+            match ctx.constants[i].kind {
+                .Int => unsigned_magnitude(ctx.constants[i].base, ctx.constants[i].text.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
@@ -1683,8 +1704,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let et = check_expr(prog, ast, mut ctx, ea, hint_elem.as_str())
                 let _ = check_expr(prog, ast, mut ctx, eb, "usize")
                 let mut out = String.from("["); out.push_str(et.as_str())
-                if match ast.exprs[eb.to_usize()].kind { .Int => true, .Path => true, _ => false } {
-                    out.push_str(";"); out.push_str(ast.exprs[eb.to_usize()].text.as_str())
+                let count = eb.to_usize()
+                match repeat_width(ast, count, ctx) {
+                    Some(n) => { out.push_str(";"); out.push_u64_dec(n) }
+                    None => {
+                        if match ast.exprs[count].kind { .Path => true, _ => false } {
+                            out.push_str(";"); out.push_str(ast.exprs[count].text.as_str())
+                        }
+                    }
                 }
                 out.push_str("]"); ty = out
             } else {

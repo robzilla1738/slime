@@ -1404,14 +1404,13 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             let mut n = String.new()
             if ast.exprs[eu].bool_val {
                 et = infer_ty(prog, ast, cg, ast.exprs[eu].a, hint.as_str())
-                let cu = ast.exprs[eu].b.to_usize()
-                let is_int = cu < ast.exprs.len() && match ast.exprs[cu].kind { .Int => true, _ => false }
-                if is_int { n = strip_underscores(ast.exprs[cu].text.as_str()) }
-                else if cu < ast.exprs.len() {
-                    match const_argument(ast, cg.checked.instances, cg.active, ast.exprs[cu].text.as_str()) {
-                        Some(size) => { n = size }
-                        None => {}
-                    }
+                // Type checking already selected the literal or imported
+                // binding. Only a generic dimension needs instantiation.
+                let raw = cg.checked.expr_types[cg.mod_off + eu].clone()
+                let array = concrete_type(ast, cg.checked.instances, cg.active, raw.as_str())
+                if array.starts_with("[") && array.ends_with("]") {
+                    let (_, len) = split_array_ty(array.as_str())
+                    n = len
                 }
             } else {
                 if ell_a > 0u32 {
