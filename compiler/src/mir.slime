@@ -65,6 +65,7 @@ pub enum MStmtKind {
     CallVoid,
     Assert,
     Drop,
+    Unwind,
 }
 
 pub struct MirStmt {
@@ -78,6 +79,7 @@ pub struct MirStmt {
 @copy
 pub enum TermKind {
     NoneTerm,
+    Schedule,
     Goto,
     Branch,
     Return,
@@ -162,6 +164,8 @@ struct LowerCtx {
     descriptors: Vec<Descriptor>,
     f: MirFunc,
     cur_bb: u32,
+    cleanup_count: u32,
+    loop_cleanups: Vec<u32>,
     loop_breaks: Vec<u32>,
     loop_conts: Vec<u32>,
     loop_labels: Vec<String>,
@@ -310,17 +314,17 @@ fn pop_scope(mut c: LowerCtx) {
     }
 }
 
-fn find_loop_target(c: LowerCtx, label: str, is_break: bool) -> Option<u32> {
+fn find_loop_target(c: LowerCtx, label: str, is_break: bool) -> Option<(u32, u32)> {
     if c.loop_breaks.len() == 0usize { return None }
     if label.len() == 0usize {
         let idx = c.loop_breaks.len() - 1usize
-        return Some(if is_break { c.loop_breaks[idx] } else { c.loop_conts[idx] })
+        return Some((if is_break { c.loop_breaks[idx] } else { c.loop_conts[idx] }, c.loop_cleanups[idx]))
     }
     let mut i = c.loop_labels.len()
     while i > 0usize {
         i -= 1usize
         if c.loop_labels[i].as_str() == label {
-            return Some(if is_break { c.loop_breaks[i] } else { c.loop_conts[i] })
+            return Some((if is_break { c.loop_breaks[i] } else { c.loop_conts[i] }, c.loop_cleanups[i]))
         }
     }
     None
@@ -452,11 +456,42 @@ fn lower_arg(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, ai: us
     }
 }
 
+/// The cleanup runs in the same frame, with bindings resolved here.
+/// A separate entry block keeps registration and execution distinct.
+fn schedule_cleanup(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, body: u32, on_error: bool) {
+    let owner = c.cur_bb
+    let entry = new_block(mut c)
+    let after = new_block(mut c)
+    set_term(mut c, owner, MirTerm {
+        kind: .Schedule, cond_op: if on_error { 1u32 } else { 0u32 },
+        target_a: entry, target_b: after, msg: String.new(),
+    })
+    c.cur_bb = entry
+    let _ = lower_expr(ast, checked, off, mut c, body)
+    let end = c.cur_bb
+    let unit = op_unit(mut c)
+    set_term(mut c, end, MirTerm {
+        kind: .Return, cond_op: unit, target_a: 0u32, target_b: 0u32, msg: String.new(),
+    })
+    c.cur_bb = after
+    c.cleanup_count += 1u32
+}
+
+fn unwind_to(mut c: LowerCtx, mark: u32, result: u32) {
+    if c.cleanup_count <= mark { return }
+    let count = c.cleanup_count - mark
+    let bb = c.cur_bb
+    push_stmt(mut c, bb, MirStmt {
+        kind: .Unwind, dst: count, idx_op: result, field: String.new(), rval: NO_NODE,
+    })
+}
+
 fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid: u32) -> u32 {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() {
         return op_unit(mut c)
     }
     push_scope(mut c)
+    let mark = c.cleanup_count
     let st_s = ast.blocks[bid.to_usize()].stmts_start.to_usize()
     let st_e = st_s + ast.blocks[bid.to_usize()].stmts_len.to_usize()
     let tail = ast.blocks[bid.to_usize()].tail
@@ -472,6 +507,8 @@ fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid:
         let st_op = ast.stmts[sid].op
         let st_else = ast.stmts[sid].else_blk
         match sk {
+            .Defer => schedule_cleanup(ast, checked, off, mut c, st_expr, false),
+            .ErrDefer => schedule_cleanup(ast, checked, off, mut c, st_expr, true),
             .Let => {
                 let val_op = lower_expr(ast, checked, off, mut c, st_expr)
                 let original = if st_ty != NO_NODE { ty_to_str(ast, st_ty) } else { expr_ty(checked, off, st_expr) }
@@ -552,8 +589,23 @@ fn lower_block(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, bid:
     } else {
         op_unit(mut c)
     }
+    let mut result = out_op
+    if c.cleanup_count > mark {
+        // Freeze the tail before a cleanup can change a referenced local.
+        let mut fallible = false
+        if tail != NO_NODE {
+            let ty = expr_ty(checked, off, tail)
+            fallible = ty.starts_with("Option<") || ty.starts_with("Result<")
+            result = emit_assign_rval(mut c, ty.as_str(), MirRval {
+                kind: .Use, op_code: 0u32, name: String.new(), ops_start: out_op, ops_len: 1u32,
+                modes_start: 0u32, names_start: 0u32,
+            })
+        }
+        unwind_to(mut c, mark, if fallible { result } else { NO_NODE })
+        c.cleanup_count = mark
+    }
     pop_scope(mut c)
-    out_op
+    result
 }
 
 fn emit_tag_check(mut c: LowerCtx, val_op: u32, pat_name: str) -> u32 {
@@ -1263,6 +1315,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let exit_bb = new_block(mut c)
             let cur = c.cur_bb
             set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            c.loop_cleanups.push(c.cleanup_count)
             c.loop_breaks.push(exit_bb)
             c.loop_conts.push(hdr_bb)
             c.loop_labels.push(etext)
@@ -1270,6 +1323,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let _ = lower_block(ast, checked, off, mut c, ea)
             let tail_bb = c.cur_bb
             set_term(mut c, tail_bb, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            let _ = c.loop_cleanups.pop()
             let _ = c.loop_breaks.pop()
             let _ = c.loop_conts.pop()
             let _ = c.loop_labels.pop()
@@ -1292,6 +1346,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             }
             let hbb = c.cur_bb
             set_term(mut c, hbb, MirTerm { kind: .Branch, cond_op: cond_op, target_a: body_bb, target_b: exit_bb, msg: String.new() })
+            c.loop_cleanups.push(c.cleanup_count)
             c.loop_breaks.push(exit_bb)
             c.loop_conts.push(hdr_bb)
             c.loop_labels.push(etext)
@@ -1299,6 +1354,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let _ = lower_block(ast, checked, off, mut c, eb)
             let bbb = c.cur_bb
             set_term(mut c, bbb, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: hdr_bb, target_b: 0u32, msg: String.new() })
+            let _ = c.loop_cleanups.pop()
             let _ = c.loop_breaks.pop()
             let _ = c.loop_conts.pop()
             let _ = c.loop_labels.pop()
@@ -1353,7 +1409,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         }
         .Break => {
             match find_loop_target(c, etext.as_str(), true) {
-                Some(tgt) => {
+                Some((tgt, mark)) => {
+                    unwind_to(mut c, mark, NO_NODE)
                     let cur = c.cur_bb
                     set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: tgt, target_b: 0u32, msg: String.new() })
                     let dead = new_block(mut c)
@@ -1365,7 +1422,8 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         }
         .Continue => {
             match find_loop_target(c, etext.as_str(), false) {
-                Some(tgt) => {
+                Some((tgt, mark)) => {
+                    unwind_to(mut c, mark, NO_NODE)
                     let cur = c.cur_bb
                     set_term(mut c, cur, MirTerm { kind: .Goto, cond_op: NO_NODE, target_a: tgt, target_b: 0u32, msg: String.new() })
                     let dead = new_block(mut c)
@@ -1652,12 +1710,14 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     } else {
         bind_pat_val(ast, mut c, pat, v_o, false)
     }
+    c.loop_cleanups.push(c.cleanup_count)
     c.loop_breaks.push(exit_bb)
     c.loop_conts.push(hdr_bb)
     c.loop_labels.push(label)
     let _ = lower_block(ast, checked, off, mut c, eb)
     let tail_bb = c.cur_bb
     set_term(mut c, tail_bb, goto_term(hdr_bb))
+    let _ = c.loop_cleanups.pop()
     let _ = c.loop_breaks.pop()
     let _ = c.loop_conts.pop()
     let _ = c.loop_labels.pop()
@@ -1702,6 +1762,7 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
         descriptors: Vec.new(),
         f: new_func(mangled.as_str(), orig.as_str(), owner, mod_name, ret_ty.as_str()),
         cur_bb: 0u32,
+        cleanup_count: 0u32, loop_cleanups: Vec.new(),
         loop_breaks: Vec.new(),
         loop_conts: Vec.new(),
         loop_labels: Vec.new(),
@@ -1941,6 +2002,11 @@ pub fn verify_mir(m: MirModule) -> Vec<Diag> {
                 .NoneTerm => {
                     diags.push(diag_new("E0502", "unterminated MIR basic block", 0u32, 0u32))
                 }
+                .Schedule => {
+                    if ta >= nb || tb >= nb {
+                        diags.push(diag_new("E0503", "MIR cleanup target out of bounds", 0u32, 0u32))
+                    }
+                }
                 .Goto => {
                     if ta >= nb {
                         diags.push(diag_new("E0503", "MIR goto target out of bounds", 0u32, 0u32))
@@ -2014,6 +2080,10 @@ pub fn format_mir(m: MirModule) -> String {
                         out.push_str("assert %op")
                         out.push_u64_dec(m.funcs[fi].stmts[st_i].dst.to_u64())
                     }
+                    .Unwind => {
+                        out.push_str("unwind ")
+                        out.push_u64_dec(m.funcs[fi].stmts[st_i].dst.to_u64())
+                    }
                     _ => { out.push_str("nop") }
                 }
                 out.push_str("\n")
@@ -2029,6 +2099,12 @@ pub fn format_mir(m: MirModule) -> String {
                     out.push_str("branch bb")
                     out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_a.to_u64())
                     out.push_str(" else bb")
+                    out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_b.to_u64())
+                }
+                .Schedule => {
+                    out.push_str(if m.funcs[fi].blocks[bi].term.cond_op == 1u32 { "errdefer bb" } else { "defer bb" })
+                    out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_a.to_u64())
+                    out.push_str(" then bb")
                     out.push_u64_dec(m.funcs[fi].blocks[bi].term.target_b.to_u64())
                 }
                 .Return => { out.push_str("return") }

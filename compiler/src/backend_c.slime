@@ -47,6 +47,12 @@ struct FnSig {
     ret_ty: String,
 }
 
+struct LoopExit {
+    name: String,
+    mark: u32,
+    id: String,
+}
+
 struct Cg {
     active: u32,
     first_instance: usize,
@@ -61,7 +67,9 @@ struct Cg {
     cur_ret_ty: String,
     cur_self_ty: String,
     cur_mod: String,
-    loop_lbls: Vec<String>,
+    loops: Vec<LoopExit>,
+    cleanup_count: u32,
+    handlers: String,
     stmt_buf: String,
 }
 
@@ -1497,7 +1505,7 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
             adv.push_str(go.as_str()); adv.push_str(" = ("); adv.push_str(it.as_str()); adv.push_str(" < "); adv.push_str(hv.as_str()); adv.push_str(");\n")
         }
         emit_stmt(mut cg, adv.as_str())
-        let _ = emit_block_stmts(prog, ast, mut cg, eb, "()")
+        emit_loop_body(prog, ast, mut cg, eb, ast.exprs[eu].text.as_str())
         pop_vars(mut cg, d0)
         cg.depth -= 1u32
         emit_stmt(mut cg, "  }\n  }\n")
@@ -1536,7 +1544,7 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
     elem_c.push_str(kv.as_str())
     elem_c.push_str("]")
     emit_pat_binds(prog, ast, mut cg, pat, elem_c.as_str(), et.as_str())
-    let _ = emit_block_stmts(prog, ast, mut cg, eb, "()")
+    emit_loop_body(prog, ast, mut cg, eb, ast.exprs[eu].text.as_str())
     pop_vars(mut cg, d0)
     cg.depth -= 1u32
     emit_stmt(mut cg, "  }\n  }\n")
@@ -1800,12 +1808,121 @@ fn emit_pat_binds(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, val_c: 
     }
 }
 
+/// Emit a separate function with references to lexical locals. The caller
+/// owns the environment for the lifetime of this registration. A later
+/// shadowing declaration never changes the addresses captured here.
+fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: bool) {
+    let id = fresh_tmp(mut cg)
+    let mut callback = String.from("static void sl_cleanup")
+    callback.push_str(id.as_str()); callback.push_str("(void **sl_env) {\n")
+    let mut registration = String.from("  void *env")
+    registration.push_str(id.as_str()); registration.push_str("[] = { NULL")
+    let mut pointers: Vec<bool> = Vec.new()
+    let mut i = 0usize
+    while i < cg.vars.len() {
+        pointers.push(cg.vars[i].is_ptr)
+        registration.push_str(if cg.vars[i].is_ptr { ", " } else { ", &" })
+        registration.push_str(cg.vars[i].c_name.as_str())
+        callback.push_str("  "); callback.push_str(c_ty(cg.vars[i].ty.as_str()).as_str())
+        callback.push_str(" *"); callback.push_str(cg.vars[i].c_name.as_str())
+        callback.push_str(" = sl_env["); callback.push_u64_dec(i.to_u64() + 1u64); callback.push_str("];\n")
+        cg.vars[i].is_ptr = true
+        i += 1usize
+    }
+    registration.push_str(" };\n  slime_guard guard"); registration.push_str(id.as_str())
+    registration.push_str(";\n  slime_push_guard(&guard"); registration.push_str(id.as_str())
+    registration.push_str(", sl_cleanup"); registration.push_str(id.as_str())
+    registration.push_str(", env"); registration.push_str(id.as_str())
+    registration.push_str(if on_error { ", true);\n" } else { ", false);\n" })
+
+    let prefix = cg.stmt_buf.len()
+    let count = cg.cleanup_count
+    cg.cleanup_count = 0u32
+    let expr = emit_expr(prog, ast, mut cg, body, "()")
+    let rendered = cg.stmt_buf.clone()
+    callback.push_str(rendered[prefix..rendered.len()])
+    if expr != "0" && expr.len() > 0usize {
+        callback.push_str("  (void)("); callback.push_str(expr.as_str()); callback.push_str(");\n")
+    }
+    callback.push_str("}\n\n")
+    cg.handlers.push_str(callback.as_str())
+    cg.stmt_buf = String.from(rendered[0usize..prefix])
+    cg.cleanup_count = count + 1u32
+    i = 0usize
+    while i < pointers.len() { cg.vars[i].is_ptr = pointers[i]; i += 1usize }
+    emit_stmt(mut cg, registration.as_str())
+}
+
+fn emit_unwind(mut cg: Cg, mark: u32, failed: str) {
+    if cg.cleanup_count <= mark { return }
+    let mut line = String.from("  slime_unwind(")
+    line.push_u64_dec((cg.cleanup_count - mark).to_u64())
+    line.push_str(", "); line.push_str(failed); line.push_str(");\n")
+    emit_stmt(mut cg, line.as_str())
+}
+
+/// Evaluate and save the value before a cleanup can mutate its source.
+fn finish_scope(mut cg: Cg, mark: u32, ty: str, value: str) -> String {
+    if cg.cleanup_count <= mark { return String.from(value) }
+    if ty == "()" || ty == "never" {
+        if value != "0" && value.len() != 0usize {
+            emit_stmt(mut cg, "  (void)("); emit_stmt(mut cg, value); emit_stmt(mut cg, ");\n")
+        }
+        emit_unwind(mut cg, mark, "false")
+        return String.from("0")
+    }
+    let temp = fresh_tmp(mut cg)
+    let mut line = String.from("  ")
+    line.push_str(c_ty(ty).as_str()); line.push_str(" "); line.push_str(temp.as_str())
+    line.push_str(" = "); line.push_str(value); line.push_str(";\n")
+    emit_stmt(mut cg, line.as_str())
+    let mut failed = temp.clone()
+    if ty.starts_with("Option<") { failed.push_str(".tag == 0") }
+    else if ty.starts_with("Result<") { failed.push_str(".tag == 1") }
+    else { failed = String.from("false") }
+    emit_unwind(mut cg, mark, failed.as_str())
+    temp
+}
+
+fn emit_loop_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, label: str) {
+    let id = fresh_tmp(mut cg)
+    cg.loops.push(LoopExit { name: String.from(label), mark: cg.cleanup_count, id: id.clone() })
+    let _ = emit_block_stmts(prog, ast, mut cg, bid, "()")
+    if label.len() != 0usize {
+        let mut labels = String.from("  if (0) { sl_break")
+        labels.push_str(id.as_str()); labels.push_str(": break; sl_continue")
+        labels.push_str(id.as_str()); labels.push_str(": continue; }\n")
+        emit_stmt(mut cg, labels.as_str())
+    }
+    let _ = cg.loops.pop()
+}
+
+fn emit_jump(mut cg: Cg, label: str, action: str) -> String {
+    let mut i = cg.loops.len()
+    while i > 0usize {
+        i -= 1usize
+        if label.len() == 0usize || label == cg.loops[i].name.as_str() {
+            let mark = cg.loops[i].mark
+            emit_unwind(mut cg, mark, "false")
+            let mut line = String.from("  ")
+            if label.len() != 0usize { line.push_str("goto sl_") }
+            line.push_str(action)
+            if label.len() != 0usize { line.push_str(cg.loops[i].id.as_str()) }
+            line.push_str(";\n")
+            emit_stmt(mut cg, line.as_str())
+            return String.from("0")
+        }
+    }
+    String.from("SLIME_UNRESOLVED_LOOP")
+}
+
 fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expected: str) -> String {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() {
         return String.from("0")
     }
     cg.depth += 1u32
     let my_depth = cg.depth
+    let mark = cg.cleanup_count
     let s0 = ast.blocks[bid.to_usize()].stmts_start.to_usize()
     let sl = ast.blocks[bid.to_usize()].stmts_len.to_usize()
     let tail = ast.blocks[bid.to_usize()].tail
@@ -1820,6 +1937,8 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
         let st_op = ast.stmts[sid].op
         let st_else = ast.stmts[sid].else_blk
         match sk {
+            .Defer => emit_guard(prog, ast, mut cg, st_ex, false),
+            .ErrDefer => emit_guard(prog, ast, mut cg, st_ex, true),
             .Let => {
                 let want = if st_ty != NO_NODE {
                     let raw = ty_to_str(ast, st_ty)
@@ -1943,9 +2062,17 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
     } else {
         String.from("0")
     }
+    let mut result = res
+    if cg.cleanup_count > mark && !is_diverging_expr(ast, tail) {
+        let mut ty = String.from(expected)
+        if tail == NO_NODE { ty = String.from("()") }
+        else if expected == "unknown" { ty = infer_ty(prog, ast, cg, tail, expected) }
+        result = finish_scope(mut cg, mark, ty.as_str(), result.as_str())
+    }
+    cg.cleanup_count = mark
     pop_vars(mut cg, my_depth)
     cg.depth -= 1u32
-    res
+    result
 }
 
 fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
@@ -2594,7 +2721,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         }
         .Loop => {
             emit_stmt(mut cg, "  for (;;) {\n")
-            let _ = emit_block_stmts(prog, ast, mut cg, ea, "()")
+            emit_loop_body(prog, ast, mut cg, ea, etext.as_str())
             emit_stmt(mut cg, "  }\n")
             String.from("0")
         }
@@ -2620,7 +2747,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 cg.depth += 1u32
                 let d0 = cg.depth
                 emit_pat_binds(prog, ast, mut cg, eu32, stmp.as_str(), st.as_str())
-                let _ = emit_block_stmts(prog, ast, mut cg, eb, "()")
+                emit_loop_body(prog, ast, mut cg, eb, etext.as_str())
                 pop_vars(mut cg, d0)
                 cg.depth -= 1u32
                 emit_stmt(mut cg, "  }\n")
@@ -2631,7 +2758,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 br.push_str(cv.as_str())
                 br.push_str(")) break;\n")
                 emit_stmt(mut cg, br.as_str())
-                let _ = emit_block_stmts(prog, ast, mut cg, eb, "()")
+                emit_loop_body(prog, ast, mut cg, eb, etext.as_str())
                 emit_stmt(mut cg, "  }\n")
             }
             String.from("0")
@@ -2647,10 +2774,12 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
             line.push_str(c_ty(source.as_str()).as_str())
             line.push_str(" "); line.push_str(temp.as_str()); line.push_str(" = ")
             line.push_str(value.as_str()); line.push_str(";\n  if ("); line.push_str(temp.as_str())
-            line.push_str(if optional { ".tag == 0) return (" } else { ".tag == 1) return (" })
+            line.push_str(if optional { ".tag == 0) { " } else { ".tag == 1) { " })
+            emit_stmt(mut cg, line.as_str())
+            line = String.from("(")
             line.push_str(c_ty(target.as_str()).as_str())
             if optional {
-                line.push_str("){ .tag = 0 };\n")
+                line.push_str("){ .tag = 0 }")
             } else {
                 let mut err = temp.clone()
                 err.push_str(".err")
@@ -2672,9 +2801,10 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                     }
                     None => {}
                 }
-                line.push_str("){ .tag = 1, .err = "); line.push_str(err.as_str()); line.push_str(" };\n")
+                line.push_str("){ .tag = 1, .err = "); line.push_str(err.as_str()); line.push_str(" }")
             }
-            emit_stmt(mut cg, line.as_str())
+            let failure = finish_scope(mut cg, 0u32, target.as_str(), line.as_str())
+            emit_stmt(mut cg, "return "); emit_stmt(mut cg, failure.as_str()); emit_stmt(mut cg, "; }\n")
             if source == "Result<(),IoError>" { return String.from("0") }
             let mut result = temp
             result.push_str(if optional { ".val" } else { ".ok" })
@@ -2683,19 +2813,26 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         .Return => {
             if ea != NO_NODE {
                 let crt = cg.cur_ret_ty.clone()
-                let rv = emit_expr(prog, ast, mut cg, ea, crt.as_str())
+                let expr = emit_expr(prog, ast, mut cg, ea, crt.as_str())
+                let rv = finish_scope(mut cg, 0u32, crt.as_str(), expr.as_str())
+                if crt == "()" {
+                    if rv != "0" { emit_stmt(mut cg, rv.as_str()); emit_stmt(mut cg, ";\n") }
+                    emit_stmt(mut cg, "  return;\n")
+                    return String.from("0")
+                }
                 let mut line = String.from("  return ")
                 line.push_str(rv.as_str())
                 line.push_str(";\n")
                 emit_stmt(mut cg, line.as_str())
             } else {
+                emit_unwind(mut cg, 0u32, "false")
                 let is_u = cg.cur_ret_ty.as_str() == "()"
                 emit_stmt(mut cg, if is_u { "  return;\n" } else { "  slime_trap(\"missing return value\");\n" })
             }
             String.from("0")
         }
-        .Break => { emit_stmt(mut cg, "  break;\n"); String.from("0") }
-        .Continue => { emit_stmt(mut cg, "  continue;\n"); String.from("0") }
+        .Break => emit_jump(mut cg, etext.as_str(), "break"),
+        .Continue => emit_jump(mut cg, etext.as_str(), "continue"),
         .Assert => {
             let cv = emit_expr(prog, ast, mut cg, ea, "bool")
             let mut line = String.from("  if (!(")
@@ -3431,7 +3568,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         },
         fns: Vec.new(), vars: Vec.new(), depth: 0u32, tmp_id: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
-        loop_lbls: Vec.new(), stmt_buf: String.new(),
+        loops: Vec.new(), cleanup_count: 0u32, handlers: String.new(), stmt_buf: String.new(),
     }
     collect_all_types(prog, mut cg)
     collect_fn_sigs(prog, mut cg)
@@ -3698,6 +3835,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         fi2 += 1usize
     }
     out.push_str("\n")
+    out.push_str(cg.handlers.as_str())
     out.push_str(bodies.as_str())
 
     out.push_str("int main(int argc, char **argv) {\n")
