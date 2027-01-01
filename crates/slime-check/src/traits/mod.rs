@@ -276,11 +276,36 @@ impl Checker<'_> {
     // Finish in the caller's body while its own active bounds are still in scope.
     pub(super) fn finish_deferred_bounds(&mut self) {
         for mut pending in std::mem::take(&mut self.deferred_bounds) {
+            let input = self.tctx.zonk(&pending.input, false);
+            for bound in &mut pending.bounds {
+                self.infer_bound_args(&input, bound);
+            }
             for arg in pending.bounds.iter_mut().flat_map(|b| &mut b.args) {
                 *arg = self.tctx.zonk(arg, true);
             }
             let concrete = self.tctx.zonk(&pending.input, true);
             self.verify_resolved_bounds(&pending.callee, &pending.bounds, concrete, pending.span);
+        }
+    }
+
+    fn infer_bound_args(&mut self, input: &Ty, bound: &mut ResolvedBound) {
+        if coherence::pending_input(input) || !bound.args.iter().any(coherence::pending_input) {
+            return;
+        }
+        let Some(id) = bound.id else { return };
+        let known = match input {
+            Ty::TypeParam(index, _) => self.current_fn_id
+                .and_then(|id| self.fn_sigs.get(&id))
+                .and_then(|sig| sig.generic_bounds.get(*index as usize))
+                .and_then(|bounds| bounds.iter().find(|b| b.id == Some(id)))
+                .map(|b| b.args.clone()),
+            _ => coherence::unique_trait_args(self.hir, input, id, &self.active_type_param_bounds),
+        };
+        if let Some(known) = known.filter(|a| a.len() == bound.args.len()) {
+            for (arg, ty) in bound.args.iter_mut().zip(known) {
+                self.tctx.unify(arg, &ty);
+                *arg = self.tctx.zonk(arg, false);
+            }
         }
     }
 
@@ -304,6 +329,9 @@ impl Checker<'_> {
                 applied = bounds.clone();
                 for arg in applied.iter_mut().flat_map(|b| &mut b.args) {
                     *arg = self.tctx.zonk(&subst_ty(arg, g_vars), false);
+                }
+                for bound in &mut applied {
+                    self.infer_bound_args(&input, bound);
                 }
                 &applied
             } else {

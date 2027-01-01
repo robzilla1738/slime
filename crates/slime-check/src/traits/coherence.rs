@@ -194,18 +194,33 @@ pub(crate) fn find_matching_impl<'a>(
     active_bounds: &ActiveBounds,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
     let mut visited = HashSet::new();
-    find_impl_inner(hir, ty, trait_id, trait_args, active_bounds, &mut visited, 0)
+    find_impl_inner(hir, ty, trait_id, Some(trait_args), active_bounds, &mut visited, 0)
+}
+
+/// Infer only if the receiver selects one implementation. Multiple
+/// matching heads must wait for the caller to constrain the result.
+pub(super) fn unique_trait_args(
+    hir: &HirModule,
+    ty: &Ty,
+    trait_id: DefId,
+    active: &ActiveBounds,
+) -> Option<Vec<Ty>> {
+    let (imp, vars) = find_impl_inner(hir, ty, trait_id, None, active, &mut HashSet::new(), 0)?;
+    let args: Vec<_> = imp.trait_args.iter()
+        .map(|arg| subst_ty(&resolve_hir_type(hir, arg), &vars)).collect();
+    (!args.iter().any(pending_input)).then_some(args)
 }
 
 fn find_impl_inner<'a>(
     hir: &'a HirModule,
     ty: &Ty,
     trait_id: DefId,
-    trait_args: &[Ty],
+    arguments: Option<&[Ty]>,
     active_bounds: &ActiveBounds,
     visited: &mut HashSet<(DefId, String)>,
     depth: usize,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
+    let trait_args = arguments.unwrap_or_default();
     if depth > 16 || pending_input(ty) || trait_args.iter().any(pending_input) {
         return None;
     }
@@ -274,8 +289,14 @@ fn find_impl_inner<'a>(
             }
         }
         if bounds_ok {
+            if result.is_some() {
+                result = None;
+                break;
+            }
             result = Some((imp, concrete_args));
-            break;
+            if arguments.is_some() {
+                break;
+            }
         }
     }
     visited.remove(&key);
@@ -387,7 +408,7 @@ fn type_satisfies_bound_inner(
         return false;
     }
     if let Some(tid) = trait_id {
-        if find_impl_inner(hir, ty, tid, &[], active_bounds, visited, depth).is_some() {
+        if find_impl_inner(hir, ty, tid, Some(&[]), active_bounds, visited, depth).is_some() {
             return true;
         }
     }
