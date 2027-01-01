@@ -1,6 +1,7 @@
-//! H.264 baseline, progressive 8-bit 4:2:0 I/P video in Annex B form.
+//! H.264 baseline, progressive 8-bit 4:2:0 I/P video in Annex B and MP4.
 //! Fixed-resolution pictures with ordered slices and one short-term reference. Output is planar I420.
 
+use super.mp4.{Span, avc_track}
 use super.common.{MediaError, MediaLimits, media_err, alloc_zeroed_bytes}
 
 pub struct AvcPicture {
@@ -1238,45 +1239,65 @@ fn finish_frame(mut frame: Frame, seq: Sequence, mut result: Vec<u8>) -> Result<
     Ok(())
 }
 
-struct AnnexB {
+struct NalStream {
     pos: usize,
+    end: usize,
     chunks: usize,
     kind: u8,
     limit: usize,
+    length_bytes: usize,
 }
 
-impl AnnexB {
-    fn next(mut self, data: [u8], expected: u8) -> Result<Bits, MediaError> {
-        while self.pos < data.len() {
-            if self.chunks >= self.limit { return Err(media_err(.LimitExceeded, self.pos, 1430u32)) }
-            self.chunks += 1usize
-            let prefix = self.pos
-            while self.pos < data.len() && data[self.pos] == 0u8 { self.pos += 1usize }
-            if self.pos - prefix < 2usize || data.len() - self.pos < 2usize || data[self.pos] != 1u8 {
-                return Err(media_err(.InvalidMagic, prefix, 1431u32))
-            }
-            let header = data[self.pos + 1usize]
-            let kind = header & 31u8
-            self.pos += 2usize
-            let start = self.pos
-            let mut zeros = 0usize
-            while self.pos < data.len() {
-                let octet = data[self.pos]
-                if octet == 1u8 && zeros >= 2usize { break }
-                zeros = if octet == 0u8 { zeros + 1usize } else { 0usize }
+impl NalStream {
+    fn unit(mut self, data: [u8]) -> Result<Span, MediaError> {
+        if self.chunks >= self.limit { return Err(media_err(.LimitExceeded, self.pos, 1430u32)) }
+        self.chunks += 1usize
+        let prefix = self.pos
+        if self.length_bytes > 0usize {
+            if self.end - self.pos < self.length_bytes { return Err(media_err(.Truncated, prefix, 1930u32)) }
+            let mut bytes = 0usize
+            for i in 0usize..self.length_bytes {
+                bytes = bytes * 256usize + data[self.pos].to_usize()
                 self.pos += 1usize
             }
-            let end = self.pos - zeros
-            if self.pos < data.len() { self.pos = end }
-            if header & 128u8 != 0u8 || end <= start {
-                return Err(media_err(.InvalidHeader, start, 1432u32))
+            if bytes < 2usize || bytes > self.end - self.pos {
+                return Err(media_err(.InvalidData, prefix, 1931u32))
             }
+            let start = self.pos
+            self.pos += bytes
+            return Ok(Span { start: start, end: self.pos })
+        }
+        while self.pos < self.end && data[self.pos] == 0u8 { self.pos += 1usize }
+        if self.pos - prefix < 2usize || self.end - self.pos < 2usize || data[self.pos] != 1u8 {
+            return Err(media_err(.InvalidMagic, prefix, 1431u32))
+        }
+        let start = self.pos + 1usize
+        self.pos += 2usize
+        let mut zeros = 0usize
+        while self.pos < self.end {
+            let octet = data[self.pos]
+            if octet == 1u8 && zeros >= 2usize { break }
+            zeros = if octet == 0u8 { zeros + 1usize } else { 0usize }
+            self.pos += 1usize
+        }
+        let end = self.pos - zeros
+        if self.pos < self.end { self.pos = end }
+        if end <= start + 1usize { return Err(media_err(.InvalidHeader, start, 1432u32)) }
+        Ok(Span { start: start, end: end })
+    }
+
+    fn next(mut self, data: [u8], expected: u8) -> Result<Bits, MediaError> {
+        while self.pos < self.end {
+            let span = self.unit(data)?
+            let header = data[span.start]
+            let kind = header & 31u8
+            if header & 128u8 != 0u8 { return Err(media_err(.InvalidHeader, span.start, 1432u32)) }
             if kind == 6u8 || kind == 9u8 || kind == 12u8 { continue }
             self.kind = kind
             if (expected != 0u8 && kind != expected) || header & 96u8 == 0u8 {
-                return Err(media_err(.UnsupportedFeature, start, 1433u32))
+                return Err(media_err(.UnsupportedFeature, span.start, 1433u32))
             }
-            return rbsp(data, start, end)
+            return rbsp(data, span.start + 1usize, span.end)
         }
         Err(media_err(.Truncated, self.pos, 1434u32))
     }
@@ -1294,23 +1315,36 @@ fn decode_stream(data: [u8], limits: MediaLimits, single: bool) -> Result<AvcVid
     if data.len() > limits.max_input_bytes || limits.max_frames == 0usize {
         return Err(media_err(.LimitExceeded, 0usize, 1436u32))
     }
-    let mut stream = AnnexB { pos: 0usize, chunks: 0usize, limit: limits.max_chunks, kind: 0u8 }
+    let mut stream = NalStream { pos: 0usize, end: data.len(), length_bytes: 0usize, chunks: 0usize, limit: limits.max_chunks, kind: 0u8 }
     let mut sps = stream.next(data, 7u8)?
-    let mut seq = read_sequence(mut sps, limits)?
+    let seq = read_sequence(mut sps, limits)?
     let mut params = stream.next(data, 8u8)?
-    let mut pps = read_params(mut params, seq)?
+    let pps = read_params(mut params, seq)?
+    let samples: Vec<Span> = Vec.new()
+    decode_frames(data, limits, single, mut stream, samples.as_slice(), seq, pps)
+}
+
+fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalStream,
+                 samples: [Span], initial: Sequence, params: PictureParams) -> Result<AvcVideo, MediaError> {
+    let mut seq = initial
+    let mut pps = params
+    let indexed = stream.length_bytes != 0usize
     let frame_bytes = seq.width * seq.height * 3usize / 2usize
     let mut pixels: Vec<u8> = Vec.new()
     let mut refs: Vec<Reference> = Vec.with_capacity(1usize)
     let mut count = 0usize
     let mut number = 0u32
-    while stream.pos < data.len() {
+    while count < samples.len() || (!indexed && stream.pos < stream.end) {
+        if indexed {
+            stream.pos = samples[count].start
+            stream.end = samples[count].end
+        }
         if single && count != 0usize { return Err(media_err(.UnsupportedFeature, stream.pos, 1437u32)) }
         if count >= limits.max_frames || count >= limits.max_output_bytes / frame_bytes {
             return Err(media_err(.LimitExceeded, stream.pos, 1446u32))
         }
         let mut first = stream.next(data, 0u8)?
-        if stream.kind == 7u8 {
+        if !indexed && stream.kind == 7u8 {
             let next = read_sequence(mut first, limits)?
             if next.width != seq.width || next.height != seq.height {
                 return Err(media_err(.UnsupportedFeature, stream.pos, 1447u32))
@@ -1332,10 +1366,18 @@ fn decode_stream(data: [u8], limits: MediaLimits, single: bool) -> Result<AvcVid
             let mut slice = stream.next(data, kind)?
             read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), predictive, number)?
         }
+        if indexed {
+            while stream.pos < stream.end {
+                let unit = stream.unit(data)?
+                if data[unit.start] != 12u8 && data[unit.start] != 6u8 {
+                    return Err(media_err(.InvalidData, unit.start, 1938u32))
+                }
+            }
+        }
         finish_frame(mut frame, seq, mut pixels)?
         number = (frame.number + 1u32) % (1u32 << seq.frame_bits)
         count += 1usize
-        if stream.pos < data.len() {
+        if count < samples.len() || (!indexed && stream.pos < stream.end) {
             let reference = Reference { y: frame.y_plane, u: frame.u_plane, v: frame.v_plane }
             if refs.len() == 0usize { refs.push(reference) } else { refs[0usize] = reference }
         }
@@ -1354,4 +1396,45 @@ pub fn decode_h264_idr(data: [u8], limits: MediaLimits) -> Result<AvcPicture, Me
 /// unweighted short-term reference. Output is tightly packed planar I420.
 pub fn decode_h264_video(data: [u8], limits: MediaLimits) -> Result<AvcVideo, MediaError> {
     decode_stream(data, limits, false)
+}
+
+/// Decode an avc1 track in decode order, with one SPS and one PPS in avcC.
+/// Length fields in avcC are always two bytes. Within media samples the
+/// declared one-, two- or four-byte prefix applies to every NAL unit.
+pub fn decode_mp4_h264(data: [u8], limits: MediaLimits) -> Result<AvcVideo, MediaError> {
+    let track = avc_track(data, limits)?
+    let start = track.config.start
+    let end = track.config.end
+    if end - start < 12usize || data[start] != 1u8 || (data[start + 4usize] & 252u8) != 252u8 ||
+       data[start + 5usize] != 225u8 {
+        return Err(media_err(.UnsupportedFeature, start, 1932u32))
+    }
+    let length = (data[start + 4usize] & 3u8).to_usize() + 1usize
+    if length == 3usize { return Err(media_err(.InvalidHeader, start, 1933u32)) }
+    let mut stream = NalStream { pos: start + 6usize, end: end, chunks: 0usize,
+                                 kind: 0u8, limit: limits.max_chunks, length_bytes: 2usize }
+    let sps = stream.unit(data)?
+    if sps.end - sps.start < 4usize || (data[sps.start] & 159u8) != 7u8 || (data[sps.start] & 96u8) == 0u8 ||
+       data[sps.start + 1usize] != data[start + 1usize] ||
+       data[sps.start + 2usize] != data[start + 2usize] ||
+       data[sps.start + 3usize] != data[start + 3usize] {
+        return Err(media_err(.InvalidHeader, sps.start, 1934u32))
+    }
+    let mut sequence = rbsp(data, sps.start + 1usize, sps.end)?
+    let seq = read_sequence(mut sequence, limits)?
+    if seq.width != track.width.to_usize() || seq.height != track.height.to_usize() {
+        return Err(media_err(.InvalidDimensions, start, 1935u32))
+    }
+    if stream.pos == end || data[stream.pos] != 1u8 {
+        return Err(media_err(.UnsupportedFeature, stream.pos, 1936u32))
+    }
+    stream.pos += 1usize
+    let unit = stream.unit(data)?
+    if (data[unit.start] & 159u8) != 8u8 || (data[unit.start] & 96u8) == 0u8 || stream.pos != end {
+        return Err(media_err(.InvalidHeader, unit.start, 1937u32))
+    }
+    let mut params = rbsp(data, unit.start + 1usize, unit.end)?
+    let pps = read_params(mut params, seq)?
+    stream.length_bytes = length
+    decode_frames(data, limits, false, mut stream, track.samples.as_slice(), seq, pps)
 }

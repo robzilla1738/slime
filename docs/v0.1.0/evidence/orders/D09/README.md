@@ -819,3 +819,26 @@ time python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
 Three 128×96 SVT-AV1 pictures matched all 55,296 bytes from libdav1d in the raw control, IVF, WebM and a separate BlockGroup stream stripped of every in-band sequence header. Seven malformed WebM and four malformed IVF inputs were rejected, leaving the output untouched (0.81 s). The 14 VM cases passed in 2.95 s including a final unsized frame, the configuration record at byte zero and an OBU budget shared with the track metadata. The locked check, raw AV1 (1.52 s), VP9 video (3.34 s), VP9 WebM (0.59 s) and VP8 video (0.73 s) passed. The native test driver grew from 3,041,080 to 3,075,224 bytes (+34,144). Its build took 20.05 s.
 
 AV1 still requires one displayed keyframe per packet. Inter prediction, multiple pictures per temporal unit, hidden frames, high bit depth, laced or encrypted tracks, HEVC and wider format coverage remain open, as do the original fuzz, speed, hardware and cross-platform targets.
+
+### Indexed MP4 playback
+
+At `23ef331a` FFmpeg's extracted Annex B stream decoded exactly but MP4 playback returned unknown command. Implementation `0fa635a4` resolves the [sample-to-chunk table](https://developer.apple.com/documentation/quicktime-file-format/sample-to-chunk_atom/sample-to-chunk_table), 32- or 64-bit offsets and sample sizes to spans within media data. The AVC decoder reads each length-prefixed NAL unit directly within its sample. The [AV1 file binding](https://aomediacodec.github.io/av1-isobmff/) path passes the configuration and samples to the same packet decoder used by WebM.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 with libx264, SVT-AV1 4.3.0 and libdav1d.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
+```
+
+All 12 cropped, three-slice AVC pictures matched FFmpeg in an audio-first fast-start movie, a single chunk with trailing metadata, a 64-bit offset table and a stream repacked with two-byte lengths. Four additional AVC pictures with one-byte lengths and three AV1 pictures matched the independent decoders. Fifteen malformed streams preserved the prior output, and two wrong-codec calls failed. The MP4 proof took 0.55 s. The 15 VM cases passed in 2.69 s, including fixed sample sizes, two chunk runs in separate media ranges, a frame limit and an overrun. Locked resolution and focused AVC intra (1.09 s), AVC video (0.41 s) and AV1 container (0.29 s) regressions passed. Native test driver size grew from 3,075,224 to 3,093,032 bytes (+17,808). Initial build 19.08 s, final incremental build 3.27 s.
+
+Output is in decode order. This path handles self-contained tracks with increasing offsets and a single description. It does not implement presentation timing, edit lists, fragmented playback, compact sample sizes, multiple AVC parameter sets or the remaining prediction and profile features above. HEVC, performance, fuzz and hardware qualification remain open.
