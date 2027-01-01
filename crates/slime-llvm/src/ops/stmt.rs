@@ -953,7 +953,15 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = call {} @__slime_tbl{}_read_at(ptr {}, i32 {})", vb, row_lty, etid.0, tptr, jv);
                 let _ = writeln!(self.out, "  store {} {}, ptr {}", row_lty, va, ba);
                 let _ = writeln!(self.out, "  store {} {}, ptr {}", row_lty, vb, bb);
-                let mut call_args = vec![format!("ptr {}", ba), format!("ptr {}", bb)];
+                let mut call_args = Vec::new();
+                for (index, row) in [(&iv, &ba), (&jv, &bb)] {
+                    if cb.table_callback_handle().is_some() {
+                        let id = self.next_tmp();
+                        let _ = writeln!(self.out, "  {id} = call %slime.Handle @__slime_tbl_handle_at(ptr {tptr}, i32 {index})");
+                        call_args.push(format!("%slime.Handle {id}"));
+                    }
+                    call_args.push(format!("ptr {row}"));
+                }
                 call_args.extend(extra_vals);
                 let _ = writeln!(self.out, "  call void @{}({})", cb.name, call_args.join(", "));
                 let ua = self.next_tmp();

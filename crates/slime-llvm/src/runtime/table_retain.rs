@@ -150,7 +150,7 @@ pub(crate) fn emit_table_retain_mut(
     let hdr_tbaa = em.tbaa.hdr_suffix();
     let cols_tbaa = em.tbaa.cols_suffix();
     let cb = &em.m.functions[callback.index()];
-    let indexed = cb.retain_handle().is_some();
+    let indexed = cb.table_callback_handle().is_some();
     let id_source = indexed.then_some(tptr.as_str());
     let dirty = if needs_drop {
         vec![true; col_tys.len()]
@@ -942,7 +942,7 @@ pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
     if def.fields.len() != col_count {
         return vec![true; col_count];
     }
-    let Some(row_local) = cb.param_locals().get(usize::from(cb.retain_handle().is_some())).map(|l| l.id) else {
+    let Some(row_local) = cb.param_locals().get(usize::from(cb.table_callback_handle().is_some())).map(|l| l.id) else {
         return vec![true; col_count];
     };
     let all_dirty = || vec![true; col_count];

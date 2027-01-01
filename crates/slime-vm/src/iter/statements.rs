@@ -113,7 +113,7 @@ impl<'m> Vm<'m> {
                 for ea in extra_args {
                     extras.push(self.eval_operand(frame_idx, ea, *span)?);
                 }
-                let indexed = self.module.functions[callback.index()].retain_handle().is_some();
+                let indexed = self.module.functions[callback.index()].table_callback_handle().is_some();
                 let orig_len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
                 let mut keep = Vec::with_capacity(orig_len as usize);
                 for dense_idx in 0..orig_len {
@@ -269,17 +269,17 @@ impl<'m> Vm<'m> {
                 dst,
                 span,
             } => {
-                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let idx = self.eval_operand(frame_idx, index, *span)?;
                 let mut extras = Vec::with_capacity(extra_args.len());
                 for ea in extra_args {
                     extras.push(self.eval_operand(frame_idx, ea, *span)?);
                 }
-                let row = self.with_columns_diag(frame_idx, columns, Some(idx as u64), *span, |c| {
-                    if idx >= c.len() {
-                        return Err(TrapCode::OutOfBounds);
-                    }
-                    Ok(c.read_row(idx as usize))
-                })?;
+                let row = if let Value::Handle(h) = idx {
+                    self.with_table_diag(frame_idx, columns, Some(h), None, *span, |t| t.get(h))?
+                } else {
+                    let i = as_u32(&idx, *span)?;
+                    self.with_columns_diag(frame_idx, columns, Some(i as u64), *span, |c| c.get_at(i))?
+                };
                 let tid = self.alloc_temp(row);
                 let mut cb_args = Vec::with_capacity(1 + extras.len());
                 cb_args.push(Value::Ref(RefTarget::Temp { id: tid, steps: Vec::new() }));
@@ -287,9 +287,12 @@ impl<'m> Vm<'m> {
                 let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
                 let updated = self.take_temp(tid);
                 if *mutable {
-                    self.with_columns_mut(frame_idx, columns, *span, |c| {
-                        c.write_row(idx as usize, updated)
-                    })?;
+                    if let Value::Handle(h) = idx {
+                        self.with_table_mut(frame_idx, columns, *span, |t| t.set(h, updated))?;
+                    } else {
+                        let i = as_u32(&idx, *span)?;
+                        self.with_columns_mut(frame_idx, columns, *span, |c| c.set_at(i, updated))?;
+                    }
                 }
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, res, *span, tracer)?;
@@ -345,6 +348,7 @@ impl<'m> Vm<'m> {
                 for ea in extra_args {
                     extras.push(self.eval_operand(frame_idx, ea, *span)?);
                 }
+                let indexed = self.module.functions[callback.index()].table_callback_handle().is_some();
                 let len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
                 for i in 0..len {
                     for j in (i + 1)..len {
@@ -354,15 +358,14 @@ impl<'m> Vm<'m> {
                             .with_table(frame_idx, table, *span, |t| Ok(t.read_row(j as usize)))?;
                         let ta = self.alloc_temp(row_a);
                         let tb = self.alloc_temp(row_b);
-                        let mut cb_args = Vec::with_capacity(2 + extras.len());
-                        cb_args.push(Value::Ref(RefTarget::Temp {
-                            id: ta,
-                            steps: Vec::new(),
-                        }));
-                        cb_args.push(Value::Ref(RefTarget::Temp {
-                            id: tb,
-                            steps: Vec::new(),
-                        }));
+                        let mut cb_args = Vec::with_capacity((if indexed { 4 } else { 2 }) + extras.len());
+                        for (index, temp) in [(i, ta), (j, tb)] {
+                            if indexed {
+                                let id = self.with_table(frame_idx, table, *span, |t| t.handle_at(index))?;
+                                cb_args.push(Value::Handle(id));
+                            }
+                            cb_args.push(Value::Ref(RefTarget::Temp { id: temp, steps: Vec::new() }));
+                        }
                         cb_args.extend(extras.iter().cloned());
                         let _ = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
                         let ua = self.take_temp(ta);

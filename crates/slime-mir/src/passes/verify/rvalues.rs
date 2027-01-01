@@ -230,10 +230,9 @@ pub(crate) fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue, span: c
             Ok(Type::Slice { mutable: *mutable, elem: Box::new(elem) })
         }
         Rvalue::BufferCapacity { table } => {
-            let (etid, _) = check_table_place(module, func, table, false)?;
-            if module.table_types[etid.index()].buffer.is_none() {
-                return Err("capacity requires a contiguous buffer".into());
-            }
+            // Both contiguous buffers and generational tables expose the
+            // number of rows that fit in the current allocation.
+            check_table_place(module, func, table, false)?;
             Ok(Type::U32)
         }
         Rvalue::TableLen { table } => {

@@ -169,6 +169,8 @@ pub enum Statement {
         extra_args: Vec<Operand>,
         span: Span,
     },
+    /// Scoped SoA row access. Use a dense u32 for columns and a typed
+    /// generational handle for a table. Writeback preserves row ownership.
     ColumnsWithAt {
         columns: Place,
         index: Operand,

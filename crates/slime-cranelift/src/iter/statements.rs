@@ -8,7 +8,7 @@
 use cranelift_codegen::ir::{
     types, InstBuilder,
 };
-use slime_mir::Statement;
+use slime_mir::{Statement, Type};
 
 use crate::layout::type_size_abi;
 
@@ -215,15 +215,22 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 dst,
                 span,
             } => {
-                let ch = self.load_columns_handle(columns, *span)?;
-                let (idx_v, _) = self.eval_operand_scalar(index, *span)?;
+                let (ch, idx_v, id_ptr) = if matches!(place_ty(self.module, self.func, columns)?, Type::Table(_)) {
+                    let ch = self.load_table_handle(columns, *span)?;
+                    let (id_ptr, _) = self.eval_operand_temp(index, *span)?;
+                    (ch, self.builder.ins().iconst(types::I32, 0), id_ptr)
+                } else {
+                    let ch = self.load_columns_handle(columns, *span)?;
+                    let (i, _) = self.eval_operand_scalar(index, *span)?;
+                    (ch, i, self.builder.ins().iconst(types::I64, 0))
+                };
                 let mut_v = self.builder.ins().iconst(types::I32, i64::from(*mutable));
                 let cb_id = self.builder.ins().iconst(types::I32, callback.0 as i64);
                 let (extra_ptr, extra_len) = self.pack_args_buf(extra_args, *span)?;
                 let (out_ptr, out_len) = self.columns_removed_dst(dst.as_ref(), *span)?;
                 let call = self.runtime_call(
                     Helper::ColumnsWithAt,
-                    &[self.ctx_ptr, ch, idx_v, mut_v, cb_id, extra_ptr, extra_len, out_ptr, out_len],
+                    &[self.ctx_ptr, ch, idx_v, id_ptr, mut_v, cb_id, extra_ptr, extra_len, out_ptr, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span)?;

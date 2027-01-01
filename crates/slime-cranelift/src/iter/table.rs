@@ -101,10 +101,14 @@ pub(crate) extern "C" fn rt_buffer_capacity(ctx: *mut JitContext, handle: u64, o
         if let Err(st) = host.shadow_check_write(out, 4) {
             return st;
         }
-        let Some(buf) = host.read_buffer(handle) else {
+        let capacity = if let Some(table) = host.tables.get(&handle) {
+            table.instance.capacity
+        } else if let Some(buf) = host.read_buffer(handle) {
+            buf.capacity
+        } else {
             return err_code(TrapCode::StaleHandle);
         };
-        if write_raw_u32(out, buf.capacity) { ok() } else { err_code(TrapCode::Panic) }
+        if write_raw_u32(out, capacity) { ok() } else { err_code(TrapCode::Panic) }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
@@ -1036,7 +1040,7 @@ pub(crate) extern "C" fn rt_table_retain_mut(
         let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
         let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
         let callback = host.module.functions.get(callback_id as usize).ok_or(TrapCode::Panic)?;
-        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize, callback.retain_handle().is_some()))
+        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize, callback.table_callback_handle().is_some()))
     });
     let (orig_len, elem_ty, elem_size, indexed) = match setup {
         Some(Ok(v)) => v,
@@ -1399,9 +1403,10 @@ pub(crate) extern "C" fn rt_table_for_each_pair_mut(
         host.drop_pending_for(tbl_handle, None);
         let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
         let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
-        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize))
+        let callback = host.module.functions.get(callback_id as usize).ok_or(TrapCode::Panic)?;
+        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize, callback.table_callback_handle().is_some()))
     });
-    let (len, elem_ty, elem_size) = match setup {
+    let (len, elem_ty, elem_size, indexed) = match setup {
         Some(Ok(v)) => v,
         Some(Err(code)) => return err_code(code),
         None => return err_code(TrapCode::Panic),
@@ -1411,12 +1416,23 @@ pub(crate) extern "C" fn rt_table_for_each_pair_mut(
         (host.alloc_buf_zeroed(elem_size), host.alloc_buf_zeroed(elem_size))
     })
     .unwrap_or_else(|| (AlignedBuf::new_zeroed(elem_size), AlignedBuf::new_zeroed(elem_size)));
-    let mut cb_args = Vec::with_capacity(2 + extras.len());
+    let mut cb_args = Vec::with_capacity((if indexed { 4 } else { 2 }) + extras.len());
+    let mut handles = indexed.then(|| {
+        with_host_mut(ctx, |host| [host.alloc_buf_zeroed(12), host.alloc_buf_zeroed(12)])
+            .unwrap_or_else(|| [AlignedBuf::new_zeroed(12), AlignedBuf::new_zeroed(12)])
+    });
 
     for i in 0..len {
         for j in (i + 1)..len {
             let read_res = with_host_mut(ctx, |host| {
                 let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+                if let Some(ids) = &mut handles {
+                    for (buf, index) in ids.iter_mut().zip([i, j]) {
+                        if !write_raw_handle(buf.as_mut_ptr(), tbl.instance.handle_at(index)?) {
+                            return Err(TrapCode::Panic);
+                        }
+                    }
+                }
                 if elem_size > 0 {
                     let ra = tbl.instance.read_row(i as usize);
                     let rb = tbl.instance.read_row(j as usize);
@@ -1489,8 +1505,12 @@ pub(crate) extern "C" fn rt_table_for_each_pair_mut(
             })
             .unwrap_or((0, 0, 0, 0));
             cb_args.clear();
-            cb_args.push(buf_a.as_mut_ptr() as u64);
-            cb_args.push(buf_b.as_mut_ptr() as u64);
+            for (n, row) in [&mut buf_a, &mut buf_b].into_iter().enumerate() {
+                if let Some(ids) = &mut handles {
+                    cb_args.push(ids[n].as_mut_ptr() as u64);
+                }
+                cb_args.push(row.as_mut_ptr() as u64);
+            }
             cb_args.extend_from_slice(&extras);
             let mut ret_dummy = [0u8; 0];
             let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);

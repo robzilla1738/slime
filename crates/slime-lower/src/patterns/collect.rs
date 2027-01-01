@@ -416,6 +416,8 @@ pub(crate) fn collect_mut_free_locals_expr(
                     | "retain_mut"
                     | "retain_id_mut"
                     | "for_each_pair_mut"
+                    | "for_each_pair_id_mut"
+                    | "with_mut"
                     | "pair_mut"
                     | "refill"
                     | "reset"

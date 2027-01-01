@@ -4576,6 +4576,89 @@ doc = "Visits every unordered pair of distinct rows mutably."
 
 [[builtins]]
 receiver = "table"
+method = "capacity"
+kind = "method"
+signature = "table<T>.capacity(self) -> usize"
+params = []
+returns = "Usize"
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); assert t.capacity() >= 1usize }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Returns the number of rows that fit in the current allocation."
+
+[[builtins]]
+receiver = "table"
+method = "reserve"
+kind = "method"
+signature = "table<T>.reserve(mut self, additional: usize)"
+params = ["Usize"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); t.reserve(5usize); assert t.capacity() >= 6usize }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Ensures space for at least additional more rows."
+
+[[builtins]]
+receiver = "table"
+method = "clear"
+kind = "method"
+signature = "table<T>.clear(mut self)"
+params = []
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); t.clear(); assert t.get(a).is_none() }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Drops all rows and invalidates their IDs while keeping the allocation."
+
+[[builtins]]
+receiver = "table"
+method = "retain_id_mut"
+kind = "method"
+signature = "table<T>.retain_id_mut(mut self, pred: Fn(Id<T>, mut T) -> bool)"
+params = ["Fn(Id<T>,mut T)->Bool"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); t.retain_id_mut(|id, mut r| id != a); assert t.is_empty() }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Visits each row once with its stable ID and keeps matching rows in order."
+
+[[builtins]]
+receiver = "table"
+method = "with_mut"
+kind = "method"
+signature = "table<T>.with_mut(mut self, id: Id<T>, body: Fn(mut T) -> U) -> Option<U>"
+params = ["Id<T>", "Fn(mut T)->U"]
+returns = "Option<U>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); let out = t.with_mut(a, |mut r| { r.v += 2; r.v }); assert out.unwrap() == 3 }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Updates a live row and returns the callback result. A stale or foreign ID returns None."
+
+[[builtins]]
+receiver = "table"
+method = "pair_mut"
+kind = "method"
+signature = "table<T>.pair_mut(mut self, a: Id<T>, b: Id<T>, body: Fn(mut T, mut T) -> U) -> Option<U>"
+params = ["Id<T>", "Id<T>", "Fn(mut T,mut T)->U"]
+returns = "Option<U>"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); let b = t.insert(Row { v: 2 }); let out = t.pair_mut(a, b, |mut x, mut y| x.v + y.v); assert out.unwrap() == 3 }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Invokes the callback on distinct live rows. Stale or foreign IDs return None. Duplicate live IDs trap."
+
+[[builtins]]
+receiver = "table"
+method = "for_each_pair_id_mut"
+kind = "method"
+signature = "table<T>.for_each_pair_id_mut(mut self, body: Fn(Id<T>, mut T, Id<T>, mut T))"
+params = ["Fn(Id<T>,mut T,Id<T>,mut T)->Unit"]
+returns = "Unit"
+mutates = true
+example = "@copy struct Row { v: i32 }\npub fn main() { let mut t = table.<Row>.new(); let a = t.insert(Row { v: 1 }); let b = t.insert(Row { v: 2 }); t.for_each_pair_id_mut(|i, mut x, j, mut y| { if i == a && j == b { x.v += y.v } }); assert t.get(a).unwrap().v == 3 }"
+targets = ["vm", "jit", "native", "wasm"]
+doc = "Visits each unordered pair once with the corresponding stable IDs."
+
+[[builtins]]
+receiver = "table"
 method = "into_columns"
 kind = "method"
 signature = "table<T>.into_columns(take self) -> columns<T>"
