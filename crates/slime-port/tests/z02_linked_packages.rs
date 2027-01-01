@@ -2275,3 +2275,54 @@ test "stable slice ABI and signed decoding" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_inline_callback_and_harness_preserve_mutable_state() {
+    let source = r#"
+namespace bench_driver
+pub fn aggregate(data: [u8], step: ([u8], mut u64) -> ()) -> u64 {
+    let n = 17u64
+    step(data, mut n)
+    step(data, mut n)
+    n
+}
+pub fn run(mut b: std.perf.Bencher, src:[u8]) -> u64 {
+    let n=0u64
+    while b.step() {
+        n += aggregate(src, { bytes,acc => acc = acc * 2 + bytes.len })
+    }
+    n
+}
+test "callbacks update the same accumulator" {
+    assert aggregate(b"012", { bytes,acc => acc = acc * 2 + bytes.len }) == 77u64
+}
+"#;
+    let dir = source_tree("bench_driver", &[
+        ("package.blood", "Package { name: \"bench_driver\", caps: [] }\n"),
+        ("fold.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+    let out = dir.with_extension("out");
+    let generated = fs::read_to_string(out.join("src/fold.slime")).expect("converted driver");
+    let client = r#"
+struct Iterations { remaining: u64 }
+impl _BloodBenchDriver for Iterations {
+    fn step(mut self) -> bool {
+        if self.remaining == 0u64 { return false }
+        self.remaining -= 1u64
+        true
+    }
+}
+test "external harness controls the batch" {
+    let mut steps = Iterations { remaining: 3u64 }
+    assert run(mut steps, [1u8, 2u8, 3u8]) == 231u64
+    assert steps.remaining == 0u64
+    assert run(mut steps, [1u8]) == 0u64
+}
+"#;
+    fs::write(dir.join("driver.slime"),format!("{generated}\n{client}")).expect("standalone client");
+    run(&dir,compiler().to_str().expect("compiler"),&["test","driver.slime","--no-record","--backend","jit"]);
+}
