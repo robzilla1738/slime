@@ -102,3 +102,37 @@ pub fn work() {
     assert!(errors(src, Some(MAC), None).contains(&"E0315"));
     assert_eq!(errors(src, Some(LINUX), None), Vec::<&str>::new());
 }
+
+#[test]
+fn entry_point_reaches_only_available_call_edges() {
+    let src = r#"
+capability Store { fn read() -> i32 }
+fn read_value() -> i32 { Store.read() }
+pub fn main() {
+    when target.os == "linux" {
+        let _ = read_value()
+    }
+}
+"#;
+    assert!(errors(src, Some(LINUX), None).contains(&"E0315"));
+    assert_eq!(errors(src, Some(MAC), None), Vec::<&str>::new());
+}
+
+#[test]
+fn inactive_branches_still_require_valid_types_and_legal_destructors() {
+    let src = r#"
+trait Drop { fn drop(mut self) }
+struct Guard { code: i32 }
+impl Drop for Guard { fn drop(mut self) { self.code = 0 } }
+pub fn work() {
+    when target.os == "linux" {
+        let mut guard = Guard { code: 1 }
+        guard.drop()
+        let _bad: i32 = false
+    }
+}
+"#;
+    let codes = errors(src, Some(MAC), None);
+    assert!(codes.contains(&"E0301"), "{codes:?}");
+    assert!(codes.contains(&"E0320"), "{codes:?}");
+}
