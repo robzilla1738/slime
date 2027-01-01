@@ -62,4 +62,31 @@ test "parallel chunked filter, group sum, and sort match single-threaded ops" {
     assert s1.rows == s2.rows && s2.rows == 6usize
     assert s2.cols[1usize].i64_vals[0usize] == 30i64
     assert !s2.cols[1usize].is_valid(5usize)
+
+    // Utf8 filter + ASC sort stability on duplicate keys + all-NULL + 1-row + empty
+    let p_str: [FilterPred] = [FilterPred.str_cmp("k", .Eq, "a")]
+    let fs = parallel_filter_frame(df, p_str, 1usize)?
+    assert fs.rows == 3usize && fs.cols[1usize].i64_vals[0usize] == 10i64 && fs.cols[1usize].i64_vals[2usize] == 15i64
+    let sa = parallel_sort_frame_by_col(df, "k", false, 2usize)?
+    assert sa.cols[0usize].str_vals[0usize].as_str() == "a" && sa.cols[1usize].i64_vals[0usize] == 10i64
+    assert sa.cols[1usize].i64_vals[1usize] == 5i64 && sa.cols[1usize].i64_vals[2usize] == 15i64
+    assert sa.cols[0usize].str_vals[3usize].as_str() == "b" && sa.cols[1usize].i64_vals[3usize] == 30i64
+    assert !sa.cols[1usize].is_valid(4usize)
+
+    let empty_df = parse_csv_frame("k,v\n".as_bytes(), cnames, ctypes)?
+    assert parallel_filter_frame(empty_df, preds, 2usize)?.rows == 0usize
+    assert parallel_group_sum_i64(empty_df, "k", "v", 2usize)?.rows == 0usize
+    assert parallel_sort_frame_by_col(empty_df, "v", false, 2usize)?.rows == 0usize
+
+    let one_df = parse_csv_frame("k,v\nx,7\n".as_bytes(), cnames, ctypes)?
+    assert parallel_filter_frame(one_df, [FilterPred.i64_cmp("v", .Eq, 7i64)], 1usize)?.rows == 1usize
+    let one_g = parallel_group_sum_i64(one_df, "k", "v", 1usize)?
+    assert one_g.rows == 1usize && one_g.cols[1usize].i64_vals[0usize] == 7i64
+    assert parallel_sort_frame_by_col(one_df, "v", true, 1usize)?.rows == 1usize
+
+    let null_df = parse_csv_frame("k,v\n,\n,\n".as_bytes(), cnames, ctypes)?
+    let ng = parallel_group_sum_i64(null_df, "k", "v", 1usize)?
+    assert ng.rows == 1usize && !ng.cols[0usize].is_valid(0usize) && !ng.cols[1usize].is_valid(0usize)
+    assert parallel_filter_frame(null_df, [FilterPred.null_check("v", false)], 1usize)?.rows == 2usize
+    assert parallel_sort_frame_by_col(null_df, "v", false, 1usize)?.rows == 2usize
 }

@@ -827,11 +827,76 @@ pub fn parallel_filter_i64_sum(
     Ok(total)
 }
 
-/// Chunked relational filter preserving original row order (bit-exact with `filter_frame`).
+fn pack_utf8_col(col: Column, n: usize) -> (Vec<u8>, Vec<usize>, Vec<usize>) {
+    let mut bytes: Vec<u8> = Vec.new()
+    let mut offs: Vec<usize> = Vec.with_capacity(n)
+    let mut lens: Vec<usize> = Vec.with_capacity(n)
+    let mut r = 0usize
+    while r < n {
+        offs.push(bytes.len())
+        if col.is_valid(r) {
+            let owned = String.from(col.str_vals[r].as_str())
+            let sb = owned.as_bytes()
+            lens.push(sb.len())
+            let mut k = 0usize
+            while k < sb.len() {
+                bytes.push(sb[k])
+                k += 1usize
+            }
+        } else {
+            lens.push(0usize)
+        }
+        r += 1usize
+    }
+    (bytes, offs, lens)
+}
+
+fn eval_cmp_bytes_slice(a_bytes: [u8], a_off: usize, a_len: usize, op: CmpOp, b: [u8]) -> bool {
+    let mut min_len = a_len
+    if b.len() < min_len { min_len = b.len() }
+    let mut cmp = 0i32
+    let mut i = 0usize
+    while i < min_len {
+        let ab = a_bytes[a_off + i]
+        let bb = b[i]
+        if ab < bb { cmp = -1i32; break }
+        if ab > bb { cmp = 1i32; break }
+        i += 1usize
+    }
+    if cmp == 0i32 {
+        if a_len < b.len() { cmp = -1i32 } else if a_len > b.len() { cmp = 1i32 }
+    }
+    match op {
+        .Eq => cmp == 0i32,
+        .Ne => cmp != 0i32,
+        .Lt => cmp < 0i32,
+        .Le => cmp <= 0i32,
+        .Gt => cmp > 0i32,
+        .Ge => cmp >= 0i32,
+        .IsNull | .IsNotNull => false,
+    }
+}
+
+fn cmp_bytes_pair(bytes: [u8], off1: usize, len1: usize, off2: usize, len2: usize) -> i32 {
+    let mut min_len = len1
+    if len2 < min_len { min_len = len2 }
+    let mut i = 0usize
+    while i < min_len {
+        let b1 = bytes[off1 + i]
+        let b2 = bytes[off2 + i]
+        if b1 < b2 { return -1i32 }
+        if b1 > b2 { return 1i32 }
+        i += 1usize
+    }
+    if len1 < len2 { -1i32 } else if len1 > len2 { 1i32 } else { 0i32 }
+}
+
+/// Chunked parallel relational filter using Slime `par for` disjoint-index writes,
+/// preserving original row order (bit-exact with `filter_frame`).
 pub fn parallel_filter_frame(
     df: DataFrame,
     preds: [FilterPred],
-    chunk_size: usize,
+    _chunk_size: usize,
 ) -> Result<DataFrame, DfError> {
     let mut idxs: Vec<usize> = Vec.with_capacity(preds.len())
     let mut p = 0usize
@@ -839,52 +904,132 @@ pub fn parallel_filter_frame(
         idxs.push(df.col_index(preds[p].col.as_str())?)
         p += 1usize
     }
-    let step = if chunk_size == 0usize { 256usize } else { chunk_size }
-    let nchunks = if df.rows == 0usize { 0usize } else { (df.rows + step - 1usize) / step }
-    let mut chunks: Vec<Vec<usize>> = Vec.with_capacity(nchunks)
-    let mut c = 0usize
-    while c < nchunks {
-        let start = c * step
-        let mut end = start + step
-        if end > df.rows { end = df.rows }
-        let mut local_keep: Vec<usize> = Vec.new()
-        let mut r = start
-        while r < end {
-            let mut ok = true
-            p = 0usize
-            while p < preds.len() {
-                if !eval_pred_row(df.cols[idxs[p]], r, preds[p]) {
-                    ok = false
-                    break
-                }
-                p += 1usize
-            }
-            if ok { local_keep.push(r) }
+    let n = df.rows
+    if n == 0usize {
+        return Ok(df.take_rows([].as_slice()))
+    }
+    let mut keep: Vec<u8> = Vec.with_capacity(n)
+    let mut mask: Vec<u8> = Vec.with_capacity(n)
+    let mut r = 0usize
+    while r < n {
+        keep.push(1u8)
+        mask.push(0u8)
+        r += 1usize
+    }
+    p = 0usize
+    while p < preds.len() {
+        let ci = idxs[p]
+        let op = preds[p].op
+        let mut valid: Vec<u8> = Vec.with_capacity(n)
+        r = 0usize
+        while r < n {
+            valid.push(if df.cols[ci].is_valid(r) { 1u8 } else { 0u8 })
             r += 1usize
         }
-        chunks.push(local_keep)
-        c += 1usize
-    }
-    let mut keep: Vec<usize> = Vec.new()
-    c = 0usize
-    while c < chunks.len() {
-        let mut k = 0usize
-        while k < chunks[c].len() {
-            keep.push(chunks[c][k])
-            k += 1usize
+        let bs = valid.as_slice()
+        match op {
+            .IsNull => {
+                par for ri in 0usize..n {
+                    mask[ri] = if bs[ri] == 0u8 { 1u8 } else { 0u8 }
+                }
+            }
+            .IsNotNull => {
+                par for ri in 0usize..n {
+                    mask[ri] = if bs[ri] != 0u8 { 1u8 } else { 0u8 }
+                }
+            }
+            _ => {
+                match df.cols[ci].ty {
+                    .Int64 | .TimestampMs => {
+                        let mut iv: Vec<i64> = Vec.with_capacity(n)
+                        r = 0usize
+                        while r < n {
+                            iv.push(if bs[r] != 0u8 { df.cols[ci].i64_vals[r] } else { 0i64 })
+                            r += 1usize
+                        }
+                        let vs = iv.as_slice()
+                        let thr = preds[p].i64_val
+                        par for ri in 0usize..n {
+                            mask[ri] = if bs[ri] != 0u8 && eval_cmp_i64(vs[ri], op, thr) { 1u8 } else { 0u8 }
+                        }
+                    }
+                    .Float64 => {
+                        let mut fv: Vec<f64> = Vec.with_capacity(n)
+                        r = 0usize
+                        while r < n {
+                            fv.push(if bs[r] != 0u8 { df.cols[ci].f64_vals[r] } else { 0.0f64 })
+                            r += 1usize
+                        }
+                        let fs = fv.as_slice()
+                        let thr = preds[p].f64_val
+                        par for ri in 0usize..n {
+                            mask[ri] = if bs[ri] != 0u8 && eval_cmp_f64(fs[ri], op, thr) { 1u8 } else { 0u8 }
+                        }
+                    }
+                    .Bool => {
+                        let mut bv: Vec<u8> = Vec.with_capacity(n)
+                        r = 0usize
+                        while r < n {
+                            bv.push(if bs[r] != 0u8 { df.cols[ci].bool_vals[r] } else { 0u8 })
+                            r += 1usize
+                        }
+                        let bvs = bv.as_slice()
+                        let thr = preds[p].bool_val
+                        par for ri in 0usize..n {
+                            let av = bvs[ri] != 0u8
+                            let ok = match op {
+                                .Eq => av == thr,
+                                .Ne => av != thr,
+                                .Lt => !av && thr,
+                                .Le => !av || thr,
+                                .Gt => av && !thr,
+                                .Ge => av || !thr,
+                                .IsNull | .IsNotNull => false,
+                            }
+                            mask[ri] = if bs[ri] != 0u8 && ok { 1u8 } else { 0u8 }
+                        }
+                    }
+                    .Utf8 => {
+                        let (sbytes, soffs, slens) = pack_utf8_col(df.cols[ci], n)
+                        let sb = sbytes.as_slice()
+                        let so = soffs.as_slice()
+                        let sl = slens.as_slice()
+                        let needle_owned = String.from(preds[p].str_val.as_str())
+                        let needle = needle_owned.as_bytes()
+                        par for ri in 0usize..n {
+                            mask[ri] = if bs[ri] != 0u8 && eval_cmp_bytes_slice(sb, so[ri], sl[ri], op, needle) {
+                                1u8
+                            } else {
+                                0u8
+                            }
+                        }
+                    }
+                }
+            }
         }
-        c += 1usize
+        r = 0usize
+        while r < n {
+            if mask[r] == 0u8 { keep[r] = 0u8 }
+            r += 1usize
+        }
+        p += 1usize
     }
-    Ok(df.take_rows(keep.as_slice()))
+    let mut keep_rows: Vec<usize> = Vec.new()
+    r = 0usize
+    while r < n {
+        if keep[r] != 0u8 { keep_rows.push(r) }
+        r += 1usize
+    }
+    Ok(df.take_rows(keep_rows.as_slice()))
 }
 
-/// Chunked partition-reduce GroupBy `SUM` on an `Int64`/`TimestampMs` column,
-/// merging per-chunk hash/key accumulators in first-seen order (bit-exact with `group_by_agg`).
+/// Parallel GroupBy `SUM` on an `Int64`/`TimestampMs` column using CSR group buckets and
+/// Slime `par for` disjoint-index writes, preserving first-seen key order (bit-exact with `group_by_agg`).
 pub fn parallel_group_sum_i64(
     df: DataFrame,
     group_col: str,
     val_col: str,
-    chunk_size: usize,
+    _chunk_size: usize,
 ) -> Result<DataFrame, DfError> {
     let gi_col = df.col_index(group_col)?
     let vi_col = df.col_index(val_col)?
@@ -892,71 +1037,96 @@ pub fn parallel_group_sum_i64(
         .Int64 | .TimestampMs => {}
         _ => { return Err(df_err(.TypeMismatch, "parallel_group_sum_i64 requires int64 value column")) }
     }
-    let step = if chunk_size == 0usize { 256usize } else { chunk_size }
-    let nchunks = if df.rows == 0usize { 0usize } else { (df.rows + step - 1usize) / step }
+    let n = df.rows
     let mut rep_rows: Vec<usize> = Vec.new()
-    let mut sums: Vec<i64> = Vec.new()
-    let mut counts: Vec<i64> = Vec.new()
-    let mut c = 0usize
-    while c < nchunks {
-        let start = c * step
-        let mut end = start + step
-        if end > df.rows { end = df.rows }
-        let mut local_reps: Vec<usize> = Vec.new()
-        let mut local_sums: Vec<i64> = Vec.new()
-        let mut local_cnts: Vec<i64> = Vec.new()
-        let mut r = start
-        while r < end {
-            let mut found = local_reps.len()
-            let mut j = 0usize
-            while j < local_reps.len() {
-                if col_cell_eq_group(df.cols[gi_col], r, df.cols[gi_col], local_reps[j]) {
-                    found = j
-                    break
-                }
-                j += 1usize
+    let mut gids: Vec<usize> = Vec.with_capacity(n)
+    let mut gcounts: Vec<usize> = Vec.new()
+    let mut r = 0usize
+    while r < n {
+        let mut found = rep_rows.len()
+        let mut g = 0usize
+        while g < rep_rows.len() {
+            if col_cell_eq_group(df.cols[gi_col], r, df.cols[gi_col], rep_rows[g]) {
+                found = g
+                break
             }
-            if found == local_reps.len() {
-                local_reps.push(r)
-                local_sums.push(0i64)
-                local_cnts.push(0i64)
-            }
-            if df.cols[vi_col].is_valid(r) {
-                local_sums[found] += df.cols[vi_col].i64_vals[r]
-                local_cnts[found] += 1i64
-            }
-            r += 1usize
+            g += 1usize
         }
-        let mut j = 0usize
-        while j < local_reps.len() {
-            let rep = local_reps[j]
-            let mut found = rep_rows.len()
-            let mut g = 0usize
-            while g < rep_rows.len() {
-                if col_cell_eq_group(df.cols[gi_col], rep, df.cols[gi_col], rep_rows[g]) {
-                    found = g
-                    break
-                }
-                g += 1usize
-            }
-            if found == rep_rows.len() {
-                rep_rows.push(rep)
-                sums.push(0i64)
-                counts.push(0i64)
-            }
-            sums[found] += local_sums[j]
-            counts[found] += local_cnts[j]
-            j += 1usize
+        if found == rep_rows.len() {
+            rep_rows.push(r)
+            gcounts.push(0usize)
         }
-        c += 1usize
+        gids.push(found)
+        gcounts[found] += 1usize
+        r += 1usize
+    }
+    let ngroups = rep_rows.len()
+    let mut row_offs: Vec<usize> = Vec.with_capacity(ngroups + 1usize)
+    let mut cursor: Vec<usize> = Vec.with_capacity(ngroups)
+    let mut acc_off = 0usize
+    let mut g = 0usize
+    while g < ngroups {
+        row_offs.push(acc_off)
+        cursor.push(acc_off)
+        acc_off += gcounts[g]
+        g += 1usize
+    }
+    row_offs.push(acc_off)
+    let mut bucket_rows: Vec<usize> = Vec.with_capacity(n)
+    let mut vals: Vec<i64> = Vec.with_capacity(n)
+    let mut valid: Vec<u8> = Vec.with_capacity(n)
+    r = 0usize
+    while r < n {
+        bucket_rows.push(0usize)
+        let ok = df.cols[vi_col].is_valid(r)
+        valid.push(if ok { 1u8 } else { 0u8 })
+        vals.push(if ok { df.cols[vi_col].i64_vals[r] } else { 0i64 })
+        r += 1usize
+    }
+    r = 0usize
+    while r < n {
+        let gid = gids[r]
+        let dst = cursor[gid]
+        bucket_rows[dst] = r
+        cursor[gid] = dst + 1usize
+        r += 1usize
+    }
+    let mut out_sums: Vec<i64> = Vec.with_capacity(ngroups)
+    let mut out_cnts: Vec<i64> = Vec.with_capacity(ngroups)
+    g = 0usize
+    while g < ngroups {
+        out_sums.push(0i64)
+        out_cnts.push(0i64)
+        g += 1usize
+    }
+    let ro = row_offs.as_slice()
+    let br = bucket_rows.as_slice()
+    let vs = vals.as_slice()
+    let bs = valid.as_slice()
+    par for gi in 0usize..ngroups {
+        let lo = ro[gi]
+        let hi = ro[gi + 1usize]
+        let mut s = 0i64
+        let mut cnt = 0i64
+        let mut k = lo
+        while k < hi {
+            let ri = br[k]
+            if bs[ri] != 0u8 {
+                s += vs[ri]
+                cnt += 1i64
+            }
+            k += 1usize
+        }
+        out_sums[gi] = s
+        out_cnts[gi] = cnt
     }
     let mut gcol = Column.new_empty(group_col, df.cols[gi_col].ty)
     let mut scol = Column.new_empty("sum", .Int64)
-    let mut k = 0usize
-    while k < rep_rows.len() {
-        gcol.copy_row_from(df.cols[gi_col], rep_rows[k])
-        if counts[k] == 0i64 { scol.push_null() } else { scol.push_i64(sums[k]) }
-        k += 1usize
+    g = 0usize
+    while g < ngroups {
+        gcol.copy_row_from(df.cols[gi_col], rep_rows[g])
+        if out_cnts[g] == 0i64 { scol.push_null() } else { scol.push_i64(out_sums[g]) }
+        g += 1usize
     }
     let mut out_cols: Vec<Column> = Vec.with_capacity(2usize)
     out_cols.push(gcol)
@@ -964,93 +1134,129 @@ pub fn parallel_group_sum_i64(
     DataFrame.from_columns(out_cols)
 }
 
-/// Chunked stable merge-sort across chunks (NULLs sort last for both ASC and DESC;
-/// bit-exact with `sort_frame_by_col`).
+fn should_take_right_flat(
+    ty_tag: u8,
+    valid: [u8],
+    iv: [i64],
+    fv: [f64],
+    bv: [u8],
+    sbytes: [u8],
+    soffs: [usize],
+    slens: [usize],
+    li: usize,
+    rj: usize,
+    desc: bool,
+) -> bool {
+    let v1 = valid[li] != 0u8
+    let v2 = valid[rj] != 0u8
+    if !v1 && !v2 { return false }
+    if !v1 { return true }
+    if !v2 { return false }
+    let cmp = if ty_tag == 0u8 {
+        if iv[li] < iv[rj] { -1i32 } else if iv[li] > iv[rj] { 1i32 } else { 0i32 }
+    } else if ty_tag == 1u8 {
+        if fv[li] < fv[rj] { -1i32 } else if fv[li] > fv[rj] { 1i32 } else { 0i32 }
+    } else if ty_tag == 2u8 {
+        if bv[li] < bv[rj] { -1i32 } else if bv[li] > bv[rj] { 1i32 } else { 0i32 }
+    } else {
+        cmp_bytes_pair(sbytes, soffs[li], slens[li], soffs[rj], slens[rj])
+    }
+    if desc { cmp < 0i32 } else { cmp > 0i32 }
+}
+
+/// Parallel stable merge-path sort using Slime `par for` disjoint-index writes
+/// (NULLs sort last for both ASC and DESC; bit-exact with `sort_frame_by_col`).
 pub fn parallel_sort_frame_by_col(
     df: DataFrame,
     col_name: str,
     desc: bool,
-    chunk_size: usize,
+    _chunk_size: usize,
 ) -> Result<DataFrame, DfError> {
     let ci = df.col_index(col_name)?
-    let step = if chunk_size == 0usize { 256usize } else { chunk_size }
-    if df.rows <= step {
+    let n = df.rows
+    if n <= 1usize {
         return sort_frame_by_col(df, col_name, desc)
     }
-    let mut runs: Vec<Vec<usize>> = Vec.new()
-    let mut start = 0usize
-    while start < df.rows {
-        let mut end = start + step
-        if end > df.rows { end = df.rows }
-        let mut run: Vec<usize> = Vec.with_capacity(end - start)
-        let mut i = start
-        while i < end {
-            run.push(i)
-            i += 1usize
-        }
-        // Stable insertion sort within small chunk or merge sort on subrange.
-        let mut a = 1usize
-        while a < run.len() {
-            let key = run[a]
-            let mut b = a
-            while b > 0usize {
-                let cmp = col_cell_cmp_nulls_last(df.cols[ci], run[b - 1usize], key)
-                let swap = if desc {
-                    let v1 = df.cols[ci].is_valid(run[b - 1usize])
-                    let v2 = df.cols[ci].is_valid(key)
-                    if !v1 && !v2 { false } else if !v1 { true } else if !v2 { false } else { cmp < 0i32 }
-                } else {
-                    cmp > 0i32
-                }
-                if !swap { break }
-                run[b] = run[b - 1usize]
-                b -= 1usize
-            }
-            run[b] = key
-            a += 1usize
-        }
-        runs.push(run)
-        start = end
+    let ty_tag = match df.cols[ci].ty {
+        .Int64 | .TimestampMs => 0u8,
+        .Float64 => 1u8,
+        .Bool => 2u8,
+        .Utf8 => 3u8,
     }
-    // Pairwise stable merge preserving chunk/original order on ties.
-    while runs.len() > 1usize {
-        let mut next_runs: Vec<Vec<usize>> = Vec.new()
-        let mut ri = 0usize
-        while ri < runs.len() {
-            if ri + 1usize == runs.len() {
-                let mut only: Vec<usize> = Vec.with_capacity(runs[ri].len())
-                let mut k = 0usize
-                while k < runs[ri].len() { only.push(runs[ri][k]); k += 1usize }
-                next_runs.push(only)
-                ri += 1usize
+    let mut valid: Vec<u8> = Vec.with_capacity(n)
+    let mut iv: Vec<i64> = Vec.new()
+    let mut fv: Vec<f64> = Vec.new()
+    let mut bv: Vec<u8> = Vec.new()
+    let mut src: Vec<usize> = Vec.with_capacity(n)
+    let mut dst: Vec<usize> = Vec.with_capacity(n)
+    let mut r = 0usize
+    while r < n {
+        let ok = df.cols[ci].is_valid(r)
+        valid.push(if ok { 1u8 } else { 0u8 })
+        if ty_tag == 0u8 { iv.push(if ok { df.cols[ci].i64_vals[r] } else { 0i64 }) }
+        else if ty_tag == 1u8 { fv.push(if ok { df.cols[ci].f64_vals[r] } else { 0.0f64 }) }
+        else if ty_tag == 2u8 { bv.push(if ok { df.cols[ci].bool_vals[r] } else { 0u8 }) }
+        src.push(r)
+        dst.push(0usize)
+        r += 1usize
+    }
+    let (sbytes, soffs, slens) = if ty_tag == 3u8 {
+        pack_utf8_col(df.cols[ci], n)
+    } else {
+        (Vec.new(), Vec.new(), Vec.new())
+    }
+    let v_sl = valid.as_slice()
+    let i_sl = iv.as_slice()
+    let f_sl = fv.as_slice()
+    let b_sl = bv.as_slice()
+    let sb = sbytes.as_slice()
+    let so = soffs.as_slice()
+    let sl = slens.as_slice()
+    let mut width = 1usize
+    while width < n {
+        let cur_w = width
+        let cur_src = src.as_slice()
+        par for k in 0usize..n {
+            let pair_sz = cur_w * 2usize
+            let base = (k / pair_sz) * pair_sz
+            let mut mid = base + cur_w
+            if mid > n { mid = n }
+            let mut right_end = base + pair_sz
+            if right_end > n { right_end = n }
+            if mid >= right_end {
+                dst[k] = cur_src[k]
             } else {
-                let mut merged: Vec<usize> = Vec.with_capacity(runs[ri].len() + runs[ri + 1usize].len())
-                let mut i = 0usize
-                let mut j = 0usize
-                while i < runs[ri].len() && j < runs[ri + 1usize].len() {
-                    let li = runs[ri][i]
-                    let rj = runs[ri + 1usize][j]
-                    let cmp = col_cell_cmp_nulls_last(df.cols[ci], li, rj)
-                    let take_right = if desc {
-                        let v1 = df.cols[ci].is_valid(li)
-                        let v2 = df.cols[ci].is_valid(rj)
-                        if !v1 && !v2 { false } else if !v1 { true } else if !v2 { false } else { cmp < 0i32 }
+                let na = mid - base
+                let nb = right_end - mid
+                let lk = k - base
+                let mut lo = if lk > nb { lk - nb } else { 0usize }
+                let mut hi = if lk < na { lk } else { na }
+                while lo < hi {
+                    let m = lo + (hi - lo) / 2usize
+                    let j = lk - m
+                    if j > 0usize && !should_take_right_flat(ty_tag, v_sl, i_sl, f_sl, b_sl, sb, so, sl, cur_src[base + m], cur_src[mid + j - 1usize], desc) {
+                        lo = m + 1usize
                     } else {
-                        cmp > 0i32
-                    }
-                    if take_right {
-                        merged.push(rj); j += 1usize
-                    } else {
-                        merged.push(li); i += 1usize
+                        hi = m
                     }
                 }
-                while i < runs[ri].len() { merged.push(runs[ri][i]); i += 1usize }
-                while j < runs[ri + 1usize].len() { merged.push(runs[ri + 1usize][j]); j += 1usize }
-                next_runs.push(merged)
-                ri += 2usize
+                let i = lo
+                let j = lk - i
+                if i >= na {
+                    dst[k] = cur_src[mid + j]
+                } else if j >= nb {
+                    dst[k] = cur_src[base + i]
+                } else if should_take_right_flat(ty_tag, v_sl, i_sl, f_sl, b_sl, sb, so, sl, cur_src[base + i], cur_src[mid + j], desc) {
+                    dst[k] = cur_src[mid + j]
+                } else {
+                    dst[k] = cur_src[base + i]
+                }
             }
         }
-        runs = next_runs
+        let tmp = src
+        src = dst
+        dst = tmp
+        width = width * 2usize
     }
-    Ok(df.take_rows(runs[0usize].as_slice()))
+    Ok(df.take_rows(src.as_slice()))
 }
