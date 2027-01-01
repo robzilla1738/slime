@@ -477,3 +477,40 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 - `packages/media/src/mp3.slime`: rejected mid-stream channel or sample-rate changes (`hdr.channels != info.channels || hdr.sample_rate != info.sample_rate` -> `UnsupportedFeature` `code=1147`) preventing mono-to-stereo `max_output_bytes` bypass and frame-label corruption, and enforced `limits.max_samples` (`code=1146`) on `est_samples * info.channels`.
 - `packages/media/tests/test_w4g_d09.py`: added `mp3-switch-ch` (44.1 kHz mono + stereo) and `mp3-switch-sr` (44.1 kHz + 48 kHz stereo) negative controls (`9/9` negative controls total).
 - Re-verified (`exit 0`, macOS `arm64`, `slime 0.0.10`, `media_cli` `1,237,352 B` raw / `959,448 B` code, `slime.lock` updated): `slime check packages/media --offline` (`0 errors`), `slime test packages/media` (`1/1`, `100.819 ms`), `test_w4g_d09.py` (`ALL WAVE 4G D09 TESTS PASSED`, `9/9` neg controls), `ecosystem_audit.py --strict-trusted` (`66/66`, `0` failed, `121` tests), `swarm.py verify --against origin/v0.1.0/integration` clean.
+
+## January 1 follow-up · VP8 video and WebP arithmetic
+
+Implementation `f208a4f87527da937592f63ebf57d22b4981a387` on base `68a02adc`, macOS 27.3.1 arm64, Slime 0.0.10 from the Q10 worktree, FFmpeg 9.1 with libvpx, Python 3.15.3. D09 remains provisional.
+
+- Safe Slime now decodes fixed-size VP8 tracks in IVF and unlaced WebM into tightly packed I420. The packet API accepts ordered byte ranges. [RFC 6386](https://www.rfc-editor.org/rfc/rfc6386.html) defines the entropy context, macroblock motion modes, fractional prediction, filter thresholds and reference state. The video and still-image paths share reconstruction.
+- The WebM reader selects the first VP8 video track and skips unrelated blocks. Packet count, nesting, element count, dimensions, pixels, aggregate visible output and byte ranges are checked before reconstruction. Hidden pictures update prediction state without adding output frames.
+- At `ceae18a8` the WebP control passed and video exited 2. At `f5f7b429` the CLI incorrectly accepted a shortened coefficient partition. The decoder now detects lookahead exhaustion. At `7a78aad5` it rejected a valid two-pass stream by counting visible pictures against the packet count. At `2d676398` the VM trapped on a dequantized coefficient of 65536 times 35468, with both controls passing. Both transform passes now shift the wide product before narrowing.
+
+Reproduce from the repository root with the Slime binary on PATH.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime --version
+python3 --version
+ffmpeg -version
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
+python3 -B packages/media/tests/test_w2d_d09.py "$MCLI"
+(
+  cd "$OUT"
+  for phase in 1 2; do
+    ffmpeg -loglevel error -f lavfi -i testsrc2=size=160x128:rate=20 -frames:v 60 -threads 1 -c:v libvpx -b:v 180k -pass "$phase" -lag-in-frames 18 -auto-alt-ref 1 -f ivf "alt-$phase.ivf"
+  done
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" vp8-ivf alt-2.ivf alt-final.yuv
+  ffmpeg -loglevel error -i alt-2.ivf -fps_mode passthrough -pix_fmt yuv420p -f rawvideo - | cmp - alt-final.yuv
+)
+```
+
+- VM 3/3 in 232 ms, including exact frame/output bounds and independent inverse-transform values. The native CLI built in 12.77 s. The dev tool grew from 1,327,864 to 1,379,928 bytes (+52,064 bytes). This measures the test CLI only. No guarded binary or speed qualification is inferred.
+- Native output matched FFmpeg byte for byte on 5 solid, 10 cropped, 20 moving, 15 realtime and 60 two-pass frames. Four hidden packets updated references. Twenty frames remuxed with a separate audio track across multiple WebM clusters matched the IVF result. Seven invalid IVF cases and two invalid WebM cases returned errors. The two-pass decode reported zero leaked bytes with the macOS leaks tool.
+- Existing WebP tests passed all 17 keyframe cases, mixed animation, alpha and rejection checks. The locked CLI check reported zero errors.
+
+Still open are WebM video lacing and encoded tracks, multiple unknown-sized live clusters, midstream dimension changes, AVIF/AV1 pixel synthesis, VP9, H.264, HEVC, Opus SILK/CELT, broader format and GPU coverage, the official conformance corpora, one billion fuzz cases per format, and the original 1.2× C decoder target. No acceptance or release decision follows from this evidence.
