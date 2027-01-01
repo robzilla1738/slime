@@ -4,7 +4,9 @@ pub mod comments;
 mod emit;
 pub mod emit_expr;
 mod emit_item;
+mod forward;
 mod glob_cycles;
+mod glob_modules;
 mod layout;
 pub mod index;
 pub mod json;
@@ -615,8 +617,9 @@ fn translate_crate_with_active(
     // via direct re-export forwarding and extracted `_crate_root` / `_<mod>_shared` modules.
     // Keep submodule `_crate_root` rewrites scoped to descendants so external callers never
     // trigger `E0210: cannot import through private module`.
-    let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name);
-    let mut submod_plans = plan_submod_cycle_breaks(&expanded_files, &crate_index, &final_name);
+    crate_index.glob_modules = glob_modules::index(&expanded_files, &known_modules);
+    let cycle_plan = plan_cycle_breaks(&expanded_files, &crate_index, &final_name, &known_modules);
+    let mut submod_plans = plan_submod_cycle_breaks(&expanded_files, &crate_index, &final_name, &known_modules);
     if cycle_plan.extracted_module.is_some() {
         known_modules.insert("_crate_root".to_owned());
     }
@@ -1016,6 +1019,7 @@ fn plan_submod_cycle_breaks(
     files: &[(String, String, Option<syn::File>, usize)],
     crate_index: &CrateIndex,
     pkg_name: &str,
+    known_modules: &BTreeSet<String>,
 ) -> Vec<(String, String, CyclePlan)> {
     let mut out = Vec::new();
     for (rel, _, parsed, _) in files {
@@ -1036,7 +1040,7 @@ fn plan_submod_cycle_breaks(
             .map(crate::keywords::escape_path_seg)
             .collect();
         let prefix_dot = prefix_segs.join(".");
-        let plan = plan_module_cycle_break(files, rel, &prefix_segs, crate_index, pkg_name);
+        let plan = plan_module_cycle_break(files, rel, &prefix_segs, crate_index, pkg_name, known_modules);
         if plan.extracted_module.is_some() || !plan.rewrites.is_empty() {
             out.push((rel.clone(), prefix_dot, plan));
         }
@@ -1048,8 +1052,9 @@ fn plan_cycle_breaks(
     files: &[(String, String, Option<syn::File>, usize)],
     crate_index: &CrateIndex,
     pkg_name: &str,
+    known_modules: &BTreeSet<String>,
 ) -> CyclePlan {
-    plan_module_cycle_break(files, "src/lib.rs", &[], crate_index, pkg_name)
+    plan_module_cycle_break(files, "src/lib.rs", &[], crate_index, pkg_name, known_modules)
 }
 
 fn plan_module_cycle_break(
@@ -1058,6 +1063,7 @@ fn plan_module_cycle_break(
     prefix_segs: &[String],
     crate_index: &CrateIndex,
     pkg_name: &str,
+    known_modules: &BTreeSet<String>,
 ) -> CyclePlan {
     let mut plan = CyclePlan {
         rewrites: BTreeMap::new(),
@@ -1216,6 +1222,9 @@ fn plan_module_cycle_break(
             }
         }
         let mut em = Emitter::new(lib_src, false);
+        // Extraction changes the file, not the set of modules that a
+        // public use may forward. Retain aliases through the same emitter.
+        em.known_modules = known_modules.clone();
         em.index = crate_index.clone();
         em.module_path = if prefix_dot.is_empty() {
             format!("{pkg_name}::_crate_root")
@@ -2204,6 +2213,7 @@ fn plan_sibling_cycle_breaks(
         active_rw
     };
 
+    forward::plan(files, &mut res);
     for _round in 0..16 {
         // Build current module import graph after applying active rewrites.
         let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
