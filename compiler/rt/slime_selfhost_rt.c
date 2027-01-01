@@ -114,6 +114,22 @@ typedef struct {
 
 static uint32_t slime_table_arena;
 
+static slime_table slime_table_take(slime_table *source) {
+    slime_table value = *source;
+    *source = (slime_table){0};
+    return value;
+}
+
+static void slime_table_replace(slime_table *target, slime_table value) {
+    free(target->rows);
+    free(target->slots);
+    *target = value;
+}
+
+static void slime_table_drop(void **captures) {
+    slime_table_replace(captures[0], (slime_table){0});
+}
+
 static void slime_table_grow(slime_table *t, size_t cap) {
     if (cap <= t->capacity) return;
     if (cap > UINT32_MAX || !t->width || cap > SIZE_MAX / t->width ||
@@ -173,7 +189,8 @@ static uint32_t slime_table_lookup(const slime_table *t, slime_table_id id) {
     return t->slots[id.slot].dense;
 }
 
-static bool slime_table_insert(slime_table *t, const void *value, slime_table_id *out, bool fixed) {
+static bool slime_table_insert(slime_table *t, const void *value, slime_table_id *out, bool fixed, size_t width) {
+    if (width != t->width) slime_trap("table row width mismatch");
     if (t->len + t->retired == t->capacity) {
         if (fixed) return false;
         if (t->capacity == UINT32_MAX) slime_trap("table capacity overflow");
@@ -196,7 +213,8 @@ static bool slime_table_insert(slime_table *t, const void *value, slime_table_id
     return true;
 }
 
-static bool slime_table_set(slime_table *t, slime_table_id id, const void *value) {
+static bool slime_table_set(slime_table *t, slime_table_id id, const void *value, size_t width) {
+    if (width != t->width) slime_trap("table row width mismatch");
     uint32_t dense = slime_table_lookup(t, id);
     if (dense == UINT32_MAX) return false;
     memcpy(t->rows + t->width * dense, value, t->width);
@@ -223,7 +241,8 @@ static void slime_table_relocate(slime_table *t, uint32_t dst, uint32_t src) {
     t->slots[moved].dense = dst;
 }
 
-static bool slime_table_read(slime_table *t, slime_table_id id, void *out, enum slime_vec_op op) {
+static bool slime_table_read(slime_table *t, slime_table_id id, void *out, size_t width, enum slime_vec_op op) {
+    if (width != t->width) slime_trap("table row width mismatch");
     uint32_t dense = slime_table_lookup(t, id);
     if (dense == UINT32_MAX) return false;
     memcpy(out, t->rows + t->width * dense, t->width);
