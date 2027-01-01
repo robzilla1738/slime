@@ -235,6 +235,9 @@ pub(crate) fn emit_intrinsic_function(
                 }
             }
         }
+        MirIntrinsic::HeapBytes => {
+            out.push_str("  %bytes = load i64, ptr @__slime_heap_bytes, align 8\n  ret i64 %bytes\n");
+        }
         MirIntrinsic::HeapAllocs => {
             let load = if is_wasm { "load i64, ptr @__slime_heap_events" }
                        else { "load atomic i64, ptr @__slime_heap_events monotonic" };

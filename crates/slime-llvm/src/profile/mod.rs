@@ -24,14 +24,17 @@ pub(crate) fn recording_ir(ir: &str) -> Result<std::borrow::Cow<'_, str>, Codege
         return Ok(ir.into());
     }
     let mut ordinary = String::new();
-    let count_heap = ir.lines().any(|line| line.starts_with("@__slime_heap_events = internal global"));
-    emit_native_allocator(&mut ordinary, false, count_heap);
+    let observers = HeapObservers {
+        events: ir.lines().any(|line| line.starts_with("@__slime_heap_events = internal global")),
+        bytes: ir.lines().any(|line| line.starts_with("@__slime_heap_bytes = internal thread_local global")),
+    };
+    emit_native_allocator(&mut ordinary, false, observers);
     let (before, after) = ir.split_once(&ordinary).ok_or_else(|| {
         CodegenError::new("cannot instrument an unrecognized native Slime allocator")
     })?;
     let mut result = String::with_capacity(ir.len() + 256);
     result.push_str(before);
-    emit_native_allocator(&mut result, true, count_heap);
+    emit_native_allocator(&mut result, true, observers);
     result.push_str(after);
     Ok(result.into())
 }
