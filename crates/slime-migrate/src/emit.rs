@@ -35,7 +35,7 @@ pub struct FnRecord {
 /// Active emission context shared across item, statement, and expression emitters.
 pub struct Emitter {
     pub(crate) text_bound: crate::emit_item::into_text::TextBound,
-    pub(crate) text_parsers: BTreeMap<String, syn::ImplItemFn>,
+    pub(crate) text_parsers: BTreeMap<String, String>,
     pub(crate) display_paths: BTreeSet<String>,
     /// Helpers needed in this module, isolated across nested modules.
     pub(crate) float_casts: crate::emit_expr::float_cast::FloatCasts,
