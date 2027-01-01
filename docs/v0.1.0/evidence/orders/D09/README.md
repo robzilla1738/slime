@@ -1502,3 +1502,28 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Three six-frame lossy clips matched the FFmpeg reference planes converted to RGBA within one code value. Play counts 0, 1 and 3 and all delays were exact. Four-frame RGB and RGBA lossless recordings at 20, 100, 40 and 80 ms matched Pillow within one RGB step with exact alpha. Eight damaged files and two low limits preserved the prior output. The primary still, alpha, MP4 fragment and AV1 inter controls, locked resolution and 21 VM cases passed. Native build 48.41 s, driver 4,163,928 bytes (−16,080), sequence proof 1.13 s, controls 0.26, 1.16 and 1.35 s, VM 3.50 s. Supports indexed picture tracks with one synchronized auxiliary alpha track. Arbitrary edits, composition offsets, fragmented sequences, unsupported AV1 profiles, hardware verification and D09 throughput and fuzz qualification remain open.
+
+## Hebrew script runs and combining marks
+
+Proof c86436a7, implementation 77bfd8d2. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3 and HarfBuzz 15.2.0. The baseline matched the plain control but emitted two glyphs and two clusters for a decomposed acute accent where Arial and HarfBuzz produce one. The first revision exposed an odd negative kerning difference on Cyrillic in Times New Roman. The new layout API splits that adjustment between cells and shifts the second origin. The existing advance-only API retains the original first-glyph convention.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+FONT_DIR=/System/Library/Fonts/Supplemental
+time python3 -B packages/media/tests/test_script_marks.py "$MCLI" "$FONT_DIR/Arial.ttf" "$FONT_DIR/Tahoma.ttf" "$FONT_DIR/Times New Roman.ttf" "$FONT_DIR/Courier New.ttf"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import tempfile,sys
+from differential import test_opentype
+with tempfile.TemporaryDirectory() as tmp:
+    test_opentype(sys.argv[1],Path(tmp))
+PY
+time python3 -B packages/media/tests/test_arabic_layout.py "$MCLI" "$FONT_DIR/Arial.ttf" "$FONT_DIR/Tahoma.ttf" "$FONT_DIR/Times New Roman.ttf" "$FONT_DIR/Courier New.ttf"
+time python3 -B packages/media/tests/test_font_shaping.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 80 additional runs matched HarfBuzz glyph IDs, advances, byte clusters and offsets exactly. The output limit applies before composing or merging marks. Latin, Arabic, malformed font, legacy kerning, locked resolution and 21 VM controls passed. The local Unicode 17 text library supplies combining classes and canonical pairs with no grants. Native build 48.67 s, driver 4,181,672 bytes (+17,744), new comparisons 2.39 s, legacy 0.09 s, Arabic 1.25 s, Latin 0.21 s and VM 3.76 s. Full normalization, mixed-direction itemization, contextual GSUB/GPOS lookups, hardware and D09 throughput and fuzz qualification remain open.
