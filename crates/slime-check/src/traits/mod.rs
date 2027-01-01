@@ -2,6 +2,13 @@ use super::*;
 
 pub(crate) mod coherence;
 
+pub(super) struct DeferredBound {
+    callee: String,
+    bounds: Vec<(Option<DefId>, String, Span)>,
+    input: Ty,
+    span: Span,
+}
+
 pub(crate) fn subst_trait_self_sig(sig: &FnSigInfo, trait_id: DefId, replacement: &Ty) -> FnSigInfo {
     let mut out = sig.clone();
     for p in &mut out.params {
@@ -254,6 +261,16 @@ impl Checker<'_> {
             let args = self.call_type_args[&id].clone();
             self.verify_trait_bounds(&name, &bounds, &args, span);
         }
+        self.finish_deferred_bounds();
+    }
+
+    // A later use of a generic argument can resolve its nested type variables.
+    // Finish in the caller's body while its own active bounds are still in scope.
+    pub(super) fn finish_deferred_bounds(&mut self) {
+        for pending in std::mem::take(&mut self.deferred_bounds) {
+            let concrete = self.tctx.zonk(&pending.input, true);
+            self.verify_resolved_bounds(&pending.callee, &pending.bounds, concrete, pending.span);
+        }
     }
 
     pub(crate) fn verify_trait_bounds(
@@ -267,44 +284,66 @@ impl Checker<'_> {
             let Some(raw_ty) = g_vars.get(i) else {
                 continue;
             };
-            let concrete = self.tctx.zonk(raw_ty, true);
-            if matches!(concrete, Ty::Error | Ty::Never | Ty::Infer(_)) {
+            if bounds.is_empty() {
                 continue;
             }
-            for (tid_opt, trait_name, bound_span) in bounds {
-                let builtin_ord = tid_opt.is_none() && trait_name == "Ord";
-                let builtin_copy = tid_opt.is_none() && trait_name == "Copy";
-                if tid_opt.is_none() && !builtin_ord && !builtin_copy {
-                    continue;
-                }
-                let satisfied = match &concrete {
-                    _ if builtin_copy => self.copy_proven(&concrete),
-                    _ => coherence::type_satisfies_bound(
-                        self.hir,
-                        &concrete,
-                        *tid_opt,
-                        trait_name,
-                        &self.active_type_param_bounds,
-                    ),
-                };
-                if !satisfied {
-                    let ty_disp = concrete.display(self.hir);
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "type `{ty_disp}` does not satisfy trait bound `{trait_name}` required by `{callee_name}`"
-                        ))
-                        .with_code("E0318")
-                        .with_primary(call_span, format!("`{ty_disp}` does not implement `{trait_name}`"))
-                        .with_secondary(*bound_span, format!("bound `{trait_name}` required here"))
-                        .with_help(if builtin_ord {
-                            "use an integer or bool key with a total order, or propagate the Ord bound".to_owned()
-                        } else if builtin_copy {
-                            "use a Copy value or propagate the Copy bound".to_owned()
-                        } else {
-                            format!("implement `impl {trait_name} for {ty_disp} {{ ... }}`")
-                        }),
-                    );
-                }
+            let input = self.tctx.zonk(raw_ty, false);
+            if coherence::pending_input(&input) {
+                self.deferred_bounds.push(DeferredBound {
+                    callee: callee_name.to_owned(),
+                    bounds: bounds.clone(),
+                    input,
+                    span: call_span,
+                });
+            } else {
+                self.verify_resolved_bounds(callee_name, bounds, input, call_span);
+            }
+        }
+    }
+
+    fn verify_resolved_bounds(
+        &mut self,
+        callee_name: &str,
+        bounds: &[(Option<DefId>, String, Span)],
+        concrete: Ty,
+        call_span: Span,
+    ) {
+        if matches!(concrete, Ty::Error | Ty::Never | Ty::Infer(_)) {
+            return;
+        }
+        for (tid_opt, trait_name, bound_span) in bounds {
+            let builtin_ord = tid_opt.is_none() && trait_name == "Ord";
+            let builtin_copy = tid_opt.is_none() && trait_name == "Copy";
+            if tid_opt.is_none() && !builtin_ord && !builtin_copy {
+                continue;
+            }
+            let satisfied = match &concrete {
+                _ if builtin_copy => self.copy_proven(&concrete),
+                _ => coherence::type_satisfies_bound(
+                    self.hir,
+                    &concrete,
+                    *tid_opt,
+                    trait_name,
+                    &self.active_type_param_bounds,
+                ),
+            };
+            if !satisfied {
+                let ty_disp = concrete.display(self.hir);
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "type `{ty_disp}` does not satisfy trait bound `{trait_name}` required by `{callee_name}`"
+                    ))
+                    .with_code("E0318")
+                    .with_primary(call_span, format!("`{ty_disp}` does not implement `{trait_name}`"))
+                    .with_secondary(*bound_span, format!("bound `{trait_name}` required here"))
+                    .with_help(if builtin_ord {
+                        "use an integer or bool key with a total order, or propagate the Ord bound".to_owned()
+                    } else if builtin_copy {
+                        "use a Copy value or propagate the Copy bound".to_owned()
+                    } else {
+                        format!("implement `impl {trait_name} for {ty_disp} {{ ... }}`")
+                    }),
+                );
             }
         }
     }

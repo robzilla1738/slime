@@ -403,6 +403,7 @@ struct Checker<'a> {
     expr_types: HirIdMap<Ty>,
     call_type_args: HirIdMap<Vec<Ty>>,
     bounded_function_values: Vec<(HirId, DefId, Span, String)>,
+    deferred_bounds: Vec<traits::DeferredBound>,
     transfer_owner: Option<(DefId, u32, u32)>,
     transfers: TransferFacts,
     call_trait_ids: HirIdMap<DefId>,
@@ -528,6 +529,7 @@ impl<'a> Checker<'a> {
             expr_types: HirIdMap::default(),
             call_type_args: HirIdMap::default(),
             bounded_function_values: Vec::new(),
+            deferred_bounds: Vec::new(),
             transfer_owner: None,
             transfers: TransferFacts::default(),
             call_trait_ids: HirIdMap::default(),
@@ -607,6 +609,7 @@ impl<'a> Checker<'a> {
     }
     pub(crate) fn finish_with_gpu_check(mut self, run_gpu: bool, previous: Option<&CheckResult>) -> CheckResult {
         let pointer_width = self.pointer_width;
+        self.finish_deferred_bounds();
         for ty in self.expr_types.values_mut() {
             self.tctx.zonk_in_place(ty, true);
         }
