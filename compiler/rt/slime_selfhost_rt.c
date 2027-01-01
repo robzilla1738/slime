@@ -121,6 +121,9 @@ static inline void *slime_vec_reserve(void *ptr, size_t width, size_t *cap,
 
 enum slime_vec_op { SLIME_GET, SLIME_REMOVE, SLIME_SWAP_REMOVE };
 
+typedef enum { SL_HASH, SL_DUP, SL_FREE } slime_order_action;
+typedef uint32_t (*slime_walk)(void *, slime_order_action, uint32_t);
+
 /* A table owns dense typed rows and a two-way index. The reverse mapping
  * occupies the same slot array but is indexed by dense position. Slot reuse
  * is FIFO, and a handle is valid only for one arena and generation. */
@@ -130,6 +133,7 @@ typedef struct {
     unsigned char *rows;
     slime_table_slot *slots;
     size_t width;
+    slime_walk visit_row;
     uint32_t len, capacity, slot_capacity, count, first, last, arena, retired, growth;
     bool visiting;
 } slime_table;
@@ -161,6 +165,10 @@ static slime_table slime_table_take(slime_table *source) {
 
 static void slime_table_replace(slime_table *target, slime_table value) {
     slime_table_require_exclusive(target);
+    if (target->visit_row) {
+        for (uint32_t i = 0; i < target->len; ++i)
+            target->visit_row(target->rows + i * target->width, SL_FREE, 0);
+    }
     free(target->rows);
     free(target->slots);
     *target = value;
@@ -211,12 +219,12 @@ static void slime_table_grow(slime_table *t, size_t cap) {
     }
 }
 
-static slime_table slime_table_new(size_t width, size_t capacity) {
+static slime_table slime_table_new(size_t width, size_t capacity, slime_walk visit_row) {
     uint32_t arena = atomic_load(&slime_table_arena);
     do {
         if (arena == UINT32_MAX) slime_trap("table arena exhausted");
     } while (!atomic_compare_exchange_weak(&slime_table_arena, &arena, arena + 1));
-    slime_table t = {.width = width, .arena = arena + 1,
+    slime_table t = {.width = width, .visit_row = visit_row, .arena = arena + 1,
                      .first = UINT32_MAX, .last = UINT32_MAX};
     slime_table_grow(&t, capacity);
     t.growth = 0;
@@ -251,11 +259,14 @@ static uint32_t slime_table_lookup(const slime_table *t, slime_table_id id) {
     return t->slots[id.slot].dense;
 }
 
-static bool slime_table_insert(slime_table *t, const void *value, slime_table_id *out, bool fixed, size_t width) {
+static bool slime_table_insert(slime_table *t, void *value, slime_table_id *out, bool fixed, size_t width) {
     slime_table_require_exclusive(t);
     if (width != t->width) slime_trap("table row width mismatch");
     if (t->len == t->capacity || (t->first == UINT32_MAX && t->count >= t->slot_capacity)) {
-        if (fixed) return false;
+        if (fixed) {
+            if (t->visit_row) t->visit_row(value, SL_FREE, 0);
+            return false;
+        }
         slime_table_reserve(t, t->len < t->capacity ? 1 : (t->len ? t->len : 4));
     }
     uint32_t slot = t->first;
@@ -274,12 +285,17 @@ static bool slime_table_insert(slime_table *t, const void *value, slime_table_id
     return true;
 }
 
-static bool slime_table_set(slime_table *t, slime_table_id id, const void *value, size_t width) {
+static bool slime_table_set(slime_table *t, slime_table_id id, void *value, size_t width) {
     slime_table_require_exclusive(t);
     if (width != t->width) slime_trap("table row width mismatch");
     uint32_t dense = slime_table_lookup(t, id);
-    if (dense == UINT32_MAX) return false;
-    memcpy(t->rows + t->width * dense, value, t->width);
+    if (dense == UINT32_MAX) {
+        if (t->visit_row) t->visit_row(value, SL_FREE, 0);
+        return false;
+    }
+    void *destination = t->rows + t->width * dense;
+    if (t->visit_row) t->visit_row(destination, SL_FREE, 0);
+    memcpy(destination, value, t->width);
     return true;
 }
 
@@ -295,9 +311,21 @@ static void slime_table_release_slot(slime_table *t, uint32_t dense) {
     t->last = slot;
 }
 
+// A retain callback may unwind during compaction. Until the final length
+// is committed, all moved and discarded source rows must remain droppable.
+static void slime_table_discard(slime_table *t, uint32_t dense) {
+    if (t->visit_row) {
+        void *row = t->rows + t->width * dense;
+        t->visit_row(row, SL_FREE, 0);
+        memset(row, 0, t->width);
+    }
+    slime_table_release_slot(t, dense);
+}
+
 static void slime_table_relocate(slime_table *t, uint32_t dst, uint32_t src) {
     if (dst == src) return;
     memcpy(t->rows + t->width * dst, t->rows + t->width * src, t->width);
+    if (t->visit_row) memset(t->rows + t->width * src, 0, t->width);
     uint32_t moved = t->slots[src].reverse;
     t->slots[dst].reverse = moved;
     t->slots[moved].dense = dst;
@@ -309,7 +337,10 @@ static bool slime_table_read(slime_table *t, slime_table_id id, void *out, size_
     uint32_t dense = slime_table_lookup(t, id);
     if (dense == UINT32_MAX) return false;
     memcpy(out, t->rows + t->width * dense, t->width);
-    if (op == SLIME_GET) return true;
+    if (op == SLIME_GET) {
+        if (t->visit_row) t->visit_row(out, SL_DUP, 0);
+        return true;
+    }
     slime_table_release_slot(t, dense);
     t->len--;
     if (op == SLIME_SWAP_REMOVE) slime_table_relocate(t, dense, t->len);
@@ -319,7 +350,7 @@ static bool slime_table_read(slime_table *t, slime_table_id id, void *out, size_
 
 static void slime_table_clear(slime_table *t) {
     slime_table_require_exclusive(t);
-    while (t->len) slime_table_release_slot(t, --t->len);
+    while (t->len) slime_table_discard(t, --t->len);
 }
 
 static inline bool slime_vec_read(void *data, size_t width, size_t *len,
@@ -1658,9 +1689,6 @@ static slime_res_unit slime_fs_remove(slime_str path) {
  * allocation. As in order_index.slime, aux[cap-row] holds the row's hash
  * and aux[row-1] holds its order position. At half load these never meet. */
 typedef struct { uint32_t bucket, order, aux; } slime_order_slot;
-typedef enum { SL_HASH, SL_DUP, SL_FREE } slime_order_action;
-typedef uint32_t (*slime_walk)(void *, slime_order_action, uint32_t);
-
 /* Empty buffers are valid moved-from values. Clear preserves capacity,
  * while overwrites and scope exits release the backing after live elements. */
 #define SLIME_BUFFER_OWNER(T, CHILD)                                              \
@@ -1677,6 +1705,24 @@ typedef uint32_t (*slime_walk)(void *, slime_order_action, uint32_t);
         T##_release_elements(owner);                                              \
         free(owner->ptr);                                                         \
         *owner = (T){0};                                                          \
+    }                                                                             \
+    static inline T T##_take(T *owner) {                                          \
+        T value = *owner;                                                         \
+        *owner = (T){0};                                                          \
+        return value;                                                             \
+    }                                                                             \
+    static inline void T##_replace(T *owner, T value) {                            \
+        T##_drop((void *[]){ owner });                                            \
+        *owner = value;                                                           \
+    }
+
+/* A tagged value owns only its active payload. The layout visitor checks
+ * the discriminant before following any nested owner. */
+#define SLIME_PAYLOAD_OWNER(T, WALK)                                              \
+    static inline void T##_drop(void **args) {                                    \
+        T *value = args[0];                                                       \
+        WALK(value, SL_FREE, 0);                                                  \
+        *value = (T){0};                                                          \
     }                                                                             \
     static inline T T##_take(T *owner) {                                          \
         T value = *owner;                                                         \
@@ -1902,10 +1948,9 @@ static bool slime_order_get(slime_order *m, void *key, void *out, slime_lookup m
         if (mode == SL_INDEX) slime_trap("map key not found");
         return false;
     }
-    if (out) {
-        memcpy(out, slime_order_value(m, row), m->value_size);
-        if (m->value_action && mode != SL_ERASE && mode != SL_SWAP) m->value_action(out, SL_DUP, 0);
-    }
+    // Lookups borrow the value, while removal transfers it. Only an
+    // explicit collection clone duplicates nested owner storage.
+    if (out) memcpy(out, slime_order_value(m, row), m->value_size);
     if (mode == SL_ERASE || mode == SL_SWAP) slime_order_erase(m, bucket, mode == SL_SWAP);
     return true;
 }

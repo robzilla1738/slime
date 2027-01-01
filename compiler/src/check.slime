@@ -75,7 +75,7 @@ pub struct Lambda {
 }
 
 pub struct CheckResult {
-    pub table_sites: Vec<(usize, usize, String)>,
+    pub table_sites: Vec<(usize, usize, String, bool, u32)>,
     pub table_widths: Vec<(String, u32)>,
     pub exchanges: Vec<usize>,
     pub lambdas: Vec<Lambda>,
@@ -88,6 +88,7 @@ pub struct CheckResult {
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
     pub view_sources: Vec<u32>,
+    pub payload_views: Vec<bool>,
     pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
     pub mod_type_offsets: Vec<u32>,
 }
@@ -191,7 +192,7 @@ fn worker_write(ast: Ast, mut ctx: CheckCtx, root: usize, index: usize, target: 
 
 struct CheckCtx {
     parallel: Vec<ParallelScope>,
-    table_sites: Vec<(usize, usize, String)>,
+    table_sites: Vec<(usize, usize, String, bool, u32)>,
     exchanges: Vec<usize>,
     origins: Vec<u32>,
     forwards: Vec<Forward>,
@@ -3018,7 +3019,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             match table_result {
                 Some(result) => {
                     if storage.len() != ell.to_usize() { ctx.diags.push(diag_new("E0309", "wrong table method arity", est, een)) }
-                    if etext == "stats" { ctx.table_sites.push((ctx.caller_mod, ctx.caller_item, base_ty.clone())) }
+                    if etext == "stats" || etext == "get" {
+                        ctx.table_sites.push((ctx.caller_mod, ctx.caller_item, base_ty.clone(), etext == "get", est))
+                    }
                     if (etext == "pair_mut" || etext == "with_mut") && first.starts_with("Option<") {
                         set_expr_ty(mut ctx, eid, first.as_str())
                         return first
@@ -4169,5 +4172,5 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         li += 1usize
     }
     let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
+    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, payload_views: Vec.new(), module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }
