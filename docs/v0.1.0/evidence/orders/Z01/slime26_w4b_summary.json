@@ -1,0 +1,403 @@
+{
+  "crates": 26,
+  "prod_fns_total": 14366,
+  "prod_fns_clean": 10622,
+  "clean_prod_pct": 73.94,
+  "test_fns_total": 8214,
+  "test_fns_clean": 5613,
+  "comments_emitted": 34918,
+  "comments_total": 34933,
+  "trusted_crates": 2,
+  "obligations_count": 123,
+  "slime_check_ok_crates": 0,
+  "slime_check_ok_names": [],
+  "diag_counts": {
+    "M_AMBIGUOUS_NOT": 508,
+    "M_CAST": 37,
+    "M_CFG_ATTR": 221,
+    "M_CFG_MACRO": 370,
+    "M_CHAR_API": 24,
+    "M_CLONED_COPIED": 1399,
+    "M_DEREF": 4058,
+    "M_DERIVE_CUSTOM": 32,
+    "M_DERIVE_UNSUPPORTED": 590,
+    "M_DYN_TRAIT": 224,
+    "M_EPRINT": 17,
+    "M_EXTERN_FN": 18,
+    "M_FORMAT_DUP_ARG": 27,
+    "M_FORMAT_SPEC": 2207,
+    "M_IMPL_TRAIT": 685,
+    "M_INLINE_ASM": 4,
+    "M_LOSSY_CAST": 3287,
+    "M_MACRO_UNEXPANDED": 769,
+    "M_QUALIFIED_PATH": 21,
+    "M_RAW_PTR": 540,
+    "M_SHARED_PTR": 368,
+    "M_STATIC": 139,
+    "M_STRUCT_UPDATE": 1216,
+    "M_SYNC_WRAPPER": 61,
+    "M_TEST_RESULT": 69,
+    "M_TO_OWNED": 547,
+    "M_UNINIT_LET": 44,
+    "M_UNSAFE": 89,
+    "M_UNSUPPORTED_PAT": 97,
+    "M_VIEW_ENUM": 48
+  },
+  "e02_pareto": {
+    "slime-app": {
+      "rc": 1,
+      "count": 11,
+      "codes": {
+        "E0211": 7,
+        "E0321": 4
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `std.error.Error` in this scope",
+        "E0211: cannot find trait `Sub` in this scope"
+      ]
+    },
+    "slime-check": {
+      "rc": 1,
+      "count": 139,
+      "codes": {
+        "E0202": 114,
+        "E0212": 3,
+        "E0203": 22
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-cli": {
+      "rc": 1,
+      "count": 1023,
+      "codes": {
+        "E0202": 104,
+        "E0212": 11,
+        "E0203": 898,
+        "E0211": 2,
+        "E0210": 8
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-cranelift": {
+      "rc": 1,
+      "count": 96,
+      "codes": {
+        "E0212": 3,
+        "E0202": 77,
+        "E0203": 14,
+        "E0211": 2
+      },
+      "sample": [
+        "E0212: module import cycle: autodiff.reverse.checkpoint_borrow -> autodiff.reverse.checkpoint_mul",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-db": {
+      "rc": 1,
+      "count": 620,
+      "codes": {
+        "E0202": 137,
+        "E0212": 7,
+        "E0203": 476
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-debug": {
+      "rc": 1,
+      "count": 255,
+      "codes": {
+        "E0202": 82,
+        "E0212": 2,
+        "E0203": 171
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-diagnostics": {
+      "rc": 1,
+      "count": 7,
+      "codes": {
+        "E0211": 6,
+        "E0321": 1
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `IntoIterator` in this scope"
+      ]
+    },
+    "slime-fuzz": {
+      "rc": 1,
+      "count": 6,
+      "codes": {
+        "E0321": 5,
+        "E0324": 1
+      },
+      "sample": [
+        "E0321: invalid constant `FEATURE_TABLE`: unknown constant",
+        "E0324: unsupported block item",
+        "E0321: invalid constant `FOLD_SEED`: expected a compile-time integer expression"
+      ]
+    },
+    "slime-gpu": {
+      "rc": 1,
+      "count": 77,
+      "codes": {
+        "E0202": 77
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-hir": {
+      "rc": 1,
+      "count": 1,
+      "codes": {
+        "E0212": 1
+      },
+      "sample": [
+        "E0212: module import cycle: hir.expr -> hir.items -> hir.expr"
+      ]
+    },
+    "slime-interop": {
+      "rc": 1,
+      "count": 7,
+      "codes": {
+        "E0212": 2,
+        "E0203": 3,
+        "E0202": 2
+      },
+      "sample": [
+        "E0212: module import cycle: autodiff.reverse.checkpoint_borrow -> autodiff.reverse.checkpoint_mul",
+        "E0203: item `no_alloc.allocation_paths` is not exported by `slime_mir`",
+        "E0203: item `no_alloc.check_real_time_roots` is not exported by `slime_mir`"
+      ]
+    },
+    "slime-io": {
+      "rc": 1,
+      "count": 17,
+      "codes": {
+        "E0210": 1,
+        "E0211": 9,
+        "E0321": 3,
+        "E0324": 4
+      },
+      "sample": [
+        "E0210: duplicate top-level definition `unix_dev_inode`",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `std.error.Error` in this scope"
+      ]
+    },
+    "slime-llvm": {
+      "rc": 1,
+      "count": 15,
+      "codes": {
+        "E0212": 2,
+        "E0203": 13
+      },
+      "sample": [
+        "E0212: module import cycle: autodiff.reverse.checkpoint_borrow -> autodiff.reverse.checkpoint_mul",
+        "E0203: cannot find module `ops` in `slime_llvm`",
+        "E0203: cannot find module `facts` in `slime_llvm`"
+      ]
+    },
+    "slime-lower": {
+      "rc": 1,
+      "count": 537,
+      "codes": {
+        "E0202": 119,
+        "E0212": 5,
+        "E0203": 413
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-lsp": {
+      "rc": 1,
+      "count": 628,
+      "codes": {
+        "E0203": 470,
+        "E0212": 7,
+        "E0202": 151
+      },
+      "sample": [
+        "E0203: cannot find module `closures` in `slime_check`",
+        "E0203: cannot find module `calls` in `slime_check`",
+        "E0203: cannot find module `cleanup` in `slime_check`"
+      ]
+    },
+    "slime-math": {
+      "rc": 1,
+      "count": 40,
+      "codes": {
+        "E0211": 8,
+        "E0321": 32
+      },
+      "sample": [
+        "E0211: cannot find trait `PartialOrd` in this scope",
+        "E0211: cannot find trait `Ord` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope"
+      ]
+    },
+    "slime-mir": {
+      "rc": 1,
+      "count": 1,
+      "codes": {
+        "E0212": 1
+      },
+      "sample": [
+        "E0212: module import cycle: autodiff.reverse.checkpoint_borrow -> autodiff.reverse.checkpoint_mul"
+      ]
+    },
+    "slime-net": {
+      "rc": 1,
+      "count": 43,
+      "codes": {
+        "E0211": 42,
+        "E0321": 1
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `std.error.Error` in this scope",
+        "E0211: cannot find trait `Default` in this scope"
+      ]
+    },
+    "slime-pkg": {
+      "rc": 1,
+      "count": 540,
+      "codes": {
+        "E0202": 121,
+        "E0212": 6,
+        "E0203": 413
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-replay": {
+      "rc": 1,
+      "count": 213,
+      "codes": {
+        "E0202": 82,
+        "E0212": 2,
+        "E0203": 129
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-stdlib": {
+      "rc": 1,
+      "count": 20,
+      "codes": {
+        "E0211": 11,
+        "E0321": 5,
+        "E0324": 2,
+        "E0320": 2
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `IntoIterator` in this scope"
+      ]
+    },
+    "slime-store": {
+      "rc": 1,
+      "count": 48,
+      "codes": {
+        "E0321": 2,
+        "E0211": 45,
+        "E0324": 1
+      },
+      "sample": [
+        "E0321: invalid constant `TABLES`: expected a compile-time constant expression",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `std.error.Error` in this scope"
+      ]
+    },
+    "slime-syntax": {
+      "rc": 1,
+      "count": 16,
+      "codes": {
+        "E0211": 11,
+        "E0321": 3,
+        "E0324": 2
+      },
+      "sample": [
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `IntoIterator` in this scope"
+      ]
+    },
+    "slime-tasks": {
+      "rc": 1,
+      "count": 44,
+      "codes": {
+        "E0210": 1,
+        "E0211": 26,
+        "E0321": 7,
+        "E0324": 8,
+        "E0320": 2
+      },
+      "sample": [
+        "E0210: duplicate top-level definition `unix_dev_inode`",
+        "E0211: cannot find trait `fmt.Display` in this scope",
+        "E0211: cannot find trait `std.error.Error` in this scope"
+      ]
+    },
+    "slime-vm": {
+      "rc": 1,
+      "count": 93,
+      "codes": {
+        "E0202": 77,
+        "E0212": 2,
+        "E0203": 14
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    },
+    "slime-wasm": {
+      "rc": 1,
+      "count": 658,
+      "codes": {
+        "E0202": 86,
+        "E0212": 5,
+        "E0203": 567
+      },
+      "sample": [
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`",
+        "E0202: package `slime_gpu` imports unknown dependency or module `naga`"
+      ]
+    }
+  }
+}

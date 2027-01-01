@@ -352,6 +352,7 @@ fn translate_source_with_context(
         false,
         &[],
         &[],
+        None,
         false,
         &BTreeSet::new(),
         &BTreeSet::new(),
@@ -375,6 +376,7 @@ fn emit_parsed_file(
     extra_root_mod_pub: bool,
     extra_sibling_mods: &[(bool, String)],
     extra_header_uses: &[String],
+    super_glob_lines: Option<&[String]>,
     is_root_file: bool,
     known_modules: &BTreeSet<String>,
     dep_names: &BTreeSet<String>,
@@ -392,12 +394,21 @@ fn emit_parsed_file(
     emitter.extra_root_mod_pub = extra_root_mod_pub;
     emitter.extra_sibling_mods = extra_sibling_mods.to_vec();
     emitter.extra_header_uses = extra_header_uses.to_vec();
+    emitter.super_glob_lines = super_glob_lines.map(<[String]>::to_vec);
     emitter.is_root_file = is_root_file;
     emitter.known_modules = known_modules.clone();
     emitter.dep_names = dep_names.clone();
     emitter.file_local_names = collect_file_local_names(&file.items);
-    emitter.implicit_dep_mods =
+    let mut implicit_deps =
         collect_implicit_dep_mods(file, dep_names, &emitter.file_local_names);
+    if let Some(lines) = super_glob_lines {
+        let imported_roots: BTreeSet<&str> = lines
+            .iter()
+            .filter_map(|l| l.split(['.', ' ']).next())
+            .collect();
+        implicit_deps.retain(|d| !imported_roots.contains(d.as_str()));
+    }
+    emitter.implicit_dep_mods = implicit_deps;
     if !extra_root_reexports.is_empty()
         || !extra_root_priv_reexports.is_empty()
         || !extra_root_mods.is_empty()
@@ -708,6 +719,8 @@ fn translate_crate_with_active(
             .get(rel)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let super_glob_lines =
+            compute_super_glob_lines(rel, pf, &expanded_files, &submod_by_rel, &known_modules);
         let Ok(module) = emit_parsed_file(
             src,
             rel,
@@ -723,6 +736,7 @@ fn translate_crate_with_active(
             extra_root_mod_pub,
             extra_sibling_mods,
             extra_header_uses,
+            super_glob_lines.as_deref(),
             is_root_file,
             &known_modules,
             &dep_names,
@@ -1849,6 +1863,103 @@ fn item_is_public(item: &syn::Item) -> bool {
         syn::Item::Mod(m) => matches!(m.vis, syn::Visibility::Public(_)),
         _ => false,
     }
+}
+
+fn compute_super_glob_lines(
+    rel: &str,
+    child_file: &syn::File,
+    files: &[(String, String, Option<syn::File>, usize)],
+    submod_by_rel: &BTreeMap<String, (&str, &CyclePlan)>,
+    known_modules: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    if rel == "src/lib.rs" || rel == "src/main.rs" || rel.ends_with("/mod.rs") {
+        return None;
+    }
+    if !has_root_glob_use(&child_file.items, &[], true) {
+        return None;
+    }
+    let (parent_dir, file_name) = rel.rsplit_once('/')?;
+    if parent_dir == "src" {
+        return None;
+    }
+    let child_mod = crate::keywords::escape_path_seg(file_name.strip_suffix(".rs")?);
+    let parent_rel = format!("{parent_dir}/mod.rs");
+    let (_, _, Some(parent_file), _) = files.iter().find(|(r, _, _, _)| r == &parent_rel)? else {
+        return None;
+    };
+    let parent_plan = submod_by_rel.get(&parent_rel).copied();
+    let parent_prefix_owned = parent_plan
+        .map(|(p, _)| p.to_owned())
+        .unwrap_or_else(|| module_dot_path_for_rel(&parent_rel));
+    let parent_prefix = parent_prefix_owned.as_str();
+    let mut child_tokens = BTreeSet::new();
+    for item in &child_file.items {
+        child_tokens.extend(collect_item_ident_tokens(item));
+    }
+    let has_local_dep = parent_file.items.iter().enumerate().any(|(idx, it)| {
+        !parent_plan.is_some_and(|(_, p)| p.skip_lib_items.contains(&idx))
+            && item_decl_raw_name(it).is_some_and(|n| child_tokens.contains(&n))
+    });
+    if has_local_dep {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if parent_plan.is_some_and(|(_, p)| p.extracted_module.is_some() && p.extra_root_mod_pub) {
+        let line = format!("crate.{parent_prefix}._crate_root.*");
+        if seen.insert(line.clone()) {
+            out.push(line);
+        }
+    }
+    for item in &parent_file.items {
+        let syn::Item::Use(iu) = item else {
+            continue;
+        };
+        let mut raw_lines = Vec::new();
+        crate::emit_item::flatten_use_tree_with_mods(
+            &iu.tree,
+            Vec::new(),
+            &mut raw_lines,
+            false,
+            known_modules,
+        );
+        for line in raw_lines {
+            if line.ends_with(" as _")
+                || line == "_"
+                || crate::emit_item::is_omitted_rust_std_import(&line)
+            {
+                continue;
+            }
+            if line == format!("{child_mod}.*") || line.starts_with(&format!("{child_mod}.")) {
+                continue;
+            }
+            let mapped = if let Some(sib) = line.strip_suffix(".*") {
+                let sib_rs = format!("{parent_dir}/{sib}.rs");
+                let sib_mod = format!("{parent_dir}/{sib}/mod.rs");
+                if let Some((_, _, Some(sib_file), _)) =
+                    files.iter().find(|(r, _, _, _)| r == &sib_rs || r == &sib_mod)
+                {
+                    let uses_sib = sib_file.items.iter().any(|it| {
+                        item_decl_raw_name(it).is_some_and(|n| child_tokens.contains(&n))
+                    });
+                    if !uses_sib {
+                        continue;
+                    }
+                    format!("crate.{parent_prefix}.{sib}.*")
+                } else {
+                    line
+                }
+            } else if let Some(rest) = line.strip_prefix("super.") {
+                format!("super.super.{rest}")
+            } else {
+                line
+            };
+            if seen.insert(mapped.clone()) {
+                out.push(mapped);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn has_root_glob_use(items: &[syn::Item], prefix_segs: &[String], include_super: bool) -> bool {
