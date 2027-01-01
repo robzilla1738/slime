@@ -79,6 +79,14 @@ test "blood w4c constructs" {
     assert!(m.slime_source.contains("while true"), "{}", m.slime_source);
     assert!(m.slime_source.contains("|y|"), "{}", m.slime_source);
     assert!(m.slime_source.contains("z if z > 10 =>"), "{}", m.slime_source);
+    let m_ns = port_source(
+        SourceLang::Blood,
+        "pub fn f(x: Opt<i32>) -> i32 { if let Opt::Some(w) = x { w } else { 0 } }",
+        "ns.blood",
+        false,
+    )
+    .expect("port blood :: pattern");
+    assert!(m_ns.slime_source.contains("Opt.Some(w)"), "{}", m_ns.slime_source);
     if let Some(slime) = find_slime_bin() {
         run_slime_test(&slime, "blood_w4c", &m.slime_source);
     }
@@ -222,6 +230,25 @@ func TestGoW4C(t *testing.T) {
         String::from_utf8_lossy(&go_out.stderr)
     );
     let _ = fs::remove_dir_all(&tmp);
+
+    // Negative control: returning a non-zero partial value `return v, err` must NOT collapse to `?`.
+    let partial_go = r#"
+package partial
+
+func readPartial(x int64) (int64, error) {
+    v, err := parsePos(x)
+    if err != nil {
+        return v, err
+    }
+    return v, nil
+}
+"#;
+    let mp = port_source(SourceLang::Go, partial_go, "partial.go", false).expect("port partial go");
+    assert!(
+        !mp.slime_source.contains("parsePos(x)?"),
+        "non-zero partial return `return v, err` must NOT collapse to `?`:\n{}",
+        mp.slime_source
+    );
 }
 
 #[test]
@@ -247,16 +274,29 @@ export function pushDemo(): number {
     return xs.length;
 }
 
+export function maxOnceDemo(): number {
+    const xs: number[] = [];
+    xs.push(1);
+    xs.push(5);
+    const popped = Math.max(xs.pop() ?? 0, xs.length);
+    const nanCheck = Math.max(0.0 / 0.0, 1.0);
+    if (!(nanCheck === nanCheck)) {
+        return popped + xs.length;
+    }
+    return -1;
+}
+
 test("ts w4c", () => {
     assert.strictEqual(scoreKind(1, 3, 8), 8);
     assert.strictEqual(scoreKind(2, 3, 8), 3);
     assert.strictEqual(pushDemo(), 2);
+    assert.strictEqual(maxOnceDemo(), 6);
 });
 "#;
     let m = port_source(SourceLang::TypeScript, ts_src, "w4c.test.ts", true).expect("port ts");
     assert!(m.slime_source.contains("let mut xs"), "push receiver must be mut:\n{}", m.slime_source);
     assert!(m.slime_source.contains("match kind"), "{}", m.slime_source);
-    assert_eq!(m.clean_prod_fn_count(), 2, "diags: {:?}", m.diagnostics);
+    assert_eq!(m.clean_prod_fn_count(), 3, "diags: {:?}", m.diagnostics);
 
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("z02_w4c_ts_ref");
     let _ = fs::remove_dir_all(&tmp);

@@ -24,6 +24,8 @@ struct TsCtx {
     for_steps: Vec<Option<String>>,
     /// True inside a test file.
     in_test_file: bool,
+    /// Monotonic counter for single-evaluation `Math.max`/`Math.min` temporaries.
+    math_tmp_id: usize,
 }
 
 /// Emits a parsed `TsFile` into a `PortModule`.
@@ -44,6 +46,7 @@ pub fn emit_file(
         cur_ret_ty: "()".to_owned(),
         for_steps: Vec::new(),
         in_test_file: is_test_file,
+        math_tmp_id: 0,
     };
 
     for item in &file.items {
@@ -730,6 +733,7 @@ impl TsCtx {
                     cur_ret_ty: "()".to_owned(),
                     for_steps: Vec::new(),
                     in_test_file: self.in_test_file,
+                    math_tmp_id: self.math_tmp_id,
                 };
                 for s in body {
                     sub.emit_stmt(s);
@@ -755,7 +759,14 @@ impl TsCtx {
                 }
                 "-" => format!("-{}", self.render_expr(inner, expected_ty)),
                 "+" => self.render_expr(inner, expected_ty),
-                "!" => format!("!{}", self.render_expr(inner, Some("bool"))),
+                "!" => {
+                    let s = self.render_expr(inner, Some("bool"));
+                    if matches!(inner.as_ref(), Expr::Binary(..) | Expr::Ternary(..)) {
+                        format!("!({s})")
+                    } else {
+                        format!("!{s}")
+                    }
+                }
                 "~" => format!("~({})", self.render_expr(inner, expected_ty)),
                 _ => self.render_expr(inner, expected_ty),
             },
@@ -860,10 +871,18 @@ impl TsCtx {
                 } else if args.len() == 2 {
                     let a = self.render_expr(&args[0], Some("f64"));
                     let b = self.render_expr(&args[1], Some("f64"));
-                    match field.as_str() {
-                        "max" => return format!("if {a} > {b} {{ {a} }} else {{ {b} }}"),
-                        "min" => return format!("if {a} < {b} {{ {a} }} else {{ {b} }}"),
-                        _ => {}
+                    let cmp = match field.as_str() {
+                        "max" => Some(">"),
+                        "min" => Some("<"),
+                        _ => None,
+                    };
+                    if let Some(op) = cmp {
+                        let ta = format!("_m{}", self.math_tmp_id);
+                        let tb = format!("_m{}", self.math_tmp_id + 1);
+                        self.math_tmp_id += 2;
+                        return format!(
+                            "{{ let {ta} = {a}; let {tb} = {b}; if !({ta} == {ta}) {{ {ta} }} else if !({tb} == {tb}) {{ {tb} }} else if {ta} {op} {tb} {{ {ta} }} else {{ {tb} }} }}"
+                        );
                     }
                 }
             }

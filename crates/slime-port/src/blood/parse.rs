@@ -974,7 +974,7 @@ impl<'a> Parser<'a> {
             TokKind::Ident(s) => {
                 let mut segs = vec![s.clone()];
                 self.pos += 1;
-                while self.eat_sym(".") {
+                while self.eat_sym(".") || self.eat_sym("::") {
                     segs.push(self.expect_ident()?);
                 }
                 if self.eat_sym("(") {

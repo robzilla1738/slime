@@ -1168,7 +1168,20 @@ fn match_go_err_propagate<'a>(s0: &'a Stmt, s1: &'a Stmt) -> Option<(Option<&'a 
         ret_exprs.last(),
         Some(Expr::Ident(n, _)) if n == err_name
     );
-    returns_err.then_some((bind, &rhs[0], line))
+    let prefix_all_zero = ret_exprs
+        .split_last()
+        .is_some_and(|(_, prefix)| prefix.iter().all(is_go_zero_expr));
+    (returns_err && prefix_all_zero).then_some((bind, &rhs[0], line))
+}
+
+fn is_go_zero_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Int(s, _) => matches!(s.as_str(), "0" | "0x0" | "0X0" | "0o0" | "0b0"),
+        Expr::Float(s, _) => matches!(s.as_str(), "0" | "0.0" | "0."),
+        Expr::Str(s, _) => s.is_empty(),
+        Expr::Ident(s, _) => matches!(s.as_str(), "nil" | "false"),
+        _ => false,
+    }
 }
 
 fn go_default_value(ty: &str) -> String {
