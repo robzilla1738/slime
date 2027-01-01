@@ -33,6 +33,7 @@ mod av1_transform
 mod av1_inter_tables
 mod av1_restore
 mod av1_warp
+mod av1_blend
 mod av1_motion
 pub mod av1
 pub mod avif
@@ -647,4 +648,25 @@ test "AV1 projects a later source onto both signed compound references" {
     let stack = current.stack(6usize, 4usize, target)
     assert stack.list[0usize].dx == 192i32 && stack.list[0usize].dy == -18i32
     assert stack.list[0usize].sx == -64i32 && stack.list[0usize].sy == 6i32
+}
+
+test "AV1 16x8 wedge signs and subsampled chroma rounding match dav1d" {
+    // Weighted pixel sums from dav1d 1.5.5 WEDGE_MASK for sign zero.
+    let luma = [174226i32,227184i32,270192i32,194414i32,408160i32,248224i32,384416i32,146432i32,
+                78414i32,294876i32,432572i32,312274i32,99695i32,363242i32,386145i32,405786i32]
+    let uv = [10867i32,13676i32,16268i32,13373i32,26812i32,14916i32,23876i32,9792i32,
+              4766i32,18626i32,26866i32,20786i32,5764i32,22627i32,25460i32,25195i32]
+    for i in 0usize..16usize {
+        let mask = av1_blend.Wedge.new(16usize, 8usize, i, false)
+        let mut sum = 0i32
+        let mut chroma = 0i32
+        for j in 0usize..128usize {
+            sum += (j.to_i32() + 1i32) * mask.weight(j % 16usize, j / 16usize, 1usize)
+        }
+        for j in 0usize..32usize {
+            chroma += (j.to_i32() + 1i32) * mask.weight(j % 8usize, j / 8usize, 2usize)
+        }
+        assert sum == luma[i]
+        assert chroma == uv[i]
+    }
 }

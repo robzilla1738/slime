@@ -1,12 +1,14 @@
-//! AV1 low-delay streams and reduced still pictures with 8-bit intra reconstruction.
+//! AV1 still pictures, low-delay streams and random-access video with 8-bit reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
 use super.av1_restore.{Restoration, Unit, initial_unit}
 use super.mp4.{av1_track}
 use super.ivf.{Ivf}
+use super.av1_blend.{Wedge, intra_weight}
 use super.av1_warp.{Warp}
 use super.av1_motion.{Candidates, Field, Motion, Sample, blank}
-use super.av1_inter_tables.{SKIP_MODE, COMP_REF_TYPE, COMP_REF, COMP_BWD_REF, UNI_COMP_REF, COMPOUND_MODE,
+use super.av1_inter_tables.{INTER_INTRA, INTER_INTRA_MODE, WEDGE_INDEX, WEDGE_INTER_INTRA, BLEND_CDF,
+                             SKIP_MODE, COMP_REF_TYPE, COMP_REF, COMP_BWD_REF, UNI_COMP_REF, COMPOUND_MODE,
                              USE_OBMC, MOTION_MODE, COMPOUND_CDF, VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
                              REF_MV, DRL_MODE, INTERP_FILTER, MV_CLASS0_FR, MV_FR, MV_CLASS0_HP, MV_HP}
 use super.av1_tables.{
@@ -894,6 +896,7 @@ impl Entropy {
             r.video_base = r.cdf.len()
             r.initialize(VIDEO_CDF)
             r.initialize(COMPOUND_CDF)
+            r.initialize(BLEND_CDF)
         }
         r.initialize([11570u32, 32768u32, 0u32, 16855u32, 32768u32, 0u32,
                       9413u32, 22581u32, 32768u32, 0u32])
@@ -2273,12 +2276,21 @@ impl Entropy {
         if self.invalid || abs_i(mv.sx) >= 16384i32 || abs_i(mv.sy) >= 16384i32 || abs_i(mv.dx) >= 16384i32 || abs_i(mv.dy) >= 16384i32 {
             return Err(media_err(.InvalidData, self.pos / 8usize, 2031u32))
         }
-        if mv.second == 0u8 && (seq.tools & 8usize) != 0usize && large && max(bw, bh) <= 8usize {
-            return Err(media_err(.UnsupportedFeature, self.pos / 8usize, 2032u32))
+        let size = block_id(bw, bh)
+        if mv.second == 0u8 && (seq.tools & 8usize) != 0usize && size >= 3usize && size <= 9usize {
+            let ctx = size / 3usize - 1usize
+            if self.video_flag(data, INTER_INTRA, ctx) {
+                let table = self.video_base + INTER_INTRA_MODE + 5usize * ctx
+                mv.blend = self.symbol(data, table, 4usize).to_u8() + 1u8
+                if self.video_flag(data, WEDGE_INTER_INTRA, size) {
+                    let offset = self.video_base + WEDGE_INDEX + 17usize * size
+                    mv.wedge = self.symbol(data, offset, 16usize).to_u8() + 1u8
+                }
+            }
         }
         let mut model = Warp.none()
         let mut warped = false
-        if mv.second == 0u8 && header.switchable && large && field.overlap(x, y, bw, bh) {
+        if mv.second == 0u8 && mv.blend == 0u8 && header.switchable && large && field.overlap(x, y, bw, bh) {
             let id = block_id(bw, bh)
             let table = self.video_base + MOTION_MODE + id * 4usize
             let samples = field.warp_samples(x, y, bw, bh, mv)
@@ -2367,6 +2379,36 @@ impl Plane {
 }
 
 impl Plane {
+    fn blend_intra(mut self, src: Av1Still, mv: Motion, x: usize, y: usize, p: usize) {
+        let sub = if p == 0usize { 1usize } else { src.sub }
+        let w = mv.w.to_usize() * 4usize / sub
+        let h = mv.h.to_usize() * 4usize / sub
+        let x0 = x * 4usize / sub
+        let y0 = y * 4usize / sub
+        let t = Transform { x: x / sub, y: y / sub, w: w, h: h, bw: w, bh: h, plane: p }
+        let kind = mv.blend.to_usize() - 1usize
+        let mode = Mode { id: if kind == 3usize { 9usize } else { kind },
+                          angle: if kind == 3usize { 0i32 } else { kind.to_i32() * 90i32 },
+                          filter: 0usize, smooth: false, alpha: 0i32 }
+        let mut block = [0i32; 4096]
+        self.predict_block(t, mode, false, mut block)
+        self.compensate(src, mv, x0, y0, w, h, p)
+        let wedge = if mv.wedge == 0u8 { None }
+                    else { Some(Wedge.new(w * sub, h * sub, mv.wedge.to_usize() - 1usize, false)) }
+        let stride = self.width * 4usize
+        for j in 0usize..min(h, self.height * 4usize - y0) {
+            for i in 0usize..min(w, stride - x0) {
+                let weight = match wedge {
+                    Some(mask) => mask.weight(i, j, sub),
+                    None => intra_weight(kind, i, j, w, h),
+                }
+                let pos = (y0 + j) * stride + x0 + i
+                let mix = weight * block[j * w + i] + (64i32 - weight) * self.pixels[pos].to_i32()
+                self.pixels[pos] = ((mix + 32i32) >> 6u32).to_u8()
+            }
+        }
+    }
+
     fn warped(mut self, src: Av1Still, mv: Motion, model: Warp, x: usize, y: usize, p: usize) {
         let scale = if p == 0usize { 1usize } else { src.sub }
         let width = (src.width + scale - 1usize) / scale
@@ -2594,6 +2636,14 @@ struct Tile {
 impl Tile {
     fn video_prediction(mut self, frames: [Av1Still], mv: Motion, model: Warp, x: usize, y: usize, chroma: bool) {
         let index = self.header.indices[mv.reference.to_usize() - 1usize]
+        if mv.blend > 0u8 {
+            self.y.blend_intra(frames[index], mv, x, y, 0usize)
+            if chroma {
+                self.u.blend_intra(frames[index], mv, x, y, 1usize)
+                self.v.blend_intra(frames[index], mv, x, y, 2usize)
+            }
+            return
+        }
         if model.valid {
             self.y.warped(frames[index], mv, model, x, y, 0usize)
             if chroma {

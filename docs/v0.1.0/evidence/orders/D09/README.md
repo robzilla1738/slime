@@ -1288,3 +1288,19 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 69 displayed pictures from five preset 10 clips matched libdav1d through IVF and raw OBU. Four previous low-delay streams matched. The earlier video test expected rejection of a valid three-picture inter sequence. Its original encoding now matches all 55,296 libdav1d bytes, with added truncated and missing-reference negatives preserving the prior file. Prior malformed tile controls remain. The locked check and 20 VM tests passed, including a signed vector calculation independent of libdav1d. Native build 22.50 s, 3,629,464 bytes (16,512 smaller), final test-only rebuild 3.84 s reusing all eight LLVM units. New proof 9.18 s, prior controls 2.44 s, VM 3.44 s. Masked and weighted prediction, advanced motion tools, high bit depth and D09 qualification remain open.
+
+## AV1 mixed spatial and temporal prediction
+
+Proof b39524e4, implementation 7b094196. On macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3 and FFmpeg 9.1, the preset 10 control passed and the preset 8 scroll failed at code 2032. The inter-intra path decodes the blend syntax, builds spatial predictions from reconstructed edges and weights those pixels against fractional inter predictors. Wedge weights are derived directly from [AV1 §7.11.3.11–14](https://aomediacodec.github.io/av1-spec/) master profiles.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_blend.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_temporal.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 68 pictures from four encodes matched libdav1d. Each truncated input failed without changing output. The scrolling chart exercised all four smooth blend modes. The VM compares all 16 sign-zero 16×8 wedge masks with dav1d 1.5.5 for luma and 4:2:0 chroma using the sum of each mask value times its one-based row-major position. This checks wedge weights independently of the smooth-blend streams. Four earlier temporal clips, locked resolution and 21 VM tests passed. Build 20.48 s, driver 3,646,472 bytes (+17,008), last incremental build 3.92 s, new proof 4.26 s, earlier clips 0.75 s, VM 3.74 s. Wedge-coded video comparison, other two-reference blend types, overlapped motion, high bit depth and D09 qualification remain open.
