@@ -468,8 +468,9 @@ impl Checker<'_> {
                         )),
                 );
             } else if self.in_entry_point && !is_cap_runtime_active(cap) {
-                let provided_by_with = self.hir.capabilities.contains_key(cap)
-                    && self.span_is_provided_by_with(cap, span);
+                let provided_by_with = self.hir.capabilities.values().any(|decl| {
+                    super::t10::package_leaf_name(&decl.name) == cap && decl.span.file == span.file
+                }) && self.span_is_provided_by_with(cap, span);
                 if !provided_by_with {
                     self.emit_unavailable_cap_provider(cap, span, None);
                 }
