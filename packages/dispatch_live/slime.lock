@@ -16,8 +16,8 @@ origin = "path"
 [[package]]
 name = "dispatch_live"
 version = "0.1.0"
-source = "sha256:f5fccc258d0094eccd5c2f03f44aabbb18175eea75350b8508a37062664b1035"
-sha256 = "f5fccc258d0094eccd5c2f03f44aabbb18175eea75350b8508a37062664b1035"
+source = "sha256:da55bf6c0515d8c0bbfcbc52126579473e64180261e06cebd045552d0f8c260b"
+sha256 = "da55bf6c0515d8c0bbfcbc52126579473e64180261e06cebd045552d0f8c260b"
 dependencies = ["crypto"]
 origin = "path"
 slime = ">=0.0.10"
