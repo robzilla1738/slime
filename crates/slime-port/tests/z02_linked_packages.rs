@@ -1337,3 +1337,39 @@ test "IEEE and complete token" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_typed_loops_open_slice_defaults_and_seeded_rows() {
+    let dir = source_tree("partial", &[
+        ("package.blood", "Package { name: \"partial\", caps: [] }\n"),
+        ("partial.blood", r#"namespace partial
+pub fn total(data: [u8], start: u64 = 1u64, extra: u64 = 5u64) -> u64 {
+    let n = extra
+    for i: u64 in start..data.len() { n += data[i].to_u64() }
+    n
+}
+test "defaulted" (seed: u64) {
+    let data: [u8; 4] = [1, 4, 7, 9]
+    assert total(data[..3]) == 16
+    assert total(data[1..], 2, seed) == 9 + seed
+    assert total(data[..], 2) == 21
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline", "--seeds", "0:8"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let path = dir.join("partial.blood");
+    let source = fs::read_to_string(&path).expect("input");
+    fs::write(path, source.replace("9 + seed", "9 + seed % 7")).expect("case seven");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
