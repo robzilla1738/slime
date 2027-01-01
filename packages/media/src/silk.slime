@@ -918,3 +918,60 @@ impl SilkDecoder {
         Ok(())
     }
 }
+
+// 16 kHz SILK to the 48 kHz Hybrid timeline. Each channel has its own
+// delay, two all-pass branches and a three-phase interpolation filter.
+pub struct Wideband {
+    delay: [f64; 14],
+    state: [f64; 12],
+    taps: [f64; 16],
+    cursor: usize,
+}
+
+impl Wideband {
+    pub fn new() -> Wideband {
+        Wideband { delay: [0.0f64; 14], state: [0.0f64; 12], taps: [0.0f64; 16], cursor: 0usize }
+    }
+
+    pub fn mix(mut self, input: [f32], channels: usize, mut output: Vec<f32>, start: usize) {
+        let poles = [1746i32,14986i32,39083i32,6854i32,25769i32,55542i32]
+        let coefficients = [189i32,-600i32,617i32,30567i32,2996i32,-1375i32,425i32,-46i32,
+                            -103i32,896i32,-3487i32,11950i32,26341i32,-3350i32,529i32,-4i32,
+                            -48i32,758i32,-3956i32,23973i32,15143i32,-3957i32,967i32,-107i32]
+        for i in 0usize..(input.len() / channels) {
+            for c in 0usize..channels {
+                let index = c * 7usize + self.cursor
+                let sample = self.delay[index]
+                self.delay[index] = input[channels * i + c].to_f64()
+                let base = c * 8usize
+                let mut pair = [0.0f64; 2]
+                for phase in 0usize..2usize {
+                    let branch = phase * 3usize
+                    let mut x = sample
+                    for k in branch..(branch + 3usize) {
+                        let j = c * 6usize + k
+                        let diff = (x - self.state[j]) * poles[k].to_f64() / 65536.0f64
+                        let y = self.state[j] + diff
+                        self.state[j] = x + diff
+                        x = y
+                    }
+                    pair[phase] = saturate(x)
+                }
+                for phase in 0usize..3usize {
+                    let mut value = 0.0f64
+                    for k in 0usize..8usize {
+                        let off = k + phase / 2usize
+                        let tap = if off < 8usize { self.taps[base + off] } else { pair[0usize] }
+                        value += tap * coefficients[phase * 8usize + k].to_f64()
+                    }
+                    let dst = start + (i * 3usize + phase) * channels + c
+                    output[dst] += saturate(value / 32768.0f64).to_f32()
+                }
+                for j in 0usize..6usize { self.taps[base + j] = self.taps[base + 2usize + j] }
+                self.taps[base + 6usize] = pair[0usize]
+                self.taps[base + 7usize] = pair[1usize]
+            }
+            self.cursor = (self.cursor + 1usize) % 7usize
+        }
+    }
+}

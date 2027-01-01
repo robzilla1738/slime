@@ -2,7 +2,7 @@
 //! RFC 6716 Opus header, `OpusTags`, and TOC packet framing parser.
 //! Native-rate SILK synthesis and granule trimming.
 
-use super.silk.{SilkDecoder}
+use super.silk.{SilkDecoder, Wideband}
 use super.celt.{CeltDecoder}
 use super.opus_range.{Range}
 
@@ -230,13 +230,14 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
 struct Decoder {
     silk: SilkDecoder,
     celt: CeltDecoder,
+    up: Wideband,
     khz: usize,
     samples: Vec<f32>,
 }
 
 impl Decoder {
     fn new() -> Decoder {
-        Decoder { silk: SilkDecoder.new(), celt: CeltDecoder.new(), khz: 0usize, samples: Vec.new() }
+        Decoder { silk: SilkDecoder.new(), celt: CeltDecoder.new(), up: Wideband.new(), khz: 0usize, samples: Vec.new() }
     }
 
     fn decode(mut self, data: [u8], info: OpusPacketInfo, rate: usize, channels: usize) -> Result<(), MediaError> {
@@ -247,7 +248,20 @@ impl Decoder {
         if info.config < 12u8 {
             return self.silk.decode(mut r, rate, info.frame_duration_us.to_usize() / 1000usize, info.stereo, channels, mut self.samples)
         }
-        if info.config < 16u8 { return Err(media_err(.UnsupportedCodec, 0usize, 1040u32)) }
+        if info.config < 16u8 {
+            let mut low: Vec<f32> = Vec.new()
+            let ms = info.frame_duration_us.to_usize() / 1000usize
+            self.silk.decode(mut r, 16usize, ms, info.stereo, channels, mut low)?
+            if r.tell() + 37i32 <= r.budget() && r.flag(12i32) {
+                return Err(media_err(.UnsupportedFeature, 0usize, 1048u32))
+            }
+            let start = self.samples.len()
+            let end = if info.config < 14u8 { 19usize } else { 21usize }
+            let lm = if ms == 10usize { 2i32 } else { 3i32 }
+            self.celt.decode(mut r, lm, info.stereo, 17usize, end, channels, mut self.samples)?
+            self.up.mix(low.as_slice(), channels, mut self.samples, start)
+            return Ok(())
+        }
         let end = if info.config < 20u8 { 13usize } else if info.config < 24u8 { 17usize }
                   else if info.config < 28u8 { 19usize } else { 21usize }
         self.celt.decode(mut r, (info.config & 3u8).to_i32(), info.stereo, 0usize, end, channels, mut self.samples)
