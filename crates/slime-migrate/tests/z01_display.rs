@@ -85,3 +85,25 @@ fn inspecting_the_formatter_inside_a_write_keeps_the_diagnostic() {
             .any(|code| code == "M_DISPLAY"));
     }
 }
+
+#[path = "fixtures/display_match.rs"]
+mod match_reference;
+
+#[test]
+fn match_arms_write_owned_text() {
+    run_translation("display_match", include_str!("fixtures/display_match.rs"), 1);
+}
+
+#[test]
+fn inspecting_formatter_in_a_branch_keeps_the_whole_adapter_unresolved() {
+    for body in [
+        r#"match f.alternate() { true => f.write_str("a"), false => f.write_str("b") }"#,
+        r#"match self { _ if f.alternate() => f.write_str("a"), _ => f.write_str("b") }"#,
+        r#"match self { A::First => write!(f, "a"), _ => f.pad("b") }"#,
+    ] {
+        let source = format!("enum A {{ First, Second }} impl core::fmt::Display for A {{ fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ {body} }} }}");
+        let output = translate_source(&source, "lib.rs", &MigrateOptions::default()).expect("parse");
+        assert!(output.functions[0].diag_codes.iter().any(|code| code == "M_DISPLAY"));
+        assert!(!output.slime_source.contains("fn to_string("));
+    }
+}
