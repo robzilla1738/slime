@@ -271,6 +271,14 @@ fn is_overflow_wrap(attrs: &[Attr]) -> bool {
         .any(|a| a.name == "overflow" && a.args.iter().any(|arg| arg == "wrap"))
 }
 
+fn type_args(args: &[String]) -> String {
+    if args.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", args.join(", "))
+    }
+}
+
 fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
     match ty {
         TypeExpr::Number(n) => n.clone(),
@@ -481,10 +489,10 @@ impl BloodCtx<'_> {
             }
             Item::Fn(f) => {
                 self.em.flush_comments_before(f.line);
-                if let Some(projection)=self.projections.get(&f.name).cloned(){
-                    self.emit_fn(&projection.helper,false);
+                if let Some(projection) = self.projections.get(&f.name).cloned() {
+                    self.emit_fn(&projection.helper, None);
                 } else {
-                    self.emit_fn(f, false);
+                    self.emit_fn(f, None);
                 }
             }
             Item::Const(c) => {
@@ -565,17 +573,42 @@ impl BloodCtx<'_> {
                 self.em.writeln("");
                 self.em.exit_fn(t.line, true);
             }
+            Item::Trait {
+                is_pub,
+                name,
+                generics,
+                methods,
+                line,
+            } => {
+                self.em.flush_comments_before(*line);
+                let vis = if *is_pub { "pub " } else { "" };
+                self.em.writeln(&format!(
+                    "{vis}trait {}{} {{",
+                    safe_ident(name),
+                    type_args(generics)
+                ));
+                self.em.indent += 1;
+                for method in methods {
+                    self.emit_fn(method, Some("Self"));
+                }
+                self.em.indent -= 1;
+                self.em.writeln("}");
+                self.em.writeln("");
+            }
             Item::Impl(imp) => {
                 self.em.flush_comments_before(imp.line);
                 if self.standard_impl(imp) { return; }
+                let arguments: Vec<_> = imp.trait_args.iter().map(|ty| self.fmt_type(ty)).collect();
+                let gens = type_args(&imp.generics);
+                let owner = self.fmt_type(&imp.target);
                 let header = match &imp.trait_name {
-                    Some(tr) => format!("impl {tr} for {} {{", self.fmt_type(&imp.target)),
-                    None => format!("impl {} {{", self.fmt_type(&imp.target)),
+                    Some(tr) => format!("impl{gens} {tr}{} for {owner} {{", type_args(&arguments)),
+                    None => format!("impl{gens} {owner} {{"),
                 };
                 self.em.writeln(&header);
                 self.em.indent += 1;
                 for m in &imp.methods {
-                    self.emit_fn(m, true);
+                    self.emit_fn(m, Some(&owner));
                 }
                 self.em.indent -= 1;
                 self.em.writeln("}");
@@ -744,14 +777,18 @@ impl BloodCtx<'_> {
         }
     }
 
-    fn emit_fn(&mut self, f: &FnDecl, in_impl: bool) {
+    fn emit_fn(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
+        let in_impl = receiver_type.is_some();
+        let required = receiver_type == Some("Self") && f.body.is_none();
         let method = f.name.rsplit_once('.').filter(|(owner, _)| {
             !in_impl && (self.defaults.contains_key(*owner) ||
                 self.variants.values().any(|owners| owners.contains(*owner)))
         });
         let fname = safe_ident(method.map_or(&f.name, |(_, name)| name));
         let mut receiver = None;
-        self.em.enter_fn(safe_ident(&f.name));
+        if !required {
+            self.em.enter_fn(safe_ident(&f.name));
+        }
         if let Some((owner, _)) = method {
             self.em.writeln(&format!("impl {} {{", safe_ident(owner)));
             self.em.indent += 1;
@@ -814,7 +851,9 @@ impl BloodCtx<'_> {
                 } else {
                     ""
                 };
-                if idx == 0 && method.is_some_and(|(owner, _)| owner == ts) {
+                if idx == 0
+                    && (receiver_type == Some(&ts) || method.is_some_and(|(owner, _)| owner == ts))
+                {
                     params_out.push(format!("{kw}self"));
                     receiver = Some(pname);
                 } else {
@@ -839,6 +878,16 @@ impl BloodCtx<'_> {
             .map(|t| self.result_type(t,f.ret_view))
             .unwrap_or_else(|| "()".to_owned());
         self.declare_type(&ok_ty);
+        let ok_ty = if in_impl
+            && f.ret_view
+            && !ok_ty.starts_with('[')
+            && !ok_ty.starts_with("Option<")
+            && ok_ty != "str"
+        {
+            format!("view {ok_ty}")
+        } else {
+            ok_ty
+        };
         let (ret_clause, in_fails) = if !f.fails.is_empty() {
             self.em.result_conversions += 1;
             for failure in &f.fails { self.standard_error(failure); }
@@ -864,7 +913,7 @@ impl BloodCtx<'_> {
                 .struct_fields
                 .iter()
                 .any(|((owner, _), t)| owner == &ok_ty && t.starts_with('[') && !t.contains(';'));
-        let ret_clause = if f.ret_view || borrowed {
+        let ret_clause = if !required && (f.ret_view || borrowed) {
             let source = if !f.origins.is_empty() {
                 f.origins.iter().map(|origin|{
                     let id=safe_ident(origin);
@@ -900,6 +949,12 @@ impl BloodCtx<'_> {
         let uses_clause = self.map_needs_clause(&f.needs);
 
         let signature = format!("{gens}({}){ret_clause}{uses_clause}", params_out.join(", "));
+        if required {
+            self.em.writeln(&format!("fn {fname}{signature}"));
+            self.error_union = None;
+            self.current_failure = None;
+            return;
+        }
         self.em.writeln(&format!("{vis}fn {fname}{signature} {{"));
         if let Some(limit) = budget {
             // A wrapper covers every exit, including ? propagation and early returns.
@@ -2242,7 +2297,13 @@ impl BloodCtx<'_> {
                 }
                 format!("[{}]", out.join(", "))
             }
-            Expr::StructLit { path, fields, base, line } => {
+            Expr::StructLit {
+                path,
+                fields,
+                type_args,
+                base,
+                line,
+            } => {
                 self.standard_error(&path.join("."));
                 let sname = match self.record_constructor(path, fields, expected_ty) {
                     Some(name) => name,
@@ -2288,7 +2349,18 @@ impl BloodCtx<'_> {
                     if is_default { self.expanding.remove(&field); }
                     out.push(format!("{sfn}: {vs}"));
                 }
-                format!("{sname} {{ {} }}", out.join(", "))
+                let value = format!("{sname} {{ {} }}", out.join(", "));
+                if type_args.is_empty() {
+                    return value;
+                }
+                let args = type_args
+                    .iter()
+                    .map(|arg| self.fmt_type(arg))
+                    .collect::<Vec<_>>();
+                format!(
+                    "{{ let _blood_instance: {sname}<{}> = {value}\n_blood_instance }}",
+                    args.join(", ")
+                )
             }
             Expr::Field(base, field, _) => {
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {

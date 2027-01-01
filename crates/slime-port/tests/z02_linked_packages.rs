@@ -2371,7 +2371,10 @@ test "generic edge identity and visitor state" {
     let dir = source_tree(
         "graph_edge",
         &[
-            ("package.blood", "Package { name: \"graph_walk\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"graph_walk\", caps: [] }\n",
+            ),
             ("walk.blood", source),
         ],
     );
@@ -2400,12 +2403,15 @@ test "borrowed grade" {
     assert value.read()==35u64
 }
 "#;
-    let dir=source_tree("grades",&[
-        ("package.blood","Package { name: \"grades\", caps: [] }\n"),
-        ("grades.blood",source),
-    ]);
-    if let Ok(bin)=std::env::var("BLOOD_BIN") {
-        run(&dir,&bin,&["test","--offline"]);
+    let dir = source_tree(
+        "grades",
+        &[
+            ("package.blood", "Package { name: \"grades\", caps: [] }\n"),
+            ("grades.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
     }
-    check(SourceLang::Blood,&dir,1,2,1);
+    check(SourceLang::Blood, &dir, 1, 2, 1);
 }
