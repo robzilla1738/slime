@@ -22,59 +22,29 @@ impl Action {
     }
 }
 
-fn pin(
-    text: &str,
-    dependency: &str,
-    from: &str,
-    to: &str,
-    migrate: bool,
-) -> Result<String, String> {
+fn pin(text: &str, dependency: &str, from: &str, to: &str) -> Result<String, String> {
     let mut result = String::new();
     let mut section = "";
     let mut pinned = false;
-    let mut edition = false;
-    let mut insert = 0;
     for line in text.split_inclusive('\n') {
         let code = line.split('#').next().unwrap_or_default().trim();
         if code.starts_with('[') {
             section = code;
-            if section == "[package]" {
-                insert = result.len() + line.len();
-            }
         }
-        if let Some((key, _)) = code.split_once('=') {
-            match (section, key.trim()) {
-                ("[dependencies]", k) if k == dependency => {
-                    // Reparse the whole edited manifest below. Replacing the wrong
-                    // field, including a comment or grant, cannot validate.
-                    result.push_str(&line.replacen(
-                        &format!("\"{from}\""),
-                        &format!("\"{to}\""),
-                        1,
-                    ));
-                    pinned = true;
-                    continue;
-                }
-                ("[package]", "edition") if migrate => {
-                    let first = line.find('"').ok_or("expected a quoted edition")?;
-                    let end = line[first + 1..].find('"').ok_or("invalid edition")? + first + 1;
-                    result.push_str(&line[..=first]);
-                    result.push_str("0.5");
-                    result.push_str(&line[end..]);
-                    edition = true;
-                    continue;
-                }
-                _ => {}
-            }
+        if section == "[dependencies]"
+            && code
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == dependency)
+        {
+            // preview_upgrade reparses the complete manifest and checks every setting.
+            result.push_str(&line.replacen(&format!("\"{from}\""), &format!("\"{to}\""), 1));
+            pinned = true;
+        } else {
+            result.push_str(line);
         }
-        result.push_str(line);
     }
     if !pinned {
         return Err("expected a direct single-line dependency declaration".into());
-    }
-    if migrate && !edition {
-        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        result.insert_str(insert, &format!("edition = \"0.5\"{nl}"));
     }
     Ok(result)
 }
@@ -127,13 +97,8 @@ impl Proposal {
             .to_str()
             .ok_or("expected UTF-8 path")?
             .replace('\\', "/");
-        let manifest = pin(
-            &source,
-            dependency,
-            previous.to_str().ok_or("expected UTF-8 path")?,
-            &target,
-            migrate,
-        )?;
+        let manifest_path = dir.join("slime.toml");
+        let mut edition_edit = None;
         let mut edits = Vec::new();
         let mut sources = BTreeMap::new();
         if migrate {
@@ -144,8 +109,16 @@ impl Proposal {
                 None,
             )?;
             for report in reports {
-                if report.original != report.rewritten {
-                    let path = PathBuf::from(report.file);
+                if report.errors_after != 0 {
+                    return Err(format!("incomplete edition migration in {}", report.file));
+                }
+                let path = PathBuf::from(report.file);
+                if path == manifest_path {
+                    if report.original != source || edition_edit.is_some() {
+                        return Err("stale or duplicate manifest edit during migration".into());
+                    }
+                    edition_edit = Some(report.rewritten);
+                } else if report.original != report.rewritten {
                     sources.insert(path.clone(), report.rewritten.clone());
                     edits.push(Edit {
                         path,
@@ -155,9 +128,27 @@ impl Proposal {
                 }
             }
         }
+        // The migration planner owns edition syntax. Combine its result with the
+        // dependency change before checking and journaling a single manifest edit.
+        if migrate
+            && edition_edit.is_none()
+            && !root
+                .manifest
+                .package
+                .as_ref()
+                .is_some_and(|pkg| pkg.edition == Edition::V05)
+        {
+            return Err("edition migration did not produce a manifest edit".into());
+        }
+        let manifest = pin(
+            edition_edit.as_deref().unwrap_or(&source),
+            dependency,
+            previous.to_str().ok_or("expected UTF-8 path")?,
+            &target,
+        )?;
         let proposed = new.preview_upgrade(dependency, &manifest, &sources)?;
         edits.push(Edit {
-            path: dir.join("slime.toml"),
+            path: manifest_path,
             before: source,
             after: manifest,
         });
