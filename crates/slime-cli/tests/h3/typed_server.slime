@@ -1,0 +1,37 @@
+use std.http.{H3Listener, H3Fields}
+
+fn serve() -> Result<i32, IoError> uses { Fs, Net } {
+    let cert = Fs.read_bytes("cert.der")?
+    let key = Fs.read_bytes("identity.der")?
+    let listener = H3Listener.listen("127.0.0.1:0", cert.as_slice(), key.as_slice())?
+    let addr = listener.address()?
+    Fs.write_atomic("bound", addr.as_str().as_bytes())?
+    let session = listener.accept()?
+    let req = session.receive()?
+    let head = req.head()?
+    if !head.line.as_str().starts_with("POST https://") { return Ok(1i32) }
+    let repeat = match head.fields.get("X-Id", 1usize) {
+        Some(bytes) => bytes, None => { return Ok(2i32) },
+    }
+    if repeat.len() != 1usize || repeat[0usize] != 98u8 { return Ok(3i32) }
+    let mut fields = H3Fields.new()
+    fields.add("content-type", "application/octet-stream".as_bytes())?
+    req.respond(202u32, fields)?
+    loop {
+        match req.read()? {
+            Some(chunk) => { req.write(chunk.as_slice())? },
+            None => { break },
+        }
+    }
+    let trailers = req.trailers()?
+    req.finish(trailers)?
+    req.close()?
+    let _ = session.receive()
+    session.close()?
+    listener.close()?
+    Ok(0i32)
+}
+
+pub fn main() -> i32 uses { Fs, Net } {
+    match serve() { Ok(n) => n, Err(_) => 10i32 }
+}

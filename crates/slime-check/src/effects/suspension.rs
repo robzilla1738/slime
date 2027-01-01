@@ -1214,6 +1214,7 @@ fn classify_cap_op(cap: &str, method: &str) -> (ExecutionClass, &'static str) {
         ("Db", _) => (ExecutionClass::WorkerBlocking, "Db"),
         ("Stdio", _) => (ExecutionClass::WorkerBlocking, "Stdio"),
         ("Process", _) => (ExecutionClass::WorkerBlocking, "Process"),
+        ("Net", op) if op.starts_with("h3_") => (ExecutionClass::WorkerBlocking, "NetBlocking"),
         ("Http", _) => (ExecutionClass::WorkerBlocking, "Http"),
         ("Tls", _) => (ExecutionClass::WorkerBlocking, "Tls"),
         ("Desktop", _) => (ExecutionClass::WorkerBlocking, "Desktop"),

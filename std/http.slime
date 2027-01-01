@@ -2884,3 +2884,172 @@ pub fn validate_ws_frame_header(b0: u8, b1: u8, require_mask: bool) -> bool {
     }
     opcode <= 0x02u8 || opcode == 0x08u8 || opcode == 0x09u8 || opcode == 0x0au8
 }
+
+/// HTTP/3 field sections preserve repeated names and binary values. This
+/// encoding is local to the capability boundary. QPACK stays in the host.
+pub struct H3Fields {
+    wire: Vec<u8>,
+}
+
+impl H3Fields {
+    pub fn new() -> H3Fields {
+        H3Fields { wire: Vec.new() }
+    }
+
+    pub fn add(mut self, name: str, value: [u8]) -> Result<(), IoError> {
+        if !is_valid_header_name(name.as_bytes()) || !is_valid_header_value(value) {
+            return Err(IoError.InvalidInput)
+        }
+        let room = 65536usize - self.wire.len()
+        if room < 2usize || name.len() > room - 2usize || value.len() > room - 2usize - name.len() {
+            return Err(IoError.LimitExceeded)
+        }
+        let key = name.as_bytes()
+        for i in 0usize..key.len() { self.wire.push(to_lower_ascii(key[i])) }
+        self.wire.push(0u8)
+        for i in 0usize..value.len() { self.wire.push(value[i]) }
+        self.wire.push(0u8)
+        Ok(())
+    }
+
+    /// Return the requested occurrence of a field, indexed from zero.
+    pub fn get(self, name: str, occurrence: usize) -> Option<Vec<u8>> {
+        let mut pos = 0usize
+        let mut count = 0usize
+        while pos < self.wire.len() {
+            let start = pos
+            while pos < self.wire.len() && self.wire[pos] != 0u8 { pos += 1usize }
+            if pos == self.wire.len() { return None }
+            let matches = header_name_eq(self.wire.as_slice()[start..pos], name.as_bytes())
+            pos += 1usize
+            let value = pos
+            while pos < self.wire.len() && self.wire[pos] != 0u8 { pos += 1usize }
+            if pos == self.wire.len() { return None }
+            if matches {
+                if count == occurrence {
+                    let mut out: Vec<u8> = Vec.new()
+                    for i in value..pos { out.push(self.wire[i]) }
+                    return Some(out)
+                }
+                count += 1usize
+            }
+            pos += 1usize
+        }
+        None
+    }
+}
+
+/// A method and absolute URI on requests, or a three-digit status on responses.
+pub struct H3Head {
+    pub line: String,
+    pub fields: H3Fields,
+}
+
+pub struct H3Listener { id: u64 }
+pub struct H3Server { id: u64 }
+pub struct H3Client { id: u64 }
+pub struct H3Exchange { id: u64 }
+
+impl H3Listener {
+    /// Bind only a granted numeric address. Supply a DER certificate and private key.
+    pub fn listen(addr: str, certificate: [u8], key: [u8]) -> Result<H3Listener, IoError> uses { Net } {
+        let id = Net.h3_listen(addr, certificate, key)?
+        Ok(H3Listener { id })
+    }
+
+    pub fn address(self) -> Result<String, IoError> uses { Net } {
+        let addr = Net.h3_address(self.id)?
+        match bytes_to_utf8_strict(addr.as_slice()) {
+            Some(text) => Ok(text),
+            None => Err(IoError.InvalidInput),
+        }
+    }
+
+    pub fn accept(self) -> Result<H3Server, IoError> uses { Net } {
+        let id = Net.h3_accept(self.id)?
+        Ok(H3Server { id })
+    }
+
+    pub fn close(take self) -> Result<(), IoError> uses { Net } {
+        Net.h3_close(self.id)
+    }
+}
+
+impl H3Server {
+    pub fn receive(self) -> Result<H3Exchange, IoError> uses { Net } {
+        let id = Net.h3_receive(self.id)?
+        Ok(H3Exchange { id })
+    }
+
+    pub fn close(take self) -> Result<(), IoError> uses { Net } {
+        Net.h3_close(self.id)
+    }
+}
+
+impl H3Client {
+    /// Reuse this session for one authenticated HTTPS authority.
+    pub fn connect(authority: str, anchor: [u8]) -> Result<H3Client, IoError> uses { Net } {
+        let id = Net.h3_connect(authority, anchor)?
+        Ok(H3Client { id })
+    }
+
+    pub fn open(self, method: str, path: str, fields: H3Fields) -> Result<H3Exchange, IoError> uses { Net } {
+        let id = Net.h3_open(self.id, method, path, fields.wire.as_slice())?
+        Ok(H3Exchange { id })
+    }
+
+    pub fn close(take self) -> Result<(), IoError> uses { Net } {
+        Net.h3_close(self.id)
+    }
+}
+
+impl H3Exchange {
+    /// Start a server response without waiting for the whole request.
+    pub fn respond(self, status: u32, fields: H3Fields) -> Result<(), IoError> uses { Net } {
+        Net.h3_respond(self.id, status, fields.wire.as_slice())
+    }
+
+    /// Receive the final client response head independently of the upload.
+    pub fn response(self) -> Result<(), IoError> uses { Net } {
+        Net.h3_response(self.id)
+    }
+
+    pub fn head(self) -> Result<H3Head, IoError> uses { Net } {
+        let data = Net.h3_head(self.id)?
+        let mut end = 0usize
+        while end < data.len() && data[end] != 0u8 { end += 1usize }
+        if end == data.len() { return Err(IoError.InvalidInput) }
+        let line = match bytes_to_utf8_strict(data.as_slice()[0usize..end]) {
+            Some(text) => text,
+            None => { return Err(IoError.InvalidInput) },
+        }
+        let mut wire: Vec<u8> = Vec.new()
+        for i in (end + 1usize)..data.len() { wire.push(data[i]) }
+        Ok(H3Head { line, fields: H3Fields { wire } })
+    }
+
+    /// Only verified end-of-stream returns None. Body errors remain errors.
+    pub fn read(self) -> Result<Option<Vec<u8>>, IoError> uses { Net } {
+        let bytes = Net.h3_read(self.id)?
+        if bytes.len() == 0usize { return Ok(None) }
+        Ok(Some(bytes))
+    }
+
+    pub fn trailers(self) -> Result<H3Fields, IoError> uses { Net } {
+        let wire = Net.h3_trailers(self.id)?
+        Ok(H3Fields { wire })
+    }
+
+    pub fn write(self, bytes: [u8]) -> Result<(), IoError> uses { Net } {
+        Net.h3_write(self.id, bytes)
+    }
+
+    pub fn finish(self, fields: H3Fields) -> Result<(), IoError> uses { Net } {
+        Net.h3_finish(self.id, fields.wire.as_slice())
+    }
+
+    /// Cancel unfinished directions and release this exchange.
+    pub fn close(take self) -> Result<(), IoError> uses { Net } {
+        Net.h3_close(self.id)
+    }
+}

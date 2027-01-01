@@ -1,0 +1,34 @@
+use std.http.{H3Client, H3Fields}
+
+fn fetch() -> Result<i32, IoError> uses { Fs, Net } {
+    let certificate = Fs.read_bytes("cert.der")?
+    let client = H3Client.connect("ENDPOINT", certificate.as_slice())?
+    let mut headers = H3Fields.new()
+    headers.add("x-id", "a".as_bytes())?
+    headers.add("X-ID", "b".as_bytes())?
+    let req = client.open("POST", "/echo", headers)?
+    req.write("xyz".as_bytes())?
+    let mut trailers = H3Fields.new()
+    trailers.add("x-end", "1".as_bytes())?
+    req.finish(trailers)?
+    req.response()?
+    let head = req.head()?
+    if head.line.as_str() != "202" { return Ok(1i32) }
+    let mut size = 0usize
+    loop {
+        match req.read()? {
+            Some(chunk) => { size += chunk.len() },
+            None => { break },
+        }
+    }
+    if size != 3usize { return Ok(2i32) }
+    let returned = req.trailers()?
+    if returned.get("x-end", 0usize).is_none() { return Ok(3i32) }
+    req.close()?
+    client.close()?
+    Ok(0i32)
+}
+
+pub fn main() -> i32 uses { Fs, Net } {
+    match fetch() { Ok(n) => n, Err(_) => 10i32 }
+}

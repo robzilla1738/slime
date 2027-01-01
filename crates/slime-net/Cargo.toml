@@ -21,7 +21,7 @@ h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 http = { version = "1", optional = true }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
-tokio = { version = "1", features = ["rt", "net", "time", "macros"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
