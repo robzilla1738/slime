@@ -427,7 +427,7 @@ impl BloodCtx<'_> {
         }
         if !matches!(
             method.as_str(),
-            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap"
+            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
         ) {
             return None;
         }
@@ -435,6 +435,7 @@ impl BloodCtx<'_> {
         let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
         match method.as_str() {
             "slice" => Some(ty),
+            "get_view" => Some(format!("Option<view {elem}>")),
             "cap" => Some("u64".into()),
             _ => Some(format!("[{elem}]")),
         }
@@ -458,6 +459,25 @@ impl BloodCtx<'_> {
                     "{}.push({})",
                     self.render_expr(receiver, None),
                     self.render_expr(&arg.2, Some("String"))
+                ));
+            }
+        }
+        if let ("get_view", [at]) = (method, args) {
+            if self
+                .infer_expr_type(receiver)
+                .is_some_and(|t| t.starts_with("Vec<"))
+            {
+                self.declare(
+                    "get_view",
+                    "fn _blood_get_view<T>(src: Vec<T>, i: u64) -> Option<view T> from src {
+    if i < src.len().to_u64() { return Some(src[i.to_usize()]) }
+    None
+}",
+                );
+                return Some(format!(
+                    "_blood_get_view({}, {})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&at.2, Some("u64"))
                 ));
             }
         }

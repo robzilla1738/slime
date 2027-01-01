@@ -1894,11 +1894,11 @@ impl BloodCtx<'_> {
                     }
                     if bt=="_BloodWide" && matches!(field.as_str(),"hi"|"lo") {return Some("u64".into());}
                     let clean = bt.strip_suffix("SoA").unwrap_or(&bt);
-                    if let Some(ft) = self.struct_fields.get(&(clean.to_owned(), safe_ident(field))) {
+                    if let Some(ft) = self.field_type(clean,field) {
                         return if bt.ends_with("SoA") {
                             Some(format!("Vec<{ft}>"))
                         } else {
-                            Some(ft.clone())
+                            Some(ft)
                         };
                     }
                 }
@@ -1959,8 +1959,8 @@ impl BloodCtx<'_> {
                         }.into());
                     }
                     if let Some(ty) = owner.as_deref() {
-                        if let Some(ret) = self.fn_ret_types.get(&safe_ident(&format!("{ty}.{meth}"))) {
-                            return Some(ret.clone());
+                        if let Some(ret) = self.call_result(ty,meth,type_args) {
+                            return Some(ret);
                         }
                     }
                     match meth.as_str() {
@@ -2019,7 +2019,7 @@ impl BloodCtx<'_> {
                     }
                 }
                 if let Expr::Ident(name, _) = callee.as_ref() {
-                    return self.fn_ret_types.get(&safe_ident(name)).cloned();
+                    return self.call_result("",name,type_args);
                 }
                 None
             }
@@ -2418,10 +2418,8 @@ impl BloodCtx<'_> {
                         continue;
                     }
                     let sfn = safe_ident(fname);
-                    let fty = self
-                        .struct_fields
-                        .get(&(sname.clone(), sfn.clone()))
-                        .cloned();
+                    let owner = self.infer_expr_type(expr).unwrap_or_else(||sname.clone());
+                    let fty = self.field_type(&owner,&sfn).or_else(||self.field_type(&sname,&sfn));
                     let val_ty = self.infer_expr_type(val);
                     let mut vs = self.render_expr(val, fty.as_deref());
                     if fty.as_deref().is_some_and(|t| t.starts_with('[') && !t.contains(';')) {
@@ -2515,7 +2513,7 @@ impl BloodCtx<'_> {
                     .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
                 if self.borrowed_scalar(callee).is_some() && !expected_ty.is_some_and(|ty|ty.starts_with("view ")) {
                     format!("{value}.copied()")
-                } else { value }
+                } else { self.read_optional(expr,value,expected_ty) }
             }
             Expr::Unary(op, inner, line) => match *op {
                 "try" => {

@@ -1,11 +1,15 @@
 //! Scalar reads through borrowed trait results. The source implicitly reads
 //! Copy scalars. Other values retain their view and backing loan.
-use super::{is_float_type_name, is_int_type_name, type_components, BloodCtx, Expr, Item};
+use super::{
+    is_float_type_name, is_int_type_name, safe_ident, type_components, BloodCtx, Expr, Item,
+    TypeExpr,
+};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Methods {
     // Parameter position in the receiver or trait's type argument list.
+    parameters: BTreeMap<String, Vec<String>>,
     projections: BTreeMap<(String, String), usize>,
     bounds: BTreeMap<String, Vec<String>>,
 }
@@ -16,6 +20,43 @@ fn split_application(name: &str) -> Option<(&str, Vec<&str>)> {
 }
 
 impl Methods {
+    fn bind(&mut self, name: &str, params: &[String]) {
+        if !params.is_empty() {
+            self.parameters.insert(
+                safe_ident(name),
+                params
+                    .iter()
+                    .map(|s| s.split(':').next().unwrap_or(s).trim().to_owned())
+                    .collect(),
+            );
+        }
+    }
+
+    // Substitute whole identifiers simultaneously, including nested applications.
+    fn specialize(&self, key: &str, args: &[&str], ty: &str) -> String {
+        let Some(formals) = self.parameters.get(key).filter(|v| v.len() == args.len()) else {
+            return ty.to_owned();
+        };
+        let mut out = String::with_capacity(ty.len());
+        let mut start = 0;
+        for (end, c) in ty.char_indices().chain(std::iter::once((ty.len(), '\0'))) {
+            if c.is_alphanumeric() || c == '_' {
+                continue;
+            }
+            let word = &ty[start..end];
+            out.push_str(
+                formals
+                    .iter()
+                    .position(|k| k == word)
+                    .map_or(word, |idx| args[idx]),
+            );
+            if end < ty.len() {
+                out.push(c)
+            }
+            start = end + c.len_utf8();
+        }
+        out
+    }
     pub(super) fn set_bounds(&mut self, params: &[String]) {
         self.bounds.clear();
         for declaration in params {
@@ -37,6 +78,11 @@ impl Methods {
 
 impl BloodCtx<'_> {
     pub(super) fn index_borrowed_method(&mut self, item: &Item) {
+        match item {
+            Item::Fn(f) => self.borrowed_methods.bind(&f.name, &f.generics),
+            Item::Struct(st) => self.borrowed_methods.bind(&st.name, &st.generics),
+            _ => {}
+        }
         let (owner, parameters, methods) = match item {
             Item::Trait {
                 name,
@@ -78,6 +124,61 @@ impl BloodCtx<'_> {
                     .insert((owner.clone(), method.name.clone()), index);
             }
         }
+    }
+
+    pub(super) fn field_type(&self, receiver: &str, field: &str) -> Option<String> {
+        let (owner, args) = split_application(receiver).unwrap_or((receiver, vec![]));
+        let ty = self.struct_fields.get(&(owner.into(), safe_ident(field)))?;
+        Some(self.borrowed_methods.specialize(owner, &args, ty))
+    }
+
+    pub(super) fn call_result(
+        &self,
+        receiver: &str,
+        method: &str,
+        types: &[TypeExpr],
+    ) -> Option<String> {
+        let (owner, args) = split_application(receiver).unwrap_or((receiver, vec![]));
+        let key = safe_ident(&if owner.is_empty() {
+            method.to_owned()
+        } else {
+            format!("{owner}.{method}")
+        });
+        let ty = self.fn_ret_types.get(&key)?;
+        let explicit = types.iter().map(|t| self.fmt_type(t)).collect::<Vec<_>>();
+        let mut args = args;
+        args.extend(explicit.iter().map(String::as_str));
+        Some(self.borrowed_methods.specialize(&key, &args, ty))
+    }
+
+    pub(super) fn read_optional(
+        &mut self,
+        expr: &Expr,
+        value: String,
+        expected: Option<&str>,
+    ) -> String {
+        if expected.is_some_and(|ty| ty.contains("view ")) {
+            return value;
+        }
+        let Some(ty) = self.infer_expr_type(expr) else {
+            return value;
+        };
+        let Some(t) = ty
+            .strip_prefix("Option<view ")
+            .and_then(|s| s.strip_suffix('>'))
+        else {
+            return value;
+        };
+        if !is_int_type_name(t) && !is_float_type_name(t) && !matches!(t, "bool" | "()") {
+            return value;
+        }
+        self.declare(
+            "read_optional",
+            "fn _blood_read_optional<T: Copy>(v: Option<view T>) -> Option<T> {
+    match v { .Some(x) => .Some(x.copied()), .None => .None }
+}",
+        );
+        format!("_blood_read_optional({value})")
     }
 
     pub(super) fn borrowed_scalar(&self, callee: &Expr) -> Option<String> {
