@@ -3081,6 +3081,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/ascii85/slime.toml",
+      "name": "ascii85",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/asset_3d/slime.toml",
       "name": "asset_3d",
       "raw_edition": "0.5",
@@ -3122,6 +3135,32 @@
       "links": [],
       "manifest": "packages/base32_rfc4648/slime.toml",
       "name": "base32_rfc4648",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/base45/slime.toml",
+      "name": "base45",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/base58/slime.toml",
+      "name": "base58",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3214,6 +3253,19 @@
       "manifest": "packages/cluster/slime.toml",
       "name": "cluster",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/cobs/slime.toml",
+      "name": "cobs",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3383,6 +3435,19 @@
       "manifest": "packages/dispatch_score/slime.toml",
       "name": "dispatch_score",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/dns_name/slime.toml",
+      "name": "dns_name",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3612,6 +3677,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/netstring/slime.toml",
+      "name": "netstring",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/object_store/slime.toml",
@@ -3656,6 +3734,32 @@
       "manifest": "packages/owned_index/slime.toml",
       "name": "owned_index",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/packbits/slime.toml",
+      "name": "packbits",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/percent_codec/slime.toml",
+      "name": "percent_codec",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3822,6 +3926,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/slip/slime.toml",
+      "name": "slip",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/stats_online/slime.toml",
       "name": "stats_online",
       "raw_edition": "0.5",
@@ -3942,6 +4059,19 @@
       "manifest": "packages/uri_path/slime.toml",
       "name": "uri_path",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/utf16le/slime.toml",
+      "name": "utf16le",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"

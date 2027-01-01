@@ -1,5 +1,6 @@
 """Independent wire examples consumed through each package's public API."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -61,17 +62,42 @@ test "wire bytes and exact capacities" {{
     assert {decode}({literal(bad)}, mut decoded).is_err()
 }}
 """)
+            if name != "hex_base64":
+                readme = (ROOT / "packages" / name / "README.md").read_text()
+                example = readme.split("```slime\n", 1)[1].split("```", 1)[0]
+                main = root / "src/main.slime"
+                with main.open("a") as out:
+                    out.write(example.removeprefix(f"use {name}.{{{encode}, {decode}}}"))
+                    out.write(f"""
+test "bounded arbitrary decoder inputs" {{
+    let mut input = [0u8; 64]
+    let mut out = [0u8; 32]
+    let mut state = 7u32
+    for i in 0usize..input.len() {{
+        state = (state * 25173u32 + 13849u32) % 65536u32
+        input[i] = (state >> 8u32).to_u8()
+        match {decode}(input[0usize..i], mut out) {{
+            .Ok(n) => {{ assert n <= out.len() }},
+            .Err(_) => {{}},
+        }}
+    }}
+}}
+""")
             result = subprocess.run(
-                [SLIME, "test", ".", "--offline", "--no-record"], cwd=root,
+                [SLIME, "test", ".", "--offline", "--no-record", "--json"], cwd=root,
                 capture_output=True, text=True, timeout=60,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            expected = 1 if name == "hex_base64" else 3
+            self.assertEqual(report["executed"], expected)
+            self.assertEqual(report["passed"], expected)
 
     def test_control(self):
         self.exercise("hex_base64")
 
     def test_wire_consumers(self):
-        for name in CASES.keys() - {"hex_base64"}:
+        for name in sorted(CASES.keys() - {"hex_base64"}):
             with self.subTest(package=name):
                 self.exercise(name)
 

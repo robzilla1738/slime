@@ -1,0 +1,93 @@
+//! Convert UTF-8 bytes to UTF-16 little endian and back. Reject malformed UTF-8, odd byte counts and unpaired surrogates. Treat a BOM as an ordinary scalar.
+
+@copy
+pub enum Utf16LeError {
+    BufferTooSmall,
+    InvalidInput,
+}
+
+use std.utf8.{Utf8Policy, Utf8SliceIter, encode_utf8_scalar}
+
+@no_alloc
+fn put_unit(unit: u32, mut dst: [u8], pos: usize) {
+    dst[pos] = (unit & 255u32).to_u8()
+    dst[pos + 1usize] = (unit >> 8u32).to_u8()
+}
+
+@no_alloc
+pub fn encode_utf16le(src: [u8], mut dst: [u8]) -> Result<usize, Utf16LeError> {
+    let mut iter = Utf8SliceIter.new(0usize, src.len(), Utf8Policy.Strict)
+    let mut pos = 0usize
+    loop {
+        let cp = match iter.next_scalar(src) {
+            .Some(.Ok(value)) => value,
+            .Some(.Err(_)) => return Err(.InvalidInput),
+            .None => return Ok(pos),
+        }
+        if cp < 65536u32 {
+            if dst.len() - pos < 2usize { return Err(.BufferTooSmall) }
+            put_unit(cp, mut dst, pos)
+            pos += 2usize
+        } else {
+            if dst.len() - pos < 4usize { return Err(.BufferTooSmall) }
+            let pair = cp - 65536u32
+            put_unit(55296u32 + (pair >> 10u32), mut dst, pos)
+            put_unit(56320u32 + (pair & 1023u32), mut dst, pos + 2usize)
+            pos += 4usize
+        }
+    }
+}
+
+@no_alloc
+fn unit_at(src: [u8], i: usize) -> u32 {
+    src[i].to_u32() | (src[i + 1usize].to_u32() << 8u32)
+}
+
+@no_alloc
+pub fn decode_utf16le(src: [u8], mut dst: [u8]) -> Result<usize, Utf16LeError> {
+    if src.len() % 2usize != 0usize { return Err(.InvalidInput) }
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        let mut cp = unit_at(src, i)
+        i += 2usize
+        if cp >= 55296u32 && cp < 57344u32 {
+            if cp >= 56320u32 || i == src.len() { return Err(.InvalidInput) }
+            let tail = unit_at(src, i)
+            if tail < 56320u32 || tail >= 57344u32 { return Err(.InvalidInput) }
+            cp = 65536u32 + ((cp - 55296u32) << 10u32) + (tail - 56320u32)
+            i += 2usize
+        }
+        let written = match encode_utf8_scalar(cp, mut dst, pos) {
+            .Ok(n) => n,
+            .Err(_) => return Err(.BufferTooSmall),
+        }
+        pos += written
+    }
+    Ok(pos)
+}
+
+test "reject surrogate UTF-8, dangling UTF-16 and trailing partial code units" {
+    let mut out = [0u8; 8]
+    assert encode_utf16le([237u8, 160u8, 128u8], mut out).is_err()
+    assert decode_utf16le([0u8, 216u8], mut out).is_err()
+    assert decode_utf16le([1u8], mut out).is_err()
+}
+
+test "seeded round trips across increasing capacities" {
+    let mut input = [0u8; 256]
+    let mut encoded = [0u8; 768]
+    let mut output = [0u8; 256]
+    let mut state = 117u32
+    let sizes = [0usize, 1usize, 2usize, 3usize, 4usize, 15usize, 32usize, 63usize, 128usize, 255usize, 256usize]
+    for case_idx in 0usize..sizes.len() {
+        let size = sizes[case_idx]
+        for i in 0usize..size {
+            state = (state * 25173u32 + 13849u32) % 65536u32
+            input[i] = (state >> 9u32).to_u8()
+        }
+        let n = encode_utf16le(input[0usize..size], mut encoded)?
+        assert decode_utf16le(encoded[0usize..n], mut output)? == size
+        for i in 0usize..size { assert output[i] == input[i] }
+    }
+}
