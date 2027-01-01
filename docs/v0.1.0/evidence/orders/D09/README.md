@@ -1949,3 +1949,33 @@ OBU and both depth mismatches preserved output (2.03 s). The 8-bit
 inter comparison passed in 1.40 s, locked check passed and all 26 VM
 tests passed in 3.83 s. Build 45.58 s, driver 4,487,880 bytes (+1,472).
 12-bit output, super-resolution and grain synthesis remain open.
+
+### 10-bit AVIF stills, grids and animations
+
+Proof 8a2182a2 on 7a2233bd passed the 8-bit control then refused a
+10-bit still with UnsupportedFeature 1704. Implementation 3c6d91a7
+handles separate item and grid-cell configurations, and preserves the
+coded precision through colour conversion to RGBA8. macOS 27.3.1 arm64,
+Slime release seed 44fc823d, Python 3.15.3, Pillow 13.0.0, FFmpeg 9.1
+with SVT and dav1d.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+for file in main10 grid playback; do
+    time python3 -B "packages/media/tests/test_avif_${file}.py" "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+10-bit stills and two animations matched independent conversions
+of dav1d planes for SMPTE 170M, full-range BT.709 and limited-range
+BT.2020. Durations and repeats matched. Four clipped cells reproduced
+the expected composite and a depth mismatch preserved output (0.65 s).
+Original RGB and RGBA grid (0.78 s), playback (0.60 s), locked checks
+and 26 VM tests (3.73 s) passed. Driver 4,504,520 bytes (+16,640),
+build 46.58 s. The output API remains RGBA8. HDR tone mapping and
+12-bit input remain open. Auxiliary 10-bit alpha still needs a fixture.
