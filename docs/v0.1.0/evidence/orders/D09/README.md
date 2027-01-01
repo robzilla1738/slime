@@ -602,3 +602,35 @@ The VM passed 6/6 in 263 ms and the locked CLI check passed. The native dev tool
 All 36 synthetic 8, 12 and 16 kHz waveform comparisons passed at 31.04–55.10 dB SNR without shifting outputs. These cover mono 10/20/40/60 ms frames, stereo and continuous playback with redundant frames. Four packed CBR/VBR streams passed, including padding and negative gain. The decoder rejected all 15 damaged or unsupported inputs. All 2,304 seeded entropy packets in valid envelopes produced bounded PCM of the expected length.
 
 This covers fixed-rate SILK-only streams with mapping family zero. CELT, Hybrid, resampling across rate changes, chained streams, multistream mappings, packet-loss recovery, Opus conformance vectors, the remaining image/video formats, billion-run fuzzing per format and the 1.2× speed target remain open. The synthetic comparison threshold supplements the original requirements. This is implementation evidence only.
+
+## January 1 follow-up · CELT, Hybrid and Opus transitions
+
+Base `cd2fa204` could decode fixed-rate mono and stereo SILK. The independent waveform cases at `5b9c2497` returned `UnsupportedCodec` on the first CELT packet. `2fc5eed7` passed all 12 CELT cases and rejected the first Hybrid packet. `786464fd` implements Hybrid's shared range stream, low-band resampling and upper-band synthesis. The 32-packet mode-change test in `366dc2a8` then returned `UnsupportedFeature` at the first redundant transition. Commit `78fd73ed` adds rate selection, transition-frame decoding, layer resets and crossfades. Final implementation `88eb90c2d73d2dda7170917e15fb3240b95c3017` includes media VM coverage and malformed packet tests.
+
+The decoder follows [RFC 6716 sections 4.1, 4.3 and 4.5](https://www.rfc-editor.org/rfc/rfc6716#section-4.3) with [RFC 8251](https://www.rfc-editor.org/rfc/rfc8251) folding behavior and [Xiph's numerical tables](https://github.com/xiph/opus/tree/v1.5.2/celt). Attribution is in `packages/media/OPUS-NOTICE`. Slime implements both transform and predictive layers. The Python tests use FFmpeg and libopus solely to generate independent packets and reference PCM.
+
+The machine ran macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, libopus 1.6.1 and macOS leaks.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+slime test packages/media --offline --no-record --json
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_opus_celt.py "$MCLI"
+python3 -B packages/media/tests/test_opus_switches.py "$MCLI"
+python3 -B packages/media/tests/test_opus_ranges.py "$MCLI"
+python3 -B packages/media/tests/test_opus_silk.py "$MCLI"
+python3 -B packages/media/tests/test_opus_framing.py "$MCLI"
+PYTHONPATH=packages/media/tests python3 -B -c 'from test_opus_switches import encode_transition; import sys; open(sys.argv[1], "wb").write(encode_transition())' "$OUT/switch.ogg"
+(
+  cd "$OUT"
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" opus-decode switch.ogg leak.f32
+)
+```
+
+The VM passed 7/7 in 372 ms. The locked check passed. The native dev tool grew from 1,782,888 to 2,100,376 bytes (+317,488). The build after implementing switches took 13.84 seconds. The final incremental build took 5.97 seconds. The 30,408-sample transition stream reported zero leaked bytes.
+
+All 12 CELT (102.08–140.47 dB) and six Hybrid (45.12–51.42 dB) synthetic waveform comparisons exceeded the test threshold of 30 dB at 48 kHz without time alignment. The 32-packet mode-change stream reached 48.67 dB. The suite covered 100 bounds and silence cases across all CELT and Hybrid configurations. Prior SILK tests passed with 36 waveform comparisons, four packed streams, 15 rejections and 2,304 seeded payloads.
+
+These results cover Ogg mapping family zero. Chained streams, multistream mapping, concealment for missing or DTX packets, official conformance vectors and hardware qualification remain open. The inverse transform currently uses a direct cosine recurrence. Faster transforms, the original 1.2× speed requirement and billion-run fuzzing remain qualification work. AVIF/AV1, HEVC, VP9 and further AVC coverage remain outside this change.
