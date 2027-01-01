@@ -1121,3 +1121,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Synthetic and real comparisons matched the selected HarfBuzz glyph IDs, advances and byte clusters, with both pair offsets checked separately. An extended ligature lookup after a multibyte prefix retained byte offset two. A 63-byte budget failed for two glyphs, and 64 passed. Invalid lookup indices, glyph IDs and truncated ligature data were rejected. All four prior focused font controls, locked resolution and 19 VM checks passed. Build 18.25 s, driver grew from 3,404,120 to 3,421,656 bytes (+17,536). Shaping and pair comparisons 0.39 and 0.09 s, prior controls 0.17 s, VM 3.39 s. This does not establish support for contextual scripts, mark filtering, bidirectional layout, variable font adjustments, or general Unicode itemization. D09 fuzz and performance qualification remain separate.
+
+### AVC multiple short-term references
+
+Proof `0e9e6ae8`, implementation `6903d1a9`. On macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x264 0.165.3222. The parent passed the single-reference control then returned 1443 on the two-reference Baseline sequence. The decoder now maintains a sliding window of up to 16 frames. It maps each partition's CAVLC or CABAC index through a slice-local list with frame number wrap and optional reordering. Repeated entries can carry separate weights, and the boundary filter compares resolved pictures.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_avc_refs.py "$MCLI"
+for t in test_h264_video test_h264_high test_h264_cabac test_mp4_video; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+All 103 Annex B pictures and the 20-picture weighted MP4 remux matched FFmpeg byte for byte, including three-slice CABAC, a frame-number wrap and repeated IDR resets. The truncated sequence left existing output intact. The locked check, four focused control scripts and 19 VM cases passed. Build 5.90 s, driver 3,438,456 bytes (up 16,800). New comparisons 1.84 s, controls 2.21 s combined, VM 3.45 s. Long-term references, adaptive marking, B pictures, interlacing and custom scaling matrices remain open. D09 fuzz and performance targets are unqualified.
