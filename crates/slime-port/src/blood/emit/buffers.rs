@@ -41,6 +41,7 @@ fn reads_owner(expr: &Expr, owner: &str) -> bool {
         Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) => {
             reads_owner(a, owner) || reads_owner(b, owner)
         }
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| reads_owner(v, owner)),
         Expr::Call { callee, args, .. } => {
             reads_owner(callee, owner) || args.iter().any(|(m, _, e)| !*m && reads_owner(e, owner))
         }
@@ -131,10 +132,20 @@ impl BloodCtx<'_> {
             if wants_mut {
                 if let Expr::Ident(name, _) = arg_expr {
                     reserved.push(name.as_str());
+                    // An unsuffixed local such as a zero-initialized output
+                    // acquires its exact signed width from a mutable slot.
+                    if let Some(ty) = expected.filter(|ty| super::is_int_type_name(ty)) {
+                        self.bind_local(&safe_ident(name), ty.to_owned());
+                    }
                 }
             } else if matches!(
                 arg_expr,
-                Expr::Call { .. } | Expr::Binary(..) | Expr::Unary(..) | Expr::Paren(..)
+                Expr::Call { .. }
+                    | Expr::Binary(..)
+                    | Expr::Unary(..)
+                    | Expr::Paren(..)
+                    | Expr::Field(..)
+                    | Expr::StructLit { .. }
             ) && reserved.iter().any(|name| reads_owner(arg_expr, name))
             {
                 before = idx + 1;
@@ -191,6 +202,7 @@ impl BloodCtx<'_> {
                 || matches!(
                     expr,
                     Expr::Call { .. }
+                        | Expr::StructLit { .. }
                         | Expr::Unary(..)
                         | Expr::Paren(..)
                         | Expr::Format(..)

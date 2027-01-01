@@ -2210,3 +2210,261 @@ test "reject at first unavailable or illegal byte" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_projected_views_and_asserted_event_payloads_remain_borrowed() {
+    let source = r#"namespace frame
+pub struct Node { pub data: Vec<u8> }
+@derive(Copy)
+pub enum State { Empty, Progress { done: u64, extra:u64 }, Count(u64) }
+pub fn lookup(rows: Vec<Node>, slot:u64) -> Option<view Node> {
+    if slot < rows.len() { return .Some(rows[slot]) }
+    .None
+}
+pub fn measure(s:State) -> u64 {
+    let assert .Progress { done, extra } = s
+    done + extra
+}
+test "buffer generator and checked patterns" {
+    let rows = Vec.new<Node>()
+    let data = Vec.from_fn<u8>(263u64, { i => (i + 11u64).to_u8() })
+    rows.push(Node { data:move data })
+    let assert .Some(first) = lookup(rows,0u64)
+    let state: State = .Count(first.data[260u64].to_u64())
+    let assert .Count(n) = state
+    assert measure(.Progress { extra:n, done:5u64 }) == 20u64
+    assert rows[0].data.len() == 263u64
+}
+"#;
+    let dir = source_tree(
+        "frame_borrows",
+        &[
+            ("package.blood", "Package { name: \"frame\", caps: [] }\n"),
+            ("frame.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_slice_layout_and_checked_byte_decoding_follow_source_abi() {
+    let source = r#"namespace packets
+pub struct Frame { pub kind:u8, pub data:[u8], pub count:u32, pub flags:u16 }
+@repr(C)
+pub struct Wire { pub kind:u8, pub data:[u8], pub count:u32, pub flags:u16 }
+pub fn signed(bytes:[u8]) -> i16 {
+    std.bytes.load_i16_be(bytes, 0u64)
+}
+test "stable slice ABI and signed decoding" {
+    assert std.mem.size_of<u64>() == 8
+    assert std.mem.size_of<Frame>() == 24
+    assert std.mem.size_of<Wire>() == 32
+    let raw = std.text.from_hex("8000ED9FA0F09F")?
+    assert signed(raw.view_of()) == std.i16.MIN
+    assert std.bytes.utf8_safe_prefix_len(raw.view_of(), 99u64) == 5
+    assert std.bytes.utf8_safe_prefix_len(raw.view_of(), 4u64) == 2
+    assert std.bytes.utf8_safe_prefix_len(b"\xed\xa0", 2u64) == 2
+}
+"#;
+    let dir = source_tree(
+        "slice_layout",
+        &[
+            ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
+            ("packets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_inline_callback_and_harness_preserve_mutable_state() {
+    let source = r#"
+namespace bench_driver
+pub fn aggregate(data: [u8], step: ([u8], mut u64) -> ()) -> u64 {
+    let n = 17u64
+    step(data, mut n)
+    step(data, mut n)
+    n
+}
+pub fn run(mut b: std.perf.Bencher, src:[u8]) -> u64 {
+    let n=0u64
+    while b.step() {
+        n += aggregate(src, { bytes,acc => acc = acc * 2 + bytes.len })
+    }
+    n
+}
+test "callbacks update the same accumulator" {
+    assert aggregate(b"012", { bytes,acc => acc = acc * 2 + bytes.len }) == 77u64
+}
+"#;
+    let dir = source_tree(
+        "bench_driver",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"bench_driver\", caps: [] }\n",
+            ),
+            ("fold.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+    let out = dir.with_extension("out");
+    let generated = fs::read_to_string(out.join("src/fold.slime")).expect("converted driver");
+    let client = r#"
+struct Iterations { remaining: u64 }
+impl _BloodBenchDriver for Iterations {
+    fn step(mut self) -> bool {
+        if self.remaining == 0u64 { return false }
+        self.remaining -= 1u64
+        true
+    }
+}
+test "external harness controls the batch" {
+    let mut steps = Iterations { remaining: 3u64 }
+    assert run(mut steps, [1u8, 2u8, 3u8]) == 231u64
+    assert steps.remaining == 0u64
+    assert run(mut steps, [1u8]) == 0u64
+}
+"#;
+    fs::write(dir.join("driver.slime"), format!("{generated}\n{client}"))
+        .expect("standalone client");
+    run(
+        &dir,
+        compiler().to_str().expect("compiler"),
+        &["test", "driver.slime", "--no-record", "--backend", "jit"],
+    );
+}
+
+#[test]
+fn blood_indexed_assert_borrows_payload_and_snapshots_variant_inputs() {
+    let source = r#"namespace packets
+pub enum Packet { Empty, Bytes(Vec<u8>) }
+@derive(Copy)
+pub enum Reason { Missing, Short { needed: u64 } }
+pub struct Tracker { pub limit:u64 }
+pub fn Tracker.record(mut t:Tracker, old:u64, issue:Reason) {
+    let assert .Short { needed } = issue
+    t.limit = old + needed
+}
+pub fn Tracker.update(mut t:Tracker) {
+    t.record(t.limit, Reason.Short { needed:t.limit + 3u64 })
+}
+test "project a borrowed byte stream" {
+    let bytes = Vec.new<u8>()
+    bytes.push(17u8)
+    let rows = Vec.new<Packet>()
+    rows.push(Packet.Bytes(move bytes))
+    let assert .Bytes(data) = rows[0]
+    assert data.view_of()[0] == 17u8
+    assert rows.len() == 1u64
+    let tracker = Tracker { limit:4u64 }
+    tracker.update()
+    assert tracker.limit == 11u64
+}
+"#;
+    let dir = source_tree(
+        "packets_borrow",
+        &[
+            ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
+            ("packets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_mutable_integer_result_constrains_later_sign_conversion() {
+    let source = r#"namespace offsets
+priv fn read_signed(mut x:i64) { x = -32768i64 }
+test "keep the signed bits" {
+    let x = 0
+    read_signed(mut x)
+    assert x.to_u64() == 18446744073709518848u64
+}
+"#;
+    let dir = source_tree(
+        "offsets_sign",
+        &[
+            ("package.blood", "Package { name: \"offsets\", caps: [] }\n"),
+            ("offsets.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_inline_callee_preserves_recursive_forwarding_and_failure() {
+    let source = r#"namespace frames
+pub enum Problem { Missing }
+@inline(never)
+priv fn boundary(n:u64, mut seen:u64) -> u64 fails { Problem } {
+    step(n, mut seen)?
+}
+@inline(always)
+priv fn step(n:u64, mut seen:u64) -> u64 fails { Problem } {
+    if n == 0u64 { fail .Missing }
+    if n == 1u64 { return seen }
+    seen += 1u64
+    boundary(n - 1u64, mut seen)?
+}
+test "repeated callbacks" {
+    let count = 0u64
+    assert boundary(270u64, mut count)? == 269u64
+    assert count == 269u64
+    assert (try boundary(0u64, mut count)) is .Err(.Missing)
+}
+"#;
+    let dir = source_tree(
+        "frames_inline",
+        &[
+            ("package.blood", "Package { name: \"frames\", caps: [] }\n"),
+            ("frames.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_spilled_text_equality_does_not_depend_on_append_history() {
+    let source = r#"namespace labels
+@derive(Eq)
+pub enum Label { Empty, Text(str) }
+@budget(max_heap_allocs: 0)
+priv fn inline_label() -> Label { .Text("xy") }
+test "constructed in different chunks" {
+    let a:Label = .Text(std.text.repeat("xy", 13u64))
+    assert a == .Text("xyxyxyxyxyxyxyxyxyxyxyxyxy")
+    assert a != .Text("xyxyxyxyxyxyxyxyxyxyxyxyxz")
+    assert inline_label() == .Text("xy")
+}
+"#;
+    let dir = source_tree(
+        "labels_spill",
+        &[
+            ("package.blood", "Package { name: \"labels\", caps: [] }\n"),
+            ("labels.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

@@ -29,6 +29,9 @@ impl BloodCtx<'_> {
         let Some(name) = name else {
             return p;
         };
+        if multi.is_none() && matches!(pat, Pattern::Ident(_)) && self.defaults.contains_key(name) {
+            return "_".into();
+        }
         let nested = if p.contains('{') {
             p.strip_prefix("std.").unwrap_or(&p)
         } else {
@@ -85,6 +88,11 @@ impl BloodCtx<'_> {
     /// Blood keeps low bits in all signed integer conversions. Go through a
     /// representable mathematical value on each side of the signed boundary.
     pub(super) fn wrapping_cast(&mut self, arg: &Expr, src: &str, dst: &str) -> Option<String> {
+        let name = self.cast_helper(src, dst)?;
+        Some(format!("{name}({})", self.render_expr(arg, None)))
+    }
+
+    pub(super) fn cast_helper(&mut self, src: &str, dst: &str) -> Option<String> {
         let width = |ty: &str| match ty {
             "i8" | "u8" => Some(8),
             "i16" | "u16" => Some(16),
@@ -121,7 +129,7 @@ impl BloodCtx<'_> {
 }}"
             ),
         );
-        Some(format!("{name}({})", self.render_expr(arg, None)))
+        Some(name)
     }
 
     pub(super) fn wide_call(

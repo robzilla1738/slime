@@ -1,0 +1,22 @@
+// Only withhold a trailing prefix that can still form a valid scalar.
+fn _blood_utf8_prefix(data: [u8], at: u64) -> u64 {
+    let end = if at < data.len().to_u64() { at.to_usize() } else { data.len() }
+    let mut i = end
+    while i > 0usize && end - i < 3usize {
+        i -= 1usize
+        let first = data[i]
+        if (first & 192u8) == 128u8 { continue }
+        if first < 194u8 || first > 244u8 { break }
+        let width = if first < 224u8 { 2usize } else if first < 240u8 { 3usize } else { 4usize }
+        if end - i >= width { break }
+        if end - i > 1usize {
+            let second = data[i+1usize]
+            if first == 224u8 && second < 160u8 { break }
+            if first == 237u8 && second >= 160u8 { break }
+            if first == 240u8 && second < 144u8 { break }
+            if first == 244u8 && second >= 144u8 { break }
+        }
+        return i.to_u64()
+    }
+    end.to_u64()
+}

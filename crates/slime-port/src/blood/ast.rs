@@ -229,6 +229,10 @@ pub enum TypeExpr {
     Array(Box<TypeExpr>, String),
     /// Slice type.
     Slice(Box<TypeExpr>),
+    /// A borrowed value, including a nested Option payload.
+    View(Box<TypeExpr>),
+    /// Explicit mutable callback parameter.
+    Mutable(Box<TypeExpr>),
     /// Tuple type `(A, B)`.
     Tuple(Vec<TypeExpr>),
     /// A non-escaping callback argument.
@@ -264,6 +268,8 @@ pub enum Pattern {
         /// True for a trailing rest pattern.
         rest: bool,
     },
+    /// Require success and trap on an unmatched value.
+    Assert(Box<Pattern>),
     /// Literal pattern.
     Lit(Expr),
 }

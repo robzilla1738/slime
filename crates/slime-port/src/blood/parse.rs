@@ -626,7 +626,12 @@ impl<'a> Parser<'a> {
         let mut ret_view = false;
         let ret_ty = if self.eat_sym("->") {
             ret_view = self.eat_kw("view");
-            Some(self.parse_type()?)
+            let ty = self.parse_type()?;
+            if let TypeExpr::Path { segments, args } = &ty {
+                ret_view |= segments.last().is_some_and(|s| s == "Option")
+                    && matches!(args.as_slice(), [TypeExpr::View(_)]);
+            }
+            Some(ty)
         } else {
             None
         };
@@ -709,6 +714,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, (usize, String)> {
+        if self.eat_kw("view") {
+            return Ok(TypeExpr::View(Box::new(self.parse_type()?)));
+        }
+        if self.eat_kw("mut") {
+            return Ok(TypeExpr::Mutable(Box::new(self.parse_type()?)));
+        }
         if self.eat_sym("&") {
             let _ = self.eat_kw("mut");
             return self.parse_type();
@@ -836,7 +847,11 @@ impl<'a> Parser<'a> {
             };
             self.expect_sym("=")?;
             let init = self.parse_expr(true)?;
-            let (pat, init) = if asserted {
+            let (pat, init) = if asserted
+                && !matches!(&pat,Pattern::Variant{name,args,..} if args.len()==1 && matches!(name.as_str(),"Some"|"Ok"|"Err"))
+            {
+                (Pattern::Assert(Box::new(pat)), init)
+            } else if asserted {
                 let Pattern::Variant { name, mut args, .. } = pat else {
                     return Err((line, "expected a checked optional binding".into()));
                 };
@@ -1335,40 +1350,22 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            if allow_struct && self.check_sym("{") && matches!(&expr,Expr::Field(..)|Expr::Call {..}) &&
-                matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(_))) &&
-                matches!(self.peek(2).map(|t|&t.kind),Some(TokKind::Sym(","))) &&
-                matches!(self.peek(3).map(|t|&t.kind),Some(TokKind::Ident(_))) &&
-                matches!(self.peek(4).map(|t|&t.kind),Some(TokKind::Sym("=>"))) {
-                self.expect_sym("{")?;
-                let a=self.parse_pattern()?;
-                self.expect_sym(",")?;
-                let b=self.parse_pattern()?;
-                self.expect_sym("=>")?;
-                let mut body=Vec::new();
-                while !self.is_eof() && !self.check_sym("}") {body.push(self.parse_stmt()?);}
-                self.expect_sym("}")?;
-                let cb=(false,false,Expr::Closure{params:vec![a,b],body,line});
-                if let Expr::Call{args,..}=&mut expr {args.push(cb)}
-                else {expr=Expr::Call{callee:Box::new(expr),args:vec![cb],type_args:vec![],line};}
-                continue;
-            }
-            if allow_struct && self.check_sym("{") && matches!(&expr, Expr::Call { .. }) {
-                let offset = if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "mut") { 3 } else { 2 };
-                if matches!(self.peek(offset).map(|t| &t.kind), Some(TokKind::Sym("=>"))) {
-                    self.expect_sym("{")?;
-                    let is_mut = self.eat_kw("mut");
-                    let param = self.parse_pattern()?;
-                    self.expect_sym("=>")?;
-                    let mut body = Vec::new();
-                    while !self.is_eof() && !self.check_sym("}") {
-                        body.push(self.parse_stmt()?);
-                    }
-                    self.expect_sym("}")?;
-                    let closure = Expr::Closure { params: vec![param], body, line };
-                    if let Expr::Call { args, .. } = &mut expr { args.push((is_mut, false, closure)); }
-                    continue;
+            if allow_struct
+                && matches!(&expr, Expr::Field(..) | Expr::Call { .. })
+                && self.is_brace_callback()
+            {
+                let cb = self.parse_brace_callback()?;
+                if let Expr::Call { args, .. } = &mut expr {
+                    args.push(cb);
+                } else {
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args: vec![cb],
+                        type_args: vec![],
+                        line,
+                    };
                 }
+                continue;
             }
             if self.eat_sym("[") {
                 let idx = if self.eat_sym("..") {
@@ -1518,7 +1515,45 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn is_brace_callback(&self) -> bool {
+        if !self.check_sym("{") {
+            return false;
+        }
+        let mut i = 1;
+        if matches!(self.peek(i).map(|t| &t.kind),Some(TokKind::Ident(k)) if k=="mut") {
+            i += 1;
+        }
+        while matches!(self.peek(i).map(|t| &t.kind), Some(TokKind::Ident(_))) {
+            match self.peek(i + 1).map(|t| &t.kind) {
+                Some(TokKind::Sym("=>")) => return true,
+                Some(TokKind::Sym(",")) => i += 2,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn parse_brace_callback(&mut self) -> Result<(bool, bool, Expr), (usize, String)> {
+        let line = self.line();
+        self.expect_sym("{")?;
+        let is_mut = self.eat_kw("mut");
+        let mut params = vec![self.parse_pattern()?];
+        while self.eat_sym(",") {
+            params.push(self.parse_pattern()?);
+        }
+        self.expect_sym("=>")?;
+        let mut body = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            body.push(self.parse_stmt()?);
+        }
+        self.expect_sym("}")?;
+        Ok((is_mut, false, Expr::Closure { params, body, line }))
+    }
+
     fn parse_primary(&mut self, allow_struct: bool) -> Result<Expr, (usize, String)> {
+        if self.is_brace_callback() {
+            return Ok(self.parse_brace_callback()?.2);
+        }
         let line = self.line();
         if self.is_if_let() {
             return self.parse_if_let_expr(line, allow_struct);
