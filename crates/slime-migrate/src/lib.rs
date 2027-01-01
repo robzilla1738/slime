@@ -10,6 +10,7 @@ mod parent_imports;
 mod glob_cycles;
 mod glob_modules;
 mod layout;
+mod wrapping_constants;
 pub mod index;
 pub mod json;
 pub mod keywords;
@@ -344,6 +345,7 @@ fn translate_source_with_context(
     };
 
     if source.contains("size_of") || macros_expanded > 0 { layout::fold(&mut file.items); }
+    if source.contains("wrapping_pow") || macros_expanded > 0 { wrapping_constants::fold(&mut file.items); }
     let mut symbols = block_imports::Symbols::default();
     symbols.collect("crate", "src/lib.rs", &file);
     symbols.lower("src/lib.rs", source, &mut file);
@@ -599,6 +601,7 @@ fn translate_crate_with_active(
                     0
                 };
                 if src.contains("size_of") || expanded > 0 { layout::fold(&mut pf.items); }
+                if src.contains("wrapping_pow") || expanded > 0 { wrapping_constants::fold(&mut pf.items); }
                 let mod_dot = module_dot_path_for_rel(&rel);
                 let mod_leaf = mod_dot
                     .rsplit('.')
