@@ -265,3 +265,13 @@ cargo test --offline --locked -q -p slime-lower --test function_limits --test re
 cargo test --offline --locked -q -p slime-lower --test math_parity
 cargo clippy --offline --locked --workspace --all-targets -q -- -D warnings
 ```
+
+At fd81838d strict local workspace Clippy passed on arm64 macOS,
+including all targets. This covers the workspace lint job on this host.
+The separate Wasm manifest, platform jobs, timing and full qualification
+are outside that result.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+cargo clippy --offline --locked --workspace --all-targets --keep-going -q -- -D warnings
+```

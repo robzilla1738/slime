@@ -14,8 +14,10 @@ open. The MP4 movie clock driver grew by 49,840 bytes (1.13%) over
 9ba48241. WAV changes added 16,816 bytes to the driver. Recheck
 guarded binaries against the last qualified build.
 
-Stages two
-and three matched at 1,069,928 bytes, up 4.97% from 1,019,224 bytes.
+Self-hosted stages two and three matched at 1,104,456 bytes at
+31570944. Earlier steps grew from 1,069,928 to 1,087,416 bytes
+(1.63%) and then to 1,104,088 (1.53%). Track peak memory and
+temporary cleanup separately from linear allocation scaling.
 Keep the 1% size limit against the last qualified build.
 
 The compact buffer case uses 52 KiB against the original 128 KiB limit.

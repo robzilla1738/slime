@@ -1022,3 +1022,46 @@ cp crates/slime-port/tests/review_ranges.blood "$OUT/ranges/"
 python3 -B docs/v0.1.0/feature_progress.py --check
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## Compiler limits, high-depth decoding and migration
+
+Through 3fc6c340 there are 227 staging merges. See the [combined
+checks](combined-checks.md) for local strict lint and compiler tests.
+
+- 02a2c15d, 204d1b02 and 1c9dd188 cover retained reader paths,
+  [function budgets](../Z02/function-steps.md) and [typed handle
+  storage](../Z02/typed-handles.md). 2590f944 and fd81838d repair
+  lint and old MIR constructors. Tests distinguish a missing limit
+  from zero. Asynchronous accounting remains a separate concern.
+- 1e202081 and b505f67d add 10-bit HEVC and AV1. The [media
+  comparisons](../D09/README.md) cover 2,622,156 and 2,419,956
+  samples respectively, plus independent seven-frame moving ramps.
+- 4b9cec3d, d508ba57, 1ae91aa5 and 31570944 cover [self-hosted
+  compiler](../Z03/README.md) worker ranges, assignment arms, constant
+  tables and indexed updates. Stage two and three executables and C
+  match. Four mobile_core tests passed on the VM and native backend.
+  Mobile memory consumption remains high.
+- 810c4037 adds [Unicode records](../Z02/graphemes.md), with 11 extra
+  cases checked across four engines. 3fc6c340 repairs [Rust imports](
+  ../Z01/import-forwarding.md). The independent client exposed a glob
+  shadowing issue, fixed at cc771c8b. The translated slime-hir package
+  still has trait, constant and block item errors.
+
+Use the builds in the linked proof pages on arm64 macOS. Additional
+review commands follow.
+
+```sh
+cargo test --offline --locked -p slime-mir --test review_fixture_defaults
+python3 -B packages/media/tests/review_hevc_ramp.py "$MCLI"
+python3 -B packages/media/tests/review_av1_ramp.py "$MCLI"
+python3 -B compiler/tests/review_worker_ranges.py "$SLIME" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_nested_arm.py
+python3 -B compiler/tests/review_constant_grid.py
+python3 -B compiler/tests/review_fixed_row_copy.py "$SLIME" "$Z03_SLIMEC"
+for engine in vm jit native wasm; do
+    "$SLIME_BIN" run crates/slime-port/tests/review_gcb.slime --backend "$engine" --no-record
+done
+python3 -B crates/slime-migrate/tests/test_review_shadowed_import.py
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```

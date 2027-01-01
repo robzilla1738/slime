@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "87935e403af5e1815ec8286c75c23a1146c13d16",
-    "note": "AVC weighting, MP4 movie seeks and four more WAV formats passed focused checks. High bit depths, broader profiles, official suites, high-volume fuzz and hardware proof remain open.",
+    "commit": "b505f67d47e93aeabb97221c9d787348fd18372e",
+    "note": "10-bit HEVC and AV1 passed independent moving ramps. Format coverage and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "1c6741bc6cba2c5a0e6ef9b1b2340ade735b0a71",
-    "note": "214 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "3fc6c3400c9cdda191c6e8793052c4f6fa6441b8",
+    "note": "227 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "d29cef04341328d9923e74d505ebf3c8c6d461b7",
-    "note": "Private forwarding, root aliases, nested module preludes and cyclic sibling fixtures now pass. Whole slime-hir still stops at imported parent bindings. Full crate migration and targets remain open.",
+    "commit": "3fc6c3400c9cdda191c6e8793052c4f6fa6441b8",
+    "note": "Parent imports and explicit binding precedence tested. The slime-hir translation still has trait, constant and block errors.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "d28bfea25ee43d84dc4bfbf936805899d7218a31",
-    "note": "11 of 20 Blood packages passed. All 23 Diff files translate and 77 linked cases pass, including signed bounds. Diff execution, function budgets, handles and other migrations remain open.",
+    "commit": "810c40374fe322e2dff1b0379d0dd70f93f081ca",
+    "note": "Reader, typed handles, step budgets and Unicode record probes passed. End-to-end ports remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "7f1ca47dc7c9af74efb272df8c4577c8772436d8",
-    "note": "131/131 standard tests passed in VM and native builds. Independent UTF-8 storage and sibling import clients passed. Seed reductions and packed disjoint writes agree on four engines. Full packages, bootstrap and qualification remain.",
+    "commit": "31570944a6612fa9e12c3cc2ae0965e86cc89897",
+    "note": "Self-hosted worker ranges, assignment arms, constant tables and array updates checked. Bootstraps match. Ownership and complete parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
