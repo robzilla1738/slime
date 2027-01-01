@@ -252,6 +252,8 @@ impl BloodCtx<'_> {
             ("std.Gen", "bool" | "is_rejected") => Some("bool".into()),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
+            ("std.enc", "hex_decode") => Some("Result<u64, Malformed>".into()),
+            ("std.enc", "hex_32" | "hex_str") => Some("String".into()),
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
             ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
             ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
@@ -441,6 +443,16 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if class == "std.enc" && matches!(method, "push_hex"|"hex_decode"|"hex_32"|"hex_str") {
+            self.standard_error("std.Malformed");
+            self.declare("push_hex_decoded", include_str!("hex.slime"));
+            return match (method,args) {
+                ("hex_decode", [s,(true,_,out)]) => Some(format!("_blood_hex_decode({}, mut {})",self.render_expr(&s.2,Some("str")),self.render_expr(out,None))),
+                ("push_hex", [(true,_,out),raw,count]) => Some(format!("_blood_append_hex(mut {}, {}, {})",self.render_expr(out,None),self.render_expr(&raw.2,Some("[u8]")),self.render_expr(&count.2,Some("u64")))),
+                ("hex_32"|"hex_str",[raw])=>Some(format!("_blood_hex_string({})",self.render_expr(&raw.2,Some("[u8]")))),
+                _=>None,
+            };
+        }
         match (class, method, args) {
             ("std.crypto.Sha256" | "std.hash.Blake3", "new", []) => {
                 let ty = self.builtin_type(callee)?;

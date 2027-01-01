@@ -660,6 +660,17 @@ impl BloodCtx<'_> {
         }
     }
 
+    fn declare_slice_copy(&mut self) {
+                        self.declare(
+                            "slice_copy",
+                            "fn _blood_slice_copy<T: Copy>(v: [T]) -> Vec<T> {
+    let mut out: Vec<T> = Vec.with_capacity(v.len())
+    for i in 0usize..v.len() { out.push(v[i]) }
+    out
+}",
+                        );
+    }
+
     pub(super) fn buffer_call(
         &mut self,
         callee: &Expr,
@@ -671,6 +682,10 @@ impl BloodCtx<'_> {
             return None;
         };
         let class = path(receiver);
+        if let (Some("std.slice"),"to_vec",[source]) = (class.as_deref(),method.as_str(),args) {
+            self.declare_slice_copy();
+            return Some(format!("_blood_slice_copy({})",self.render_expr(&source.2,None)));
+        }
         let method = method.as_str();
         if let ("view_range", [lo, hi]) = (method, args) {
             if self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>") {
@@ -811,14 +826,7 @@ impl BloodCtx<'_> {
                         });
                     }
                     ("to_vec", []) if !vector && !ty.starts_with("[u8") => {
-                        self.declare(
-                            "slice_copy",
-                            "fn _blood_slice_copy<T: Copy>(v: [T]) -> Vec<T> {
-    let mut out: Vec<T> = Vec.with_capacity(v.len())
-    for i in 0usize..v.len() { out.push(v[i]) }
-    out
-}",
-                        );
+                        self.declare_slice_copy();
                         return Some(format!("_blood_slice_copy({base})"));
                     }
                     _ => (),
