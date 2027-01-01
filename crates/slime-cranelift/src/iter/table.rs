@@ -1,11 +1,14 @@
+#[cfg(test)]
+#[path = "tests/row_handles.rs"]
+mod row_handles;
+
 use std::sync::Arc;
 
 use slime_mir::{layout::table_requested_bytes, TrapCode, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
-    marshal_value, marshal_value_with_cols, type_size_abi,
-    unmarshal_value_with_cols, write_default_bytes, CollectionHandle,
+    decode_row, encode_row, marshal_value, type_size_abi, write_default_bytes, CollectionHandle,
 };
 use crate::shadow::{
     RegionKind, RetireReason,
@@ -15,7 +18,7 @@ use crate::trampoline::{
     write_raw_u8, AlignedBuf, JitContext,
 };
 use crate::runtime::*;
-use crate::iter::{buffer::{is_buffer, insert_buffer_tree, Buffer}, columns::HostColumns};
+use crate::iter::buffer::{is_buffer, Buffer};
 
 pub(crate) extern "C" fn rt_table_new(
     ctx: *mut JitContext,
@@ -77,6 +80,7 @@ pub(crate) extern "C" fn rt_table_new(
             };
             inst.arena_id = id as u32;
             host.tables.insert(id, HostTable {
+                separate_slots: false,
                 instance: inst,
                 elem_ty,
                 charged_bytes: charged,
@@ -319,13 +323,7 @@ pub(crate) extern "C" fn rt_table_insert(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
+            decode_row(&host.module, &elem_ty, b)
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -401,13 +399,7 @@ pub(crate) extern "C" fn rt_table_try_insert(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
+            decode_row(&host.module, &elem_ty, b)
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -422,6 +414,12 @@ pub(crate) extern "C" fn rt_table_try_insert(
                 Err(code) => return err_code(code),
             }
         };
+        if maybe_h.is_none() && crate::layout::type_contains_table(&host.module, &elem_ty) {
+            // try_insert consumes its input even when no slot is available.
+            // The error result carries a code, not the rejected owner.
+            let status = release_rejected_row(host, &elem_ty, val_ptr, val_len);
+            if status != ok() { return status; }
+        }
         let eid = slime_mir::EnumId(result_enum_id);
         let module = Arc::clone(&host.module);
         let res = with_bytes_mut(out_enum_ptr, out_enum_len as usize, |dst| {
@@ -512,37 +510,10 @@ pub(crate) extern "C" fn rt_table_get(
                 return err_code(code);
             }
         };
-        let elem_ty = tbl.elem_ty.clone();
-        let module = Arc::clone(&host.module);
-        let mut new_nested = Vec::new();
-        let mut next_id = host.next_table_handle;
-        let mut new_nested_cols = Vec::new();
-        let mut next_col_id = host.next_columns_handle;
-        let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
-            marshal_value_with_cols(
-                &module,
-                &elem_ty,
-                &val,
-                dst,
-                &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = next_col_id;
-                    next_col_id += 1;
-                    new_nested_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
-            )
-        });
-        match res {
-            Some(Ok(())) => host
-                .commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols)
-                .map_or_else(err_code, |()| ok()),
+        match with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
+            encode_row(&host.module, &tbl.elem_ty, &val, dst)
+        }) {
+            Some(Ok(())) => ok(),
             Some(Err(code)) => err_code(code),
             None => err_code(TrapCode::Panic),
         }
@@ -589,38 +560,7 @@ pub(crate) extern "C" fn rt_table_get_mut(
         let val = tbl.instance.read_row(dense);
         let guard_id = host.shadow.next_guard_id();
         let mut buf = AlignedBuf::new_zeroed_for(elem_size as usize, guard_id);
-        let module = Arc::clone(&host.module);
-        let mut new_nested = Vec::new();
-        let mut next_id = host.next_table_handle;
-        let mut new_nested_cols = Vec::new();
-        let mut next_col_id = host.next_columns_handle;
-        let mres = if elem_size > 0 {
-            marshal_value_with_cols(
-                &module,
-                &elem_ty,
-                &val,
-                buf.as_bytes_mut(),
-                &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = next_col_id;
-                    next_col_id += 1;
-                    new_nested_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
-            )
-        } else {
-            Ok(())
-        };
-        if let Err(code) = mres {
-            return err_code(code);
-        }
-        if let Err(code) = host.commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols) {
+        if let Err(code) = encode_row(&host.module, &elem_ty, &val, buf.as_bytes_mut()) {
             return err_code(code);
         }
         let ptr_addr = buf.as_mut_ptr() as u64;
@@ -676,37 +616,10 @@ pub(crate) extern "C" fn rt_table_get_at(
                 return err_code(code);
             }
         };
-        let elem_ty = tbl.elem_ty.clone();
-        let module = Arc::clone(&host.module);
-        let mut new_nested = Vec::new();
-        let mut next_id = host.next_table_handle;
-        let mut new_nested_cols = Vec::new();
-        let mut next_col_id = host.next_columns_handle;
-        let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
-            marshal_value_with_cols(
-                &module,
-                &elem_ty,
-                &val,
-                dst,
-                &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                },
-                &mut |et, c| {
-                    let cid = next_col_id;
-                    next_col_id += 1;
-                    new_nested_cols.push((cid, c.clone(), et.clone()));
-                    Ok(cid)
-                },
-            )
-        });
-        match res {
-            Some(Ok(())) => host
-                .commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols)
-                .map_or_else(err_code, |()| ok()),
+        match with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
+            encode_row(&host.module, &tbl.elem_ty, &val, dst)
+        }) {
+            Some(Ok(())) => ok(),
             Some(Err(code)) => err_code(code),
             None => err_code(TrapCode::Panic),
         }
@@ -772,13 +685,7 @@ pub(crate) extern "C" fn rt_table_set(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
+            decode_row(&host.module, &elem_ty, b)
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -787,10 +694,18 @@ pub(crate) extern "C" fn rt_table_set(
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
+        // TableSet replaces a live owner. Dense TableSetAt also serves
+        // as a move primitive for shifts, so it cannot retire its source.
+        let mut old = Vec::new();
+        if let Ok(dense) = tbl.instance.resolve_handle(h) {
+            if let Err(code) = tbl.owned_handles(&host.module, [dense as u32], &mut old) {
+                return err_code(code);
+            }
+        }
         match tbl.instance.set(h, val) {
             Ok(()) => {
                 host.drop_pending_for(tbl_handle, Some(h.slot));
-                ok()
+                host.release_collections(old, true)
             }
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
@@ -826,13 +741,7 @@ pub(crate) extern "C" fn rt_table_set_at(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                b,
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            )
+            decode_row(&host.module, &elem_ty, b)
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -859,62 +768,46 @@ pub(crate) extern "C" fn rt_table_set_at(
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
+/// TableTake transfers the existing backing handles. A plain removal
+/// retires them. Neither path allocates replacement nested storage.
+pub(crate) extern "C" fn rt_table_take(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_ptr: *mut u8,
+    len: u32,
+    swap: u32,
+) -> u32 {
+    let status = rt_table_get(ctx, tbl_handle, h_ptr, out_ptr, len);
+    if status != ok() { return status; }
+    remove_row(ctx, tbl_handle, h_ptr, std::ptr::null_mut(), swap != 0, true)
+}
+
 pub(crate) extern "C" fn rt_table_remove(
     ctx: *mut JitContext,
     tbl_handle: u64,
     h_ptr: *const u8,
     out_bool: *mut u8,
 ) -> u32 {
-    if let Err(st) = with_host_mut(ctx, |host| {
-        host.shadow_check_read(h_ptr, 12)?;
-        if !out_bool.is_null() {
-            host.shadow_check_write(out_bool, 1)?;
-        }
-        Ok(())
-    })
-    .unwrap_or(Ok(()))
-    {
-        return st;
-    }
-    let Some(h) = read_raw_handle(h_ptr) else {
-        return err_code(TrapCode::Panic);
-    };
-    with_host_mut(ctx, |host| {
-        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.remove(h, out_bool, &mut host.shadow, false).map_or_else(err_code, |()| ok());
-        }
-        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
-            return err_code(code);
-        }
-        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
-            return err_code(TrapCode::StaleHandle);
-        };
-        match tbl.instance.remove_stable(h) {
-            Ok(removed) => {
-                if removed {
-                    host.drop_pending_for(tbl_handle, Some(h.slot));
-                }
-                if !out_bool.is_null() && !write_raw_u8(out_bool, u8::from(removed)) {
-                    return err_code(TrapCode::Panic);
-                }
-                ok()
-            }
-            Err(code) => {
-                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
-                let tid = tbl.instance.arena_id;
-                let len = tbl.instance.len();
-                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
-                err_code(code)
-            }
-        }
-    })
-    .unwrap_or_else(|| err_code(TrapCode::Panic))
+    remove_row(ctx, tbl_handle, h_ptr, out_bool, false, false)
 }
+
 pub(crate) extern "C" fn rt_table_swap_remove(
     ctx: *mut JitContext,
     tbl_handle: u64,
     h_ptr: *const u8,
     out_bool: *mut u8,
+) -> u32 {
+    remove_row(ctx, tbl_handle, h_ptr, out_bool, true, false)
+}
+
+fn remove_row(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_bool: *mut u8,
+    swap: bool,
+    transfer: bool,
 ) -> u32 {
     if let Err(st) = with_host_mut(ctx, |host| {
         host.shadow_check_read(h_ptr, 12)?;
@@ -931,8 +824,17 @@ pub(crate) extern "C" fn rt_table_swap_remove(
         return err_code(TrapCode::Panic);
     };
     with_host_mut(ctx, |host| {
+        let mut dropped = Vec::new();
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.remove(h, out_bool, &mut host.shadow, true).map_or_else(err_code, |()| ok());
+            if !transfer && h.slot < buf.len {
+                if let Err(code) = buf.owned_handles(&host.module, h.slot..h.slot + 1, &mut dropped) {
+                    return err_code(code);
+                }
+            }
+            if let Err(code) = buf.remove(h, out_bool, &mut host.shadow, swap) {
+                return err_code(code);
+            }
+            return host.release_collections(dropped, true);
         }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
@@ -940,10 +842,20 @@ pub(crate) extern "C" fn rt_table_swap_remove(
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        match tbl.instance.swap_remove(h) {
+        if !transfer {
+            if let Ok(dense) = tbl.instance.resolve_handle(h) {
+                if let Err(code) = tbl.owned_handles(&host.module, [dense as u32], &mut dropped) {
+                    return err_code(code);
+                }
+            }
+        }
+        let result = if swap { tbl.instance.swap_remove(h) } else { tbl.instance.remove_stable(h) };
+        match result {
             Ok(removed) => {
                 if removed {
                     host.drop_pending_for(tbl_handle, Some(h.slot));
+                    let status = host.release_collections(dropped, true);
+                    if status != ok() { return status; }
                 }
                 if !out_bool.is_null() && !write_raw_u8(out_bool, u8::from(removed)) {
                     return err_code(TrapCode::Panic);
@@ -1099,49 +1011,7 @@ pub(crate) extern "C" fn rt_table_retain_mut(
             }
             let row = tbl.instance.read_row(dense_idx as usize);
             if elem_size > 0 {
-                let module = Arc::clone(&host.module);
-                let mut new_nested = Vec::new();
-                let mut next_id = host.next_table_handle;
-                let mut new_nested_cols = Vec::new();
-                let mut next_col_id = host.next_columns_handle;
-                marshal_value_with_cols(
-                    &module,
-                    &elem_ty,
-                    &row,
-                    row_buf.as_bytes_mut(),
-                    &mut |t| {
-                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                        let nid = next_id;
-                        next_id += 1;
-                        new_nested.push((nid, t.clone(), nt_ty));
-                        Ok(nid)
-                    },
-                    &mut |et, c| {
-                        let cid = next_col_id;
-                        next_col_id += 1;
-                        new_nested_cols.push((cid, c.clone(), et.clone()));
-                        Ok(cid)
-                    },
-                )?;
-                host.next_table_handle = next_id;
-                host.next_columns_handle = next_col_id;
-                for (nid, nt, nt_ty) in new_nested {
-                    insert_buffer_tree(
-                        &module,
-                        nid,
-                        nt,
-                        nt_ty,
-                        &mut host.next_table_handle,
-                        &mut host.next_columns_handle,
-                        &mut host.buffers,
-                        &mut host.tables,
-                        &mut host.columns,
-                        &mut host.shadow,
-                    )?;
-                }
-                for (cid, nc, n_et) in new_nested_cols {
-                    host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-                }
+                encode_row(&host.module, &elem_ty, &row, row_buf.as_bytes_mut())?;
             }
             Ok(())
         });
@@ -1196,13 +1066,7 @@ pub(crate) extern "C" fn rt_table_retain_mut(
             let updated = if elem_size == 0 {
                 Value::Unit
             } else {
-                unmarshal_value_with_cols(
-                    &host.module,
-                    &elem_ty,
-                    row_buf.as_bytes(),
-                    &|id| host.fetch_table(id),
-                    &|id| host.fetch_columns(id),
-                )?
+                decode_row(&host.module, &elem_ty, row_buf.as_bytes())?
             };
             let tbl = host
                 .tables
@@ -1222,8 +1086,13 @@ pub(crate) extern "C" fn rt_table_retain_mut(
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
+        let mut discarded = Vec::new();
+        let rows = (0..tbl.instance.len()).filter(|&i| !keep[i as usize]);
+        if let Err(code) = tbl.owned_handles(&host.module, rows, &mut discarded) {
+            return err_code(code);
+        }
         tbl.instance.compact_by_mask(&keep);
-        ok()
+        host.release_collections(discarded, true)
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
@@ -1280,45 +1149,8 @@ pub(crate) extern "C" fn rt_table_pair_mut(
         let mut buf_a = host.alloc_buf_zeroed(elem_size);
         let mut buf_b = host.alloc_buf_zeroed(elem_size);
         if let (Some(ra), Some(rb)) = (ra, rb) {
-            let module = Arc::clone(&host.module);
-            let mut new_nested = Vec::new();
-            let mut next_id = host.next_table_handle;
-            let mut new_nested_cols = Vec::new();
-            let mut next_col_id = host.next_columns_handle;
-            let mut reg_t = |t: &TableInstance| {
-                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                let nid = next_id;
-                next_id += 1;
-                new_nested.push((nid, t.clone(), nt_ty));
-                Ok(nid)
-            };
-            let mut reg_c = |et: &Type, c: &slime_vm::ColumnsInstance| {
-                let cid = next_col_id;
-                next_col_id += 1;
-                new_nested_cols.push((cid, c.clone(), et.clone()));
-                Ok(cid)
-            };
-            marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-            marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-            host.next_table_handle = next_id;
-            host.next_columns_handle = next_col_id;
-            for (nid, nt, nt_ty) in new_nested {
-                insert_buffer_tree(
-                    &module,
-                    nid,
-                    nt,
-                    nt_ty,
-                    &mut host.next_table_handle,
-                    &mut host.next_columns_handle,
-                    &mut host.buffers,
-                    &mut host.tables,
-                    &mut host.columns,
-                    &mut host.shadow,
-                )?;
-            }
-            for (cid, nc, n_et) in new_nested_cols {
-                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-            }
+            encode_row(&host.module, &elem_ty, &ra, buf_a.as_bytes_mut())?;
+            encode_row(&host.module, &elem_ty, &rb, buf_b.as_bytes_mut())?;
         }
         let (sid_a, ep_a) = host.shadow.register_heap(
             buf_a.guard_id(),
@@ -1368,13 +1200,7 @@ pub(crate) extern "C" fn rt_table_pair_mut(
         let ua = if elem_size == 0 {
             Value::Unit
         } else {
-            match unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                buf_a.as_bytes(),
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            ) {
+            match decode_row(&host.module, &elem_ty, buf_a.as_bytes()) {
                 Ok(v) => v,
                 Err(code) => return err_code(code),
             }
@@ -1382,13 +1208,7 @@ pub(crate) extern "C" fn rt_table_pair_mut(
         let ub = if elem_size == 0 {
             Value::Unit
         } else {
-            match unmarshal_value_with_cols(
-                &host.module,
-                &elem_ty,
-                buf_b.as_bytes(),
-                &|id| host.fetch_table(id),
-                &|id| host.fetch_columns(id),
-            ) {
+            match decode_row(&host.module, &elem_ty, buf_b.as_bytes()) {
                 Ok(v) => v,
                 Err(code) => return err_code(code),
             }
@@ -1465,45 +1285,8 @@ pub(crate) extern "C" fn rt_table_for_each_pair_mut(
                 if elem_size > 0 {
                     let ra = tbl.instance.read_row(i as usize);
                     let rb = tbl.instance.read_row(j as usize);
-                    let module = Arc::clone(&host.module);
-                    let mut new_nested = Vec::new();
-                    let mut next_id = host.next_table_handle;
-                    let mut new_nested_cols = Vec::new();
-                    let mut next_col_id = host.next_columns_handle;
-                    let mut reg_t = |t: &TableInstance| {
-                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                        let nid = next_id;
-                        next_id += 1;
-                        new_nested.push((nid, t.clone(), nt_ty));
-                        Ok(nid)
-                    };
-                    let mut reg_c = |et: &Type, c: &slime_vm::ColumnsInstance| {
-                        let cid = next_col_id;
-                        next_col_id += 1;
-                        new_nested_cols.push((cid, c.clone(), et.clone()));
-                        Ok(cid)
-                    };
-                    marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-                    marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
-                    host.next_table_handle = next_id;
-                    host.next_columns_handle = next_col_id;
-                    for (nid, nt, nt_ty) in new_nested {
-                        insert_buffer_tree(
-                            &module,
-                            nid,
-                            nt,
-                            nt_ty,
-                            &mut host.next_table_handle,
-                            &mut host.next_columns_handle,
-                            &mut host.buffers,
-                            &mut host.tables,
-                            &mut host.columns,
-                            &mut host.shadow,
-                        )?;
-                    }
-                    for (cid, nc, n_et) in new_nested_cols {
-                        host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-                    }
+                    encode_row(&host.module, &elem_ty, &ra, buf_a.as_bytes_mut())?;
+                    encode_row(&host.module, &elem_ty, &rb, buf_b.as_bytes_mut())?;
                 }
                 Ok(())
             });
@@ -1561,24 +1344,12 @@ pub(crate) extern "C" fn rt_table_for_each_pair_mut(
                 let ua = if elem_size == 0 {
                     Value::Unit
                 } else {
-                    unmarshal_value_with_cols(
-                        &host.module,
-                        &elem_ty,
-                        buf_a.as_bytes(),
-                        &|id| host.fetch_table(id),
-                        &|id| host.fetch_columns(id),
-                    )?
+                    decode_row(&host.module, &elem_ty, buf_a.as_bytes())?
                 };
                 let ub = if elem_size == 0 {
                     Value::Unit
                 } else {
-                    unmarshal_value_with_cols(
-                        &host.module,
-                        &elem_ty,
-                        buf_b.as_bytes(),
-                        &|id| host.fetch_table(id),
-                        &|id| host.fetch_columns(id),
-                    )?
+                    decode_row(&host.module, &elem_ty, buf_b.as_bytes())?
                 };
                 let tbl = host
                     .tables

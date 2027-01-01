@@ -1,0 +1,30 @@
+struct Payload { rows: Vec<Vec<u8>>, label: String }
+struct Entry { id: u32, data: Option<Payload> }
+
+fn make(id: u32) -> Entry {
+    let mut children: Vec<Vec<u8>> = Vec.new()
+    for k in 0u32..3u32 {
+        let mut child: Vec<u8> = Vec.new()
+        child.push((k + id).to_u8())
+        children.push(child)
+    }
+    Entry { id: id, data: Some(Payload { rows: children, label: String.from("owned") }) }
+}
+
+pub fn main() -> i32 {
+    let mut t = table.<Entry>.with_capacity(8u32)
+    for i in 0u32..8u32 { let _ = t.try_insert(make(i)) }
+    t.retain_mut(|mut row| { row.id % 2u32 == 0u32 })
+    for i in 8u32..12u32 { let _ = t.try_insert(make(i)) }
+    let cols = t.into_columns()
+    let mut again = cols.into_table()
+    let mut sum = 0u32
+    for _, row in again {
+        let Some(owned) = row.data else { return 1i32 }
+        if owned.label.len() != 5usize || owned.rows.len() != 3usize { return 2i32 }
+        sum += owned.rows[2usize][0usize].to_u32()
+    }
+    again.retain_mut(|mut row| { row.id > 100u32 })
+    if again.len() != 0usize || sum != 66u32 { return 3i32 }
+    0i32
+}

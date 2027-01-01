@@ -354,7 +354,7 @@ fn par_handles_attach_rolls_back_atomically_and_finish_charges_grown_and_new() {
     let tid = tc.next_table_handle;
     tc.next_table_handle += 1;
     let tinst = TableInstance::new(0, None, vec![("v".into(), Type::U32)], 10);
-    tc.tables.insert(tid, HostTable { instance: tinst, elem_ty: Type::U32, charged_bytes: 0 });
+    tc.tables.insert(tid, HostTable { separate_slots: false, instance: tinst, elem_ty: Type::U32, charged_bytes: 0 });
     tback[0..8].copy_from_slice(&tid.to_ne_bytes());
     par_handles::merge_par_child(&tpool_mu, &tplan, 0..1, &mut tc);
     let tpool = tpool_mu.into_inner().unwrap_or_else(|e| e.into_inner());
