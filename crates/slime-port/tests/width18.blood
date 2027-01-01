@@ -1,0 +1,14 @@
+namespace width_oracle
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    assert std.text.unicode_version() == "18.0.0"
+    let mut previous: u64 = 3
+    for i in 0..0x110000 {
+        if i >= 0xd800 && i <= 0xdfff { continue }
+        let width = std.text.char_width(std.text.Char(i.to_u32()))
+        if width != previous {
+            std.sys.Stdio.write_out("$i $width\n")?
+            previous = width
+        }
+    }
+}
