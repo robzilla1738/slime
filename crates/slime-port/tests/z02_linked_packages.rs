@@ -5562,3 +5562,40 @@ test "pending keys outlive their input and invalid UTF-8 is absent" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_key_text() {
+    let source = r#"namespace key_text
+@budget(max_heap_allocs: 0)
+fn matches_key(raw:[u8], want:str)->bool {
+    std.json.key_eq(raw,want)
+}
+fn unpack(raw:[u8])->str {
+    let value:str=std.json.key_str(raw) catch {
+        std.json.Bad { .. } => return "bad"
+    }
+    value
+}
+test "escaped JSON keys compare without allocation and reject bad escapes" {
+    assert matches_key("a\\u0062\\n","ab\n")
+    assert matches_key("x\\ud83d\\ude80","x🚀")
+    assert !matches_key("\\ud83d","")
+    assert !matches_key("a\"b","a\"b")
+    assert unpack("a\\u0062")=="ab"
+    assert unpack("\\uD800")=="�"
+    assert matches_key("\\ud83d","�")
+    assert unpack("\\x")=="bad"
+}
+"#;
+    let dir = source_tree(
+        "key_text",
+        &[
+            ("package.blood", "Package { name: \"key_text\", caps: [] }\n"),
+            ("key_text.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
