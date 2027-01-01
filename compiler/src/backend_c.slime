@@ -857,8 +857,10 @@ fn emit_vec_fns_only(mut out: String, elem_ty: str) {
     vname.push_str(m.as_str())
     let mut sl_name = String.from("sl_g_sl_")
     sl_name.push_str(m.as_str())
-    let mut opt_name = String.from("sl_g_opt_")
-    opt_name.push_str(m.as_str())
+    let mut opt_ty = String.from("Option<")
+    opt_ty.push_str(elem_ty)
+    opt_ty.push_str(">")
+    let opt_name = c_ty(opt_ty.as_str())
 
     out.push_str("static inline ")
     out.push_str(vname.as_str())
@@ -930,7 +932,7 @@ fn emit_slice_typedef(mut out: String, elem_ty: str) {
 fn emit_opt_typedef(mut out: String, elem_ty: str) {
     let m = mangle_ty(elem_ty)
     let ct = c_ty(elem_ty)
-    out.push_str("struct "); out.push_str("sl_g_opt_"); out.push_str(m.as_str()); out.push_str(" { uint8_t tag; ")
+    out.push_str("struct sl_g_opt_"); out.push_str(m.as_str()); out.push_str(" { uint8_t tag; ")
     out.push_str(ct.as_str())
     out.push_str(" val; };\n")
 }
@@ -1063,7 +1065,7 @@ fn collect_all_types(prog: ResolvedProgram, mut cg: Cg) {
     while vi < cg.reg.vecs.len() {
         let e = cg.reg.vecs[vi].clone()
         if e.as_str() != "u8" {
-            push_uniq(mut cg.reg.opts, e.as_str())
+            if e != "String" { push_uniq(mut cg.reg.opts, e.as_str()) }
             push_uniq(mut cg.reg.slices, e.as_str())
         }
         vi += 1usize
@@ -5346,7 +5348,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     while vci < cg.reg.vecs.len() {
         let e = cg.reg.vecs[vci].clone()
         if e.as_str() != "u8" {
-            push_uniq(mut cg.reg.opts, e.as_str())
+            if e != "String" { push_uniq(mut cg.reg.opts, e.as_str()) }
             push_uniq(mut cg.reg.slices, e.as_str())
         }
         vci += 1usize
