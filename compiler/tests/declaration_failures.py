@@ -44,10 +44,48 @@ CASES = [
     ("let x: Entry<i32,bool> = .Value(2i32)", ["E0309"]),
     ("let x = 128i8", ["E0319"]),
     ("let x = -129i8", ["E0319"]),
+    ("let x = -128i8", []),
+    ("let x = -0u8", []),
+    ("let x = -1u8", ["E0319"]),
+    ("let x = 0xffi8", ["E0319"]),
+    ("let x = 255u8", []),
+    ("let x = 4294967296u32", ["E0319"]),
+    ("let x = 18446744073709551615u64", []),
+    ("let x = 18446744073709551616u64", ["E0319"]),
+    ("let x = -9223372036854775808i64", []),
 ]
 
 
 class DeclarationFailures(unittest.TestCase):
+    def test_public_nested_field_without_importing_the_inner_type(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            (root / "shapes.slime").write_text("""
+                pub struct Inner { pub value: i32 }
+                pub struct Outer { pub inside: Inner }
+            """)
+            path = root / "main.slime"
+            path.write_text("""
+                mod shapes
+                use shapes.Outer
+                fn read(o: Outer) -> i32 { o.inside.value }
+                pub fn main() {}
+            """)
+            (root / "slime.toml").write_text("""
+                [package]
+                name = "nested_types"
+                version = "0.1.0"
+                edition = "0.5"
+                [[bin]]
+                name = "main"
+                path = "main.slime"
+            """)
+            for compiler in ("SLIME", "Z03_SLIMEC"):
+                with self.subTest(compiler=compiler):
+                    result = subprocess.run([os.environ[compiler], "check", path],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_diagnostic_codes(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
