@@ -2006,3 +2006,40 @@ test "prepare both arguments before updating the receiver once" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_borrow_origin_and_callbacks_keep_ranges_and_order() {
+    let source = r#"namespace events
+pub fn tail(skip: u64, data: [u8]) -> [u8] from { data } {
+    data[skip..data.len()]
+}
+pub fn visit(data: [u8], on_event: (u64, u8) -> () from { on_event }) {
+    let i = 0u64
+    loop {
+        if i == data.len() { break }
+        let b = data[i]
+        match b {
+            0 => break,
+            _ => on_event(i, b),
+        }
+        i += 1
+    }
+}
+test "trim and iterate until terminator" {
+    let data: [u8; 5] = [9u8, 12, 11, 0, 4]
+    let total = 0u64
+    visit(tail(1, data)) { i, byte =>
+        total += (i+1) * byte.to_u64()
+    }
+    assert total == 34u64
+}
+"#;
+    let dir = source_tree("events", &[
+        ("package.blood", "Package { name: \"events\", caps: [] }\n"),
+        ("events.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
