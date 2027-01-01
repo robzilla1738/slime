@@ -26,5 +26,10 @@ test "sibling" {
 }
 "#;
     let errors = compile_to_mir("sibling", source).expect_err("reject an unprovided call");
-    assert!(errors.iter().any(|d| d.code == "E0315"), "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code.is_some_and(|code| code.as_str() == "E0315")),
+        "{errors:?}"
+    );
 }
