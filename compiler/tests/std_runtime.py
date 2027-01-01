@@ -29,6 +29,39 @@ class Runtime(unittest.TestCase):
             }
         """, "254\n1\n255\n0\n1\n1\n254\n255\n")
 
+    def test_text_mutations(self):
+        self.compare("""
+            struct Report { data: String }
+            pub fn main() {
+                let mut r = Report { data: String.with_capacity(4usize) }
+                r.data.push_str("Å")
+                println(r.data.push_scalar(0x1f642u32))
+                println(r.data.push_scalar(0xdfffu32))
+                r.data.push_u64_dec(18446744073709551615u64)
+                let view = r.data.as_str()
+                println(view.starts_with("Å"))
+                println(view.ends_with("15"))
+                println(view.contains("🙂184"))
+                println(view)
+                r.data.clear()
+                println(r.data.len())
+            }
+        """, "true\nfalse\ntrue\ntrue\ntrue\nÅ🙂18446744073709551615\n0\n")
+
+    def test_text_delimiters(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            src = Path(work) / "delimiter.slime"
+            src.write_text("""
+                test "first complete delimiter" {
+                    let s = "x🙂y🙂z"
+                    assert s.split_once("🙂") == Some(("x", "y🙂z"))
+                    assert s.split_once("--") == None
+                    assert s.split_once("") == Some(("", s))
+                    assert s.split_once("z") == Some(("x🙂y🙂", ""))
+                }
+            """)
+            self.vm_test(src, 1)
+
     def vm_test(self, file, wanted):
         for key in ("SLIME", "Z03_SLIMEC"):
             with self.subTest(compiler=key, file=file):
