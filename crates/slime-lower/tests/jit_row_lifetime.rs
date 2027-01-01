@@ -110,3 +110,38 @@ fn replacing_an_owned_row_releases_the_old_children() {
         }"#,
     );
 }
+
+#[test]
+fn converted_columns_keep_row_children_alive_and_release_them_on_drop() {
+    exercise(
+        r#"
+        struct Tags { values: Vec<i32> }
+        pub fn run() -> i32 {
+            let mut t = table.<Tags>.with_capacity(2usize)
+            let mut data: Vec<i32> = Vec.new()
+            data.push(27)
+            let _ = t.insert(Tags { values: data })
+            let cols = t.into_columns()
+            if cols.len() != 1usize { return 8 }
+            27
+        }"#,
+    );
+}
+
+#[test]
+fn repeated_layout_change_releases_each_set_of_slot_metadata() {
+    exercise(
+        r#"
+        struct Row { id: i32 }
+        pub fn run() -> i32 {
+            let mut t = table.<Row>.with_capacity(2usize)
+            let _ = t.insert(Row { id: 3 })
+            let cols = t.into_columns()
+            let rows = cols.into_table()
+            let dense = rows.into_columns()
+            let again = dense.into_table()
+            if again.len() != 1usize { return 8 }
+            27
+        }"#,
+    );
+}
