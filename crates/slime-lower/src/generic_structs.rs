@@ -147,6 +147,11 @@ impl MirLowerCtx<'_> {
                 span: Self::mir_span(variant.span),
             });
         }
+        if hir.enums[&did].attrs.is_copy && variants.iter().flat_map(|v| &v.payload)
+            .any(|ty| matches!(ty, Type::Slice { mutable: false, .. }))
+        {
+            self.module.view_enums.insert(eid);
+        }
         self.module.enums[eid.index()].variants = variants;
     }
 

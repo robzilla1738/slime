@@ -980,6 +980,7 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         && previous.linear_structs == registered.linear_structs
         && previous.view_structs == registered.view_structs
         && previous.owned_structs == registered.owned_structs
+        && previous.view_enums == registered.view_enums
         && previous.linear_enums == registered.linear_enums
         && previous.user_drops.struct_drops.keys().eq(registered.user_drops.struct_drops.keys())
         && previous.user_drops.enum_drops.keys().eq(registered.user_drops.enum_drops.keys())

@@ -234,6 +234,7 @@ impl Key {
             structs,
             linear_structs,
             view_structs,
+            view_enums,
             owned_structs,
             linear_enums,
             unpacked_linear_temps,

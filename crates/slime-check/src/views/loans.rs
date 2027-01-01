@@ -1,5 +1,24 @@
 use super::*;
 
+/// Qualified variant constructors carry the loans of their arguments.
+/// The receiver in `Kind.Data(bytes)` names a type, never the storage.
+pub(crate) fn variant_inputs<'a>(
+    hir: &slime_hir::HirModule,
+    types: &crate::checker::HirIdMap<Ty>,
+    expr: &'a HirExpr,
+) -> Option<&'a [HirCallArg]> {
+    match &expr.kind {
+        HirExprKind::Call { callee, args, .. }
+            if matches!(callee_resolution(callee), Some(Resolution::Variant(..))) => Some(args),
+        HirExprKind::MethodCall { base, method, args, .. } => {
+            let Ty::TypeRef(receiver) = types.get(&base.id)? else { return None };
+            let Ty::Named(id, _) = receiver.as_ref() else { return None };
+            hir.enums.get(id)?.variants.iter().any(|v| v.name == *method).then_some(args)
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_expr_view_origins(
     hir: &slime_hir::HirModule,
@@ -13,6 +32,14 @@ pub(crate) fn collect_expr_view_origins(
     temps: &mut Vec<Span>,
 ) {
     if expected_ty.is_some_and(|t| !contains_return_view_in(hir, t)) {
+        return;
+    }
+    if let Some(args) = variant_inputs(hir, expr_types, expr) {
+        for arg in args {
+            if expr_types.get(&arg.value.id).is_some_and(|t| contains_return_view_in(hir, t)) {
+                collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+            }
+        }
         return;
     }
     match &expr.kind {
@@ -779,6 +806,12 @@ impl<'a> LoanAnalyzer<'a> {
     }
 
     pub(crate) fn collect_expr_loans(&self, expr: &HirExpr, out: &mut Vec<Loan>, include_self_view: bool) {
+        if let Some(args) = variant_inputs(self.hir, self.expr_types, expr) {
+            for arg in args {
+                self.collect_expr_loans(&arg.value, out, include_self_view);
+            }
+            return;
+        }
         if self.projected_loans(expr, &[], out) {
             return;
         }

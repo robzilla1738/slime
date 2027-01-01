@@ -88,6 +88,12 @@ pub(crate) fn ty_may_contain_fn(ty: &Ty) -> bool {
 
 impl Checker<'_> {
     pub(crate) fn collect_view_alias_places(&self, expr: &HirExpr, out: &mut Vec<PlacePath>) {
+        if let Some(args) = views::variant_inputs(self.hir, &self.expr_types, expr) {
+            for arg in args {
+                self.collect_view_alias_places(&arg.value, out);
+            }
+            return;
+        }
         for place in views::storage_place_paths(
             self.hir,
             expr,
@@ -480,6 +486,12 @@ impl Checker<'_> {
     }
 
     pub(crate) fn collect_view_sources(&self, expr: &HirExpr, sources: &mut Vec<PlacePath>) {
+        if let Some(args) = views::variant_inputs(self.hir, &self.expr_types, expr) {
+            for arg in args {
+                self.collect_view_sources(&arg.value, sources);
+            }
+            return;
+        }
         let mut add = |path: PlacePath| {
             if !sources.contains(&path) {
                 sources.push(path);
