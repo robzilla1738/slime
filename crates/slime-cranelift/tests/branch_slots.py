@@ -41,5 +41,5 @@ pub fn main() -> i32 {
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        for count in [2, 192]:
+        for count in [2, 192, 384]:
             run(Path(tmp), count)
