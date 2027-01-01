@@ -8,7 +8,8 @@ use crate.token.{Diag, diag_new}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, PatKind, StmtKind, TyKind,
 }
-use crate.resolve.{ResolvedProgram, SymKind, resolve_type}
+use crate.instantiate.{GenericCall, Instances, build_instances, specialize_type, type_parameter}
+use crate.resolve.{ResolvedProgram, SymKind, resolve_function, resolve_type}
 
 pub struct VarBinding {
     pub name: String,
@@ -18,6 +19,8 @@ pub struct VarBinding {
 }
 
 pub struct CheckResult {
+    pub instances: Instances,
+    pub imported_calls: Vec<(usize, String)>,
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
     pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
@@ -25,6 +28,10 @@ pub struct CheckResult {
 }
 
 struct CheckCtx {
+    generic_calls: Vec<GenericCall>,
+    imported_calls: Vec<(usize, String)>,
+    caller_mod: usize,
+    caller_item: usize,
     vars: Vec<VarBinding>,
     scope_depth: u32,
     cur_ret_ty: String,
@@ -34,6 +41,7 @@ struct CheckCtx {
     expr_tys: Vec<String>,
     module_calls: Vec<bool>,
     ty_off: usize,           // offset of the current module's slots in `expr_tys`
+    copy_params: Vec<String>,
     ty_params: Vec<String>,  // generic type parameters of the function being checked
 }
 
@@ -414,20 +422,140 @@ fn function_signature(prog: ResolvedProgram, symbol: usize, arg_tys: [String]) -
     Some((sub, prog.mods[mi].ast.items[iu].params_len))
 }
 
-fn lookup_fn_sig_args(prog: ResolvedProgram, name: str, cur_mod: str, arg_tys: [String]) -> Option<(String, u32)> {
-    match function_symbol(prog, name, cur_mod) {
-        Some(i) => return function_signature(prog, i, arg_tys),
-        None => {}
+fn infer_generic(ast: Ast, item: usize, formal: str, actual: str, mut args: Vec<String>) -> bool {
+    if actual == "unknown" || actual == "never" { return true }
+    let mut i = 0usize
+    while i < args.len() {
+        if type_parameter(ast, item, i).as_str() == formal {
+            let concrete = if actual == "float" { "f64" } else { actual }
+            if args[i] == "unknown" { args[i] = String.from(concrete); return true }
+            return args[i].as_str() == concrete
+        }
+        i += 1usize
     }
-    match function_symbol(prog, name, "") {
-        Some(i) => function_signature(prog, i, arg_tys),
-        None => None,
+    if formal.starts_with("[") && actual.starts_with("[") {
+        let fe = array_elem_ty(formal)
+        let ae = array_elem_ty(actual)
+        if !infer_generic(ast, item, fe.as_str(), ae.as_str(), mut args) { return false }
+        if fe.len() + 2usize < formal.len() && ae.len() + 2usize < actual.len() {
+            return infer_generic(ast, item, formal[fe.len() + 2usize..formal.len() - 1usize],
+                actual[ae.len() + 2usize..actual.len() - 1usize], mut args)
+        }
+    } else if formal.contains("<") && base_type_head(formal) == base_type_head(actual) {
+        let fargs = split_top_comma(generic_inner(formal))
+        let aargs = split_top_comma(generic_inner(actual))
+        let mut n = 0usize
+        while n < fargs.len() && n < aargs.len() {
+            if !infer_generic(ast, item, fargs[n].as_str(), aargs[n].as_str(), mut args) { return false }
+            n += 1usize
+        }
     }
+    true
+}
+
+fn needs_copy(ast: Ast, index: usize) -> bool {
+    let mut i = 0usize
+    while i < ast.copy_params.len() {
+        if ast.copy_params[i].to_usize() == index { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn check_copy_argument(prog: ResolvedProgram, ctx: CheckCtx, ty: str) -> bool {
+    if has_str_in(ctx.ty_params.as_slice(), ty) { return has_str_in(ctx.copy_params.as_slice(), ty) }
+    if ty == "unknown" || ty == "never" { return true }
+    if ty == "str" { return false }
+    if ty.starts_with("[") && ty.ends_with("]") {
+        let elem = array_elem_ty(ty)
+        return elem.len() + 2usize < ty.len() && check_copy_argument(prog, ctx, elem.as_str())
+    }
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return check_copy_argument(prog, ctx, generic_inner(ty)) }
+    let args = split_top_comma(generic_inner(ty))
+    let mut i = 0usize
+    if ty.starts_with("Result<") {
+        while i < args.len() {
+            if !check_copy_argument(prog, ctx, args[i].as_str()) { return false }
+            i += 1usize
+        }
+        return true
+    }
+    let (mi, item) = match resolve_type(prog, ctx.caller_mod, base_type_head(ty)) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    if !prog.mods[mi].ast.items[item].is_copy { return false }
+    let first = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
+    while i < args.len() {
+        if i >= prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return false }
+        if !prog.mods[mi].ast.strs[first + i].starts_with("const ") && !check_copy_argument(prog, ctx, args[i].as_str()) { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String]) -> Option<(String, u32)> {
+    let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
+        Some(m) => m,
+        None => return None,
+    }
+    let item = prog.syms[symbol].item_id.to_usize()
+    let n = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
+    if n == 0usize { return function_signature(prog, symbol, actuals) }
+    let mut args: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < n {
+        if i < ast.exprs[eu].ty_len.to_usize() {
+            let tid = ast.ty_ids[ast.exprs[eu].ty_start.to_usize() + i]
+            args.push(ty_to_str(ast, tid))
+        } else { args.push(String.from("unknown")) }
+        i += 1usize
+    }
+    let arity = prog.mods[mi].ast.items[item].params_len
+    i = 0usize
+    while i < actuals.len() && i < arity.to_usize() {
+        let pi = prog.mods[mi].ast.items[item].params_start.to_usize() + i
+        let formal = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[pi].ty)
+        if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actuals[i].as_str(), mut args) {
+            ctx.diags.push(diag_new("E0301", "conflicting generic arguments", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        i += 1usize
+    }
+    let first = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
+    i = 0usize
+    while i < args.len() {
+        if needs_copy(prog.mods[mi].ast, first + i) && !check_copy_argument(prog, ctx, args[i].as_str()) {
+            ctx.diags.push(diag_new("E0318", "type argument does not satisfy Copy bound", ast.exprs[eu].start, ast.exprs[eu].end))
+        }
+        i += 1usize
+    }
+    let original = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+    let ret = specialize_type(prog.mods[mi].ast, item, args.as_slice(), original.as_str())
+    ctx.generic_calls.push(GenericCall {
+        caller_mod: ctx.caller_mod, caller_item: ctx.caller_item, slot: ctx.ty_off + eu,
+        module_id: mi, item_id: item, args: args,
+    })
+    Some((ret, arity))
+}
+
+pub fn imported_module(checked: CheckResult, slot: usize) -> Option<String> {
+    let mut i = 0usize
+    while i < checked.imported_calls.len() {
+        if checked.imported_calls[i].0 == slot { return Some(checked.imported_calls[i].1.clone()) }
+        i += 1usize
+    }
+    None
 }
 
 fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
+    let module = match find_mod_idx(prog, cur_mod) { Some(m) => m, None => return None }
+    let (mi, _) = match resolve_function(prog, module, name) { Some(info) => info, None => return None }
     let empty: Vec<String> = Vec.new()
-    lookup_fn_sig_args(prog, name, cur_mod, empty.as_slice())
+    match function_symbol(prog, name, prog.mods[mi].name.as_str()) {
+        Some(i) => function_signature(prog, i, empty.as_slice()),
+        None => None,
+    }
 }
 
 fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<String> {
@@ -449,44 +577,6 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
         i += 1usize
     }
     None
-}
-
-/// Substitute entire identifiers simultaneously. Replacing substrings or
-/// reprocessing an already substituted name changes types such as Vec<T>.
-pub fn specialize_type(ast: Ast, iu: usize, args: [String], original: str) -> String {
-    if args.len() == 0usize || args.len() != ast.items[iu].ty_params_len.to_usize() {
-        return String.from(original)
-    }
-    let first = ast.items[iu].ty_params_start.to_usize()
-    let bytes = original.as_bytes()
-    let mut start = 0usize
-    let mut end = 0usize
-    let mut result = String.new()
-    while end <= bytes.len() {
-        let ch = if end == bytes.len() { 0u8 } else { bytes[end] }
-        if ch == 0u8 || ch == 60u8 || ch == 62u8 || ch == 91u8 || ch == 93u8 ||
-            ch == 40u8 || ch == 41u8 || ch == 44u8 || ch == 59u8 {
-            if end > start {
-                let ident = original[start..end]
-                let mut i = 0usize
-                while i < args.len() {
-                    let name = ast.strs[first + i].clone()
-                    if name.as_str() == ident { break }
-                    if name.starts_with("const ") {
-                        let mut pos = 6usize
-                        while pos < name.len() && name.as_bytes()[pos] != 58u8 { pos += 1usize }
-                        if name[6usize..pos] == ident { break }
-                    }
-                    i += 1usize
-                }
-                if i < args.len() { result.push_str(args[i].as_str()) } else { result.push_str(ident) }
-            }
-            if end < bytes.len() { result.push_str(original[end..end + 1usize]) }
-            start = end + 1usize
-        }
-        end += 1usize
-    }
-    result
 }
 
 fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
@@ -915,7 +1005,20 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     } else if fn_name == "Ok" || fn_name == "Err" {
                         ty = String.from(expected)
                     } else {
-                        match lookup_fn_sig_args(prog, fn_name, ctx.cur_mod.as_str(), arg_tys.as_slice()) {
+                        let target: Option<usize> = match resolve_function(prog, ctx.caller_mod, fn_name) {
+                            Some((mi, _)) => {
+                                if mi != ctx.caller_mod {
+                                    ctx.imported_calls.push((ctx.ty_off + eu, prog.mods[mi].name.clone()))
+                                }
+                                function_symbol(prog, fn_name, prog.mods[mi].name.as_str())
+                            }
+                            None => None,
+                        }
+                        let signature = match target {
+                            Some(id) => checked_signature(prog, ast, mut ctx, eu, id, arg_tys.as_slice()),
+                            None => None,
+                        }
+                        match signature {
                             Some((ret, arity)) => {
                                 if ell != arity {
                                     let mut msg = String.from("function `")
@@ -963,7 +1066,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     let signature = match function_symbol(prog, m, ns.as_str()) {
                         Some(i) => {
                             if prog.syms[i].is_pub || ns.as_str() == ctx.cur_mod.as_str() {
-                                function_signature(prog, i, arg_tys.as_slice())
+                                checked_signature(prog, ast, mut ctx, eu, i, arg_tys.as_slice())
                             } else { None }
                         }
                         None => None,
@@ -1232,7 +1335,11 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             if ebool {
                 let et = check_expr(prog, ast, mut ctx, ea, hint_elem.as_str())
                 let _ = check_expr(prog, ast, mut ctx, eb, "usize")
-                let mut out = String.from("["); out.push_str(et.as_str()); out.push_str("]"); ty = out
+                let mut out = String.from("["); out.push_str(et.as_str())
+                if match ast.exprs[eb.to_usize()].kind { .Int => true, .Path => true, _ => false } {
+                    out.push_str(";"); out.push_str(ast.exprs[eb.to_usize()].text.as_str())
+                }
+                out.push_str("]"); ty = out
             } else {
                 let mut elem_ty = hint_elem
                 let mut i = 0u32
@@ -1242,7 +1349,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     if elem_ty.as_str() == "unknown" { elem_ty = ct }
                     i += 1u32
                 }
-                let mut out = String.from("["); out.push_str(elem_ty.as_str()); out.push_str("]"); ty = out
+                let mut out = String.from("["); out.push_str(elem_ty.as_str())
+                out.push_str(";"); out.push_u64_dec(ell.to_u64())
+                out.push_str("]"); ty = out
             }
         }
         .StructLit => {
@@ -1489,6 +1598,7 @@ fn bind_generic_params(ast: Ast, mut ctx: CheckCtx, iu: usize) {
             let cty = if colon < bb.len() { body[colon + 1usize..bb.len()] } else { "usize" }
             bind_var(mut ctx, cname, cty, false)
         } else {
+            if needs_copy(ast, tpi) { ctx.copy_params.push(tp.clone()) }
             ctx.ty_params.push(tp)
         }
         tpi += 1usize
@@ -1499,10 +1609,12 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     let body = ast.items[iu].body
     if body == NO_NODE { return }
     push_scope(mut ctx)
+    ctx.caller_item = iu
     ctx.cur_self_ty = String.from(self_ty)
     let ret = ty_to_str(ast, ast.items[iu].ret_ty)
     ctx.cur_ret_ty = ret.clone()
     ctx.ty_params = Vec.new()
+    ctx.copy_params = Vec.new()
     if impl_iu != NO_NODE { bind_generic_params(ast, mut ctx, impl_iu.to_usize()) }
     bind_generic_params(ast, mut ctx, iu)
     let mut pi = ast.items[iu].params_start.to_usize()
@@ -1525,18 +1637,21 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
         ctx.diags.push(diag_new("E0301", msg.as_str(), ast.items[iu].start, ast.items[iu].end))
     }
     ctx.ty_params = Vec.new()
+    ctx.copy_params = Vec.new()
     pop_scope(mut ctx)
 }
 
 pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut ctx = CheckCtx {
+        generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
-        diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, ty_params: Vec.new(),
+        diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),
     }
     let mut offsets: Vec<u32> = Vec.new()
     let mut mi = 0usize
     while mi < prog.mods.len() {
+        ctx.caller_mod = mi
         ctx.cur_mod = prog.mods[mi].name.clone()
         ctx.ty_off = ctx.expr_tys.len()
         offsets.push(ctx.expr_tys.len().to_u32())
@@ -1552,6 +1667,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
             match prog.mods[mi].ast.items[iu].kind {
                 .Fn => { check_fn(prog, prog.mods[mi].ast, mut ctx, iu, "", NO_NODE) }
                 .Test => {
+                    ctx.caller_item = iu
                     push_scope(mut ctx)
                     let mut pi = prog.mods[mi].ast.items[iu].params_start.to_usize()
                     let pe = pi + prog.mods[mi].ast.items[iu].params_len.to_usize()
@@ -1584,5 +1700,6 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         }
         mi += 1usize
     }
-    CheckResult { diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
+    CheckResult { instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }

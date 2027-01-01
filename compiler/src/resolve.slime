@@ -290,12 +290,15 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
     }
 }
 
-fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: str) -> Option<(usize, usize)> {
+fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, function: bool) -> Option<(usize, usize)> {
     let mut si = 0usize
     while si < prog.syms.len() {
         if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
-            let nominal = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
-            if nominal && (module_name == requester || prog.syms[si].is_pub) {
+            let matches = match prog.syms[si].kind {
+                .Struct => !function, .Enum => !function,
+                .Fn => function, .ExternFn => function, _ => false,
+            }
+            if matches && (module_name == requester || prog.syms[si].is_pub) {
                 let mut mi = 0usize
                 while mi < prog.mods.len() {
                     if prog.mods[mi].name.as_str() == module_name {
@@ -311,10 +314,18 @@ fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: 
 }
 
 pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, false)
+}
+
+pub fn resolve_function(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, true)
+}
+
+fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, function: bool) -> Option<(usize, usize)> {
     let cur_mod = prog.mods[mod_index].name.clone()
     let current = cur_mod.as_str()
     let (module_name, leaf) = split_use_leaf(prog, name, current)
-    let local = declared_type(prog, module_name.as_str(), leaf.as_str(), current)
+    let local = declared_item(prog, module_name.as_str(), leaf.as_str(), current, function)
     if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
     let mut found: Option<(usize, usize)> = None
     let mut named = false
@@ -329,7 +340,7 @@ pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Optio
                 let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
                 let explicit = imported.as_str() == name
                 if explicit || (!named && imported == "*") {
-                    match declared_type(prog, src.as_str(), name, current) {
+                    match declared_item(prog, src.as_str(), name, current, function) {
                         Some((mi, item)) => {
                             if explicit && !named { found = None; ambiguous = false; named = true }
                             match found {
