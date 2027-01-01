@@ -1,0 +1,37 @@
+//! Write row n of Pascal's triangle, from choose(n,0) through choose(n,n). Return elements written. All coefficients through n=67 fit u64. Reject larger rows and short destinations before writing.
+
+@copy
+pub enum BinomialRowError {
+    Overflow,
+    Capacity,
+}
+
+@no_alloc
+pub fn coefficients(n: usize, mut dst: [u64]) -> Result<usize, BinomialRowError> {
+    if n > 67usize { return Err(.Overflow) }
+    if dst.len() <= n { return Err(.Capacity) }
+    dst[0usize] = 1u64
+    for i in 1usize..n+1usize {
+        dst[i] = 1u64
+        let mut k = i-1usize
+        while k > 0usize {
+            dst[k] += dst[k-1usize]
+            k -= 1usize
+        }
+    }
+    Ok(n+1usize)
+}
+
+test "example" {
+    let mut dst = [0u64;6]
+    assert coefficients(5usize,mut dst)? == 6usize
+    assert dst[3usize] == 10u64
+}
+
+test "boundaries" {
+    let mut out = [0u64;68]
+    assert coefficients(67usize,mut out)? == 68usize
+    assert out[33usize] == 14226520737620288370u64
+    assert coefficients(68usize,mut out).is_err()
+    assert coefficients(0usize,mut out)? == 1usize
+}

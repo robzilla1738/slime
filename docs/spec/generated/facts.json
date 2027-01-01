@@ -3244,6 +3244,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/binomial_row/slime.toml",
+      "name": "binomial_row",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/bipartite_graph/slime.toml",
       "name": "bipartite_graph",
       "raw_edition": "0.5",
@@ -3608,6 +3621,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/confusion_scores/slime.toml",
+      "name": "confusion_scores",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/convex_hull/slime.toml",
       "name": "convex_hull",
       "raw_edition": "0.5",
@@ -3702,6 +3728,19 @@
       "manifest": "packages/csv_table/slime.toml",
       "name": "csv_table",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/cumulative_gain/slime.toml",
+      "name": "cumulative_gain",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3818,6 +3857,19 @@
       "links": [],
       "manifest": "packages/decimal_money/slime.toml",
       "name": "decimal_money",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/decimal_round/slime.toml",
+      "name": "decimal_round",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4271,6 +4323,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/histogram_bins/slime.toml",
+      "name": "histogram_bins",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/histogram_equalize/slime.toml",
       "name": "histogram_equalize",
       "raw_edition": "0.5",
@@ -4352,6 +4417,19 @@
       "manifest": "packages/ini_env/slime.toml",
       "name": "ini_env",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/integer_root/slime.toml",
+      "name": "integer_root",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4531,6 +4609,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/kendall_pairs/slime.toml",
+      "name": "kendall_pairs",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/kmp_search/slime.toml",
       "name": "kmp_search",
       "raw_edition": "0.5",
@@ -4637,6 +4728,19 @@
       "links": [],
       "manifest": "packages/linear_fit/slime.toml",
       "name": "linear_fit",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/linear_resample/slime.toml",
+      "name": "linear_resample",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5335,11 +5439,37 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/rank_auc/slime.toml",
+      "name": "rank_auc",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/rate_limiter/slime.toml",
       "name": "rate_limiter",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/rational_limit/slime.toml",
+      "name": "rational_limit",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -5428,6 +5558,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/roman_numbers/slime.toml",
+      "name": "roman_numbers",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/route_lookup/slime.toml",
       "name": "route_lookup",
       "raw_edition": "0.5",
@@ -5444,6 +5587,19 @@
       "manifest": "packages/rpc/slime.toml",
       "name": "rpc",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/runs_test/slime.toml",
+      "name": "runs_test",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -5896,6 +6052,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/theil_sen/slime.toml",
+      "name": "theil_sen",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/time_bucket/slime.toml",
       "name": "time_bucket",
       "raw_edition": "0.5",
@@ -5976,6 +6145,19 @@
       "links": [],
       "manifest": "packages/tridiagonal/slime.toml",
       "name": "tridiagonal",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/trimmed_mean/slime.toml",
+      "name": "trimmed_mean",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -6146,6 +6328,19 @@
       "manifest": "packages/web/slime.toml",
       "name": "web",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/weighted_median/slime.toml",
+      "name": "weighted_median",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
