@@ -557,9 +557,22 @@ pub(crate) fn check_stmt(
                         start: operand_bound(start, state.indices, state.single_def),
                         end: operand_bound(end, state.indices, state.single_def),
                     };
+                    let shared_header = !*mutable && matches!(
+                        place_type(module, func, source),
+                        Ok((Type::Slice { mutable: false, .. }, _))
+                    );
                     let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan.clone()).collect();
                     check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
                     for loan in &inherited {
+                        // Narrowing an already shared slice grants no new access
+                        // to its backing storage. Its parent was checked when the
+                        // shared loan was created. Re-acquiring that root here
+                        // would conflict with the very mutable view that lent it.
+                        // Keep checking the source itself and propagate every
+                        // inherited obligation below, including the original view.
+                        if shared_header && loan.is_view && !loan.mutable {
+                            continue;
+                        }
                         let sub_range = compose_borrow_range(loan.range, range);
                         check_borrow_exclusivity_excluding(
                             func,
@@ -578,10 +591,6 @@ pub(crate) fn check_stmt(
                         // subrange keeps its original storage loans below. For
                         // external or static storage there may be no local loan
                         // at all. Rebinding the header cannot mutate that storage.
-                        let shared_header = !*mutable && matches!(
-                            place_type(module, func, source),
-                            Ok((Type::Slice { mutable: false, .. }, _))
-                        );
                         if !shared_header && source.local != place.local {
                             new_borrows.push(ActiveBorrow {
                                 borrower: place.local,
