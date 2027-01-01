@@ -1824,3 +1824,32 @@ and reference controls passed in 0.90 s and 1.34 s, 26 VM tests in 3.63 s.
 Native build 48.20 s, driver 4,402,648 bytes (+144 over b1288fc0).
 Long-term references, other order types and 4×4 direct inference
 remain open for B pictures.
+
+## MP4 movie time and edit lists
+
+Proof e77c06ee, implementation e7ea1fb6. macOS 27.3.1 arm64, Slime
+0.0.10 release seed 44fc823d, Python 3.15.3 and FFmpeg 9.1.
+On 9ba48241 the original timed reader passed but the movie seek command
+was unavailable. The new API indexes AVC, HEVC or AV1 sample metadata
+without decoding pictures. It maps an unsigned movie tick through the
+edit interval and both clocks before searching sorted picture times.
+Raw timed APIs retain the original media timestamps.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_mp4_edits.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_timeline.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+31 AVC seeks reproduced the expected indices and gaps for a normal
+FFprobe timeline and two synthetic edit lists, including 64-bit
+durations, holds and repeated ranges. Three malformed or unsupported
+edits left output unchanged (0.44 s). All 80 original AVC, HEVC and
+AV1 timestamp and picture controls passed in 1.16 s and 26 VM tests in
+3.71 s. Build 44.71 s, driver 4,452,488 bytes (+49,840 or 1.13% over
+9ba48241). Record this size increase for qualification. Other edit
+rates, encrypted tracks and physical-device costs remain open.
