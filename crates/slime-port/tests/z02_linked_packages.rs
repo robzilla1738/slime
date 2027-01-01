@@ -4121,3 +4121,31 @@ test "truncate observes the original size before opening the mutable loan" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_truncate_branches() {
+    let source = r#"namespace truncate_branches
+priv struct Storage { items:Vec<u64> }
+priv fn cap(mut data:Storage, length:u64) {
+    data.items.truncate(if data.items.len()>length {length} else {data.items.len()})
+}
+test "conditional counts read the receiver before mutation" {
+    let store=Storage { items: Vec.filled(4u64, 8u64) }
+    cap(mut store,7u64)
+    assert store.items.len()==4u64
+    cap(mut store,2u64)
+    assert store.items.len()==2u64
+}
+"#;
+    let dir = source_tree(
+        "truncate_branches",
+        &[
+            ("package.blood", "Package { name: \"truncate_branches\", caps: [] }\n"),
+            ("truncate_branches.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
