@@ -719,6 +719,11 @@ pub fn probe_png(data: [u8], limits: MediaLimits) -> Result<PngInfo, MediaError>
 /// Decodes a PNG image into straight RGBA8 pixels with strict memory & bomb limits.
 pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     let (info, plte, trns, idat, idat_count, idat_start, idat_end) = parse_png_chunks(data, limits)?
+    let bytes = if idat_count == 1usize { data[idat_start..idat_end] } else { idat.as_slice() }
+    decode_pixels(info, plte.as_slice(), trns.as_slice(), bytes, limits)
+}
+
+fn decode_pixels(info: PngInfo, plte: [u8], trns: [u8], idat_sl: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     let out_bytes = validate_image_rgba_bytes(info.width, info.height, limits, 8usize)?
     let raw_expected = expected_raw_bytes(info, 8usize)?
     let raw_cap = if raw_expected > limits.max_output_bytes.to_u64() {
@@ -730,7 +735,6 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
     if raw_expected > limits.max_output_bytes.to_u64() {
         return Err(media_err(.DecompressionBomb, 8usize, 240u32))
     }
-    let idat_sl = if idat_count == 1usize { data[idat_start..idat_end] } else { idat.as_slice() }
     let raw = inflate_zlib_limited(idat_sl, raw_cap, limits.max_compression_ratio)?
     if raw.len().to_u64() != raw_expected {
         return Err(media_err(.InvalidData, 8usize, 241u32))
@@ -775,7 +779,7 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
                     let row_base = y * w * 4usize
                     let mut x = 0usize
                     while x < w {
-                        write_pixel_rgba(cur.as_slice(), x, row_base + x * 4usize, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
+                        write_pixel_rgba(cur.as_slice(), x, row_base + x * 4usize, info, plte, trns, mut rgba, off)?
                         x += 1usize
                     }
                 }
@@ -809,7 +813,7 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
                     while px < pw {
                         let ix = xs[p] + px * dx[p]
                         let dst_idx = (iy * w + ix) * 4usize
-                        write_pixel_rgba(cur.as_slice(), px, dst_idx, info, plte.as_slice(), trns.as_slice(), mut rgba, off)?
+                        write_pixel_rgba(cur.as_slice(), px, dst_idx, info, plte, trns, mut rgba, off)?
                         px += 1usize
                     }
                     prev = cur
@@ -821,6 +825,168 @@ pub fn decode_png(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaErr
         }
     }
     Ok(ImageRgba { width: info.width, height: info.height, pixels: rgba })
+}
+
+/// One complete, straight-alpha canvas in playback order. Delay is a
+/// fraction of a second, with a zero denominator normalized to 100.
+pub struct PngFrame {
+    pub delay_num: u16,
+    pub delay_den: u16,
+    pub pixels: Vec<u8>,
+}
+
+pub struct PngAnimation {
+    pub width: u32,
+    pub height: u32,
+    pub plays: u32,
+    pub frames: Vec<PngFrame>,
+}
+
+@copy
+struct FrameControl {
+    info: PngInfo,
+    x: usize,
+    y: usize,
+    delay_num: u16,
+    delay_den: u16,
+    dispose: u8,
+    over: bool,
+    primary: bool,
+}
+
+fn frame_control(data: [u8], canvas: PngInfo, primary: bool, at: usize) -> Result<FrameControl, MediaError> {
+    if data.len() != 26usize { return Err(media_err(.InvalidHeader, at, 244u32)) }
+    let mut info = canvas
+    info.width = read_u32_be(data, 4usize)?
+    info.height = read_u32_be(data, 8usize)?
+    let x = read_u32_be(data, 12usize)?
+    let y = read_u32_be(data, 16usize)?
+    let num = read_u16_be(data, 20usize)?
+    let den = read_u16_be(data, 22usize)?
+    let dispose = data[24usize]
+    let blend = data[25usize]
+    if info.width == 0u32 || info.height == 0u32 ||
+       info.width > canvas.width.saturating_sub(x) || info.height > canvas.height.saturating_sub(y) ||
+       (primary && (info.width != canvas.width || info.height != canvas.height)) {
+        return Err(media_err(.InvalidDimensions, at, 245u32))
+    }
+    if dispose > 2u8 || blend > 1u8 { return Err(media_err(.InvalidHeader, at, 246u32)) }
+    Ok(FrameControl { info: info, x: x.to_usize(), y: y.to_usize(), delay_num: num,
+                      delay_den: if den == 0u16 { 100u16 } else { den },
+                      dispose: dispose, over: blend == 1u8, primary: primary })
+}
+
+// Compute source-over without quantizing premultiplied channels. The
+// intermediate products have at most three factors in the range 0..255.
+fn blend_pixel(mut dst: Vec<u8>, d: usize, src: [u8], s: usize, over: bool) {
+    let alpha = src[s + 3usize].to_u32()
+    if !over || alpha == 255u32 {
+        for k in 0usize..4usize { dst[d + k] = src[s + k] }
+    } else if alpha != 0u32 {
+        let front = alpha * 255u32
+        let back = dst[d + 3usize].to_u32() * (255u32 - alpha)
+        let total = front + back
+        for k in 0usize..3usize {
+            let sum = src[s + k].to_u32() * front + dst[d + k].to_u32() * back
+            dst[d + k] = ((sum + total / 2u32) / total).to_u8()
+        }
+        dst[d + 3usize] = ((total + 127u32) / 255u32).to_u8()
+    }
+}
+
+impl PngAnimation {
+    fn append(mut self, ctl: FrameControl, image: ImageRgba, mut canvas: Vec<u8>) {
+        let mut pixels: Vec<u8> = Vec.with_capacity(canvas.len())
+        for i in 0usize..canvas.len() { pixels.push(canvas[i]) }
+        let stride = self.width.to_usize()
+        let w = ctl.info.width.to_usize()
+        for y in 0usize..ctl.info.height.to_usize() {
+            for x in 0usize..w {
+                let d = ((y + ctl.y) * stride + ctl.x + x) * 4usize
+                blend_pixel(mut pixels, d, image.pixels.as_slice(), (y * w + x) * 4usize, ctl.over)
+                // PREVIOUS leaves the pre-frame canvas untouched. The
+                // first frame therefore also restores transparent black.
+                if ctl.dispose != 2u8 {
+                    for k in 0usize..4usize {
+                        canvas[d + k] = if ctl.dispose == 1u8 { 0u8 } else { pixels[d + k] }
+                    }
+                }
+            }
+        }
+        self.frames.push(PngFrame { delay_num: ctl.delay_num, delay_den: ctl.delay_den, pixels: pixels })
+    }
+}
+
+/// Decode an APNG to full RGBA8 canvases. The PNG fallback participates
+/// only when preceded by fcTL. A zero play count requests indefinite looping.
+pub fn decode_apng(data: [u8], limits: MediaLimits) -> Result<PngAnimation, MediaError> {
+    // Validate every PNG chunk length, CRC, palette and IDAT span first.
+    let (info, plte, trns, idat, count, start, end) = parse_png_chunks(data, limits)?
+    let fallback = if count == 1usize { data[start..end] } else { idat.as_slice() }
+    let size = validate_image_rgba_bytes(info.width, info.height, limits, 8usize)?
+    let mut movie = PngAnimation { width: info.width, height: info.height, plays: 0u32, frames: Vec.new() }
+    let mut canvas: Vec<u8> = Vec.new()
+    let mut expected = 0usize
+    let mut control: Option<FrameControl> = None
+    let mut pending: Vec<u8> = Vec.new()
+    let mut primary = true
+    let mut sequence = 0u32
+    let mut pos = 8usize
+    while pos < data.len() {
+        let length = read_u32_be(data, pos)?.to_usize()
+        let kind = read_u32_be(data, pos + 4usize)?
+        let payload = data[(pos + 8usize)..(pos + 8usize + length)]
+        if kind == 0x6163544cu32 { // acTL
+            if expected != 0usize || !primary || length != 8usize {
+                return Err(media_err(.InvalidHeader, pos, 247u32))
+            }
+            expected = read_u32_be(payload, 0usize)?.to_usize()
+            if expected == 0usize { return Err(media_err(.InvalidHeader, pos, 248u32)) }
+            if expected > limits.max_frames || expected > limits.max_chunks || expected > limits.max_output_bytes / size {
+                return Err(media_err(.LimitExceeded, pos, 249u32))
+            }
+            movie.plays = read_u32_be(payload, 4usize)?
+            canvas = alloc_zeroed_bytes(size)
+        } else if kind == 0x49444154u32 && primary { // first IDAT
+            if expected == 0usize { return Err(media_err(.InvalidHeader, pos, 250u32)) }
+            let base = decode_pixels(info, plte.as_slice(), trns.as_slice(), fallback, limits)?
+            if let Some(frame) = control {
+                movie.append(frame, base, mut canvas)
+                control = None
+            }
+            primary = false
+        } else if kind == 0x6663544cu32 || kind == 0x66644154u32 || kind == 0x49454e44u32 {
+            let done = kind == 0x49454e44u32
+            let pixels = kind == 0x66644154u32
+            if !done {
+                if expected == 0usize || length < 4usize || read_u32_be(payload, 0usize)? != sequence {
+                    return Err(media_err(.InvalidData, pos, 251u32))
+                }
+                sequence += 1u32
+            }
+            if pixels { // fdAT
+                if primary || control.is_none() { return Err(media_err(.InvalidData, pos, 252u32)) }
+                for i in 4usize..length { pending.push(payload[i]) }
+            } else { // fcTL or IEND terminates the previous frame
+                if let Some(frame) = control {
+                    if frame.primary || pending.is_empty() { return Err(media_err(.InvalidData, pos, 253u32)) }
+                    let image = decode_pixels(frame.info, plte.as_slice(), trns.as_slice(), pending.as_slice(), limits)?
+                    movie.append(frame, image, mut canvas)
+                    pending.clear()
+                }
+                if done {
+                    if pos + 12usize != data.len() || movie.frames.len() != expected {
+                        return Err(media_err(.InvalidData, pos, 254u32))
+                    }
+                    return Ok(movie)
+                }
+                if movie.frames.len() >= expected { return Err(media_err(.InvalidHeader, pos, 255u32)) }
+                control = Some(frame_control(payload, info, primary, pos)?)
+            }
+        }
+        pos += 12usize + length
+    }
+    Err(media_err(.Truncated, pos, 256u32))
 }
 
 fn push_png_chunk(tbl: [u32; 256], mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8, payload: [u8]) {
