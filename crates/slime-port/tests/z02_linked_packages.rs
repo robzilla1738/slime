@@ -4895,3 +4895,42 @@ test "parallel chunk writes preserve nested storage and partial final group" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_lane_float() {
+    let source = r#"namespace lane_float
+pub fn fold(data:[f32])->f32 {
+    let a=std.simd.f32x8.load_slice(data,1u64)
+    let x=std.simd.f32x8.splat(2.0f32)
+    let p=a.fma(x,x)
+    let b=std.simd.f32x8.select(a>x,p,a)
+    assert (a>x).bitmask()==252u32
+    b.reduce_add()
+}
+pub fn distance(data:[f64])->f64 {
+    let a=std.simd.f64x2.load_slice(data,0u64)
+    let x=a.max(-a)
+    let b=x.to_array()
+    x.reduce_add()+b[1u64]
+}
+test "float lanes retain partial loads, mask order and fused rounding" {
+    assert fold([0.0f32,1.0f32,2.0f32,3.0f32,4.0f32,5.0f32,6.0f32,7.0f32,8.0f32])==81.0f32
+    assert distance([2.0f64,-4.0f64])==10.0f64
+    let x=1.000244140625f32
+    let z=std.f32.from_bits(1u32)
+    assert std.f32.fma(x,x,z).to_bits()==0x3f801001u32
+    assert std.f32.fma(x,x,-z).to_bits()==0x3f801000u32
+}
+"#;
+    let dir = source_tree(
+        "lane_float",
+        &[
+            ("package.blood", "Package { name: \"lane_float\", caps: [] }\n"),
+            ("lane_float.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
