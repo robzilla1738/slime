@@ -783,17 +783,17 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
     while fi < end {
         let field = ast.field_inits[fi].name.clone()
         let formal = if is_enum {
-                if has_str_in(used.as_slice(), field.as_str()) {
-                    ctx.diags.push(diag_new("E0301", "duplicate enum payload field", ast.exprs[eu].start, ast.exprs[eu].end))
+            if has_str_in(used.as_slice(), field.as_str()) {
+                ctx.diags.push(diag_new("E0301", "duplicate enum payload field", ast.exprs[eu].start, ast.exprs[eu].end))
+            }
+            used.push(field.clone())
+            match field_position(fields.as_slice(), field.as_str()) {
+                Some(pos) => types[pos].clone(),
+                None => {
+                    ctx.diags.push(diag_new("E0301", "unknown enum payload field", ast.exprs[eu].start, ast.exprs[eu].end))
+                    String.from("unknown")
                 }
-                used.push(field.clone())
-                match field_position(fields.as_slice(), field.as_str()) {
-                    Some(pos) => types[pos].clone(),
-                    None => {
-                        ctx.diags.push(diag_new("E0301", "unknown enum payload field", ast.exprs[eu].start, ast.exprs[eu].end))
-                        String.from("unknown")
-                    }
-                }
+            }
         } else {
             match lookup_struct_field(prog, ctx.cur_mod.as_str(), head.as_str(), field.as_str()) {
                 Some(t) => t, None => String.from("unknown"),
@@ -803,6 +803,11 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
         let actual = check_expr(prog, ast, mut ctx, ast.field_inits[fi].value, want.as_str())
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actual.as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting record type arguments", ast.exprs[eu].start, ast.exprs[eu].end))
+        } else if is_enum {
+            let concrete = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
+            if !tys_compatible(prog, concrete.as_str(), actual.as_str()) {
+                ctx.diags.push(diag_new("E0301", "incorrect enum payload type", ast.exprs[eu].start, ast.exprs[eu].end))
+            }
         }
         fi += 1usize
     }
