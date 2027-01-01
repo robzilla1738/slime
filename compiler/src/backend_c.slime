@@ -64,6 +64,8 @@ struct Cg {
     owners: Vec<String>,
     active: u32,
     first_instance: usize,
+    scheduled: Vec<bool>,
+    pending: Vec<usize>,
     descriptors: Vec<Descriptor>,
     checked: CheckResult,
     mod_off: usize,
@@ -1005,7 +1007,7 @@ fn emit_tup_typedef(mut out: String, key: str) {
 
 /// Do not register unspecialized arrays or Vec element types. Annotations
 /// in generic bodies acquire concrete storage only for reachable instances.
-fn register_module_types(ast: Ast, module_id: usize, mut cg: Cg) {
+fn register_module_types(ast: Ast, mut cg: Cg) {
     let mut generic: Vec<usize> = Vec.new()
     let mut ti = 0usize
     while ti < ast.items.len() {
@@ -1023,25 +1025,50 @@ fn register_module_types(ast: Ast, module_id: usize, mut cg: Cg) {
         }
         if g == generic.len() {
             register_ty(mut cg.reg, original.as_str())
-        } else {
-            let mut j = 0usize
-            while j < cg.checked.instances.bodies.len() {
-                if cg.checked.instances.bodies[j].module_id == module_id && cg.checked.instances.bodies[j].item_id == generic[g] {
-                    let ty = concrete_type(ast, cg.checked.instances, j.to_u32(), original.as_str())
-                    register_ty(mut cg.reg, ty.as_str())
-                }
-                j += 1usize
-            }
         }
         i += 1usize
     }
+}
+
+// Call resolution knows every candidate in every reflected branch, but
+// only the branches emitted for this descriptor need storage and code.
+// Queue before following outgoing edges so recursive calls terminate.
+fn require_instance(prog: ResolvedProgram, mut cg: Cg, sig: usize) {
+    if sig < cg.first_instance { return }
+    let id = sig - cg.first_instance
+    if cg.scheduled[id] { return }
+    cg.scheduled[id] = true
+    cg.pending.push(id)
+    let records = cg.reg.records.len()
+    let module_id = cg.checked.instances.bodies[id].module_id
+    let item = cg.checked.instances.bodies[id].item_id
+    let ret = cg.fns[sig].ret_ty.clone()
+    register_ty(mut cg.reg, ret.as_str())
+    let mut i = 0usize
+    while i < cg.fns[sig].param_tys.len() {
+        let ty = cg.fns[sig].param_tys[i].clone()
+        register_ty(mut cg.reg, ty.as_str())
+        i += 1usize
+    }
+    let start = prog.mods[module_id].ast.items[item].start
+    let end = prog.mods[module_id].ast.items[item].end
+    i = 0usize
+    while i < prog.mods[module_id].ast.tys.len() {
+        if prog.mods[module_id].ast.tys[i].start >= start && prog.mods[module_id].ast.tys[i].end <= end {
+            let raw = ty_to_str(prog.mods[module_id].ast, i.to_u32())
+            let ty = concrete_type(prog.mods[module_id].ast, cg.checked.instances, id.to_u32(), raw.as_str())
+            register_ty(mut cg.reg, ty.as_str())
+        }
+        i += 1usize
+    }
+    if cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
 }
 
 fn collect_all_types(prog: ResolvedProgram, mut cg: Cg) {
     // Seed common runtime-adjacent generics
     let mut mi = 0usize
     while mi < prog.mods.len() {
-        register_module_types(prog.mods[mi].ast, mi, mut cg)
+        register_module_types(prog.mods[mi].ast, mut cg)
         mi += 1usize
     }
     // Also ensure Vec<T> helpers always have matching Option<T> and [T]
@@ -1072,7 +1099,7 @@ fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active
     let mut rt = ty_to_str(ast, ast.items[iid].ret_ty)
     if rt == "Self" { rt = ty_to_str(ast, ast.items[iid].impl_ty) }
     let ret = norm_ty(concrete_type(ast, cg.checked.instances, active, rt.as_str()).as_str())
-    register_ty(mut cg.reg, ret.as_str())
+    if active == NO_NODE { register_ty(mut cg.reg, ret.as_str()) }
     let mut ptys: Vec<String> = Vec.new()
     let mut pmodes: Vec<ParamMode> = Vec.new()
     let ps = ast.items[iid].params_start.to_usize()
@@ -1082,7 +1109,7 @@ fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active
         let tid = if ast.params[ps + pi].is_self { ast.items[iid].impl_ty } else { ast.params[ps + pi].ty }
         let pt = ty_to_str(ast, tid)
         let pty = norm_ty(concrete_type(ast, cg.checked.instances, active, pt.as_str()).as_str())
-        register_ty(mut cg.reg, pty.as_str())
+        if active == NO_NODE { register_ty(mut cg.reg, pty.as_str()) }
         ptys.push(pty)
         pmodes.push(ast.params[ps + pi].mode)
         pi += 1usize
@@ -3658,6 +3685,7 @@ fn string_from(prog: ResolvedProgram, ast: Ast, mut cg: Cg, value: u32) -> Strin
 }
 
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
+    require_instance(prog, mut cg, si)
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
     let mut i = 0u32
@@ -4948,6 +4976,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
 }
 
 fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: str, els: u32, ell: u32) -> String {
+    require_instance(prog, mut cg, si)
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
     let self_mut = if cg.fns[si].param_modes.len() > 0usize {
@@ -5168,6 +5197,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         test_body: false,
         owners: Vec.new(),
         active: NO_NODE, first_instance: 0usize,
+        scheduled: Vec.new(), pending: Vec.new(),
         descriptors: Vec.new(),
         checked: checked, mod_off: 0usize,
         reg: GenReg {
@@ -5187,6 +5217,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         let module_id = cg.checked.instances.bodies[instance].module_id
         let item = cg.checked.instances.bodies[instance].item_id
         register_signature(prog.mods[module_id].ast, prog.mods[module_id].name.as_str(), mut cg, item, instance.to_u32())
+        cg.scheduled.push(false)
         instance += 1usize
     }
 
@@ -5238,15 +5269,16 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         }
         mi += 1usize
     }
-    instance = 0usize
-    while instance < cg.checked.instances.bodies.len() {
+    let mut cursor = 0usize
+    while cursor < cg.pending.len() {
+        instance = cg.pending[cursor]
         let module_id = cg.checked.instances.bodies[instance].module_id
         let item = cg.checked.instances.bodies[instance].item_id
         cg.mod_off = cg.checked.mod_type_offsets[module_id].to_usize()
         cg.active = instance.to_u32()
         let sig = cg.first_instance + instance
         emit_fn_body(prog, prog.mods[module_id].ast, mut cg, mut bodies, item, "", sig)
-        instance += 1usize
+        cursor += 1usize
     }
     cg.active = NO_NODE
     let layouts = collect_record_layouts(prog, mut cg.reg)
@@ -5449,6 +5481,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     let mut main_result = String.from("()")
     let mut fi2 = 0usize
     while fi2 < cg.fns.len() {
+        if fi2 >= cg.first_instance && !cg.scheduled[fi2 - cg.first_instance] { fi2 += 1usize; continue }
         let entry = cg.fns[fi2].mod_name == "crate" && cg.fns[fi2].owner.len() == 0usize && cg.fns[fi2].orig == "main"
         if entry { main_result = cg.fns[fi2].ret_ty.clone() }
         emit_fn_decl(mut out, cg.owners.as_slice(), cg.fns[fi2], entry)
