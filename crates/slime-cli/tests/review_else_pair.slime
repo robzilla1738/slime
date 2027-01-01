@@ -1,0 +1,26 @@
+struct Batch { bytes: Vec<u8>, code: u64 }
+
+fn route(take list: Vec<u8>, first: Option<u64>, second: Result<u64, u64>) -> Batch {
+    let Some(base) = first else {
+        return Batch { bytes: list, code: 7u64 }
+    }
+    let Ok(delta) = second else {
+        return Batch { bytes: list, code: base }
+    }
+    Batch { bytes: list, code: base + delta }
+}
+
+fn run_case(first: Option<u64>, second: Result<u64, u64>, expected: u64) {
+    let mut src: Vec<u8> = Vec.new()
+    src.push(203u8)
+    let result = route(take src, first, second)
+    assert result.code == expected
+    assert result.bytes[0usize] == 203u8
+}
+
+pub fn main() -> i32 {
+    run_case(None, Ok(3u64), 7u64)
+    run_case(Some(11u64), Err(9u64), 11u64)
+    run_case(Some(11u64), Ok(3u64), 14u64)
+    0i32
+}
