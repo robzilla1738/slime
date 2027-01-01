@@ -501,3 +501,64 @@ anonymous enums, libc command-line handling, formatted output and
 multiple executable targets remain open. General pointer aliasing,
 arbitrary macros, non-record globals, the 20-package targets and
 cross-platform checks also remain open.
+
+## TypeScript · complete pinned vercel/ms compiler project
+
+At `a7fe3014`, the reader translated seven implemented functions and
+all 167 tests in the [MIT-licensed vercel/ms project](https://github.com/vercel/ms/tree/4ff48cec099f0514c3e9bbca18706c9c21122bfb).
+TypeScript's project configuration resolves to exactly the five files in
+`src`. The comparison checks that set, runs the original Jest suites and
+compares all test names including repeated titles, suite paths and
+outcomes against the Slime JIT. Both passed 167/167. No source files or
+generated tests were edited. All 59 source comments were retained.
+
+The previous reader at `2ac31c5b` failed to parse the implementation
+and registered zero of the nested tests. Proof commits `c72e57b5`,
+`4c8bdb76` (fixture quoting corrected in `1f731dda`) and `b69a22c9`
+also compare independent Node cases. The wrong signed-zero expectation
+and missing exception both failed as intended in the translated tests.
+
+Guarded modules lower primitive overloads to tagged inputs and fallible
+results. This keeps invalid calls observable by the original tests.
+Named captures use the Slime text library, with a generated path
+dependency. A compiler outside its source checkout can set
+SLIME_TEXT_DIR to an existing Slime text package. The tests exercise
+UTF-16 string length, missing captures, literal defaults, option flags,
+strict equality, case folding, decimal units and negative rounding.
+
+Host and Slime binary match the C entry. Node 26.15.1, pnpm 10.33.0,
+TypeScript 5.8.3, ts-jest 29.4.0 and Jest 30.0.5. Set MS to the pinned
+checkout and BASE_PORT to the optimized reader at `2ac31c5b`.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+git -C "$MS" rev-parse HEAD
+(
+    cd "$MS"
+    CI=true pnpm --config.manage-package-manager-versions=false --store-dir "$CARGO_TARGET_DIR/store" install --ignore-scripts --frozen-lockfile
+    node node_modules/typescript/bin/tsc --showConfig
+    node node_modules/jest/bin/jest.js --runInBand
+)
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+wc -c "$BASE_PORT" "$PORT"
+"$BASE_PORT" pkg ts "$MS/src" -o "$CARGO_TARGET_DIR/ms-before" --json
+"$PORT" pkg ts "$MS" -o "$CARGO_TARGET_DIR/ms-whole" --json
+/usr/bin/time -p python3 -B crates/slime-port/tests/compare_ts_project.py "$MS" "$PORT" "$SLIME_BIN"
+```
+
+All 59 reader tests passed in 9.62 s. Strict Clippy passed. Release
+build time was 18.47 s. The reader grew from 1,783,808 to 1,858,176
+bytes (+4.17%). The final comparison took 5.47 s, including 4,696.584 ms
+in Slime's JIT. Generated Slime sources totaled 104,441 bytes.
+
+The separate whole-repository scan still reports one parse failure in
+lint-staged configuration and two external tool imports in Jest and
+tsdown configuration. These files are outside the compiler's input set.
+The project comparison does not establish general JS semantics for
+dynamic object shapes, arbitrary coercions, regex dialects, closure
+fixtures, exception types or lossless number formatting. Performance,
+size, cross-platform and the full 20-project TypeScript bar remain open.
