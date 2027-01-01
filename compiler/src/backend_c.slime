@@ -1789,6 +1789,11 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
     if op == 8u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" | "); o.push_str(r); o.push_str(")"); return o }
     if op == 9u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" ^ "); o.push_str(r); o.push_str(")"); return o }
     if op == 10u32 { let mut o = String.from("("); o.push_str(l); o.push_str(" & "); o.push_str(r); o.push_str(")"); return o }
+    if op == 17u32 && is_float_ty(ty) {
+        let mut o = String.from(if ty == "f32" { "(float)" } else { "" })
+        o.push_str("slime_float_rem("); o.push_str(l); o.push_str(", "); o.push_str(r); o.push_str(")")
+        return o
+    }
     if ty.starts_with("u") && is_int_ty(ty) && (op == 11u32 || op == 12u32 || op == 16u32 || op == 17u32) {
         let mut o = String.from("slime_")
         if op == 11u32 { o.push_str("shl_") }
@@ -1850,7 +1855,8 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         .Int => c_int_lit(ebase, etext.as_str(), esuf.as_str()),
         .Float => {
             let mut o = strip_underscores(etext.as_str())
-            if esuf.as_str() == "f32" { o.push_str("f") }
+            if !o.contains(".") && !o.contains("e") && !o.contains("E") { o.push_str(".0") }
+            if esuf.as_str() == "f32" || (esuf.len() == 0usize && expected == "f32") { o.push_str("f") }
             o
         }
         .Bool => if ebool { String.from("true") } else { String.from("false") },

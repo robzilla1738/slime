@@ -491,6 +491,22 @@ static uint64_t slime_fnv1a_bytes(const uint8_t *p, size_t n) {
     return h;
 }
 
+/* Exact binary long division avoids overflowing x/y and keeps the C
+ * bootstrap self-contained on systems where libm is a separate library. */
+static inline double slime_float_rem(double x, double y) {
+    if (!isfinite(x) || isnan(y) || y == 0.0) return NAN;
+    double r = x < 0 ? -x : x;
+    double step = y < 0 ? -y : y;
+    if (r < step) return x;
+    while (step <= r / 2 && step <= DBL_MAX / 2) step *= 2;
+    for (;;) {
+        if (r >= step) r -= step;
+        if (step == (y < 0 ? -y : y)) break;
+        step /= 2;
+    }
+    return signbit(x) ? -r : r;
+}
+
 /* Parse only finite decimal input. strtof rounds a decimal directly to f32. */
 #define SLIME_PARSE_FLOAT(name, type, parse)                                     \
     typedef struct { uint8_t tag; type ok; int32_t err; } slime_res_##name;      \

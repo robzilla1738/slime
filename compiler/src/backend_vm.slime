@@ -143,7 +143,12 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
             let text = strip_underscores(m.funcs[fi].ops[oi].text.as_str())
             match decimal_value(text.as_str(), m.funcs[fi].ops[oi].suffix.as_str() == "f32") {
                 Some(number) => number,
-                None => { assert false; val_unit() }
+                // The lexer has already validated the unsigned decimal token.
+                // Unlike str.parse, an overflowing literal denotes infinity.
+                None => {
+                    if m.funcs[fi].ops[oi].suffix.as_str() == "f32" { val_f32(1.0f32 / 0.0f32) }
+                    else { val_f64(1.0f64 / 0.0f64) }
+                }
             }
         }
         .BoolLit => val_bool(m.funcs[fi].ops[oi].bool_val),
@@ -448,6 +453,8 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
         if single { val_f32(x.to_f32() * y.to_f32()) } else { val_f64(x * y) }
     } else if op == 16u32 {
         if single { val_f32(x.to_f32() / y.to_f32()) } else { val_f64(x / y) }
+    } else if op == 17u32 {
+        if single { val_f32(x.to_f32() % y.to_f32()) } else { val_f64(x % y) }
     } else {
         return (false, val_unit(), String.from("unsupported float operation"))
     }

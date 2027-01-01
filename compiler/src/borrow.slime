@@ -395,7 +395,8 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
     // First look strictly inside `cur_mod` for a `.Fn` symbol.
     let mut i = 0usize
     while i < prog.syms.len() {
-        if prog.syms[i].name.as_str() == cname.as_str() && prog.syms[i].mod_name.as_str() == cur_mod {
+        let free_fn = match prog.syms[i].kind { .Fn => true, _ => false }
+        if free_fn && prog.syms[i].name.as_str() == cname.as_str() && prog.syms[i].mod_name.as_str() == cur_mod {
             let mut mi = 0usize
             while mi < prog.mods.len() {
                 if prog.mods[mi].name.as_str() == cur_mod {
@@ -443,7 +444,8 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
 fn fn_param_is_mut(prog: ResolvedProgram, mod_nm: str, fname: str, arg_idx: usize) -> bool {
     let mut si = 0usize
     while si < prog.syms.len() {
-        if prog.syms[si].name.as_str() == fname && prog.syms[si].mod_name.as_str() == mod_nm {
+        let free_fn = match prog.syms[si].kind { .Fn => true, _ => false }
+        if free_fn && prog.syms[si].name.as_str() == fname && prog.syms[si].mod_name.as_str() == mod_nm {
             let mut mi = 0usize
             while mi < prog.mods.len() {
                 if prog.mods[mi].name.as_str() == mod_nm {
