@@ -14,6 +14,17 @@ pub struct TsFile {
 pub enum Item {
     /// `import ...` (summary text + line).
     Import(String, usize),
+    /// A named import or re-export from another module.
+    NamedImport {
+        /// Source module specifier.
+        from: String,
+        /// Original name and optional local alias.
+        names: Vec<(String, Option<String>)>,
+        /// Public re-export.
+        exported: bool,
+        /// Source line.
+        line: usize,
+    },
     /// `interface Name { fields }`.
     Interface {
         /// Exported flag.
