@@ -9,14 +9,14 @@ use super::shared::*;
 
 pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"run"##,
-    about: r##"Execute a function (default main on the VM). Recording is off by default."##,
+    about: r##"Execute a function (default main on the VM). Effectful runs default to failed-only recording."##,
     help: &[
         HelpBlock { order: 36, text: r##"  run <file|pkg> [--fn F] [--arg T:V]... [--backend vm|jit|tiered|native] [--jit-verify] [--json]
-                 [--record off|failed|all] [--record-policy TOML] [--record-out PATH]
+                 [--record off|failed|all] [--record-policy TOML] [--record-out PATH] [--record-gpu PATH]
                  [--record-clock] [--save-run [PATH]] [--no-record]
                  [--device list|ios-sim|ios|android] [--app DIR] [--udid ID] [--serial ID]
                  [--replay-pull PATH] [--dry-run]
-    Execute a function (default main on the VM). Recording is off by default.
+    Execute a function (default main on the VM). Effectful runs default to failed-only recording; pure runs stay off (+0 B).
     Host files, TCP and SQLite need explicit grants, even with uses { Fs, Net, Db }.
       --grant-fs DIR              Read and write beneath an existing directory
       --grant-fs-ro               Make the preceding --grant-fs read-only
@@ -25,6 +25,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
       --io-mode os|memory|recorded|failing  OS by default. Non-OS modes require VM or JIT.
       --record-io PATH            Save provider responses for offline replay (VM or JIT)
       --replay-io PATH            Supply the transcript for --io-mode recorded
+      --record-gpu PATH           Write a SHA-256-sealed SLMDEVR1 GPU replay envelope for @gpu/@cpu_gpu modules
       --device TARGET             Deploy/list mobile host (list|ios-sim|ios|android)
       --app DIR                   Mobile host directory (default apps/mobile_host)
       --udid ID                   Target iOS Simulator or physical device UDID
@@ -39,6 +40,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
       slime run demo.slime --io-mode recorded --replay-io calls.tsv
       slime run math.slime --fn square --arg i32:7 --backend jit --jit-verify --json
       slime run demo.slime --record all --record-policy record.toml --record-out demo.slimerun
+      slime run gpu_demo.slime --record-gpu gpu.slmdevr1
       slime run demo.slime --record-clock --save-run clock.slimerun
       slime run demo.slime --no-record
       slime run --device ios-sim --app ./mobile --udid booted --serial dev --replay-pull crash.slimerun --dry-run
@@ -54,6 +56,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--record"##], value: Some(r##"MODE"##), help: r##"Recording mode off|failed|all"## },
         OptionSpec { flags: &[r##"--record-policy"##], value: Some(r##"TOML"##), help: r##"Recording policy file"## },
         OptionSpec { flags: &[r##"--record-out"##], value: Some(r##"PATH"##), help: r##"Recording output path"## },
+        OptionSpec { flags: &[r##"--record-gpu"##], value: Some(r##"PATH"##), help: r##"Write SLMDEVR1 GPU replay envelope for @gpu/@cpu_gpu modules"## },
         OptionSpec { flags: &[r##"--record-clock"##], value: None, help: r##"Record VM clock reads"## },
         OptionSpec { flags: &[r##"--no-record"##], value: None, help: r##"Disable automatic crash recording"## },
         OptionSpec { flags: &[r##"--io-mode"##], value: Some(r##"os|memory|recorded|failing"##), help: r##"Provider I/O mode"## },
@@ -83,6 +86,7 @@ pub fn cmd_run(
     record_mode_opt: Option<&str>,
     record_policy_opt: Option<&str>,
     record_out_opt: Option<&str>,
+    record_gpu_opt: Option<&str>,
     io_cfg: &crate::cap_providers::RunIoConfig,
     file: &str,
     func_opt: Option<&str>,
@@ -136,12 +140,29 @@ pub fn cmd_run(
         slime_hir::register_std_sources(&mut sources);
         (None, mir, Vec::new(), Vec::new(), bytes)
     };
+    let has_service_handler = mir
+        .func_by_name("handle_request")
+        .is_some_and(|f| f.param_count == 8);
     let explicit_record_mode = match record_mode_opt {
         Some(raw) => Some(slime_replay::policy::RecordMode::parse(raw)?),
+        None if !no_record
+            && save_run.is_none()
+            && !record_clock
+            && has_service_handler
+            && mir_has_effects(&mir) =>
+        {
+            Some(slime_replay::policy::RecordMode::Failed)
+        }
         None => None,
     };
-    // Default recording is strictly OFF unless explicitly requested via `--record failed|all`,
-    // `--save-run`, or `--record-clock`.
+    let show_record_fields = record_mode_opt.is_some();
+    if let Some(gpu_out) = record_gpu_opt {
+        let src_text = read_source(file)?;
+        let bundle = try_compile_shaders(file, &src_text, &slime_gpu::CompileOptions::default(), json)
+            .map_err(CompileError::into_message)?
+            .ok_or_else(|| format!("`--record-gpu` requires `@gpu` or `@cpu_gpu` compute/render kernels in `{file}`"))?;
+        let _ = write_gpu_replay_envelope(gpu_out, file, &source_bytes, &mir, &bundle)?;
+    }
     let legacy_trace_enabled = !no_record
         && explicit_record_mode != Some(slime_replay::policy::RecordMode::Off)
         && (save_run.is_some() || record_clock);
@@ -648,12 +669,16 @@ pub fn cmd_run(
         None
     };
     if json {
-        let extra = if let Some(mode) = explicit_record_mode {
-            let rec_j = recorded_path
-                .as_deref()
-                .map(|p| format!("\"{}\"", json_escape(p)))
-                .unwrap_or_else(|| "null".to_owned());
-            format!(",\"schema_version\":1,\"command\":\"run\",\"record_mode\":\"{}\",\"recording\":{rec_j},\"error_code\":\"OK\"", mode.as_str())
+        let extra = if show_record_fields {
+            if let Some(mode) = explicit_record_mode {
+                let rec_j = recorded_path
+                    .as_deref()
+                    .map(|p| format!("\"{}\"", json_escape(p)))
+                    .unwrap_or_else(|| "null".to_owned());
+                format!(",\"schema_version\":1,\"command\":\"run\",\"record_mode\":\"{}\",\"recording\":{rec_j},\"error_code\":\"OK\"", mode.as_str())
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -725,6 +750,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut record_mode: Option<String> = None;
     let mut record_policy: Option<String> = None;
     let mut record_out: Option<String> = None;
+    let mut record_gpu: Option<String> = None;
     let mut record_clock = false;
     let mut no_record = false;
     let mut io_cfg = crate::cap_providers::RunIoConfig::default();
@@ -771,6 +797,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             }
             "--record-policy" => record_policy = Some(next_arg(args, &mut i, "--record-policy")?),
             "--record-out" => record_out = Some(next_arg(args, &mut i, "--record-out")?),
+            "--record-gpu" => record_gpu = Some(next_arg(args, &mut i, "--record-gpu")?),
             "--record-clock" => record_clock = true,
             "--no-record" => no_record = true,
             "--io-mode" => {
@@ -873,6 +900,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
         record_mode,
         record_policy,
         record_out,
+        record_gpu,
         io_cfg,
         file: resolved_file,
         func,
@@ -896,6 +924,7 @@ struct RunArgs {
     record_mode: Option<String>,
     record_policy: Option<String>,
     record_out: Option<String>,
+    record_gpu: Option<String>,
     io_cfg: crate::cap_providers::RunIoConfig,
     file: String,
     func: Option<String>,
@@ -935,7 +964,7 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
         return result.map_err(CliError::runtime);
     }
     cmd_run(
-        a.record_clock, a.record_mode.as_deref(), a.record_policy.as_deref(), a.record_out.as_deref(),
+        a.record_clock, a.record_mode.as_deref(), a.record_policy.as_deref(), a.record_out.as_deref(), a.record_gpu.as_deref(),
         &a.io_cfg, &a.file, a.func.as_deref(), &a.args, a.backend, a.jit_verify,
         a.save_run.as_deref(), a.no_record, a.json,
     ).map_err(CliError::runtime)

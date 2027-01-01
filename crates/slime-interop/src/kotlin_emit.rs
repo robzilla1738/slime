@@ -76,24 +76,36 @@ fn is_jni_slice_elem(ty: &AbiType) -> bool {
     )
 }
 
-fn validate_jni_callback(params: &[AbiType], ret: &AbiType) -> Result<(), AbiError> {
+fn jni_cb_c_type(ty: &AbiType) -> &'static str {
+    match ty {
+        AbiType::Str => "SlimeStr",
+        AbiType::Handle(_) => "uint64_t",
+        other => c_scalar_cast(other),
+    }
+}
+
+fn validate_jni_callback(params: &[AbiType], ret: &AbiType, allow_str_ret: bool) -> Result<(), AbiError> {
     for p in params {
-        if !is_jni_scalar(p) {
+        if !is_jni_scalar(p) && !matches!(p, AbiType::Str | AbiType::Handle(_)) {
             return Err(AbiError::InvalidSliceElement {
-                detail: format!("Kotlin/JNI Callback parameter must be scalar, got {p:?}"),
+                detail: format!("Kotlin/JNI Callback parameter must be scalar, Str, or Handle, got {p:?}"),
             });
         }
     }
-    if !matches!(ret, AbiType::Void) && !is_jni_scalar(ret) {
+    let ret_ok = matches!(ret, AbiType::Void)
+        || is_jni_scalar(ret)
+        || matches!(ret, AbiType::Handle(_))
+        || (allow_str_ret && matches!(ret, AbiType::Str));
+    if !ret_ok {
         return Err(AbiError::InvalidSliceElement {
-            detail: format!("Kotlin/JNI Callback return must be scalar/Void, got {ret:?}"),
+            detail: format!("Kotlin/JNI Callback return must be scalar/Void/Handle (Str allowed only on returned native callbacks), got {ret:?}"),
         });
     }
     Ok(())
 }
 
-fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
-    fn check(module: &ExportModule, ty: &AbiType, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
+fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType, allow_str_cb_ret: bool) -> Result<(), AbiError> {
+    fn check(module: &ExportModule, ty: &AbiType, allow_str_cb_ret: bool, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
         match ty {
             t if is_jni_scalar(t) => Ok(()),
             AbiType::Str | AbiType::Handle(_) => Ok(()),
@@ -112,7 +124,7 @@ fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), 
                         detail: format!("Kotlin/JNI emitter array length {len} exceeds JNI jsize max"),
                     });
                 }
-                check(module, elem, visiting)
+                check(module, elem, allow_str_cb_ret, visiting)
             }
             AbiType::Enum(id) => {
                 if module.enums[id.0].is_unit_only() {
@@ -124,7 +136,7 @@ fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), 
                 visiting.push((1, id.0));
                 for v in &module.enums[id.0].variants {
                     if let Some(p) = &v.payload {
-                        check(module, p, visiting)?;
+                        check(module, p, allow_str_cb_ret, visiting)?;
                     }
                 }
                 visiting.pop();
@@ -136,7 +148,7 @@ fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), 
                 }
                 visiting.push((0, id.0));
                 for f in &module.structs[id.0].fields {
-                    check(module, &f.ty, visiting)?;
+                    check(module, &f.ty, allow_str_cb_ret, visiting)?;
                 }
                 visiting.pop();
                 Ok(())
@@ -147,7 +159,7 @@ fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), 
                         detail: "Kotlin/JNI emitter does not support Option<Void>".to_owned(),
                     });
                 }
-                check(module, inner, visiting)
+                check(module, inner, allow_str_cb_ret, visiting)
             }
             AbiType::Tuple(elems) => {
                 if elems.is_empty() {
@@ -156,37 +168,37 @@ fn validate_jni_struct_field(module: &ExportModule, ty: &AbiType) -> Result<(), 
                     });
                 }
                 for e in elems {
-                    check(module, e, visiting)?;
+                    check(module, e, allow_str_cb_ret, visiting)?;
                 }
                 Ok(())
             }
             AbiType::Result { ok, err } => {
                 if !matches!(ok.as_ref(), AbiType::Void) {
-                    check(module, ok, visiting)?;
+                    check(module, ok, allow_str_cb_ret, visiting)?;
                 }
                 if !matches!(err.as_ref(), AbiType::Void) {
-                    check(module, err, visiting)?;
+                    check(module, err, allow_str_cb_ret, visiting)?;
                 }
                 Ok(())
             }
-            AbiType::Callback { params, ret, .. } => validate_jni_callback(params, ret),
+            AbiType::Callback { params, ret, .. } => validate_jni_callback(params, ret, allow_str_cb_ret),
             AbiType::AsyncCompletion { .. } => Ok(()),
             other => Err(AbiError::InvalidSliceElement {
                 detail: format!("Kotlin/JNI emitter does not yet support struct field type {other:?}"),
             }),
         }
     }
-    check(module, ty, &mut Vec::new())
+    check(module, ty, allow_str_cb_ret, &mut Vec::new())
 }
 
-fn validate_jni_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
+fn validate_jni_type(module: &ExportModule, ty: &AbiType, allow_str_cb_ret: bool) -> Result<(), AbiError> {
     match ty {
         AbiType::Void | AbiType::Str | AbiType::Handle(_) => Ok(()),
         t if is_jni_scalar(t) => Ok(()),
         AbiType::Struct(_) | AbiType::Enum(_) | AbiType::Option(_) | AbiType::Tuple(_) | AbiType::Result { .. } => {
-            validate_jni_struct_field(module, ty)
+            validate_jni_struct_field(module, ty, allow_str_cb_ret)
         }
-        AbiType::Callback { params, ret, .. } => validate_jni_callback(params, ret),
+        AbiType::Callback { params, ret, .. } => validate_jni_callback(params, ret, allow_str_cb_ret),
         AbiType::AsyncCompletion { .. } => Ok(()),
         AbiType::Slice { elem, .. } => {
             if is_jni_slice_elem(elem) {
@@ -367,9 +379,9 @@ pub fn emit_kotlin_package(
     validate_c_names(module)?;
     for f in &module.functions {
         for p in &f.params {
-            validate_jni_type(module, &p.ty)?;
+            validate_jni_type(module, &p.ty, false)?;
         }
-        validate_jni_type(module, &f.ret)?;
+        validate_jni_type(module, &f.ret, true)?;
     }
     let struct_order = topo_sort_structs(module)?;
     let _ = &struct_order;
@@ -749,16 +761,31 @@ pub fn emit_kotlin_package(
     let needs_utf8_param = module.functions.iter().any(|f| {
         f.params.iter().any(|p| jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Str)))
             || jni_type_contains(module, &f.ret, &|t| matches!(t, AbiType::AsyncCompletion { .. }))
+    }) || composites.iter().any(|c| {
+        matches!(c, AbiType::Callback { params, .. }
+            if ret_composites.contains(&jni_record_c_name(module, c))
+                && params.iter().any(|p| matches!(p, AbiType::Str)))
     });
     let needs_str_ret = module.functions.iter().any(|f| {
         jni_is_composite(module, &f.ret)
             && jni_type_contains(module, &f.ret, &|t| matches!(t, AbiType::Str))
+    }) || composites.iter().any(|c| match c {
+        AbiType::Callback { params, ret, .. } => {
+            let cname = jni_record_c_name(module, c);
+            (param_composites.contains(&cname) && params.iter().any(|p| matches!(p, AbiType::Str)))
+                || (ret_composites.contains(&cname) && matches!(ret.as_ref(), AbiType::Str))
+        }
+        _ => false,
     });
     let needs_tmp = module.functions.iter().any(|f| {
         f.params.iter().any(|p| {
             jni_is_composite(module, &p.ty)
                 && jni_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Str))
         })
+    }) || composites.iter().any(|c| {
+        matches!(c, AbiType::Callback { params, .. }
+            if ret_composites.contains(&jni_record_c_name(module, c))
+                && params.iter().any(|p| matches!(p, AbiType::Str)))
     });
     let needs_slice_param = module.functions.iter().any(|f| {
         f.params.iter().any(|p| {
@@ -988,32 +1015,36 @@ pub fn emit_kotlin_package(
             AbiType::Callback { params, ret, .. } => {
                 let mut c_args = vec!["void *raw".to_owned()];
                 let mut j_args = Vec::new();
+                let mut j_prep = Vec::new();
+                let mut j_cleanup = Vec::new();
                 let mut j_sig = String::from("(");
                 for (i, p) in params.iter().enumerate() {
-                    c_args.push(format!("{} arg{i}", c_scalar_cast(p)));
+                    c_args.push(format!("{} arg{i}", jni_cb_c_type(p)));
                     j_sig.push_str(&jni_field_sig(module, &pkg_slash, &jni_cls_name, p));
-                    if matches!(p, AbiType::Bool) {
-                        j_args.push(format!("(jboolean)(arg{i} ? JNI_TRUE : JNI_FALSE)"));
-                    } else {
-                        j_args.push(format!("({})arg{i}", jni_c_type(module, p)));
+                    match p {
+                        AbiType::Bool => j_args.push(format!("(jboolean)(arg{i} ? JNI_TRUE : JNI_FALSE)")),
+                        AbiType::Str => {
+                            j_prep.push(format!("    jstring _jarg{i} = slime_jni_str_from_c(env, arg{i});\n"));
+                            j_cleanup.push(format!("    if (_jarg{i}) (*env)->DeleteLocalRef(env, _jarg{i});\n"));
+                            j_args.push(format!("_jarg{i}"));
+                        }
+                        AbiType::Handle(_) => j_args.push(format!("(jlong)arg{i}")),
+                        _ => j_args.push(format!("({})arg{i}", jni_c_type(module, p))),
                     }
                 }
                 j_sig.push(')');
-                j_sig.push_str(if matches!(ret.as_ref(), AbiType::Void) {
-                    "V"
+                if matches!(ret.as_ref(), AbiType::Void) {
+                    j_sig.push('V');
                 } else {
-                    match ret.as_ref() {
-                        AbiType::Bool => "Z",
-                        AbiType::I8 | AbiType::U8 => "B",
-                        AbiType::I16 | AbiType::U16 => "S",
-                        AbiType::I32 | AbiType::U32 => "I",
-                        AbiType::F32 => "F",
-                        AbiType::F64 => "D",
-                        _ => "J",
-                    }
-                });
-                let c_ret = if matches!(ret.as_ref(), AbiType::Void) { "void" } else { c_scalar_cast(ret) };
+                    j_sig.push_str(&jni_field_sig(module, &pkg_slash, &jni_cls_name, ret));
+                }
+                let c_ret = if matches!(ret.as_ref(), AbiType::Void) { "void" } else { jni_cb_c_type(ret) };
                 if param_composites.contains(&name) {
+                    if matches!(ret.as_ref(), AbiType::Str) {
+                        return Err(AbiError::InvalidSliceElement {
+                            detail: format!("Kotlin/JNI callback `{name}` passed into native code cannot return borrowed Str without caller-owned buffer lifetime"),
+                        });
+                    }
                     let _ = writeln!(jni_c, "static {c_ret} slime_jni_cb_tramp_{name}({}) {{", c_args.join(", "));
                     let zero = if matches!(ret.as_ref(), AbiType::Void) { "" } else { " 0" };
                     jni_c.push_str("    SlimeJniCbCtx *c = (SlimeJniCbCtx *)raw;\n");
@@ -1023,9 +1054,15 @@ pub fn emit_kotlin_package(
                     jni_c.push_str("    if ((*c->vm)->GetEnv(c->vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {\n");
                     let _ = writeln!(jni_c, "        if ((*c->vm)->AttachCurrentThread(c->vm, (void **)&env, NULL) != JNI_OK) {{ slime_jni_cb_release(c); return{zero}; }}");
                     jni_c.push_str("        detached = 1;\n    }\n");
+                    for s in &j_prep {
+                        jni_c.push_str(s);
+                    }
                     let call_args = if j_args.is_empty() { String::new() } else { format!(", {}", j_args.join(", ")) };
                     if matches!(ret.as_ref(), AbiType::Void) {
                         let _ = writeln!(jni_c, "    (*env)->CallVoidMethod(env, c->ref, c->mid{call_args});");
+                        for s in &j_cleanup {
+                            jni_c.push_str(s);
+                        }
                         jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n}\n\n");
                     } else {
                         let jm = match ret.as_ref() {
@@ -1040,6 +1077,9 @@ pub fn emit_kotlin_package(
                         let _ = writeln!(jni_c, "    {c_ret} res = ({c_ret})(*env)->{jm}(env, c->ref, c->mid{call_args});");
                         if matches!(ret.as_ref(), AbiType::Bool) {
                             jni_c.push_str("    res = res ? 1u : 0u;\n");
+                        }
+                        for s in &j_cleanup {
+                            jni_c.push_str(s);
                         }
                         jni_c.push_str("    if ((*env)->ExceptionCheck(env)) res = 0;\n");
                         jni_c.push_str("    if (detached) (*c->vm)->DetachCurrentThread(c->vm);\n    slime_jni_cb_release(c);\n    return res;\n}\n\n");
@@ -1068,16 +1108,29 @@ pub fn emit_kotlin_package(
                     let invoke_jname = format!("Java_{jni_pkg}_{jni_cls}_{}", jni_mangle_segment(&format!("invokeNative_{name}")));
                     let drop_jname = format!("Java_{jni_pkg}_{jni_cls}_{}", jni_mangle_segment(&format!("dropNative_{name}")));
                     let jret = jni_c_type(module, ret);
-                    let zero = if matches!(ret.as_ref(), AbiType::Void) { "" } else { " 0" };
+                    let zero = if matches!(ret.as_ref(), AbiType::Void) {
+                        ""
+                    } else if matches!(ret.as_ref(), AbiType::Str) {
+                        " NULL"
+                    } else {
+                        " 0"
+                    };
+                    let nat_has_str_param = params.iter().any(|p| matches!(p, AbiType::Str));
                     let mut n_params = vec!["JNIEnv *env".to_owned(), "jclass cls".to_owned(), "jlong handle".to_owned()];
                     let mut n_args = vec!["c->cb.user_data".to_owned()];
+                    let mut n_prep = Vec::new();
                     for (i, p) in params.iter().enumerate() {
                         n_params.push(format!("{} arg{i}", jni_c_type(module, p)));
-                        let cast_ty = c_scalar_cast(p);
-                        if matches!(p, AbiType::Bool) {
-                            n_args.push(format!("(uint8_t)(arg{i} != JNI_FALSE ? 1u : 0u)"));
-                        } else {
-                            n_args.push(format!("({cast_ty})arg{i}"));
+                        match p {
+                            AbiType::Bool => n_args.push(format!("(uint8_t)(arg{i} != JNI_FALSE ? 1u : 0u)")),
+                            AbiType::Str => {
+                                n_prep.push(format!(
+                                    "    SlimeStr _sarg{i} = {{0}};\n    if (!slime_jni_str_to_c(env, arg{i}, &_sarg{i}, &_tmp)) {{ slime_jni_tmp_free(&_tmp); slime_jni_nat_release_{name}(c); return{zero}; }}\n"
+                                ));
+                                n_args.push(format!("_sarg{i}"));
+                            }
+                            AbiType::Handle(_) => n_args.push(format!("(uint64_t)arg{i}")),
+                            _ => n_args.push(format!("({})arg{i}", c_scalar_cast(p))),
                         }
                     }
                     let _ = writeln!(
@@ -1113,18 +1166,31 @@ pub fn emit_kotlin_package(
                          \x20   if (!c || !slime_jni_ref_enter(&c->dropped, &c->refs)) {{ slime_jni_throw_ise(env, \"{name} closed\"); return{zero}; }}",
                         n_params.join(", ")
                     );
+                    if nat_has_str_param {
+                        jni_c.push_str("    SlimeJniTmpList _tmp = {0};\n");
+                    }
+                    for s in &n_prep {
+                        jni_c.push_str(s);
+                    }
+                    let free_tmp = if nat_has_str_param { "    slime_jni_tmp_free(&_tmp);\n" } else { "" };
                     if matches!(ret.as_ref(), AbiType::Void) {
-                        let _ = writeln!(jni_c, "    c->cb.fn({});\n    slime_jni_nat_release_{name}(c);\n}}", n_args.join(", "));
+                        let _ = writeln!(jni_c, "    c->cb.fn({});\n{free_tmp}    slime_jni_nat_release_{name}(c);\n}}", n_args.join(", "));
                     } else if matches!(ret.as_ref(), AbiType::Bool) {
                         let _ = writeln!(
                             jni_c,
-                            "    jboolean _res = (jboolean)(c->cb.fn({}) ? JNI_TRUE : JNI_FALSE);\n    slime_jni_nat_release_{name}(c);\n    return _res;\n}}",
+                            "    jboolean _res = (jboolean)(c->cb.fn({}) ? JNI_TRUE : JNI_FALSE);\n{free_tmp}    slime_jni_nat_release_{name}(c);\n    return _res;\n}}",
+                            n_args.join(", ")
+                        );
+                    } else if matches!(ret.as_ref(), AbiType::Str) {
+                        let _ = writeln!(
+                            jni_c,
+                            "    jstring _res = slime_jni_str_from_c(env, c->cb.fn({}));\n{free_tmp}    slime_jni_nat_release_{name}(c);\n    return _res;\n}}",
                             n_args.join(", ")
                         );
                     } else {
                         let _ = writeln!(
                             jni_c,
-                            "    {jret} _res = ({jret})c->cb.fn({});\n    slime_jni_nat_release_{name}(c);\n    return _res;\n}}",
+                            "    {jret} _res = ({jret})c->cb.fn({});\n{free_tmp}    slime_jni_nat_release_{name}(c);\n    return _res;\n}}",
                             n_args.join(", ")
                         );
                     }

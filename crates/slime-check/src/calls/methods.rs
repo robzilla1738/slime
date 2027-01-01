@@ -1142,7 +1142,8 @@ impl Checker<'_> {
         // The method and free-function forms must agree on operand precision.
         let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos"
             | "asin" | "acos" | "atan" | "atan2" | "hypot" | "fract" | "sqrt"
-            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" | "to_u32");
+            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32"
+            | "to_i32" | "to_i64" | "to_u32" | "to_u64");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
         let scalar_method = matches!(method, "abs" | "min" | "max" | "clamp" | "to_f16" | "to_bf16" | "to_f32" | "to_f64");
@@ -1167,8 +1168,10 @@ impl Checker<'_> {
                 }
             }
             return match method {
-                "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" => Ty::Int(IntTy::I32),
+                "round_i32" | "trunc_i32" | "ceil_i32" | "floor_i32" | "to_i32" => Ty::Int(IntTy::I32),
+                "to_i64" => Ty::Int(IntTy::I64),
                 "to_u32" => Ty::Int(IntTy::U32),
+                "to_u64" => Ty::Int(IntTy::U64),
                 "to_f16" => Ty::Float(FloatTy::F16),
                 "to_bf16" => Ty::Float(FloatTy::Bf16),
                 "to_f32" => Ty::Float(FloatTy::F32),

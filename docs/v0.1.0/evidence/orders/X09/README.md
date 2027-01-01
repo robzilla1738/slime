@@ -163,3 +163,10 @@ All 84 runs (including strided `batch=1` and `batch=32` cold/resident) are recor
 - **Single hardware host:** measured on Apple M5 Max (macOS arm64). Linux/Windows/discrete GPU runs remain for cross-platform release checks (`Q09`).
 - **Compiled Slime native benchmark:** `packages/edge_science` was verified on VM, JIT, and Web/Wasm32+WGSL; full `batch=32` native Slime vs C++20/NEON timing parity is not yet measured in this script.
 - **Zero compiler/runtime changes:** no guarded binary changed size or speed.
+
+## Wave 1E Addendum — Compiled Native Slime `batch=32` Stencil Run
+
+- **Added compiled native Slime `batch=32` `256×256×16` 9-point isotropic heat stencil probe in `bench/v010/x09/verify_x09.py` (step 6):**
+  - Builds a standalone native release Mach-O binary (`50,232 B` raw, `27,056 B` code) executing the exact `python_stencil_oracle` parameters (`batch=32`, `my/mx/amp`, `r`, `steps`) and asserting `abs_err_center < 1.0e-4` against the closed-form discrete eigenmode sum at `(64, 64)`.
+  - **Observed (`Apple M5 Max`, `results_macos_arm64.json`):** `slime_b32_ms = 470.64 ms`, `slime_b32_err = 9.317e-08` (single-threaded scalar Slime release build with bounds checks; honestly compared alongside C/NEON/Metal 4 in `results_macos_arm64.json`).
+  - Full `verify_x09.py` green: `84` runs, `20` strided/contig SHA-256 pairs, `edge_science` **4/4 VM & 4/4 JIT**, `gpu.wasm` `782 B` raw / `446 B` gzip, `f64_cnn=7.903e-07`, `f64_stencil=1.221e-15`, `mismatch_lane=64`, `reclaim_metal=0B`, `reclaim_mps=0B`.

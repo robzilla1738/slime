@@ -32,8 +32,8 @@ _start:
     /* Delegate U-mode ecall (8) and page faults (12, 13, 15) to S-mode. */
     li t0, (1 << 8) | (1 << 12) | (1 << 13) | (1 << 15)
     csrw medeleg, t0
-    /* Delegate S-mode software (1) and timer (5) interrupts to S-mode. */
-    li t0, (1 << 1) | (1 << 5)
+    /* Delegate S-mode software (1), timer (5), and external/PLIC (9) interrupts to S-mode. */
+    li t0, (1 << 1) | (1 << 5) | (1 << 9)
     csrw mideleg, t0
 
     /* Set S-mode trap vector and drop from M-mode to S-mode into kmain(). */
@@ -49,17 +49,35 @@ _start:
 .global s_trap_vec
 .type s_trap_vec,@function
 s_trap_vec:
-    /* Swap sp with sscratch (kernel stack when coming from U-mode). */
+    /* Swap sp with sscratch (nonzero kernel SP when trapping from U-mode, 0 from S-mode). */
     csrrw sp, sscratch, sp
-    addi sp, sp, -64
+    bnez sp, 1f
+    csrrw sp, sscratch, sp
+    addi sp, sp, -80
+    sw t0, 36(sp)
+    sw zero, 64(sp)
+    j 2f
+1:
+    addi sp, sp, -80
+    sw t0, 36(sp)
+    li t0, 1
+    sw t0, 64(sp)
+2:
     sw ra, 0(sp)
     sw a0, 4(sp)
     sw a1, 8(sp)
     sw a2, 12(sp)
     sw a3, 16(sp)
-    sw t0, 20(sp)
-    sw t1, 24(sp)
-    sw t2, 28(sp)
+    sw a4, 20(sp)
+    sw a5, 24(sp)
+    sw a6, 28(sp)
+    sw a7, 32(sp)
+    sw t1, 40(sp)
+    sw t2, 44(sp)
+    sw t3, 48(sp)
+    sw t4, 52(sp)
+    sw t5, 56(sp)
+    sw t6, 60(sp)
     csrr a0, scause
     csrr a1, sepc
     csrr a2, stval
@@ -72,11 +90,25 @@ s_trap_vec:
     lw a1, 8(sp)
     lw a2, 12(sp)
     lw a3, 16(sp)
-    lw t0, 20(sp)
-    lw t1, 24(sp)
-    lw t2, 28(sp)
-    addi sp, sp, 64
+    lw a4, 20(sp)
+    lw a5, 24(sp)
+    lw a6, 28(sp)
+    lw a7, 32(sp)
+    lw t1, 40(sp)
+    lw t2, 44(sp)
+    lw t3, 48(sp)
+    lw t4, 52(sp)
+    lw t5, 56(sp)
+    lw t6, 60(sp)
+    lw t0, 64(sp)
+    beqz t0, 3f
+    lw t0, 36(sp)
+    addi sp, sp, 80
     csrrw sp, sscratch, sp
+    sret
+3:
+    lw t0, 36(sp)
+    addi sp, sp, 80
     sret
 
 /* Enter U-mode at entry_va with user stack user_sp; returns when process calls SYS_EXIT. */

@@ -168,3 +168,10 @@ Every `[package]` manifest under `packages/` and `apps/` (excluding nested `test
   - Runtime test execution of every migrated repo app's full test suite/recordings (beyond `check` across all 77 manifests in R2, `packages/web` temp-copy check + idempotency in R3, `examples/*.slime`, and VM execution in `l12_edition_migration.rs`) remains follow-up for `Q05`/`Y11`/full CI; the full 77-manifest sweep was not re-run after R3.
   - Second independent front-end execution (`Y11`, `>= 98%` conformance) and full doc-site audit (`Q05`) are downstream orders unlocked by `L12`.
   - macOS/Windows runs of `check_docs_codeblocks.sh` and `l12_edition_migration.rs` were not run in this Linux E2B pass (will run via PR CI).
+
+## Wave 1A Addendum — `infer_private_uses` Builtins & Loose LSP Edition Default
+
+- Verified `\u{7b}`/`\x7b` escape doubling under `Edition::V05` (`crates/slime-syntax/src/lexer.rs:607-614`) and `DoubleBraceMode::RawOrDouble` in `crates/slime-cli/src/fix.rs:665-746` were already implemented on `9d753c4b`.
+- Added `BuiltinSym::FnPrint | FnPrintln | FnDbg` tracking (respecting `provided` `Console` providers) to `infer_private_uses` in `crates/slime-check/src/effects/inference.rs`.
+- Defaulted loose LSP files without a `slime.toml` manifest to `Edition::V05` in `crates/slime-lsp/src/server.rs`.
+- Verified with `infer_private_uses_tracks_print_println_dbg_builtins`, `crates/slime-lsp/tests/l12_wave1a_frontend.rs`, LSP e2e/adversarial tests, and `l12_edition_migration`.

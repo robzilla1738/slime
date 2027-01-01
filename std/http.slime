@@ -2833,3 +2833,54 @@ pub fn serve<H: HttpHandler>(
     let _ = listener.close()
     result
 }
+
+/// Negotiated HTTP protocol family matching `slime_net::unified::ProtocolVersion`.
+@copy
+pub enum ProtocolVersion {
+    Http1,
+    Http2,
+    Http3,
+}
+
+/// Returns the canonical ALPN protocol token (`http/1.1`, `h2`, `h3`).
+@no_alloc
+pub fn protocol_alpn(v: ProtocolVersion) -> str {
+    match v {
+        .Http1 => "http/1.1",
+        .Http2 => "h2",
+        .Http3 => "h3",
+    }
+}
+
+/// Parses an ALPN protocol token strictly, returning `None` on unknown values.
+@no_alloc
+pub fn parse_protocol_alpn(token: str) -> Option<ProtocolVersion> {
+    if token == "http/1.1" {
+        Some(.Http1)
+    } else if token == "h2" {
+        Some(.Http2)
+    } else if token == "h3" {
+        Some(.Http3)
+    } else {
+        None
+    }
+}
+
+/// Checks RFC 6455 WebSocket header invariants (reserved bits, masking, control payload <= 125).
+@no_alloc
+pub fn validate_ws_frame_header(b0: u8, b1: u8, require_mask: bool) -> bool {
+    if (b0 & 0x70u8) != 0u8 {
+        return false
+    }
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = b1 & 0x7fu8
+    let fin = (b0 & 0x80u8) != 0u8
+    if require_mask && !masked {
+        return false
+    }
+    if opcode >= 0x08u8 && (!fin || len7 > 125u8) {
+        return false
+    }
+    opcode <= 0x02u8 || opcode == 0x08u8 || opcode == 0x09u8 || opcode == 0x0au8
+}

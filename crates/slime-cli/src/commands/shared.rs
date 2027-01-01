@@ -253,6 +253,192 @@ pub(crate) fn compile_build_mir_with_target(
     Ok(mir)
 }
 
+pub(crate) fn resolve_gpu_target_profile(
+    raw: &str,
+) -> Result<slime_mir::GpuTargetProfile, String> {
+    match raw {
+        "legacy" | "legacy-v0.1" => Ok(slime_mir::GpuTargetProfile::legacy_strict()),
+        "portable" | "portable-emulated-64" | "webgpu" | "vulkan" => {
+            Ok(slime_mir::GpuTargetProfile::portable_emulated_64())
+        }
+        "metal" | "apple-metal" => Ok(slime_mir::GpuTargetProfile::metal_apple()),
+        other => Err(format!(
+            "unknown `--gpu-target` `{other}` (expected legacy|portable|metal)"
+        )),
+    }
+}
+
+pub(crate) fn mir_has_effects(mir: &MirModule) -> bool {
+    mir.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            b.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    slime_mir::Statement::CapabilityCall { .. } | slime_mir::Statement::Print { .. }
+                )
+            })
+        })
+    })
+}
+
+pub(crate) fn write_gpu_replay_envelope(
+    out_path: &str,
+    file: &str,
+    source_bytes: &[u8],
+    mir: &MirModule,
+    bundle: &slime_gpu::CompiledGpuBundle,
+) -> Result<String, String> {
+    use slime_gpu::capabilities::{GpuBackendKind, GpuDeviceClass, GpuDeviceInfo};
+    use slime_gpu::device_replay::{
+        CaptureOverhead, DeviceReplayRecord, DispatchShape, ExecutionPlan, FenceOutcome,
+        FenceOutcomeRecord, PlanStage, PlannedBuffer, PrecisionMode, RecordedDispatchMode,
+        RecordedInput, ReplayBackend, ReplayPrecision,
+    };
+    let shader_sha = slime_pkg::sha256_hex(bundle.shaders.wgsl.as_bytes());
+    let graph_sha = slime_pkg::sha256_hex(source_bytes);
+    let dev_info = GpuDeviceInfo {
+        backend: GpuBackendKind::CpuOracle,
+        device_class: GpuDeviceClass::SoftwareCpu,
+        vendor: "slime".to_owned(),
+        vendor_id: 0,
+        device_id: 0,
+        architecture: "cpu-oracle".to_owned(),
+        driver_version: env!("CARGO_PKG_VERSION").to_owned(),
+        device_name: "slime-cpu-oracle".to_owned(),
+        limits: slime_gpu::capabilities::GpuDeviceLimits::default(),
+        features: slime_gpu::capabilities::GpuFeatureFlags::NONE,
+    };
+    let dev_fp = slime_gpu::exact::precision::device_fingerprint(&dev_info);
+    let kernel_name = bundle
+        .manifest
+        .entry_points
+        .first()
+        .map(|ep| ep.shader_name.clone())
+        .unwrap_or_else(|| module_stem(file));
+    // Validate matching M01 `GPUM` metadata record through `slime-replay`.
+    let mut archive = slime_replay::SlimerunArchive::new(slime_replay::SlimerunHeader::default());
+    archive
+        .record_gpu_math_mode(slime_replay::GpuMathModeRecord {
+            kernel_name: kernel_name.clone(),
+            backend: "cpu_oracle".to_owned(),
+            mode: "exact".to_owned(),
+            max_ulps: 0,
+            device_fingerprint: dev_fp.clone(),
+            shader_sha256: shader_sha.clone(),
+            proof_sha256: None,
+        })
+        .map_err(|e| format!("invalid GPU math mode record: {e}"))?;
+    let stages: Vec<PlanStage> = if bundle.manifest.entry_points.is_empty() {
+        vec![PlanStage {
+            index: 0,
+            name: kernel_name.clone(),
+            entry_name: kernel_name.clone(),
+            shader_sha256: shader_sha.clone(),
+            workgroup_size: [1, 1, 1],
+            buffer_bindings: Vec::new(),
+        }]
+    } else {
+        bundle
+            .manifest
+            .entry_points
+            .iter()
+            .enumerate()
+            .map(|(idx, ep)| PlanStage {
+                index: idx as u32,
+                name: ep.shader_name.clone(),
+                entry_name: ep.shader_name.clone(),
+                shader_sha256: shader_sha.clone(),
+                workgroup_size: [1, 1, 1],
+                buffer_bindings: Vec::new(),
+            })
+            .collect()
+    };
+    let rec = DeviceReplayRecord {
+        graph_name: module_stem(file),
+        graph_sha256: graph_sha.clone(),
+        build_id: env!("CARGO_PKG_VERSION").to_owned(),
+        backend: ReplayBackend {
+            kind: GpuBackendKind::CpuOracle,
+            device_name: dev_info.device_name,
+            vendor: dev_info.vendor,
+            vendor_id: 0,
+            device_id: 0,
+            architecture: dev_info.architecture,
+            driver_version: dev_info.driver_version,
+            device_class: GpuDeviceClass::SoftwareCpu,
+            device_fingerprint: dev_fp,
+        },
+        precision: ReplayPrecision {
+            mode: PrecisionMode::ExactPortable,
+            max_ulps: 0,
+            math_mode: "safe".to_owned(),
+            shader_sha256: shader_sha.clone(),
+            fma_contract: false,
+            ftz_risk: false,
+            proof_sha256: None,
+        },
+        shape: DispatchShape {
+            dispatch_mode: RecordedDispatchMode::Direct([1, 1, 1]),
+            workgroup_size: [1, 1, 1],
+            logical_dims: [1, 1, 1],
+            total_lanes: 1,
+            odd_tile_tail: 0,
+        },
+        plan: ExecutionPlan {
+            stages,
+            resident_buffers: vec![PlannedBuffer {
+                label: "state".to_owned(),
+                byte_size: (mir.functions.len().max(1) as u64) * 4,
+                resident_only: true,
+            }],
+            normal_readback_bytes: 0,
+            normal_sync_points: 0,
+        },
+        inputs: vec![RecordedInput::Inline {
+            name: "source".to_owned(),
+            byte_len: source_bytes.len() as u64,
+            sha256: graph_sha,
+            bytes_hex: source_bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        }],
+        fence_outcomes: vec![FenceOutcomeRecord {
+            submission_id: 0,
+            queue_id: 0,
+            epoch: 0,
+            fence_value: 1,
+            outcome: FenceOutcome::Completed,
+            gpu_ns: None,
+            sync_barrier_inserted: false,
+            detail: "compile-time shader capture".to_owned(),
+        }],
+        checkpoints: Vec::new(),
+        capture_overhead: CaptureOverhead {
+            capture_enabled: false,
+            normal_readback_bytes: 0,
+            normal_sync_points: 0,
+            capture_readback_bytes: 0,
+            capture_staging_bytes: 0,
+            capture_sync_barriers: 0,
+            extra_readback_bytes: 0,
+            extra_staging_bytes: 0,
+            extra_sync_barriers: 0,
+            restored_readback_bytes: Some(0),
+            restored_sync_points: Some(0),
+            no_readback_restored: true,
+        },
+    };
+    let encoded = rec
+        .encode_json()
+        .map_err(|e| format!("failed to encode SLMDEVR1 record: {e}"))?;
+    let dest = Path::new(out_path);
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+    }
+    fs::write(dest, encoded.as_bytes())
+        .map_err(|e| format!("failed to write GPU replay `{out_path}`: {e}"))?;
+    Ok(shader_sha)
+}
+
 pub(crate) fn resolve_package_dir(input: &str) -> Option<PathBuf> {
     let p = Path::new(input);
     if p.is_dir() && p.join("slime.toml").is_file() {

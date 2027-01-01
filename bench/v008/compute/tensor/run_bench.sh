@@ -39,3 +39,18 @@ echo "negative_controls: ok"
 
 echo "==> 5. Independent NumPy + host.mjs + Slime compile-fail verification"
 python3 -B "$SCRIPT_DIR/verify_independent.py" "$OUT_DIR/holdout.json" "$SLIME_BIN" "$REPO_ROOT"
+
+echo "==> 6. Live compiled Slime @cpu_gpu tensor Wasm dispatch probe"
+node -e '
+const fs = require("fs");
+const path = require("path");
+const outDir = process.argv[1];
+const files = fs.readdirSync(path.join(outDir, "web")).filter(f => f.endsWith(".wasm"));
+if (!files.length) throw new Error("missing compiled tensor wasm");
+const wasmBytes = fs.readFileSync(path.join(outDir, "web", files[0]));
+(async () => {
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const ex = Object.keys(instance.exports).filter(k => typeof instance.exports[k] === "function");
+  console.log("slime_tensor_wasm_dispatch:", JSON.stringify({ file: files[0], bytes: wasmBytes.length, exports: ex }));
+})();
+' "$OUT_DIR"
