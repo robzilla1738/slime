@@ -152,7 +152,13 @@ pub struct MirConst {
     pub is_char: bool,
 }
 
+pub struct TestEntry {
+    pub name: String,
+    pub function: usize,
+}
+
 pub struct MirModule {
+    pub tests: Vec<TestEntry>,
     pub structs: Vec<MirStruct>,
     pub enums: Vec<MirEnum>,
     pub consts: Vec<MirConst>,
@@ -160,6 +166,7 @@ pub struct MirModule {
 }
 
 struct LowerCtx {
+    testing: bool,
     active: u32,
     descriptors: Vec<Descriptor>,
     f: MirFunc,
@@ -1431,6 +1438,13 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 kind: .Branch, cond_op: success, target_a: passed, target_b: failed, msg: String.new(),
             })
             c.cur_bb = failed
+            if c.testing {
+                set_term(mut c, failed, MirTerm {
+                    kind: .Trap, cond_op: NO_NODE, target_a: 0u32, target_b: 0u32, msg: String.from("Panic: panic"),
+                })
+                c.cur_bb = passed
+                return field_rval_of(mut c, wrapped, "__payload0")
+            }
             let mut payload = if optional { NO_NODE } else { field_rval_of(mut c, wrapped, "__payload0") }
             let ret = c.f.ret_ty.clone()
             match receiver_call(checked, off + eu) {
@@ -1805,7 +1819,13 @@ fn instance_label(checked: CheckResult, id: usize) -> String {
 }
 
 fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: usize, owner: str, enum_names: [String], active: u32) -> MirFunc {
-    let orig = if active == NO_NODE { method_leaf(ast, it_idx) } else { instance_label(checked, active.to_usize()) }
+    let testing = match ast.items[it_idx].kind { .Test => true, _ => false }
+    let orig = if testing {
+        // Test labels can repeat and can coincide with function names.
+        let mut internal = String.from("#test#")
+        internal.push_u64_dec(it_idx.to_u64())
+        internal
+    } else if active == NO_NODE { method_leaf(ast, it_idx) } else { instance_label(checked, active.to_usize()) }
     let mut mangled = if owner.len() > 0usize {
         let mut s = String.from(owner)
         s.push_str("__")
@@ -1816,7 +1836,7 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
     }
     let ret_ty = concrete_type(ast, checked.instances, active, ty_to_str(ast, ast.items[it_idx].ret_ty).as_str())
     let mut c = LowerCtx {
-        active: active,
+        testing: testing, active: active,
         descriptors: Vec.new(),
         f: new_func(mangled.as_str(), orig.as_str(), owner, mod_name, ret_ty.as_str()),
         cur_bb: 0u32,
@@ -1875,6 +1895,11 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
 }
 
 pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
+    lower_program(prog, checked, false)
+}
+
+pub fn lower_program(prog: ResolvedProgram, checked: CheckResult, tests_enabled: bool) -> MirModule {
+    let mut tests: Vec<TestEntry> = Vec.new()
     let mut structs: Vec<MirStruct> = Vec.new()
     let mut enums: Vec<MirEnum> = Vec.new()
     let mut consts: Vec<MirConst> = Vec.new()
@@ -1996,6 +2021,14 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
                         is_str: is_s, is_bool: is_b, is_char: is_c,
                     })
                 }
+                .Test => {
+                    if tests_enabled {
+                        tests.push(TestEntry {
+                            name: prog.mods[mi].ast.items[iid].name.clone(), function: funcs.len(),
+                        })
+                        funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), iid, "", enum_names.as_slice(), NO_NODE))
+                    }
+                }
                 .Fn => {
                     if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 {
                         funcs.push(lower_fn(prog.mods[mi].ast, checked, off, mname.as_str(), iid, "", enum_names.as_slice(), NO_NODE))
@@ -2034,7 +2067,7 @@ pub fn lower_to_mir(prog: ResolvedProgram, checked: CheckResult) -> MirModule {
             item, "", enum_names.as_slice(), id.to_u32()))
         id += 1usize
     }
-    MirModule { structs: structs, enums: enums, consts: consts, funcs: funcs }
+    MirModule { tests: tests, structs: structs, enums: enums, consts: consts, funcs: funcs }
 }
 
 /// Independent CFG verifier over lowered MIR (`E0501`..`E0503`).

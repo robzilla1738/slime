@@ -1,0 +1,251 @@
+//! VM test discovery, seeded inputs and structured failure reports.
+use crate.backend_vm.{Val, clone_val, run_test, val_int, val_uint, val_bool, val_unit, val_to_string}
+use crate.integer.{bits}
+use crate.mir.{MirModule}
+use crate.token.{push_json_str}
+
+pub struct Suite {
+    pub failed: usize,
+    pub text: String,
+}
+
+struct Outcome {
+    passed: bool,
+    error: String,
+    output: String,
+    cases: u64,
+    original: String,
+    minimal: String,
+    steps: u64,
+}
+
+struct Samples {
+    state: u64,
+}
+
+// Slime arithmetic is checked. Compute both halves of a 64 by 64 bit
+// product from four smaller products for SplitMix64 and range reduction.
+fn product(a: u64, b: u64) -> (u64, u64) {
+    let mask = 4294967295u64
+    let p = (a & mask) * (b & mask)
+    let q = (a >> 32u32) * (b & mask)
+    let r = (a & mask) * (b >> 32u32)
+    let s = (a >> 32u32) * (b >> 32u32)
+    let mid = (p >> 32u32) + (q & mask) + (r & mask)
+    let low = (p & mask) | ((mid & mask) << 32u32)
+    let high = s + (q >> 32u32) + (r >> 32u32) + (mid >> 32u32)
+    (low, high)
+}
+
+fn wrapping_sum(a: u64, b: u64) -> u64 {
+    let room = 18446744073709551615u64 - a
+    if b <= room { a + b } else { b - room - 1u64 }
+}
+
+fn next(mut rng: Samples) -> u64 {
+    rng.state = wrapping_sum(rng.state, 0x9e3779b97f4a7c15u64)
+    let a = rng.state
+    let (b, _) = product(a ^ (a >> 30u32), 0xbf58476d1ce4e5b9u64)
+    let (c, _) = product(b ^ (b >> 27u32), 0x94d049bb133111ebu64)
+    c ^ (c >> 31u32)
+}
+
+fn sample(mut rng: Samples, limit: u64) -> u64 {
+    if limit <= 1u64 { return 0u64 }
+    let (_, high) = product(next(mut rng), limit)
+    high
+}
+
+fn generate(mut rng: Samples, ty: str) -> Option<Val> {
+    if ty == "bool" { return Some(val_bool((next(mut rng) & 1u64) != 0u64)) }
+    if ty == "()" { return Some(val_unit()) }
+    let width = bits(ty)
+    if width == 0u32 { return None }
+    let half = 1u64 << (width - 1u32)
+    let max = half + (half - 1u64)
+    let mode = sample(mut rng, 10u64)
+    if ty.starts_with("u") {
+        let value = if mode == 0u64 { 0u64 }
+            else if mode == 1u64 { 1u64 }
+            else if mode == 2u64 { max }
+            else if mode <= 5u64 { sample(mut rng, 64u64) }
+            else if width == 64u32 { next(mut rng) }
+            else { sample(mut rng, max + 1u64) }
+        if width == 64u32 { return Some(val_uint(value)) }
+        return Some(val_int(value.to_i64()))
+    }
+    let high = (half - 1u64).to_i64()
+    let low = -high - 1i64
+    let n = if mode == 0u64 { 0i64 }
+        else if mode == 1u64 { 1i64 }
+        else if mode == 2u64 { -1i64 }
+        else if mode == 3u64 { low }
+        else if mode == 4u64 { high }
+        else if mode <= 6u64 { sample(mut rng, 65u64).to_i64() - 32i64 }
+        else {
+            let raw = if width == 64u32 { next(mut rng) } else { sample(mut rng, max + 1u64) }
+            if raw < half { low + raw.to_i64() } else { (raw - half).to_i64() }
+        }
+    Some(val_int(n))
+}
+
+fn describe(m: MirModule, fi: usize, args: [Val]) -> String {
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < args.len() {
+        if i > 0usize { out.push_str(", ") }
+        out.push_str(m.funcs[fi].locals[i].name.as_str())
+        out.push_str(" = ")
+        let ty = m.funcs[fi].locals[i].ty.clone()
+        if ty == "bool" { out.push_str("Bool") }
+        else if ty == "()" { out.push_str("Unit") }
+        else {
+            out.push_str(if ty.starts_with("i") { "I" } else { "U" })
+            out.push_str(ty[1usize..ty.len()])
+        }
+        out.push_str("(")
+        out.push_str(val_to_string(clone_val(args[i])).as_str())
+        out.push_str(")")
+        i += 1usize
+    }
+    out
+}
+
+fn shrink(m: MirModule, fi: usize, mut args: Vec<Val>, mut result: Outcome) {
+    result.original = describe(m, fi, args.as_slice())
+    let mut i = 0usize
+    while i < args.len() {
+        let ty = m.funcs[fi].locals[i].ty.clone()
+        let mut zero = true
+        loop {
+            if !args[i].b && args[i].i == 0i64 { break }
+            let old = clone_val(args[i])
+            let n = if zero { 0i64 } else { old.i / 2i64 }
+            if !zero && n == 0i64 { break }
+            if ty == "bool" { args[i] = val_bool(false) }
+            else if ty == "u64" || ty == "usize" {
+                let raw = if old.i < 0i64 { ~(~old.i).to_u64() } else { old.i.to_u64() }
+                args[i] = val_uint(if zero { 0u64 } else { raw >> 1u32 })
+            } else { args[i] = val_int(n) }
+            let smaller = run_test(m, fi, mut args)
+            if !smaller.ok && smaller.error == result.error { result.steps += 1u64 }
+            else {
+                args[i] = old
+                if !zero { break }
+            }
+            zero = false
+        }
+        i += 1usize
+    }
+    result.minimal = describe(m, fi, args.as_slice())
+}
+
+fn execute(m: MirModule, fi: usize, cases: u64, seed: u64) -> Outcome {
+    let arity = m.funcs[fi].param_count.to_usize()
+    let limit = if arity == 0usize { 1u64 } else { cases }
+    let mut result = Outcome {
+        passed: true, error: String.new(), output: String.new(), cases: 0u64,
+        original: String.new(), minimal: String.new(), steps: 0u64,
+    }
+    let (first, _) = product(seed, 0x9e3779b97f4a7c15u64)
+    while result.cases < limit {
+        let (offset, _) = product(result.cases, 0xbf58476d1ce4e5b9u64)
+        let mut rng = Samples { state: wrapping_sum(first, offset) }
+        let mut args: Vec<Val> = Vec.new()
+        let mut i = 0usize
+        while i < arity {
+            match generate(mut rng, m.funcs[fi].locals[i].ty.as_str()) {
+                Some(value) => args.push(take value),
+                None => {
+                    result.passed = false
+                    result.error.push_str("unsupported property input type ")
+                    result.error.push_str(m.funcs[fi].locals[i].ty.as_str())
+                    return result
+                }
+            }
+            i += 1usize
+        }
+        result.cases += 1u64
+        let run = run_test(m, fi, mut args)
+        if arity == 0usize { result.output.push_str(run.stdout.as_str()) }
+        if !run.ok {
+            result.passed = false
+            result.error = run.error.clone()
+            if arity != 0usize { shrink(m, fi, mut args, mut result) }
+            break
+        }
+    }
+    result
+}
+
+fn json_result(mut out: String, label: str, property: bool, result: Outcome) {
+    out.push_str("{\"name\":")
+    push_json_str(mut out, label)
+    if result.passed { out.push_str(",\"passed\":true,\"error\":null") }
+    else {
+        out.push_str(",\"passed\":false,\"error\":")
+        push_json_str(mut out, result.error.as_str())
+    }
+    if property {
+        out.push_str(",\"forall\":true,\"cases\":"); out.push_u64_dec(result.cases)
+        out.push_str(",\"shrink_steps\":"); out.push_u64_dec(result.steps)
+        out.push_str(",\"original\":")
+        if result.original.len() == 0usize { out.push_str("null") }
+        else { push_json_str(mut out, result.original.as_str()) }
+        out.push_str(",\"counterexample\":")
+        if result.minimal.len() == 0usize { out.push_str("null") }
+        else { push_json_str(mut out, result.minimal.as_str()) }
+    }
+    out.push_str("}")
+}
+
+fn selected(label: str, filters: [String]) -> bool {
+    if filters.len() == 0usize { return true }
+    let mut i = 0usize
+    while i < filters.len() {
+        if label.contains(filters[i].as_str()) { return true }
+        i += 1usize
+    }
+    false
+}
+
+pub fn run_suite(m: MirModule, file: str, filters: [String], cases: u64, seed: u64, json: bool) -> Suite {
+    let mut out = String.new()
+    let mut failed = 0usize
+    let mut count = 0usize
+    let mut i = 0usize
+    while i < m.tests.len() {
+        let fi = m.tests[i].function
+        let label = m.tests[i].name.clone()
+        i += 1usize
+        if !selected(label.as_str(), filters) { continue }
+        let result = execute(m, fi, cases, seed)
+        if json {
+            if count > 0usize { out.push_str(",") }
+            json_result(mut out, label.as_str(), m.funcs[fi].param_count != 0u32, result)
+        } else {
+            out.push_str(result.output.as_str())
+            out.push_str("test "); out.push_str(label.as_str())
+            if result.passed { out.push_str(" ... ok\n") }
+            else {
+                out.push_str(" ... FAILED: "); out.push_str(result.error.as_str())
+                if result.minimal.len() > 0usize { out.push_str(" | counterexample: "); out.push_str(result.minimal.as_str()) }
+                out.push_str("\n")
+            }
+        }
+        count += 1usize
+        if !result.passed { failed += 1usize }
+    }
+    if json {
+        let mut report = String.from("{\"file\":")
+        push_json_str(mut report, file)
+        report.push_str(",\"backend\":\"vm\",\"passed\":"); report.push_u64_dec((count - failed).to_u64())
+        report.push_str(",\"failed\":"); report.push_u64_dec(failed.to_u64())
+        report.push_str(",\"executed\":"); report.push_u64_dec(count.to_u64())
+        report.push_str(",\"reused\":0,\"tests\":["); report.push_str(out.as_str()); report.push_str("]}\n")
+        return Suite { failed: failed, text: report }
+    }
+    out.push_str("test result: "); out.push_u64_dec((count - failed).to_u64())
+    out.push_str(" passed; "); out.push_u64_dec(failed.to_u64()); out.push_str(" failed\n")
+    Suite { failed: failed, text: out }
+}
