@@ -538,6 +538,7 @@ pub(super) fn compute_live_in(f: &Function) -> Vec<BTreeSet<LocalId>> {
                         | Rvalue::EnumTag(p)
                         | Rvalue::Len(p)
                         | Rvalue::TableLen { table: p }
+                        | Rvalue::BufferCapacity { table: p }
                         | Rvalue::BufferView { table: p, .. }
                         | Rvalue::FreezeBuffer { table: p }
                         | Rvalue::ColumnsLen { columns: p }

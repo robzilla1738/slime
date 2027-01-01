@@ -167,9 +167,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 Ok(())
             }
 
-            Rvalue::TableLen { table } => {
+            Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
                 let th = self.load_table_handle(table, span)?;
-                let call = self.runtime_call(Helper::TableLen, &[self.ctx_ptr, th, dst_addr])?;
+                let helper = if matches!(rv, Rvalue::BufferCapacity { .. }) {
+                    Helper::BufferCapacity
+                } else {
+                    Helper::TableLen
+                };
+                let call = self.runtime_call(helper, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span)?;
                 Ok(())

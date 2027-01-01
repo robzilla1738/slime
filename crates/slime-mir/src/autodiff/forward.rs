@@ -741,6 +741,7 @@ fn map_rvalue(rv: &Rvalue, map_orig_local: &impl Fn(LocalId) -> LocalId) -> Rval
         },
         Rvalue::Len(p) => Rvalue::Len(map_place(p, map_orig_local)),
         Rvalue::TableLen { table } => Rvalue::TableLen { table: map_place(table, map_orig_local) },
+        Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity { table: map_place(table, map_orig_local) },
         Rvalue::BufferView { table, mutable } => Rvalue::BufferView {
             table: map_place(table, map_orig_local),
             mutable: *mutable,

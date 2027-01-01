@@ -70,6 +70,7 @@ fn rvalue_reads(rv: &Rvalue, out: &mut BTreeSet<LocalId>) {
         | Rvalue::EnumTag(place)
         | Rvalue::Len(place)
         | Rvalue::TableLen { table: place }
+        | Rvalue::BufferCapacity { table: place }
         | Rvalue::BufferView { table: place, .. }
         | Rvalue::FreezeBuffer { table: place }
         | Rvalue::ColumnsLen { columns: place }

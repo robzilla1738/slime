@@ -216,8 +216,12 @@ impl MirLowerCtx<'_> {
                     Operand::copy_local(view)
                 }
             }
-            "len" | "is_empty" => {
-                let n = rows.len(b, s);
+            "len" | "is_empty" | "capacity" => {
+                let n = if method == "capacity" {
+                    b.value(Type::U32, Rvalue::BufferCapacity { table: rows.at }, s)
+                } else {
+                    rows.len(b, s)
+                };
                 if method == "is_empty" {
                     b.value(
                         Type::Bool,

@@ -612,6 +612,7 @@ pub(crate) fn check_stmt(
                 }
                 Rvalue::Len(p)
                 | Rvalue::TableLen { table: p }
+                | Rvalue::BufferCapacity { table: p }
                 | Rvalue::ColumnsLen { columns: p }
                 | Rvalue::ColumnsCap { columns: p }
                 | Rvalue::ColumnsViewLen { view: p } => {

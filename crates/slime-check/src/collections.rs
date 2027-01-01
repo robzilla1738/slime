@@ -269,6 +269,7 @@ impl Checker<'_> {
             Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String if method == "clear" => {
                 (vec![], Ty::Unit, true)
             }
+            Ty::VecList(_) | Ty::String if method == "capacity" => (vec![], index, false),
             Ty::VecList(_) | Ty::String if method == "reserve" => (vec![index], Ty::Unit, true),
             Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) if method == "sort_by_key" => (
                 vec![Ty::Fn {

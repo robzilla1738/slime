@@ -44,7 +44,7 @@ pub(super) fn record_stmt_reads(stmt: &Statement, out: &mut Vec<LocalId>) {
                         record_op_reads(o, out);
                     }
                 }
-                Rvalue::Borrow { place: p, .. } | Rvalue::EnumTag(p) | Rvalue::Len(p) | Rvalue::TableLen { table: p } | Rvalue::BufferView { table: p, .. } | Rvalue::FreezeBuffer { table: p } | Rvalue::ColumnsLen { columns: p } | Rvalue::ColumnsCap { columns: p } | Rvalue::ColumnsProject { columns: p, .. } | Rvalue::ColumnsViewLen { view: p } | Rvalue::ColumnsViewField { view: p, .. } => record_place_reads(p, out),
+                Rvalue::Borrow { place: p, .. } | Rvalue::EnumTag(p) | Rvalue::Len(p) | Rvalue::TableLen { table: p } | Rvalue::BufferCapacity { table: p } | Rvalue::BufferView { table: p, .. } | Rvalue::FreezeBuffer { table: p } | Rvalue::ColumnsLen { columns: p } | Rvalue::ColumnsCap { columns: p } | Rvalue::ColumnsProject { columns: p, .. } | Rvalue::ColumnsViewLen { view: p } | Rvalue::ColumnsViewField { view: p, .. } => record_place_reads(p, out),
                 Rvalue::Subslice { place: p, start, end, .. } => {
                     record_place_reads(p, out);
                     record_op_reads(start, out);

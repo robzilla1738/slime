@@ -852,6 +852,7 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
             Rvalue::ReadGlobal(gid) => format!("Assign(ReadGlobal({}))", gid.0),
             Rvalue::TableNew { .. } => "Assign(TableNew)".to_owned(),
             Rvalue::TableLen { .. } => "Assign(TableLen)".to_owned(),
+            Rvalue::BufferCapacity { .. } => "Assign(BufferCapacity)".to_owned(),
             Rvalue::BufferView { .. } => "Assign(BufferView)".to_owned(),
             Rvalue::FreezeBuffer { .. } => "Assign(FreezeBuffer)".to_owned(),
             Rvalue::TableContains { .. } => "Assign(TableContains)".to_owned(),

@@ -131,6 +131,7 @@ fn collect_rvalue_uses(rv: &Rvalue, out: &mut BTreeSet<LocalId>) {
         | Rvalue::Len(place)
         | Rvalue::EnumTag(place)
         | Rvalue::TableLen { table: place }
+        | Rvalue::BufferCapacity { table: place }
         | Rvalue::BufferView { table: place, .. }
         | Rvalue::FreezeBuffer { table: place }
         | Rvalue::ColumnsLen { columns: place }
@@ -657,6 +658,7 @@ pub(crate) fn split_generator_cfg(
         Rvalue::ReadGlobal(g) => Rvalue::ReadGlobal(*g),
         Rvalue::TableNew { table_id, capacity } => Rvalue::TableNew { table_id: *table_id, capacity: remap_op(capacity) },
         Rvalue::TableLen { table } => Rvalue::TableLen { table: remap_place(table) },
+        Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity { table: remap_place(table) },
         Rvalue::BufferView { table, mutable } => Rvalue::BufferView { table: remap_place(table), mutable: *mutable },
         Rvalue::FreezeBuffer { table } => Rvalue::FreezeBuffer { table: remap_place(table) },
         Rvalue::TableContains { table, handle } => Rvalue::TableContains { table: remap_place(table), handle: remap_op(handle) },

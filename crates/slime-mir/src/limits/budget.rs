@@ -329,6 +329,7 @@ fn collect_rvalue_refs(rv: &Rvalue, out: &mut HashSet<FuncId>) {
         | Rvalue::Len(_)
         | Rvalue::SliceOffset { .. }
         | Rvalue::TableLen { .. }
+        | Rvalue::BufferCapacity { .. }
         | Rvalue::BufferView { .. }
         | Rvalue::FreezeBuffer { .. }
         | Rvalue::ColumnsLen { .. }

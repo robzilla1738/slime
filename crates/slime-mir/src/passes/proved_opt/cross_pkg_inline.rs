@@ -286,6 +286,7 @@ fn remap_rvalue(rv: &Rvalue, lmap: &HashMap<LocalId, LocalId>) -> Rvalue {
         Rvalue::Len(p) => Rvalue::Len(remap_place(p, lmap)),
         Rvalue::HandleParts(op) => Rvalue::HandleParts(remap_operand(op, lmap)),
         Rvalue::TableLen { table } => Rvalue::TableLen { table: remap_place(table, lmap) },
+        Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity { table: remap_place(table, lmap) },
         Rvalue::TableContains { table, handle } => Rvalue::TableContains {
             table: remap_place(table, lmap),
             handle: remap_operand(handle, lmap),

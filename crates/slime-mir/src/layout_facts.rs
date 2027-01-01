@@ -240,6 +240,7 @@ pub fn analyze_field_usage(module: &Module, elem_ty: &Type, funcs: &[&Function])
                             Rvalue::Borrow { place: p, .. }
                             | Rvalue::Subslice { place: p, .. }
                             | Rvalue::TableLen { table: p }
+                            | Rvalue::BufferCapacity { table: p }
                             | Rvalue::BufferView { table: p, .. }
                             | Rvalue::FreezeBuffer { table: p }
                             | Rvalue::ColumnsLen { columns: p }

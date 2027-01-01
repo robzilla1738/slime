@@ -498,6 +498,9 @@ pub(super) fn rebuild_module(
                                 Rvalue::FreezeBuffer { table } => Rvalue::FreezeBuffer {
                                     table: table.clone(),
                                 },
+                                Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity {
+                                    table: table.clone(),
+                                },
                                 Rvalue::TableLen { table } => Rvalue::TableLen {
                                     table: table.clone(),
                                 },

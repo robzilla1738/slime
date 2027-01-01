@@ -441,6 +441,7 @@ complex_ops!(
         (32, Rvalue::ColumnsIntoTable { .. }, "rvalue.columns_into_table", "(Columns<E>, TableId) -> Table<E>", &[TrapCode::OutOfMemory, TrapCode::GenerationExhausted], EFF_ALLOC, "Move columns store into generational table.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (33, Rvalue::Alloc { .. }, "rvalue.alloc", "(Type, U32) -> &mut T", &[TrapCode::OutOfMemory, TrapCode::IntegerOverflow], EFF_ALLOC, "Explicit heap allocation returning owned mutable ref.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
         (34, Rvalue::HandleParts(_), "rvalue.handle_parts", "Handle<T> -> (U32, U32, U32)", &[], OpEffects::PURE, "Extract (table_id, slot, generation) from a generational handle.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (35, Rvalue::BufferCapacity { .. }, "rvalue.buffer_capacity", "Buffer<E> -> U32", &[], OpEffects::PURE, "Read the allocated capacity of a dense vector or string in elements.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
     ]
 );
 
