@@ -1,0 +1,7 @@
+fn same(a:Vec<u8>, b:[u8]) -> bool { a == b && b == a }
+pub fn main()->i32 {
+    let v:Vec<u8> = [1u8,2u8,3u8]
+    let w = [1u8,2u8,3u8]
+    if v != w || !same(v,w) { return 1i32 }
+    0i32
+}

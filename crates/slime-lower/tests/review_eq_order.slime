@@ -1,0 +1,20 @@
+fn mark(mut log:u32, key:u32) -> Vec<u16> {
+    log = log * 10u32 + key
+    let mut out: Vec<u16> = Vec.with_capacity(8usize)
+    out.push(65535u16)
+    out.push(32769u16)
+    out.push(key.to_u16())
+    out
+}
+
+pub fn main() -> i32 {
+    let mut log = 0u32
+    if mark(mut log, 1u32) == mark(mut log, 2u32) {return 1}
+    if log != 12u32 {return 2}
+    let mut left = mark(mut log, 0u32)
+    if [65535u16, 32769u16, 0u16] != left {return 3}
+    if left == [65535u16, 32769u16] {return 4}
+    left.push(1u16)
+    if left != [65535u16, 32769u16, 0u16, 1u16] {return 5}
+    0
+}
