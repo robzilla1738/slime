@@ -658,3 +658,42 @@ func TestUnicode(t *testing.T) {
     run(&dir, "go", &["test", "-count=1", "."]);
     check(SourceLang::Go, &dir, 2, 1, 1);
 }
+
+#[test]
+fn go_subtest_return_does_not_skip_the_enclosing_test() {
+    let dir = source_tree(
+        "returning",
+        &[
+            ("go.mod", "module example.org/returning\ngo 1.21\n"),
+            (
+                "early_test.go",
+                r#"package returning
+import "testing"
+func TestOuter(t *testing.T) {
+    t.Run("skip work", func(s *testing.T) { return })
+    t.Error("outer test still runs")
+}
+"#,
+            ),
+        ],
+    );
+    let native = Command::new("go")
+        .args(["test", "-count=1", "."])
+        .current_dir(&dir)
+        .env("GOWORK", "off")
+        .env("GOPROXY", "off")
+        .output()
+        .expect("Go");
+    assert!(!native.status.success());
+    assert!(String::from_utf8_lossy(&native.stdout).contains("outer test still runs"));
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..PortOptions::default()
+    };
+    let report = port_package(SourceLang::Go, &dir, &dir.with_extension("out"), &opts)
+        .expect("return control");
+    let run = report.slime_check.expect("checked failing case");
+    assert!(run.check_ok, "{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
+    assert!(run.summary.contains("outer test still runs"), "{run:?}");
+}
