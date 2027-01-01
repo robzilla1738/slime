@@ -45,9 +45,9 @@ pub struct VmResult {
     pub error: String,
 }
 
-fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
 fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
 fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
 fn val_agg(name: str) -> Val { Val { kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
@@ -83,7 +83,7 @@ fn decimal_value(text: str, single: bool) -> Option<Val> {
     }
 }
 
-fn clone_val(v: Val) -> Val {
+pub fn clone_val(v: Val) -> Val {
     let mut ks: Vec<Val> = Vec.with_capacity(v.kids.len())
     let mut k = 0usize
     while k < v.kids.len() {
@@ -95,7 +95,7 @@ fn clone_val(v: Val) -> Val {
 
 // UInt stores all 64 bits in the existing integer slot. High-bit values
 // are negative as i64, so no unchecked conversion is needed for indexing.
-fn val_uint(v: u64) -> Val {
+pub fn val_uint(v: u64) -> Val {
     let bits = if v <= 9223372036854775807u64 { v.to_i64() } else { ~(~v).to_i64() }
     let mut out = val_int(bits)
     out.kind = .UInt
@@ -197,7 +197,7 @@ fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
     None
 }
 
-fn val_to_string(v: Val) -> String {
+pub fn val_to_string(v: Val) -> String {
     match v.kind {
         .Str => v.s.clone(),
         .Bool => if v.b { String.from("true") } else { String.from("false") },
@@ -1080,6 +1080,12 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
             }
         }
     }
+}
+
+pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
+    let mut stdout = String.new()
+    let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32)
+    VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
 }
 
 pub fn run_mir_main(m: MirModule) -> VmResult {
