@@ -83,6 +83,25 @@ class LibraryExecution(unittest.TestCase):
     def test_iterator(self):
         self.evaluate("std/iter.slime", ["std range and repeat iterators"])
 
+    def test_contextual_width(self):
+        self.compare("""
+            @copy
+            struct Pad<const N: usize> { rows: [i32; N] }
+            impl<const N: usize> Pad<N> {
+                pub fn fill(x: i32) -> Pad<N> { Pad { rows: [x; N] } }
+                pub fn score(self, other: Pad<N>) -> i32 {
+                    self.rows[0usize] + other.rows[N - 1usize]
+                }
+            }
+            pub fn main() {
+                let a: Pad<2> = Pad.fill(12)
+                let b: Pad<7> = Pad.fill(87)
+                let pending = Pad.fill(13)
+                println(a.score(pending))
+                println(b.score(Pad.fill(4)))
+            }
+        """, "25\n91\n")
+
     def test_simd(self):
         self.evaluate("std/simd.slime", ["arbitrary lane count masks shuffles and ordered reductions"])
 
