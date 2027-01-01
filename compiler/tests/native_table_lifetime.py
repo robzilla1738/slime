@@ -6,6 +6,13 @@ import tempfile
 import unittest
 
 PROGRAM = """
+    struct Book { left: table<i32>, right: table<i32> }
+    struct Store { book: Book }
+    fn stores() -> Store {
+        let record = Book { left: make(6), right: make(7) }
+        Store { book: record }
+    }
+    fn empty(store: Store) -> bool { store.book.left.is_empty() }
     fn make(n: i32) -> table<i32> {
         let mut rows: table<i32> = table.with_capacity(3usize)
         let _ = rows.insert(n)
@@ -16,6 +23,16 @@ PROGRAM = """
     fn read(rows: table<i32>) -> usize { rows.len() }
     fn grow(mut rows: table<i32>) { rows.reserve(20usize) }
     pub fn main() {
+        let mut outer = stores()
+        assert !empty(outer)
+        for _, mut x in outer.book.left {
+            x += 1
+            let _ = outer.book.right.insert(x)
+        }
+        assert outer.book.right.len() == 2usize
+        outer = stores()
+        let moved = outer
+        assert moved.book.right.len() == 1usize
         assert true || read(make(0)) == 0usize
         assert false || read(make(2)) == 1usize
         for n in 1..9 {
