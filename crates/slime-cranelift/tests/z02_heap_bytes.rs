@@ -1,9 +1,9 @@
 //! Allocation requests remain observable after drops, capacity reuse, and warm calls.
-use slime_cranelift::{JitOptions, LiveSession};
+use slime_cranelift::{CraneliftError, JitOptions, LiveSession, TieredOptions, TieredSession};
 use slime_mir::*;
 use slime_vm::Value;
 
-fn session(intrinsic: MirIntrinsic) -> LiveSession {
+fn workload(intrinsic: MirIntrinsic) -> (Module, FuncId) {
     let mut m = Module::new("heap_requests");
     let span = Span::synthetic();
     let mut counter = Function::new("counter", Type::U64, span);
@@ -78,7 +78,12 @@ fn session(intrinsic: MirIntrinsic) -> LiveSession {
         value: Operand::copy_local(result),
         span,
     });
-    m.add_function(f);
+    let allocate = m.add_function(f);
+    (m, allocate)
+}
+
+fn session(intrinsic: MirIntrinsic) -> LiveSession {
+    let (mut m, _) = workload(intrinsic);
     verify_all(&mut m).expect("verified requests");
     LiveSession::new(m, JitOptions::default()).expect("compile requests")
 }
@@ -104,5 +109,67 @@ fn requested_bytes_include_whole_replacements() {
             Value::U64(n * requested)
         );
         assert_eq!(jit.alloc_bytes(), n * requested);
+    }
+}
+
+#[test]
+fn failed_requests_preserve_only_preceding_successful_bytes() {
+    for (nth, expected) in [(1, 0), (2, 2), (3, 50), (4, 62), (5, 66)] {
+        let mut jit = session(MirIntrinsic::HeapBytes);
+        jit.set_alloc_fail_on(nth);
+        assert!(matches!(
+            jit.call_by_name("allocate", vec![]),
+            Err(CraneliftError::Trap {
+                code: TrapCode::OutOfMemory,
+                ..
+            })
+        ));
+        assert_eq!(jit.alloc_bytes(), expected);
+    }
+}
+
+#[test]
+fn tiered_calls_share_bytes_within_one_execution() {
+    let (mut m, allocate) = workload(MirIntrinsic::HeapBytes);
+    let span = Span::synthetic();
+    let mut f = Function::new("twice", Type::U64, span);
+    f.is_pub = true;
+    let result = f.add_local("bytes", Type::U64, true, span);
+    let mut block = f.add_block();
+    for _ in 0..2 {
+        let next = f.add_block();
+        f.block_mut(block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(allocate),
+            args: vec![],
+            dst: Some(Place::local(result)),
+            next,
+            span,
+        });
+        block = next;
+    }
+    f.block_mut(block).set_term(Terminator::Return {
+        value: Operand::copy_local(result),
+        span,
+    });
+    m.add_function(f);
+    verify_all(&mut m).expect("verified tiered wrapper");
+    let mut tiered = TieredSession::new_verified(
+        m,
+        TieredOptions {
+            call_threshold: 32,
+            ..Default::default()
+        },
+    )
+    .expect("tiered session");
+    tiered
+        .compile_reachable(allocate)
+        .expect("compile callee only");
+    for runs in 1..=2 {
+        assert_eq!(
+            tiered.call_by_name("twice", vec![]).expect("tiered call"),
+            Value::U64(196)
+        );
+        assert_eq!(tiered.stats().jit_calls, runs * 2);
+        assert_eq!(tiered.stats().vm_calls, runs);
     }
 }

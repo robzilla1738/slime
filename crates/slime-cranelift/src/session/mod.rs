@@ -457,6 +457,11 @@ impl PreparedCallback {
     pub fn alloc_count(&self) -> u64 {
         self.host.alloc_count
     }
+
+    /// Returns cumulative Slime allocation bytes on this execution context.
+    pub fn alloc_bytes(&self) -> u64 {
+        self.host.alloc_bytes
+    }
 }
 
 #[path = "../session_image.rs"]
@@ -928,6 +933,11 @@ impl LiveSession {
     /// Returns total allocation events observed by the host runtime.
     pub fn alloc_count(&self) -> u64 {
         self.host.alloc_count
+    }
+
+    /// Returns cumulative Slime allocation bytes on this execution context.
+    pub fn alloc_bytes(&self) -> u64 {
+        self.host.alloc_bytes
     }
 
     /// Returns total free events observed by the host runtime.

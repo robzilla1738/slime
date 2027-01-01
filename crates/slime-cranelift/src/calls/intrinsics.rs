@@ -70,6 +70,10 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::HeapBytes => {
+            let st = self.call_helper(Helper::HeapBytes, &[self.ctx_ptr, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
         MirIntrinsic::HeapAllocs => {
             let st = self.call_helper(Helper::HeapAllocs, &[self.ctx_ptr, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
