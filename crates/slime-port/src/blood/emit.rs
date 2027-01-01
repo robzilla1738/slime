@@ -403,6 +403,8 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 return "_BloodProof".into();
             }
             let base = match base.as_str() {
+                "crypto.Sha256" => "_BloodSha256".into(),
+                "hash.Blake3" => "_BloodBlake3".into(),
                 "text.Char" => "u32".into(),
                 "text.Decoded" => "_BloodDecoded".into(),
                 "json.Token" => "_BloodJsonToken".into(),

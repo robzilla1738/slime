@@ -47,6 +47,14 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
+        for (ty, source) in [
+            ("_BloodSha256", "std.crypto.Sha256"),
+            ("_BloodBlake3", "std.hash.Blake3"),
+        ] {
+            if name.contains(ty) {
+                self.required.insert(source.into(), ty.into());
+            }
+        }
         if name == "_BloodTape" {
             self.declare_type("_BloodRng");
             self.declare("next", NEXT);
@@ -86,6 +94,23 @@ impl BloodCtx<'_> {
             return Some("BigInt".into());
         }
         match (class, method.as_str()) {
+            ("std.crypto.Sha256", "new") => Some("_BloodSha256".into()),
+            ("std.hash.Blake3", "new") => Some("_BloodBlake3".into()),
+            ("std.hash", "blake3_chunk_cv" | "blake3_subtree_cv" | "blake3_parent_cv") => {
+                Some("[u32; 8]".into())
+            }
+            ("std.hash", "blake3" | "blake3_parent_root") | ("std.crypto", "sha256") => {
+                Some("[u8; 32]".into())
+            }
+            ("std.crypto", "ct_eq_fixed") => Some("bool".into()),
+            (_, "finish")
+                if matches!(
+                    self.infer_expr_type(owner).as_deref(),
+                    Some("_BloodSha256" | "_BloodBlake3")
+                ) =>
+            {
+                Some("[u8; 32]".into())
+            }
             (
                 "std.u64" | "std.u32",
                 "wrapping_sub" | "wrapping_mul" | "wrapping_add" | "saturating_add"
@@ -417,6 +442,60 @@ impl BloodCtx<'_> {
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
         match (class, method, args) {
+            ("std.crypto.Sha256" | "std.hash.Blake3", "new", []) => {
+                let ty = self.builtin_type(callee)?;
+                self.declare_type(&ty);
+                return Some(format!("{ty}.new()"));
+            }
+            (_, "finish", []) if self.infer_expr_type(owner).as_deref() == Some("_BloodSha256") => {
+                return Some(format!(
+                    "{}.finish_wipe().bytes",
+                    self.render_expr(owner, None)
+                ))
+            }
+            (
+                "std.hash",
+                "blake3" | "blake3_parent_root" | "blake3_parent_cv" | "blake3_chunk_cv"
+                | "blake3_subtree_cv",
+                _,
+            )
+            | ("std.crypto", "sha256", _) => {
+                let (actual, formals, suffix): (&str, &[&str], &str) = match method {
+                    "sha256" => (method, &["[u8]"], ".bytes"),
+                    "blake3" => (method, &["[u8]"], ""),
+                    "blake3_chunk_cv" | "blake3_subtree_cv" => (method, &["[u8]", "u64"], ""),
+                    _ => (method, &["[u32; 8]", "[u32; 8]"], ""),
+                };
+                if args.len() != formals.len() {
+                    return None;
+                }
+                let local = format!("_blood_{actual}");
+                self.required
+                    .insert(format!("{class}.{actual}"), local.clone());
+                let inputs = args
+                    .iter()
+                    .zip(formals)
+                    .map(|(arg, ty)| self.render_expr(&arg.2, Some(ty)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!("{local}({inputs}){suffix}"));
+            }
+            ("std.crypto", "ct_eq_fixed", [left, right]) => {
+                self.required
+                    .insert("std.crypto.ct_eq_bytes".into(), "_blood_ct_eq_bytes".into());
+                self.declare(
+                    "ct_eq_fixed",
+                    "fn _blood_ct_eq_fixed(a:[u8], b:[u8])->bool {
+    assert a.len() == b.len()
+    _blood_ct_eq_bytes(a,b)
+}",
+                );
+                return Some(format!(
+                    "_blood_ct_eq_fixed({}, {})",
+                    self.render_expr(&left.2, Some("[u8]")),
+                    self.render_expr(&right.2, Some("[u8]"))
+                ));
+            }
             ("std.slice", "sort_u32", [(true, _, window)]) => {
                 return Some(self.ascending_sort("u32", window))
             }
