@@ -176,3 +176,25 @@ fn slime_binary() -> PathBuf {
         dir.join("release").join(name)
     }
 }
+
+#[test]
+fn imported_extension_methods_require_review_on_arrays_and_slices() {
+    let report = translate_source(
+        r#"
+use ext::Reverse as _;
+fn backwards(values: &mut [i32; 3]) { for x in values.iter_mut() { *x += 2; } }
+fn subset(values: &mut [i32]) { for x in values.iter_mut() { *x += 2; } }
+fn controls(values: &mut [i32]) { for x in &mut *values { *x += 2; } }
+"#,
+        "src/lib.rs",
+        &MigrateOptions::default(),
+    )
+    .expect("translate borrowed iteration");
+    for f in &report.functions[..2] {
+        assert!(
+            f.diag_codes.iter().any(|code| code == "M_MUT_ITER"),
+            "{f:?}"
+        );
+    }
+    assert!(report.functions[2].clean);
+}
