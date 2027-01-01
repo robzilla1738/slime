@@ -100,3 +100,34 @@ python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
   - `cpp20`: `loss0=1.446976, lossN=0.002932, acc=1.0000, avg_ms=0.05329, weights_sha256=db7b8fdcc4f4879a0e5a19be0dabae33135dc3cf035830a7ad535d9cea596b17`
   - `metal4`: `loss0=1.446976, lossN=0.002932, gpu_ms=16.13575, weights_sha256=db7b8fdcc4f4879a0e5a19be0dabae33135dc3cf035830a7ad535d9cea596b17` (**exact 32-byte match!**)
   - Web build: `gpu_infer.wasm` `8,057 B` raw / `5,117 B` gzip (`total_wasm_js_wgsl = 200,178 B < 1 MB`).
+
+## Wave 2F Addendum — Live CoreML / ANE Probe on Apple M5 Max
+
+- **Harness (outside `packages/ml` and `packages/model_import` so both remain 100% pure Slime):**
+  - `docs/v0.1.0/evidence/orders/M03/bench/build_coreml_linear.py`: zero-dependency pure-Python CoreML `specVersion = 4` protobuf emitter (`NeuralNetwork`: `InnerProductLayerParams` field `140` -> `ActivationParams.ReLU` field `130`/`10`), producing `linear_relu_2x2.mlmodel` (`119 B`, `W=[[1,2],[-3,4]], b=[0.5,-3.0]`, matching `packages/model_import` `imported_linear_relu_forward`) and `linear_relu_256x256.mlmodel` (`263,279 B`).
+  - `docs/v0.1.0/evidence/orders/M03/bench/coreml_ane_probe.m`: Objective-C `MLModel` runner compiled with `/usr/bin/clang -fobjc-arc -O3 -Wall -Wextra -Werror -framework Foundation -framework CoreML -lm`, loading `.mlmodelc` compiled by `xcrun coremlcompiler compile` under both `MLComputeUnitsAll` and `MLComputeUnitsCPUOnly` (`20` warmup + `200` timed predictions).
+- **Exact commands:**
+```sh
+python3 -B docs/v0.1.0/evidence/orders/M03/bench/build_coreml_linear.py /tmp/slime-w2f-coreml
+xcrun coremlcompiler compile /tmp/slime-w2f-coreml/linear_relu_2x2.mlmodel /tmp/slime-w2f-coreml
+xcrun coremlcompiler compile /tmp/slime-w2f-coreml/linear_relu_256x256.mlmodel /tmp/slime-w2f-coreml
+/usr/bin/clang -fobjc-arc -O3 -Wall -Wextra -Werror \
+  docs/v0.1.0/evidence/orders/M03/bench/coreml_ane_probe.m \
+  -framework Foundation -framework CoreML -lm -o /tmp/slime-w2f-coreml/coreml_ane_probe
+/tmp/slime-w2f-coreml/coreml_ane_probe \
+  /tmp/slime-w2f-coreml/linear_relu_2x2.mlmodelc \
+  /tmp/slime-w2f-coreml/linear_relu_256x256.mlmodelc
+```
+- **Measured results (Apple M5 Max, macOS 27.3.1, Xcode `coremlcompiler`):**
+
+| Model | Compute Units | Outputs / Reference | `max_abs_err` | Cold Load (ms) | Median (ms) |
+| --- | --- | --- | ---: | ---: | ---: |
+| `linear_relu_2x2` | `MLComputeUnitsAll` | `[4.5, 0]` vs Slime `[4.5, 0.0]` | `0` | `302.9600` | `0.00800` |
+| `linear_relu_2x2` | `MLComputeUnitsCPUOnly` | `[4.5, 0]` vs Slime `[4.5, 0.0]` | `0` | `1.8290` | `0.00700` |
+| `linear_relu_256x256` | `MLComputeUnitsAll` | vs FP64 reference | `0` | `165.7790` | `0.00800` |
+| `linear_relu_256x256` | `MLComputeUnitsCPUOnly` | vs FP64 reference | `0` | `1.2260` | `0.01000` |
+
+- **Honest disclosures:**
+  - CoreML's public Objective-C API (`MLModel`) does not expose per-prediction physical execution-unit telemetry (ANE vs GPU vs CPU), so this probe records `"compute_units_requested":"MLComputeUnitsAll"` and `"physical_unit_telemetry":"not_exposed_by_public_coreml_api"`. The `~165–303 ms` cold load vs `~1.2–1.8 ms` `CPUOnly` load reflects accelerator compilation/planning overhead under `MLComputeUnitsAll`.
+  - Both models use exact dyadic-rational weights and inputs (`k/32`, `m/16`), so exact `0` error vs FP64 is expected for these deterministic fixtures; arbitrary non-dyadic real weights will exhibit normal FP32/FP16 rounding error.
+  - `packages/ml` and `packages/model_import` self-tests (`1/1` each) and consumer suites (`ml_tests` `7/7` VM & JIT, `model_import_tests` `5/5` VM & JIT) all pass after adding Q06 metadata and inline self-tests.

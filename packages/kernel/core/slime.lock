@@ -8,7 +8,9 @@ type_projection_version = 1
 [[package]]
 name = "kernel_core"
 version = "0.1.0"
-source = "sha256:c6ab7cf2289eff07cc070ad144ec198c6b0fe9495c805e092c797d09382f2587"
-sha256 = "c6ab7cf2289eff07cc070ad144ec198c6b0fe9495c805e092c797d09382f2587"
+source = "sha256:e6cc1c49b44aed52549de6d1aad77753c2a966b351144cd301d54df455881519"
+sha256 = "e6cc1c49b44aed52549de6d1aad77753c2a966b351144cd301d54df455881519"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
