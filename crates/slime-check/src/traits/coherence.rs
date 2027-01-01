@@ -330,6 +330,9 @@ fn type_satisfies_bound_inner(
         return false;
     }
     if trait_id.is_none() {
+        if trait_name == "Clone" {
+            return super::super::derive::supports_clone(hir, ty, active_bounds);
+        }
         if trait_name == "Copy" {
             return match ty {
                 Ty::TypeParam(index, _) => active_bounds.get(index).is_some_and(|bounds| {

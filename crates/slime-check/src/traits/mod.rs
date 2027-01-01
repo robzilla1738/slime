@@ -365,7 +365,7 @@ impl Checker<'_> {
         for ResolvedBound { id: tid_opt, name: trait_name, span: bound_span, args } in bounds {
             let builtin_ord = tid_opt.is_none() && trait_name == "Ord";
             let builtin_copy = tid_opt.is_none() && trait_name == "Copy";
-            if tid_opt.is_none() && !builtin_ord && !builtin_copy {
+            if tid_opt.is_none() && !builtin_ord && !builtin_copy && trait_name != "Clone" {
                 continue;
             }
             let satisfied = match &concrete {

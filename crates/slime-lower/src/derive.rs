@@ -15,7 +15,7 @@ impl MirLowerCtx<'_> {
             t => t,
         };
         match inner {
-            Ty::VecList(_) | Ty::String => {}
+            Ty::VecList(_) | Ty::String | Ty::Tuple(_) | Ty::Option(_) | Ty::Result(..) => {}
             // A generic std method can duplicate a shared slice header.
             // The checker still tracks the borrow of its backing storage.
             Ty::Str | Ty::Slice(_) if self.in_std_fn && !matches!(ty, Ty::MutView(_)) => {}
