@@ -34,6 +34,7 @@ SECTIONS {
 
     _sbss = .;
     .bss (NOLOAD) : ALIGN(4096) {
+        *(.bss.boot)
         *(.bss .bss.* COMMON)
         . = ALIGN(4096);
     } > RAM

@@ -145,3 +145,24 @@ cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --te
 - **`crates/slime-mir/src/graph/fuse_mir.rs`:** strengthened the alias-conflict guard from `BufferHandle` equality to `BufferId` equality (`o.id == i.id`) across differing versions.
 - **`crates/slime-lower/tests/g07_w2b_fusion.rs`:** added `invalid_pipeline_option_literals_fail_closed` verifying `scan(xs, "bogus_op")`, `scan(xs, "add", "not_a_bool")`, `reduce(xs, "bogus_op")`, and `scatter(xs, idx, 10, "trap_typo")` emit no node/output, and verifying differing-version `BufferId` aliases refuse `synthesize_fused_mir`.
 - Re-verified: `g07_w2b_fusion` **4/4 PASS** (`0.01s`), `g07_fusion_and_memory` **6/6**, `g07_review_adversarial` **6/6**, `g07_review_birch_adversarial` **4/4**, and `cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --test g07_w2b_fusion -- -D warnings` **0 warnings, 0 errors**.
+
+## Wave 3A Addendum — `slime-vm` End-to-End Fused Non-Elementwise `ComputeGraph` Execution
+
+- **Files changed:**
+  - `crates/slime-vm/src/compute_graph_plan.rs`: extracted shared `pick_fused_mir`, `validate_fused_ext`, `run_fused_tiles`, `is_float_minmax`, and `store_stage_out` helpers and wired Wave 2B's synthesized `stage.fused_mir_fn` kernels directly into `execute_planned_graph` across **`StageKind::Filter`**, **`StageKind::Reduce`**, **`StageKind::PrefixScan`**, and **`StageKind::Scatter`** (in addition to `Elementwise`).
+  - **Semantic guards preserved:**
+    - `Filter`: requires all `post_maps` to be `GraphOp::Map` (so `Zip` against an external buffer never mismatches unfused `out_idx` indexing); short-circuits `post_maps` on `keep == false`.
+    - `Reduce`: restricts `fused_mir_fn` to `ReductionTree::SequentialLeft` so `Pairwise { radix }` preserves exact floating-point tree rounding; falls back on float `Min`/`Max` because `fuse_mir`'s `<`/`>` differs from Rust `f32::min`/`f64::min` on `NaN`.
+    - `PrefixScan`: supports both inclusive and exclusive modes (including empty inputs) and falls back on float `Min`/`Max` for `NaN` parity.
+    - `Scatter`: requires zero trapping producers (`producers.iter().all(|m| !m.may_trap)`) and routes OOB/duplicate conflicts through `apply_scatter_elem` attributed to `scatter_node`.
+    - All stages validate every `stage.external_inputs` buffer length equals `n` before indexing and keep exact trap deferral when `stage.requires_trap_deferral` or `exact > 0 && traps > 1`.
+  - `crates/slime-vm/tests/g07_w3a_fused_vm.rs`: end-to-end tests covering fused `Filter` short-circuit (`fused_mir_invocations == 4`), fused `Reduce(Max)` (`SequentialLeft`), `Pairwise { radix: 2 }` preservation (`fused_mir_invocations == 0`), float `Min` `NaN` fallback parity (`fused_mir_invocations == 0`), inclusive/exclusive/empty `PrefixScan(Add)`, fused `Scatter` (`Sum` + `OutOfBounds` attribution + trapping-producer refusal), and exact parity vs unfused `execute_compute_graph`.
+- **Exact commands & results:**
+```sh
+cargo test --locked --offline -p slime-vm --lib --test g07_w3a_fused_vm
+cargo clippy --locked --offline --no-deps -p slime-vm --lib --tests -- -D warnings
+cargo test --locked --offline -p slime-lower --test g07_fusion_and_memory --test g07_review_adversarial --test g07_review_birch_adversarial --test g07_review_spruce_w2b_adversarial --test g07_w2b_fusion
+```
+  - `slime-vm --lib`: **8/8 PASS** (`0.00s`), `g07_w3a_fused_vm`: **3/3 PASS** (`0.00s`)
+  - `cargo clippy --locked --offline --no-deps -p slime-vm --lib --tests -- -D warnings`: **0 warnings, 0 errors** (`2.08s`)
+  - `slime-lower`: `g07_fusion_and_memory` **6/6**, `g07_review_adversarial` **6/6**, `g07_review_birch_adversarial` **4/4**, `g07_review_spruce_w2b_adversarial` **1/1**, `g07_w2b_fusion` **4/4** (**21/21 PASS**)

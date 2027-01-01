@@ -112,3 +112,24 @@ All 4 blocking defects and key non-blocking notes returned on PR #506 were fixed
   - Direct QEMU `riscv32` HTTP probe printed `plic_irq=7` and returned `HTTP/1.1 200 OK` with `rx=4 tx=2 irqs=3 http_served=1`.
   - `python3 -B packages/kernel/tests/review_maple_adversarial.py -v`: **5/5 PASS** (58.883s), including Sv32/DMA/kmod ASan+UBSan, ioctl truncation guard, RX bounds check, HTTP 200/400/404 route exactness, and persisted disk sectors 1 & 2 FNV-1a checks.
 - **Open items:** full Linux kernel-tree module build (`make -C <kdir> M=... modules`) and `aarch64`/`x86_64` Sv48/paging + VirtIO drivers remain outside this bring-up slice; physical hardware runs stay open per `OWNER-LIST.md`.
+
+## Wave 3A Addendum — Live QEMU `x86_64` Multiboot1 32→64-bit Long-Mode Trampoline
+
+- **Files changed:**
+  - `packages/kernel/os/boot_x86_64.S`: genuine 32-bit Multiboot1 (`.code32`) -> 64-bit long-mode (`.code64`) trampoline saving `%eax` (`0x2BADB002`) in `%ebx`, zeroing `.bss`, building a 4 KiB-aligned `pml4`/`pdpt`/`pd` 1 GiB (`512 × 2 MiB`) identity map, enabling `CR4.PAE`, loading `CR3`, setting `IA32_EFER.LME`, enabling `CR0.PG | CR0.PE`, loading a 64-bit GDT, far-jumping (`ljmp $0x08, $_start64`), aligning `%rsp`, and calling `kmain_x86_64(uint32_t multiboot_magic)`.
+  - `packages/kernel/os/linker_x86_64.ld`: places `*(.bss.boot)` inside 4 KiB-aligned `.bss (NOLOAD)`.
+  - `packages/kernel/os/kernel.c`: `kmain_x86_64` reads `IA32_EFER` (MSR `0xC0000080`) verifying `EFER.LMA == 1`, checks Multiboot1 magic `0x2BADB002`, prints status on COM1 `0x3F8`, and writes `outb(0xF4, 0x00)` for clean QEMU `isa-debug-exit` shutdown (falls through to `hlt` if absent).
+  - `packages/kernel/os/build_and_boot_x86_64.py`: cross-compiles (`clang --target=x86_64-unknown-none-elf`), links (`ld.lld --no-undefined`), converts the ELF container with `llvm-objcopy -O elf32-i386` for QEMU `-kernel` Multiboot1 loading, and boots live in `qemu-system-x86_64 -machine pc -m 64M -nographic -serial stdio -monitor none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04`.
+- **Exact commands & results (macOS ARM64, Homebrew LLVM 23, `QEMU 11.2.0`):**
+```sh
+python3 -B packages/kernel/os/build_and_boot_x86_64.py
+python3 -B packages/kernel/tests/review_maple_adversarial.py -v
+```
+  - `qemu-system-x86_64` printed:
+    - `[BOOT] Slime K03 x86_64 Multiboot1 kernel ready`
+    - `[OK] x86_64 long mode active EFER.LMA=1`
+    - `[OK] Multiboot1 magic verified 0x2BADB002`
+    - `k03_x86_64_boot: OK` (clean exit `1` via `isa-debug-exit`).
+  - `aarch64` cross-compile + `ld.lld --no-undefined`: `k03_aarch64_link: OK`.
+  - `packages/kernel/tests/review_maple_adversarial.py -v`: **5/5 OK** (`2.768s`).
+- **Remaining open:** `x86_64`/`aarch64` full paging/VirtIO/user-mode port beyond boot trampoline, live Linux `kbuild`/KASAN/lockdep/sparse on a Linux host with kernel headers, and physical bare-metal boot (`OWNER-LIST.md`).
