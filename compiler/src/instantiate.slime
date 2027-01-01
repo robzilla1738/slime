@@ -52,8 +52,7 @@ pub fn specialize_type(ast: Ast, iu: usize, args: [String], original: str) -> St
     let mut result = String.new()
     while end <= bytes.len() {
         let ch = if end == bytes.len() { 0u8 } else { bytes[end] }
-        if ch == 0u8 || ch == 60u8 || ch == 62u8 || ch == 91u8 || ch == 93u8 ||
-            ch == 40u8 || ch == 41u8 || ch == 44u8 || ch == 59u8 {
+        if type_boundary(ch) {
             if end > start {
                 let ident = original[start..end]
                 let mut i = 0usize
@@ -113,7 +112,88 @@ fn same_arguments(a: [String], b: [String]) -> bool {
     true
 }
 
-fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32, mut diags: Vec<Diag>) {
+fn type_boundary(ch: u8) -> bool {
+    ch == 0u8 || ch == 60u8 || ch == 62u8 || ch == 91u8 || ch == 93u8 ||
+        ch == 40u8 || ch == 41u8 || ch == 44u8 || ch == 59u8
+}
+
+fn contains_parameter(ty: str, param: str) -> bool {
+    let bytes = ty.as_bytes()
+    let mut start = 0usize
+    let mut i = 0usize
+    while i <= bytes.len() {
+        if i == bytes.len() || type_boundary(bytes[i]) {
+            if ty[start..i] == param { return true }
+            start = i + 1usize
+        }
+        i += 1usize
+    }
+    false
+}
+
+@copy
+struct TypeParameter {
+    module_id: usize,
+    item_id: usize,
+    index: usize,
+}
+
+fn same_param(a: TypeParameter, b: TypeParameter) -> bool {
+    a.module_id == b.module_id && a.item_id == b.item_id && a.index == b.index
+}
+
+/// Follow parameter substitutions, including renaming and permutations.
+/// A path back to a parameter nested inside the starting argument would
+/// add at least one type constructor on every trip around the cycle.
+fn flows_back(prog: ResolvedProgram, calls: [GenericCall], from: TypeParameter, to: TypeParameter) -> bool {
+    let mut seen: Vec<TypeParameter> = Vec.new()
+    seen.push(from)
+    let mut cursor = 0usize
+    while cursor < seen.len() {
+        let p = seen[cursor]
+        if same_param(p, to) { return true }
+        let name = type_parameter(prog.mods[p.module_id].ast, p.item_id, p.index)
+        let mut k = 0usize
+        while k < calls.len() {
+            if calls[k].caller_mod == p.module_id && calls[k].caller_item == p.item_id {
+                let mut j = 0usize
+                while j < calls[k].args.len() {
+                    if contains_parameter(calls[k].args[j].as_str(), name.as_str()) {
+                        let next = TypeParameter { module_id: calls[k].module_id, item_id: calls[k].item_id, index: j }
+                        let mut n = 0usize
+                        while n < seen.len() && !same_param(seen[n], next) { n += 1usize }
+                        if n == seen.len() { seen.push(next) }
+                    }
+                    j += 1usize
+                }
+            }
+            k += 1usize
+        }
+        cursor += 1usize
+    }
+    false
+}
+
+fn expands_recursively(prog: ResolvedProgram, calls: [GenericCall], call: GenericCall) -> bool {
+    let count = prog.mods[call.caller_mod].ast.items[call.caller_item].ty_params_len.to_usize()
+    let mut i = 0usize
+    while i < count {
+        let param = type_parameter(prog.mods[call.caller_mod].ast, call.caller_item, i)
+        let mut j = 0usize
+        while j < call.args.len() {
+            if call.args[j] != param && contains_parameter(call.args[j].as_str(), param.as_str()) {
+                let src = TypeParameter { module_id: call.module_id, item_id: call.item_id, index: j }
+                let dst = TypeParameter { module_id: call.caller_mod, item_id: call.caller_item, index: i }
+                if flows_back(prog, calls, src, dst) { return true }
+            }
+            j += 1usize
+        }
+        i += 1usize
+    }
+    false
+}
+
+fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32) {
     let mut args: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < call.args.len() {
@@ -128,17 +208,6 @@ fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: Gener
         target += 1usize
     }
     if target == instances.bodies.len() {
-        // Regular recursion reuses an instance above. An ever-growing type
-        // such as f<Vec<T>> from f<T> must not expand without bound.
-        let mut k = 0usize
-        while k < args.len() {
-            if args[k].len() > 65536usize || target >= 65536usize {
-                let pos = prog.mods[call.module_id].ast.items[call.item_id].start
-                diags.push(diag_new("E0301", "generic specialization exceeded compiler limits", pos, pos))
-                return
-            }
-            k += 1usize
-        }
         let mut name = String.from("sl_instance_")
         name.push_u64_dec(target.to_u64())
         instances.bodies.push(Instance {
@@ -153,7 +222,7 @@ pub fn build_instances(prog: ResolvedProgram, calls: [GenericCall], mut diags: V
     let mut i = 0usize
     while i < calls.len() {
         if prog.mods[calls[i].caller_mod].ast.items[calls[i].caller_item].ty_params_len == 0u32 {
-            instantiate_call(prog, mut instances, calls[i], NO_NODE, mut diags)
+            instantiate_call(prog, mut instances, calls[i], NO_NODE)
         }
         i += 1usize
     }
@@ -162,7 +231,12 @@ pub fn build_instances(prog: ResolvedProgram, calls: [GenericCall], mut diags: V
         i = 0usize
         while i < calls.len() {
             if calls[i].caller_mod == instances.bodies[cursor].module_id && calls[i].caller_item == instances.bodies[cursor].item_id {
-                instantiate_call(prog, mut instances, calls[i], cursor.to_u32(), mut diags)
+                if expands_recursively(prog, calls, calls[i]) {
+                    let pos = prog.mods[calls[i].module_id].ast.items[calls[i].item_id].start
+                    diags.push(diag_new("E0408", "unbounded generic specialization", pos, pos))
+                    return instances
+                }
+                instantiate_call(prog, mut instances, calls[i], cursor.to_u32())
             }
             i += 1usize
         }
