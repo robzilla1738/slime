@@ -7,9 +7,11 @@ on:
         description: Release tag (defaults to v<Cargo.toml version>)
         required: false
         type: string
-  push:
-    tags:
-      - 'v*'
+      rehearsal:
+        description: Rehearsal only (skip creating or uploading a GitHub draft release)
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -204,13 +206,18 @@ jobs:
             sig_status="unsigned draft (SLIME_RELEASE_SIGNING_KEY not configured)"
           fi
           {
-            echo "### Draft release assets for \`$tag\` (${sig_status})"
+            if [[ "${{ inputs.rehearsal }}" == "false" ]]; then
+              echo "### Draft release assets for \`$tag\` (${sig_status})"
+            else
+              echo "### Rehearsal only — no GitHub release created or uploaded for \`$tag\` (${sig_status})"
+            fi
             echo ""
             echo '```'
             cat SHA256SUMS
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Create or update draft release (never auto-publishes)
+        if: ${{ inputs.rehearsal == false }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
