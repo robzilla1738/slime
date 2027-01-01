@@ -57,6 +57,8 @@ struct LoopExit {
 }
 
 struct Cg {
+    keys: Vec<String>,
+    walks: Vec<String>,
     equality_types: Vec<String>,
     test_body: bool,
     owners: Vec<String>,
@@ -218,7 +220,12 @@ fn mangle_ty(t: str) -> String {
     o
 }
 
+fn is_ordered(ty: str) -> bool {
+    ty.starts_with("Map<") || ty.starts_with("Set<")
+}
+
 fn c_ty(t: str) -> String {
+    if is_ordered(t) { return String.from("slime_order") }
     if t == "TableStats" { return String.from("slime_table_stats") }
     if t.starts_with("table<") { return String.from("slime_table") }
     if t.starts_with("Id<") { return String.from("slime_table_id") }
@@ -270,6 +277,15 @@ fn c_ty(t: str) -> String {
 }
 
 fn register_ty(mut reg: GenReg, t: str) {
+    if is_ordered(t) {
+        let args = split_top_comma(generic_inner(t))
+        let mut i = 0usize
+        while i < args.len() {
+            register_ty(mut reg, args[i].as_str())
+            i += 1usize
+        }
+        return
+    }
     if t.starts_with("table<") || t.starts_with("Id<") {
         register_ty(mut reg, generic_inner(t))
         return
@@ -1162,7 +1178,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("()") }
     let eu = eid.to_usize()
     let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
-    if checked.starts_with("table<") || checked.starts_with("Id<") {
+    if is_ordered(checked.as_str()) || checked.starts_with("table<") || checked.starts_with("Id<") {
         return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
     }
     if is_exchange(cg.checked, cg.mod_off + eu) { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
@@ -1274,6 +1290,10 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .Index => {
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
             let bk = ast.exprs[ast.exprs[eu].b.to_usize()].kind
+            if bt.starts_with("Map<") {
+                let fields = split_top_comma(generic_inner(bt.as_str()))
+                if fields.len() == 2usize { return fields[1usize].clone() }
+            }
             match bk {
                 .Range => {
                     return slice_type(bt.as_str())
@@ -1347,6 +1367,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .MethodCall => {
             let source = ast.exprs[eu].a.to_usize()
+            if source < ast.exprs.len() && is_ordered(cg.checked.expr_types[cg.mod_off + source].as_str()) {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+            }
             if source < ast.exprs.len() && cg.checked.expr_types[cg.mod_off + source].starts_with("table<") {
                 return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
             }
@@ -1632,6 +1655,7 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
         return String.from("0")
     }
     let coll_ty = infer_ty(prog, ast, cg, ea, "unknown")
+    if is_ordered(coll_ty.as_str()) { return emit_ordered_for(prog, ast, mut cg, eu, coll_ty.as_str()) }
     if coll_ty.starts_with("table<") {
         return emit_table_for(prog, ast, mut cg, eu, coll_ty.as_str())
     }
@@ -2410,20 +2434,84 @@ fn equal_pair(prog: ResolvedProgram, mut queue: Vec<String>, ty: str, a: str, b:
     call
 }
 
-fn compare_field(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, ty: str, field: str) {
+fn walker(mut queue: Vec<String>, ty: str) -> String {
+    push_uniq(mut queue, ty)
+    let mut name = String.from("sl_walk_")
+    name.push_str(mangle_ty(ty).as_str())
+    name
+}
+
+fn visit_tag(mut body: String, walk: bool) {
+    if walk { body.push_str("  h = slime_mix(h, a->tag);\n") }
+    else { body.push_str("  if (a->tag != b->tag) return false;\n") }
+}
+
+/// Hash the same active fields as equality. The copy and drop paths use
+/// this traversal too, so keys with nested Strings own their stored bytes.
+fn order_walkers(prog: ResolvedProgram, mut cg: Cg, mut out: String) {
+    let mut i = 0usize
+    let mut bodies = String.new()
+    while i < cg.walks.len() {
+        let ty = cg.walks[i].clone()
+        let mut head = String.from("static uint32_t ")
+        head.push_str(walker(mut cg.walks, ty.as_str()).as_str())
+        head.push_str("(void *raw, slime_order_action mode, uint32_t h)")
+        out.push_str(head.as_str()); out.push_str(";\n")
+        bodies.push_str(head.as_str()); bodies.push_str(" {\n  ")
+        bodies.push_str(c_ty(ty.as_str()).as_str()); bodies.push_str(" *a = raw;\n")
+        if ty == "String" {
+            bodies.push_str("  if (mode == SL_DUP) *a = slime_string_clone(a);\n")
+            bodies.push_str("  else if (mode == SL_FREE) free(a->ptr);\n")
+            bodies.push_str("  else h = slime_mix_text(h, slime_string_as_str(a));\n")
+        } else if ty == "str" {
+            bodies.push_str("  if (mode == SL_HASH) h = slime_mix_text(h, *a);\n")
+        } else if ty.starts_with("Id<") {
+            bodies.push_str("  h = slime_mix(slime_mix(slime_mix(h, a->arena), a->slot), a->generation);\n")
+        } else if ty == "u128" {
+            bodies.push_str("  h = slime_mix64(slime_mix64(h, (uint64_t)*a), (uint64_t)(*a >> 64));\n")
+        } else if structured_equality(prog, ty.as_str()) {
+            compare_members(prog, mut cg.walks, mut bodies, true, ty.as_str())
+        } else if is_int_ty(ty.as_str()) || ty == "bool" || ty == "char" || ty == "IoError" {
+            bodies.push_str("  h = slime_mix64(h, (uint64_t)*a);\n")
+        }
+        bodies.push_str("  return h ^ (h >> 16);\n}\n")
+        i += 1usize
+    }
+    out.push_str(bodies.as_str())
+    i = 0usize
+    while i < cg.keys.len() {
+        let key = cg.keys[i].clone()
+        cg.handlers.push_str("static bool sl_same_")
+        cg.handlers.push_str(mangle_ty(key.as_str()).as_str())
+        cg.handlers.push_str("(const void *lhs, const void *rhs) {\n  const ")
+        cg.handlers.push_str(c_ty(key.as_str()).as_str())
+        cg.handlers.push_str(" *a = lhs, *b = rhs;\n  return ")
+        let eq = equal_pair(prog, mut cg.equality_types, key.as_str(), "(*a)", "(*b)")
+        cg.handlers.push_str(eq.as_str()); cg.handlers.push_str(";\n}\n")
+        i += 1usize
+    }
+}
+
+fn compare_field(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, walk: bool, ty: str, field: str) {
     if ty == "()" { return }
     let mut a = String.from("a->"); a.push_str(field)
+    if walk {
+        body.push_str("  h = ")
+        body.push_str(walker(mut queue, ty).as_str())
+        body.push_str("(&"); body.push_str(a.as_str()); body.push_str(", mode, h);\n")
+        return
+    }
     let mut b = String.from("b->"); b.push_str(field)
     body.push_str("  if (!")
     body.push_str(equal_pair(prog, mut queue, ty, a.as_str(), b.as_str()).as_str())
     body.push_str(") return false;\n")
 }
 
-fn compare_record(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, ty: str, ast: Ast, item: usize) {
+fn compare_record(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, walk: bool, ty: str, ast: Ast, item: usize) {
     let start = ast.items[item].fields_start.to_usize()
     let len = ast.items[item].fields_len.to_usize()
     let is_enum = match ast.items[item].kind { .Enum => true, _ => false }
-    if is_enum { body.push_str("  if (a->tag != b->tag) return false;\n") }
+    if is_enum { visit_tag(mut body, walk) }
     let mut i = 0usize
     while i < len {
         if is_enum {
@@ -2434,7 +2522,7 @@ fn compare_record(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Strin
                 while j < count {
                     let slot = ast.variants[start + i].fields_start.to_usize() + j
                     let member = concrete_field(ast, item, slot, ty)
-                    compare_field(prog, mut queue, mut body, member.as_str(), payload_field(i.to_u32(), j).as_str())
+                    compare_field(prog, mut queue, mut body, walk, member.as_str(), payload_field(i.to_u32(), j).as_str())
                     j += 1usize
                 }
                 body.push_str("  }\n")
@@ -2443,22 +2531,23 @@ fn compare_record(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Strin
             let mut field = String.from("f_")
             field.push_str(mangle_ty(ast.fields[start + i].name.as_str()).as_str())
             let member = concrete_field(ast, item, start + i, ty)
-            compare_field(prog, mut queue, mut body, member.as_str(), field.as_str())
+            compare_field(prog, mut queue, mut body, walk, member.as_str(), field.as_str())
         }
         i += 1usize
     }
 }
 
-fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, ty: str) {
+fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, walk: bool, ty: str) {
     if ty.starts_with("Option<") || ty.starts_with("Result<") {
         let fields = split_top_comma(generic_inner(ty))
-        body.push_str("  if (a->tag != b->tag) return false;\n  if (a->tag) {\n")
+        visit_tag(mut body, walk)
+        body.push_str("  if (a->tag) {\n")
         if ty.starts_with("Option<") {
-            compare_field(prog, mut queue, mut body, fields[0usize].as_str(), "val")
+            compare_field(prog, mut queue, mut body, walk, fields[0usize].as_str(), "val")
         } else {
-            compare_field(prog, mut queue, mut body, fields[1usize].as_str(), "err")
+            compare_field(prog, mut queue, mut body, walk, fields[1usize].as_str(), "err")
             body.push_str("  } else {\n")
-            compare_field(prog, mut queue, mut body, fields[0usize].as_str(), "ok")
+            compare_field(prog, mut queue, mut body, walk, fields[0usize].as_str(), "ok")
         }
         body.push_str("  }\n")
         return
@@ -2468,7 +2557,7 @@ fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Stri
         let mut i = 0usize
         while i < parts.len() {
             let mut key = String.from("f"); key.push_u64_dec(i.to_u64())
-            compare_field(prog, mut queue, mut body, parts[i].as_str(), key.as_str())
+            compare_field(prog, mut queue, mut body, walk, parts[i].as_str(), key.as_str())
             i += 1usize
         }
         return
@@ -2476,8 +2565,10 @@ fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Stri
     if ty.starts_with("[") || ty.starts_with("Vec<") {
         let view = slice_type(ty)
         let (elem, _) = split_array_ty(view.as_str())
-        body.push_str("  if (a->len != b->len) return false;\n  for (size_t i=0; i<a->len; ++i) {\n")
-        compare_field(prog, mut queue, mut body, elem.as_str(), "ptr[i]")
+        if walk { body.push_str("  h = slime_mix64(h, a->len);\n") }
+        else { body.push_str("  if (a->len != b->len) return false;\n") }
+        body.push_str("  for (size_t i=0; i<a->len; ++i) {\n")
+        compare_field(prog, mut queue, mut body, walk, elem.as_str(), "ptr[i]")
         body.push_str("  }\n")
         return
     }
@@ -2488,7 +2579,7 @@ fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Stri
             let item = prog.mods[mi].ast.top_items[ti].to_usize()
             if match prog.mods[mi].ast.items[item].kind { .Enum => true, .Struct => true, _ => false } {
                 if nominal_name(prog.mods[mi].ast, item).as_str() == base_type_head(ty) {
-                    compare_record(prog, mut queue, mut body, ty, prog.mods[mi].ast, item)
+                    compare_record(prog, mut queue, mut body, walk, ty, prog.mods[mi].ast, item)
                     return
                 }
             }
@@ -2513,7 +2604,7 @@ fn emit_equality_helpers(prog: ResolvedProgram, mut queue: Vec<String>, mut out:
         header.push_str(" *a, const "); header.push_str(name.as_str()); header.push_str(" *b)")
         out.push_str(header.as_str()); out.push_str(";\n")
         bodies.push_str(header.as_str()); bodies.push_str(" {\n")
-        compare_members(prog, mut queue, mut bodies, ty.as_str())
+        compare_members(prog, mut queue, mut bodies, false, ty.as_str())
         bodies.push_str("  return true;\n}\n")
         i += 1usize
     }
@@ -2950,6 +3041,9 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         }
         .Index => {
             let bt = infer_ty(prog, ast, cg, ea, "unknown")
+            if bt.starts_with("Map<") {
+                return emit_ordered_call(prog, ast, mut cg, eu, bt.as_str(), expected)
+            }
             let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
             let view = slice_type(bt.as_str())
             register_ty(mut cg.reg, view.as_str())
@@ -3095,6 +3189,10 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 None => {}
             }
             let recv = cg.checked.expr_types[cg.mod_off + ea.to_usize()].clone()
+            if recv == "Map" || recv == "Set" || is_ordered(recv.as_str()) {
+                let source = concrete_type(ast, cg.checked.instances, cg.active, recv.as_str())
+                return emit_ordered_call(prog, ast, mut cg, eu, source.as_str(), expected)
+            }
             if recv == "table" || recv.starts_with("table<") {
                 let source = concrete_type(ast, cg.checked.instances, cg.active, recv.as_str())
                 return emit_table_call(prog, ast, mut cg, eu, source.as_str())
@@ -4024,7 +4122,7 @@ fn emit_vector_access(prog: ResolvedProgram, ast: Ast, mut cg: Cg, base: str, ty
 // Ordinary parameters can transfer a table onward, for example through
 // a tail return. Keep access to the actual owner until that transfer.
 fn owns_tables(owners: [String], ty: str) -> bool {
-    ty.starts_with("table<") || has_str(owners, ty)
+    ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
 }
 
 fn owner_helper(ty: str, suffix: str) -> String {
@@ -4039,7 +4137,7 @@ fn collect_table_owners(prog: ResolvedProgram, mut cg: Cg) {
     let mut found = false
     let mut e = 0usize
     while e < cg.checked.expr_types.len() {
-        if cg.checked.expr_types[e].starts_with("table<") { found = true; break }
+        if cg.checked.expr_types[e].starts_with("table<") || is_ordered(cg.checked.expr_types[e].as_str()) { found = true; break }
         e += 1usize
     }
     if !found { return }
@@ -4255,6 +4353,141 @@ fn table_place(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) -
     line.push_str(ptr.as_str()); line.push_str(" = &("); line.push_str(base.as_str()); line.push_str(");\n")
     emit_stmt(mut cg, line.as_str())
     ptr
+}
+
+fn emit_ordered_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty: str) -> String {
+    let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, ty)
+    let it = fresh_tmp(mut cg)
+    let row = fresh_tmp(mut cg)
+    let types = split_top_comma(generic_inner(ty))
+    let mut head = String.from("  for (uint32_t ")
+    head.push_str(it.as_str()); head.push_str(" = 1; ")
+    head.push_str(ptr.as_str()); head.push_str("->len && ")
+    head.push_str(it.as_str()); head.push_str(" <= ")
+    head.push_str(ptr.as_str()); head.push_str("->slots[0].order; ++")
+    head.push_str(it.as_str()); head.push_str(") {\n  uint32_t ")
+    head.push_str(row.as_str()); head.push_str(" = "); head.push_str(ptr.as_str())
+    head.push_str("->slots["); head.push_str(it.as_str()); head.push_str("].order;\n  if (!")
+    head.push_str(row.as_str()); head.push_str(") continue;\n")
+    emit_stmt(mut cg, head.as_str())
+    cg.depth += 1u32
+    let depth = cg.depth
+    let pat = ast.exprs[eu].u32_val
+    let mut i = 0usize
+    while i < types.len() {
+        let mut value = String.from("(*(")
+        value.push_str(c_ty(types[i].as_str()).as_str())
+        value.push_str(if i == 0usize { " *)slime_order_key(" } else { " *)slime_order_value(" })
+        value.push_str(ptr.as_str()); value.push_str(", "); value.push_str(row.as_str()); value.push_str("))")
+        let pid = if types.len() == 1usize { pat } else {
+            if ast.pats[pat.to_usize()].kids_len != 2u32 { return String.from("SLIME_INVALID_MAP_PATTERN") }
+            ast.pat_ids[ast.pats[pat.to_usize()].kids_start.to_usize() + i]
+        }
+        emit_pat_binds(prog, ast, mut cg, pid, value.as_str(), types[i].as_str())
+        i += 1usize
+    }
+    emit_loop_body(prog, ast, mut cg, ast.exprs[eu].b, ast.exprs[eu].text.as_str())
+    pop_vars(mut cg, depth)
+    cg.depth -= 1u32
+    emit_stmt(mut cg, "  }\n")
+    String.from("0")
+}
+
+fn order_init(mut cg: Cg, ty: str, capacity: str) -> String {
+    register_ty(mut cg.reg, ty)
+    let fields = split_top_comma(generic_inner(ty))
+    if fields.len() < 1usize || ty.contains("unknown") { return String.from("SLIME_UNRESOLVED_COLLECTION") }
+    let key = fields[0usize].clone()
+    push_uniq(mut cg.keys, key.as_str())
+    let mut out = String.from("slime_order_new(sizeof(")
+    out.push_str(c_ty(key.as_str()).as_str()); out.push_str("), ")
+    if fields.len() == 2usize {
+        out.push_str("sizeof("); out.push_str(c_ty(fields[1usize].as_str()).as_str()); out.push_str("), ")
+    } else { out.push_str("0, ") }
+    out.push_str(walker(mut cg.walks, key.as_str()).as_str()); out.push_str(", ")
+    if fields.len() == 2usize { out.push_str(walker(mut cg.walks, fields[1usize].as_str()).as_str()) }
+    else { out.push_str("NULL") }
+    out.push_str(", sl_same_"); out.push_str(mangle_ty(key.as_str()).as_str())
+    out.push_str(", "); out.push_str(capacity); out.push_str(")")
+    out
+}
+
+fn order_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, id: u32, ty: str) -> String {
+    let actual = infer_ty(prog, ast, cg, id, ty)
+    let arg = emit_expr(prog, ast, mut cg, id, ty)
+    // Borrow the byte span during the lookup. The insertion path duplicates
+    // only keys which survive in a newly allocated row.
+    if ty == "String" && actual == "str" {
+        let view = save_value(mut cg, "str", arg.as_str())
+        let mut init = String.from("((slime_string){ (uint8_t *)")
+        init.push_str(view.as_str()); init.push_str(".ptr, ")
+        init.push_str(view.as_str()); init.push_str(".len, 0 })")
+        return save_value(mut cg, ty, init.as_str())
+    }
+    if ty == "str" && actual == "String" {
+        return save_value(mut cg, ty, borrow_view("String", arg.as_str(), "str").as_str())
+    }
+    save_value(mut cg, ty, arg.as_str())
+}
+
+fn emit_ordered_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty: str, expected: str) -> String {
+    let indexing = match ast.exprs[eu].kind { .Index => true, _ => false }
+    let name = ast.exprs[eu].text.clone()
+    if !indexing && (name == "new" || name == "with_capacity") {
+        let inferred = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
+        let result = if is_ordered(expected) && !expected.contains("unknown") { expected } else { inferred.as_str() }
+        let capacity = if name == "new" { String.from("0") } else { table_arg(prog, ast, mut cg, eu, 0usize) }
+        return order_init(mut cg, result, capacity.as_str())
+    }
+    let ptr = table_place(prog, ast, mut cg, ast.exprs[eu].a, ty)
+    if name == "len" || name == "is_empty" {
+        let mut out = String.from("((size_t)")
+        out.push_str(ptr.as_str()); out.push_str("->len")
+        out.push_str(if name == "len" { ")" } else { " == 0)" })
+        return out
+    }
+    if name == "clone" || name == "clear" || name == "reserve" {
+        let mut call = String.from("slime_order_")
+        call.push_str(name.as_str()); call.push_str("("); call.push_str(ptr.as_str())
+        if name == "reserve" {
+            call.push_str(", "); call.push_str(table_arg(prog, ast, mut cg, eu, 0usize).as_str())
+        }
+        call.push_str(")")
+        return call
+    }
+    let fields = split_top_comma(generic_inner(ty))
+    let map = fields.len() == 2usize
+    let start = ast.exprs[eu].list_start.to_usize()
+    let key_id = if indexing { ast.exprs[eu].b } else { ast.call_args[start].value }
+    let key = order_arg(prog, ast, mut cg, key_id, fields[0usize].as_str())
+    let inserting = name == "insert"
+    let mut call = String.from(if inserting { "slime_order_put(" } else { "slime_order_get(" })
+    call.push_str(ptr.as_str()); call.push_str(", &"); call.push_str(key.as_str()); call.push_str(", ")
+    if inserting {
+        if map {
+            let value = order_arg(prog, ast, mut cg, ast.call_args[start + 1usize].value, fields[1usize].as_str())
+            call.push_str("&"); call.push_str(value.as_str())
+        } else { call.push_str("NULL") }
+        call.push_str(")")
+        return save_value(mut cg, "bool", call.as_str())
+    }
+    let mode = if indexing { "SL_INDEX" } else if name == "remove" { "SL_ERASE" }
+        else if name == "swap_remove" { "SL_SWAP" } else { "SL_LOOKUP" }
+    if !map || name == "contains_key" {
+        call.push_str("NULL, "); call.push_str(mode); call.push_str(")")
+        return save_value(mut cg, "bool", call.as_str())
+    }
+    let mut result_ty = String.new()
+    if !indexing { result_ty.push_str("Option<") }
+    result_ty.push_str(fields[1usize].as_str())
+    if !indexing { result_ty.push_str(">") }
+    let temp = save_value(mut cg, result_ty.as_str(), "{0}")
+    call.push_str("&"); call.push_str(temp.as_str())
+    if !indexing { call.push_str(".val") }
+    call.push_str(", "); call.push_str(mode); call.push_str(");\n")
+    if !indexing { emit_stmt(mut cg, temp.as_str()); emit_stmt(mut cg, ".tag = ") }
+    emit_stmt(mut cg, call.as_str())
+    temp
 }
 
 fn emit_table_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, source: str) -> String {
@@ -4891,6 +5124,7 @@ fn emit_test_entry(mut out: String, cg: Cg) {
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
 pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str, testing: bool) -> String {
     let mut cg = Cg {
+        keys: Vec.new(), walks: Vec.new(),
         equality_types: Vec.new(),
         test_body: false,
         owners: Vec.new(),
@@ -5183,6 +5417,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         fi2 += 1usize
     }
     out.push_str("\n")
+    order_walkers(prog, mut cg, mut out)
     emit_equality_helpers(prog, mut cg.equality_types, mut out)
     out.push_str(cg.handlers.as_str())
     out.push_str(bodies.as_str())
