@@ -988,6 +988,19 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
             i += 1u32
         }
     }
+    // Check widths even for generic functions that also take concrete
+    // scalars. Mutable arguments must address storage of the declared type.
+    let mut index = 0usize
+    while index < actuals.len() && index < prog.mods[mi].ast.items[item].params_len.to_usize() {
+        if is_num_ty(actuals[index].as_str()) {
+            let param = formal_type(prog.mods[mi].ast, item, index)
+            if is_num_ty(param.as_str()) && (is_float_ty(param.as_str()) || is_float_ty(actuals[index].as_str())) &&
+               param != actuals[index] {
+                ctx.diags.push(diag_new("E0301", "argument has incompatible numeric type", ast.exprs[eu].start, ast.exprs[eu].end))
+            }
+        }
+        index += 1usize
+    }
     if n == 0usize {
         let mut i = 0usize
         while i < actuals.len() && i < prog.mods[mi].ast.items[item].params_len.to_usize() {
@@ -1981,6 +1994,23 @@ fn mark_write(ast: Ast, mut ctx: CheckCtx, target: u32) {
     }
 }
 
+/// An unannotated float local gets its storage width from subsequent
+/// context. Update its own initializer before either backend lowers it.
+fn constrain_float(ast: Ast, mut ctx: CheckCtx, name: str, expected: str) -> bool {
+    let mut i = ctx.vars.len()
+    while i > 0usize {
+        i -= 1usize
+        if ctx.vars[i].name.as_str() != name { continue }
+        let source = ctx.vars[i].initializer
+        if source == NO_NODE || ctx.vars[i].ty != "float" { return false }
+        if !match ast.exprs[source.to_usize()].kind { .Float => true, _ => false } { return false }
+        ctx.vars[i].ty = String.from(expected)
+        set_expr_ty(mut ctx, source, expected)
+        return true
+    }
+    false
+}
+
 fn record_binding(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, name: str, end: u32) {
     let mut index = ctx.vars.len()
     while index > 0usize {
@@ -2187,11 +2217,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             } else {
                 match lookup_var(ctx, ns) {
                     Some(vt) => {
+                        let narrowed = vt == "float" && is_float_ty(expected) && constrain_float(ast, mut ctx, ns, expected)
                         record_binding(prog, mut ctx, eu, ns, een)
                         if (vt == "ComptimeField" || vt == "ComptimeVariant") && expected != "<descriptor>" {
                             ctx.diags.push(diag_new("E0313", "reflection descriptor cannot escape its loop", est, een))
                         }
-                        ty = vt
+                        ty = if narrowed { String.from(expected) } else { vt }
                     }
                     None => match constant_reference(prog, ctx.caller_mod, eu) {
                         Some((mi, item)) => { ty = bind_constant(prog, mi, item, mut ctx, eu) }
@@ -2308,12 +2339,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             while ai < ae {
                 let arg = ast.call_args[ai].value
                 let mut hint = String.from("unknown")
-                if match ast.exprs[arg.to_usize()].kind { .Closure => true, _ => false } {
+                let closure = match ast.exprs[arg.to_usize()].kind { .Closure => true, _ => false }
+                let scalar = match ast.exprs[arg.to_usize()].kind { .Path => true, .Float => true, _ => false }
+                if closure || scalar {
                     match resolve_function(prog, ctx.caller_mod, ct.as_str()) {
                         Some((mi, item)) => {
                             let index = ai - els.to_usize()
                             if index < prog.mods[mi].ast.items[item].params_len.to_usize() {
-                                hint = callback_hint(prog.mods[mi].ast, item, index, arg_tys.as_slice())
+                                let param = callback_hint(prog.mods[mi].ast, item, index, arg_tys.as_slice())
+                                if closure || is_float_ty(param.as_str()) { hint = param }
                             }
                         }
                         None => {}
@@ -3015,12 +3049,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Tuple => {
             if ell == 0u32 { ty = String.from("()") }
             else {
+                let hints = if expected.starts_with("(") && expected.ends_with(")") {
+                    split_top_comma(expected[1usize..expected.len() - 1usize])
+                } else { Vec.new() }
                 let mut out = String.from("(")
                 let mut i = 0u32
                 while i < ell {
                     if i > 0u32 { out.push_str(",") }
                     let child = ast.expr_ids[(els + i).to_usize()]
-                    out.push_str(check_expr(prog, ast, mut ctx, child, "unknown").as_str())
+                    let hint = if i.to_usize() < hints.len() { hints[i.to_usize()].as_str() } else { "unknown" }
+                    out.push_str(check_expr(prog, ast, mut ctx, child, hint).as_str())
                     check_lifetime(ast, mut ctx, child)
                     i += 1u32
                 }

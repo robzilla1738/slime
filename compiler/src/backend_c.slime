@@ -57,6 +57,7 @@ struct LoopExit {
 }
 
 struct Cg {
+    equality_types: Vec<String>,
     test_body: bool,
     owners: Vec<String>,
     active: u32,
@@ -1432,6 +1433,12 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .Tuple => {
             if ast.exprs[eu].list_len == 0u32 { return String.from("()") }
+            if expected.starts_with("(") && expected != "()" && !expected.contains("unknown") {
+                return String.from(expected)
+            }
+            if checked.starts_with("(") && checked != "()" && !checked.contains("unknown") {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+            }
             let mut o = String.from("(")
             let mut i = 0u32
             while i < ast.exprs[eu].list_len {
@@ -1446,6 +1453,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         .If => {
             if ast.exprs[eu].c != NO_NODE {
                 let inferred = cg.checked.expr_types[cg.mod_off + eu].clone()
+                if inferred.starts_with("(") && !inferred.contains("unknown") {
+                    return concrete_type(ast, cg.checked.instances, cg.active, inferred.as_str())
+                }
                 if is_float_ty(inferred.as_str()) || is_int_ty(inferred.as_str()) { return inferred }
                 if expected != "unknown" && expected != "()" { return String.from(expected) }
                 let tt = infer_ty(prog, ast, cg, ast.exprs[eu].b, expected)
@@ -1456,6 +1466,9 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
         }
         .Match => {
             if expected != "unknown" && expected != "()" { return String.from(expected) }
+            if checked.len() > 0usize && !checked.contains("unknown") && checked != "never" && checked != "()" {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+            }
             let st = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
             let mut ai = ast.exprs[eu].list_start.to_usize()
             let ae = ai + ast.exprs[eu].list_len.to_usize()
@@ -2381,6 +2394,132 @@ fn emit_vector_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: 
     vector_expr(ty, name, lhs.as_str(), rhs.as_str())
 }
 
+fn structured_equality(prog: ResolvedProgram, ty: str) -> bool {
+    if ty.starts_with("[") || ty.starts_with("Vec<") || ty.starts_with("Option<") ||
+       ty.starts_with("Result<") || (ty != "()" && ty.starts_with("(")) { return true }
+    if is_copy_primitive(ty) || ty == "String" { return false }
+    is_struct_ty(prog, base_type_head(ty)) || is_enum_ty(prog, ty)
+}
+
+fn equal_pair(prog: ResolvedProgram, mut queue: Vec<String>, ty: str, a: str, b: str) -> String {
+    if !structured_equality(prog, ty) { return emit_bin_op_c(2u32, a, b, ty, ty) }
+    push_uniq(mut queue, ty)
+    let mut call = String.from("sl_equal_")
+    call.push_str(mangle_ty(ty).as_str())
+    call.push_str("(&"); call.push_str(a); call.push_str(", &"); call.push_str(b); call.push_str(")")
+    call
+}
+
+fn compare_field(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, ty: str, field: str) {
+    if ty == "()" { return }
+    let mut a = String.from("a->"); a.push_str(field)
+    let mut b = String.from("b->"); b.push_str(field)
+    body.push_str("  if (!")
+    body.push_str(equal_pair(prog, mut queue, ty, a.as_str(), b.as_str()).as_str())
+    body.push_str(") return false;\n")
+}
+
+fn compare_record(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, ty: str, ast: Ast, item: usize) {
+    let start = ast.items[item].fields_start.to_usize()
+    let len = ast.items[item].fields_len.to_usize()
+    let is_enum = match ast.items[item].kind { .Enum => true, _ => false }
+    if is_enum { body.push_str("  if (a->tag != b->tag) return false;\n") }
+    let mut i = 0usize
+    while i < len {
+        if is_enum {
+            let count = ast.variants[start + i].fields_len.to_usize()
+            if count > 0usize {
+                body.push_str("  if (a->tag == "); body.push_u64_dec(i.to_u64()); body.push_str("u) {\n")
+                let mut j = 0usize
+                while j < count {
+                    let slot = ast.variants[start + i].fields_start.to_usize() + j
+                    let member = concrete_field(ast, item, slot, ty)
+                    compare_field(prog, mut queue, mut body, member.as_str(), payload_field(i.to_u32(), j).as_str())
+                    j += 1usize
+                }
+                body.push_str("  }\n")
+            }
+        } else {
+            let mut field = String.from("f_")
+            field.push_str(mangle_ty(ast.fields[start + i].name.as_str()).as_str())
+            let member = concrete_field(ast, item, start + i, ty)
+            compare_field(prog, mut queue, mut body, member.as_str(), field.as_str())
+        }
+        i += 1usize
+    }
+}
+
+fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: String, ty: str) {
+    if ty.starts_with("Option<") || ty.starts_with("Result<") {
+        let fields = split_top_comma(generic_inner(ty))
+        body.push_str("  if (a->tag != b->tag) return false;\n  if (a->tag) {\n")
+        if ty.starts_with("Option<") {
+            compare_field(prog, mut queue, mut body, fields[0usize].as_str(), "val")
+        } else {
+            compare_field(prog, mut queue, mut body, fields[1usize].as_str(), "err")
+            body.push_str("  } else {\n")
+            compare_field(prog, mut queue, mut body, fields[0usize].as_str(), "ok")
+        }
+        body.push_str("  }\n")
+        return
+    }
+    if ty.starts_with("(") {
+        let parts = split_top_comma(ty[1usize..ty.len() - 1usize])
+        let mut i = 0usize
+        while i < parts.len() {
+            let mut key = String.from("f"); key.push_u64_dec(i.to_u64())
+            compare_field(prog, mut queue, mut body, parts[i].as_str(), key.as_str())
+            i += 1usize
+        }
+        return
+    }
+    if ty.starts_with("[") || ty.starts_with("Vec<") {
+        let view = slice_type(ty)
+        let (elem, _) = split_array_ty(view.as_str())
+        body.push_str("  if (a->len != b->len) return false;\n  for (size_t i=0; i<a->len; ++i) {\n")
+        compare_field(prog, mut queue, mut body, elem.as_str(), "ptr[i]")
+        body.push_str("  }\n")
+        return
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let item = prog.mods[mi].ast.top_items[ti].to_usize()
+            if match prog.mods[mi].ast.items[item].kind { .Enum => true, .Struct => true, _ => false } {
+                if nominal_name(prog.mods[mi].ast, item).as_str() == base_type_head(ty) {
+                    compare_record(prog, mut queue, mut body, ty, prog.mods[mi].ast, item)
+                    return
+                }
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+    body.push_str("#error unresolved structural equality type\n")
+}
+
+/// Discover nested comparisons while writing each helper just once. Declare
+/// all helpers first so recursion through a sequence has a finite C layout.
+fn emit_equality_helpers(prog: ResolvedProgram, mut queue: Vec<String>, mut out: String) {
+    let mut bodies = String.new()
+    let mut i = 0usize
+    while i < queue.len() {
+        let ty = queue[i].clone()
+        let name = c_ty(ty.as_str())
+        let mut header = String.from("static bool sl_equal_")
+        header.push_str(mangle_ty(ty.as_str()).as_str())
+        header.push_str("(const "); header.push_str(name.as_str())
+        header.push_str(" *a, const "); header.push_str(name.as_str()); header.push_str(" *b)")
+        out.push_str(header.as_str()); out.push_str(";\n")
+        bodies.push_str(header.as_str()); bodies.push_str(" {\n")
+        compare_members(prog, mut queue, mut bodies, ty.as_str())
+        bodies.push_str("  return true;\n}\n")
+        i += 1usize
+    }
+    out.push_str(bodies.as_str())
+}
+
 fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
     if matrix_width(lt) > 0usize && op == 15u32 {
         return vector_expr(lt, if is_float_vector(rt) { "apply" } else { "mul" }, l, r)
@@ -2703,26 +2842,12 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             let lt = infer_ty(prog, ast, cg, ea, expected)
             let rt = infer_ty(prog, ast, cg, eb, lt.as_str())
             let lv = emit_expr(prog, ast, mut cg, ea, lt.as_str())
-            if (eu32 == 2u32 || eu32 == 3u32) && is_enum_ty(prog, lt.as_str()) && !enum_has_payload(prog, lt.as_str()) {
-                let lhs = save_value(mut cg, lt.as_str(), lv.as_str())
-                let rhs = emit_expr(prog, ast, mut cg, eb, lt.as_str())
-                let mut equal = String.from("(")
-                equal.push_str(lhs.as_str()); equal.push_str(if eu32 == 2u32 { ".tag == (" } else { ".tag != (" })
-                equal.push_str(rhs.as_str()); equal.push_str(").tag)")
-                return equal
-            }
-            if (eu32 == 2u32 || eu32 == 3u32) && lt.starts_with("Option<") {
+            if (eu32 == 2u32 || eu32 == 3u32) && structured_equality(prog, lt.as_str()) {
                 let a = save_value(mut cg, lt.as_str(), lv.as_str())
                 let rhs = emit_expr(prog, ast, mut cg, eb, lt.as_str())
                 let b = save_value(mut cg, lt.as_str(), rhs.as_str())
-                let inner = unwrap_gen(lt.as_str(), "Option<")
-                let mut left = a.clone(); left.push_str(".val")
-                let mut right = b.clone(); right.push_str(".val")
-                let mut predicate = String.from(if eu32 == 2u32 { "(" } else { "!(" })
-                predicate.push_str(a.as_str()); predicate.push_str(".tag == "); predicate.push_str(b.as_str())
-                predicate.push_str(".tag && (!"); predicate.push_str(a.as_str()); predicate.push_str(".tag || ")
-                predicate.push_str(emit_bin_op_c(2u32, left.as_str(), right.as_str(), inner.as_str(), inner.as_str()).as_str())
-                predicate.push_str("))")
+                let mut predicate = String.from(if eu32 == 3u32 { "!" } else { "" })
+                predicate.push_str(equal_pair(prog, mut cg.equality_types, lt.as_str(), a.as_str(), b.as_str()).as_str())
                 return predicate
             }
             if matrix_width(lt.as_str()) > 0usize || is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
@@ -3402,6 +3527,15 @@ fn evaluated_call(mut cg: Cg, si: usize, call: str) -> String {
     save_value(mut cg, ty.as_str(), call)
 }
 
+fn string_from(prog: ResolvedProgram, ast: Ast, mut cg: Cg, value: u32) -> String {
+    let source = infer_ty(prog, ast, cg, value, "str")
+    let arg = emit_expr(prog, ast, mut cg, value, source.as_str())
+    let mut call = String.from("slime_string_from(")
+    call.push_str(borrow_view(source.as_str(), arg.as_str(), "str").as_str())
+    call.push_str(")")
+    call
+}
+
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
@@ -3427,20 +3561,13 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
         let is_mut = match mode { .Mut => true, _ => false }
         let arg_is_mut = match arg_mode { .Mut => true, _ => false }
         if is_mut {
-            if arg_is_mut {
-                o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
-            } else {
-                let t_arg = fresh_tmp(mut cg)
-                let mut td = String.from("  ")
-                td.push_str(c_ty(pty_s.as_str()).as_str())
-                td.push_str(" ")
-                td.push_str(t_arg.as_str())
-                td.push_str(" = ")
-                td.push_str(av.as_str())
-                td.push_str(";\n")
-                emit_stmt(mut cg, td.as_str())
-                o.push_str("&("); o.push_str(t_arg.as_str()); o.push_str(")")
+            // A range expression is a fresh descriptor. Its elements still
+            // belong to the original storage through the borrowed pointer.
+            if !arg_is_mut || (pty_s.starts_with("[") && slice_type(pty_s.as_str()) == pty_s &&
+                match ast.exprs[av_id.to_usize()].kind { .Index => true, .MethodCall => true, _ => false }) {
+                av = save_value(mut cg, pty_s.as_str(), av.as_str())
             }
+            o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
         } else {
             o.push_str(av.as_str())
         }
@@ -3681,8 +3808,7 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     let mut o = String.from("slime_string_with_capacity("); o.push_str(av.as_str()); o.push_str(")"); return o
                 }
                 if m == "from" {
-                    let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "str")
-                    let mut o = String.from("slime_string_from("); o.push_str(av.as_str()); o.push_str(")"); return o
+                    return string_from(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
                 }
             }
             if ns == "Vec" && expected.starts_with("Vec<") {
@@ -4295,8 +4421,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let mut o = String.from("slime_string_with_capacity("); o.push_str(av.as_str()); o.push_str(")"); return o
         }
         if m == "from" && ell == 1u32 {
-            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "str")
-            let mut o = String.from("slime_string_from("); o.push_str(av.as_str()); o.push_str(")"); return o
+            return string_from(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
         }
     }
     if bt == "Vec" && (m == "new" || m == "with_capacity") {
@@ -4766,6 +4891,7 @@ fn emit_test_entry(mut out: String, cg: Cg) {
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
 pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str, testing: bool) -> String {
     let mut cg = Cg {
+        equality_types: Vec.new(),
         test_body: false,
         owners: Vec.new(),
         active: NO_NODE, first_instance: 0usize,
@@ -5057,6 +5183,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         fi2 += 1usize
     }
     out.push_str("\n")
+    emit_equality_helpers(prog, mut cg.equality_types, mut out)
     out.push_str(cg.handlers.as_str())
     out.push_str(bodies.as_str())
 

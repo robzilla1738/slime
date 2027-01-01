@@ -2248,3 +2248,82 @@ All 82 executed tests passed. The other 25 files failed C compilation
 before execution, including missing native collections and capabilities,
 aggregate equality, unresolved generic types and reflected projections.
 These remain implementation gaps. The 131 VM passes are separate.
+
+## Native aggregate comparisons and inferred storage
+
+On macOS 27.3.1 arm64 with Python 3.15.3, Rust 1.100.1, Clang 23.1.8,
+release seed Slime 0.0.10 (SLIME) and the table-enabled Rust 0.0.10
+oracle (TABLE_SEED), fec45d92 exposed three invalid C comparisons.
+189bcacd emits typed comparisons for records, enums, tuples, arrays,
+slices, vectors, options and results. It evaluates operands once in
+source order, only reads active fields, and honors numeric equality for
+signed zero. The helper queue allows nested comparisons without emitting
+one copy of the comparison code for each use.
+
+96c7cee1 exposed four additional native compilation failures. d61d69eb
+preserves tuple element types, named payload widths, owned string
+conversion and addresses of mutable slice descriptors. 115582a7 failed
+in both engines. The VM rounded at the wrong width and C passed a double
+pointer for a float. 3d59bc92 constrains the local initializer when a
+function argument determines its floating-point width.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/structural/$d; done
+root=target/z03/structural
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_testing.py
+python3 -B compiler/tests/native_scalar.py
+python3 -B compiler/tests/native_equality.py
+python3 -B compiler/tests/native_inference.py
+python3 -B compiler/tests/stdlib_execution.py
+python3 -B compiler/tests/native_records.py -v
+```
+
+Seed, stage two and stage three took 18.74, 6.35 and 5.33 seconds.
+Stage two and three C and executables were byte identical. The stage
+grew from 950,504 to 967,288 bytes (+1.8%), emitted C from 2,553,805
+to 2,572,950. Track the incremental size miss for final qualification
+against the original target. All 29 focused tests passed. The additional
+records driver passed 16 tests across ten library files on both engines
+in 3.67 s. This brings cumulative native coverage to 98 of 131 tests
+in 42 of 57 files. The previous 82 passes were not repeated in this
+focused run. Collections, I/O, deferred callback inference and some
+reflected serializers remain implementation work.
+
+Width conflict repair 06ddc8f3 follows review.
+0e0da561 originally passed a compatible reuse but failed three invalid
+argument probes. The compiler accepted a second incompatible width,
+yielding a mismatched C pointer. It now diagnoses E0301 on concrete
+argument mismatches before generation. On the same machine and tools
+the focused checks and independent shadowing case passed. Stages two
+and three were identical at 967,288 bytes each. C grew to 2,574,913
+bytes. Build times were 15.71, 6.43 and 5.82 seconds.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/width/$d; done
+root=target/z03/width
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_width_conflicts.py
+python3 -B compiler/tests/native_scalar.py
+python3 -B compiler/tests/native_records.py
+python3 -B compiler/tests/library_types.py
+python3 -B ../jan-z03aa-independent/compiler/tests/review_float_shadow.py "$Z03_SLIMEC"
+```
