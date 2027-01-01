@@ -1,0 +1,22 @@
+@copy
+enum Datum { Missing, Record([u8]), Pair([u8], u64), Row { tag:u64, data:[u8] } }
+
+view struct Cursor { src:[u8], at:usize }
+
+@copy
+enum Wide { Words([u16]), Missing }
+
+pub fn main() -> i32 {
+    let source = [4u8, 7u8]
+    let payload: Datum = .Record(source[..])
+    if payload != .Record([4u8, 7u8][..]) { return 1 }
+    if payload == .Record([4u8][..]) { return 2 }
+    let more = [9u8, 4u8, 7u8, 0u8]
+    if payload != .Record(more[1usize..3usize]) { return 3 }
+    if Datum.Pair(more[1usize..3usize],7u64) == Datum.Pair(source[..],8u64) { return 4 }
+    let words = [258u16, 517u16, 42u16]
+    let wide = Wide.Words(words[1usize..3usize])
+    if wide != Wide.Words([517u16,42u16][..]) { return 5 }
+    if wide == Wide.Words([517u16,43u16][..]) { return 6 }
+    0
+}
