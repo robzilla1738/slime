@@ -473,6 +473,19 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         println(s.as_str())
         return 0i32
     }
+    if cmd == "webp-playback" {
+        match probe_webp(sl, lim) {
+            Ok(info) => {
+                let mut s = String.from("OK loops=")
+                s.push_u64_dec(info.loop_count.to_u64())
+                s.push_str(" argb=")
+                s.push_u64_dec(info.background_argb.to_u64())
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "webp-probe" {
         match probe_webp(sl, lim) {
             Ok(info) => { print_img_ok(info.width, info.height); return 0i32 }
@@ -523,7 +536,11 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         }
     }
     if cmd == "webp-decode" && Process.arg_count() >= 4u32 {
-        match decode_webp(sl, lim) {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        if Process.arg_count() >= 7u32 { caps.max_chunks = parse_u64(Process.arg(6u32)).to_usize() }
+        match decode_webp(sl, caps) {
             Ok(img) => {
                 if !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
                 print_img_ok(img.width, img.height)
@@ -533,7 +550,11 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         }
     }
     if cmd == "webp-anim" && Process.arg_count() >= 4u32 {
-        match decode_webp_animation(sl, lim) {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        if Process.arg_count() >= 7u32 { caps.max_chunks = parse_u64(Process.arg(6u32)).to_usize() }
+        match decode_webp_animation(sl, caps) {
             Ok(frames) => {
                 let mut out: Vec<u8> = Vec.new()
                 let mut s = String.from("OK frames=")

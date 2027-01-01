@@ -1435,3 +1435,28 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Each four-frame RGBA sequence with included and separate fallback matched FFmpeg to within one code value. Fractional delays, play count and selected restored pixels matched exactly. The indexed animation matched Pillow byte for byte. Twelve damaged streams and two insufficient budgets preserved previous output. The existing PNG controls, locked resolution and 21 VM tests passed. Native build 43.79 s, driver 4,162,680 bytes (+304), animation 0.33 s, PNG 0.35 s and VM 3.48 s. The decoder returns straight RGBA8 and retains all canvases within the output cap. APNG encoding, high-depth output, hardware testing and D09 fuzz and throughput qualification remain open.
+
+## WebP playback bounds and metadata
+
+Proof ca3d47e2, implementation 050b3bf6. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0. Before this change the command returned 3,456 bytes even with a requested limit of 3,455. The driver lacked budget arguments and the decoder checked each canvas independently.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_webp_playback.py "$MCLI"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import tempfile,sys
+from test_d09_codecs_gpu import test_webp_animation
+from test_w2d_d09 import test_vp8_anmf_animation, test_vp8_alph_compositing
+with tempfile.TemporaryDirectory() as tmp:
+    test_webp_animation(sys.argv[1],Path(tmp))
+    test_vp8_anmf_animation(sys.argv[1],Path(tmp))
+    test_vp8_alph_compositing(sys.argv[1],Path(tmp))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+All three frames matched byte for byte. Durations including 70,119 ms, loop count 769 and background ARGB matched exactly. First-frame decoding succeeded under a one-canvas cap. Playback rejected insufficient output, frame and aggregate chunk budgets and seven malformed containers without changing the preceding output. Prior VP8L, VP8, ANMF, ALPH and disposal controls passed. Locked resolution and 21 VM tests passed. Native build 44.79 s, driver 4,162,744 bytes (+64), playback 0.27 s, controls 0.38 s and VM 3.64 s. First-frame decoding still validates later frames. Hardware verification and D09 fuzz and throughput qualification remain open.
