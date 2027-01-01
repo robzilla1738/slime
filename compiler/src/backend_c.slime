@@ -1423,7 +1423,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if m == "to_isize" { return String.from("isize") }
             if m == "to_f32" { return String.from("f32") }
             if m == "to_f64" { return String.from("f64") }
-            if m == "to_string" && is_float_ty(bt.as_str()) { return String.from("String") }
+            if m == "to_string" && (bt == "str" || is_float_ty(bt.as_str())) { return String.from("String") }
             if m == "clone" { return bt }
             if m == "as_str" { return String.from("str") }
             if m == "as_bytes" { return String.from("[u8]") }
@@ -1437,7 +1437,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("[") {
                 return slice_type(bt.as_str())
             }
-            if m == "as_slice" && bt.starts_with("Vec<") {
+            if (m == "as_slice" || m == "as_mut_slice") && bt.starts_with("Vec<") {
                 let mut o = String.from("[")
                 o.push_str(unwrap_gen(bt.as_str(), "Vec<").as_str())
                 o.push_str("]")
@@ -2469,8 +2469,17 @@ fn order_walkers(prog: ResolvedProgram, mut cg: Cg, mut out: String) {
             bodies.push_str("  h = slime_mix(slime_mix(slime_mix(h, a->arena), a->slot), a->generation);\n")
         } else if ty == "u128" {
             bodies.push_str("  h = slime_mix64(slime_mix64(h, (uint64_t)*a), (uint64_t)(*a >> 64));\n")
+        } else if is_ordered(ty.as_str()) {
+            bodies.push_str("  if (mode == SL_DUP) *a = slime_order_clone(a);\n")
+            bodies.push_str("  else if (mode == SL_FREE) slime_order_drop((void *[]){ a });\n")
         } else if structured_equality(prog, ty.as_str()) {
+            if ty.starts_with("Vec<") {
+                bodies.push_str("  if (mode == SL_DUP) {\n    size_t n = a->len * sizeof(*a->ptr);\n")
+                bodies.push_str("    void *row = n ? slime_xmalloc(n) : NULL;\n")
+                bodies.push_str("    if (n) memcpy(row, a->ptr, n);\n    a->ptr = row; a->cap = a->len;\n  }\n")
+            }
             compare_members(prog, mut cg.walks, mut bodies, true, ty.as_str())
+            if ty.starts_with("Vec<") { bodies.push_str("  if (mode == SL_FREE) free(a->ptr);\n") }
         } else if is_int_ty(ty.as_str()) || ty == "bool" || ty == "char" || ty == "IoError" {
             bodies.push_str("  h = slime_mix64(h, (uint64_t)*a);\n")
         }
@@ -4412,12 +4421,16 @@ fn order_init(mut cg: Cg, ty: str, capacity: str) -> String {
     out
 }
 
-fn order_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, id: u32, ty: str) -> String {
+fn order_arg(prog: ResolvedProgram, ast: Ast, mut cg: Cg, id: u32, ty: str, owned: bool) -> String {
     let actual = infer_ty(prog, ast, cg, id, ty)
     let arg = emit_expr(prog, ast, mut cg, id, ty)
-    // Borrow the byte span during the lookup. The insertion path duplicates
-    // only keys which survive in a newly allocated row.
+    // Reads borrow the byte span. Insertion consumes an owned string.
     if ty == "String" && actual == "str" {
+        if owned {
+            let mut clone = String.from("slime_string_from(")
+            clone.push_str(arg.as_str()); clone.push_str(")")
+            return save_value(mut cg, ty, clone.as_str())
+        }
         let view = save_value(mut cg, "str", arg.as_str())
         let mut init = String.from("((slime_string){ (uint8_t *)")
         init.push_str(view.as_str()); init.push_str(".ptr, ")
@@ -4459,13 +4472,13 @@ fn emit_ordered_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, ty:
     let map = fields.len() == 2usize
     let start = ast.exprs[eu].list_start.to_usize()
     let key_id = if indexing { ast.exprs[eu].b } else { ast.call_args[start].value }
-    let key = order_arg(prog, ast, mut cg, key_id, fields[0usize].as_str())
+    let key = order_arg(prog, ast, mut cg, key_id, fields[0usize].as_str(), name == "insert")
     let inserting = name == "insert"
     let mut call = String.from(if inserting { "slime_order_put(" } else { "slime_order_get(" })
     call.push_str(ptr.as_str()); call.push_str(", &"); call.push_str(key.as_str()); call.push_str(", ")
     if inserting {
         if map {
-            let value = order_arg(prog, ast, mut cg, ast.call_args[start + 1usize].value, fields[1usize].as_str())
+            let value = order_arg(prog, ast, mut cg, ast.call_args[start + 1usize].value, fields[1usize].as_str(), true)
             call.push_str("&"); call.push_str(value.as_str())
         } else { call.push_str("NULL") }
         call.push_str(")")
@@ -4781,6 +4794,11 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         o.push_str("))")
         return o
     }
+    if m == "to_string" && bt == "str" {
+        let mut text = String.from("slime_string_from(")
+        text.push_str(base.as_str()); text.push_str(")")
+        return text
+    }
     if m == "to_string" && is_float_ty(bt.as_str()) {
         let mut o = String.from("slime_float_string(")
         o.push_str(base.as_str())
@@ -4886,7 +4904,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         if m == "clear" {
             let mut o = vn; o.push_str("_clear(&("); o.push_str(base.as_str()); o.push_str("))"); return o
         }
-        if m == "as_slice" {
+        if m == "as_slice" || m == "as_mut_slice" {
             let mut o = vn; o.push_str("_as_slice("); o.push_str(base.as_str()); o.push_str(")"); return o
         }
     }

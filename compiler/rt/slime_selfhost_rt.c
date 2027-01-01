@@ -1579,18 +1579,14 @@ static bool slime_order_put(slime_order *m, void *key, void *value) {
         slime_order_reserve(m, 1);
         row = ++m->len;
         slime_order_append(m->slots, m->cap, row, hash);
-        void *dest = slime_order_key(m, row);
-        memcpy(dest, key, m->key_size);
-        m->key_action(dest, SL_DUP, 0);
+        memcpy(slime_order_key(m, row), key, m->key_size);
+    } else {
+        // Each insert consumes both arguments. An existing row keeps its
+        // key and order position, replacing only its value.
+        m->key_action(key, SL_FREE, 0);
+        if (m->value_action) m->value_action(slime_order_value(m, row), SL_FREE, 0);
     }
-    if (value) {
-        void *dest = slime_order_value(m, row);
-        if (m->value_action) {
-            m->value_action(value, SL_DUP, 0);
-            if (!inserted) m->value_action(dest, SL_FREE, 0);
-        }
-        memcpy(dest, value, m->value_size);
-    }
+    if (value) memcpy(slime_order_value(m, row), value, m->value_size);
     return inserted;
 }
 static slime_order slime_order_clone(slime_order *src) {
