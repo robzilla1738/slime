@@ -43,8 +43,18 @@ impl Checker<'_> {
                 .and_then(|id| self.hir.fns.get(&id))
                 .is_some_and(|f| f.params.iter().any(|p| p.local == root && p.mode != ParamMode::Take))
         });
-        if !borrowed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
-            self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+        if let Ty::Named(id, _) = &sc_resolved {
+            if !borrowed && self.hir.enums.contains_key(id) {
+                // Discriminant-only matches never bind a payload. The original
+                // storage is still owned on both success and mismatch.
+                let mut bindings = HashSet::new();
+                for arm in arms {
+                    collect_pat_locals(&arm.pattern, &mut bindings);
+                }
+                if !bindings.is_empty() || self.hir.def(*id).is_some_and(|d| d.attrs.is_linear) {
+                    self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+                }
+            }
         }
         let mut out_ty = expected
             .cloned()
