@@ -3,6 +3,42 @@ use super::{BloodCtx, Expr, Pattern, Stmt};
 use crate::blood::ast::MatchArm;
 
 impl BloodCtx<'_> {
+    pub(super) fn visitor_closure(
+        &mut self,
+        body: &[Stmt],
+        inputs: &[String],
+        reads: &str,
+    ) -> String {
+        let error = body
+            .iter()
+            .find_map(|stmt| {
+                let Stmt::Expr(Expr::TryQ(call, _)) = stmt else {
+                    return None;
+                };
+                let Expr::Call { callee, .. } = call.as_ref() else {
+                    return None;
+                };
+                let key = super::safe_ident(&super::intrinsics::path(callee)?);
+                self.failures.get(&key).cloned().or_else(|| {
+                    let ty = self.lookup_type(&key)?;
+                    let (_, error) = ty.rsplit_once(") -> Result<(), ")?;
+                    Some(error.strip_suffix('>')?.into())
+                })
+            })
+            .unwrap_or_else(|| "()".into());
+        let outer_test = std::mem::replace(&mut self.in_test_body, false);
+        let outer_fails = std::mem::replace(&mut self.in_fails_fn, true);
+        let outer_ret = self.cur_ret_ty.replace("()".into());
+        let block = self.render_inline_block(body);
+        self.cur_ret_ty = outer_ret;
+        self.in_test_body = outer_test;
+        self.in_fails_fn = outer_fails;
+        format!(
+            "|{}| -> Result<(), {error}> {{ {reads}{block}\nOk(()) }}",
+            inputs.join(", ")
+        )
+    }
+
     // Vec.set is fallible, whereas Bytes.set is an infallible store.
     // Both receivers lower to a Vec so preserve the propagation context.
     pub(super) fn fallible_expr(&mut self, inner: &Expr) -> String {

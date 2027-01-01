@@ -621,7 +621,7 @@ impl<'a> Parser<'a> {
             name.push('.');
             name.push_str(&self.expect_ident()?);
         }
-        let generics = self.parse_generics()?;
+        let mut generics = self.parse_generics()?;
         self.expect_sym("(")?;
         let mut params = Vec::new();
         while !self.is_eof() && !self.check_sym(")") {
@@ -647,7 +647,15 @@ impl<'a> Parser<'a> {
                         TypeExpr::Unit=>Vec::new(),
                         arg=>vec![arg],
                     };
-                    let ret=self.parse_type()?;
+                    let mut ret=self.parse_type()?;
+                    if self.check_kw("fails") {
+                        let implicit=matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(_)));
+                        let failures=self.parse_cap_clause("fails")?;
+                        let [effect]=failures.as_slice() else {return Err((line,"callback requires a single error channel".into()));};
+                        if implicit && !generics.contains(effect) {generics.push(effect.clone());}
+                        ret=TypeExpr::Path {segments:vec!["Result".into()],args:vec![ret,
+                            TypeExpr::Path{segments:effect.split('.').map(str::to_owned).collect(),args:vec![]} ]};
+                    }
                     let sources=self.parse_cap_clause("from")?;
                     if !sources.is_empty() && sources.as_slice()!=[pname.as_str()] {
                         return Err((line,"callback with borrowed result requires explicit capture support".into()));

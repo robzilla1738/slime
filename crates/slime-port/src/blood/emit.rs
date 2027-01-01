@@ -41,6 +41,7 @@ struct BloodCtx<'a> {
     soa_structs: BTreeMap<String, Vec<(String, String)>>,
     /// Functions returning `Result` because they had a Blood `fails { ... }` clause.
     fails_fns: BTreeSet<String>,
+    failures: BTreeMap<String,String>,
     multi_errors: BTreeMap<String, Vec<String>>,
     packed_sizes: BTreeMap<String, u64>,
     /// True when the active function carries `@overflow(wrap)`.
@@ -128,6 +129,7 @@ pub(super) fn emit_linked(
         em: PortEmitter::new(comments, capacity_hint),
         soa_structs: BTreeMap::new(),
         fails_fns: BTreeSet::new(),
+        failures: BTreeMap::new(),
         multi_errors: BTreeMap::new(),
         packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
@@ -481,6 +483,7 @@ impl BloodCtx<'_> {
                 }
                 if !f.fails.is_empty() {
                     self.fails_fns.insert(fname.clone());
+                    if let [error]=f.fails.as_slice() { self.failures.insert(fname.clone(),leaf_error_type(error)); }
                 }
                 if let Some(rt) = &f.ret_ty {
                     self.fn_ret_types
@@ -2904,9 +2907,15 @@ impl BloodCtx<'_> {
                     })
                     .collect();
                 self.local_types.push(scope);
-                let bs = self.render_inline_block(body);
+                let visitor=expected_ty.is_some_and(|t|t.starts_with("fn(")&&t.contains(") -> Result<(), "));
+                let rendered=if visitor {
+                    self.visitor_closure(body,&ps,&reads)
+                }else{
+                    let bs = self.render_inline_block(body);
+                    format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
+                };
                 self.local_types.pop();
-                format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
+                rendered
             }
             Expr::SpecialBlock { kind, body, line } => {
                 let code = match kind.as_str() {
