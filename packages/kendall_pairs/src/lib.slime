@@ -1,0 +1,35 @@
+//! Count pairwise rank agreement in two equal-length integer series. Return concordant, discordant and tied pair counts. A tie on either coordinate counts only once. Uses constant space and quadratic time.
+
+@copy
+pub enum KendallPairsError {
+    Overflow,
+    InvalidShape,
+}
+
+@no_alloc
+pub fn concordance(x: [i32], y: [i32]) -> Result<(u64,u64,u64), KendallPairsError> {
+    if x.len() != y.len() { return Err(.InvalidShape) }
+    if x.len().to_u64() > 4294967295u64 { return Err(.Overflow) }
+    let mut agree = 0u64
+    let mut differ = 0u64
+    let mut ties = 0u64
+    for i in 0usize..x.len() {
+        for j in 0usize..i {
+            if x[i] == x[j] || y[i] == y[j] { ties += 1u64 }
+            else if (x[i] < x[j]) == (y[i] < y[j]) { agree += 1u64 }
+            else { differ += 1u64 }
+        }
+    }
+    Ok((agree,differ,ties))
+}
+
+test "example" {
+    let (a,b,t) = concordance([1i32,2i32,3i32],[4i32,6i32,5i32])?
+    assert a == 2u64 && b == 1u64 && t == 0u64
+}
+
+test "boundaries" {
+    assert concordance([1i32],[1i32,2i32]).is_err()
+    let (a,b,t) = concordance([0i32;3],[1i32;3])?
+    assert t == 3u64 && a+b == 0u64
+}

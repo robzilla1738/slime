@@ -1,0 +1,39 @@
+//! Bin signed observations with strictly increasing integer edges. The first bin is below the first edge and the last includes all values at or above the last edge. Equality goes right. Return the bin count. Validate all edges and output capacity before writing.
+
+@copy
+pub enum HistogramBinsError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn counts(values: [i32], edges: [i32], mut dst: [u64]) -> Result<usize, HistogramBinsError> {
+    if dst.len() <= edges.len() { return Err(.Capacity) }
+    for i in 1usize..edges.len() {
+        if edges[i] <= edges[i-1usize] { return Err(.InvalidInput) }
+    }
+    for i in 0usize..edges.len()+1usize { dst[i] = 0u64 }
+    for i in 0usize..values.len() {
+        let mut start = 0usize
+        let mut end = edges.len()
+        while start < end {
+            let mid = start+(end-start)/2usize
+            if values[i] < edges[mid] { end = mid } else { start = mid+1usize }
+        }
+        dst[start] += 1u64
+    }
+    Ok(edges.len()+1usize)
+}
+
+test "example" {
+    let mut dst = [0u64;3]
+    assert counts([-2i32,0i32,1i32,9i32],[0i32,9i32],mut dst)? == 3usize
+    assert dst[1usize] == 2u64 && dst[2usize] == 1u64
+}
+
+test "boundaries" {
+    let mut out = [7u64;3]
+    assert counts([1i32],[0i32,0i32],mut out).is_err()
+    assert out[0usize] == 7u64
+    assert counts([1i32],[1i32;3],mut out).is_err()
+}

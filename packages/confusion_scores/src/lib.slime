@@ -1,0 +1,47 @@
+//! Compute per-class binary confusion matrices in one pass over validated labels. Supply matching actual and predicted class IDs in the half-open interval from zero to classes. Output true positives, false positives, false negatives and true negatives for each class in that order. Return element count. Reject zero classes, invalid labels or insufficient storage before writing.
+
+@copy
+pub enum ConfusionScoresError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn score(actual: [u32], predicted: [u32], classes: usize, mut dst: [u64]) -> Result<usize, ConfusionScoresError> {
+    if actual.len() != predicted.len() || classes == 0usize { return Err(.InvalidShape) }
+    if classes > dst.len()/4usize { return Err(.Capacity) }
+    for i in 0usize..actual.len() {
+        if actual[i].to_usize() >= classes || predicted[i].to_usize() >= classes {
+            return Err(.InvalidInput)
+        }
+    }
+    for i in 0usize..classes*4usize { dst[i] = 0u64 }
+    for i in 0usize..actual.len() {
+        let a = actual[i].to_usize()*4usize
+        let p = predicted[i].to_usize()*4usize
+        if a == p { dst[a] += 1u64 }
+        else {
+            dst[p+1usize] += 1u64
+            dst[a+2usize] += 1u64
+        }
+    }
+    for c in 0usize..classes {
+        let j = c*4usize
+        dst[j+3usize] = actual.len().to_u64()-dst[j]-dst[j+1usize]-dst[j+2usize]
+    }
+    Ok(classes*4usize)
+}
+
+test "example" {
+    let mut dst = [0u64;8]
+    assert score([0u32,1u32,0u32],[1u32,1u32,0u32],2usize,mut dst)? == 8usize
+    assert dst[0usize] == 1u64 && dst[2usize] == 1u64 && dst[5usize] == 1u64
+}
+
+test "boundaries" {
+    let mut out = [9u64;4]
+    assert score([0u32],[1u32],1usize,mut out).is_err()
+    assert score([0u32],[0u32],2usize,mut out).is_err()
+    assert out[0usize] == 9u64
+}

@@ -1,0 +1,47 @@
+//! Compute an exact trimmed mean as signed sum and retained count. Discard cut observations from each end after sorting. Require at least one retained value, at most 2^32 - 1 inputs, and one scratch slot per input. Shell sort preserves the source.
+
+@copy
+pub enum TrimmedMeanError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn trim(values: [i32], cut: usize, mut work: [i32]) -> Result<(i64,usize), TrimmedMeanError> {
+    let n = values.len()
+    if n == 0usize || cut > (n-1usize)/2usize { return Err(.InvalidInput) }
+    if n.to_u64() > 4294967295u64 { return Err(.Overflow) }
+    if work.len() < n { return Err(.Capacity) }
+    for i in 0usize..n { work[i] = values[i] }
+    let mut gap = n/2usize
+    while gap > 0usize {
+        for i in gap..n {
+            let x = work[i]
+            let mut j = i
+            while j >= gap && work[j-gap] > x {
+                work[j] = work[j-gap]
+                j -= gap
+            }
+            work[j] = x
+        }
+        gap /= 2usize
+    }
+    let mut sum = 0i64
+    for i in cut..n-cut { sum += work[i].to_i64() }
+    Ok((sum,n-2usize*cut))
+}
+
+test "example" {
+    let mut work = [0i32;4]
+    let (sum,n) = trim([12i32,-8i32,1i32,2i32],1usize,mut work)?
+    assert sum == 3i64 && n == 2usize
+}
+
+test "boundaries" {
+    let mut work = [0i32;3]
+    assert trim([3i32;2],1usize,mut work).is_err()
+    assert trim([3i32;4],1usize,mut work).is_err()
+    let (x,n) = trim([2147483647i32;3],0usize,mut work)?
+    assert n == 3usize && x == 6442450941i64
+}
