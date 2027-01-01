@@ -53,3 +53,70 @@ fn unsupported_combiners_and_mismatched_types_do_not_emit_a_reduction() {
         );
     }
 }
+
+#[test]
+fn implicit_identities_match_the_operator_in_executed_graphs() {
+    use slime_mir::graph::{BufferShape, DeviceCapabilities};
+    use slime_vm::compute_graph::{execute_compute_graph, GraphBufferData};
+    use slime_vm::Value;
+    use std::collections::BTreeMap;
+    let src = r#"
+fn reduce<A, B>(buf: A, op: B) -> A { buf }
+fn pipeline_reduce<A, B, C>(buf: A, op: B, init: C) -> A { buf }
+fn scan<A, B, C>(buf: A, op: B, exclusive: C) -> A { buf }
+fn prefix_scan<A, B, C, D>(buf: A, op: B, exclusive: C, init: D) -> A { buf }
+fn product(a: i32, b: i32) -> i32 { b * a }
+fn times(xs: i32) -> i32 { reduce(xs, product) }
+fn zero(xs: i32) -> i32 { pipeline_reduce(xs, product, 0) }
+fn positive(xs: i32) -> i32 { reduce(xs, "min") }
+fn negative(xs: i32) -> i32 { reduce(xs, "max") }
+fn bits(xs: i32) -> i32 { reduce(xs, "and") }
+fn prefix(xs: i32) -> i32 { scan(xs, "mul", true) }
+fn seeded(xs: i32) -> i32 { prefix_scan(xs, "mul", false, -1) }
+fn float_min(xs: f32) -> f32 { reduce(xs, "min") }
+fn invalid(xs: f32) -> f32 { reduce(xs, "xor") }
+fn invalid_seeded(xs: f32) -> f32 { pipeline_reduce(xs, "or", 1.0) }
+"#;
+    let (hir, check) = compile_source(src).expect("check");
+    let mir = lower_to_mir("identities", &hir, &check).expect("MIR");
+    let lower = |name| lower_explicit_pipeline(name, &hir, &mir, name).expect("graph");
+    for (name, values, expected) in [
+        ("times", [2, 3, 5], vec![30]),
+        ("zero", [2, 3, 5], vec![0]),
+        ("positive", [9, 4, 8], vec![4]),
+        ("negative", [-9, -4, -8], vec![-4]),
+        ("bits", [7, 3, 5], vec![1]),
+        ("prefix", [2, 3, 5], vec![1, 2, 6]),
+        ("seeded", [2, 3, 5], vec![-2, -6, -30]),
+    ] {
+        let graph = lower(name);
+        let input = *graph.external_inputs.first().expect("input");
+        let output = *graph.final_outputs.first().expect("output");
+        let data = GraphBufferData {
+            shape: BufferShape::Dense1D(3),
+            values: values.into_iter().map(Value::I32).collect(),
+        };
+        let result = execute_compute_graph(
+            &graph,
+            &mir,
+            BTreeMap::from([(input, data)]),
+            &[DeviceCapabilities::scalar()],
+        )
+        .expect("execute");
+        assert_eq!(
+            result.buffers[&output].values,
+            expected.into_iter().map(Value::I32).collect::<Vec<_>>(),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        lower("float_min").nodes[0].op,
+        GraphOp::Reduce {
+            identity: BufferValue::F32(f32::INFINITY),
+            ..
+        }
+    ));
+    for name in ["invalid", "invalid_seeded"] {
+        assert!(lower(name).nodes.is_empty());
+    }
+}
