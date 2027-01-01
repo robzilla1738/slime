@@ -184,11 +184,17 @@ impl BloodCtx<'_> {
             }
             if let (Expr::Field(owner, method, _), [at, value]) = (callee.as_ref(), args.as_slice())
             {
-                if method == "set" && self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") {
+                if method == "set" {
+                    let Some(ty) = self.infer_expr_type(owner) else {
+                        return self.render_expr(inner, None);
+                    };
+                    let Some(elem) = ty.strip_prefix("Vec<").and_then(|ty| ty.strip_suffix('>')) else {
+                        return self.render_expr(inner, None);
+                    };
                     self.declare("not_found", "@copy\npub struct NotFound {}");
                     self.declare(
                         "vec_set",
-                        "fn _blood_vec_set(mut v: Vec<u8>, at:u64, b:u8) -> Result<(),NotFound> {
+                        "fn _blood_vec_set<T>(mut v: Vec<T>, at:u64, take b:T) -> Result<(),NotFound> {
     if at >= v.len().to_u64() { return Err(NotFound {}) }
     v[at.to_usize()] = b
     Ok(())
@@ -198,7 +204,7 @@ impl BloodCtx<'_> {
                         "_blood_vec_set(mut {}, {}, {})",
                         self.render_expr(owner, None),
                         self.render_expr(&at.2, Some("u64")),
-                        self.render_expr(&value.2, Some("u8"))
+                        self.render_expr(&value.2, Some(elem))
                     );
                 }
             }
