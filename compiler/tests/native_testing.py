@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+import generic_calls
+
 
 class NativeTesting(unittest.TestCase):
     def compare(self, source, *flags, exit_code=0, modules=None):
@@ -66,6 +68,36 @@ class NativeTesting(unittest.TestCase):
 
     def test_empty_suite(self):
         self.assertEqual(self.compare("pub fn main() { assert false }"), [])
+
+    def test_method_dispatch(self):
+        generic_calls.GenericCalls.compare(self, """
+            trait Sample { fn value(self) -> i32 }
+            @copy struct Mark { n: i32 }
+            impl Sample for Mark { fn value(self) -> i32 { self.n + 1 } }
+            impl Mark { fn value(self) -> i32 { self.n + 2 } }
+            pub fn main() {
+                let m = Mark { n: 40 }
+                println(m.value())
+            }
+        """, "42\n")
+
+    def test_arrays_and_tags(self):
+        tests = self.compare("""
+            enum Level { Soft, Loud }
+            struct Reading { level: Level }
+            impl Reading {
+                fn choose(self, bytes: [u8]) -> u8 {
+                    if self.level == Level.Loud { return bytes[1usize] }
+                    bytes[0usize]
+                }
+            }
+            test "selection" {
+                let samples = [11u8, 23u8]
+                let r = Reading { level: Level.Loud }
+                assert r.choose(samples) == 23u8
+            }
+        """)
+        self.assertEqual(len(tests), 1)
 
     def test_std(self):
         tests = self.compare(Path("std/iter.slime"))
