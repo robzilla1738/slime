@@ -9,6 +9,7 @@ pub mod jpeg
 pub mod webp
 pub mod vp8
 pub mod h264
+pub mod av1
 pub mod avif
 pub mod svg
 pub mod opentype

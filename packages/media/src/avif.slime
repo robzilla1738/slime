@@ -3,7 +3,10 @@
 //! `iprp`/`ipco`/`ipma`, `ispe`, `pixi`, `colr`, `av1C`, `auxC`, and `mdat`,
 //! extracts the primary coded item, and parses/validates AV1 OBUs (LEB128 sizing,
 //! temporal delimiter, sequence header, frame header flags) with strict bounds.
-//! Full AV1 pixel synthesis returns explicit `UnsupportedCodec` (zero fake pixels).
+//! AV1 still image decoding and full- or limited-range color conversion.
+
+pub use super.av1.{Av1Obu, parse_av1_obus}
+use super.av1.{decode_av1_still}
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -27,14 +30,6 @@ pub struct AvifInfo {
     pub item_length: usize,
     pub obu_count: usize,
     pub has_sequence_header: bool,
-}
-
-@copy
-pub struct Av1Obu {
-    pub obu_type: u8,
-    pub has_extension: bool,
-    pub offset: usize,
-    pub size: usize,
 }
 
 @copy
@@ -81,69 +76,6 @@ fn read_uint_n_be(data: [u8], pos: usize, n: usize) -> Result<u64, MediaError> {
         i += 1usize
     }
     Ok(v)
-}
-
-fn read_leb128(data: [u8], pos: usize, end: usize) -> Result<(u64, usize), MediaError> {
-    let mut v = 0u64
-    let mut p = pos
-    let mut i = 0u32
-    while i < 8u32 {
-        if p >= end {
-            return Err(media_err(.Truncated, p, 705u32))
-        }
-        let b = data[p].to_u64()
-        p += 1usize
-        v = v | ((b & 0x7fu64) << (i * 7u32))
-        if (b & 0x80u64) == 0u64 {
-            return Ok((v, p))
-        }
-        i += 1u32
-    }
-    Err(media_err(.InvalidData, pos, 706u32))
-}
-
-/// Parses AV1 Open Bitstream Units inside a coded AVIF item payload.
-pub fn parse_av1_obus(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Obu>, MediaError> {
-    let mut out: Vec<Av1Obu> = Vec.new()
-    let mut pos = 0usize
-    let end = data.len()
-    while pos < end {
-        if out.len() >= limits.max_chunks {
-            return Err(media_err(.LimitExceeded, pos, 710u32))
-        }
-        let hdr = data[pos]
-        pos += 1usize
-        if (hdr & 0x80u8) != 0u8 {
-            return Err(media_err(.InvalidData, pos - 1usize, 711u32))
-        }
-        let obu_type = (hdr.to_u32() >> 3u32) & 0x0fu32
-        let has_ext = (hdr & 0x04u8) != 0u8
-        let has_size = (hdr & 0x02u8) != 0u8
-        if has_ext {
-            if pos >= end {
-                return Err(media_err(.Truncated, pos, 712u32))
-            }
-            pos += 1usize
-        }
-        let payload_len = if has_size {
-            let (sz, next_pos) = read_leb128(data, pos, end)?
-            pos = next_pos
-            if sz > (end - pos).to_u64() {
-                return Err(media_err(.Truncated, pos, 713u32))
-            }
-            sz.to_usize()
-        } else {
-            end - pos
-        }
-        out.push(Av1Obu {
-            obu_type: obu_type.to_u8(),
-            has_extension: has_ext,
-            offset: pos,
-            size: payload_len,
-        })
-        pos += payload_len
-    }
-    Ok(out)
 }
 
 fn is_avif_brand(data: [u8], pos: usize) -> bool {
@@ -423,9 +355,52 @@ pub fn probe_avif(data: [u8], limits: MediaLimits) -> Result<AvifInfo, MediaErro
     Ok(info)
 }
 
-/// Validates an AVIF container and its AV1 OBUs. Pixel synthesis is not yet implemented
-/// in pure Slime and explicitly returns `UnsupportedCodec` (never fabricated pixels).
+fn rounded(v: f64) -> u8 {
+    if v <= 0.0f64 { 0u8 } else if v >= 255.0f64 { 255u8 } else { (v + 0.5f64).to_i32().to_u8() }
+}
+
+/// Decode a single opaque, lossless AV1 primary item.
 pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    let _info = probe_avif(data, limits)?
-    Err(media_err(.UnsupportedCodec, 0usize, 750u32))
+    let info = probe_avif(data, limits)?
+    if info.has_alpha_item { return Err(media_err(.UnsupportedFeature, 0usize, 750u32)) }
+    let offset = info.item_offset
+    let frame = decode_av1_still(data[offset..(offset + info.item_length)], limits)?
+    if frame.width != info.width.to_usize() || frame.height != info.height.to_usize() {
+        return Err(media_err(.InvalidDimensions, offset, 751u32))
+    }
+    let n = validate_image_rgba_bytes(info.width, info.height, limits, offset)?
+    let mut pixels: Vec<u8> = Vec.with_capacity(n)
+    let stride = (frame.width + frame.sub - 1usize) / frame.sub
+    let plane = stride * ((frame.height + frame.sub - 1usize) / frame.sub)
+    let size = frame.width * frame.height
+    let mut kr = 0.299f64
+    let mut kb = 0.114f64
+    if frame.matrix == 1usize { kr = 0.2126f64; kb = 0.0722f64 }
+    else if frame.matrix == 9usize { kr = 0.2627f64; kb = 0.0593f64 }
+    else if !frame.mono && frame.matrix != 0usize && frame.matrix != 2usize && frame.matrix != 5usize && frame.matrix != 6usize {
+        return Err(media_err(.UnsupportedFeature, offset, 752u32))
+    }
+    for i in 0usize..size {
+        let luma = frame.pixels[i]
+        let y = if frame.full { luma.to_f64() } else { (luma.to_f64() - 16.0f64) * 255.0f64 / 219.0f64 }
+        if frame.mono {
+            let gray = rounded(y)
+            pixels.push(gray); pixels.push(gray); pixels.push(gray)
+        } else {
+            let index = size + (i / frame.width / frame.sub) * stride + i % frame.width / frame.sub
+            let u = frame.pixels[index]
+            let v = frame.pixels[index + plane]
+            if frame.matrix == 0usize {
+                pixels.push(v); pixels.push(luma); pixels.push(u)
+            } else {
+                let scale = if frame.full { 1.0f64 } else { 255.0f64 / 224.0f64 }
+                let red = y + 2.0f64 * (1.0f64 - kr) * (v.to_f64() - 128.0f64) * scale
+                let blue = y + 2.0f64 * (1.0f64 - kb) * (u.to_f64() - 128.0f64) * scale
+                let green = (y - kr * red - kb * blue) / (1.0f64 - kr - kb)
+                pixels.push(rounded(red)); pixels.push(rounded(green)); pixels.push(rounded(blue))
+            }
+        }
+        pixels.push(255u8)
+    }
+    Ok(ImageRgba { width: info.width, height: info.height, pixels: pixels })
 }
