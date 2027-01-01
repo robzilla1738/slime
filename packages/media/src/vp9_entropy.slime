@@ -13,7 +13,8 @@ const SKIP: usize = TX + 12usize
 pub const INTER_BASE: usize = SKIP + 3usize
 pub const MV_BASE: usize = INTER_BASE + 127usize
 const UV: usize = MV_BASE + 69usize
-const STATIC: usize = UV + 90usize
+pub const PAIR_BASE: usize = UV + 90usize
+const STATIC: usize = PAIR_BASE + 10usize
 
 pub struct Range {
     counts: Vec<u32>,
@@ -25,6 +26,8 @@ pub struct Range {
 
 pub struct Model {
     pub mode: usize,
+    pub reference_mode: usize,
+    pub pairs: [u8; 10],
     tx: [u8; 12],
     skip: [u8; 3],
     coef: [u8; 1584],
@@ -219,11 +222,14 @@ impl Model {
         merge(mut self.skip, c, SKIP, 20u64, 128u64)
         merge(mut self.inter, c, INTER_BASE, 20u64, 128u64)
         merge(mut self.motion, c, MV_BASE, 20u64, 128u64)
+        merge(mut self.pairs, c, PAIR_BASE, 20u64, 128u64)
         merge(mut self.uv, c, UV, 20u64, 128u64)
     }
 
     pub fn defaults() -> Model {
         Model {
+            reference_mode: 0usize,
+            pairs: [239u8, 183u8, 119u8, 96u8, 41u8, 50u8, 126u8, 123u8, 221u8, 226u8],
             mode: 0usize, skip: [192u8, 128u8, 64u8],
             tx: [100u8, 66u8, 20u8, 152u8, 15u8, 101u8, 3u8, 136u8, 37u8, 5u8, 52u8, 13u8],
             coef: COEF, inter: INTER, motion: MOTION, uv: INTER_UV,
@@ -231,7 +237,8 @@ impl Model {
     }
 
     pub fn snapshot(self) -> Model {
-        Model { mode: self.mode, tx: self.tx, skip: self.skip, coef: self.coef, inter: self.inter, motion: self.motion, uv: self.uv }
+        Model { mode: self.mode, reference_mode: self.reference_mode, pairs: self.pairs,
+                tx: self.tx, skip: self.skip, coef: self.coef, inter: self.inter, motion: self.motion, uv: self.uv }
     }
 }
 
@@ -258,13 +265,24 @@ pub fn probabilities(mut model: Model, data: [u8], lossless: bool, key: bool, sw
     if !key {
         // The frame header orders the motion mode, filter, inter/intra,
         // reference, intra mode and partition probability updates.
-        for i in 0usize..127usize {
+        for i in 0usize..33usize {
             if i >= 21usize && i < 29usize && !switchable { continue }
-            if i == 33usize && compounds && r.read(data, 128u8) {
-                return Err(media_err(.UnsupportedFeature, 0usize, 1850u32))
-            }
             model.inter[i] = r.update(data, model.inter[i])
         }
+        model.reference_mode = 0usize
+        if compounds && r.read(data, 128u8) {
+            model.reference_mode = if r.read(data, 128u8) { 2usize } else { 1usize }
+        }
+        if model.reference_mode == 2usize {
+            for i in 0usize..5usize { model.pairs[i] = r.update(data, model.pairs[i]) }
+        }
+        if model.reference_mode != 1usize {
+            for i in 33usize..43usize { model.inter[i] = r.update(data, model.inter[i]) }
+        }
+        if model.reference_mode != 0usize {
+            for i in 5usize..10usize { model.pairs[i] = r.update(data, model.pairs[i]) }
+        }
+        for i in 43usize..127usize { model.inter[i] = r.update(data, model.inter[i]) }
         let count = if hp { 69usize } else { 65usize }
         for i in 0usize..count {
             if r.read(data, 252u8) { model.motion[i] = (r.bits(data, 7usize) * 2usize + 1usize).to_u8() }

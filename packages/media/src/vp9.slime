@@ -1,4 +1,4 @@
-//! VP9 Profile 0 shown keyframes and single-reference video, returned in cropped planar 8-bit 4:2:0.
+//! VP9 Profile 0 keyframes and single or compound prediction, returned in cropped planar 8-bit 4:2:0.
 //! Bitstream and decoding process specification v0.7 sections 6 and 8.
 use super.ivf.{Ivf}
 use super.common.{
@@ -48,6 +48,7 @@ impl Bits {
 
 @copy
 struct Header {
+    shown: bool,
     key: bool,
     refresh: usize,
     reset: usize,
@@ -82,6 +83,7 @@ struct Stream {
     deltas: [i32; 6],
     contexts: Vec<Model>,
     previous_key: bool,
+    previous_shown: bool,
     previous: Field,
     pixels: Vec<u8>,
 }
@@ -90,7 +92,8 @@ fn stream(width: usize, height: usize) -> Stream {
     let mut contexts: Vec<Model> = Vec.new()
     for i in 0usize..4usize { contexts.push(Model.defaults()) }
     Stream { width: width, height: height, slots: [0usize; 8], deltas: DEFAULT_DELTA,
-             contexts: contexts, previous_key: true, previous: Field.new(0usize, 0usize), pixels: Vec.new() }
+             contexts: contexts, previous_key: true, previous_shown: false,
+             previous: Field.new(0usize, 0usize), pixels: Vec.new() }
 }
 
 fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, MediaError> {
@@ -99,9 +102,9 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     if r.read(data, 2usize) != 2usize { return Err(media_err(.InvalidMagic, 0usize, 1821u32)) }
     if r.read(data, 3usize) != 0usize { return Err(media_err(.UnsupportedFeature, 0usize, 1822u32)) }
     let key = !r.flag(data)
-    if !r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1852u32)) }
+    let shown = r.flag(data)
     let resilient = r.flag(data)
-    let mut params = Parameters { hp: false, previous: !key && !resilient, filter: 0usize, signs: [false; 4] }
+    let mut params = Parameters { hp: false, previous: !key && !resilient && state.previous_shown, filter: 0usize, signs: [false; 4] }
     let mut refs = [0usize; 3]
     let mut refresh = 255usize
     let mut reset = 3usize
@@ -114,6 +117,8 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
         let _full_range = r.flag(data)
     } else {
         if state.pixels.len() == 0usize { return Err(media_err(.InvalidHeader, 0usize, 1853u32)) }
+        // Hidden non-key pictures carry an extra intra_only flag.
+        if !shown && r.flag(data) { return Err(media_err(.UnsupportedFeature, 1usize, 1852u32)) }
         if !resilient { reset = r.read(data, 2usize) }
         refresh = r.read(data, 8usize)
         for i in 0usize..3usize {
@@ -171,7 +176,7 @@ fn header(data: [u8], limits: MediaLimits, state: Stream) -> Result<Header, Medi
     if r.invalid || count == 0usize || count >= data.len() - offset {
         return Err(media_err(.Truncated, offset, 1829u32))
     }
-    Ok(Header { key: key, refresh: refresh, reset: reset, context: context, save: save, parallel: parallel,
+    Ok(Header { shown: shown, key: key, refresh: refresh, reset: reset, context: context, save: save, parallel: parallel,
                 params: params, refs: refs, deltas: deltas, apply_delta: apply_delta, width: width, height: height, level: level, sharp: sharp, lossless: lossless,
                 dc: [DC[clip(q + ydc).to_usize()], DC[clip(q + udc).to_usize()]],
                 ac: [AC[q.to_usize()], AC[clip(q + uac).to_usize()]],
@@ -295,11 +300,9 @@ impl Plane {
         let scale = 1usize + p
         let width = (hdr.width + p) / scale
         let height = (hdr.height + p) / scale
-        let mut ref_offset = 0usize
-        if inter {
-            ref_offset = hdr.refs[block.motion.reference - 1usize]
-            if p > 0usize { ref_offset += hdr.width * hdr.height + (plane - 1usize) * width * height }
-        }
+        let plane_offset = if p == 0usize { 0usize } else { hdr.width * hdr.height + (plane - 1usize) * width * height }
+        let refs = [block.motion.reference, block.motion.second]
+        let passes = if block.motion.second > 0usize { 2usize } else { 1usize }
         let mut level = hdr.level
         if level != 0i32 && hdr.apply_delta {
             let shift = (level / 32i32).to_u32()
@@ -339,10 +342,13 @@ impl Plane {
                     if r.invalid { return Err(media_err(.Truncated, 0usize, 1830u32)) }
                 }
                 if inter {
-                    let mv = block.motion.vector(min(1usize, j) * 2usize + min(1usize, i), p > 0usize)
-                    predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
-                            prev[ref_offset..(ref_offset + width * height)], width, height, mv, p > 0usize,
-                            block.motion.filter, values)
+                    for k in 0usize..passes {
+                        let offset = hdr.refs[refs[k] - 1usize] + plane_offset
+                        let mv = block.motion.vector(k, min(1usize, j) * 2usize + min(1usize, i), p > 0usize)
+                        predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
+                                prev[offset..(offset + width * height)], width, height, mv, p > 0usize,
+                                block.motion.filter, values, k > 0usize, k + 1usize == passes)
+                    }
                 } else {
                     self.predict(x * 4usize, y * 4usize, step * 4usize, mode, x > block.tile_x / scale, (i + 1usize) * step < w, values)
                 }
@@ -549,6 +555,7 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
         else { state.contexts[hdr.context].adapt(r, pic.model, hdr.key, state.previous_key) }
     }
     state.previous_key = hdr.key
+    state.previous_shown = hdr.shown
     if hdr.level > 0i32 {
         pic.y.filter(hdr, false)
         pic.u.filter(hdr, true)
@@ -569,6 +576,7 @@ pub fn decode_vp9_keyframe(data: [u8], limits: MediaLimits) -> Result<Vp9Video, 
     if data.len() > limits.max_input_bytes || limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1840u32)) }
     let mut state = stream(0usize, 0usize)
     let hdr = header(data, limits, state)?
+    if !hdr.shown { return Err(media_err(.InvalidHeader, 0usize, 1856u32)) }
     append(data, hdr, mut state)?
     Ok(Vp9Video { width: hdr.width, height: hdr.height, frame_count: 1usize, pixels: state.pixels })
 }
@@ -580,6 +588,34 @@ pub struct Vp9Packet {
     pub start: usize,
     pub end: usize,
     pub invisible: bool,
+}
+
+// Annex B. Validate the index and every size before decoding. A packet
+// with no matching pair of markers is an ordinary coded frame.
+fn expand(data: [u8], packet: Vp9Packet, cap: usize, mut frames: Vec<Vp9Packet>) -> Result<(), MediaError> {
+    let marker = data[packet.end - 1usize].to_usize()
+    let width = (marker / 8usize) % 4usize + 1usize
+    let count = marker % 8usize + 1usize
+    let size = 2usize + width * count
+    if (marker & 224usize) != 192usize || packet.end - packet.start < size ||
+       data[packet.end - size].to_usize() != marker {
+        if frames.len() >= cap { return Err(media_err(.LimitExceeded, packet.start, 1844u32)) }
+        frames.push(packet)
+        return Ok(())
+    }
+    if count > cap - frames.len() { return Err(media_err(.LimitExceeded, packet.start, 1844u32)) }
+    let index = packet.end - size
+    let mut pos = packet.start
+    for i in 0usize..count {
+        let at = index + 1usize + width * i
+        let mut n = 0usize
+        for j in 0usize..width { n += data[at + j].to_usize() << (8usize * j).to_u32() }
+        if n == 0usize || n > index - pos { return Err(media_err(.InvalidData, at, 1857u32)) }
+        frames.push(Vp9Packet { start: pos, end: pos + n, invisible: packet.invisible })
+        pos += n
+    }
+    if pos != index { return Err(media_err(.InvalidData, index, 1857u32)) }
+    Ok(())
 }
 
 /// Decode a sequence of ordered packets sharing the same reference slots.
@@ -594,21 +630,22 @@ pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: 
     let h = height.to_usize()
     let stride = w * h + 2usize * ((w + 1usize) / 2usize) * ((h + 1usize) / 2usize)
     if packets.len() > limits.max_output_bytes / stride { return Err(media_err(.LimitExceeded, 0usize, 1844u32)) }
+    let cap = min(limits.max_output_bytes / stride, min(limits.max_frames, limits.max_chunks))
+    let mut frames: Vec<Vp9Packet> = Vec.with_capacity(packets.len())
     let mut pos = 0usize
-    let mut visible = 0usize
     for i in 0usize..packets.len() {
         let packet = packets[i]
         if packet.start < pos || packet.end <= packet.start || packet.end > data.len() {
             return Err(media_err(.InvalidData, packet.start, 1855u32))
         }
-        if !packet.invisible { visible += 1usize }
+        expand(data, packet, cap, mut frames)?
         pos = packet.end
     }
-    if visible == 0usize { return Err(media_err(.InvalidData, 0usize, 1856u32)) }
+    let mut visible = 0usize
     let mut state = stream(w, h)
-    state.pixels = Vec.with_capacity(stride * packets.len())
-    for i in 0usize..packets.len() {
-        let packet = packets[i]
+    state.pixels = Vec.with_capacity(stride * frames.len())
+    for i in 0usize..frames.len() {
+        let packet = frames[i]
         let frame = data[packet.start..packet.end]
         if frame.len() == 1usize && (frame[0usize] & 248u8) == 136u8 {
             if i == 0usize { return Err(media_err(.InvalidHeader, packet.start, 1853u32)) }
@@ -621,14 +658,17 @@ pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: 
             let hdr = header(frame, limits, state)?
             if hdr.width != w || hdr.height != h { return Err(media_err(.InvalidDimensions, packet.start, 1847u32)) }
             append(frame, hdr, mut state)?
+            if !hdr.shown { frames[i].invisible = true }
         }
+        if !frames[i].invisible { visible += 1usize }
     }
+    if visible == 0usize { return Err(media_err(.InvalidData, 0usize, 1856u32)) }
     // Reference offsets are dead after the last packet. Compact only when
     // necessary, moving each retained sample at most once, always forward.
-    if visible != packets.len() {
+    if visible != frames.len() {
         let mut dst = 0usize
-        for i in 0usize..packets.len() {
-            if packets[i].invisible { continue }
+        for i in 0usize..frames.len() {
+            if frames[i].invisible { continue }
             if dst != i * stride {
                 for k in 0usize..stride { state.pixels[dst + k] = state.pixels[i * stride + k] }
             }
@@ -639,7 +679,7 @@ pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: 
     Ok(Vp9Video { width: w, height: h, frame_count: visible, pixels: state.pixels })
 }
 
-/// Fixed-resolution VP90 IVF. Each packet must be a single displayed frame.
+/// Fixed-resolution VP90 IVF. Packets may contain indexed superframes.
 pub fn decode_vp9_ivf(data: [u8], limits: MediaLimits) -> Result<Vp9Video, MediaError> {
     let mut track = Ivf.open(data, [86u8, 80u8, 57u8, 48u8], limits)?
     let mut packets: Vec<Vp9Packet> = Vec.new()
