@@ -1,5 +1,6 @@
 """Cross-check the Q10 report against the selected source and order records."""
 
+import subprocess
 import unittest
 
 from test_q10_candidate import MOD, REPO, _base_inputs
@@ -25,7 +26,7 @@ class CandidateBindingTests(unittest.TestCase):
         self.reject("B01")
 
     def test_unrelated_existing_commit_is_not_proof(self):
-        self.ledger["accepted"]["B01"]["commit"] = MOD.subprocess.check_output(
+        self.ledger["accepted"]["B01"]["commit"] = subprocess.check_output(
             ["git", "rev-parse", MOD.DEFAULT_LEDGER_REF], cwd=REPO, text=True,
         ).strip()
         self.reject("B01")
@@ -41,4 +42,14 @@ class CandidateBindingTests(unittest.TestCase):
     def test_author_cannot_be_reviewer(self):
         order = self.ledger["accepted"]["B01"]
         order["reviewer"] = order["author"]
+        self.reject("B01")
+
+    def test_order_counts_cannot_qualify_a_gate(self):
+        self.evidence = self.evidence.replace("| OPEN |", "| QUALIFIED |", 1)
+        self.reject("OPEN")
+
+    def test_existing_ancestor_without_order_evidence(self):
+        self.ledger["accepted"]["B01"]["commit"] = subprocess.check_output(
+            ["git", "rev-parse", MOD.BASELINE_REF], cwd=REPO, text=True,
+        ).strip()
         self.reject("B01")

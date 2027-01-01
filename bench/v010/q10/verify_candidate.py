@@ -13,8 +13,8 @@ import sys
 from typing import Any
 
 CANDIDATE_BASE_SHA = "5e616e42c6c055b3935fbe04d47acdc96454a154"
-PRE_Q10_LEDGER_PREFIX = "d9d6ec594691"
-DEFAULT_LEDGER_REF = "origin/v0.1.0/ledger"
+LEDGER_SHA = "9ad5a5901fcc98af33c584079f48318067ae077a"
+DEFAULT_LEDGER_REF = LEDGER_SHA
 DEFAULT_EVIDENCE_REL = "docs/v0.1.0/evidence/orders/Q10/README.md"
 DEFAULT_PLAN_REL = "docs/v0.1.0/plan.json"
 DEFAULT_WORKFLOW_REL = ".github/workflows/release.yml"
@@ -89,13 +89,26 @@ def _load_ledger(repo: pathlib.Path, ledger_ref: str) -> dict[str, Any]:
     return data
 
 
-def _commit_exists(repo: pathlib.Path, sha: str) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+def _git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def check_source(repo: pathlib.Path, candidate: str) -> list[str]:
+    # The dossier and verification code can be added after the source is frozen.
+    # Every other tracked file must still match the reviewed source.
+    allowed = (
+        "bench/v010/q10/", "docs/v0.1.0/evidence/orders/Q10/",
+        "docs/v0.1.0/HANDOFF.md", "docs/v0.1.0/FEATURES.md",
+        "docs/v0.1.0/QUALIFICATION-BACKLOG.md", "docs/v0.1.0/feature-evidence.json",
     )
-    return proc.returncode == 0
+    if _git(repo, "merge-base", candidate, "HEAD") != candidate:
+        return ["candidate base is not an ancestor of HEAD"]
+    paths = _git(repo, "diff", "--name-only", "--no-renames", candidate, "HEAD").splitlines()
+    errors = [f"source changed after freeze: {path}" for path in paths
+              if not any(path == a or (a.endswith("/") and path.startswith(a)) for a in allowed)]
+    if _git(repo, "status", "--porcelain", "--untracked-files=normal"):
+        errors.append("review checkout contains uncommitted changes")
+    return errors
 
 
 def _path_safe_and_exists(repo: pathlib.Path, rel: str) -> bool:
@@ -179,6 +192,8 @@ def check_ledger(
     verified_commits = 0
     verified_evidence = 0
 
+    evidence_objects: dict[str, str] = {}
+    ancestors = set(_git(repo, "rev-list", CANDIDATE_BASE_SHA).splitlines()) if verify_git else set()
     for bucket_name, bucket in (("accepted", acc), ("provisional", prov)):
         for oid in sorted(bucket):
             rec = bucket[oid]
@@ -188,15 +203,22 @@ def check_ledger(
             sha = rec.get("commit", "")
             if not isinstance(sha, str) or not HEX40_RE.match(sha):
                 errors.append(f"ledger {bucket_name}[{oid}] has invalid commit SHA: {sha!r}")
-            elif verify_git and not _commit_exists(repo, sha):
-                errors.append(f"ledger {bucket_name}[{oid}] commit not found in git: {sha}")
+            elif verify_git and sha not in ancestors:
+                errors.append(f"ledger {bucket_name}[{oid}] commit outside candidate history: {sha}")
             else:
                 verified_commits += 1
 
+            author, reviewer = rec.get("author"), rec.get("reviewer")
+            if not all(isinstance(v, str) and v.strip() for v in (author, reviewer)) or (
+                author.casefold().strip() == reviewer.casefold().strip()
+            ):
+                errors.append(f"{oid} requires an independent reviewer")
             ev = rec.get("evidence", "")
-            if not isinstance(ev, str) or not _path_safe_and_exists(repo, ev):
+            if ev != f"docs/v0.1.0/evidence/orders/{oid}/README.md" or not _path_safe_and_exists(repo, ev):
                 errors.append(f"ledger {bucket_name}[{oid}] invalid or missing evidence path: {ev!r}")
-            else:
+            elif verify_git and isinstance(sha, str) and sha in ancestors:
+                evidence_objects[oid] = f"{sha}:{ev}"
+            elif not verify_git:
                 verified_evidence += 1
 
             if rec.get("missed") is True:
@@ -204,10 +226,29 @@ def check_ledger(
             if isinstance(rec.get("open"), str) and rec["open"].strip():
                 open_orders.append(oid)
 
-    external_orders = sorted(o["id"] for o in plan_orders.values() if o.get("external"))
-    has_blockers = bool(prov or missed_orders or open_orders or external_orders or held)
+    if evidence_objects:
+        results = subprocess.check_output(
+            ["git", "-C", str(repo), "cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+            text=True, input="".join(f"{obj}\n" for obj in evidence_objects.values()),
+        )
+        for oid, result in zip(evidence_objects, results.splitlines(), strict=True):
+            if not re.fullmatch(r"blob [1-9][0-9]*", result):
+                errors.append(f"{oid} missing evidence in its recorded commit")
+            else:
+                verified_evidence += 1
 
+    external_orders = sorted(o["id"] for o in plan_orders.values() if o.get("external"))
+    has_blockers = bool(prov or missed_orders or open_orders or external_orders or held or active or review)
+
+    gate_counts = {}
+    for gate in plan["gates"]:
+        gid = gate["id"]
+        ids = {oid for oid in non_q10_ids if gid in plan_orders[oid]["review_gates"]}
+        gate_counts[gid] = (
+            f"{len(ids)} ({len(ids & acc.keys())}/{len(ids & prov.keys())}/{len(ids.intersection(missed_orders))})"
+        )
     summary = {
+        "gate_counts": gate_counts,
         "total_plan_orders": len(plan_orders),
         "prior_orders_covered": len(non_q10_ids) - len(missing_prior),
         "accepted_count": len(acc),
@@ -249,6 +290,14 @@ def check_evidence_dossier(
     if extra:
         errors.append(f"Q10 dossier contains unknown scorecard rows: {extra}")
 
+    for gate in plan["gates"]:
+        gid = gate["id"]
+        counts = summary.get("gate_counts", {}).get(gid)
+        if f"| `{gid}` | {gate['metric']} | {counts} |" not in text:
+            errors.append(f"{gid} metric or counts do not match the plan and ledger")
+
+    if len(DECISION_LINE_RE.findall(text)) != 1:
+        errors.append("expected exactly one internal decision")
     m = DECISION_LINE_RE.search(text)
     if not m:
         errors.append("Q10 dossier missing `- **Internal decision:** ...` line")
@@ -265,10 +314,10 @@ def check_evidence_dossier(
             if RELEASE_CLAIM_RE.search(head):
                 errors.append(f"Q10 dossier decision header falsely signals release: {head!r}")
 
-    if CANDIDATE_BASE_SHA not in text:
+    if f"- **Candidate base revision:** `{CANDIDATE_BASE_SHA}`" not in text:
         errors.append(f"Q10 dossier missing candidate base SHA {CANDIDATE_BASE_SHA}")
-    if PRE_Q10_LEDGER_PREFIX not in text:
-        errors.append(f"Q10 dossier missing pre-Q10 ledger snapshot {PRE_Q10_LEDGER_PREFIX}")
+    if f"- **Ledger snapshot:** `{LEDGER_SHA}`" not in text:
+        errors.append(f"Q10 dossier missing ledger snapshot {LEDGER_SHA}")
     return errors
 
 
@@ -334,6 +383,10 @@ def verify_candidate(
     if evidence_text is None:
         evidence_text = (repo / DEFAULT_EVIDENCE_REL).read_text(encoding="utf-8")
 
+    if verify_git:
+        errors.extend(check_source(repo, CANDIDATE_BASE_SHA))
+        if _git(repo, "rev-parse", ledger_ref) != LEDGER_SHA:
+            errors.append("ledger revision differs from the reviewed snapshot")
     errors.extend(check_plan(plan))
     ledger_errors, summary = check_ledger(repo, plan, ledger, verify_git=verify_git)
     errors.extend(ledger_errors)
@@ -348,15 +401,24 @@ def verify_candidate(
     if verify_swarm:
         errors.extend(run_swarm_verify(repo, BASELINE_REF))
 
-    internal_decision = "hold" if summary.get("requires_hold", True) else "ready-for-owner"
+    # Each row is still open until the registered qualification has run on this source.
+    unresolved = [g["id"] for g in plan["gates"] if re.search(
+        rf"(?m)^\| `{g['id']}` \|[^\n]+\| OPEN \|$", evidence_text
+    )]
+    if len(unresolved) != len(plan["gates"]):
+        errors.append("expected all 45 gates OPEN in the pre-qualification dossier")
+    requires_hold = bool(errors or unresolved or summary.get("requires_hold", True))
+    internal_decision = "hold" if requires_hold else "ready-for-owner"
     report = {
         "schema": "slime.q10.candidate_audit.v1",
         "candidate_base_sha": CANDIDATE_BASE_SHA,
+        "review_commit": _git(repo, "rev-parse", "HEAD") if verify_git else None,
         "ledger_ref": ledger_ref,
         "internal_decision": internal_decision,
         "publication_authorized": False,
         "ok": len(errors) == 0,
         "summary": summary,
+        "unqualified_gates": unresolved,
         "errors": errors,
     }
     return report, (0 if report["ok"] else 1)
