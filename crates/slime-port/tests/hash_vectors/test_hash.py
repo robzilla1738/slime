@@ -41,7 +41,7 @@ def limbs(digest, size):
 
 def program(cases):
     body = ["""
-fn main() -> i32 {
+pub fn main() -> i32 {
     let mut data=[0u8;8241]
     for i in 0usize..8241usize {data[i]=(i%251usize).to_u8()}
     let before=heap_allocs()
