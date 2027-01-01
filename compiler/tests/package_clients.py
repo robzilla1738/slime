@@ -76,7 +76,7 @@ class IntegerClients(unittest.TestCase):
                     self.assertIn("overflow", result.stderr.lower())
 
     def test_selected_packages(self):
-        for name in ("midi_vlq", "pbm_row", "hampel", "ip_cidr"):
+        for name in ("midi_vlq", "pbm_row", "hampel", "ip_cidr", "lens_core"):
             with self.subTest(name=name):
                 result = native_testing.NativeTesting.compare(self, Path("packages") / name / "src/lib.slime")
                 self.assertTrue(result)

@@ -1587,8 +1587,17 @@ fn uses_local(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
     }
 }
 
+pub fn shift_method(method: str) -> bool {
+    method == "wrapping_shl" || method == "wrapping_shr" || method == "rotate_left" || method == "rotate_right"
+}
+
+pub fn scalar_method(ty: str, method: str) -> bool {
+    (ty == "u128" || bits(ty) > 0u32 || ty == "f32" || ty == "f64") &&
+       (method == "min" || method == "max" || method == "clamp" || method == "abs")
+}
+
 pub fn arithmetic_method(ty: str, method: str) -> bool {
-    (ty == "u128" || bits(ty) > 0u32) && arithmetic_op(method) > 0u32
+    (ty == "u128" || bits(ty) > 0u32) && (arithmetic_op(method) > 0u32 || shift_method(method))
 }
 
 pub fn float_method(ty: str, method: str) -> bool {
@@ -2719,7 +2728,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 base_ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
                 set_expr_ty(mut ctx, ea, base_ty.as_str())
             }
-            if base_ty == "int" && arithmetic_method("i32", etext.as_str()) {
+            if base_ty == "int" && (arithmetic_method("i32", etext.as_str()) || scalar_method("i32", etext.as_str())) {
                 let inner = if expected.starts_with("Option<") { generic_inner(expected) } else { expected }
                 base_ty = if is_int_ty(inner) { String.from(inner) } else { String.from("i32") }
                 set_expr_ty(mut ctx, ea, base_ty.as_str())
@@ -2733,7 +2742,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }
             let arithmetic = arithmetic_method(base_ty.as_str(), etext.as_str())
-            let hint = if pushing { generic_inner(base_ty.as_str()) } else if arithmetic || float_method(base_ty.as_str(), etext.as_str()) { base_ty.as_str() } else { fallback.as_str() }
+            let numeric = scalar_method(base_ty.as_str(), etext.as_str()) || float_method(base_ty.as_str(), etext.as_str())
+            let hint = if pushing { generic_inner(base_ty.as_str()) }
+                else if arithmetic && shift_method(etext.as_str()) { "u32" }
+                else if arithmetic || numeric { base_ty.as_str() } else { fallback.as_str() }
             let keyed = base_ty.starts_with("Map<") || base_ty.starts_with("Set<")
             let mut storage: Vec<String> = Vec.new()
             let method_site = receiver_symbol(prog, ctx.caller_mod, base_ty.as_str(), etext.as_str())
@@ -2764,6 +2776,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let param = if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() }
                     else if contextual.starts_with("fn<") { contextual.as_str() } else { hint }
                 let actual = check_expr(prog, ast, mut ctx, arg, param)
+                if (numeric || arithmetic) && !tys_compatible(prog, hint, actual.as_str()) {
+                    ctx.diags.push(diag_new("E0301", "wrong operand type for numeric method", ast.call_args[ai].start, ast.call_args[ai].end))
+                }
                 if i < storage.len() {
                     if ((etext == "pair_mut" && i == 2usize) || (etext == "with_mut" && i == 1usize)) && actual.starts_with("fn<") {
                         let signature = split_top_comma(generic_inner(actual.as_str()))
@@ -2833,12 +2848,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             if (m == "to_bits" || m == "to_u128") && ell != 0u32 {
                 ctx.diags.push(diag_new("E0309", "conversion takes no arguments", est, een))
             }
-            if arithmetic || float_method(base_ty.as_str(), m) {
+            if arithmetic || numeric {
                 let arity = if arithmetic { 1u32 } else { math_arity(m) - 1u32 }
                 if ell != arity {
                     ctx.diags.push(diag_new("E0309", "wrong number of arguments for numeric method", est, een))
-                } else if arity == 1u32 && !tys_compatible(prog, base_ty.as_str(), first.as_str()) {
-                    ctx.diags.push(diag_new("E0301", "numeric operands must have the same type", est, een))
                 }
                 if m.starts_with("checked_") {
                     ty = String.from("Option<"); ty.push_str(base_ty.as_str()); ty.push_str(">")
