@@ -2043,3 +2043,38 @@ test "trim and iterate until terminator" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_try_scope_keeps_prior_mutations_and_short_circuits_remaining_calls() {
+    let source = r#"namespace traces
+@derive(Copy)
+pub struct Problem { pub at: u64 }
+pub fn visit(mut pos:u64, limit:u64) fails { Problem } {
+    if pos == limit { fail Problem { at: pos } }
+    pos += 1
+}
+test "first error leaves exactly the successful prefix" {
+    let count = 0u64
+    let stopped: bool = try {
+        visit(mut count, 1)?
+        visit(mut count, 1)?
+        visit(mut count, 7)?
+        false
+    } catch {
+        Problem { at } => at == 1,
+    }
+    assert stopped
+    assert count == 1
+    let missing: Option<u64> = .None
+    assert (missing ?? 9u64) == 9u64
+}
+"#;
+    let dir = source_tree("traces", &[
+        ("package.blood", "Package { name: \"traces\", caps: [] }\n"),
+        ("traces.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
