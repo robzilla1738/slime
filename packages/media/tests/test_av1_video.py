@@ -71,7 +71,20 @@ def split_groups(path):
         assert n > 0
         groups.append(obu(4, bytes([128 + i*40]) + frame[pos:pos+n]))
         pos += n
-    return prefix, groups
+    # 320x256 is a 5x4 grid of 64-pixel superblocks. Spell the same
+    # (3,2) x (2,2) partition as explicit widths/heights. The four ns()
+    # symbols for 2/5, 1/2, 1/4 and 1/2 are 10, 1, 01 and 1 respectively.
+    assert re.search(r"use_128x128_superblock .* = 0", trace)
+    uniform = int(re.search(r"(\d+)\s+uniform_tile_spacing_flag ", trace)[1])
+    context = int(re.search(r"(\d+)\s+context_update_tile_id ", trace)[1])
+    bits = "".join(f"{n:08b}" for n in frame[:end//8+1])
+    explicit = bits[start:uniform] + "0101011" + bits[context:end] + "1"
+    explicit += "0" * (-len(explicit) % 8)
+    alternate = stream[:offset] + obu(3, int(explicit, 2).to_bytes(len(explicit)//8, "big"))
+    corrupt = bytearray(stream)
+    pos = offset + (end+7)//8 + 1
+    corrupt[pos:pos+count] = b"\xff" * count
+    return prefix, groups, alternate, corrupt
 
 
 def test(cli, folder):
@@ -90,10 +103,16 @@ def test(cli, folder):
         encode(clip, size, 3, cols, rows)
         compare(cli, clip, "av1-video")
         assert run(cli, clip, "av1-still").returncode == 1
-    prefix, groups = split_groups(folder / "key-320x256.obu")
+    prefix, groups, alternate, corrupt = split_groups(folder / "key-320x256.obu")
     split = folder / "split.obu"
     split.write_bytes(prefix + b"".join(groups))
     compare(cli, split, "av1-still")
+    reference = (folder / "out.raw").read_bytes()
+    split.write_bytes(alternate + b"".join(groups))
+    compare(cli, split, "av1-still")
+    assert (folder / "out.raw").read_bytes() == reference
+    split.write_bytes(corrupt)
+    assert run(cli, split, "av1-still").returncode == 1
     for invalid in [groups[:3], groups[1:], groups[::-1], groups + [groups[3]],
                     [groups[0], groups[0]] + groups[2:], groups[:3] + [groups[3][:-1]]]:
         split.write_bytes(prefix + b"".join(invalid))

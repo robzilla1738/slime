@@ -1,4 +1,4 @@
-//! AV1 reduced still-picture profiles with 8-bit intra reconstruction.
+//! AV1 keyframe streams and reduced still pictures with 8-bit intra reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
 use super.av1_motion.{Field, Motion}
@@ -411,6 +411,15 @@ impl Bits {
 
 @copy
 struct Sequence {
+    still: bool,
+    reduced: bool,
+    width_bits: usize,
+    height_bits: usize,
+    id_bits: usize,
+    hint_bits: usize,
+    screen: usize,
+    choose_integer: bool,
+    grain: bool,
     width: usize,
     height: usize,
     sb: usize,
@@ -426,19 +435,65 @@ struct Sequence {
     restoration: bool,
 }
 
+// An operating point's timing and initial display delay do not alter
+// intra prediction. Reject decoder models until timed frame removal is supported.
+fn operating_points(mut r: Bits, data: [u8]) -> Result<(), MediaError> {
+    if r.flag(data) {
+        if r.read(data, 32usize) == 0usize || r.read(data, 32usize) == 0usize {
+            return Err(media_err(.InvalidHeader, r.pos / 8usize, 1740u32))
+        }
+        if r.flag(data) {
+            let mut n = 0usize
+            while n < 32usize && !r.flag(data) { n += 1usize }
+            if n == 32usize { return Err(media_err(.InvalidHeader, r.pos / 8usize, 1741u32)) }
+            let _interval = r.read(data, n)
+        }
+        if r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1742u32)) }
+    }
+    let delay = r.flag(data)
+    let count = r.read(data, 5usize) + 1usize
+    for i in 0usize..count {
+        let _idc = r.read(data, 12usize)
+        if r.read(data, 5usize) > 7usize { let _tier = r.flag(data) }
+        if delay && r.flag(data) { let _initial = r.read(data, 4usize) }
+    }
+    Ok(())
+}
+
 fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let mut r = Bits { pos: 0usize, truncated: false }
     let profile = r.read(data, 3usize)
-    if profile > 1usize || !r.flag(data) || !r.flag(data) { return Err(media_err(.UnsupportedCodec, 0usize, 1703u32)) }
-    let _level = r.read(data, 5usize)
+    let still = r.flag(data)
+    let reduced = r.flag(data)
+    if profile > 1usize || (reduced && !still) { return Err(media_err(.UnsupportedCodec, 0usize, 1703u32)) }
+    if reduced { let _level = r.read(data, 5usize) } else { operating_points(mut r, data)? }
     let wb = r.read(data, 4usize) + 1usize
     let hb = r.read(data, 4usize) + 1usize
     let width = r.read(data, wb) + 1usize
     let height = r.read(data, hb) + 1usize
     let _ = validate_image_rgba_bytes(width.to_u32(), height.to_u32(), limits, 0usize)?
+    let mut id_bits = 0usize
+    if !reduced && r.flag(data) {
+        id_bits = r.read(data, 4usize) + r.read(data, 3usize) + 3usize
+        if id_bits > 16usize { return Err(media_err(.InvalidHeader, r.pos / 8usize, 1743u32)) }
+    }
     let sb = if r.flag(data) { 32usize } else { 16usize }
     let filter = r.flag(data)
     let edge = r.flag(data)
+    let mut hint_bits = 0usize
+    let mut screen = 2usize
+    let mut choose_integer = true
+    if !reduced {
+        let _inter_tools = r.read(data, 4usize)
+        let order_hint = r.flag(data)
+        if order_hint { let _joint_and_mvs = r.read(data, 2usize) }
+        if !r.flag(data) { screen = r.read(data, 1usize) }
+        if screen > 0usize && !r.flag(data) {
+            choose_integer = false
+            let _force_integer = r.flag(data)
+        }
+        if order_hint { hint_bits = r.read(data, 3usize) + 1usize }
+    }
     let superres = r.flag(data)
     let cdef = r.flag(data)
     let restoration = r.flag(data)
@@ -456,12 +511,90 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let sub = if !mono && profile == 0usize { 2usize } else { 1usize }
     if sub == 2usize { let _position = r.read(data, 2usize) }
     let separate = !mono && r.flag(data)
-    if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1705u32)) }
+    let grain = r.flag(data)
     r.align(data, true)?
     if r.pos / 8usize != data.len() { return Err(media_err(.InvalidHeader, 0usize, 1706u32)) }
-    Ok(Sequence { width: width, height: height, sb: sb, mono: mono, sub: sub,
+    Ok(Sequence { still: still, reduced: reduced, width_bits: wb, height_bits: hb, id_bits: id_bits,
+                  hint_bits: hint_bits, screen: screen, choose_integer: choose_integer, grain: grain, width: width, height: height, sb: sb, mono: mono, sub: sub,
                   full: full, matrix: matrix, filter: filter, edge: edge, separate: separate, superres: superres,
                   cdef: cdef, restoration: restoration })
+}
+
+// Tile boundaries use superblock units. Each axis holds the initial zero
+// and all exclusive ends. The last superblock may be only partly visible.
+struct Grid {
+    x: Vec<usize>,
+    y: Vec<usize>,
+    bits: usize,
+    size_bytes: usize,
+}
+
+fn ceil_log(block: usize, target: usize) -> usize {
+    let mut n = 0usize
+    while (block << n.to_u32()) < target { n += 1usize }
+    n
+}
+
+fn uneven(mut r: Bits, data: [u8], n: usize) -> usize {
+    if n <= 1usize { return 0usize }
+    let bits = ceil_log(1usize, n)
+    let cutoff = (1usize << bits.to_u32()) - n
+    let short = r.read(data, bits - 1usize)
+    if short < cutoff { return short }
+    2usize * short - cutoff + r.read(data, 1usize)
+}
+
+fn axis(mut ends: Vec<usize>, mut r: Bits, data: [u8], count: usize,
+        uniform: bool, minimum: usize, largest: usize) -> Result<usize, MediaError> {
+    let mut log = minimum
+    let mut step = 0usize
+    if uniform {
+        let maximum = ceil_log(1usize, min(count, 64usize))
+        if minimum > maximum { return Err(media_err(.InvalidDimensions, r.pos / 8usize, 1746u32)) }
+        while log < maximum && r.flag(data) { log += 1usize }
+        step = (count + (1usize << log.to_u32()) - 1usize) >> log.to_u32()
+    }
+    ends.push(0usize)
+    let mut pos = 0usize
+    while pos < count {
+        if ends.len() > 64usize { return Err(media_err(.InvalidDimensions, r.pos / 8usize, 1747u32)) }
+        let n = if uniform { min(step, count - pos) }
+                else { uneven(mut r, data, min(largest, count - pos)) + 1usize }
+        pos += n
+        ends.push(pos)
+    }
+    Ok(if uniform { log } else { ceil_log(1usize, ends.len() - 1usize) })
+}
+
+impl Grid {
+    fn count(self) -> usize { (self.x.len() - 1usize) * (self.y.len() - 1usize) }
+
+    fn read(mut self, mut r: Bits, data: [u8], seq: Sequence) -> Result<(), MediaError> {
+        let side = seq.sb * 4usize
+        let cols = (seq.width + side - 1usize) / side
+        let rows = (seq.height + side - 1usize) / side
+        let max_width = 4096usize / side
+        let max_area = 9437184usize / (side * side)
+        let min_cols = ceil_log(max_width, cols)
+        let min_tiles = max(min_cols, ceil_log(max_area, rows * cols))
+        let uniform = r.flag(data)
+        let col_bits = axis(mut self.x, mut r, data, cols, uniform, min_cols, max_width)?
+        let mut widest = 1usize
+        for i in 1usize..self.x.len() { widest = max(widest, self.x[i] - self.x[i - 1usize]) }
+        let area = if min_tiles > 0usize { (rows * cols) >> (min_tiles + 1usize).to_u32() } else { rows * cols }
+        let row_bits = axis(mut self.y, mut r, data, rows, uniform, min_tiles.saturating_sub(col_bits), max(1usize, area / widest))?
+        for i in 1usize..self.y.len() {
+            if widest * (self.y[i] - self.y[i - 1usize]) > max_area {
+                return Err(media_err(.InvalidDimensions, r.pos / 8usize, 1748u32))
+            }
+        }
+        self.bits = col_bits + row_bits
+        if self.bits > 0usize {
+            if r.read(data, self.bits) >= self.count() { return Err(media_err(.InvalidData, r.pos / 8usize, 1749u32)) }
+            self.size_bytes = r.read(data, 2usize) + 1usize
+        }
+        Ok(())
+    }
 }
 
 @copy
@@ -485,19 +618,29 @@ struct Header {
     reduced: bool,
 }
 
-fn frame_header(data: [u8], seq: Sequence, split: bool) -> Result<Header, MediaError> {
+fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid) -> Result<Header, MediaError> {
     let mut r = Bits { pos: 0usize, truncated: false }
+    if !seq.reduced && (r.flag(data) || r.read(data, 2usize) != 0usize || !r.flag(data)) {
+        return Err(media_err(.UnsupportedFeature, 0usize, 1744u32))
+    }
     let adapt = !r.flag(data)
-    let screen = r.flag(data)
-    if screen { let _force_integer_mv = r.flag(data) }
+    let screen = if seq.screen == 2usize { r.flag(data) } else { seq.screen == 1usize }
+    if screen && seq.choose_integer { let _force_integer_mv = r.flag(data) }
+    let _id = r.read(data, seq.id_bits)
+    let override_size = !seq.reduced && r.flag(data)
+    let _hint = r.read(data, seq.hint_bits)
+    if override_size {
+        let w = r.read(data, seq.width_bits) + 1usize
+        let h = r.read(data, seq.height_bits) + 1usize
+        if w > seq.width || h > seq.height { return Err(media_err(.InvalidDimensions, 0usize, 1745u32)) }
+        seq.width = w
+        seq.height = h
+    }
     if seq.superres && r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1707u32)) }
     if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1708u32)) }
     let copy = screen && r.flag(data)
-    let sb = seq.sb * 4usize
-    if !r.flag(data) || seq.width > 4096usize || seq.width * seq.height > 9437184usize ||
-       (seq.width > sb && r.flag(data)) || (seq.height > sb && r.flag(data)) {
-        return Err(media_err(.UnsupportedFeature, 0usize, 1709u32))
-    }
+    if !seq.reduced && adapt { let _disable_update = r.flag(data) }
+    grid.read(mut r, data, seq)?
     let base = r.read(data, 8usize).to_i32()
     let mut dc = [0i32; 3]
     let mut ac = [0i32; 3]
@@ -568,6 +711,7 @@ fn frame_header(data: [u8], seq: Sequence, split: bool) -> Result<Header, MediaE
     }
     let select = !lossless && r.flag(data)
     let reduced = r.flag(data)
+    if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
     Ok(Header { adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
                 base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
@@ -2271,22 +2415,120 @@ fn append_plane(mut pixels: Vec<u8>, plane: Plane, w: usize, h: usize) {
     }
 }
 
-fn tile(data: [u8], seq: Sequence, header: Header) -> Result<Av1Still, MediaError> {
-    if data.len() == 0usize { return Err(media_err(.Truncated, 0usize, 1723u32)) }
-    let w = (seq.width + 7usize) / 8usize * 2usize
-    let h = (seq.height + 7usize) / 8usize * 2usize
+@copy
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+fn tile_group(data: [u8], offset: usize, grid: Grid, split: bool, mut spans: Vec<Span>) -> Result<(), MediaError> {
+    let mut r = Bits { pos: 0usize, truncated: false }
+    let mut start = 0usize
+    let mut last = grid.count() - 1usize
+    if last > 0usize && r.flag(data) {
+        if !split { return Err(media_err(.InvalidHeader, offset, 1750u32)) }
+        start = r.read(data, grid.bits)
+        last = r.read(data, grid.bits)
+    }
+    r.align(data, false)?
+    if start != spans.len() || last < start || last >= grid.count() {
+        return Err(media_err(.InvalidData, offset, 1751u32))
+    }
+    let mut pos = r.pos / 8usize
+    for i in start..(last + 1usize) {
+        let mut end = data.len()
+        if i != last {
+            if grid.size_bytes > data.len() - pos { return Err(media_err(.Truncated, offset + pos, 1752u32)) }
+            let mut minus = 0u64
+            for k in 0usize..grid.size_bytes {
+                minus = minus | (data[pos].to_u64() << (8usize * k).to_u32())
+                pos += 1usize
+            }
+            if minus >= (data.len() - pos).to_u64() { return Err(media_err(.Truncated, offset + pos, 1753u32)) }
+            end = pos + minus.to_usize() + 1usize
+        }
+        if pos == end { return Err(media_err(.Truncated, offset + pos, 1723u32)) }
+        spans.push(Span { start: offset + pos, end: offset + end })
+        pos = end
+    }
+    Ok(())
+}
+
+// Prediction and entropy contexts reset at each tile boundary. Transform
+// sizes and CDEF indices must survive until the frame-wide filter passes.
+fn place_plane(mut dst: Plane, src: Plane, x: usize, y: usize) {
+    for row in 0usize..src.height {
+        let at = (row + y) * dst.width + x
+        for col in 0usize..src.width {
+            dst.seen[at + col] = src.seen[row * src.width + col]
+        }
+    }
+    for row in 0usize..(4usize * src.height) {
+        let at = ((row + 4usize * y) * dst.width + x) * 4usize
+        for col in 0usize..(4usize * src.width) {
+            dst.pixels[at + col] = src.pixels[row * 4usize * src.width + col]
+        }
+    }
+}
+
+impl Tile {
+    fn place(mut self, part: Tile, x: usize, y: usize) {
+        place_plane(mut self.y, part.y, x, y)
+        if !self.seq.mono {
+            let scale = self.seq.sub
+            place_plane(mut self.u, part.u, x / scale, y / scale)
+            place_plane(mut self.v, part.v, x / scale, y / scale)
+        }
+        let stride = (self.y.width + 15usize) / 16usize
+        let width = (part.y.width + 15usize) / 16usize
+        for j in 0usize..part.cdef.len() {
+            self.cdef[(y / 16usize + j / width) * stride + x / 16usize + j % width] = part.cdef[j]
+        }
+    }
+
+    fn reconstruct(mut self, data: [u8]) -> Result<(), MediaError> {
+        let sb = self.seq.sb
+        for j in 0usize..((self.y.height + sb - 1usize) / sb) {
+            for i in 0usize..((self.y.width + sb - 1usize) / sb) {
+                self.partition(data, i * sb, j * sb, sb)?
+            }
+        }
+        self.r.finish(data)
+    }
+}
+
+fn init_tile(data: [u8], seq: Sequence, header: Header, w: usize, h: usize, active: bool) -> Tile {
     let cw = if seq.mono { 0usize } else { w / seq.sub }
     let ch = if seq.mono { 0usize } else { h / seq.sub }
     let mut cdef: Vec<u8> = Vec.new()
     for i in 0usize..(((w + 15usize) / 16usize) * ((h + 15usize) / 16usize)) { cdef.push(255u8) }
-    let mut decoder = Tile { motion: Field.new(w, h, seq.sb, header.copy), seq: seq, header: header, quant: header.base, cdef: cdef, r: Entropy.new(data, header),
-                             y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
-    for j in 0usize..((h + seq.sb - 1usize) / seq.sb) {
-        for i in 0usize..((w + seq.sb - 1usize) / seq.sb) {
-            decoder.partition(data, i * seq.sb, j * seq.sb, seq.sb)?
+    Tile { motion: Field.new(w, h, seq.sb, active && header.copy), seq: seq, header: header,
+           quant: header.base, cdef: cdef, r: Entropy.new(data, header),
+           y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
+}
+
+fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span]) -> Result<Av1Still, MediaError> {
+    let w = (seq.width + 7usize) / 8usize * 2usize
+    let h = (seq.height + 7usize) / 8usize * 2usize
+    let first = data[spans[0usize].start..spans[0usize].end]
+    let mut decoder = init_tile(first, seq, header, w, h, spans.len() == 1usize)
+    if spans.len() == 1usize {
+        decoder.reconstruct(first)?
+    } else {
+        let cols = grid.x.len() - 1usize
+        for i in 0usize..spans.len() {
+            let cx = i % cols
+            let cy = i / cols
+            let x = grid.x[cx] * seq.sb
+            let y = grid.y[cy] * seq.sb
+            let tw = min(w, grid.x[cx + 1usize] * seq.sb) - x
+            let th = min(h, grid.y[cy + 1usize] * seq.sb) - y
+            let payload = data[spans[i].start..spans[i].end]
+            let mut part = init_tile(payload, seq, header, tw, th, true)
+            part.reconstruct(payload)?
+            decoder.place(part, x, y)
         }
     }
-    decoder.r.finish(data)?
     if !header.lossless { decoder.postprocess() }
     let mut pixels: Vec<u8> = Vec.new()
     append_plane(mut pixels, decoder.y, seq.width, seq.height)
@@ -2300,31 +2542,73 @@ fn tile(data: [u8], seq: Sequence, header: Header) -> Result<Av1Still, MediaErro
                   full: seq.full, matrix: seq.matrix, pixels: pixels })
 }
 
-/// Return cropped, planar Y, U, V in the coded sampling layout.
-pub fn decode_av1_still(data: [u8], limits: MediaLimits) -> Result<Av1Still, MediaError> {
-    if data.len() > limits.max_input_bytes || limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1724u32)) }
+/// Decode all shown keyframes in an AV1 low-overhead OBU stream. Fail the
+/// whole stream on an unsupported frame, a missing tile, or an exceeded limit.
+pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    if limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1724u32)) }
     let obus = parse_av1_obus(data, limits)?
-    let mut seq_index = obus.len()
-    let mut frame_index = obus.len()
-    let mut tile_index = obus.len()
-    for i in 0usize..obus.len() {
-        let kind = obus[i].obu_type
-        if kind == 1u8 && seq_index == obus.len() { seq_index = i }
-        else if (kind == 6u8 || kind == 3u8) && seq_index < i && frame_index == obus.len() { frame_index = i }
-        else if kind == 4u8 && frame_index < i && tile_index == obus.len() { tile_index = i }
-        else if kind != 2u8 && kind != 5u8 && kind != 15u8 { return Err(media_err(.UnsupportedFeature, obus[i].offset, 1725u32)) }
+    let mut frames: Vec<Av1Still> = Vec.new()
+    let mut current: Option<Sequence> = None
+    let mut remaining = limits.max_output_bytes
+    let mut i = 0usize
+    let mut pending = false
+    let mut still = false
+    while i < obus.len() {
+        let f = obus[i]
+        i += 1usize
+        if f.obu_type == 1u8 {
+            if pending || still { return Err(media_err(.InvalidData, f.offset, 1725u32)) }
+            let parsed = sequence(data[f.offset..(f.offset + f.size)], limits)?
+            still = parsed.still
+            current = Some(parsed)
+            pending = true
+            continue
+        }
+        if f.obu_type == 2u8 || f.obu_type == 5u8 || f.obu_type == 15u8 { continue }
+        let split = f.obu_type == 3u8
+        if !split && f.obu_type != 6u8 { return Err(media_err(.UnsupportedFeature, f.offset, 1725u32)) }
+        if still && frames.len() != 0usize { return Err(media_err(.InvalidData, f.offset, 1725u32)) }
+        if frames.len() >= limits.max_frames { return Err(media_err(.LimitExceeded, f.offset, 1724u32)) }
+        let mut seq = match current {
+            Some(value) => value,
+            None => return Err(media_err(.InvalidHeader, f.offset, 1726u32)),
+        }
+        let mut grid = Grid { x: Vec.new(), y: Vec.new(), bits: 0usize, size_bytes: 0usize }
+        let header = frame_header(data[f.offset..(f.offset + f.size)], mut seq, split, mut grid)?
+        let cw = (seq.width + seq.sub - 1usize) / seq.sub
+        let ch = (seq.height + seq.sub - 1usize) / seq.sub
+        let size = seq.width * seq.height + (if seq.mono { 0usize } else { 2usize * cw * ch })
+        if size > remaining || grid.count() > limits.max_chunks { return Err(media_err(.LimitExceeded, f.offset, 1754u32)) }
+        remaining -= size
+        let mut spans: Vec<Span> = Vec.new()
+        if split {
+            if header.offset != f.size { return Err(media_err(.InvalidData, f.offset, 1728u32)) }
+            while spans.len() < grid.count() {
+                if i == obus.len() { return Err(media_err(.Truncated, f.offset, 1727u32)) }
+                let t = obus[i]
+                i += 1usize
+                if t.obu_type == 5u8 || t.obu_type == 15u8 { continue }
+                if t.obu_type != 4u8 { return Err(media_err(.InvalidData, t.offset, 1728u32)) }
+                tile_group(data[t.offset..(t.offset + t.size)], t.offset, grid, true, mut spans)?
+            }
+        } else {
+            let pos = f.offset + header.offset
+            tile_group(data[pos..(f.offset + f.size)], pos, grid, false, mut spans)?
+        }
+        frames.push(picture(data, seq, header, grid, spans.as_slice())?)
+        pending = false
     }
-    if frame_index == obus.len() { return Err(media_err(.UnsupportedCodec, 0usize, 1726u32)) }
-    let s = obus[seq_index]
-    let f = obus[frame_index]
-    let seq = sequence(data[s.offset..(s.offset + s.size)], limits)?
-    let split = f.obu_type == 3u8
-    let header = frame_header(data[f.offset..(f.offset + f.size)], seq, split)?
-    if split {
-        if tile_index == obus.len() || header.offset != f.size { return Err(media_err(.Truncated, f.offset, 1727u32)) }
-        let t = obus[tile_index]
-        return tile(data[t.offset..(t.offset + t.size)], seq, header)
+    if frames.len() == 0usize || pending { return Err(media_err(.UnsupportedCodec, 0usize, 1726u32)) }
+    Ok(frames)
+}
+
+/// Return one cropped, planar Y, U, V picture in the coded sampling layout.
+pub fn decode_av1_still(data: [u8], limits: MediaLimits) -> Result<Av1Still, MediaError> {
+    let mut single = limits
+    single.max_frames = min(1usize, limits.max_frames)
+    let mut frames = decode_av1_video(data, single)?
+    match frames.pop() {
+        Some(frame) => Ok(frame),
+        None => Err(media_err(.InvalidData, 0usize, 1726u32)),
     }
-    if tile_index != obus.len() { return Err(media_err(.InvalidData, f.offset, 1728u32)) }
-    tile(data[(f.offset + header.offset)..(f.offset + f.size)], seq, header)
 }

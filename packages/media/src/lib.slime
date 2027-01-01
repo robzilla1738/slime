@@ -388,3 +388,33 @@ test "AV1 copy vectors respect chroma footprints and the source delay" {
     v = field.predict(16usize, 16usize, 2usize, 2usize)
     assert v.dy == -64i32 && field.valid(v, 16usize, 16usize, true)
 }
+
+test "AV1 keyframe streams enforce frame count and cumulative planar bytes" {
+    // SVT-AV1 64x64, three frames. libdav1d reports Y=81 U=90 V=240 throughout.
+    let input: [u8; 114] = [
+        18u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8, 21u8, 127u8, 252u8, 74u8,
+        249u8, 0u8, 64u8, 50u8, 21u8, 16u8, 0u8, 164u8, 2u8, 4u8, 16u8, 32u8,
+        129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8, 126u8, 176u8, 159u8, 37u8,
+        11u8, 111u8, 18u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8, 21u8, 127u8,
+        252u8, 74u8, 249u8, 0u8, 64u8, 50u8, 21u8, 16u8, 4u8, 164u8, 2u8, 4u8,
+        16u8, 32u8, 129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8, 126u8, 176u8,
+        159u8, 37u8, 11u8, 111u8, 18u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8,
+        21u8, 127u8, 252u8, 74u8, 249u8, 0u8, 64u8, 50u8, 21u8, 16u8, 8u8, 164u8,
+        2u8, 4u8, 16u8, 32u8, 129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8,
+        126u8, 176u8, 159u8, 37u8, 11u8, 111u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 2usize
+    assert av1.decode_av1_video(input, limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_output_bytes = 18431usize
+    assert av1.decode_av1_video(input, limits).is_err()
+    limits.max_output_bytes = 18432usize
+    let frames = av1.decode_av1_video(input, limits)?
+    assert frames.len() == 3usize
+    for i in 0usize..3usize {
+        assert frames[i].pixels.len() == 6144usize
+        assert frames[i].pixels[0usize] == 81u8 && frames[i].pixels[4096usize] == 90u8
+        assert frames[i].pixels[6143usize] == 240u8
+    }
+}
