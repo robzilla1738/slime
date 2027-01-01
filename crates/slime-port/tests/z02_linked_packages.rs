@@ -5347,3 +5347,25 @@ test "standard hash wrappers preserve source streaming semantics" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_length_checks() {
+    let source = r#"namespace length_checks
+pub fn same(a:[u8],b:[u8])->bool { std.crypto.ct_eq_fixed(a,b) }
+test "equal length comparison accepts non-digest slices" {
+    assert same([1u8,2u8,3u8],[1u8,2u8,3u8])
+    assert !same([0u8,1u8],[0u8,3u8])
+}
+"#;
+    let dir = source_tree(
+        "length_checks",
+        &[
+            ("package.blood", "Package { name: \"length_checks\", caps: [] }\n"),
+            ("length_checks.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
