@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 
+from test_avif_grid import make_grid
 from test_h264 import decode, ffmpeg
 
 W, H = 122, 86
@@ -30,6 +31,30 @@ def reference(path, full, kr, kb, count):
             result.extend(min(255, max(0, int(x * 255 + .5))) for x in (r, g, b))
             result.append(255)
     return result
+
+
+def grid(cli, root):
+    cells, samples = [], []
+    out = root / "cell.raw"
+    for i in range(4):
+        cell = root / f"cell{i}.avif"
+        source = f"testsrc2=size=64x64:rate=5,format=yuv420p10le,hue=h={90 * i}"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-frames:v", "1",
+                        "-c:v", "libsvtav1", "-preset", "10", "-pix_fmt", "yuv420p10le", cell],
+                       capture_output=True, check=True)
+        assert decode(cli, cell, out, "avif-decode").returncode == 0
+        cells.append(cell.read_bytes())
+        samples.append(out.read_bytes())
+    image = root / "grid.avif"
+    image.write_bytes(make_grid(cells, False, False, W, H))
+    expected = bytearray()
+    for y in range(H):
+        for x in range(W):
+            start = ((y % 64) * 64 + x % 64) * 4
+            expected.extend(samples[(y // 64) * 2 + x // 64][start:start+4])
+    result = decode(cli, image, out, "avif-decode")
+    assert result.returncode == 0 and out.read_bytes() == expected, result
+    print("four-cell 10-bit grid passed")
 
 
 def exercise(cli, root):
@@ -69,6 +94,7 @@ def exercise(cli, root):
     damaged.write_bytes(malformed)
     assert decode(cli, damaged, out, "avif-decode").returncode == 1
     assert out.read_bytes() == expected
+    grid(cli, root)
 
 
 if __name__ == "__main__":
