@@ -1175,3 +1175,27 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 155 Annex B pictures matched FFmpeg byte for byte. This includes open and closed GOPs, hierarchical B pictures, weighted prediction and synchronized wavefront rows. The MP4 remux matched 24 pictures in packet order, and truncation preserved prior output. Four related control scripts, locked resolution and 19 VM tests passed. Build 19.79 s, driver 3,507,672 bytes (+51,152), new comparisons 1.82 s, controls 3.97 s combined, VM 3.41 s. SPS reference sets, long-term references, multi-slice pictures, tiles, high bit depth and custom scaling lists remain open. This is functional evidence only. D09 performance and billion-run fuzz qualification remain outstanding.
+
+### Low sampling frequency Layer III audio
+
+Proof `ab9084e3`, silence fixture correction `9496a853`, implementation and intensity checks `86eaa9cb`. On macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and LAME 4.1. The parent matched the 44.1 kHz control, then rejected the valid 22.05 kHz input with 1140. The two prior silence fixtures now require exactly 576 samples per audio packet, all zero, with the same encoder commands as before. A truncated copy of each must fail without replacing prior PCM. No original PCM tolerance changed.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_mp3_lsf.py "$MCLI"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import sys,tempfile
+from test_w4g_d09 import test_mp3_decoder
+with tempfile.TemporaryDirectory() as tmp:
+    test_mp3_decoder(sys.argv[1],Path(tmp))
+PY
+time slime test packages/media --offline --no-record --json
+```
+
+Each 8, 11.025, 12, 16, 22.05 and 24 kHz transient stream matched FFmpeg's exact 9,792 sample frames, with normalized RMS error below 0.00000042 and no alignment adjustment. All six invalid reservoir backpointers and a short scale partition failed without replacing PCM. Both intensity steps and all four two-bit positions matched a scalar reference using the FFmpeg position-zero signal. For position 3 FFmpeg 9.1 attenuated the left channel and filled the right. [ISO/IEC 13818-3 §2.4](https://ossrs.net/lts/zh-cn/assets/files/ISO_IEC_13818-3-MP3-1997-8bbd47f7cd4e0325f23b9473f6932fa1.pdf#page=33) reserves the maximum position for separate channels when MS is off, so this case explicitly checks that the right stays silent.
+
+Four MPEG-1 FFmpeg and CoreAudio comparisons, both silence files, all nine negative controls, locked resolution and 19 VM tests passed. Build 22.00 s, driver 3,507,832 bytes (+160), low-rate and intensity checks 2.16 s, prior controls 2.40 s, VM 3.38 s. Output includes whole coded granules, with no gapless trim. Layers I and II remain probe-only. Fuzz and speed qualification remain open.
