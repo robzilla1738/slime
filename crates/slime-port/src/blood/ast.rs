@@ -51,6 +51,19 @@ pub enum Item {
     Test(TestDecl),
     /// `property "name" { ... }` block.
     Property(TestDecl),
+    /// Generic contract. Required methods have no body.
+    Trait {
+        /// Visibility at the package boundary.
+        is_pub: bool,
+        /// Local trait name.
+        name: String,
+        /// Type parameters, including bounds.
+        generics: Vec<String>,
+        /// Signatures in declaration order.
+        methods: Vec<FnDecl>,
+        /// Source location.
+        line: usize,
+    },
     /// `impl` block.
     Impl(ImplDecl),
     /// `extern` / `handler` / `type` / unrecognized declaration preserved for honest diagnostics.
@@ -203,6 +216,10 @@ pub struct TestDecl {
 /// `impl` block.
 #[derive(Clone, Debug)]
 pub struct ImplDecl {
+    /// Parameters bound by this implementation.
+    pub generics: Vec<String>,
+    /// Concrete or parametric arguments supplied to the trait.
+    pub trait_args: Vec<TypeExpr>,
     /// Optional trait name (`impl Trait for Target`).
     pub trait_name: Option<String>,
     /// Target type.
@@ -394,6 +411,8 @@ pub enum Expr {
     StructLit {
         /// Type path segments.
         path: Vec<String>,
+        /// Explicit source type arguments on a generic record constructor.
+        type_args: Vec<TypeExpr>,
         /// Fields `(name, value)`.
         fields: Vec<(String, Expr)>,
         /// Optional base evaluated once after the supplied fields.

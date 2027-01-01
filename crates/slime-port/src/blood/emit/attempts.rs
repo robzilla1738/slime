@@ -7,6 +7,25 @@ impl BloodCtx<'_> {
     // Both receivers lower to a Vec so preserve the propagation context.
     pub(super) fn fallible_expr(&mut self, inner: &Expr) -> String {
         if let Expr::Call { callee, args, .. } = inner {
+            if let Expr::Field(receiver, method, _) = callee.as_ref() {
+                if matches!(
+                    method.as_str(),
+                    "checked_add" | "checked_sub" | "checked_mul" | "checked_neg"
+                ) && self
+                    .infer_expr_type(receiver)
+                    .as_deref()
+                    .is_some_and(super::is_int_type_name)
+                {
+                    self.standard_error("std.Overflow");
+                    self.declare(
+                        "checked_arithmetic",
+                        "fn _blood_checked<T>(take x: Option<T>) -> Result<T, Overflow> {
+    match x { .Some(value) => Ok(value), .None => Err(Overflow {}) }
+}",
+                    );
+                    return format!("_blood_checked({})", self.render_expr(inner, None));
+                }
+            }
             if let (Expr::Field(owner, method, _), [at, value]) = (callee.as_ref(), args.as_slice())
             {
                 if method == "set" && self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") {

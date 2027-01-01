@@ -63,6 +63,9 @@ impl BloodCtx<'_> {
             "std.Malformed" => {
                 self.declare("malformed", "@copy\npub struct Malformed { pub at: u64 }")
             }
+            "std.NotFound" | "NotFound" if !self.defaults.contains_key("NotFound") => {
+                self.declare("not_found", "@copy\npub struct NotFound {}")
+            }
             "std.Overflow" => self.declare("overflow", "@copy\npub struct Overflow {}"),
             _ => (),
         }

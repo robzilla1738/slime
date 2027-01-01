@@ -406,7 +406,9 @@ impl BloodCtx<'_> {
                 "new" | "from_fn" | "filled" | "with_capacity" => {
                     let elem = types
                         .first()
-                        .map(|t| self.fmt_type(t))
+                        .map(|t| self.type_argument(t))
+                        .or_else(|| matches!(args.get(1),Some((_,_,Expr::Tuple(values,_))) if values.is_empty())
+                            .then(|| "_BloodUnit".to_string()))
                         .or_else(|| {
                             expected?
                                 .strip_prefix("Vec<")?
@@ -423,9 +425,25 @@ impl BloodCtx<'_> {
                 _ => None,
             };
         }
+        if matches!(
+            method.as_str(),
+            "find_index" | "any" | "view_of" | "view_of_mut"
+        ) {
+            let ty = self.infer_expr_type(receiver)?;
+            if ty.starts_with('[') || ty.starts_with("Vec<") {
+                return match method.as_str() {
+                    "find_index" => Some("Option<u64>".into()),
+                    "any" => Some("bool".into()),
+                    _ => ty
+                        .strip_prefix("Vec<")?
+                        .strip_suffix('>')
+                        .map(|e| format!("[{e}]")),
+                };
+            }
+        }
         if !matches!(
             method.as_str(),
-            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap"
+            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view"
         ) {
             return None;
         }
@@ -433,6 +451,7 @@ impl BloodCtx<'_> {
         let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
         match method.as_str() {
             "slice" => Some(ty),
+            "get_view" => Some(format!("Option<view {elem}>")),
             "cap" => Some("u64".into()),
             _ => Some(format!("[{elem}]")),
         }
@@ -456,6 +475,76 @@ impl BloodCtx<'_> {
                     "{}.push({})",
                     self.render_expr(receiver, None),
                     self.render_expr(&arg.2, Some("String"))
+                ));
+            }
+        }
+        if matches!(method, "swap_remove" | "find_index" | "any" | "to_vec") {
+            let ty = self.infer_expr_type(receiver)?;
+            let vector = ty.starts_with("Vec<");
+            if vector || ty.starts_with('[') {
+                let base = self.render_expr(receiver, None);
+                match (method, args) {
+                    ("swap_remove", [at]) if vector => {
+                        self.standard_error("std.NotFound");
+                        self.declare("swap_remove","fn _blood_swap_remove<T>(mut v: Vec<T>, i: u64) -> Result<T,NotFound> {
+    match v.swap_remove(i.to_usize()) { .Some(x) => Ok(x), .None => Err(NotFound {}) }
+}");
+                        return Some(format!(
+                            "_blood_swap_remove(mut {base}, {})",
+                            self.render_expr(&at.2, Some("u64"))
+                        ));
+                    }
+                    ("find_index" | "any", [pred]) => {
+                        self.declare("find_index","fn _blood_find_index<T>(v: [T], predicate: fn(T) -> bool) -> Option<u64> {
+    for i in 0usize..v.len() { if predicate(v[i]) { return Some(i.to_u64()) } }
+    None
+}");
+                        let v = if vector {
+                            format!("{base}.as_slice()")
+                        } else {
+                            base
+                        };
+                        let find = format!(
+                            "_blood_find_index({v}, {})",
+                            self.render_expr(&pred.2, None)
+                        );
+                        return Some(if method == "any" {
+                            format!("{find}.is_some()")
+                        } else {
+                            find
+                        });
+                    }
+                    ("to_vec", []) if !vector && !ty.starts_with("[u8") => {
+                        self.declare(
+                            "slice_copy",
+                            "fn _blood_slice_copy<T: Copy>(v: [T]) -> Vec<T> {
+    let mut out: Vec<T> = Vec.with_capacity(v.len())
+    for i in 0usize..v.len() { out.push(v[i]) }
+    out
+}",
+                        );
+                        return Some(format!("_blood_slice_copy({base})"));
+                    }
+                    _ => (),
+                }
+            }
+        }
+        if let ("get_view", [at]) = (method, args) {
+            if self
+                .infer_expr_type(receiver)
+                .is_some_and(|t| t.starts_with("Vec<"))
+            {
+                self.declare(
+                    "get_view",
+                    "fn _blood_get_view<T>(src: Vec<T>, i: u64) -> Option<view T> from src {
+    if i < src.len().to_u64() { return Some(src[i.to_usize()]) }
+    None
+}",
+                );
+                return Some(format!(
+                    "_blood_get_view({}, {})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&at.2, Some("u64"))
                 ));
             }
         }
@@ -569,7 +658,21 @@ impl BloodCtx<'_> {
                 let value = args
                     .get(1)
                     .map_or_else(|| "0u8".to_owned(), |v| self.render_expr(&v.2, Some(elem)));
-                let name = format!("_blood_filled_{elem}");
+                let name = format!("_blood_filled_{}", safe_ident(elem));
+                if value == ".None" && elem.starts_with("Option<") {
+                    let helper = format!("{name}_empty");
+                    self.declare(
+                        &helper,
+                        &format!(
+                            "fn {helper}(count: usize) -> {ty} {{
+    let mut out: {ty} = Vec.with_capacity(count)
+    for _ in 0usize..count {{ out.push(.None) }}
+    out
+}}"
+                        ),
+                    );
+                    return Some(format!("{helper}({})", self.render_as_usize(&n.2)));
+                }
                 self.declare(
                     &name,
                     &format!(

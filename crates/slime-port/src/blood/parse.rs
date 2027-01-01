@@ -244,6 +244,26 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn parse_methods(&mut self) -> Result<Vec<FnDecl>, ParseErr> {
+            self.expect_sym("{")?;
+            let mut methods = Vec::new();
+            while !self.is_eof() && !self.check_sym("}") {
+                if self.eat_sym(";") {
+                    continue;
+                }
+                let mattrs = self.parse_attrs()?;
+                let mline = self.line();
+                let mpub = self.eat_visibility();
+                if self.eat_kw("fn") {
+                    methods.push(self.parse_fn(mattrs, mpub, mline)?);
+                } else {
+                    return Err((mline, "expected trait or impl method".into()));
+                }
+            }
+            self.expect_sym("}")?;
+        Ok(methods)
+    }
+
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
         let attrs = self.parse_attrs()?;
         let line = self.line();
@@ -312,37 +332,34 @@ impl<'a> Parser<'a> {
                 line,
             }));
         }
+        if self.eat_kw("trait") {
+            let name = self.expect_ident()?;
+            let generics = self.parse_generics()?;
+            let methods = self.parse_methods()?;
+            return Ok(Item::Trait {
+                is_pub,
+                name,
+                generics,
+                methods,
+                line,
+            });
+        }
         if self.eat_kw("impl") {
-            let _impl_gens = self.parse_generics()?;
+            let generics = self.parse_generics()?;
             let first = self.parse_type()?;
-            let (trait_name, target) = if self.eat_kw("for") {
-                let t = self.parse_type()?;
-                let tn = match first {
-                    TypeExpr::Path { segments, .. } => Some(segments.join(".")),
-                    _ => None,
+            let (trait_name, trait_args, target) = if self.eat_kw("for") {
+                let TypeExpr::Path { segments, args } = first else {
+                    return Err((line, "expected named trait".into()));
                 };
-                (tn, t)
+                (Some(segments.join(".")), args, self.parse_type()?)
             } else {
-                (None, first)
+                (None, Vec::new(), first)
             };
             self.skip_where_clause();
-            self.expect_sym("{")?;
-            let mut methods = Vec::new();
-            while !self.is_eof() && !self.check_sym("}") {
-                if self.eat_sym(";") {
-                    continue;
-                }
-                let mattrs = self.parse_attrs()?;
-                let mline = self.line();
-                let mpub = self.eat_visibility();
-                if self.eat_kw("fn") {
-                    methods.push(self.parse_fn(mattrs, mpub, mline)?);
-                } else {
-                    self.skip_item_tail();
-                }
-            }
-            self.expect_sym("}")?;
+            let methods = self.parse_methods()?;
             return Ok(Item::Impl(ImplDecl {
+                generics,
+                trait_args,
                 trait_name,
                 target,
                 methods,
@@ -436,16 +453,36 @@ impl<'a> Parser<'a> {
         out
     }
 
+    fn parse_bound(&mut self) -> Result<String, ParseErr> {
+        let path = self.parse_dotted_name()?;
+        let mut name = path.strip_prefix("std.").unwrap_or(&path).to_owned();
+        if self.eat_sym("<") {
+            let mut args = vec![self.parse_bound()?];
+            while self.eat_sym(",") {
+                args.push(self.parse_bound()?);
+            }
+            self.expect_sym(">")?;
+            name = format!("{name}<{}>", args.join(", "));
+        }
+        Ok(name)
+    }
+
     fn parse_generics(&mut self) -> Result<Vec<String>, (usize, String)> {
         let mut out = Vec::new();
         if !self.eat_sym("<") {
             return Ok(out);
         }
         while !self.is_eof() && !self.check_sym(">") {
-            out.push(self.expect_ident()?);
+            let mut param = self.expect_ident()?;
             if self.eat_sym(":") {
-                let _ = self.parse_type()?;
+                let mut bounds = vec![self.parse_bound()?];
+                while self.eat_sym("+") {
+                    bounds.push(self.parse_bound()?);
+                }
+                param.push_str(": ");
+                param.push_str(&bounds.join(" + "));
             }
+            out.push(param);
             if !self.eat_sym(",") {
                 break;
             }
@@ -460,7 +497,7 @@ impl<'a> Parser<'a> {
         is_pub: bool,
         line: usize,
     ) -> Result<StructDecl, (usize, String)> {
-        let name = self.expect_ident()?;
+        let name = self.parse_dotted_name()?;
         let generics = self.parse_generics()?;
         self.skip_where_clause();
         let mut fields = Vec::new();
@@ -594,7 +631,16 @@ impl<'a> Parser<'a> {
             let is_take = self.eat_kw("take") || self.eat_kw("move");
             let pname = self.expect_ident()?;
             let ty = if self.eat_sym(":") {
-                let mut parsed=self.parse_type()?;
+                let mut parsed = if self.eat_sym("|") {
+                    let mut params = vec![self.parse_type()?];
+                    while self.eat_sym(",") {
+                        params.push(self.parse_type()?);
+                    }
+                    self.expect_sym("|")?;
+                    TypeExpr::Tuple(params)
+                } else {
+                    self.parse_type()?
+                };
                 if self.eat_sym("->") {
                     let args=match parsed {
                         TypeExpr::Tuple(fields)=>fields,
@@ -1391,6 +1437,9 @@ impl<'a> Parser<'a> {
     }
 
     fn looks_like_turbo_call(&self) -> bool {
+        self.type_args_before("(")
+    }
+    fn type_args_before(&self, next: &str) -> bool {
         let mut depth = 0usize;
         let mut i = self.pos;
         while i < self.toks.len() {
@@ -1404,7 +1453,7 @@ impl<'a> Parser<'a> {
                     if depth == 0 {
                         return matches!(
                             self.toks.get(i + 1).map(|t| &t.kind),
-                            Some(TokKind::Sym("("))
+                            Some(TokKind::Sym(sym)) if *sym == next
                         );
                     }
                 }
@@ -1416,7 +1465,7 @@ impl<'a> Parser<'a> {
                     if depth == 0 {
                         return matches!(
                             self.toks.get(i + 1).map(|t| &t.kind),
-                            Some(TokKind::Sym("("))
+                            Some(TokKind::Sym(sym)) if *sym == next
                         );
                     }
                 }
@@ -1468,7 +1517,17 @@ impl<'a> Parser<'a> {
         }
         self.expect_sym(")")?;
         if !fields.is_empty() {
-            args.push((false, false, Expr::StructLit { path: Vec::new(), fields, base: None, line }));
+            args.push((
+                false,
+                false,
+                Expr::StructLit {
+                    path: Vec::new(),
+                    type_args: Vec::new(),
+                    fields,
+                    base: None,
+                    line,
+                },
+            ));
         }
         Ok(args)
     }
@@ -1730,6 +1789,18 @@ impl<'a> Parser<'a> {
             TokKind::Ident(s) => {
                 self.pos += 1;
                 if allow_struct
+                    && s.starts_with(char::is_uppercase)
+                    && self.check_sym("<")
+                    && self.type_args_before("{")
+                {
+                    let args = self.parse_call_type_args()?;
+                    let mut record = self.parse_struct_lit(vec![s], line)?;
+                    if let Expr::StructLit { type_args, .. } = &mut record {
+                        *type_args = args;
+                    }
+                    return Ok(record);
+                }
+                if allow_struct
                     && s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
                     && self.check_sym("{")
                     && self.looks_like_struct_lit()
@@ -1771,7 +1842,13 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
-        Ok(Expr::StructLit { path, fields, base, line })
+        Ok(Expr::StructLit {
+            path,
+            fields,
+            type_args: Vec::new(),
+            base,
+            line,
+        })
     }
 
     fn parse_match_arms(&mut self, catch: bool) -> Result<Vec<MatchArm>, (usize, String)> {

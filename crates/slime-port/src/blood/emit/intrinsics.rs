@@ -65,6 +65,7 @@ impl BloodCtx<'_> {
             ("std.u64" | "std.u32", "wrapping_sub" | "wrapping_mul" | "wrapping_add") => {
                 Some(class[4..].into())
             }
+            ("std.u64", "trailing_zeros" | "isqrt") => Some("u64".into()),
             ("std.u64", "mul_hi") | ("std.hash", "mix64") | ("std.rand", "splitmix_mix") => {
                 Some("u64".into())
             }
@@ -264,6 +265,45 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if let ("std.mem", "swap", [(true, _, a), (true, _, b)]) = (class, method, args) {
+            return Some(format!(
+                "swap(mut {}, mut {})",
+                self.render_expr(a, None),
+                self.render_expr(b, None)
+            ));
+        }
+        if let ("std.u64", operation @ ("trailing_zeros" | "isqrt"), [(_, _, value)]) =
+            (class, method, args)
+        {
+            let helper = format!("_blood_{operation}");
+            let source = if operation == "isqrt" {
+                "fn _blood_isqrt(n:u64) -> u64 {
+    let mut lo = 0u64
+    let mut hi = 4294967296u64
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) >> 1u32
+        if mid * mid <= n { lo = mid } else { hi = mid }
+    }
+    lo
+}"
+            } else {
+                "fn _blood_trailing_zeros(n:u64) -> u64 {
+    if n == 0u64 { return 64u64 }
+    let mut value = n
+    let mut count = 0u64
+    while (value & 1u64) == 0u64 {
+        value = value >> 1u32
+        count += 1u64
+    }
+    count
+}"
+            };
+            self.declare(&helper, source);
+            return Some(format!(
+                "{helper}({})",
+                self.render_expr(value, Some("u64"))
+            ));
+        }
         if let Some(s) = self.scalar_call(owner, class, method, args) {
             return Some(s);
         }

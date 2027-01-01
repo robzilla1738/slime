@@ -2468,3 +2468,429 @@ test "constructed in different chunks" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_generic_edge_bounds_and_borrowed_visitor() {
+    let source = r#"
+namespace graph_walk
+pub struct Edge<N, E> { pub from: N, pub to: N, pub cost: E }
+pub fn make<N: Copy,E: Copy>(a:N,b:N,w:E) -> Edge<N,E> {
+    Edge<N,E> { from: a, to: b, cost: w }
+}
+pub fn same<N:Copy + Eq,E>(e: Edge<N,E>) -> bool {
+    e.from == e.to
+}
+pub fn walk(e: Edge<u64,u32>, visit: |u64| -> () from { visit }) {
+    visit(e.from)
+    visit(e.to)
+}
+test "generic edge identity and visitor state" {
+    let edge = make(3u64,19u64,5u32)
+    assert !same(edge)
+    assert same(make(71u64,71u64,2u8))
+    let total=0u64
+    walk(edge) { n => total += n }
+    assert total == 22
+}
+"#;
+    let dir = source_tree(
+        "graph_edge",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"graph_walk\", caps: [] }\n",
+            ),
+            ("walk.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_parametric_trait_dispatch_tracks_the_borrowed_owner() {
+    let source = r#"namespace grades
+pub struct Grade<T> { pub value:T }
+pub trait Lookup<T> {
+    fn read(owner:Self) -> view T from { owner }
+}
+impl<T> Lookup<T> for Grade<T> {
+    fn read(owner:Grade<T>) -> view T { owner.value }
+}
+pub fn score<P:Lookup<u64>>(owner:P)->u64 {
+    owner.read() + 7u64
+}
+test "borrowed grade" {
+    let value=Grade<u64> { value:35u64 }
+    assert score(value)==42u64
+    assert value.read()==35u64
+}
+"#;
+    let dir = source_tree(
+        "grades",
+        &[
+            ("package.blood", "Package { name: \"grades\", caps: [] }\n"),
+            ("grades.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_nested_record_and_optional_buffers_preserve_scope_and_lengths() {
+    let source = r#"namespace entries
+pub struct Cache { slots:Vec<Cache.Slot> }
+@derive(Copy, Eq)
+priv struct Cache.Slot { key:u64 }
+priv fn Cache.Slot.empty() -> Cache.Slot { Cache.Slot { key:7u64 } }
+pub fn Cache.size(table: Cache) -> u64 { table.slots.len() }
+test "private nested record and optional buffers" {
+    let slots = Vec.filled(5u64, Cache.Slot.empty())
+    let pool = Cache { slots:move slots }
+    assert pool.size() == 5u64
+    assert pool.slots[4].key == 7u64
+    let flags:Vec<Option<u64>> = Vec.filled(3u64, .None)
+    assert flags[2] is .None
+}
+"#;
+    let dir = source_tree(
+        "nested_slots",
+        &[
+            ("package.blood", "Package { name: \"entries\", caps: [] }\n"),
+            ("entries.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_generic_method_declarations_bind_the_instantiated_receiver() {
+    let source = r#"namespace roster
+pub struct Roster<N, E> { pub node:N, pub edge:E, pub count:u64 }
+pub fn Roster.bump<N,E>(mut r:Roster<N,E>, step:u64) {
+    r.count += step
+}
+pub fn Roster.size<N,E>(r:Roster<N,E>) -> u64 { r.count }
+test "distinct receiver arguments" {
+    let a=Roster<u64,bool> { node:3u64, edge:false, count:2u64 }
+    let b=Roster<bool,u32> { node:true, edge:8u32, count:4u64 }
+    a.bump(b.size())
+    b.bump(a.size())
+    assert a.size() == 6u64
+    assert b.size() == 10u64
+}
+"#;
+    let dir = source_tree(
+        "roster_generics",
+        &[
+            ("package.blood", "Package { name: \"roster\", caps: [] }\n"),
+            ("roster.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_record_positionals_local_namespace_and_frontier_math() {
+    let source = r#"namespace frontier
+@derive(Copy, Eq)
+pub enum Fault { Missing, Mark { slot:u64 } }
+pub struct Pair { pub left:Vec<u64>, pub right:Vec<u64> }
+priv fn mark(n:u64) -> Fault { .Mark(n) }
+pub fn Pair.pop_left(move p:Pair) -> u64 {
+    std.mem.swap(mut p.left, mut p.right)
+    p.left[0]
+}
+test "frontier markers" {
+    let f = frontier.mark(7u64)
+    let assert .Mark(index) = f
+    assert index == 7u64
+    assert f == Fault.Mark { slot:7u64 }
+    assert std.u64.trailing_zeros(0u64) == 64u64
+    assert std.u64.trailing_zeros(0x8000000000000000u64) == 63u64
+    assert std.u64.isqrt(18446744073709551615u64) == 4294967295u64
+    assert std.u64.isqrt(0u64) == 0u64
+    assert std.u64.isqrt(80u64) == 8u64
+    assert std.f64.MIN == -std.f64.MAX
+    assert std.f64.MIN_POSITIVE > 0.0
+    let p = Pair { left:Vec.filled(1u64, 1u64), right:Vec.filled(1u64, 3u64) }
+    assert p.pop_left() == 3u64
+}
+"#;
+    let dir = source_tree(
+        "frontier_positionals",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"frontier\", caps: [] }\n",
+            ),
+            ("frontier.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_option_read() {
+    let source = r#"namespace option_read
+pub struct Boxed<T> { pub values:Vec<T> }
+pub fn Boxed.lookup<T>(r:Boxed<T>, i:u64) -> Option<view T> {
+    r.values.get_view(i)
+}
+pub fn Boxed.bump(mut r:Boxed<u64>) {
+    let row:[u64] = r.values.slice_mut(1u64, 2u64)
+    row[0] += 4u64
+}
+test "read after write" {
+    let b=Boxed<u64> { values:Vec.filled(2u64, 33u64) }
+    b.bump()
+    assert b.lookup(0u64) is .Some(33)
+    assert b.lookup(1u64) is .Some(37)
+    assert b.lookup(2u64) is .None
+}
+"#;
+    let dir = source_tree(
+        "option_read",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"option_read\", caps: [] }\n",
+            ),
+            ("option_read.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_search_remove() {
+    let source = r#"namespace search_remove
+pub fn search(mut values:Vec<u64>, v:u64) -> u64 fails { NotFound } {
+    let k = values.view_of().find_index({ item => item == v }) ?? values.len()
+    values.swap_remove(k)?
+}
+pub fn bounded(base:i64, term:i64) -> i64 {
+    base.checked_add(term) catch { std.Overflow => { 0i64 } }
+}
+test "missing search and checked sums" {
+    let values = Vec.filled(3u64, 9u64)
+    values[2] = 8u64
+    assert values.any({ v => v == 8u64 })
+    assert search(mut values, 9u64)? == 9u64
+    assert values[0] == 8u64
+    assert (try { search(mut values, 7u64)? } catch { _ => 20u64 }) == 20u64
+    assert bounded(std.i64.MAX, 1i64) == 0i64
+    assert bounded(8i64, 2i64) == 10i64
+}
+"#;
+    let dir = source_tree(
+        "search_remove",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"search_remove\", caps: [] }\n",
+            ),
+            ("search_remove.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_nested_inputs() {
+    let source = r#"namespace nested_inputs
+@derive(Copy, Eq)
+pub enum Fault { Value { slot:u64 } }
+@derive(Copy, Eq)
+pub enum More { Value { bits:u32 } }
+pub struct Wrapper<T> { pub raw:T }
+pub fn Wrapper.fold<T>(w:Wrapper<T>, f:|view T| -> u64) -> u64 { f(w.raw) }
+pub fn read(r:Result<u64,Fault>) -> u64 {
+    if r is .Err(.Value(j)) { return 1u64 << j }
+    0u64
+}
+test "instantiate closure views and nested payload" {
+    let w=Wrapper<u64> { raw:15u64 }
+    assert w.fold({ n => n * 2 }) == 30u64
+    assert read(.Err(Fault.Value { slot:5u64 })) == 32u64
+}
+"#;
+    let dir = source_tree(
+        "nested_inputs",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"nested_inputs\", caps: [] }\n",
+            ),
+            ("nested_inputs.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_writeback() {
+    let source = r#"namespace writeback
+priv struct Sink { entries:[u32] }
+priv trait Write { fn write(mut s:Self, value:u32) }
+impl Write for Sink {
+    fn write(mut s:Sink, value:u32) { s.entries[0] = value }
+}
+priv fn apply<S:Write>(mut target:S) { target.write(45u32) }
+priv struct Window { entries:[u32], index:u64 }
+priv fn Window.new(mut entries:[u32], start:u64) -> Window {
+    entries[start] = 4u32
+    Window { entries, index:start }
+}
+priv fn Window.step(mut item:Window, inc:u32) {
+    item.entries[item.index] += inc
+    item.index += 1u64
+}
+test "subrange stays live through a generic sink and a cursor" {
+    let xs=Vec.filled(5u64, 0u32)
+    {
+        let s=Sink { entries:xs.slice_mut(2u64, 4u64) }
+        apply(mut s)
+    }
+    assert xs[2] == 45u32
+    {
+        let data=xs.slice_mut(1u64, 4u64)
+        let w=Window.new(mut data, 0u64)
+        w.step(5u32)
+        w.step(20u32)
+    }
+    assert xs[0] == 0u32
+    assert xs[1] == 9u32
+    assert xs[2] == 65u32
+    assert xs[3] == 0u32
+}
+"#;
+    let dir = source_tree(
+        "writeback",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"writeback\", caps: [] }\n",
+            ),
+            ("writeback.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 4, 1);
+}
+
+#[test]
+fn blood_unit_nodes() {
+    let source = r#"namespace unit_nodes
+pub struct Pool<T> { pub data:Vec<T> }
+pub fn Pool.read<T>(p:Pool<T>, i:u64) -> Option<view T> {
+    p.data.get_view(i)
+}
+pub fn Pool.add<T: std.Copy>(mut p:Pool<T>, value:T) { p.data.push(value) }
+pub fn materialize(count:u64) -> Pool<()> {
+    Pool<()> { data:Vec.filled(count, ()) }
+}
+test "unit payloads occupy slots, void returns remain void" {
+    let p=materialize(3u64)
+    p.add(())
+    assert p.read(3u64) is .Some(())
+    assert p.read(4u64) is .None
+    assert p.data.len()==4u64
+}
+"#;
+    let dir = source_tree(
+        "unit_nodes",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"unit_nodes\", caps: [] }\n",
+            ),
+            ("unit_nodes.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_identity_inputs() {
+    let source = r#"namespace identity_inputs
+pub trait Lookup<T> { fn read(owner:Self) -> view T from { owner } }
+pub struct Row { pub value:u64 }
+impl Lookup<u64> for Row { fn read(owner:Row) -> view u64 { owner.value } }
+pub fn apply<T,G:Lookup<T>>(r:G, f:|view T| -> u64) -> u64 { f(r.read()) }
+pub fn score<G:Lookup<u64>>(r:G) -> u64 { apply(r, { x => x }) }
+test "read from constrained identity" {
+    let r=Row { value:45u64 }
+    assert score(r) == 45u64
+}
+"#;
+    let dir = source_tree(
+        "identity_inputs",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"identity_inputs\", caps: [] }\n",
+            ),
+            ("identity_inputs.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_conditional_vec() {
+    let source = r#"namespace conditional_vec
+pub fn route(keep:bool) -> Vec<u64> {
+    let items:Vec<u64> = if keep { [7u64] } else { [] }
+    items
+}
+@budget(max_heap_allocs: 0)
+pub fn empty_route() -> u64 { route(false).len() }
+test "unselected branch does not allocate" {
+    assert route(true)[0] == 7u64
+    assert empty_route() == 0u64
+}
+"#;
+    let dir = source_tree(
+        "conditional_vec",
+        &[
+            ("package.blood", "Package { name: \"conditional_vec\", caps: [] }\n"),
+            ("conditional_vec.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}

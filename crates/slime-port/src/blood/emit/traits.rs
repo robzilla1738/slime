@@ -42,7 +42,7 @@ impl BloodCtx<'_> {
                 }
             }
             self.index_item(&crate::blood::ast::Item::Fn(f.clone()), None);
-            self.emit_fn(&f, false);
+            self.emit_fn(&f, None);
         }
         true
     }
