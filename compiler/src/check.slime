@@ -2334,6 +2334,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }
             let arithmetic = arithmetic_method(base_ty.as_str(), etext.as_str())
             let hint = if pushing { generic_inner(base_ty.as_str()) } else if arithmetic || float_method(base_ty.as_str(), etext.as_str()) { base_ty.as_str() } else { fallback.as_str() }
+            let keyed = base_ty.starts_with("Map<") || base_ty.starts_with("Set<")
+            let mut storage: Vec<String> = Vec.new()
+            if keyed && (etext == "insert" || etext == "get" || etext == "contains" || etext == "contains_key" ||
+                          etext == "remove" || etext == "swap_remove") {
+                storage = split_top_comma(generic_inner(base_ty.as_str()))
+                let count = if etext == "insert" && base_ty.starts_with("Map<") { 2u32 } else { 1u32 }
+                if ell != count { ctx.diags.push(diag_new("E0309", "wrong collection method arity", est, een)) }
+            }
             let mut fields: Vec<String> = Vec.new()
             if is_enum_name(prog, base_ty.as_str()) {
                 let key = type_key(ast, base_ty.as_str())
@@ -2342,9 +2350,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             while ai < ae {
                 let i = ai - els.to_usize()
-                let param = if i < fields.len() { fields[i].as_str() } else { hint }
+                let param = if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() } else { hint }
                 let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, param)
                 let arg = ast.call_args[ai].value
+                if i < storage.len() {
+                    let view = i == 0usize && etext != "insert" && param == "String" && actual == "str"
+                    if !view && !tys_compatible(prog, param, actual.as_str()) {
+                        ctx.diags.push(diag_new("E0301", "collection argument type mismatch", ast.call_args[ai].start, ast.call_args[ai].end))
+                    }
+                    if etext == "insert" { check_lifetime(ast, mut ctx, arg) }
+                }
                 if match ast.call_args[ai].mode { .Mut => true, _ => false } { mark_write(ast, mut ctx, arg) }
                 extend_loan(mut ctx, arg.to_usize(), een)
                 if pushing || fields.len() > 0usize { check_lifetime(ast, mut ctx, arg) }
@@ -2544,8 +2559,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         }
         .Index => {
             let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
-            let it = check_expr(prog, ast, mut ctx, eb, "usize")
-            if it.as_str() == "Range" { ty = slice_type(bt.as_str()) }
+            let mut storage: Vec<String> = Vec.new()
+            if bt.starts_with("Map<") { storage = split_top_comma(generic_inner(bt.as_str())) }
+            let index = if storage.len() == 2usize { storage[0usize].as_str() } else { "usize" }
+            let it = check_expr(prog, ast, mut ctx, eb, index)
+            if storage.len() == 2usize {
+                if !(index == "String" && it == "str") && !tys_compatible(prog, index, it.as_str()) {
+                    ctx.diags.push(diag_new("E0301", "incorrect map key type", est, een))
+                }
+                ty = storage[1usize].clone()
+            } else if it.as_str() == "Range" { ty = slice_type(bt.as_str()) }
             else if bt.starts_with("Vec<") { ty = unwrap_generic_arg(bt.as_str(), "Vec<") }
             else if bt.starts_with("[") && bt.ends_with("]") {
                 ty = array_elem_ty(bt.as_str())

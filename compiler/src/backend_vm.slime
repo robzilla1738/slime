@@ -1660,7 +1660,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 .Agg => {
                                     if base.s == "#map" {
                                         let (_, row) = bucket_for(base, idx, key_hash(idx, 2166136261u32))
-                                        if row == 0u32 { return (false, val_unit(), String.from("missing map key")) }
+                                        if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
                                         out_v = clone_val(base.kids[row.to_usize() - 1usize].kids[1usize])
                                     } else if base.s == "#range" {
                                         let (ok, item, error) = range_at(base, unsigned_bits(idx.i))
@@ -1819,7 +1819,11 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                     let v = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start, locals.as_slice())
                     if lid >= locals.len() { return (false, val_unit(), String.from("VM store to unknown local")) }
                     let mut agg = clone_val(locals[lid])
-                    if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
+                    if agg.s == "#map" {
+                        let (_, row) = bucket_for(agg, idx, key_hash(idx, 2166136261u32))
+                        if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
+                        agg.kids[row.to_usize() - 1usize].kids[1usize] = v
+                    } else if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
                         let (ok, start, end) = slice_bounds(agg.kids.len(), idx.kids[0usize], idx.kids[1usize], idx.b)
                         if !ok || end - start != v.kids.len() {
                             return (false, val_unit(), String.from("invalid mutable slice writeback"))
