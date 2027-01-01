@@ -3672,3 +3672,35 @@ test "an outer name survives range construction" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 1);
 }
+
+#[test]
+fn blood_owned_search() {
+    let source = r#"namespace owned_search
+pub struct Name { pub label: Option<str> }
+pub fn recover(raw: std.bytes.Bytes) -> str { raw.to_str() ?? "broken" }
+test "search keeps decoded strings owned across inline and spill" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("aα β")
+    let x: str = bytes.to_str() ?? ""
+    assert x.contains("α ") && x.starts_with("a") && x.ends_with("β")
+    assert x.contains("") && x.len == 6
+    bytes.push_str("more than the inline storage can hold")
+    let kept = recover(bytes)
+    assert kept.contains("inline") && !kept.ends_with("β")
+    bytes.push_byte(255u8)
+    assert recover(bytes) == "broken"
+    std.r#test.assert_eq_str("snapshot",x,"aα β")
+}
+"#;
+    let dir = source_tree(
+        "owned_search",
+        &[
+            ("package.blood", "Package { name: \"owned_search\", caps: [] }\n"),
+            ("owned_search.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
