@@ -594,6 +594,37 @@ fn equal_value(a: Val, b: Val) -> bool {
     }
 }
 
+fn split_text(text: str, delim: str) -> Val {
+    let bytes = text.as_bytes()
+    let mut start = 0usize
+    while start <= bytes.len() {
+        if (start == bytes.len() || (bytes[start] & 192u8) != 128u8) && text[start..text.len()].starts_with(delim) {
+            let mut pair = val_agg("")
+            pair.kids.push(val_str(text[0usize..start]))
+            pair.kids.push(val_str(text[start + delim.len()..text.len()]))
+            let mut found = val_agg("Some")
+            found.kids.push(pair)
+            return found
+        }
+        start += 1usize
+    }
+    val_agg("None")
+}
+
+fn write_text(mut locals: Vec<Val>, lid: usize, op: str, arg: Val) -> (bool, Val, String) {
+    if lid >= locals.len() { return (false, val_unit(), String.from("missing string receiver")) }
+    if op == "push_str" { locals[lid].s.push_str(arg.s.as_str()) }
+    else if op == "push_scalar" {
+        if arg.i < 0i64 || arg.i > 1114111i64 { return (true, val_bool(false), String.new()) }
+        let ok = locals[lid].s.push_scalar(arg.i.to_u32())
+        return (true, val_bool(ok), String.new())
+    }
+    else if op == "push_u64_dec" { locals[lid].s.push_u64_dec(unsigned_bits(arg.i)) }
+    else if op == "clear" { locals[lid].s.clear() }
+    else { return (false, val_unit(), vm_err("unsupported text mutation", op)) }
+    (true, val_unit(), String.new())
+}
+
 fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
     let os = m.funcs[fi].rvals[rvi].ops_start
     let ol = m.funcs[fi].rvals[rvi].ops_len
@@ -601,6 +632,26 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     let mname = mname_s.as_str()
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     let recv = eval_op(m, fi, os, locals.as_slice())
+    if match recv.kind { .Str => true, _ => false } {
+        if ol == 2u32 && (mname == "starts_with" || mname == "ends_with" || mname == "contains" || mname == "split_once") {
+            let arg = eval_op(m, fi, os + 1u32, locals.as_slice())
+            let text = recv.s.as_str()
+            let needle = arg.s.as_str()
+            if mname == "split_once" { return (true, split_text(text, needle), String.new()) }
+            let ok = if mname == "starts_with" { text.starts_with(needle) }
+                else if mname == "ends_with" { text.ends_with(needle) } else { text.contains(needle) }
+            return (true, val_bool(ok), String.new())
+        }
+        if (ol == 2u32 && (mname == "push_str" || mname == "push_scalar" || mname == "push_u64_dec")) ||
+           (ol == 1u32 && mname == "clear") {
+            if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+                return (false, val_unit(), String.from("text mutation requires a local"))
+            }
+            let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+            let arg = if ol == 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+            return write_text(mut locals, lid, mname, arg)
+        }
+    }
     if (mname == "wrap_u8" || mname == "clamp_u8") && ol == 1u32 {
         return byte_value(recv, mname == "clamp_u8")
     }
@@ -1400,8 +1451,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 out_v = val_f64(f64.from_bits(unsigned_bits(cargs[0usize].i)))
                             } else if cname == "f32.from_bits" && cargs.len() == 1usize {
                                 out_v = val_f32(f32.from_bits(cargs[0usize].i.to_u32()))
-                            } else if cname == "String.from" || cname == "String.new" {
-                                out_v = if cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
+                            } else if cname == "String.from" || cname == "String.new" || cname == "String.with_capacity" {
+                                out_v = if cname == "String.from" && cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
                             } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
                                 out_v = val_agg("")
                             } else {

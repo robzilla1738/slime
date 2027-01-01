@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, matrix_width, method_leaf, receiver_call, ty_to_str, wrapped_method}
+use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, matrix_width, method_leaf, mutates_receiver, receiver_call, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -1218,6 +1218,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 None => {}
             }
             let recv = expr_ty(checked, off, ea)
+            if target.len() == 0usize && mutates_receiver(recv.as_str(), etext.as_str()) { mode = ParamMode.Mut }
             if target.len() == 0usize && wrapped_method(recv.as_str(), etext.as_str()) {
                 return lower_wrapped(ast, checked, off, mut c, eu, recv.as_str(), ety.as_str())
             }

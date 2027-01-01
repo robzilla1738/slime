@@ -1350,7 +1350,17 @@ fn success_type(ty: str) -> String {
     String.from("unknown")
 }
 
+pub fn mutates_receiver(recv: str, method: str) -> bool {
+    if recv == "String" {
+        return method == "clear" || method == "push_str" || method == "push_scalar" || method == "push_u64_dec" || method == "reserve"
+    }
+    (recv.starts_with("Vec<") || recv.starts_with("[")) &&
+        (method == "push" || method == "pop" || method == "swap" || method == "swap_remove" ||
+         method == "clear" || method == "reserve" || method == "insert" || method == "remove")
+}
+
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
+    if (recv == "String" || recv == "str") && method == "split_once" { return Some(String.from("Option<(str,str)>")) }
     if is_vec_ty(recv) && method == "normalize" { return Some(String.from(recv)) }
     if method == "to_u8" { return Some(String.from("u8")) }
     if method == "to_u16" { return Some(String.from("u16")) }
@@ -2221,7 +2231,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let ae = ai + ell.to_usize()
             let mut first = String.from("unknown")
             let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
-            if pushing || etext == "pop" || etext == "clear" || etext == "insert" || etext == "remove" || etext == "push_str" {
+            if mutates_receiver(base_ty.as_str(), etext.as_str()) {
                 mark_write(ast, mut ctx, ea)
             }
             let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }

@@ -600,6 +600,17 @@ static inline bool slime_str_contains(slime_str s, slime_str needle) {
     }
     return false;
 }
+static inline bool slime_str_split_once(slime_str s, slime_str delim, slime_str *left, slime_str *right) {
+    if (delim.len > s.len) return false;
+    for (size_t i = 0; i <= s.len - delim.len; i++) {
+        if (delim.len && memcmp(s.ptr + i, delim.ptr, delim.len)) continue;
+        size_t cut = i + delim.len;
+        *left = (slime_str){s.ptr, i};
+        *right = (slime_str){cut ? s.ptr + cut : s.ptr, s.len - cut};
+        return true;
+    }
+    return false;
+}
 static inline slime_string slime_string_new(void) {
     slime_string s = { NULL, 0, 0 };
     return s;

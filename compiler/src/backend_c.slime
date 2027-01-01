@@ -1338,6 +1338,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 None => {}
             }
             if is_enum_ty(prog, bt.as_str()) { return type_key(ast, bt.as_str()) }
+            if m == "split_once" { return String.from("Option<(str,str)>") }
             if m == "to_u8" || m == "wrap_u8" || m == "clamp_u8" { return String.from("u8") }
             if m == "to_u16" { return String.from("u16") }
             if m == "to_u32" { return String.from("u32") }
@@ -3761,6 +3762,24 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         o.push_str(base.as_str())
         o.push_str(if bt == "f32" { ", true)" } else { ", false)" })
         return o
+    }
+    if m == "split_once" && ell == 1u32 && (bt == "str" || bt == "String") {
+        let mut text = base
+        if bt == "String" {
+            let mut expr = String.from("slime_string_val_as_str(")
+            expr.push_str(text.as_str()); expr.push_str(")")
+            text = expr
+        }
+        let source = save_value(mut cg, "str", text.as_str())
+        let delim = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "str")
+        let result = save_value(mut cg, "Option<(str,str)>", "{0}")
+        let mut line = String.from("  ")
+        line.push_str(result.as_str()); line.push_str(".tag = slime_str_split_once(")
+        line.push_str(source.as_str()); line.push_str(", "); line.push_str(delim.as_str())
+        line.push_str(", &"); line.push_str(result.as_str()); line.push_str(".val.f0, &")
+        line.push_str(result.as_str()); line.push_str(".val.f1);\n")
+        emit_stmt(mut cg, line.as_str())
+        return result
     }
     if m == "to_f32" { let mut o = String.from("((float)("); o.push_str(base.as_str()); o.push_str("))"); return o }
     if m == "to_f64" { let mut o = String.from("((double)("); o.push_str(base.as_str()); o.push_str("))"); return o }
