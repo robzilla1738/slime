@@ -1,5 +1,6 @@
 """Demux fragmented media and compare every decoded frame with independent codecs."""
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -18,6 +19,37 @@ def fragmented(source, target, flags):
     data = target.read_bytes()
     assert b"mvex" in data and data.count(b"moof") >= 2 and data.count(b"mdat") >= 2
     return data
+
+
+def box(tag, body):
+    return be(8 + len(body)) + tag + body
+
+
+def backwards_base(source, fragmented):
+    # Point each tfhd at the end of its mdat. Reach the first sample with a
+    # negative offset and the second by continuing after the first run.
+    raw = source.read_bytes()
+    packets = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                                       "packet=size,pos", "-of", "csv=p=0", source], text=True)
+    samples = [raw[pos:pos + size] for size, pos in
+               (map(int, row.split(",")) for row in packets.splitlines())]
+    assert len(samples) == 12
+    prefix = fragmented[:fragmented.index(b"moof") - 4]
+    prefix = replace(prefix, prefix.index(b"trex") + 20, be(len(samples[0])))
+    for i in range(0, len(samples), 2):
+        payload = samples[i] + samples[i + 1]
+        mfhd = box(b"mfhd", be(0) + be(1 + i // 2))
+        size = be(len(samples[i])) if i else b""
+        first = box(b"trun", be(1) + be(1) + be(2**32 - len(payload)))
+        second = box(b"trun", be(0x200) + be(1) + be(len(samples[i + 1])))
+
+        def fragment(base):
+            header = box(b"tfhd", be(17 if i else 1) + be(1) + base.to_bytes(8, "big") + size)
+            return box(b"moof", mfhd + box(b"traf", header + first + second))
+
+        mdat = box(b"mdat", payload)
+        prefix += fragment(len(prefix) + len(fragment(0)) + len(mdat)) + mdat
+    return prefix
 
 
 def exercise(cli, root):
@@ -44,6 +76,9 @@ def exercise(cli, root):
     movie = root / "frag.mp4"
     data = fragmented(single, movie, "+frag_keyframe+empty_moov+default_base_moof")
     compare(cli, movie, "mp4-h264", expected)
+    negative = root / "negative.mp4"
+    negative.write_bytes(backwards_base(single, data))
+    compare(cli, negative, "mp4-h264", expected)
     run = data.index(b"trun")
     header = data.index(b"tfhd")
     seq = data.index(b"mfhd")
