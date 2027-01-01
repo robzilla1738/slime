@@ -3837,3 +3837,47 @@ test "owned keys retain their original bytes and support borrowed lookups" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_shared_slot() {
+    let source = r#"namespace shared_slot
+struct Cache { data: Vec<u8> }
+
+pub fn open() -> u64 {
+    let data: Vec<u8> = []
+    data.push(98u8)
+    let item = Cache { data: move data }
+    match std.hot.try_box_new_shared<Cache>(move item) {
+        .Ok(key) => key,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn update(key: u64) -> bool {
+    let .Some(item) = std.hot.try_box_take<Cache>(key) else { return false }
+    defer { std.hot.box_put<Cache>(key, move item) }
+    if std.hot.try_box_drop<Cache>(key) { return false }
+    item.data.push(44u8)
+    item.data.len() == 2u64
+}
+
+test "shared cache survives deferred release" {
+    let key = open()
+    assert key != 0u64
+    assert update(key)
+    assert std.hot.try_box_drop<Cache>(key)
+    assert !std.hot.try_box_drop<Cache>(key)
+}
+"#;
+    let dir = source_tree(
+        "shared_slot",
+        &[
+            ("package.blood", "Package { name: \"shared_slot\", caps: [] }\n"),
+            ("shared_slot.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
