@@ -112,7 +112,7 @@ pub fn is_num_ty(t: str) -> bool {
 
 pub fn is_copy_primitive(t: str) -> bool {
     is_num_ty(t) || t == "bool" || t == "char" || t == "str" || t == "()" ||
-    t == "IoError" || t.starts_with("[")
+    t == "IoError" || t.starts_with("[") || is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4"
 }
 
 fn unwrap_generic_arg(t: str, prefix: str) -> String {
@@ -124,7 +124,7 @@ fn unwrap_generic_arg(t: str, prefix: str) -> String {
     String.from(t[pb.len()..b.len() - 1usize])
 }
 
-fn split_top_comma(s: str) -> Vec<String> {
+pub fn split_top_comma(s: str) -> Vec<String> {
     let mut parts: Vec<String> = Vec.new()
     let b = s.as_bytes()
     let mut depth = 0u32
@@ -176,7 +176,7 @@ fn array_elem_ty(t: str) -> String {
     String.from(inner)
 }
 
-fn base_type_head(t: str) -> str {
+pub fn base_type_head(t: str) -> str {
     let b = t.as_bytes()
     let mut i = 0usize
     while i < b.len() {
@@ -186,7 +186,7 @@ fn base_type_head(t: str) -> str {
     t
 }
 
-fn generic_inner(t: str) -> str {
+pub fn generic_inner(t: str) -> str {
     let b = t.as_bytes()
     let mut i = 0usize
     while i < b.len() {

@@ -488,11 +488,17 @@ fn parse_type_params(toks: [Token], mut p: Parser) -> (u32, u32) {
         } else {
             names.push(tp)
         }
-        // Skip optional trait bounds `: A + B`
         if !is_const && eat(toks, mut p, .Colon) {
-            let _ = parse_dotted_path(toks, mut p)
-            while eat(toks, mut p, .Plus) {
-                let _ = parse_dotted_path(toks, mut p)
+            // Like the Rust checker, either built-in bound proves a copy.
+            let mut copy = false
+            loop {
+                let bound = parse_dotted_path(toks, mut p)
+                if bound == "Copy" || bound == "Ord" { copy = true }
+                if !eat(toks, mut p, .Plus) { break }
+            }
+            if copy {
+                let slot = p.ast.strs.len() + names.len() - 1usize
+                p.ast.copy_params.push(slot.to_u32())
             }
         }
         if p.pending_gt || !eat(toks, mut p, .Comma) { break }
