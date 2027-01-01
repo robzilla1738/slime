@@ -359,6 +359,10 @@ fn collect_vp8(data: [u8], start: usize, end: usize, parent: u64, depth: usize,
         count[0usize] += 1usize
         if count[0usize] > limits.max_chunks { return Err(media_err(.LimitExceeded, pos, 1236u32)) }
         let (id, body, finish) = ebml_element(data, pos, end)?
+        if parent == 0x1f43b675u64 && id == 0x1f43b675u64 {
+            // Don't silently drop later clusters from live, unbounded streams.
+            return Err(media_err(.UnsupportedFeature, pos, 1268u32))
+        }
         if (parent == 0u64 && id == 0x18538067u64) ||
            (parent == 0x18538067u64 && (id == 0x1654ae6bu64 || id == 0x1f43b675u64)) ||
            (parent == 0xaeu64 && id == 0xe0u64) || (parent == 0x1f43b675u64 && id == 0xa0u64) {

@@ -1883,9 +1883,9 @@ pub fn decode_vp8_ivf(data: [u8], limits: MediaLimits) -> Result<Vp8Video, Media
         packets.push(Vp8Packet { start: pos, end: end, invisible: false })
         pos = end
     }
-    let video = decode_vp8_packets(data, packets.as_slice(), width, height, limits)?
-    if expected != 0usize && expected != 4294967295usize && video.frame_count != expected {
+    // IVF counts encoded packets, including hidden prediction frames.
+    if expected != 0usize && expected != 4294967295usize && packets.len() != expected {
         return Err(media_err(.InvalidData, pos, 730u32))
     }
-    Ok(video)
+    decode_vp8_packets(data, packets.as_slice(), width, height, limits)
 }

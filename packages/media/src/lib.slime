@@ -157,3 +157,33 @@ test "media sniff, vp8 negative controls, and svg text/gradients" {
     let right_i = 31usize * 4usize
     assert img.pixels[right_i + 2usize] > img.pixels[right_i]
 }
+
+test "VP8 packet, output and reference bounds" {
+    // First two libvpx packets from the blue 32x32 FFmpeg control.
+    let data: [u8; 74] = [
+        208u8, 2u8, 0u8, 157u8, 1u8, 42u8, 32u8, 0u8, 32u8, 0u8,
+        0u8, 71u8, 8u8, 133u8, 133u8, 136u8, 133u8, 132u8, 136u8, 2u8,
+        2u8, 2u8, 117u8, 170u8, 3u8, 248u8, 2u8, 8u8, 33u8, 8u8,
+        61u8, 0u8, 254u8, 255u8, 77u8, 18u8, 255u8, 252u8, 88u8, 87u8,
+        241u8, 97u8, 95u8, 197u8, 133u8, 127u8, 241u8, 97u8, 95u8, 252u8,
+        252u8, 206u8, 237u8, 197u8, 252u8, 230u8, 0u8, 177u8, 1u8, 0u8,
+        5u8, 16u8, 172u8, 0u8, 24u8, 0u8, 24u8, 88u8, 47u8, 244u8,
+        0u8, 8u8, 112u8, 0u8,
+    ]
+    let packets = [
+        vp8.Vp8Packet { start: 0usize, end: 57usize, invisible: false },
+        vp8.Vp8Packet { start: 57usize, end: 74usize, invisible: false },
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 1usize
+    assert vp8.decode_vp8_packets(data, packets, 32u32, 32u32, limits).is_err()
+    limits.max_frames = 2usize
+    limits.max_output_bytes = 3071usize
+    assert vp8.decode_vp8_packets(data, packets, 32u32, 32u32, limits).is_err()
+    limits.max_output_bytes = 3072usize
+    let video = vp8.decode_vp8_packets(data, packets, 32u32, 32u32, limits)?
+    assert video.frame_count == 2usize && video.pixels.len() == 3072usize
+    assert video.pixels[1536usize] == 41u8
+    assert video.pixels[2560usize] == 240u8
+    assert video.pixels[2816usize] == 110u8
+}
