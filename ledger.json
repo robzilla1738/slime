@@ -659,22 +659,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Q09": {
-   "agent": "helium-z03",
-   "branch": "v0.1.0/work/Q09-rehearse-a-complete-release-locally",
-   "since": "2027-01-01T02:09:54Z",
-   "until": "2027-01-01T14:16:01Z",
-   "writes": [
-    ".github/workflows/release.yml",
-    "Cargo.lock",
-    "bench/v010/q09",
-    "crates/slime-cluster/Cargo.toml",
-    "docs/v0.1.0/evidence/orders/Q09",
-    "docs/v0.1.0/release-notes-v0.1.0-draft.md"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1436,5 +1421,22 @@
    "second": "helium-spruce"
   }
  },
- "review": {}
+ "review": {
+  "Q09": {
+   "agent": "helium-z03",
+   "branch": "v0.1.0/work/Q09-rehearse-a-complete-release-locally",
+   "commit": "c90758df46ed58625b4596a246d82e941ef7d30f",
+   "evidence": "docs/v0.1.0/evidence/orders/Q09/README.md",
+   "since": "2027-01-01T02:09:54Z",
+   "submitted": "2027-01-01T02:25:42Z",
+   "writes": [
+    ".github/workflows/release.yml",
+    "Cargo.lock",
+    "bench/v010/q09",
+    "crates/slime-cluster/Cargo.toml",
+    "docs/v0.1.0/evidence/orders/Q09",
+    "docs/v0.1.0/release-notes-v0.1.0-draft.md"
+   ]
+  }
+ }
 }
