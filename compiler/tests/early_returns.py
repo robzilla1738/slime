@@ -99,6 +99,28 @@ class EarlyReturn(unittest.TestCase):
             pub fn main() { show(should_run(false)); show(should_run(true)) }
         """, "false\ncalled\nnone\n")
 
+    def test_evaluation_order(self):
+        self.compare("""
+            fn mark(n: i32) -> i32 { println(n); n }
+            fn stop() -> Option<i32> { println("stop"); None }
+            fn add(a: i32, b: i32, c: i32) -> i32 { a + b + c }
+            fn calc() -> Option<i32> { Some(mark(1i32) + add(mark(2i32), stop()?, mark(3i32))) }
+            pub fn main() {
+                match calc() { Some(n) => println(n), None => println("none") }
+            }
+        """, "1\n2\nstop\nnone\n")
+
+    def test_direct_constructors(self):
+        self.compare("""
+            fn run() -> Result<i64, i32> {
+                let good: i32 = Ok(8i32)?
+                println(good)
+                let bad: i32 = Err(19i32)?
+                Ok(bad.to_i64())
+            }
+            pub fn main() { match run() { Ok(n) => println(n), Err(e) => println(e) } }
+        """, "8\n19\n")
+
     def test_invalid_propagation(self):
         cases = [
             "fn f(x: Option<i32>) -> Result<i32, i32> { Ok(x?) }",
