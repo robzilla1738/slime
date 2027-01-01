@@ -9,6 +9,53 @@ This draft is for reviewing the implementation. Q10 is still active. A successfu
 
 The [feature tracker](../../../FEATURES.md) records 171 confirmed implementations. The [qualification backlog](../../../QUALIFICATION-BACKLOG.md) separates the five implementation gaps from the other 77 provisional orders. The ledger records 94 accepted and 82 provisional, including 56 missed targets. All 45 gates still need qualification on the same source. Earlier evidence below belongs to the revisions named.
 
+## Try the review build
+
+From a clean checkout of this draft, build once using the [project toolchain](../../../../../AGENTS.md). If the local executable already exists, start with the version check. The snapshot intentionally retains the workspace version. The math example should pass three tests on each execution engine. The cluster example should recover one worker, maintain parity and record each of four effects once.
+
+```sh
+cargo build --locked --offline --release -p slime-cli
+python3 -B tools/dist/check-version.py target/release/slime
+target/release/slime test examples/01_hello_math.slime --no-record
+target/release/slime test examples/01_hello_math.slime --backend jit --no-record
+target/release/slime cluster verify --workers 2 --steps 4 --kill-step 2
+```
+
+## Checks on the combined source
+
+The source at [34fcce2f](https://github.com/robzilla1738/slime/commit/34fcce2fc918c5fd8aa9a715825f13ee4ba78e13) includes #603 through #608 and the independent cases. The Mac used macOS 27.3.1, Apple M5 Max, Rust and Cargo 1.100.1, Clang 23.1.8, Python 3.15.3 and Node 26.15.1.
+
+- 46 focused tests passed for task admission, real-time waits, recording, server behavior, gradients and trusted code. All 11 Q09 rehearsal tests passed.
+- Runtime contract checks covered 710 exported functions across 11 services. All ten amalgamations matched. Specification checks and editor validation passed.
+- The review audit at `fb510d71` passed all 19 tests. An independent reviewer added a stale assignment case in `f5f9319a`, bringing the total to 20 passing tests. It verified the 176 prior order commits are ancestors of the pinned source and found each order’s evidence at its recorded commit. Five original negative controls failed at `281808d7`. The earlier draft accepted unrelated history, the wrong evidence file, self-review, incorrect counts and conflicting decisions. The updated verifier rejected all five, and rejected a stale source pin during assembly.
+- The open [Metal sanitizer finding](../R09/compact-waits.md) also reproduced in an independent Apple-only control with 5,224 bytes reported. No check was suppressed. A separate duplicate diagnostic for active transitive Console calls remains open.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=7
+cargo test --locked --offline -p slime-cli --test r09_task_admission --test r09_review_mixed_timer --test cli_review_redwood --test m02_grad_syntax --test v007_merge3_path --test v007_server_surface --test w01_review_birch_adversarial -p slime-mir --test c01_trusted_inventory --test c01_review_trusted_inventory_adversarial --no-fail-fast -- --test-threads=1
+python3 -B runtime/tools/amalgamate.py --check
+python3 -B runtime/contracts/check_contracts.py
+python3 -B -m unittest discover -s bench/v010/q09/tests
+python3 -B tools/spec_facts.py --check
+node tools/validate_editor.mjs
+```
+
+### Optimized Mac build
+
+The CLI build took 2 minutes 56 seconds with prebuilt dependencies. The binary measured 34,912,096 bytes. Its local SHA-256 is `36f2cb4066215ad4a289932ea994b4747220749962790add8d4c95f868f54291`. This identifies this Mac artifact only. These measurements do not establish a performance or size pass against a qualified baseline.
+
+The VM and JIT each passed all three math cases. The cluster run reported one recovery with exact parity and four effects out of four. The package audit checked and verified all 81 packages. All 80 library consumers passed and 78 packages ran 153 tests without failures. All 106 documentation examples passed their specified checks. Three C interop cases and three Rust migration cases passed. The self-host bootstrap produced identical stage-two and stage-three binaries and C output. All 25 generated programs agreed across engines. Full compiler parity remains open.
+
+```sh
+export SLIME_BIN="$PWD/target/release/slime"
+shasum -a 256 "$SLIME_BIN"
+bash tools/check_docs_codeblocks.sh
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$SLIME_BIN" --strict-trusted
+cargo test --locked --offline --no-fail-fast -p slime-interop --test t13_live_c_libs -p slime-migrate --test z01_differential_parity
+SLIME="$SLIME_BIN" Z03_WORK=target/q10-selfhost-34fcce2f bash compiler/tests/stage_bootstrap.sh
+```
+
+
 ## Verify the draft
 
 Use a clean full checkout of the review branch with the ledger available locally. The audit reports the exact review commit separately from the compiler source revision. Only the Q10 audit and progress pages can differ between them.
@@ -29,7 +76,7 @@ The review combines the fixes below on an isolated worktree based on [68a02adc](
 | [#603](https://github.com/robzilla1738/slime/pull/603) | Effects from inactive target branches no longer leak into active builds. Invalid types still fail. | [Checker](../../stab-b2-when-effects.md) |
 | [#604](https://github.com/robzilla1738/slime/pull/604) | A real test can print through a helper. An ordinary export named like a test cannot. Both seeded parser failures remain visible. | [Test runner](../../stab-e.md) |
 | [#605](https://github.com/robzilla1738/slime/pull/605) | The product of 2, 3 and 5 is 30. An empty product returns 1 and an explicit zero seed stays zero. The GPU race checker retains the lane guard. | [GPU and optimizer](../G01/stab-a.md) |
-| [#606](https://github.com/robzilla1738/slime/pull/606) | A single manifest edit covers both a version change and a new path. Restore preserves CRLF and refuses intervening edits. | [Upgrade](../P03/edition-upgrade.md) |
+| [#606](https://github.com/robzilla1738/slime/pull/606) | A single manifest edit covers both an edition change and a new dependency path. Restore preserves CRLF and refuses intervening edits. | [Upgrade](../P03/edition-upgrade.md) |
 | [#607](https://github.com/robzilla1738/slime/pull/607) | Paired builds check default recording and explicit opt-out. Nested gradients have known answers on VM, JIT and native. Cycles must fail. | [CLI test corrections](../../cli-regressions-jan.md) |
 | [#608](https://github.com/robzilla1738/slime/pull/608) | The native scheduler reports a closed channel deadlock. Timers and external waits can still make progress. | [Task runtime and sanitizer results](../R09/compact-waits.md) |
 
