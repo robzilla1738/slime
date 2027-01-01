@@ -22,6 +22,7 @@ mod borrow
 mod reflection
 mod mir
 mod order_index
+mod table_index
 mod backend_vm
 mod testing
 mod backend_c

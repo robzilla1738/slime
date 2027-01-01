@@ -1,0 +1,18 @@
+@copy
+struct Item { n: i32 }
+fn main() {
+    let mut t = table.<Item>.with_capacity(3usize)
+    let a = t.insert(Item { n: 1i32 })
+    let b = t.insert(Item { n: 2i32 })
+    let c = t.insert(Item { n: 3i32 })
+    let _ = t.remove(b)
+    for i in 0usize..80usize {
+        let d = t.insert(Item { n: i.to_i32() })
+        assert t.get(b).is_none()
+        assert t.get(d).expect("live").n == i.to_i32()
+        let _ = t.remove(d)
+    }
+    assert t.len() == 2usize
+    assert t.get(a).expect("first").n == 1i32
+    assert t.get(c).expect("last").n == 3i32
+}

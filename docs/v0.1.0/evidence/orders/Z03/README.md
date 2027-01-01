@@ -1759,3 +1759,98 @@ git show 1849b80b:std/str.slime > "$root/str.slime"
 ```
 
 Build times were 12.35, 5.10 and 4.65 seconds. Both stage outputs matched exactly, with an 849,176-byte executable and 2,314,193-byte C file. The intermediate binary size increase is still open for qualification. This change addresses joined local text and payload aliases. Comprehensive aggregate lifetime checking is still open.
+
+### Generational table execution
+
+Independent tests `faa54dba`, `7988f7c1`, `42c92376` and `2e3aefb9`. Implementations `54858507`, `14741f0f`, `2e9b7861` and `4b4676fd`. Earlier stage `4e81d525` passed the literal row control but had no table constructor. An intermediate implementation discarded row mutations on continue and break, and failed to reject insertion during mutable iteration. The corrected VM uses a fresh arena per constructor across nested calls, a generational slot index and a dense reverse mapping. Mutable iteration commits the row through a scoped guard on all exits. Disjoint projected tables remain writable.
+
+The same arm64 macOS 27.3.1 host used rustc 1.100.1, release Slime 0.0.10, Clang 23.1.8 and Python 3.15.3. Set SLIME to the seed and Z03_SLIMEC to the preceding stage for the initial red run.
+
+```sh
+python3 -B compiler/tests/tables.py
+```
+
+At `2e9b7861` run the following, switching to an aggregate checkout at `4202e2eb` for coverage.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/tables/$d; done
+root=target/z03/tables
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/associative.py
+python3 -B compiler/tests/tables.py
+python3 -B compiler/tests/table_borrows.py
+python3 -B compiler/tests/callables.py
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+python3 -B - <<'PY'
+import glob,json,os,subprocess
+passed=total=0
+for path in sorted(glob.glob('std/*.slime')):
+    p=subprocess.run([os.environ["Z03_SLIMEC"],"test",path,"--json","--no-record"],text=True,capture_output=True,timeout=20)
+    report=json.loads(p.stdout)
+    passed+=report["passed"]
+    total+=report["executed"]
+    if p.returncode:
+        print(path,report["failed"],sorted({case["error"] for case in report["tests"] if case["error"]}))
+print(passed,total)
+PY
+```
+
+This passed 10 associative, 6 table, 1 disjoint iteration and 6 callable cases. The aggregate checked 57/57 standard modules, 290/291 package sources and 8/8 examples. VM execution rose from 121 to 124 of 131 tests with graph, physics and UI quad emission. Remaining failures are iter, serde, simd and four UI tests. The one check failure came from lens_core using a u32 capacity, which the seed accepts. After correcting this and adding an explicit capacity control, run the following from the implementation checkout.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/table_index/$d; done
+root=target/z03/table_index
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/tables.py
+python3 -B compiler/tests/table_borrows.py
+# From the aggregate checkout at 779fee4e
+"$Z03_SLIMEC" check packages/lens_core/src/lib.slime
+```
+
+The corrected seven table cases and projection test passed, and lens_core checked cleanly. Seed and stage builds took 16.37, 6.09 and 5.62 seconds. Stages two and three matched exactly. The executable was 882,728 bytes, C was 2,370,412 bytes, up from 849,176 and 2,314,193. Size and performance qualification remain open. These are VM execution results. The interpreter models logical capacity and copies internal values, so this does not prove physical zero allocation, a native SoA layout or C table emission. The Rust seed separately rejected reserve and retain_id_mut in lowering and lost a non-unit pair_mut result. These require separate seed repair.
+
+#### Duplicate pair trap
+
+The L03 contract requires AliasedPairMut when both live IDs refer to one row. At `bd76552b`, `7bb6dfeb` passed distinct and stale generations but the duplicate returned None. `57a2240e` traps after validating both handles. The three seed and VM cases passed, both bootstrap artifacts matched, binary size stayed 882,728 bytes and C grew by 14 bytes to 2,370,426. Stage timings on the same host were 16.23, 5.87 and 5.40 seconds.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/pair/$d; done
+root=target/z03/pair
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/table_pair_alias.py
+```
