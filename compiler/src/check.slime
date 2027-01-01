@@ -957,7 +957,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Field => {
             let bt = check_expr(prog, ast, mut ctx, ea, "unknown")
             let fnm = etext.as_str()
-            if bt.as_str() == "ComptimeField" && (fnm == "name" || fnm == "ty") {
+            if (bt.as_str() == "ComptimeField" && (fnm == "name" || fnm == "ty")) || (bt == "ComptimeVariant" && fnm == "name") {
                 set_expr_ty(mut ctx, eid, "str")
                 return String.from("str")
             }
@@ -1050,11 +1050,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             push_scope(mut ctx)
             // `comptime for f in T.fields`: `T` is a compile-time type parameter
             // reflected into field descriptors; it is never a runtime value.
-            let elem_ty = if ebool && is_comptime_fields_of_ty_param(ast, ctx, ea) {
-                set_expr_ty(mut ctx, ea, "ComptimeFields")
-                String.from("ComptimeField")
-            } else {
-                check_for_iter(prog, ast, mut ctx, ea)
+            let reflected = if ebool { reflection_element(prog, ast, mut ctx, ea) } else { None }
+            let elem_ty = match reflected {
+                Some(desc) => desc,
+                None => check_for_iter(prog, ast, mut ctx, ea),
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
             let _ = check_block(prog, ast, mut ctx, eb, "()")
@@ -1193,18 +1192,68 @@ fn set_expr_ty(mut ctx: CheckCtx, eid: u32, ty: str) {
     if slot < ctx.expr_tys.len() { ctx.expr_tys[slot] = String.from(ty) }
 }
 
-/// True when `eid` is `T.fields` for a generic type parameter `T` of the
-/// current function. Only valid as the iterable of a `comptime for`; `T` is a
-/// compile-time type, never bound as a runtime value.
-fn is_comptime_fields_of_ty_param(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
-    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
+fn known_schema_type(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, tid: u32) -> bool {
+    if tid == NO_NODE { return false }
+    let i = tid.to_usize()
+    match ast.tys[i].kind {
+        .Named => {
+            let n = ast.tys[i].name.clone()
+            if !has_str_in(ctx.ty_params.as_slice(), n.as_str()) && !is_copy_primitive(n.as_str()) &&
+                !is_struct_name(prog, n.as_str()) && !is_enum_name(prog, n.as_str()) && n != "Vec" &&
+                n != "String" && n != "Option" && n != "Result" && n != "Map" && n != "Set" { return false }
+        }
+        .Array => return known_schema_type(prog, ast, ctx, ast.tys[i].inner),
+        .Slice => return known_schema_type(prog, ast, ctx, ast.tys[i].inner),
+        .Tuple => {}
+        _ => return false,
+    }
+    let mut k = 0u32
+    while k < ast.tys[i].args_len {
+        if !known_schema_type(prog, ast, ctx, ast.ty_ids[(ast.tys[i].args_start + k).to_usize()]) { return false }
+        k += 1u32
+    }
+    true
+}
+
+fn reflection_element(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32) -> Option<String> {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return None }
     let eu = eid.to_usize()
-    let is_field = match ast.exprs[eu].kind { .Field => true, _ => false }
-    if !is_field || ast.exprs[eu].b != NO_NODE || ast.exprs[eu].text.as_str() != "fields" { return false }
+    let field = match ast.exprs[eu].kind { .Field => true, _ => false }
+    if !field || ast.exprs[eu].b != NO_NODE { return None }
+    let variants = ast.exprs[eu].text.as_str() == "variants"
+    if !variants && ast.exprs[eu].text.as_str() != "fields" { return None }
     let bu = ast.exprs[eu].a.to_usize()
-    if bu >= ast.exprs.len() { return false }
-    let is_path = match ast.exprs[bu].kind { .Path => true, _ => false }
-    is_path && has_str_in(ctx.ty_params.as_slice(), ast.exprs[bu].text.as_str())
+    if bu >= ast.exprs.len() { return None }
+    match ast.exprs[bu].kind {
+        .Path => {
+            let name = ast.exprs[bu].text.clone()
+            let descriptor = match lookup_var(ctx, name.as_str()) {
+                Some(ty) => !variants && ty == "ComptimeVariant",
+                None => false,
+            }
+            if !descriptor && !has_str_in(ctx.ty_params.as_slice(), name.as_str()) &&
+                !(variants && is_enum_name(prog, name.as_str())) && !(!variants && is_struct_name(prog, name.as_str())) { return None }
+        }
+        .TypeApply => {
+            let base = ast.exprs[bu].a.to_usize()
+            let name = ast.exprs[base].text.clone()
+            let valid = if variants { is_enum_name(prog, name.as_str()) } else { is_struct_name(prog, name.as_str()) }
+            if !valid {
+                ctx.diags.push(diag_new("E0302", "unknown reflected type", ast.exprs[base].start, ast.exprs[base].end))
+            }
+            let mut k = 0u32
+            while k < ast.exprs[bu].ty_len {
+                let tid = ast.ty_ids[(ast.exprs[bu].ty_start + k).to_usize()]
+                if !known_schema_type(prog, ast, ctx, tid) {
+                    ctx.diags.push(diag_new("E0302", "unknown reflected type argument", ast.tys[tid.to_usize()].start, ast.tys[tid.to_usize()].end))
+                }
+                k += 1u32
+            }
+        }
+        _ => return None,
+    }
+    set_expr_ty(mut ctx, eid, if variants { "ComptimeVariants" } else { "ComptimeFields" })
+    Some(String.from(if variants { "ComptimeVariant" } else { "ComptimeField" }))
 }
 
 fn has_str_in(list: [String], s: str) -> bool {
