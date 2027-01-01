@@ -1,5 +1,8 @@
 """Run concrete payloads and unmodified package sources on all three paths."""
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import generic_calls
@@ -72,6 +75,20 @@ class NominalExecution(unittest.TestCase):
                 println(choose(a) + choose(b))
             }
         """, "22\n")
+
+    def test_shorthand_rejects_conflicting_payload(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                enum Entry<T> { Item(T), Missing }
+                pub fn main() { let x: Entry<bool> = .Item(12i32) }
+            """)
+            for compiler in ("SLIME", "Z03_SLIMEC"):
+                with self.subTest(compiler=compiler):
+                    result = subprocess.run([os.environ[compiler], "check", path],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertGreater(result.returncode, 0)
+                    self.assertIn("E0301", result.stdout + result.stderr)
 
     def test_two_private_definitions_share_a_spelling(self):
         self.compare("""
