@@ -221,6 +221,9 @@ pub(super) fn emit_linked(
         }
     }
 
+    for projection in ctx.projections.values().filter(|p| !p.method).cloned().collect::<Vec<_>>() {
+        ctx.index_item(&Item::Fn(projection.helper), None);
+    }
     ctx.index_writeback(items());
     // Slime's constant declaration grammar cannot refer to a comptime
     // accessor. Carry the binding mode to dependent constants, in any order.
@@ -570,7 +573,18 @@ impl BloodCtx<'_> {
             Item::Fn(f) => {
                 self.em.flush_comments_before(f.line);
                 if let Some(projection) = self.projections.get(&f.name).cloned() {
-                    self.emit_fn(&projection.helper, None);
+                    if projection.method {
+                        self.emit_fn(&projection.helper, None);
+                    } else {
+                        // Both forms belong to the same source item. Keep the
+                        // full signature for function values and computed places.
+                        self.em.enter_fn(safe_ident(&f.name));
+                        self.emit_definition(f, None);
+                        let comments = std::mem::take(&mut self.em.comments);
+                        self.emit_definition(&projection.helper, None);
+                        self.em.comments = comments;
+                        self.em.exit_fn(f.line, self.in_test_file && f.name.starts_with("test_"));
+                    }
                 } else {
                     if let Some(expanded) = self.forwarding.remove(&f.name) {
                         // The callee retains its own source comments. Its
@@ -854,6 +868,18 @@ impl BloodCtx<'_> {
     }
 
     fn emit_fn(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
+        let required = receiver_type == Some("Self") && f.body.is_none();
+        if !required {
+            self.em.enter_fn(safe_ident(&f.name));
+        }
+        self.emit_definition(f, receiver_type);
+        if !required {
+            let name = f.name.rsplit('.').next().unwrap_or(&f.name);
+            self.em.exit_fn(f.line, self.in_test_file && name.starts_with("test_"));
+        }
+    }
+
+    fn emit_definition(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
         let in_impl = receiver_type.is_some();
         let required = receiver_type == Some("Self") && f.body.is_none();
         let method = f.name.rsplit_once('.').filter(|(owner, _)| {
@@ -863,9 +889,6 @@ impl BloodCtx<'_> {
         });
         let fname = safe_ident(method.map_or(&f.name, |(_, name)| name));
         let mut receiver = None;
-        if !required {
-            self.em.enter_fn(safe_ident(&f.name));
-        }
         let mut generics = f.generics.clone();
         let mut owner_ty = None;
         if let Some((owner, _)) = method {
@@ -1166,7 +1189,7 @@ impl BloodCtx<'_> {
         }
         self.error_union=None;
         self.current_failure=None;
-        self.em.exit_fn(f.line, self.in_test_file && fname.starts_with("test_"));
+
     }
 
     fn result_type(&self, ty:&TypeExpr, view:bool) -> String {
@@ -3385,7 +3408,7 @@ impl BloodCtx<'_> {
             let ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
             format!(".<{}>", ts.join(", "))
         };
-        let call = self.projected_call(callee,&out_args).unwrap_or_else(||format!("{callee_s}{ta}({})", out_args.join(", ")));
+        let call = self.projected_call(callee,args,&out_args).unwrap_or_else(||format!("{callee_s}{ta}({})", out_args.join(", ")));
         if loans.is_empty() { call } else { format!("{{ {}\n{call} }}", loans.join("\n")) }
     }
 
