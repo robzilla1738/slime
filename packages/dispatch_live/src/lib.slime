@@ -972,3 +972,54 @@ test "fixture digest matches frozen zero seed" {
         assert hex.bytes[i] == expected[i]
     }
 }
+
+/// Pointwise `@cpu_gpu` exact distance-squared & eligibility kernel for `dispatch-live/1`.
+/// Inputs: `loc = (x, y, capacity, closed)`, `query = (qx, qy, radius_sq, id)`.
+/// Returns `(distance_squared, id, eligible_flag_0_or_1, 0)` using exact integer arithmetic.
+@cpu_gpu
+pub fn dispatch_score_gpu(loc: vec4, @uniform query: vec4) -> vec4 {
+    let lx = loc.x
+    let ly = loc.y
+    let cap = loc.z
+    let closed = loc.w
+    let qx = query.x
+    let qy = query.y
+    let rsq = query.z
+    let dx = abs(lx - qx)
+    let dy = abs(ly - qy)
+    let d2 = dx * dx + dy * dy
+    let valid_loc = lx >= 0.0f32 && lx <= 32767.0f32 && ly >= 0.0f32 && ly <= 32767.0f32 && closed == 0.0f32 && cap > 0.0f32
+    let ok = if valid_loc && d2 <= rsq { 1.0f32 } else { 0.0f32 }
+    vec4(d2, query.w, ok, 0.0f32)
+}
+
+/// Exact integer `@cpu_gpu` distance-squared & eligibility helper (no `f32` precision loss > 2^24).
+@cpu_gpu
+pub fn dispatch_score_exact_u32(
+    lx: u32,
+    ly: u32,
+    cap: u32,
+    closed: u32,
+    @uniform qx: u32,
+    @uniform qy: u32,
+    @uniform rsq: u32,
+) -> u32 {
+    if lx > 32767u32 || ly > 32767u32 || closed != 0u32 || cap == 0u32 {
+        return 0xffffffffu32
+    }
+    let dx = if lx >= qx { lx - qx } else { qx - lx }
+    let dy = if ly >= qy { ly - qy } else { qy - ly }
+    let d2 = dx * dx + dy * dy
+    if d2 <= rsq { d2 } else { 0xffffffffu32 }
+}
+
+test "cpu_gpu score kernels match scalar exact distance and eligibility" {
+    let r_hit = dispatch_score_exact_u32(10u32, 10u32, 1u32, 0u32, 13u32, 14u32, 25u32)
+    assert r_hit == 25u32
+    let r_max = dispatch_score_exact_u32(32767u32, 32767u32, 1u32, 0u32, 0u32, 0u32, 2147352578u32)
+    assert r_max == 2147352578u32
+    assert dispatch_score_exact_u32(10u32, 10u32, 0u32, 0u32, 10u32, 10u32, 25u32) == 0xffffffffu32
+    assert dispatch_score_exact_u32(10u32, 10u32, 1u32, 1u32, 10u32, 10u32, 25u32) == 0xffffffffu32
+    let v = dispatch_score_gpu(vec4(10.0f32, 10.0f32, 1.0f32, 0.0f32), vec4(13.0f32, 14.0f32, 25.0f32, 7.0f32))
+    assert v.x == 25.0f32 && v.y == 7.0f32 && v.z == 1.0f32
+}

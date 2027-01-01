@@ -105,3 +105,43 @@ cargo run --locked -p slime-lower --example g07_native_bench -- /tmp/g07-bench
 5. **`synthesize_fused_mir` scope:** Synthesizes verified MIR functions for multi-block pure `Map`/`Zip` chains without `Call`/borrows/drops/collections/extra non-op `node.inputs` when `!requires_trap_deferral`. Chains requiring trap deferral or containing `Filter`/`Reduce`/`PrefixScan`/`Scatter` run through `execute_planned_graph`'s fused stage executor with exact `(stage_rank, element)` deferral and zero intermediate buffer materialization.
 6. **Unrelated pre-existing `h09_split_guard` failure:** 8 untouched files in `slime-lower`/`slime-mir` exceed 1,500 lines (listed above); every G07 file is strictly `<= 1,370` lines.
 7. **Cross-OS CI & `ci_perf_guard.py`:** Pending PR CI runs; no `tools/ci_perf_baseline.json` edits or `SLIME_PERF_OVERRIDE` used.
+
+## Wave 2B addendum — Expanded `synthesize_fused_mir` & explicit pipeline options
+
+- **Branch:** `v0.1.0/feat/w2b-s03-g07-f03` (branched from `893c32c7f33f57e50f53d84cf7932a831a510842`)
+- **Host / Toolchain:** macOS ARM64, `rustc` / `clippy` (LLVM 23, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=2`)
+- **Files changed (all `<= 1,132` lines):**
+  - `crates/slime-mir/src/graph/fuse_mir.rs` (`1,132` lines): extended `synthesize_fused_mir` beyond `StageKind::Elementwise` to synthesize verified MIR functions (`verify_module`) for:
+    - **`StageKind::Filter`** (`(external_inputs...) -> (keep: bool, value: T)`): short-circuits `post_maps` on `keep == false`, returning `(false, zero)`.
+    - **`StageKind::Reduce` / `StageKind::PrefixScan`** (`(acc, external_inputs...) -> T`): supports `Add`/`Mul` (respecting `OverflowPolicy::CheckedTrap`/`Wrapping`/`Saturating` and `FAdd`/`FMul`), `BitAnd`/`BitOr`/`BitXor`, and `Min`/`Max`.
+    - **`StageKind::Scatter`** (`(external_inputs...) -> (val: V, idx: I)`): fuses non-trapping producers and refuses any `producers.iter().any(|m| m.may_trap)` to prevent trap reordering.
+    - **Global alias-conflict guard:** skips synthesis when any `stage.outputs` handle also appears in `stage.external_inputs`.
+    - Shared `graph_tag`, `collect_member_inputs`, `validate_member_callbacks`, `inline_cb_call`, and `inline_member_chain` helpers.
+  - `crates/slime-lower/src/compute_graph.rs` (`1,122` lines): added `.scatter(...)` method lowering (`emit_scatter_node`) and literal option parsing for `scan`/`reduce` (`"add"`, `"mul"`, `"min"`, `"max"`, `"and"`/`"bit_and"`, `"or"`/`"bit_or"`, `"xor"`/`"bit_xor"`, `exclusive: bool`) and `scatter` (`"keep_first"`, `"keep_last"`, `"sum"`, `"min"`, `"max"`, `"trap"`/`"error_on_duplicate"` -> `ScatterConflict::ErrorOnDuplicate`).
+  - `crates/slime-lower/tests/g07_w2b_fusion.rs` (`359` lines): end-to-end tests executing fused `Filter` (verifying `100 / x` is skipped when `keep == false` and returns `20` when `keep == true`), `Reduce(Max)` (`18`), and `PrefixScan(Add)` (`[2, 6, 12, 20]`) directly in `slime_vm`, asserting trapping `Scatter` producer refusal (`bplan.stages.len() == 1`, `b_created.is_empty()`), and verifying `lower_explicit_pipeline` parses `scan(xs, "mul", true)` and `reduce(s, "max")`.
+
+### Commands run
+
+```sh
+cargo test --locked --offline -p slime-lower --test g07_w2b_fusion --test g07_fusion_and_memory --test g07_review_adversarial --test g07_review_birch_adversarial
+cargo test --locked --offline -p slime-mir --lib
+cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --test g07_w2b_fusion -- -D warnings
+```
+
+### Results
+
+- `slime-lower`: `g07_fusion_and_memory` **6/6 PASS** (`0.03s`), `g07_review_adversarial` **6/6 PASS** (`0.02s`), `g07_review_birch_adversarial` **4/4 PASS** (`0.03s`), `g07_w2b_fusion` **3/3 PASS** (`0.01s`)
+- `slime-mir --lib`: **31/31 PASS** (`0.09s`)
+- `cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --test g07_w2b_fusion -- -D warnings`: **0 warnings, 0 errors**
+
+### Honest Wave 2B scope disclosure
+
+- `crates/slime-vm/src/compute_graph_plan.rs` was outside Wave 2B exclusive ownership and remained untouched; it continues to dispatch `stage.fused_mir_fn` inside `StageKind::Elementwise`, while `Filter`/`Reduce`/`PrefixScan`/`Scatter` synthesized MIR functions are verified directly in `slime_vm` via `g07_w2b_fusion.rs`. Wiring `execute_planned_graph` to call `fused_mir_fn` for `Filter`/`Reduce`/`PrefixScan`/`Scatter` stages is a clean follow-up.
+- Added `#[allow(clippy::too_many_arguments)]` on `inline_cb_call` in `fuse_mir.rs` matching existing style in `plan.rs` and `compute_graph.rs`.
+
+### Round 2 review fixes
+
+- **`crates/slime-lower/src/compute_graph.rs`:** replaced all 8 `.and_then(parse_*).unwrap_or(...)` sites on optional `scan`/`reduce`/`scatter` arguments (both method and free-call forms) with strict `match` returning `None` (`?`) when an argument is present and invalid, eliminating silent fallback to `Add` / `exclusive = false` / `0` / `KeepLast`.
+- **`crates/slime-mir/src/graph/fuse_mir.rs`:** strengthened the alias-conflict guard from `BufferHandle` equality to `BufferId` equality (`o.id == i.id`) across differing versions.
+- **`crates/slime-lower/tests/g07_w2b_fusion.rs`:** added `invalid_pipeline_option_literals_fail_closed` verifying `scan(xs, "bogus_op")`, `scan(xs, "add", "not_a_bool")`, `reduce(xs, "bogus_op")`, and `scatter(xs, idx, 10, "trap_typo")` emit no node/output, and verifying differing-version `BufferId` aliases refuse `synthesize_fused_mir`.
+- Re-verified: `g07_w2b_fusion` **4/4 PASS** (`0.01s`), `g07_fusion_and_memory` **6/6**, `g07_review_adversarial` **6/6**, `g07_review_birch_adversarial` **4/4**, and `cargo clippy --locked --offline --no-deps -p slime-mir -p slime-lower --lib --test g07_w2b_fusion -- -D warnings` **0 warnings, 0 errors**.

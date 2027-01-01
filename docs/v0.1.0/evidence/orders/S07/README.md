@@ -247,3 +247,20 @@ int main(void) {
 C
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 "$out/fork"
 ```
+
+## Wave 2A Reconciliation Addendum (`893c32c7` + `v0.1.0/feat/w2a-s04-s07-v03-w01`)
+
+Updates the historical open items above against live `origin/v0.1.0/integration` (`893c32c7`):
+
+- **Non-`@copy` disjoint `par for` writes already landed:** `crates/slime-check/src/t12/par_for.rs:122-133` no longer carries the `!elem_ty.is_copy` restriction (retaining only genuine `linear_handle_reason` / `Boundary::Scoped` checks), and `crates/slime-cranelift/src/conc/par_handles.rs` (716 lines) implements disjoint handle transfer, ID remapping, atomic attach rollback, memory-budget charging, orphan cleanup, and collection-trace preservation across worker `JitHostState`s.
+- **Wasm32 task parking already landed:** `crates/slime-llvm/tests/s07_wasm_select_park.rs` verifies freestanding `wasm32` cooperative `ChanSelectWait` parking with zero host imports.
+- **Verified (macOS `arm64`, `rustc 1.100.1`, LLVM `23.1.8`):**
+  ```sh
+  cargo test --locked --offline -p slime-cranelift --lib conc::tests
+  cargo test --locked --offline -p slime-lower --test s07_par_disjoint_writes
+  cargo test --locked --offline -p slime-llvm --test s07_wasm_select_park
+  ```
+  - `slime-cranelift --lib conc::tests`: **4/4 PASS** (`0.00s`, incl. both `par_handles_*` tests).
+  - `slime-lower::s07_par_disjoint_writes`: **5/5 PASS** (`43.33s`, incl. `disjoint_write_non_copy_owned_types_all_4_backends` and `disjoint_write_non_copy_trap_reclaims_handles_and_rejects_outer_vec_capture`).
+  - `slime-llvm::s07_wasm_select_park`: **1/1 PASS** (`0.68s`).
+- **Still open:** Windows x86-64 / Linux ARM64 runs and downstream scorecard campaigns (`A01`–`A22`).

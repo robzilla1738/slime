@@ -276,6 +276,8 @@ struct CodeEpoch {
     modules: Vec<Arc<PinnedCodeGen>>,
     /// Maps each `FuncId` index to its owning entry in `modules`.
     slot_owners: Vec<usize>,
+    /// Optional compiled heap-frame coroutine entry table (`S04`).
+    coro_table: Option<Arc<crate::conc::coro::CoroTable>>,
 }
 
 impl CodeEpoch {
@@ -566,6 +568,38 @@ impl LiveSession {
             fn_interned.push(crate::cache::normalize_interned_types(used_types));
         }
 
+        let coro_plan = if !options.verify_memory {
+            crate::conc::coro::CoroPlan::analyze(&module_arc)
+        } else {
+            None
+        };
+        let mut coro_compiled = Vec::new();
+        if let Some(ref plan) = coro_plan {
+            for &fid in &plan.coro_fns {
+                let func = &module_arc.functions[fid.index()];
+                let layout = Arc::clone(&plan.layouts[&fid]);
+                let sblks = plan.suspend_blocks[&fid].clone();
+                let mut used_types = Vec::new();
+                let cl_fid = crate::lower::compile_coro_body(
+                    jit,
+                    &imports,
+                    &mut fb_ctx,
+                    &module_arc,
+                    func,
+                    &mut |ty| {
+                        let id = host.intern_type(ty);
+                        used_types.push((ty.clone(), id));
+                        id
+                    },
+                    &mut literals,
+                    layout,
+                    sblks,
+                )
+                .map_err(CraneliftError::Compile)?;
+                coro_compiled.push((fid, cl_fid));
+            }
+        }
+
         jit.finalize_definitions()
             .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {}", e)))?;
 
@@ -575,6 +609,11 @@ impl LiveSession {
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
+        let coro_ptrs: Vec<(FuncId, *const u8)> = coro_compiled
+            .into_iter()
+            .map(|(fid, cl_fid)| (fid, jit.get_finalized_function(cl_fid)))
+            .collect();
+
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
         #[cfg(any(unix, windows))]
@@ -583,6 +622,21 @@ impl LiveSession {
             p = p.with_extern_libs(extern_libs);
             Arc::new(p)
         };
+        let coro_table = coro_plan.map(|plan| {
+            let cdisp = DispatchTable::new(coro_ptrs.len());
+            let mut slots = std::collections::HashMap::with_capacity(coro_ptrs.len());
+            for (slot, (fid, ptr)) in coro_ptrs.into_iter().enumerate() {
+                cdisp.store(FuncId(slot as u32), ptr);
+                slots.insert(fid, (slot as u32, Arc::clone(&plan.layouts[&fid])));
+            }
+            Arc::new(crate::conc::coro::CoroTable {
+                dispatch: cdisp,
+                slots,
+                roots: plan.roots,
+                _pinned: vec![Arc::clone(&pinned)],
+            })
+        });
+        host.coro_table = coro_table.clone();
         if module_arc.extern_fns.is_empty() {
             if let Some(cache) = &content_cache {
                 for (i, interned) in fn_interned.iter().enumerate().take(func_count) {
@@ -614,6 +668,7 @@ impl LiveSession {
             dispatch,
             modules: vec![pinned],
             slot_owners: vec![0; func_count],
+            coro_table,
         });
 
         Ok(Self {
@@ -648,6 +703,21 @@ impl LiveSession {
     /// Returns whether Cranelift shadow & epoch memory verification is enabled.
     pub fn verify_memory(&self) -> bool {
         self.options.verify_memory
+    }
+
+    /// Returns the number of spawned tasks lowered to heap-frame coroutines (`S04`).
+    pub fn coro_spawned_count(&self) -> u64 {
+        self.host.sync.coro_spawned.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of spawned tasks that fell back to OS fibers (`S04`).
+    pub fn fiber_spawned_count(&self) -> u64 {
+        self.host.sync.fiber_spawned.load(Ordering::Relaxed)
+    }
+
+    /// Returns the currently live heap-frame coroutine bytes across active/parked tasks (`S04`).
+    pub fn coro_live_frame_bytes(&self) -> u64 {
+        self.host.sync.coro_live_frame_bytes.load(Ordering::Relaxed)
     }
 
     /// Enter a scoped memory budget relative to currently charged host bytes (`C03`).
@@ -719,6 +789,7 @@ impl LiveSession {
         let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
         self.host.pending_trap_ops = None;
         self.host.last_trap = None;
+        self.host.coro_table = epoch.inner.coro_table.clone();
         let (status, trap_capture) = caps_slot.with_caps(&mut caps, |installed| {
             self.host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(
@@ -1255,6 +1326,7 @@ impl LiveSession {
                 dispatch,
                 modules,
                 slot_owners: owners,
+                coro_table: None,
             },
             stats,
         ))
@@ -1690,6 +1762,7 @@ fn invoke_on_host(
 
     host.pending_trap_ops = None;
     host.last_trap = None;
+    host.coro_table = epoch.coro_table.clone();
     let mut caps_slot = std::mem::take(&mut host.caps_slot);
     let (status, trap_capture) = caps_slot.with_caps(caps, |installed| {
         host.caps_slot = std::mem::take(installed);

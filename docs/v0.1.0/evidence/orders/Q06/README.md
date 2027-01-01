@@ -124,6 +124,38 @@ python3 -B bench/v008/packages/verify.py "$SLIME_BIN"
 - **Remaining out-of-scope audit failures (4):** `packages/cluster`, `packages/ml`, `packages/model_import`, `packages/tensor` (owned by other waves; untouched here).
 - **Pre-existing warning noted:** `packages/stream_parser/slime.toml` has no `edition` field and defaults to `0.4`.
 
+## Wave 2F Addendum — Final 5 In-Scope Packages (`ml`, `model_import`, `tensor`, `cluster`, `kernel_core`)
+
+- **Branch:** `v0.1.0/feat/w2f-q06-final5-m03-coreml` (base `c30a8be7`)
+- **Changes applied strictly within Wave 2F ownership:**
+  1. **`slime.toml` metadata:** added `license = "MIT OR Apache-2.0"` and `slime = ">=0.0.10"` to `packages/ml`, `packages/model_import`, `packages/tensor`, `packages/cluster`, and `packages/kernel/core` (preserving `edition = "0.5"` on `kernel_core`).
+  2. **Documentation:** added `packages/kernel/core/README.md` and documented `packages/tensor/examples/native_metal_bridge/` in `packages/tensor/README.md` (no `slime.toml` added under `examples/` so `ecosystem_audit.py` discovery is unaffected).
+  3. **Inline self-tests (`src/lib.slime`):** added runnable `test "..."` blocks to `packages/ml` (SHA-256 vector, f32 LE encoding, exact-mode chip routing), `packages/model_import` (`decode_f16_le` + `imported_linear_relu_forward`), `packages/tensor` (`StaticVec.dot`, `StaticMat.matvec`, `TensorLayout` aliasing), and `packages/cluster` (`validate_edges`, `encode_header`/`decode_header`, `EffectLog`, `all_reduce_sum_f64`). `packages/kernel/core` already had 3 inline self-tests.
+  4. **Lockfile:** refreshed `packages/kernel/core/slime.lock` via `slime build packages/kernel/core --lib --offline --out <tmp>` and verified `slime check packages/kernel/core --locked --offline` exits `0` (`0 errors`).
+- **Exact commands:**
+```sh
+slime build packages/kernel/core --lib --offline --out /tmp/slime-w2f-kcore
+slime check packages/kernel/core --locked --offline
+python3 -B bench/v008/packages/ecosystem_audit.py --repo "$PWD" --slime "$SLIME" --strict-trusted --json-out /tmp/slime-w2f-q06-audit.json
+```
+- **Per-package results (all 5 clean):**
+
+| Package | Edition | License | Slime Compat | README | Check | Verify | Consumer | Tests | Grant-Free |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `packages/ml` | `2026` | `MIT OR Apache-2.0` | `>=0.0.10` | yes | ok | ok | ok | `1/1` (`7/7` VM & JIT suite) | yes |
+| `packages/model_import` | `2026` | `MIT OR Apache-2.0` | `>=0.0.10` | yes | ok | ok | ok | `1/1` (`5/5` VM & JIT suite) | yes |
+| `packages/tensor` | `2026` | `MIT OR Apache-2.0` | `>=0.0.10` | yes | ok | ok | ok | `1/1` (`6/6` VM & JIT suite) | yes |
+| `packages/cluster` | `2026` | `MIT OR Apache-2.0` | `>=0.0.10` | yes | ok | ok | ok | `1/1` (`3/3` VM & JIT suite) | yes |
+| `packages/kernel/core` | `0.5` | `MIT OR Apache-2.0` | `>=0.0.10` | yes | ok (`--locked`) | ok | ok | `3/3` | yes |
+
+- **Whole `packages/` audit summary (`ecosystem_audit.py --strict-trusted`):**
+  - `check_passed = 66/66` (`check_failed = 0`), `verify_passed = 66/66` (`verify_failed = 0`), `consumer_passed = 65/65` (`consumer_failed = 0`), `packages_with_tests = 61`, `tests_passed_packages = 61/61` (`tests_failed_packages = 0`, `total_tests_executed = 118`), `grant_free_packages = 60`, `trusted_packages = 1`, `trusted_unverified_self = []`, `excluded_fixtures = 13`.
+  - `with_license = 60/66`, `with_slime_compat = 60/66`, `with_readme = 62/66`.
+  - **Remaining non-Wave-2F metadata gaps (out of scope — owned by other waves):**
+    - No `license` / `slime`: `packages/dataframe`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib`, `packages/media`, `packages/scene_3d` (6).
+    - No `README.md`: `packages/dataframe`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib` (4).
+    - No inline `test` blocks: `packages/dataframe`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib`, `packages/media` (5).
+
 ## Wave 2D Addendum (`dataframe`, `media`, `scene_3d`, and `dataframe/examples/*`)
 
 - **Branch:** `v0.1.0/feat/w2d-d09-y06-q06` (base `da1b269d`, macOS `arm64`, `slime 0.0.10`).

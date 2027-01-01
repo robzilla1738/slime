@@ -18,7 +18,7 @@ use slime_vm::Value;
 #[cfg(unix)]
 use crate::net_wait::{WaitHandle, WaitOutcome};
 
-struct WaitNotify {
+pub(super) struct WaitNotify {
     mu: Mutex<u64>,
     cv: Condvar,
     net_waiters: Mutex<Vec<TaskId>>,
@@ -359,6 +359,10 @@ pub(crate) struct JitSyncState {
     pub(crate) poisoned_lock_spans: Mutex<HashMap<u64, slime_mir::Span>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, SharedCell>>,
+    pub(crate) idle_hosts: Mutex<Vec<JitHostState>>,
+    pub(crate) coro_spawned: AtomicU64,
+    pub(crate) coro_live_frame_bytes: Arc<AtomicU64>,
+    pub(crate) fiber_spawned: AtomicU64,
 }
 
 impl JitSyncState {
@@ -378,6 +382,10 @@ impl JitSyncState {
             poisoned_lock_spans: Mutex::new(HashMap::new()),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
+            idle_hosts: Mutex::new(Vec::new()),
+            coro_spawned: AtomicU64::new(0),
+            coro_live_frame_bytes: Arc::new(AtomicU64::new(0)),
+            fiber_spawned: AtomicU64::new(0),
         }
     }
 
@@ -431,6 +439,9 @@ impl JitSyncState {
 
 impl JitHostState {
     fn task_id(&self) -> TaskId {
+        if let Some(coro) = &self.coro_exec {
+            return coro.tid;
+        }
         match &self.fiber {
             Some(fiber) => fiber.task_id(),
             None => *self.callback_task_id.get_or_init(|| self.sync.pool().reserve_task_id()),
@@ -553,6 +564,38 @@ impl JitHostState {
 
     pub(crate) fn task_cancelled(&self) -> bool {
         self.scope_failure.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) != 0)
+            || self.coro_exec.as_ref().is_some_and(|coro| coro.cancelled)
+    }
+
+    pub(crate) fn is_coro_recyclable(&self) -> bool {
+        self.buffers.is_empty()
+            && self.tables.is_empty()
+            && self.columns.is_empty()
+            && self.heap_cells.is_empty()
+            && self.fat_cells.is_empty()
+            && self.extern_scratch.is_empty()
+            && self.pending_row_borrows.is_empty()
+            && self.held_locks.is_empty()
+            && self.stdout.is_empty()
+            && !self.shadow_enabled()
+            && self.collection_trace.is_none()
+            && self.globals.iter().all(|g| g.is_empty())
+    }
+
+    pub(crate) fn reset_for_coro_recycle(&mut self) {
+        self.parent_inputs = None;
+        self.scope_failure = None;
+        self.current_scope_id = 0;
+        self.fiber = None;
+        self.coro_table = None;
+        self.coro_exec = None;
+        self.caps_slot = crate::trampoline::ScopedCapsSlot::default();
+        self.alloc_count = 0;
+        self.free_count = 0;
+        self.drop_count = 0;
+        self.stdout.clear();
+        self.pending_trap_ops = None;
+        self.last_trap = None;
     }
 
     #[cfg(unix)]
@@ -717,6 +760,7 @@ fn spawn_child_host(
 
 mod atomics;
 mod channels;
+pub(crate) mod coro;
 mod intrinsics;
 mod locks;
 mod par_handles;

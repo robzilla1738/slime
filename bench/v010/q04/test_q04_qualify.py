@@ -14,7 +14,9 @@ REPO = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "tools/dist"))
 
+import gui_walk  # noqa: E402
 import inventory as inv_mod  # noqa: E402
+import qualify  # noqa: E402
 import receipts as rec_mod  # noqa: E402
 import target_descriptors as td  # noqa: E402
 
@@ -181,6 +183,74 @@ class Q04QualificationTests(unittest.TestCase):
             bad_path.write_text(orig_raw[:-1] + ', "status": "not_run_on_host"}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 rec_mod.verify_receipt_bundle(bdir, expected_target_ids=tids, allowed_hardware_ids=frozenset({"macos-arm64"}))
+
+    def test_cross_os_host_metadata_and_lib_parsers(self) -> None:
+        self.assertEqual(qualify._host_target_id("Darwin", "arm64"), "macos-arm64")
+        self.assertEqual(qualify._host_target_id("Linux", "x86_64"), "linux-x86_64-gnu")
+        self.assertEqual(qualify._host_target_id("Linux", "aarch64"), "linux-arm64-gnu")
+        self.assertEqual(qualify._host_target_id("Windows", "AMD64"), "windows-x86_64-msvc")
+        self.assertEqual(qualify._host_target_id("Windows", "ARM64"), "windows-arm64-msvc")
+
+        checks = {
+            "dist_unit_suite": {"ok": True},
+            "failed_install_and_repair": {"ok": True},
+            "disconnected_launch_hidden_libs": {"ok": True},
+        }
+        mac = qualify._host_receipt_metadata("macos-arm64", checks, True)
+        self.assertEqual(mac["selected_path"], "native-macos-arm64 + CoreAudio/Metal/Chrome-WebGPU")
+        lin = qualify._host_receipt_metadata("linux-x86_64-gnu", checks, True)
+        self.assertIn("Vulkan", lin["selected_path"])
+        self.assertEqual(lin["status"], "passed_on_hardware")
+        win = qualify._host_receipt_metadata("windows-x86_64-msvc", checks, True)
+        self.assertIn("D3D12", win["selected_path"])
+        self.assertIn("WASAPI", win["selected_path"])
+
+        _, lin_bad = qualify.parse_ldd_non_system(
+            "linux-vdso.so.1 (0x1)\n"
+            "\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x2)\n"
+            "\tlibfoo.so => /opt/custom/libfoo.so (0x3)\n"
+            "\tlibevil.so => /usr/lib/../opt/libevil.so (0x4)\n"
+            "\tlibmissing.so => not found\n"
+        )
+        self.assertEqual(
+            lin_bad,
+            ["/opt/custom/libfoo.so", "/usr/lib/../opt/libevil.so (traversal)", "libmissing.so (not found)"],
+        )
+
+        _, win_bad = qualify.parse_windows_non_system_dlls(
+            "    KERNEL32.dll\n"
+            "    api-ms-win-crt-runtime-l1-1-0.dll\n"
+            "    DLL Name: custom_extra.dll\n"
+        )
+        self.assertEqual(win_bad, ["custom_extra.dll"])
+
+    def test_gui_walk_web_and_app_modes_and_negative_controls(self) -> None:
+        # App mode: clean exit, clean terminate, missing binary, and crashing exit.
+        ok_exit = gui_walk.run_app_walk(Path(sys.executable), args=["-c", "pass"], expect_exit=True)
+        self.assertTrue(ok_exit["ok"], ok_exit)
+        ok_hold = gui_walk.run_app_walk(Path(sys.executable), args=["-c", "import time; time.sleep(5)"], hold_ms=100)
+        self.assertTrue(ok_hold["ok"], ok_hold)
+        self.assertTrue(ok_hold["terminated_cleanly"])
+        bad_exit = gui_walk.run_app_walk(Path(sys.executable), args=["-c", "raise SystemExit(3)"], expect_exit=True)
+        self.assertFalse(bad_exit["ok"])
+        missing = gui_walk.run_app_walk(Path("/nonexistent/slime_gui_missing"))
+        self.assertFalse(missing["ok"])
+        hung = gui_walk.run_app_walk(
+            Path(sys.executable),
+            args=["-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
+            hold_ms=100,
+        )
+        self.assertFalse(hung["ok"])
+        self.assertFalse(hung["terminated_cleanly"])
+
+        # Web mode: live headless Chrome type/paste/save/close/reopen round-trip when Chrome is installed.
+        if gui_walk.find_chrome():
+            res = gui_walk.run_web_walk()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["steps"], ["type", "paste", "save", "close", "reopen"])
+            self.assertEqual(res["runtime_errors"], [])
+            self.assertEqual(res["external_requests"], [])
+            self.assertEqual(inv_mod.scan_for_leaks(res), [])
 
 
 if __name__ == "__main__":

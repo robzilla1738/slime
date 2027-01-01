@@ -1,0 +1,25 @@
+{
+  "schema": "slime.first_run_manifest.v1",
+  "app": "slime_asteroids",
+  "total_download_bytes": 607,
+  "first_run_downloads": [
+    {
+      "name": "audio_banks.json",
+      "path": "assets/audio_banks.json",
+      "bytes": 345,
+      "sha256": "e9ae418d92073b4bdb653be4d457a70fe7c73ac4ea3b932951b72a30b1531f42",
+      "source": "first_run_cdn",
+      "required": true,
+      "media_type": "application/json"
+    },
+    {
+      "name": "neon_theme.json",
+      "path": "assets/neon_theme.json",
+      "bytes": 262,
+      "sha256": "46d7345d0d72e72cfbfe5441ffa4d136c7b7774a13afbb3c0dc511ba00527e19",
+      "source": "first_run_cdn",
+      "required": true,
+      "media_type": "application/json"
+    }
+  ]
+}
