@@ -821,3 +821,81 @@ tests, up from 99 files, 2,026 functions and 358 tests. Only three full
 Blood packages have native-source parity so far. The remaining 17,
 the 85% language-wide target and full VM, native and Wasm execution
 of LZ4 remain open. This run covers the default eight-case seed set.
+
+## January 1 · Blood SemVer and record protocols
+
+On macOS 27.3.1 arm64, Rust 1.100.1, Clang 23.1.8 and Blood 0.0.27,
+proof `37bfbe28` caught a lost checked error binding. The native input
+passed while the reader at `3760685b` rejected the pattern, parsed 5/6
+SemVer files, emitted only six tests and left 29 Slime check errors.
+Implementation `fece6574` uses the checked borrowed UTF-8 API from
+`1849b80b`. Use that Slime worktree as `UTF8_TREE`, a local Blood
+checkout as `BLOOD_SRC`, its compiler as `BLOOD_BIN`, and an empty
+scratch directory as `OUT`.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$UTF8_TREE" && cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$UTF8_TREE/target/debug/slime"
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo build --release --offline --locked -p slime-port
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-$PWD/target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/semver" && "$BLOOD_BIN" test --offline) >"$OUT/native.log" 2>&1
+tail -1 "$OUT/native.log"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+python3 - "$OUT/ports" <<'PY'
+from pathlib import Path
+import json, sys
+root = Path(sys.argv[1])
+reports = [json.loads(p.read_text()) for p in root.glob("*.json")]
+assert len(reports) == 20
+for k in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(k, sum(r[k] for r in reports))
+r = json.loads((root / "semver.json").read_text())
+assert r["parse_errors"] == r["obligations_count"] == 0 and not r["diag_counts"]
+assert r["prod_fns_clean"] == r["prod_fns_total"] == 113
+assert r["test_fns_clean"] == r["test_fns_total"] == 16
+PY
+for backend in vm jit; do
+    "$SLIME_BIN" test "$OUT/ports/semver" --offline --no-record --backend "$backend" >"$OUT/$backend.log" 2>&1
+    tail -1 "$OUT/$backend.log"
+done
+"$SLIME_BIN" test "$OUT/ports/lz4" --offline --no-record --backend jit --filter "warmed slice" --filter rollover --filter "rollback"
+for pkg in ansi color; do
+    "$SLIME_BIN" test "$OUT/ports/$pkg" --offline --no-record --backend jit
+done
+wc -c "$PORT" "$OUT/ports/semver/src/error.slime"
+shasum -a 256 "$OUT/native.log" "$OUT/vm.log" "$OUT/jit.log" "$OUT/ports/semver/src/error.slime"
+```
+
+All six source files, 2,784 lines, 113 production functions, 16 tests and
+194 comments translated without edits. All 16 native tests passed without
+skips. VM passed 16/16 in 5.05 seconds and JIT passed 16/16 in 12.70 seconds
+including compilation. This covers the 512-version ordering comparison,
+malformed pre-releases and all eight original heap budgets. The 16 linked
+Blood regressions include a forced hash collision with replacement and
+ordered moves, plus a negative checked-error case. Strict Clippy, both
+selected LZ4 regressions, all 14 ANSI tests and 50 color tests passed.
+
+SHA-256 for native, VM, JIT and the 116,846-byte generated module respectively
+are `4faa3f39dd4d63b5c626180db42253280fe5a0f6d027783a722329cefb48affe`,
+`ec83cb9fcfbd087adc6e40e4a19edd985fdf5d1940d516bad2905d4188e8f30c`,
+`3e98a0ba1464bb9ac3c7909a74d106204157d7fcc30298a27aed57899adeab24` and
+`28adc7d9b6cd90f5f55157dcd10072d775778a9c98073fd3c1035a22c024e859`.
+
+The release reader built in 19.64 seconds and grew from 2,059,440 to
+2,115,280 bytes (+2.71%). Keep size and quadratic insertion sorting on
+the optimization backlog. The corpus scan reached 124/247 files, 2,386
+functions and 598 tests parsed. Four complete Blood packages have source
+parity. Sixteen still need work, including typed multi-error catches,
+more generic protocols and wider map operations. The 85% target and
+cross-platform qualification remain open.
