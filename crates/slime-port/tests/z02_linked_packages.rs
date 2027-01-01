@@ -3353,3 +3353,45 @@ test "an arm separator stays separate from an assertion message" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_generated_draws() {
+    let source = r#"namespace generated_draws
+@trials(13)
+@seed(42)
+prop "explicit seed and isolated draws" (seed: u64) {
+    let first = std.Gen.below(10007)
+    let second = std.Gen.below(11)
+    if seed == 0 {
+        assert first == 0 && second == 0
+        return
+    }
+    match seed {
+        2949826092126892291u64 => assert first == 5427 && second == 1,
+        127u64 => assert first == 5147 && second == 3,
+        10446164177184317730u64 => assert first == 3138 && second == 7,
+        18114124049019561668u64 => assert first == 1033 && second == 9,
+        3272027361880317973u64 => assert first == 8932 && second == 5,
+        5336698626316487531u64 => assert first == 4246 && second == 3,
+        12236848000085267009u64 => assert first == 9923 && second == 4,
+        2147483647u64 => assert first == 6073 && second == 7,
+        10658717428816962167u64 => assert first == 1703 && second == 1,
+        1u64 => assert first == 1706 && second == 0,
+        4024040214347306988u64 => assert first == 8531 && second == 7,
+        57561873003207442u64 => assert first == 7298 && second == 2,
+        _ => assert false
+    }
+}
+"#;
+    let dir = source_tree(
+        "generated_draws",
+        &[
+            ("package.blood", "Package { name: \"generated_draws\", caps: [] }\n"),
+            ("generated_draws.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
