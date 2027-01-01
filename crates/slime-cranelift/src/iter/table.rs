@@ -695,10 +695,18 @@ pub(crate) extern "C" fn rt_table_set(
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
+        // TableSet replaces a live owner. Dense TableSetAt also serves
+        // as a move primitive for shifts, so it cannot retire its source.
+        let mut old = Vec::new();
+        if let Ok(dense) = tbl.instance.resolve_handle(h) {
+            if let Err(code) = tbl.owned_handles(&host.module, [dense as u32], &mut old) {
+                return err_code(code);
+            }
+        }
         match tbl.instance.set(h, val) {
             Ok(()) => {
                 host.drop_pending_for(tbl_handle, Some(h.slot));
-                ok()
+                host.release_collections(old, true)
             }
             Err(code) => {
                 let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
