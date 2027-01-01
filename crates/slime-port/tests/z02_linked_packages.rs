@@ -1313,3 +1313,27 @@ test "update" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_numeric_input_distinguishes_malformed_from_ieee_values() {
+    let dir = source_tree("numeric", &[
+        ("package.blood", "Package { name: \"numeric\", caps: [] }\n"),
+        ("numeric.blood", r#"namespace numeric
+priv fn parse(text: str) -> f32 {
+    try { std.num.parse_f32(text)? } catch { std.Malformed { .. } => 88.0f32 }
+}
+test "IEEE and complete token" {
+    assert !std.f32.is_finite(parse("-1e60"))
+    assert !std.f32.is_finite(parse("+NaN"))
+    assert !std.f32.is_finite(parse("-Infinity"))
+    assert parse(".") == 88.0f32 && parse(" 1") == 88.0f32
+    assert parse("1.e5") == 100000.0f32
+    assert parse("-.5") == -0.5f32
+}
+"#),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
