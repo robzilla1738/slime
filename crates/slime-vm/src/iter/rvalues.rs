@@ -357,8 +357,13 @@ impl<'m> Vm<'m> {
                 result_enum,
             } => {
                 let val = self.eval_operand(frame_idx, value, span)?;
-                let maybe_h =
-                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?;
+                let maybe_h = if self.with_table(frame_idx, table, span, |t| Ok(t.has_spare_row()))? {
+                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?
+                } else {
+                    // The call consumes its argument on both paths.
+                    self.drop_value(val);
+                    None
+                };
                 match maybe_h {
                     Some(h) => Ok(Value::Enum {
                         id: *result_enum,
