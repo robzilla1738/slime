@@ -45,6 +45,9 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
+        if name.contains("_BloodBitSet") {
+            self.declare("bitset",include_str!("bitset.slime"));
+        }
         if name.contains("BigInt") {
             self.declare_bigint();
         }
@@ -95,7 +98,9 @@ impl BloodCtx<'_> {
                 | "cbrt" | "min" | "max" | "clamp" | "copysign" | "from_bits" | "fma"
                 | "rem_euclid",
             ) => Some(class[4..].into()),
-            ("std.perf", "heap_allocs" | "heap_bytes") => Some("u64".into()),
+            ("std.BitSet","new"|"with_capacity"|"union"|"intersection"|"difference"|"symmetric_difference")=>Some("_BloodBitSet".into()),
+            ("std.BitSet","from_words")=>Some("Option<_BloodBitSet>".into()),
+            ("std.perf", "heap_allocs" | "heap_bytes" | "steps") => Some("u64".into()),
             ("std.num", "parse_f64" | "parse_f64_bytes") => {
                 Some("Result<f64, _BloodNumError>".into())
             }
@@ -475,6 +480,7 @@ impl BloodCtx<'_> {
                 self.render_expr(&args[0].2, class.strip_prefix("std."))
             ));
         }
+        if class=="std.perf" && method=="steps" && args.is_empty(){return Some("vm_steps()".into());}
         if class == "std.perf" && matches!(method, "heap_allocs" | "heap_bytes") && args.is_empty()
         {
             return Some(format!("{method}()"));

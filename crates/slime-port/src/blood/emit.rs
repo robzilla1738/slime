@@ -177,7 +177,7 @@ pub(super) fn emit_linked(
             Item::Fn(f) if !f.ret_view => f.ret_ty.as_ref().is_some_and(|t|fmt_type_static(t,&[])=="Option<str>"),
             _=>false,
         }),
-        equality: BTreeSet::new(),
+        equality: BTreeSet::from(["_BloodBitSet".into()]),
         aggregates: BTreeMap::new(),
         view_eq: BTreeSet::new(),
         enum_tables: BTreeSet::new(),
@@ -372,6 +372,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 "buf" => "Vec".to_owned(),
                 "bytes.SpareWriter" => "_BloodSpareWriter".to_owned(),
                 "rand.Rng" => "_BloodRng".to_owned(),
+                "BitSet" if segments.first().is_some_and(|s|s=="std")=>"_BloodBitSet".into(),
                 "Bytes" | "bytes.Bytes" => "Vec<u8>".to_owned(),
                 other => other.to_owned(),
             };
@@ -2618,6 +2619,13 @@ impl BloodCtx<'_> {
                     {
                         return loan.value();
                     }
+                }
+                if field=="BitSet" && matches!(base.as_ref(),Expr::Ident(n,_) if n=="std") {
+                    self.declare_type("_BloodBitSet");
+                    return "_BloodBitSet".into();
+                }
+                if matches!(field.as_str(),"MAX_BITS"|"MAX_WORDS") && intrinsics::path(base).as_deref()==Some("std.BitSet"){
+                    return if field=="MAX_BITS" {"1073741824u64"}else{"16777216u64"}.into();
                 }
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {
                     let table = (0u8..=255).map(|byte| {
