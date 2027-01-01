@@ -2,7 +2,7 @@ _slime_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local cmd="${COMP_WORDS[1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "add audit bind branch build catalog check ci compare completions context dap dev diff doc expand explain fix fmt gpu guide inspect keep lint lsp map mcp new notebook observe open package prove publish query refactor repair repl replay restore rewind run script size test upgrade upgrade-diff vendor verify verify-contracts yank --help --version" -- "$cur") )
+    COMPREPLY=( $(compgen -W "add audit bind branch build catalog check ci cluster compare completions context dap dev diff doc expand explain fix fmt gpu guide inspect keep lint lsp map mcp new notebook observe open package prove publish query refactor repair repl replay restore rewind run script size test upgrade upgrade-diff vendor verify verify-contracts yank --help --version" -- "$cur") )
     return 0
   fi
   case "$cmd" in
@@ -29,6 +29,9 @@ _slime_completions() {
       ;;
     ci)
       COMPREPLY=( $(compgen -W "--plan --base --json --shadow-tip --assume-changed" -- "$cur") )
+      ;;
+    cluster)
+      COMPREPLY=( $(compgen -W "--pipeline --elems --topology --listen --rank --world-size --workers --secret --steps --batch --seed --lr --kill-step --checkpoint-dir --json" -- "$cur") )
       ;;
     compare)
       COMPREPLY=( $(compgen -W "--tape --after --init --step --params --candidate-params --observe --json" -- "$cur") )

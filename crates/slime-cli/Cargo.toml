@@ -31,6 +31,7 @@ slime-debug = { path = "../slime-debug" }
 slime-io = { path = "../slime-io" }
 slime-net = { path = "../slime-net" }
 slime-app = { path = "../slime-app" }
+slime-cluster = { path = "../slime-cluster" }
 slime-db = { path = "../slime-db" }
 slime-lsp = { path = "../slime-lsp" }
 slime-verify = { path = "../slime-verify" }

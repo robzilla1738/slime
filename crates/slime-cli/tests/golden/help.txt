@@ -31,6 +31,8 @@ Commands:
                                                  Apply safe, verified compiler quick-fixes
   repair <file|pkg> [--dry-run] [--edition 0.4|0.5] [--recording PATH] [--max-steps N] [--json]
                                                  Check, plan/apply safe fixes, verify, and report step costs
+  cluster <plan|worker|run|verify> [options] [--json]
+                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault recovery
   context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
                                                  Emit token-budgeted semantic context slice
   guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)
