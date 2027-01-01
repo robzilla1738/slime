@@ -1076,7 +1076,7 @@ export function label(input: string | number): string {
     return `${name.toLowerCase()}:${level}`;
 }
 "#),
-            ("labels.test.ts", r#"
+            ("labels.test.ts", r##"
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { label } from "./labels.ts";
@@ -1087,7 +1087,7 @@ describe("label", () => {
     it("round", () => { assert.strictEqual(label(-2.5), "#-2"); });
     it("throw", () => { assert.throws(() => { label(""); }); });
 });
-"#),
+"##),
         ],
     );
     run(&dir, "node", &["--test", "labels.test.ts"]);
