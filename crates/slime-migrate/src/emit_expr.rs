@@ -3,6 +3,7 @@
 pub(crate) mod float_cast;
 pub(crate) mod utf8;
 mod mutable_iteration;
+mod map_or;
 
 use crate::emit::Emitter;
 use crate::keywords::escape_ident;
@@ -2098,6 +2099,9 @@ impl Emitter {
     }
 
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        if let Some(mapped) = self.map_or(emc) {
+            return mapped;
+        }
         if let Some(value) = self.copied_lookup(emc) {
             return value;
         }
