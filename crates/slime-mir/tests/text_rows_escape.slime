@@ -1,0 +1,8 @@
+fn invalid() -> Vec<str> {
+    let mut words: Vec<String> = Vec.new()
+    words.push(String.from("blue"))
+    let mut out: Vec<str> = Vec.new()
+    for i in 0usize..words.len() { out.push(words[i].as_str()) }
+    out
+}
+pub fn main() -> i32 { 0i32 }
