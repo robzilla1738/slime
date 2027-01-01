@@ -422,8 +422,10 @@ impl JitHostState {
         let mut roots = roots.into_iter();
         let mut first_error = ok();
         loop {
+            let capacity;
             let released = if parents.last().is_some_and(|p| p.0 == pending.len()) {
                 let (_, id, buf) = parents.pop().expect("parent ready");
+                capacity = buf.capacity;
                 self.memory_budget.release(buf.charged_bytes);
                 self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                 self.drop_pending_for(id, None);
@@ -447,9 +449,11 @@ impl JitHostState {
                                 parents.push((start, id, buf));
                                 continue;
                             }
+                            capacity = buf.capacity;
                             self.memory_budget.release(buf.charged_bytes);
                             self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                         } else if let Some(tbl) = self.tables.remove(&id) {
+                            capacity = tbl.instance.capacity;
                             self.memory_budget.release(tbl.charged_bytes);
                         } else {
                             continue;
@@ -458,6 +462,7 @@ impl JitHostState {
                     }
                     CollectionHandle::Columns(id) => {
                         let Some(mut cols) = self.columns.remove(&id) else { continue };
+                        capacity = cols.instance.capacity;
                         self.memory_budget.release(cols.charged_bytes);
                         let status = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
                         if first_error == 0 {
@@ -474,7 +479,7 @@ impl JitHostState {
                     trace.release(released);
                 }
                 self.drop_count += 1;
-                self.free_count += 1;
+                self.free_count += u64::from(capacity != 0);
             }
         }
         first_error

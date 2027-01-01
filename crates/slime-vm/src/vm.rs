@@ -151,6 +151,8 @@ impl CollectionTrace {
 #[derive(Default)]
 pub(crate) struct Releases {
     pub(crate) collections: u64,
+    // A zero-capacity owner still appears in logical release traces.
+    pub(crate) backed_collections: u64,
     pub(crate) ids: Vec<CollectionId>,
     pub(crate) heap_ids: Vec<u64>,
 }
@@ -212,8 +214,9 @@ impl Releases {
                     }
                 }
                 Item::Val(value) => match value {
-                    Value::Table(TableInstance { columns, collection_id, .. })
-                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                    Value::Table(TableInstance { columns, capacity, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, capacity, collection_id, .. }) => {
+                        self.backed_collections += u64::from(*capacity != 0);
                         stack.push(Item::Collection(*collection_id));
                         Self::push_columns(columns, &[], &mut |v| stack.push(Item::Val(v)));
                     }
@@ -276,8 +279,9 @@ impl Releases {
                     }
                 }
                 Item::Val(value) => match value {
-                    Value::Table(TableInstance { columns, collection_id, .. })
-                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                    Value::Table(TableInstance { columns, capacity, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, capacity, collection_id, .. }) => {
+                        self.backed_collections += u64::from(capacity != 0);
                         stack.push(Item::Collection(collection_id));
                         let mut generic: Vec<Vec<Value>> = columns
                             .into_iter()
