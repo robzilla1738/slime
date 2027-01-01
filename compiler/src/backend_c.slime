@@ -6,7 +6,7 @@
 
 use crate.instantiate.{concrete_type, const_argument, specialize_type}
 use crate.table_layout.{stat_width}
-use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
+use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property, metadata_condition}
 use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
     nominal_name, type_key,
@@ -1174,6 +1174,12 @@ fn specialized_signature(ast: Ast, cg: Cg, eu: usize) -> Option<usize> {
     }
 }
 
+fn selected_branch(ast: Ast, cg: Cg, eu: usize) -> Option<u32> {
+    if cg.descriptors.len() == 0usize || ast.exprs[eu].bool_val { return None }
+    let take = metadata_condition(ast, ast.exprs[eu].a, cg.descriptors.as_slice())?
+    Some(if take { ast.exprs[eu].b } else { ast.exprs[eu].c })
+}
+
 fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("()") }
     let eu = eid.to_usize()
@@ -1474,6 +1480,10 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             o
         }
         .If => {
+            if let Some(branch) = selected_branch(ast, cg, eu) {
+                if branch == NO_NODE || ast.exprs[eu].c == NO_NODE { return String.from("()") }
+                return infer_ty(prog, ast, cg, branch, expected)
+            }
             if ast.exprs[eu].c != NO_NODE {
                 let inferred = cg.checked.expr_types[cg.mod_off + eu].clone()
                 if inferred.starts_with("(") && !inferred.contains("unknown") {
@@ -3304,6 +3314,10 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         .For => emit_for(prog, ast, mut cg, eid),
         .Block => emit_block_stmts(prog, ast, mut cg, ea, expected),
         .If => {
+            if let Some(branch) = selected_branch(ast, cg, eu) {
+                if branch == NO_NODE { return String.from("0") }
+                return emit_expr(prog, ast, mut cg, branch, if ec == NO_NODE { "()" } else { expected })
+            }
             let res_ty = norm_ty(infer_ty(prog, ast, cg, eid, expected).as_str())
             let want_val = res_ty.as_str() != "()" && res_ty.as_str() != "never" && ec != NO_NODE && expected != "()"
             let tmp = if want_val { fresh_tmp(mut cg) } else { String.new() }
