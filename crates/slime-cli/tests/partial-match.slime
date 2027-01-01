@@ -1,0 +1,24 @@
+enum Inner { A { a: u64 }, B { b: String } }
+struct Outer { inner: Inner }
+fn choose(take base: Outer) -> Outer {
+    match base.inner {
+        Inner.A { a } => {
+            if a == 1u64 { return base }
+            Outer { inner: Inner.A { a: 0u64 } }
+        },
+        Inner.B { b } => Outer { inner: Inner.B { b: b } }
+    }
+}
+pub fn main() -> i32 {
+    let x = choose(Outer { inner: Inner.A { a: 1u64 } })
+    match x.inner {
+        Inner.A { a } => { assert a == 1u64 },
+        _ => { return 1i32 }
+    }
+    let y = choose(Outer { inner: Inner.B { b: String.from("moved") } })
+    match y.inner {
+        Inner.B { b } => { assert b.as_str() == "moved" },
+        _ => { return 2i32 }
+    }
+    0i32
+}

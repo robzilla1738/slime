@@ -21,6 +21,38 @@ impl View {
 }
 
 impl BloodCtx<'_> {
+    /// Bind a non-copy indexed record as a short slice. Capture the index
+    /// once and retain the original storage loan until the binding expires.
+    pub(super) fn bind_index_loan(&mut self, id: &str, init: &Expr, line: usize) -> bool {
+        let Expr::Index(owner, index, _) = init else {
+            return false;
+        };
+        if !matches!(owner.as_ref(), Expr::Ident(..)) || self.mut_locals.contains(id) {
+            return false;
+        }
+        let Some(ty) = self.infer_expr_type(init) else {
+            return false;
+        };
+        let holds_record = self
+            .struct_fields
+            .iter()
+            .any(|((record, _), field)| record == &ty && self.equality.contains(field));
+        if !self.equality.contains(&ty) && !holds_record {
+            return false;
+        }
+        let base = self.render_expr(owner, None);
+        let at = self.render_as_usize(index);
+        let slot = format!("_blood_slot_{id}_{line}");
+        self.em.writeln(&format!("let {slot}_index = {at}"));
+        self.em.writeln(&format!(
+            "let {slot} = {base}[{slot}_index..{slot}_index + 1usize]"
+        ));
+        self.bind_local(id, ty);
+        self.view_aliases
+            .insert(id.into(), View::Alias(format!("{slot}[0usize]")));
+        true
+    }
+
     pub(super) fn loan_element(&mut self, base: &Expr, index: &Expr) -> Option<String> {
         let Expr::Ident(id, _) = base else {
             return None;

@@ -1,0 +1,466 @@
+// Signed arbitrary precision. Little-endian base 2^64, canonical zero.
+pub struct BigInt {
+    negative: bool,
+    words: Vec<u64>,
+}
+
+const MAX_LIMBS: u64 = 8388608u64
+
+fn trim_words(mut words: Vec<u64>) {
+    let mut n = words.len()
+    while n > 0usize && words[n - 1usize] == 0u64 { n -= 1usize }
+    words.truncate(n)
+}
+
+fn make_integer(negative: bool, take storage: Vec<u64>) -> BigInt {
+    let mut words = storage
+    trim_words(mut words)
+    BigInt { negative: negative && words.len() != 0usize, words: words }
+}
+
+fn zero_words(n: usize) -> Vec<u64> {
+    let mut words: Vec<u64> = Vec.with_capacity(n)
+    for i in 0usize..n { words.push(0u64) }
+    words
+}
+
+fn compare_words(a: [u64], b: [u64]) -> Ordering {
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    let mut i = a.len()
+    while i != 0usize {
+        i -= 1usize
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+fn add_words(a: [u64], b: [u64]) -> Vec<u64> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let mut out: Vec<u64> = Vec.with_capacity(n + 1usize)
+    let mut carry = false
+    for i in 0usize..n {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        let (sum, c) = _blood_carrying_add(x, y, carry)
+        out.push(sum)
+        carry = c
+    }
+    if carry { out.push(1u64) }
+    out
+}
+
+fn subtract_words(mut dst: Vec<u64>, b: [u64]) {
+    let mut borrow = false
+    for i in 0usize..dst.len() {
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        let (diff, c) = _blood_borrowing_sub(dst[i], y, borrow)
+        dst[i] = diff
+        borrow = c
+    }
+    assert !borrow
+    trim_words(mut dst)
+}
+
+fn combine_signed(a: view BigInt, b: view BigInt, subtract: bool) -> BigInt {
+    if a.negative == (b.negative != subtract) {
+        return make_integer(a.negative, add_words(a.words.as_slice(), b.words.as_slice()))
+    }
+    if compare_words(a.words.as_slice(), b.words.as_slice()) == .Less {
+        let mut diff = b.words.clone()
+        subtract_words(mut diff, a.words.as_slice())
+        return make_integer(!a.negative, diff)
+    }
+    let mut diff = a.words.clone()
+    subtract_words(mut diff, b.words.as_slice())
+    make_integer(a.negative, diff)
+}
+
+fn divide_word(mut words: Vec<u64>, divisor: u64) -> u64 {
+    let mut i = words.len()
+    let mut rem = 0u64
+    while i != 0usize {
+        i -= 1usize
+        let (q, r) = _blood_div_pair(rem, words[i], divisor)
+        words[i] = q
+        rem = r
+    }
+    trim_words(mut words)
+    rem
+}
+
+impl BigInt {
+    pub fn zero() -> BigInt {
+        BigInt { negative: false, words: Vec.with_capacity(0usize) }
+    }
+
+    pub fn one() -> BigInt { BigInt.from_u64(1u64) }
+
+    pub fn from_u64(n: u64) -> BigInt {
+        if n == 0u64 { return BigInt.zero() }
+        let mut words: Vec<u64> = Vec.with_capacity(1usize)
+        words.push(n)
+        BigInt { negative: false, words: words }
+    }
+
+    pub fn from_i64(n: i64) -> BigInt {
+        let mut out = BigInt.from_u64(_blood_unsigned_abs(n))
+        out.negative = n < 0i64
+        out
+    }
+
+    pub fn from_words(negative: bool, take words: Vec<u64>) -> BigInt {
+        make_integer(negative, words)
+    }
+
+    pub fn magnitude(self) -> [u64] from self { self.words.as_slice() }
+    pub fn is_zero(self) -> bool { self.words.len() == 0usize }
+    pub fn is_pos(self) -> bool { !self.negative && !self.is_zero() }
+    pub fn is_neg(self) -> bool { self.negative }
+    pub fn is_one(self) -> bool { !self.negative && self.words.len() == 1usize && self.words[0usize] == 1u64 }
+
+    pub fn bit_len(self) -> u64 {
+        if self.is_zero() { return 0u64 }
+        let n = self.words.len()
+        n.to_u64() * 64u64 - self.words[n - 1usize].leading_zeros().to_u64()
+    }
+
+    pub fn trailing_zeros(self) -> Option<u64> {
+        for i in 0usize..self.words.len() {
+            if self.words[i] != 0u64 {
+                return Some(i.to_u64() * 64u64 + self.words[i].trailing_zeros().to_u64())
+            }
+        }
+        None
+    }
+
+    pub fn is_power_of_two(self) -> bool {
+        let Some(low) = self.trailing_zeros() else { return false }
+        !self.negative && low + 1u64 == self.bit_len()
+    }
+
+    pub fn cmp(self, rhs: view BigInt) -> Ordering {
+        if self.negative != rhs.negative {
+            return if self.negative { .Less } else { .Greater }
+        }
+        if self.negative { compare_words(rhs.magnitude(), self.magnitude()) }
+        else { compare_words(self.magnitude(), rhs.magnitude()) }
+    }
+
+    pub fn eq(self, rhs: view BigInt) -> bool { self.cmp(rhs) == .Equal }
+    pub fn abs(self) -> BigInt { BigInt { negative: false, words: self.words.clone() } }
+    pub fn neg(self) -> BigInt { BigInt { negative: self.is_pos(), words: self.words.clone() } }
+    pub fn add(self, rhs: view BigInt) -> BigInt { combine_signed(self, rhs, false) }
+    pub fn sub(self, rhs: view BigInt) -> BigInt { combine_signed(self, rhs, true) }
+
+    pub fn mul(self, rhs: view BigInt) -> BigInt {
+        if self.is_zero() || rhs.is_zero() { return BigInt.zero() }
+        let mut out = zero_words(self.words.len() + rhs.words.len())
+        for i in 0usize..self.words.len() {
+            let mut carry = 0u64
+            for j in 0usize..rhs.words.len() {
+                let p = _blood_mul_wide(self.words[i], rhs.words[j])
+                let (lo, c) = _blood_carrying_add(p.lo, out[i + j], false)
+                let (sum, d) = _blood_carrying_add(lo, carry, false)
+                carry = p.hi
+                if c { carry += 1u64 }
+                if d { carry += 1u64 }
+                out[i + j] = sum
+            }
+            out[i + rhs.words.len()] = carry
+        }
+        make_integer(self.negative != rhs.negative, out)
+    }
+
+    pub fn div_rem(self, rhs: view BigInt) -> Result<(BigInt, BigInt), DivByZero> {
+        if rhs.is_zero() { return Err(DivByZero {}) }
+        if self.bit_len() < rhs.bit_len() { return Ok((BigInt.zero(), self.clone())) }
+        let negative = self.negative != rhs.negative
+        if rhs.words.len() == 1usize {
+            let mut words = self.words.clone()
+            let r = divide_word(mut words, rhs.words[0usize])
+            let mut remainder = BigInt.from_u64(r)
+            remainder.negative = self.negative && r != 0u64
+            return Ok((make_integer(negative, words), remainder))
+        }
+        // Start with a prefix strictly smaller than the divisor, then
+        // append one dividend bit per quotient bit, reusing both buffers.
+        let mut bits = self.bit_len() - rhs.bit_len() + 1u64
+        let mut q = zero_words(((bits + 63u64) / 64u64).to_usize())
+        let mut r: Vec<u64> = Vec.with_capacity(rhs.words.len() + 1usize)
+        let skip = (bits / 64u64).to_usize()
+        let shift = (bits % 64u64).to_u32()
+        for i in skip..self.words.len() {
+            let mut value = self.words[i] >> shift
+            if shift != 0u32 && i + 1usize < self.words.len() {
+                value = value | (self.words[i + 1usize] << (64u32 - shift))
+            }
+            r.push(value)
+        }
+        trim_words(mut r)
+        while bits != 0u64 {
+            bits -= 1u64
+            let idx = (bits / 64u64).to_usize()
+            let k = (bits % 64u64).to_u32()
+            let mut carry = (self.words[idx] >> k) & 1u64
+            for j in 0usize..r.len() {
+                let high = r[j] >> 63u32
+                r[j] = (r[j] << 1u32) | carry
+                carry = high
+            }
+            if carry != 0u64 { r.push(carry) }
+            if compare_words(r.as_slice(), rhs.magnitude()) != .Less {
+                subtract_words(mut r, rhs.magnitude())
+                q[idx] = q[idx] | (1u64 << k)
+            }
+        }
+        Ok((make_integer(negative, q), make_integer(self.negative, r)))
+    }
+}
+
+impl BigInt {
+    pub fn clone(self) -> BigInt { BigInt { negative: self.negative, words: self.words.clone() } }
+
+    pub fn shl(self, bits: u64) -> BigInt {
+        if self.is_zero() { return BigInt.zero() }
+        if bits == 0u64 { return self.clone() }
+        assert bits <= MAX_LIMBS * 64u64 && self.bit_len() <= MAX_LIMBS * 64u64 - bits
+        let n = ((bits + self.bit_len() + 63u64) / 64u64).to_usize()
+        let shift = (bits % 64u64).to_u32()
+        let mut out: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..bits / 64u64 { out.push(0u64) }
+        let mut carry = 0u64
+        for i in 0usize..self.words.len() {
+            out.push((self.words[i] << shift) | carry)
+            if shift > 0u32 { carry = self.words[i] >> (64u32 - shift) }
+        }
+        if carry != 0u64 { out.push(carry) }
+        make_integer(self.negative, out)
+    }
+
+    pub fn shr(self, bits: u64) -> BigInt {
+        if bits >= self.bit_len() {
+            return if self.negative { BigInt.from_i64(-1i64) } else { BigInt.zero() }
+        }
+        let start = (bits / 64u64).to_usize()
+        let shift = (bits % 64u64).to_u32()
+        // Arithmetic right shift floors a negative non-integer quotient.
+        let mut carry = self.negative && self.trailing_zeros().unwrap() < bits
+        let mut out: Vec<u64> = Vec.with_capacity(self.words.len() - start + 1usize)
+        for i in start..self.words.len() {
+            let mut v = self.words[i] >> shift
+            if shift > 0u32 && i + 1usize < self.words.len() {
+                v = v | (self.words[i + 1usize] << (64u32 - shift))
+            }
+            if carry {
+                v = v.wrapping_add(1u64)
+                carry = v == 0u64
+            }
+            out.push(v)
+        }
+        if carry { out.push(1u64) }
+        make_integer(self.negative, out)
+    }
+
+    pub fn pow(self, exp: u32) -> BigInt {
+        if exp == 0u32 { return BigInt.one() }
+        if self.is_zero() { return BigInt.zero() }
+        if self.bit_len() == 1u64 {
+            return if self.negative && (exp & 1u32) == 1u32 { BigInt.from_i64(-1i64) } else { BigInt.one() }
+        }
+        assert exp.to_u64() <= MAX_LIMBS * 64u64 / self.bit_len()
+        let mut e = exp
+        let mut result = BigInt.one()
+        let mut base = self.clone()
+        while e != 0u32 {
+            if (e & 1u32) != 0u32 { result = result.mul(base) }
+            e = e >> 1u32
+            if e != 0u32 { base = base.mul(base) }
+        }
+        result
+    }
+
+    pub fn to_u64_wrapping(self) -> u64 {
+        if self.is_zero() { return 0u64 }
+        if self.negative { 0u64.wrapping_sub(self.words[0usize]) } else { self.words[0usize] }
+    }
+
+    pub fn to_u64_checked(self) -> Result<u64, Overflow> {
+        if self.negative || self.words.len() > 1usize { return Err(Overflow {}) }
+        Ok(self.to_u64_wrapping())
+    }
+
+    pub fn to_i64_wrapping(self) -> i64 {
+        let bits = self.to_u64_wrapping()
+        if bits <= 9223372036854775807u64 { return bits.to_i64() }
+        -1i64 - (18446744073709551615u64 - bits).to_i64()
+    }
+
+    pub fn to_i64_checked(self) -> Result<i64, Overflow> {
+        if self.words.len() > 1usize { return Err(Overflow {}) }
+        let limit = if self.negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+        if !self.is_zero() && self.words[0usize] > limit { return Err(Overflow {}) }
+        Ok(self.to_i64_wrapping())
+    }
+
+    pub fn to_f64(self) -> f64 {
+        let n = self.bit_len()
+        if n == 0u64 { return 0.0f64 }
+        let sign = if self.negative { 0x8000000000000000u64 } else { 0u64 }
+        if n > 1024u64 { return f64.from_bits(sign | 0x7ff0000000000000u64) }
+        if n <= 53u64 {
+            let value = self.words[0usize].to_f64()
+            return if self.negative { -value } else { value }
+        }
+        let pos = n - 54u64
+        let i = (pos / 64u64).to_usize()
+        let k = (pos % 64u64).to_u32()
+        let mut top = self.words[i] >> k
+        if k > 10u32 { top = top | (self.words[i + 1usize] << (64u32 - k)) }
+        let mut mantissa = (top >> 1u32) & 0xfffffffffffffu64
+        if (top & 1u64) != 0u64 && ((mantissa & 1u64) != 0u64 || self.trailing_zeros().unwrap() < pos) {
+            mantissa += 1u64
+        }
+        f64.from_bits(sign | (((n + 1022u64) << 52u32) + mantissa))
+    }
+
+    pub fn parse(s: str) -> Result<BigInt, Malformed> { integer_digits(s, 0u32) }
+
+    pub fn parse_radix(s: str, radix: u32) -> Result<BigInt, Malformed> {
+        assert radix >= 2u32 && radix <= 36u32
+        integer_digits(s, radix)
+    }
+
+    pub fn to_str(self) -> String { self.to_str_radix(10u32) }
+
+    pub fn to_str_radix(self, radix: u32) -> String {
+        assert radix >= 2u32 && radix <= 36u32
+        if self.is_zero() { return String.from("0") }
+        let mut words = self.words.clone()
+        let mut digits: Vec<u8> = Vec.with_capacity(self.bit_len().to_usize() + 1usize)
+        let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+        let r = radix.to_u64()
+        // Divide a full word of digits at a time, padding all but the last.
+        let mut block = r
+        while block <= 18446744073709551615u64 / r { block *= r }
+        while words.len() > 0usize {
+            let mut chunk = divide_word(mut words, block)
+            let mut places = block
+            while places > 1u64 {
+                digits.push(alphabet.as_bytes()[(chunk % r).to_usize()])
+                chunk /= r
+                if chunk == 0u64 && words.len() == 0usize { break }
+                places /= r
+            }
+        }
+        if self.negative { digits.push(45u8) }
+        digits.reverse()
+        str.from_utf8(digits.as_slice()).unwrap()
+    }
+}
+
+fn integer_digits(s: str, radix: u32) -> Result<BigInt, Malformed> {
+    let bytes = s.as_bytes()
+    let negative = bytes.len() > 0usize && bytes[0usize] == 45u8
+    let mut start = if negative || (bytes.len() > 0usize && bytes[0usize] == 43u8) { 1usize } else { 0usize }
+    let mut base = radix.to_u64()
+    if base == 0u64 && start + 1usize < bytes.len() && bytes[start] == 48u8 {
+        let prefix = bytes[start + 1usize] | 32u8
+        if prefix == 120u8 { base = 16u64 }
+        if prefix == 111u8 { base = 8u64 }
+        if prefix == 98u8 { base = 2u64 }
+        if base != 0u64 { start += 2usize }
+    }
+    if base == 0u64 { base = 10u64 }
+    if start >= bytes.len() { return Err(Malformed { at: start.to_u64() }) }
+    if base == 16u64 { return parse_hex_words(bytes, start, negative) }
+    let mut words: Vec<u64> = Vec.with_capacity((bytes.len() - start) / 10usize + 1usize)
+    for i in start..bytes.len() {
+        let c = bytes[i]
+        let lower = c | 32u8
+        let mut digit = base
+        if c >= 48u8 && c <= 57u8 { digit = c.to_u64() - 48u64 }
+        else if lower >= 97u8 && lower <= 122u8 { digit = lower.to_u64() - 87u64 }
+        if digit >= base { return Err(Malformed { at: i.to_u64() }) }
+        let mut carry = digit
+        for j in 0usize..words.len() {
+            let p = _blood_mul_wide(words[j], base)
+            let (value, overflow) = _blood_carrying_add(p.lo, carry, false)
+            words[j] = value
+            carry = p.hi
+            if overflow { carry += 1u64 }
+        }
+        if carry != 0u64 { words.push(carry) }
+    }
+    Ok(make_integer(negative, words))
+}
+
+impl BigInt {
+    pub fn div(self, rhs: view BigInt) -> Result<BigInt, DivByZero> {
+        let (q, _) = self.div_rem(rhs)?
+        Ok(q)
+    }
+
+    pub fn rem(self, rhs: view BigInt) -> Result<BigInt, DivByZero> {
+        let (_, r) = self.div_rem(rhs)?
+        Ok(r)
+    }
+
+    pub fn hash(self) -> u64 {
+        let tag = if self.negative { 1u64 } else { 0u64 }
+        let mut hash = (14695981039346656037u64 ^ tag).wrapping_mul(1099511628211u64)
+        for i in 0usize..self.words.len() {
+            hash = (hash ^ self.words[i]).wrapping_mul(1099511628211u64)
+        }
+        hash
+    }
+}
+
+// Group exact hex nibbles into words in one pass. The first malformed
+// digit wins, so scan the text left to right and reverse only the words.
+fn parse_hex_words(bytes: [u8], start: usize, negative: bool) -> Result<BigInt, Malformed> {
+    let mut words: Vec<u64> = Vec.with_capacity((bytes.len() - start + 15usize) / 16usize)
+    let mut table = [255u64; 256]
+    for i in 0usize..10usize { table[48usize + i] = i.to_u64() }
+    for i in 0usize..6usize {
+        table[65usize + i] = 10u64 + i.to_u64()
+        table[97usize + i] = 10u64 + i.to_u64()
+    }
+    let mut at = start
+    let prefix = (bytes.len() - start) % 16usize
+    if prefix != 0usize {
+        let mut value = 0u64
+        while at < start + prefix {
+            let digit = table[bytes[at].to_usize()]
+            if digit == 255u64 { return Err(Malformed { at: at.to_u64() }) }
+            value = (value << 4u32) | digit
+            at += 1usize
+        }
+        words.push(value)
+    }
+    while at < bytes.len() {
+        let mut value = 0u64
+        for block in 0usize..2usize {
+            let a = table[bytes[at].to_usize()]
+            let b = table[bytes[at + 1usize].to_usize()]
+            let c = table[bytes[at + 2usize].to_usize()]
+            let d = table[bytes[at + 3usize].to_usize()]
+            let e = table[bytes[at + 4usize].to_usize()]
+            let f = table[bytes[at + 5usize].to_usize()]
+            let g = table[bytes[at + 6usize].to_usize()]
+            let h = table[bytes[at + 7usize].to_usize()]
+            if (a | b | c | d | e | f | g | h) >= 16u64 {
+                for k in at..at + 8usize {
+                    if table[bytes[k].to_usize()] == 255u64 { return Err(Malformed { at: k.to_u64() }) }
+                }
+            }
+            value = (value << 32u32) | (a << 28u32) | (b << 24u32) | (c << 20u32) |
+                (d << 16u32) | (e << 12u32) | (f << 8u32) | (g << 4u32) | h
+            at += 8usize
+        }
+        words.push(value)
+    }
+    words.reverse()
+    Ok(make_integer(negative, words))
+}

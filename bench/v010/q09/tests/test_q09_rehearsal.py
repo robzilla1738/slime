@@ -157,7 +157,7 @@ class Q09RehearsalTests(unittest.TestCase):
             if "/tests/" not in m.relative_to(REPO_ROOT).as_posix()
         )
         self.assertGreater(inv["rust_crates"]["count"], 50)
-        self.assertEqual(len(discovered), 193)
+        self.assertEqual(len(discovered), 203)
         self.assertEqual(inv["slime_packages"]["count"], len(discovered))
         self.assertEqual(inv["slime_packages"]["missing_license_count"], 0)
 

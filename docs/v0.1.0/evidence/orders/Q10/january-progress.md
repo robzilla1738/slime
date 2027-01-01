@@ -514,3 +514,23 @@ python3 -B compiler/tests/text_joins.py
 ```
 
 The joined-view check must report E_BORROW_ESCAPE. No cross-platform or release qualification is implied.
+
+## Changes 99 and 100
+
+4202e2eb adds [ten compression libraries](../Q06/transforms.md) with
+20 independent clients. 779fee4e fixes [enum read and arm ownership](../Z02/enum-places.md).
+A guarded match that rejects its first arm still transfers the original
+value on the selected path. See [combined checks](combined-checks.md).
+
+```sh
+export SLIME_BIN="$PWD/target/debug/slime"
+python3 -B bench/v008/packages/tests/test_review_transforms_docs.py
+python3 -B bench/v008/packages/tests/test_review_transforms_edges.py
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check=runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+check.__globals__["PROGRAM"]=Path("crates/slime-cli/tests/review_rejected_guards.slime").read_text()
+check()
+PY
+```

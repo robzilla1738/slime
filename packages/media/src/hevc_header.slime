@@ -1,4 +1,4 @@
-//! H.265 (08/2021) single-layer parameter sets and independent I/P slices.
+//! H.265 (08/2021) single-layer parameter sets and independent I/P/B slices.
 //! Reject unsupported syntax before interpreting its payload as coefficients.
 use super.common.{MediaError, MediaLimits, media_err, validate_image_rgba_bytes}
 use super.nal.{Bits}
@@ -48,18 +48,99 @@ fn weight(mut b: Bits, shift: u32, enabled: bool, chroma: bool) -> Result<Weight
     Ok(Weight { factor: factor, shift: shift, offset: offset })
 }
 
-fn weights(mut b: Bits) -> Result<[Weight; 3], MediaError> {
-    let luma = b.ue()
-    let chroma = luma.to_i32() + b.se()
-    if luma > 7u32 || chroma < 0i32 || chroma > 7i32 {
-        return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32))
+// Inline short-term reference picture set. Distances are current POC minus
+// reference POC, independent of decode order and LSB wrap. Entries kept
+// solely for future pictures do not participate in list construction.
+pub struct Lists {
+    pub count: [usize; 2],
+    pub distance: [[i32; 15]; 2],
+    pub slots: [[usize; 15]; 2],
+    pub weights: [[[Weight; 3]; 15]; 2],
+    pub kept: [i32; 15],
+    pub total: usize,
+    active: [i32; 15],
+    used: usize,
+    before: usize,
+    pub past_only: bool,
+    pub col_list: usize,
+    pub col_index: usize,
+    pub zero_l1: bool,
+}
+
+impl Lists {
+    pub fn empty() -> Lists {
+        let unity = Weight { factor: 1i32, shift: 0u32, offset: 0i32 }
+        Lists { count: [0usize; 2], distance: [[0i32; 15]; 2], slots: [[0usize; 15]; 2],
+                weights: [[[unity; 3]; 15]; 2], kept: [0i32; 15], total: 0usize,
+                active: [0i32; 15], used: 0usize, before: 0usize, past_only: true,
+                col_list: 0usize, col_index: 0usize, zero_l1: false }
     }
-    let y = b.flag()
-    let c = b.flag()
-    let wy = weight(mut b, luma, y, false)?
-    let wu = weight(mut b, chroma.to_u32(), c, true)?
-    let wv = weight(mut b, chroma.to_u32(), c, true)?
-    Ok([wy, wu, wv])
+
+    fn read_set(mut self, mut b: Bits) -> Result<(), MediaError> {
+        let negative = b.ue().to_usize()
+        let positive = b.ue().to_usize()
+        if b.failed || negative + positive > 15usize {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2013u32))
+        }
+        self.total = negative + positive
+        let mut step = 0i32
+        for i in 0usize..self.total {
+            if i == negative { step = 0i32 }
+            let delta = b.ue()
+            if delta > 32767u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2014u32)) }
+            step += delta.to_i32() + 1i32
+            self.kept[i] = if i < negative { step } else { -step }
+            if b.flag() {
+                self.active[self.used] = self.kept[i]
+                self.used += 1usize
+                if i < negative { self.before += 1usize }
+            }
+        }
+        Ok(())
+    }
+
+    fn select(mut self, mut b: Bits, modify: bool, list: usize) -> Result<(), MediaError> {
+        let mut bits = 0u32
+        while (1usize << bits) < self.used { bits += 1u32 }
+        let changed = modify && self.used > 1usize && b.flag()
+        for i in 0usize..self.count[list] {
+            let pos = if changed { b.read(bits).to_usize() } else { i % self.used }
+            if pos >= self.used { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2040u32)) }
+            let j = if list == 0usize { pos } else { (self.before + pos) % self.used }
+            self.distance[list][i] = self.active[j]
+            if self.active[j] < 0i32 { self.past_only = false }
+        }
+        Ok(())
+    }
+
+    fn table(mut self, mut b: Bits, lists: usize) -> Result<(), MediaError> {
+        let luma = b.ue()
+        let chroma = luma.to_i32() + b.se()
+        if luma > 7u32 || chroma < 0i32 || chroma > 7i32 {
+            return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32))
+        }
+        let mut flags = 0usize
+        for list in 0usize..lists {
+            let mut y = [false; 15]
+            let mut c = [false; 15]
+            for i in 0usize..self.count[list] {
+                y[i] = b.flag()
+                if y[i] { flags += 1usize }
+            }
+            for i in 0usize..self.count[list] {
+                c[i] = b.flag()
+                if c[i] { flags += 2usize }
+            }
+            if flags > 24usize { return Err(media_err(.InvalidData, b.pos / 8usize, 2041u32)) }
+            for i in 0usize..self.count[list] {
+                let wy = weight(mut b, luma, y[i], false)?
+                let wu = weight(mut b, chroma.to_u32(), c[i], true)?
+                let wv = weight(mut b, chroma.to_u32(), c[i], true)?
+                self.weights[list][i] = [wy, wu, wv]
+            }
+        }
+        Ok(())
+    }
 }
 
 @copy
@@ -74,7 +155,9 @@ pub struct Params {
     pub poc: u32,
     pub temporal: bool,
     pub merge_count: usize,
-    pub weights: [Weight; 3],
+    l1: u32,
+    weight_b: bool,
+    pub bi: bool,
     pub id: u32,
     output: bool,
     extra: u32,
@@ -233,7 +316,8 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
     let hide = b.flag()
     let init = b.flag()
     let l0 = b.ue()
-    if l0 > 14u32 || b.ue() > 14u32 { return Err(media_err(.InvalidHeader, 0usize, 1950u32)) }
+    let l1 = b.ue()
+    if l0 > 14u32 || l1 > 14u32 { return Err(media_err(.InvalidHeader, 0usize, 1950u32)) }
     let qp = b.se() + 26i32
     let constrained = b.flag()
     let skip = b.flag()
@@ -243,7 +327,7 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
     let cr = b.se()
     let offsets = b.flag()
     let weighted = b.flag()
-    b.flag()
+    let weight_b = b.flag()
     let bypass = b.flag()
     if depth > seq.ctu - seq.min_cu || b.flag() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1951u32))
@@ -265,54 +349,56 @@ pub fn params(mut b: Bits, seq: Sequence) -> Result<Params, MediaError> {
     if parallel > seq.ctu || b.flag() || b.flag() || !b.finish() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1953u32))
     }
-    let unity = Weight { factor: 1i32, shift: 0u32, offset: 0i32 }
     Ok(Params { init: init, l0: l0, weighted: weighted, constrained: constrained, parallel: parallel, modify: modify,
-                table: 0usize, poc: 0u32, temporal: false, merge_count: 0usize, weights: [unity; 3],
+                table: 0usize, poc: 0u32, temporal: false, merge_count: 0usize, l1: l1, weight_b: weight_b, bi: false,
                 id: id, output: output, extra: extra, hide: hide, qp: qp, skip: skip, delta: delta,
                 group: seq.ctu - depth, filter_cb: cb, filter_cr: cr, cb: cb, cr: cr, offsets: offsets, bypass: bypass, wavefront: wavefront, across: across,
                 override_filter: override_filter, deblock: deblock, beta: beta, tc: tc, sao_y: false, sao_c: false })
 }
 
-pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool) -> Result<(Params, Vec<usize>), MediaError> {
+pub fn slice_header(mut b: Bits, seq: Sequence, params: Params, idr: bool, cra: bool, mut lists: Lists) -> Result<(Params, Vec<usize>), MediaError> {
     if !b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1954u32)) }
-    if idr { b.flag() }
+    if idr || cra { b.flag() }
     if b.ue() != params.id || b.read(params.extra) != 0u32 {
         return Err(media_err(.InvalidHeader, b.pos / 8usize, 1955u32))
     }
     let kind = b.ue()
-    if (idr && kind != 2u32) || (!idr && kind != 1u32) || (params.output && !b.flag()) {
+    if kind > 2u32 || ((idr || cra) && kind != 2u32) || (params.output && !b.flag()) {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1955u32))
     }
     let mut p = params
+    p.bi = kind == 0u32
     if !idr {
         p.poc = b.read(seq.poc_bits)
         if b.flag() { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2012u32)) }
-        // Inline negative short-term set. Only list 0 index 0 may be active
-        // and must name the immediately preceding picture.
-        let count = b.ue().to_usize()
-        if count < 1usize || count > 15usize || b.ue() != 0u32 {
-            return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2013u32))
-        }
-        let mut used = 0usize
-        for i in 0usize..count {
-            let delta = b.ue()
-            let active = b.flag()
-            if delta > 32767u32 || (i == 0usize && (delta != 0u32 || !active)) {
-                return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2014u32))
-            }
-            if active { used += 1usize }
-        }
-        p.modify = params.modify && used > 1usize
+        lists.read_set(mut b)?
         p.temporal = seq.temporal && b.flag()
     }
     if seq.sao { p.sao_y = b.flag(); p.sao_c = b.flag() }
-    if !idr {
-        let refs = if b.flag() { b.ue() } else { p.l0 }
-        if refs != 0u32 || (p.modify && b.flag()) || p.constrained || p.parallel > 2usize {
+    if kind != 2u32 {
+        let override_count = b.flag()
+        let n = if p.bi { 2usize } else { 1usize }
+        if lists.used == 0usize || p.constrained || p.parallel > 2usize {
             return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2015u32))
         }
-        p.table = if p.init && b.flag() { 2usize } else { 1usize }
-        if p.weighted { p.weights = weights(mut b)? }
+        for list in 0usize..n {
+            let last = if override_count { b.ue() } else if list == 0usize { p.l0 } else { p.l1 }
+            if last > 14u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2042u32)) }
+            lists.count[list] = last.to_usize() + 1usize
+        }
+        for list in 0usize..n { lists.select(mut b, p.modify, list)? }
+        lists.zero_l1 = p.bi && b.flag()
+        p.table = if (p.init && b.flag()) != p.bi { 2usize } else { 1usize }
+        if p.temporal {
+            if p.bi && !b.flag() { lists.col_list = 1usize }
+            if lists.count[lists.col_list] > 1usize {
+                lists.col_index = b.ue().to_usize()
+                if lists.col_index >= lists.count[lists.col_list] {
+                    return Err(media_err(.InvalidHeader, b.pos / 8usize, 2043u32))
+                }
+            }
+        }
+        if (p.weighted && !p.bi) || (p.weight_b && p.bi) { lists.table(mut b, n)? }
         let reduction = b.ue().to_usize()
         if reduction > 4usize { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2016u32)) }
         p.merge_count = 5usize - reduction

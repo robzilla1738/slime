@@ -65,3 +65,28 @@ python3 -B tools/spec_facts.py --check
 python3 -B tools/q05/build_offline_help.py --check
 python3 -B tools/gen_v007_api_docs.py --check
 ```
+
+## 100 staged changes at 779fee4e
+
+Darwin arm64, Rust 1.100.1, LLVM 23.1.8 and Python 3.15.3.
+Local debug build 23.22 s and workspace lint 47.11 s. Four CLI
+tests, two checker tests and 16 linked Blood migration checks
+passed. All three compression suites passed, including independent
+docs and edge cases. Both generated documentation checks passed.
+This is a focused integration milestone. The platform matrix and
+quiet-host qualification are still open.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --offline --locked -p slime-cli -p slime-port
+cargo test --offline --locked -p slime-cli --test enum_places --test explicit_slice --test packed_swap
+cargo test --offline --locked -p slime-check --test let_else_moves
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+python3 -B bench/v008/packages/tests/test_compression_consumers.py
+python3 -B bench/v008/packages/tests/test_review_transforms_edges.py
+python3 -B bench/v008/packages/tests/test_review_transforms_docs.py
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+```
