@@ -12,6 +12,7 @@
 #endif
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <time.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -1233,8 +1234,37 @@ static int slime_pump_pipes(pid_t pid, struct pollfd pipes[3], slime_bytes_slice
     }
 }
 
+extern char **environ;
+
+/* Set the child's group and streams as one spawn operation. The parent
+ * never races a child-side setpgid or uses a reserved exit status for
+ * setup failures. All original descriptors are above stderr. */
+static int slime_spawn_piped(pid_t *pid, char **argv, int pairs[3][2]) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error) return error;
+    error = posix_spawnattr_init(&attr);
+    if (error) {
+        posix_spawn_file_actions_destroy(&actions);
+        return error;
+    }
+    error = posix_spawnattr_setpgroup(&attr, 0);
+    if (!error) error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    for (int i = 0; !error && i < 3; ++i) {
+        error = posix_spawn_file_actions_adddup2(&actions, pairs[i][i != 0], i);
+        if (!error) error = posix_spawn_file_actions_addclose(&actions, pairs[i][0]);
+        if (!error) error = posix_spawn_file_actions_addclose(&actions, pairs[i][1]);
+    }
+    if (!error) error = posix_spawnp(pid, argv[0], &actions, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    return error;
+}
+
 static int slime_run_child(char **argv, slime_bytes_slice input, slime_pipe_rec *record,
                            uint64_t timeout_ms, uint64_t max_bytes) {
+    int launch_error = 8;
     int pairs[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     for (int i = 0; i < 3; ++i) {
         if (pipe(pairs[i]) != 0) goto fail;
@@ -1247,19 +1277,12 @@ static int slime_run_child(char **argv, slime_bytes_slice input, slime_pipe_rec 
             pairs[i][j] = fd;
         }
     }
-    pid_t pid = fork();
-    if (pid < 0) goto fail;
-    if (pid == 0) {
-        if (setpgid(0, 0) < 0) _exit(126);
-        for (int i = 0; i < 3; ++i) {
-            if (dup2(pairs[i][i != 0], i) < 0) _exit(126);
-            close(pairs[i][0]);
-            close(pairs[i][1]);
-        }
-        execvp(argv[0], argv);
-        _exit(127);
+    pid_t pid;
+    int cause = slime_spawn_piped(&pid, argv, pairs);
+    if (cause) {
+        if (cause == ENOENT) launch_error = 1;
+        goto fail;
     }
-    (void)setpgid(pid, pid);
     struct pollfd pipes[3];
     for (int i = 0; i < 3; ++i) {
         close(pairs[i][i != 0]);
@@ -1291,7 +1314,7 @@ fail:
         slime_close_pipe(&pairs[i][0]);
         slime_close_pipe(&pairs[i][1]);
     }
-    return 8;
+    return launch_error;
 }
 
 static slime_res_u64 slime_process_child_scope_open(void) {
