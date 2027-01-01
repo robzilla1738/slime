@@ -1574,3 +1574,75 @@ smallvec (1), toml (1), ui (5), verify (6) and xml (1). The next
 execution work includes associative collections, tables, parsing,
 schema resolution and mutable operations. Broader C parity, diagnostic
 agreement and performance and size qualification remain open.
+
+### January ordered maps, sets and storage exchange
+
+6cb1b2de specifies replacement order, stable and unordered deletion,
+borrowed text keys, composite keys, growth and repeated compaction.
+The previous stage passed the sequence control and rejected every
+collection method. 0916503e uses a common power-of-two index for VM
+maps and sets with separate dense payloads, cached hashes, a logical
+order and inverse positions. f5d1201d covers projection writes and
+argument mismatches. d090dbbd uses the key to update projected values
+and checks the declared key and value types. 22829b4e requires stable
+exchange addresses and the correct owned result. 61222266 implements
+swap and replace on the VM and generated C paths.
+
+Machine and tool versions were macOS 27.3.1 arm64, Rust 1.100.1,
+Slime 0.0.10 seed, Clang 23.1.8 and Python 3.15.3. SLIME names the
+absolute seed binary.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/ordered/$d; done
+root=target/z03/ordered
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/associative.py
+python3 -B compiler/tests/std_runtime.py
+python3 -B compiler/tests/mutable_places.py
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+python3 -B - <<'PY'
+import glob,json,os,subprocess
+passed=total=0
+for path in sorted(glob.glob('std/*.slime')):
+    p=subprocess.run([os.environ["Z03_SLIMEC"],"test",path,"--json","--no-record"],text=True,capture_output=True,timeout=20)
+    report=json.loads(p.stdout)
+    passed+=report["passed"]
+    total+=report["executed"]
+    if p.returncode:
+        print(path,report["failed"],sorted({case["error"] for case in report["tests"] if case["error"]}))
+print(passed,total)
+PY
+```
+
+All 30 focused test methods passed. The three builds took 12.535,
+4.662 and 4.389 seconds. Stages two and three matched byte for byte
+in both forms. The stage two executable grew from 798,776 to 815,720
+bytes and generated C from 2,209,063 to 2,267,105 bytes. Size and
+performance remain unqualified.
+
+At 9723556f stage two checked 57/57 standard library files, 281/281
+package files and 8/8 examples. VM execution rose from 107/131 to
+119/131 standard tests. The twelve failures span cli, graph, iter,
+physics2d, serde, simd and toml with one each, plus five UI tests.
+The ordered collection changes cover VM execution. Native C collection
+layouts, mutable key views, entry APIs, full diagnostics and wider
+execution remain open.
