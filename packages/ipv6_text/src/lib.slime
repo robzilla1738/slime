@@ -1,0 +1,67 @@
+//! Format eight network-order IPv6 words in lowercase hexadecimal, compressing the leftmost longest run of at least two zero words. Use hex even for IPv4-mapped addresses. Return the byte count without NUL. A 39-byte output fits every address. Errors leave output unchanged.
+
+@copy
+pub enum Ipv6TextError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn compress(words: [u16], mut dst: [u8]) -> Result<usize, Ipv6TextError> {
+    if words.len() != 8usize { return Err(.InvalidShape) }
+    let mut start = 8usize
+    let mut best = 1usize
+    let mut run = 0usize
+    for i in 0usize..8usize {
+        if words[i] == 0u16 {
+            run += 1usize
+            if run > best {
+                start = i + 1usize - run
+                best = run
+            }
+        } else { run = 0usize }
+    }
+    let mut buf = [0u8; 39]
+    let mut n = 0usize
+    let mut i = 0usize
+    while i < 8usize {
+        if i == start {
+            buf[n] = 58u8
+            buf[n+1usize] = 58u8
+            n += 2usize
+            i += best
+        } else {
+            if i != 0usize && i != start+best {
+                buf[n] = 58u8
+                n += 1usize
+            }
+            let mut divisor = 4096u16
+            while divisor > 1u16 && words[i] < divisor { divisor /= 16u16 }
+            while divisor > 0u16 {
+                let digit = ((words[i]/divisor)%16u16).to_u8()
+                buf[n] = if digit < 10u8 { digit+48u8 } else { digit+87u8 }
+                n += 1usize
+                divisor /= 16u16
+            }
+            i += 1usize
+        }
+    }
+    if dst.len() < n { return Err(.Capacity) }
+    for j in 0usize..n { dst[j] = buf[j] }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0u8; 39]
+    assert compress([0u16;8],mut out)? == 2usize
+    assert out[0usize] == 58u8 && out[1usize] == 58u8
+}
+
+test "boundaries" {
+    let mut out = [1u8; 39]
+    assert compress([65535u16;8],mut out)? == 39usize
+    assert compress([0u16;7],mut out).is_err()
+    let mut short = [9u8; 1]
+    assert compress([0u16;8],mut short).is_err()
+    assert short[0usize] == 9u8
+}

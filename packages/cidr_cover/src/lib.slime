@@ -1,0 +1,43 @@
+//! Cover an inclusive IPv4 range with the smallest sequence of aligned CIDR blocks. Addresses are big-endian numeric values. Write network and prefix length pairs in order. Return the number of elements. Capacity errors leave only earlier pairs.
+
+@copy
+pub enum CidrCoverError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn blocks(first: u32, last: u32, mut dst: [u32]) -> Result<usize, CidrCoverError> {
+    if last < first { return Err(.InvalidInput) }
+    let mut base = first.to_u64()
+    let end = last.to_u64()+1u64
+    let mut used = 0usize
+    while base < end {
+        let mut size = 1u64
+        let mut prefix = 32u32
+        while size*2u64 <= end-base && base % (size*2u64) == 0u64 {
+            prefix -= 1u32
+            size *= 2u64
+        }
+        if dst.len()-used < 2usize { return Err(.Capacity) }
+        dst[used] = base.to_u32()
+        dst[used+1usize] = prefix
+        used += 2usize
+        base += size
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut out = [0u32; 4]
+    assert blocks(1u32,3u32,mut out)? == 4usize
+    assert out[1usize] == 32u32 && out[3usize] == 31u32
+}
+
+test "boundaries" {
+    let mut out = [9u32; 2]
+    assert blocks(0u32,4294967295u32,mut out)? == 2usize
+    assert out[1usize] == 0u32
+    assert blocks(0u32,2u32,mut out).is_err()
+    assert blocks(1u32,0u32,mut out).is_err()
+}

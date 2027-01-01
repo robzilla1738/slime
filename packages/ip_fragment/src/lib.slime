@@ -1,0 +1,41 @@
+//! Plan IPv4 fragmentation with a 20-byte header, no options, DF clear and MTU at least 68. Write wire flags plus fragment offset and total length pairs. Input length excludes the header. Return output element count. A single fragment represents an unfragmented packet. Short output retains completed pairs.
+
+@copy
+pub enum IpFragmentError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn fragments(payload: u16, mtu: u16, mut dst: [u16]) -> Result<usize, IpFragmentError> {
+    if mtu < 68u16 || payload > 65515u16 { return Err(.InvalidInput) }
+    let max_data = mtu - 20u16
+    let chunk = max_data - max_data%8u16
+    let mut used = 0usize
+    let mut offset = 0u16
+    while payload-offset > max_data {
+        if dst.len()-used < 2usize { return Err(.Capacity) }
+        dst[used] = 8192u16+offset/8u16
+        dst[used+1usize] = chunk+20u16
+        offset += chunk
+        used += 2usize
+    }
+    if dst.len()-used < 2usize { return Err(.Capacity) }
+    dst[used] = offset/8u16
+    dst[used+1usize] = payload-offset+20u16
+    Ok(used+2usize)
+}
+
+test "example" {
+    let mut out = [0u16; 4]
+    assert fragments(1500u16,1500u16,mut out)? == 4usize
+    assert out[0usize] == 8192u16 && out[2usize] == 185u16
+    assert out[3usize] == 40u16
+}
+
+test "boundaries" {
+    let mut out = [0u16; 2]
+    assert fragments(65515u16,65535u16,mut out)? == 2usize
+    assert fragments(65516u16,65535u16,mut out).is_err()
+    assert fragments(49u16,68u16,mut out).is_err()
+}

@@ -1,0 +1,41 @@
+//! Parse six hexadecimal byte pairs with consistent colon or hyphen separators. Return a 48-bit address packed most significant byte first in u64. Accept either case and reject whitespace.
+
+@copy
+pub enum MacTextError {
+    InvalidInput,
+}
+
+@no_alloc
+fn digit(ch: u8) -> Result<u64, MacTextError> {
+    if ch >= 48u8 && ch <= 57u8 { return Ok(ch.to_u64()-48u64) }
+    if ch >= 65u8 && ch <= 70u8 { return Ok(ch.to_u64()-55u64) }
+    if ch >= 97u8 && ch <= 102u8 { return Ok(ch.to_u64()-87u64) }
+    Err(.InvalidInput)
+}
+
+@no_alloc
+pub fn parse_mac(text: str) -> Result<u64, MacTextError> {
+    let raw = text.as_bytes()
+    if raw.len() != 17usize { return Err(.InvalidInput) }
+    let sep = raw[2usize]
+    if sep != 45u8 && sep != 58u8 { return Err(.InvalidInput) }
+    let mut addr = 0u64
+    for i in 0usize..6usize {
+        let at = i*3usize
+        if i > 0usize && raw[at-1usize] != sep { return Err(.InvalidInput) }
+        let hi = digit(raw[at])?
+        let lo = digit(raw[at+1usize])?
+        addr = addr*256u64+hi*16u64+lo
+    }
+    Ok(addr)
+}
+
+test "example" {
+    assert parse_mac("aA:bb:CC:00:01:02")? == 0xaabbcc000102u64
+}
+
+test "boundaries" {
+    assert parse_mac("ff-ff-ff-ff-ff-ff")? == 281474976710655u64
+    assert parse_mac("00:00:00:00:00-00").is_err()
+    assert parse_mac("00:00:00:00:00:0G").is_err()
+}
