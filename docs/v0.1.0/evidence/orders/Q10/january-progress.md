@@ -432,3 +432,54 @@ target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json
 "$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend jit --jobs 2
 python3 -B packages/media/tests/review_av1_restart.py "$MCLI" 10
 ```
+
+## Follow-ups 84 through 92
+
+| Staged merge | Independent proof |
+| --- | --- |
+| 5821a7b5, 8239c936 | [VP9 serial and AV1 temporal](../D09/README.md) matched 30 odd-sized scrolling frames and ten gradient frames respectively. Both restart profiles now match, resolving the preset 10 limitation above. |
+| 67eb21cd, eca23efd | [Self-hosted execution](../Z03/README.md) passed 107 and then 119 of 131 standard tests. The alternative field positions gave 16, -8, -23, 56 and 17 on seed, VM and generated C. The map case visited 60 keys in the expected order after removal and reinsertion on the seed and VM. |
+| 6325a270 | [Borrowed UTF-8](../Z02/borrowed-utf8.md) preserves a subslice containing NUL and U+10FFFF on all four engines. Native virtual picker and default cancellation passed both sanitizer checks. |
+| 9723556f, b1350eaf | [VP9](../D09/README.md) matched a two-pass serial stream with three hidden and 35 displayed pictures, then 22 cyclic refresh pictures. |
+| aa4f292d | [SemVer](../Z02/README.md) matched all 16 supplied tests plus one independent inline and spilled storage boundary test on Blood, VM and JIT. |
+| 4948c224 | [Display](../Z01/display.md) failed independent review on grouped aliases. After the fix, reordered fields and escaped braces matched both Rust outputs. |
+
+See [local milestone checks](combined-checks.md) for compiler and reader results. Use each staged media driver as MCLI, its self-hosted compiler as Z03_SLIMEC, the debug build at 6325a270 as SLIME_BIN and the optimized seed as SLIME. For SemVer use the pinned package directory as SRC and an empty scratch OUT.
+
+```sh
+python3 -B packages/media/tests/review_vp9_serial_scroll.py "$MCLI"
+python3 -B packages/media/tests/test_vp9_contexts.py "$MCLI"
+python3 -B packages/media/tests/review_av1_temporal_scroll.py "$MCLI"
+python3 -B packages/media/tests/test_av1_temporal.py "$MCLI"
+for preset in 10 11; do python3 -B packages/media/tests/review_av1_restart.py "$MCLI" "$preset"; done
+python3 -B packages/media/tests/review_vp9_twopass.py "$MCLI"
+python3 -B packages/media/tests/test_vp9_superframes.py "$MCLI"
+python3 -B packages/media/tests/test_vp9_altref.py "$MCLI"
+python3 -B packages/media/tests/review_vp9_quantizer.py "$MCLI"
+python3 -B packages/media/tests/test_vp9_segments.py "$MCLI"
+python3 -B packages/media/tests/test_vp9_intra_refresh.py "$MCLI"
+input=compiler/tests/review_alternate_fields.slime
+"$SLIME" run "$input" --no-record
+"$Z03_SLIMEC" run "$input"
+"$Z03_SLIMEC" build "$input" --rt compiler/rt/slime_selfhost_rt.c -o target/probe && target/probe
+python3 -B compiler/tests/std_runtime.py
+"$SLIME" run compiler/tests/review_map_churn.slime --no-record
+"$Z03_SLIMEC" run compiler/tests/review_map_churn.slime
+python3 -B compiler/tests/associative.py
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+case=runpy.run_path("crates/slime-cli/tests/utf8_view.py")["test_utf8"]
+case.__globals__["PROGRAM"]=Path("crates/slime-cli/tests/review_utf8_edges.slime").read_text()
+case()
+PY
+mkdir -p "$OUT/source"
+cp "$SRC"/*.blood "$OUT/source/"
+cp crates/slime-port/tests/review_semver.blood "$OUT/source/"
+(cd "$OUT/source" && "$BLOOD_BIN" test --offline)
+cargo build --offline --locked -p slime-port
+target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend jit --jobs 2
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend vm
+SLIME_BIN="$SLIME" cargo test --offline --locked -p slime-migrate --test z01_display --test review_display_edges
+```

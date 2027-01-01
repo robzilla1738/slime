@@ -45,3 +45,23 @@ python3 -B bench/v008/packages/tests/test_review_wire_formats_edges.py
 cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
 cargo test --offline --locked -p slime-mir --test heap_allocs --test v01_op_table --test review_v01_op_table_adversarial -p slime-lower --test eager_owned_fallback
 ```
+
+## Combined local checks at eca23efd
+
+The combined debug compiler and reader built in 28.23 seconds. All four engines passed the capacity and UTF-8 checks. Sixteen linked Blood cases passed. Strict workspace Clippy took 48.96 seconds, wasm32 checked in 5.95 seconds, 710 runtime declarations passed, and all generated documents were current. The 28 selected conformance cells include 16 successful executions and 12 declared runtime refusals. No platform or release qualification inferred.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --offline --locked -p slime-cli -p slime-port
+python3 -B crates/slime-cli/tests/utf8_view.py
+python3 -B crates/slime-cli/tests/vec_capacity.py
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+cargo clippy --offline --locked --workspace --all-targets --keep-going -- -D warnings
+cargo check --locked --offline --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+python3 -B runtime/contracts/check_contracts.py
+python3 -B conformance/verify.py --slime target/debug/slime --jobs 3 --row str.view_utf8 --row PickedFile.display_name --row Net.resolve_host --row Gpu.readback --row Gpu.map_read --row DesktopWindow.open_file_dialog --row DesktopWindow.save_file_dialog
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B tools/gen_v007_api_docs.py --check
+```

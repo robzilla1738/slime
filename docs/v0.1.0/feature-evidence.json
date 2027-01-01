@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "c5751ae8c89728065022732c9065c965492eb3c0",
-    "note": "AV1 low-delay spatial inter prediction passed 38 pictures plus a 14-picture sequence restart. SVT preset 10 requires unsupported temporal references. Additional profiles, device and conformance targets remain open.",
+    "commit": "b1350eaf0c66ff09501388472fdc1ac4f9183381",
+    "note": "Temporal AV1 prediction passes the original failing restart. VP9 serial probabilities, hidden frames, compound prediction and adaptive quantization match independent decoders on focused inputs. Wider profiles, font shaping, device and conformance targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "c0f3eed58f797defbdfaf2bf0b3cb8f2e5371789",
-    "note": "83 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "4948c2244c77f111a84c52d900fceaf8190af7fc",
+    "note": "92 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "4afcb27c02d6cb78aebb37c7c2ced6b7c6f27ddd",
-    "note": "All 24 float-to-integer cast pairs preserve saturation on four engines. Implicit mutable reborrows work at resolved calls. Lossy warnings stay visible. Full project checks, remaining migrations and corpus targets remain open.",
+    "commit": "4948c2244c77f111a84c52d900fceaf8190af7fc",
+    "note": "Direct Display writes and formatted values translate with grouped import resolution. Stateful formatters retain a diagnostic. Full project checks, remaining migrations, external corpus tests and speed targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "c0f3eed58f797defbdfaf2bf0b3cb8f2e5371789",
-    "note": "Blood LZ4 matches all 107 upstream tests on JIT and one independent dictionary case. Three of 20 Blood packages run their suites. 122 of 247 files parse. The budget check fires at function exit. Other packages, languages and parity targets remain open.",
+    "commit": "aa4f292d29ef90c0ff31fde231eee0d5110734d3",
+    "note": "Four of 20 Blood packages run their full suites. 124 of 247 files parse. SemVer matched 16 supplied tests and one independent storage boundary case on Blood, Slime VM and JIT. Remaining packages, other languages and full parity stay open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "c523878a9b3a067cfa0217064f4724775a1e83db",
-    "note": "Self-hosted closures, mutable captures and escape checks. VM and generated C agree on repeated captures, and two bootstrap stages match. Full runtime, callback, diagnostic and size parity remain open.",
+    "commit": "eca23efdc73f82ce10f585e47ea4216fe4e9238f",
+    "note": "VM execution passes 119/131 standard tests and self-hosted stages match. Ordered maps and sets work in VM. Native collections, entry APIs, 12 failing tests, diagnostics and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
