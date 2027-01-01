@@ -21,6 +21,7 @@ use crate.check.{
 }
 
 struct GenReg {
+    callbacks: Vec<String>,
     records: Vec<String>,
     vecs: Vec<String>,
     slices: Vec<String>,
@@ -262,6 +263,16 @@ fn register_ty(mut reg: GenReg, t: str) {
        t == "Result<f32,FmtError>" || t == "Result<f64,FmtError>" ||
        t == "Option<String>" || t == "Result<Vec<u8>,IoError>" || t == "Result<(),IoError>" ||
        t == "Result<bool,IoError>" || t == "Result<u64,IoError>" || t == "Result<i32,IoError>" {
+        return
+    }
+    if t.starts_with("fn<") {
+        let parts = split_top_comma(generic_inner(t))
+        let mut i = 0usize
+        while i < parts.len() {
+            register_ty(mut reg, parts[i].as_str())
+            i += 1usize
+        }
+        push_uniq(mut reg.callbacks, t)
         return
     }
     if t.starts_with("Vec<") {
@@ -683,6 +694,7 @@ fn emit_enum_ctor(prog: ResolvedProgram, ast: Ast, mut cg: Cg, en: str, vn: str,
 /// Whether the by-value dependency `t` of a generated type definition has
 /// already been emitted (`done` holds emitted names and generic type keys).
 fn c_ty_ready(prog: ResolvedProgram, t: str, done: [String]) -> bool {
+    if t.starts_with("fn<") { return has_str(done, t) }
     if t.starts_with("[") && t.ends_with("]") {
         let (_, al) = split_array_ty(t)
         if al.len() > 0usize { return has_str(done, t) }
@@ -1108,6 +1120,12 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("()") }
     let eu = eid.to_usize()
     let checked = cg.checked.expr_types[cg.mod_off + eu].clone()
+    if checked.starts_with("fn<") { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
+    if match ast.exprs[eu].kind { .Call => true, _ => false } {
+        if cg.checked.expr_types[cg.mod_off + ast.exprs[eu].a.to_usize()].starts_with("fn<") {
+            return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
+        }
+    }
     if is_float_vector(checked.as_str()) || matrix_width(checked.as_str()) > 0usize { return checked }
     if checked == "f32" {
         if match ast.exprs[eu].kind { .Field => true, .MethodCall => true, .Call => true, .Float => true, _ => false } {
@@ -2303,6 +2321,16 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         }
         .Path => {
             let nm = etext.as_str()
+            if cg.checked.expr_types[cg.mod_off + eu].starts_with("fn<") && match find_var(cg, nm) { Some(_) => false, None => true } {
+                let module = match imported_module(cg.checked, cg.mod_off + eu) {
+                    Some(name) => name,
+                    None => cg.cur_mod.clone(),
+                }
+                match find_module_fn(cg, nm, "", module.as_str()) {
+                    Some(si) => return cg.fns[si].mangled.clone(),
+                    None => return String.from("SLIME_UNKNOWN_FUNCTION_VALUE"),
+                }
+            }
             if nm == "None" {
                 let ot = if expected.starts_with("Option<") { expected } else { "Option<String>" }
                 let mut o = String.from("((")
@@ -3101,6 +3129,30 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
         .Path => {
             let fnm_s = ast.exprs[ce].text.clone()
             let fnm = fnm_s.as_str()
+            match find_var(cg, fnm) {
+                Some(index) => {
+                    let callback = cg.vars[index].ty.clone()
+                    if callback.starts_with("fn<") {
+                        let fields = split_top_comma(generic_inner(callback.as_str()))
+                        let mut call = cg.vars[index].c_name.clone()
+                        call.push_str("(")
+                        let mut i = 0u32
+                        while i < ell {
+                            if i > 0u32 { call.push_str(", ") }
+                            let id = ast.call_args[(els + i).to_usize()].value
+                            let ty = fields[i.to_usize() + 1usize].clone()
+                            let arg = emit_expr(prog, ast, mut cg, id, ty.as_str())
+                            let saved = save_value(mut cg, ty.as_str(), arg.as_str())
+                            call.push_str(saved.as_str())
+                            i += 1u32
+                        }
+                        call.push_str(")")
+                        if fields[0usize] == "()" { return call }
+                        return save_value(mut cg, fields[0usize].as_str(), call.as_str())
+                    }
+                }
+                None => {}
+            }
             if is_float_vector(fnm) { return emit_vector_constructor(prog, ast, mut cg, fnm, els, ell) }
             if fnm == "println" || fnm == "print" || fnm == "eprintln" {
                 if ell == 0u32 {
@@ -3863,6 +3915,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         descriptors: Vec.new(),
         checked: checked, mod_off: 0usize,
         reg: GenReg {
+            callbacks: Vec.new(),
             records: Vec.new(), vecs: Vec.new(), slices: Vec.new(), opts: Vec.new(),
             ress: Vec.new(), tups: Vec.new(), arrs: Vec.new(),
         },
@@ -4028,6 +4081,11 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         gi += 1usize
     }
     gi = 0usize
+    while gi < cg.reg.callbacks.len() {
+        d_kind.push(6u32); d_key.push(cg.reg.callbacks[gi].clone()); d_mi.push(gi); d_iid.push(0usize)
+        gi += 1usize
+    }
+    gi = 0usize
     while gi < cg.reg.opts.len() {
         let mut ot = String.from("Option<")
         ot.push_str(cg.reg.opts[gi].as_str())
@@ -4165,6 +4223,7 @@ fn def_dep_tys(prog: ResolvedProgram, kind: u32, mi: usize, iid: usize, key: str
         out.push(unwrap_gen(key, "Option<"))
         return out
     }
+    if kind == 6u32 { return split_top_comma(generic_inner(key)) }
     if kind == 5u32 {
         return split_top_comma(unwrap_gen(key, "Result<").as_str())
     }
@@ -4201,6 +4260,22 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
     }
     if kind == 3u32 { emit_tup_typedef(mut out, cg.reg.tups[mi].as_str()); return }
     if kind == 4u32 { emit_opt_typedef(mut out, cg.reg.opts[mi].as_str()); return }
+    if kind == 6u32 {
+        let parts = split_top_comma(generic_inner(key))
+        out.push_str("typedef ")
+        if parts[0usize] == "()" { out.push_str("void") }
+        else { out.push_str(c_ty(parts[0usize].as_str()).as_str()) }
+        out.push_str(" (*"); out.push_str(c_ty(key).as_str()); out.push_str(")(")
+        if parts.len() == 1usize { out.push_str("void") }
+        let mut i = 1usize
+        while i < parts.len() {
+            if i > 1usize { out.push_str(", ") }
+            out.push_str(c_ty(parts[i].as_str()).as_str())
+            i += 1usize
+        }
+        out.push_str(");\n")
+        return
+    }
     if kind == 5u32 { emit_res_typedef(mut out, cg.reg.ress[mi].as_str()); return }
     let sname = mangle_ty(key)
     out.push_str("struct sl_s_"); out.push_str(sname.as_str()); out.push_str(" {\n")

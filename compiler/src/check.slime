@@ -129,7 +129,18 @@ pub fn ty_to_str(ast: Ast, tid: u32) -> String {
         }
         .View => ty_to_str(ast, ast.tys[tu].inner),
         .MutView => ty_to_str(ast, ast.tys[tu].inner),
-        .FnTy => String.from("fn"),
+        .FnTy => {
+            let mut out = String.from("fn<")
+            out.push_str(ty_to_str(ast, ast.tys[tu].inner).as_str())
+            let mut i = 0u32
+            while i < ast.tys[tu].args_len {
+                let child = ast.ty_ids[(ast.tys[tu].args_start + i).to_usize()]
+                out.push_str(","); out.push_str(ty_to_str(ast, child).as_str())
+                i += 1u32
+            }
+            out.push_str(">")
+            out
+        }
         .Infer => String.from("unknown"),
         .Error => String.from("unknown"),
     }
@@ -276,6 +287,7 @@ pub fn is_num_ty(t: str) -> bool {
 }
 
 pub fn is_copy_primitive(t: str) -> bool {
+    if t.starts_with("fn<") { return true }
     is_num_ty(t) || t == "bool" || t == "char" || t == "str" || t == "()" ||
     t == "IoError" || t.starts_with("[") || is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4"
 }
@@ -568,6 +580,37 @@ fn function_symbol(prog: ResolvedProgram, name: str, module_name: str) -> Option
     None
 }
 
+fn callable_type(ast: Ast, item: usize) -> String {
+    let mut ty = String.from("fn<")
+    ty.push_str(ty_to_str(ast, ast.items[item].ret_ty).as_str())
+    let mut i = ast.items[item].params_start.to_usize()
+    let end = i + ast.items[item].params_len.to_usize()
+    while i < end {
+        ty.push_str(",")
+        if match ast.params[i].mode { .Mut => true, _ => false } { ty.push_str("mut ") }
+        ty.push_str(ty_to_str(ast, ast.params[i].ty).as_str())
+        i += 1usize
+    }
+    ty.push_str(">")
+    ty
+}
+
+fn check_indirect(prog: ResolvedProgram, mut ctx: CheckCtx, signature: str, args: [String], start: u32, end: u32) -> String {
+    let types = split_top_comma(generic_inner(signature))
+    if types.len() != args.len() + 1usize {
+        ctx.diags.push(diag_new("E0309", "wrong callback argument count", start, end))
+        return String.from("unknown")
+    }
+    let mut i = 0usize
+    while i < args.len() {
+        if !tys_compatible(prog, types[i + 1usize].as_str(), args[i].as_str()) {
+            ctx.diags.push(diag_new("E0301", "incompatible callback argument", start, end))
+        }
+        i += 1usize
+    }
+    types[0usize].clone()
+}
+
 fn function_signature(prog: ResolvedProgram, symbol: usize, arg_tys: [String]) -> Option<(String, u32)> {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(index) => index,
@@ -659,7 +702,21 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     }
     let item = prog.syms[symbol].item_id.to_usize()
     let n = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
-    if n == 0usize { return function_signature(prog, symbol, actuals) }
+    if n == 0usize {
+        let mut i = 0usize
+        while i < actuals.len() && i < prog.mods[mi].ast.items[item].params_len.to_usize() {
+            let pi = prog.mods[mi].ast.items[item].params_start.to_usize() + i
+            let param = prog.mods[mi].ast.params[pi].ty
+            if param != NO_NODE && match prog.mods[mi].ast.tys[param.to_usize()].kind { .FnTy => true, _ => false } {
+                let formal = ty_to_str(prog.mods[mi].ast, param)
+                if actuals[i] != "fn" && !tys_compatible(prog, formal.as_str(), actuals[i].as_str()) {
+                    ctx.diags.push(diag_new("E0301", "incompatible callback signature", ast.exprs[eu].start, ast.exprs[eu].end))
+                }
+            }
+            i += 1usize
+        }
+        return function_signature(prog, symbol, actuals)
+    }
     let mut args: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < n {
@@ -715,16 +772,6 @@ pub fn imported_module(checked: CheckResult, slot: usize) -> Option<String> {
         i += 1usize
     }
     None
-}
-
-fn lookup_fn_sig(prog: ResolvedProgram, name: str, cur_mod: str) -> Option<(String, u32)> {
-    let module = match find_mod_idx(prog, cur_mod) { Some(m) => m, None => return None }
-    let (mi, _) = match resolve_function(prog, module, name) { Some(info) => info, None => return None }
-    let empty: Vec<String> = Vec.new()
-    match function_symbol(prog, name, prog.mods[mi].name.as_str()) {
-        Some(i) => function_signature(prog, i, empty.as_slice()),
-        None => None,
-    }
 }
 
 pub fn receiver_call(checked: CheckResult, slot: usize) -> Option<usize> {
@@ -1627,8 +1674,11 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                             if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
                             } else {
-                                match lookup_fn_sig(prog, ns, ctx.cur_mod.as_str()) {
-                                    Some(_) => { ty = String.from("fn") }
+                                match resolve_function(prog, ctx.caller_mod, ns) {
+                                    Some((mi, item)) => {
+                                        if mi != ctx.caller_mod { ctx.imported_calls.push((ctx.ty_off + eu, prog.mods[mi].name.clone())) }
+                                        ty = callable_type(prog.mods[mi].ast, item)
+                                    }
                                     None => {
                                         if prog.imports.len() == 0usize {
                                             let mut msg = String.from("undefined name `")
@@ -1737,6 +1787,17 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             match ck {
                 .Path => {
                     let fn_name = ct.as_str()
+                    match lookup_var(ctx, fn_name) {
+                        Some(signature) => {
+                            if signature.starts_with("fn<") {
+                                ty = check_indirect(prog, mut ctx, signature.as_str(), arg_tys.as_slice(), est, een)
+                                set_expr_ty(mut ctx, ea, signature.as_str())
+                                set_expr_ty(mut ctx, eid, ty.as_str())
+                                return ty
+                            }
+                        }
+                        None => {}
+                    }
                     if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
                     else if is_float_vector(fn_name) {
                         check_constructor(ast, mut ctx, eu, fn_name, arg_tys.as_slice())

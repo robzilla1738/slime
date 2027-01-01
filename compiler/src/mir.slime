@@ -18,6 +18,7 @@ pub enum OpKind {
     FloatLit,
     BoolLit,
     StrLit,
+    Function,
     CharLit,
     Local,
     Unit,
@@ -938,6 +939,14 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
         .RawStr => push_op(mut c, MirOp { kind: .StrLit, text: etext, suffix: String.new(), bool_val: false, u32_val: 0u32 }),
         .Char => push_op(mut c, MirOp { kind: .CharLit, text: String.new(), suffix: String.new(), bool_val: false, u32_val: eu32 }),
         .Path => {
+            if ety.starts_with("fn<") && match lookup_local(c, etext.as_str()) { Some(_) => false, None => true } {
+                let mut path = match imported_module(checked, off + eu) {
+                    Some(module) => module,
+                    None => c.f.mod_name.clone(),
+                }
+                path.push_str("."); path.push_str(etext.as_str())
+                return push_op(mut c, MirOp { kind: .Function, text: path, suffix: ety, bool_val: false, u32_val: 0u32 })
+            }
             match lookup_local(c, etext.as_str()) {
                 Some(lid) => op_local(mut c, lid),
                 None => match const_argument(ast, checked.instances, c.active, etext.as_str()) {
@@ -1097,8 +1106,14 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
                 })
             }
+            // Zero denotes direct dispatch. An indirect call names its local
+            // function operand using one plus the local index.
+            let indirect = match lookup_local(c, callee_name.as_str()) {
+                Some(lid) => if c.f.locals[lid.to_usize()].ty.starts_with("fn<") { lid + 1u32 } else { 0u32 },
+                None => 0u32,
+            }
             let result = emit_assign_rval(mut c, ety.as_str(), MirRval {
-                kind: .Call, op_code: 0u32, name: callee_name,
+                kind: .Call, op_code: indirect, name: callee_name,
                 ops_start: os, ops_len: arg_ops.len().to_u32(), modes_start: ms, names_start: 0u32,
             })
             store_places(mut c, mut stores)

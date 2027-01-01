@@ -21,6 +21,7 @@ pub enum ValKind {
     Unit,
     Int,
     UInt,
+    Function,
     Wide,
     F32,
     F64,
@@ -198,6 +199,12 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
                 }
             }
         }
+        .Function => {
+            let mut value = val_unit()
+            value.kind = .Function
+            value.s = m.funcs[fi].ops[oi].text.clone()
+            value
+        }
         .BoolLit => val_bool(m.funcs[fi].ops[oi].bool_val),
         .StrLit => val_str(m.funcs[fi].ops[oi].text.as_str()),
         .CharLit => val_char(m.funcs[fi].ops[oi].u32_val),
@@ -253,6 +260,7 @@ pub fn val_to_string(v: Val) -> String {
         }
         .F32 => v.f.to_f32().to_string(),
         .F64 => v.f.to_string(),
+        .Function => v.s.clone(),
         .Wide => wide_decimal(v.wide),
         .UInt => {
             let mut o = String.new()
@@ -1275,7 +1283,15 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             out_v = rv
                         }
                         .Call => {
-                            let cname_s = m.funcs[fi].rvals[rvi].name.clone()
+                            let cname_s = if oc == 0u32 {
+                                m.funcs[fi].rvals[rvi].name.clone()
+                            } else {
+                                let id = (oc - 1u32).to_usize()
+                                if id >= locals.len() || !match locals[id].kind { .Function => true, _ => false } {
+                                    return (false, val_unit(), String.from("invalid function value"))
+                                }
+                                locals[id].s.clone()
+                            }
                             let cname = cname_s.as_str()
                             let mut cargs: Vec<Val> = Vec.new()
                             let mut ai = 0u32
