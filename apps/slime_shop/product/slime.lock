@@ -16,35 +16,43 @@ origin = "path"
 [[package]]
 name = "db"
 version = "0.1.0"
-source = "sha256:31db7dec7f69bd06ee889881bbfb9e3293cd2aba69554326d89fbcfb7aba4b88"
-sha256 = "31db7dec7f69bd06ee889881bbfb9e3293cd2aba69554326d89fbcfb7aba4b88"
+source = "sha256:d8843d4f62bef102469dabafeeda0fa2e96617912531ed3ea27b85fa7907f42a"
+sha256 = "d8843d4f62bef102469dabafeeda0fa2e96617912531ed3ea27b85fa7907f42a"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "db_sqlite"
 version = "0.1.0"
-source = "sha256:799da0af648f3b771ebc973e77d736e62d5b72393c3b9fbbcf325b9fa4b66c52"
-sha256 = "799da0af648f3b771ebc973e77d736e62d5b72393c3b9fbbcf325b9fa4b66c52"
+source = "sha256:6c0b6f5102e801e01a21dcff668c1bacf06dc561e5f22e93320636c143ad85a5"
+sha256 = "6c0b6f5102e801e01a21dcff668c1bacf06dc561e5f22e93320636c143ad85a5"
 dependencies = ["db"]
 capabilities = ["Db"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "ops"
 version = "0.1.0"
-source = "sha256:6a24691bda8d384b203e6772d951d0d036912865202d191574457a8e3638b163"
-sha256 = "6a24691bda8d384b203e6772d951d0d036912865202d191574457a8e3638b163"
+source = "sha256:6799b6f7573513daef98b91dee851771d66601d96407c640e0e881be610ebd17"
+sha256 = "6799b6f7573513daef98b91dee851771d66601d96407c640e0e881be610ebd17"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "rate_limiter"
 version = "0.1.0"
-source = "sha256:c8d8cc3461874baafcdaf8a8628d6df42fe04b40c1574d15b47e24dd4ccde869"
-sha256 = "c8d8cc3461874baafcdaf8a8628d6df42fe04b40c1574d15b47e24dd4ccde869"
+source = "sha256:ea96a0b073faedafd872af1b60a28cb72125d8af7e68ceb96f268c1a23d04dc0"
+sha256 = "ea96a0b073faedafd872af1b60a28cb72125d8af7e68ceb96f268c1a23d04dc0"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "shop_catalog"
@@ -82,7 +90,9 @@ origin = "path"
 [[package]]
 name = "web"
 version = "0.1.0"
-source = "sha256:923d022be207d65459b4bc6fc45c96709cbd7efc4fd127e719989c03f7c23be6"
-sha256 = "923d022be207d65459b4bc6fc45c96709cbd7efc4fd127e719989c03f7c23be6"
+source = "sha256:d1ba597f7301e91fb6faafe74fb1ba2d2f9b25eda940c1b376b74a00b52bc1ad"
+sha256 = "d1ba597f7301e91fb6faafe74fb1ba2d2f9b25eda940c1b376b74a00b52bc1ad"
 dependencies = ["crypto"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

@@ -8,10 +8,12 @@ type_projection_version = 1
 [[package]]
 name = "order_policy"
 version = "0.1.0"
-source = "sha256:e8f662facfac62dd09dd27e733eb134b4c5f116a0a08301b4eeba8a3e6c03974"
-sha256 = "e8f662facfac62dd09dd27e733eb134b4c5f116a0a08301b4eeba8a3e6c03974"
+source = "sha256:80f107283842d139bbdb778df8392750f68b11af5238bf28a716115c7f7fbd59"
+sha256 = "80f107283842d139bbdb778df8392750f68b11af5238bf28a716115c7f7fbd59"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "slime_importer"

@@ -49,7 +49,9 @@ origin = "path"
 [[package]]
 name = "web"
 version = "0.1.0"
-source = "sha256:923d022be207d65459b4bc6fc45c96709cbd7efc4fd127e719989c03f7c23be6"
-sha256 = "923d022be207d65459b4bc6fc45c96709cbd7efc4fd127e719989c03f7c23be6"
+source = "sha256:d1ba597f7301e91fb6faafe74fb1ba2d2f9b25eda940c1b376b74a00b52bc1ad"
+sha256 = "d1ba597f7301e91fb6faafe74fb1ba2d2f9b25eda940c1b376b74a00b52bc1ad"
 dependencies = ["crypto"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
