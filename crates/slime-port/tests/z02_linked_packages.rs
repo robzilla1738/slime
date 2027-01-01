@@ -4934,3 +4934,47 @@ test "float lanes retain partial loads, mask order and fused rounding" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_heap_order() {
+    let source = r#"namespace heap_order
+@derive(Copy,Ord)
+pub struct Entry { score:f64, ordinal:u64 }
+pub fn order(move values: Vec<Entry>)->Vec<u64>{
+    let heap=std.BinaryHeap.from_vec(move values)
+    let rows=Vec.new<u64>()
+    let used:Set<u64> = []
+    loop {
+        let pick:Option<Entry> = loop {
+            let .Some(v)=heap.pop() else {break .None}
+            if !used.contains(v.ordinal) {break .Some(v)}
+        }
+        let .Some(x)=pick else {break}
+        used.insert(x.ordinal)
+        rows.push(x.ordinal)
+    }
+    rows
+}
+test "max heap order follows the declared fields and pop exhausts cleanly" {
+    let v=Vec.new<Entry>()
+    v.push(Entry {score:1.0,ordinal:5})
+    v.push(Entry {score:4.0,ordinal:2})
+    v.push(Entry {score:4.0,ordinal:7})
+    v.push(Entry {score:1.0,ordinal:2})
+    let sorted=order(move v)
+    assert sorted.len()==3u64
+    assert sorted[0u64]==7u64 && sorted[1u64]==2u64 && sorted[2u64]==5u64
+}
+"#;
+    let dir = source_tree(
+        "heap_order",
+        &[
+            ("package.blood", "Package { name: \"heap_order\", caps: [] }\n"),
+            ("heap_order.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
