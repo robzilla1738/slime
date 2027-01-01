@@ -514,6 +514,23 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
 fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
     let arity = math_arity(name)
     if arity == 0u32 { return (false, val_unit(), vm_err("unknown VM function", name)) }
+    if (name == "min" || name == "max") && args.len() == 2usize {
+        let choose_right = if is_float_value(args[0usize]) {
+            let a = args[0usize].f
+            let b = args[1usize].f
+            a != a || (name == "min" && a > b) || (name == "max" && a < b)
+        } else if wide_uint(ty) {
+            let a = unsigned_bits(args[0usize].i)
+            let b = unsigned_bits(args[1usize].i)
+            if name == "min" { a > b } else { a < b }
+        } else {
+            let a = args[0usize].i
+            let b = args[1usize].i
+            if name == "min" { a > b } else { a < b }
+        }
+        let pick = if choose_right { 1usize } else { 0usize }
+        return (true, clone_val(args[pick]), String.new())
+    }
     if name == "clamp" && args.len() == 3usize && !is_float_value(args[0usize]) {
         let x = args[0usize].i
         let lo = args[1usize].i

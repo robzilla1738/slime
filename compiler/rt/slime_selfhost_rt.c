@@ -158,6 +158,8 @@ static void *slime_xrealloc(void *ptr, size_t n) {
 }
 
 /* Arguments are saved into typed locals before clamping. */
+#define slime_min_int(x,y) ((x) < (y) ? (x) : (y))
+#define slime_max_int(x,y) ((x) > (y) ? (x) : (y))
 #define slime_clamp_int(x,lo,hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 
 /* The overflow intrinsics store the low bits even when the exact result

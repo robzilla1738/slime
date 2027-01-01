@@ -148,7 +148,7 @@ pub fn is_float_ty(t: str) -> bool {
 // ordinary function declarations first so local and imported names still win.
 pub fn math_arity(name: str) -> u32 {
     if name == "clamp" { return 3u32 }
-    if name == "atan2" || name == "hypot" || name == "pow" { return 2u32 }
+    if name == "min" || name == "max" || name == "atan2" || name == "hypot" || name == "pow" { return 2u32 }
     if name == "abs" || name == "sin" || name == "cos" || name == "tan" ||
        name == "asin" || name == "acos" || name == "atan" ||
        name == "log" || name == "log2" || name == "exp" || name == "exp2" ||
@@ -183,13 +183,14 @@ fn check_math(ast: Ast, mut ctx: CheckCtx, eu: usize, args: [String], arity: u32
         ctx.diags.push(diag_new("E0309", "wrong number of math arguments", start, end))
         return String.from("unknown")
     }
-    let clamp = ast.exprs[ast.exprs[eu].a.to_usize()].text == "clamp"
+    let name = ast.exprs[ast.exprs[eu].a.to_usize()].text.clone()
+    let ordered = name == "clamp" || name == "min" || name == "max"
     let mut ty = String.from("unknown")
     let mut i = 0usize
     while i < args.len() {
         let a = args[i].as_str()
-        if a != "unknown" && a != "float" && !(clamp && a == "int") {
-            if !(is_float_ty(a) || is_float_vector(a) || (clamp && is_int_ty(a))) ||
+        if a != "unknown" && a != "float" && !(ordered && a == "int") {
+            if !(is_float_ty(a) || is_float_vector(a) || (ordered && is_int_ty(a))) ||
                (ty != "unknown" && ty.as_str() != a) {
                 ctx.diags.push(diag_new("E0301", "expected matching floating operands", start, end))
                 return String.from("unknown")
@@ -199,7 +200,7 @@ fn check_math(ast: Ast, mut ctx: CheckCtx, eu: usize, args: [String], arity: u32
         i += 1usize
     }
     if ty == "unknown" {
-        if clamp && args[0usize] == "int" {
+        if ordered && args[0usize] == "int" {
             ty = if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
         } else {
             ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }

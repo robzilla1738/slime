@@ -3027,10 +3027,18 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                     if math_arity(fnm) == 0u32 || ell == 0u32 { return String.from("0") }
                     let first = ast.call_args[els.to_usize()].value
                     let ty = cg.checked.expr_types[cg.mod_off + first.to_usize()].clone()
-                    if fnm == "clamp" && ell == 3u32 {
-                        let mut call = String.from(if is_int_ty(ty.as_str()) { "slime_clamp_int(" } else if ty == "f32" { "fminf(fmaxf(" } else { "fmin(fmax(" })
+                    if fnm == "clamp" || fnm == "min" || fnm == "max" {
+                        let mut call = String.new()
+                        if is_int_ty(ty.as_str()) {
+                            call.push_str("slime_"); call.push_str(fnm); call.push_str("_int(")
+                        } else if fnm == "clamp" {
+                            call.push_str(if ty == "f32" { "fminf(fmaxf(" } else { "fmin(fmax(" })
+                        } else {
+                            call.push_str("f"); call.push_str(fnm)
+                            call.push_str(if ty == "f32" { "f(" } else { "(" })
+                        }
                         let mut i = 0u32
-                        while i < 3u32 {
+                        while i < ell {
                             let aid = ast.call_args[(els + i).to_usize()].value
                             let arg = emit_expr(prog, ast, mut cg, aid, ty.as_str())
                             let saved = save_value(mut cg, ty.as_str(), arg.as_str())
@@ -3281,7 +3289,9 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
     }
     if float_method(bt.as_str(), m) && ell + 1u32 == math_arity(m) {
         let recv = emit_expr(prog, ast, mut cg, ea, bt.as_str())
-        let mut call = String.from(if m == "abs" { "fabs" } else { m })
+        let mut call = String.new()
+        if m == "abs" || m == "min" || m == "max" { call.push_str("f") }
+        call.push_str(m)
         if bt == "f32" { call.push_str("f") }
         let saved = save_value(mut cg, bt.as_str(), recv.as_str())
         call.push_str("("); call.push_str(saved.as_str())
