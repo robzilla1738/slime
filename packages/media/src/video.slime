@@ -9,7 +9,7 @@ pub use super.avi.{decode_avi_video}
 pub use super.hevc.{decode_mp4_hevc, decode_mp4_hevc_timed}
 pub use super.h264.{decode_mp4_h264, decode_mp4_h264_timed}
 pub use super.av1.{decode_mp4_av1, decode_mp4_av1_timed}
-pub use super.mp4.{Mp4FrameTime, Mp4Timeline}
+pub use super.mp4.{Mp4FrameTime, Mp4Timeline, Mp4Edit, Mp4Codec, Mp4MovieClock, mp4_movie_clock}
 use super.mp4.{mp4_box}
 use super.opus.{OpusPacket, decode_opus_packets}
 use super.av1.{Av1Packet, Av1Still, decode_av1_packets}

@@ -20,7 +20,7 @@ use media.av1.{decode_av1_ivf}
 use media.video.{decode_avi_video, decode_webm_opus, decode_webm_vp8, decode_webm_vp9,
                  decode_webm_av1, decode_mp4_h264_timed, decode_mp4_hevc_timed, decode_mp4_av1_timed}
 
-fn decimal(text: str) -> Option<u64> {
+pub fn decimal(text: str) -> Option<u64> {
     if text.len() == 0usize { return None }
     let mut value = 0u64
     for i in 0usize..text.len() {
