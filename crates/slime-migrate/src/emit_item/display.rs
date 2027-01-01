@@ -20,13 +20,8 @@ pub(crate) fn paths(items: &[Item]) -> BTreeSet<String> {
             continue;
         }
         let mut imports = Vec::new();
-        flatten_use_tree_with_mods(
-            &import.tree,
-            Vec::new(),
-            &mut imports,
-            false,
-            &BTreeSet::new(),
-        );
+        // Resolve leaves before emitting grouped Slime import syntax.
+        crate::collect_use_leaves(&import.tree, Vec::new(), &mut imports);
         for import in imports {
             let (path, alias) = import
                 .split_once(" as ")
@@ -38,7 +33,7 @@ pub(crate) fn paths(items: &[Item]) -> BTreeSet<String> {
                 continue;
             }
             match rest {
-                "fmt" => {
+                "fmt" | "fmt.self" => {
                     paths.insert(format!("{}.Display", alias.unwrap_or("fmt")));
                 }
                 "fmt.Display" => {
