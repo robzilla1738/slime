@@ -1818,3 +1818,39 @@ test "nested string and closure" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_fold_and_lanes_preserve_utf8_width_and_signed_selections() {
+    let source = r#"namespace contrasts
+pub fn inspect(bytes: [u8]) -> u64 {
+    let d = std.bytes.decode_utf8_at(bytes, 1) ?? return 0u64
+    let folded = std.text.fold_char(d.c)
+    d.len * 1000 + folded.to_u64()
+}
+test "simple mapping follows UTF-8 and rejects a partial lead" {
+    assert inspect("aK") == 3107u64
+    assert inspect("aſ") == 2115u64
+    assert inspect("a") == 0u64
+}
+test "sixteen lanes and narrowing" {
+    let data: [u8;16] = [19u8, 40, 30, 11, 15, 8, 50, 23, 15, 10, 2, 9, 4, 7, 5, 255]
+    let v = std.simd.u8x16.load(data, 0u64)
+    let kept = std.simd.i16x16.widen_u8(v)
+    let d = kept - std.simd.i16x16.splat(64i16)
+    let low = std.simd.i16x16.splat(-80i16)
+    let r = std.simd.i16x16.select(v > std.simd.u8x16.splat(15u8), d, low)
+    let buf: [i16; 18] = [20i16; 18]
+    std.simd.i16x16.store_slice(r, mut buf, 1u64)
+    assert buf[0] == 20i16 && buf[1] == -45i16 && buf[5] == -80i16
+    assert buf[16] == 191i16 && buf[17] == 20i16
+}
+"#;
+    let dir = source_tree("contrasts", &[
+        ("package.blood", "Package { name: \"contrasts\", caps: [] }\n"),
+        ("contrasts.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 2);
+}
