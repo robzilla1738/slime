@@ -389,6 +389,16 @@ impl CrateIndex {
             .unwrap_or(0)
     }
 
+    /// Avoid interpreting a locally declared Default trait or type as the prelude trait.
+    pub(crate) fn is_std_default<'a>(&self, segments: impl Iterator<Item = &'a syn::PathSegment>) -> bool {
+        let path = segments.map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::");
+        match path.as_str() {
+            "Default" => !self.method_rets.contains_key(&("Default".to_owned(), "default".to_owned())),
+            "std::default::Default" | "core::default::Default" => true,
+            _ => false,
+        }
+    }
+
     /// Looks up a named struct field's Slime type.
     pub fn field_type(&self, struct_ty: &str, field: &str) -> Option<&str> {
         let bare = crate::types::strip_generic_args(struct_ty);

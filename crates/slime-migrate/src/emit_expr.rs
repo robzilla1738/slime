@@ -1836,12 +1836,9 @@ impl Emitter {
         if !call.args.is_empty() || func.qself.is_some() {
             return false;
         }
-        let path = func.path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::");
-        match path.as_str() {
-            "Default::default" => !self.index.method_rets.contains_key(&("Default".to_owned(), "default".to_owned())),
-            "std::default::Default::default" | "core::default::Default::default" => true,
-            _ => false,
-        }
+        let mut segments = func.path.segments.iter();
+        segments.next_back().is_some_and(|s| s.ident == "default")
+            && self.index.is_std_default(segments)
     }
 
     fn render_call(&mut self, ec: &syn::ExprCall) -> String {
