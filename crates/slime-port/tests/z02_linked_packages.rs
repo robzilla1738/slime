@@ -2245,3 +2245,33 @@ test "buffer generator and checked patterns" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_slice_layout_and_checked_byte_decoding_follow_source_abi() {
+    let source = r#"namespace packets
+pub struct Frame { pub kind:u8, pub data:[u8], pub count:u32, pub flags:u16 }
+@repr(C)
+pub struct Wire { pub kind:u8, pub data:[u8], pub count:u32, pub flags:u16 }
+pub fn signed(bytes:[u8]) -> i16 {
+    std.bytes.load_i16_be(bytes, 0u64)
+}
+test "stable slice ABI and signed decoding" {
+    assert std.mem.size_of<u64>() == 8
+    assert std.mem.size_of<Frame>() == 24
+    assert std.mem.size_of<Wire>() == 32
+    let raw = std.text.from_hex("8000ED9FA0F09F")?
+    assert signed(raw.view_of()) == std.i16.MIN
+    assert std.bytes.utf8_safe_prefix_len(raw.view_of(), 99u64) == 5
+    assert std.bytes.utf8_safe_prefix_len(raw.view_of(), 4u64) == 2
+    assert std.bytes.utf8_safe_prefix_len(b"\xed\xa0", 2u64) == 2
+}
+"#;
+    let dir = source_tree("slice_layout", &[
+        ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
+        ("packets.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
