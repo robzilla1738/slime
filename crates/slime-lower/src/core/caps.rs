@@ -18,7 +18,9 @@ pub(crate) fn collect_provided_caps_expr(expr: &HirExpr, caps: &mut CapabilitySe
     match &expr.kind {
         HirExprKind::Provide { providers, body } => {
             for p in providers {
-                if let Some(name) = extract_cap_name(p) {
+                if let Some((name, _)) = super::super::fixed_clock::cap_binding(p) {
+                    caps.insert(name.to_owned());
+                } else if let Some(name) = extract_cap_name(p) {
                     caps.insert(name);
                 }
             }
