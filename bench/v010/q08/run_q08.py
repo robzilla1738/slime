@@ -80,7 +80,31 @@ def replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(src.replace(old, new, 1), encoding="utf-8")
 
 
+import re
+
+
+def _parse_peak_rss_bytes(stderr: str) -> int | None:
+    if sys.platform == "darwin":
+        m = re.search(r"^\s*(\d+)\s+maximum resident set size\b", stderr, re.M)
+        if m:
+            return int(m.group(1))
+    else:
+        m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr)
+        if m:
+            return int(m.group(1)) * 1024
+    return None
+
+
 def run_timed(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str, float, int]:
+    time_bin = "/usr/bin/time"
+    if os.path.isfile(time_bin) and os.access(time_bin, os.X_OK):
+        time_flag = "-l" if sys.platform == "darwin" else "-v"
+        t0 = time.perf_counter()
+        proc = subprocess.run([time_bin, time_flag, *cmd], cwd=cwd, env=env, capture_output=True, text=True)
+        ms = (time.perf_counter() - t0) * 1000.0
+        parsed_rss = _parse_peak_rss_bytes(proc.stderr)
+        if parsed_rss is not None:
+            return proc.returncode, proc.stdout, proc.stderr, ms, parsed_rss
     r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.perf_counter()
     proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)

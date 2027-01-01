@@ -175,6 +175,7 @@ def main() -> None:
     ap.add_argument("--hybrid-v2", type=Path, required=True)
     ap.add_argument("--hybrid-bad", type=Path, required=True)
     ap.add_argument("--slime-order", type=Path, required=True)
+    ap.add_argument("--slime", type=Path, default=None, help="Optional slime CLI path to run upgrade-diff --history replay")
     ap.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args()
 
@@ -345,6 +346,47 @@ def main() -> None:
                 "request_count": reqs,
                 "ledger_total_cents": ledger,
             }
+
+        # Optional real `slime upgrade-diff OLD NEW --history FILE` replay check (policy_slime -> policy_slime_v2)
+        slime_bin = args.slime
+        if slime_bin is None:
+            for cand in (Path(__file__).resolve().parents[2] / "target/release/slime",):
+                if cand.is_file():
+                    slime_bin = cand
+                    break
+        if slime_bin is not None:
+            mig_dir = Path(__file__).resolve().parent
+            hist_file = tmp / "z05_history.jsonl"
+            hist_entries = [
+                {"id": "v1", "package": "z05_policy", "function": "z05_policy_version", "args": [], "expect": "u32:1"},
+            ]
+            hist_file.write_text("\n".join(json.dumps(e) for e in hist_entries) + "\n", encoding="utf-8")
+            ud = subprocess.run(
+                [
+                    str(slime_bin), "upgrade-diff",
+                    str(mig_dir / "policy_slime"),
+                    str(mig_dir / "policy_slime_v2"),
+                    "--history", str(hist_file),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            if ud.returncode != 3:
+                raise AssertionError(f"expected exit 3 catching z05_policy_version 1->2 replay change, got rc={ud.returncode}: {ud.stderr}\n{ud.stdout}")
+            ud_json = json.loads(ud.stdout)
+            assert ud_json.get("breaking") is True, f"expected breaking=true on version bump replay: {ud_json}"
+            additive = [c for c in ud_json.get("changes", []) if c.get("item") == "z05_is_valid_order_id"]
+            assert additive and all(c.get("breaking") is False for c in additive), f"additive export flagged breaking: {additive}"
+            report["upgrade_diff_history"] = {
+                "checked": True,
+                "exit_code": ud.returncode,
+                "breaking_version_bump_caught": True,
+                "additive_export_non_breaking": True,
+                "cases": len(hist_entries),
+                "replay": ud_json.get("replay"),
+            }
+        else:
+            report["upgrade_diff_history"] = {"checked": False, "reason": "no_slime_cli_provided"}
 
     report["all_passed"] = True
     out = json.dumps(report, indent=2)
