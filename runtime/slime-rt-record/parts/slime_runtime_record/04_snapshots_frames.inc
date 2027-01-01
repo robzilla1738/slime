@@ -519,7 +519,7 @@ static int cb_hex4(const char **pp, const char *end, uint32_t *out) {
     uint32_t v = 0u;
     for (int i = 0; i < 4; i++) {
         unsigned char ch = (unsigned char)(*pp)[i];
-        unsigned d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10u : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10u : 16u;
+        unsigned d = ch >= '0' && ch <= '9' ? (unsigned)(ch - '0') : ch >= 'a' && ch <= 'f' ? (unsigned)(ch - 'a') + 10u : ch >= 'A' && ch <= 'F' ? (unsigned)(ch - 'A') + 10u : 16u;
         if (d == 16u) return 0;
         v = (v << 4) | d;
     }
