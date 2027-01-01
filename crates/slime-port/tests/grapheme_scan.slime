@@ -1,0 +1,5 @@
+fn main() {
+    for i in 0usize..1114112usize {
+        println(_blood_grapheme_record(i.to_u32()))
+    }
+}
