@@ -152,3 +152,18 @@ test "geometry overlaps and deterministic rng" {
     let rf = a.range_f32(-5.0, 5.0)
     assert rf >= -5.0 && rf <= 5.0
 }
+
+test "fused binary64 preserves cancellation and underflow ties" {
+    assert fused_mul_add_f64(1.0f64, 2.0f64, 3.0f64) == 5.0f64
+    let delta = 0.000000007450580596923828125f64
+    assert fused_mul_add_f64(1.0f64 + delta, 1.0f64 - delta, -1.0f64).to_bits() == 0xbc90000000000000u64
+    assert fused_mul_add_f64(f64.from_bits(1u64), 0.5f64, f64.from_bits(1u64)).to_bits() == 2u64
+    assert fused_mul_add_f64(-0.0f64, 4.0f64, -0.0f64).to_bits() == 0x8000000000000000u64
+}
+
+test "binary64 cube roots include signed zero and smallest subnormal" {
+    assert cbrt_f64(-27.0f64) == -3.0f64
+    assert cbrt_f64(2.0f64).to_bits() == 0x3ff428a2f98d728bu64
+    assert cbrt_f64(f64.from_bits(1u64)).to_bits() == 0x2990000000000000u64
+    assert cbrt_f64(-0.0f64).to_bits() == 0x8000000000000000u64
+}
