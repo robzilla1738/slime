@@ -9,10 +9,32 @@ use crate::blood::lex::{TokKind, Token};
 type ParseErr = (usize, String);
 type CallArg = (bool, bool, Expr);
 
+fn standard_container(expr:&Expr)->Option<&str>{
+    let name=match expr{
+        Expr::Ident(name,_)=>name,
+        Expr::Field(base,name,_) if matches!(base.as_ref(),Expr::Ident(root,_) if root=="std")=>name,
+        _=>return None,
+    };
+    matches!(name.as_str(), "Option" | "Result").then_some(name)
+}
+
+fn variant_field(path: &[String]) -> Option<(&str, &'static str)> {
+    let path = match path {
+        [root, owner, variant] if root == "std" => (owner, variant),
+        [owner, variant] => (owner, variant),
+        _ => return None,
+    };
+    match (path.0.as_str(), path.1.as_str()) {
+        ("Result", "Ok") | ("Option", "Some") => Some((path.1, "value")),
+        ("Result", "Err") => Some((path.1, "error")),
+        _ => None,
+    }
+}
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
-    pending_gt: bool,
+    pending_symbol: Option<&'static str>,
     loop_params: Vec<(String, TypeExpr)>,
 }
 
@@ -21,7 +43,7 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
     let mut p = Parser {
         toks,
         pos: 0,
-        pending_gt: false,
+        pending_symbol: None,
         loop_params: Vec::new(),
     };
     let mut file = BloodFile {
@@ -50,7 +72,7 @@ pub fn parse(toks: &[Token]) -> Result<BloodFile, (usize, String)> {
 /// manifest syntax or duplicate grant fields cannot confer authority.
 pub(super) fn scheduler_grants(src:&str)->Option<(bool,bool)> {
     let tokens=super::lex::tokenize(src).ok()?;
-    let mut p=Parser{toks:&tokens.tokens,pos:0,pending_gt:false,loop_params:Vec::new()};
+    let mut p=Parser{toks:&tokens.tokens,pos:0,pending_symbol:None,loop_params:Vec::new()};
     if !p.eat_kw("Package"){return None}
     let Expr::StructLit{fields,base:None,..}=p.parse_struct_lit(vec!["Package".into()],1).ok()? else{return None};
     if !p.is_eof(){return None}
@@ -92,34 +114,27 @@ impl<'a> Parser<'a> {
         matches!(self.cur().kind, TokKind::Eof)
     }
 
+    // In type position a closing angle may abut another angle or
+    // assignment. Preserve the suffix as the next symbol only when
+    // consuming a type delimiter, leaving expression operators intact.
+    fn symbol(&self) -> Option<&'static str> {
+        self.pending_symbol.or_else(|| match self.cur().kind {
+            TokKind::Sym(s) => Some(s),
+            _ => None,
+        })
+    }
+
     fn check_sym(&self, s: &str) -> bool {
-        if s == ">" && self.pending_gt {
-            return true;
-        }
-        if s == ">" && matches!(&self.cur().kind, TokKind::Sym(">>")) {
-            return true;
-        }
-        matches!(&self.cur().kind, TokKind::Sym(k) if *k == s)
+        self.symbol()
+            .is_some_and(|symbol| symbol == s || s == ">" && symbol.starts_with('>'))
     }
 
     fn eat_sym(&mut self, s: &str) -> bool {
-        if s == ">" {
-            if self.pending_gt {
-                self.pending_gt = false;
-                return true;
-            }
-            if matches!(&self.cur().kind, TokKind::Sym(">>")) {
-                self.pos += 1;
-                self.pending_gt = true;
-                return true;
-            }
-        }
-        if self.check_sym(s) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
+        let Some(rest) = self.symbol().and_then(|sym| sym.strip_prefix(s)) else { return false };
+        if !rest.is_empty() && s != ">" { return false; }
+        if self.pending_symbol.is_none() { self.pos += 1; }
+        self.pending_symbol = (!rest.is_empty()).then_some(rest);
+        true
     }
 
     fn expect_sym(&mut self, s: &str) -> Result<(), (usize, String)> {
@@ -599,7 +614,7 @@ impl<'a> Parser<'a> {
         is_pub: bool,
         line: usize,
     ) -> Result<EnumDecl, (usize, String)> {
-        let name = self.expect_ident()?;
+        let name = self.parse_dotted_name()?;
         let generics = self.parse_generics()?;
         self.skip_where_clause();
         self.expect_sym("{")?;
@@ -961,6 +976,10 @@ impl<'a> Parser<'a> {
             };
             self.expect_sym("=")?;
             let init = self.parse_expr(true)?;
+            let ty = ty.or_else(|| match (&pat, &init) {
+                (Pattern::Ident(_), Expr::DotVariant { owner, .. }) => owner.clone(),
+                _ => None,
+            });
             let (pat, init) = if asserted
                 && !matches!(&pat,Pattern::Variant{name,args,..} if args.len()==1 && matches!(name.as_str(),"Some"|"Ok"|"Err"))
             {
@@ -1170,6 +1189,18 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
+        if let Some((name,field))=variant_field(&path){
+            let payload=match fields.as_slice(){
+                [(key,value)] if key==field=>value.clone(),
+                [] if rest=>Pattern::Wild,
+                _=>return Err((self.line(),format!("expected one {field} field for {name}"))),
+            };
+            return Ok(Pattern::Variant {
+                prefix: None,
+                name: name.into(),
+                args: vec![payload],
+            });
+        }
         Ok(Pattern::Record { path, fields, rest })
     }
 
@@ -1392,18 +1423,36 @@ impl<'a> Parser<'a> {
         loop {
             let line = self.line();
             if self.check_sym("<")
-                && matches!(&expr, Expr::Ident(name, _) if name == "Option" || name == "Result")
+                && standard_container(&expr).is_some()
             {
-                let saved = (self.pos, self.pending_gt);
-                if self.parse_call_type_args().is_ok() && self.eat_sym(".") {
+                let saved = (self.pos, self.pending_symbol);
+                let qualified = self.parse_call_type_args();
+                if let Ok(generics) = qualified {
+                    if !self.eat_sym(".") {
+                        (self.pos, self.pending_symbol) = saved;
+                        break;
+                    }
+                    let owner = standard_container(&expr).map(|name| TypeExpr::Path {
+                        segments: vec![name.into()],
+                        args: generics,
+                    });
                     let name = self.expect_ident()?;
+                    if allow_struct && self.check_sym("{") && self.looks_like_struct_lit() {
+                        let parent = standard_container(&expr)
+                            .ok_or((line, "missing enum owner".to_owned()))?;
+                        expr = self.parse_struct_lit(vec![parent.to_owned(), name], line)?;
+                        if let Expr::DotVariant { owner: target, .. } = &mut expr {
+                            *target = owner
+                        }
+                        continue;
+                    }
                     let args = if self.check_sym("(") {
                         Some(self.parse_call_args()?.into_iter().map(|(_, _, arg)| arg).collect())
                     } else { None };
-                    expr = Expr::DotVariant { name, args, line };
+                    expr = Expr::DotVariant { owner,name, args, line };
                     continue;
                 }
-                (self.pos, self.pending_gt) = saved;
+                (self.pos, self.pending_symbol) = saved;
             }
             if self.check_sym(".") {
                 // Do not glue a leading-dot enum variant arm on the next line (e.g. `.Err(_) =>`)
@@ -1658,7 +1707,7 @@ impl<'a> Parser<'a> {
         let mut probe = Parser {
             toks: self.toks,
             pos: self.pos,
-            pending_gt: false,
+            pending_symbol: None,
             loop_params: Vec::new(),
         };
         probe.callback_header().is_ok()
@@ -1903,7 +1952,12 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            return Ok(Expr::DotVariant { name, args, line });
+            return Ok(Expr::DotVariant {
+                owner: None,
+                name,
+                args,
+                line,
+            });
         }
         if self.eat_sym("(") {
             if self.eat_sym(")") {
@@ -1972,7 +2026,7 @@ impl<'a> Parser<'a> {
                 self.pos+=1;
                 let mut items=Vec::new();
                 for (prefix,tokens) in values {
-                    let mut nested=Parser{toks:&tokens,pos:0,pending_gt:false,loop_params:Vec::new()};
+                    let mut nested=Parser{toks:&tokens,pos:0,pending_symbol:None,loop_params:Vec::new()};
                     let expr=nested.parse_expr(true)?;
                     if !nested.is_eof() {return Err((nested.line(),"trailing tokens in interpolation".into()))}
                     items.push((prefix,expr));
@@ -2052,6 +2106,14 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym("}")?;
+        if let Some((name, field)) = variant_field(&path) {
+            if base.is_none() {
+                if let [(key,value)]=fields.as_slice() {
+                    if key==field{return Ok(Expr::DotVariant{owner:None,name:name.into(),args:Some(vec![value.clone()]),line})}
+                }
+            }
+            return Err((line, format!("expected one {field} field for {name}")));
+        }
         Ok(Expr::StructLit {
             path,
             fields,
@@ -2065,7 +2127,7 @@ impl<'a> Parser<'a> {
         let mut next = Parser {
             toks: self.toks,
             pos: self.pos + 1,
-            pending_gt: false,
+            pending_symbol: None,
             loop_params: Vec::new(),
         };
         loop {

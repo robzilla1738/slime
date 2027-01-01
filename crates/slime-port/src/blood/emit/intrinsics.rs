@@ -47,6 +47,14 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
+        for (ty, source) in [
+            ("_BloodSha256", "std.crypto.Sha256"),
+            ("_BloodBlake3", "std.hash.Blake3"),
+        ] {
+            if name.contains(ty) {
+                self.required.insert(source.into(), ty.into());
+            }
+        }
         if name == "_BloodTape" {
             self.declare_type("_BloodRng");
             self.declare("next", NEXT);
@@ -86,6 +94,23 @@ impl BloodCtx<'_> {
             return Some("BigInt".into());
         }
         match (class, method.as_str()) {
+            ("std.crypto.Sha256", "new") => Some("_BloodSha256".into()),
+            ("std.hash.Blake3", "new") => Some("_BloodBlake3".into()),
+            ("std.hash", "blake3_chunk_cv" | "blake3_subtree_cv" | "blake3_parent_cv") => {
+                Some("[u32; 8]".into())
+            }
+            ("std.hash", "blake3" | "blake3_parent_root") | ("std.crypto", "sha256") => {
+                Some("[u8; 32]".into())
+            }
+            ("std.crypto", "ct_eq_fixed") => Some("bool".into()),
+            (_, "finish")
+                if matches!(
+                    self.infer_expr_type(owner).as_deref(),
+                    Some("_BloodSha256" | "_BloodBlake3")
+                ) =>
+            {
+                Some("[u8; 32]".into())
+            }
             (
                 "std.u64" | "std.u32",
                 "wrapping_sub" | "wrapping_mul" | "wrapping_add" | "saturating_add"
@@ -227,6 +252,8 @@ impl BloodCtx<'_> {
             ("std.Gen", "bool" | "is_rejected") => Some("bool".into()),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
+            ("std.enc", "hex_decode") => Some("Result<u64, Malformed>".into()),
+            ("std.enc", "hex_32" | "hex_str") => Some("String".into()),
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
             ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
             ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
@@ -416,7 +443,84 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if class == "std.enc" && matches!(method, "push_hex" | "hex_decode" | "hex_32" | "hex_str")
+        {
+            self.standard_error("std.Malformed");
+            self.declare("push_hex_decoded", include_str!("hex.slime"));
+            return match (method, args) {
+                ("hex_decode", [s, (true, _, out)]) => Some(format!(
+                    "_blood_hex_decode({}, mut {})",
+                    self.render_expr(&s.2, Some("str")),
+                    self.render_expr(out, None)
+                )),
+                ("push_hex", [(true, _, out), raw, count]) => Some(format!(
+                    "_blood_append_hex(mut {}, {}, {})",
+                    self.render_expr(out, None),
+                    self.render_expr(&raw.2, Some("[u8]")),
+                    self.render_expr(&count.2, Some("u64"))
+                )),
+                ("hex_32" | "hex_str", [raw]) => Some(format!(
+                    "_blood_hex_string({})",
+                    self.render_expr(&raw.2, Some("[u8]"))
+                )),
+                _ => None,
+            };
+        }
         match (class, method, args) {
+            ("std.crypto.Sha256" | "std.hash.Blake3", "new", []) => {
+                let ty = self.builtin_type(callee)?;
+                self.declare_type(&ty);
+                return Some(format!("{ty}.new()"));
+            }
+            (_, "finish", []) if self.infer_expr_type(owner).as_deref() == Some("_BloodSha256") => {
+                return Some(format!(
+                    "{}.finish_wipe().bytes",
+                    self.render_expr(owner, None)
+                ))
+            }
+            (
+                "std.hash",
+                "blake3" | "blake3_parent_root" | "blake3_parent_cv" | "blake3_chunk_cv"
+                | "blake3_subtree_cv",
+                _,
+            )
+            | ("std.crypto", "sha256", _) => {
+                let (actual, formals, suffix): (&str, &[&str], &str) = match method {
+                    "sha256" => (method, &["[u8]"], ".bytes"),
+                    "blake3" => (method, &["[u8]"], ""),
+                    "blake3_chunk_cv" | "blake3_subtree_cv" => (method, &["[u8]", "u64"], ""),
+                    _ => (method, &["[u32; 8]", "[u32; 8]"], ""),
+                };
+                if args.len() != formals.len() {
+                    return None;
+                }
+                let local = format!("_blood_{actual}");
+                self.required
+                    .insert(format!("{class}.{actual}"), local.clone());
+                let inputs = args
+                    .iter()
+                    .zip(formals)
+                    .map(|(arg, ty)| self.render_expr(&arg.2, Some(ty)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!("{local}({inputs}){suffix}"));
+            }
+            ("std.crypto", "ct_eq_fixed", [left, right]) => {
+                self.required
+                    .insert("std.crypto.ct_eq_bytes".into(), "_blood_ct_eq_bytes".into());
+                self.declare(
+                    "ct_eq_fixed",
+                    "fn _blood_ct_eq_fixed(a:[u8], b:[u8])->bool {
+    assert a.len() == b.len()
+    _blood_ct_eq_bytes(a,b)
+}",
+                );
+                return Some(format!(
+                    "_blood_ct_eq_fixed({}, {})",
+                    self.render_expr(&left.2, Some("[u8]")),
+                    self.render_expr(&right.2, Some("[u8]"))
+                ));
+            }
             ("std.slice", "sort_u32", [(true, _, window)]) => {
                 return Some(self.ascending_sort("u32", window))
             }

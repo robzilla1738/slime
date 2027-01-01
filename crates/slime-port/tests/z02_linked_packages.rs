@@ -5196,3 +5196,332 @@ test "an indexed row borrows its vector field and evaluates its index once" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_path_literals() {
+    let source = r###"namespace path_literals
+pub fn key()->str {r#"this "quoted" \path\name"#}
+test "hash delimiters and raw paths do not interpolate" {
+    let dir=r"data\root\"
+    assert dir=="data\\root\\"
+    assert key()=="this \"quoted\" \\path\\name"
+}
+"###;
+    let dir = source_tree(
+        "path_literals",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"path_literals\", caps: [] }\n",
+            ),
+            ("path_literals.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_record_results() {
+    let source = r#"namespace record_results
+pub fn select(valid:bool)->std.Result<Option<Vec<u64>>,u32> {
+    if !valid { return std.Result<Option<Vec<u64>>,u32>.Err {error: 23u32} }
+    let values:Vec<u64> = [5u64,6u64]
+    let value=Option<Vec<u64>>.Some {value:move values}
+    Result<Option<Vec<u64>>,u32>.Ok {value:move value}
+}
+test "named success and error fields retain their nested values" {
+    let .Ok(xs)=select(true) else {assert false; return}
+    let .Some(row)=xs else {assert false; return}
+    assert row[1u64]==6u64
+    assert select(false) is .Err(code) && code==23u32
+}
+"#;
+    let dir = source_tree(
+        "record_results",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"record_results\", caps: [] }\n",
+            ),
+            ("record_results.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_nested_policy() {
+    let source = r#"namespace nested_policy
+@derive(Copy)
+pub struct Rule { policy:Rule.Policy }
+@derive(Copy)
+pub enum Rule.Policy { None, Flag(u64) }
+pub fn value(input:Rule)->u64{
+    match input.policy { .Flag(n)=>n, .None=>0u64 }
+}
+test "nested enum paths are distinct from top-level Option" {
+    assert value(Rule {policy: Rule.Policy.Flag(9u64)})==9u64
+    assert value(Rule {policy: .None})==0u64
+}
+"#;
+    let dir = source_tree(
+        "nested_policy",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"nested_policy\", caps: [] }\n",
+            ),
+            ("nested_policy.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_explicit_try_result() {
+    let source = r#"namespace explicit_try_result
+@derive(Copy,Eq)
+pub enum Problem { Missing }
+pub fn positive(n:u32)->u32 fails {Problem} {
+    if n==0u32 {fail Problem.Missing}
+    n+1u32
+}
+pub fn inspect(n:u32)->Result<u32,Problem> {
+    try {positive(n)?}
+}
+test "try keeps failures inside the local expression in tests and pure functions" {
+    let got:Result<u32,Problem> = try {positive(0u32)?}
+    assert got is .Err(.Missing)
+    assert (try {positive(2u32)?}) is .Ok(v) && v==3u32
+    assert inspect(0u32) is .Err(.Missing)
+}
+"#;
+    let dir = source_tree(
+        "explicit_try_result",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"explicit_try_result\", caps: [] }\n",
+            ),
+            ("explicit_try_result.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_digest_api() {
+    let source = r#"namespace digest_api
+pub fn split(data:[u8])->bool {
+    let ctx=std.hash.Blake3.new()
+    ctx.update(data[0u64..1u64])
+    let first=ctx.finish()
+    ctx.update(data[1u64..data.len()])
+    let direct=std.hash.blake3(data)
+    std.crypto.ct_eq_fixed(direct,ctx.finish()) && !std.crypto.ct_eq_fixed(first,direct)
+}
+pub fn sha_wipe(data:[u8])->bool {
+    let ctx=std.crypto.Sha256.new()
+    ctx.update(data)
+    let digest=ctx.finish()
+    assert ctx.is_wiped()
+    ctx.reset()
+    assert !ctx.is_wiped()
+    ctx.update(data)
+    std.crypto.ct_eq_fixed(ctx.finish(),digest) && std.crypto.ct_eq_fixed(std.crypto.sha256(data), digest)
+}
+test "standard hash wrappers preserve source streaming semantics" {
+    assert split([65u8,66u8,67u8])
+    assert sha_wipe([65u8,66u8])
+}
+"#;
+    let dir = source_tree(
+        "digest_api",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"digest_api\", caps: [] }\n",
+            ),
+            ("digest_api.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_length_checks() {
+    let source = r#"namespace length_checks
+pub fn same(a:[u8],b:[u8])->bool { std.crypto.ct_eq_fixed(a,b) }
+test "equal length comparison accepts non-digest slices" {
+    assert same([1u8,2u8,3u8],[1u8,2u8,3u8])
+    assert !same([0u8,1u8],[0u8,3u8])
+}
+"#;
+    let dir = source_tree(
+        "length_checks",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"length_checks\", caps: [] }\n",
+            ),
+            ("length_checks.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_fallible_slot() {
+    let source = r#"namespace fallible_slot
+@derive(Copy,Eq)
+struct Row { x:u64 }
+test "indexed stores preserve old values on error" {
+    let rows:Vec<Row> = [Row {x:2u64},Row {x:7u64}]
+    let ok = try { rows.set(1u64,Row {x:3u64})? }
+    assert ok is .Ok(_)
+    let bad = try { rows.set(2u64,Row {x:9u64})? }
+    assert bad is .Err(_)
+    assert rows[1u64].x == 3u64
+}
+"#;
+    let dir = source_tree(
+        "fallible_slot",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"fallible_slot\", caps: [] }\n",
+            ),
+            ("fallible_slot.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_rows_equal() {
+    let source = r#"namespace rows_equal
+@derive(Copy)
+struct Item { rank:u64, stamp:u64 }
+impl std.Eq for Item {
+    fn eq(a:Item,b:Item)->bool { a.rank==b.rank }
+}
+@derive(Eq)
+struct Group { data:Vec<Item>, seq:u64 }
+test "derived equality uses the user comparator and cloned rows are independent" {
+    let group=Group {data:[Item {rank:7u64,stamp:2u64},Item {rank:5u64,stamp:4u64}],seq:3u64}
+    let other=Group {data:[Item {rank:7u64,stamp:1u64},Item {rank:5u64,stamp:2u64}],seq:3u64}
+    assert group == other
+    let reversed=group.clone()
+    reversed.data.swap(0u64,1u64)
+    assert group!=reversed
+    assert group.data[0u64].rank==7u64
+    reversed.data.reverse()
+    assert group==reversed
+}
+"#;
+    let dir = source_tree(
+        "rows_equal",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"rows_equal\", caps: [] }\n",
+            ),
+            ("rows_equal.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_fixed_concat() {
+    let source = r#"namespace fixed_concat
+fn tail(texts:[str])->u64 { texts[0u64].len()+texts[1u64].len() }
+test "named text rows and indexed appends stay live" {
+    let owned: str = std.text.repeat("X", 3u64)
+    let rows:[str;2]=[owned,"Z"]
+    assert tail(rows)==4u64
+    let items:Vec<str> = ["a","bb"]
+    assert tail(items.view_of())==3u64
+    let nums:Vec<u64>=[4u64]
+    nums.push(nums[0u64])
+    assert nums[1u64]==4u64
+}
+"#;
+    let dir = source_tree(
+        "fixed_concat",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"fixed_concat\", caps: [] }\n",
+            ),
+            ("fixed_concat.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_hex_slices() {
+    let source = r#"namespace hex_slices
+pub fn first_bad(s:str,mut out:[u8])->u64 {
+    let n=std.enc.hex_decode(s,mut out) catch {
+        std.Malformed {at} => return at
+    }
+    n + 100u64
+}
+test "hex decode honors prefix writes and length checks" {
+    let a:[u8;3]=[12u8,13u8,14u8]
+    assert first_bad("0aBx",mut a)==3u64
+    assert a[0u64]==10u8 && a[1u64]==13u8
+    assert first_bad("ABC",mut a)==3u64
+    assert first_bad("deadbeef",mut a)==6u64
+    assert a[0u64]==10u8
+    assert first_bad("Ff11",mut a)==102u64
+    let bytes=std.slice.to_vec(a)
+    let out:str = "p"
+    std.enc.push_hex(mut out,bytes.view_of(),2u64)
+    assert out=="pff11"
+}
+"#;
+    let dir = source_tree(
+        "hex_slices",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"hex_slices\", caps: [] }\n",
+            ),
+            ("hex_slices.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
