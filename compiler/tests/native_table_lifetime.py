@@ -12,6 +12,7 @@ PROGRAM = """
         if n == 2 { return rows }
         rows
     }
+    fn relay(rows: table<i32>) -> table<i32> { rows }
     fn read(rows: table<i32>) -> usize { rows.len() }
     fn grow(mut rows: table<i32>) { rows.reserve(20usize) }
     pub fn main() {
@@ -21,7 +22,8 @@ PROGRAM = """
             assert read(rows) == 1usize
             if n == 1 { continue }
             rows = make(42)
-            let next = rows
+            let owned = relay(rows)
+            let next = owned
             assert next.len() == 1usize
             if n == 5 { break }
         }
