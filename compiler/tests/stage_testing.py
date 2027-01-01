@@ -101,6 +101,41 @@ class TestExecution(unittest.TestCase):
             self.assertEqual(seed["tests"][1][field], stage["tests"][1][field])
         self.assertEqual(stage["tests"][1]["original"], "n = I32(-1268323936), b = Bool(false)")
 
+    def test_library_suites(self):
+        for package, count in (("varint_wire", 4), ("hex_base64", 3), ("semver_ver", 2)):
+            path = Path("packages") / package / "src/lib.slime"
+            reports = []
+            for compiler in ("SLIME", "Z03_SLIMEC"):
+                run = subprocess.run([os.environ[compiler], "test", path, "--json",
+                                      "--no-record", "--fuzz-cases", "8", "--seed", "23"],
+                                     capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                report = json.loads(run.stdout)
+                self.assertGreaterEqual(report["passed"], count)
+                self.assertEqual(report["failed"], 0)
+                reports.append(self.outcomes(report))
+            self.assertEqual(reports[0], reports[1])
+
+    def test_text_and_error_exit_cleanup(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text("""
+                test "fallible" {
+                    errdefer println("caught")
+                    let x: Option<i32> = None
+                    let _ = x?
+                    println("late")
+                }
+                test "next" { println("continued") }
+            """)
+            run = subprocess.run([os.environ["Z03_SLIMEC"], "test", path],
+                                 capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertNotIn("late", run.stdout)
+            self.assertIn("caught\ntest fallible ... FAILED", run.stdout)
+            self.assertIn("continued\ntest next ... ok", run.stdout)
+            self.assertIn("test result: 1 passed; 1 failed", run.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
