@@ -380,19 +380,25 @@ fn compile_body_inner(
         Some(builder.ins().load(ptr_ty, MemFlagsData::new(), roots, offset))
     };
     let locals = &mir_func.locals[..mir_func.locals.len() - edit_words];
-    let mut local_slots: Vec<StackSlot> = Vec::with_capacity(locals.len());
-    let mut local_sizes: Vec<u32> = Vec::with_capacity(locals.len());
-    for local in locals {
-        let sz = type_size_abi(mir_module, &local.ty)?;
-        let alloc_sz = stack_slot_size(mir_module, &local.ty)?;
-        let ss = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            alloc_sz,
-            4,
-        ));
-        local_slots.push(ss);
-        local_sizes.push(sz);
-    }
+    // Failure returns skip the normal successor and its drops. Use the
+    // verified ownership state *after* argument moves, excluding the result.
+    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
+        || matches!(l.ty, Type::Ref { mutable: true, .. }))
+    {
+        let calls = mir_func.blocks.iter().filter_map(|bb| {
+            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
+        }).collect();
+        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
+    } else {
+        Default::default()
+    };
+    let local_sizes = locals.iter().map(|l| type_size_abi(mir_module, &l.ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sizes = local_sizes.iter().map(|&s| s.max(1)).collect::<Vec<_>>();
+    let local_slots = frame::local_slots(
+        &mut builder, mir_func, &sizes, &failures,
+        !verify_memory && osr_entry.is_none() && coro_spec.is_none() && edit_words == 0,
+    );
 
     let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
     let is_coro = coro_spec.is_some();
@@ -521,18 +527,6 @@ fn compile_body_inner(
         lowerer.coro_layout = Some((fp, layout));
     }
 
-    // Failure returns skip the normal successor and its drops. Use the
-    // verified ownership state *after* argument moves, excluding the result.
-    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
-        || matches!(l.ty, Type::Ref { mutable: true, .. }))
-    {
-        let calls = mir_func.blocks.iter().filter_map(|bb| {
-            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
-        }).collect();
-        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
-    } else {
-        Default::default()
-    };
     for (bi, bb) in mir_func.blocks.iter().enumerate() {
         let cl_bb = lowerer.mir_blocks[bi];
         lowerer.builder.switch_to_block(cl_bb);

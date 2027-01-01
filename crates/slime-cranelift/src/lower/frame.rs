@@ -97,3 +97,57 @@ pub(super) fn define_body(
     jit.define_function(entry, &mut guard)
         .map_err(|e| format!("frame guard for `{}` failed: {e}", function.name))
 }
+
+/// Reuse equal-size slots only after the previous value is dead on every path.
+/// Implicit failure cleanups, resumable entries and shadow bounds keep their
+/// original storage. The native prologue still charges the actual layout.
+pub(super) fn local_slots(
+    builder: &mut FunctionBuilder<'_>,
+    function: &Function,
+    sizes: &[u32],
+    failures: &std::collections::BTreeMap<slime_mir::BlockId, Vec<LocalId>>,
+    ordinary: bool,
+) -> Vec<StackSlot> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut allocate = |size| {
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 4))
+    };
+    if !ordinary
+        || sizes.iter().map(|&s| u64::from(s)).sum::<u64>()
+            < crate::limits::STACK_FRAME_TRACK_THRESHOLD_BYTES
+    {
+        return sizes.iter().copied().map(allocate).collect();
+    }
+    let mut intervals = slime_mir::borrow::temporary_intervals(function);
+    for id in failures.values().flatten() {
+        intervals[id.index()] = None;
+    }
+    let mut schedule = Vec::new();
+    let mut slots = vec![None; sizes.len()];
+    for (i, &size) in sizes.iter().enumerate() {
+        if let Some((first, last)) = intervals[i] {
+            schedule.push((first, i, last));
+        } else {
+            slots[i] = Some(allocate(size));
+        }
+    }
+    schedule.sort_unstable();
+    let mut pool: HashMap<u32, BinaryHeap<Reverse<(usize, StackSlot)>>> = HashMap::new();
+    for (first, i, last) in schedule {
+        let available = pool.entry(sizes[i]).or_default();
+        let slot = match available.peek() {
+            Some(&Reverse((end, slot))) if end < first => {
+                available.pop();
+                slot
+            }
+            _ => allocate(sizes[i]),
+        };
+        slots[i] = Some(slot);
+        available.push(Reverse((last, slot)));
+    }
+    slots
+        .into_iter()
+        .map(|s| s.expect("all locals assigned"))
+        .collect()
+}
