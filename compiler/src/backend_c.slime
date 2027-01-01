@@ -2320,7 +2320,13 @@ fn emit_callable(ast: Ast, mut cg: Cg, eu: usize, si: usize) -> String {
             let kind = cg.vars[local].ty.clone()
             let mut value = cg.vars[local].c_name.clone()
             let mut pointer = cg.vars[local].is_ptr
-            if !mutable && !pointer && is_copy_primitive(kind.as_str()) {
+            if !mutable && cg.checked.lambdas[id.to_usize()].captures[i].copyable {
+                if pointer {
+                    let mut deref = String.from("*")
+                    deref.push_str(value.as_str())
+                    value = deref
+                    pointer = false
+                }
                 value = save_value(mut cg, kind.as_str(), value.as_str())
             }
             if i > 0usize { init.push_str(", ") }

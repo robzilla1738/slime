@@ -45,12 +45,14 @@ pub struct ScalarConstant {
 }
 
 pub struct Capture {
+    pub copyable: bool,
     pub name: String,
     pub ty: String,
     pub writable: bool,
 }
 
 pub struct Lambda {
+    pub last_use: u32,
     pub module_id: usize,
     pub expr: usize,
     pub depth: u32,
@@ -920,6 +922,9 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
     let has_self = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
     let mut actuals: Vec<String> = Vec.new()
     if has_self { actuals.push(String.from(owner)) }
+    if has_self && match prog.mods[mi].ast.params[first].mode { .Mut => true, _ => false } {
+        mark_write(ast, mut ctx, ast.exprs[eu].a)
+    }
     let mut label = prog.syms[symbol].owner.clone()
     label.push_str("__")
     label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
@@ -1020,6 +1025,7 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
         }
         let want = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
         let actual = check_expr(prog, ast, mut ctx, ast.field_inits[fi].value, want.as_str())
+        check_lifetime(ast, mut ctx, ast.field_inits[fi].value)
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actual.as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting record type arguments", ast.exprs[eu].start, ast.exprs[eu].end))
         } else {
@@ -1552,13 +1558,54 @@ fn check_lifetime(ast: Ast, mut ctx: CheckCtx, expr: u32) {
     }
 }
 
-fn record_binding(mut ctx: CheckCtx, eu: usize, name: str) {
+fn extend_loan(mut ctx: CheckCtx, eu: usize, end: u32) {
+    let id = ctx.closure_ids[ctx.ty_off + eu]
+    if id != NO_NODE && end > ctx.lambdas[id.to_usize()].last_use {
+        ctx.lambdas[id.to_usize()].last_use = end
+    }
+}
+
+// A mutable local can still be captured by value. Only writes or
+// reborrowing a projection for mutation require exclusive access.
+fn mark_write(ast: Ast, mut ctx: CheckCtx, target: u32) {
+    if ctx.active_closures.len() == 0usize || target == NO_NODE { return }
+    let mut root = target.to_usize()
+    while match ast.exprs[root].kind { .Field => true, .Index => true, _ => false } {
+        root = ast.exprs[root].a.to_usize()
+    }
+    if !match ast.exprs[root].kind { .Path => true, _ => false } { return }
+    let name = ast.exprs[root].text.clone()
+    let mut index = ctx.vars.len()
+    while index > 0usize {
+        index -= 1usize
+        if ctx.vars[index].name.as_str() != name { continue }
+        let mut i = 0usize
+        while i < ctx.active_closures.len() {
+            let id = ctx.active_closures[i]
+            if ctx.vars[index].scope_depth <= ctx.lambdas[id].depth {
+                let mut j = 0usize
+                while j < ctx.lambdas[id].captures.len() {
+                    if ctx.lambdas[id].captures[j].name.as_str() == name {
+                        ctx.lambdas[id].captures[j].writable = true
+                        break
+                    }
+                    j += 1usize
+                }
+            }
+            i += 1usize
+        }
+        return
+    }
+}
+
+fn record_binding(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, name: str, end: u32) {
     if ctx.active_closures.len() == 0usize && ctx.lambdas.len() == 0usize { return }
     let mut index = ctx.vars.len()
     while index > 0usize {
         index -= 1usize
         if ctx.vars[index].name.as_str() != name { continue }
         ctx.closure_ids[ctx.ty_off + eu] = ctx.vars[index].closure
+        extend_loan(mut ctx, eu, end)
         let mut i = 0usize
         while i < ctx.active_closures.len() {
             let id = ctx.active_closures[i]
@@ -1566,7 +1613,7 @@ fn record_binding(mut ctx: CheckCtx, eu: usize, name: str) {
                 let mut j = 0usize
                 while j < ctx.lambdas[id].captures.len() && ctx.lambdas[id].captures[j].name.as_str() != name { j += 1usize }
                 if j == ctx.lambdas[id].captures.len() {
-                    let capture = Capture { name: String.from(name), ty: ctx.vars[index].ty.clone(), writable: ctx.vars[index].is_mut }
+                    let capture = Capture { name: String.from(name), ty: ctx.vars[index].ty.clone(), writable: false, copyable: check_copy_argument(prog, ctx, ctx.vars[index].ty.as_str()) }
                     ctx.lambdas[id].captures.push(capture)
                 }
             }
@@ -1618,6 +1665,7 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
             }
             .Assign => {
                 let lt = check_expr(prog, ast, mut ctx, s_ex, "unknown")
+                mark_write(ast, mut ctx, s_ex)
                 let rt = check_expr(prog, ast, mut ctx, s_val, lt.as_str())
                 check_lifetime(ast, mut ctx, s_val)
                 if !tys_compatible(prog, lt.as_str(), rt.as_str()) {
@@ -1754,7 +1802,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             } else {
                 match lookup_var(ctx, ns) {
                     Some(vt) => {
-                        record_binding(mut ctx, eu, ns)
+                        record_binding(prog, mut ctx, eu, ns, een)
                         if (vt == "ComptimeField" || vt == "ComptimeVariant") && expected != "<descriptor>" {
                             ctx.diags.push(diag_new("E0313", "reflection descriptor cannot escape its loop", est, een))
                         }
@@ -1887,6 +1935,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     }
                 }
                 arg_tys.push(check_expr(prog, ast, mut ctx, arg, hint.as_str()))
+                if match ast.call_args[ai].mode { .Mut => true, _ => false } { mark_write(ast, mut ctx, arg) }
+                extend_loan(mut ctx, arg.to_usize(), een)
+                if ct == "Some" || ct == "Ok" || ct == "Err" { check_lifetime(ast, mut ctx, arg) }
                 ai += 1usize
             }
             match ck {
@@ -1895,7 +1946,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     match lookup_var(ctx, fn_name) {
                         Some(signature) => {
                             if signature.starts_with("fn<") {
-                                record_binding(mut ctx, ea.to_usize(), fn_name)
+                                record_binding(prog, mut ctx, ea.to_usize(), fn_name, een)
                                 ty = check_indirect(prog, ast, els, mut ctx, signature.as_str(), arg_tys.as_slice(), est, een)
                                 set_expr_ty(mut ctx, ea, signature.as_str())
                                 set_expr_ty(mut ctx, eid, ty.as_str())
@@ -2082,6 +2133,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let ae = ai + ell.to_usize()
             let mut first = String.from("unknown")
             let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
+            if pushing || etext == "pop" || etext == "clear" || etext == "insert" || etext == "remove" || etext == "push_str" {
+                mark_write(ast, mut ctx, ea)
+            }
             let fallback = if etext == "unwrap_or" { success_type(base_ty.as_str()) } else { String.from("unknown") }
             let arithmetic = arithmetic_method(base_ty.as_str(), etext.as_str())
             let hint = if pushing { generic_inner(base_ty.as_str()) } else if arithmetic || float_method(base_ty.as_str(), etext.as_str()) { base_ty.as_str() } else { fallback.as_str() }
@@ -2095,6 +2149,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let i = ai - els.to_usize()
                 let param = if i < fields.len() { fields[i].as_str() } else { hint }
                 let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, param)
+                let arg = ast.call_args[ai].value
+                if match ast.call_args[ai].mode { .Mut => true, _ => false } { mark_write(ast, mut ctx, arg) }
+                extend_loan(mut ctx, arg.to_usize(), een)
+                if pushing || fields.len() > 0usize { check_lifetime(ast, mut ctx, arg) }
                 if ai == els.to_usize() { first = actual }
                 ai += 1usize
             }
@@ -2442,6 +2500,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     if i > 0u32 { out.push_str(",") }
                     let child = ast.expr_ids[(els + i).to_usize()]
                     out.push_str(check_expr(prog, ast, mut ctx, child, "unknown").as_str())
+                    check_lifetime(ast, mut ctx, child)
                     i += 1u32
                 }
                 out.push_str(")")
@@ -2458,6 +2517,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             if ebool {
                 let et = check_expr(prog, ast, mut ctx, ea, hint_elem.as_str())
+                check_lifetime(ast, mut ctx, ea)
                 let count_ty = integer_type(prog, ctx.caller_mod, eb.to_usize(), "usize")
                 let _ = check_expr(prog, ast, mut ctx, eb, count_ty.as_str())
                 let mut out = String.from("["); out.push_str(et.as_str())
@@ -2479,6 +2539,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 while i < ell {
                     let child = ast.expr_ids[(els + i).to_usize()]
                     let ct = check_expr(prog, ast, mut ctx, child, elem_ty.as_str())
+                    check_lifetime(ast, mut ctx, child)
                     if elem_ty.as_str() == "unknown" { elem_ty = ct }
                     i += 1u32
                 }
@@ -2523,7 +2584,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let mut name = String.from("#closure")
             name.push_u64_dec(eu.to_u64())
             let desc = Lambda {
-                module_id: ctx.caller_mod, expr: eu, depth: ctx.scope_depth,
+                module_id: ctx.caller_mod, expr: eu, depth: ctx.scope_depth, last_use: een,
                 name: name, captures: Vec.new(),
             }
             ctx.lambdas.push(desc)
@@ -2553,6 +2614,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 pi += 1u32
             }
             let body = check_expr(prog, ast, mut ctx, ea, ret.as_str())
+            check_lifetime(ast, mut ctx, ea)
             pop_scope(mut ctx)
             let _ = ctx.active_closures.pop()
             ctx.cur_ret_ty = old
