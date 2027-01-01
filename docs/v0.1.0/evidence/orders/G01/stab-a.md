@@ -34,3 +34,15 @@ cargo test --locked -p slime-lower --no-fail-fast --test g01_check_gpu_source --
 - The additional G01 command still exits with a failure on `rejects_all_hir_expr_variants_root_inferred_caps_and_view_receivers`. The inactive branch incorrectly requires Console on the base and this branch. [PR #603](https://github.com/robzilla1738/slime/pull/603) addresses this separate checker issue. Retest that case on the combined revision before integration.
 
 The production diff spans six files with 345 insertions and 177 deletions, including the stack module extraction. No qualified size, memory or timing comparison was made. Cross-platform CI, physical-device qualification and the full gate remain open.
+
+## Review return · implicit identities
+
+The independent reviewer found that multiplying without an explicit initial value started from zero. Regression `81707774` reproduced the wrong scalar VM result of 0 for 2 × 3 × 5. The two explicit-seed and refusal controls passed.
+
+```fish
+cargo test --locked -p slime-lower --test g02_reduce_combiners
+cargo test --locked -p slime-lower --test g02_reduce_combiners --test g01_compute_graph --test g01_round2_regressions --test g01_review_graph_adversarial --test g02_review_graph_layout_adversarial --test g07_w2b_fusion --test g07_review_spruce_w2b_adversarial --no-fail-fast
+cargo clippy --locked -p slime-gpu -p slime-mir -p slime-lower --lib --test stab_a_race_check_scaling --test g02_reduce_combiners -- -D warnings
+```
+
+With `592a0c48` the 23 graph tests passed, including multiplication returning 30, an explicit zero returning 0, positive minima, negative maxima, bit masks, prefix products and a negative seed. Floating bitwise operations fail with and without a seed. The test build took 7.38 seconds and scoped Clippy passed in 4.51 seconds. SHA-256 log hashes were `1e35c73b00de1837f075305db004b145374c48cbf4caa042a98562e934975945` before and `78ef92ab0a44205ad1397e38b4f5ddf32331bcea7a5768cef361051a1035b0ad` after. The revised production diff contains 402 insertions and 216 deletions. The open qualification work above still applies.
