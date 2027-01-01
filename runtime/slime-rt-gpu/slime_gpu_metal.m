@@ -231,7 +231,7 @@ static void handle_dispatch(const char *args) {
     MTLSize tpg = MTLSizeMake(ps->tx, ps->ty, ps->tz);
     if (d.indirect) {
         BufSlot *ab = find_buf((uint32_t)d.g0);
-        if (!ab || d.g1 + 12 > ab->bytes) { [enc endEncoding]; slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); return; }
+        if (!ab || d.g1 > ab->bytes || ab->bytes - d.g1 < 12) { [enc endEncoding]; slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); return; }
         [enc dispatchThreadgroupsWithIndirectBuffer:ab->buf indirectBufferOffset:(NSUInteger)d.g1 threadsPerThreadgroup:tpg];
     } else {
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d.g0, (NSUInteger)d.g1, (NSUInteger)d.g2) threadsPerThreadgroup:tpg];

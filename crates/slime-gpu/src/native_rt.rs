@@ -144,7 +144,15 @@ impl NativeGpuDriver {
     ) -> Result<(u64, Option<u64>), GpuError> {
         let (is_ind, g0, g1, g2) = match mode {
             DispatchMode::Direct([x, y, z]) => (0, u64::from(x), u64::from(y), u64::from(z)),
-            DispatchMode::Indirect { args_buffer, offset } => (1, u64::from(args_buffer.id), offset, 0),
+            DispatchMode::Indirect { args_buffer, offset } => {
+                if offset.checked_add(12).is_none() {
+                    return Err(GpuError::new(
+                        GpuErrorKind::Validation,
+                        "indirect dispatch args offset overflows u64",
+                    ));
+                }
+                (1, u64::from(args_buffer.id), offset, 0)
+            }
         };
         let mut cmd = format!(
             "DISPATCH {is_ind} {} {} {pipeline_id} {g0} {g1} {g2} {} {} {}",

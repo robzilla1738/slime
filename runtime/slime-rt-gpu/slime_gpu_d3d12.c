@@ -17,7 +17,7 @@ int main(void) { return slime_gpu_stub_main("D3D12 runtime requires Windows with
 
 typedef struct { int alive; uint32_t id, usage; uint64_t bytes; ID3D12Resource *gpu, *up, *rb; D3D12_RESOURCE_STATES state; } D3DBuf;
 typedef struct { int alive; uint32_t id, tx, ty, tz; ID3D12PipelineState *pso; } D3DPipe;
-typedef struct { int active; uint64_t fence_id; ID3D12CommandAllocator *alloc; ID3D12GraphicsCommandList *cmd; } D3DFence;
+typedef struct { int active; uint64_t fence_id; ID3D12CommandAllocator *alloc; ID3D12GraphicsCommandList *cmd; ID3D12Resource *tmp; } D3DFence;
 
 static IDXGIFactory4 *g_factory = NULL;
 static IDXGIAdapter1 *g_adapter = NULL;
@@ -40,7 +40,7 @@ static D3DFence *find_fence(uint64_t f) { SLIME_GPU_FIND_ID(g_fences, SLIME_GPU_
 static void d3d_rel(void *p) { if (p) IUnknown_Release((IUnknown *)p); }
 static void reset_resources(void) {
     for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) if (g_fences[i].active) {
-        d3d_rel(g_fences[i].cmd); d3d_rel(g_fences[i].alloc); g_fences[i] = (D3DFence){0};
+        d3d_rel(g_fences[i].cmd); d3d_rel(g_fences[i].alloc); d3d_rel(g_fences[i].tmp); g_fences[i] = (D3DFence){0};
     }
     for (int i = 0; i < SLIME_GPU_MAX_PIPELINES; i++) if (g_pipes[i].alive) { d3d_rel(g_pipes[i].pso); g_pipes[i] = (D3DPipe){0}; }
     for (int i = 0; i < SLIME_GPU_MAX_BUFFERS; i++) if (g_bufs[i].alive) {
@@ -132,20 +132,36 @@ static void probe_d3d12(void) {
     slime_gpu_print_probe_json(&p);
 }
 
-static int submit_cmd(uint32_t qidx, ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *cmd, int async_mode) {
-    if (FAILED(ID3D12GraphicsCommandList_Close(cmd))) { slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "cmd Close failed"); return 0; }
+/* Always takes ownership of alloc, cmd, and optional tmp (releasing each at most once). */
+static int submit_cmd(uint32_t qidx, ID3D12CommandAllocator *alloc, ID3D12GraphicsCommandList *cmd, ID3D12Resource *tmp, int async_mode) {
+    if (FAILED(ID3D12GraphicsCommandList_Close(cmd))) {
+        d3d_rel(tmp); d3d_rel(cmd); d3d_rel(alloc);
+        slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "cmd Close failed"); return 0;
+    }
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)cmd };
     ID3D12CommandQueue_ExecuteCommandLists(g_queues[qidx], 1, lists);
     int fslot; SLIME_GPU_FIND_FREE(g_fences, SLIME_GPU_MAX_FENCES, active, fslot);
     if (fslot < 0) for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) if (ID3D12Fence_GetCompletedValue(g_fence) >= g_fences[i].fence_id) {
-        d3d_rel(g_fences[i].cmd); d3d_rel(g_fences[i].alloc); g_fences[i] = (D3DFence){0}; fslot = i; break;
+        d3d_rel(g_fences[i].cmd); d3d_rel(g_fences[i].alloc); d3d_rel(g_fences[i].tmp); g_fences[i] = (D3DFence){0}; fslot = i; break;
     }
-    if (fslot < 0) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "D3D12 fence table full"); return 0; }
+    if (fslot < 0) {
+        d3d_rel(tmp); d3d_rel(cmd); d3d_rel(alloc);
+        slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "D3D12 fence table full"); return 0;
+    }
     uint64_t fid = g_next_fence++;
-    if (FAILED(ID3D12CommandQueue_Signal(g_queues[qidx], g_fence, fid))) { slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "Signal failed"); return 0; }
-    g_fences[fslot] = (D3DFence){ 1, fid, alloc, cmd };
+    if (FAILED(ID3D12CommandQueue_Signal(g_queues[qidx], g_fence, fid))) {
+        d3d_rel(tmp); d3d_rel(cmd); d3d_rel(alloc);
+        slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "Signal failed"); return 0;
+    }
+    g_fences[fslot] = (D3DFence){ 1, fid, alloc, cmd, tmp };
     if (async_mode) printf("OK {\"fence\":%" PRIu64 "}\n", fid);
-    else { if (!d3d_wait_val(fid)) { slime_gpu_reply_err(SLIME_GPU_ERR_DEVICE_LOST, "fence wait failed"); return 0; } printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":0}\n", fid); }
+    else {
+        if (!d3d_wait_val(fid)) {
+            g_device_lost = 1;
+            slime_gpu_reply_err(SLIME_GPU_ERR_DEVICE_LOST, "fence wait failed"); return 0;
+        }
+        printf("OK {\"fence\":%" PRIu64 ",\"gpu_ns\":0}\n", fid);
+    }
     fflush(stdout); return 1;
 }
 
@@ -177,11 +193,17 @@ static void handle_rw(const char *line, int is_w) {
     D3DBuf *b = find_buf(id);
     if (!b || off > b->bytes || len > b->bytes - off) { free(tmp); slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid buffer/range"); return; }
     if (len > 0) {
-        ID3D12CommandAllocator *al = NULL; ID3D12GraphicsCommandList *cl = NULL;
-        if (!open_cmd(&al, &cl)) { free(tmp); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "open_cmd failed"); return; }
         void *ptr = NULL; D3D12_RANGE rng = { (SIZE_T)off, (SIZE_T)(off + len) };
         if (is_w) {
-            if (SUCCEEDED(ID3D12Resource_Map(b->up, 0, NULL, &ptr))) { memcpy((uint8_t *)ptr + off, tmp, (size_t)len); ID3D12Resource_Unmap(b->up, 0, NULL); }
+            if (FAILED(ID3D12Resource_Map(b->up, 0, NULL, &ptr)) || !ptr) {
+                free(tmp); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "D3D12 upload Map failed"); return;
+            }
+            memcpy((uint8_t *)ptr + off, tmp, (size_t)len);
+            ID3D12Resource_Unmap(b->up, 0, NULL);
+        }
+        ID3D12CommandAllocator *al = NULL; ID3D12GraphicsCommandList *cl = NULL;
+        if (!open_cmd(&al, &cl)) { free(tmp); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "open_cmd failed"); return; }
+        if (is_w) {
             d3d_barrier(cl, b, D3D12_RESOURCE_STATE_COPY_DEST);
             ID3D12GraphicsCommandList_CopyBufferRegion(cl, b->gpu, off, b->up, off, len);
             d3d_barrier(cl, b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -190,14 +212,22 @@ static void handle_rw(const char *line, int is_w) {
             ID3D12GraphicsCommandList_CopyBufferRegion(cl, b->rb, off, b->gpu, off, len);
             d3d_barrier(cl, b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        ID3D12GraphicsCommandList_Close(cl);
+        if (FAILED(ID3D12GraphicsCommandList_Close(cl))) {
+            d3d_rel(cl); d3d_rel(al); free(tmp); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "cmd Close failed"); return;
+        }
         ID3D12CommandList *lists[1] = { (ID3D12CommandList *)cl };
         ID3D12CommandQueue_ExecuteCommandLists(g_queues[0], 1, lists);
-        uint64_t v = g_next_fence++; ID3D12CommandQueue_Signal(g_queues[0], g_fence, v); d3d_wait_val(v);
+        uint64_t v = g_next_fence++;
+        int ok = SUCCEEDED(ID3D12CommandQueue_Signal(g_queues[0], g_fence, v)) && d3d_wait_val(v);
         d3d_rel(cl); d3d_rel(al);
+        if (!ok) { free(tmp); g_device_lost = 1; slime_gpu_reply_err(SLIME_GPU_ERR_DEVICE_LOST, "D3D12 read/write fence failed"); return; }
         if (!is_w) {
+            if (FAILED(ID3D12Resource_Map(b->rb, 0, &rng, &ptr)) || !ptr) {
+                free(tmp); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "D3D12 readback Map failed"); return;
+            }
             printf("OK %" PRIu64 "\n", len);
-            if (SUCCEEDED(ID3D12Resource_Map(b->rb, 0, &rng, &ptr))) { fwrite((const uint8_t *)ptr + off, 1, (size_t)len, stdout); ID3D12Resource_Unmap(b->rb, 0, NULL); }
+            fwrite((const uint8_t *)ptr + off, 1, (size_t)len, stdout);
+            ID3D12Resource_Unmap(b->rb, 0, NULL);
             fflush(stdout); free(tmp); return;
         }
     }
@@ -238,15 +268,32 @@ static void handle_copy(const char *args) {
     if (!src || !dst || src_off > src->bytes || len > src->bytes - src_off || dst_off > dst->bytes || len > dst->bytes - dst_off) {
         slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid COPY buffer/range"); return;
     }
+    if (src_id == dst_id && len > 0 && src_off < dst_off + len && dst_off < src_off + len) {
+        slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "overlapping in-place COPY unsupported"); return;
+    }
     for (uint32_t i = 0; i < nwaits; i++) { uint64_t wf = strtoull(p, &p, 10); if (!d3d_wait_val(wf)) { slime_gpu_reply_err(SLIME_GPU_ERR_DEVICE_LOST, "wait failed"); return; } }
-    ID3D12CommandAllocator *al = NULL; ID3D12GraphicsCommandList *cl = NULL;
+    ID3D12CommandAllocator *al = NULL; ID3D12GraphicsCommandList *cl = NULL; ID3D12Resource *stage = NULL;
     if (!open_cmd(&al, &cl)) { slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "open_cmd failed"); return; }
     if (len > 0) {
-        d3d_barrier(cl, src, D3D12_RESOURCE_STATE_COPY_SOURCE); d3d_barrier(cl, dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        ID3D12GraphicsCommandList_CopyBufferRegion(cl, dst->gpu, dst_off, src->gpu, src_off, len);
-        d3d_barrier(cl, src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); d3d_barrier(cl, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (src_id == dst_id) {
+            stage = create_buf_res(len, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (!stage) { d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "same-buffer COPY staging failed"); return; }
+            d3d_barrier(cl, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12GraphicsCommandList_CopyBufferRegion(cl, stage, 0, src->gpu, src_off, len);
+            D3D12_RESOURCE_BARRIER sb = { .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                .Transition = { .pResource = stage, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                .StateBefore = D3D12_RESOURCE_STATE_COPY_DEST, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE } };
+            ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &sb);
+            d3d_barrier(cl, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+            ID3D12GraphicsCommandList_CopyBufferRegion(cl, dst->gpu, dst_off, stage, 0, len);
+            d3d_barrier(cl, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        } else {
+            d3d_barrier(cl, src, D3D12_RESOURCE_STATE_COPY_SOURCE); d3d_barrier(cl, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+            ID3D12GraphicsCommandList_CopyBufferRegion(cl, dst->gpu, dst_off, src->gpu, src_off, len);
+            d3d_barrier(cl, src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); d3d_barrier(cl, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
     }
-    if (!submit_cmd(qidx, al, cl, async_mode)) { d3d_rel(cl); d3d_rel(al); }
+    (void)submit_cmd(qidx, al, cl, stage, async_mode);
 }
 
 static void handle_dispatch(const char *args) {
@@ -267,11 +314,11 @@ static void handle_dispatch(const char *args) {
     }
     if (d.indirect) {
         D3DBuf *ab = find_buf((uint32_t)d.g0);
-        if (!ab || d.g1 + 12 > ab->bytes) { d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); return; }
+        if (!ab || d.g1 > ab->bytes || ab->bytes - d.g1 < 12) { d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); return; }
         d3d_barrier(cl, ab, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         ID3D12GraphicsCommandList_ExecuteIndirect(cl, g_indirect_sig, 1, ab->gpu, d.g1, NULL, 0);
     } else ID3D12GraphicsCommandList_Dispatch(cl, (UINT)d.g0, (UINT)d.g1, (UINT)d.g2);
-    if (!submit_cmd(d.qidx, al, cl, d.async_mode)) { d3d_rel(cl); d3d_rel(al); }
+    (void)submit_cmd(d.qidx, al, cl, NULL, d.async_mode);
 }
 
 int main(void) {

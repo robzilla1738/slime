@@ -294,7 +294,7 @@ if (values.browser) {
 ${ringSrc}
 // Matches apps/slime_synth/main.slime (@gpu(vertex) wave_vert / @gpu(fragment) wave_frag).
 const WAVE_WGSL = \`
-struct WaveBar { pos: vec2<f32>, size: vec2<f32>, level: f32, pad: f32, tint: vec4<f32> };
+struct WaveBar { pos: vec2<f32>, size: vec2<f32>, level: f32, pad0: f32, pad1: f32, pad2: f32, tint: vec4<f32> };
 struct WaveVarying { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
 @group(0) @binding(0) var<storage, read> bars: array<WaveBar>;
 @vertex
@@ -326,20 +326,20 @@ async function renderWebGpuWave(samples) {
   const format = navigator.gpu.getPreferredCanvasFormat();
   wctx.configure({ device, format, alphaMode: "opaque" });
   const barCount = 32;
-  const barData = new Float32Array(barCount * 10);
+  const barData = new Float32Array(barCount * 12);
   const stride = Math.max(1, Math.floor(samples.length / barCount));
   for (let i = 0; i < barCount; i++) {
     let peak = 0;
     for (let j = i * stride; j < Math.min(samples.length, (i + 1) * stride); j++) {
       peak = Math.max(peak, Math.abs(samples[j]));
     }
-    const base = i * 10;
+    const base = i * 12;
     barData[base + 0] = (i / barCount) + 0.004;
     barData[base + 1] = 0.1;
     barData[base + 2] = (1.0 / barCount) - 0.008;
     barData[base + 3] = 0.8;
     barData[base + 4] = peak;
-    barData[base + 6] = 0.15; barData[base + 7] = 0.72; barData[base + 8] = 1.0; barData[base + 9] = 1.0;
+    barData[base + 8] = 0.15; barData[base + 9] = 0.72; barData[base + 10] = 1.0; barData[base + 11] = 1.0;
   }
   const barBuf = device.createBuffer({ size: barData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(barBuf, 0, barData);

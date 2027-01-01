@@ -126,7 +126,7 @@ static inline int slime_gpu_parse_dispatch(const char *args, uint32_t max_queues
     out->nwaits = (uint32_t)strtoul(p, &p, 10);
     if (out->ntexs > max_texs) {
         slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED,
-                            max_texs == 0 ? "storage textures are not supported on the Vulkan runtime"
+                            max_texs == 0 ? "storage textures are not supported on this GPU runtime"
                                           : "texture binding count exceeds runtime limit");
         return 0;
     }

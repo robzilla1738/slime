@@ -126,6 +126,29 @@ fn t05_native_metal_submit_copy_sync_async_and_negative_controls() {
         .submit_copy(QueueId(0), TransferKind::DeviceCopy, 1, 100, 1, 0, 64, &[], false, false)
         .expect_err("oob must fail");
     assert_eq!(err_oob.kind, GpuErrorKind::ShaderInvalid);
+
+    // Indirect dispatch u64 offset wraparound must fail closed (both Rust client and Metal RPC).
+    let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k(device uint *o [[buffer(0)]]) { o[0] = 1u; }\n";
+    raw.compile_pipeline(20, "k", [1, 1, 1], msl.as_bytes()).expect("compile k");
+    let err_ind = raw
+        .submit_dispatch(
+            QueueId(0),
+            20,
+            slime_gpu::backend::DispatchMode::Indirect {
+                args_buffer: slime_gpu::resources::DeviceBufferHandle {
+                    id: 1,
+                    generation: 1,
+                    epoch: slime_gpu::resources::DeviceEpoch(1),
+                },
+                offset: u64::MAX - 4,
+            },
+            &[(1, 0)],
+            &[],
+            false,
+            false,
+        )
+        .expect_err("indirect u64 wraparound must fail");
+    assert_eq!(err_ind.kind, GpuErrorKind::Validation);
 }
 
 #[test]

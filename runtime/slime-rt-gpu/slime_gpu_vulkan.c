@@ -356,7 +356,9 @@ static void handle_create_tex(const char *line) {
 static void handle_read_tex(const char *line) {
     uint32_t id = 0; sscanf(line, "%*s %u", &id); VkTexSlot *t = find_tex(id);
     if (!t) { slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "unknown texture id"); return; }
-    uint64_t bytes = (uint64_t)t->w * (uint64_t)t->h * (uint64_t)t->bpp;
+    uint64_t px = (uint64_t)t->w * (uint64_t)t->h;
+    if (t->bpp == 0 || px == 0 || px > UINT64_MAX / (uint64_t)t->bpp) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "texture byte size overflow"); return; }
+    uint64_t bytes = px * (uint64_t)t->bpp;
     VkBufSlot stage = {0}; if (!vk_create_host_buf(bytes, &stage, NULL)) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "staging buffer failed"); return; }
     VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -519,7 +521,7 @@ static void handle_dispatch(const char *args) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ps->layout, 0, 1, &dset, 0, NULL);
     if (d.indirect) {
         VkBufSlot *ab = find_buf((uint32_t)d.g0);
-        if (!ab || d.g1 + 12 > ab->bytes) { vkEndCommandBuffer(cmd); slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); goto fail; }
+        if (!ab || d.g1 > ab->bytes || ab->bytes - d.g1 < 12) { vkEndCommandBuffer(cmd); slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); goto fail; }
         vkCmdDispatchIndirect(cmd, ab->buf, d.g1);
     } else vkCmdDispatch(cmd, (uint32_t)d.g0, (uint32_t)d.g1, (uint32_t)d.g2);
     if (qp) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
