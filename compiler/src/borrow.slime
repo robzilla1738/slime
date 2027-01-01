@@ -81,7 +81,7 @@ fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: 
 
 fn resolve_type(prog: ResolvedProgram, ctx: BorrowCtx, name: str) -> Option<(usize, usize)> {
     let current = ctx.cur_mod.as_str()
-    let (module_name, leaf) = split_use_leaf(name, current)
+    let (module_name, leaf) = split_use_leaf(prog, name, current)
     let local = declared_type(prog, module_name.as_str(), leaf.as_str(), current)
     if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
     let mut found: Option<(usize, usize)> = None
@@ -94,7 +94,7 @@ fn resolve_type(prog: ResolvedProgram, ctx: BorrowCtx, name: str) -> Option<(usi
             let paths = expand_use_paths(prog.mods[ctx.mod_index].ast.items[iu].name.as_str())
             let mut pi = 0usize
             while pi < paths.len() {
-                let (src, imported) = split_use_leaf(paths[pi].as_str(), current)
+                let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
                 let explicit = imported.as_str() == name
                 if explicit || (!named && imported == "*") {
                     match declared_type(prog, src.as_str(), name, current) {
@@ -385,7 +385,8 @@ fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
         .Return => true,
         .Break => true,
         .Continue => true,
-        .Loop => true,
+        // An inner loop may exit through break and reach the next statement.
+        .Loop => false,
         .Block => block_diverges(ast, ast.exprs[eu].a.to_usize()),
         .If => {
             ast.exprs[eu].c != NO_NODE && expr_always_diverges(ast, ast.exprs[eu].b) && expr_always_diverges(ast, ast.exprs[eu].c)
@@ -436,7 +437,7 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
             let paths = expand_use_paths(ast.items[iu].name.as_str())
             let mut pi = 0usize
             while pi < paths.len() {
-                let (src_mod, leaf) = split_use_leaf(paths[pi].as_str(), cur_mod)
+                let (src_mod, leaf) = split_use_leaf(prog, paths[pi].as_str(), cur_mod)
                 if leaf.as_str() == cname.as_str() {
                     return fn_param_is_mut(prog, src_mod.as_str(), cname.as_str(), arg_idx)
                 }
@@ -528,7 +529,7 @@ fn expand_use_paths(path: str) -> Vec<String> {
 }
 
 /// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
-fn split_use_leaf(path: str, cur_mod: str) -> (String, String) {
+fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String, String) {
     let b = path.as_bytes()
     let mut last = b.len()
     let mut prev = b.len()
@@ -542,6 +543,21 @@ fn split_use_leaf(path: str, cur_mod: str) -> (String, String) {
     let ms = if prev == b.len() { 0usize } else { prev + 1usize }
     let m = path[ms..last]
     if m == "self" { return (String.from(cur_mod), leaf) }
+    if m == "super" {
+        let mut owner = String.from(cur_mod)
+        let mut start = 0usize
+        while start < last {
+            let mut end = start
+            while end < last && b[end] != 46u8 { end += 1usize }
+            if path[start..end] != "super" { return (String.new(), leaf) }
+            let mut mi = 0usize
+            while mi < prog.mods.len() && prog.mods[mi].name != owner { mi += 1usize }
+            if mi == prog.mods.len() { return (String.new(), leaf) }
+            owner = prog.mods[mi].parent.clone()
+            start = end + 1usize
+        }
+        return (owner, leaf)
+    }
     (String.from(m), leaf)
 }
 

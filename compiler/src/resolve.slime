@@ -30,6 +30,7 @@ pub struct SymEntry {
 
 pub struct LoadedMod {
     pub name: String,
+    pub parent: String,
     pub path: String,
     pub ast: Ast,
     pub diags: Vec<Diag>,
@@ -78,6 +79,7 @@ fn contains_str(list: [String], target: str) -> bool {
 
 fn load_module_rec(
     mod_name: str,
+    parent: str,
     file_path: str,
     edition: Edition,
     mut stack: Vec<String>,
@@ -149,6 +151,7 @@ fn load_module_rec(
                     }
                     load_module_rec(
                         parsed.ast.items[iid].name.as_str(),
+                        mod_name,
                         chosen.as_str(),
                         edition,
                         mut stack,
@@ -165,6 +168,7 @@ fn load_module_rec(
     let _ = stack.pop()
     mods.push(LoadedMod {
         name: String.from(mod_name),
+        parent: String.from(parent),
         path: String.from(file_path),
         ast: parsed.ast,
         diags: p_diags,
@@ -198,7 +202,7 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
     let mut loaded: Vec<String> = Vec.new()
     let mut mods: Vec<LoadedMod> = Vec.new()
     let mut diags: Vec<Diag> = Vec.new()
-    load_module_rec("crate", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
+    load_module_rec("crate", "", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
 
     let mut syms: Vec<SymEntry> = Vec.new()
     let mut imports: Vec<String> = Vec.new()
