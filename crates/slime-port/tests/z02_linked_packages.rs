@@ -3955,3 +3955,37 @@ test "borrow either input and preserve integer boundaries" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_move_fields() {
+    let source = r#"namespace move_fields
+pub struct Summary { pub left:Vec<u8>, pub right:Vec<u8>, pub total:u64 }
+pub fn sum(a:[u8], b:[u8]) -> u64 { a[0].to_u64() + b[0].to_u64() }
+pub fn wrap(x:u8) -> Summary {
+    let left:Vec<u8> = []
+    let right:Vec<u8> = []
+    left.push(x)
+    right.push(45u8)
+    Summary { left, right, total: sum(left,right) }
+}
+test "read inputs before transferring into the result" {
+    let copies = std.perf.buffer_copies()
+    let r = wrap(12u8)
+    assert r.total == 57u64
+    assert r.left[0] == 12u8
+    assert r.right[0] == 45u8
+    assert std.perf.buffer_copies() == copies
+}
+"#;
+    let dir = source_tree(
+        "move_fields",
+        &[
+            ("package.blood", "Package { name: \"move_fields\", caps: [] }\n"),
+            ("move_fields.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
