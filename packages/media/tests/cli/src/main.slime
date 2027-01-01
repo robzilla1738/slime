@@ -13,7 +13,7 @@ use media.gpu.{composite_over_u8, convert_jpeg_ycbcr_packed_to_rgba}
 use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
 use media.mp3.{decode_mp3, decode_mp3_gapless, probe_mp3}
-use media.opus.{decode_opus_ogg, probe_opus_ogg}
+use media.opus.{decode_opus_ogg, decode_opus_chain, probe_opus_ogg}
 use media.hevc.{decode_hevc_video}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
@@ -887,8 +887,35 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "opus-decode" || cmd == "webm-opus") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "webm-opus" { decode_webm_opus(sl, lim) } else { decode_opus_ogg(sl, lim) }
+    if (cmd == "opus-decode" || cmd == "opus-chain" || cmd == "webm-opus") && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_samples = parse_u64(Process.arg(5u32)) }
+        if Process.arg_count() >= 7u32 { caps.max_output_bytes = parse_u64(Process.arg(6u32)).to_usize() }
+        if cmd == "opus-chain" {
+            match decode_opus_chain(sl, caps) {
+                Ok(links) => {
+                    let mut raw: Vec<u8> = Vec.new()
+                    let mut s = String.from("OK")
+                    for i in 0usize..links.len() {
+                        s.push_str(" ")
+                        s.push_u64_dec(links[i].sample_rate.to_u64())
+                        s.push_str("/")
+                        s.push_u64_dec(links[i].channels.to_u64())
+                        s.push_str("/")
+                        s.push_u64_dec(links[i].frames)
+                        for j in 0usize..links[i].samples.len() {
+                            push_u32_le(mut raw, links[i].samples[j].to_bits())
+                        }
+                    }
+                    if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
+                    println(s.as_str())
+                    return 0i32
+                }
+                Err(e) => { print_err(e); return 1i32 }
+            }
+        }
+        let result = if cmd == "webm-opus" { decode_webm_opus(sl, caps) } else { decode_opus_ogg(sl, caps) }
         match result {
             Ok(pcm) => {
                 if !write_pcm_f32_le(Process.arg(3u32), pcm) { return 2i32 }
