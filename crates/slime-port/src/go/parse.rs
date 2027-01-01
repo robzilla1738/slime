@@ -1033,8 +1033,12 @@ impl<'a> Parser<'a> {
                         let ty = self.parse_type()?;
                         args.push(Expr::TypeArg(ty, self.line()));
                     } else {
-                        args.push(self.parse_expr(true)?);
-                        self.eat_sym("...");
+                        let arg = self.parse_expr(true)?;
+                        if self.eat_sym("...") {
+                            args.push(Expr::Unary("...", Box::new(arg), line));
+                        } else {
+                            args.push(arg);
+                        }
                     }
                     if !self.eat_sym(",") {
                         break;

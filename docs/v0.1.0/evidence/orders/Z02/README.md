@@ -333,3 +333,111 @@ and u8x32. Hardware vectorization is unverified. Automatic private test
 placement currently covers one implementation file per namespace and
 internal test files with no exports or imports. More complex array length
 expressions produce parse errors. Go tidwall/match still needs work.
+
+## Go · original tidwall/match package
+
+`b027ce1c` recorded native Go success and translation failures on a
+two-file project with an aliased UTF-8 import, multibyte suffixes and a
+local test closure. The distribution ASCII package remained green. In the
+pinned matcher the previous reader translated ten of thirteen functions
+cleanly and two of ten tests still needed edits. The generated package
+did not parse.
+
+At `35148749`, both unmodified files at `tidwall/match` revision
+`999f273fdfa572bdedcba9fad4590c63b58c5263` translated with zero reader
+diagnostics and zero Slime checker errors. All 117 comments, thirteen
+functions including both benchmark entry points and ten tests survived.
+Native Go passed 10/10. Slime's native backend ran the same ten generated
+test entry points with 10/10 passing, including the one-million-iteration
+random test and both one-second depth assertions. The native invocation
+of the depth test took 636.794 ms. A separate negative control using
+`Clock.now_ns()` around a 500,000-byte allocation with an intentionally
+inverted timer assertion trapped as expected.
+
+**JIT qualification remains open.** JIT passed 9/10. The depth test took
+3,237.26 ms and failed its first one-second check. A separate consumer
+confirmed all three match results before tripping an independent time
+assertion at 3,226.03 ms. The upstream assertions and thresholds are
+unchanged.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Clang 23.1.8, Go 1.27.5,
+Node 26.15.1, Blood 0.0.27. Set MATCH to the pinned source directory and
+BLOOD_BIN to the native executable. SLIME_BIN points to an optimized
+build from the separate clock worktree with clock support `0d2a7ad0`
+(branch tip `497c103d` includes the usage text updates). Executable SHA-256
+`54df040e9862e79effa0b7f39740cb13e9b7662c42796253503b410b03fb693c`.
+Set CARGO_TARGET_DIR to an isolated build directory.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1
+cargo test --locked --offline -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
+cargo build --locked --offline --release -p slime-port
+PORT="$CARGO_TARGET_DIR/release/slime-port"
+OUT="$CARGO_TARGET_DIR/check-match"
+wc -c "$PORT"
+GOWORK=off GOPROXY=off GOFLAGS=-mod=readonly go -C "$MATCH" test -count=1 -v .
+/usr/bin/time -p "$PORT" pkg go "$MATCH" -o "$OUT" --json
+"$SLIME_BIN" check "$OUT" --offline
+wc -c "$OUT"/src/*.slime
+i=0
+for name in testmatch testwildcardmatch testrandominput testallowable testispattern testlotsastars testlimit testsuffix testnocase testmaxdepth; do
+    "$SLIME_BIN" run "$OUT" --fn "__test_${i}_${name}" --backend native --no-record --json || exit 1
+    i=$((i+1))
+done
+"$SLIME_BIN" test "$OUT" --offline --no-record --backend jit --allow-clock
+```
+
+The independent JIT timing consumer uses a new package beside the output.
+
+```sh
+D="$CARGO_TARGET_DIR/depth-check"
+mkdir -p "$D/src"
+cat > "$D/slime.toml" <<EOF
+[package]
+name = "depth"
+version = "0.1.0"
+edition = "0.5"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+match_ = { path = "$OUT" }
+EOF
+cat > "$D/src/lib.slime" <<'EOF'
+use match_.{Match}
+test "large input values and time" uses { Clock } {
+    let a = "a".repeat(500000usize)
+    let start = Clock.now_ns()
+    assert !Match(a.as_bytes(), "*a*b*a*a*a*a*a*a*a*a*b*a".as_bytes())
+    let elapsed = Clock.now_ns() - start
+    assert Match(a.as_bytes(), "*a*a*a".as_bytes())
+    assert Match("".as_bytes(), "**".as_bytes())
+    assert elapsed <= 1000000000u64, "slow first search"
+}
+EOF
+"$SLIME_BIN" test "$D" --allow-clock --backend jit --offline --no-record
+```
+
+Strict Clippy and all 52 reader tests passed, including 21 linked cases in
+3.34 s. The release build took 16.35 s. The reader grew from 1,637,024 to
+1,675,776 bytes (+2.37%). Translation took 0.08 s and produced 34,958
+bytes. Generated source SHA-256
+`42feeb111d90466836a537a488867c95b14adf4bed26968a797958771549e8d5`.
+Native transcript SHA-256
+`bd7d2f148b665bca26731c15ef5944744ddd3cbc5a98fc8f4c7e20c330010d83`.
+JIT transcript SHA-256
+`39e5b0474b931f34ad3d655c99b632ca6aa29ff5870ad733d1d68dc4e3241eb3`.
+
+The reader uses byte views for Go string parameters in UTF-8 packages.
+It preserves malformed bytes during decoding and in byte-backed returns.
+An independent native and translated test covers valid and malformed
+encodings of the replacement scalar, overlapping prefix rebinding and
+a private spread array. Malformed source string literals, arbitrary
+mutable package globals, general variadic functions and arbitrary
+closures remain open. Live time-seeded random input uses Slime's own
+generator. The test runs every original iteration, but random bytes are
+not expected to match across runs and deterministic Go seeds need
+separate support. No general stream-compatibility claim is made. The
+twenty-package targets, JIT timing, cross-platform and size qualification
+remain open.

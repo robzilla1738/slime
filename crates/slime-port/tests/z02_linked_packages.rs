@@ -804,3 +804,93 @@ test "private byte order" {
     }
     check(SourceLang::Blood, &dir, 2, 1, 1);
 }
+
+#[test]
+fn go_rune_boundaries_and_local_assertion_closures() {
+    let dir = source_tree("rune_boundaries", &[
+        ("go.mod", "module local/bounds\n\ngo 1.20\n"),
+        ("bound.go", r#"package bounds
+import u "unicode/utf8"
+
+func Inside(s string) (string, rune, rune) {
+    if len(s) == 0 { return s, u.RuneError, u.RuneError }
+    first, width := u.DecodeRuneInString(s)
+    s = s[width:]
+    last, size := u.DecodeLastRuneInString(s)
+    s = s[:len(s)-size]
+    return s, first, last
+}
+"#),
+        ("bound_test.go", r#"package bounds
+import "testing"
+
+func TestInside(t *testing.T) {
+    check := func(t *testing.T, input, want string, left, right rune) {
+        t.Helper()
+        got, x, y := Inside(input)
+        if got != want || x != left || y != right { t.Fatal("rune boundaries") }
+    }
+    check(t, "🕊a中", "a", '🕊', '中')
+    check(t, "é", "", 'é', 65533)
+    check(t, "", "", 65533, 65533)
+}
+"#),
+    ]);
+    if Command::new("go").arg("version").output().is_ok() {
+        run(&dir, "go", &["test", "-count=1", "."]);
+    }
+    check(SourceLang::Go, &dir, 2, 1, 1);
+}
+
+#[test]
+fn go_invalid_bytes_round_trip_and_prefix_rebinding() {
+    let dir = source_tree(
+        "raw_bytes",
+        &[
+            ("go.mod", "module local/raw\n\ngo 1.20\n"),
+            (
+                "bytes.go",
+                r#"package raw
+import "unicode/utf8"
+
+var cutoff = [...]byte{0xFE, 0xFF}
+func Build(r rune) (s string) {
+    b := make([]byte, 4)
+    n := utf8.EncodeRune(b, r)
+    b = append(b[:n], cutoff[:]...)
+    return string(b)
+}
+func Bounds(a, b string) (string, string, bool) {
+    x, n := utf8.DecodeLastRuneInString(a)
+    y, m := utf8.DecodeLastRuneInString(b)
+    a = a[:len(a)-n]
+    b = b[:len(b)-m]
+    return a, b, x == y
+}
+func Verify(a, b string) bool {
+    var same bool
+    a, b, same = Bounds(a, b)
+    if !same || len(a) != 5 || len(b) != 1 { return false }
+    cp, n := utf8.DecodeRuneInString(a)
+    last, m := utf8.DecodeLastRuneInString(a)
+    return cp == '🌍' && n == 4 && last == utf8.RuneError && m == 1 && a[4] == 0xFE && b[0] == 'a'
+}
+"#,
+            ),
+            (
+                "bytes_test.go",
+                r#"package raw
+import "testing"
+
+func TestVerify(t *testing.T) {
+    if !Verify(Build('🌍'), "a�") { t.Fatal("bytes and decoded scalar widths") }
+}
+"#,
+            ),
+        ],
+    );
+    if Command::new("go").arg("version").output().is_ok() {
+        run(&dir, "go", &["test", "-count=1", "."]);
+    }
+    check(SourceLang::Go, &dir, 2, 3, 1);
+}
