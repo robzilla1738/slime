@@ -158,3 +158,55 @@ wc -c "$CARGO_TARGET_DIR/release/slime-port"
 Test log SHA-256 was `0b72e8c21d8a2dbbcf0989d5387a862cfb476fc8bf30aefb9c71dd3e1a19a605`. The standalone release translator grew from 1,372,976 to 1,451,088 bytes (+5.69%). Record this for qualification against the last qualified binary. No override was used.
 
 Z02 remains provisional. These are local fixtures. Full open-package parity and the 85% threshold are unproven. Local imports do not cover general external dependencies, Go build tags and dot imports, C header preprocessing and arbitrary linkage, or TypeScript runtime module resolution and side-effect imports. Platform verification is still open.
+
+## January 1 namespace and header imports
+
+Starting at `77fb7b52`, control `b1349889` passed six tests but exposed
+three failures. A Blood package lost grouped imports and aliases. C ignored
+missing local headers and lost a shared record type, a macro and two
+prototypes. The original C program compiled and ran with Clang. After the
+declarations were linked, the translated code still computed 20 instead of
+26 for twice the sum of 7 and 6. The narrower four-language arithmetic
+control at `ddc091a5` reproduced the grouping error.
+
+Blood changes at `0d59bf3d` resolve named and wildcard imports in a package,
+including nested groups, public re-exports, aliases and namespaces split
+across files. At `656a06f0` the C package reader follows local quoted includes,
+processes guards per translation unit, emits shared header types once and
+links referenced prototypes. Binary expression trees in C, Go and TypeScript
+now preserve grouping. Go integer constants used as floating arguments and
+comparison operands receive the matching floating type. Blood already
+preserved the parentheses.
+
+The 41 reader tests passed, including the three matched Blood programs.
+Two more probes at `44138bb4` brought the linked-package suite to 12 passes
+in 0.87 s. They cover guarded mutual includes, nested shared types,
+disabled includes, and rejected cycles, external paths and ambiguous
+Blood exports. The C, Go and TypeScript programs ran under their own
+toolchains and passed the same checks after translation. No Blood
+executable was available, so the new Blood cases use independently
+calculated answers checked by executing the unedited Slime output.
+
+Darwin 27.3 arm64, Rust and Cargo 1.100.1, Go 1.27.5, Clang 23.1.8, Node
+26.15.1 and optimized Slime 0.0.10 from `34fcce2f`. Set `SLIME_BIN` to that
+compiler and `CARGO_TARGET_DIR` to an isolated target directory.
+
+```sh
+cargo test --offline --locked -p slime-port --test z02_linked_packages
+cargo test --offline --locked -p slime-port --tests --no-fail-fast
+cargo clippy --locked --offline -p slime-port --all-targets --no-deps -- -D warnings
+cargo build --offline --locked --release -p slime-port
+wc -c "$CARGO_TARGET_DIR/release/slime-port"
+```
+
+Strict Clippy passed. The optimized build took 15.39 s and the standalone
+translator grew from 1,451,088 to 1,544,176 bytes (+6.42%). Size against
+the last qualified binary remains open. The reader and final linked-package
+log SHA-256 values are `d40ab5c3c46a680fd59dbff86cfe91508e2273b5260d7796f5cefe16f7e12e1e`
+and `b96adc438b98454ddb67219a3768bbde85dee7c63cd7f4e879a5dae427c4e5cc`.
+
+The C reader still lacks general macro expansion, arbitrary preprocessor
+expressions, system header translation and build-system include paths.
+Blood imports are limited to package-local declarations, with unresolved
+dependencies reported for review. These tests do not qualify the 20 open
+packages per language, the 85% threshold or full cross-platform parity.
