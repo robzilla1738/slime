@@ -63,3 +63,20 @@ Zero changes to compiler/runtime code or guarded binary sizes/speeds.
 - **External (`plan.json`):** `people: one outside contributor` remains open (protocol ready in `docs/contributing/outside-contributor-protocol.md`).
 - **Raised bar (`draft S03`):** `docs/spec/11-core-slime-and-frontends.md`, `docs/spec/rules.toml` (`47` rules), and `conformance/table.toml` (`1,090` rows, `5` gaps) exist on the base line; a fresh independent second front-end run passing `>= 98%` of all `1,090` conformance rows is **not** performed or claimed in this PR.
 - **Security contact (`C06`):** `SECURITY.md` still awaits a project-owner-assigned private contact address.
+
+## Wave 2B Addendum — Independent Second Front-End (`tools/s03_frontend/`, `draft S03`)
+
+Added a standalone, clean-room Python Core Slime second front-end under `tools/s03_frontend/` (`lexer.py`, `parser.py`, `checker.py`, `__init__.py`, `run_conformance.py`, `conformance_report.json`) built strictly from `docs/spec/11-core-slime-and-frontends.md`, `docs/spec/01-grammar-and-types.md`, `docs/spec/generated/trap-codes-and-abi.md` (36 keywords), and `contracts/v007_ops.toml`. The front-end never imports `crates/` and never reads `conformance/table.toml` (only `run_conformance.py` compares finished verdicts against `table.toml` afterwards).
+
+```sh
+python3 -B tools/s03_frontend/run_conformance.py
+```
+
+Observed results (`tools/s03_frontend/conformance_report.json`, exit `0`):
+
+- **Total rows:** **`1,069 / 1,090` (`98.07%`, exceeding `>= 98%`)** (updated in Round 2 after adding real undeclared-identifier `E0211` scope resolution, return-type `E0301` checking, `Net.*` parsing from `contracts/v007_ops.toml`, `str` escape into `spawn` `E0409`, and `Gpu.*_barrier` outside `@gpu` `E0331`; Round 1 had `1,080/1,090` without name/return checking)
+- **`works` accepted:** `1,023 / 1,039` (`98.46%`)
+- **Runtime traps (`refused:TRAP_*`) accepted statically:** `33 / 33` (`100%`)
+- **Static refusals (`refused:E*`) caught:** **`13 / 18` (`72.2%`)** — all 13 genuine semantic catches with zero `E0211` inflation (`use_after_move`, `borrow_parent`, `linear_unconsumed`, `no_alloc_heap`, `gpu_divergent_barrier`, `gpu_binding_alias`, `unknown_net_op`, `private_effect`, `clock_precision`, `str_in_task`, `literal_width`, `Gpu.workgroup_barrier.cap`, `Gpu.storage_barrier.cap`); only the 5 desktop `Window.*` target/capability refusals (`713`, `717`, `721`, `722`, `723`) remain open.
+- **Independent negative controls:** `10 / 10` (`double_colon`, `unclosed_brace`, `unterminated_str`, `unterminated_comment`, `immutable_assign`, `type_mismatch_int_float`, `type_mismatch_str_int`, `no_alloc_vec`, `missing_console_effect`, `gpu_divergent_barrier`), plus Round 2 semantic sanity checks (`ret_mismatch` `E0301`, `undef_ident` `E0211`, `ret_let_mismatch` `E0301`, `explicit_ret_mismatch` `E0301`, `str_spawn` `E0409`, `gpu_barrier_non_gpu` `E0331`, `unknown_net` `E0310`, `valid_novel` accepted).
+- Still open: full bidirectional type inference/trait solver, the 5 `Window.*` desktop target refusals, and the external outside-contributor trial.

@@ -233,14 +233,21 @@ static NSString *kMetalSrc = @
 "struct Loc { uint id, x, y, capacity, closed, version; };\n"
 "struct Rank { uint distance, id; };\n"
 "struct QueryU { uint x, y, radius_sq, count; };\n"
+"struct Delta { int dx, dy; uint active, pad; };\n"
 "struct Top8Out { uint count; uint pad; uint dists[8]; uint ids[8]; };\n"
 "inline uint reflect_u(int v) {\n"
 "  const int p = 65534;\n"
 "  int m = ((v % p) + p) % p;\n"
 "  return (uint)(m <= 32767 ? m : (p - m));\n"
 "}\n"
-"kernel void stage_tick_noop(device Loc* locs [[buffer(0)]], constant QueryU& q [[buffer(1)]], uint gid [[thread_position_in_grid]]) {\n"
-"  if (gid < q.count) { locs[gid].x = reflect_u((int)locs[gid].x); }\n"
+"kernel void stage_apply_deltas(device Loc* locs [[buffer(0)]], constant QueryU& q [[buffer(1)]], device const Delta* deltas [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+"  if (gid >= q.count) return;\n"
+"  Delta d = deltas[gid];\n"
+"  if (d.active != 0u) {\n"
+"    locs[gid].x = reflect_u((int)locs[gid].x + d.dx);\n"
+"    locs[gid].y = reflect_u((int)locs[gid].y + d.dy);\n"
+"    locs[gid].version += 1u;\n"
+"  }\n"
 "}\n"
 "kernel void stage_score(device const Loc* locs [[buffer(0)]], device Rank* ranks [[buffer(1)]], constant QueryU& q [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "  if (gid >= q.count) return;\n"
@@ -260,30 +267,39 @@ static NSString *kMetalSrc = @
 "  }\n"
 "  dists[pos] = d; ids[pos] = id; if (cnt < 8u) cnt++;\n"
 "}\n"
+"inline Top8Out merge_top8_t(Top8Out a, Top8Out b) {\n"
+"  uint dists[8]; uint ids[8]; uint cnt = a.count;\n"
+"  for (uint i = 0u; i < 8u; i++) { dists[i] = a.dists[i]; ids[i] = a.ids[i]; }\n"
+"  for (uint k = 0u; k < b.count; k++) ins_top8(dists, ids, cnt, b.dists[k], b.ids[k]);\n"
+"  Top8Out r; r.count = cnt; r.pad = 0u;\n"
+"  for (uint i = 0u; i < 8u; i++) { r.dists[i] = i < cnt ? dists[i] : 0xffffffffu; r.ids[i] = i < cnt ? ids[i] : 0u; }\n"
+"  return r;\n"
+"}\n"
 "kernel void stage_top8_groups(device const Rank* ranks [[buffer(0)]], device Top8Out* out [[buffer(1)]], constant uint& n [[buffer(2)]], uint gid [[thread_position_in_grid]], uint tg [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {\n"
-"  threadgroup Rank s_ranks[128];\n"
-"  s_ranks[lid] = (gid < n) ? ranks[gid] : Rank{0xffffffffu, 0u};\n"
-"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"  if (lid == 0u) {\n"
-"    uint dists[8]; uint ids[8]; uint cnt = 0u;\n"
-"    for (uint i = 0u; i < 128u; i++) ins_top8(dists, ids, cnt, s_ranks[i].distance, s_ranks[i].id);\n"
-"    out[tg].count = cnt; out[tg].pad = 0u;\n"
-"    for (uint i = 0u; i < 8u; i++) { out[tg].dists[i] = i < cnt ? dists[i] : 0xffffffffu; out[tg].ids[i] = i < cnt ? ids[i] : 0u; }\n"
+"  threadgroup Top8Out s_top[128];\n"
+"  Top8Out init; init.pad = 0u;\n"
+"  if (gid < n && ranks[gid].distance != 0xffffffffu) {\n"
+"    init.count = 1u; init.dists[0] = ranks[gid].distance; init.ids[0] = ranks[gid].id;\n"
+"  } else {\n"
+"    init.count = 0u; init.dists[0] = 0xffffffffu; init.ids[0] = 0u;\n"
 "  }\n"
+"  for (uint i = 1u; i < 8u; i++) { init.dists[i] = 0xffffffffu; init.ids[i] = 0u; }\n"
+"  s_top[lid] = init;\n"
+"  for (uint stride = 64u; stride > 0u; stride >>= 1u) {\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (lid < stride) { s_top[lid] = merge_top8_t(s_top[lid], s_top[lid + stride]); }\n"
+"  }\n"
+"  if (lid == 0u) { out[tg] = s_top[0]; }\n"
 "}\n"
 "kernel void stage_top8_reduce(device const Top8Out* inp [[buffer(0)]], device Top8Out* out [[buffer(1)]], constant uint& n [[buffer(2)]], uint tg [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]]) {\n"
-"  threadgroup Top8Out s_in[128];\n"
+"  threadgroup Top8Out s_top[128];\n"
 "  uint idx = tg * 128u + lid;\n"
-"  if (idx < n) { s_in[lid] = inp[idx]; } else { s_in[lid].count = 0u; }\n"
-"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"  if (lid == 0u) {\n"
-"    uint dists[8]; uint ids[8]; uint cnt = 0u;\n"
-"    for (uint i = 0u; i < 128u; i++) {\n"
-"      for (uint k = 0u; k < s_in[i].count; k++) ins_top8(dists, ids, cnt, s_in[i].dists[k], s_in[i].ids[k]);\n"
-"    }\n"
-"    out[tg].count = cnt; out[tg].pad = 0u;\n"
-"    for (uint i = 0u; i < 8u; i++) { out[tg].dists[i] = i < cnt ? dists[i] : 0xffffffffu; out[tg].ids[i] = i < cnt ? ids[i] : 0u; }\n"
+"  if (idx < n) { s_top[lid] = inp[idx]; } else { s_top[lid].count = 0u; s_top[lid].pad = 0u; }\n"
+"  for (uint stride = 64u; stride > 0u; stride >>= 1u) {\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (lid < stride) { s_top[lid] = merge_top8_t(s_top[lid], s_top[lid + stride]); }\n"
 "  }\n"
+"  if (lid == 0u) { out[tg] = s_top[0]; }\n"
 "}\n"
 "kernel void stage_render_resident(device const Loc* locs [[buffer(0)]], device const Top8Out* top [[buffer(1)]], device uchar* rgb [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
 "  if (gid >= 256u) return;\n"
@@ -382,7 +398,7 @@ int main(int argc, char **argv) {
         opts.mathMode = MTLMathModeSafe;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kMetalSrc options:opts error:&err];
         if (!lib) { fprintf(stderr, "MSL compile error: %s\n", [[err description] UTF8String]); return 2; }
-        id<MTLComputePipelineState> pTick = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stage_tick_noop"] error:&err];
+        id<MTLComputePipelineState> pTick = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stage_apply_deltas"] error:&err];
         id<MTLComputePipelineState> pScore = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stage_score"] error:&err];
         id<MTLComputePipelineState> pGroups = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stage_top8_groups"] error:&err];
         id<MTLComputePipelineState> pReduce = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stage_top8_reduce"] error:&err];
@@ -418,6 +434,10 @@ int main(int argc, char **argv) {
             uint64_t t3 = now_ns();
 
             id<MTLBuffer> bLocs = [dev newBufferWithBytes:locs length:sizeof(Loc) * n options:MTLResourceStorageModeShared];
+            typedef struct { int32_t dx, dy; uint32_t active, pad; } GpuDelta;
+            GpuDelta *zDeltas = (GpuDelta *)calloc(n, sizeof(GpuDelta));
+            id<MTLBuffer> bDeltas = [dev newBufferWithBytes:zDeltas length:sizeof(GpuDelta) * n options:MTLResourceStorageModeShared];
+            free(zDeltas);
             id<MTLBuffer> bRanks = [dev newBufferWithLength:sizeof(Rank) * n options:MTLResourceStorageModePrivate];
             uint32_t g1 = (n + 127u) / 128u;
             id<MTLBuffer> bRedA = [dev newBufferWithLength:sizeof(GpuTop8Out) * (g1 > 0 ? g1 : 1) options:MTLResourceStorageModeShared];
@@ -435,6 +455,7 @@ int main(int argc, char **argv) {
                 [enc setComputePipelineState:pTick];
                 [enc setBuffer:bLocs offset:0 atIndex:0];
                 [enc setBytes:&q length:sizeof(q) atIndex:1];
+                [enc setBuffer:bDeltas offset:0 atIndex:2];
                 [enc dispatchThreadgroups:MTLSizeMake(g1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 [enc setComputePipelineState:pScore];
@@ -526,6 +547,41 @@ int main(int argc, char **argv) {
             free(locs); free(xs); free(ys); free(caps); free(closed); free(ids);
         }
 
+        // Live GPU-event delta parity check (positive, negative, and wraparound reflection).
+        {
+            const uint32_t dn = 17u;
+            Loc dLocs[17];
+            QueryUniform dq;
+            generate_fixture(17ULL, dn, dLocs, &dq);
+            typedef struct { int32_t dx, dy; uint32_t active, pad; } GpuDelta;
+            GpuDelta ev[17];
+            memset(ev, 0, sizeof(ev));
+            ev[0] = (GpuDelta){ -33000, 33000, 1u, 0u };
+            ev[5] = (GpuDelta){ 1234, -5678, 1u, 0u };
+            ev[16] = (GpuDelta){ 65534, -65534, 1u, 0u };
+            id<MTLBuffer> dbL = [dev newBufferWithBytes:dLocs length:sizeof(dLocs) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> dbE = [dev newBufferWithBytes:ev length:sizeof(ev) options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> dcb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> denc = [dcb computeCommandEncoder];
+            [denc setComputePipelineState:pTick];
+            [denc setBuffer:dbL offset:0 atIndex:0];
+            [denc setBytes:&dq length:sizeof(dq) atIndex:1];
+            [denc setBuffer:dbE offset:0 atIndex:2];
+            [denc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [denc endEncoding];
+            [dcb commit];
+            [dcb waitUntilCompleted];
+            const Loc *gotD = (const Loc *)[dbL contents];
+            for (uint32_t i = 0; i < dn; i++) {
+                uint32_t wx = ev[i].active ? reflect_coord((int64_t)dLocs[i].x + (int64_t)ev[i].dx) : dLocs[i].x;
+                uint32_t wy = ev[i].active ? reflect_coord((int64_t)dLocs[i].y + (int64_t)ev[i].dy) : dLocs[i].y;
+                uint32_t wv = ev[i].active ? dLocs[i].version + 1u : dLocs[i].version;
+                if (gotD[i].x != wx || gotD[i].y != wy || gotD[i].version != wv) {
+                    fprintf(stderr, "GPU delta mismatch at %u\n", i); return 1;
+                }
+            }
+            printf("F03_GPU_DELTA_EXACT=1\n");
+        }
         // Reflection sanity check matching contract period 65534.
         if (reflect_coord(-1) != 1u || reflect_coord(32768) != 32766u || reflect_coord(65534) != 0u) {
             fprintf(stderr, "reflection mismatch\n"); return 1;

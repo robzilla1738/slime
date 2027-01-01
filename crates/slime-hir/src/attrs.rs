@@ -77,6 +77,8 @@ pub struct ValidatedAttrs {
     pub is_fast_math: bool,
     /// `@lanes` scalar-across-lanes SIMD kernel marker.
     pub is_lanes: bool,
+    /// Parsed `@lanes(...)` options when present.
+    pub lanes: Option<slime_syntax::lanes::LanesAttr>,
     /// `@on_cancel` cleanup method invoked when a task cancels holding a `@linear` value.
     pub is_on_cancel: bool,
     /// `@!trusted` module attribute enabling `extern "c"` / `Ptr<T>` / `MutPtr<T>`.
@@ -236,10 +238,26 @@ fn validate_for_site(
                 out.is_fast_math = true;
             }
             "lanes" => {
-                if let Err(diag) = slime_syntax::lanes::parse_lanes_attr(attr) {
-                    diagnostics.push(*diag);
+                if is_param {
+                    diagnostics.push(
+                        Diagnostic::error("`@lanes` may only be applied to a function")
+                            .with_code("E0216")
+                            .with_primary(attr.span, "move `@lanes` to the function item"),
+                    );
+                } else if out.lanes.is_some() {
+                    diagnostics.push(
+                        Diagnostic::error("duplicate `@lanes` attribute on the same item")
+                            .with_code("E0216")
+                            .with_primary(attr.span, "remove duplicate `@lanes`"),
+                    );
                 } else {
-                    out.is_lanes = true;
+                    match slime_syntax::lanes::parse_lanes_attr(attr) {
+                        Ok(parsed) => {
+                            out.is_lanes = true;
+                            out.lanes = Some(parsed);
+                        }
+                        Err(diag) => diagnostics.push(*diag),
+                    }
                 }
             }
             "on_cancel" => {

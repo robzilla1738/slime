@@ -1083,6 +1083,52 @@ fn ot_value_x_advance(data: [u8], pos: usize, fmt: u16, end: usize) -> Result<i3
     Ok(read_i16_be(data, off)?.to_i32())
 }
 
+fn ot_class_def(data: [u8], cls_off: usize, end: usize, gid: u16) -> Result<usize, MediaError> {
+    if end.saturating_sub(cls_off) < 4usize {
+        return Err(media_err(.Truncated, cls_off, 1014u32))
+    }
+    let fmt = read_u16_be(data, cls_off)?
+    if fmt == 1u16 {
+        if end.saturating_sub(cls_off) < 6usize {
+            return Err(media_err(.Truncated, cls_off, 1014u32))
+        }
+        let start = read_u16_be(data, cls_off + 2usize)?
+        let cnt = read_u16_be(data, cls_off + 4usize)?.to_usize()
+        if end.saturating_sub(cls_off + 6usize) < cnt * 2usize {
+            return Err(media_err(.Truncated, cls_off + 6usize, 1015u32))
+        }
+        if gid >= start {
+            let idx = (gid - start).to_usize()
+            if idx < cnt {
+                return Ok(read_u16_be(data, cls_off + 6usize + idx * 2usize)?.to_usize())
+            }
+        }
+        return Ok(0usize)
+    }
+    if fmt == 2u16 {
+        let cnt = read_u16_be(data, cls_off + 2usize)?.to_usize()
+        if end.saturating_sub(cls_off + 4usize) < cnt * 6usize {
+            return Err(media_err(.Truncated, cls_off + 4usize, 1016u32))
+        }
+        let mut i = 0usize
+        while i < cnt {
+            let off = cls_off + 4usize + i * 6usize
+            let sg = read_u16_be(data, off)?
+            let eg = read_u16_be(data, off + 2usize)?
+            let cv = read_u16_be(data, off + 4usize)?
+            if sg > eg {
+                return Err(media_err(.InvalidData, off, 1017u32))
+            }
+            if gid >= sg && gid <= eg {
+                return Ok(cv.to_usize())
+            }
+            i += 1usize
+        }
+        return Ok(0usize)
+    }
+    Err(media_err(.UnsupportedFeature, cls_off, 1018u32))
+}
+
 fn gpos_pair_adjust_table(data: [u8], gpos: SfntTable, first_gid: u16, second_gid: u16, limits: MediaLimits) -> Result<i32, MediaError> {
     let (list_off, end) = ot_lookup_list_offset(data, gpos)?
     let lcount = read_u16_be(data, list_off)?.to_usize()
@@ -1147,6 +1193,35 @@ fn gpos_pair_adjust_table(data: [u8], gpos: SfntTable, first_gid: u16, second_gi
                             }
                         }
                     }
+                } else if sfmt == 2u16 {
+                    if end.saturating_sub(soff) < 16usize {
+                        return Err(media_err(.Truncated, soff, 1019u32))
+                    }
+                    let cov_off = checked_add_usize(soff, read_u16_be(data, soff + 2usize)?.to_usize(), soff)?
+                    let cidx = ot_coverage_index(data, cov_off, end, first_gid)?
+                    if cidx >= 0i32 {
+                        let vf1 = read_u16_be(data, soff + 4usize)?
+                        let vf2 = read_u16_be(data, soff + 6usize)?
+                        let cd1_off = checked_add_usize(soff, read_u16_be(data, soff + 8usize)?.to_usize(), soff)?
+                        let cd2_off = checked_add_usize(soff, read_u16_be(data, soff + 10usize)?.to_usize(), soff)?
+                        let c1_cnt = read_u16_be(data, soff + 12usize)?.to_usize()
+                        let c2_cnt = read_u16_be(data, soff + 14usize)?.to_usize()
+                        let c1 = ot_class_def(data, cd1_off, end, first_gid)?
+                        let c2 = ot_class_def(data, cd2_off, end, second_gid)?
+                        if c1 < c1_cnt && c2 < c2_cnt {
+                            let v1_sz = ot_value_record_size(vf1)
+                            let rec_sz = v1_sz + ot_value_record_size(vf2)
+                            let row_sz = checked_mul_u64(c2_cnt.to_u64(), rec_sz.to_u64(), soff)?
+                            let off1 = checked_mul_u64(c1.to_u64(), row_sz, soff)?
+                            let off2 = checked_mul_u64(c2.to_u64(), rec_sz.to_u64(), soff)?
+                            let rel_off = checked_add_usize(off1.to_usize(), off2.to_usize(), soff)?
+                            let rec_off = checked_add_usize(soff + 16usize, rel_off, soff)?
+                            if end.saturating_sub(rec_off) < rec_sz {
+                                return Err(media_err(.Truncated, rec_off, 1019u32))
+                            }
+                            total_dx = total_dx.wrapping_add(ot_value_x_advance(data, rec_off, vf1, end)?)
+                        }
+                    }
                 }
                 si += 1usize
             }
@@ -1156,7 +1231,7 @@ fn gpos_pair_adjust_table(data: [u8], gpos: SfntTable, first_gid: u16, second_gi
     Ok(total_dx)
 }
 
-/// Evaluates OpenType `GPOS` LookupType 2 Format 1 (`PairPos`) XAdvance adjustment for a glyph pair.
+/// Evaluates OpenType `GPOS` LookupType 2 Formats 1 & 2 (`PairPos`) XAdvance adjustment for a glyph pair.
 pub fn gpos_pair_adjust(data: [u8], first_gid: u16, second_gid: u16, limits: MediaLimits) -> Result<i32, MediaError> {
     let tables = parse_sfnt_tables(data, limits)?
     let Some(gpos) = find_table(tables.as_slice(), tag4(71u8, 80u8, 79u8, 83u8)) else {

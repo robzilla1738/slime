@@ -8,26 +8,32 @@ type_projection_version = 1
 [[package]]
 name = "crc_hash"
 version = "0.1.0"
-source = "sha256:f964a03e6015d818ae857b8d582181b91a1b533e495ff5f9819ae312b196e017"
-sha256 = "f964a03e6015d818ae857b8d582181b91a1b533e495ff5f9819ae312b196e017"
+source = "sha256:2b9f872a4cdfa6c61b9b5c7705a8251a188051f2e3a008427b1503437fb35499"
+sha256 = "2b9f872a4cdfa6c61b9b5c7705a8251a188051f2e3a008427b1503437fb35499"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "csv_table"
 version = "0.1.0"
-source = "sha256:bad012ae2731e2910f460c0afa018f742ab0fa1cb062da3b447fd01fedfa02f7"
-sha256 = "bad012ae2731e2910f460c0afa018f742ab0fa1cb062da3b447fd01fedfa02f7"
+source = "sha256:ed1d3d599f8db76048e5200cfc9f060c46566d233fdcbb746671c63267117050"
+sha256 = "ed1d3d599f8db76048e5200cfc9f060c46566d233fdcbb746671c63267117050"
 dependencies = ["crc_hash"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "dataframe"
 version = "0.1.0"
-source = "sha256:6cf6b6290270e5efe5e3364dff8eb7eeca240c24b176229ff1ddc782eeff88dc"
-sha256 = "6cf6b6290270e5efe5e3364dff8eb7eeca240c24b176229ff1ddc782eeff88dc"
+source = "sha256:7c5c48a64d6ca6c46523e2fcf1225f8229c700f3099c67cb642c98e2b9de74b5"
+sha256 = "7c5c48a64d6ca6c46523e2fcf1225f8229c700f3099c67cb642c98e2b9de74b5"
 dependencies = ["csv_table", "ring_stats"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "dataframe_cli"
@@ -41,15 +47,19 @@ origin = "path"
 [[package]]
 name = "orders_pkg"
 version = "0.1.0"
-source = "sha256:0aefa79074f1ce5c26d9e947c4430b27ba3cc822eb4e22697274d3beec69ada5"
-sha256 = "0aefa79074f1ce5c26d9e947c4430b27ba3cc822eb4e22697274d3beec69ada5"
+source = "sha256:a4e68cb7fbfd623e94cce3bff28ed1596f913a0b91a5a2c55e4847cb7cd8ed53"
+sha256 = "a4e68cb7fbfd623e94cce3bff28ed1596f913a0b91a5a2c55e4847cb7cd8ed53"
 dependencies = ["dataframe"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"
 
 [[package]]
 name = "ring_stats"
 version = "0.1.0"
-source = "sha256:5dd572d733e2a16fa33183d49b40cb8d3a386f6d38e4f1496e8a788ca593a300"
-sha256 = "5dd572d733e2a16fa33183d49b40cb8d3a386f6d38e4f1496e8a788ca593a300"
+source = "sha256:d8c0e105d58fbc89e7dd97edbb06c6b4c029766d0749e50b652ce7d1873f9c96"
+sha256 = "d8c0e105d58fbc89e7dd97edbb06c6b4c029766d0749e50b652ce7d1873f9c96"
 dependencies = []
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

@@ -414,6 +414,60 @@ impl<'a> MirLowerCtx<'a> {
         func.is_real_time = hfn.attrs.is_real_time;
         func.is_may_park = hfn.attrs.is_may_park;
         func.is_worker_blocking = hfn.attrs.is_worker_blocking;
+        if let Some(lanes) = hfn.attrs.lanes {
+            let mut elem_bits = Vec::new();
+            let hir_ty_bits = |ty: &slime_hir::HirType| match &ty.kind {
+                slime_hir::HirTypeKind::Named {
+                    res: slime_hir::Resolution::Builtin(sym),
+                    ..
+                } => match sym {
+                    slime_hir::BuiltinSym::I8 | slime_hir::BuiltinSym::U8 => Some(8),
+                    slime_hir::BuiltinSym::I16 | slime_hir::BuiltinSym::U16 => Some(16),
+                    slime_hir::BuiltinSym::I32
+                    | slime_hir::BuiltinSym::U32
+                    | slime_hir::BuiltinSym::F32 => Some(32),
+                    slime_hir::BuiltinSym::I64
+                    | slime_hir::BuiltinSym::U64
+                    | slime_hir::BuiltinSym::F64 => Some(64),
+                    _ => None,
+                },
+                _ => None,
+            };
+            for p in &hfn.params {
+                if let Some(bits) = p.ty.as_ref().and_then(hir_ty_bits) {
+                    if !elem_bits.contains(&bits) {
+                        elem_bits.push(bits);
+                    }
+                }
+            }
+            if let Some(bits) = hfn.ret.as_ref().and_then(hir_ty_bits) {
+                if !elem_bits.contains(&bits) {
+                    elem_bits.push(bits);
+                }
+            }
+            if elem_bits.is_empty() {
+                for local in func.locals.iter().take(func.param_count) {
+                    if let Some(bits) = slime_mir::lane_scalar_type_bits(&local.ty).filter(|&b| b >= 8) {
+                        if !elem_bits.contains(&bits) {
+                            elem_bits.push(bits);
+                        }
+                    }
+                }
+                if let Some(bits) = slime_mir::lane_scalar_type_bits(&func.ret_ty).filter(|&b| b >= 8) {
+                    if !elem_bits.contains(&bits) {
+                        elem_bits.push(bits);
+                    }
+                }
+            }
+            self.module.lanes_metadata.insert(
+                fid,
+                slime_mir::LanesMetadata {
+                    width_bits: lanes.width_bits,
+                    lanes: lanes.lanes,
+                    elem_bits,
+                },
+            );
+        }
         fixed_clock::reserve_callback_slot(&self.module, &mut func);
         let entry = func.add_block();
         func.entry_block = entry;

@@ -155,3 +155,21 @@ python3 -B bench/v008/packages/ecosystem_audit.py --repo "$PWD" --slime "$SLIME"
     - No `license` / `slime`: `packages/dataframe`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib`, `packages/media`, `packages/scene_3d` (6).
     - No `README.md`: `packages/dataframe`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib` (4).
     - No inline `test` blocks: `packages/dataframe`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib`, `packages/media` (5).
+
+## Wave 2D Addendum (`dataframe`, `media`, `scene_3d`, and `dataframe/examples/*`)
+
+- **Branch:** `v0.1.0/feat/w2d-d09-y06-q06` (base `da1b269d`, macOS `arm64`, `slime 0.0.10`).
+- **Scope:** the 6 Wave 2D packages (`packages/dataframe`, `packages/media`, `packages/scene_3d`, `packages/dataframe/examples/orders_pkg`, `packages/dataframe/examples/orders_service`, `packages/dataframe/examples/pyhost_lib`).
+
+### Changes
+
+- Added `license = "MIT OR Apache-2.0"` and `slime = ">=0.0.10"` to all 6 `slime.toml` manifests.
+- Added truthful `README.md` files for `packages/dataframe` and `packages/dataframe/examples/{orders_pkg,orders_service,pyhost_lib}` (retained existing `packages/media/README.md` and `packages/scene_3d/README.md`).
+- Added runnable `src/lib.slime` self-tests to `packages/media` (`1/1` passed) and `packages/dataframe` (`1/1` passed); `packages/scene_3d` already passes `1/1`.
+- Refreshed lockfiles (`packages/media/tests/cli/slime.lock`, `packages/dataframe/tests/cli/slime.lock`, `packages/dataframe/examples/orders_service/slime.lock`, `packages/dataframe/examples/pyhost_lib/slime.lock`, `packages/scene_3d/slime.lock`); all pass `slime check --locked --offline` (`0 errors`).
+
+### Verification (`ecosystem_audit.py --strict-trusted`)
+
+- `check_passed = 66/66`, `verify_passed = 66/66`, `consumer_passed = 65/65`, `trusted_unverified_self = []`.
+- `with_license = 61`, `with_slime_compat = 61`, `with_readme = 65`, `packages_with_tests = 63`, `tests_passed_packages = 59`, `total_tests_executed = 116`.
+- Remaining `4` test failures (`cluster`, `ml`, `model_import`, `tensor`) and `5` missing-metadata packages (`cluster`, `ml`, `model_import`, `tensor`, `kernel`) are outside Wave 2D ownership (handled separately in Wave 2F).

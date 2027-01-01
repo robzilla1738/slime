@@ -164,6 +164,8 @@ pub struct Module {
     pub shared_structs: std::collections::BTreeMap<StructId, Type>,
     /// Dual-target `@cpu_gpu` functions checked against the target GPU profile by `check_gpu_for_target`.
     pub cpu_gpu_fns: std::collections::BTreeSet<FuncId>,
+    /// Validated `@lanes` SIMD kernel metadata keyed by `FuncId` (empty = zero cost).
+    pub lanes_metadata: std::collections::BTreeMap<FuncId, crate::simd::LanesMetadata>,
     /// Fat-pointer trait-object / stored-closure structs (`{ data: u64, vtable: u64 }`).
     pub fat_ptr_structs: std::collections::BTreeMap<StructId, FatPtrDef>,
     /// Dynamic dispatch vtables referenced by fat-pointer trait objects and stored closures.
@@ -228,6 +230,7 @@ impl Module {
             budget_frame_ms: None,
             shared_structs: Default::default(),
             cpu_gpu_fns: Default::default(),
+            lanes_metadata: Default::default(),
             fat_ptr_structs: Default::default(),
             vtables: Vec::new(),
             extern_fns: Vec::new(),

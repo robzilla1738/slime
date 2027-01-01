@@ -1,0 +1,188 @@
+{
+  "schema": "slime.s03_frontend.report.v1",
+  "total_rows": 1090,
+  "matched_rows": 1069,
+  "match_pct": 98.07,
+  "works_accepted": 1023,
+  "works_total": 1039,
+  "trap_accepted_statically": 33,
+  "trap_total": 33,
+  "static_refused_caught": 13,
+  "static_refused_total": 18,
+  "negative_controls_passed": 10,
+  "negative_controls_total": 10,
+  "mismatch_count": 21,
+  "sample_mismatches": [
+    {
+      "id": "feature.grammar_modules_aliases",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/grammar_modules_aliases.slime"
+    },
+    {
+      "id": "feature.types_elementary_math",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/types_elementary_math.slime"
+    },
+    {
+      "id": "feature.ownership_move_copy",
+      "expected": "works",
+      "got": [
+        "E0407"
+      ],
+      "program": "conformance/cases/feature/ownership_move_copy.slime"
+    },
+    {
+      "id": "feature.ownership_view_spans",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/ownership_view_spans.slime"
+    },
+    {
+      "id": "feature.verify_std_verify",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/verify_std_verify.slime"
+    },
+    {
+      "id": "feature.sim_std_sim",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/sim_std_sim.slime"
+    },
+    {
+      "id": "feature.portable_tools_subset",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/portable_tools_subset.slime"
+    },
+    {
+      "id": "feature.stream_freestanding",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/stream_freestanding.slime"
+    },
+    {
+      "id": "feature.io_stream_caps",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/io_stream_caps.slime"
+    },
+    {
+      "id": "feature.utf8_segmentation",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/utf8_segmentation.slime"
+    },
+    {
+      "id": "feature.codec_limits_and_borrowing",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211",
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/codec_limits_and_borrowing.slime"
+    },
+    {
+      "id": "feature.streaming_codecs_example",
+      "expected": "works",
+      "got": [
+        "E0211",
+        "E0211",
+        "E0211",
+        "E0211"
+      ],
+      "program": "conformance/cases/feature/streaming_codecs_example.slime"
+    },
+    {
+      "id": "library.op.713",
+      "expected": "refused:E0310",
+      "got": "accepted",
+      "program": "conformance/cases/op/713_desktop_window_clear.slime"
+    },
+    {
+      "id": "library.op.717",
+      "expected": "refused:E0310",
+      "got": "accepted",
+      "program": "conformance/cases/op/717_desktop_window_draw_image.slime"
+    },
+    {
+      "id": "library.op.721",
+      "expected": "refused:E0310",
+      "got": "accepted",
+      "program": "conformance/cases/op/721_desktop_window_measure_text.slime"
+    },
+    {
+      "id": "library.op.722",
+      "expected": "refused:E0310",
+      "got": "accepted",
+      "program": "conformance/cases/op/722_desktop_window_a11y_commit.slime"
+    },
+    {
+      "id": "library.op.723",
+      "expected": "refused:E0310",
+      "got": "accepted",
+      "program": "conformance/cases/op/723_desktop_window_menu_set.slime"
+    },
+    {
+      "id": "library.builtin.String.slice.method",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/library/builtin__String.slice.method.slime"
+    },
+    {
+      "id": "library.builtin.str.slice.method",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/library/builtin__str.slice.method.slime"
+    },
+    {
+      "id": "library.builtin.StrSpan.new.static",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/library/builtin__StrSpan.new.static.slime"
+    },
+    {
+      "id": "library.builtin.ByteSpan.new.static",
+      "expected": "works",
+      "got": [
+        "E0211"
+      ],
+      "program": "conformance/cases/library/builtin__ByteSpan.new.static.slime"
+    }
+  ]
+}
