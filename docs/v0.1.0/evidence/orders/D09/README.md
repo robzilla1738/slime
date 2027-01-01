@@ -1069,3 +1069,25 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 32 index widths and count combinations passed. Seven invalid or hidden-only inputs preserved prior output. Two real two-pass streams with 60 displayed and seven hidden pictures matched both libvpx and FFmpeg in IVF and WebM. Locked resolution, serial, video and WebM controls passed, as did 19 VM tests including the three aggregate superframe limits. Native driver grew from 3,386,920 to 3,403,752 bytes (+16,832). Build 19.65 s, cached build 3.43 s. Superframe, two-pass, serial, video, WebM and VM checks took 0.63, 2.74, 2.79, 3.66, 0.55 and 3.42 seconds respectively. Segmentation, hidden non-key intra-only pictures, scaled display sizes and high profiles remain open. No change to fuzz or performance qualification.
+
+### D09 — VP9 segment maps and selective intra refresh
+
+Test `0dba53ac` passed with adaptive quantization disabled but stopped on the variance-mode keyframe (1826). Change `d07f81c9` reads segment features, retained and temporal maps, applies per-segment quantization and filter levels and honors forced references and skip modes. Maps use one byte per 8×8 cell, with separate old and new maps while updating. Proof `b29d3690` then matched the expected slot sequence with two reference decoders but stopped on hidden intra-only syntax (1852). Commit `6e5d3a4b` resets past dependencies independently of the selected slot refresh mask. Reading an uninitialized slot is an error.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_vp9_intra_refresh.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_segments.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_superframes.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_altref.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_contexts.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 50 pictures across four adaptive quantization modes and the disabled control matched libvpx and FFmpeg, including six temporal cyclic refresh maps. Intra-only streams with and without an initial keyframe matched both decoders. Invalid slot and sync inputs preserved prior output. Locked resolution, superframes, alternative references, serial adaptation and 19 VM tests passed. Build 20.58 s, native driver 3,404,120 bytes (+368). Intra refresh, segmentation, superframes, alternative references, serial adaptation and VM checks took 0.32, 2.92, 0.81, 2.49, 2.80 and 3.35 seconds. The encoder samples exercise quantizer features. Independent vectors for forced references and skip features remain desirable. Scaled output, resolution changes, higher profiles and full conformance remain open.
