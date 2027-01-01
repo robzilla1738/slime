@@ -4293,3 +4293,30 @@ test "a retained byte vector owns its UTF-8 content and a view uses a byte range
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_bit_edges() {
+    let source = r#"namespace bit_edges
+pub fn mask(n:u64, k:u64) -> bool { n.mask_below().bit(k) }
+test "saturate at word width and read the sign position" {
+    assert !mask(0u64,0u64)
+    assert mask(63u64,62u64)
+    assert !mask(63u64,63u64)
+    assert mask(64u64,63u64)
+    assert mask(std.u64.MAX,63u64)
+    assert std.u64.mask_below(7u64)==127u64
+    assert std.u64.bit(2u64,1u64)
+}
+"#;
+    let dir = source_tree(
+        "bit_edges",
+        &[
+            ("package.blood", "Package { name: \"bit_edges\", caps: [] }\n"),
+            ("bit_edges.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
