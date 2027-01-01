@@ -898,6 +898,12 @@ impl BloodCtx<'_> {
                 );
                 return Some(format!("_blood_zeroed({})", self.render_as_usize(&n.2)));
             }
+            ("std.test", "assert_eq_str", [label, got, want]) => {
+                self.declare("assert_eq_str","fn _blood_assert_eq_str(label: str, actual: str, expected: str) {
+    assert actual == expected, label
+}");
+                return Some(format!("_blood_assert_eq_str({}, {}, {})", self.render_expr(&label.2,Some("str")), self.render_expr(&got.2,Some("str")),self.render_expr(&want.2,Some("str"))));
+            }
             ("std.test", "fail_msg", [msg]) => {
                 return Some(format!(
                     "{{ assert false, {} }}",

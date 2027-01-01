@@ -2659,7 +2659,7 @@ impl BloodCtx<'_> {
                 if self.infer_expr_type(expr).as_deref() == Some("_BloodOptionalText") {
                     return format!("{bs}.{}.view()",safe_ident(field));
                 }
-                if field == "len" && self.infer_expr_type(base).is_some_and(|t| t.starts_with("Vec<") || t.starts_with('[') || matches!(t.as_str(),"str"|"String")) {
+                if field == "len" && self.infer_expr_type(base).is_some_and(|t| t.starts_with("Vec<") || t.starts_with('[') || matches!(t.as_str(),"str"|"String"|"_BloodText")) {
                     return format!("{bs}.len().to_u64()");
                 }
                 if field.bytes().all(|b| b.is_ascii_digit()) { return format!("{bs}.{field}"); }
@@ -2790,8 +2790,9 @@ impl BloodCtx<'_> {
                         }
                 }
                 let multi = self.call_errors(target);
-                let decoded = matches!(target,Expr::Call{callee,..} if intrinsics::path(callee).as_deref().is_some_and(|name|matches!(name,"std.text.from_utf8_slice"|"std.bytes.to_str")));
-                let numeric = self.infer_expr_type(target).is_some_and(|t| t.ends_with(", _BloodNumError>"));
+                let result = self.infer_expr_type(target);
+                let decoded = result.as_deref() == Some(&self.decoded_result());
+                let numeric = result.is_some_and(|t| t.ends_with(", _BloodNumError>"));
                 let s = scoped.or_else(||self.conditional_result(target)).unwrap_or_else(||self.fallible_expr(target));
                 let mut rendered = vec![success];
                 for arm in arms {

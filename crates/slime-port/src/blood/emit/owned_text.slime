@@ -25,6 +25,9 @@ impl _BloodText {
         } else { self.push_u64(n.to_u64()) }
     }
     fn len(self) -> usize { self.count }
+    fn contains(self, value: str) -> bool { self.as_str().contains(value) }
+    fn starts_with(self, value: str) -> bool { self.as_str().starts_with(value) }
+    fn ends_with(self, value: str) -> bool { self.as_str().ends_with(value) }
     fn reserve(mut self, extra: usize) {
         let need = self.count + extra
         if need > 23usize && need > self.spill.capacity() {
