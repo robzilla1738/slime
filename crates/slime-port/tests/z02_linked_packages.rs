@@ -5525,3 +5525,40 @@ test "hex decode honors prefix writes and length checks" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_owned_keys() {
+    let source = r#"namespace owned_keys
+struct Registry { ids:Map<str,u8> }
+fn add(mut reg:Registry, key:str) {
+    reg.ids.insert(key.clone(), 7u8)
+}
+fn pop(mut reg:Registry,key:str)->bool {
+    reg.ids.remove(key) is .Some(_)
+}
+test "pending keys outlive their input and invalid UTF-8 is absent" {
+    let state=Registry { ids:Map.new<str,u8>() }
+    {
+        let key=std.text.repeat("μ",18u64)
+        add(mut state,key)
+    }
+    let lookup=std.text.repeat("μ",18u64)
+    assert state.ids.contains_str(lookup)
+    assert state.ids.contains_bytes(lookup)
+    assert !state.ids.contains_bytes([255u8])
+    assert pop(mut state,lookup)
+    assert state.ids.is_empty()
+}
+"#;
+    let dir = source_tree(
+        "owned_keys",
+        &[
+            ("package.blood", "Package { name: \"owned_keys\", caps: [] }\n"),
+            ("owned_keys.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
