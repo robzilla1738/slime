@@ -19361,6 +19361,27 @@ program = "conformance/cases/library/builtin__Net.tcp_listen_addr.cap.slime"
 status = "refused:TRAP_14"
 
 [[rows]]
+id = "library.builtin.Net.resolve_host.cap"
+kind = "library"
+name = "Net.resolve_host(host: str) -> Result<SockAddr, IoError>"
+contract_key = "builtin.Net.resolve_host.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Net.resolve_host.cap"
+spec = ["04#1"]
+description = "Resolves a granted hostname or loopback literal once to an IPv4 SockAddr with port 0."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Net.resolve_host.cap.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Net.resolve_host.cap.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Net.resolve_host.cap.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Net.resolve_host.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
 id = "library.builtin.Net.tcp_connect_host.cap"
 kind = "library"
 name = "Net.tcp_connect_host(host: str, port: u32, deadline_ns: u64) -> Result<TcpStream, IoError>"
@@ -20852,6 +20873,27 @@ program = "conformance/cases/library/builtin__DesktopWindow.clipboard_set.handle
 status = "refused:TRAP_14"
 
 [[rows]]
+id = "library.builtin.PickedFile.display_name.handle"
+kind = "library"
+name = "PickedFile.display_name(self) -> Result<String, IoError>"
+contract_key = "builtin.PickedFile.display_name.handle"
+contract_ref = "contracts/v007_ops.toml#builtins.PickedFile.display_name.handle"
+spec = ["04#1"]
+description = "Returns the basename display name of a granted PickedFile handle."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__PickedFile.display_name.handle.slime"
+status = "works"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__PickedFile.display_name.handle.slime"
+status = "works"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__PickedFile.display_name.handle.slime"
+status = "works"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__PickedFile.display_name.handle.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
 id = "library.builtin.DesktopWindow.open_file_dialog.handle"
 kind = "library"
 name = "DesktopWindow.open_file_dialog(mut self, default_name: str, filter: str) -> Result<PickedFile, IoError>"
@@ -21312,6 +21354,48 @@ status = "refused:E0331"
 [rows.cells.wasm]
 program = "conformance/cases/library/builtin__Gpu.workgroup_barrier.cap.slime"
 status = "refused:E0331"
+
+[[rows]]
+id = "library.builtin.Gpu.readback.cap"
+kind = "library"
+name = "Gpu.readback(buf)"
+contract_key = "builtin.Gpu.readback.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Gpu.readback.cap"
+spec = ["03#1", "03#2"]
+description = "Reads a GPU buffer back to host memory."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Gpu.readback.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Gpu.readback.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Gpu.readback.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Gpu.readback.cap.slime"
+status = "refused:TRAP_14"
+
+[[rows]]
+id = "library.builtin.Gpu.map_read.cap"
+kind = "library"
+name = "Gpu.map_read(buf)"
+contract_key = "builtin.Gpu.map_read.cap"
+contract_ref = "contracts/v007_ops.toml#builtins.Gpu.map_read.cap"
+spec = ["03#1", "03#2"]
+description = "Maps a GPU buffer for host readback."
+[rows.cells.vm]
+program = "conformance/cases/library/builtin__Gpu.map_read.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.jit]
+program = "conformance/cases/library/builtin__Gpu.map_read.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.native]
+program = "conformance/cases/library/builtin__Gpu.map_read.cap.slime"
+status = "refused:TRAP_14"
+[rows.cells.wasm]
+program = "conformance/cases/library/builtin__Gpu.map_read.cap.slime"
+status = "refused:TRAP_14"
 
 [[rows]]
 id = "library.builtin.Gpu.storage_barrier.cap"

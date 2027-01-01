@@ -1,0 +1,17 @@
+pub fn main() uses { Desktop } {
+    let mut window = match Desktop.open("Name", 160u32, 120u32) {
+        Ok(w) => w,
+        Err(_) => { assert false; return },
+    }
+    let file = match window.open_file_dialog("docs/report.txt", "*.txt") {
+        Ok(file) => file,
+        Err(_) => { let _ = window.close(); assert false; return },
+    }
+    let ok = match file.display_name() {
+        Ok(name) => name == "report.txt",
+        Err(_) => false,
+    }
+    let _ = file.close()
+    let _ = window.close()
+    assert ok
+}
