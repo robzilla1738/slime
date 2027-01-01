@@ -1,0 +1,51 @@
+//! Group ascending i32 keys and parallel i32 observations into alternating i64 key and sum slots. Returns slots written. Checks lengths, order, intermediate overflow and space before writing. Uses two linear passes.
+
+@copy
+pub enum GroupSumError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn aggregate(keys: [i32], values: [i32], mut out: [i64]) -> Result<usize, GroupSumError> {
+    if keys.len() != values.len() { return Err(.InvalidShape) }
+    let mut used = 0usize
+    for pass in 0usize..2usize {
+        let mut i = 0usize
+        used = 0usize
+        while i < keys.len() {
+            let key = keys[i]
+            if i > 0usize && key < keys[i - 1usize] { return Err(.InvalidInput) }
+            if out.len() - used < 2usize { return Err(.Capacity) }
+            let mut sum = 0i64
+            while i < keys.len() && keys[i] == key {
+                let Some(next) = sum.checked_add(values[i].to_i64()) else { return Err(.Overflow) }
+                sum = next
+                i += 1usize
+            }
+            if pass == 1usize {
+                out[used] = key.to_i64()
+                out[used + 1usize] = sum
+            }
+            used += 2usize
+        }
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut out = [0i64; 4]
+    assert aggregate([-1i32, -1i32, 7i32], [3i32, 1i32, -8i32], mut out)? == 4usize
+    assert out[0usize] == -1i64 && out[1usize] == 4i64 && out[3usize] == -8i64
+}
+
+test "boundaries" {
+    let mut out = [7i64; 2]
+    assert aggregate([0i32, 1i32], [1i32, 2i32], mut out).is_err()
+    assert aggregate([2i32], [2i32, 1i32], mut out).is_err()
+    assert out[0usize] == 7i64
+    assert aggregate([1i32, 1i32], [2147483647i32, 1i32], mut out)? == 2usize
+    assert out[1usize] == 2147483648i64
+}

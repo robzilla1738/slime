@@ -1,0 +1,65 @@
+//! Apportion a u32 total by nonnegative u32 weights using largest remainders. Earlier indices win ties. Requires a positive weight sum fitting u64. Returns the number of allocations, whose sum is exactly the total. Validates inputs and capacity first. Uses at most 64 linear passes to select the remainder threshold.
+
+@copy
+pub enum FairShareError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn allocate(total: u32, weights: [u32], mut out: [u32]) -> Result<usize, FairShareError> {
+    if out.len() < weights.len() { return Err(.Capacity) }
+    let mut sum = 0u64
+    for i in 0usize..weights.len() {
+        let Some(next) = sum.checked_add(weights[i].to_u64()) else { return Err(.Overflow) }
+        sum = next
+    }
+    if sum == 0u64 { return Err(.InvalidInput) }
+    let mut left = total.to_u64()
+    for i in 0usize..weights.len() {
+        let share = weights[i].to_u64() * total.to_u64() / sum
+        out[i] = share.to_u32()
+        left -= share
+    }
+    if left == 0u64 { return Ok(weights.len()) }
+    // At least left remainders reach lo, fewer than left reach hi.
+    let mut lo = 0u64
+    let mut hi = sum
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        let mut count = 0u64
+        for i in 0usize..weights.len() {
+            if weights[i].to_u64() * total.to_u64() % sum >= mid { count += 1u64 }
+        }
+        if count >= left { lo = mid } else { hi = mid }
+    }
+    for i in 0usize..weights.len() {
+        if weights[i].to_u64() * total.to_u64() % sum > lo {
+            out[i] += 1u32
+            left -= 1u64
+        }
+    }
+    for i in 0usize..weights.len() {
+        if left == 0u64 { break }
+        if weights[i].to_u64() * total.to_u64() % sum == lo {
+            out[i] += 1u32
+            left -= 1u64
+        }
+    }
+    Ok(weights.len())
+}
+
+test "example" {
+    let mut shares = [0u32; 3]
+    assert allocate(7u32, [1u32, 1u32, 2u32], mut shares)? == 3usize
+    assert shares[0usize] == 2u32 && shares[1usize] == 2u32 && shares[2usize] == 3u32
+}
+
+test "boundaries" {
+    let mut out = [17u32; 2]
+    assert allocate(1u32, [0u32], mut out).is_err()
+    assert out[0usize] == 17u32
+    assert allocate(4294967295u32, [4294967295u32, 4294967295u32], mut out)? == 2usize
+    assert out[0usize] == 2147483648u32 && out[1usize] == 2147483647u32
+}

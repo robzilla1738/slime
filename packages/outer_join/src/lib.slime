@@ -1,0 +1,66 @@
+//! Stable full outer merge join on ascending i32 keys. Returns the number of slots written as alternating one-based left and right row numbers, with zero for a missing row. Duplicate groups expand in left-major order. Validates sort order and capacity before writing. Time is linear in input plus output size.
+
+@copy
+pub enum OuterJoinError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn sorted(values: [i32]) -> bool {
+    for i in 1usize..values.len() {
+        if values[i] < values[i - 1usize] { return false }
+    }
+    true
+}
+
+@no_alloc
+pub fn pairs(left: [i32], right: [i32], mut out: [usize]) -> Result<usize, OuterJoinError> {
+    if !sorted(left) || !sorted(right) { return Err(.InvalidInput) }
+    let mut used = 0usize
+    for pass in 0usize..2usize {
+        used = 0usize
+        let mut i = 0usize
+        let mut j = 0usize
+        while i < left.len() || j < right.len() {
+            let key = if j == right.len() || (i < left.len() && left[i] < right[j]) { left[i] } else { right[j] }
+            let first = i
+            let second = j
+            while i < left.len() && left[i] == key { i += 1usize }
+            while j < right.len() && right[j] == key { j += 1usize }
+            let rows = if first == i { 1usize } else { i - first }
+            let cols = if second == j { 1usize } else { j - second }
+            if (out.len() - used) / 2usize / rows < cols { return Err(.Capacity) }
+            if pass == 0usize {
+                used += 2usize * rows * cols
+            } else {
+                for a in 0usize..rows {
+                    for b in 0usize..cols {
+                        out[used] = if first == i { 0usize } else { first + a + 1usize }
+                        out[used + 1usize] = if second == j { 0usize } else { second + b + 1usize }
+                        used += 2usize
+                    }
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut out = [0usize; 6]
+    assert pairs([2i32, 4i32], [1i32, 2i32], mut out)? == 6usize
+    assert out[0usize] == 0usize && out[1usize] == 1usize
+    assert out[2usize] == 1usize && out[3usize] == 2usize
+    assert out[4usize] == 2usize && out[5usize] == 0usize
+}
+
+test "boundaries" {
+    let mut out = [77usize; 7]
+    assert pairs([1i32, 1i32], [1i32, 1i32], mut out).is_err()
+    assert pairs([2i32, 1i32], [2i32], mut out).is_err()
+    assert out[0usize] == 77usize
+    let empty: [i32; 0] = []
+    assert pairs(empty, [3i32], mut out)? == 2usize
+    assert out[0usize] == 0usize && out[1usize] == 1usize
+}

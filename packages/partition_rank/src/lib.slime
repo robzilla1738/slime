@@ -1,0 +1,45 @@
+//! SQL-style RANK for ascending i32 partitions and ascending i32 scores within each partition. Equal scores share a one-based rank, the next rank counts every earlier row. Checks ordering and lengths before writing. Returns row count in linear time.
+
+@copy
+pub enum PartitionRankError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn rank(keys: [i32], scores: [i32], mut out: [usize]) -> Result<usize, PartitionRankError> {
+    if keys.len() != scores.len() { return Err(.InvalidShape) }
+    if out.len() < keys.len() { return Err(.Capacity) }
+    for i in 1usize..keys.len() {
+        let prev = i - 1usize
+        if keys[i] < keys[prev] || (keys[i] == keys[prev] && scores[i] < scores[prev]) {
+            return Err(.InvalidInput)
+        }
+    }
+    let mut start = 0usize
+    let mut current = 1usize
+    for i in 0usize..keys.len() {
+        if i == 0usize || keys[i] != keys[i - 1usize] {
+            start = i
+            current = 1usize
+        } else if scores[i] != scores[i - 1usize] {
+            current = i - start + 1usize
+        }
+        out[i] = current
+    }
+    Ok(keys.len())
+}
+
+test "example" {
+    let mut ranks = [0usize; 4]
+    assert rank([1i32, 1i32, 1i32, 2i32], [5i32, 5i32, 8i32, 1i32], mut ranks)? == 4usize
+    assert ranks[1usize] == 1usize && ranks[2usize] == 3usize && ranks[3usize] == 1usize
+}
+
+test "boundaries" {
+    let mut out = [7usize; 2]
+    assert rank([1i32, 1i32], [2i32, 1i32], mut out).is_err()
+    assert rank([2i32, 0i32], [1i32, 2i32], mut out).is_err()
+    assert out[0usize] == 7usize
+}
