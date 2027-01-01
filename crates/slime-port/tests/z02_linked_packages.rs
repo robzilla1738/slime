@@ -2964,3 +2964,45 @@ test "run starts and high mask" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_canonical_words() {
+    let source = r#"namespace canonical_words
+pub fn make(raw:u64) -> std.BitSet {
+    let bits=std.BitSet.new()
+    assert bits.set(raw)
+    assert bits.set(raw)
+    bits
+}
+test "trimming, upper limits and unequal word counts" {
+    let a=make(129u64)
+    let b=make(3u64)
+    assert !a.set(std.BitSet.MAX_BITS)
+    assert a.word_len()==3u64
+    assert a.len()==1u64
+    assert a.words()[2]==2u64
+    let both=std.BitSet.union(a,b)
+    assert both.get(129u64) && both.get(3u64)
+    assert std.BitSet.is_subset(a,both)
+    assert std.BitSet.is_disjoint(a,b)
+    assert std.BitSet.difference(both,a) == b
+    assert std.BitSet.intersection(a,b).is_empty()
+    assert std.BitSet.symmetric_difference(both,b) == a
+    let vals=Vec.filled(6u64,0u64)
+    vals[2]=2u64
+    let assert .Some(trimmed)=std.BitSet.from_words(move vals)
+    assert trimmed == a
+}
+"#;
+    let dir = source_tree(
+        "canonical_words",
+        &[
+            ("package.blood", "Package { name: \"canonical_words\", caps: [] }\n"),
+            ("canonical_words.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
