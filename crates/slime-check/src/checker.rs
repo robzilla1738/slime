@@ -389,6 +389,8 @@ struct Checker<'a> {
     tasks_allowed_spawns: HashSet<HirId>,
     task_captures: Vec<t12::TaskCapture>,
     task_body: Option<HirId>,
+    /// First step-local binding and closure depth of the innermost forks expression.
+    fork_scope: Option<(usize, usize)>,
     cur_fn_has_on_cancel: bool,
     is_trusted: bool,
     embed_root: Option<std::path::PathBuf>,
@@ -498,6 +500,7 @@ impl<'a> Checker<'a> {
             tasks_allowed_spawns: HashSet::new(),
             task_captures: Vec::new(),
             task_body: None,
+            fork_scope: None,
             cur_fn_has_on_cancel: false,
             is_trusted: hir.attrs.is_trusted,
             embed_root: None,

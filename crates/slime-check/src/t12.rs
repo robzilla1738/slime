@@ -977,7 +977,10 @@ impl Checker<'_> {
         deferred
     }
 
-    pub(super) fn check_task_write(&mut self, place: &PlacePath, span: Span) {
+    pub(super) fn check_captured_write(&mut self, place: &PlacePath, span: Span) {
+        if self.fork_scope.is_some() {
+            self.check_fork_write(place, span);
+        }
         if self.task_captures.is_empty() {
             return;
         }

@@ -10,6 +10,10 @@ impl World {{
 fn tick(mut v: u64) {{ v += 1u64 }}
 fn simulate(mut outside: World) {{
     let mut count = 0u64
+    let atom = AtomicU64.new(0u64)
+    let mut buffer = [0u64; 4usize]
+    let mut total = 0u64
+    let mut update: FnMut(u64) -> u64 = |delta| {{ total += delta; total }}
     let runs = forks(World {{ score: 3u64 }}, 4u64) |mut world, i| {{
         {body}
     }}
@@ -50,6 +54,9 @@ fn writes_to_enclosing_storage_are_rejected() {
         "count += 1u64; world.score = count",
         "outside.score += i",
         "outside.bump()",
+        "buffer[0usize] = i",
+        "world.score = atom.load()",
+        "world.score = update(i)",
         "tick(mut count)",
         "let copies = forks(world, 2u64) |mut copy, j| { world.score += j }",
     ] {
@@ -60,4 +67,13 @@ fn writes_to_enclosing_storage_are_rejected() {
             "{src}: {got:?}"
         );
     }
+}
+
+#[test]
+fn steps_cannot_escape_the_enclosing_function() {
+    let got = errors("if i == 3u64 { return }; world.score = i");
+    assert!(
+        got.iter().any(|m| m.contains("escape a `forks`")),
+        "{got:?}"
+    );
 }
