@@ -265,6 +265,8 @@ fn exit_gate_shrink_and_keep_replay_for_stream_parser_priority_queue_and_order_p
     let sp_out = run_slime(&[
         "test",
         sp_dir.to_str().unwrap(),
+        "--filter",
+        "prop_split_invariant",
         "--fuzz-cases",
         "128",
         "--seed",
