@@ -1957,3 +1957,25 @@ test "borrow before mutation" {
     }
     check(SourceLang::Blood, &dir, 1, 3, 1);
 }
+
+#[test]
+fn blood_row_temporary_preserves_prior_argument_evaluation() {
+    let source = r#"namespace ordered
+pub fn step(mut n: u64) -> u64 { n += 1; n }
+pub fn append_label(mut n: u64) -> str { n += 1; if n == 2 { "second".clone() } else { "first".clone() } }
+pub fn verify(i: u64, labels: [str]) -> bool { i == 1 && labels[0] == "second" }
+test "row expressions run once after earlier arguments" {
+    let n = 0u64
+    assert verify(step(mut n), [append_label(mut n)])
+    assert n == 2u64
+}
+"#;
+    let dir = source_tree("ordered", &[
+        ("package.blood", "Package { name: \"ordered\", caps: [] }\n"),
+        ("ordered.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
