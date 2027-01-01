@@ -1352,7 +1352,7 @@ fn success_type(ty: str) -> String {
 
 pub fn mutates_receiver(recv: str, method: str) -> bool {
     if recv == "String" {
-        return method == "clear" || method == "push_str" || method == "push_scalar" || method == "push_u64_dec" || method == "reserve"
+        return method == "push" || method == "clear" || method == "push_str" || method == "push_scalar" || method == "push_u64_dec" || method == "reserve"
     }
     (recv.starts_with("Vec<") || recv.starts_with("[")) &&
         (method == "push" || method == "pop" || method == "swap" || method == "swap_remove" ||
@@ -1362,6 +1362,7 @@ pub fn mutates_receiver(recv: str, method: str) -> bool {
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     if (recv == "String" || recv == "str") && method == "split_once" { return Some(String.from("Option<(str,str)>")) }
     if is_vec_ty(recv) && method == "normalize" { return Some(String.from(recv)) }
+    if method == "to_char" && recv == "u8" { return Some(String.from("char")) }
     if method == "to_u8" { return Some(String.from("u8")) }
     if method == "to_u16" { return Some(String.from("u16")) }
     if method == "to_u32" { return Some(String.from("u32")) }
@@ -1402,7 +1403,7 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
         let elem = unwrap_generic_arg(recv, "Vec<")
         if method == "len" { return Some(String.from("usize")) }
         if method == "is_empty" { return Some(String.from("bool")) }
-        if method == "pop" || method == "first" || method == "last" || method == "get" {
+        if method == "pop" || method == "first" || method == "last" || method == "get" || method == "remove" || method == "swap_remove" {
             let mut o = String.from("Option<"); o.push_str(elem.as_str()); o.push_str(">"); return Some(o)
         }
         if method == "as_slice" {
@@ -2198,6 +2199,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     }
                 } else {
                     set_expr_ty(mut ctx, ea, ns.as_str())
+                    match receiver_symbol(prog, ctx.caller_mod, ns.as_str(), m) {
+                        Some(symbol) => {
+                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str())
+                            set_expr_ty(mut ctx, eid, ty.as_str())
+                            return ty
+                        }
+                        None => {}
+                    }
                     ty = match lookup_method_sig(prog, ns.as_str(), m) {
                         Some(rt) => rt,
                         None => {

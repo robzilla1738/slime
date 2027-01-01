@@ -1167,7 +1167,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path {
                 let ns = ast.exprs[ea.to_usize()].text.clone()
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && (ns.as_str() == "String" || ns.as_str() == "Vec" || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (ns.as_str() == "String" || ns.as_str() == "Vec" || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()

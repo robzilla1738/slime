@@ -613,6 +613,10 @@ fn split_text(text: str, delim: str) -> Val {
 
 fn write_text(mut locals: Vec<Val>, lid: usize, op: str, arg: Val) -> (bool, Val, String) {
     if lid >= locals.len() { return (false, val_unit(), String.from("missing string receiver")) }
+    if op == "push" {
+        let _ = locals[lid].s.push_scalar(arg.c)
+        return (true, val_unit(), String.new())
+    }
     if op == "push_str" { locals[lid].s.push_str(arg.s.as_str()) }
     else if op == "push_scalar" {
         if arg.i < 0i64 || arg.i > 1114111i64 { return (true, val_bool(false), String.new()) }
@@ -623,6 +627,48 @@ fn write_text(mut locals: Vec<Val>, lid: usize, op: str, arg: Val) -> (bool, Val
     else if op == "clear" { locals[lid].s.clear() }
     else { return (false, val_unit(), vm_err("unsupported text mutation", op)) }
     (true, val_unit(), String.new())
+}
+
+fn vector_storage(mut locals: Vec<Val>, lid: usize, op: str, arg: Val, other: Val) -> (bool, Val, String) {
+    if lid >= locals.len() { return (false, val_unit(), String.from("missing vector receiver")) }
+    let count = locals[lid].kids.len()
+    if op == "clear" {
+        locals[lid].kids.clear()
+        return (true, val_unit(), String.new())
+    }
+    if op == "reserve" {
+        if arg.i < 0i64 || arg.i.to_usize() > 9223372036854775807usize - count {
+            return (false, val_unit(), String.from("invalid capacity"))
+        }
+        locals[lid].kids.reserve(arg.i.to_usize())
+        return (true, val_unit(), String.new())
+    }
+    let i = if op == "pop" && count != 0usize { count - 1usize }
+        else if arg.i < 0i64 { count } else { arg.i.to_usize() }
+    if op == "swap" {
+        if i >= count || other.i < 0i64 || other.i.to_usize() >= count {
+            return (false, val_unit(), String.from("swap index out of bounds"))
+        }
+        let j = other.i.to_usize()
+        let saved = clone_val(locals[lid].kids[i])
+        locals[lid].kids[i] = clone_val(locals[lid].kids[j])
+        locals[lid].kids[j] = saved
+        return (true, val_unit(), String.new())
+    }
+    if i >= count { return (true, val_agg("None"), String.new()) }
+    let mut result = val_agg("Some")
+    result.kids.push(clone_val(locals[lid].kids[i]))
+    if op == "swap_remove" {
+        locals[lid].kids[i] = clone_val(locals[lid].kids[count - 1usize])
+    } else if op == "remove" {
+        let mut j = i + 1usize
+        while j < count {
+            locals[lid].kids[j - 1usize] = clone_val(locals[lid].kids[j])
+            j += 1usize
+        }
+    }
+    let _ = locals[lid].kids.pop()
+    (true, result, String.new())
 }
 
 fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
@@ -642,7 +688,7 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
                 else if mname == "ends_with" { text.ends_with(needle) } else { text.contains(needle) }
             return (true, val_bool(ok), String.new())
         }
-        if (ol == 2u32 && (mname == "push_str" || mname == "push_scalar" || mname == "push_u64_dec")) ||
+        if (ol == 2u32 && (mname == "push" || mname == "push_str" || mname == "push_scalar" || mname == "push_u64_dec")) ||
            (ol == 1u32 && mname == "clear") {
             if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
                 return (false, val_unit(), String.from("text mutation requires a local"))
@@ -713,6 +759,30 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if mname == "is_empty" {
         let n = match recv.kind { .Agg => recv.kids.len(), .Str => recv.s.len(), _ => 0usize }
         return (true, val_bool(n == 0usize), String.new())
+    }
+    if mname == "to_char" && ol == 1u32 && recv.i >= 0i64 && recv.i <= 255i64 {
+        return (true, val_char(recv.i.to_u32()), String.new())
+    }
+    if match recv.kind { .Agg => true, _ => false } {
+        if (ol == 2u32 && mname == "get") || (ol == 1u32 && (mname == "first" || mname == "last")) {
+            let count = recv.kids.len()
+            let index = if mname == "first" { 0i64 } else if mname == "last" { count.to_i64() - 1i64 }
+                else { eval_op(m, fi, os + 1u32, locals.as_slice()).i }
+            if index < 0i64 || index.to_usize() >= count { return (true, val_agg("None"), String.new()) }
+            let mut result = val_agg("Some")
+            result.kids.push(clone_val(recv.kids[index.to_usize()]))
+            return (true, result, String.new())
+        }
+        if (ol == 2u32 && (mname == "reserve" || mname == "remove" || mname == "swap_remove")) ||
+           (ol == 1u32 && (mname == "pop" || mname == "clear")) || (ol == 3u32 && mname == "swap") {
+            if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+                return (false, val_unit(), String.from("vector mutation requires a local"))
+            }
+            let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+            let arg = if ol >= 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+            let other = if ol == 3u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
+            return vector_storage(mut locals, lid, mname, arg, other)
+        }
     }
     if mname == "push" {
         let recv_is_local = match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false }
