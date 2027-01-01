@@ -236,6 +236,13 @@ pub(crate) fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue, span: c
             }
             Ok(Type::U32)
         }
+        Rvalue::TableMetric { table, .. } => {
+            let (etid, _) = check_table_place(module, func, table, false)?;
+            if module.table_types[etid.index()].buffer.is_some() {
+                return Err("table metrics require a generational table".into());
+            }
+            Ok(Type::U32)
+        }
         Rvalue::TableLen { table } => {
             check_table_place(module, func, table, false)?;
             Ok(Type::U32)

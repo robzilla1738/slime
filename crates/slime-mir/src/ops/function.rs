@@ -859,6 +859,7 @@ impl Function {
                         | Rvalue::ReadGlobal(_)
                         | Rvalue::TableLen { .. }
                         | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::BufferView { .. }
                         | Rvalue::FreezeBuffer { .. }
                         | Rvalue::ColumnsLen { .. }
@@ -973,7 +974,7 @@ impl Function {
                 | Rvalue::HandleParts(capacity) => operand(capacity, map)?,
                 Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
                 | Rvalue::Len(_) | Rvalue::SliceOffset { .. } | Rvalue::ReadGlobal(_)
-                | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. }
+                | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::TableMetric { .. } | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. }
                 | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
                 | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
                 | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. }
@@ -1215,9 +1216,9 @@ impl Function {
         &mut self.blocks[id.index()]
     }
 
-    /// The first parameter selects the table retain callback ABI. Ordinary
-    /// retain starts with &mut Row, retain_id starts with a typed handle.
-    pub fn retain_handle(&self) -> Option<crate::types::TableId> {
+    /// Ordinary callbacks receive a mutable row. For indexed retain and
+    /// pair callbacks, each mutable row is preceded by its typed handle.
+    pub fn table_callback_handle(&self) -> Option<crate::types::TableId> {
         match self.param_locals().first()?.ty {
             Type::Handle(id) => Some(id),
             _ => None,

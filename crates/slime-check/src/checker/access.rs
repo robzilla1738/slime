@@ -608,12 +608,15 @@ impl Checker<'_> {
                     Ty::Error
                 }
             },
-            Ty::TableStats => match field {
-                "len" | "capacity" | "holes" | "retired_slots" | "growth_count" | "bytes_used" => {
+            Ty::TableStats => {
+                if Ty::TABLE_STATS_FIELDS.contains(&field) {
                     Ty::Int(IntTy::Usize)
+                } else {
+                    self.diagnostics.push(Diagnostic::error(format!("TableStats has no field `{field}`"))
+                        .with_code("E0306").with_primary(field_span, "unknown table counter"));
+                    Ty::Error
                 }
-                _ => Ty::Error,
-            },
+            }
             Ty::ColumnsView { elem, fields } => {
                 if !fields.iter().any(|f| f == field) {
                     self.diagnostics.push(

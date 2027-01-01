@@ -555,6 +555,7 @@ fn remap_stmt(stmt: &Statement, map: &BTreeMap<LocalId, LocalId>) -> Statement {
                 Rvalue::Len(p) => Rvalue::Len(remap_place(p, map)),
                 Rvalue::TableLen { table } => Rvalue::TableLen { table: remap_place(table, map) },
                 Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity { table: remap_place(table, map) },
+                Rvalue::TableMetric { table, metric } => Rvalue::TableMetric { metric: *metric, table: remap_place(table, map) },
                 Rvalue::BufferView { table, mutable } => Rvalue::BufferView {
                     table: remap_place(table, map),
                     mutable: *mutable,
@@ -663,6 +664,7 @@ pub(crate) fn record_stmt_uses(stmt: &Statement, out: &mut BTreeSet<LocalId>) {
                 | Rvalue::Len(p)
                 | Rvalue::TableLen { table: p }
                 | Rvalue::BufferCapacity { table: p }
+                | Rvalue::TableMetric { table: p, .. }
                 | Rvalue::BufferView { table: p, .. }
                 | Rvalue::FreezeBuffer { table: p }
                 | Rvalue::ColumnsLen { columns: p }

@@ -442,6 +442,7 @@ complex_ops!(
         (33, Rvalue::Alloc { .. }, "rvalue.alloc", "(Type, U32) -> &mut T", &[TrapCode::OutOfMemory, TrapCode::IntegerOverflow], EFF_ALLOC, "Explicit heap allocation returning owned mutable ref.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
         (34, Rvalue::HandleParts(_), "rvalue.handle_parts", "Handle<T> -> (U32, U32, U32)", &[], OpEffects::PURE, "Extract (table_id, slot, generation) from a generational handle.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
         (35, Rvalue::BufferCapacity { .. }, "rvalue.buffer_capacity", "Buffer<E> -> U32", &[], OpEffects::PURE, "Read the allocated capacity of a dense vector or string in elements.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
+        (36, Rvalue::TableMetric { .. }, "rvalue.table_metric", "Table<E> -> U32", &[], OpEffects::PURE, "Read capacity, reusable or retired slots, or growth count.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
     ]
 );
 
@@ -469,7 +470,7 @@ complex_ops!(
         (15, Statement::ColumnsRemove { .. }, "stmt.columns_remove", "(mut Columns<E>, U32, Option<mut E>)", &[TrapCode::OutOfBounds], EFF_WRITE, "Order-preserving remove from columns store.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (16, Statement::ColumnsSwapRemove { .. }, "stmt.columns_swap_remove", "(mut Columns<E>, U32, Option<mut E>)", &[TrapCode::OutOfBounds], EFF_WRITE, "O(1) swap-remove from columns store.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (17, Statement::ColumnsRetainMut { .. }, "stmt.columns_retain_mut", "(mut Columns<E>, FuncId, Vec<Operand>)", &[], EFF_WRITE, "Filter columns rows in place preserving survivor order.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
-        (18, Statement::ColumnsWithAt { .. }, "stmt.columns_with_at", "(Columns<E>, U32, bool, FuncId, Vec<Operand>, Option<mut R>)", &[TrapCode::OutOfBounds], EFF_WRITE, "Scoped borrow callback over one columns row.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
+        (18, Statement::ColumnsWithAt { .. }, "stmt.columns_with_at", "((Columns<E>, U32) | (Table<E>, Handle<E>), bool, FuncId, Vec<Operand>, Option<mut R>)", &[TrapCode::OutOfBounds, TrapCode::StaleHandle], EFF_WRITE, "Scoped borrow callback over one SoA row.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (19, Statement::Swap { .. }, "stmt.swap", "(mut Place<T>, mut Place<T>)", &[TrapCode::OutOfBounds], EFF_WRITE, "Swap contents of two matching mutable places.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
         (20, Statement::CapabilityCall { .. }, "stmt.capability_call", "(cap, method, args, dst)", &[TrapCode::MissingCapability, TrapCode::Panic], EFF_CAP, "Dispatch explicit capability operation.", PARTIAL_LLVM_CAP, "conformance::feature.caps_uses_with"),
         (21, Statement::Print { .. }, "stmt.print", "(PrintFormat, Option<Operand>, bool)", &[], EFF_WRITE_NO_TRAP, "Format scalar or text to stdout/host print sink.", BackendSupportMatrix::ALL, "conformance::library.builtin.builtin.println.free"),

@@ -141,6 +141,7 @@ pub(crate) fn returns_only_declared_loans(module: &Module, func: &Function) -> b
                         | Rvalue::TableNew { .. }
                         | Rvalue::TableLen { .. }
                         | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::TableContains { .. }
                         | Rvalue::TableHandleAt { .. }
                         | Rvalue::ColumnsNew { .. }

@@ -571,6 +571,7 @@ fn rvalue_uses(rv: &Rvalue, out: &mut BTreeSet<LocalId>) {
         | Rvalue::Len(place)
         | Rvalue::TableLen { table: place }
         | Rvalue::BufferCapacity { table: place }
+        | Rvalue::TableMetric { table: place, .. }
         | Rvalue::BufferView { table: place, .. }
         | Rvalue::FreezeBuffer { table: place }
         | Rvalue::TableIntoColumns { table: place }

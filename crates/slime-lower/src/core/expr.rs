@@ -965,6 +965,7 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Named(did, _) => {
                 self.hir.structs.get(did)?.fields.iter().position(|f| f.name == field)
             }
+            Ty::TableStats => Ty::TABLE_STATS_FIELDS.iter().position(|f| *f == field),
             Ty::ColumnsView { fields, .. } => fields.iter().position(|f| f == field),
             Ty::Vec(_, _) => match field {
                 "x" | "r" => Some(0),

@@ -444,6 +444,7 @@ fn stmt_may_trap(stmt: &Statement) -> bool {
                         | Rvalue::Len(_)
                         | Rvalue::TableLen { .. }
                         | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::ColumnsViewLen { .. }
                 )
         }

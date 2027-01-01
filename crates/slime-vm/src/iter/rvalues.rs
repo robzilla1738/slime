@@ -306,6 +306,10 @@ impl<'m> Vm<'m> {
                 Ok(Value::Slice { target, start: 0, len: len as usize })
             }
 
+            Rvalue::TableMetric { table, metric } => {
+                let value = self.with_table(frame_idx, table, span, |t| Ok(t.metric(*metric)))?;
+                Ok(Value::U32(value))
+            }
             Rvalue::BufferCapacity { table } => {
                 let capacity = self.with_table(frame_idx, table, span, |t| Ok(t.capacity))?;
                 Ok(Value::U32(capacity))

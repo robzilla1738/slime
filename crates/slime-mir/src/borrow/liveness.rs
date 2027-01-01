@@ -335,7 +335,7 @@ pub(crate) fn visit_stmt_uses_and_def<'a>(
                 }
                 Rvalue::BufferView { table, .. }
                 | Rvalue::FreezeBuffer { table }
-                | Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => on_read(table),
+                | Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } | Rvalue::TableMetric { table, .. } => on_read(table),
                 Rvalue::TableContains { table, handle }
                 | Rvalue::TableGet { table, handle }
                 | Rvalue::TableGetMut { table, handle } => {

@@ -1881,3 +1881,90 @@ cargo test --locked --offline -p slime-lower --test aggregate_drop moving_one_fi
 cargo clippy --locked --offline --no-deps --lib -p slime-mir -p slime-lower -p slime-vm -p slime-cranelift -p slime-llvm -- -D warnings
 wc -c target/debug/slime
 ```
+
+### Single-row callbacks, pair IDs and actual reservation
+
+Proof 812c261d on macOS 27.3.1 arm64 (Rust 1.100.1, Slime 0.0.10,
+Clang 23.1.8, Python 3.15.3, Node 26.15.1) passed the ordinary pair control
+but capacity, scoped row mutation and indexed pair visits failed to check.
+An argument-free insert reached the lowerer and panicked. Proof faf66aab
+also covers growing an owned string in a row and returning another string.
+A direct replacement of a gathered row failed on native and Wasm because
+it dropped the prior contents a second time. A reservation for 47 rows
+still failed after 8 IDs in native code and Wasm. Proof 19be6373 covers
+allocation of slot metadata and exhaustion of the last generation.
+
+Implementation 7bf6570a validates the complete method signature, checks
+callback exclusivity from the contract and uses a scoped SoA borrow for
+single-row callbacks. Handle-based access checks the incoming generation.
+Indexed pairs receive stable IDs interleaved with mutable rows. Commit
+1af746e8 reserves both slots and dense storage, preserving FIFO reuse and
+permanent retirement. The generated API reference includes these methods.
+The spec inventory still has 57 standard files and 195 packages.
+
+Eight API cases passed in 13.237 s and the eight earlier callback cases
+passed in 8.308 s. Positive clients ran through the VM, JIT, native code
+and Wasm, and invalid programs went through check. All nine VM allocation
+and retirement tests, the LLVM overflow/rollback case, strict library Clippy
+and both generated-document checks passed. Debug CLI build took 28.78 s
+including lock contention and produced 166,596,144 bytes. Table statistics,
+the corresponding self-hosted methods and release qualification remain open.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR="$PWD/target"
+python3 -B tools/gen_v007_api_docs.py
+python3 -B tools/spec_facts.py --write
+cargo test --locked --offline -p slime-vm --test reserved_slots --test l11_fallible_growth --test l11_review_growth_adversarial
+cargo test --locked --offline -p slime-llvm --test c03_limits_parity collections_ir_uses_checked_mul_grow_slots_rollback_and_ptrdiff_guard
+cargo clippy --locked --offline --no-deps --lib -p slime-check -p slime-mir -p slime-lower -p slime-vm -p slime-cranelift -p slime-llvm -- -D warnings
+cargo build --locked --offline -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-lower/tests/table_api.py -v
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-lower/tests/table_callbacks.py -v
+wc -c target/debug/slime
+python3 -B tools/gen_v007_api_docs.py --check
+python3 -B tools/spec_facts.py --check
+```
+
+### Table statistics and storage invariants
+
+Proof 3af526ec passed the ordinary capacity control but rejected stats with
+E0323. The existing buffer_capacity test caught a separate regression at
+16812ed3. The verifier must reject BufferCapacity applied to a generational
+table. Inventory change 20724123 pins the original operation in position 35
+and adds one distinct operation in position 36. The new counts are exactly
+37 rvalues and 230 operations. No old operation or existing test was removed.
+Proof 5eecb436 checks both sides of the storage distinction and the growth
+counter after restoring a saved world. Proof 5bfc7f9e exposed disagreement
+on the first insert into a zero-capacity table.
+
+Implementation d935c82c gives TableMetric a separate verification rule and
+reads typed counters on the VM, JIT and both LLVM targets. Snapshot values
+use pointer-width integers. The live byte count is the logical sum of the
+MIR columns per row times live rows, excluding indirect payloads and spare
+storage. Native and Wasm reserve four more bytes at the end of the reverse
+index for the growth counter, keeping the table header ABI intact. Saved
+worlds with growth history now use value tag 19. Old tag 17 remains readable
+with a zero counter and still encodes tables that have never grown. Older
+readers cannot load the new tag.
+
+On macOS 27.3.1 arm64 with Rust 1.100.1, Clang 23.1.8, Slime 0.0.10,
+Python 3.15.3 and Node 26.15.1, all five clients passed in 7.275 s on the
+VM, JIT, native and Wasm. Nine MIR checks, two resumed-world checks, two
+reserved-slot cases, the LLVM growth rollback case and strict Clippy passed.
+Debug CLI build took 23.13 s and produced 166,654,688 bytes. API generation
+and spec facts checks passed. Self-hosted statistics and release qualification
+are separate work.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --offline -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-lower/tests/table_stats.py -v
+cargo test --locked --offline -p slime-mir --test buffer_capacity --test table_metrics --test v01_op_table
+cargo clippy --locked --offline --no-deps --lib -p slime-mir -p slime-check -p slime-lower -p slime-vm -p slime-cranelift -p slime-llvm -- -D warnings
+cargo test --locked --offline -p slime-vm --test table_stats_snapshot --test reserved_slots
+cargo test --locked --offline -p slime-llvm --test c03_limits_parity collections_ir_uses_checked_mul_grow_slots_rollback_and_ptrdiff_guard
+cargo clippy --locked --offline --no-deps --lib -p slime-vm -p slime-llvm -- -D warnings
+wc -c target/debug/slime
+python3 -B tools/gen_v007_api_docs.py
+python3 -B tools/spec_facts.py --check
+```

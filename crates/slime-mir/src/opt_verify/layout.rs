@@ -424,6 +424,7 @@ pub fn verify_private_layout_equivalence(
                             | Rvalue::Len(p)
                             | Rvalue::TableLen { table: p }
                             | Rvalue::BufferCapacity { table: p }
+                            | Rvalue::TableMetric { table: p, .. }
                             | Rvalue::BufferView { table: p, .. }
                             | Rvalue::FreezeBuffer { table: p }
                             | Rvalue::ColumnsLen { columns: p }

@@ -2,6 +2,21 @@ use super::*;
 use slime_mir::NarrowShape;
 
 impl<'a> MirLowerCtx<'a> {
+    pub(crate) fn ensure_table_stats(&mut self) -> StructId {
+        if let Some(def) = self.module.structs.iter().find(|s| s.name == "__SlimeTableStats") {
+            return def.id;
+        }
+        let word = self.lower_checked_ty(&Ty::Int(IntTy::Usize));
+        let span = MirSpan::synthetic();
+        let fields = Ty::TABLE_STATS_FIELDS
+            .into_iter()
+            .map(|name| FieldDef { name: name.to_owned(), ty: word.clone(), span, default_value: None })
+            .collect();
+        self.module.add_struct(StructDef {
+            id: StructId(0), name: "__SlimeTableStats".to_owned(), fields, is_copy: true, is_world: false, span,
+        })
+    }
+
     pub(crate) fn new(name: &str, hir: &'a HirModule, check: &'a CheckResult) -> Self {
         let mut module = Module::new(name);
         module.contains_secrets = hir.has_secrets;
@@ -728,6 +743,7 @@ impl<'a> MirLowerCtx<'a> {
                         let concrete = slime_check::ty::subst_ty(&resolved, &self.type_args);
                         self.lower_checked_ty(&concrete)
                     }
+                    BuiltinSym::TableStats => Type::Struct(self.ensure_table_stats()),
                     BuiltinSym::Table => {
                         let inner = args
                             .first()
@@ -1091,6 +1107,7 @@ impl<'a> MirLowerCtx<'a> {
                     Type::Table(self.buffer_for_elem(collections::slot_type()).0),
                 ])
             }
+            Ty::TableStats => Type::Struct(self.ensure_table_stats()),
             Ty::Table(t) => {
                 let inner = self.lower_checked_ty(t);
                 let (etid, _) = self.ensure_table_type(inner);

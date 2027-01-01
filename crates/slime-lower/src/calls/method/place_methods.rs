@@ -13,6 +13,13 @@ impl<'a> MirLowerCtx<'a> {
             return self.resolve_callback(bc, callback);
         };
         let row = Type::Ref { mutable: true, inner: Box::new(elem.clone()) };
+        if method == "for_each_pair_id_mut" {
+            let (_, tid) = self.ensure_table_type(elem);
+            return Some(self.synthesize_closure_callback(
+                bc, "indexed_pair_cb", vec![Type::Handle(tid), row.clone(), Type::Handle(tid), row],
+                params, Type::Unit, body, span, &[false, true, false, true], false,
+            ));
+        }
         if method == "retain_id_mut" {
             let (_, tid) = self.ensure_table_type(elem);
             return Some(self.synthesize_closure_callback(
@@ -23,12 +30,16 @@ impl<'a> MirLowerCtx<'a> {
         let (prefix, inputs, result) = match method {
             "retain_mut" => ("retain_cb", vec![row], Type::Bool),
             "for_each_pair_mut" => ("pair_cb", vec![row.clone(), row], Type::Unit),
-            "pair_mut" => {
+            "pair_mut" | "with_mut" => {
                 let result = match self.check.expr_types.get(&callback.id)?.clone() {
                     Ty::Fn { ret, .. } | Ty::Closure { ret, .. } => self.lower_checked_ty(&ret),
                     _ => return None,
                 };
-                ("pair_mut_cb", vec![row.clone(), row], result)
+                if method == "with_mut" {
+                    ("with_mut_cb", vec![row], result)
+                } else {
+                    ("pair_mut_cb", vec![row.clone(), row], result)
+                }
             }
             _ => return None,
         };
@@ -78,6 +89,33 @@ impl<'a> MirLowerCtx<'a> {
         self.module.add_function(bc.func)
     }
 
+    fn table_stats(&mut self, bc: &mut BodyCtx, place: Place, id: ElemTypeId, span: MirSpan) -> Option<Operand> {
+        use slime_mir::TableMetric;
+        let layout = slime_mir::compute_table_soa_layout(&self.module, id)?;
+        let width = layout.row_logical_bytes;
+        let stats = self.ensure_table_stats();
+        let word = self.lower_checked_ty(&Ty::Int(IntTy::Usize));
+        let mut operands = Vec::with_capacity(6);
+        for metric in [None, Some(TableMetric::Capacity), Some(TableMetric::Holes),
+                       Some(TableMetric::Retired), Some(TableMetric::Growth)] {
+            let read = match metric {
+                None => Rvalue::TableLen { table: place.clone() },
+                Some(metric) => Rvalue::TableMetric { table: place.clone(), metric },
+            };
+            let value = bc.value(Type::U32, read, span);
+            operands.push(if word == Type::U64 {
+                emit_cast(bc, CastKind::U32ToU64, value, Type::U64, span)
+            } else {
+                value
+            });
+        }
+        let stride = if word == Type::U64 { ConstValue::U64(u64::from(width)) } else { ConstValue::U32(width) };
+        operands.push(bc.value(word, Rvalue::BinaryOp {
+            op: BinOp::CheckedMul, lhs: operands[0].clone(), rhs: Operand::Const(stride),
+        }, span));
+        Some(bc.value(Type::Struct(stats), Rvalue::Aggregate { kind: AggregateKind::Struct(stats), operands }, span))
+    }
+
     pub(super) fn lower_place_method(
         &mut self,
         bc: &mut BodyCtx,
@@ -116,8 +154,13 @@ impl<'a> MirLowerCtx<'a> {
             if method == "as_bytes" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Str)) {
                 return Some(Operand::Copy(place));
             }
-            if matches!(method, "len" | "is_empty") && matches!(bty, Type::Array(_, _) | Type::Slice { .. } | Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. }) {
+            if (method == "capacity" && matches!(bty, Type::Table(_)))
+                || (matches!(method, "len" | "is_empty") && matches!(bty, Type::Array(_, _) | Type::Slice { .. } | Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. }))
+            {
                 let len = match bty {
+                    Type::Table(_) if method == "capacity" => Rvalue::TableMetric {
+                        table: place, metric: slime_mir::TableMetric::Capacity,
+                    },
                     Type::Table(_) => Rvalue::TableLen { table: place },
                     Type::Columns(_) => Rvalue::ColumnsLen { columns: place },
                     Type::ColumnsView { .. } => Rvalue::ColumnsViewLen { view: place },
@@ -136,6 +179,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             if let Type::Table(etid) = bty {
                 match method {
+                    "stats" => return self.table_stats(bc, place, etid, span),
                     "insert" => {
                         let elem = self.module.table_types[etid.index()].elem_ty.clone();
                         let (_, tid) = self.ensure_table_type(elem);
@@ -332,16 +376,69 @@ impl<'a> MirLowerCtx<'a> {
                         collections::Rows::new_table(self, elem, place).clear(self, bc, span);
                         return Some(Operand::Const(ConstValue::Unit));
                     }
-                    "retain_mut" | "retain_id_mut" | "for_each_pair_mut" if args.len() == 1 => {
+                    "retain_mut" | "retain_id_mut" | "for_each_pair_mut" | "for_each_pair_id_mut" if args.len() == 1 => {
                         let elem = self.module.table_types[etid.index()].elem_ty.clone();
                         let (callback, captures) = self.table_callback(bc, method, elem, &args[0].value, span)?;
                         let extra_args = self.reborrow_callback_extras(bc, captures, span);
-                        bc.emit(if method == "for_each_pair_mut" {
+                        bc.emit(if matches!(method, "for_each_pair_mut" | "for_each_pair_id_mut") {
                             Statement::TableForEachPairMut { table: place, callback, extra_args, span }
                         } else {
                             Statement::TableRetainMut { table: place, callback, extra_args, span }
                         });
                         return Some(Operand::Const(ConstValue::Unit));
+                    }
+                    "with_mut" if args.len() == 2 => {
+                        let id = self.lower_expr(bc, &args[0].value);
+                        let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                        let (callback, captures) = self.table_callback(bc, method, elem, &args[1].value, span)?;
+                        let result = self.module.functions[callback.index()].ret_ty.clone();
+                        let option = self.ensure_option_enum(result);
+                        let out = bc.new_temp(Type::Enum(option), span);
+                        let present = bc.value(
+                            Type::Bool, Rvalue::TableContains { table: place.clone(), handle: id.clone() }, span,
+                        );
+                        let live = bc.func.add_block();
+                        let absent = bc.func.add_block();
+                        let done = bc.func.add_block();
+                        bc.fork(present, live, absent, span);
+                        bc.cur_block = absent;
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum { enum_id: option, variant: 0 },
+                                operands: Vec::new(),
+                            },
+                            span,
+                        });
+                        bc.jumps(done);
+                        bc.cur_block = live;
+                        // A mutable row is borrowed for the entire callback.
+                        // Replacing it with TableSet would drop its storage twice.
+                        let result = self.module.functions[callback.index()].ret_ty.clone();
+                        let dst = (result != Type::Unit).then(|| Place::local(bc.new_temp(result, span)));
+                        let extra_args = self.reborrow_callback_extras(bc, captures, span);
+                        bc.emit(Statement::ColumnsWithAt {
+                            columns: place,
+                            index: id,
+                            mutable: true,
+                            callback,
+                            extra_args,
+                            dst: dst.clone(),
+                            span,
+                        });
+                        let value = dst.map(|p| self.read_place_op(&bc.func, p))
+                            .unwrap_or(Operand::Const(ConstValue::Unit));
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate {
+                                kind: AggregateKind::Enum { enum_id: option, variant: 1 },
+                                operands: vec![value],
+                            },
+                            span,
+                        });
+                        bc.jumps(done);
+                        bc.cur_block = done;
+                        return Some(self.read_place_op(&bc.func, Place::local(out)));
                     }
                     "pair_mut" if args.len() == 3 => {
                         let left = self.lower_expr(bc, &args[0].value);

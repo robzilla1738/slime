@@ -1,5 +1,15 @@
 use super::super::*;
 
+/// Keep one counter immediately after the reserved reverse indices.
+/// This preserves the public table header and never aliases a live index.
+/// Both constructor paths provide %db (index bytes) and %cap64 (row count).
+pub(super) fn emit_new_reverse_index(out: &mut String) {
+    let _ = writeln!(out, "  %d2s_bytes = add i64 %db, 4");
+    let _ = writeln!(out, "  %d2s = call ptr @__slime_alloc(i64 %d2s_bytes)");
+    let _ = writeln!(out, "  %initial_growth = getelementptr i32, ptr %d2s, i64 %cap64");
+    let _ = writeln!(out, "  store i32 0, ptr %initial_growth");
+}
+
 pub(crate) fn emit_helper_trap(out: &mut String, trap_mode: TrapMode, code: TrapCode, v0: &str, v1: &str) {
     if trap_mode == TrapMode::TrapSite {
         let _ = writeln!(

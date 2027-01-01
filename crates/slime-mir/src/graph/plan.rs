@@ -468,7 +468,7 @@ fn rvalue_may_trap(rvalue: &Rvalue) -> bool {
         Rvalue::Cast { kind, operand } => cast_spec(*kind).effects.may_trap || op_indexed(operand),
         Rvalue::Aggregate { operands, .. } => operands.iter().any(op_indexed),
         Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) | Rvalue::HandleParts(_) => false,
-        Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } | Rvalue::ColumnsLen { columns: table }
+        Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } | Rvalue::TableMetric { table, .. } | Rvalue::ColumnsLen { columns: table }
         | Rvalue::ColumnsCap { columns: table } | Rvalue::ColumnsViewLen { view: table } => {
             place_indexed(table)
         }

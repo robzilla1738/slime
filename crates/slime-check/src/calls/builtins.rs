@@ -583,6 +583,58 @@ impl Checker<'_> {
         }
     }
 
+    /// Derive the complete signature before checking arguments so malformed
+    /// calls cannot reach lowering and callback parameter modes are enforced.
+    fn check_row_method(&mut self, elem: &Ty, method: &str, args: &[HirCallArg], span: Span) -> Option<Ty> {
+        let id = Ty::Id(Box::new(elem.clone()));
+        let (inputs, result) = match method {
+            "len" | "capacity" => (vec![], Ty::Int(IntTy::Usize)),
+            "is_empty" => (vec![], Ty::Bool),
+            "stats" => (vec![], Ty::TableStats),
+            "reserve" => (vec![Ty::Int(IntTy::Usize)], Ty::Unit),
+            "clear" => (vec![], Ty::Unit),
+            "insert" => (vec![elem.clone()], id),
+            "try_insert" => (vec![elem.clone()], Ty::Result(Box::new(id), Box::new(Ty::CapacityError))),
+            "get" | "remove" | "swap_remove" => (vec![id], Ty::Option(Box::new(elem.clone()))),
+            "set" => (vec![id, elem.clone()], Ty::Bool),
+            "retain_mut" | "retain_id_mut" | "for_each_pair_mut" | "for_each_pair_id_mut" | "pair_mut" | "with_mut" => {
+                let mut inputs = Vec::new();
+                let mut params = Vec::new();
+                let indexed = matches!(method, "retain_id_mut" | "for_each_pair_id_mut");
+                let selecting = matches!(method, "pair_mut" | "with_mut");
+                let rows = if matches!(method, "pair_mut" | "for_each_pair_mut" | "for_each_pair_id_mut") { 2 } else { 1 };
+                for _ in 0..rows {
+                    if indexed {
+                        params.push((ParamMode::Read, id.clone()));
+                    }
+                    if selecting {
+                        inputs.push(id.clone());
+                    }
+                    params.push((ParamMode::Mut, elem.clone()));
+                }
+                let ret = match method {
+                    "pair_mut" | "with_mut" => self.tctx.fresh(InferKind::General),
+                    "retain_mut" | "retain_id_mut" => Ty::Bool,
+                    _ => Ty::Unit,
+                };
+                inputs.push(Ty::Fn { params, ret: Box::new(ret.clone()), needs: Vec::new() });
+                (inputs, if selecting { Ty::Option(Box::new(ret)) } else { Ty::Unit })
+            }
+            _ => return None,
+        };
+        if args.len() != inputs.len() {
+            self.diagnostics.push(Diagnostic::error(format!("{method} expects {} arguments", inputs.len()))
+                .with_code("E0309").with_primary(span, "incorrect argument count"));
+        }
+        for (arg, expected) in args.iter().zip(&inputs) {
+            let actual = self.check_expr(&arg.value, Some(expected));
+            if !self.tctx.unify(&actual, expected) {
+                self.type_mismatch(arg.span, expected, &actual);
+            }
+        }
+        Some(result)
+    }
+
     pub(crate) fn check_builtin_method(&mut self, recv: &Ty, method: &str, args: &[HirCallArg], call_span: Span) -> Option<Ty> {
         if let Some(ret) = self.check_table_method(recv, method, args, call_span) {
             return Some(ret);
@@ -610,114 +662,7 @@ impl Checker<'_> {
                 Some(Ty::Float(FloatTy::F32))
             }
 
-            // SoA table<T> methods
-            (Ty::Table(_), "len") => Some(Ty::Int(IntTy::Usize)),
-            (Ty::Table(_), "is_empty") => Some(Ty::Bool),
-            (Ty::Table(_), "reserve" | "clear") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
-                }
-                Some(Ty::Unit)
-            }
-            (Ty::Table(elem), "insert") => {
-                if let Some(v) = args.first() {
-                    let vt = self.check_expr(&v.value, Some(elem));
-                    let _ = self.tctx.unify(&vt, elem);
-                }
-                Some(Ty::Id(elem.clone()))
-            }
-            (Ty::Table(elem), "try_insert") => {
-                if let Some(v) = args.first() {
-                    let vt = self.check_expr(&v.value, Some(elem));
-                    let _ = self.tctx.unify(&vt, elem);
-                }
-                Some(Ty::Result(
-                    Box::new(Ty::Id(elem.clone())),
-                    Box::new(Ty::CapacityError),
-                ))
-            }
-            (Ty::Table(elem), "get" | "remove" | "swap_remove") => {
-                if let Some(id_arg) = args.first() {
-                    let it = self.check_expr(&id_arg.value, Some(&Ty::Id(elem.clone())));
-                    let _ = self.tctx.unify(&it, &Ty::Id(elem.clone()));
-                }
-                Some(Ty::Option(elem.clone()))
-            }
-            (Ty::Table(elem), "set") => {
-                if let Some(id_arg) = args.first() {
-                    let it = self.check_expr(&id_arg.value, Some(&Ty::Id(elem.clone())));
-                    let _ = self.tctx.unify(&it, &Ty::Id(elem.clone()));
-                }
-                if let Some(v_arg) = args.get(1) {
-                    let vt = self.check_expr(&v_arg.value, Some(elem));
-                    let _ = self.tctx.unify(&vt, elem);
-                }
-                Some(Ty::Bool)
-            }
-            (Ty::Table(elem), "retain_mut") => {
-                if let Some(cb) = args.first() {
-                    let exp_cb = Ty::Fn {
-                        params: vec![(ParamMode::Mut, (**elem).clone())],
-                        ret: Box::new(Ty::Bool),
-                        needs: Vec::new(),
-                    };
-                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
-                    let _ = self.tctx.unify(&ct, &exp_cb);
-                }
-                Some(Ty::Unit)
-            }
-            (Ty::Table(elem), "retain_id_mut") => {
-                if let Some(cb) = args.first() {
-                    let exp_cb = Ty::Fn {
-                        params: vec![
-                            (ParamMode::Read, Ty::Id(elem.clone())),
-                            (ParamMode::Mut, (**elem).clone()),
-                        ],
-                        ret: Box::new(Ty::Bool),
-                        needs: Vec::new(),
-                    };
-                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
-                    let _ = self.tctx.unify(&ct, &exp_cb);
-                }
-                Some(Ty::Unit)
-            }
-            (Ty::Table(elem), "for_each_pair_mut") => {
-                if let Some(cb) = args.first() {
-                    let exp_cb = Ty::Fn {
-                        params: vec![
-                            (ParamMode::Mut, (**elem).clone()),
-                            (ParamMode::Mut, (**elem).clone()),
-                        ],
-                        ret: Box::new(Ty::Unit),
-                        needs: Vec::new(),
-                    };
-                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
-                    let _ = self.tctx.unify(&ct, &exp_cb);
-                }
-                Some(Ty::Unit)
-            }
-            (Ty::Table(elem), "pair_mut") => {
-                let r_ty = self.tctx.fresh(InferKind::General);
-                if let Some(a) = args.first() {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Id(elem.clone())));
-                }
-                if let Some(b) = args.get(1) {
-                    let _ = self.check_expr(&b.value, Some(&Ty::Id(elem.clone())));
-                }
-                if let Some(cb) = args.get(2) {
-                    let exp_cb = Ty::Fn {
-                        params: vec![
-                            (ParamMode::Mut, (**elem).clone()),
-                            (ParamMode::Mut, (**elem).clone()),
-                        ],
-                        ret: Box::new(r_ty.clone()),
-                        needs: Vec::new(),
-                    };
-                    let _ = self.check_expr(&cb.value, Some(&exp_cb));
-                }
-                Some(Ty::Option(Box::new(r_ty)))
-            }
-            (Ty::Table(_), "stats") => Some(Ty::TableStats),
+            (Ty::Table(elem), _) => self.check_row_method(elem, method, args, call_span),
 
             // Arrays, Slices, Vec<T>, String/str
             (Ty::Str, "as_bytes") if args.is_empty() => Some(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))),

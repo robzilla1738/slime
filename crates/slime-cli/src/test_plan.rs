@@ -921,6 +921,7 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                         Rvalue::TableNew { .. }
                         | Rvalue::TableLen { .. }
                         | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::TableContains { .. }
                         | Rvalue::TableInsert { .. }
                         | Rvalue::TableTryInsert { .. }

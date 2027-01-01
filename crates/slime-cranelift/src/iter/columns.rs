@@ -993,6 +993,7 @@ pub(crate) extern "C" fn rt_columns_with_at(
     ctx: *mut JitContext,
     handle: u64,
     idx: u32,
+    id_ptr: *const u8,
     mutable: u32,
     callback_id: u32,
     extra_ptr: *const u64,
@@ -1001,6 +1002,17 @@ pub(crate) extern "C" fn rt_columns_with_at(
     out_len: u32,
 ) -> u32 {
     let is_mut = mutable != 0;
+    let row_id = if id_ptr.is_null() {
+        None
+    } else {
+        if let Some(Err(st)) = with_host_mut(ctx, |host| host.shadow_check_read(id_ptr, 12)) {
+            return st;
+        }
+        let Some(id) = crate::trampoline::read_raw_handle(id_ptr) else {
+            return err_code(TrapCode::Panic);
+        };
+        Some(id)
+    };
     if extra_len > 0 {
         let st = with_host_mut(ctx, |host| {
             host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
@@ -1030,25 +1042,33 @@ pub(crate) extern "C" fn rt_columns_with_at(
     let mut temp_cols = Vec::new();
     let setup = with_host_mut(ctx, |host| {
         let module = Arc::clone(&host.module);
-        let mut cols = host.columns.remove(&handle).ok_or(TrapCode::StaleHandle)?;
-        let mut can_st = 0;
-        let res = cols
-            .flush_dirty(&module, &host.tables, &host.buffers, &host.columns)
-            .and_then(|()| {
-                if idx >= cols.instance.len() {
-                    return Err(TrapCode::OutOfBounds);
-                }
-                if is_mut {
-                    can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Shrink);
-                }
-                let elem_size = type_size_abi(&module, &cols.elem_ty).map_err(|_| TrapCode::Panic)?;
-                Ok((cols.instance.read_row(idx as usize), cols.elem_ty.clone(), elem_size as usize))
-            });
-        host.columns.insert(handle, cols);
-        if can_st != 0 {
-            return Ok(None);
-        }
-        let (row, elem_ty, elem_size) = res?;
+        let (row, elem_ty, elem_size) = if let Some(id) = row_id {
+            host.flush_table_borrows(Some(handle))?;
+            host.drop_pending_for(handle, None);
+            let tbl = host.tables.get(&handle).ok_or(TrapCode::StaleHandle)?;
+            let size = type_size_abi(&module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
+            (tbl.instance.get(id)?, tbl.elem_ty.clone(), size as usize)
+        } else {
+            let mut cols = host.columns.remove(&handle).ok_or(TrapCode::StaleHandle)?;
+            let mut can_st = 0;
+            let res = cols
+                .flush_dirty(&module, &host.tables, &host.buffers, &host.columns)
+                .and_then(|()| {
+                    if idx >= cols.instance.len() {
+                        return Err(TrapCode::OutOfBounds);
+                    }
+                    if is_mut {
+                        can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Shrink);
+                    }
+                    let elem_size = type_size_abi(&module, &cols.elem_ty).map_err(|_| TrapCode::Panic)?;
+                    Ok((cols.instance.read_row(idx as usize), cols.elem_ty.clone(), elem_size as usize))
+                });
+            host.columns.insert(handle, cols);
+            if can_st != 0 {
+                return Ok(None);
+            }
+            res?
+        };
         let mut row_buf = host.alloc_buf_zeroed(elem_size);
         if elem_size > 0 {
             let mut new_nested = Vec::new();
@@ -1137,8 +1157,13 @@ pub(crate) extern "C" fn rt_columns_with_at(
                         &|id| host.fetch_columns(id),
                     )?
                 };
-                let cols = host.columns.get_mut(&handle).ok_or(TrapCode::StaleHandle)?;
-                cols.instance.write_row(idx as usize, updated)
+                if let Some(id) = row_id {
+                    let table = host.tables.get_mut(&handle).ok_or(TrapCode::StaleHandle)?;
+                    table.instance.set(id, updated)
+                } else {
+                    let cols = host.columns.get_mut(&handle).ok_or(TrapCode::StaleHandle)?;
+                    cols.instance.write_row(idx as usize, updated)
+                }
             })();
             for nid in &temp_tables {
                 host.tables.remove(nid);

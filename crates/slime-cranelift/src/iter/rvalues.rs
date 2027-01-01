@@ -167,6 +167,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 Ok(())
             }
 
+            Rvalue::TableMetric { table, metric } => {
+                let th = self.load_table_handle(table, span)?;
+                let kind = self.builder.ins().iconst(types::I32, *metric as i64);
+                let call = self.runtime_call(Helper::TableMetric, &[self.ctx_ptr, th, kind, dst_addr])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span)?;
+                Ok(())
+            }
             Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
                 let th = self.load_table_handle(table, span)?;
                 let helper = if matches!(rv, Rvalue::BufferCapacity { .. }) {
