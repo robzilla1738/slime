@@ -174,7 +174,7 @@ class ReviewSpruceQ09AdversarialTests(unittest.TestCase):
         )
         self.assertEqual(inv["workspace_version"], "0.0.10")
         self.assertGreaterEqual(inv["rust_crates"]["count"], 140)
-        self.assertEqual(len(discovered), 243)
+        self.assertEqual(len(discovered), 253)
         self.assertEqual(inv["slime_packages"]["count"], len(discovered))
         self.assertEqual(inv["slime_packages"]["missing_license_count"], 0)
         raw = json.dumps(inv)
