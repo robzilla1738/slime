@@ -62,28 +62,30 @@ static int detect_spirv_bindings(const uint32_t *spv, size_t nwords,
     for (uint32_t i = 0; i < SLIME_GPU_MAX_DISPATCH_BUFS; i++) types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (nwords < 5) { *out_count = 0; return 1; }
     uint32_t img_types[32], img_ptrs[32], nimg = 0, niptr = 0, nvars = 0;
-    typedef struct { uint32_t id, ty, binding, sc; int has_bind, desc_set; } VarInfo;
+    typedef struct { uint32_t id, ty, binding, sc, desc_set; int has_bind; } VarInfo;
     VarInfo vars[64];
+    /* SPIR-V §2.4: types precede OpVariable (sec. 9), while OpDecorate (sec. 8) precedes OpVariable. */
     for (size_t pos = 5; pos < nwords; ) {
         uint32_t wc = spv[pos] >> 16, op = spv[pos] & 0xffffu;
         if (wc == 0 || pos + wc > nwords) break;
         if (op == 25u && wc >= 9u && spv[pos + 7] == 2u && nimg < 32) img_types[nimg++] = spv[pos + 1]; /* OpTypeImage Sampled=2 */
         else if (op == 32u && wc >= 4u && spv[pos + 2] == 0u && niptr < 32 && id_in_list(img_types, nimg, spv[pos + 3])) img_ptrs[niptr++] = spv[pos + 1];
+        else if (op == 59u && wc >= 4u && nvars < 64) {
+            uint32_t sc = spv[pos + 3];
+            if (sc == 2u || sc == 12u || (sc == 0u && id_in_list(img_ptrs, niptr, spv[pos + 1])))
+                vars[nvars++] = (VarInfo){ spv[pos + 2], spv[pos + 1], 0u, sc, 0u, 0 };
+        }
         pos += wc;
     }
     for (size_t pos = 5; pos < nwords; ) {
         uint32_t wc = spv[pos] >> 16, op = spv[pos] & 0xffffu;
         if (wc == 0 || pos + wc > nwords) break;
-        if (op == 59u && wc >= 4u && nvars < 64) {
-            uint32_t sc = spv[pos + 3];
-            if (sc == 2u || sc == 12u || (sc == 0u && id_in_list(img_ptrs, niptr, spv[pos + 1])))
-                vars[nvars++] = (VarInfo){ spv[pos + 2], spv[pos + 1], 0, sc, 0, 0 };
-        } else if (op == 71u && wc >= 4u) {
+        if (op == 71u && wc >= 4u) {
             uint32_t target = spv[pos + 1], dec = spv[pos + 2], val = spv[pos + 3];
             for (uint32_t v = 0; v < nvars; v++) {
                 if (vars[v].id != target) continue;
                 if (dec == 33u) { vars[v].binding = val; vars[v].has_bind = 1; }
-                else if (dec == 34u) vars[v].desc_set = (int)val;
+                else if (dec == 34u) vars[v].desc_set = val;
             }
         }
         pos += wc;
