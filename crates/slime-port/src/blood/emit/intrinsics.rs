@@ -254,8 +254,26 @@ impl BloodCtx<'_> {
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.enc", "hex_decode") => Some("Result<u64, Malformed>".into()),
             ("std.enc", "hex_32" | "hex_str") => Some("String".into()),
-            ("std.json","key_eq")=>Some("bool".into()),
-            ("std.json","key_str")=>Some(format!("Result<{}, _BloodJsonBad>",if self.compact_text {"_BloodText"}else{"String"})),
+            ("std.json", "str_encoded_len") => Some("u64".into()),
+            (_, "into_str_lossy") if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") => {
+                Some(
+                    if self.compact_text {
+                        "_BloodText"
+                    } else {
+                        "String"
+                    }
+                    .into(),
+                )
+            }
+            ("std.json", "key_eq") => Some("bool".into()),
+            ("std.json", "key_str") => Some(format!(
+                "Result<{}, _BloodJsonBad>",
+                if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                }
+            )),
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
             ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
             ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
@@ -754,28 +772,48 @@ pub enum Ordering { Less, Equal, Greater }",
                 self.render_expr(&b.2, Some("str"))
             ));
         }
-        if matches!(method,"insert"|"get"|"contains"|"contains_bytes"|"contains_str"|"remove") {
-            if let Some(ty)=self.infer_expr_type(owner).filter(|t|t.starts_with("Map<")) {
-                let map=self.render_expr(owner,None);
+        if matches!(
+            method,
+            "insert" | "get" | "contains" | "contains_bytes" | "contains_str" | "remove"
+        ) {
+            if let Some(ty) = self
+                .infer_expr_type(owner)
+                .filter(|t| t.starts_with("Map<"))
+            {
+                let map = self.render_expr(owner, None);
                 if !ty.starts_with("Map<String, ") {
-                    if let ("contains",[key])=(method,args) {
-                        return Some(format!("{map}.contains_key({})",self.render_expr(&key.2,None)))
+                    if let ("contains", [key]) = (method, args) {
+                        return Some(format!(
+                            "{map}.contains_key({})",
+                            self.render_expr(&key.2, None)
+                        ));
                     }
                 } else {
-                    return match (method,args) {
-                        ("contains_bytes",[key])=>{
-                            let bytes=self.render_expr(&key.2,Some("[u8]"));
+                    return match (method, args) {
+                        ("contains_bytes", [key]) => {
+                            let bytes = self.render_expr(&key.2, Some("[u8]"));
                             Some(format!("(match str.view_utf8({bytes}) {{ .Some(_blood_key) => {map}.contains_key(_blood_key), .None => false }})"))
                         }
-                        ("contains"|"contains_str"|"get"|"remove",[key])=>{
-                            let op=if method.starts_with("contains") {"contains_key"} else {method};
-                            Some(format!("{map}.{op}({})",self.render_expr(&key.2,Some("str"))))
+                        ("contains" | "contains_str" | "get" | "remove", [key]) => {
+                            let op = if method.starts_with("contains") {
+                                "contains_key"
+                            } else {
+                                method
+                            };
+                            Some(format!(
+                                "{map}.{op}({})",
+                                self.render_expr(&key.2, Some("str"))
+                            ))
                         }
-                        ("insert",[key,value])=>{
-                            let element=ty.strip_prefix("Map<String, ")?.strip_suffix('>')?;
-                            Some(format!("{map}.insert({}, {})",self.render_expr(&key.2,Some("String")),self.render_expr(&value.2,Some(element))))
+                        ("insert", [key, value]) => {
+                            let element = ty.strip_prefix("Map<String, ")?.strip_suffix('>')?;
+                            Some(format!(
+                                "{map}.insert({}, {})",
+                                self.render_expr(&key.2, Some("String")),
+                                self.render_expr(&value.2, Some(element))
+                            ))
                         }
-                        _=>None
+                        _ => None,
                     };
                 }
             }
@@ -1689,21 +1727,49 @@ pub enum Ordering { Less, Equal, Greater }",
             (ty, "copy_within", _) if ty.starts_with("Vec<") => {
                 self.bytes_method(owner, method, args)
             }
-            ("Vec<u8>", "push_u64", [value]) => {
-                self.required
-                    .insert("std.io.fmt_u64".into(), "_blood_fmt_u64".into());
-                self.declare(
-                    "push_u64",
-                    "fn _blood_push_u64(mut dst: Vec<u8>, value: u64) {
-    let mut buf = [0u8; 20]
-    let length = _blood_fmt_u64(value, mut buf, 0usize).unwrap()
-    for i in 0usize..length { dst.push(buf[i]) }
+            ("Vec<u8>", "into_str_lossy", []) => {
+                self.declare("from_utf8_lossy", LOSSY);
+                if self.compact_text {
+                    self.declare(
+                        "bytes_text",
+                        "fn _blood_bytes_text(take bytes: Vec<u8>) -> _BloodText {
+    let n = bytes.len()
+    if str.view_utf8(bytes.as_slice()).is_none() {
+        return _BloodText.from_str(_blood_utf8_lossy(bytes.as_slice()).as_str())
+    }
+    if n > 23usize { return _BloodText { short: [0u8; 23], count: n, spill: bytes } }
+    _BloodText.from_str(str.view_utf8(bytes.as_slice()).unwrap())
 }",
+                    );
+                    Some(format!(
+                        "_blood_bytes_text({})",
+                        self.render_expr(owner, None)
+                    ))
+                } else {
+                    Some(format!(
+                        "_blood_utf8_lossy({}.as_slice())",
+                        self.render_expr(owner, None)
+                    ))
+                }
+            }
+            ("Vec<u8>", "push_u64" | "push_i64", [value]) => {
+                let ty = method.strip_prefix("push_")?;
+                self.required
+                    .insert(format!("std.io.fmt_{ty}"), format!("_blood_fmt_{ty}"));
+                self.declare(
+                    method,
+                    &format!(
+                        "fn _blood_{method}(mut dst: Vec<u8>, value: {ty}) {{
+    let mut buf = [0u8; 20]
+    let length = _blood_fmt_{ty}(value, mut buf, 0usize).unwrap()
+    for i in 0usize..length {{ dst.push(buf[i]) }}
+}}"
+                    ),
                 );
                 Some(format!(
-                    "_blood_push_u64(mut {}, {})",
+                    "_blood_{method}(mut {}, {})",
                     self.render_expr(owner, None),
-                    self.render_expr(&value.2, Some("u64"))
+                    self.render_expr(&value.2, Some(ty))
                 ))
             }
             ("Vec<u8>", _, _) => {

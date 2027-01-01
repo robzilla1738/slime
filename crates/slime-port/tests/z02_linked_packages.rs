@@ -5553,7 +5553,10 @@ test "pending keys outlive their input and invalid UTF-8 is absent" {
     let dir = source_tree(
         "owned_keys",
         &[
-            ("package.blood", "Package { name: \"owned_keys\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"owned_keys\", caps: [] }\n",
+            ),
             ("owned_keys.blood", source),
         ],
     );
@@ -5590,7 +5593,10 @@ test "escaped JSON keys compare without allocation and reject bad escapes" {
     let dir = source_tree(
         "key_text",
         &[
-            ("package.blood", "Package { name: \"key_text\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"key_text\", caps: [] }\n",
+            ),
             ("key_text.blood", source),
         ],
     );
@@ -5625,7 +5631,10 @@ test "preallocated JSON output preserves exact count and empty tail sizing" {
     let dir = source_tree(
         "json_bytes",
         &[
-            ("package.blood", "Package { name: \"json_bytes\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"json_bytes\", caps: [] }\n",
+            ),
             ("json_bytes.blood", source),
         ],
     );

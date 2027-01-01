@@ -3584,9 +3584,13 @@ impl BloodCtx<'_> {
             String::new()
         } else {
             let mut ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
-            if ts.first().is_some_and(|t|t=="str")
-                && matches!(intrinsics::path(callee).as_deref(),Some("Map.new"|"Map.with_capacity")) {
-                ts[0]="String".into();
+            if ts.first().is_some_and(|t| t == "str")
+                && matches!(
+                    intrinsics::path(callee).as_deref(),
+                    Some("Map.new" | "Map.with_capacity")
+                )
+            {
+                ts[0] = "String".into();
             }
             format!(".<{}>", ts.join(", "))
         };
