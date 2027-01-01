@@ -170,3 +170,52 @@ define i32 @probe() {
         );
     }
 }
+
+#[test]
+fn user_drop_runs_once_for_every_branch_including_unused_defaults() {
+    let source = r#"
+trait Drop { fn drop(mut self) }
+struct Guard { id: i32 }
+impl Drop for Guard {
+    fn drop(mut self) uses { Console } { println(self.id) }
+}
+pub fn main() uses { Console } {
+    let result: Result<Guard, Guard> = Err(Guard {id: 2i32})
+    let recovered = result.unwrap_or(Guard {id: 3i32})
+    println(recovered.id * 10i32)
+    let item: Option<Guard> = Some(Guard { id: 4i32 })
+    let selected = item.unwrap_or(Guard { id: 5i32 })
+    println(selected.id * 10i32)
+}
+"#;
+    let m = lower(source, PointerWidth::W64);
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true)).unwrap();
+    vm.call_by_name("main", vec![]).unwrap();
+    jit.call_by_name("main", vec![]).unwrap();
+    for output in [vm.take_stdout(), jit.take_stdout()] {
+        let mut events = output
+            .lines()
+            .map(|line| line.parse::<i32>().unwrap())
+            .collect::<Vec<_>>();
+        events.sort_unstable();
+        assert_eq!(events, [2, 3, 4, 5, 30, 40], "events: {output:?}");
+    }
+}
+
+#[test]
+fn owned_error_with_copy_success_is_destroyed_once() {
+    let source = r#"
+pub fn recover() -> i32 {
+    let result: Result<i32, String> = Err(String.from("unused"))
+    result.unwrap_or(7i32)
+}
+"#;
+    let m = lower(source, PointerWidth::W64);
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default().with_verify(true)).unwrap();
+    assert_eq!(vm.call_by_name("recover", vec![]).unwrap(), Value::I32(7));
+    assert_eq!(jit.call_by_name("recover", vec![]).unwrap(), Value::I32(7));
+    assert_eq!((vm.alloc_count, vm.free_count), (1, 1));
+    assert_eq!((jit.alloc_count(), jit.drop_count()), (1, 1));
+}
