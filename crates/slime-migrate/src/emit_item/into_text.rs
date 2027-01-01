@@ -1,4 +1,4 @@
-//! Reify Rust's anonymous input bounds. An owned String must move through
+//! Reify Rust's generic text conversion bounds. An owned String must move through
 //! the conversion, while a borrowed str needs fresh storage at the call
 //! to into(), which need not be at the beginning of the function.
 use syn::{FnArg, GenericArgument, Item, PathArguments, Signature, Type, TypeParamBound};
@@ -51,10 +51,11 @@ impl TextBound {
 
     pub(super) fn specialize(&mut self, sig: &Signature) -> Option<Signature> {
         if !self.enabled
-            || !sig
-                .inputs
-                .iter()
-                .any(|arg| matches!(arg, FnArg::Typed(p) if is_text_bound(&p.ty)))
+            || (sig.generics.params.is_empty()
+                && !sig
+                    .inputs
+                    .iter()
+                    .any(|arg| matches!(arg, FnArg::Typed(p) if is_text_bound(&p.ty))))
         {
             return None;
         }
@@ -67,6 +68,28 @@ impl TextBound {
             return None;
         }
         let mut sig = sig.clone();
+        let mut changed = false;
+        let mut names = Vec::new();
+        for param in sig.generics.type_params_mut() {
+            names.push(param.ident.clone());
+            changed |= rewrite_bounds(&mut param.bounds);
+        }
+        if let Some(clause) = &mut sig.generics.where_clause {
+            for predicate in &mut clause.predicates {
+                let syn::WherePredicate::Type(pred) = predicate else {
+                    continue;
+                };
+                let Type::Path(ty) = &pred.bounded_ty else {
+                    continue;
+                };
+                if pred.lifetimes.is_none()
+                    && ty.qself.is_none()
+                    && ty.path.get_ident().is_some_and(|id| names.contains(id))
+                {
+                    changed |= rewrite_bounds(&mut pred.bounds);
+                }
+            }
+        }
         for (position, arg) in sig.inputs.iter_mut().enumerate() {
             let FnArg::Typed(p) = arg else { continue };
             if !is_text_bound(&p.ty) {
@@ -80,9 +103,10 @@ impl TextBound {
                 .params
                 .push(syn::parse_quote!(#name: RustIntoText));
             *p.ty = syn::parse_quote!(#name);
+            changed = true;
         }
-        self.used = true;
-        Some(sig)
+        self.used |= changed;
+        changed.then_some(sig)
     }
 
     pub(super) fn emit(&self, out: &mut String, indent: usize) {
@@ -105,7 +129,24 @@ fn is_text_bound(ty: &Type) -> bool {
     if it.bounds.len() != 1 {
         return false;
     }
-    let Some(TypeParamBound::Trait(bound)) = it.bounds.first() else {
+    it.bounds.first().is_some_and(is_into_string)
+}
+
+fn rewrite_bounds(
+    bounds: &mut syn::punctuated::Punctuated<TypeParamBound, syn::Token![+]>,
+) -> bool {
+    let mut changed = false;
+    for bound in bounds {
+        if is_into_string(bound) {
+            *bound = syn::parse_quote!(RustIntoText);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn is_into_string(bound: &TypeParamBound) -> bool {
+    let TypeParamBound::Trait(bound) = bound else {
         return false;
     };
     if bound.lifetimes.is_some() || !matches!(bound.modifier, syn::TraitBoundModifier::None) {
