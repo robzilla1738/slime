@@ -62,8 +62,8 @@ def check(cli, root):
         assert result.returncode == 1 and b"ERR " in result.stderr, result
         assert target.read_bytes() == previous
 
-    n = sum(len(packets(data)) for data in links[:2])
-    coded = sum((len(packets(data)) - 2) * ms * 48 * 2
+    n = sum(len(tuple(packets(data))) for data in links[:2])
+    coded = sum((len(tuple(packets(data))) - 2) * ms * 48 * 2
                 for data, ms in zip(links[:2], [20, 5], strict=True))
     for limit in [dict(frames=n - 1), dict(samples=coded - 1), dict(budget=coded * 4 - 1)]:
         result = invoke(stereo, **limit)
