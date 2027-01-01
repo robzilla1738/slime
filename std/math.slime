@@ -167,3 +167,140 @@ test "binary64 cube roots include signed zero and smallest subnormal" {
     assert cbrt_f64(f64.from_bits(1u64)).to_bits() == 0x2990000000000000u64
     assert cbrt_f64(-0.0f64).to_bits() == 0x8000000000000000u64
 }
+
+// Nonzero finite binary64 as (unbiased exponent, 53-bit significand).
+@no_alloc
+fn normalized64(bits: u64) -> (i32, u64) {
+    let biased = ((bits >> 52u32) & 2047u64).to_i32()
+    let mut m = bits & 0xfffffffffffffu64
+    if biased != 0i32 { return (biased - 1023i32, m | 0x10000000000000u64) }
+    let mut e = -1022i32
+    while m < 0x10000000000000u64 {
+        m = m << 1u32
+        e -= 1i32
+    }
+    (e, m)
+}
+
+// Collapse all discarded nonzero bits into the low bit.
+@no_alloc
+fn jam_right(x: u128, distance: i32) -> u128 {
+    if distance == 0i32 || x == 0u128 { return x }
+    if distance >= 128i32 { return 1u128 }
+    let n = distance.to_u32()
+    let shifted = x >> n
+    if (shifted << n) != x { shifted | 1u128 } else { shifted }
+}
+
+@no_alloc
+fn rounded64(sign: u64, magnitude: u128, exponent: i32) -> f64 {
+    if magnitude == 0u128 { return 0.0f64 }
+    let mut e = exponent
+    let mut m = magnitude
+    if (m >> 127u32) != 0u128 {
+        m = jam_right(m, 1i32)
+        e += 1i32
+    }
+    while (m >> 126u32) == 0u128 {
+        m = m << 1u32
+        e -= 1i32
+    }
+    if e < -1022i32 {
+        m = jam_right(m, -1022i32 - e)
+        e = -1022i32
+    }
+    // Keep bits 126..74. The guard bit and all lower bits decide ties to even.
+    let half = 1u128 << 73u32
+    let tail = m & ((half << 1u32) - 1u128)
+    let mut sig = (m >> 74u32).to_u64()
+    if tail > half || (tail == half && (sig & 1u64) != 0u64) { sig += 1u64 }
+    if sig == 0x20000000000000u64 {
+        sig = sig >> 1u32
+        e += 1i32
+    }
+    if e > 1023i32 { return f64.from_bits(sign | 0x7ff0000000000000u64) }
+    if sig < 0x10000000000000u64 { return f64.from_bits(sign | sig) }
+    f64.from_bits(sign | ((e + 1023i32).to_u64() << 52u32) | (sig & 0xfffffffffffffu64))
+}
+
+/// Compute x*y+z with one rounding to nearest, ties to even, and canonical NaNs.
+/// The exact product has at most 106 bits. Align its leading bit at 126,
+/// leaving room for a carry and retaining all bits when cancellation is possible.
+@no_alloc
+pub fn fused_mul_add_f64(x: f64, y: f64, z: f64) -> f64 {
+    let a = x.to_bits()
+    let b = y.to_bits()
+    let c = z.to_bits()
+    let sign_mask = 0x8000000000000000u64
+    let aa = a & 0x7fffffffffffffffu64
+    let bb = b & 0x7fffffffffffffffu64
+    let cc = c & 0x7fffffffffffffffu64
+    let inf = 0x7ff0000000000000u64
+    let nan = f64.from_bits(0x7ff8000000000000u64)
+    let ps = (a ^ b) & sign_mask
+    let cs = c & sign_mask
+    if aa > inf || bb > inf || cc > inf { return nan }
+    if aa == inf || bb == inf {
+        if aa == 0u64 || bb == 0u64 || (cc == inf && ps != cs) { return nan }
+        return f64.from_bits(ps | inf)
+    }
+    if cc == inf { return z }
+    if aa == 0u64 || bb == 0u64 {
+        if cc == 0u64 { return f64.from_bits(ps & cs) }
+        return z
+    }
+    let (ex, mx) = normalized64(a)
+    let (ey, my) = normalized64(b)
+    let product = mx.to_u128() * my.to_u128()
+    let high = (product >> 105u32) != 0u128
+    let p = product << (if high { 21u32 } else { 22u32 })
+    let ep = ex + ey + (if high { 1i32 } else { 0i32 })
+    if cc == 0u64 { return rounded64(ps, p, ep) }
+    let (ez, mz) = normalized64(c)
+    let addend = mz.to_u128() << 74u32
+    if ep > ez || (ep == ez && p >= addend) {
+        let aligned = jam_right(addend, ep - ez)
+        return rounded64(ps, if ps == cs { p + aligned } else { p - aligned }, ep)
+    }
+    let aligned = jam_right(p, ez - ep)
+    rounded64(cs, if ps == cs { addend + aligned } else { addend - aligned }, ez)
+}
+
+// Compare a cube of at most 54-bit integers to target * 2^64.
+// Form the high 128 bits by adding the carry from the low product.
+@no_alloc
+fn cube_order(candidate: u64, target: u128) -> i32 {
+    let x = candidate.to_u128()
+    let square = x * x
+    let lo = (square & 0xffffffffffffffffu128) * x
+    let hi = (square >> 64u32) * x + (lo >> 64u32)
+    if hi < target { return -1i32 }
+    if hi > target || (lo & 0xffffffffffffffffu128) != 0u128 { return 1i32 }
+    0i32
+}
+
+/// Real binary64 cube root, rounded to nearest with even ties. The cube
+/// root of every nonzero finite input is normal, even for subnormal inputs.
+@no_alloc
+pub fn cbrt_f64(x: f64) -> f64 {
+    let bits = x.to_bits()
+    let magnitude = bits & 0x7fffffffffffffffu64
+    if magnitude > 0x7ff0000000000000u64 { return f64.from_bits(0x7ff8000000000000u64) }
+    if magnitude == 0u64 || magnitude == 0x7ff0000000000000u64 { return x }
+    let (e, m) = normalized64(bits)
+    let exp = (if e < 0i32 { e - 2i32 } else { e }) / 3i32
+    let rem = (e - exp * 3i32).to_u32()
+    // For a 53-bit root significand s, compare s^3 to m * 2^(104+rem).
+    let target = m.to_u128() << (40u32 + rem)
+    let mut lo = 0x10000000000000u64
+    let mut hi = 0x20000000000000u64
+    while hi - lo > 1u64 {
+        let mid = (hi + lo) >> 1u32
+        if cube_order(mid, target) <= 0i32 { lo = mid } else { hi = mid }
+    }
+    // Cube the exact midpoint between adjacent candidate significands.
+    let cmp = cube_order(lo * 2u64 + 1u64, target << 3u32)
+    if cmp < 0i32 || (cmp == 0i32 && (lo & 1u64) != 0u64) { lo += 1u64 }
+    let encoded = ((exp + 1022i32).to_u64() << 52u32) + lo
+    f64.from_bits((bits & 0x8000000000000000u64) | encoded)
+}
