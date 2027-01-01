@@ -22,3 +22,17 @@ PY
 ```
 
 File checks passed for 57 standard library, 185 package and eight example sources. Previously 17 paths into the Opus decoder failed. Inferring dot as f32 also prevented a false f64 mismatch in five graphics checks. This tests vector type checking only. Vector execution, half precision, the remaining intrinsics, full stage equivalence, other hosts and qualified performance remain open.
+
+## Review correction at d3bceb91
+
+An independent two-module program exposed an unrelated private cosine being called by both engines. Additional controls at 1d6fbaee and 0e9c0031 exposed missing floating and integer absolute values. Removing the unconditional free-function search across modules also revealed a lost module path for imported generic calls. MIR now carries that path through specialization.
+
+```sh
+export Z03_WORK=target/float5
+SLIMEC_CC="$(command -v clang)" bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/$Z03_WORK/s2/slimec"
+python3 -B compiler/tests/math_calls.py -v
+python3 -B compiler/tests/generic_calls.py -v
+```
+
+Seven math tests took 1.43 seconds. All 14 generic controls passed in 1.94 seconds. Both 527,592-byte stages match at SHA-256 02bcc4bf911650f93cb2f819a55ab14cf8ba4bd72e6b0bdeb07b3e82335755b1. All 25 generated programs matched. The combined source checks above also passed after the lookup and abs correction, before the final MIR path fix.
