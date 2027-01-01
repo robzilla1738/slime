@@ -1,0 +1,52 @@
+//! Find grayscale contours by subtracting square erosion from dilation. Supply a nonempty row-major image, width, radius and equal-sized destination. Neighborhoods clip to the image. Radius zero produces black.
+
+@copy
+pub enum GrayMorphologyError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn start(p: usize, radius: usize) -> usize {
+    if p > radius { p - radius } else { 0usize }
+}
+
+@no_alloc
+fn stop(p: usize, radius: usize, limit: usize) -> usize {
+    if radius >= limit - p { limit } else { p + radius + 1usize }
+}
+
+@no_alloc
+pub fn gradient(src: [u8], w: usize, radius: usize, mut dst: [u8]) -> Result<(), GrayMorphologyError> {
+    if w == 0usize || src.len() == 0usize || src.len() % w != 0usize { return Err(.InvalidShape) }
+    if dst.len() != src.len() { return Err(.Capacity) }
+    let h = src.len() / w
+    for y in 0usize..h {
+        for x in 0usize..w {
+            let mut low = 255u8
+            let mut high = 0u8
+            for j in start(y, radius)..stop(y, radius, h) {
+                for i in start(x, radius)..stop(x, radius, w) {
+                    let v = src[j * w + i]
+                    if v < low { low = v }
+                    if v > high { high = v }
+                }
+            }
+            dst[y * w + x] = high - low
+        }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0u8; 4]
+    gradient([3u8, 4u8, 17u8, 15u8], 4usize, 1usize, mut out)?
+    assert out[0usize] == 1u8 && out[1usize] == 14u8 && out[3usize] == 2u8
+}
+
+test "reject partial rows before writing" {
+    let mut dst = [9u8; 3]
+    assert gradient([1u8, 2u8, 3u8], 2usize, 1usize, mut dst).is_err()
+    assert dst[0usize] == 9u8
+}
