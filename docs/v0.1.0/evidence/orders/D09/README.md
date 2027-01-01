@@ -1047,3 +1047,25 @@ time python3 -B "$OUT/review_av1_restart.py" "$MCLI" 11
 ```
 
 28 temporal frames and five control frames matched libdav1d, as did 14 pictures across sequence resets at each of presets 10 and 11. Existing inter and keyframe checks passed. The 18 VM checks include a direct displacement and rounding case. Native test driver grew from 3,369,688 to 3,386,920 bytes (+17,232). Initial build 19.40 s, cached build 3.69 s, temporal proof 0.84 s, inter 1.34 s, keyframe 1.46 s, VM 3.43 s, reviewer comparisons 0.14 s each. Locked check passed. Future references, compound prediction, hidden pictures, overlapped and warped motion, and the other AV1 limitations in the package README remain open.
+
+### D09 — VP9 alternative references, superframes and compound prediction
+
+At `b824f39e` an ordinary keyframe passed and the indexed equivalent failed with 1803. Commit `002bb9df` validates VP9 Annex B packet indexes, enforces budgets on every coded picture, retains hidden references and excludes them from display. The two-pass comparison at `64d73826` then hit unsupported compound mode 1850. Commit `d2fb1ff3` selects fixed and variable references by sign bias, adapts the compound mode and reference contexts, searches both vector lists and blends both predictions before adding the residual.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_vp9_superframes.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_altref.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_contexts.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 32 index widths and count combinations passed. Seven invalid or hidden-only inputs preserved prior output. Two real two-pass streams with 60 displayed and seven hidden pictures matched both libvpx and FFmpeg in IVF and WebM. Locked resolution, serial, video and WebM controls passed, as did 19 VM tests including the three aggregate superframe limits. Native driver grew from 3,386,920 to 3,403,752 bytes (+16,832). Build 19.65 s, cached build 3.43 s. Superframe, two-pass, serial, video, WebM and VM checks took 0.63, 2.74, 2.79, 3.66, 0.55 and 3.42 seconds respectively. Segmentation, hidden non-key intra-only pictures, scaled display sizes and high profiles remain open. No change to fuzz or performance qualification.
