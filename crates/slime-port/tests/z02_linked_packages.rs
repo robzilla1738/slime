@@ -1057,3 +1057,39 @@ describe("hours", () => {
     run(&dir, "node", &["--test", "rates.test.ts"]);
     check(SourceLang::TypeScript, &dir, 2, 1, 2);
 }
+
+#[test]
+fn typescript_guards_and_named_captures_are_executed() {
+    let dir = source_tree(
+        "labels",
+        &[
+            ("package.json", r#"{"name":"labels","version":"1.0.0","type":"module"}"#),
+            ("labels.ts", r#"
+export function label(input: string): string;
+export function label(input: number): string;
+export function label(input: string | number): string {
+    if (typeof input === "number") { return `#${Math.round(input)}`; }
+    if (typeof input !== "string" || input.length === 0) { throw new Error("empty"); }
+    const found = /^(?<name>[a-z]+)(?<level>\d+)?$/i.exec(input);
+    if (!found?.groups) { return "invalid"; }
+    const { name, level = "0" } = found.groups as { name: string; level?: string; };
+    return `${name.toLowerCase()}:${level}`;
+}
+"#),
+            ("labels.test.ts", r#"
+import { describe, it } from "node:test";
+import assert from "node:assert";
+import { label } from "./labels.ts";
+describe("label", () => {
+    it("named", () => { assert.strictEqual(label("AbC007"), "abc:007"); });
+    it("absent", () => { assert.strictEqual(label("Hi"), "hi:0"); });
+    it("invalid", () => { assert.strictEqual(label("1a"), "invalid"); });
+    it("round", () => { assert.strictEqual(label(-2.5), "#-2"); });
+    it("throw", () => { assert.throws(() => { label(""); }); });
+});
+"#),
+        ],
+    );
+    run(&dir, "node", &["--test", "labels.test.ts"]);
+    check(SourceLang::TypeScript, &dir, 2, 1, 5);
+}
