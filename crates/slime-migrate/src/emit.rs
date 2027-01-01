@@ -35,6 +35,7 @@ pub struct FnRecord {
 /// Active emission context shared across item, statement, and expression emitters.
 pub struct Emitter {
     pub(crate) text_bound: crate::emit_item::into_text::TextBound,
+    pub(crate) owned_iter: crate::emit_item::owned_iter::OwnedIter,
     pub(crate) text_parsers: BTreeMap<String, String>,
     pub(crate) display_paths: BTreeSet<String>,
     /// Helpers needed in this module, isolated across nested modules.
@@ -133,6 +134,7 @@ impl Emitter {
             text_bound: Default::default(),
             display_paths: BTreeSet::new(),
             text_parsers: BTreeMap::new(),
+            owned_iter: Default::default(),
             float_casts: Default::default(),
             cast_prefix,
             out: String::with_capacity(src.len()),

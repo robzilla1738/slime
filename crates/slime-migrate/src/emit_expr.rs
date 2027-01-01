@@ -261,7 +261,7 @@ impl Emitter {
             Expr::Struct(es) if es.qself.is_none() => {
                 let ident = es.path.get_ident()?;
                 let name = escape_ident(&ident.to_string());
-                self.index.display_types.contains_key(&name).then_some(name)
+                (self.index.display_types.contains_key(&name) || self.owned_iter.handles(&name)).then_some(name)
             }
             Expr::Path(ep) => {
                 if ep.qself.is_none() {
@@ -1824,6 +1824,15 @@ impl Emitter {
     }
 
     fn render_for_iter(&mut self, expr: &Expr) -> String {
+        let source = match expr {
+            Expr::MethodCall(call) if call.method == "into_iter" && call.args.is_empty() => &*call.receiver,
+            _ => expr,
+        };
+        if !self.owned_iter.is_empty() && self.safe_ref_depth_of_expr(source) == 0
+            && self.infer_simple_expr_type(source).is_some_and(|ty| self.owned_iter.handles(&ty))
+        {
+            return format!("{}.into_iter()", self.render_no_struct_cond(source));
+        }
         match expr {
             Expr::MethodCall(mc) if mc.args.is_empty() && matches!(mc.method.to_string().as_str(), "iter" | "into_iter" | "iter_mut") => {
                 self.render_no_struct_cond(&mc.receiver)

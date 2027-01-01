@@ -2,6 +2,7 @@
 
 pub(crate) mod display;
 mod from_str;
+pub(crate) mod owned_iter;
 pub(crate) mod into_text;
 
 use crate::emit::Emitter;
@@ -69,6 +70,7 @@ impl Emitter {
         self.text_bound = into_text::TextBound::for_items(&file.items);
         self.display_paths = display::paths(&file.items);
         self.text_parsers = from_str::adapters(&file.items);
+        self.owned_iter = owned_iter::OwnedIter::for_items(&file.items, &self.index);
         syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
@@ -172,6 +174,7 @@ impl Emitter {
         }
         self.emit_float_helpers();
         self.text_bound.emit(&mut self.out, self.indent);
+        self.owned_iter.emit(&mut self.out, self.indent);
         if only_set.is_none() {
             self.flush_eof_comments();
         }
@@ -623,6 +626,7 @@ impl Emitter {
             self.module_path.push_str("::");
             self.module_path.push_str(&name);
             let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
+            let parent_iter = std::mem::replace(&mut self.owned_iter, owned_iter::OwnedIter::for_items(items, &self.index));
             let parent_parsers = std::mem::replace(&mut self.text_parsers, from_str::adapters(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
@@ -642,6 +646,8 @@ impl Emitter {
             }
             self.emit_float_helpers();
             self.text_bound.emit(&mut self.out, self.indent);
+            self.owned_iter.emit(&mut self.out, self.indent);
+            self.owned_iter = parent_iter;
             self.text_bound = parent_text;
             self.float_casts = parent_casts;
             self.display_paths = parent_display;
@@ -1009,7 +1015,8 @@ impl Emitter {
     }
 
     fn emit_impl(&mut self, imp: &ItemImpl) {
-        let inherent = from_str::inherent(imp, &self.text_parsers);
+        let inherent = from_str::inherent(imp, &self.text_parsers)
+            .or_else(|| self.owned_iter.inherent(imp));
         let imp = inherent.as_ref().unwrap_or(imp);
         let line = imp.impl_token.span.start().line;
         self.emit_doc_attrs(&imp.attrs);
