@@ -162,6 +162,13 @@ pub fn is_float_vector(t: str) -> bool {
     t == "vec2" || t == "vec3" || t == "vec4"
 }
 
+pub fn matrix_width(ty: str) -> usize {
+    if ty == "mat2" { return 2usize }
+    if ty == "mat3" { return 3usize }
+    if ty == "mat4" { return 4usize }
+    0usize
+}
+
 pub fn vector_width(ty: str) -> usize {
     if ty == "vec2" { return 2usize }
     if ty == "vec3" { return 3usize }
@@ -1697,7 +1704,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let num_r = is_num_ty(rt.as_str()) || rt.as_str() == "float" || rt.as_str() == "int"
                 if vec_l && num_r { ty = lt }
                 else if num_l && vec_r { ty = rt }
-                else if lt.as_str() == "mat4" && rt.as_str() == "vec4" { ty = rt }
+                else if matrix_width(lt.as_str()) > 0usize && eu32 == 15u32 && matrix_width(lt.as_str()) == vector_width(rt.as_str()) { ty = rt }
                 else {
                     if !tys_compatible(prog, lt.as_str(), rt.as_str()) && lt.as_str() != "unknown" && rt.as_str() != "unknown" {
                         let mut msg = String.from("incompatible operand types `")
@@ -1831,6 +1838,23 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let ae = ai + ell.to_usize()
                 while ai < ae { arg_tys.push(check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown")); ai += 1usize }
                 let m = etext.as_str()
+                let dimension = matrix_width(ns.as_str())
+                if ns_kind == 1u32 && dimension > 0usize && (m == "identity" || m == "from_cols") {
+                    let columns = if m == "identity" { 0usize } else { dimension }
+                    if arg_tys.len() != columns {
+                        ctx.diags.push(diag_new("E0309", "invalid matrix column count", est, een))
+                    }
+                    let mut j = 0usize
+                    while j < arg_tys.len() {
+                        if arg_tys[j] != "unknown" && vector_width(arg_tys[j].as_str()) != dimension {
+                            ctx.diags.push(diag_new("E_TYPE_MISMATCH", "invalid matrix column width", est, een))
+                        }
+                        j += 1usize
+                    }
+                    set_expr_ty(mut ctx, ea, ns.as_str())
+                    set_expr_ty(mut ctx, eid, ns.as_str())
+                    return ns
+                }
                 if ns_kind == 2u32 {
                     let signature = match function_symbol(prog, m, ns.as_str()) {
                         Some(i) => {
@@ -2358,7 +2382,7 @@ fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32)
         Some(_) => { return 0u32 }
         None => {}
     }
-    if is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" { return 1u32 }
+    if matrix_width(nm) > 0usize || is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" { return 1u32 }
     if is_struct_name(prog, nm) || is_enum_name(prog, nm) { return 0u32 }
     match constant_reference(prog, ctx.caller_mod, eu) {
         Some(_) => { return 0u32 }

@@ -208,6 +208,32 @@ static inline slime_vec3 slime_vec3_cross(slime_vec3 a, slime_vec3 b) {
     }};
 }
 
+/* Columns use the same representation as vector operands. */
+#define SLIME_MATRIX(T,V,N)                                                    \
+typedef struct { V col[N]; } T;                                                \
+static inline T T##_identity(void) {                                           \
+    T result = {0};                                                            \
+    for (size_t i=0; i<N; ++i) result.col[i].v[i] = 1.0f;                     \
+    return result;                                                             \
+}                                                                               \
+static inline V T##_apply(T a, V x) {                                          \
+    V result = V##_mul(a.col[0], V##_splat(x.v[0]));                           \
+    for (size_t i=1; i<N; ++i)                                                 \
+        result = V##_add(result, V##_mul(a.col[i], V##_splat(x.v[i])));         \
+    return result;                                                             \
+}                                                                               \
+static inline T T##_mul(T a, T b) {                                            \
+    for (size_t j=0; j<N; ++j) b.col[j] = T##_apply(a,b.col[j]);               \
+    return b;                                                                  \
+}
+SLIME_MATRIX(slime_mat2, slime_vec2, 2)
+SLIME_MATRIX(slime_mat3, slime_vec3, 3)
+SLIME_MATRIX(slime_mat4, slime_vec4, 4)
+#undef SLIME_MATRIX
+#define slime_mat2_from_cols(...) ((slime_mat2){{__VA_ARGS__}})
+#define slime_mat3_from_cols(...) ((slime_mat3){{__VA_ARGS__}})
+#define slime_mat4_from_cols(...) ((slime_mat4){{__VA_ARGS__}})
+
 /* Arguments are saved into typed locals before clamping. */
 #define slime_min_int(x,y) ((x) < (y) ? (x) : (y))
 #define slime_max_int(x,y) ((x) > (y) ? (x) : (y))

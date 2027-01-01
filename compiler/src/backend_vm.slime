@@ -9,7 +9,7 @@
 //! cannot execute fails with an explicit error instead of a silent default.
 
 use crate.ast.{NO_NODE}
-use crate.check.{arithmetic_method, float_method, generic_inner, math_arity, is_float_vector, vector_component, vector_method, vector_width}
+use crate.check.{arithmetic_method, float_method, generic_inner, math_arity, is_float_vector, matrix_width, vector_component, vector_method, vector_width}
 use crate.integer.{arithmetic, arithmetic_op, ready}
 use crate.token.{Diag, IntBase, diag_new, strip_underscores, wide_magnitude}
 use crate.mir.{
@@ -401,6 +401,59 @@ fn conv_int(m_name: str, source: Val) -> (bool, Val, String) {
     }
 }
 
+fn build_matrix(ty: str, columns: [Val]) -> (bool, Val, String) {
+    let n = matrix_width(ty)
+    let mut result = val_agg(ty)
+    let mut j = 0usize
+    while j < n {
+        if columns.len() == 0usize {
+            let mut col = val_agg(if n == 2usize { "vec2" } else if n == 3usize { "vec3" } else { "vec4" })
+            let mut i = 0usize
+            while i < n {
+                col.kids.push(val_f32(if i == j { 1.0f32 } else { 0.0f32 }))
+                i += 1usize
+            }
+            result.kids.push(col)
+        } else if columns.len() == n && vector(columns[j]) && columns[j].kids.len() == n {
+            result.kids.push(clone_val(columns[j]))
+        } else { return (false, val_unit(), String.from("invalid matrix columns")) }
+        j += 1usize
+    }
+    (true, result, String.new())
+}
+
+fn transform(matrix: Val, column: Val) -> Val {
+    let mut out = val_agg(column.s.as_str())
+    let mut i = 0usize
+    while i < column.kids.len() {
+        let mut total = 0.0f32
+        let mut j = 0usize
+        while j < column.kids.len() {
+            let term = component(matrix.kids[j], i) * component(column, j)
+            total = if j == 0usize { term } else { total + term }
+            j += 1usize
+        }
+        out.kids.push(val_f32(total))
+        i += 1usize
+    }
+    out
+}
+
+fn matrix_product(a: Val, b: Val) -> (bool, Val, String) {
+    if b.kids.len() != a.kids.len() {
+        return (false, val_unit(), String.from("matrix dimensions differ"))
+    }
+    if vector(b) { return (true, transform(a, b), String.new()) }
+    if a.s != b.s { return (false, val_unit(), String.from("invalid matrix product")) }
+    let mut result = val_agg(b.s.as_str())
+    let mut j = 0usize
+    while j < b.kids.len() {
+        result.kids.push(transform(a, b.kids[j]))
+        j += 1usize
+    }
+    (true, result, String.new())
+}
+
 fn vector(v: Val) -> bool {
     match v.kind { .Agg => is_float_vector(v.s.as_str()), _ => false }
 }
@@ -688,6 +741,10 @@ fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
 }
 
 fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
+    if name.len() > 4usize && name.starts_with("mat") && (name.ends_with(".identity") || name.ends_with(".from_cols")) {
+        let ty = name[0usize..4usize]
+        if matrix_width(ty) > 0usize { return build_matrix(ty, args) }
+    }
     if is_float_vector(name) { return build_vector(name, args) }
     if args.len() > 0usize && vector(args[0usize]) {
         let rhs = if args.len() == 2usize { clone_val(args[1usize]) } else { val_unit() }
@@ -994,7 +1051,13 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             let wide = match a.kind { .Wide => true, _ => false }
                             let au = match a.kind { .UInt => true, .Wide => true, _ => false }
                             let bu = match b.kind { .UInt => true, _ => false }
-                            if vector(a) || vector(b) {
+                            if matrix_width(a.s.as_str()) > 0usize && match a.kind { .Agg => true, _ => false } {
+                                if oc != 15u32 { return (false, val_unit(), String.from("invalid matrix operation")) }
+                                let (ok, result, err) = matrix_product(a, b)
+                                if !ok { return (false, val_unit(), err) }
+                                out_v = result
+                            }
+                            else if vector(a) || vector(b) {
                                 let (ok, result, err) = vector_binary(oc, a, b)
                                 if !ok { return (false, val_unit(), err) }
                                 out_v = result
