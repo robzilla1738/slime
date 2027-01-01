@@ -217,3 +217,26 @@ cargo clippy --locked --offline --workspace --all-targets -q -- -D warnings
 
 These are local checks. Hardware, other operating systems and full timing
 and size qualification remain separate.
+
+## Compact buffer milestone
+
+At a78460aa the reviewed descriptor layout and observer ran together.
+Six Rust cases passed, including the previous compaction leak, along
+with four clients on VM, JIT, native and Wasm. Debug CLI 167131456 bytes.
+Same macOS arm64 setup as above. This check does not qualify performance.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --locked --offline -q -p slime-cli
+cargo test -q --locked --offline -p slime-lower --test review_count_identity --test review_nested_retain --test row_owners --test review_transfer_compaction
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for name in ["slime-cli/tests/buffer_copies","slime-lower/tests/dense_budget","slime-lower/tests/review_compact_relocate","slime-lower/tests/recursive_snapshot"]:
+    check.__globals__["PROGRAM"] = Path(f"crates/{name}.slime").read_text()
+    check()
+PY
+wc -c "$SLIME_BIN"
+```

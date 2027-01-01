@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "7e1527504e01513cfc554c87b3a0dc479182b40e",
-    "note": "Adaptive AV1 segments, compound and global motion, MP4 presentation, AVC scaling matrices and HEVC references passed focused comparisons. More codec modes, full fuzz targets and performance remain open.",
+    "commit": "59417f123bf2a6b08bfbb7999d8fe0f2a5f21fe3",
+    "note": "Live WebM, AV1 segments, HEVC matrices and multiple slices passed focused checks. Decoder campaigns cover 27 selectors. Additional profiles, full fuzz counts, official suites and hardware remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "7b409b49baf3aae572584bf19e5ef4d8dd5809d1",
-    "note": "189 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "d29cef04341328d9923e74d505ebf3c8c6d461b7",
+    "note": "200 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "afcdb4cd7378ec4592ab494255342cd586ff1dda",
-    "note": "Named and anonymous Into<String> plus where clauses passed mixed ownership, UTF-8 and embedded NUL cases. Custom conversions and whole-crate migration are open.",
+    "commit": "d29cef04341328d9923e74d505ebf3c8c6d461b7",
+    "note": "Private forwarding, root aliases, nested module preludes and cyclic sibling fixtures now pass. Whole slime-hir still stops at imported parent bindings. Full crate migration and targets remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "42ca5137e2b91c0e26e12e1fe58980aa0f7b2b4f",
-    "note": "Ten of 20 Blood packages passed including Graph. The combined table and column lifetime regressions passed. Bitmap still exceeds an allocation budget. Other packages and language migrations remain.",
+    "commit": "1a4ec290bd7279dfd34204f1567ef06b99dfb099",
+    "note": "11 of 20 Blood packages passed including Bitmap. Compact vector headers reduced its 148 KiB case to 52 KiB without delaying allocation. Diff, other packages and language migrations remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "76987dbf30c47502eaf0c860eec3361170248ed1",
-    "note": "All 131 standard tests passed in VM and native builds. Stage two and three match. Initial VM package scan passed 431 of 480 cases. Package coverage, size and general self-hosting remain open.",
+    "commit": "54e49460676077868eb75543374c556052d95fcb",
+    "note": "131/131 standard tests passed in VM and native builds. Local dependencies, visibility, shift methods and multiline continuations passed focused checks. Bootstrap matches at 1069928 bytes. Full package results and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

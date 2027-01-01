@@ -925,3 +925,53 @@ SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_packets_edge
 python3 -B docs/v0.1.0/feature_progress.py --check
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## Through d29cef04
+
+200 reviewed implementation and test changes staged. Counts below describe
+working subsets, not final acceptance. Same macOS arm64 tools as above.
+
+* Live WebM at f0967b23 preserved 13 mixed-width clusters. At bac2490c
+  27 full decoder or shaper selectors accepted 96 mutations and rejected
+  228. 3da51e9d added HEVC matrices and 59417f12 separate slices. The
+  independent cases checked 30 matrix pictures, nine uneven slice frames
+  and four missing slices. [D09 proof and profile limits](../D09/README.md).
+* 973bfa3c and a0ef8635 added numeric methods and continuation handling.
+  54e49460 resolves local package paths. The independent diamond and
+  transitive import denial passed on all three compiler paths. Stage two
+  and three had identical C and executable output. Size grew 4.97% to
+  1069928 bytes. [Self-host evidence](../Z03/README.md).
+* At 43b4b3bd a [compact header](../Z02/buffer-layout.md) preserves the
+  initial reservation while lowering the 1024-row case from 148 to
+  52 KiB. At a78460aa [copy counts](../Z02/buffer-copies.md) survived
+  snapshot round trips and the [combined checks](combined-checks.md)
+  passed. 1a4ec290 adds [Bitmap](../Z02/README.md). Adding the independent
+  cross-container flip case to the pinned package gave 27/27 in Blood
+  and JIT, 3/3 focused VM tests and 62 linked importer tests. JIT took
+  53.61 seconds including compilation.
+* d29cef04 fixes [private forwarding and nested prelude aliases](../Z01/import-forwarding.md).
+  The independent consumer printed 63 in both languages. The complete
+  slime-hir translation still fails to import a parent's private names.
+
+Use MCLI, Z03_SLIMEC and SLIME_BIN as built in the linked proofs. For
+Bitmap set SOURCE to a fresh archive of pkg/bitmap from the pinned
+revision, PORT to the port binary and OUT to a fresh directory.
+
+```sh
+python3 -B packages/media/tests/review_live_vint.py "$MCLI"
+python3 -B packages/media/tests/test_review_pcm_campaign.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_weights.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_holes.py "$MCLI"
+python3 -B compiler/tests/review_shared_library.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_shift_boundaries.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_indent_tabs.py "$SLIME_BIN" "$Z03_SLIMEC"
+cp crates/slime-port/tests/review_bitmap.blood "$SOURCE/"
+(cd "$SOURCE" && "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$SOURCE" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --backend jit --offline --no-record --jobs 2
+"$SLIME_BIN" test "$OUT/translated" --backend vm --offline --no-record --filter 'Flip across containers' --filter 'caps preallocation' --filter 'golden portable byte'
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```

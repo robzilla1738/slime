@@ -6,18 +6,17 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-At 7b409b49 the staging branch contains 245 top-level packages. The
+At d29cef04 the staging branch has 245 top-level packages. The
 audit includes 253 manifests of which 247 need no grants. Keep the
-55 additional libraries and outside-project checks open. The latest
-bootstrap matched at 1,019,016 bytes, up 1.67% from 1,002,248 bytes.
+55 additional libraries and outside-project checks open. Stages two
+and three matched at 1,069,928 bytes, up 4.97% from 1,019,224 bytes.
 Keep the 1% size limit against the last qualified build.
 
-Option transfers, deep removal and nested table snapshots passed their
-focused checks. The repaired JIT now balances 26/26 allocations on the
-compaction case. Check broader resource shapes and compiled allocation
-behavior before review. Bitmap passed 25/26 JIT cases. The remaining
-case used 148 KiB with a 128 KiB limit. The compact layout branch
-reports 52 KiB and 26/26 JIT. Verify it independently before staging.
+The compact buffer case uses 52 KiB against the original 128 KiB limit.
+All 26 Bitmap tests plus the independent flip test passed in Blood and
+Slime JIT. The original 26-allocation compaction leak remains fixed in
+the combined checks. Wider resource shapes and cross-platform coverage
+remain open. Rebuild dependent native code for the changed internal layout.
 
 Earlier observations follow for comparison.
 
