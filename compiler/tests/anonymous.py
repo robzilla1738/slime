@@ -67,6 +67,50 @@ class Anonymous(unittest.TestCase):
             }
         """, "7\n34\n22\n")
 
+    def test_snapshot_and_sequential_borrows(self):
+        self.compare("""
+            pub fn main() {
+                let mut n = 7
+                let snapshot = |x: i32| n + x
+                n += 2
+                println(snapshot(3))
+                let write = |x: i32| { n += x; n }
+                println(write(4))
+                let write2 = |x: i32| { n *= x; n }
+                println(write2(3))
+                println(n)
+            }
+        """, "10\n13\n39\n39\n")
+
+    def test_alias_loans(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for extra, code in [
+                ("println(n); println(f(1))", "E0404"),
+                ("let g = f; n += 2; println(g(1))", "E0404"),
+                ("let g = |x: i32| { n += x; n }; println(f(1)); println(g(1))", "E_ALIAS_CONFLICT"),
+            ]:
+                path.write_text("pub fn main() { let mut n=7; let f=|x:i32| { n += x; n }; " + extra + " }")
+                self.reject(path, code)
+
+    def reject(self, source, code):
+        for compiler in ("SLIME", "Z03_SLIMEC"):
+            with self.subTest(compiler=compiler, code=code, body=source.read_text()):
+                result = subprocess.run([os.environ[compiler], "check", source], timeout=8,
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(code, result.stderr + result.stdout)
+
+    def test_escape_through_alias_or_container(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for signature, body in [
+                ("fn(i32)->i32", "let f=|x:i32| x+n; let alias=f; alias"),
+                ("Option<fn(i32)->i32>", "Some(|x:i32| x+n)"),
+            ]:
+                path.write_text(f"fn make(n:i32)->{signature} {{ {body} }} pub fn main() {{}}")
+                self.reject(path, "E0409")
+
     def test_capture_cannot_escape(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             source = Path(work) / "main.slime"
