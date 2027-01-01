@@ -2664,3 +2664,40 @@ the binary from 1,018,920 to 1,002,408 bytes. The library tests cover
 in-memory stream, protocol and response handling. Live socket, TLS and
 file capability parity, stage agreement across the full corpus, package
 execution, and speed and size qualification remain separate work.
+
+### Concrete receiver binding in generic callers
+
+Proof 354c2373 and fix 6cffabc0 on the same host and toolchain.
+Review found that a call on T with a named trait bound did not carry
+the concrete implementation into a specialized caller. The prior VM
+rejected the call and C emitted a byte for a tagged return. A type
+with only a same-named inherent method incorrectly passed checking.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/bound/$d; done
+root=target/z03/bound
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_bound_receivers.py
+python3 -B compiler/tests/native_streams.py
+python3 -B compiler/tests/native_testing.py NativeTesting.test_method_dispatch
+```
+
+Nine checks passed. The independent two-receiver callback case also
+produced zero in the seed, stage-two VM and native program. Each generic
+caller now selects its own checked trait method. Ordinary declarations
+still use the original resolution path. This covers direct named bounds
+on concrete nominal receivers. General blanket implementations,
+where-clauses and associated type projection remain outside this proof.
+Rust-seeded stages two and three took 6.14 and 5.63 s with matching
+C and binaries. C grew from 2,682,255 to 2,709,787 bytes and binary
+from 1,002,408 to 1,019,016 (+1.66%). Size remains open against the
+guarded qualification baseline.
