@@ -3,7 +3,7 @@
 //! - E0401: use after move of non-copy value (`take`, move-assign, move-call)
 //! - E0402: mutation of immutable binding (`x = ...`, `x.f = ...`, `mut x`)
 //! - E0403: moving or mutating an owner while a derived view is still used later
-//! - E0404: moving an outer non-copy binding inside a loop
+//! - E0404: a loop backedge reaches a moved outer non-copy binding
 //! - E0405: duplicate `mut` argument aliasing the same binding in a single call
 //! - E0406: call-site missing `mut` when callee parameter requires `mut`
 
@@ -21,9 +21,14 @@ struct LocalState {
     is_copy: bool,
     moved: bool,
     scope_depth: u32,
-    loop_depth: u32,
     view_of: String,
     last_use_pos: u32,
+}
+
+struct LoopState {
+    label: String,
+    entry: Vec<bool>,
+    exits: Vec<bool>,
 }
 
 struct BorrowCtx {
@@ -32,7 +37,7 @@ struct BorrowCtx {
     cur_mod: String,
     mod_index: usize,
     scope_depth: u32,
-    loop_depth: u32,
+    loops: Vec<LoopState>,
     diags: Vec<Diag>,
 }
 
@@ -155,29 +160,36 @@ fn root_ident_of_expr(ast: Ast, eid: u32) -> Option<String> {
     }
 }
 
-fn view_owner_of_init(ast: Ast, eid: u32) -> String {
+fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: BorrowCtx, eid: u32) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.new() }
     let eu = eid.to_usize()
-    match ast.exprs[eu].kind {
+    let base = match ast.exprs[eu].kind {
         .MethodCall => {
-            let ms = ast.exprs[eu].text.clone()
-            let m = ms.as_str()
-            if m == "as_str" || m == "as_bytes" || m == "as_slice" || m == "as_view" {
-                match root_ident_of_expr(ast, ast.exprs[eu].a) {
-                    Some(r) => return r,
-                    None => {}
-                }
-            }
+            let m = ast.exprs[eu].text.clone()
+            if m != "as_str" && m != "as_bytes" && m != "as_slice" && m != "as_view" { return String.new() }
+            ast.exprs[eu].a
         }
-        .Index => {
-            match root_ident_of_expr(ast, ast.exprs[eu].a) {
-                Some(r) => return r,
-                None => {}
-            }
-        }
-        _ => {}
+        .Index => ast.exprs[eu].a,
+        .Path => eid,
+        _ => return String.new(),
     }
-    String.new()
+    if base == NO_NODE { return String.new() }
+    let bu = base.to_usize()
+    let ty = checked.expr_types[mod_off + bu].clone()
+    let view = ty == "str" || (ty.starts_with("[") && !ty.contains(";"))
+    if view && match ast.exprs[bu].kind { .Path => true, _ => false } {
+        // Rebinding a view does not mutate its referent. Keep the original
+        // owner alive through copies and sub-slices of that view.
+        match find_local(ctx, ast.exprs[bu].text.as_str()) {
+            Some(li) => return ctx.locals[li].view_of.clone(),
+            None => return String.new(),
+        }
+    }
+    if base == eid { return String.new() }
+    match root_ident_of_expr(ast, base) {
+        Some(name) => name,
+        None => view_owner_of_init(ast, checked, mod_off, ctx, base),
+    }
 }
 
 fn compute_last_use_pos_expr(ast: Ast, eid: u32, mut use_pos: Vec<(String, u32)>) {
@@ -323,11 +335,6 @@ fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, e
                 ctx.diags.push(diag_new("E0401", msg.as_str(), start, end))
             }
             if is_move && !ctx.locals[idx].is_copy {
-                if ctx.loop_depth > ctx.locals[idx].loop_depth {
-                    let mut msg = String.from("cannot move outer non-copy binding `")
-                    msg.push_str(name); msg.push_str("` inside a loop")
-                    ctx.diags.push(diag_new("E0404", msg.as_str(), start, end))
-                }
                 ctx.locals[idx].moved = true
             }
         }
@@ -355,6 +362,22 @@ fn merge_moved(mut ctx: BorrowCtx, other: [bool]) {
     }
 }
 
+fn block_diverges(ast: Ast, bid: usize) -> bool {
+    if bid >= ast.blocks.len() { return false }
+    let tail = ast.blocks[bid].tail
+    if tail != NO_NODE && expr_always_diverges(ast, tail) { return true }
+    let s0 = ast.blocks[bid].stmts_start.to_usize()
+    let sl = ast.blocks[bid].stmts_len.to_usize()
+    if sl > 0usize {
+        let last_s = ast.stmt_ids[s0 + sl - 1usize].to_usize()
+        match ast.stmts[last_s].kind {
+            .Expr => return expr_always_diverges(ast, ast.stmts[last_s].expr),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
     let eu = eid.to_usize()
@@ -363,22 +386,7 @@ fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
         .Break => true,
         .Continue => true,
         .Loop => true,
-        .Block => {
-            let bid = ast.exprs[eu].a.to_usize()
-            if bid >= ast.blocks.len() { return false }
-            let tail = ast.blocks[bid].tail
-            if tail != NO_NODE && expr_always_diverges(ast, tail) { return true }
-            let s0 = ast.blocks[bid].stmts_start.to_usize()
-            let sl = ast.blocks[bid].stmts_len.to_usize()
-            if sl > 0usize {
-                let last_s = ast.stmt_ids[s0 + sl - 1usize].to_usize()
-                match ast.stmts[last_s].kind {
-                    .Expr => return expr_always_diverges(ast, ast.stmts[last_s].expr),
-                    _ => {}
-                }
-            }
-            false
-        }
+        .Block => block_diverges(ast, ast.exprs[eu].a.to_usize()),
         .If => {
             ast.exprs[eu].c != NO_NODE && expr_always_diverges(ast, ast.exprs[eu].b) && expr_always_diverges(ast, ast.exprs[eu].c)
         }
@@ -597,6 +605,48 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
     }
 }
 
+fn loop_edge(mut ctx: BorrowCtx, label: str, exits: bool, start: u32, end: u32) {
+    let mut frame = ctx.loops.len()
+    while frame > 0usize {
+        frame -= 1usize
+        if label.len() != 0usize && ctx.loops[frame].label.as_str() != label { continue }
+        let mut li = 0usize
+        while li < ctx.loops[frame].entry.len() {
+            if ctx.locals[li].moved {
+                if exits { ctx.loops[frame].exits[li] = true }
+                else if !ctx.loops[frame].entry[li] {
+                    let mut msg = String.from("loop repeats after moving outer binding `")
+                    msg.push_str(ctx.locals[li].name.as_str())
+                    msg.push_str("` without reinitialization")
+                    ctx.diags.push(diag_new("E0404", msg.as_str(), start, end))
+                }
+            }
+            li += 1usize
+        }
+        return
+    }
+}
+
+fn borrow_loop(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
+    let ea = ast.exprs[eu].a
+    let plain = match ast.exprs[eu].kind { .Loop => true, _ => false }
+    let counted = match ast.exprs[eu].kind { .For => true, _ => false }
+    let block = if plain { ea } else { ast.exprs[eu].b }
+    if counted { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+    let entry = snapshot_moved(ctx)
+    if !plain && !counted { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+    let exits = snapshot_moved(ctx)
+    ctx.loops.push(LoopState { label: ast.exprs[eu].text.clone(), entry: entry, exits: exits })
+    borrow_block(prog, checked, mod_off, ast, mut ctx, block, use_pos)
+    if !block_diverges(ast, block.to_usize()) {
+        loop_edge(mut ctx, "", false, ast.exprs[eu].start, ast.exprs[eu].end)
+    }
+    match ctx.loops.pop() {
+        Some(state) => restore_moved(mut ctx, state.exits.as_slice()),
+        None => { assert false }
+    }
+}
+
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
     let eu = eid.to_usize()
@@ -698,6 +748,7 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                 if ag != NO_NODE { borrow_expr(prog, checked, mod_off, ast, mut ctx, ag, use_pos) }
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, ab, use_pos)
                 if !expr_always_diverges(ast, ab) {
+                    if !any_live { merged = snapshot_moved(ctx) }
                     any_live = true
                     let mut mi = 0usize
                     while mi < ctx.locals.len() && mi < merged.len() {
@@ -710,17 +761,15 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
             if any_live { restore_moved(mut ctx, merged.as_slice()) }
             else { restore_moved(mut ctx, before.as_slice()) }
         }
-        .Loop => { ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, ea, use_pos); ctx.loop_depth -= 1u32 }
-        .While => {
-            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
-            ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, eb, use_pos); ctx.loop_depth -= 1u32
-        }
-        .For => {
-            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
-            ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, eb, use_pos); ctx.loop_depth -= 1u32
-        }
+        .Loop => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
+        .While => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
+        .For => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
+        .Continue => loop_edge(mut ctx, ast.exprs[eu].text.as_str(), false, est, een),
         .Return => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
-        .Break => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Break => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            loop_edge(mut ctx, ast.exprs[eu].text.as_str(), true, est, een)
+        }
         .Assert => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
         .Tuple => {
             let mut i = 0u32
@@ -764,7 +813,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
         match ast.stmts[su].kind {
             .Let => {
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos)
-                let view_owner = view_owner_of_init(ast, s_ex)
+                let view_owner = view_owner_of_init(ast, checked, mod_off, ctx, s_ex)
                 let init_u = s_ex.to_usize()
                 let init_k = ast.exprs[init_u].kind
                 match init_k {
@@ -806,7 +855,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
                             name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false,
-                            scope_depth: ctx.scope_depth, loop_depth: ctx.loop_depth,
+                            scope_depth: ctx.scope_depth,
                             view_of: final_view_of, last_use_pos: lu,
                         })
                     }
@@ -863,7 +912,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
     if impl_id != NO_NODE { collect_copy_bounds(ast, mut ctx, impl_id.to_usize()) }
     collect_copy_bounds(ast, mut ctx, iu)
     ctx.scope_depth = 1u32
-    ctx.loop_depth = 0u32
+    ctx.loops.clear()
     let mut use_pos: Vec<(String, u32)> = Vec.new()
     compute_last_use_pos_block(ast, body, mut use_pos)
     let mut pi = ast.items[iu].params_start.to_usize()
@@ -881,7 +930,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         let copy = is_copy_type_name(prog, ctx, ty_name.as_str())
         ctx.locals.push(LocalState {
             name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
-            moved: false, scope_depth: 1u32, loop_depth: 0u32,
+            moved: false, scope_depth: 1u32,
             view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
@@ -890,7 +939,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
 }
 
 pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
+    let mut ctx = BorrowCtx { locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
