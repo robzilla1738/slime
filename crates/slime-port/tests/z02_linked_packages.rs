@@ -3199,7 +3199,10 @@ test "opposite branch bounds retain width" {
     let dir = source_tree(
         "branch_bounds",
         &[
-            ("package.blood", "Package { name: \"branch_bounds\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"branch_bounds\", caps: [] }\n",
+            ),
             ("branch_bounds.blood", source),
         ],
     );
@@ -3231,7 +3234,10 @@ test "pure loop checks all three bounds" {
     let dir = source_tree(
         "counter_mix",
         &[
-            ("package.blood", "Package { name: \"counter_mix\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"counter_mix\", caps: [] }\n",
+            ),
             ("counter_mix.blood", source),
         ],
     );
@@ -3260,7 +3266,10 @@ test "one nonempty independent clone" {
     let dir = source_tree(
         "copy_cost",
         &[
-            ("package.blood", "Package { name: \"copy_cost\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"copy_cost\", caps: [] }\n",
+            ),
             ("copy_cost.blood", source),
         ],
     );
@@ -3276,8 +3285,9 @@ fn blood_counter_overruns_fail_on_return() {
         verify_with_slime: Some(compiler()),
         ..Default::default()
     };
-    for counter in ["max_buffer_copies","max_steps"] {
-        let source = format!(r#"namespace zero
+    for counter in ["max_buffer_copies", "max_steps"] {
+        let source = format!(
+            r#"namespace zero
 @budget({counter}: 0)
 pub fn changed(input:Vec<u32>) -> u32 {{
     let other = input.clone()
@@ -3288,15 +3298,20 @@ test "reject the overrun" {{
     let words:Vec<u32> = Vec.filled<u32>(4u64, 2u32)
     assert changed(words) == 9u32
 }}
-"#);
-        let dir = source_tree(counter, &[
-            ("package.blood","Package { name: \"zero\", caps: [] }\n"),
-            ("zero.blood",&source),
-        ]);
-        let report = port_package(SourceLang::Blood,&dir,&dir.with_extension("out"),&opts).expect("convert");
+"#
+        );
+        let dir = source_tree(
+            counter,
+            &[
+                ("package.blood", "Package { name: \"zero\", caps: [] }\n"),
+                ("zero.blood", &source),
+            ],
+        );
+        let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("out"), &opts)
+            .expect("convert");
         let run = report.slime_check.expect("checked test");
         assert!(run.check_ok, "{run:?}");
-        assert_eq!(run.tests_failed,1,"{counter} {run:?}");
+        assert_eq!(run.tests_failed, 1, "{counter} {run:?}");
     }
 }
 
@@ -3318,7 +3333,10 @@ test "computed ranges evaluate bounds once" {
     let dir = source_tree(
         "range_derived",
         &[
-            ("package.blood", "Package { name: \"range_derived\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"range_derived\", caps: [] }\n",
+            ),
             ("range_derived.blood", source),
         ],
     );
@@ -3344,7 +3362,10 @@ test "an arm separator stays separate from an assertion message" {
     let dir = source_tree(
         "arm_commas",
         &[
-            ("package.blood", "Package { name: \"arm_commas\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"arm_commas\", caps: [] }\n",
+            ),
             ("arm_commas.blood", source),
         ],
     );
@@ -3386,7 +3407,10 @@ prop "explicit seed and isolated draws" (seed: u64) {
     let dir = source_tree(
         "generated_draws",
         &[
-            ("package.blood", "Package { name: \"generated_draws\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"generated_draws\", caps: [] }\n",
+            ),
             ("generated_draws.blood", source),
         ],
     );
@@ -3398,21 +3422,34 @@ prop "explicit seed and isolated draws" (seed: u64) {
 
 #[test]
 fn blood_last_property_trial_must_execute() {
-    let dir = source_tree("last_draw", &[
-        ("package.blood","Package { name: \"last_draw\", caps: [] }\n"),
-        ("last_draw.blood",r#"namespace last_draw
+    let dir = source_tree(
+        "last_draw",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"last_draw\", caps: [] }\n",
+            ),
+            (
+                "last_draw.blood",
+                r#"namespace last_draw
 @trials(13)
 @seed(42)
 prop "last draw" (n: u64) {
     assert n != 57561873003207442u64
 }
-"#),
-    ]);
-    let opts = PortOptions { verify_with_slime: Some(compiler()), ..Default::default() };
-    let report = port_package(SourceLang::Blood,&dir,&dir.with_extension("out"),&opts).expect("convert");
+"#,
+            ),
+        ],
+    );
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report =
+        port_package(SourceLang::Blood, &dir, &dir.with_extension("out"), &opts).expect("convert");
     let run = report.slime_check.expect("checked test");
     assert!(run.check_ok, "{run:?}");
-    assert_eq!(run.tests_failed,1,"{run:?}");
+    assert_eq!(run.tests_failed, 1, "{run:?}");
 }
 
 #[test]
@@ -3437,7 +3474,10 @@ test "recorded choices are offsets with advancing cursor" {
     let dir = source_tree(
         "record_draws",
         &[
-            ("package.blood", "Package { name: \"record_draws\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"record_draws\", caps: [] }\n",
+            ),
             ("record_draws.blood", source),
         ],
     );
@@ -3467,7 +3507,10 @@ test "ordered edits preserve the source and reject invalid slots" {
     let dir = source_tree(
         "vector_edits",
         &[
-            ("package.blood", "Package { name: \"vector_edits\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"vector_edits\", caps: [] }\n",
+            ),
             ("vector_edits.blood", source),
         ],
     );
@@ -3499,7 +3542,10 @@ test "decimal boundaries and ranged byte queries" {
     let dir = source_tree(
         "byte_edits",
         &[
-            ("package.blood", "Package { name: \"byte_edits\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"byte_edits\", caps: [] }\n",
+            ),
             ("byte_edits.blood", source),
         ],
     );
@@ -3533,7 +3579,10 @@ test "lane boundaries and exact scalar arithmetic" {
     let dir = source_tree(
         "mask_operations",
         &[
-            ("package.blood", "Package { name: \"mask_operations\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"mask_operations\", caps: [] }\n",
+            ),
             ("mask_operations.blood", source),
         ],
     );
@@ -3572,9 +3621,51 @@ test "sample shrink replay and exact failure filter" {
     assert trace == 9175259178303411586u64
 }
 "#;
-    let dir = source_tree("campaign", &[
-        ("package.blood",r#"Package { name:"campaign", src:".", caps:[], deps:[Dep { name:"verify" }] }"#),
-        ("campaign.blood",source),
-    ]);
-    check(SourceLang::Blood,&dir,1,1,1);
+    let dir = source_tree(
+        "campaign",
+        &[
+            (
+                "package.blood",
+                r#"Package { name:"campaign", src:".", caps:[], deps:[Dep { name:"verify" }] }"#,
+            ),
+            ("campaign.blood", source),
+        ],
+    );
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    for (expected, wrong) in [("property", "wrong_op"), ("falsified", "wrong_kind")] {
+        fs::write(dir.join("campaign.blood"), source.replace(expected, wrong)).expect("bad filter");
+        let report = port_package(SourceLang::Blood, &dir, &dir.with_extension(wrong), &opts)
+            .expect("negative case");
+        let run = report.slime_check.expect("checked test");
+        assert!(run.check_ok, "{run:?}");
+        assert_eq!(run.tests_failed, 1, "{run:?}");
+    }
+}
+
+#[test]
+fn blood_derived_bounds() {
+    let source = r#"namespace derived_bounds
+test "an outer name survives range construction" {
+    let _blood_sequence_end = 13u64
+    let _blood_sequence_start = 19u64
+    let derived = [i + _blood_sequence_start + _blood_sequence_end for i in 1..3]
+    assert derived.len() == 2
+    assert derived[0] == 33 && derived[1] == 34
+}
+"#;
+    let dir = source_tree(
+        "derived_bounds",
+        &[
+            ("package.blood", "Package { name: \"derived_bounds\", caps: [] }\n"),
+            ("derived_bounds.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
 }
