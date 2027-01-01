@@ -272,19 +272,20 @@ fn grad_surface_syntax_emits_clear_diagnostics_for_invalid_uses() {
             "fn f(x: f64) -> f64 { x * x }\npub fn main() -> i32 { let _ = grad(f)(1.0, 2.0)\n 0 }\n",
             "E0309",
         ),
+        // An edge back to outer makes these nested gradients cyclic.
         (
             "nested_main_first",
-            "pub fn main() -> i32 { let _ = grad(outer)(2.0)\n 0 }\nfn outer(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }\nfn inner(x: f64) -> f64 { x * x }\n",
+            "pub fn main() -> i32 { let _ = grad(outer)(2.0)\n 0 }\nfn outer(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }\nfn inner(x: f64) -> f64 { let (_, g) = grad(outer)(x)\n g }\n",
             "E_AD_UNSUPPORTED_OP",
         ),
         (
             "nested_outer_first",
-            "fn inner(x: f64) -> f64 { x * x }\nfn outer(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }\npub fn main() -> i32 { let _ = grad(outer)(2.0)\n 0 }\n",
+            "fn inner(x: f64) -> f64 { let (_, g) = grad(outer)(x)\n g }\nfn outer(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }\npub fn main() -> i32 { let _ = grad(outer)(2.0)\n 0 }\n",
             "E_AD_UNSUPPORTED_OP",
         ),
         (
             "nested_transitive",
-            "pub fn main() -> i32 { let _ = grad(outer)(2.0)\n 0 }\nfn outer(x: f64) -> f64 { helper(x) }\nfn helper(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }\nfn inner(x: f64) -> f64 { x * x }\n",
+            "pub fn main() -> i32 { let _ = grad(outer)(2.0)\n 0 }\nfn outer(x: f64) -> f64 { helper(x) }\nfn helper(x: f64) -> f64 { let (_, g) = grad(inner)(x)\n g }\nfn inner(x: f64) -> f64 { let (_, g) = grad(outer)(x)\n g }\n",
             "E_AD_UNSUPPORTED_OP",
         ),
     ];
