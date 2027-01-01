@@ -26,7 +26,14 @@ impl Checker<'_> {
         let scrutinee_aliases = self.view_alias_places(scrutinee);
         let indexed = self.non_copy_index_ids.contains(&scrutinee.id)
             || matches!(scrutinee.kind, HirExprKind::Index { .. });
-        if !indexed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
+        // Lowering also inspects non-owning parameters in place through a dereference.
+        // A take parameter belongs to this frame and cannot lend its payload back.
+        let borrowed = indexed || self.place_root_local(scrutinee).is_some_and(|root| {
+            self.current_fn_id
+                .and_then(|id| self.hir.fns.get(&id))
+                .is_some_and(|f| f.params.iter().any(|p| p.local == root && p.mode != ParamMode::Take))
+        });
+        if !borrowed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
             self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
         }
         let mut out_ty = expected
@@ -72,9 +79,9 @@ impl Checker<'_> {
                     self.record_borrowed_view_pattern(&arm.pattern, &owners, None);
                 }
             }
-            // Matching an indexed row borrows non-Copy payloads in place.
+            // Matching borrowed storage binds non-Copy payloads in place.
             // Even a binding typed String can be an alias of the collection.
-            if indexed {
+            if borrowed {
                 if let Some(place) = self.extract_place_path(scrutinee) {
                     let mut bound = HashSet::new();
                     collect_pat_locals(&arm.pattern, &mut bound);

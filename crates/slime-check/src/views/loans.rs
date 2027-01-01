@@ -791,7 +791,7 @@ impl<'a> LoanAnalyzer<'a> {
                 // but does not borrow sibling collections of the same owner.
                 fields: place.projs.iter().map_while(|proj| match proj {
                     PlaceProj::Field(name) => Some(name.clone()),
-                    PlaceProj::Index(_) | PlaceProj::Range { .. } => None,
+                    PlaceProj::Temporary | PlaceProj::Index(_) | PlaceProj::Range { .. } => None,
                 }).collect(),
                 mutable,
                 origin,
