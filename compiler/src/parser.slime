@@ -1683,9 +1683,11 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
             let _ = bump_idx(toks, mut p)
             let mut names: Vec<String> = Vec.new()
             let mut types: Vec<u32> = Vec.new()
+            let mut modes: Vec<ParamMode> = Vec.new()
             while !check(toks, p, .Pipe) && !at_eof(toks, p) {
-                let _ = eat(toks, mut p, .Mut)
-                let _ = eat(toks, mut p, .Take)
+                let mode = if eat(toks, mut p, .Mut) { ParamMode.Mut }
+                    else if eat(toks, mut p, .Take) { ParamMode.Take } else { ParamMode.Read }
+                modes.push(mode)
                 let name = if eat(toks, mut p, .Underscore) { String.from("_") }
                     else { expect_ident_str(toks, mut p, " for closure parameter") }
                 names.push(name)
@@ -1697,10 +1699,12 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
             let ps0 = p.ast.strs.len().to_u32()
             let ts0 = p.ast.ty_ids.len().to_u32()
             let plen = names.len().to_u32()
+            let ms0 = p.ast.closure_modes.len().to_u32()
             let mut i = 0usize
             while i < names.len() {
                 p.ast.strs.push(names[i].clone())
                 p.ast.ty_ids.push(types[i])
+                p.ast.closure_modes.push(modes[i])
                 i += 1usize
             }
             let body = parse_expr(toks, mut p, true)
@@ -1709,6 +1713,7 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
             node.list_start = ps0
             node.list_len = plen
             node.ty_start = ts0
+            node.b = ms0
             node.ty_len = plen
             push_expr(mut p, node)
         }
