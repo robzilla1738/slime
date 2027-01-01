@@ -664,7 +664,7 @@
    "agent": "codex-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T12:00:52Z",
-   "until": "2027-01-02T09:31:40Z",
+   "until": "2027-01-02T10:02:47Z",
    "writes": [
     "Cargo.lock",
     "bench/v008/packages",
@@ -723,10 +723,12 @@
     "crates/slime-lower/tests/trap_diagnostics.rs",
     "crates/slime-migrate",
     "crates/slime-mir/src",
+    "crates/slime-mir/src/trusted/inventory.tsv",
     "crates/slime-mir/tests/review_l07_verify_adversarial.rs",
     "crates/slime-mir/tests/review_v01_op_table_adversarial.rs",
     "crates/slime-mir/tests/v01_op_table.rs",
     "crates/slime-net",
+    "crates/slime-net/ffi",
     "crates/slime-port",
     "crates/slime-replay/src/codec",
     "crates/slime-replay/src/format",
@@ -777,6 +779,7 @@
     "test/unused",
     "tools/dist/pack_archive.py",
     "tools/dist/package_toolchain.sh",
+    "tools/dist/stage-runtime.sh",
     "tools/spec_facts.py",
     "tools/toolchain"
    ]
