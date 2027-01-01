@@ -27,3 +27,33 @@ fn shadow(bump: fn(&i32), n: &mut i32) { bump(n); }
         out.slime_source
     );
 }
+
+#[test]
+fn receivers_and_qualified_calls_align_parameter_positions() {
+    let out = translate_source(
+        r#"
+pub mod low { pub fn write(by: &i32, n: &mut i32) { *n += *by; } }
+struct Counter { step: i32 }
+impl Counter {
+    fn update(&self, n: &mut i32, by: &i32) { *n += self.step + *by; }
+    fn apply(&self, n: &mut i32, by: &mut i32) {
+        self.update(n, by);
+        low::write(by, n);
+    }
+}
+"#,
+        "lib.rs",
+        &MigrateOptions::default(),
+    )
+    .expect("translate methods");
+    assert!(
+        out.slime_source.contains("self.update(mut n, by)"),
+        "{}",
+        out.slime_source
+    );
+    assert!(
+        out.slime_source.contains("low.write(by, mut n)"),
+        "{}",
+        out.slime_source
+    );
+}

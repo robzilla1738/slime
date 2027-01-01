@@ -9,6 +9,9 @@ use syn::{Fields, File, ImplItem, Item, ReturnType};
 /// Collected type signatures and struct layouts across a single file or whole crate.
 #[derive(Clone, Debug, Default)]
 pub struct CrateIndex {
+    /// Mutable parameter positions, including any explicit receiver. An
+    /// empty owner indexes bare calls. Conflicting signatures resolve to None.
+    pub(crate) call_modes: BTreeMap<(String, String), Option<Vec<bool>>>,
     /// Free function name -> simplified Slime return type (only when unambiguous).
     pub fn_rets: BTreeMap<String, Option<String>>,
     /// Free function name -> unambiguous safe Rust `&`/`&mut` return depth.
@@ -58,6 +61,15 @@ pub struct CrateIndex {
 }
 
 impl CrateIndex {
+    fn index_call_modes(&mut self, owner: &str, sig: &syn::Signature) {
+        let modes = sig.inputs.iter().map(|arg| match arg {
+            syn::FnArg::Receiver(r) => r.reference.is_some() && r.mutability.is_some(),
+            syn::FnArg::Typed(p) => matches!(&*p.ty, syn::Type::Reference(r) if r.mutability.is_some()),
+        }).collect();
+        let key = (owner.to_owned(), escape_ident(&sig.ident.to_string()));
+        insert_unambiguous_val(&mut self.call_modes, key, modes);
+    }
+
     /// Builds an index from a single parsed Rust file.
     pub fn from_file(file: &File) -> Self {
         let mut idx = Self::default();
@@ -88,6 +100,10 @@ impl CrateIndex {
                     let name = escape_ident(&func.sig.ident.to_string());
                     let ret = return_type_name(&func.sig.output, None);
                     let depth = return_safe_ref_depth(&func.sig.output);
+                    self.index_call_modes("", &func.sig);
+                    if let Some(owner) = mod_leaf {
+                        self.index_call_modes(owner, &func.sig);
+                    }
                     insert_unambiguous(&mut self.fn_rets, name.clone(), ret.clone());
                     insert_unambiguous_val(&mut self.fn_ret_ref_depths, name.clone(), depth);
                     if let Some(m) = mod_leaf {
@@ -138,6 +154,7 @@ impl CrateIndex {
                         if let syn::TraitItem::Fn(tf) = ti {
                             let mname = escape_ident(&tf.sig.ident.to_string());
                             let ret = return_type_name(&tf.sig.output, Some(&tname));
+                            self.index_call_modes(&tname, &tf.sig);
                             let key = (tname.clone(), mname);
                             insert_unambiguous(&mut self.method_rets, key.clone(), ret);
                             insert_unambiguous_val(
@@ -307,6 +324,7 @@ impl CrateIndex {
                             ImplItem::Fn(mf) => {
                                 let mname = escape_ident(&mf.sig.ident.to_string());
                                 let ret = return_type_name(&mf.sig.output, Some(&target));
+                                self.index_call_modes(&target, &mf.sig);
                                 let key = (target.clone(), mname);
                                 insert_unambiguous(&mut self.method_rets, key.clone(), ret);
                                 insert_unambiguous_val(
@@ -599,6 +617,7 @@ impl CrateIndex {
     /// Conservatively merges declarations from a dependency `CrateIndex`.
     /// Any cross-crate collision with differing signatures degrades to `None` (ambiguous).
     pub fn merge_from(&mut self, other: &Self) {
+        merge_opt_map(&mut self.call_modes, &other.call_modes);
         merge_opt_map(&mut self.fn_rets, &other.fn_rets);
         merge_opt_map(&mut self.fn_ret_ref_depths, &other.fn_ret_ref_depths);
         merge_opt_map(&mut self.method_rets, &other.method_rets);
