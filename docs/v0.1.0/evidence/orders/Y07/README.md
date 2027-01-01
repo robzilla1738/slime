@@ -149,3 +149,14 @@ GAME_SDK_WASM="$OUT/game_sdk_web/game_sdk.wasm" node --test packages/game_sdk/te
   - `slime test packages/game_sdk/tests`: **3/3 VM** (`18.85 ms`), **3/3 JIT** (`162.52 ms; compile 150.92 ms, run 0.34 ms`), including R2 regressions (`NaN` ray origin with zero axis direction, `NaN`/`Inf` `px_range`, `NaN`-triangle AABB isolation, and order-independent `(t, prim_id)` tie-break within `1e-6` across BVH node/triangle bounds and brute oracle).
   - `review_birch_adversarial.mjs`: **7/7 pass** (`118.82 ms`).
 - **Still open:** hardware-accelerated ray-query shader lowering on chips that expose RT pipelines, mid-range discrete GPU 1M-instance run, and multi-host 1M-tick lockstep (`plan.json` external hardware item).
+
+## Wave 4E Addendum — Live Apple M5 Max Metal 4 Hardware Ray-Query Execution
+
+- **Added:**
+  - `runtime/slime-rt-gpu/tests/y07_metal_ray_query_runner.m`: Objective-C/Metal 4 test runner (compiled with `-fobjc-arc -O2 -Wall -Wextra -Werror`) that compiles the exact MSL emitted by `slime_gpu::ray_query::emit_metal_ray_query_msl` at runtime (`MTLLanguageVersion3_0`), builds a real hardware `MTLPrimitiveAccelerationStructureDescriptor` / `MTLAccelerationStructure`, dispatches `ray_query_main` with non-multiple-of-64 `ray_count = 13`, and returns raw `RayHitGpu` structs.
+  - `crates/slime-gpu/tests/y07_live_metal_ray_query.rs`: executes all 4 flag variants (`NONE`, `CULL_BACK_FACES`, `CULL_FRONT_FACES`, `TERMINATE_ON_FIRST_HIT`) across hits, misses, occlusion, `t_min`/`t_max` clipping, non-unit directions, `NaN` origin, `Inf` direction, negative `t_min`, `t_max < t_min`, and zero-length direction, asserting exact parity against `slime_gpu::ray_query::trace_ray_cpu`, zeroed `pad0..pad2`, and cross-checking `packages/scene_3d/geometry.mjs`.
+- **Verified (macOS `arm64`, Apple M5 Max Metal 4, LLVM 23):**
+  - `cargo test --locked --offline -p slime-gpu --test y07_live_metal_ray_query`: **1/1 PASS** (`2.13s`)
+  - `cargo test --locked --offline -p slime-gpu --test y07_ray_query`: **6/6 PASS** (`6.90s`)
+  - `cargo clippy --locked --offline --no-deps -p slime-gpu --all-targets -- -D warnings`: **0 warnings, 0 errors**
+- **Still open:** non-Apple hardware ray-query execution (Vulkan `VK_KHR_ray_query` / D3D12 DXR 1.1), mid-range discrete GPU 1M-instance benchmark, and multi-host 1M-tick lockstep remain open external hardware items.
