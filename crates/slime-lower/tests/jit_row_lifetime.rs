@@ -80,3 +80,33 @@ fn failed_insert_consumes_only_rejected_row() {
         }"#,
     );
 }
+
+#[test]
+fn retain_keeps_only_surviving_handles() {
+    exercise(
+        r#"
+        struct Text { tag: String, id: i32 }
+        pub fn run() -> i32 {
+            let mut t = table.<Text>.new()
+            let _ = t.insert(Text { tag: String.from("a"), id: 1 })
+            let _ = t.insert(Text { tag: String.from("b"), id: 2 })
+            t.retain_mut(|mut row| { row.tag.push_str("!"); row.id == 2 })
+            if t.len() != 1usize { return 5 }
+            27
+        }"#,
+    );
+}
+
+#[test]
+fn replacing_an_owned_row_releases_the_old_children() {
+    exercise(
+        r#"
+        struct Text { tag: String }
+        pub fn run() -> i32 {
+            let mut t = table.<Text>.new()
+            let key = t.insert(Text { tag: String.from("old") })
+            if !t.set(key, Text { tag: String.from("new") }) { return 5 }
+            27
+        }"#,
+    );
+}
