@@ -1,10 +1,12 @@
 //! Ogg container parser (with strict Ogg CRC-32 verification) and RFC 7845 /
 //! RFC 6716 Opus header, `OpusTags`, and TOC packet framing parser.
-//! Full SILK/CELT waveform synthesis returns explicit `UnsupportedCodec` (never fake PCM).
+//! Native-rate mono SILK synthesis and granule trimming.
+
+use super.silk.{SilkDecoder}
 
 use super.common.{
     MediaError, MediaLimits, AudioPcm, media_err,
-    checked_add_usize, read_u16_le, read_u32_le, read_u64_le,
+    checked_add_usize, validate_audio_samples, read_u16_le, read_u32_le, read_u64_le,
     make_ogg_crc32_table, ogg_crc32_update,
 }
 
@@ -90,8 +92,18 @@ fn parse_opus_head(pkt: [u8], offset: usize) -> Result<OpusHead, MediaError> {
     })
 }
 
+struct Layout {
+    start: usize,
+    sizes: [usize; 48],
+}
+
 /// Parses an RFC 6716 Opus packet TOC and frame-packing header with full bounds validation.
 pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, MediaError> {
+    let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
+    packet_layout(pkt, offset, mut layout)
+}
+
+fn packet_layout(pkt: [u8], offset: usize, mut layout: Layout) -> Result<OpusPacketInfo, MediaError> {
     if pkt.len() == 0usize {
         return Err(media_err(.Empty, offset, 1010u32))
     }
@@ -124,6 +136,8 @@ pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, Med
         let s = config & 3u32
         if s == 0u32 { 2500u32 } else if s == 1u32 { 5000u32 } else if s == 2u32 { 10000u32 } else { 20000u32 }
     }
+    let mut p = 1usize
+    let mut end = pkt.len()
     let mut fc = 1usize
     let mut is_vbr = false
     let mut has_pad = false
@@ -137,6 +151,7 @@ pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, Med
         if pkt.len() < 2usize {
             return Err(media_err(.Truncated, offset, 1012u32))
         }
+        p = 2usize
         let fbyte = pkt[1usize]
         is_vbr = (fbyte & 0x80u8) != 0u8
         has_pad = (fbyte & 0x40u8) != 0u8
@@ -145,7 +160,6 @@ pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, Med
             return Err(media_err(.InvalidData, offset + 1usize, 1013u32))
         }
         if has_pad {
-            let mut p = 2usize
             let mut total_pad = 0usize
             while true {
                 if p >= pkt.len() {
@@ -166,8 +180,32 @@ pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, Med
             if pkt.len().saturating_sub(p) < total_pad {
                 return Err(media_err(.InvalidData, offset + p, 1016u32))
             }
+            end -= total_pad
         }
     }
+    if dur * fc.to_u32() > 120000u32 { return Err(media_err(.InvalidData, offset, 1017u32)) }
+    if is_vbr {
+        let mut total = 0usize
+        for i in 0usize..(fc - 1usize) {
+            if p >= end { return Err(media_err(.Truncated, offset, 1018u32)) }
+            let mut length = pkt[p].to_usize()
+            p += 1usize
+            if length >= 252usize {
+                if p >= end { return Err(media_err(.Truncated, offset, 1018u32)) }
+                length += 4usize * pkt[p].to_usize()
+                p += 1usize
+            }
+            total += length
+            layout.sizes[i] = length
+        }
+        if total > end - p { return Err(media_err(.Truncated, offset, 1018u32)) }
+        layout.sizes[fc - 1usize] = end - p - total
+    } else {
+        if (end - p) % fc != 0usize { return Err(media_err(.InvalidData, offset, 1019u32)) }
+        for i in 0usize..fc { layout.sizes[i] = (end - p) / fc }
+    }
+    if layout.sizes[fc - 1usize] > 1275usize { return Err(media_err(.InvalidData, offset, 1019u32)) }
+    layout.start = p
     Ok(OpusPacketInfo {
         config: config.to_u8(),
         mode: mode,
@@ -183,6 +221,30 @@ pub fn parse_opus_packet(pkt: [u8], offset: usize) -> Result<OpusPacketInfo, Med
 
 /// Parses an Ogg/Opus file verifying every page's Ogg CRC-32, `OpusHead`, `OpusTags`, and packet TOCs.
 pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
+    let mut decoder = SilkDecoder.new()
+    walk_ogg(data, limits, false, mut decoder)
+}
+
+fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: SilkDecoder) -> Result<(), MediaError> {
+    let mut layout = Layout { start: 0usize, sizes: [0usize; 48] }
+    let info = packet_layout(packet, offset, mut layout)?
+    if info.config >= 12u8 || info.stereo || head.channels != 1u8 || head.mapping_family != 0u8 || head.output_gain_q8 != 0i16 {
+        return Err(media_err(.UnsupportedFeature, offset, 1040u32))
+    }
+    let rate = info.bandwidth_khz.to_usize() * 2usize
+    let ms = info.frame_duration_us.to_usize() / 1000usize
+    let count = checked_add_usize(decoder.samples.len(), rate * ms * info.frame_count, offset)?
+    let _ = validate_audio_samples(rate.to_u32() * 1000u32, 1u32, count.to_u64(), limits, offset)?
+    let mut pos = layout.start
+    for i in 0usize..info.frame_count {
+        let end = pos + layout.sizes[i]
+        decoder.decode(packet[pos..end], rate, ms)?
+        pos = end
+    }
+    Ok(())
+}
+
+fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: SilkDecoder) -> Result<OpusStreamInfo, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 1020u32))
     }
@@ -293,6 +355,8 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
                         return Err(media_err(.InvalidHeader, bp, 1031u32))
                     }
                     saw_tags = true
+                } else if decode {
+                    decode_packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
                 } else {
                     let _ = parse_opus_packet(pending_pkt.as_slice(), bp)?
                 }
@@ -318,9 +382,26 @@ pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo,
     })
 }
 
-/// Validates an Ogg/Opus container and all packet TOCs. SILK/CELT waveform synthesis
-/// is not yet implemented in pure Slime and returns explicit `UnsupportedCodec`.
+/// Decodes mono SILK at 8, 12, or 16 kHz. Ogg positions always count 48 kHz ticks.
 pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
-    let _info = probe_opus_ogg(data, limits)?
-    Err(media_err(.UnsupportedCodec, 0usize, 1040u32))
+    let mut decoder = SilkDecoder.new()
+    let info = walk_ogg(data, limits, true, mut decoder)?
+    let rate = decoder.khz.to_u64()
+    if rate == 0u64 || info.last_granule > decoder.samples.len().to_u64() * 48u64 / rate ||
+       info.last_granule < info.head.pre_skip.to_u64() {
+        return Err(media_err(.InvalidData, 0usize, 1041u32))
+    }
+    let start = (info.head.pre_skip.to_u64() * rate / 48u64).to_usize()
+    let end = (info.last_granule * rate / 48u64).to_usize()
+    let mut samples: Vec<f32> = Vec.with_capacity(end - start)
+    // RFC 6716 sections 4.2.8-9. One sample of mid-side delay plus
+    // the native-rate delay from the reference resampler.
+    let delay = if rate == 8u64 { 5usize } else if rate == 12u64 { 10usize } else { 13usize }
+    for i in start..end {
+        samples.push(if i >= delay { decoder.samples[i - delay] } else { 0.0f32 })
+    }
+    Ok(AudioPcm {
+        sample_rate: rate.to_u32() * 1000u32, channels: 1u32, bits_per_sample: 16u32,
+        frames: (end - start).to_u64(), samples: samples,
+    })
 }
