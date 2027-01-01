@@ -64,3 +64,19 @@ python3 -B tools/toolchain/tests/headers.py --slime "$prefix/bin/slime" --sdk "$
 ## Remaining qualification
 
 The Apple SDK, system libraries and OS utilities are host inputs. The tests isolate PATH on a development Mac. They do not prove operation on a Mac lacking development tools. Other architectures and systems, complete header coverage, live calls across all libraries, direct-call parity, other host packages and large C++ replacements remain open. The compiler companion adds its full size to a combined installation. No distribution or release approval is claimed.
+
+## Symlinked command correction
+
+At 8680fcd5 an independent mixed C and C++ link test failed through a symlink and a separate Slime CLI symlink selected the alias directory. At f113023b the shared resolver follows the actual installing executable while preserving Clang's driver names. All four installed checks passed in 12.77 seconds and the reviewer's empty-PATH mixed object test passed. Strict Clippy passed for LLVM and interop. The test used the unpacked companion payload and rebuilt both entry points. Archive measurements above predate this correction.
+
+```sh
+linked="$CARGO_TARGET_DIR/final-linked"
+mkdir -p "$linked/bin"
+cp -R "$prefix/libexec" "$linked/libexec"
+rustc --edition=2021 -Copt-level=s -Cstrip=symbols --remap-path-prefix="$PWD=/src/slime" tools/toolchain/driver.rs -o "$linked/bin/slime-cc"
+cargo build --locked --offline -p slime-cli
+cp "$CARGO_TARGET_DIR/debug/slime" "$linked/bin/slime"
+python3 -B tools/toolchain/tests/installed.py "$linked" -v
+python3 -B "$REVIEW_TREE/tools/toolchain/tests/review_mixed_objects.py" "$linked"
+cargo clippy --locked --offline --no-deps -p slime-llvm -p slime-interop -- -D warnings
+```
