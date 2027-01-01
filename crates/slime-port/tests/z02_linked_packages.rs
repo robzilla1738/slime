@@ -4388,3 +4388,39 @@ test "mixed byte windows borrow their owners" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_result_owners() {
+    let source = r#"namespace result_owners
+@derive(Copy,Eq)
+pub struct Count { n:u64 }
+@derive(Copy,Eq)
+pub enum Bad { Empty { pos:u64 }, Long { pos:u64 } }
+pub fn Count.checked(c:Count) -> Count fails { Bad } {
+    if c.n==0u64 { fail Bad.Empty { pos:3u64 } }
+    c
+}
+test "catch uses the enum type and try retains both result arms" {
+    let c=Count { n:0u64 }
+    let left=try c.checked()
+    let right=try c.checked()
+    assert left == right
+    let value:u64=try {c.checked()?.n} catch {
+        Bad.Empty { .. } => 5u64,
+        Bad.Long { .. } => 9u64,
+    }
+    assert value==5u64
+}
+"#;
+    let dir = source_tree(
+        "result_owners",
+        &[
+            ("package.blood", "Package { name: \"result_owners\", caps: [] }\n"),
+            ("result_owners.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
