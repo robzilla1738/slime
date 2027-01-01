@@ -7,6 +7,7 @@
 //! - E0405: duplicate `mut` argument aliasing the same binding in a single call
 //! - E0406: call-site missing `mut` when callee parameter requires `mut`
 
+use crate.reflection.{split_array_ty}
 use crate.token.{Diag, diag_new, unsigned_magnitude}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
@@ -123,6 +124,17 @@ fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
     while p > 0usize {
         p -= 1usize
         if ctx.type_params[p].0.as_str() == ty { return ctx.type_params[p].1 }
+    }
+    if ty.starts_with("[") {
+        let (element, width) = split_array_ty(ty)
+        return width.len() == 0usize || is_copy_type_name(prog, ctx, element.as_str())
+    }
+    if ty.starts_with("(") && ty.ends_with(")") {
+        let fields = split_top_comma(ty[1usize..ty.len() - 1usize])
+        for i in 0usize..fields.len() {
+            if !is_copy_type_name(prog, ctx, fields[i].as_str()) { return false }
+        }
+        return true
     }
     if is_copy_primitive(ty) { return true }
     if ty.starts_with("Option<") { return is_copy_type_name(prog, ctx, generic_inner(ty)) }
@@ -1296,8 +1308,15 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
             while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
         }
         .Array => {
-            if ebool { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
-            else {
+            if ebool {
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
+                let (element, width) = split_array_ty(checked.expr_types[mod_off + eu].as_str())
+                if width != "0" && width != "1" && width.len() != 0usize &&
+                   !is_copy_type_name(prog, ctx, element.as_str()) {
+                    ctx.diags.push(diag_new("E0407", "array repetition requires a Copy element", est, een))
+                }
+            } else {
                 let mut i = 0u32
                 while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
             }

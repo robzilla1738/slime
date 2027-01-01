@@ -2418,6 +2418,7 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                             d.push_str(rhs.as_str())
                             d.push_str(";\n")
                             emit_stmt(mut cg, d.as_str())
+                            if own { emit_owner_guard(mut cg, tmp.as_str(), inf.as_str()) }
                             emit_pat_binds(prog, ast, mut cg, st_pat, tmp.as_str(), inf.as_str())
                         }
                     }
@@ -2949,7 +2950,16 @@ fn emit_callable(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, si: usi
 
 fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
     let mark = cg.cleanup_count
-    let value = emit_borrowed(prog, ast, mut cg, eid, expected)
+    let mut value = emit_borrowed(prog, ast, mut cg, eid, expected)
+    // Move the projected field before a temporary parent is unwound. The
+    // remaining fields are still protected by the parent's cleanup guard.
+    if eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
+       match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, _ => false } {
+        let binding = infer_ty(prog, ast, cg, eid, expected)
+        if requires_drop(cg.owners.as_slice(), binding.as_str()) && !projection_loan(ast, cg, eid) {
+            value = moved_slot(binding.as_str(), value.as_str())
+        }
+    }
     // Receiver temporaries belong to this expression. In particular, a
     // short-circuited operand may never register its guards at runtime.
     if cg.cleanup_count > mark {
@@ -2963,15 +2973,6 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
         let result = finish_scope(mut cg, mark, ty.as_str(), value.as_str())
         cg.cleanup_count = mark
         return result
-    }
-    if eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
-       match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, _ => false } {
-        let binding = infer_ty(prog, ast, cg, eid, expected)
-        if !requires_drop(cg.owners.as_slice(), binding.as_str()) || projection_loan(ast, cg, eid) { return value }
-        let mut transfer = owner_helper(binding.as_str(), "_take")
-        transfer.push_str("(&(")
-        transfer.push_str(value.as_str()); transfer.push_str("))")
-        return transfer
     }
     value
 }
@@ -3358,7 +3359,7 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
             if bt.starts_with("Map<") {
                 return emit_ordered_call(prog, ast, mut cg, eu, bt.as_str(), expected)
             }
-            let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
+            let base = read_operand(prog, ast, mut cg, ea, bt.as_str())
             let view = slice_type(bt.as_str())
             register_ty(mut cg.reg, view.as_str())
             let receiver = borrow_view(bt.as_str(), base.as_str(), view.as_str())
@@ -3593,6 +3594,10 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                 s.push_str(k.as_str()); s.push_str("++) "); s.push_str(tmp.as_str()); s.push_str(".ptr["); s.push_str(k.as_str()); s.push_str("] = ")
                 s.push_str(vt.as_str()); s.push_str(";\n")
                 emit_stmt(mut cg, s.as_str())
+                // Zero-length repetition still evaluates its initializer.
+                if al == "0" && requires_drop(cg.owners.as_slice(), et.as_str()) {
+                    emit_owner_guard(mut cg, vt.as_str(), et.as_str())
+                }
                 return tmp
             }
             let mut o = String.from("((")
@@ -4427,10 +4432,18 @@ fn emit_vector_access(prog: ResolvedProgram, ast: Ast, mut cg: Cg, base: str, ty
 // Plain buffers, tables and ordered collections own storage. Records
 // contain owners transitively through their declared fields.
 fn requires_drop(owners: [String], ty: str) -> bool {
+    if ty.starts_with("[") {
+        let (element, width) = split_array_ty(ty)
+        return width.len() > 0usize && requires_drop(owners, element.as_str())
+    }
     if ty.starts_with("Option<") { return requires_drop(owners, generic_inner(ty)) }
-    if ty.starts_with("Result<") {
-        let pair = split_top_comma(generic_inner(ty))
-        return pair.len() == 2usize && (requires_drop(owners, pair[0usize].as_str()) || requires_drop(owners, pair[1usize].as_str()))
+    let tuple = ty.starts_with("(") && ty.ends_with(")") && ty != "()"
+    if tuple || ty.starts_with("Result<") {
+        let fields = split_top_comma(if tuple { ty[1usize..ty.len() - 1usize] } else { generic_inner(ty) })
+        for i in 0usize..fields.len() {
+            if requires_drop(owners, fields[i].as_str()) { return true }
+        }
+        return false
     }
     ty == "String" || ty.starts_with("Vec<") || ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
 }
@@ -5758,7 +5771,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     payload_owner(mut cg, mut buffers, "Option<String>")
     payload_owner(mut cg, mut buffers, "Result<Vec<u8>,IoError>")
     for index in 0usize..d_key.len() {
-        if d_kind[index] == 0u32 || d_kind[index] == 1u32 || d_kind[index] == 4u32 || d_kind[index] == 5u32 {
+        if d_kind[index] != 6u32 {
             payload_owner(mut cg, mut buffers, d_key[index].as_str())
         }
     }
