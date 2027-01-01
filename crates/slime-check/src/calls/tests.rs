@@ -59,3 +59,24 @@ fn field_windows_still_reject_overlaps() {
         assert!(errs.iter().any(|(c, _)| *c == Some("E0404")), "{errs:?}");
     }
 }
+
+#[test]
+fn field_output_disjoint_from_input_windows() {
+    let errors = check(include_str!("../../tests/field_output.slime"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn field_output_conflicts_with_either_input_or_parent() {
+    let src = include_str!("../../tests/field_output.slime");
+    for bad in [
+        src.replace("mut table_data.hits", "mut table_data.keys"),
+        src.replace("mut table_data.hits", "mut table_data.values"),
+        src.replace("mut table_data.hits", "mut table_data")
+            .replace("mut hits: Vec<i32>", "mut hits: Buffers")
+            .replace("hits.push", "hits.hits.push"),
+    ] {
+        let errors = check(&bad);
+        assert!(errors.iter().any(|(c, _)| *c == Some("E0404")), "{errors:?}");
+    }
+}
