@@ -9,6 +9,9 @@ pub mod jpeg
 pub mod webp
 pub mod vp8
 pub mod h264
+mod av1_tables
+mod av1_transform
+mod av1_motion
 pub mod av1
 pub mod avif
 pub mod svg
@@ -340,4 +343,48 @@ test "AV1 reduced still picture validates framing and output limits" {
     input[0usize] = 18u8
     input[31usize] = 100u8
     assert av1.decode_av1_still(input, limits).is_err()
+}
+
+test "AV1 inverse quantization and edge filtering" {
+    // Pillow libavif Q70 gradient with libdav1d planar output.
+    let input: [u8; 43] = [
+        18u8, 0u8, 10u8, 8u8, 24u8, 8u8, 191u8, 104u8, 128u8, 134u8, 131u8, 66u8,
+        50u8, 29u8, 21u8, 199u8, 135u8, 134u8, 101u8, 66u8, 138u8, 40u8, 190u8, 85u8,
+        0u8, 0u8, 0u8, 72u8, 87u8, 79u8, 67u8, 247u8, 215u8, 29u8, 182u8, 214u8,
+        42u8, 182u8, 70u8, 170u8, 202u8, 173u8, 12u8,
+    ]
+    let expected: [u8; 96] = [
+        3u8, 5u8, 7u8, 9u8, 11u8, 14u8, 16u8, 18u8, 7u8, 9u8, 11u8, 14u8,
+        16u8, 18u8, 20u8, 22u8, 12u8, 14u8, 16u8, 19u8, 21u8, 24u8, 26u8, 28u8,
+        17u8, 19u8, 22u8, 24u8, 26u8, 28u8, 31u8, 33u8, 22u8, 24u8, 27u8, 29u8,
+        31u8, 34u8, 36u8, 38u8, 28u8, 30u8, 32u8, 34u8, 37u8, 39u8, 42u8, 44u8,
+        33u8, 35u8, 37u8, 39u8, 42u8, 44u8, 47u8, 49u8, 37u8, 39u8, 42u8, 44u8,
+        46u8, 49u8, 51u8, 53u8, 128u8, 129u8, 131u8, 132u8, 127u8, 128u8, 130u8, 131u8,
+        125u8, 126u8, 128u8, 129u8, 124u8, 125u8, 127u8, 128u8, 126u8, 132u8, 140u8, 146u8,
+        120u8, 126u8, 134u8, 140u8, 111u8, 117u8, 126u8, 132u8, 105u8, 111u8, 120u8, 126u8,
+    ]
+    let limits = MediaLimits.strict_default()
+    let frame = av1.decode_av1_still(input, limits)?
+    assert frame.width == 8usize && frame.height == 8usize && frame.sub == 2usize
+    assert frame.pixels.len() == expected.len()
+    for i in 0usize..expected.len() { assert frame.pixels[i] == expected[i] }
+    assert av1.decode_av1_still(input[0usize..42usize], limits).is_err()
+}
+
+test "AV1 copy vectors respect chroma footprints and the source delay" {
+    let field = av1_motion.Field.new(112usize, 32usize, 16usize, true)
+    let mut v = field.predict(80usize, 0usize, 1usize, 2usize)
+    assert v.dx == -320i32 && v.dy == 0i32
+    assert field.valid(v, 80usize, 0usize, false)
+    // 4x8 luma at an odd column also copies the preceding chroma pair.
+    assert field.valid(v, 81usize, 0usize, true)
+    v.dx = -324i32
+    assert field.valid(v, 81usize, 0usize, false)
+    assert !field.valid(v, 81usize, 0usize, true)
+    v.dx = -256i32
+    assert !field.valid(v, 80usize, 0usize, false)
+    v.dx = -321i32
+    assert !field.valid(v, 80usize, 0usize, false)
+    v = field.predict(16usize, 16usize, 2usize, 2usize)
+    assert v.dy == -64i32 && field.valid(v, 16usize, 16usize, true)
 }

@@ -1,0 +1,155 @@
+//! AV1 intra block copy spatial motion-vector prediction and constraints.
+//! Displacements are integral luma sample offsets. Dimensions use 4x4 units.
+@copy
+pub struct Motion {
+    pub dx: i32,
+    pub dy: i32,
+    pub w: u8,
+    pub h: u8,
+    pub tx_type: u8,
+}
+
+pub struct Field {
+    cols: usize,
+    rows: usize,
+    sb: usize,
+    cells: Vec<Motion>,
+}
+
+fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
+fn clamp(value: i32, pos: usize, length: usize, total: usize) -> i32 {
+    let low = -4i32 * (pos + length).to_i32() - 16i32
+    let high = 4i32 * (total - pos).to_i32() + 16i32
+    if value < low { low } else if value > high { high } else { value }
+}
+
+struct Candidates {
+    list: [Motion; 8],
+    weights: [usize; 8],
+    count: usize,
+}
+
+impl Candidates {
+    fn add(mut self, v: Motion, weight: usize) {
+        if v.dx == 0i32 && v.dy == 0i32 { return }
+        for i in 0usize..self.count {
+            if v.dx == self.list[i].dx && v.dy == self.list[i].dy {
+                self.weights[i] += weight
+                return
+            }
+        }
+        if self.count < 8usize {
+            self.list[self.count] = v
+            self.weights[self.count] = weight
+            self.count += 1usize
+        }
+    }
+}
+
+impl Field {
+    pub fn new(cols: usize, rows: usize, sb: usize, active: bool) -> Field {
+        let mut cells: Vec<Motion> = Vec.new()
+        if active {
+            cells = Vec.with_capacity(cols * rows)
+            for i in 0usize..(cols * rows) {
+                cells.push(Motion { dx: 0i32, dy: 0i32, w: 1u8, h: 1u8, tx_type: 0u8 })
+            }
+        }
+        Field { cols: cols, rows: rows, sb: sb, cells: cells }
+    }
+
+    pub fn record(mut self, x: usize, y: usize, v: Motion) {
+        for row in y..min(self.rows, y + v.h.to_usize()) {
+            for col in x..min(self.cols, x + v.w.to_usize()) {
+                self.cells[row * self.cols + col] = v
+            }
+        }
+    }
+
+    pub fn set_type(mut self, x: usize, y: usize, width: usize, height: usize, kind: usize) {
+        for row in y..min(self.rows, y + height) {
+            for col in x..min(self.cols, x + width) {
+                let index = row * self.cols + col
+                let mut v = self.cells[index]
+                v.tx_type = kind.to_u8()
+                self.cells[index] = v
+            }
+        }
+    }
+
+    pub fn get_type(self, x: usize, y: usize) -> usize {
+        self.cells[y * self.cols + x].tx_type.to_usize()
+    }
+
+    fn scan(self, mut candidates: Candidates, x: usize, y: usize, length: usize, distance: usize, vertical: bool) {
+        let mut offset = if vertical { x } else { y }
+        let mut start = if vertical { y } else { x }
+        if distance > 1usize {
+            start += 1usize - start % 2usize
+            offset += offset % 2usize
+        }
+        if offset < distance { return }
+        offset -= distance
+        let mut i = 0usize
+        while i < min(16usize, length) {
+            let col = if vertical { offset } else { start + i }
+            let row = if vertical { start + i } else { offset }
+            if col >= self.cols || row >= self.rows { break }
+            let v = self.cells[row * self.cols + col]
+            let mut step = min(length, if vertical { v.h.to_usize() } else { v.w.to_usize() })
+            if distance > 1usize && step < 2usize { step = 2usize }
+            if length >= 16usize && step < 4usize { step = 4usize }
+            candidates.add(v, 2usize * step)
+            i += step
+        }
+    }
+
+    pub fn predict(self, x: usize, y: usize, w: usize, h: usize) -> Motion {
+        let mut v = Motion { dx: 0i32, dy: 0i32, w: w.to_u8(), h: h.to_u8(), tx_type: 0u8 }
+        let mut c = Candidates { list: [v; 8], weights: [0usize; 8], count: 0usize }
+        self.scan(mut c, x, y, w, 1usize, false)
+        self.scan(mut c, x, y, h, 1usize, true)
+        if y > 0usize && x + w < self.cols && w <= 16usize && h <= 16usize {
+            c.add(self.cells[(y - 1usize) * self.cols + x + w], 4usize)
+        }
+        let nearest = c.count
+        if x > 0usize && y > 0usize { c.add(self.cells[(y - 1usize) * self.cols + x - 1usize], 4usize) }
+        self.scan(mut c, x, y, w, 3usize, false)
+        self.scan(mut c, x, y, h, 3usize, true)
+        if h > 1usize { self.scan(mut c, x, y, w, 5usize, false) }
+        if w > 1usize { self.scan(mut c, x, y, h, 5usize, true) }
+        if c.count == 0usize {
+            if y < self.sb { v.dx = -(4i32 * self.sb.to_i32() + 256i32) }
+            else { v.dy = -4i32 * self.sb.to_i32() }
+        } else {
+            let end = if nearest > 0usize { nearest } else { c.count }
+            let mut best = 0usize
+            for i in 1usize..end {
+                if c.weights[i] > c.weights[best] { best = i }
+            }
+            v.dx = clamp(c.list[best].dx, x, w, self.cols)
+            v.dy = clamp(c.list[best].dy, y, h, self.rows)
+        }
+        v
+    }
+
+    // Check the entire source and AV1's four-block decode delay, including
+    // the larger chroma footprint of sub-8x8 blocks.
+    pub fn valid(self, v: Motion, x: usize, y: usize, subsampled: bool) -> bool {
+        let sx = 4i32 * x.to_i32() + v.dx
+        let sy = 4i32 * y.to_i32() + v.dy
+        let endx = sx + v.w.to_i32() * 4i32
+        let endy = sy + v.h.to_i32() * 4i32
+        if sx < 0i32 || sy < 0i32 || endx > 4i32 * self.cols.to_i32() || endy > 4i32 * self.rows.to_i32() { return false }
+        if subsampled && ((v.w == 1u8 && sx < 4i32) || (v.h == 1u8 && sy < 4i32)) { return false }
+        let row = y / self.sb
+        let col = x / 16usize
+        let src_row = (endy.to_usize() - 1usize) / (self.sb * 4usize)
+        let src_col = (endx.to_usize() - 1usize) / 64usize
+        let stride = (self.cols + 15usize) / 16usize
+        if src_row > row || src_row * stride + src_col + 4usize >= row * stride + col { return false }
+        let gradient = if self.sb == 16usize { 5usize } else { 6usize }
+        src_col + 4usize < col + gradient * (row - src_row)
+    }
+}

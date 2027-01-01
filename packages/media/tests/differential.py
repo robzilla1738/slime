@@ -590,6 +590,22 @@ def test_wav_and_flac(cli: str, tmp: Path) -> None:
     print("PASS wav & flac (PCM16, float32 NaN/Inf sanitized, roundtrip, real ffmpeg FLAC exact match, CRC-16 check)")
 
 
+def check_red_avif(cli: str, tmp: Path) -> None:
+    """Compare a 64x48 red still to the external decoder before color conversion."""
+    probe = run_cli(cli, tmp, ["avif-probe", "t.avif"])
+    assert b"OK 64x48" in probe.stdout, probe.stdout
+    ff = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp / "t.avif"), "-frames:v", "1"]
+    reference = run(ff + ["-c:v", "rawvideo", "-f", "rawvideo", "-"]).stdout
+    run(ff + ["-c:v", "copy", "-f", "obu", str(tmp / "red.obu")])
+    run_cli(cli, tmp, ["av1-still", "red.obu", "red.planes"])
+    assert reference and reference == (tmp / "red.planes").read_bytes()
+    run_cli(cli, tmp, ["avif-decode", "t.avif", "red.rgba"])
+    pixels = (tmp / "red.rgba").read_bytes()
+    assert len(pixels) == 64 * 48 * 4
+    assert min(pixels[0::4]) > 220 and max(pixels[1::4]) < 32 and max(pixels[2::4]) < 32
+    assert min(pixels[3::4]) == 255
+
+
 def test_mp3_opus_video(cli: str, tmp: Path) -> None:
     if not shutil.which("ffmpeg"):
         print("SKIP mp3/opus/video (ffmpeg missing)")
@@ -634,10 +650,8 @@ def test_mp3_opus_video(cli: str, tmp: Path) -> None:
         avif = tmp / "t.avif"
         r = run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x48:d=0.04", "-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", str(avif)], check=False)
         if r.returncode == 0 and avif.exists():
-            ra = run_cli(cli, tmp, ["avif-probe", str(avif)])
-            assert b"OK 64x48" in ra.stdout, ra.stdout
-            check_expect_err(cli, ["avif-decode", "t.avif"], "UnsupportedCodec", "avif decode", cwd=tmp)
-            print("PASS avif (real ffmpeg libaom-av1 probed + OBUs parsed + honest UnsupportedCodec)")
+            check_red_avif(cli, tmp)
+            print("PASS avif (libaom-av1 planes matched FFmpeg, verified red RGBA output)")
 
     # Extra adversarial AVIF/MP4/WebM/AVI/Opus/MP3/SVG checks
     def box(tag: bytes, body: bytes) -> bytes:

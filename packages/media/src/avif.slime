@@ -499,7 +499,7 @@ fn rounded(v: f64) -> u8 {
     if v <= 0.0f64 { 0u8 } else if v >= 255.0f64 { 255u8 } else { (v + 0.5f64).to_i32().to_u8() }
 }
 
-/// Decode a lossless primary item and its optional unassociated alpha plane.
+/// Decode an 8-bit AV1 primary item and its optional unassociated alpha plane.
 pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     let meta = parse_avif(data, limits)?
     let info = meta.info
