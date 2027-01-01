@@ -1,0 +1,77 @@
+"""Balance allocations by observing the generated program's real C allocator."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+PROGRAM = """
+    fn make(n: i32) -> table<i32> {
+        let mut rows: table<i32> = table.with_capacity(3usize)
+        let _ = rows.insert(n)
+        if n == 2 { return rows }
+        rows
+    }
+    fn read(rows: table<i32>) -> usize { rows.len() }
+    fn grow(mut rows: table<i32>) { rows.reserve(20usize) }
+    pub fn main() {
+        for n in 1..9 {
+            let mut rows = make(n)
+            grow(mut rows)
+            assert read(rows) == 1usize
+            if n == 1 { continue }
+            rows = make(42)
+            let next = rows
+            assert next.len() == 1usize
+            if n == 5 { break }
+        }
+    }
+"""
+
+TRACE = """
+#include <stdlib.h>
+static size_t outstanding;
+static void *observed_allocate(size_t size) {
+    void *p = malloc(size);
+    if (p) outstanding++;
+    return p;
+}
+static void observed_release(void *p) {
+    if (p) outstanding--;
+    free(p);
+}
+#define malloc observed_allocate
+#define free observed_release
+#define main generated_main
+#include "client.c"
+#undef main
+int main(int argc, char **argv) {
+    int result = generated_main(argc, argv);
+    fprintf(stderr, "remaining %zu\\n", outstanding);
+    return result;
+}
+"""
+
+
+class NativeLifetime(unittest.TestCase):
+    def test_table_transfers(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            source = root / "client.slime"
+            source.write_text(PROGRAM)
+            subprocess.run([os.environ["SLIME"], "run", source], check=True, timeout=10)
+            subprocess.run([os.environ["Z03_SLIMEC"], "build", source, "--rt",
+                            "compiler/rt/slime_selfhost_rt.c", "-o", root / "client"],
+                           check=True, timeout=15)
+            tracer = root / "trace.c"
+            tracer.write_text(TRACE)
+            binary = root / "trace"
+            subprocess.run([os.environ.get("SLIMEC_CC", "clang"), "-std=c11", tracer,
+                            "-o", binary, "-lm"], check=True, timeout=15)
+            run = subprocess.run([binary], capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stderr, "remaining 0\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
