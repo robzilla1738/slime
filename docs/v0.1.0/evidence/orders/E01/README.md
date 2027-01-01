@@ -194,3 +194,14 @@ Empty `.err` files are also present (0-byte SHA-256
 - **A01 / A32:** A01 is supported for this corpus/experiment (zero exact
   differences); A32 remains open (one chip family, portable divide/sqrt over
   2 times, 1.3-times target not met on 30 kernels).
+
+## Wave 1C Addendum (Portable Non-Metal E01 Runner)
+
+Updated `experiments/v010/e01/build.sh`, `experiments/v010/e01/run_experiment.sh`, and `experiments/v010/e01/webgpu_runner.mjs` to auto-detect `CC` (`clang`/`cc`) and Chrome/Chromium across macOS/Linux/Windows (with Linux `--no-sandbox --use-gl=angle --use-angle=swiftshader-webgl` flags), skip macOS Metal `runner.m` cleanly on non-Darwin or `E01_NO_METAL=1`, and preserve exact macOS Metal execution when built on Darwin.
+
+Verified (`E01_NO_METAL=1 ./build.sh` + selftests):
+- `oracle_selftest N=1500000 edges=80`: `failures add=0 mul=0 div=0 sqrt=0 fma=0 lt=0`.
+- `helpers_selftest`: `helper failures add=0 mul=0 div=0 sqrt=0 fma=0 lt=0`.
+- `software_device --json`: `exact=0` across all 6 ops (`add/mul/div/sqrt/fma/lt`) and `split_fma_control exact_integer=0`.
+- `node --check experiments/v010/e01/webgpu_runner.mjs`: `NODE_CHECK_OK`.
+- Still open: physical NVIDIA/AMD/Intel/Qualcomm/ARM GPUs and Linux headless Chrome WebGPU execution.

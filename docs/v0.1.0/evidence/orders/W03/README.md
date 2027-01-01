@@ -100,3 +100,14 @@ Measured against 1-core release Rust scalar (`step_physics_world_scalar`):
 - Type-checked in `crates/slime-check/src/calls/builtins.rs`, enforcing `@copy` snapshots (no cross-fork aliasing), integer counts, exact 2-param `|mut world, i|` bindings (`i: u64`), pure effect-isolated bodies (`active_caps` cleared), and `Vec<R>` return typing (or `Vec<W>` for `Unit` bodies).
 - Lowered in `crates/slime-lower/src/calls/direct.rs` to deterministic per-iteration world copies backed by `TableNew` / `TableInsert` with checked non-negative conversion on signed counts.
 - Verified with `crates/slime-lower/tests/w03_forks_syntax.rs` across VM and Cranelift JIT (including negative count traps, `Console` rejection, and non-`Copy` rejection).
+
+## Wave 1C Addendum (Opt-in `MATH_MODE`)
+
+Added `MATH_MODE <default|safe|fast>` to `runtime/slime-rt-gpu/slime_gpu_metal.m` and `NativeGpuDriver::set_math_mode` in `crates/slime-gpu/src/native_rt.rs`. `"default"` preserves `options: nil` so default pure-`u32` IEEE-754 RN exactness is completely unchanged; `"safe"` enables `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` (macOS 15+, `fastMathEnabled = NO` fallback); unknown modes fail closed with `E_GPU_UNSUPPORTED`.
+
+Verified on live Apple Metal 4:
+```sh
+cargo test --locked --offline -p slime-gpu --test w1c_native_rt_and_gpu
+```
+- `w03_metal_math_mode_opt_in_and_default_preserved`: `ok` (safe-mode division kernel bit-exact vs `f32::to_bits()`, invalid mode rejected, default/fast restored).
+- Still open: `forks(start, n) |mut world, i| { ... }` compiler syntax/lowering and non-Metal backends in `crates/slime-forks/src/gpu.rs`.

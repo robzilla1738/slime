@@ -23,10 +23,65 @@
 #include <time.h>
 
 #if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <malloc/malloc.h>
+#include <pthread/qos.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #else
 #include <malloc.h>
+#include <sched.h>
 #endif
+
+static const char *promote_audio_rt_thread(uint32_t frames, double sample_rate) {
+    if (frames == 0u || sample_rate <= 0.0) return "default";
+#if defined(__APPLE__)
+    mach_timebase_info_data_t tb = { 0u, 0u };
+    if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer > 0u) {
+        double period_ns = ((double)frames * 1.0e9) / sample_rate;
+        double ns_to_abs = (double)tb.denom / (double)tb.numer;
+        uint32_t period = (uint32_t)(period_ns * ns_to_abs);
+        if (period < 4u) period = 4u;
+        uint32_t computation = period / 4u;
+        if (computation < 1u) computation = 1u;
+        uint32_t constraint = (uint32_t)(period_ns * 0.9 * ns_to_abs);
+        if (constraint < computation) constraint = computation;
+        thread_time_constraint_policy_data_t pol = {
+            .period = period, .computation = computation,
+            .constraint = constraint, .preemptible = 1,
+        };
+        if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                              (thread_policy_t)&pol,
+                              THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS) {
+            return "mach_time_constraint";
+        }
+    }
+    return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0
+        ? "qos_user_interactive" : "default";
+#elif defined(__linux__)
+    int pmin = sched_get_priority_min(SCHED_FIFO);
+    int pmax = sched_get_priority_max(SCHED_FIFO);
+    if (pmin >= 0 && pmax >= pmin) {
+        struct sched_param sp = { .sched_priority = (pmax > pmin) ? (pmax - 1) : pmax };
+        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0) return "sched_fifo";
+    }
+    return "default";
+#elif defined(_WIN32)
+    typedef HANDLE(WINAPI *av_set_fn)(LPCWSTR, LPDWORD);
+    HMODULE avrt = LoadLibraryA("avrt.dll");
+    if (avrt) {
+        av_set_fn fn = (av_set_fn)(uintptr_t)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW");
+        DWORD idx = 0;
+        if (fn && fn(L"Pro Audio", &idx) != NULL) return "mmcss_pro_audio";
+        FreeLibrary(avrt);
+    }
+    return "default";
+#else
+    return "default";
+#endif
+}
 
 typedef struct MemStream {
     uint8_t *buf;
@@ -424,6 +479,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const char *rt_mode = promote_audio_rt_thread(BLK, 48000.0);
     int64_t st0 = alloc_blocks_in_use();
     uint32_t underruns = 0u;
     uint32_t nan_inf = 0u;
@@ -496,8 +552,8 @@ int main(int argc, char **argv) {
 
     printf("[clap] id=%s params=%u stateBytes=%zu stateRoundTrip=PASS hostGuards=PASS hardRealtime=true\n",
            plugin_id, param_count, ms.len);
-    printf("[clap] blocks=%u sr=48000 frames=128 voices=8 p50=%.3fus p95=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%u allocDelta=%lld nanInf=%u peak=%.4f paramReads=%llu badReads=%llu renderIters=%llu\n",
-           blocks, p50_us, p95_us, p99_us, p9999_us, max_us,
+    printf("[clap] blocks=%u sr=48000 frames=128 voices=8 rt=%s p50=%.3fus p95=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%u allocDelta=%lld nanInf=%u peak=%.4f paramReads=%llu badReads=%llu renderIters=%llu\n",
+           blocks, rt_mode, p50_us, p95_us, p99_us, p9999_us, max_us,
            underruns, (long long)alloc_delta, nan_inf, peak_abs,
            (unsigned long long)param_reads, (unsigned long long)bad_reads,
            (unsigned long long)render_iters);

@@ -1,8 +1,9 @@
 // Launch headless Chrome WebGPU and run kernels.wgsl against corpus/expected.
 // Usage: node webgpu_runner.mjs <data-dir> [output-json]
 import { chromeResult } from "../../../tools/chrome-result.mjs";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve as pathResolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,11 +44,36 @@ let settleResolve, settleReject;
 const result = new Promise((res, rej) => { settleResolve = res; settleReject = rej; });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const scratch = mkdtempSync(join(tmpdir(), "e01-webgpu-"));
-const chrome = process.env.SLIME_TEST_CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+function findChrome() {
+  if (process.env.SLIME_TEST_CHROME) return process.env.SLIME_TEST_CHROME;
+  const candidates = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  try {
+    return execFileSync("which", ["google-chrome"], { encoding: "utf8" }).trim();
+  } catch { /* try chromium */ }
+  try {
+    return execFileSync("which", ["chromium"], { encoding: "utf8" }).trim();
+  } catch { return ""; }
+}
+const chrome = findChrome();
+if (!chrome) {
+  console.error("no Chrome/Chromium binary found (set SLIME_TEST_CHROME)");
+  process.exit(1);
+}
 let data;
 try {
+  const extraFlags = process.platform === "linux" ? ["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader-webgl"] : [];
   data = await chromeResult(chrome, [
     "--headless=new", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist",
+    ...extraFlags,
     "--no-first-run", "--no-default-browser-check",
     `--user-data-dir=${join(scratch, "chrome")}`,
     `http://127.0.0.1:${server.address().port}/`,

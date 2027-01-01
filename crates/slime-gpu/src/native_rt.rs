@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use crate::backend::{AsyncPollStatus, CompiledPipelineInfo, DispatchMode, GpuBackendDriver};
 use crate::capabilities::{GpuBackendKind, GpuDeviceClass, GpuDeviceInfo, GpuDeviceLimits, GpuFeatureFlags};
 use crate::error::{GpuError, GpuErrorKind};
-use crate::resources::{BufferDesc, QueueId};
+use crate::resources::{BufferDesc, QueueId, TransferKind};
 use crate::validate::BackendLimits;
 
 /// Handle to a live native GPU driver subprocess (`slime_gpu_metal`, `slime_gpu_vulkan`, or `slime_gpu_d3d12`).
@@ -144,7 +144,15 @@ impl NativeGpuDriver {
     ) -> Result<(u64, Option<u64>), GpuError> {
         let (is_ind, g0, g1, g2) = match mode {
             DispatchMode::Direct([x, y, z]) => (0, u64::from(x), u64::from(y), u64::from(z)),
-            DispatchMode::Indirect { args_buffer, offset } => (1, u64::from(args_buffer.id), offset, 0),
+            DispatchMode::Indirect { args_buffer, offset } => {
+                if offset.checked_add(12).is_none() {
+                    return Err(GpuError::new(
+                        GpuErrorKind::Validation,
+                        "indirect dispatch args offset overflows u64",
+                    ));
+                }
+                (1, u64::from(args_buffer.id), offset, 0)
+            }
         };
         let mut cmd = format!(
             "DISPATCH {is_ind} {} {} {pipeline_id} {g0} {g1} {g2} {} {} {}",
@@ -170,6 +178,19 @@ impl NativeGpuDriver {
         })?;
         let gpu_ns = extract_u64(&resp, "gpu_ns");
         Ok((fence, gpu_ns))
+    }
+
+    /// Set Metal/native library math compilation mode (`"default"`, `"safe"`, or `"fast"`).
+    /// `"default"` preserves exact pure-u32 IEEE-754 RN shaders untouched.
+    pub fn set_math_mode(&mut self, mode: &str) -> Result<(), GpuError> {
+        if !matches!(mode, "default" | "safe" | "fast") {
+            return Err(GpuError::new(
+                GpuErrorKind::Unsupported,
+                format!("unsupported math mode `{mode}` (expected default, safe, or fast)"),
+            ));
+        }
+        let _ = self.send_cmd(&format!("MATH_MODE {mode}\n"), &[])?;
+        Ok(())
     }
 
     /// Inject a fault state (`"queue_fault"`, `"device_lost"`, or `"clear"`).
@@ -312,6 +333,56 @@ impl GpuBackendDriver for NativeGpuDriver {
     fn wait_fence(&mut self, fence: u64) -> Result<Option<u64>, GpuError> {
         let resp = self.send_cmd(&format!("WAIT {fence}\n"), &[])?;
         Ok(extract_u64(&resp, "gpu_ns"))
+    }
+
+    fn submit_copy(
+        &mut self,
+        queue: QueueId,
+        _kind: TransferKind,
+        src_driver_id: u32,
+        src_offset: u64,
+        dst_driver_id: u32,
+        dst_offset: u64,
+        len: u64,
+        wait_fences: &[u64],
+        _record_timestamps: bool,
+        async_mode: bool,
+    ) -> Result<(u64, Option<u64>), GpuError> {
+        let src_end = src_offset.checked_add(len).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::Validation, "copy source range overflows u64")
+        })?;
+        let dst_end = dst_offset.checked_add(len).ok_or_else(|| {
+            GpuError::new(GpuErrorKind::Validation, "copy destination range overflows u64")
+        })?;
+        if queue.0 >= self.info.limits.max_queues {
+            return Err(GpuError::new(
+                GpuErrorKind::Unsupported,
+                "copy queue index exceeds runtime queue count",
+            ));
+        }
+        if src_driver_id == dst_driver_id && len > 0 && src_offset < dst_end && dst_offset < src_end
+        {
+            return Err(GpuError::new(
+                GpuErrorKind::Validation,
+                "overlapping in-place buffer copy is not permitted",
+            ));
+        }
+        let mut cmd = format!(
+            "COPY {} {} {dst_driver_id} {dst_offset} {src_driver_id} {src_offset} {len} {}",
+            queue.0,
+            u8::from(async_mode),
+            wait_fences.len(),
+        );
+        for &wf in wait_fences {
+            cmd.push_str(&format!(" {wf}"));
+        }
+        cmd.push('\n');
+        let resp = self.send_cmd(&cmd, &[])?;
+        let fence = extract_u64(&resp, "fence").ok_or_else(|| {
+            GpuError::new(GpuErrorKind::QueueFault, format!("missing fence in `{resp}`"))
+        })?;
+        let gpu_ns = extract_u64(&resp, "gpu_ns");
+        Ok((fence, gpu_ns))
     }
 
     fn recover_device(&mut self) -> Result<(), GpuError> {

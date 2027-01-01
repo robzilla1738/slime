@@ -104,6 +104,34 @@ private func mallocStats() -> (blocksInUse: Int, bytesInUse: Int) {
     return (Int(st.blocks_in_use), Int(st.size_in_use))
 }
 
+private func promoteAudioRtThread(frames: Int, sampleRate: Double) -> String {
+    var tb = mach_timebase_info_data_t()
+    if mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer > 0 {
+        let periodNs = (Double(frames) * 1.0e9) / sampleRate
+        let nsToAbs = Double(tb.denom) / Double(tb.numer)
+        let period = max(UInt32(4), UInt32(periodNs * nsToAbs))
+        let computation = max(UInt32(1), period / 4)
+        let constraint = max(computation, UInt32(periodNs * 0.9 * nsToAbs))
+        var policy = thread_time_constraint_policy_data_t(
+            period: period,
+            computation: computation,
+            constraint: constraint,
+            preemptible: 1
+        )
+        let count = mach_msg_type_number_t(MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &policy) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                thread_policy_set(mach_thread_self(), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), intPtr, count)
+            }
+        }
+        if kr == KERN_SUCCESS { return "mach_time_constraint" }
+    }
+    if pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0 {
+        return "qos_user_interactive"
+    }
+    return "default"
+}
+
 private struct PreallocatedQuadBuffers {
     let pos: MTLBuffer
     let size: MTLBuffer
@@ -228,6 +256,7 @@ private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool)
     var audioElapsedUs = Array(repeating: Double(0), count: totalTicks)
     audioElapsedUs[0] = 0.0 // Materialize unique storage before sampling heap baseline.
 
+    let rtMode = promoteAudioRtThread(frames: kBlockFrames, sampleRate: Double(kSampleRate))
     let beforeAlloc = mallocStats()
     let tickNs: UInt64 = 8_333_333
     var missedDeadlines = 0
@@ -340,7 +369,7 @@ private func runVerify(outDir: String, durationSec: Double, millionBlocks: Bool)
     print("[macos] Metal device: \(device.name)")
     print("[macos] Offscreen Metal 3 frame: \(width)x\(height), instances=\(instCount), distinctSampledColors=\(distinct.count)")
     print("[macos] Undo/scrub/preset round-trip PASS (enc=\(encLen) B, badChecksum=4)")
-    print("[macos] Real-time soak: duration=\(String(format: "%.1f", durationSec))s, ticks=\(totalTicks), missed=\(missedDeadlines), mallocBlocksDelta=\(allocDeltaBlocks), mallocBytesDelta=\(allocDeltaBytes)")
+    print("[macos] Real-time soak: duration=\(String(format: "%.1f", durationSec))s, ticks=\(totalTicks), rt=\(rtMode), missed=\(missedDeadlines), mallocBlocksDelta=\(allocDeltaBlocks), mallocBytesDelta=\(allocDeltaBytes)")
     print(String(format: "[macos] Frame+Audio CPU: p50=%.1fus p95=%.1fus p99=%.1fus max=%.1fus (budget 8333.3us, max=%.2f%%)", p50, p95, p99, maxUs, maxUs / 8333.3 * 100.0))
 
     guard allocDeltaBlocks == 0 else {
