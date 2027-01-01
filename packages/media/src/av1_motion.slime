@@ -1,4 +1,4 @@
-//! AV1 spatial motion-vector prediction and intra block copy constraints.
+//! AV1 spatial and temporal motion-vector prediction and intra block copy constraints.
 //! Displacements are integral for intra copy and eighth-pel for video. Dimensions use 4x4 units.
 @copy
 pub struct Motion {
@@ -12,7 +12,22 @@ pub struct Motion {
     pub filters: [u8; 2],
 }
 
+// Only the lower-right 4x4 of each 8x8 contributes to a later frame.
+// Retain its vector and the distance to its source, with zero for a hole.
+@copy
+pub struct Sample {
+    dx: i16,
+    dy: i16,
+    age: u8,
+}
+
+fn empty() -> Sample { Sample { dx: 0i16, dy: 0i16, age: 0u8 } }
+
 pub struct Field {
+    temporal: Vec<Sample>,
+    ages: [usize; 7],
+    high: bool,
+    integer: bool,
     cols: usize,
     rows: usize,
     sb: usize,
@@ -32,6 +47,7 @@ pub struct Candidates {
     weights: [usize; 8],
     pub count: usize,
     pub new_ctx: usize,
+    pub zero_ctx: usize,
     pub ref_ctx: usize,
     reference: u8,
     found: bool,
@@ -67,7 +83,8 @@ impl Field {
                 cells.push(blank(1usize, 1usize))
             }
         }
-        Field { cols: cols, rows: rows, sb: sb, cells: cells }
+        Field { cols: cols, rows: rows, sb: sb, cells: cells, temporal: Vec.new(),
+                ages: [0usize; 7], high: false, integer: false }
     }
 
     pub fn record(mut self, x: usize, y: usize, v: Motion) {
@@ -172,7 +189,7 @@ pub fn blank(w: usize, h: usize) -> Motion {
 
 fn candidates(seed: Motion) -> Candidates {
     Candidates { list: [seed; 8], weights: [0usize; 8], count: 0usize, reference: seed.reference,
-                 found: false, fresh: false, close: 0usize, new_ctx: 0usize, ref_ctx: 0usize }
+                 found: false, fresh: false, close: 0usize, zero_ctx: 0usize, new_ctx: 0usize, ref_ctx: 0usize }
 }
 
 fn plus(flag: bool) -> usize { if flag { 1usize } else { 0usize } }
@@ -225,6 +242,7 @@ impl Field {
         let near = plus(top) + plus(left)
         let new_count = plus(c.fresh)
         c.close = c.count
+        if self.temporal.len() > 0usize { self.scan_time(mut c, x, y, w, h) }
         c.found = top
         if x > 0usize && y > 0usize { c.add(self.at(x - 1usize, y - 1usize), 4usize) }
         self.scan(mut c, x, y, w, 3usize, false)
@@ -262,6 +280,114 @@ impl Field {
         for i in 0usize..c.count {
             c.list[i].dx = clamp(c.list[i].dx, x, w, self.cols, 8i32)
             c.list[i].dy = clamp(c.list[i].dy, y, h, self.rows, 8i32)
+        }
+    }
+}
+
+// AV1 §7.9.3. Div_Mult[n] is floor(2^14/n). Inputs are limited to
+// 4095 * 31 * 16384 so the signed product fits in an i32.
+fn project(value: i16, distance: usize, age: u8) -> i32 {
+    let scale = 16384i32 / age.to_i32()
+    let product = value.to_i32() * min(distance, 31usize).to_i32() * scale
+    let mag = if product < 0i32 { -product } else { product }
+    let rounded = (mag + 8192i32) / 16384i32
+    let clipped = if rounded > 16383i32 { 16383i32 } else { rounded }
+    if product < 0i32 { -clipped } else { clipped }
+}
+
+// Low-delay streams have only earlier reference pictures. Project their
+// motion backwards. The standard restricts the displaced row to its 64x64
+// region and permits an extra 64 samples horizontally on either side.
+fn position(origin: usize, delta: i32, size: usize, margin: i32) -> i32 {
+    let dest = origin.to_i32() - delta / 64i32
+    let start = (origin / 8usize * 8usize).to_i32()
+    if dest < 0i32 || dest >= size.to_i32() || dest < start - margin || dest >= start + 8i32 + margin {
+        return -1i32
+    }
+    dest
+}
+
+impl Field {
+    pub fn save(self, ages: [usize; 7]) -> Vec<Sample> {
+        let mut out: Vec<Sample> = Vec.with_capacity(self.cols * self.rows / 4usize)
+        for row in 0usize..(self.rows / 2usize) {
+            for col in 0usize..(self.cols / 2usize) {
+                let v = self.at(col * 2usize + 1usize, row * 2usize + 1usize)
+                let mut sample = empty()
+                if v.reference > 0u8 && v.dx >= -4095i32 && v.dx <= 4095i32 && v.dy >= -4095i32 && v.dy <= 4095i32 {
+                    let age = ages[v.reference.to_usize() - 1usize]
+                    if age > 0usize && age <= 31usize {
+                        sample = Sample { dx: v.dx.to_i16(), dy: v.dy.to_i16(), age: age.to_u8() }
+                    }
+                }
+                out.push(sample)
+            }
+        }
+        out
+    }
+
+    pub fn prepare(mut self, ages: [usize; 7], high: bool, integer: bool) {
+        self.ages = ages
+        self.high = high
+        self.integer = integer
+        let count = self.cols * self.rows / 4usize
+        self.temporal = Vec.with_capacity(count)
+        for i in 0usize..count { self.temporal.push(empty()) }
+    }
+
+    // The position is independent of the destination reference. Store one
+    // field, then scale on demand for the selected reference at each block.
+    pub fn overlay(mut self, saved: [Sample], distance: usize) {
+        if distance > 31usize || saved.len() != self.temporal.len() { return }
+        let width = self.cols / 2usize
+        for i in 0usize..saved.len() {
+            let v = saved[i]
+            if v.age == 0u8 { continue }
+            let x = position(i % width, project(v.dx, distance, v.age), width, 8i32)
+            let y = position(i / width, project(v.dy, distance, v.age), self.rows / 2usize, 0i32)
+            if x >= 0i32 && y >= 0i32 { self.temporal[y.to_usize() * width + x.to_usize()] = v }
+        }
+    }
+
+    fn lower(self, value: i32) -> i32 {
+        if self.high { return value }
+        if !self.integer { return value / 2i32 * 2i32 }
+        if value < 0i32 { -((-value + 3i32) / 8i32 * 8i32) } else { (value + 3i32) / 8i32 * 8i32 }
+    }
+
+    fn sample(self, mut c: Candidates, x: usize, y: usize, origin: bool) {
+        if x >= self.cols || y >= self.rows { return }
+        if origin { c.zero_ctx = 1usize }
+        let v = self.temporal[(y / 2usize) * (self.cols / 2usize) + x / 2usize]
+        if v.age == 0u8 { return }
+        let distance = self.ages[c.reference.to_usize() - 1usize]
+        let mut mv = blank(2usize, 2usize)
+        mv.reference = c.reference
+        mv.dx = self.lower(project(v.dx, distance, v.age))
+        mv.dy = self.lower(project(v.dy, distance, v.age))
+        if origin && mv.dx > -16i32 && mv.dx < 16i32 && mv.dy > -16i32 && mv.dy < 16i32 {
+            c.zero_ctx = 0usize
+        }
+        c.add(mv, 2usize)
+    }
+
+    fn scan_time(self, mut c: Candidates, x: usize, y: usize, w: usize, h: usize) {
+        let mut j = 0usize
+        while j < min(h, 16usize) {
+            let mut i = 0usize
+            while i < min(w, 16usize) {
+                self.sample(mut c, x + i, y + j, i == 0usize && j == 0usize)
+                i += if w >= 16usize { 4usize } else { 2usize }
+            }
+            j += if h >= 16usize { 4usize } else { 2usize }
+        }
+        if w < 2usize || h < 2usize || w >= 16usize || h >= 16usize { return }
+        let bottom = (y % 16usize) + h
+        let right = (x % 16usize) + w
+        if bottom < 16usize && x % 16usize >= 2usize { self.sample(mut c, x - 2usize, y + h, false) }
+        if right < 16usize {
+            if bottom < 16usize { self.sample(mut c, x + w, y + h, false) }
+            if bottom - 2usize < 16usize { self.sample(mut c, x + w, y + h - 2usize, false) }
         }
     }
 }

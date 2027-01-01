@@ -576,3 +576,24 @@ test "Main-profile CABAC stop bit and frame limit" {
     data[53usize] = 0u8
     assert h264.decode_h264_video(data, limits).is_err()
 }
+
+test "AV1 temporal projection chooses the right 8x8 cell and rounds quarter-pel vectors" {
+    let mut source = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    let mut block = av1_motion.blank(2usize, 2usize)
+    block.reference = 1u8
+    block.dx = 129i32
+    block.dy = -9i32
+    source.record(4usize, 4usize, block)
+    let saved = source.save([2usize; 7])
+    let mut current = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    current.prepare([1usize; 7], false, false)
+    current.overlay(saved.as_slice(), 1usize)
+    let mut target = av1_motion.blank(2usize, 2usize)
+    target.reference = 1u8
+    // Project by half a frame interval, then drop the low precision bit.
+    let stack = current.stack(2usize, 4usize, target)
+    assert stack.count == 1usize && stack.zero_ctx == 1usize
+    assert stack.list[0usize].dx == 64i32 && stack.list[0usize].dy == -4i32
+    let hole = current.stack(0usize, 0usize, target)
+    assert hole.count == 0usize && hole.zero_ctx == 1usize
+}

@@ -1024,3 +1024,26 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All 38 serial pictures matched both FFmpeg VP9 and libvpx, including a key restart, lossless transforms, partial blocks and four tiles. Repeated displays matched as well. Missing references and truncation preserved prior output. Locked check passed. Native build 17.79 s, context proof 2.96 s, driver grew from 3,352,440 to 3,369,688 bytes (+17,248). Before the final entropy helper refactor, keyframe, video, WebM and 17 VM checks passed in 2.95, 3.28, 0.51 and 3.33 seconds. Compound prediction, hidden frames, segmentation, scaled display sizes, superframes and higher profiles remain open.
+
+### D09 — AV1 temporal reference vectors
+
+The control in `c2457c38` passed SVT preset 11 and reproduced error 2023 at preset 10. Implementation `2e43abc0` projects saved 8×8 motion samples from LAST and LAST2, applies order-hint distances and precision rounding and uses temporal candidates in the stack and zero-motion context. It stores one field and scales per destination on lookup. See [AV1 sections 7.9, 7.10 and 7.19](https://aomediacodec.github.io/av1-spec/).
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, SVT-AV1 4.3.0 and libdav1d 1.5.5. The last three commands use the earlier independent reviewer case unchanged.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_temporal.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_inter.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+git show ada23e9c:packages/media/tests/review_av1_restart.py > "$OUT/review_av1_restart.py"
+time python3 -B "$OUT/review_av1_restart.py" "$MCLI" 10
+time python3 -B "$OUT/review_av1_restart.py" "$MCLI" 11
+```
+
+28 temporal frames and five control frames matched libdav1d, as did 14 pictures across sequence resets at each of presets 10 and 11. Existing inter and keyframe checks passed. The 18 VM checks include a direct displacement and rounding case. Native test driver grew from 3,369,688 to 3,386,920 bytes (+17,232). Initial build 19.40 s, cached build 3.69 s, temporal proof 0.84 s, inter 1.34 s, keyframe 1.46 s, VM 3.43 s, reviewer comparisons 0.14 s each. Locked check passed. Future references, compound prediction, hidden pictures, overlapped and warped motion, and the other AV1 limitations in the package README remain open.

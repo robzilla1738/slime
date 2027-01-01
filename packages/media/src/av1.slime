@@ -3,7 +3,7 @@
 //! https://aomediacodec.github.io/av1-spec/
 use super.mp4.{av1_track}
 use super.ivf.{Ivf}
-use super.av1_motion.{Field, Motion, blank}
+use super.av1_motion.{Field, Motion, Sample, blank}
 use super.av1_inter_tables.{VIDEO_CDF, TAPS, INTER_Y_MODE, IS_INTER, COMP_MODE, SINGLE_REF, NEW_MV, ZERO_MV,
                              REF_MV, DRL_MODE, INTERP_FILTER, MV_CLASS0_FR, MV_FR, MV_CLASS0_HP, MV_HP}
 use super.av1_tables.{
@@ -617,8 +617,10 @@ impl Grid {
 }
 
 // Reference slots point into the bounded displayed frame vector. Only
-// the per-slot adaptation state needs separate storage.
+// adaptation state and subsampled motion need separate storage.
 struct Slot {
+    alt_hint: usize,
+    saved: Vec<Sample>,
     index: usize,
     hint: usize,
     valid: bool,
@@ -627,6 +629,9 @@ struct Slot {
 
 @copy
 struct Header {
+    temporal: bool,
+    ages: [usize; 7],
+    refs: [usize; 7],
     inter: bool,
     integer: bool,
     high: bool,
@@ -675,6 +680,8 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     let hint = r.read(data, seq.hint_bits)
     let mut primary = 8usize
     let mut indices = [0usize; 7]
+    let mut ages = [0usize; 7]
+    let mut refs = [0usize; 7]
     let mut refresh = 255usize
     let mut multiple = false
     if inter {
@@ -688,9 +695,11 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
         for i in 0usize..7usize {
             let slot = r.read(data, 3usize)
             if !slots[slot].valid { return Err(media_err(.InvalidData, r.pos / 8usize, 2021u32)) }
+            refs[i] = slot
             indices[i] = slots[slot].index
             if i == index { primary = slot }
             let age = (hint + range - slots[slot].hint) % range
+            ages[i] = age
             if age > range / 2usize { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2022u32)) }
             if age != 0usize {
                 if past != 0usize && past != age { multiple = true }
@@ -712,10 +721,11 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     let mut filter = 4usize
     if inter {
         if !r.flag(data) { filter = r.read(data, 2usize) }
-        if r.flag(data) || (seq.use_mvs && r.flag(data)) {
+        if r.flag(data) {
             return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 2023u32))
         }
     }
+    let temporal = inter && seq.use_mvs && r.flag(data)
     let update = !seq.reduced && adapt && !r.flag(data)
     grid.read(mut r, data, seq)?
     let base = r.read(data, 8usize).to_i32()
@@ -801,7 +811,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
     Ok(Header { inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
-                indices: indices, hint: hint, refresh: refresh, update: update,
+                temporal: temporal, refs: refs, ages: ages, indices: indices, hint: hint, refresh: refresh, update: update,
                 adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
                 base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
                 damping: damping, cdef_bits: cdef_bits, strengths: strengths, select: select, reduced: reduced })
@@ -1996,7 +2006,7 @@ impl Entropy {
         mv.reference = self.single(data, a, l)
         let stack = field.stack(x, y, mv)
         mv.fresh = !self.video_flag(data, NEW_MV, stack.new_ctx)
-        let global = !mv.fresh && !self.video_flag(data, ZERO_MV, 0usize)
+        let global = !mv.fresh && !self.video_flag(data, ZERO_MV, stack.zero_ctx)
         if !global {
             let near = !mv.fresh && self.video_flag(data, REF_MV, stack.ref_ctx)
             let mut index = flag_value(near)
@@ -2856,6 +2866,16 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             }
         }
     }
+    if header.temporal {
+        decoder.motion.prepare(header.ages, header.high, header.integer)
+        // The header excludes future references. Of the projection sources in
+        // §7.9.1 only LAST and LAST2 can therefore contribute, in that order.
+        let last = header.refs[0usize]
+        if slots[last].alt_hint != slots[header.refs[3usize]].hint {
+            decoder.motion.overlay(slots[last].saved.as_slice(), header.ages[0usize])
+        }
+        decoder.motion.overlay(slots[header.refs[1usize]].saved.as_slice(), header.ages[1usize])
+    }
     decoder.r.inherit(header, slots.as_slice())?
     let save = !seq.still && header.refresh != 0usize
     let mut initial: Vec<u32> = Vec.new()
@@ -2880,6 +2900,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
         }
     }
     if save {
+        let alt = if header.inter { slots[header.refs[6usize]].hint } else { 0usize }
         for i in 0usize..8usize {
             if header.refresh & (1usize << i.to_u32()) == 0usize { continue }
             // Each CDF terminates with 32768 followed by its update count.
@@ -2897,7 +2918,9 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
                 for j in 0usize..5usize { cdf[base + j] = JOINT_CDF[j] }
                 for j in 0usize..96usize { cdf[base + 5usize + j] = MV_CDF[j % 48usize] }
             }
-            slots[i] = Slot { index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
+            let mut saved: Vec<Sample> = Vec.new()
+            if seq.use_mvs && header.inter { saved = decoder.motion.save(header.ages) }
+            slots[i] = Slot { alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
     if !header.lossless { decoder.postprocess() }
@@ -2925,7 +2948,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
                width: u32, height: u32, private: Option<Av1Packet>) -> Result<Vec<Av1Still>, MediaError> {
     let mut frames: Vec<Av1Still> = Vec.new()
     let mut slots: Vec<Slot> = Vec.new()
-    for i in 0usize..8usize { slots.push(Slot { index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
+    for i in 0usize..8usize { slots.push(Slot { alt_hint: 0usize, saved: Vec.new(), index: 0usize, hint: 0usize, valid: false, cdf: Vec.new() }) }
     let mut current: Option<Sequence> = None
     let mut remaining = limits.max_output_bytes
     let mut i = 0usize
