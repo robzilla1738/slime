@@ -12,7 +12,7 @@ use crate.ast.{
 use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
-use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
+use crate.resolve.{visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
 
 pub struct VarBinding {
     pub initializer: u32,
@@ -1776,6 +1776,18 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
     None
 }
 
+// Path dependencies in this resolver have no ambient capabilities.
+// Check the actual operations as well as explicit uses declarations.
+fn check_package_effect(prog: ResolvedProgram, mut ctx: CheckCtx, cap: str, start: u32, end: u32) {
+    if prog.libraries.len() <= 1usize || prog.mods[ctx.caller_mod].package == "crate" ||
+        prog.mods[ctx.caller_mod].package == "std" { return }
+    if cap == "Fs" || cap == "Process" || cap == "Console" || cap == "Stdio" ||
+        cap == "Clock" || cap == "Net" || cap == "Tls" || cap == "Gpu" || cap == "Audio" ||
+        cap == "Http" || cap == "Db" {
+        ctx.diags.push(diag_new("E0202", "local dependency requires ungranted effects", start, end))
+    }
+}
+
 fn check_console(mut ctx: CheckCtx, method: str, count: u32, first: str, start: u32, end: u32) {
     if method != "eprintln" {
         ctx.diags.push(diag_new("E0310", "unknown Console operation, expected eprintln", start, end))
@@ -2502,7 +2514,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         }
                         None => {}
                     }
-                    if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
+                    if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" {
+                        check_package_effect(prog, mut ctx, "Console", est, een)
+                        ty = String.from("()")
+                    }
                     else if is_float_vector(fn_name) {
                         check_constructor(ast, mut ctx, eu, fn_name, arg_tys.as_slice())
                         ty = ct.clone()
@@ -2582,6 +2597,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         .Path => {
                             let ns = ast.exprs[bu].text.clone()
                             let m = ct.as_str()
+                            check_package_effect(prog, mut ctx, ns.as_str(), est, een)
                             if ns == "Console" {
                                 let first = if arg_tys.len() > 0usize { arg_tys[0usize].as_str() } else { "" }
                                 check_console(mut ctx, m, ell, first, est, een)
@@ -2659,6 +2675,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ns
                 }
                 if ns_kind == 2u32 {
+                    if !visible_module(prog, ctx.caller_mod, ns.as_str()) {
+                        ctx.diags.push(diag_new("E0201", "package is not a direct dependency", est, een))
+                    }
                     let signature = match function_symbol(prog, m, ns.as_str()) {
                         Some(i) => {
                             if prog.syms[i].is_pub || ns.as_str() == ctx.cur_mod.as_str() {
@@ -2961,6 +2980,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
             }
+            check_package_effect(prog, mut ctx, base_ty.as_str(), est, een)
             if base_ty == "Console" { check_console(mut ctx, m, ell, first.as_str(), est, een) }
             match cap_call_ret(base_ty.as_str(), m) {
                 Some(rt) => { ty = rt }

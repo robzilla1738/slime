@@ -83,6 +83,8 @@ path = "{location}"
         client = self.library("consumer", "use effects.f\npub fn sample() { f() }",
                               'effects = { path = "../effects", capabilities = [] }')
         self.check_error(client, "E0202")
+        self.library("effects", 'pub fn f() { Console.eprintln("hidden") }')
+        self.check_error(client, "E0202")
 
     def test_invalid_utf8_blocks_all_downstream_stages(self):
         path = self.library("consumer", 'pub fn main() {}')
