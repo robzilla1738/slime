@@ -522,16 +522,25 @@ pub(crate) fn check_stmt(
                     check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
                     if track_loans {
                         let is_view = matches!(rvalue, Rvalue::BufferView { .. });
-                        new_borrows.push(ActiveBorrow {
-                            borrower: place.local,
-                            borrower_path: Vec::new(),
-                            target: target.clone(),
-                            mutable: *mutable,
-                            is_view,
-                            range: None,
-                            col_fields: None,
-                            span: *span,
-                        });
+                        // Indexing a shared slice addresses its backing storage,
+                        // never the copyable header. Replacing that header (for
+                        // example on the next loop iteration) leaves the item
+                        // in place. A borrow of the header itself is different.
+                        let through_shared_slice = !*mutable
+                            && matches!(target.projections.first(), Some(Projection::Index(_)))
+                            && matches!(func.locals[target.local.index()].ty, Type::Slice { mutable: false, .. });
+                        if !through_shared_slice {
+                            new_borrows.push(ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                target: target.clone(),
+                                mutable: *mutable,
+                                is_view,
+                                range: None,
+                                col_fields: None,
+                                span: *span,
+                            });
+                        }
                         // Follow inherited origins to the root owner. The new
                         // borrow's own mutability determines what access it grants
                         // through every inherited origin; an ancestor's exclusive

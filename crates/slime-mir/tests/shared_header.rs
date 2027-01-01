@@ -1,3 +1,4 @@
+//! Distinguish a shared slice header from its backing array.
 use slime_mir::*;
 
 fn verify_rebind(mutate_owner: bool) -> Result<(), Vec<MirDiagnostic>> {
@@ -65,12 +66,12 @@ fn verify_rebind(mutate_owner: bool) -> Result<(), Vec<MirDiagnostic>> {
 
 #[test]
 fn item_survives_shared_header_replacement() {
-    verify_rebind(false).unwrap();
+    verify_rebind(false).expect("the backing owner stays live");
 }
 
 #[test]
 fn item_still_protects_original_array() {
-    let errors = verify_rebind(true).unwrap_err();
+    let errors = verify_rebind(true).expect_err("a borrowed item protects the original array");
     assert!(
         errors
             .iter()
