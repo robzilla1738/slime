@@ -493,10 +493,14 @@ fn transfers_table(ctx: BorrowCtx, mi: usize, item: usize, index: usize) -> bool
     false
 }
 
+fn owns_storage(ty: str) -> bool {
+    ty.starts_with("table<") || ty.starts_with("Map<") || ty.starts_with("Set<")
+}
+
 fn move_table_result(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, id: u32) {
     let u = id.to_usize()
     if id != NO_NODE && match ast.exprs[u].kind { .Path => true, _ => false } &&
-       checked.expr_types[off + u].starts_with("table<") {
+       owns_storage(checked.expr_types[off + u].as_str()) {
         check_move_or_mut(mut ctx, ast.exprs[u].text.as_str(), true, ast.exprs[u].start, ast.exprs[u].end)
     }
 }
@@ -788,7 +792,7 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                     ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
                 }
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
-                if checked.expr_types[mod_off + av.to_usize()].starts_with("table<") {
+                if owns_storage(checked.expr_types[mod_off + av.to_usize()].as_str()) {
                     let target = match site {
                         Some(i) => Some((checked.receivers[i].module_id, checked.receivers[i].item)),
                         None => {
@@ -1053,6 +1057,8 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
             }
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
             let method = ast.exprs[eu].text.clone()
+            let input = checked.expr_types[mod_off + ea.to_usize()].clone()
+            let inserts = method == "insert" && (input.starts_with("Map<") || input.starts_with("Set<"))
             if mutates_receiver(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str()) {
                 if checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
                     check_table_access(ast, mut ctx, ea, est, een)
@@ -1095,6 +1101,7 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
                     },
                     .Read => {
                         borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+                        if inserts { consume_wrapped(ast, mut ctx, av, false) }
                         if wrapped && (method == "unwrap_or" || method == "ok_or") {
                             consume_wrapped(ast, mut ctx, av, method == "ok_or")
                         }
@@ -1377,7 +1384,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         } else {
             ty_to_str(ast, ast.params[pi].ty)
         }
-        ctx.table_params.push(ty_name.starts_with("table<"))
+        ctx.table_params.push(owns_storage(ty_name.as_str()))
         let tid = ast.params[pi].ty
         let writable = tid != NO_NODE && match ast.tys[tid.to_usize()].kind { .MutView => true, _ => false }
         let copy = is_copy_type_name(prog, ctx, ty_name.as_str())

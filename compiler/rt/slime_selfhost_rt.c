@@ -1452,3 +1452,227 @@ static slime_res_unit slime_fs_remove(slime_str path) {
     slime_res_unit r = { rc == 0 ? 0 : 1, rc == 0 ? 0 : 1 };
     return r;
 }
+/* Bucket, insertion order and inverse position share the same power-of-two
+ * allocation. As in order_index.slime, aux[cap-row] holds the row's hash
+ * and aux[row-1] holds its order position. At half load these never meet. */
+typedef struct { uint32_t bucket, order, aux; } slime_order_slot;
+typedef enum { SL_HASH, SL_DUP, SL_FREE } slime_order_action;
+typedef uint32_t (*slime_walk)(void *, slime_order_action, uint32_t);
+typedef bool (*slime_same)(const void *, const void *);
+typedef struct {
+    slime_order_slot *slots;
+    uint8_t *keys, *values;
+    size_t key_size, value_size;
+    uint32_t len, cap;
+    slime_walk key_action, value_action;
+    slime_same equal;
+} slime_order;
+
+static uint32_t slime_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+static uint32_t slime_mix64(uint32_t h, uint64_t v) {
+    return slime_mix(slime_mix(h, (uint32_t)v), (uint32_t)(v >> 32));
+}
+static uint32_t slime_mix_text(uint32_t h, slime_str s) {
+    h = slime_mix64(h, s.len);
+    for (size_t i = 0; i < s.len; ++i) h = slime_mix(h, s.ptr[i]);
+    return h;
+}
+static void *slime_order_key(slime_order *m, uint32_t row) {
+    return m->keys + (row - 1u) * m->key_size;
+}
+static void *slime_order_value(slime_order *m, uint32_t row) {
+    return m->values + (row - 1u) * m->value_size;
+}
+static void slime_order_clear(slime_order *m) {
+    for (uint32_t row = 1; row <= m->len; ++row) {
+        m->key_action(slime_order_key(m, row), SL_FREE, 0);
+        if (m->value_action) m->value_action(slime_order_value(m, row), SL_FREE, 0);
+    }
+    if (m->cap) memset(m->slots, 0, (size_t)m->cap * sizeof(*m->slots));
+    m->len = 0;
+}
+static void slime_order_drop(void **args) {
+    slime_order *m = args[0];
+    slime_order_clear(m);
+    free(m->slots);
+    free(m->keys);
+    free(m->values);
+    *m = (slime_order){0};
+}
+static slime_order slime_order_take(slime_order *m) {
+    slime_order moved = *m;
+    *m = (slime_order){0};
+    return moved;
+}
+static void slime_order_replace(slime_order *m, slime_order other) {
+    slime_order_drop((void *[]){m});
+    *m = other;
+}
+
+static void slime_order_append(slime_order_slot *slots, uint32_t cap, uint32_t row, uint32_t hash) {
+    uint32_t bucket = hash & (cap - 1u);
+    while (slots[bucket].bucket) bucket = (bucket + 1u) & (cap - 1u);
+    slots[bucket].bucket = row;
+    uint32_t pos = ++slots[0].order;
+    slots[pos].order = row;
+    slots[row - 1u].aux = pos;
+    slots[cap - row].aux = hash;
+}
+
+static void slime_order_reserve(slime_order *m, size_t extra) {
+    if (extra > (1u << 30) - m->len) slime_trap("collection capacity overflow");
+    size_t want = m->len + extra;
+    if (want <= m->cap / 2u) return;
+    uint32_t cap = m->cap ? m->cap : 8u;
+    while (want > cap / 2u) cap *= 2u;
+    if (SIZE_MAX / cap < sizeof(slime_order_slot) ||
+        SIZE_MAX / (cap / 2u) < m->key_size || SIZE_MAX / (cap / 2u) < m->value_size)
+        slime_trap("collection capacity overflow");
+
+    slime_order_slot *slots = calloc(cap, sizeof(*slots));
+    uint8_t *keys = malloc((cap / 2u) * m->key_size);
+    uint8_t *values = m->value_size ? malloc((cap / 2u) * m->value_size) : NULL;
+    if (!slots || !keys || (m->value_size && !values)) {
+        free(slots);
+        free(keys);
+        free(values);
+        slime_trap("out of memory");
+    }
+    if (m->len) {
+        memcpy(keys, m->keys, m->len * m->key_size);
+        if (values) memcpy(values, m->values, m->len * m->value_size);
+        for (uint32_t i = 1; i <= m->slots[0].order; ++i) {
+            uint32_t row = m->slots[i].order;
+            if (row) slime_order_append(slots, cap, row, m->slots[m->cap - row].aux);
+        }
+    }
+    free(m->slots);
+    free(m->keys);
+    free(m->values);
+    m->slots = slots;
+    m->keys = keys;
+    m->values = values;
+    m->cap = cap;
+}
+static slime_order slime_order_new(size_t key_size, size_t value_size, slime_walk key,
+                                   slime_walk value, slime_same same, size_t capacity) {
+    slime_order m = {.key_size = key_size, .value_size = value_size, .key_action = key,
+                     .value_action = value, .equal = same};
+    slime_order_reserve(&m, capacity);
+    return m;
+}
+
+static uint32_t slime_order_find(slime_order *m, void *key, uint32_t hash) {
+    uint32_t b = hash & (m->cap - 1u);
+    while (m->slots[b].bucket) {
+        uint32_t row = m->slots[b].bucket;
+        if (m->slots[m->cap - row].aux == hash && m->equal(slime_order_key(m, row), key)) break;
+        b = (b + 1u) & (m->cap - 1u);
+    }
+    return b;
+}
+static bool slime_order_put(slime_order *m, void *key, void *value) {
+    uint32_t hash = m->key_action(key, SL_HASH, 2166136261u);
+    uint32_t row = m->cap ? m->slots[slime_order_find(m, key, hash)].bucket : 0;
+    bool inserted = !row;
+    if (inserted) {
+        slime_order_reserve(m, 1);
+        row = ++m->len;
+        slime_order_append(m->slots, m->cap, row, hash);
+        memcpy(slime_order_key(m, row), key, m->key_size);
+    } else {
+        // Each insert consumes both arguments. An existing row keeps its
+        // key and order position, replacing only its value.
+        m->key_action(key, SL_FREE, 0);
+        if (m->value_action) m->value_action(slime_order_value(m, row), SL_FREE, 0);
+    }
+    if (value) memcpy(slime_order_value(m, row), value, m->value_size);
+    return inserted;
+}
+static slime_order slime_order_clone(slime_order *src) {
+    slime_order result = slime_order_new(src->key_size, src->value_size, src->key_action,
+                                         src->value_action, src->equal, src->len);
+    if (!src->len) return result;
+    for (uint32_t i = 1; i <= src->slots[0].order; ++i) {
+        uint32_t row = src->slots[i].order;
+        if (!row) continue;
+        void *value = src->values ? slime_order_value(src, row) : NULL;
+        uint32_t next = ++result.len;
+        slime_order_append(result.slots, result.cap, next, src->slots[src->cap - row].aux);
+        void *dest = slime_order_key(&result, next);
+        memcpy(dest, slime_order_key(src, row), src->key_size);
+        result.key_action(dest, SL_DUP, 0);
+        if (value) {
+            dest = slime_order_value(&result, next);
+            memcpy(dest, value, src->value_size);
+            if (result.value_action) result.value_action(dest, SL_DUP, 0);
+        }
+    }
+    return result;
+}
+
+static void slime_order_erase(slime_order *m, uint32_t at, bool unordered) {
+    slime_order_slot *s = m->slots;
+    uint32_t mask = m->cap - 1u, row = s[at].bucket;
+    uint32_t hole = at, scan = (at + 1u) & mask;
+    while (s[scan].bucket) {
+        uint32_t home = s[m->cap - s[scan].bucket].aux & mask;
+        if (((hole - home) & mask) < ((scan - home) & mask)) {
+            s[hole].bucket = s[scan].bucket;
+            hole = scan;
+        }
+        scan = (scan + 1u) & mask;
+    }
+    s[hole].bucket = 0;
+    uint32_t tail = s[0].order, position = s[row - 1u].aux;
+    s[position].order = 0;
+    if (unordered && position != tail) {
+        uint32_t last = s[tail].order;
+        s[position].order = last;
+        s[last - 1u].aux = position;
+        s[tail].order = 0;
+    }
+    while (tail && !s[tail].order) --tail;
+    m->key_action(slime_order_key(m, row), SL_FREE, 0);
+    if (row != m->len) {
+        uint32_t hash = s[m->cap - m->len].aux;
+        uint32_t bucket = hash & mask;
+        while (s[bucket].bucket != m->len) bucket = (bucket + 1u) & mask;
+        s[bucket].bucket = row;
+        s[m->cap - row].aux = hash;
+        uint32_t order = s[m->len - 1u].aux;
+        s[order].order = row;
+        s[row - 1u].aux = order;
+        memcpy(slime_order_key(m, row), slime_order_key(m, m->len), m->key_size);
+        if (m->values) memcpy(slime_order_value(m, row), slime_order_value(m, m->len), m->value_size);
+    }
+    --m->len;
+    if (tail - m->len >= (tail + 3u) / 4u) {
+        uint32_t kept = 0;
+        for (uint32_t i = 1; i <= tail; ++i) {
+            uint32_t live = s[i].order;
+            if (live) {
+                s[++kept].order = live;
+                s[live - 1u].aux = kept;
+            }
+        }
+        tail = kept;
+    }
+    s[0].order = tail;
+}
+
+typedef enum { SL_LOOKUP, SL_ERASE, SL_SWAP, SL_INDEX } slime_lookup;
+static bool slime_order_get(slime_order *m, void *key, void *out, slime_lookup mode) {
+    uint32_t bucket = m->len ? slime_order_find(m, key, m->key_action(key, SL_HASH, 2166136261u)) : 0;
+    uint32_t row = m->len ? m->slots[bucket].bucket : 0;
+    if (!row) {
+        if (mode == SL_INDEX) slime_trap("map key not found");
+        return false;
+    }
+    if (out) {
+        memcpy(out, slime_order_value(m, row), m->value_size);
+        if (m->value_action && mode != SL_ERASE && mode != SL_SWAP) m->value_action(out, SL_DUP, 0);
+    }
+    if (mode == SL_ERASE || mode == SL_SWAP) slime_order_erase(m, bucket, mode == SL_SWAP);
+    return true;
+}

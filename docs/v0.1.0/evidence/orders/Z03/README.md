@@ -2327,3 +2327,60 @@ python3 -B compiler/tests/native_records.py
 python3 -B compiler/tests/library_types.py
 python3 -B ../jan-z03aa-independent/compiler/tests/review_float_shadow.py "$Z03_SLIMEC"
 ```
+
+## Ordered native maps and sets
+
+On macOS 27.3.1 arm64, Rust 1.100.1, LLVM/Clang 23.1.8,
+Python 3.15.3, release Slime 0.0.10 (SLIME) and the table-enabled
+Rust oracle (TABLE_SEED), 3b6869f8 failed all eight C clients on missing
+types. Their VM controls passed. 56500fb8 requires both declared map
+tests by name and the single set test after reconciling the prior VM
+output and the source declarations.
+
+9a89ff97 implements the half-loaded ordered hash index, checked growth,
+typed structural keys, explicit ordered and swap deletion, read-only
+string lookups, iteration, cloning and record ownership in C.
+ba18f414 measured 46 outstanding allocations on text replacement,
+clear and ownership transfer. 7a8c0d83 caught two missing move errors.
+a4270fc3 reduced the allocator imbalance to zero and distinguishes
+insertion from borrowed lookup. The newly executable pattern sort then
+exposed ignored slice swaps. e52b7bc3 failed both offset and bounds
+controls before ee93d6bb implemented checked swaps.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/maps/$d; done
+root=target/z03/maps
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_maps.py
+python3 -B compiler/tests/native_order_lifetime.py
+python3 -B compiler/tests/native_map_moves.py
+python3 -B compiler/tests/native_slice_swap.py
+python3 -B compiler/tests/native_table_lifetime.py
+python3 -B compiler/tests/native_equality.py
+python3 -B compiler/tests/associative.py
+for f in graph verify; do
+  "$Z03_SLIMEC" test "std/$f.slime" --backend native --no-record --json -o "$root/$f"
+done
+```
+
+The seed and stages took 18.07, 9.32 and 7.17 s. Generated C and
+binaries were byte identical across stages, growing from 2,574,913
+to 2,621,896 bytes and 967,288 to 984,168 bytes (+1.7%) respectively.
+Keep the original qualification targets. The first stage-two run
+reported two native client failures with empty stderr. Both passed
+in isolation and in the complete focused driver on the unchanged
+binary. Track the unexplained intermittent failure for stabilization.
+All 27 focused driver tests passed when rerun. The graph, verification,
+collections, map and set files add 20 native passes, for cumulative
+coverage of 118 of 131 in 47 of 57 standard files. Other files were
+not rerun here. Full entry/view APIs, all ownership cases, reflected
+serializers, callbacks and native I/O remain open.
