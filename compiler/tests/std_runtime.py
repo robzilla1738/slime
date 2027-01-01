@@ -136,6 +136,17 @@ class Runtime(unittest.TestCase):
             """)
             self.vm_test(src, 2)
 
+    def test_failed_assert_location(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            src = Path(work) / "broken.slime"
+            source = 'test "failure" { assert true; assert false }'
+            src.write_text(source)
+            run = subprocess.run([os.environ["Z03_SLIMEC"], "test", src, "--no-record", "--json"],
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 1)
+            error = json.loads(run.stdout)["tests"][0]["error"]
+            self.assertIn(f"assertion failed at byte {source.index('assert false')}", error)
+
     def vm_test(self, file, wanted):
         for key in ("SLIME", "Z03_SLIMEC"):
             with self.subTest(compiler=key, file=file):
