@@ -513,7 +513,7 @@ impl BloodCtx<'_> {
                     self.struct_fields
                         .insert((safe_ident(alias.unwrap_or(&st.name)), fname.clone()), fty.clone());
                 }
-                if (fields.iter().any(|(_,ty)|ty.starts_with('['))
+                if (fields.iter().any(|(_,ty)|ty.starts_with('[') || ty.starts_with("Vec<"))
                     || !fields.is_empty() && fields.iter().all(|(_,ty)|is_int_type_name(ty) || ty == "bool"))
                     && st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| matches!(v.as_str(),"Eq" | "std.Eq"))) {
                     self.view_eq.insert(safe_ident(alias.unwrap_or(&st.name)));
@@ -3437,7 +3437,7 @@ impl BloodCtx<'_> {
             if method=="clone" && args.is_empty() {
                 if let Some(ty) = self.infer_expr_type(owner) {
                     let inner=ty.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')).unwrap_or(&ty);
-                    if inner != "BigInt" && (self.equality.contains(inner)||self.aggregates.contains_key(inner)) {
+                    if inner != "BigInt" && (self.equality.contains(inner)||self.aggregates.contains_key(inner)||self.defaults.contains_key(inner)) {
                         let value=self.render_expr(owner,None);
                         return self.clone_value(&ty,&value);
                     }
@@ -3725,13 +3725,27 @@ impl BloodCtx<'_> {
             }
             if let Some(name) = lt.as_ref().filter(|t|self.view_eq.contains(*t)) {
                 let mut comparisons = Vec::new();
+                let mut custom = BTreeSet::new();
                 for ((owner,field),ty) in &self.struct_fields {
                     if owner != name { continue; }
-                    if ty.starts_with('[') && !ty.contains(';') {
+                    if let Some(elem) = ty.strip_prefix("Vec<").and_then(|ty|ty.strip_suffix('>')).filter(|elem|self.equality.contains(*elem)) {
+                        comparisons.push(format!("_blood_eq_rows_{elem}(a.{field}, b.{field})"));
+                        custom.insert(elem.to_owned());
+                    } else if self.equality.contains(ty) {
+                        comparisons.push(format!("a.{field}.eq(b.{field})"));
+                    } else if ty.starts_with('[') && !ty.contains(';') {
                         comparisons.push(format!("_blood_eq_slice(a.{field}, b.{field})"));
                     } else {
                         comparisons.push(format!("a.{field} == b.{field}"));
                     }
+                }
+                for elem in custom {
+                    let id = format!("_blood_eq_rows_{elem}");
+                    self.declare(&id,&format!("fn {id}(a: Vec<{elem}>, b: Vec<{elem}>) -> bool {{
+    if a.len() != b.len() {{ return false }}
+    for i in 0usize..a.len() {{ if !a[i].eq(b[i]) {{ return false }} }}
+    true
+}}"));
                 }
                 self.declare_slice_eq();
                 let helper = format!("_blood_eq_{name}");
