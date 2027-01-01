@@ -1,0 +1,17 @@
+pub fn main() -> i32 {
+    let low = 18446744073709551611u128
+    let high = 18446744073709551624u128
+    let forward = (low..high).step_by(4u64)
+    let mut n = 0u128
+    for item in forward {
+        if item != low + n * 4u128 { return 1i32 }
+        n += 1u128
+    }
+    if n != 4u128 { return 2i32 }
+    for item in (low..high).step_by(4u64).rev() {
+        n -= 1u128
+        if item != low + n * 4u128 { return 3i32 }
+    }
+    if n != 0u128 { return 4i32 }
+    0i32
+}
