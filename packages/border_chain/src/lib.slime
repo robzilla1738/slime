@@ -1,0 +1,38 @@
+//! Find the minimum period of every nonempty byte prefix, allowing a partial last repetition. Each result is prefix length minus its longest proper border. Uses the output as a failure table in linear time. Short output stays intact.
+
+@copy
+pub enum BorderChainError {
+    Capacity,
+}
+
+@no_alloc
+pub fn periods(data: [u8], mut out: [usize]) -> Result<usize, BorderChainError> {
+    let n = data.len()
+    if out.len() < n { return Err(.Capacity) }
+    if n == 0usize { return Ok(n) }
+    out[0usize] = 1usize
+    let mut border = 0usize
+    for i in 1usize..n {
+        while border > 0usize && data[border] != data[i] {
+            border -= out[border - 1usize]
+        }
+        if data[border] == data[i] { border += 1usize }
+        out[i] = i + 1usize - border
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0usize; 5]
+    assert periods("xyxyx".as_bytes(), mut out)? == 5usize
+    assert out[4usize] == 2usize && out[0usize] == 1usize
+}
+
+test "boundaries" {
+    let mut out = [8usize; 6]
+    assert periods("ababaca".as_bytes(), mut out).is_err()
+    assert out[0usize] == 8usize
+    assert periods("".as_bytes(), mut out)? == 0usize
+    assert periods("ababac".as_bytes(), mut out)? == 6usize
+    assert out[4usize] == 2usize && out[5usize] == 6usize
+}

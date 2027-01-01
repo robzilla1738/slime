@@ -1,0 +1,42 @@
+//! Locate the shortest span containing all requested bytes with multiplicity. Return start and length, breaking ties to the left. Empty demand returns (0, 0), missing coverage returns (input length, 0). Two cursors move forward with fixed byte-frequency storage.
+
+@no_alloc
+pub fn locate(data: [u8], demand: [u8]) -> (usize, usize) {
+    if demand.len() == 0usize { return (0usize, 0usize) }
+    let mut need = [0usize; 256]
+    let mut have = [0usize; 256]
+    for i in 0usize..demand.len() { need[demand[i].to_usize()] += 1usize }
+    let mut missing = demand.len()
+    let mut start = 0usize
+    let mut best = data.len()
+    let mut length = 0usize
+    for end in 0usize..data.len() {
+        let k = data[end].to_usize()
+        if have[k] < need[k] { missing -= 1usize }
+        have[k] += 1usize
+        while missing == 0usize {
+            let width = end + 1usize - start
+            if length == 0usize || width < length {
+                length = width
+                best = start
+            }
+            let old = data[start].to_usize()
+            have[old] -= 1usize
+            if have[old] < need[old] { missing += 1usize }
+            start += 1usize
+        }
+    }
+    (best, length)
+}
+
+test "example" {
+    let answer = locate("abbbcaac".as_bytes(), "aac".as_bytes())
+    assert answer.0 == 4usize && answer.1 == 3usize
+}
+
+test "boundaries" {
+    let absent = locate([1u8, 2u8], [1u8, 1u8])
+    assert absent.0 == 2usize && absent.1 == 0usize
+    let empty = locate([255u8], "".as_bytes())
+    assert empty.0 == 0usize && empty.1 == 0usize
+}
