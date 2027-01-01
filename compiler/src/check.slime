@@ -2182,6 +2182,30 @@ fn propagated_type(ast: Ast, ctx: CheckCtx, eid: u32, expected: str, inferred: s
     out
 }
 
+// A partially known return type (for example Result<unknown, E>)
+// constrains one branch while the other supplies the missing payload.
+// Retain the outer shape and every already-resolved type argument.
+fn complete_type(hint: str, evidence: str) -> String {
+    if evidence == "never" || evidence == "unknown" { return String.from(hint) }
+    if hint == "unknown" || hint == "never" { return String.from(evidence) }
+    if !hint.contains("unknown") || !hint.contains("<") || base_type_head(hint) != base_type_head(evidence) {
+        return String.from(hint)
+    }
+    let left = split_top_comma(generic_inner(hint))
+    let right = split_top_comma(generic_inner(evidence))
+    if left.len() != right.len() { return String.from(hint) }
+    let mut result = String.from(base_type_head(hint))
+    result.push_str("<")
+    let mut i = 0usize
+    while i < left.len() {
+        if i > 0usize { result.push_str(",") }
+        result.push_str(complete_type(left[i].as_str(), right[i].as_str()).as_str())
+        i += 1usize
+    }
+    result.push_str(">")
+    result
+}
+
 fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let eu = eid.to_usize()
@@ -2385,12 +2409,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         let mut o = String.from("Option<"); o.push_str(inner.as_str()); o.push_str(">"); ty = o
                     } else if fn_name == "Ok" || fn_name == "Err" {
                         ty = String.from(expected)
-                        if expected == "unknown" && arg_tys.len() == 1usize {
+                        if expected.contains("unknown") && arg_tys.len() == 1usize {
                             ty = String.from("Result<")
                             if fn_name == "Err" { ty.push_str("unknown,") }
                             ty.push_str(arg_tys[0usize].as_str())
                             if fn_name == "Ok" { ty.push_str(",unknown") }
                             ty.push_str(">")
+                            ty = complete_type(expected, ty.as_str())
                         }
                     } else {
                         let target: Option<usize> = match resolve_function(prog, ctx.caller_mod, fn_name) {
@@ -2967,6 +2992,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         if tail != NO_NODE { set_expr_ty(mut ctx, tail, et.as_str()) }
                     }
                     ty = et
+                } else if tt.contains("unknown") {
+                    ty = complete_type(tt.as_str(), et.as_str())
                 } else { ty = if tt.as_str() != "never" { tt } else { et } }
             } else { ty = String.from("()") }
         }
@@ -2984,7 +3011,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 if ag != NO_NODE { let _ = check_expr(prog, ast, mut ctx, ag, "bool") }
                 let bt = check_expr(prog, ast, mut ctx, ab, arm_ty.as_str())
                 check_lifetime(ast, mut ctx, ab)
-                if arm_ty.as_str() == "unknown" && bt.as_str() != "never" { arm_ty = bt }
+                if arm_ty.contains("unknown") && bt.as_str() != "never" {
+                    arm_ty = complete_type(arm_ty.as_str(), bt.as_str())
+                }
                 pop_scope(mut ctx)
                 ai += 1usize
             }
@@ -3205,7 +3234,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 ctx.diags.push(diag_new("E_TYPE_MISMATCH", "closure result does not match", est, een))
             }
             ty = String.from("fn<")
-            ty.push_str(if ret == "unknown" || is_generic_type_param(prog, ret.as_str()) { body.as_str() } else { ret.as_str() })
+            let resolved = if is_generic_type_param(prog, ret.as_str()) { body }
+                else { complete_type(ret.as_str(), body.as_str()) }
+            ty.push_str(resolved.as_str())
             ty.push_str(params.as_str()); ty.push_str(">")
         }
         .TypeApply => { ty = check_expr(prog, ast, mut ctx, ea, expected) }
