@@ -122,6 +122,40 @@ class WrappedValues(unittest.TestCase):
                             self.assertEqual(run.stdout, "cleanup\n")
                             self.assertNotIn("unsupported", run.stderr)
 
+    def test_move_only_success(self):
+        self.compare("""
+            pub fn main() {
+                let x: Option<String> = Some(String.from("ready"))
+                println(x.is_none())
+                println(x.is_some())
+                println(x.unwrap())
+            }
+        """, "false\ntrue\nready\n")
+
+    def test_move_only_fallback(self):
+        # The current Rust seed rejects the non-Copy merge. Exercise the
+        # stage backends directly against independent payloads for both tags.
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            binary = path.with_suffix("")
+            path.write_text("""
+                pub fn main() {
+                    let x: Option<String> = Some(String.from("ready"))
+                    let y: Option<String> = None
+                    let fallback = String.from("default")
+                    println(x.unwrap_or(fallback))
+                    println(y.unwrap_or(String.from("other")))
+                }
+            """)
+            stage = os.environ["Z03_SLIMEC"]
+            subprocess.run([stage, "build", path, "--rt", "compiler/rt/slime_selfhost_rt.c",
+                            "-o", binary], check=True, timeout=15)
+            for command in ([stage, "run", path], [binary]):
+                with self.subTest(command=command):
+                    run = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.stdout, "ready\nother\n")
+
     def test_invalid_fallbacks(self):
         with tempfile.TemporaryDirectory(dir=".") as work:
             path = Path(work) / "main.slime"
@@ -143,6 +177,24 @@ class WrappedValues(unittest.TestCase):
                             self.assertIn(code, run.stdout + run.stderr)
                         else:
                             self.assertIn(code, [d["code"] for d in json.loads(run.stdout)["diags"]])
+
+    def test_consumed_values(self):
+        programs = [
+            ("fn f(take x: Option<String>) { let _ = x.unwrap(); println(x.is_none()) }", "E_USE_AFTER_MOVE"),
+            ("fn f(take x: Option<String>, take s: String) { let _ = x.unwrap_or(s); println(s) }", "E_USE_AFTER_MOVE"),
+            ("fn f(take x: Option<String>) { let _ = x.ok_or(2i32); let _ = x.ok_or(3i32) }", "E0407"),
+            ("fn f(take x: Result<String, i32>) { let _ = x.ok(); let _ = x.err() }", "E0407"),
+        ]
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            for source, code in programs:
+                path.write_text(source + "\npub fn main() {}")
+                for compiler in ("SLIME", "Z03_SLIMEC"):
+                    with self.subTest(compiler=compiler, source=source):
+                        run = subprocess.run([os.environ[compiler], "check", path],
+                                             capture_output=True, text=True, timeout=10)
+                        self.assertEqual(run.returncode, 1, run.stderr)
+                        self.assertIn(code, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":
