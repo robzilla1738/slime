@@ -42,6 +42,15 @@ def check(cli, folder, source, frames, extra):
     no_key = data[:24] + struct.pack("<I", frames-1) + data[28:32] + data[44+len(packets[0]):]
     assert run(cli, folder, no_key, "vp9-ivf").returncode == 1
     assert run(cli, folder, data[:-3], "vp9-ivf").returncode == 1
+    assert (folder / "out.raw").read_bytes() == got
+    # Append show_existing_frame for slot 0, which aliases the last shown
+    # picture in these low-delay clips. Independently decode the modified IVF.
+    repeat = data[:24] + struct.pack("<I", frames+1) + data[28:] + struct.pack("<IQB", 1, frames, 0x88)
+    path.write_bytes(repeat)
+    again = reference(path, "vp9")
+    assert again == reference(path, "libvpx-vp9")
+    assert run(cli, folder, repeat, "vp9-ivf").returncode == 0
+    assert (folder / "out.raw").read_bytes() == again
 
 
 def test(cli, folder):
@@ -49,6 +58,9 @@ def test(cli, folder):
     check(cli, folder, "testsrc2=size=128x96:rate=12", 6, [])
     live = ["-deadline", "realtime", "-cpu-used", "6", "-lag-in-frames", "0"]
     check(cli, folder, "testsrc2=size=134x94:rate=12", 5, live)
+    check(cli, folder, "testsrc2=size=144x88:rate=12", 24, ["-lag-in-frames", "0", "-auto-alt-ref", "0"])
+    check(cli, folder, "testsrc2=size=526x318:rate=24", 4, ["-tile-columns", "1", "-tile-rows", "1", "-lag-in-frames", "0"])
+    check(cli, folder, "testsrc2=size=128x72:rate=12", 5, ["-crf", "0", "-lossless", "1", "-lag-in-frames", "0"])
     check(cli, folder, "testsrc2=size=128x96:rate=12", 6,
           ["-error-resilient", "1", "-lag-in-frames", "0", "-auto-alt-ref", "0"])
 
