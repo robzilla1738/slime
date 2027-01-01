@@ -2359,3 +2359,41 @@ collections, map and set files add 20 native passes, for cumulative
 coverage of 118 of 131 in 47 of 57 standard files. Other files were
 not rerun here. Full entry/view APIs, all ownership cases, reflected
 serializers, callbacks and native I/O remain open.
+
+### Native reflection and serializer branch selection
+
+Proof `c80a5719`, implementation `153dd601`. The previous compiler emitted
+incompatible branches for each concrete field. A mixed packet and all
+four standard clients failed native compilation. The ordered side effects
+control passed. Both inline tests passed on the independent Rust seed.
+
+On macOS 27.3.1 arm64, LLVM/Clang 23.1.8, Rust 1.100.1 and Python
+3.15.3, use the release Slime 0.0.10 compiler for `SLIME` and the
+table-enabled debug build for `TABLE_SEED`.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/reflection/$d; done
+root=target/z03/reflection
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/native_reflection.py
+python3 -B compiler/tests/reflection_checks.py
+python3 -B compiler/tests/stdlib_execution.py LibraryExecution.test_reflected_argument_dispatch LibraryExecution.test_generic_parse LibraryExecution.test_serde
+```
+
+Elapsed times were 17.54, 7.36 and 6.30 seconds. Stages two and three
+matched byte for byte. The binary grew from 984,168 to 984,344 bytes
+and generated C from 2,621,896 to 2,630,118 bytes. This is an incremental
+comparison. The 11 selected checks passed. CLI, TOML, XML and YAML now
+pass on both self-hosted execution paths, raising cumulative native
+coverage to 122 of 131 standard tests across 51 of 57 files. Serde
+still emits unresolved generic instances in C. Option, result, vec, HTTP
+and stream I/O remain open too. No full qualification here.
