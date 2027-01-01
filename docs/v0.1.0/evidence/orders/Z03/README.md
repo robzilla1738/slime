@@ -1245,3 +1245,76 @@ At aggregate b655873e, 243/243 package, 8/8 example and 56/57 standard
 sources checked. The new std/math.slime uses u128 conversion and arithmetic
 still missing from the self-hosted compiler. Vector math, full intrinsic and
 diagnostic parity, performance and platform qualification remain open.
+
+## Unsigned 128-bit arithmetic and floating bit patterns
+
+Proof b58af0cb passed its u64 control and reproduced five failing subcases
+including acceptance of 2^128, interpreter cast overflow and incorrect
+floating bit conversions in generated C. Implementation 6947757e handles
+full-width arithmetic, literals and conversions. Proof bf17c603 then caught
+missing explicit overflow policies in both stages. Fix a74ed668 handles the
+policies and validates conversions. macOS 27.3.1 arm64, Rust 1.100.1, Slime
+0.0.10 seed, Clang 23.1.8 and Python 3.15.3. The sibling aggregate worktree
+for these commands was at 6ea5b455.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+root=target/z03/wide
+mkdir -p "$root/seed" "$root/s2" "$root/s3"
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec" >"$root/second.log" 2>&1
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/wide_unsigned.py -v >target/z03/after 2>&1
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+root=target/z03/wide
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/numeric_methods.py
+python3 -B compiler/tests/math_calls.py
+python3 -B compiler/tests/stage_testing.py
+root=target/z03/wide
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+"$Z03_SLIMEC" test ../integrator/std/math.slime --filter "binary64" --json
+sed -n '/^\/\/ Nonzero finite binary64/,$p' ../integrator/std/math.slime > "$root/main.slime"
+cat >>"$root/main.slime" <<'SRC'
+pub fn main() {
+    println(fused_mul_add_f64(1.25f64, 6.0f64, 0.5f64) == 8.0f64)
+    let t = 0.000000007450580596923828125f64
+    println(fused_mul_add_f64(1.0f64 + t, 1.0f64 - t, -1.0f64).to_bits() == 0xbc90000000000000u64)
+    println(cbrt_f64(2.0f64).to_bits() == 0x3ff428a2f98d728bu64)
+    println(cbrt_f64(f64.from_bits(1u64)).to_bits() == 0x2990000000000000u64)
+}
+SRC
+"$SLIME" run "$root/main.slime"
+"$Z03_SLIMEC" run "$root/main.slime"
+"$Z03_SLIMEC" build "$root/main.slime" --rt compiler/rt/slime_selfhost_rt.c -o "$root/sample" && "$root/sample"
+# Run from the aggregate worktree with the same absolute Z03_SLIMEC
+python3 -B - <<'PY'
+import subprocess,json,os,glob
+for pattern in ('std/*.slime','packages/*/src/*.slime','examples/*.slime'):
+ files=sorted(glob.glob(pattern));bad=[]
+ for f in files:
+  p=subprocess.run([os.environ['Z03_SLIMEC'],'check',f],capture_output=True,text=True,timeout=8)
+  if p.returncode:
+   bad.append(f)
+   print(f,(p.stdout+p.stderr)[:165])
+ print(len(files)-len(bad),len(files),pattern)
+PY
+```
+
+All 28 focused methods passed. Both standard binary64 tests passed in the
+stage two VM. The four independent comparisons above returned true in all
+three paths, including the generated C executable. The aggregate checked
+57/57 standard files, 243/243 package files and 8/8 examples. Stage two and
+three C and executables matched byte for byte. Builds took 9.441, 4.197
+and 3.648 seconds. Executable size increased from 681,096 to 697,720
+bytes and C from 1,928,106 to 1,954,558 bytes. Track the 16,624-byte
+increase for qualification. Generated C uses the Clang/GCC unsigned
+128-bit extension. Targets without it, signed 128-bit execution, the
+full intrinsic set, non-scalar math, performance and other hosts remain
+open. Checking a source is separate from executing all of its tests.
