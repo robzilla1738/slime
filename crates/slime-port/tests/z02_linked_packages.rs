@@ -5204,3 +5204,35 @@ test "nested enum paths are distinct from top-level Option" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_explicit_try_result() {
+    let source = r#"namespace explicit_try_result
+@derive(Copy,Eq)
+pub enum Problem { Missing }
+pub fn positive(n:u32)->u32 fails {Problem} {
+    if n==0u32 {fail Problem.Missing}
+    n+1u32
+}
+pub fn inspect(n:u32)->Result<u32,Problem> {
+    try {positive(n)?}
+}
+test "try keeps failures inside the local expression in tests and pure functions" {
+    let got:Result<u32,Problem> = try {positive(0u32)?}
+    assert got is .Err(.Missing)
+    assert (try {positive(2u32)?}) is .Ok(v) && v==3u32
+    assert inspect(0u32) is .Err(.Missing)
+}
+"#;
+    let dir = source_tree(
+        "explicit_try_result",
+        &[
+            ("package.blood", "Package { name: \"explicit_try_result\", caps: [] }\n"),
+            ("explicit_try_result.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
