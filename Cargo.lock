@@ -1613,6 +1613,7 @@ dependencies = [
  "http",
  "quinn",
  "rcgen",
+ "slime-io",
  "tokio",
 ]
 

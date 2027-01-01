@@ -8,13 +8,14 @@ description = "HTTP/1.1, HTTP/2, WebSocket, typed RPC, and TLS 1.3 networking fo
 
 [features]
 default = ["std", "secure-h3"]
-secure-h3 = ["std", "dep:bytes", "dep:h3", "dep:h3-quinn", "dep:http", "dep:quinn", "dep:tokio"]
+secure-h3 = ["std", "dep:slime-io", "dep:bytes", "dep:h3", "dep:h3-quinn", "dep:http", "dep:quinn", "dep:tokio"]
 std = []
 
 [lints]
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+slime-io = { path = "../slime-io", optional = true }
 bytes = { version = "1", optional = true }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
