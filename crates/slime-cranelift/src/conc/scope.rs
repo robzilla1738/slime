@@ -428,8 +428,7 @@ fn cancel_if_parent_stopped(ctx: *mut JitContext, scope: &ScopeRuntime) {
         return;
     }
     let stopped = with_host_mut(ctx, |host| {
-        host.parking_fiber().is_some_and(|fiber| fiber.is_cancelled())
-            || host.scope_failure.as_ref().is_some_and(|rc| rc.load(Ordering::Acquire) != 0)
+        host.parking_fiber().is_some_and(|fiber| fiber.is_cancelled()) || host.task_cancelled()
     });
     if stopped == Some(true)
         && scope.failed.compare_exchange(0, TrapCode::Panic as i32, Ordering::AcqRel, Ordering::Acquire).is_ok()
@@ -518,6 +517,17 @@ fn close_scope_and_finalize(
     for handle in extra_workers {
         let _ = handle.join();
     }
+    finish_join(ctx, hdr, module, sync, scope, scope_id)
+}
+
+fn finish_join(
+    ctx: *mut JitContext,
+    hdr: DispatchHeader,
+    module: Arc<Module>,
+    sync: Arc<JitSyncState>,
+    scope: Arc<ScopeRuntime>,
+    scope_id: u64,
+) -> i32 {
     let task_scope = {
         let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.scope.take()
@@ -557,6 +567,101 @@ fn close_scope_and_finalize(
     }
 }
 
+// A pending parent has released its worker. Register under the same
+// mutex as finish_child so a wake cannot race the last outstanding child.
+// Retain only a scope ID in the frame, never a pointer to a JIT stack.
+fn park_compact_scope(
+    ctx: *mut JitContext,
+    scope: &ScopeRuntime,
+    inner: &mut ScopeInner,
+    state: u32,
+    joining: bool,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let tid = host.task_id();
+        let slot = host.wait_slot_for(tid);
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        if let Some(slot) = slot {
+            let action = if joining { "join" } else { "task slot" };
+            slot.begin(&format!("{action} in scope #{}", scope.id), inner.has_deadline, false);
+        }
+        if !inner.waiters.contains(&tid) { inner.waiters.push(tid); }
+        frame.state = state;
+        if joining { frame.wait = Some(super::coro::PendingWait::Join(scope.id)); }
+        super::coro::CORO_PENDING
+    }).unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_coro_poll_scope(
+    ctx: *mut JitContext,
+    intrinsic: u32,
+    arg: u64,
+    extra: u64,
+    state: u32,
+    out: *mut u8,
+) -> u32 {
+    use slime_mir::MirIntrinsic;
+    use super::coro::PendingWait;
+    let Some(Some((module, sync, resume, tid))) = with_host_mut(ctx, |host| {
+        let tid = host.task_id();
+        if let Some(slot) = host.wait_slot_for(tid) { slot.end(); }
+        let frame = host.coro_exec.as_mut()?.cur_frame.as_mut()?;
+        frame.state = 0;
+        let resume = match frame.wait.take() {
+            Some(PendingWait::Join(id)) => Some(id),
+            None => None,
+            _ => return None,
+        };
+        Some((Arc::clone(&host.module), Arc::clone(&host.sync), resume, tid))
+    }) else { return TrapCode::Panic as u32 };
+    let mut scratch = 0u64;
+    let dest = if out.is_null() { std::ptr::from_mut(&mut scratch).cast() } else { out };
+    let id = match (resume, module.functions[intrinsic as usize].intrinsic.as_ref()) {
+        (Some(id), _) => id,
+        (_, Some(MirIntrinsic::TaskScopeJoin)) => arg,
+        (_, Some(MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard })) => {
+            return spawn_child(ctx, arg, task_fn.0, on_cancel.map_or(-1, |f| f.0 as i32),
+                discard.map_or(-1, |f| f.0 as i32), extra, dest, Some(state));
+        }
+        (_, Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel })) => {
+            // A fresh static scope has no admission limit. Its only
+            // suspension point is the join, after all hooks are registered.
+            let mut scope = 0u64;
+            let rc = rt_task_scope_new(ctx, std::ptr::from_mut(&mut scope).cast());
+            if rc != 0 { return rc; }
+            for (i, child) in tasks.iter().enumerate() {
+                let hook = on_cancel.get(i).map_or(-1, |f| f.0 as i32);
+                let mut started = 0u64;
+                let rc = rt_task_spawn(ctx, scope, child.0, hook, hook, arg,
+                    std::ptr::from_mut(&mut started).cast());
+                if rc != 0 { return rc; }
+            }
+            scope
+        }
+        _ => return TrapCode::Panic as u32,
+    };
+    let scope = sync.scopes.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+    let Some(scope) = scope else { return TrapCode::StaleHandle as u32 };
+    cancel_if_parent_stopped(ctx, &scope);
+    {
+        let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.scope.is_none() || inner.joining != resume.is_some() {
+            return TrapCode::StaleHandle as u32;
+        }
+        inner.joining = true;
+        inner.waiters.retain(|&waiting| waiting != tid);
+        if inner.live != 0 {
+            return park_compact_scope(ctx, &scope, &mut inner, state, true);
+        }
+    }
+    let Some(hdr) = snapshot_dispatch_header(ctx) else { return TrapCode::Panic as u32 };
+    let status = finish_join(ctx, hdr, module, sync, scope, id);
+    if write_raw_u32(dest, status as u32) { 0 } else { TrapCode::Panic as u32 }
+}
+
+
 pub(crate) extern "C" fn rt_task_spawn(
     ctx: *mut JitContext,
     scope_id: u64,
@@ -565,6 +670,20 @@ pub(crate) extern "C" fn rt_task_spawn(
     discard_fid: i32,
     ctx_arg: u64,
     out: *mut u8,
+) -> u32 {
+    spawn_child(ctx, scope_id, task_fid, cancel_fid, discard_fid, ctx_arg, out, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_child(
+    ctx: *mut JitContext,
+    scope_id: u64,
+    task_fid: u32,
+    cancel_fid: i32,
+    discard_fid: i32,
+    ctx_arg: u64,
+    out: *mut u8,
+    compact: Option<u32>,
 ) -> u32 {
     let Some(hdr) = snapshot_dispatch_header(ctx) else {
         return TrapCode::Panic as u32;
@@ -581,7 +700,7 @@ pub(crate) extern "C" fn rt_task_spawn(
             scope,
             Arc::clone(&host.module),
             Arc::clone(&host.sync),
-            host.coro_table.clone(),
+            host.coro_exec.as_ref().map(|ex| Arc::clone(&ex.table)).or_else(|| host.coro_table.clone()),
         )
     }) else {
         return TrapCode::Panic as u32;
@@ -593,7 +712,7 @@ pub(crate) extern "C" fn rt_task_spawn(
     let task_func = FuncId(task_fid);
     let cleanup = (cancel_fid >= 0).then_some(FuncId(cancel_fid as u32));
     loop {
-        if fiber_tid.is_some() {
+        if compact.is_some() || fiber_tid.is_some() {
             cancel_if_parent_stopped(ctx, &scope);
         }
         if scope.failed.load(Ordering::Acquire) != 0 {
@@ -974,6 +1093,13 @@ pub(crate) extern "C" fn rt_task_spawn(
                 )
             };
             return if write_raw_u64(out, tid.0) { 0 } else { TrapCode::Panic as u32 };
+        }
+        if let Some(state) = compact {
+            let mut inner = scope.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.wait_gen != wait_gen || inner.limit.is_none_or(|limit| inner.live < limit) {
+                continue;
+            }
+            return park_compact_scope(ctx, &scope, &mut inner, state, false);
         }
         if fiber_tid.is_none() {
             let extra = format!("caller waits for a task slot in scope #{scope_id}");

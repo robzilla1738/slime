@@ -43,6 +43,10 @@ fn call_ret(
 }
 
 fn workers(n: usize, dynamic: bool) -> LiveSession {
+    run(n, dynamic, 0)
+}
+
+fn run(n: usize, dynamic: bool, status: i32) -> LiveSession {
     let mut m = Module::new("ticket_workers");
     let new = add_intr(
         &mut m,
@@ -108,7 +112,7 @@ fn workers(n: usize, dynamic: bool) -> LiveSession {
         end,
     );
     worker.block_mut(end).set_term(Terminator::Return {
-        value: Operand::Const(ConstValue::I32(0)),
+        value: Operand::Const(ConstValue::I32(status)),
         span: sp(),
     });
     let task_fn = m.add_function(worker);
@@ -273,7 +277,7 @@ fn workers(n: usize, dynamic: bool) -> LiveSession {
     let mut session = LiveSession::new(m, JitOptions::default()).expect("jit");
     assert_eq!(
         session.call_by_name("main", vec![]).expect("run"),
-        Value::I32(0)
+        Value::I32(status)
     );
     assert_eq!(session.coro_live_frame_bytes(), 0);
     session
@@ -299,4 +303,13 @@ fn bounded_nested_admission_and_join() {
 #[test]
 fn static_scope_runs_its_children_once() {
     nested(false);
+}
+
+#[test]
+fn failed_child_cancels_siblings_and_drains_the_nested_scope() {
+    for dynamic in [false, true] {
+        let session = run(1, dynamic, 17);
+        assert_eq!(session.fiber_spawned_count(), 0);
+        assert_eq!(session.alloc_count(), session.free_count());
+    }
 }
