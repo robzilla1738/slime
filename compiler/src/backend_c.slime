@@ -41,6 +41,8 @@ struct LocalVar {
 }
 
 struct FnSig {
+    module_id: usize,
+    item_id: usize,
     mangled: String,
     orig: String,
     owner: String,
@@ -57,6 +59,7 @@ struct LoopExit {
 }
 
 struct Cg {
+    uses_tables: bool,
     keys: Vec<String>,
     walks: Vec<String>,
     equality_types: Vec<String>,
@@ -344,9 +347,7 @@ fn register_ty(mut reg: GenReg, t: str) {
         push_uniq(mut reg.tups, key.as_str())
         return
     }
-    if t.contains("<") && t.ends_with(">") {
-        push_uniq(mut reg.records, t)
-    }
+    push_uniq(mut reg.records, t)
 }
 
 fn split_pipe(s: str) -> Vec<String> {
@@ -996,43 +997,14 @@ fn emit_tup_typedef(mut out: String, key: str) {
     out.push_str("};\n")
 }
 
-/// Do not register unspecialized arrays or Vec element types. Annotations
-/// in generic bodies acquire concrete storage only for reachable instances.
-fn register_module_types(ast: Ast, mut cg: Cg) {
-    let mut generic: Vec<usize> = Vec.new()
-    let mut ti = 0usize
-    while ti < ast.items.len() {
-        if ast.items[ti].ty_params_len > 0u32 { generic.push(ti) }
-        ti += 1usize
-    }
-    let mut i = 0usize
-    while i < ast.tys.len() {
-        let original = ty_to_str(ast, i.to_u32())
-        let mut g = 0usize
-        while g < generic.len() {
-            let item = generic[g]
-            if ast.tys[i].start >= ast.items[item].start && ast.tys[i].end <= ast.items[item].end { break }
-            g += 1usize
-        }
-        if g == generic.len() {
-            register_ty(mut cg.reg, original.as_str())
-        }
-        i += 1usize
-    }
-}
-
-// Call resolution knows every candidate in every reflected branch, but
-// only the branches emitted for this descriptor need storage and code.
-// Queue before following outgoing edges so recursive calls terminate.
-fn require_instance(prog: ResolvedProgram, mut cg: Cg, sig: usize) {
-    if sig < cg.first_instance { return }
-    let id = sig - cg.first_instance
-    if cg.scheduled[id] { return }
-    cg.scheduled[id] = true
-    cg.pending.push(id)
+// Every signature is available to resolution. Only the roots and the
+// edges actually emitted for them need storage or native definitions.
+// Mark before following outgoing edges to handle mutual recursion.
+fn require_signature(prog: ResolvedProgram, mut cg: Cg, sig: usize) {
+    if cg.scheduled[sig] { return }
+    cg.scheduled[sig] = true
+    cg.pending.push(sig)
     let records = cg.reg.records.len()
-    let module_id = cg.checked.instances.bodies[id].module_id
-    let item = cg.checked.instances.bodies[id].item_id
     let ret = cg.fns[sig].ret_ty.clone()
     register_ty(mut cg.reg, ret.as_str())
     let mut i = 0usize
@@ -1041,40 +1013,10 @@ fn require_instance(prog: ResolvedProgram, mut cg: Cg, sig: usize) {
         register_ty(mut cg.reg, ty.as_str())
         i += 1usize
     }
-    let start = prog.mods[module_id].ast.items[item].start
-    let end = prog.mods[module_id].ast.items[item].end
-    i = 0usize
-    while i < prog.mods[module_id].ast.tys.len() {
-        if prog.mods[module_id].ast.tys[i].start >= start && prog.mods[module_id].ast.tys[i].end <= end {
-            let raw = ty_to_str(prog.mods[module_id].ast, i.to_u32())
-            let ty = concrete_type(prog.mods[module_id].ast, cg.checked.instances, id.to_u32(), raw.as_str())
-            register_ty(mut cg.reg, ty.as_str())
-        }
-        i += 1usize
-    }
-    if cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
+    if cg.uses_tables && cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
 }
 
-fn collect_all_types(prog: ResolvedProgram, mut cg: Cg) {
-    // Seed common runtime-adjacent generics
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        register_module_types(prog.mods[mi].ast, mut cg)
-        mi += 1usize
-    }
-    // Also ensure Vec<T> helpers always have matching Option<T> and [T]
-    let mut vi = 0usize
-    while vi < cg.reg.vecs.len() {
-        let e = cg.reg.vecs[vi].clone()
-        if e.as_str() != "u8" {
-            if e != "String" { push_uniq(mut cg.reg.opts, e.as_str()) }
-            push_uniq(mut cg.reg.slices, e.as_str())
-        }
-        vi += 1usize
-    }
-}
-
-fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active: u32) {
+fn register_signature(ast: Ast, mi: usize, module_name: str, mut cg: Cg, iid: usize, active: u32) {
     let orig = if match ast.items[iid].kind { .Test => true, _ => false } {
         let mut label = String.from("#test#")
         label.push_u64_dec(iid.to_u64())
@@ -1090,7 +1032,6 @@ fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active
     let mut rt = ty_to_str(ast, ast.items[iid].ret_ty)
     if rt == "Self" { rt = ty_to_str(ast, ast.items[iid].impl_ty) }
     let ret = norm_ty(concrete_type(ast, cg.checked.instances, active, rt.as_str()).as_str())
-    if active == NO_NODE { register_ty(mut cg.reg, ret.as_str()) }
     let mut ptys: Vec<String> = Vec.new()
     let mut pmodes: Vec<ParamMode> = Vec.new()
     let ps = ast.items[iid].params_start.to_usize()
@@ -1100,12 +1041,12 @@ fn register_signature(ast: Ast, module_name: str, mut cg: Cg, iid: usize, active
         let tid = if ast.params[ps + pi].is_self { ast.items[iid].impl_ty } else { ast.params[ps + pi].ty }
         let pt = ty_to_str(ast, tid)
         let pty = norm_ty(concrete_type(ast, cg.checked.instances, active, pt.as_str()).as_str())
-        if active == NO_NODE { register_ty(mut cg.reg, pty.as_str()) }
         ptys.push(pty)
         pmodes.push(ast.params[ps + pi].mode)
         pi += 1usize
     }
     cg.fns.push(FnSig {
+        module_id: mi, item_id: iid,
         mangled: mangled, orig: orig, owner: String.new(), mod_name: mn,
         param_tys: ptys, param_modes: pmodes, ret_ty: ret,
     })
@@ -1120,12 +1061,12 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg, testing: bool) {
             match prog.mods[mi].ast.items[iid].kind {
                 .Test => {
                     if testing && prog.mods[mi].parent != "std" {
-                        register_signature(prog.mods[mi].ast, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
+                        register_signature(prog.mods[mi].ast, mi, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
                     }
                 }
                 .Fn => {
                     if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 {
-                        register_signature(prog.mods[mi].ast, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
+                        register_signature(prog.mods[mi].ast, mi, prog.mods[mi].name.as_str(), mut cg, iid, NO_NODE)
                     }
                 }
                 .Impl => {
@@ -1164,6 +1105,7 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg, testing: bool) {
                                     pi += 1usize
                                 }
                                 cg.fns.push(FnSig {
+                                    module_id: mi, item_id: mid,
                                     mangled: mangled, orig: orig, owner: owner.clone(), mod_name: mn.clone(),
                                     param_tys: ptys, param_modes: pmodes, ret_ty: ret,
                                 })
@@ -1190,6 +1132,17 @@ fn specialized_signature(ast: Ast, cg: Cg, eu: usize) -> Option<usize> {
         Some(module) => find_module_fn(cg, ast.exprs[ast.exprs[eu].a.to_usize()].text.as_str(), "", module.as_str()),
         None => None,
     }
+}
+
+// A trait method can have a qualified spelling. Its checked declaration
+// identifies the same return type and native symbol for all uses.
+fn receiver_signature(cg: Cg, site: usize) -> Option<usize> {
+    let mi = cg.checked.receivers[site].module_id
+    let item = cg.checked.receivers[site].item
+    for i in 0usize..cg.first_instance {
+        if cg.fns[i].module_id == mi && cg.fns[i].item_id == item { return Some(i) }
+    }
+    None
 }
 
 fn selected_branch(ast: Ast, cg: Cg, eu: usize) -> Option<u32> {
@@ -1391,6 +1344,13 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
         }
         .MethodCall => {
+            match receiver_call(cg.checked, cg.mod_off + eu) {
+                Some(site) => match receiver_signature(cg, site) {
+                    Some(si) => return cg.fns[si].ret_ty.clone(),
+                    None => {}
+                },
+                None => {}
+            }
             let source = ast.exprs[eu].a.to_usize()
             if source < ast.exprs.len() && is_ordered(cg.checked.expr_types[cg.mod_off + source].as_str()) {
                 return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
@@ -1712,13 +1672,9 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
     }
     match receiver_call(cg.checked, cg.mod_off + eu) {
         Some(site) => {
-            let owner = cg.checked.receivers[site].module_id
-            let item = cg.checked.receivers[site].item
-            let impl_id = prog.mods[owner].ast.items[item].impl_ty
-            let base = prog.mods[owner].ast.tys[impl_id.to_usize()].name.clone()
             let si = match specialized_signature(ast, cg, eu) {
                 Some(id) => id,
-                None => match find_module_fn(cg, method_leaf(prog.mods[owner].ast, item).as_str(), base.as_str(), prog.mods[owner].name.as_str()) {
+                None => match receiver_signature(cg, site) {
                     Some(id) => id,
                     None => return String.from("SLIME_UNRESOLVED_ITERATOR"),
                 },
@@ -2260,7 +2216,9 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                     norm_ty(concrete_type(ast, cg.checked.instances, cg.active, raw.as_str()).as_str())
                 } else { String.from("unknown") }
                 let inf = if want.as_str() != "unknown" { want.clone() } else { infer_ty(prog, ast, cg, st_ex, "unknown") }
+                let records = cg.reg.records.len()
                 register_ty(mut cg.reg, inf.as_str())
+                if cg.uses_tables && cg.reg.records.len() > records { collect_table_owners(prog, mut cg) }
                 let rhs = emit_expr(prog, ast, mut cg, st_ex, inf.as_str())
                 if st_else != NO_NODE {
                     let tmp = fresh_tmp(mut cg)
@@ -2755,7 +2713,8 @@ fn emit_bin_op_c(op: u32, l: str, r: str, lt: str, rt: str) -> String {
 
 // Uniform typed callbacks include an environment pointer. Only capturing
 // closures need storage. Their borrowed addresses never leave the scope.
-fn emit_callable(ast: Ast, mut cg: Cg, eu: usize, si: usize) -> String {
+fn emit_callable(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize, si: usize) -> String {
+    require_signature(prog, mut cg, si)
     let ty = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
     register_ty(mut cg.reg, ty.as_str())
     let id = cg.checked.closure_ids[cg.mod_off + eu]
@@ -2978,7 +2937,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
         }
         .Closure => {
             match find_fn_sig(cg, etext.as_str(), "") {
-                Some(si) => emit_callable(ast, mut cg, eu, si),
+                Some(si) => emit_callable(prog, ast, mut cg, eu, si),
                 None => String.from("SLIME_UNKNOWN_CLOSURE"),
             }
         }
@@ -2990,7 +2949,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                     None => cg.cur_mod.clone(),
                 }
                 match find_module_fn(cg, nm, "", module.as_str()) {
-                    Some(si) => return emit_callable(ast, mut cg, eu, si),
+                    Some(si) => return emit_callable(prog, ast, mut cg, eu, si),
                     None => return String.from("SLIME_UNKNOWN_FUNCTION_VALUE"),
                 }
             }
@@ -3316,11 +3275,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             }
             match receiver_call(cg.checked, cg.mod_off + eu) {
                 Some(site) => {
-                    let module_id = cg.checked.receivers[site].module_id
-                    let item = cg.checked.receivers[site].item
-                    let target = prog.mods[module_id].ast.items[item].impl_ty
-                    let owner = prog.mods[module_id].ast.tys[target.to_usize()].name.clone()
-                    match find_module_fn(cg, method_leaf(prog.mods[module_id].ast, item).as_str(), owner.as_str(), prog.mods[module_id].name.as_str()) {
+                    match receiver_signature(cg, site) {
                         Some(si) => {
                             if !cg.checked.receivers[site].has_self {
                                 return emit_fn_call(prog, ast, mut cg, si, els, ell)
@@ -3680,13 +3635,9 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 err.push_str(".err")
                 match receiver_call(cg.checked, cg.mod_off + eu) {
                     Some(site) => {
-                        let mi = cg.checked.receivers[site].module_id
-                        let item = cg.checked.receivers[site].item
-                        let owner = prog.mods[mi].ast.items[item].impl_ty.to_usize()
-                        let method = method_leaf(prog.mods[mi].ast, item)
-                        let sig = find_module_fn(cg, method.as_str(), prog.mods[mi].ast.tys[owner].name.as_str(), prog.mods[mi].name.as_str())
-                        match sig {
+                        match receiver_signature(cg, site) {
                             Some(si) => {
+                                require_signature(prog, mut cg, si)
                                 let mut call = cg.fns[si].mangled.clone()
                                 call.push_str("("); call.push_str(err.as_str()); call.push_str(")")
                                 err = call
@@ -3784,7 +3735,7 @@ fn string_from(prog: ResolvedProgram, ast: Ast, mut cg: Cg, value: u32) -> Strin
 }
 
 fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32, ell: u32) -> String {
-    require_instance(prog, mut cg, si)
+    require_signature(prog, mut cg, si)
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
     let mut i = 0u32
@@ -4284,13 +4235,6 @@ fn owner_helper(ty: str, suffix: str) -> String {
 /// Emit cleanup for every record with a direct or nested table field.
 /// Wrappers are declared before use so source declaration order is immaterial.
 fn collect_table_owners(prog: ResolvedProgram, mut cg: Cg) {
-    let mut found = false
-    let mut e = 0usize
-    while e < cg.checked.expr_types.len() {
-        if cg.checked.expr_types[e].starts_with("table<") || is_ordered(cg.checked.expr_types[e].as_str()) { found = true; break }
-        e += 1usize
-    }
-    if !found { return }
     let records = collect_record_layouts(prog, mut cg.reg)
     let mut owners: Vec<usize> = Vec.new()
     loop {
@@ -5091,7 +5035,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
 }
 
 fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: str, els: u32, ell: u32) -> String {
-    require_instance(prog, mut cg, si)
+    require_signature(prog, mut cg, si)
     let mut o = cg.fns[si].mangled.clone()
     o.push_str("(")
     let self_mut = if cg.fns[si].param_modes.len() > 0usize {
@@ -5224,18 +5168,6 @@ fn emit_fn_body(prog: ResolvedProgram, ast: Ast, mut cg: Cg, mut out: String, it
 fn collect_record_layouts(prog: ResolvedProgram, mut reg: GenReg) -> Vec<(usize, usize, String)> {
     let mut layouts: Vec<(usize, usize, String)> = Vec.new()
     let mut mi = 0usize
-    while mi < prog.mods.len() {
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let item = prog.mods[mi].ast.top_items[ti].to_usize()
-            if prog.mods[mi].ast.items[item].ty_params_len == 0u32 &&
-                match prog.mods[mi].ast.items[item].kind { .Struct => true, _ => false } {
-                layouts.push((mi, item, nominal_name(prog.mods[mi].ast, item)))
-            }
-            ti += 1usize
-        }
-        mi += 1usize
-    }
     let mut index = 0usize
     while index < reg.records.len() {
         let key = reg.records[index].clone()
@@ -5246,7 +5178,11 @@ fn collect_record_layouts(prog: ResolvedProgram, mut reg: GenReg) -> Vec<(usize,
             while ti < prog.mods[mi].ast.top_items.len() {
                 let item = prog.mods[mi].ast.top_items[ti].to_usize()
                 let nominal = match prog.mods[mi].ast.items[item].kind { .Struct => true, .Enum => true, _ => false }
-                if nominal && nominal_name(prog.mods[mi].ast, item).as_str() == head {
+                if nominal && nominal_name(prog.mods[mi].ast, item).as_str() == head &&
+                   (prog.mods[mi].ast.items[item].ty_params_len == 0u32 || key.contains("<")) {
+                    // Plain payload-free enums already have a complete tag layout.
+                    if !key.contains("<") && match prog.mods[mi].ast.items[item].kind { .Enum => true, _ => false } &&
+                       !enum_has_payload(prog, key.as_str()) { ti += 1usize; continue }
                     layouts.push((mi, item, key.clone()))
                     let kind = match prog.mods[mi].ast.items[item].kind { .Enum => 1u32, _ => 0u32 }
                     let fields = def_dep_tys(prog, kind, mi, item, key.as_str())
@@ -5307,6 +5243,7 @@ fn emit_test_entry(mut out: String, cg: Cg) {
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
 pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str, testing: bool) -> String {
     let mut cg = Cg {
+        uses_tables: false,
         keys: Vec.new(), walks: Vec.new(),
         equality_types: Vec.new(),
         test_body: false,
@@ -5324,75 +5261,39 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
         loops: Vec.new(), cleanup_count: 0u32, handlers: String.new(), stmt_buf: String.new(),
     }
-    collect_all_types(prog, mut cg)
+    for e in 0usize..cg.checked.expr_types.len() {
+        if cg.checked.expr_types[e].starts_with("table<") || is_ordered(cg.checked.expr_types[e].as_str()) {
+            cg.uses_tables = true
+            break
+        }
+    }
     collect_fn_sigs(prog, mut cg, testing)
     cg.first_instance = cg.fns.len()
     let mut instance = 0usize
     while instance < cg.checked.instances.bodies.len() {
         let module_id = cg.checked.instances.bodies[instance].module_id
         let item = cg.checked.instances.bodies[instance].item_id
-        register_signature(prog.mods[module_id].ast, prog.mods[module_id].name.as_str(), mut cg, item, instance.to_u32())
-        cg.scheduled.push(false)
+        register_signature(prog.mods[module_id].ast, module_id, prog.mods[module_id].name.as_str(), mut cg, item, instance.to_u32())
         instance += 1usize
     }
 
-    collect_table_owners(prog, mut cg)
-    // Emit every function body first: emission registers the monomorphized
-    // types (array literals, inferred tuples, ...) whose typedefs precede it.
-    let mut bodies = String.with_capacity(65536usize)
-    let mut cur_sig = 0usize
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        cg.mod_off = cg.checked.mod_type_offsets[mi].to_usize()
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            match prog.mods[mi].ast.items[iid].kind {
-                .Test => {
-                    if testing && prog.mods[mi].parent != "std" {
-                        emit_fn_body(prog, prog.mods[mi].ast, mut cg, mut bodies, iid, "", cur_sig)
-                        cur_sig += 1usize
-                    }
-                }
-                .Fn => {
-                    if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 {
-                        emit_fn_body(prog, prog.mods[mi].ast, mut cg, mut bodies, iid, "", cur_sig)
-                        cur_sig += 1usize
-                    }
-                }
-                .Impl => {
-                    let owner = prog.mods[mi].ast.items[iid].name.clone()
-                    let is = prog.mods[mi].ast.items[iid].items_start.to_usize()
-                    let il = prog.mods[mi].ast.items[iid].items_len.to_usize()
-                    let mut k = 0usize
-                    while k < il {
-                        let mid = prog.mods[mi].ast.item_ids[is + k].to_usize()
-                        if prog.mods[mi].ast.items[mid].ty_params_len > 0u32 { k += 1usize; continue }
-                        match prog.mods[mi].ast.items[mid].kind {
-                            .Fn => {
-                                emit_fn_body(prog, prog.mods[mi].ast, mut cg, mut bodies, mid, owner.as_str(), cur_sig)
-                                cur_sig += 1usize
-                            }
-                            _ => {}
-                        }
-                        k += 1usize
-                    }
-                }
-                _ => {}
-            }
-            ti += 1usize
+    for i in 0usize..cg.fns.len() {
+        cg.scheduled.push(false)
+        let entry = cg.fns[i].orig == "main" && cg.fns[i].mod_name == "crate" && cg.fns[i].owner.len() == 0usize
+        if (testing && cg.fns[i].orig.starts_with("#test#")) || (!testing && entry) {
+            require_signature(prog, mut cg, i)
         }
-        mi += 1usize
     }
+    let mut bodies = String.with_capacity(65536usize)
     let mut cursor = 0usize
     while cursor < cg.pending.len() {
-        instance = cg.pending[cursor]
-        let module_id = cg.checked.instances.bodies[instance].module_id
-        let item = cg.checked.instances.bodies[instance].item_id
+        let sig = cg.pending[cursor]
+        let module_id = cg.fns[sig].module_id
+        let item = cg.fns[sig].item_id
+        let owner = cg.fns[sig].owner.clone()
         cg.mod_off = cg.checked.mod_type_offsets[module_id].to_usize()
-        cg.active = instance.to_u32()
-        let sig = cg.first_instance + instance
-        emit_fn_body(prog, prog.mods[module_id].ast, mut cg, mut bodies, item, "", sig)
+        cg.active = if sig < cg.first_instance { NO_NODE } else { (sig - cg.first_instance).to_u32() }
+        emit_fn_body(prog, prog.mods[module_id].ast, mut cg, mut bodies, item, owner.as_str(), sig)
         cursor += 1usize
     }
     cg.active = NO_NODE
@@ -5418,9 +5319,8 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         out.push_str("typedef struct sl_s_"); out.push_str(sname.as_str()); out.push_str(" sl_t_"); out.push_str(sname.as_str()); out.push_str(";\n")
         li += 1usize
     }
-    // Forward declarations for all user structs and enums. Payload-free enums
-    // are complete tag structs; payload enums are defined with the structs.
-    mi = 0usize
+    // Payload-free enums are complete tag structs.
+    let mut mi = 0usize
     while mi < prog.mods.len() {
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
@@ -5430,9 +5330,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
                     if prog.mods[mi].ast.items[iid].ty_params_len > 0u32 { ti += 1usize; continue }
                     let identity = nominal_name(prog.mods[mi].ast, iid)
                     let ename = mangle_ty(identity.as_str())
-                    if enum_has_payload(prog, identity.as_str()) {
-                        out.push_str("typedef struct sl_s_"); out.push_str(ename.as_str()); out.push_str(" sl_t_"); out.push_str(ename.as_str()); out.push_str(";\n")
-                    } else {
+                    if !enum_has_payload(prog, identity.as_str()) {
                         out.push_str("typedef struct { uint32_t tag; } sl_t_"); out.push_str(ename.as_str()); out.push_str(";\n")
                     }
                 }
@@ -5521,22 +5419,6 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         gi += 1usize
     }
 
-    mi = 0usize
-    while mi < prog.mods.len() {
-        let mut ti = 0usize
-        while ti < prog.mods[mi].ast.top_items.len() {
-            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
-            let nm = nominal_name(prog.mods[mi].ast, iid)
-            match prog.mods[mi].ast.items[iid].kind {
-                .Enum => {
-                    if prog.mods[mi].ast.items[iid].ty_params_len == 0u32 && enum_has_payload(prog, nm.as_str()) { d_kind.push(1u32); d_key.push(nm); d_mi.push(mi); d_iid.push(iid) }
-                }
-                _ => {}
-            }
-            ti += 1usize
-        }
-        mi += 1usize
-    }
     li = 0usize
     while li < layouts.len() {
         let kind = match prog.mods[layouts[li].0].ast.items[layouts[li].1].kind { .Enum => 1u32, _ => 0u32 }
@@ -5601,7 +5483,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     let mut main_result = String.from("()")
     let mut fi2 = 0usize
     while fi2 < cg.fns.len() {
-        if fi2 >= cg.first_instance && !cg.scheduled[fi2 - cg.first_instance] { fi2 += 1usize; continue }
+        if !cg.scheduled[fi2] { fi2 += 1usize; continue }
         let entry = cg.fns[fi2].mod_name == "crate" && cg.fns[fi2].owner.len() == 0usize && cg.fns[fi2].orig == "main"
         if entry { main_result = cg.fns[fi2].ret_ty.clone() }
         emit_fn_decl(mut out, cg.owners.as_slice(), cg.fns[fi2], entry)
