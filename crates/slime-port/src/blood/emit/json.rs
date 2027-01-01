@@ -26,7 +26,13 @@ impl BloodCtx<'_> {
         let full = path(callee)?;
         let method = full.strip_prefix("std.json.")?;
         self.declare_json();
+        if matches!(method,"key_eq" | "key_str") {
+            let text = if self.compact_text { "_BloodText" } else { "String" };
+            self.declare("json_keys",&include_str!("json_keys.slime").replace("_KeyText",text));
+        }
         match (method, types, args) {
+            ("key_eq", [], [src,want])=>Some(format!("_blood_json_key_eq({}, {})",self.render_expr(&src.2,Some("[u8]")),self.render_expr(&want.2,Some("str")))),
+            ("key_str", [], [src])=>Some(format!("_blood_json_key_str({})",self.render_expr(&src.2,Some("[u8]")))),
             ("skip_ws" | "find_escape" | "get_str" | "lex", [], [src, at]) => {
                 let kind = if matches!(method, "get_str" | "lex") {
                     "mut "

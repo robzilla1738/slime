@@ -254,6 +254,8 @@ impl BloodCtx<'_> {
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.enc", "hex_decode") => Some("Result<u64, Malformed>".into()),
             ("std.enc", "hex_32" | "hex_str") => Some("String".into()),
+            ("std.json","key_eq")=>Some("bool".into()),
+            ("std.json","key_str")=>Some(format!("Result<{}, _BloodJsonBad>",if self.compact_text {"_BloodText"}else{"String"})),
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
             ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
             ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
