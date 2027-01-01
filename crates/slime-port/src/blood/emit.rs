@@ -1036,7 +1036,9 @@ impl BloodCtx<'_> {
                     }
                 }
                 if owners.is_empty() {
-                    if let Some(p) = f.params.first() {
+                    if receiver.is_some() {
+                        owners.push("self".to_owned());
+                    } else if let Some(p) = f.params.first() {
                         owners.push(safe_ident(&p.name));
                     }
                 }
