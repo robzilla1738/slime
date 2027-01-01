@@ -1251,6 +1251,10 @@ impl Checker<'_> {
                         .with_primary(base.span, "read-only view"),
                 );
             }
+            if let Some(owner) = self.place_root_local(base) {
+                self.mut_access_exprs.insert(base.id);
+                self.invalidate_place_views(owner, base, None, call_span);
+            }
             let elem_ty = match &resolved {
                 Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) => {
                     self.tctx.zonk(elem, true)

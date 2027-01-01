@@ -829,6 +829,10 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::Index { base, index } => {
                 if matches!(index.kind, HirExprKind::Range { .. })
+                    && matches!(self.expr_types.get(&expr.id), Some(Ty::MutView(inner)) if matches!(**inner, Ty::Slice(_)))
+                {
+                    self.add_place_loan(base, true, expr.span, out);
+                } else if matches!(index.kind, HirExprKind::Range { .. })
                     && matches!(self.expr_types.get(&base.id), Some(Ty::String))
                 {
                     self.add_place_loan(base, false, expr.span, out);

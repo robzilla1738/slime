@@ -677,8 +677,8 @@ impl Checker<'_> {
                         .with_primary(arg.span, "missing `mut` at call site"),
                 );
             }
-            // Only an explicit call loan can create a mutable range.
-            // Binding a range to a local still creates a shared slice.
+            // A call loan takes its mutability from the parameter mode.
+            // An inferred range local remains shared even with let mut.
             let borrowed = match &arg.value.kind {
                 HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
                     && matches!(self.tctx.resolve(pty), Ty::Slice(_)) => base.as_ref(),

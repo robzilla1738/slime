@@ -389,7 +389,14 @@ impl<'a> MirLowerCtx<'a> {
                         *mutable = true;
                     }
                 }
-                let init_op = if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
+                let exclusive_range = matches!(init.kind, HirExprKind::Index { .. })
+                    && self.check.is_exclusive_slice_init(self.hir, init);
+                let init_op = if exclusive_range {
+                    let window = self.range_argument(bc, init, true, &mut HashMap::new())
+                        .expect("checked mutable range");
+                    ann_ty = Some(self.place_ty(&bc.func, &window));
+                    Operand::Move(window)
+                } else if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
                     && ann_ty.as_ref().is_some_and(Type::is_slice)
                 {
                     Operand::Copy(self.as_view(bc, init, false, span))
