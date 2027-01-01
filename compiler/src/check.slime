@@ -796,23 +796,39 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
             }
         } else {
             match lookup_struct_field(prog, ctx.cur_mod.as_str(), head.as_str(), field.as_str()) {
-                Some(t) => t, None => String.from("unknown"),
+                Some(t) => {
+                    if has_str_in(used.as_slice(), field.as_str()) {
+                        ctx.diags.push(diag_new("E0306", "duplicate record field", ast.exprs[eu].start, ast.exprs[eu].end))
+                    } else { used.push(field.clone()) }
+                    t
+                }
+                None => {
+                    ctx.diags.push(diag_new("E0306", "unknown record field", ast.exprs[eu].start, ast.exprs[eu].end))
+                    String.from("unknown")
+                }
             }
         }
         let want = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
         let actual = check_expr(prog, ast, mut ctx, ast.field_inits[fi].value, want.as_str())
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actual.as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting record type arguments", ast.exprs[eu].start, ast.exprs[eu].end))
-        } else if is_enum {
+        } else {
             let concrete = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
             if !tys_compatible(prog, concrete.as_str(), actual.as_str()) {
-                ctx.diags.push(diag_new("E0301", "incorrect enum payload type", ast.exprs[eu].start, ast.exprs[eu].end))
+                let mut msg = String.from("incorrect type for field ")
+                msg.push_str(field.as_str()); msg.push_str(", expected ")
+                msg.push_str(concrete.as_str()); msg.push_str(", got "); msg.push_str(actual.as_str())
+                let value = ast.field_inits[fi].value.to_usize()
+                ctx.diags.push(diag_new("E0301", msg.as_str(), ast.exprs[value].start, ast.exprs[value].end))
             }
         }
         fi += 1usize
     }
     if is_enum {
         if fields.len() != used.len() { ctx.diags.push(diag_new("E0309", "incomplete enum payload", ast.exprs[eu].start, ast.exprs[eu].end)) }
+    }
+    if !is_enum && used.len() != prog.mods[mi].ast.items[item].fields_len.to_usize() {
+        ctx.diags.push(diag_new("E0307", "missing record fields", ast.exprs[eu].start, ast.exprs[eu].end))
     }
     if count == 0usize { return head }
     applied_type(head.as_str(), args.as_slice())
@@ -831,6 +847,18 @@ fn applied_type(head: str, args: [String]) -> String {
     result
 }
 
+fn variant_index(ast: Ast, item: usize, path: str) -> Option<usize> {
+    let mut start = path.len()
+    while start > 0usize && path.as_bytes()[start - 1usize] != 46u8 { start -= 1usize }
+    let mut i = ast.items[item].fields_start.to_usize()
+    let end = i + ast.items[item].fields_len.to_usize()
+    while i < end {
+        if ast.variants[i].name.as_str() == path[start..path.len()] { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
 fn enum_constructor(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, name: str, expected: str) -> String {
     let key = type_key(ast, name)
     let head = key.as_str()
@@ -838,12 +866,25 @@ fn enum_constructor(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usiz
         Some(pair) => pair, None => return String.from(head),
     }
     let count = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
-    if count == 0usize { return String.from(head) }
+    let variant = match variant_index(prog.mods[mi].ast, item, ast.exprs[eu].text.as_str()) {
+        Some(vi) => vi,
+        None => {
+            ctx.diags.push(diag_new("E0305", "unknown enum variant", ast.exprs[eu].start, ast.exprs[eu].end))
+            return String.from(expected)
+        }
+    }
+    let tuple = prog.mods[mi].ast.variants[variant].is_tuple
+    let named = prog.mods[mi].ast.variants[variant].is_struct
+    let call = match ast.exprs[eu].kind { .MethodCall => true, _ => false }
+    if named || (call && !tuple) {
+        ctx.diags.push(diag_new("E0305", "incorrect enum constructor form", ast.exprs[eu].start, ast.exprs[eu].end))
+        return String.from(expected)
+    }
     let payload = variant_field_tys(prog, head, ast.exprs[eu].text.as_str())
     let mut args = if base_type_head(expected) == head && expected.contains("<") {
         let supplied = split_top_comma(generic_inner(expected))
         if supplied.len() != count {
-            ctx.diags.push(diag_new("E0301", "wrong enum type argument count", ast.exprs[eu].start, ast.exprs[eu].end))
+            ctx.diags.push(diag_new("E0309", "wrong enum type argument count", ast.exprs[eu].start, ast.exprs[eu].end))
             return String.from(expected)
         }
         supplied
@@ -856,18 +897,49 @@ fn enum_constructor(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usiz
         let actual = ctx.expr_tys[ctx.ty_off + value].clone()
         if !infer_generic(prog.mods[mi].ast, item, payload[i].as_str(), actual.as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting enum argument", ast.exprs[eu].start, ast.exprs[eu].end))
+        } else {
+            let want = specialize_type(prog.mods[mi].ast, item, args.as_slice(), payload[i].as_str())
+            if !tys_compatible(prog, want.as_str(), actual.as_str()) {
+                ctx.diags.push(diag_new("E0301", "incorrect enum argument type", ast.exprs[value].start, ast.exprs[value].end))
+            }
         }
         i += 1usize
     }
     if payload.len() != ast.exprs[eu].list_len.to_usize() {
-        ctx.diags.push(diag_new("E0309", "wrong enum payload count", ast.exprs[eu].start, ast.exprs[eu].end))
+        let code = match ast.exprs[eu].kind { .Field => "E0301", _ => "E0309" }
+        ctx.diags.push(diag_new(code, "wrong enum payload count", ast.exprs[eu].start, ast.exprs[eu].end))
     }
+    if count == 0usize { return String.from(head) }
     applied_type(head, args.as_slice())
+}
+
+/// The type of an expression has already been resolved. A public nested
+/// field may have a type that the caller never imported by name. Search
+/// only by its canonical key, including module qualification on collisions.
+fn known_record(prog: ResolvedProgram, current: usize, key: str) -> Option<(usize, usize)> {
+    match resolve_type(prog, current, key) {
+        Some(pair) => return Some(pair), None => {}
+    }
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if prog.syms[i].is_pub && prog.syms[i].name.as_str() == key &&
+            match prog.syms[i].kind { .Struct => true, _ => false } {
+            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                Some(mi) => {
+                    let item = prog.syms[i].item_id.to_usize()
+                    if nominal_name(prog.mods[mi].ast, item).as_str() == key { return Some((mi, item)) }
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    None
 }
 
 fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
     let module = match find_mod_idx(prog, current) { Some(m) => m, None => return None }
-    let (mi, iu) = match resolve_type(prog, module, base_type_head(owner)) {
+    let (mi, iu) = match known_record(prog, module, base_type_head(owner)) {
         Some(key) => key,
         None => return None,
     }
@@ -956,6 +1028,7 @@ fn repeat_width(ast: Ast, count: usize, ctx: CheckCtx) -> Option<u64> {
 }
 
 fn builtin_method_ret(recv: str, method: str) -> Option<String> {
+    if is_vec_ty(recv) && method == "normalize" { return Some(String.from(recv)) }
     if method == "to_u8" { return Some(String.from("u8")) }
     if method == "to_u16" { return Some(String.from("u16")) }
     if method == "to_u32" { return Some(String.from("u32")) }
@@ -1023,6 +1096,7 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
 
 fn cap_call_ret(cap: str, method: str) -> Option<String> {
     if cap == "Fs" {
+        if method == "open" { return Some(String.from("Result<File,IoError>")) }
         if method == "read_bytes" { return Some(String.from("Result<Vec<u8>,IoError>")) }
         if method == "exists" { return Some(String.from("Result<bool,IoError>")) }
         if method == "read_dir" { return Some(String.from("Result<Vec<String>,IoError>")) }
@@ -1052,13 +1126,59 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
     None
 }
 
+fn check_variant_pattern(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pu: usize, ty: str) {
+    let owner = base_type_head(ty)
+    let (mi, item) = match resolve_type(prog, ctx.caller_mod, owner) {
+        Some(key) => key, None => return,
+    }
+    if !match prog.mods[mi].ast.items[item].kind { .Enum => true, _ => false } { return }
+    let name = ast.pats[pu].name.clone()
+    match strip_enum_variant_prefix(prog, name.as_str()) {
+        Some(prefix) => {
+            if type_key(ast, prefix.as_str()).as_str() != owner {
+                ctx.diags.push(diag_new("E0301", "pattern belongs to a different enum", ast.pats[pu].start, ast.pats[pu].end))
+                return
+            }
+        }
+        None => {}
+    }
+    let valid = match variant_index(prog.mods[mi].ast, item, name.as_str()) {
+        Some(vi) => {
+            let named = match ast.pats[pu].kind { .StructPat => true, _ => false }
+            if named { prog.mods[mi].ast.variants[vi].is_struct }
+            else {
+                !prog.mods[mi].ast.variants[vi].is_struct &&
+                    prog.mods[mi].ast.variants[vi].fields_len == ast.pats[pu].kids_len
+            }
+        }
+        None => false,
+    }
+    if !valid {
+        ctx.diags.push(diag_new("E0320", "invalid variant pattern", ast.pats[pu].start, ast.pats[pu].end))
+    }
+}
+
 fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: str, is_mut: bool) {
     if pid == NO_NODE || pid.to_usize() >= ast.pats.len() { return }
     let pu = pid.to_usize()
     let ks = ast.pats[pu].kids_start
     let kl = ast.pats[pu].kids_len
     let fns0 = ast.pats[pu].field_names_start
+    let variant = match ast.pats[pu].kind { .Path => true, .StructPat => true, .Variant => true, _ => false }
+    if variant { check_variant_pattern(prog, ast, mut ctx, pu, ty) }
     match ast.pats[pu].kind {
+        .Int => {
+            let suffix = ast.pats[pu].int_suffix.clone()
+            let text = ast.pats[pu].name.clone()
+            let negative = text.starts_with("-")
+            let digits = if negative { text[1usize..text.len()] } else { text.as_str() }
+            let width = if suffix.len() > 0usize { suffix.as_str() } else { ty }
+            if is_int_ty(width) && !integer_fits(width, IntBase.Decimal, digits, negative) {
+                ctx.diags.push(diag_new("E0319", "integer pattern out of range", ast.pats[pu].start, ast.pats[pu].end))
+            } else if suffix.len() > 0usize && !tys_compatible(prog, ty, width) {
+                ctx.diags.push(diag_new("E0301", "incorrect integer pattern type", ast.pats[pu].start, ast.pats[pu].end))
+            }
+        }
         .Ident => {
             let nm = ast.pats[pu].name.clone()
             let pm = is_mut || ast.pats[pu].is_mut
@@ -1115,7 +1235,7 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
                     match field_position(fields.as_slice(), fn_s.as_str()) {
                         Some(pos) => types[pos].clone(),
                         None => {
-                            ctx.diags.push(diag_new("E0301", "unknown enum payload field", ast.pats[pu].start, ast.pats[pu].end))
+                            ctx.diags.push(diag_new("E0320", "unknown enum payload field", ast.pats[pu].start, ast.pats[pu].end))
                             String.from("unknown")
                         }
                     }
@@ -1206,6 +1326,34 @@ fn descriptor_property(variant: bool, key: str) -> Option<String> {
     None
 }
 
+fn integer_fits(ty: str, base: IntBase, text: str, negative: bool) -> bool {
+    if ty == "u128" || ty == "i128" { return true }
+    let unsigned = ty.starts_with("u")
+    let width = if ty == "u8" || ty == "i8" { 8u32 }
+        else if ty == "u16" || ty == "i16" { 16u32 }
+        else if ty == "u32" || ty == "i32" { 32u32 }
+        else { 64u32 }
+    let high_bit = 1u64 << (width - 1u32)
+    let limit = if unsigned {
+        if negative { 0u64 } else { high_bit + (high_bit - 1u64) }
+    } else if negative { high_bit } else { high_bit - 1u64 }
+    match unsigned_magnitude(base, text) {
+        Some(value) => value <= limit, None => false,
+    }
+}
+
+/// The sign belongs to the source literal for range checking. Checking the
+/// inner unsigned token first would reject the smallest signed value.
+fn integer_literal(ast: Ast, mut ctx: CheckCtx, eu: usize, expected: str, negative: bool) -> String {
+    let ty = if ast.exprs[eu].suffix.len() > 0usize { ast.exprs[eu].suffix.clone() }
+        else if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+    let fits = integer_fits(ty.as_str(), ast.exprs[eu].base, ast.exprs[eu].text.as_str(), negative)
+    if !fits {
+        ctx.diags.push(diag_new("E0319", "integer literal out of range", ast.exprs[eu].start, ast.exprs[eu].end))
+    }
+    ty
+}
+
 fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let eu = eid.to_usize()
@@ -1224,7 +1372,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
     let mut ty = String.from("unknown")
     match ek {
         .Int => {
-            ty = if esuf.len() > 0usize { esuf } else if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
+            ty = integer_literal(ast, mut ctx, eu, expected, false)
         }
         .Float => {
             ty = if esuf.len() > 0usize { esuf } else if is_float_ty(expected) { String.from(expected) } else { String.from("float") }
@@ -1269,11 +1417,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .EnumShort => {
-            let mut ai = els.to_usize()
-            let ae = ai + ell.to_usize()
-            while ai < ae { let _ = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, "unknown"); ai += 1usize }
+            let fields = variant_field_tys(prog, expected, etext.as_str())
+            let mut i = 0usize
+            while i < ell.to_usize() {
+                let hint = if i < fields.len() { fields[i].as_str() } else { "unknown" }
+                let _ = check_expr(prog, ast, mut ctx, ast.call_args[els.to_usize() + i].value, hint)
+                i += 1usize
+            }
             ty = String.from(expected)
-            if expected.contains("<") {
+            if expected != "unknown" {
                 let head = base_type_head(expected)
                 match resolve_type(prog, ctx.caller_mod, head) {
                     Some((mi, item)) => {
@@ -1286,8 +1438,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Unary => {
-            let it = check_expr(prog, ast, mut ctx, ea, expected)
-            ty = if eu32 == 1u32 { String.from("bool") } else { it }
+            if eu32 == 0u32 && ea != NO_NODE && match ast.exprs[ea.to_usize()].kind { .Int => true, _ => false } {
+                ty = integer_literal(ast, mut ctx, ea.to_usize(), expected, true)
+                set_expr_ty(mut ctx, ea, ty.as_str())
+            } else {
+                let it = check_expr(prog, ast, mut ctx, ea, expected)
+                ty = if eu32 == 1u32 { String.from("bool") } else { it }
+            }
         }
         .Binary => {
             let lt = check_expr(prog, ast, mut ctx, ea, expected)
@@ -1464,8 +1621,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let mut first = String.from("unknown")
             let pushing = base_ty.starts_with("Vec<") && etext == "push" && ell == 1u32
             let hint = if pushing { generic_inner(base_ty.as_str()) } else { "unknown" }
+            let mut fields: Vec<String> = Vec.new()
+            if is_enum_name(prog, base_ty.as_str()) {
+                let key = type_key(ast, base_ty.as_str())
+                let owner = if base_type_head(expected) == key.as_str() { expected } else { key.as_str() }
+                fields = variant_field_tys(prog, owner, etext.as_str())
+            }
             while ai < ae {
-                let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, hint)
+                let i = ai - els.to_usize()
+                let param = if i < fields.len() { fields[i].as_str() } else { hint }
+                let actual = check_expr(prog, ast, mut ctx, ast.call_args[ai].value, param)
                 if ai == els.to_usize() { first = actual }
                 ai += 1usize
             }
@@ -1530,6 +1695,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
         .Field => {
             let bt = check_expr(prog, ast, mut ctx, ea, "<descriptor>")
             let fnm = etext.as_str()
+            if eb != NO_NODE {
+                // A descriptor names a different field in each unrolled
+                // iteration. Its type is concrete only after expansion.
+                let descriptor = check_expr(prog, ast, mut ctx, eb, "<descriptor>")
+                if descriptor != "ComptimeField" && descriptor != "unknown" {
+                    ctx.diags.push(diag_new("E0306", "expected a field descriptor", est, een))
+                }
+                set_expr_ty(mut ctx, eid, expected)
+                return String.from(expected)
+            }
             if is_vec_ty(bt.as_str()) {
                 let swizzle = match swizzle_type(bt.as_str(), fnm) {
                     Some(t) => t,
@@ -1556,8 +1731,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 Some(ft) => { ty = ft }
                 None => {
                     if is_enum_name(prog, bt.as_str()) {
-                        let key = type_key(ast, bt.as_str())
-                        ty = if base_type_head(expected) == key.as_str() { String.from(expected) } else { key }
+                        ty = enum_constructor(prog, ast, mut ctx, eu, bt.as_str(), expected)
+                    }
+                    else if is_struct_name(prog, base_type_head(bt.as_str())) {
+                        ctx.diags.push(diag_new("E0306", "unknown record field", est, een))
                     }
                     else if bt.starts_with("(") && bt.ends_with(")") {
                         let parts = split_top_comma(bt[1usize..bt.len() - 1usize])
@@ -1739,7 +1916,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             match resolve_type(prog, ctx.caller_mod, owner.as_str()) {
                 Some((mi, item)) => {
-                    if owner != etext || prog.mods[mi].ast.items[item].ty_params_len > 0u32 {
+                    if owner != etext || match prog.mods[mi].ast.items[item].kind { .Struct => true, _ => false } {
                         ty = check_record(prog, ast, mut ctx, eu, expected, mi, item)
                         set_expr_ty(mut ctx, eid, ty.as_str())
                         return ty

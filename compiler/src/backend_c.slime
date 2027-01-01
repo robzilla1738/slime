@@ -1605,7 +1605,13 @@ fn emit_pat_cond(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, scrut_c:
             let mut o = String.from("(")
             o.push_str(scrut_c)
             o.push_str(" == ")
-            o.push_str(strip_underscores(ast.pats[pu].name.as_str()).as_str())
+            let text = ast.pats[pu].name.clone()
+            if text.starts_with("-") {
+                let width = if is_int_ty(scrut_ty) { scrut_ty } else { "i64" }
+                o.push_str(negated_literal(IntBase.Decimal, text[1usize..text.len()], width).as_str())
+            } else {
+                o.push_str(c_int_lit(IntBase.Decimal, text.as_str(), scrut_ty).as_str())
+            }
             o.push_str(")")
             o
         }
