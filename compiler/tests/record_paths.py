@@ -68,6 +68,57 @@ class RecordPaths(unittest.TestCase):
             """,
         })
 
+    def test_qualified_constructor(self):
+        self.compare("""
+            mod black
+            mod green
+            pub fn main() {
+                let a = black.Token.new(7i32)
+                let b = green.Token.new(4i32)
+                println(a.code + b.delta)
+            }
+        """, "34\n", {
+            "black": """
+                pub struct Token { code: i32 }
+                impl Token {
+                    pub fn new(n: i32) -> Token { Token { code: n * 2i32 } }
+                }
+            """,
+            "green": """
+                pub struct Token { delta: i32 }
+                impl Token {
+                    pub fn new(n: i32) -> Token { Token { delta: n * 5i32 } }
+                }
+            """,
+        })
+
+    def test_none_before_payload(self):
+        self.compare("""
+            struct Pixel { x: i32 }
+            impl Pixel {
+                fn new(n: i32) -> Pixel { Pixel { x: n } }
+            }
+            fn choose(flag: bool) -> i32 {
+                let choice = if flag { None } else { Some(Pixel.new(31i32)) }
+                match choice { Some(pixel) => pixel.x, None => -1i32 }
+            }
+            pub fn main() { println(choose(true)); println(choose(false)) }
+        """, "-1\n31\n")
+
+    def test_ordinary_field_receiver(self):
+        self.compare("""
+            mod black
+            struct Slot { value: i32 }
+            struct Device { part: Slot }
+            impl Slot { fn read(self) -> i32 { self.value } }
+            pub fn main() {
+                let black = Device { part: Slot { value: 27i32 } }
+                println(black.part.read())
+            }
+        """, "27\n", {
+            "black": "pub fn read() -> i32 { 997i32 }",
+        })
+
     def test_homonyms(self):
         self.compare("""
             mod black
