@@ -59,3 +59,12 @@ fn bad({param}) -> str {{
     {init}
     match b {{ .Text(s) => s.as_str(), _ => "" }}
 }}""", {"E0409"})
+reject(cursor + """impl Cursor {
+    fn new(bytes: [u8]) -> Cursor from bytes {
+        Cursor {bytes: bytes, pos: 0usize}
+    }
+}
+fn bad(other: [u8]) -> Cursor from other {
+    let c = Cursor.new([42u8])
+    c
+}""", {"E0409"})
