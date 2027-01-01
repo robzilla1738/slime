@@ -343,7 +343,7 @@ impl {name} {{
 
 fn scalar_width(ty: &str) -> Option<u64> {
     Some(match ty {
-        "u8" | "i8" => 1,
+        "bool" | "u8" | "i8" => 1,
         "u16" | "i16" => 2,
         "u32" | "i32" | "f32" => 4,
         "u64" | "i64" | "f64" => 8,
@@ -351,27 +351,42 @@ fn scalar_width(ty: &str) -> Option<u64> {
     })
 }
 impl BloodCtx<'_> {
-    /// If every field starts at an offset divisible by its entire width
-    /// and the end is aligned too, both 32- and 64-bit ABIs need no padding.
+    /// Blood's codegen layout fixes slices at 16 bytes, aligned to 8 on
+    /// both pointer widths. Default structs order these fields by decreasing
+    /// alignment, while C representation retains declaration order.
     pub(super) fn index_layout(&mut self, st: &super::StructDecl, alias: Option<&str>) {
-        if st.fields.is_empty() || !st.attrs.iter().any(|a| a.name == "repr" && a.args == ["C"]) {
+        if st.fields.is_empty()
+            || st.attrs.iter().any(|a| {
+                matches!(a.name.as_str(), "packed" | "align") || a.name == "repr" && a.args != ["C"]
+            })
+        {
             return;
         }
-        let mut size = 0u64;
-        let mut alignment = 1u64;
+        let mut fields = Vec::with_capacity(st.fields.len());
         for field in &st.fields {
-            let Some(n) = scalar_width(&self.fmt_type(&field.ty)) else {
-                return;
+            let layout = match &field.ty {
+                TypeExpr::Slice(_) => (16, 8),
+                _ => {
+                    let Some(n) = scalar_width(&self.fmt_type(&field.ty)) else {
+                        return;
+                    };
+                    (n, n)
+                }
             };
-            if size % n != 0 {
-                return;
-            }
-            size += n;
-            alignment = alignment.max(n);
+            fields.push(layout);
         }
-        if size % alignment == 0 {
-            self.packed_sizes
-                .insert(safe_ident(alias.unwrap_or(&st.name)), size);
+        if !st.attrs.iter().any(|a| a.name == "repr") {
+            fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
         }
+        let mut size = 0u64;
+        let mut alignment = 1;
+        for (width, align) in fields {
+            size = size.next_multiple_of(align) + width;
+            alignment = alignment.max(align);
+        }
+        self.packed_sizes.insert(
+            safe_ident(alias.unwrap_or(&st.name)),
+            size.next_multiple_of(alignment),
+        );
     }
 }

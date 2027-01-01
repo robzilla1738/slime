@@ -2236,10 +2236,13 @@ test "buffer generator and checked patterns" {
     assert rows[0].data.len() == 263u64
 }
 "#;
-    let dir = source_tree("frame_borrows", &[
-        ("package.blood", "Package { name: \"frame\", caps: [] }\n"),
-        ("frame.blood", source),
-    ]);
+    let dir = source_tree(
+        "frame_borrows",
+        &[
+            ("package.blood", "Package { name: \"frame\", caps: [] }\n"),
+            ("frame.blood", source),
+        ],
+    );
     if let Ok(bin) = std::env::var("BLOOD_BIN") {
         run(&dir, &bin, &["test", "--offline"]);
     }
@@ -2266,10 +2269,13 @@ test "stable slice ABI and signed decoding" {
     assert std.bytes.utf8_safe_prefix_len(b"\xed\xa0", 2u64) == 2
 }
 "#;
-    let dir = source_tree("slice_layout", &[
-        ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
-        ("packets.blood", source),
-    ]);
+    let dir = source_tree(
+        "slice_layout",
+        &[
+            ("package.blood", "Package { name: \"packets\", caps: [] }\n"),
+            ("packets.blood", source),
+        ],
+    );
     if let Ok(bin) = std::env::var("BLOOD_BIN") {
         run(&dir, &bin, &["test", "--offline"]);
     }
@@ -2297,10 +2303,16 @@ test "callbacks update the same accumulator" {
     assert aggregate(b"012", { bytes,acc => acc = acc * 2 + bytes.len }) == 77u64
 }
 "#;
-    let dir = source_tree("bench_driver", &[
-        ("package.blood", "Package { name: \"bench_driver\", caps: [] }\n"),
-        ("fold.blood", source),
-    ]);
+    let dir = source_tree(
+        "bench_driver",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"bench_driver\", caps: [] }\n",
+            ),
+            ("fold.blood", source),
+        ],
+    );
     if let Ok(bin) = std::env::var("BLOOD_BIN") {
         run(&dir, &bin, &["test", "--offline"]);
     }
@@ -2323,6 +2335,11 @@ test "external harness controls the batch" {
     assert run(mut steps, [1u8]) == 0u64
 }
 "#;
-    fs::write(dir.join("driver.slime"),format!("{generated}\n{client}")).expect("standalone client");
-    run(&dir,compiler().to_str().expect("compiler"),&["test","driver.slime","--no-record","--backend","jit"]);
+    fs::write(dir.join("driver.slime"), format!("{generated}\n{client}"))
+        .expect("standalone client");
+    run(
+        &dir,
+        compiler().to_str().expect("compiler"),
+        &["test", "driver.slime", "--no-record", "--backend", "jit"],
+    );
 }

@@ -221,14 +221,25 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                     ));
                 }
                 ("repeat", [text, count]) => {
-                    self.declare(
-                        "repeat",
-                        "fn _blood_repeat(s: str, n: u64) -> String {
+                    if self.compact_text {
+                        self.declare(
+                            "repeat",
+                            "fn _blood_repeat(s: str, n: u64) -> _BloodText {
+    let mut value = _BloodText.new()
+    for i in 0u64..n { value.push_str(s) }
+    value
+}",
+                        );
+                    } else {
+                        self.declare(
+                            "repeat",
+                            "fn _blood_repeat(s: str, n: u64) -> String {
     let mut value = String.from(\"\")
     for i in 0u64..n { value.push_str(s) }
     value
 }",
-                    );
+                        );
+                    }
                     return Some(format!(
                         "_blood_repeat({}, {})",
                         self.render_expr(&text.2, Some("str")),

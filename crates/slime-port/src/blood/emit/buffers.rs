@@ -41,6 +41,7 @@ fn reads_owner(expr: &Expr, owner: &str) -> bool {
         Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) => {
             reads_owner(a, owner) || reads_owner(b, owner)
         }
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| reads_owner(v, owner)),
         Expr::Call { callee, args, .. } => {
             reads_owner(callee, owner) || args.iter().any(|(m, _, e)| !*m && reads_owner(e, owner))
         }
@@ -134,7 +135,12 @@ impl BloodCtx<'_> {
                 }
             } else if matches!(
                 arg_expr,
-                Expr::Call { .. } | Expr::Binary(..) | Expr::Unary(..) | Expr::Paren(..)
+                Expr::Call { .. }
+                    | Expr::Binary(..)
+                    | Expr::Unary(..)
+                    | Expr::Paren(..)
+                    | Expr::Field(..)
+                    | Expr::StructLit { .. }
             ) && reserved.iter().any(|name| reads_owner(arg_expr, name))
             {
                 before = idx + 1;

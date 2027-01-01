@@ -94,7 +94,9 @@ impl BloodCtx<'_> {
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
             ("std.text", "with_capacity") if self.compact_text => Some("_BloodText".into()),
             ("std.text", "with_capacity") => Some("String".into()),
-            (_, "to_str") if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") => {
+            (_, "to_str" | "into_str")
+                if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") =>
+            {
                 Some(self.decoded_result())
             }
             ("std.text", "from_utf8_slice") => Some(self.decoded_result()),
@@ -112,7 +114,14 @@ impl BloodCtx<'_> {
             ("std.bytes", "decode_utf8_at") => Some("Result<_BloodDecoded, Malformed>".into()),
             ("std.bytes", "to_str") => Some(self.decoded_result()),
             ("std.bytes", "mask64" | "find" | "find_non_ascii") => Some("u64".into()),
-            ("std.text", "repeat") => Some("String".into()),
+            ("std.text", "repeat" | "from_utf8_lossy") => Some(
+                if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                }
+                .into(),
+            ),
             ("std.simd.f32x4" | "std.simd.f64x4", "splat" | "from_array") => {
                 Some(format!("_Blood_{}", &class[9..]))
             }
@@ -127,6 +136,11 @@ impl BloodCtx<'_> {
             ) => Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?)),
             ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
+            ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
+            ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
+            ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
+            ("std.bytes", "load_i32_be" | "load_i32_le") => Some("i32".into()),
+            ("std.bytes", "load_i64_be" | "load_i64_le") => Some("i64".into()),
             ("std.bytes", "load_u16_le" | "load_u16_be") => Some("u16".into()),
             ("std.bytes", "load_u32_le" | "load_u32_be") => Some("u32".into()),
             (
@@ -138,7 +152,7 @@ impl BloodCtx<'_> {
                 let value = self.infer_expr_type(owner)?;
                 Some(value.strip_prefix("Box<")?.strip_suffix('>')?.to_owned())
             }
-            (_, "try_pop") => {
+            (_, "try_pop" | "pop") => {
                 let value = self.infer_expr_type(owner)?;
                 let elem = value.strip_prefix("Vec<")?.strip_suffix('>')?;
                 Some(format!("Option<{elem}>"))
@@ -367,10 +381,10 @@ impl BloodCtx<'_> {
         if let Some(v) = self.wide_call(class, method, args) {
             return Some(v);
         }
-        if class == "std.f64" && method == "to_bits" && args.len() == 1 {
+        if matches!(class, "std.f32" | "std.f64") && method == "to_bits" && args.len() == 1 {
             return Some(format!(
                 "({}).to_bits()",
-                self.render_expr(&args[0].2, Some("f64"))
+                self.render_expr(&args[0].2, class.strip_prefix("std."))
             ));
         }
         if class == "std.perf" && matches!(method, "heap_allocs" | "heap_bytes") && args.is_empty()
@@ -697,10 +711,17 @@ impl BloodCtx<'_> {
             (
                 "std.bytes",
                 "load_u16_le" | "load_u16_be" | "load_u32_le" | "load_u32_be" | "load_u64_le"
-                | "load_u64_be",
+                | "load_u64_be" | "load_i16_le" | "load_i16_be" | "load_i32_le" | "load_i32_be"
+                | "load_i64_le" | "load_i64_be",
                 [b, at],
             ) => {
-                let ty = &method[5..8];
+                let output = &method[5..8];
+                let ty = output.replace('i', "u");
+                let converted = if output == ty {
+                    "value".to_owned()
+                } else {
+                    format!("{}(value)", self.cast_helper(&ty, output)?)
+                };
                 let count = ty[1..].parse::<usize>().ok()? / 8;
                 let slot = if method.contains("_be") {
                     format!("({count}usize - 1usize - i)")
@@ -710,12 +731,12 @@ impl BloodCtx<'_> {
                 self.declare(
                     method,
                     &format!(
-                        "fn _blood_{method}(b: [u8], at: usize) -> {ty} {{
+                        "fn _blood_{method}(b: [u8], at: usize) -> {output} {{
     let mut value = 0{ty}
     for i in 0usize..{count}usize {{
         value = value | b[at+{slot}].to_{ty}().wrapping_shl(i.to_u32() * 8u32)
     }}
-    value
+    {converted}
 }}"
                     ),
                 );
@@ -757,12 +778,41 @@ impl BloodCtx<'_> {
                     self.render_expr(&seed.2, Some("u64"))
                 ));
             }
+            ("std.text", "from_hex", [text]) => {
+                self.standard_error("std.Malformed");
+                self.declare("push_hex_decoded", include_str!("hex.slime"));
+                self.declare(
+                    method,
+                    "fn _blood_from_hex(text:str) -> Result<Vec<u8>,Malformed> {
+    let mut out:Vec<u8> = Vec.with_capacity(text.as_bytes().len()/2usize)
+    _blood_push_hex(mut out,text)?
+    Ok(take out)
+}",
+                );
+                return Some(format!(
+                    "_blood_from_hex({})",
+                    self.render_expr(&text.2, Some("str"))
+                ));
+            }
+            ("std.bytes", "utf8_safe_prefix_len", [input, limit]) => {
+                self.declare(method, include_str!("safe_prefix.slime"));
+                return Some(format!(
+                    "_blood_utf8_prefix({}, {})",
+                    self.render_expr(&input.2, Some("[u8]")),
+                    self.render_expr(&limit.2, Some("u64"))
+                ));
+            }
             ("std.text", "from_utf8_lossy", [bytes]) => {
                 self.declare(method, LOSSY);
-                return Some(format!(
-                    "_blood_utf8_lossy({}).as_str()",
+                let value = format!(
+                    "_blood_utf8_lossy({})",
                     self.render_expr(&bytes.2, Some("[u8]"))
-                ));
+                );
+                return Some(if self.compact_text {
+                    format!("_BloodText.from_str({value}.as_str())")
+                } else {
+                    value
+                });
             }
             _ => {}
         }
@@ -812,6 +862,50 @@ impl BloodCtx<'_> {
             )),
             ("_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32", "bitmask", []) => {
                 Some(self.render_expr(owner, None))
+            }
+            ("_BloodRng", "unit" | "unit_f32", []) => {
+                self.declare("next", NEXT);
+                let (shift, ty, scale) = if method == "unit" {
+                    (11, "f64", "0.00000000000000011102230246251565")
+                } else {
+                    (40, "f32", "0.000000059604644775390625")
+                };
+                Some(format!(
+                    "((_blood_next(mut {}) >> {shift}u32).to_{ty}() * {scale}{ty})",
+                    self.render_expr(owner, None)
+                ))
+            }
+            ("_BloodRng", "range_i64", [lo, hi]) => {
+                self.declare("next", NEXT);
+                self.declare("below", BELOW);
+                let bits = self.cast_helper("i64", "u64")?;
+                let signed = self.cast_helper("u64", "i64")?;
+                self.declare(
+                    method,
+                    &format!(
+                        "fn _blood_range_i64(mut r: _BloodRng, lo:i64, hi:i64) -> i64 {{
+    if lo >= hi {{ return lo }}
+    let start = {bits}(lo)
+    let span = {bits}(hi).wrapping_sub(start)
+    {signed}(start.wrapping_add(_blood_below(mut r,span)))
+}}"
+                    ),
+                );
+                Some(format!(
+                    "_blood_range_i64(mut {}, {}, {})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&lo.2, Some("i64")),
+                    self.render_expr(&hi.2, Some("i64"))
+                ))
+            }
+            (ty, "set", [at, v]) if ty.starts_with("Vec<") => {
+                let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+                Some(format!(
+                    "{}[{}] = {}",
+                    self.render_expr(owner, None),
+                    self.render_as_usize(&at.2),
+                    self.render_expr(&v.2, Some(elem))
+                ))
             }
             ("_BloodRng", "range_u64", [lo, hi]) => {
                 self.declare("next", NEXT);
