@@ -34,6 +34,14 @@ pub(crate) fn collect_expr_view_origins(
     if expected_ty.is_some_and(|t| !contains_return_view_in(hir, t)) {
         return;
     }
+    // A loan reaching an owned collection returned by a call ends at this
+    // temporary. Its inputs do not give the returned allocation a lifetime.
+    if matches!(expr.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. })
+        && matches!(expr_types.get(&expr.id), Some(Ty::String | Ty::VecList(_) | Ty::Map(..) | Ty::Box(_)))
+    {
+        temps.push(expr.span);
+        return;
+    }
     if let Some(args) = variant_inputs(hir, expr_types, expr) {
         for arg in args {
             if expr_types.get(&arg.value.id).is_some_and(|t| contains_return_view_in(hir, t)) {
