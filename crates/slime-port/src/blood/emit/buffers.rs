@@ -613,7 +613,14 @@ impl BloodCtx<'_> {
         }
         if !matches!(
             method.as_str(),
-            "slice" | "slice_mut" | "view_range" | "slice_u8" | "slice_u8_mut" | "cap" | "get_view" | "get_cloned"
+            "slice"
+                | "slice_mut"
+                | "view_range"
+                | "slice_u8"
+                | "slice_u8_mut"
+                | "cap"
+                | "get_view"
+                | "get_cloned"
         ) {
             return None;
         }
@@ -793,13 +800,23 @@ impl BloodCtx<'_> {
                 }
             }
         }
-        if let ("get_cloned",[at])=(method,args){
-            if self.infer_expr_type(receiver).is_some_and(|t|t.starts_with("Vec<")){
-                self.declare("get_cloned","fn _blood_get_cloned<T:Clone>(src:Vec<T>, i:u64)->Option<T>{
+        if let ("get_cloned", [at]) = (method, args) {
+            if self
+                .infer_expr_type(receiver)
+                .is_some_and(|t| t.starts_with("Vec<"))
+            {
+                self.declare(
+                    "get_cloned",
+                    "fn _blood_get_cloned<T:Clone>(src:Vec<T>, i:u64)->Option<T>{
     if i >= src.len().to_u64() {return None}
     Some(src[i.to_usize()].clone())
-}");
-                return Some(format!("_blood_get_cloned({}, {})",self.render_expr(receiver,None),self.render_expr(&at.2,Some("u64"))))
+}",
+                );
+                return Some(format!(
+                    "_blood_get_cloned({}, {})",
+                    self.render_expr(receiver, None),
+                    self.render_expr(&at.2, Some("u64"))
+                ));
             }
         }
         if let ("get_view", [at]) = (method, args) {

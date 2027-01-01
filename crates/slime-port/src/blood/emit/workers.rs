@@ -5,58 +5,104 @@ use std::collections::BTreeMap;
 
 impl BloodCtx<'_> {
     pub(super) fn task_scope(&mut self) {
-        self.declare("task_pool", "@copy\npub enum _BloodScheduler { Pool }");
+        self.em.capabilities.insert("Tasks".into());
+        self.declare("task_pool", "pub capability Tasks {}\nstruct _BloodPool {}");
     }
 
-    pub(super) fn calls_pool_function(&self,callee:&Expr)->bool{
-        let name=match callee{
-            Expr::Ident(name,_) if self.lookup_type(name).is_none()=>safe_ident(name),
-            Expr::Field(base,method,_)=>{
-                let Some(ty)=self.infer_expr_type(base) else{return false};
+    pub(super) fn require_pool(&mut self, line: usize) {
+        if !self.pool_in_scope {
+            self.em.diag(
+                "M_BLOOD_SCHEDULER",
+                line,
+                "worker requires an active Tasks provider or a declared Tasks effect",
+            );
+        }
+    }
+
+    pub(super) fn calls_pool_function(&self, callee: &Expr) -> bool {
+        let name = match callee {
+            Expr::Ident(name, _) if self.lookup_type(name).is_none() => safe_ident(name),
+            Expr::Field(base, method, _) => {
+                let Some(ty) = self.infer_expr_type(base) else {
+                    return false;
+                };
                 safe_ident(&format!("{ty}.{method}"))
             }
-            _=>return false
+            _ => return false,
         };
         self.needs_pool.contains(&name)
     }
 
-    fn chunk_loop(
-        &mut self,
-        types: &[TypeExpr],
-        args: &[(bool, bool, Expr)],
-    ) -> Option<String> {
-        let [item]=types else{return None};
-        let [(_,_,source),(_,_,size),(_,_,Expr::Closure{params,body,line,..})]=args else{return None};
-        let [Pattern::Ident(group),Pattern::Ident(part)]=params.as_slice() else{return None};
-        let [Stmt::Expr(Expr::Block(stmts,_))]=body.as_slice() else{return None};
+    fn chunk_loop(&mut self, types: &[TypeExpr], args: &[(bool, bool, Expr)]) -> Option<String> {
+        let [item] = types else { return None };
+        let [(_, _, source), (_, _, size), (
+            _,
+            _,
+            Expr::Closure {
+                params, body, line, ..
+            },
+        )] = args
+        else {
+            return None;
+        };
+        let [Pattern::Ident(group), Pattern::Ident(part)] = params.as_slice() else {
+            return None;
+        };
+        let [Stmt::Expr(Expr::Block(stmts, _))] = body.as_slice() else {
+            return None;
+        };
         // A whole-chunk callback cannot be split into individual operations
         // in general. Accept only a direct, independent call per element.
-        let [Stmt::For{is_mut:true, consuming:false, var:Pattern::Ident(row), iter:Expr::Ident(chunk,_),body,exhausted:None,..}]=stmts.as_slice() else{return None};
-        if chunk!=part || !matches!(body.as_slice(),[Stmt::Expr(Expr::Call{..})]) {
+        let [Stmt::For {
+            is_mut: true,
+            consuming: false,
+            var: Pattern::Ident(row),
+            iter: Expr::Ident(chunk, _),
+            body,
+            exhausted: None,
+            ..
+        }] = stmts.as_slice()
+        else {
+            return None;
+        };
+        if chunk != part || !matches!(body.as_slice(), [Stmt::Expr(Expr::Call { .. })]) {
             return None;
         }
-        let mut id=format!("_blood_chunk_{line}");
-        while self.local_types.iter().any(|s|s.keys().any(|n|n.starts_with(&id))) || [group,row,part].iter().any(|s|s.starts_with(&id)) {
+        let mut id = format!("_blood_chunk_{line}");
+        while self
+            .local_types
+            .iter()
+            .any(|s| s.keys().any(|n| n.starts_with(&id)))
+            || [group, row, part].iter().any(|s| s.starts_with(&id))
+        {
             id.push('_');
         }
-        let element=self.fmt_type(item);
-        let width=self.render_expr(size,Some("u64"));
-        let place=self.render_expr(source,None);
-        let (setup,data)=if matches!(source,Expr::Ident(..)) {
-            (String::new(),place)
-        }else{
-            (format!("let mut {id}_data={place}\n"),format!("{id}_data"))
+        let element = self.fmt_type(item);
+        let width = self.render_expr(size, Some("u64"));
+        let place = self.render_expr(source, None);
+        let (setup, data) = if matches!(source, Expr::Ident(..)) {
+            (String::new(), place)
+        } else {
+            (format!("let mut {id}_data={place}\n"), format!("{id}_data"))
         };
-        let row=safe_ident(row);
-        let group=safe_ident(group);
-        self.local_types.push(BTreeMap::from([(group.clone(),"u64".into()),(row.clone(),element)]));
-        let old=self.view_aliases.insert(row.clone(),View::Alias(format!("{data}[{id}_i]")));
-        let action=self.render_inline_block(body);
+        let row = safe_ident(row);
+        let group = safe_ident(group);
+        self.local_types.push(BTreeMap::from([
+            (group.clone(), "u64".into()),
+            (row.clone(), element),
+        ]));
+        let old = self
+            .view_aliases
+            .insert(row.clone(), View::Alias(format!("{data}[{id}_i]")));
+        let action = self.render_inline_block(body);
         self.local_types.pop();
         self.view_aliases.remove(&row);
-        if let Some(alias)=old{ self.view_aliases.insert(row,alias); }
+        if let Some(alias) = old {
+            self.view_aliases.insert(row, alias);
+        }
         self.task_scope();
-        Some(format!("match _blood_scheduler {{ .Pool => {{
+        Some(format!(
+            "{{
 {setup}let {id}_width={width}
 assert {id}_width>0u64
 let {id}_n={data}.len()
@@ -64,7 +110,8 @@ par for {id}_i in 0usize..{id}_n {{
     let {group}={id}_i.to_u64()/{id}_width
     {action}
 }}
-}} }}"))
+}}"
+        ))
     }
 
     pub(super) fn worker_call(
@@ -73,10 +120,14 @@ par for {id}_i in 0usize..{id}_n {{
         types: &[TypeExpr],
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
-        match super::intrinsics::path(callee)?.as_str() {
-            "std.tasks.par_for_chunks_mut" => return self.chunk_loop(types,args),
-            "std.tasks.par_map"=>{},
-            _=>return None,
+        let path = super::intrinsics::path(callee)?;
+        if path.starts_with("std.tasks.par_") {
+            self.require_pool(callee.line());
+        }
+        match path.as_str() {
+            "std.tasks.par_for_chunks_mut" => return self.chunk_loop(types, args),
+            "std.tasks.par_map" => {}
+            _ => return None,
         }
         let [item, result] = types else { return None };
         let [(_, _, source), (
@@ -164,6 +215,6 @@ for _ in 0usize..{id}_n {{ {id}_result.push({id}_out.pop().unwrap().unwrap()) }}
             ))
         }
         self.task_scope();
-        Some(format!("match _blood_scheduler {{ .Pool => {code} }}"))
+        Some(code)
     }
 }

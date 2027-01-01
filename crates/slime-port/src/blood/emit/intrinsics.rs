@@ -20,8 +20,8 @@ pub(super) fn lanes(t: &str) -> Option<(usize, &'static str)> {
         "_Blood_u32x4" => Some((4, "u32")),
         "_Blood_u16x16" => Some((16, "u16")),
         "_Blood_i16x16" => Some((16, "i16")),
-        "_Blood_f32x8" => Some((8,"f32")),
-        "_Blood_f64x2" => Some((2,"f64")),
+        "_Blood_f32x8" => Some((8, "f32")),
+        "_Blood_f64x2" => Some((2, "f64")),
         "_Blood_f32x4" => Some((4, "f32")),
         "_Blood_f64x4" => Some((4, "f64")),
         _ => None,
@@ -191,9 +191,10 @@ impl BloodCtx<'_> {
                 }
                 .into(),
             ),
-            ("std.simd.f32x4" | "std.simd.f64x4" | "std.simd.f64x2" | "std.simd.f32x8", "splat" | "from_array" | "load_slice" | "select" | "max" | "fma") => {
-                Some(format!("_Blood_{}", &class[9..]))
-            }
+            (
+                "std.simd.f32x4" | "std.simd.f64x4" | "std.simd.f64x2" | "std.simd.f32x8",
+                "splat" | "from_array" | "load_slice" | "select" | "max" | "fma",
+            ) => Some(format!("_Blood_{}", &class[9..])),
             ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new" | "from_vec") => {
                 Some("Vec<u8>".into())
             }
@@ -266,13 +267,13 @@ impl BloodCtx<'_> {
                 }
                 .into(),
             ),
-            (_, "reduce_add" | "fma" | "max" | "to_array")=>{
-                let ty=self.infer_expr_type(owner)?;
-                let (n,elem)=lanes(&ty)?;
+            (_, "reduce_add" | "fma" | "max" | "to_array") => {
+                let ty = self.infer_expr_type(owner)?;
+                let (n, elem) = lanes(&ty)?;
                 Some(match method.as_str() {
-                    "reduce_add"=>elem.to_owned(),
-                    "to_array"=>format!("[{elem}; {n}]"),
-                    _=>ty
+                    "reduce_add" => elem.to_owned(),
+                    "to_array" => format!("[{elem}; {n}]"),
+                    _ => ty,
                 })
             }
             (_, "popcount" | "clear_lowest") => self.infer_expr_type(owner),
@@ -292,10 +293,10 @@ impl BloodCtx<'_> {
         Some(format!("_Blood_boolx{n}"))
     }
 
-    pub(super) fn unary_lanes(&mut self, value: &Expr, op:&str) -> Option<String> {
+    pub(super) fn unary_lanes(&mut self, value: &Expr, op: &str) -> Option<String> {
         let ty = self.infer_expr_type(value)?;
         let (n, elem) = lanes(&ty)?;
-        let method=if op=="-" {"neg"} else {"not"};
+        let method = if op == "-" { "neg" } else { "not" };
         let name = format!("_blood_{method}_{elem}x{n}");
         self.declare_type(&ty);
         self.declare(
@@ -725,8 +726,10 @@ pub enum Ordering { Less, Equal, Greater }",
                 | "std.simd.i8x32"
                 | "std.simd.i32x8"
                 | "std.simd.u32x4"
-                | "std.simd.f64x2" | "std.simd.f64x4"
-                | "std.simd.f32x4" | "std.simd.f32x8"
+                | "std.simd.f64x2"
+                | "std.simd.f64x4"
+                | "std.simd.f32x4"
+                | "std.simd.f32x8"
         ) {
             let ty = format!("_Blood_{}", class.strip_prefix("std.simd.")?);
             let (n, elem) = lanes(&ty)?;
@@ -734,22 +737,37 @@ pub enum Ordering { Less, Equal, Greater }",
             let name = format!("_blood_{elem}_{method}{n}");
             let slice = format!("[{elem}]");
             return match (method, args) {
-                ("reduce_add", [v]) if elem.starts_with('f')=>{
-                    self.declare(&name,&format!("fn {name}(v:{ty}) -> {elem} {{
+                ("reduce_add", [v]) if elem.starts_with('f') => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v:{ty}) -> {elem} {{
     let mut sum=0.0{elem}
     for i in 0usize..{n}usize {{ sum+=v[i] }}
     sum
-}}"));
-                    Some(format!("{name}({})",self.render_expr(&v.2,Some(&ty))))
+}}"
+                        ),
+                    );
+                    Some(format!("{name}({})", self.render_expr(&v.2, Some(&ty))))
                 }
-                ("fma",[a,b,c]) if elem.starts_with('f')=>{
-                    let operation=self.fused_function(elem);
-                    self.declare(&name,&format!("fn {name}(a:{ty},b:{ty},c:{ty})->{ty} {{
+                ("fma", [a, b, c]) if elem.starts_with('f') => {
+                    let operation = self.fused_function(elem);
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(a:{ty},b:{ty},c:{ty})->{ty} {{
     let mut out=a
     for i in 0usize..{n}usize {{ out[i]={operation}(a[i],b[i],c[i]) }}
     out
-}}"));
-                    Some(format!("{name}({}, {}, {})",self.render_expr(&a.2,Some(&ty)),self.render_expr(&b.2,Some(&ty)),self.render_expr(&c.2,Some(&ty))))
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {}, {})",
+                        self.render_expr(&a.2, Some(&ty)),
+                        self.render_expr(&b.2, Some(&ty)),
+                        self.render_expr(&c.2, Some(&ty))
+                    ))
                 }
                 ("reduce_add", [v]) => {
                     self.declare(
@@ -958,7 +976,7 @@ pub enum Ordering { Less, Equal, Greater }",
                 }
                 ("splat", [v]) => Some(format!("[{}; {n}]", self.render_expr(&v.2, Some(elem)))),
                 ("load" | "load_slice", [b, at]) => {
-                    let zero=if elem.starts_with('f'){"0.0"}else{"0"};
+                    let zero = if elem.starts_with('f') { "0.0" } else { "0" };
                     self.declare(
                         &name,
                         &format!(
@@ -1318,11 +1336,23 @@ pub enum Ordering { Less, Equal, Greater }",
                 }
             }
         }
-        if lanes(&ty).is_some() && matches!(method,"to_array"|"reduce_add"|"fma"|"max"|"lane"|"store_slice") {
-            let unit=Expr::Field(Box::new(Expr::Ident(format!("std.simd.{}",ty.strip_prefix("_Blood_")?),0)),method.to_owned(),0);
-            let mut inputs=vec![(false,false,owner.as_ref().clone())];
+        if lanes(&ty).is_some()
+            && matches!(
+                method,
+                "to_array" | "reduce_add" | "fma" | "max" | "lane" | "store_slice"
+            )
+        {
+            let unit = Expr::Field(
+                Box::new(Expr::Ident(
+                    format!("std.simd.{}", ty.strip_prefix("_Blood_")?),
+                    0,
+                )),
+                method.to_owned(),
+                0,
+            );
+            let mut inputs = vec![(false, false, owner.as_ref().clone())];
             inputs.extend_from_slice(args);
-            return self.render_builtin(&unit,&inputs)
+            return self.render_builtin(&unit, &inputs);
         }
         match (ty.as_str(), method, args) {
             ("u64" | "u32" | "u16", "to_u32" | "to_u16" | "to_u8", []) => {
@@ -1383,8 +1413,8 @@ pub enum Ordering { Less, Equal, Greater }",
                 ))
             }
             (
-                "_Blood_boolx2" | "_Blood_boolx4" | "_Blood_boolx8" | "_Blood_boolx16" | "_Blood_boolx32"
-                | "_Blood_boolx64",
+                "_Blood_boolx2" | "_Blood_boolx4" | "_Blood_boolx8" | "_Blood_boolx16"
+                | "_Blood_boolx32" | "_Blood_boolx64",
                 "bitmask",
                 [],
             ) => Some(self.render_expr(owner, None)),
@@ -1482,7 +1512,9 @@ pub enum Ordering { Less, Equal, Greater }",
     }
 }",
                 );
-                if let Some((setup,super::View::Range(prefix),_))=self.mutable_range("shuffle",&xs.2) {
+                if let Some((setup, super::View::Range(prefix), _)) =
+                    self.mutable_range("shuffle", &xs.2)
+                {
                     return Some(format!("{{ {setup}\n_blood_shuffle(mut {},mut {prefix}[{prefix}_lo..{prefix}_hi]) }}",self.render_expr(owner,None)));
                 }
                 Some(format!(
@@ -1797,12 +1829,13 @@ const LOSSY: &str = "fn _blood_utf8_lossy(b: [u8]) -> String {
 impl BloodCtx<'_> {
     // Typed helper signatures preserve Blood's choice of precision for
     // unsuffixed literals and evaluate each argument exactly once.
-    fn fused_function(&mut self, elem:&str)->String{
-        let id=format!("_blood_fused_mul_add_{elem}");
-        if elem=="f64" {
-            self.required.insert("std.math.fused_mul_add_f64".to_owned(),id.clone());
-        }else{
-            self.declare(&id,include_str!("fused.slime"));
+    fn fused_function(&mut self, elem: &str) -> String {
+        let id = format!("_blood_fused_mul_add_{elem}");
+        if elem == "f64" {
+            self.required
+                .insert("std.math.fused_mul_add_f64".to_owned(), id.clone());
+        } else {
+            self.declare(&id, include_str!("fused.slime"));
         }
         id
     }
@@ -1820,10 +1853,17 @@ impl BloodCtx<'_> {
         };
         let mut ret = ty.to_owned();
         let body = match (method, args.len()) {
-            ("is_nan",1)=>{ret="bool".into();"x!=x".into()}
-            ("fma",3) if ty=="f32"=>{
-                let name=self.fused_function(ty);
-                let inputs=args.iter().map(|(_,_,a)|self.render_expr(a,Some(ty))).collect::<Vec<_>>().join(", ");
+            ("is_nan", 1) => {
+                ret = "bool".into();
+                "x!=x".into()
+            }
+            ("fma", 3) if ty == "f32" => {
+                let name = self.fused_function(ty);
+                let inputs = args
+                    .iter()
+                    .map(|(_, _, a)| self.render_expr(a, Some(ty)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Some(format!("{name}({inputs})"));
             }
             ("fma", 3) | ("cbrt", 1) if ty == "f64" => {

@@ -54,7 +54,8 @@ struct BloodCtx<'a> {
     wrapping_ops: bool,
     uses_workers: bool,
     needs_pool: BTreeSet<String>,
-    scheduler_grant:(bool,bool),
+    scheduler_grant: (bool, bool),
+    pool_in_scope: bool,
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
     current_failure: Option<String>,
@@ -82,7 +83,7 @@ struct BloodCtx<'a> {
     tuple_payloads: BTreeMap<(String, String), Vec<String>>,
     struct_fields: BTreeMap<(String, String), String>,
     compact_text: bool,
-    ord_fields:BTreeMap<String,Vec<(String,String)>>,
+    ord_fields: BTreeMap<String, Vec<(String, String)>>,
     copy_records: BTreeSet<String>,
     equality: BTreeSet<String>,
     aggregates: BTreeMap<String, crate::blood::ast::EnumDecl>,
@@ -146,8 +147,9 @@ pub(super) fn emit_linked(
         packed_sizes: BTreeMap::new(),
         wrapping_ops: false,
         uses_workers: file.uses_workers,
-        needs_pool:BTreeSet::new(),
-        scheduler_grant:file.scheduler_grant,
+        needs_pool: BTreeSet::new(),
+        scheduler_grant: file.scheduler_grant,
+        pool_in_scope: false,
         in_fails_fn: false,
         current_failure: None,
         visitors: attempts::Visitors::discover(items()),
@@ -477,7 +479,7 @@ impl BloodCtx<'_> {
                         .filter_map(|field| field.default.as_ref().map(|expr|(field.name.clone(),expr.clone())))
                         .collect::<Vec<_>>();
                     if !defaults.is_empty() {
-                        self.defaults.insert(format!("{name}.{id}"),defaults);
+                        self.defaults.insert(format!("{name}.{id}"), defaults);
                     }
                     for field in &variant.struct_fields {
                         self.struct_fields.insert(
@@ -527,7 +529,7 @@ impl BloodCtx<'_> {
             }
             Item::Fn(f) => {
                 let fname = safe_ident(alias.unwrap_or(&f.name));
-                if f.needs.iter().any(|cap|cap=="std.tasks.Tasks") {
+                if f.needs.iter().any(|cap| cap == "std.tasks.Tasks") {
                     self.needs_pool.insert(fname.clone());
                 }
                 if f.fails.len() > 1 {
@@ -889,10 +891,14 @@ impl BloodCtx<'_> {
         let mut mapped = Vec::new();
         for cap in needs {
             // Assertions are checked directly by Slime, with no host provider.
-            if cap == "std.test.Asserts" { continue; }
-            if cap=="std.tasks.Tasks" {
+            if cap == "std.test.Asserts" {
+                continue;
+            }
+            if cap == "std.tasks.Tasks" {
                 self.task_scope();
-                self.em.capabilities.insert("Tasks".into());
+                if !mapped.iter().any(|m| m == "Tasks") {
+                    mapped.push("Tasks".to_owned());
+                }
                 continue;
             }
             let m = map_blood_capability(cap);
@@ -1129,10 +1135,6 @@ impl BloodCtx<'_> {
             ret_clause
         };
         let uses_clause = self.map_needs_clause(&f.needs);
-        if f.needs.iter().any(|cap|cap=="std.tasks.Tasks") {
-            params_out.push("_blood_scheduler: _BloodScheduler".into());
-            forward.push("_blood_scheduler".into());
-        }
 
         let cursor = self.cursor_arg(
             owner_ty.as_deref().or(receiver_type),
@@ -1207,6 +1209,10 @@ impl BloodCtx<'_> {
                         .insert(name.clone(), View::Alias(format!("_blood_owned_{name}")));
                 }
             }
+            let outer_pool = std::mem::replace(
+                &mut self.pool_in_scope,
+                f.needs.iter().any(|cap| cap == "std.tasks.Tasks"),
+            );
             self.wrapping_ops = is_overflow_wrap(&f.attrs);
             self.in_fails_fn = in_fails;
             self.local_types.push(scope);
@@ -1218,6 +1224,7 @@ impl BloodCtx<'_> {
             }
 
             self.local_types.pop();
+            self.pool_in_scope = outer_pool;
             self.wrapping_ops = prev_wrap;
             self.in_fails_fn = prev_fails;
             self.read_params=prev_reads;
@@ -1502,8 +1509,11 @@ impl BloodCtx<'_> {
                 let lhs = self.render_expr(target, None);
                 let rhs = if matches!(*op, "<<=" | ">>=") {
                     self.render_shift_count(value)
-                } else { self.render_expr(value, target_ty.as_deref()) };
-                let wrapping=self.wrapping_ops && !matches!(target_ty.as_deref(),Some("f32" | "f64"));
+                } else {
+                    self.render_expr(value, target_ty.as_deref())
+                };
+                let wrapping =
+                    self.wrapping_ops && !matches!(target_ty.as_deref(), Some("f32" | "f64"));
                 if *op == "+=" && wrapping {
                     self.em.writeln(&format!("{lhs} = {lhs}.wrapping_add({rhs})"));
                 } else if *op == "-=" && wrapping {
@@ -1655,9 +1665,17 @@ impl BloodCtx<'_> {
                     for binding in storage { self.em.writeln(&binding); }
                     declared=Some("str".into());
                     refs
-                } else if !*consuming && !*is_mut && matches!(iter,Expr::Field(base,_,_) if matches!(base.as_ref(),Expr::Index(..))) && self.infer_expr_type(iter).is_some_and(|ty|ty.starts_with("Vec<")) {
-                    format!("{}.as_slice()",self.render_expr(iter,None))
-                } else {self.render_for_iter(iter, declared.as_deref())};
+                } else if !*consuming
+                    && !*is_mut
+                    && matches!(iter,Expr::Field(base,_,_) if matches!(base.as_ref(),Expr::Index(..)))
+                    && self
+                        .infer_expr_type(iter)
+                        .is_some_and(|ty| ty.starts_with("Vec<"))
+                {
+                    format!("{}.as_slice()", self.render_expr(iter, None))
+                } else {
+                    self.render_for_iter(iter, declared.as_deref())
+                };
                 let mut_kw = if *is_mut { "mut " } else { "" };
                 if *consuming && self.infer_expr_type(iter).is_some_and(|ty| ty.starts_with("Vec<")) {
                     // Reverse once so pop yields owned elements in the source order,
@@ -2163,11 +2181,20 @@ impl BloodCtx<'_> {
                 None
             }
             Expr::Index(base, idx, _) => {
-                if matches!(idx.as_ref(), Expr::Binary(".." | "..=", ..) | Expr::OpenRange(..)) {
-                    return self.infer_expr_type(base).map(|t|{
-                        if matches!(t.as_str(),"String" | "_BloodText"){ "str".into() }
-                        else if let Some(elem)=t.strip_prefix("Vec<").and_then(|v|v.strip_suffix('>')){format!("[{elem}]")}
-                        else{t}
+                if matches!(
+                    idx.as_ref(),
+                    Expr::Binary(".." | "..=", ..) | Expr::OpenRange(..)
+                ) {
+                    return self.infer_expr_type(base).map(|t| {
+                        if matches!(t.as_str(), "String" | "_BloodText") {
+                            "str".into()
+                        } else if let Some(elem) =
+                            t.strip_prefix("Vec<").and_then(|v| v.strip_suffix('>'))
+                        {
+                            format!("[{elem}]")
+                        } else {
+                            t
+                        }
                     });
                 }
                 let bt = self.infer_expr_type(base)?;
@@ -3010,10 +3037,12 @@ impl BloodCtx<'_> {
                     );
                     format!("spawn {{ {} }}", self.render_expr(inner, None))
                 }
-                "-" => self.unary_lanes(inner, "-").unwrap_or_else(||format!("-{}", self.render_atom_if_bin(inner))),
+                "-" => self
+                    .unary_lanes(inner, "-")
+                    .unwrap_or_else(|| format!("-{}", self.render_atom_if_bin(inner))),
                 "!" => format!("!{}", self.render_atom_if_bin(inner)),
                 "~" => self
-                    .unary_lanes(inner,"~")
+                    .unary_lanes(inner, "~")
                     .unwrap_or_else(|| format!("~{}", self.render_atom_if_bin(inner))),
                 _ => self.render_expr(inner, None),
             },
@@ -3233,7 +3262,11 @@ impl BloodCtx<'_> {
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
-                        let ty = inputs.get(i).copied().or_else(||declared.get(i)?.as_deref()).unwrap_or("");
+                        let ty = inputs
+                            .get(i)
+                            .copied()
+                            .or_else(|| declared.get(i)?.as_deref())
+                            .unwrap_or("");
                         let value = ty.trim_start_matches("mut ");
                         if let (Some(inner),Pattern::Ident(name))=(value.strip_prefix("view ").filter(|t|is_int_type_name(t)||is_float_type_name(t)||*t=="bool"),p) {
                             let id=safe_ident(name);
@@ -3258,15 +3291,17 @@ impl BloodCtx<'_> {
                 self.local_types.pop();
                 rendered
             }
-            Expr::SpecialBlock { kind, body, line } if kind=="std.tasks.PoolTasks" => {
-                let (regular,testing)=self.scheduler_grant;
+            Expr::SpecialBlock { kind, body, line } if kind == "std.tasks.PoolTasks" => {
+                let (regular, testing) = self.scheduler_grant;
                 if !regular && !(testing && self.in_test_body) {
                     self.em.diag("M_BLOOD_SCHEDULER",*line,"PoolTasks requires .Scheduler in package.blood");
                     return "_blood_missing_scheduler_grant()".into()
                 }
                 self.task_scope();
-                let inner=self.render_inline_block(body);
-                format!("{{ let _blood_scheduler = _BloodScheduler.Pool\n{inner} }}")
+                let outer = std::mem::replace(&mut self.pool_in_scope, true);
+                let inner = self.render_inline_block(body);
+                self.pool_in_scope = outer;
+                format!("{{ let _blood_pool = _BloodPool {{}}\nwith {{ Tasks:_blood_pool }} {{ {inner} }} }}")
             }
             Expr::SpecialBlock { kind, body, line } => {
                 let code = match kind.as_str() {
@@ -3509,7 +3544,7 @@ impl BloodCtx<'_> {
         let (loans, mut out_args) = self.call_inputs(callee, args, &ptypes, &pmuts);
         self.extend_cursor_call(callee, &mut out_args);
         if !self.needs_pool.is_empty() && self.calls_pool_function(callee) {
-            out_args.push("_blood_scheduler".into());
+            self.require_pool(callee.line());
         }
         let ta = if type_args.is_empty() {
             String::new()
@@ -3810,8 +3845,8 @@ fn blood_std_const(ty: &str, name: &str) -> Option<&'static str> {
         ("bigint", "MAX_LIMBS") => Some("8388608u64"),
         ("f64", "INF") => Some("0x7ff0000000000000u64"),
         ("f64", "SIGN") => Some("0x8000000000000000u64"),
-        ("f32","EPSILON")=>Some("1.1920928955078125e-7f32"),
-        ("f64","EPSILON")=>Some("2.220446049250313e-16f64"),
+        ("f32", "EPSILON") => Some("1.1920928955078125e-7f32"),
+        ("f64", "EPSILON") => Some("2.220446049250313e-16f64"),
         ("f32", "MIN") => Some("f32.from_bits(0xff7fffffu32)"),
         ("f32", "MIN_POSITIVE") => Some("f32.from_bits(0x00800000u32)"),
         ("f64", "MIN") => Some("f64.from_bits(0xffefffffffffffffu64)"),

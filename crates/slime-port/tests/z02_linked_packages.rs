@@ -4723,7 +4723,10 @@ test "defaults and explicit variants retain their stride" {
     let dir = source_tree(
         "variant_defaults",
         &[
-            ("package.blood", "Package { name: \"variant_defaults\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"variant_defaults\", caps: [] }\n",
+            ),
             ("variant_defaults.blood", source),
         ],
     );
@@ -4761,7 +4764,10 @@ test "next state observes old fields and returns the last hit" {
     let dir = source_tree(
         "loop_parameters",
         &[
-            ("package.blood", "Package { name: \"loop_parameters\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"loop_parameters\", caps: [] }\n",
+            ),
             ("loop_parameters.blood", source),
         ],
     );
@@ -4798,7 +4804,10 @@ test "parallel rows preserve source order and nested ownership through the join"
     let dir = source_tree(
         "ordered_tasks",
         &[
-            ("package.blood", "Package { name: \"ordered_tasks\", caps: [.Scheduler] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"ordered_tasks\", caps: [.Scheduler] }\n",
+            ),
             ("ordered_tasks.blood", source),
         ],
     );
@@ -4817,16 +4826,30 @@ pub fn rows(xs:[u64])->Vec<u64> {
     }
 }
 "#;
-    for (name,manifest) in [
+    for (name, manifest) in [
         ("absent", r#"Package { name:"absent", caps: [] }"#),
-        ("quoted", r#"Package { name:"quoted", description:"caps:[.Scheduler]", caps:[] }"#),
-        ("testing", r#"Package { name:"testing", caps:[], test_caps:[.Scheduler] }"#),
-        ("nested", r#"Package { name:"nested", metadata: Extra {caps:[.Scheduler]}, caps:[] }"#),
+        (
+            "quoted",
+            r#"Package { name:"quoted", description:"caps:[.Scheduler]", caps:[] }"#,
+        ),
+        (
+            "testing",
+            r#"Package { name:"testing", caps:[], test_caps:[.Scheduler] }"#,
+        ),
+        (
+            "nested",
+            r#"Package { name:"nested", metadata: Extra {caps:[.Scheduler]}, caps:[] }"#,
+        ),
     ] {
-        let source=source_tree(name,&[("package.blood",manifest),("rows.blood",shared)]);
-        let problem=port_package(SourceLang::Blood,&source,&source.with_extension("out"),&PortOptions::default())
-            .expect_err("cannot build a task pool without a package grant");
-        assert!(problem.to_string().contains("Scheduler"),"{problem}");
+        let source = source_tree(name, &[("package.blood", manifest), ("rows.blood", shared)]);
+        let problem = port_package(
+            SourceLang::Blood,
+            &source,
+            &source.with_extension("out"),
+            &PortOptions::default(),
+        )
+        .expect_err("cannot build a task pool without a package grant");
+        assert!(problem.to_string().contains("Scheduler"), "{problem}");
     }
 }
 
@@ -4844,7 +4867,10 @@ test "positive infinity and quiet NaN survive as constants" {
     let dir = source_tree(
         "real_constants",
         &[
-            ("package.blood", "Package { name: \"real_constants\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"real_constants\", caps: [] }\n",
+            ),
             ("real_constants.blood", source),
         ],
     );
@@ -4886,7 +4912,10 @@ test "parallel chunk writes preserve nested storage and partial final group" {
     let dir = source_tree(
         "chunk_mut",
         &[
-            ("package.blood", "Package { name: \"chunk_mut\", caps: [.Scheduler] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"chunk_mut\", caps: [.Scheduler] }\n",
+            ),
             ("chunk_mut.blood", source),
         ],
     );
@@ -4925,7 +4954,10 @@ test "float lanes retain partial loads, mask order and fused rounding" {
     let dir = source_tree(
         "lane_float",
         &[
-            ("package.blood", "Package { name: \"lane_float\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"lane_float\", caps: [] }\n",
+            ),
             ("lane_float.blood", source),
         ],
     );
@@ -4969,7 +5001,10 @@ test "max heap order follows the declared fields and pop exhausts cleanly" {
     let dir = source_tree(
         "heap_order",
         &[
-            ("package.blood", "Package { name: \"heap_order\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"heap_order\", caps: [] }\n",
+            ),
             ("heap_order.blood", source),
         ],
     );
@@ -5008,7 +5043,10 @@ test "read nested rows and shuffle a subrange without touching its tail" {
     let dir = source_tree(
         "window_collections",
         &[
-            ("package.blood", "Package { name: \"window_collections\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"window_collections\", caps: [] }\n",
+            ),
             ("window_collections.blood", source),
         ],
     );
@@ -5020,26 +5058,44 @@ test "read nested rows and shuffle a subrange without touching its tail" {
 
 #[test]
 fn blood_scheduler_scope_and_transfer_bounds() {
-    let manifest=r#"Package {name:"pool_scope", caps:[.Scheduler]}"#;
-    let call=r#"namespace pool_scope
+    let manifest = r#"Package {name:"pool_scope", caps:[.Scheduler]}"#;
+    let call = r#"namespace pool_scope
 pub fn work(xs:[u64])->Vec<u64> {
     std.tasks.par_map<u64,u64>(xs,{ value:u64 => value+1u64 })
 }
 "#;
-    let input=source_tree("pool_scope",&[("package.blood",manifest),("scope.blood",call)]);
-    port_package(SourceLang::Blood,&input,&input.with_extension("out"),&PortOptions::default())
-        .expect_err("a grant cannot replace an explicit provider or declared task requirement");
-    let forwarded=r#"namespace pool_scope
+    let input = source_tree(
+        "pool_scope",
+        &[("package.blood", manifest), ("scope.blood", call)],
+    );
+    port_package(
+        SourceLang::Blood,
+        &input,
+        &input.with_extension("out"),
+        &PortOptions::default(),
+    )
+    .expect_err("a grant cannot replace an explicit provider or declared task requirement");
+    let forwarded = r#"namespace pool_scope
 pub fn work(xs:[u64])->Vec<u64> needs {std.tasks.Tasks} {
     std.tasks.par_map<u64,u64>(xs,{ value:u64 => value+1u64 })
 }
 pub fn share<T:std.Shareable>(value:T)->bool {true}
 pub fn transfer<T:std.Portable>(move value:T)->bool {true}
 "#;
-    let input=source_tree("pool_forward",&[("package.blood",manifest),("scope.blood",forwarded)]);
-    let output=input.with_extension("out");
-    port_package(SourceLang::Blood,&input,&output,&PortOptions::default()).expect("forwarded provider");
-    let code=fs::read_to_string(output.join("src/scope.slime")).expect("generated declarations");
-    assert!(code.contains("share<T: Sync>") && code.contains("transfer<T: Send>"),"{code}");
-    assert!(code.contains("uses { Tasks }") || code.contains("_blood_scheduler: _BloodScheduler"),"{code}");
+    let input = source_tree(
+        "pool_forward",
+        &[("package.blood", manifest), ("scope.blood", forwarded)],
+    );
+    let output = input.with_extension("out");
+    port_package(SourceLang::Blood, &input, &output, &PortOptions::default())
+        .expect("forwarded provider");
+    let code = fs::read_to_string(output.join("src/scope.slime")).expect("generated declarations");
+    assert!(
+        code.contains("share<T: Sync>") && code.contains("transfer<T: Send>"),
+        "{code}"
+    );
+    assert!(
+        code.contains("uses { Tasks }") || code.contains("_blood_scheduler: _BloodScheduler"),
+        "{code}"
+    );
 }

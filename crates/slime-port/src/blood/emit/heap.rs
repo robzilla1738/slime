@@ -1,28 +1,38 @@
 //! Closed four-way heaps consume the source vector as backing storage.
-use super::{is_int_type_name,is_float_type_name,BloodCtx,Expr};
+use super::{is_float_type_name, is_int_type_name, BloodCtx, Expr};
 
-impl BloodCtx<'_>{
-    pub(super) fn heap_element(&self,args:&[(bool,bool,Expr)])->Option<String>{
-        let [(_,true,source)]=args else{return None};
-        let ty=self.infer_expr_type(source)?;
-        let elem=ty.strip_prefix("Vec<")?.strip_suffix('>')?;
-        (self.ord_fields.contains_key(elem)||is_int_type_name(elem)||is_float_type_name(elem)).then(||elem.into())
+impl BloodCtx<'_> {
+    pub(super) fn heap_element(&self, args: &[(bool, bool, Expr)]) -> Option<String> {
+        let [(_, true, source)] = args else {
+            return None;
+        };
+        let ty = self.infer_expr_type(source)?;
+        let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+        (self.ord_fields.contains_key(elem) || is_int_type_name(elem) || is_float_type_name(elem))
+            .then(|| elem.into())
     }
 
-    pub(super) fn render_max_heap(&mut self,args:&[(bool,bool,Expr)])->Option<String>{
-        let elem=self.heap_element(args)?;
-        let heap=format!("_BloodHeap_{elem}");
-        let mut compare=String::new();
-        if let Some(fields)=self.ord_fields.get(&elem){
-            for (field,ty) in fields {
-                if !is_int_type_name(ty) && !is_float_type_name(ty) {return None}
-                compare.push_str(&format!("if a.{field} != b.{field} {{return a.{field} < b.{field}}}\n"));
+    pub(super) fn render_max_heap(&mut self, args: &[(bool, bool, Expr)]) -> Option<String> {
+        let elem = self.heap_element(args)?;
+        let heap = format!("_BloodHeap_{elem}");
+        let mut compare = String::new();
+        if let Some(fields) = self.ord_fields.get(&elem) {
+            for (field, ty) in fields {
+                if !is_int_type_name(ty) && !is_float_type_name(ty) {
+                    return None;
+                }
+                compare.push_str(&format!(
+                    "if a.{field} != b.{field} {{return a.{field} < b.{field}}}\n"
+                ));
             }
             compare.push_str("false");
-        }else{
+        } else {
             compare.push_str("a < b");
         }
-        self.declare(&heap,&format!("struct {heap} {{ data:Vec<{elem}> }}
+        self.declare(
+            &heap,
+            &format!(
+                "struct {heap} {{ data:Vec<{elem}> }}
 
 fn {heap}_less(a:{elem}, b:{elem})->bool {{
     {compare}
@@ -60,7 +70,12 @@ impl {heap} {{
         self.sift(0usize)
         top
     }}
-}}"));
-        Some(format!("{heap}.from_vec(take {})",self.render_expr(&args[0].2,None)))
+}}"
+            ),
+        );
+        Some(format!(
+            "{heap}.from_vec(take {})",
+            self.render_expr(&args[0].2, None)
+        ))
     }
 }
