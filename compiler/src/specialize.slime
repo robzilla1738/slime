@@ -2,8 +2,8 @@
 use crate.ast.{NO_NODE}
 use crate.table_layout.{collect_widths}
 use crate.token.{Diag, diag_new}
-use crate.resolve.{ResolvedProgram}
-use crate.check.{check_bodies, CheckResult, formal_type, infer_generic}
+use crate.resolve.{ResolvedProgram, resolve_trait, resolve_type}
+use crate.check.{check_bodies, CheckResult, ReceiverCall, base_type_head, formal_type, infer_generic, method_leaf, ty_to_str}
 use crate.reflection.{Descriptor, expand_schema}
 use crate.instantiate.{Dispatch, GenericCall, Instance, Instances, concrete_type, expands_recursively}
 
@@ -11,8 +11,71 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let (initial, calls) = check_bodies(prog)
     let mut result = initial
     result.instances = build_instances(prog, calls.as_slice(), mut result.diags)
+    bind_receivers(prog, mut result)
     collect_widths(prog, mut result)
     result
+}
+
+// Select only the impl of the declared bound for this nominal type.
+// An unrelated inherent method or a different trait with the same member
+// cannot satisfy the contract.
+fn bound_target(prog: ResolvedProgram, site: ReceiverCall, caller: usize, ty: str, decl: usize) -> Option<(usize, usize)> {
+    let (mi, nominal) = resolve_type(prog, caller, base_type_head(ty))?
+    let name = prog.mods[mi].ast.items[nominal].name.clone()
+    for item in 0usize..prog.mods[mi].ast.items.len() {
+        let target = prog.mods[mi].ast.items[item].impl_ty
+        let tr = prog.mods[mi].ast.items[item].impl_trait
+        if target == NO_NODE || tr == NO_NODE || prog.mods[mi].ast.items[item].name != site.name ||
+           prog.mods[mi].ast.tys[target.to_usize()].name != name { continue }
+        let path = prog.mods[mi].ast.tys[tr.to_usize()].name.clone()
+        if let Some(pair) = resolve_trait(prog, mi, path.as_str()) {
+            if pair.0 != site.module_id || pair.1 != decl { continue }
+            let params = prog.mods[mi].ast.items[item].params_len.to_usize()
+            if params != prog.mods[site.module_id].ast.items[site.item].params_len.to_usize() { continue }
+            let start = prog.mods[mi].ast.items[item].params_start.to_usize()
+            let first = prog.mods[site.module_id].ast.items[site.item].params_start.to_usize()
+            if !prog.mods[mi].ast.params[start].is_self { continue }
+            for j in 0usize..params {
+                if prog.mods[mi].ast.params[start + j].mode.name() != prog.mods[site.module_id].ast.params[first + j].mode.name() { return None }
+                if j > 0usize && formal_type(prog.mods[mi].ast, item, j) != formal_type(prog.mods[site.module_id].ast, site.item, j) { return None }
+            }
+            let ret = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+            let want = ty_to_str(prog.mods[site.module_id].ast, prog.mods[site.module_id].ast.items[site.item].ret_ty)
+            if want != ret && !(want == "Self" && ret == ty) { return None }
+            return Some((mi, item))
+        }
+    }
+    None
+}
+
+fn bind_receivers(prog: ResolvedProgram, mut checked: CheckResult) {
+    let count = checked.receivers.len()
+    for s in 0usize..count {
+        if let Some(bound) = checked.receivers[s].bound {
+            for i in 0usize..checked.instances.bodies.len() {
+                if checked.instances.bodies[i].module_id != bound.caller_mod || checked.instances.bodies[i].item_id != bound.caller_item ||
+                   bound.param >= checked.instances.bodies[i].args.len() { continue }
+                let arg = checked.instances.bodies[i].args[bound.param].clone()
+                match bound_target(prog, checked.receivers[s], bound.caller_mod, arg.as_str(), bound.trait_item) {
+                    Some((mi, item)) => {
+                        let target = prog.mods[mi].ast.items[item].impl_ty.to_usize()
+                        let mut label = prog.mods[mi].ast.tys[target].name.clone()
+                        label.push_str("__"); label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
+                        let site = ReceiverCall {
+                            bound: None, instance: i.to_u32(), slot: checked.receivers[s].slot, module_id: mi, item: item,
+                            name: label, module_name: prog.mods[mi].name.clone(), has_self: true,
+                            mode: checked.receivers[s].mode, iterator_result: String.new(),
+                        }
+                        checked.receivers.push(site)
+                    }
+                    None => {
+                        let pos = prog.mods[bound.caller_mod].ast.items[bound.caller_item].start
+                        checked.diags.push(diag_new("E0301", "missing compatible trait implementation", pos, pos))
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn same_arguments(a: [String], b: [String]) -> bool {

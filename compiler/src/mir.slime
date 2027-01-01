@@ -11,7 +11,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{generic_inner, CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, ty_to_str, wrapped_method}
+use crate.check.{generic_inner, CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, instance_receiver, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -1342,7 +1342,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             let mut target = String.new()
             let mut mode = ParamMode.Read
             let mut has_self = true
-            match receiver_call(checked, off + eu) {
+            match instance_receiver(checked, off + eu, c.active) {
                 Some(site) => {
                     target = checked.receivers[site].module_name.clone()
                     target.push_str(".")

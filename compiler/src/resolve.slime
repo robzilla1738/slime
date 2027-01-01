@@ -651,7 +651,7 @@ fn resolve_nominal_keys(mut prog: ResolvedProgram) {
 }
 
 @copy
-enum Namespace { Nominal, Function, Constant }
+enum Namespace { Nominal, Function, Constant, Trait }
 
 fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace) -> Option<(usize, usize)> {
     let mut si = 0usize
@@ -662,6 +662,7 @@ fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: 
                 .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
                 .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
                 .Constant => match kind { .Const => true, _ => false },
+                .Trait => match kind { .Trait => true, _ => false },
             }
             if matches && (module_name == requester || prog.syms[si].is_pub) {
                 let mut mi = 0usize
@@ -676,6 +677,10 @@ fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: 
         si += 1usize
     }
     None
+}
+
+pub fn resolve_trait(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    resolve_item(prog, mod_index, name, .Trait)
 }
 
 pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
