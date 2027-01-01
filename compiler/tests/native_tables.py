@@ -40,6 +40,34 @@ class NativeTables(tables.Tables):
                             "compiler/rt/slime_selfhost_rt.c", "-o", binary], check=True, timeout=20)
             self.assertEqual(subprocess.check_output([binary], text=True, timeout=10), "43\n")
 
+    def test_callback_values(self):
+        self.compare("""
+            let mut t = create()
+            let a = t.insert(Row { n: 12 })
+            let b = t.insert(Row { n: 31 })
+            let c = t.insert(Row { n: 44 })
+            let mut calls = 0i32
+            let pair = t.pair_mut(a, c, |mut x, mut y| {
+                calls += 1
+                x.n += 300
+                y.n -= 8
+                x.n + y.n
+            })
+            println(pair.unwrap())
+            t.retain_id_mut(|id, mut v| {
+                v.n += 7
+                id != b
+            })
+            let miss = t.pair_mut(b, b, |mut x, mut y| {
+                calls += 1
+                x.n + y.n
+            })
+            assert miss.is_none()
+            println(calls)
+            println(t.get(a).unwrap().n)
+            println(t.get(c).unwrap().n)
+        """, "348\n1\n319\n43\n")
+
     def test_alias(self):
         self.compare("""
             let mut t = create()
