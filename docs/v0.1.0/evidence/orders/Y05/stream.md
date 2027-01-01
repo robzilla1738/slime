@@ -19,3 +19,7 @@ done
 All five stream tests passed in 0.33 seconds including compilation. The extended length case delivers 65,536 masked bytes in eight chunks. Both complete streams record all three markers and no private binary content. The existing CLI case passed in 0.24 seconds after a 37.91 second test build. All six HTTP modes with heap and database recording passed, including splits, keepalive and FIFO. All 710 runtime contracts passed.
 
 Optimized object text grew from 64,536 to 64,945 bytes. Static data grew from 174,763 to 183,979 bytes for the per-connection state. The existing 64 KiB capture limit per call remains. This records metadata at frame completion and does not validate WebSocket application messages or negotiated extensions. Other upgrade protocols, cross-platform checks and the quiet-host overhead target remain open.
+
+## Independent review follow-up
+
+Review caught a one-byte close body and a continuation without an initial frame. Both could produce valid-looking metadata. The follow-up tracks fragmented data separately for each direction, leaves control frames independent, and checks close lengths and mask direction. The commands above passed again (0.30 seconds for stream tests and 0.28 seconds for the CLI case). Final object text measured 65,113 bytes with unchanged static data.
