@@ -1035,6 +1035,16 @@ impl<'a> MirLowerCtx<'a> {
         }
         let b_op = self.lower_expr(bc, base);
         let b_ty = self.operand_ty(&bc.func, &b_op);
+        // Indexing a temporary collection already materialized its owner.
+        // Project directly from the row so a copyable field does not move
+        // the rest of a non-Copy record out through a shared slice.
+        if let Operand::Move(place) | Operand::Copy(place) = &b_op {
+            if !place.is_plain_local() && matches!(b_ty, Type::Struct(_) | Type::Tuple(_)) {
+                if let Some(idx) = self.field_idx_for_ty(&bty_chk, field) {
+                    return self.read_place_op(&bc.func, place.clone().field(idx as u32));
+                }
+            }
+        }
         let tmp = bc.new_temp(b_ty.clone(), span);
         bc.emit(Statement::Assign {
             place: Place::local(tmp),
