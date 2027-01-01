@@ -1,5 +1,5 @@
-//! AV1 intra block copy spatial motion-vector prediction and constraints.
-//! Displacements are integral luma sample offsets. Dimensions use 4x4 units.
+//! AV1 spatial motion-vector prediction and intra block copy constraints.
+//! Displacements are integral for intra copy and eighth-pel for video. Dimensions use 4x4 units.
 @copy
 pub struct Motion {
     pub dx: i32,
@@ -7,6 +7,9 @@ pub struct Motion {
     pub w: u8,
     pub h: u8,
     pub tx_type: u8,
+    pub reference: u8,
+    pub fresh: bool,
+    pub filters: [u8; 2],
 }
 
 pub struct Field {
@@ -18,21 +21,29 @@ pub struct Field {
 
 fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
 
-fn clamp(value: i32, pos: usize, length: usize, total: usize) -> i32 {
-    let low = -4i32 * (pos + length).to_i32() - 16i32
-    let high = 4i32 * (total - pos).to_i32() + 16i32
+fn clamp(value: i32, pos: usize, length: usize, total: usize, scale: i32) -> i32 {
+    let low = (-4i32 * (pos + length).to_i32() - 16i32) * scale
+    let high = (4i32 * (total - pos).to_i32() + 16i32) * scale
     if value < low { low } else if value > high { high } else { value }
 }
 
-struct Candidates {
-    list: [Motion; 8],
+pub struct Candidates {
+    pub list: [Motion; 8],
     weights: [usize; 8],
-    count: usize,
+    pub count: usize,
+    pub new_ctx: usize,
+    pub ref_ctx: usize,
+    reference: u8,
+    found: bool,
+    fresh: bool,
+    close: usize,
 }
 
 impl Candidates {
     fn add(mut self, v: Motion, weight: usize) {
-        if v.dx == 0i32 && v.dy == 0i32 { return }
+        if v.reference != self.reference || (v.reference == 0u8 && v.dx == 0i32 && v.dy == 0i32) { return }
+        self.found = true
+        self.fresh = self.fresh || v.fresh
         for i in 0usize..self.count {
             if v.dx == self.list[i].dx && v.dy == self.list[i].dy {
                 self.weights[i] += weight
@@ -53,7 +64,7 @@ impl Field {
         if active {
             cells = Vec.with_capacity(cols * rows)
             for i in 0usize..(cols * rows) {
-                cells.push(Motion { dx: 0i32, dy: 0i32, w: 1u8, h: 1u8, tx_type: 0u8 })
+                cells.push(blank(1usize, 1usize))
             }
         }
         Field { cols: cols, rows: rows, sb: sb, cells: cells }
@@ -106,8 +117,8 @@ impl Field {
     }
 
     pub fn predict(self, x: usize, y: usize, w: usize, h: usize) -> Motion {
-        let mut v = Motion { dx: 0i32, dy: 0i32, w: w.to_u8(), h: h.to_u8(), tx_type: 0u8 }
-        let mut c = Candidates { list: [v; 8], weights: [0usize; 8], count: 0usize }
+        let mut v = blank(w, h)
+        let mut c = candidates(v)
         self.scan(mut c, x, y, w, 1usize, false)
         self.scan(mut c, x, y, h, 1usize, true)
         if y > 0usize && x + w < self.cols && w <= 16usize && h <= 16usize {
@@ -128,8 +139,8 @@ impl Field {
             for i in 1usize..end {
                 if c.weights[i] > c.weights[best] { best = i }
             }
-            v.dx = clamp(c.list[best].dx, x, w, self.cols)
-            v.dy = clamp(c.list[best].dy, y, h, self.rows)
+            v.dx = clamp(c.list[best].dx, x, w, self.cols, 1i32)
+            v.dy = clamp(c.list[best].dy, y, h, self.rows, 1i32)
         }
         v
     }
@@ -151,5 +162,106 @@ impl Field {
         if src_row > row || src_row * stride + src_col + 4usize >= row * stride + col { return false }
         let gradient = if self.sb == 16usize { 5usize } else { 6usize }
         src_col + 4usize < col + gradient * (row - src_row)
+    }
+}
+
+pub fn blank(w: usize, h: usize) -> Motion {
+    Motion { dx: 0i32, dy: 0i32, w: w.to_u8(), h: h.to_u8(), tx_type: 0u8,
+             reference: 0u8, fresh: false, filters: [0u8; 2] }
+}
+
+fn candidates(seed: Motion) -> Candidates {
+    Candidates { list: [seed; 8], weights: [0usize; 8], count: 0usize, reference: seed.reference,
+                 found: false, fresh: false, close: 0usize, new_ctx: 0usize, ref_ctx: 0usize }
+}
+
+fn plus(flag: bool) -> usize { if flag { 1usize } else { 0usize } }
+
+impl Candidates {
+    fn sort(mut self, begin: usize, end: usize) {
+        for i in begin..end {
+            let mut j = i
+            while j > begin && self.weights[j] > self.weights[j - 1usize] {
+                let mv = self.list[j]
+                let weight = self.weights[j]
+                self.list[j] = self.list[j - 1usize]
+                self.weights[j] = self.weights[j - 1usize]
+                self.list[j - 1usize] = mv
+                self.weights[j - 1usize] = weight
+                j -= 1usize
+            }
+        }
+    }
+
+    pub fn drl(self, index: usize) -> usize {
+        if index >= self.close { 2usize } else if index + 1usize == self.close { 1usize } else { 0usize }
+    }
+}
+
+impl Field {
+    pub fn at(self, x: usize, y: usize) -> Motion { self.cells[y * self.cols + x] }
+
+    // §7.10.2. Locate references separately by direction. A match counts
+    // even when another neighbor already contributed the same vector.
+    pub fn stack(self, x: usize, y: usize, target: Motion) -> Candidates {
+        let w = target.w.to_usize()
+        let h = target.h.to_usize()
+        let mut c = candidates(target)
+        self.scan(mut c, x, y, w, 1usize, false)
+        let above = c.found
+        c.found = false
+        self.scan(mut c, x, y, h, 1usize, true)
+        let left = c.found
+        c.found = above
+        if y > 0usize && x + w < self.cols && w <= 16usize && h <= 16usize {
+            c.add(self.at(x + w, y - 1usize), 4usize)
+        }
+        let top = c.found
+        self.extend(mut c, x, y, w, h, top, left)
+        c
+    }
+
+    fn extend(self, mut c: Candidates, x: usize, y: usize, w: usize, h: usize, top: bool, left: bool) {
+        let near = plus(top) + plus(left)
+        let new_count = plus(c.fresh)
+        c.close = c.count
+        c.found = top
+        if x > 0usize && y > 0usize { c.add(self.at(x - 1usize, y - 1usize), 4usize) }
+        self.scan(mut c, x, y, w, 3usize, false)
+        let top3 = c.found
+        c.found = left
+        self.scan(mut c, x, y, h, 3usize, true)
+        let left3 = c.found
+        c.found = top3
+        if h > 1usize { self.scan(mut c, x, y, w, 5usize, false) }
+        let above = c.found
+        c.found = left3
+        if w > 1usize { self.scan(mut c, x, y, h, 5usize, true) }
+        let total = plus(above) + plus(c.found)
+        c.new_ctx = if near == 0usize { min(total, 1usize) } else { 1usize + 2usize * near - new_count }
+        c.ref_ctx = if near == 2usize { 5usize } else { 2usize * near + total }
+        let close = c.close
+        let count = c.count
+        c.sort(0usize, close)
+        c.sort(close, count)
+        // Low-delay pictures use only references from the past, so
+        // extra candidates from other references have the same sign.
+        let limit = min(16usize, min(min(w, self.cols - x), min(h, self.rows - y)))
+        for pass in 0usize..2usize {
+            if (pass == 0usize && y == 0usize) || (pass == 1usize && x == 0usize) { continue }
+            let mut i = 0usize
+            while i < limit && c.count < 2usize {
+                let mut v = if pass == 0usize { self.at(x + i, y - 1usize) } else { self.at(x - 1usize, y + i) }
+                if v.reference > 0u8 {
+                    v.reference = c.reference
+                    c.add(v, 2usize)
+                }
+                i += if pass == 0usize { v.w.to_usize() } else { v.h.to_usize() }
+            }
+        }
+        for i in 0usize..c.count {
+            c.list[i].dx = clamp(c.list[i].dx, x, w, self.cols, 8i32)
+            c.list[i].dy = clamp(c.list[i].dy, y, h, self.rows, 8i32)
+        }
     }
 }

@@ -977,3 +977,29 @@ time slime test packages/media --offline --no-record --json
 All 64 pictures in eight low-delay sequences matched FFmpeg byte for byte. Coverage includes cropped motion, fractional scroll, lossless coding, explicit weights confirmed by trace_headers, wavefront rows and IDR refresh. The last ten pictures also matched in both hvc1 and hev1. Missing references, out-of-order pictures and truncation preserved the prior output. The focused proof took 1.20 s. Earlier intra and MP4 controls passed in 0.99 s and 0.53 s. Locked resolution and 17 VM tests passed (2.86 s). Native driver size rose from 3,249,720 to 3,284,280 bytes (+34,560) with a 19.33 s build.
 
 This covers progressive 8-bit 4:2:0 single-layer pictures, one independent slice, inline negative short-term sets, one active immediate predecessor and consecutive POC. Multiple active references, B pictures, tiled and multi-slice video, custom scaling lists, high bit depth and extended syntax remain open along with the original fuzz, hardware and performance proofs.
+
+### D09 — AV1 low-delay inter pictures
+
+The control at `36bbcace` decoded both keyframes, then failed the first low-delay inter sequence with error 1744. Commit `1d20c867` adds a bounded eight-slot reference map over the returned pictures, per-slot probability snapshots, spatial motion prediction, fractional filters and inter residuals. The [AV1 specification](https://aomediacodec.github.io/av1-spec/) supplies the algorithms and numerical tables. A diagnostic trace from a temporary [dav1d 1.5.5](https://github.com/videolan/dav1d/tree/1.5.5) build isolated an arithmetic divergence at a 32×64 transform. The scan clips to 32×32 but the coefficient context still depends on the full rectangle. The decoder remains entirely safe Slime.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, SVT-AV1 4.3.0 and libdav1d 1.5.5.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_inter.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_quantized.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_lossless.py "$MCLI"
+time python3 -B packages/media/tests/test_avif_alpha.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 38 low-delay pictures matched libdav1d. Five scrolling pictures also matched after remuxing to IVF, WebM and MP4. Truncation and a missing keyframe both preserved prior output. Locked resolution and keyframe controls passed. Native driver grew from 3,284,280 to 3,352,440 bytes (+68,160). Native build 18.21 s, cached build 3.41 s, final inter comparison 1.33 s and keyframe control 1.31 s. Before the final sub-8×8 chroma and context-storage refinements, container, MP4, quantized, lossless, AVIF alpha and 17 VM checks passed in 0.33, 0.48, 5.16, 3.28, 0.59 and 3.36 seconds.
+
+Inter pictures require low-delay, fixed-size, single-tile, single-reference motion. Compound and warped prediction, temporal motion fields, hidden pictures, segmentation, loop-filter deltas, high bit depth, restoration and broader conformance remain open. No change to fuzz, hardware or performance requirements.

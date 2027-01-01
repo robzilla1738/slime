@@ -30,6 +30,7 @@ mod hevc_filter
 pub mod hevc
 mod av1_tables
 mod av1_transform
+mod av1_inter_tables
 mod av1_motion
 pub mod av1
 pub mod avif
