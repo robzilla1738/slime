@@ -103,6 +103,17 @@ class GenericCalls(unittest.TestCase):
             "libops": "pub fn twice<T>(x: T) -> T { x }",
         })
 
+    def test_imported_ordinary_helper(self):
+        self.compare("""
+            mod shadow
+            mod libops
+            use crate.libops.{adjust}
+            pub fn main() { println(adjust(8i32)) }
+        """, "7\n", {
+            "shadow": "fn adjust(x: i32) -> i32 { 17i32 }",
+            "libops": "pub fn adjust(x: i32) -> i32 { x - 1i32 }",
+        })
+
     def test_const_argument(self):
         self.compare("""
             fn count<T, const N: usize>(a: [T; N]) -> usize { N }
