@@ -43,6 +43,10 @@ fn call_ret(
 }
 
 fn run_workers(n: usize, expect: i32) -> LiveSession {
+    run_callback_workers(n, expect, true)
+}
+
+fn run_callback_workers(n: usize, expect: i32, nested: bool) -> LiveSession {
     let mut m = Module::new("ticket_workers");
     let new = add_intr(
         &mut m,
@@ -98,24 +102,29 @@ fn run_workers(n: usize, expect: i32) -> LiveSession {
     );
     let extra = callback.add_param("extra", Type::U64, false, sp());
     let first = callback.add_block();
-    let acquired = callback.add_block();
-    let released = callback.add_block();
-    call_ret(
-        &mut callback,
-        first,
-        acquire,
-        vec![Operand::Copy(Place::local(value).deref())],
-        None,
-        acquired,
-    );
-    call_ret(
-        &mut callback,
-        acquired,
-        release,
-        vec![Operand::Copy(Place::local(value).deref())],
-        None,
-        released,
-    );
+    let released = if nested {
+        let acquired = callback.add_block();
+        let released = callback.add_block();
+        call_ret(
+            &mut callback,
+            first,
+            acquire,
+            vec![Operand::Copy(Place::local(value).deref())],
+            None,
+            acquired,
+        );
+        call_ret(
+            &mut callback,
+            acquired,
+            release,
+            vec![Operand::Copy(Place::local(value).deref())],
+            None,
+            released,
+        );
+        released
+    } else {
+        first
+    };
     callback
         .block_mut(released)
         .push(slime_mir::Statement::Assign {
@@ -301,4 +310,12 @@ fn callback_writes_are_visible_and_reentry_traps() {
     assert_eq!(session.coro_spawned_count(), 2);
     assert_eq!(session.fiber_spawned_count(), 0);
     assert_eq!(session.alloc_count(), session.free_count());
+}
+
+#[test]
+fn leaf_callback_still_waits_for_the_outer_ticket() {
+    let host = run_callback_workers(12, 0, false);
+    assert_eq!(host.coro_spawned_count(), 12);
+    assert_eq!(host.fiber_spawned_count(), 0);
+    assert_eq!(host.alloc_count(), host.free_count());
 }
