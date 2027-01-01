@@ -63,9 +63,25 @@ class CheckedAccess(unittest.TestCase):
     def test_slice_bounds(self):
         for init in ["let v = [10i32, 20i32]", 'let v = "ab".as_bytes()']:
             self.check_program(f"pub fn main() {{ {init}; let s = v[1usize..]; println(s.len()); println(s[0usize]) }}",
-                               stdout="1\n20\n" if "10i32" in init else "1\n98\n", vm=False)
+                               stdout="1\n20\n" if "10i32" in init else "1\n98\n")
             self.check_program(f"pub fn main() {{ {init}; let s = v[1usize..3usize]; println(s.len()) }}",
-                               trap=("OutOfBounds", "slice out of bounds"), vm=False)
+                               trap=("OutOfBounds", "slice out of bounds"))
+
+    def test_inclusive_and_utf8_slices(self):
+        self.check_program("""
+            pub fn main() {
+                let mut v: Vec<i32> = Vec.new()
+                v.push(6i32)
+                v.push(7i32)
+                let part = v.as_slice()[1usize..=1usize]
+                println(part.len())
+                println(part[0usize])
+                let s = "café"
+                println(s[3usize..])
+            }
+        """, stdout="1\n7\né\n")
+        self.check_program('pub fn main() { let v = "é"; println(v[0usize..1usize]) }',
+                           trap=("OutOfBounds", "slice out of bounds"))
 
 
 if __name__ == "__main__":
