@@ -257,6 +257,10 @@ fn fmt_type_static(ty: &TypeExpr, namespace: &[String]) -> String {
     match ty {
         TypeExpr::Number(n) => n.clone(),
         TypeExpr::Array(elem, n) => format!("[{}; {n}]", fmt_type_static(elem, namespace)),
+        TypeExpr::Callback(params, ret)=>{
+            let params=params.iter().map(|p|fmt_type_static(p,namespace)).collect::<Vec<_>>().join(", ");
+            format!("fn({params}) -> {}",fmt_type_static(ret,namespace))
+        }
         TypeExpr::Unit => "()".to_owned(),
         TypeExpr::Slice(elem) => format!("[{}]", fmt_type_static(elem, namespace)),
         TypeExpr::Tuple(elems) => {
@@ -784,7 +788,12 @@ impl BloodCtx<'_> {
         };
 
         let ret_clause = if f.ret_view {
-            let source = if receiver.is_some() { "self".into() }
+            let source = if !f.origins.is_empty() {
+                f.origins.iter().map(|origin|{
+                    let id=safe_ident(origin);
+                    if receiver.as_ref()==Some(&id) {"self".into()} else {id}
+                }).collect::<Vec<String>>().join(", ")
+            } else if receiver.is_some() { "self".into() }
                 else { f.params.first().map(|p|safe_ident(&p.name)).unwrap_or_default() };
             format!("{ret_clause} from {source}")
         } else { ret_clause };
@@ -1526,6 +1535,23 @@ impl BloodCtx<'_> {
         None
     }
 
+    // When several enums use the same variant name, record payloads
+    // distinguish their constructors even in an unannotated tuple or call.
+    fn record_constructor(&self, path:&[String], fields:&[(String,Expr)], expected:Option<&str>)->Option<String>{
+        if let Some(name)=self.record_name(path,expected){return Some(name)}
+        let [prefix,name]=path else {return None;};
+        if !prefix.is_empty() {return None;}
+        let name=safe_ident(name);
+        let mut candidates=self.variants.get(&name)?.iter().filter_map(|owner|{
+            let variant=self.aggregates.get(owner)?.variants.iter().find(|v|safe_ident(&v.name)==name)?;
+            let same=fields.iter().all(|(n,_)|variant.struct_fields.iter().any(|f|f.name==*n))
+                && variant.struct_fields.iter().all(|f|f.default.is_some()||fields.iter().any(|(n,_)|n==&f.name));
+            same.then(||format!("{owner}.{name}"))
+        });
+        let only=candidates.next()?;
+        candidates.next().is_none().then_some(only)
+    }
+
     fn record_name(&self, path: &[String], expected_ty: Option<&str>) -> Option<String> {
         let path=path.strip_prefix(self.namespace).unwrap_or(path);
         if path.is_empty() { return expected_ty.map(str::to_owned); }
@@ -1550,8 +1576,8 @@ impl BloodCtx<'_> {
 
     fn infer_expr_type(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::StructLit { path, .. } => {
-                let name = self.record_name(path, None)?;
+            Expr::StructLit { path, fields, .. } => {
+                let name = self.record_constructor(path, fields, None)?;
                 if let Some((owner, variant)) = name.rsplit_once('.') {
                     if self.variants.get(variant).is_some_and(|names| names.contains(owner)) {
                         return Some(owner.to_owned());
@@ -2027,7 +2053,7 @@ impl BloodCtx<'_> {
             }
             Expr::StructLit { path, fields, base, line } => {
                 self.standard_error(&path.join("."));
-                let sname = match self.record_name(path, expected_ty) {
+                let sname = match self.record_constructor(path, fields, expected_ty) {
                     Some(name) => name,
                     None => {
                         self.em.diag("M_BLOOD_RECORD", *line, "cannot infer variant owner");
