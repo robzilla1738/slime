@@ -1,6 +1,8 @@
 //! Trait dispatch must distinguish an inherent finalizer from the standard one.
 #[path = "fixtures/hash_sink.rs"]
 mod reference;
+#[path = "fixtures/hash_signed.rs"]
+mod signed;
 
 use slime_migrate::{translate_source, MigrateOptions};
 use std::{fs, path::PathBuf, process::Command};
@@ -10,9 +12,24 @@ fn standard_scalar_defaults_override_and_inherent_method() {
     let expected = reference::answer();
     assert_eq!(expected, 42);
     let source = include_str!("fixtures/hash_sink.rs");
+    compare("hash_sink", source, expected);
+}
+
+#[test]
+fn signed_default_calls_unsigned_override() {
+    let expected = signed::answer();
+    assert_eq!(expected, 259);
+    compare(
+        "hash_signed",
+        include_str!("fixtures/hash_signed.rs"),
+        expected,
+    );
+}
+
+fn compare(name: &str, source: &str, expected: u64) {
     let output = translate_source(source, "lib.rs", &MigrateOptions::default()).expect("translate");
     assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("hash_sink.slime");
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.slime"));
     fs::write(
         &path,
         format!(
@@ -49,6 +66,7 @@ fn user_trait_and_hidden_std_root_remain_unchanged() {
     let source = include_str!("fixtures/hash_sink.rs");
     for variant in [
         source.replace("core::hash::Hasher", "custom::Hasher"),
+        format!("struct RustHasher;\n{source}"),
         format!("use custom as core;\n{source}"),
     ] {
         let output =
