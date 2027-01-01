@@ -1490,3 +1490,44 @@ test "short write" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_checked_error_and_associated_constant_match() {
+    let source = r#"namespace flags
+@derive(Copy, Eq)
+pub enum Fault { Empty, Large }
+@derive(Copy, Eq)
+pub struct Token { pub id: u64, pub marker: Option<u64> = .None }
+pub const Token.FIRST: Token = Token { id: 1 }
+pub fn Token.checked(n: u64) -> Token fails { Fault } {
+    if n == 0 { fail Fault.Empty }
+    if n > 100 { fail Fault.Large }
+    Token { id: n }
+}
+test "success and error retain their payloads" {
+    let assert .Ok(v) = try Token.checked(1)
+    let assert .Err(e) = try Token.checked(101)
+    assert v == Token.FIRST
+    assert e == .Large
+}
+"#;
+    let dir = source_tree("checked_errors", &[
+        ("package.blood", "Package { name: \"flags\", caps: [] }\n"),
+        ("flags.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+    let bad = source.replace("try Token.checked(101)", "try Token.checked(1)");
+    fs::write(dir.join("flags.blood"), bad).expect("wrong checked variant");
+    let opts = PortOptions {
+        verify_with_slime: Some(compiler()),
+        ..Default::default()
+    };
+    let report = port_package(SourceLang::Blood, &dir, &dir.with_extension("negative"), &opts)
+        .expect("negative package");
+    let run = report.slime_check.expect("checked test");
+    assert!(run.check_ok);
+    assert_eq!(run.tests_failed, 1);
+}
