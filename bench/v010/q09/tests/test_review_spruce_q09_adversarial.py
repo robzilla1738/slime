@@ -166,7 +166,7 @@ class ReviewSpruceQ09AdversarialTests(unittest.TestCase):
 
     def test_inventory_accuracy_and_no_personal_paths(self) -> None:
         inv = q09.build_dependency_license_inventory(REPO)
-        # Q06 added ten graph packages after the 131-manifest text batch.
+        # Q06 added ten planning packages after the 141-manifest graph batch.
         discovered = sorted(
             m.parent.relative_to(REPO).as_posix()
             for m in (REPO / "packages").rglob("slime.toml")
@@ -174,7 +174,7 @@ class ReviewSpruceQ09AdversarialTests(unittest.TestCase):
         )
         self.assertEqual(inv["workspace_version"], "0.0.10")
         self.assertGreaterEqual(inv["rust_crates"]["count"], 140)
-        self.assertEqual(len(discovered), 141)
+        self.assertEqual(len(discovered), 151)
         self.assertEqual(inv["slime_packages"]["count"], len(discovered))
         self.assertEqual(inv["slime_packages"]["missing_license_count"], 0)
         raw = json.dumps(inv)

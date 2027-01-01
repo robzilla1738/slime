@@ -1,0 +1,36 @@
+//! Find the fewest coins needed to make an exact amount from unlimited positive denominations. Return None when unreachable. Supply amount plus one scratch cells. O(amount times denominations).
+
+@copy
+pub enum CoinChangeError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn fewest(coins: [u32], amount: usize, mut work: [usize]) -> Result<Option<usize>, CoinChangeError> {
+    if work.len() <= amount { return Err(.Capacity) }
+    for i in 0usize..coins.len() { if coins[i] == 0u32 { return Err(.InvalidInput) } }
+    let unreachable = amount + 1usize
+    work[0usize] = 0usize
+    for value in 1usize..unreachable {
+        let mut count = unreachable
+        for i in 0usize..coins.len() {
+            let c = coins[i].to_usize()
+            if c <= value && work[value - c] < count { count = work[value - c] + 1usize }
+        }
+        work[value] = count
+    }
+    if work[amount] == unreachable { return Ok(None) }
+    Ok(Some(work[amount]))
+}
+
+test "example" {
+    let mut work = [0usize; 7]
+    assert fewest([1u32,3u32,4u32], 6usize, mut work)? == Some(2usize)
+}
+
+test "unreachable amount and zero denomination" {
+    let mut work = [0usize; 6]
+    assert fewest([2u32,4u32], 5usize, mut work)?.is_none()
+    assert fewest([0u32], 0usize, mut work).is_err()
+}

@@ -1,0 +1,42 @@
+//! Maximize total reward from nonoverlapping half-open intervals sorted by finish time. Parallel arrays must have equal length, with start strictly before finish. Supply one more scratch cell than jobs. Binary search and dynamic programming take O(n log n) time.
+
+@copy
+pub enum WeightedScheduleError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn optimum(start: [u32], finish: [u32], reward: [u32], mut best: [u64]) -> Result<u64, WeightedScheduleError> {
+    let n = start.len()
+    if finish.len() != n || reward.len() != n { return Err(.InvalidShape) }
+    if best.len() <= n { return Err(.Capacity) }
+    best[0usize] = 0u64
+    for i in 0usize..n {
+        if start[i] >= finish[i] || (i > 0usize && finish[i] < finish[i - 1usize]) { return Err(.InvalidInput) }
+        let mut lo = 0usize
+        let mut hi = i
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize
+            if finish[mid] <= start[i] { lo = mid + 1usize } else { hi = mid }
+        }
+        let added = reward[i].to_u64()
+        if added > 18446744073709551615u64 - best[lo] { return Err(.Overflow) }
+        let use_job = best[lo] + added
+        best[i + 1usize] = if use_job > best[i] { use_job } else { best[i] }
+    }
+    Ok(best[n])
+}
+
+test "example" {
+    let mut work = [0u64; 4]
+    assert optimum([1u32, 1u32, 3u32], [3u32, 5u32, 6u32], [4u32, 8u32, 7u32], mut work)? == 11u64
+}
+
+test "unsorted finishes and missing buffers" {
+    let mut work = [5u64; 3]
+    assert optimum([0u32, 0u32], [2u32, 1u32], [1u32, 1u32], mut work).is_err()
+    assert optimum([0u32], [1u32], [1u32, 2u32], mut work).is_err()
+}
