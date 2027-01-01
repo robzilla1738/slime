@@ -2146,3 +2146,40 @@ test "sort a view by captured key" {
     }
     check(SourceLang::Blood, &dir, 1, 0, 2);
 }
+
+#[test]
+fn blood_separate_fields_keep_borrowed_input_live_while_writing_output() {
+    let source = r#"namespace writes
+pub struct Mail {
+    pub payload: Vec<u8>
+    pub dest: Vec<u8>
+    pub index: u64
+}
+priv fn Mail.append(mut m:Mail, bytes:[u8]) {
+    if m.dest.len() < 10 { m.dest.push_bytes(bytes) }
+}
+priv fn Mail.advance(mut state:Mail) {
+    state.index += 1
+}
+pub fn Mail.transfer(mut state:Mail) {
+    let input = state.payload.view_of()
+    state.advance()
+    state.append(input[state.index..input.len()])
+}
+test "nonoverlapping receiver paths" {
+    let mail = Mail { payload:Vec.new<u8>(), dest:Vec.new<u8>(), index:0 }
+    mail.payload.push(7u8)
+    mail.payload.push(42u8)
+    mail.transfer()
+    assert mail.dest.len() == 1 && mail.dest[0] == 42
+}
+"#;
+    let dir = source_tree("writes", &[
+        ("package.blood", "Package { name: \"writes\", caps: [] }\n"),
+        ("writes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
