@@ -495,6 +495,8 @@ fn parse_type_params(toks: [Token], mut p: Parser) -> (u32, u32) {
             loop {
                 let bound = parse_dotted_path(toks, mut p)
                 if bound == "Copy" || bound == "Ord" { copy = true }
+                let param = p.ast.strs.len() + names.len() - 1usize
+                p.ast.trait_bounds.push((param.to_u32(), bound))
                 if !eat(toks, mut p, .Plus) { break }
             }
             if copy {
@@ -2239,6 +2241,13 @@ fn attach_impl(mut p: Parser, method: usize, target: u32, first: u32, count: u32
         while j < p.ast.copy_params.len() {
             if p.ast.copy_params[j] == old { p.ast.copy_params.push(start + i); break }
             j += 1usize
+        }
+        let count_bounds = p.ast.trait_bounds.len()
+        for b in 0usize..count_bounds {
+            if p.ast.trait_bounds[b].0 == old {
+                let path = p.ast.trait_bounds[b].1.clone()
+                p.ast.trait_bounds.push((start + i, path))
+            }
         }
         i += 1u32
     }

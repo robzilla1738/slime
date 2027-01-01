@@ -12,7 +12,7 @@ use crate.ast.{
 use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
-use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_type}
+use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
 
 pub struct VarBinding {
     pub initializer: u32,
@@ -24,7 +24,17 @@ pub struct VarBinding {
     pub scope_depth: u32,
 }
 
+@copy
+pub struct BoundMethod {
+    pub caller_mod: usize,
+    pub caller_item: usize,
+    pub param: usize,
+    pub trait_item: usize,
+}
+
 pub struct ReceiverCall {
+    pub bound: Option<BoundMethod>,
+    pub instance: u32,
     pub slot: usize,
     pub module_name: String,
     pub name: String,
@@ -1095,6 +1105,60 @@ pub fn receiver_call(checked: CheckResult, slot: usize) -> Option<usize> {
     None
 }
 
+// The contract drives borrow checking before specialization. The emitted
+// target additionally depends on the caller instance sharing this AST slot.
+pub fn instance_receiver(checked: CheckResult, slot: usize, active: u32) -> Option<usize> {
+    let site = receiver_call(checked, slot)?
+    if checked.receivers[site].bound.is_none() { return Some(site) }
+    for i in site + 1usize..checked.receivers.len() {
+        if checked.receivers[i].slot == slot && checked.receivers[i].instance == active { return Some(i) }
+    }
+    None
+}
+
+fn check_bound_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, owner: str, method: str) -> Option<String> {
+    let caller = ctx.caller_item
+    for b in 0usize..ast.trait_bounds.len() {
+        let slot = ast.trait_bounds[b].0
+        let start = ast.items[caller].ty_params_start
+        if slot < start || slot >= start + ast.items[caller].ty_params_len || ast.strs[slot.to_usize()] != owner { continue }
+        let (mi, decl) = match resolve_trait(prog, ctx.caller_mod, ast.trait_bounds[b].1.as_str()) {
+            Some(pair) => pair, None => continue,
+        }
+        let first = prog.mods[mi].ast.items[decl].items_start.to_usize()
+        let count = prog.mods[mi].ast.items[decl].items_len.to_usize()
+        for i in first..first + count {
+            let item = prog.mods[mi].ast.item_ids[i].to_usize()
+            if prog.mods[mi].ast.items[item].name != method || prog.mods[mi].ast.items[item].params_len == 0u32 { continue }
+            let pi = prog.mods[mi].ast.items[item].params_start.to_usize()
+            if !prog.mods[mi].ast.params[pi].is_self { continue }
+            let mode = prog.mods[mi].ast.params[pi].mode
+            if match mode { .Mut => true, _ => false } { mark_write(ast, mut ctx, ast.exprs[eu].a) }
+            let bound = BoundMethod { caller_mod: ctx.caller_mod, caller_item: caller, param: (slot - start).to_usize(), trait_item: decl }
+            ctx.receivers.push(ReceiverCall {
+                bound: Some(bound), instance: NO_NODE, slot: ctx.ty_off + eu,
+                module_name: prog.mods[mi].name.clone(), module_id: mi, item: item,
+                name: String.from(method), has_self: true, iterator_result: String.new(), mode: mode,
+            })
+            let n = ast.exprs[eu].list_len.to_usize()
+            if n + 1usize != prog.mods[mi].ast.items[item].params_len.to_usize() {
+                ctx.diags.push(diag_new("E0309", "wrong trait method argument count", ast.exprs[eu].start, ast.exprs[eu].end))
+            } else {
+                for k in 0usize..n {
+                    let arg = ast.call_args[ast.exprs[eu].list_start.to_usize() + k].value.to_usize()
+                    let ty = formal_type(prog.mods[mi].ast, item, k + 1usize)
+                    if !tys_compatible(prog, ty.as_str(), ctx.expr_tys[ctx.ty_off + arg].as_str()) {
+                        ctx.diags.push(diag_new("E0301", "trait method argument type mismatch", ast.exprs[arg].start, ast.exprs[arg].end))
+                    }
+                }
+            }
+            let ret = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+            return Some(if ret == "Self" { String.from(owner) } else { ret })
+        }
+    }
+    None
+}
+
 fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) -> Option<usize> {
     let head = base_type_head(ty)
     let mut mi = current
@@ -1167,6 +1231,7 @@ fn check_conversion(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, source:
                 label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
                 let first = prog.mods[mi].ast.items[item].params_start.to_usize()
                 ctx.receivers.push(ReceiverCall {
+                    bound: None, instance: NO_NODE,
                     slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: false, iterator_result: String.new(),
                     module_name: prog.mods[mi].name.clone(), mode: prog.mods[mi].ast.params[first].mode,
                 })
@@ -1194,6 +1259,7 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
     label.push_str("__")
     label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
     ctx.receivers.push(ReceiverCall {
+        bound: None, instance: NO_NODE,
         slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: has_self, iterator_result: String.new(),
         module_name: prog.mods[mi].name.clone(),
         mode: if has_self { prog.mods[mi].ast.params[first].mode } else { ParamMode.Read },
@@ -2738,6 +2804,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 None => {}
             }
             let m = etext.as_str()
+            if let Some(ret) = check_bound_method(prog, ast, mut ctx, eu, base_ty.as_str(), etext.as_str()) {
+                set_expr_ty(mut ctx, eid, ret.as_str())
+                return ret
+            }
             match method_site {
                 Some(symbol) => {
                     ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected)

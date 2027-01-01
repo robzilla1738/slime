@@ -18,7 +18,7 @@ use crate.mir.{lower_assign_op_to_bin}
 use crate.check.{is_exchange,
     CheckResult, ScalarConstant, base_type_head, constant_at, enum_variant_info, field_position, generic_inner, imported_module, is_copy_primitive, is_float_ty, is_int_ty,
     is_float_vector, matrix_width, vector_component, vector_method, vector_width,
-    arithmetic_method, float_method, math_arity, method_leaf, receiver_call, slice_type, ty_to_str, wrapped_method,
+    arithmetic_method, float_method, math_arity, method_leaf, instance_receiver, slice_type, ty_to_str, wrapped_method,
 }
 
 struct GenReg {
@@ -1344,7 +1344,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
         }
         .MethodCall => {
-            match receiver_call(cg.checked, cg.mod_off + eu) {
+            match instance_receiver(cg.checked, cg.mod_off + eu, cg.active) {
                 Some(site) => match receiver_signature(cg, site) {
                     Some(si) => return cg.fns[si].ret_ty.clone(),
                     None => {}
@@ -1670,7 +1670,7 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
     if coll_ty.starts_with("table<") {
         return emit_table_for(prog, ast, mut cg, eu, coll_ty.as_str())
     }
-    match receiver_call(cg.checked, cg.mod_off + eu) {
+    match instance_receiver(cg.checked, cg.mod_off + eu, cg.active) {
         Some(site) => {
             let si = match specialized_signature(ast, cg, eu) {
                 Some(id) => id,
@@ -2880,7 +2880,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
     if match ast.exprs[eu].kind { .Call => true, .MethodCall => true, _ => false } {
         match specialized_signature(ast, cg, eu) {
             Some(id) => {
-                match receiver_call(cg.checked, cg.mod_off + eu) {
+                match instance_receiver(cg.checked, cg.mod_off + eu, cg.active) {
                     Some(site) => {
                         if !cg.checked.receivers[site].has_self {
                             return emit_fn_call(prog, ast, mut cg, id, ast.exprs[eu].list_start, ast.exprs[eu].list_len)
@@ -3273,7 +3273,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                     return emit_default(mut cg, node)
                 }
             }
-            match receiver_call(cg.checked, cg.mod_off + eu) {
+            match instance_receiver(cg.checked, cg.mod_off + eu, cg.active) {
                 Some(site) => {
                     match receiver_signature(cg, site) {
                         Some(si) => {
@@ -3633,7 +3633,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             } else {
                 let mut err = temp.clone()
                 err.push_str(".err")
-                match receiver_call(cg.checked, cg.mod_off + eu) {
+                match instance_receiver(cg.checked, cg.mod_off + eu, cg.active) {
                     Some(site) => {
                         match receiver_signature(cg, site) {
                             Some(si) => {
