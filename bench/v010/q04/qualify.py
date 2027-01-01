@@ -33,15 +33,127 @@ import receipts as rec_mod  # noqa: E402
 import target_descriptors as td  # noqa: E402
 
 
-def _host_target_id() -> str:
-    key = (platform.system(), platform.machine())
+def _host_target_id(system: str | None = None, machine: str | None = None) -> str:
+    sys_name = platform.system() if system is None else system
+    mach = platform.machine() if machine is None else machine
+    key = (sys_name, mach)
     return {
         ("Darwin", "arm64"): "macos-arm64",
         ("Darwin", "x86_64"): "macos-x86_64",
         ("Linux", "x86_64"): "linux-x86_64-gnu",
         ("Linux", "aarch64"): "linux-arm64-gnu",
         ("Linux", "arm64"): "linux-arm64-gnu",
+        ("Windows", "AMD64"): "windows-x86_64-msvc",
+        ("Windows", "x86_64"): "windows-x86_64-msvc",
+        ("Windows", "ARM64"): "windows-arm64-msvc",
     }.get(key, "unknown")
+
+
+def parse_ldd_non_system(ldd_stdout: str) -> tuple[list[str], list[str]]:
+    """Parse Linux `ldd` output into `(all_libs, non_system_libs)`."""
+    libs: list[str] = []
+    non_system: list[str] = []
+    sys_prefixes = ("/lib/", "/usr/lib/", "/lib64/", "/usr/lib64/")
+    for raw in ldd_stdout.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("linux-vdso.so"):
+            continue
+        if "=>" in line:
+            name, rhs = [p.strip() for p in line.split("=>", 1)]
+            if rhs.startswith("not found"):
+                libs.append(name)
+                non_system.append(f"{name} (not found)")
+                continue
+            path = rhs.split(" (", 1)[0].strip()
+        else:
+            path = line.split(" (", 1)[0].strip()
+        if not path:
+            continue
+        libs.append(path)
+        if path.startswith("/lib/ld-linux") or path.startswith("/lib64/ld-linux") or path.startswith(sys_prefixes):
+            continue
+        non_system.append(path)
+    return libs, non_system
+
+
+def parse_windows_non_system_dlls(dump_stdout: str) -> tuple[list[str], list[str]]:
+    """Parse `dumpbin /dependents` or `objdump -p` DLL names into `(all_dlls, non_system_dlls)`."""
+    system_dlls = {
+        "kernel32.dll",
+        "ntdll.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "advapi32.dll",
+        "shell32.dll",
+        "ole32.dll",
+        "ws2_32.dll",
+        "bcrypt.dll",
+        "crypt32.dll",
+        "ucrtbase.dll",
+        "msvcrt.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+    }
+    dlls: list[str] = []
+    non_system: list[str] = []
+    for raw in dump_stdout.splitlines():
+        line = raw.strip()
+        if line.lower().startswith("dll name:"):
+            name = line.split(":", 1)[1].strip()
+        elif line.lower().endswith(".dll") and " " not in line:
+            name = line
+        else:
+            continue
+        dlls.append(name)
+        low = name.lower()
+        if low in system_dlls or low.startswith("api-ms-win-") or low.startswith("ext-ms-win-"):
+            continue
+        non_system.append(name)
+    return dlls, non_system
+
+
+def _host_receipt_metadata(host_id: str, checks: dict[str, Any], host_all_ok: bool) -> dict[str, Any]:
+    if host_id.startswith("macos-"):
+        selected_path = f"native-{host_id} + CoreAudio/Metal/Chrome-WebGPU"
+        fallback_sem = "WebGPU unavailable -> CPU Wasm + WebGL2/Canvas2D; missing device -> explicit BLOCKED"
+        cmds = [
+            "python3 -B bench/v010/q04/qualify.py --out <OUT>",
+            "tools/dist/install.sh (tamper + checksum-name + repair + overwrite controls)",
+            "env -i <isolated>/hello_q04",
+        ]
+    elif host_id.startswith("linux-"):
+        selected_path = f"native-{host_id} + ALSA/PulseAudio/Vulkan/Chrome-WebGPU"
+        fallback_sem = "Vulkan/WebGPU unavailable -> CPU Wasm + software/Canvas2D; missing device -> explicit BLOCKED"
+        cmds = [
+            "python3 -B bench/v010/q04/qualify.py --out <OUT>",
+            "sh tools/dist/install.sh (tamper + checksum-name + repair + overwrite controls)",
+            "env -i <isolated>/hello_q04",
+            "python3 -B bench/v010/q04/gui_walk.py --mode web --out <OUT>/gui_walk.json",
+        ]
+    elif host_id.startswith("windows-"):
+        selected_path = f"native-{host_id} + WASAPI/D3D12/Chrome-WebGPU"
+        fallback_sem = "D3D12/WebGPU unavailable -> CPU Wasm + Canvas2D; missing device -> explicit BLOCKED"
+        cmds = [
+            "python -B bench/v010/q04/qualify.py --out <OUT>",
+            "powershell -File tools/dist/install.ps1 (tamper + checksum + repair + overwrite controls)",
+            "<isolated>/hello_q04.exe (stripped environment)",
+            "python -B bench/v010/q04/gui_walk.py --mode web --out <OUT>/gui_walk.json",
+        ]
+    else:
+        selected_path = f"native-{host_id}"
+        fallback_sem = "missing device -> explicit BLOCKED"
+        cmds = ["python3 -B bench/v010/q04/qualify.py --out <OUT>"]
+    return {
+        "status": "passed_on_hardware" if host_all_ok else "not_run_on_host",
+        "selected_path": selected_path,
+        "fallback_semantics": fallback_sem,
+        "cmds": cmds,
+        "summary": (
+            f"host_all_ok={host_all_ok}, dist_suite={checks['dist_unit_suite']['ok']}, "
+            f"tamper_repair={checks['failed_install_and_repair']['ok']}, "
+            f"disconnected_launch={checks['disconnected_launch_hidden_libs']['ok']}"
+        ),
+    }
 
 
 def _run(args: list[str], *, cwd: Path = REPO, env: dict[str, str] | None = None, timeout: int = 180) -> subprocess.CompletedProcess[str]:
@@ -165,12 +277,13 @@ def _check_disconnected_launch(slime_bin: Path) -> dict[str, Any]:
         out_dir = td_path / "build"
         out_dir.mkdir()
         build = _run([str(slime_bin), "build", str(src_path), "--release", "--out", str(out_dir)], timeout=120)
-        bin_path = out_dir / "hello_q04"
+        bin_name = "hello_q04.exe" if platform.system() == "Windows" else "hello_q04"
+        bin_path = out_dir / bin_name
         if build.returncode != 0 or not bin_path.is_file():
             return {"ok": False, "build_rc": build.returncode, "stderr": inv_mod.redact_text(build.stderr[-400:], REPO)}
         isolated = td_path / "empty_host"
         isolated.mkdir()
-        standalone = isolated / "hello_q04"
+        standalone = isolated / bin_name
         shutil.copy2(bin_path, standalone)
         os.chmod(standalone, 0o755)
         # Run with build/dev/cargo/library env completely stripped.
@@ -186,6 +299,16 @@ def _check_disconnected_launch(slime_bin: Path) -> dict[str, Any]:
                 libs.append(dep)
                 if not (dep.startswith("/usr/lib/") or dep.startswith("/System/Library/")):
                     non_system_libs.append(dep)
+        elif platform.system() == "Linux" and shutil.which("ldd"):
+            ld = _run(["ldd", str(standalone)], timeout=15)
+            libs, non_system_libs = parse_ldd_non_system(ld.stdout)
+        elif platform.system() == "Windows":
+            if shutil.which("dumpbin"):
+                db = _run(["dumpbin", "/dependents", str(standalone)], timeout=15)
+                libs, non_system_libs = parse_windows_non_system_dlls(db.stdout)
+            elif shutil.which("objdump"):
+                od = _run(["objdump", "-p", str(standalone)], timeout=15)
+                libs, non_system_libs = parse_windows_non_system_dlls(od.stdout)
         return {
             "ok": clean_run.returncode == 0 and not non_system_libs,
             "binary_bytes": standalone.stat().st_size,
@@ -247,11 +370,14 @@ def _check_wasm_and_docker(slime_bin: Path) -> dict[str, Any]:
                 docker_note = (dr.stdout or dr.stderr).strip().splitlines()[-1] if (dr.stdout or dr.stderr) else ""
             else:
                 docker_note = "docker daemon unavailable or image not cached"
+        docker_x64 = docker_ok and platform.machine() == "x86_64"
+        docker_arm64 = docker_ok and platform.machine() in ("arm64", "aarch64")
         return {
             "ok": magic_ok,
             "wasm_bytes": len(wasm_bytes),
             "wasm_magic_ok": magic_ok,
-            "docker_linux_arm64_offline_ok": docker_ok,
+            "docker_linux_arm64_offline_ok": docker_arm64,
+            "docker_linux_x86_64_offline_ok": docker_x64,
             "docker_note": docker_note,
         }
 
@@ -351,25 +477,29 @@ def run_qualification(out_dir: Path, slime_bin: Path, *, skip_slow: bool = False
         probe = clang_probes.get(tid, {})
         emulator: str | None = None
         if tid == host_id:
-            status = "passed_on_hardware" if host_all_ok else "not_run_on_host"
-            selected_path = f"native-{host_id} + CoreAudio/Metal/Chrome-WebGPU"
-            fallback_sem = "WebGPU unavailable -> CPU Wasm + WebGL2/Canvas2D; missing device -> explicit BLOCKED"
-            cmds = [
-                "python3 -B bench/v010/q04/qualify.py --out <OUT>",
-                "tools/dist/install.sh (tamper + checksum-name + repair + overwrite controls)",
-                "env -i <isolated>/hello_q04",
-            ]
-            summary = f"host_all_ok={host_all_ok}, dist_suite={checks['dist_unit_suite']['ok']}, tamper_repair={checks['failed_install_and_repair']['ok']}, disconnected_launch={checks['disconnected_launch_hidden_libs']['ok']}"
+            meta = _host_receipt_metadata(host_id, checks, host_all_ok)
+            status = meta["status"]
+            selected_path = meta["selected_path"]
+            fallback_sem = meta["fallback_semantics"]
+            cmds = meta["cmds"]
+            summary = meta["summary"]
         elif tid == "wasm32-browser" and checks["wasm_and_docker"]["wasm_magic_ok"]:
             status = "passed_on_hardware" if (skip_slow or checks.get("browser_offline_apps", {}).get("ok")) else "cross_compiled_only"
             selected_path = "wasm32-unknown-unknown + Chrome headless WebGPU/CPU + Orbit Mini (<3KB gz)"
             fallback_sem = "WebGPU absent -> Wasm CPU; streaming unavailable on file:// -> buffered compile"
             cmds = ["node apps/orbit/build.mjs <out> --mini", "node apps/orbit/verify_x06.mjs <out>"]
-            summary = f"wasm_bytes={checks['wasm_and_docker']['wasm_bytes']}, docker_linux_arm64_offline={checks['wasm_and_docker']['docker_linux_arm64_offline_ok']}"
+            summary = f"wasm_bytes={checks['wasm_and_docker']['wasm_bytes']}, docker_linux_arm64_offline={checks['wasm_and_docker']['docker_linux_arm64_offline_ok']}, docker_linux_x86_64_offline={checks['wasm_and_docker'].get('docker_linux_x86_64_offline_ok', False)}"
         elif tid == "linux-arm64-gnu" and checks["wasm_and_docker"]["docker_linux_arm64_offline_ok"]:
             status = "passed_in_emulator"
             emulator = "Docker Desktop aarch64 node:26-bookworm-slim (--network=none)"
             selected_path = "offline Linux aarch64 container executing Slime orbit.wasm"
+            fallback_sem = "full native Linux desktop installer walk remains open on physical host"
+            cmds = ["docker run --rm --network=none node:26-bookworm-slim node -e <orbit.wasm check>"]
+            summary = checks["wasm_and_docker"]["docker_note"]
+        elif tid == "linux-x86_64-gnu" and checks["wasm_and_docker"].get("docker_linux_x86_64_offline_ok"):
+            status = "passed_in_emulator"
+            emulator = "Docker x86_64 node:26-bookworm-slim (--network=none)"
+            selected_path = "offline Linux x86_64 container executing Slime orbit.wasm"
             fallback_sem = "full native Linux desktop installer walk remains open on physical host"
             cmds = ["docker run --rm --network=none node:26-bookworm-slim node -e <orbit.wasm check>"]
             summary = checks["wasm_and_docker"]["docker_note"]

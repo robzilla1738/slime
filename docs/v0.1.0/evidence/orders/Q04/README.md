@@ -64,3 +64,12 @@ python3 -B bench/v010/q04/qualify.py --slime "$SLIME_BIN" --out target/q04-recei
 
 - **External (`plan.json`):** `hardware: every device in the platform table` — only `macos-arm64` (Apple M5 Max Metal 4, CoreAudio, Chrome `159.0.8154.113`) and `wasm32-browser` ran on physical hardware here. Physical Linux (`x86_64`/`arm64`/`riscv64`/`armv7`), Windows (`x86_64`/`arm64`), macOS `x86_64`, FreeBSD, iPhone/iOS, Android, bare-metal MCU boards (`riscv32`/`thumb`), WASI runtimes, Xtensa ESP32/S3, and the clean-machine **no-developer-tools GUI walk** (type, paste, save, close, reopen, update, uninstall with screenshots/logs on clean Linux, macOS, and Windows machines) remain open.
 - **Host notes:** Docker Desktop daemon socket was unavailable during the run; `safaridriver` Remote Automation is disabled; `A01`/`A03`/`A07`/`A10`/`A17`/`A18`/`A19`/`A20`/`A21`/`A22`/`A23`/`A25`/`A26` fleet-wide qualification gates belong to milestone/release runs (`Q09`/`Q10`).
+
+## Addendum — Wave 2C (`v0.1.0/feat/w2c-s05-w03-b05-q04`)
+
+- **Cross-OS host receipts (`bench/v010/q04/qualify.py`):** added `windows-x86_64-msvc` / `windows-arm64-msvc` host target IDs, `_host_receipt_metadata` (preserving `macos-arm64` metadata verbatim while adding Linux ALSA/PulseAudio/Vulkan and Windows WASAPI/D3D12 branches), `parse_ldd_non_system` / `parse_windows_non_system_dlls` for `_check_disconnected_launch`, and architecture-scoped `docker_linux_x86_64_offline_ok` alongside `docker_linux_arm64_offline_ok` (plus matching `linux-x86_64-gnu` emulator receipt branch).
+- **Scripted GUI-walk runner (`bench/v010/q04/gui_walk.py`):** pure Python 3.9+ stdlib runner supporting `--mode web` (headless Chrome CDP `type -> paste -> save -> close -> reopen`, persistence check, zero JS errors, zero external requests, optional screenshot) and `--mode app` (clean-env launch stability / clean exit / terminate check, leak-scanned JSON output).
+- **Verified (macOS `arm64`, exit `0`):**
+  - `python3 -B bench/v010/q04/test_q04_qualify.py -v`: **6/6 OK** (live headless Chrome `type -> paste -> save -> close -> reopen`, app mode exit/hold/bad-exit/missing controls, cross-OS metadata & `ldd`/DLL parsers).
+  - `python3 -B bench/v010/q04/qualify.py --slime <slime> --out <tmp> --skip-slow`: `core_checks_ok: true`, `29` receipts (`passed_on_hardware: 2`, `cross_compiled_only: 21`, `blocked_missing_toolchain: 6`).
+- **Still open:** Physical Linux x86-64 / Windows x86-64 execution of `qualify.py` and OS-native GUI installer walks remain external hardware runs.
