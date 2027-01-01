@@ -8,7 +8,7 @@ use crate.token.{Diag, diag_new}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, PatKind, StmtKind, TyKind,
 }
-use crate.resolve.{ResolvedProgram, SymKind}
+use crate.resolve.{ResolvedProgram, SymKind, resolve_type}
 
 pub struct VarBinding {
     pub name: String,
@@ -433,28 +433,20 @@ fn lookup_method_sig(prog: ResolvedProgram, owner: str, method: str) -> Option<S
     None
 }
 
-fn lookup_struct_field(prog: ResolvedProgram, owner: str, field: str) -> Option<String> {
-    let base = strip_generics(owner)
-    let mut i = 0usize
-    while i < prog.syms.len() {
-        let is_st = match prog.syms[i].kind { .Struct => true, _ => false }
-        if is_st && prog.syms[i].name.as_str() == base.as_str() {
-            match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
-                Some(mi) => {
-                    let iu = prog.syms[i].item_id.to_usize()
-                    let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
-                    let fe = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
-                    while fi < fe {
-                        if prog.mods[mi].ast.fields[fi].name.as_str() == field {
-                            return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty))
-                        }
-                        fi += 1usize
-                    }
-                }
-                None => {}
-            }
+fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: str) -> Option<String> {
+    let module = match find_mod_idx(prog, current) { Some(m) => m, None => return None }
+    let (mi, iu) = match resolve_type(prog, module, base_type_head(owner)) {
+        Some(key) => key,
+        None => return None,
+    }
+    if !match prog.mods[mi].ast.items[iu].kind { .Struct => true, _ => false } { return None }
+    let mut fi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
+    let fe = fi + prog.mods[mi].ast.items[iu].fields_len.to_usize()
+    while fi < fe {
+        if prog.mods[mi].ast.fields[fi].name.as_str() == field {
+            return Some(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fi].ty))
         }
-        i += 1usize
+        fi += 1usize
     }
     None
 }
@@ -647,7 +639,7 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
             while i < kl {
                 let kp = ast.pat_ids[(ks + i).to_usize()]
                 let fn_s = ast.strs[(fns0 + i).to_usize()].clone()
-                let fty = match lookup_struct_field(prog, ty, fn_s.as_str()) {
+                let fty = match lookup_struct_field(prog, ctx.cur_mod.as_str(), ty, fn_s.as_str()) {
                     Some(t) => t,
                     None => String.from("unknown"),
                 }
@@ -993,7 +985,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 set_expr_ty(mut ctx, eid, prop.as_str())
                 return prop
             }
-            match lookup_struct_field(prog, bt.as_str(), fnm) {
+            match lookup_struct_field(prog, ctx.cur_mod.as_str(), bt.as_str(), fnm) {
                 Some(ft) => { ty = ft }
                 None => {
                     if is_enum_name(prog, bt.as_str()) { ty = bt }
@@ -1161,7 +1153,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             while fi < fe {
                 let fnm = ast.field_inits[fi].name.clone()
                 let fval = ast.field_inits[fi].value
-                let want = match lookup_struct_field(prog, etext.as_str(), fnm.as_str()) {
+                let want = match lookup_struct_field(prog, ctx.cur_mod.as_str(), etext.as_str(), fnm.as_str()) {
                     Some(ft) => ft,
                     None => String.from("unknown"),
                 }

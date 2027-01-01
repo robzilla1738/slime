@@ -289,3 +289,145 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
         diags: diags,
     }
 }
+
+fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: str) -> Option<(usize, usize)> {
+    let mut si = 0usize
+    while si < prog.syms.len() {
+        if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
+            let nominal = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
+            if nominal && (module_name == requester || prog.syms[si].is_pub) {
+                let mut mi = 0usize
+                while mi < prog.mods.len() {
+                    if prog.mods[mi].name.as_str() == module_name {
+                        return Some((mi, prog.syms[si].item_id.to_usize()))
+                    }
+                    mi += 1usize
+                }
+            }
+        }
+        si += 1usize
+    }
+    None
+}
+
+pub fn resolve_type(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
+    let cur_mod = prog.mods[mod_index].name.clone()
+    let current = cur_mod.as_str()
+    let (module_name, leaf) = split_use_leaf(prog, name, current)
+    let local = declared_type(prog, module_name.as_str(), leaf.as_str(), current)
+    if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
+    let mut found: Option<(usize, usize)> = None
+    let mut named = false
+    let mut ambiguous = false
+    let mut ti = 0usize
+    while ti < prog.mods[mod_index].ast.top_items.len() {
+        let iu = prog.mods[mod_index].ast.top_items[ti].to_usize()
+        if match prog.mods[mod_index].ast.items[iu].kind { .Use => true, _ => false } {
+            let paths = expand_use_paths(prog.mods[mod_index].ast.items[iu].name.as_str())
+            let mut pi = 0usize
+            while pi < paths.len() {
+                let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
+                let explicit = imported.as_str() == name
+                if explicit || (!named && imported == "*") {
+                    match declared_type(prog, src.as_str(), name, current) {
+                        Some((mi, item)) => {
+                            if explicit && !named { found = None; ambiguous = false; named = true }
+                            match found {
+                                Some((prev_m, prev_item)) => {
+                                    if mi != prev_m || item != prev_item { ambiguous = true }
+                                }
+                                None => { found = Some((mi, item)) }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                pi += 1usize
+            }
+        }
+        ti += 1usize
+    }
+    if ambiguous { None } else { found }
+}
+
+/// Expands a parsed `use` path such as `crate.a.{b, c.{d}}` into full dotted
+/// paths (`crate.a.b`, `crate.a.c.d`).
+pub fn expand_use_paths(path: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    let b = path.as_bytes()
+    let mut open = b.len()
+    let mut k = 0usize
+    while k < b.len() { if b[k] == 123u8 { open = k; break }; k += 1usize }
+    if open == b.len() {
+        out.push(String.from(path))
+        return out
+    }
+    let prefix = path[0usize..open]
+    let mut close = b.len()
+    let mut depth = 0u32
+    k = open
+    while k < b.len() {
+        if b[k] == 123u8 { depth += 1u32 }
+        else if b[k] == 125u8 && depth > 0u32 {
+            depth -= 1u32
+            if depth == 0u32 { close = k; break }
+        }
+        k += 1usize
+    }
+    if close == b.len() { return out }
+    let mut part_s = open + 1usize
+    depth = 0u32
+    k = open + 1usize
+    while k <= close {
+        let at_end = k == close
+        let ch = if at_end { 44u8 } else { b[k] }
+        if ch == 123u8 { depth += 1u32 }
+        else if ch == 125u8 && depth > 0u32 { depth -= 1u32 }
+        else if ch == 44u8 && depth == 0u32 {
+            let part = path[part_s..k]
+            if part.len() > 0usize {
+                let mut full = String.from(prefix)
+                full.push_str(part)
+                let sub = expand_use_paths(full.as_str())
+                let mut si = 0usize
+                while si < sub.len() { out.push(sub[si].clone()); si += 1usize }
+            }
+            part_s = k + 1usize
+        }
+        k += 1usize
+    }
+    out
+}
+
+/// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
+pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String, String) {
+    let b = path.as_bytes()
+    let mut last = b.len()
+    let mut prev = b.len()
+    let mut k = 0usize
+    while k < b.len() {
+        if b[k] == 46u8 { prev = last; last = k }
+        k += 1usize
+    }
+    if last == b.len() { return (String.from(cur_mod), String.from(path)) }
+    let leaf = String.from(path[last + 1usize..b.len()])
+    let ms = if prev == b.len() { 0usize } else { prev + 1usize }
+    let m = path[ms..last]
+    if m == "self" { return (String.from(cur_mod), leaf) }
+    if m == "super" {
+        let mut owner = String.from(cur_mod)
+        let mut start = 0usize
+        while start < last {
+            let mut end = start
+            while end < last && b[end] != 46u8 { end += 1usize }
+            if path[start..end] != "super" { return (String.new(), leaf) }
+            let mut mi = 0usize
+            while mi < prog.mods.len() && prog.mods[mi].name != owner { mi += 1usize }
+            if mi == prog.mods.len() { return (String.new(), leaf) }
+            owner = prog.mods[mi].parent.clone()
+            start = end + 1usize
+        }
+        return (owner, leaf)
+    }
+    (String.from(m), leaf)
+}

@@ -11,7 +11,7 @@ use crate.token.{Diag, diag_new}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
-use crate.resolve.{ResolvedProgram}
+use crate.resolve.{ResolvedProgram, resolve_type, expand_use_paths, split_use_leaf}
 use crate.check.{CheckResult, base_type_head, generic_inner, is_copy_primitive, split_top_comma, ty_to_str}
 
 struct LocalState {
@@ -59,65 +59,6 @@ fn collect_copy_bounds(ast: Ast, mut ctx: BorrowCtx, item: usize) {
 
 // Return the declaring module and item together. A name shared by a
 // sibling is never a reason to assume its Copy attribute.
-fn declared_type(prog: ResolvedProgram, module_name: str, name: str, requester: str) -> Option<(usize, usize)> {
-    let mut si = 0usize
-    while si < prog.syms.len() {
-        if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
-            let nominal = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
-            if nominal && (module_name == requester || prog.syms[si].is_pub) {
-                let mut mi = 0usize
-                while mi < prog.mods.len() {
-                    if prog.mods[mi].name.as_str() == module_name {
-                        return Some((mi, prog.syms[si].item_id.to_usize()))
-                    }
-                    mi += 1usize
-                }
-            }
-        }
-        si += 1usize
-    }
-    None
-}
-
-fn resolve_type(prog: ResolvedProgram, ctx: BorrowCtx, name: str) -> Option<(usize, usize)> {
-    let current = ctx.cur_mod.as_str()
-    let (module_name, leaf) = split_use_leaf(prog, name, current)
-    let local = declared_type(prog, module_name.as_str(), leaf.as_str(), current)
-    if name.contains(".") || match local { Some(_) => true, _ => false } { return local }
-    let mut found: Option<(usize, usize)> = None
-    let mut named = false
-    let mut ambiguous = false
-    let mut ti = 0usize
-    while ti < prog.mods[ctx.mod_index].ast.top_items.len() {
-        let iu = prog.mods[ctx.mod_index].ast.top_items[ti].to_usize()
-        if match prog.mods[ctx.mod_index].ast.items[iu].kind { .Use => true, _ => false } {
-            let paths = expand_use_paths(prog.mods[ctx.mod_index].ast.items[iu].name.as_str())
-            let mut pi = 0usize
-            while pi < paths.len() {
-                let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), current)
-                let explicit = imported.as_str() == name
-                if explicit || (!named && imported == "*") {
-                    match declared_type(prog, src.as_str(), name, current) {
-                        Some((mi, item)) => {
-                            if explicit && !named { found = None; ambiguous = false; named = true }
-                            match found {
-                                Some((prev_m, prev_item)) => {
-                                    if mi != prev_m || item != prev_item { ambiguous = true }
-                                }
-                                None => { found = Some((mi, item)) }
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                pi += 1usize
-            }
-        }
-        ti += 1usize
-    }
-    if ambiguous { None } else { found }
-}
-
 fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
     let mut p = ctx.type_params.len()
     while p > 0usize {
@@ -125,7 +66,7 @@ fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
         if ctx.type_params[p].0.as_str() == ty { return ctx.type_params[p].1 }
     }
     if is_copy_primitive(ty) { return true }
-    let (mi, item) = match resolve_type(prog, ctx, base_type_head(ty)) {
+    let (mi, item) = match resolve_type(prog, ctx.mod_index, base_type_head(ty)) {
         Some(pair) => pair,
         None => return false,
     }
@@ -479,86 +420,28 @@ fn fn_param_is_mut(prog: ResolvedProgram, mod_nm: str, fname: str, arg_idx: usiz
     false
 }
 
-/// Expands a parsed `use` path such as `crate.a.{b, c.{d}}` into full dotted
-/// paths (`crate.a.b`, `crate.a.c.d`).
-fn expand_use_paths(path: str) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new()
-    let b = path.as_bytes()
-    let mut open = b.len()
-    let mut k = 0usize
-    while k < b.len() { if b[k] == 123u8 { open = k; break }; k += 1usize }
-    if open == b.len() {
-        out.push(String.from(path))
-        return out
-    }
-    let prefix = path[0usize..open]
-    let mut close = b.len()
-    let mut depth = 0u32
-    k = open
-    while k < b.len() {
-        if b[k] == 123u8 { depth += 1u32 }
-        else if b[k] == 125u8 && depth > 0u32 {
-            depth -= 1u32
-            if depth == 0u32 { close = k; break }
+/// Only a chain of statically named fields proves disjointness. The
+/// terminator makes "a.x." distinct from "a.xy." while "a." covers both.
+fn field_place(ast: Ast, eid: u32) -> Option<String> {
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => {
+            let mut key = ast.exprs[eu].text.clone()
+            key.push_str(".")
+            Some(key)
         }
-        k += 1usize
-    }
-    if close == b.len() { return out }
-    let mut part_s = open + 1usize
-    depth = 0u32
-    k = open + 1usize
-    while k <= close {
-        let at_end = k == close
-        let ch = if at_end { 44u8 } else { b[k] }
-        if ch == 123u8 { depth += 1u32 }
-        else if ch == 125u8 && depth > 0u32 { depth -= 1u32 }
-        else if ch == 44u8 && depth == 0u32 {
-            let part = path[part_s..k]
-            if part.len() > 0usize {
-                let mut full = String.from(prefix)
-                full.push_str(part)
-                let sub = expand_use_paths(full.as_str())
-                let mut si = 0usize
-                while si < sub.len() { out.push(sub[si].clone()); si += 1usize }
+        .Field => {
+            if ast.exprs[eu].b != NO_NODE { return None }
+            let mut key = match field_place(ast, ast.exprs[eu].a) {
+                Some(path) => path,
+                None => return None,
             }
-            part_s = k + 1usize
+            key.push_str(ast.exprs[eu].text.as_str())
+            key.push_str(".")
+            Some(key)
         }
-        k += 1usize
+        _ => None,
     }
-    out
-}
-
-/// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
-fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String, String) {
-    let b = path.as_bytes()
-    let mut last = b.len()
-    let mut prev = b.len()
-    let mut k = 0usize
-    while k < b.len() {
-        if b[k] == 46u8 { prev = last; last = k }
-        k += 1usize
-    }
-    if last == b.len() { return (String.from(cur_mod), String.from(path)) }
-    let leaf = String.from(path[last + 1usize..b.len()])
-    let ms = if prev == b.len() { 0usize } else { prev + 1usize }
-    let m = path[ms..last]
-    if m == "self" { return (String.from(cur_mod), leaf) }
-    if m == "super" {
-        let mut owner = String.from(cur_mod)
-        let mut start = 0usize
-        while start < last {
-            let mut end = start
-            while end < last && b[end] != 46u8 { end += 1usize }
-            if path[start..end] != "super" { return (String.new(), leaf) }
-            let mut mi = 0usize
-            while mi < prog.mods.len() && prog.mods[mi].name != owner { mi += 1usize }
-            if mi == prog.mods.len() { return (String.new(), leaf) }
-            owner = prog.mods[mi].parent.clone()
-            start = end + 1usize
-        }
-        return (owner, leaf)
-    }
-    (String.from(m), leaf)
 }
 
 fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
@@ -566,7 +449,7 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
     let els = ast.exprs[eu].list_start
     let ell = ast.exprs[eu].list_len
     if !checked.module_calls[mod_off + eu] { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
-    let mut mut_roots: Vec<String> = Vec.new()
+    let mut mut_places: Vec<String> = Vec.new()
     let mut ai = els.to_usize()
     let ae = ai + ell.to_usize()
     let mut arg_idx = 0usize
@@ -578,16 +461,20 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         match am {
             .Mut => match root_ident_of_expr(ast, av) {
                 Some(rn) => {
+                    let place = match field_place(ast, av) {
+                        Some(path) => path,
+                        None => { let mut root = rn.clone(); root.push_str("."); root }
+                    }
                     let mut di = 0usize
-                    while di < mut_roots.len() {
-                        if mut_roots[di].as_str() == rn.as_str() {
+                    while di < mut_places.len() {
+                        if place.starts_with(mut_places[di].as_str()) || mut_places[di].starts_with(place.as_str()) {
                             let mut msg = String.from("cannot pass `")
                             msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
                             ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
                         }
                         di += 1usize
                     }
-                    mut_roots.push(rn.clone())
+                    mut_places.push(take place)
                     match find_local(ctx, rn.as_str()) {
                         Some(li) => {
                             if !ctx.locals[li].is_mut {

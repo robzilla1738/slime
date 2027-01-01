@@ -391,6 +391,17 @@ fn lower_place(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid:
     let os = copy_op(mut c, base)
     if indexed { let _ = copy_op(mut c, idx) }
     let name = if indexed { String.new() } else { projection(ast, eu, c.descriptors.as_slice()) }
+    // Disjoint siblings may share a projected parent. Reuse its temporary
+    // so restoring one field cannot overwrite changes to another.
+    if !indexed {
+        let mut i = 0usize
+        while i < stores.len() {
+            if stores[i].dst == parent && stores[i].idx_op == NO_NODE && stores[i].field == name {
+                return c.f.rvals[stores[i].rval.to_usize()].ops_start
+            }
+            i += 1usize
+        }
+    }
     let child = emit_assign_rval(mut c, expr_ty(checked, off, eid).as_str(), MirRval {
         kind: if indexed { RvalKind.Index } else { RvalKind.Field },
         op_code: 0u32, name: name.clone(),
