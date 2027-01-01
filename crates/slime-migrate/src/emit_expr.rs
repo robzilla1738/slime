@@ -786,8 +786,11 @@ impl Emitter {
                 rendered
             }
             Expr::Binary(eb) => {
-                let lhs = self.render_expr(&eb.left);
-                let rhs = self.render_expr(&eb.right);
+                let (lhs, rhs) = if matches!(eb.op, BinOp::And(_) | BinOp::Or(_)) {
+                    (self.render_bool_expr(&eb.left), self.render_bool_expr(&eb.right))
+                } else {
+                    (self.render_expr(&eb.left), self.render_expr(&eb.right))
+                };
                 let op = match eb.op {
                     BinOp::Add(_) => "+",
                     BinOp::Sub(_) => "-",
@@ -1087,7 +1090,7 @@ impl Emitter {
                 let val = self.render_expr(&el.expr);
                 format!("let {pat} = {val}")
             }
-            Expr::Closure(ec) => self.render_closure_with_hint(ec, None),
+            Expr::Closure(ec) => self.render_closure_with_hint(ec, None, false),
             Expr::Macro(em) => self.render_macro(&em.mac, em.mac.bang_token.span.start().line),
             Expr::Await(ea) => {
                 let line = ea.await_token.span.start().line;
@@ -1496,6 +1499,7 @@ impl Emitter {
         &mut self,
         ec: &syn::ExprClosure,
         param_hint: Option<ForIterInfo>,
+        bool_body: bool,
     ) -> String {
         self.push_type_scope();
         for (idx, p) in ec.inputs.iter().enumerate() {
@@ -1515,7 +1519,11 @@ impl Emitter {
             }
         };
         let saved_pending = std::mem::take(&mut self.pending_obligations);
-        let inner_body = self.render_expr(&ec.body);
+        let inner_body = if bool_body {
+            self.render_bool_expr(&ec.body)
+        } else {
+            self.render_expr(&ec.body)
+        };
         let body = if matches!(ec.body.as_ref(), Expr::Assign(_))
             || inner_body.starts_with("let _ = ")
             || inner_body.starts_with("assert ")
@@ -1713,7 +1721,7 @@ impl Emitter {
             let saved_pending = std::mem::take(&mut self.pending_obligations);
             if let Some((_, guard)) = &arm.guard {
                 s.push_str(" if ");
-                s.push_str(&self.render_expr(guard));
+                s.push_str(&self.render_bool_expr(guard));
             }
             s.push_str(" => ");
             let arm_body = self.render_expr(&arm.body);
@@ -1758,6 +1766,30 @@ impl Emitter {
             {
                 format!("({})", self.render_expr(expr))
             }
+            _ => self.render_bool_expr(expr),
+        }
+    }
+
+    fn render_bool_expr(&mut self, expr: &Expr) -> String {
+        match expr {
+            Expr::Paren(ep) => format!("({})", self.render_bool_expr(&ep.expr)),
+            Expr::Group(eg) => self.render_bool_expr(&eg.expr),
+            Expr::Unary(eu) if matches!(eu.op, UnOp::Not(_)) => {
+                match self.classify_not_operand(&eu.expr) {
+                    NotKind::Int => format!("~{}", self.render_expr(&eu.expr)),
+                    _ => format!("!{}", self.render_bool_expr(&eu.expr)),
+                }
+            }
+            Expr::Binary(eb) if matches!(eb.op, BinOp::And(_)) => format!(
+                "{} && {}",
+                self.render_bool_expr(&eb.left),
+                self.render_bool_expr(&eb.right)
+            ),
+            Expr::Binary(eb) if matches!(eb.op, BinOp::Or(_)) => format!(
+                "{} || {}",
+                self.render_bool_expr(&eb.left),
+                self.render_bool_expr(&eb.right)
+            ),
             _ => self.render_expr(expr),
         }
     }
@@ -1869,14 +1901,41 @@ impl Emitter {
                 "any" | "all" | "find" | "filter" | "map" | "filter_map"
                     | "position" | "rposition" | "for_each" | "flat_map"
                     | "take_while" | "skip_while" | "partition"
+                    | "sort_by_key" | "dedup_by_key" | "retain"
+                    | "max_by_key" | "min_by_key" | "inspect"
             )
         {
-            self.infer_iter_closure_hint(&emc.receiver)
+            let slice_elem_hint = if !self.in_unsafe
+                && matches!(method.as_str(), "sort_by_key" | "dedup_by_key" | "retain")
+            {
+                self.infer_simple_expr_type(&emc.receiver).and_then(|raw| {
+                    let resolved = self.index.resolve_type_alias(&raw);
+                    if !is_known_safe_container(resolved) {
+                        return None;
+                    }
+                    let elem = extract_elem_type(resolved)?;
+                    self.is_safe_non_ptr_ty(elem)
+                        .then(|| self.for_iter_info_from_ty(elem, true))
+                })
+            } else {
+                None
+            };
+            slice_elem_hint.or_else(|| self.infer_iter_closure_hint(&emc.receiver))
         } else {
             None
         };
-        let args = if let (Some(hint), Some(Expr::Closure(cl))) = (iter_closure_hint, emc.args.first()) {
-            vec![self.render_closure_with_hint(cl, Some(hint))]
+        let is_bool_pred = emc.args.len() == 1
+            && matches!(
+                method.as_str(),
+                "any" | "all" | "find" | "filter" | "position" | "rposition"
+                    | "take_while" | "skip_while" | "partition" | "retain"
+            );
+        let args = if let Some(Expr::Closure(cl)) = emc.args.first().filter(|_| emc.args.len() == 1) {
+            if iter_closure_hint.is_some() || is_bool_pred {
+                vec![self.render_closure_with_hint(cl, iter_closure_hint, is_bool_pred)]
+            } else {
+                self.render_call_args(&emc.args)
+            }
         } else {
             self.render_call_args(&emc.args)
         };
@@ -3244,10 +3303,12 @@ fn is_widening_cast_safe(src: &str, dst: &str) -> bool {
         (src, dst),
         ("u8", "u16" | "u32" | "u64" | "u128" | "usize" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
             | ("u16", "u32" | "u64" | "u128" | "usize" | "i32" | "i64" | "i128" | "f32" | "f64")
-            | ("u32", "u64" | "u128" | "i64" | "i128" | "f64")
+            | ("u32", "u64" | "u128" | "usize" | "i64" | "i128" | "f64")
             | ("i8", "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
             | ("i16", "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
-            | ("i32", "i64" | "i128" | "f64")
+            | ("i32", "i64" | "i128" | "isize" | "f64")
+            | ("usize", "u64" | "u128" | "i128")
+            | ("isize", "i64" | "i128")
             | ("f32", "f64")
             | ("u8", "char")
             | ("char", "u32" | "u64" | "u128" | "i32" | "i64" | "i128")
@@ -3724,6 +3785,14 @@ impl Emitter {
                     },
                     "filter" | "take" | "skip" | "rev" | "peekable" | "step_by"
                     | "take_while" | "skip_while" | "as_slice" => self.infer_for_iter_info(&mc.receiver),
+                    "zip" if mc.args.len() == 1 => {
+                        let left = self.infer_for_iter_info(&mc.receiver);
+                        let right = self.infer_for_iter_info(&mc.args[0]);
+                        match (&left, &right) {
+                            (ForIterInfo::Unknown, ForIterInfo::Unknown) => ForIterInfo::Unknown,
+                            _ => ForIterInfo::Tuple(vec![left, right]),
+                        }
+                    }
                     "enumerate" if mc.args.is_empty() => {
                         let inner = self.infer_for_iter_info(&mc.receiver);
                         ForIterInfo::Tuple(vec![

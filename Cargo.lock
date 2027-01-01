@@ -806,6 +806,7 @@ dependencies = [
  "semver",
  "slime-app",
  "slime-check",
+ "slime-cluster",
  "slime-cranelift",
  "slime-db",
  "slime-debug",
