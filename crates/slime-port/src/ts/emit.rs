@@ -24,6 +24,8 @@ struct TsCtx {
     for_steps: Vec<Option<String>>,
     /// True inside a test file.
     in_test_file: bool,
+    /// Monotonic counter for single-evaluation `Math.max`/`Math.min` temporaries.
+    math_tmp_id: usize,
 }
 
 /// Emits a parsed `TsFile` into a `PortModule`.
@@ -44,6 +46,7 @@ pub fn emit_file(
         cur_ret_ty: "()".to_owned(),
         for_steps: Vec::new(),
         in_test_file: is_test_file,
+        math_tmp_id: 0,
     };
 
     for item in &file.items {
@@ -730,6 +733,7 @@ impl TsCtx {
                     cur_ret_ty: "()".to_owned(),
                     for_steps: Vec::new(),
                     in_test_file: self.in_test_file,
+                    math_tmp_id: self.math_tmp_id,
                 };
                 for s in body {
                     sub.emit_stmt(s);
@@ -755,7 +759,14 @@ impl TsCtx {
                 }
                 "-" => format!("-{}", self.render_expr(inner, expected_ty)),
                 "+" => self.render_expr(inner, expected_ty),
-                "!" => format!("!{}", self.render_expr(inner, Some("bool"))),
+                "!" => {
+                    let s = self.render_expr(inner, Some("bool"));
+                    if matches!(inner.as_ref(), Expr::Binary(..) | Expr::Ternary(..)) {
+                        format!("!({s})")
+                    } else {
+                        format!("!{s}")
+                    }
+                }
                 "~" => format!("~({})", self.render_expr(inner, expected_ty)),
                 _ => self.render_expr(inner, expected_ty),
             },
@@ -813,7 +824,11 @@ impl TsCtx {
                 }
                 let b = self.render_expr(base, None);
                 if field == "length" {
-                    return format!("{b}.len()");
+                    return if matches!(expected_ty, Some("f64")) {
+                        format!("{b}.len().to_f64()")
+                    } else {
+                        format!("{b}.len()")
+                    };
                 }
                 format!("{b}.{}", safe_ident(field))
             }
@@ -843,14 +858,32 @@ impl TsCtx {
                     }
                 }
             }
-            if matches!(base.as_ref(), Expr::Ident(n, _) if n == "Math") && args.len() == 1 {
-                let a = self.render_expr(&args[0], Some("f64"));
-                match field.as_str() {
-                    "floor" | "ceil" | "round" | "sqrt" | "abs" | "sin" | "cos" => {
-                        return format!("{a}.{field}()");
+            if matches!(base.as_ref(), Expr::Ident(n, _) if n == "Math") {
+                if args.len() == 1 {
+                    let a = self.render_expr(&args[0], Some("f64"));
+                    match field.as_str() {
+                        "floor" | "ceil" | "round" | "sqrt" | "abs" | "sin" | "cos" => {
+                            return format!("{a}.{field}()");
+                        }
+                        "trunc" => return format!("{a}.trunc_i32()"),
+                        _ => {}
                     }
-                    "trunc" => return format!("{a}.trunc_i32()"),
-                    _ => {}
+                } else if args.len() == 2 {
+                    let a = self.render_expr(&args[0], Some("f64"));
+                    let b = self.render_expr(&args[1], Some("f64"));
+                    let cmp = match field.as_str() {
+                        "max" => Some(">"),
+                        "min" => Some("<"),
+                        _ => None,
+                    };
+                    if let Some(op) = cmp {
+                        let ta = format!("_m{}", self.math_tmp_id);
+                        let tb = format!("_m{}", self.math_tmp_id + 1);
+                        self.math_tmp_id += 2;
+                        return format!(
+                            "{{ let {ta} = {a}; let {tb} = {b}; if !({ta} == {ta}) {{ {ta} }} else if !({tb} == {tb}) {{ {tb} }} else if {ta} {op} {tb} {{ {ta} }} else {{ {tb} }} }}"
+                        );
+                    }
                 }
             }
         }
@@ -895,6 +928,27 @@ fn collect_ts_mut_locals(stmts: &[Stmt]) -> BTreeSet<String> {
             Stmt::Expr(Expr::Postfix("++post" | "--post", inner, _), _) => {
                 if let Expr::Ident(n, _) = inner.as_ref() {
                     out.insert(safe_ident(n));
+                }
+            }
+            Stmt::Expr(Expr::Call(callee, _, _), _) => {
+                if let Expr::Member { base, field, .. } = callee.as_ref() {
+                    if matches!(
+                        field.as_str(),
+                        "push"
+                            | "pop"
+                            | "shift"
+                            | "unshift"
+                            | "splice"
+                            | "sort"
+                            | "reverse"
+                            | "set"
+                            | "delete"
+                            | "clear"
+                    ) {
+                        if let Expr::Ident(n, _) = base.as_ref() {
+                            out.insert(safe_ident(n));
+                        }
+                    }
                 }
             }
             _ => {}

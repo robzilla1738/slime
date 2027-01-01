@@ -401,9 +401,7 @@ impl GoCtx {
                         .writeln(&format!("let mut {rname}: {rt} = {}", go_default_value(&rt)));
                 }
             }
-            for st in body {
-                self.emit_stmt(st);
-            }
+            self.emit_stmts(body);
         }
 
         self.local_types.pop();
@@ -428,6 +426,30 @@ impl GoCtx {
             }
         }
         self.const_types.get(name).cloned()
+    }
+
+    fn emit_stmts(&mut self, stmts: &[Stmt]) {
+        let mut i = 0;
+        while i < stmts.len() {
+            if self.in_result_fn && i + 1 < stmts.len() {
+                if let Some((bind_name, call_expr, line)) =
+                    match_go_err_propagate(&stmts[i], &stmts[i + 1])
+                {
+                    self.em.flush_comments_before(line);
+                    let rhs_s = self.render_expr(call_expr, None);
+                    if let Some(name) = bind_name {
+                        let sn = safe_ident(name);
+                        self.em.writeln(&format!("let mut {sn} = {rhs_s}?"));
+                    } else {
+                        self.em.writeln(&format!("{rhs_s}?"));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            self.emit_stmt(&stmts[i]);
+            i += 1;
+        }
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt) {
@@ -551,18 +573,14 @@ impl GoCtx {
                 self.em.writeln(&format!("if {c} {{"));
                 self.em.indent += 1;
                 self.local_types.push(BTreeMap::new());
-                for s in then_body {
-                    self.emit_stmt(s);
-                }
+                self.emit_stmts(then_body);
                 self.local_types.pop();
                 self.em.indent -= 1;
                 if !else_body.is_empty() {
                     self.em.writeln("} else {");
                     self.em.indent += 1;
                     self.local_types.push(BTreeMap::new());
-                    for s in else_body {
-                        self.emit_stmt(s);
-                    }
+                    self.emit_stmts(else_body);
                     self.local_types.pop();
                     self.em.indent -= 1;
                 }
@@ -596,9 +614,7 @@ impl GoCtx {
                 self.em.indent += 1;
                 self.local_types.push(BTreeMap::new());
                 self.for_posts.push(post.as_deref().cloned());
-                for s in body {
-                    self.emit_stmt(s);
-                }
+                self.emit_stmts(body);
                 self.for_posts.pop();
                 if let Some(p) = post {
                     self.emit_stmt(p);
@@ -631,9 +647,7 @@ impl GoCtx {
                     self.em.writeln(&format!("let {vn} = {es}[{k}]"));
                 }
                 self.for_posts.push(None);
-                for s in body {
-                    self.emit_stmt(s);
-                }
+                self.emit_stmts(body);
                 self.for_posts.pop();
                 self.local_types.pop();
                 self.em.indent -= 1;
@@ -1109,6 +1123,64 @@ fn go_conv_target(name: &str) -> Option<&'static str> {
         "uint16" => Some("u16"),
         "uint8" | "byte" => Some("u8"),
         _ => None,
+    }
+}
+
+fn match_go_err_propagate<'a>(s0: &'a Stmt, s1: &'a Stmt) -> Option<(Option<&'a str>, &'a Expr, usize)> {
+    let (names, rhs, line) = match s0 {
+        Stmt::ShortVar(names, rhs, line) => (names, rhs, *line),
+        _ => return None,
+    };
+    if rhs.len() != 1 {
+        return None;
+    }
+    let (bind, err_name) = match names.as_slice() {
+        [v, e] if e == "err" => (Some(v.as_str()), e.as_str()),
+        [e] if e == "err" => (None, e.as_str()),
+        _ => return None,
+    };
+    let Stmt::If {
+        init: None,
+        cond,
+        then_body,
+        else_body,
+        ..
+    } = s1
+    else {
+        return None;
+    };
+    if !else_body.is_empty() || then_body.len() != 1 {
+        return None;
+    }
+    let is_err_ne_nil = matches!(
+        cond,
+        Expr::Binary("!=", l, r, _)
+            if matches!(l.as_ref(), Expr::Ident(n, _) if n == err_name)
+                && matches!(r.as_ref(), Expr::Ident(n, _) if n == "nil")
+    );
+    if !is_err_ne_nil {
+        return None;
+    }
+    let Stmt::Return(ret_exprs, _) = &then_body[0] else {
+        return None;
+    };
+    let returns_err = matches!(
+        ret_exprs.last(),
+        Some(Expr::Ident(n, _)) if n == err_name
+    );
+    let prefix_all_zero = ret_exprs
+        .split_last()
+        .is_some_and(|(_, prefix)| prefix.iter().all(is_go_zero_expr));
+    (returns_err && prefix_all_zero).then_some((bind, &rhs[0], line))
+}
+
+fn is_go_zero_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Int(s, _) => matches!(s.as_str(), "0" | "0x0" | "0X0" | "0o0" | "0b0"),
+        Expr::Float(s, _) => matches!(s.as_str(), "0" | "0.0" | "0."),
+        Expr::Str(s, _) => s.is_empty(),
+        Expr::Ident(s, _) => matches!(s.as_str(), "nil" | "false"),
+        _ => false,
     }
 }
 

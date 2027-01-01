@@ -95,3 +95,21 @@ Consistent with `AGENTS.md`'s no-nerfs rule and Z01's honest reporting, Z02 pres
    - `cargo test --locked --offline -p slime-port --no-fail-fast`: **17 / 17 passed** (`z02_blood_parity` 1/1, `z02_c_go_ts_parity` 3/3, `z02_c_sizeof_and_blood` 2/2 incl. exact `clang` LP64 oracle sum `83` + 3 opaque/union/`long double` `M_C_SIZEOF` controls + Blood v0.0.27 & malformed controls, `z02_failing_controls` 5/5, `z02_review_birch_adversarial` 6/6).
    - `cargo clippy --locked --offline --no-deps -p slime-migrate -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 4. **Still open (honest offline status):** the 20 external C repos and 20 external Blood repos are not cached offline on this host (no downloads performed per `AGENTS.md`), so `open20_c_summary.json` (pre-`478a79f9` union tainting) and `open20_blood_summary.json` (`23/247` parsed) were **not** regenerated offline. Linux/Windows runs remain open.
+
+## Wave 4C Addendum (`v0.1.0/feat/w4c-z02-port`, base `eb366bff`)
+
+1. **Blood (`crates/slime-port/src/blood/{ast,parse,emit}.rs`):**
+   - Lowered `if let` directly to `Expr::Match` (`pat => { then }, _ => { else }`) and fixed `while let` (previously discarded `_pat` and emitted `while scrut`) to `while true { match scrut { pat => { body }, _ => { break }, } }` — zero `M_BLOOD_UNSUPPORTED`.
+   - Added `Expr::Closure { params, body, line }` emitting real Slime `|params| { body }` instead of `{ /* blood closure */ ... }` + `M_BLOOD_UNSUPPORTED`.
+   - Preserved `MatchArm.guard: Option<Expr>` and emitted `pat if guard => body` (previously dropped).
+   - Kept `handler`, `resume`, `unsafe`, `comptime`, `perform` honestly flagged with `M_BLOOD_*`.
+2. **Go (`crates/slime-port/src/go/emit.rs`):**
+   - Added `emit_stmts` + `match_go_err_propagate`: inside `(T, error)` / `error` `Result`-returning functions, translates idiomatic `v, err := expr; if err != nil { return ..., err }` into `let mut v = expr?` (and `err := expr; if err != nil { return ..., err }` into `expr?`).
+3. **TypeScript (`crates/slime-port/src/ts/emit.rs`):**
+   - Fixed `collect_ts_mut_locals` to mark receivers of mutating methods (`push`/`pop`/`shift`/`unshift`/`splice`/`sort`/`reverse`/`set`/`delete`/`clear`) as `let mut` so `const xs: number[] = []; xs.push(4);` compiles cleanly in Slime.
+   - Mapped 2-arg `Math.max(a, b)` / `Math.min(a, b)` to `if a > b { a } else { b }` / `if a < b { a } else { b }`.
+   - Emitted `.len().to_f64()` when `arr.length` is used in an `f64` (`number`) context (caught by live `slime test`).
+4. **Verified (macOS `arm64`, `clang 23.1.8`, `go 1.27.5`, `node v26.15.1`, exit `0`):**
+   - `cargo test --locked --offline -p slime-port --no-fail-fast`: **25 / 25 passed** (`z02_blood_parity` 1/1, `z02_c_go_ts_parity` 3/3, `z02_c_sizeof_and_blood` 2/2, `z02_failing_controls` 5/5, `z02_review_birch_adversarial` 6/6, `z02_review_spruce_w1j_adversarial` 4/4, `z02_w4c_multilang_parity` 4/4 — live `slime test` parity for Blood `if let`/`while let`/closure/guard, C `enum`/`switch`/`const` global/bitwise vs `clang -O2`, TS `switch`/`Math.max`/`Math.min`/`xs.push`/`xs.length` vs `node --test`, plus Go `?` propagation + `go test`).
+   - `cargo clippy --locked --offline --no-deps -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+5. **Still open (honest status):** the 80 external open-source packages remain absent offline (no unapproved downloads), so `open20_*_summary.json` were not regenerated; Go's `w4c_test.go` parity ran `go test` + AST/output check (full Go stdlib `testing` + `Result` caller destructuring in `Test*` remains future work); Linux/Windows runs remain open.
