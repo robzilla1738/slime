@@ -1,0 +1,9 @@
+@cpu_gpu
+fn scale(x: f32) -> f32 { x * 2.0f32 }
+
+@cpu_gpu
+fn bias(x: f32, offset: f32) -> f32 { x + offset }
+
+fn pipeline(xs: f32) -> f32 {
+    bias(scale(xs), 3.0f32)
+}

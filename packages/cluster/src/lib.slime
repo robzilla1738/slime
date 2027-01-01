@@ -8,7 +8,7 @@ pub mod collectives
 
 pub use graph.{
     ClusterErrorKind, ClusterError, cluster_err, DeviceKind, StageRef, TensorEdge,
-    LinkTraffic, validate_edges,
+    LinkTraffic, validate_edges, format_topology_json,
 }
 pub use protocol.{FrameHeader, EffectEntry, EffectLog, encode_header, decode_header}
 pub use collectives.{all_reduce_sum_f64, all_gather_f64, broadcast_f64}
@@ -31,4 +31,7 @@ test "cluster self-test: link bytes, epoch fencing, and Neumaier all-reduce" {
     assert(log.commit_once(1u64, 7u64) && !log.commit_once(1u64, 7u64))
     let red = all_reduce_sum_f64([1.0e16f64, 1.0f64, -1.0e16f64].as_slice(), 3usize, 1usize).unwrap()
     assert(abs(red[0usize] - 1.0f64) <= 1.0e-12f64)
+    let tj = format_topology_json([c0, g0, g1].as_slice(), 1048576u64, 10000000000u64).unwrap()
+    assert(tj.len() > 40usize && tj[0usize] == 0x7bu8 && tj[tj.len() - 1usize] == 0x7du8)
+    assert(format_topology_json([c0].as_slice(), 0u64, 10u64).is_err())
 }

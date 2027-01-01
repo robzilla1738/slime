@@ -675,6 +675,12 @@
       "name": "ci"
     },
     {
+      "about": "Plan, run, and verify deterministic multi-process cluster execution",
+      "json_mode": "Flag",
+      "mcp_tool": null,
+      "name": "cluster"
+    },
+    {
       "about": "Diff baseline vs edited outcome over a `.tape`",
       "json_mode": "Flag",
       "mcp_tool": null,

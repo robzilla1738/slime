@@ -99,3 +99,87 @@ pub fn validate_edges(edges: [TensorEdge]) -> Result<LinkTraffic, ClusterError> 
         inter_machine_bytes: inter,
     })
 }
+
+fn push_ascii(mut out: Vec<u8>, s: str) {
+    let bs = s.as_bytes()
+    let mut i = 0usize
+    while i < bs.len() { out.push(bs[i]); i += 1usize }
+}
+
+fn push_u64_dec(mut out: Vec<u8>, n_in: u64) {
+    if n_in == 0u64 { out.push(0x30u8); return }
+    let mut rev: Vec<u8> = Vec.new()
+    let mut n = n_in
+    while n > 0u64 {
+        rev.push((0x30u64 + (n % 10u64)).to_u8())
+        n = n / 10u64
+    }
+    let mut i = rev.len()
+    while i > 0usize { i -= 1usize; out.push(rev[i]) }
+}
+
+/// Emits canonical `slime cluster plan --topology` JSON for the unique nodes in `stages`.
+pub fn format_topology_json(stages: [StageRef], mem_bytes: u64, link_bw_bps: u64) -> Result<Vec<u8>, ClusterError> {
+    if stages.len() == 0usize || mem_bytes == 0u64 || link_bw_bps == 0u64 {
+        return Err(cluster_err(.Empty, stages.len(), 10u32))
+    }
+    let mut node_ids: Vec<u32> = Vec.new()
+    let mut i = 0usize
+    while i < stages.len() {
+        let nid = stages[i].node_id
+        let mut seen = false
+        let mut j = 0usize
+        while j < node_ids.len() {
+            if node_ids[j] == nid { seen = true }
+            j += 1usize
+        }
+        if !seen { node_ids.push(nid) }
+        i += 1usize
+    }
+    let mut out: Vec<u8> = Vec.new()
+    push_ascii(mut out, "{\"nodes\":[")
+    let mut ni = 0usize
+    while ni < node_ids.len() {
+        let nid = node_ids[ni]
+        if ni > 0usize { push_ascii(mut out, ",") }
+        push_ascii(mut out, "{\"id\":")
+        push_u64_dec(mut out, nid.to_u64())
+        push_ascii(mut out, ",\"host\":\"node-")
+        push_u64_dec(mut out, nid.to_u64())
+        push_ascii(mut out, "\",\"devices\":[")
+        let mut first_d = true
+        let mut si = 0usize
+        while si < stages.len() {
+            let st = stages[si]
+            if st.node_id == nid {
+                let mut dup = false
+                let mut pk = 0usize
+                while pk < si {
+                    if stages[pk].node_id == nid && same_device(stages[pk], st) { dup = true }
+                    pk += 1usize
+                }
+                if !dup {
+                    if !first_d { push_ascii(mut out, ",") }
+                    first_d = false
+                    match st.device {
+                        .Cpu => push_ascii(mut out, "\"cpu\""),
+                        .Gpu => {
+                            push_ascii(mut out, "\"gpu:")
+                            push_u64_dec(mut out, st.device_index.to_u64())
+                            push_ascii(mut out, "\"")
+                        }
+                    }
+                }
+            }
+            si += 1usize
+        }
+        push_ascii(mut out, "],\"mem_bytes\":")
+        push_u64_dec(mut out, mem_bytes)
+        push_ascii(mut out, ",\"link_bw_bps\":")
+        push_u64_dec(mut out, link_bw_bps)
+        push_ascii(mut out, "}")
+        ni += 1usize
+    }
+    push_ascii(mut out, "]}")
+    Ok(out)
+}
