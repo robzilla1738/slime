@@ -1909,7 +1909,66 @@ impl Emitter {
         format!("{callee}({})", args.join(", "))
     }
 
+    /// Rust sequences lend the element. Slime get returns a checked value
+    /// directly. Only discard the conversion when its receiver proves that
+    /// exact shape, never for an arbitrary Option or iterator.
+    fn copied_lookup(&mut self, outer: &syn::ExprMethodCall) -> Option<String> {
+        if self.in_unsafe || outer.turbofish.is_some() || !outer.args.is_empty()
+            || !(outer.method == "copied" || outer.method == "cloned")
+        {
+            return None;
+        }
+        let Expr::MethodCall(access) = outer.receiver.as_ref() else { return None };
+        if access.turbofish.is_some() || !self.dispatch.known(&access.method) {
+            return None;
+        }
+        let ty = self.infer_simple_expr_type(&access.receiver)?;
+        let sequence = self.index.resolve_type_alias(&ty);
+        let vector = sequence.starts_with("Vec<")
+            && !self.index.copy_types.contains_key("Vec")
+            && !self.index.type_aliases.contains_key("Vec");
+        if !vector && !sequence.starts_with('[') {
+            return None;
+        }
+        let element = self.index.resolve_type_alias(extract_elem_type(sequence)?);
+        // A Copy record may still implement Clone with observable behavior.
+        if !self.is_safe_copy_type(element) || (outer.method == "cloned" && !is_copy_scalar(element)) {
+            return None;
+        }
+        if access.method == "get" && access.args.len() == 1 {
+            let index = &access.args[0];
+            let integer_literal = matches!(index, Expr::Lit(l) if matches!(&l.lit,
+                Lit::Int(n) if n.suffix().is_empty() || n.suffix() == "usize"));
+            if integer_literal || self.infer_simple_expr_type(index)
+                .is_some_and(|ty| self.index.resolve_type_alias(&ty) == "usize")
+            {
+                return Some(self.render_expr(&outer.receiver));
+            }
+        }
+        if !access.args.is_empty() {
+            return None;
+        }
+        if access.method == "first" {
+            let value = self.render_expr(&access.receiver);
+            let value = if needs_parens_for_postfix(&access.receiver) { format!("({value})") } else { value };
+            return Some(format!("{value}.get(0usize)"));
+        }
+        // The final index also reads the length. Restrict the repeated
+        // expression to a local binding so it cannot execute a call twice.
+        if access.method == "last" {
+            let Expr::Path(local) = access.receiver.as_ref() else { return None };
+            let name = local.path.get_ident()?;
+            self.lookup_local_info(&escape_ident(&name.to_string()))?;
+            let value = self.render_expr(&access.receiver);
+            return Some(format!("{value}.get({value}.len().saturating_sub(1usize))"));
+        }
+        None
+    }
+
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        if let Some(value) = self.copied_lookup(emc) {
+            return value;
+        }
         let line = emc.method.span().start().line;
         let method = emc.method.to_string();
         let raw_recv = self.render_expr(&emc.receiver);

@@ -104,6 +104,8 @@ pub struct Emitter {
     pub dep_names: BTreeSet<String>,
     /// Names declared locally at the top level of the active file (prevents module-shim shadowing).
     pub file_local_names: BTreeSet<String>,
+    /// Potential overrides of standard slice operations before autoderef.
+    pub(crate) dispatch: SequenceDispatch,
     /// External path dependency names referenced via Rust-2018+ `dep::...` without `use dep::...`.
     pub implicit_dep_mods: Vec<String>,
 }
@@ -148,6 +150,7 @@ impl Emitter {
             known_modules: BTreeSet::new(),
             dep_names: BTreeSet::new(),
             file_local_names: BTreeSet::new(),
+            dispatch: SequenceDispatch::default(),
             implicit_dep_mods: Vec::new(),
         }
     }
@@ -329,5 +332,46 @@ impl Emitter {
             self.obligations.push(ob);
         }
         prefix
+    }
+}
+
+/// The simplified index drops qualifiers and reference depths. Until there
+/// is full Rust method resolution, an unresolved import can bring a trait
+/// into scope (including as _), or rebind Vec. Inspect block items as well.
+#[derive(Default)]
+pub(crate) struct SequenceDispatch {
+    unresolved: bool,
+    methods: BTreeSet<String>,
+}
+
+impl SequenceDispatch {
+    pub(crate) fn known(&self, method: &syn::Ident) -> bool {
+        !self.unresolved && !self.methods.contains(&method.to_string())
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for SequenceDispatch {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        use syn::UseTree::{Name, Path};
+        let standard_vec = matches!(&item.tree, Path(root)
+            if (root.ident == "std" || root.ident == "alloc")
+            && matches!(root.tree.as_ref(), Path(module) if module.ident == "vec"
+                && matches!(module.tree.as_ref(), Name(name) if name.ident == "Vec")));
+        self.unresolved |= !standard_vec;
+    }
+
+    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+        let path = &ty.path;
+        if path.segments.len() > 1 && path.segments.last().is_some_and(|seg| seg.ident == "Vec") {
+            self.unresolved |= path.segments.len() != 3
+                || !(path.segments[0].ident == "std" || path.segments[0].ident == "alloc")
+                || path.segments[1].ident != "vec";
+        }
+        syn::visit::visit_type_path(self, ty);
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        self.methods.insert(item.sig.ident.to_string());
+        syn::visit::visit_trait_item_fn(self, item);
     }
 }
