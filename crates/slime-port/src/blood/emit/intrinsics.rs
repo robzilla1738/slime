@@ -1523,7 +1523,7 @@ pub enum Ordering { Less, Equal, Greater }");
                 self.render_as_usize(&at.2),
                 self.render_expr(&v.2, Some("u8"))
             )),
-            ("reserve", [n]) => Some(format!("{recv}.reserve({})", self.render_as_usize(&n.2))),
+            ("reserve", [n]) => Some(self.buffer_size_call(owner, method, &n.2)),
             ("push_bytes", [b]) => {
                 self.declare(
                     method,

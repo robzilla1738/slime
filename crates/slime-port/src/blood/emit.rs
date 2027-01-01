@@ -3200,9 +3200,7 @@ impl BloodCtx<'_> {
             }
             // Rewrite `.truncate(n)` to pass `usize`.
             if matches!(meth.as_str(), "truncate" | "reserve") && args.len() == 1 {
-                let recv = self.render_expr(owner, None);
-                let coerced = self.render_as_usize(&args[0].2);
-                return format!("{recv}.{meth}({coerced})");
+                return self.buffer_size_call(owner, meth, &args[0].2);
             }
             // Rewrite `x.checked_add(v)` when inside `try` -> Slime's Option already works with match;
             // normalize `.view_of_mut()` / `.view_of()` on passed slices to receiver directly.

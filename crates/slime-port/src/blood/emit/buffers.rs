@@ -50,6 +50,20 @@ pub(super) fn reads_owner(expr: &Expr, owner: &str) -> bool {
 }
 
 impl BloodCtx<'_> {
+    pub(super) fn buffer_size_call(&mut self, receiver: &Expr, method: &str, count: &Expr) -> String {
+        let target = self.render_expr(receiver, None);
+        let size = self.render_as_usize(count);
+        if path(receiver).is_some_and(|p| reads_owner(count, p.split('.').next().unwrap_or(&p))) {
+            let mut local = "_blood_size".to_owned();
+            while self.lookup_type(&local).is_some() {
+                local.push('_');
+            }
+            format!("{{ let {local} = {size}\n{target}.{method}({local}) }}")
+        } else {
+            format!("{target}.{method}({size})")
+        }
+    }
+
     /// Keep every interpolated string alive for as long as the row of views.
     /// Existing named text is borrowed in place, never moved into a new array.
     pub(super) fn text_row(&mut self, id: &str, values: &[Expr]) -> Option<(Vec<String>, String)> {
