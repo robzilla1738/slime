@@ -3360,7 +3360,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
                 }
             }
             if cg.checked.module_calls[cg.mod_off + eu] {
-                match find_module_fn(cg, etext.as_str(), "", ast.exprs[mc_base].text.as_str()) {
+                match find_module_fn(cg, etext.as_str(), "", recv.as_str()) {
                     Some(si) => return emit_fn_call(prog, ast, mut cg, si, els, ell),
                     None => return String.from("SLIME_UNRESOLVED_MODULE_FUNCTION"),
                 }
