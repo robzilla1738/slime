@@ -4,8 +4,8 @@
 //! value types (`Vec<T>`, `[T]`, `Option<T>`, `Result<T, E>`, tuples, arrays),
 //! tagged enums, methods, `mut` pass-by-pointer, and `Fs`/`Process`/`Console`.
 
-use crate.instantiate.{concrete_type, const_argument, dispatch, specialize_type}
-use crate.reflection.{Descriptor, expand_schema, projection, property}
+use crate.instantiate.{concrete_type, const_argument, specialize_type}
+use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
 use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
     nominal_name, type_key,
@@ -1110,7 +1110,7 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg) {
 }
 
 fn specialized_signature(ast: Ast, cg: Cg, eu: usize) -> Option<usize> {
-    match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu) {
+    match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu, cg.descriptors.as_slice()) {
         Some(id) => return Some(cg.first_instance + id),
         None => {}
     }
@@ -1349,8 +1349,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             if m == "to_usize" { return String.from("usize") }
             if m == "to_i8" { return String.from("i8") }
             if m == "to_i16" { return String.from("i16") }
-            if m == "to_i32" || m == "round_i32" { return String.from("i32") }
-            if m == "to_i64" { return String.from("i64") }
+            if m == "to_i32" || m == "round_i32" || m == "trunc_i32" { return String.from("i32") }
+            if m == "to_i64" || m == "trunc_i64" { return String.from("i64") }
             if m == "to_isize" { return String.from("isize") }
             if m == "to_f32" { return String.from("f32") }
             if m == "to_f64" { return String.from("f64") }
@@ -1571,6 +1571,40 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
         return String.from("0")
     }
     let coll_ty = infer_ty(prog, ast, cg, ea, "unknown")
+    match receiver_call(cg.checked, cg.mod_off + eu) {
+        Some(site) => {
+            let owner = cg.checked.receivers[site].module_id
+            let item = cg.checked.receivers[site].item
+            let impl_id = prog.mods[owner].ast.items[item].impl_ty
+            let base = prog.mods[owner].ast.tys[impl_id.to_usize()].name.clone()
+            let si = match specialized_signature(ast, cg, eu) {
+                Some(id) => id,
+                None => match find_module_fn(cg, method_leaf(prog.mods[owner].ast, item).as_str(), base.as_str(), prog.mods[owner].name.as_str()) {
+                    Some(id) => id,
+                    None => return String.from("SLIME_UNRESOLVED_ITERATOR"),
+                },
+            }
+            let initial = emit_expr(prog, ast, mut cg, ea, coll_ty.as_str())
+            let state = save_value(mut cg, coll_ty.as_str(), initial.as_str())
+            let et = unwrap_gen(cg.fns[si].ret_ty.as_str(), "Option<")
+            emit_stmt(mut cg, "  for (;;) {\n")
+            cg.depth += 1u32
+            let d0 = cg.depth
+            let mut next = emit_receiver(prog, ast, mut cg, si, state.as_str(), 0u32, 0u32)
+            let mut stop = String.from("  if (!")
+            stop.push_str(next.as_str())
+            stop.push_str(".tag) break;\n")
+            emit_stmt(mut cg, stop.as_str())
+            next.push_str(".val")
+            emit_pat_binds(prog, ast, mut cg, pat, next.as_str(), et.as_str())
+            emit_loop_body(prog, ast, mut cg, eb, ast.exprs[eu].text.as_str())
+            pop_vars(mut cg, d0)
+            cg.depth -= 1u32
+            emit_stmt(mut cg, "  }\n")
+            return String.from("0")
+        }
+        None => {}
+    }
     let mut et = String.from("unknown")
     if coll_ty.starts_with("Vec<") {
         et = unwrap_gen(coll_ty.as_str(), "Vec<")
@@ -2845,7 +2879,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 return result
             }
             if etext == "parse" && !cg.checked.module_calls[cg.mod_off + eu] {
-                let parsed = cg.checked.expr_types[cg.mod_off + eu].clone()
+                let parsed = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
                 let actual = infer_ty(prog, ast, cg, ea, "str")
                 let source = emit_expr(prog, ast, mut cg, ea, actual.as_str())
                 let text = borrow_view(actual.as_str(), source.as_str(), "str")
@@ -3929,6 +3963,14 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         return String.from("0")
     }
     let base = emit_expr(prog, ast, mut cg, ea, "unknown")
+    if m == "trunc_i32" || m == "trunc_i64" {
+        let mut call = String.from("SLIME_CAST(")
+        call.push_str(m[6usize..m.len()])
+        call.push_str(", (")
+        call.push_str(base.as_str())
+        call.push_str("))")
+        return call
+    }
     if m == "round_i32" {
         let mut call = String.from("SLIME_CAST(i32, round(")
         call.push_str(base.as_str())

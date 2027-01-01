@@ -3,9 +3,10 @@
 
 use crate.ast.{Ast, NO_NODE}
 use crate.resolve.{ResolvedProgram}
-use crate.token.{Diag, diag_new}
 
 pub struct GenericCall {
+    pub source: u32,
+    pub param: u32,
     pub caller_mod: usize,
     pub caller_item: usize,
     pub slot: usize,
@@ -22,6 +23,8 @@ pub struct Instance {
 }
 
 pub struct Dispatch {
+    pub source: u32,
+    pub index: u32,
     pub caller: u32,
     pub slot: usize,
     pub target: u32,
@@ -89,27 +92,6 @@ pub fn const_argument(ast: Ast, instances: Instances, active: u32, name: str) ->
         i += 1usize
     }
     None
-}
-
-pub fn dispatch(instances: Instances, active: u32, slot: usize) -> Option<usize> {
-    let mut i = 0usize
-    while i < instances.calls.len() {
-        if instances.calls[i].caller == active && instances.calls[i].slot == slot {
-            return Some(instances.calls[i].target.to_usize())
-        }
-        i += 1usize
-    }
-    None
-}
-
-fn same_arguments(a: [String], b: [String]) -> bool {
-    if a.len() != b.len() { return false }
-    let mut i = 0usize
-    while i < a.len() {
-        if a[i] != b[i] { return false }
-        i += 1usize
-    }
-    true
 }
 
 fn type_boundary(ch: u8) -> bool {
@@ -191,56 +173,4 @@ pub fn expands_recursively(prog: ResolvedProgram, calls: [GenericCall], call: Ge
         i += 1usize
     }
     false
-}
-
-fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32) {
-    let mut args: Vec<String> = Vec.new()
-    let mut i = 0usize
-    while i < call.args.len() {
-        let actual = concrete_type(prog.mods[call.caller_mod].ast, instances, caller, call.args[i].as_str())
-        args.push(actual)
-        i += 1usize
-    }
-    let mut target = 0usize
-    while target < instances.bodies.len() {
-        if instances.bodies[target].module_id == call.module_id && instances.bodies[target].item_id == call.item_id &&
-            same_arguments(instances.bodies[target].args.as_slice(), args.as_slice()) { break }
-        target += 1usize
-    }
-    if target == instances.bodies.len() {
-        let mut name = String.from("sl_instance_")
-        name.push_u64_dec(target.to_u64())
-        instances.bodies.push(Instance {
-            module_id: call.module_id, item_id: call.item_id, args: args, name: name,
-        })
-    }
-    instances.calls.push(Dispatch { caller: caller, slot: call.slot, target: target.to_u32() })
-}
-
-pub fn build_instances(prog: ResolvedProgram, calls: [GenericCall], mut diags: Vec<Diag>) -> Instances {
-    let mut instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    let mut i = 0usize
-    while i < calls.len() {
-        if prog.mods[calls[i].caller_mod].ast.items[calls[i].caller_item].ty_params_len == 0u32 {
-            instantiate_call(prog, mut instances, calls[i], NO_NODE)
-        }
-        i += 1usize
-    }
-    let mut cursor = 0usize
-    while cursor < instances.bodies.len() {
-        i = 0usize
-        while i < calls.len() {
-            if calls[i].caller_mod == instances.bodies[cursor].module_id && calls[i].caller_item == instances.bodies[cursor].item_id {
-                if expands_recursively(prog, calls, calls[i]) {
-                    let pos = prog.mods[calls[i].module_id].ast.items[calls[i].item_id].start
-                    diags.push(diag_new("E0408", "unbounded generic specialization", pos, pos))
-                    return instances
-                }
-                instantiate_call(prog, mut instances, calls[i], cursor.to_u32())
-            }
-            i += 1usize
-        }
-        cursor += 1usize
-    }
-    instances
 }

@@ -20,6 +20,7 @@ mod instantiate
 mod check
 mod borrow
 mod reflection
+mod specialize
 mod mir
 mod order_index
 mod table_index
@@ -32,7 +33,8 @@ use lexer.{lex_bytes, format_lex_json}
 use parser.{parse_bytes}
 use ast.{format_ast_json}
 use resolve.{resolve_check, resolve_entry}
-use check.{check_program, lift_closures}
+use check.{lift_closures}
+use specialize.{check_program}
 use borrow.{borrow_check_program}
 use testing.{run_suite}
 use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
