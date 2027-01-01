@@ -1043,7 +1043,8 @@ impl BloodCtx<'_> {
                 let name=safe_ident(&p.name);
                 if !p.is_take && !p.is_mut { self.read_params.insert(name.clone()); }
                 if p.is_take && self.mut_locals.contains(&name) {
-                    self.em.writeln(&format!("let mut _blood_owned_{name} = {name}"));
+                    let source = self.view_aliases.get(&name).map_or_else(|| name.clone(), View::value);
+                    self.em.writeln(&format!("let mut _blood_owned_{name} = {source}"));
                     self.view_aliases.insert(name.clone(),View::Alias(format!("_blood_owned_{name}")));
                 }
             }
@@ -1868,6 +1869,9 @@ impl BloodCtx<'_> {
             Expr::Char(_, _) => Some("u8".to_owned()),
             Expr::Field(base, field, _) => {
                 if let Some(path)=intrinsics::path(expr) {
+                    if let Some((ty, field)) = path.strip_prefix("std.").and_then(|path|path.split_once('.')) {
+                        if is_float_type_name(ty) && blood_std_const(ty,field).is_some() && field!="SIGN" {return Some(ty.into());}
+                    }
                     let id=safe_ident(path.strip_prefix(&format!("{}.",self.namespace.join("."))).unwrap_or(&path));
                     if self.enum_tables.contains(&id) {return self.lookup_type(&id)}
                 }
@@ -2055,6 +2059,19 @@ impl BloodCtx<'_> {
         }
     }
 
+    // Blood permits positional construction and matching in declaration
+    // order even when the enum payload is a named record.
+    fn positional_record(&self, name: &str, expected: Option<&str>, count: usize) -> Option<(String,Vec<String>)> {
+        let id = safe_ident(name);
+        let owners = self.variants.get(&id)?;
+        let owner = expected.and_then(|ty| owners.get(ty))
+            .or_else(|| owners.first().filter(|_| owners.len() == 1))?;
+        let fields = &self.aggregates.get(owner)?.variants.iter()
+            .find(|v|safe_ident(&v.name)==id)?.struct_fields;
+        if fields.is_empty() || fields.len()!=count { return None; }
+        Some((owner.clone(), fields.iter().map(|f| safe_ident(&f.name)).collect()))
+    }
+
     fn render_pattern(&self, pat: &Pattern) -> String {
         self.pattern_at(pat,None)
     }
@@ -2088,6 +2105,10 @@ impl BloodCtx<'_> {
                     }) { return format!("{head} {{ .. }}"); }
                     head
                 } else {
+                    if let Some((owner, fields))=self.positional_record(name,prefix.as_deref().or(expected),args.len()){
+                        let parts=fields.into_iter().zip(args).map(|(field,pat)|format!("{field}: {}",self.render_pattern(pat))).collect::<Vec<_>>();
+                        return format!("{owner}.{} {{ {} }}",safe_ident(name),parts.join(", "));
+                    }
                     let parts: Vec<String> = args.iter().map(|e| self.render_pattern(e)).collect();
                     format!("{head}({})", parts.join(", "))
                 }
@@ -2142,7 +2163,7 @@ impl BloodCtx<'_> {
             return Some(if joined.ends_with("BASIS") {"14695981039346656037u64"} else {"1099511628211u64"}.into());
         }
         if let Some([name]) = path.strip_prefix(self.namespace) {
-            if self.defaults.contains_key(name) || self.variants.values().any(|owners| owners.contains(name)) {
+            if self.own.contains(name) || self.defaults.contains_key(name) || self.variants.values().any(|owners| owners.contains(name)) {
                 return Some(safe_ident(name));
             }
         }
@@ -2295,6 +2316,14 @@ impl BloodCtx<'_> {
                 } else {format!(".{}", safe_ident(name))};
                 match args {
                     Some(list) => {
+                        if let Some((owner, fields))=self.positional_record(name,expected_ty,list.len()){
+                            let record = Expr::StructLit {
+                                path: vec![owner, name.clone()],
+                                fields: fields.into_iter().zip(list.iter().cloned()).collect(),
+                                type_args: Vec::new(), base: None, line: expr.line(),
+                            };
+                            return self.render_expr(&record,expected_ty);
+                        }
                         let id=safe_ident(name);
                         let payload=expected_ty.and_then(|owner|self.tuple_payloads.get(&(owner.to_owned(),id.clone())))
                             .or_else(||{
@@ -3150,6 +3179,10 @@ fn blood_std_const(ty: &str, name: &str) -> Option<&'static str> {
         ("bigint", "MAX_LIMBS") => Some("8388608u64"),
         ("f64", "INF") => Some("0x7ff0000000000000u64"),
         ("f64", "SIGN") => Some("0x8000000000000000u64"),
+        ("f32", "MIN") => Some("f32.from_bits(0xff7fffffu32)"),
+        ("f32", "MIN_POSITIVE") => Some("f32.from_bits(0x00800000u32)"),
+        ("f64", "MIN") => Some("f64.from_bits(0xffefffffffffffffu64)"),
+        ("f64", "MIN_POSITIVE") => Some("f64.from_bits(0x0010000000000000u64)"),
         ("f32", "MAX") => Some("3.4028234663852886e38f32"),
         ("f32", "NAN") => Some("f32.from_bits(0x7fc00000u32)"),
         ("f32", "INFINITY") => Some("f32.from_bits(0x7f800000u32)"),
