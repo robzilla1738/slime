@@ -659,7 +659,18 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {},
+ "active": {
+  "Q10": {
+   "agent": "helium-y03",
+   "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
+   "since": "2027-01-01T03:50:32Z",
+   "until": "2027-01-01T15:50:32Z",
+   "writes": [
+    "bench/v010/q10",
+    "docs/v0.1.0/evidence/orders/Q10"
+   ]
+  }
+ },
  "held": {},
  "provisional": {
   "B05": {
