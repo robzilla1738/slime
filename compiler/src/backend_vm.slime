@@ -1016,6 +1016,74 @@ fn table_method(mut data: Val, name: str, width: u32, take key: Val, take item: 
     (false, val_unit(), vm_err("unsupported table operation", name))
 }
 
+// The VM visits source elements in order. Floating sums use the same
+// midpoint splits and automatic leaf width as the runtime. The tree has
+// at most 256 leaves. Wrapping integer addition needs only one partial.
+fn reduction_zero(ty: str) -> Val {
+    if ty == "f64" || ty == "float" { return val_f64(0.0f64) }
+    if ty == "f32" { return val_f32(0.0f32) }
+    if ty == "bool" { return val_bool(false) }
+    if ty == "u128" { return val_wide(0u128) }
+    if wide_uint(ty) { return val_uint(0u64) }
+    val_int(0i64)
+}
+
+fn reduction_add(ty: str, a: Val, b: Val) -> Val {
+    if ty == "f64" || ty == "float" { return val_f64(a.f + b.f) }
+    if ty == "f32" { return val_f32(a.f.to_f32() + b.f.to_f32()) }
+    if ty == "bool" { return val_bool(a.b != b.b) }
+    if ty == "u128" { return val_wide(unsigned_value(a).wrapping_add(unsigned_value(b))) }
+    let n = arithmetic(ty, "wrapping_add", unsigned_bits(a.i), unsigned_bits(b.i))
+    if wide_uint(ty) { return val_uint(n.magnitude) }
+    if n.negative { return val_int(~(n.magnitude - 1u64).to_i64()) }
+    val_int(n.magnitude.to_i64())
+}
+
+fn reduction_tree(ty: str, count: u128, width: u128) -> Val {
+    if count <= width {
+        let mut leaf = reduction_zero(ty)
+        leaf.wide = count
+        return leaf
+    }
+    let mut node = val_agg("#split")
+    let half = count / 2u128
+    node.kids.push(reduction_tree(ty, half, width))
+    node.kids.push(reduction_tree(ty, count - half, width))
+    node
+}
+
+fn reduction_init(ty: str, source: Val) -> Val {
+    let mut state = val_agg(ty)
+    if ty == "f32" || ty == "f64" || ty == "float" {
+        let n = if source.s == "#range" {
+            if source.c == 0u32 { 0u128 } else { source.kids[3usize].wide + 1u128 }
+        } else { unsigned_value(source) }
+        let width = n / 256u128 + if n % 256u128 == 0u128 { 0u128 } else { 1u128 }
+        state.kids.push(reduction_tree(ty, n, width))
+    } else { state.kids.push(reduction_zero(ty)) }
+    state
+}
+
+fn reduction_push(ty: str, mut node: Val, value: Val) {
+    if node.s == "#split" {
+        let index = node.c.to_usize()
+        reduction_push(ty, mut node.kids[index], value)
+        if node.kids[index].wide == 0u128 { node.c += 1u32 }
+        node.wide = if node.c < 2u32 { 1u128 } else { 0u128 }
+    } else {
+        let left = node.wide
+        node = reduction_add(ty, node, value)
+        if is_float_value(node) { node.wide = left - 1u128 }
+    }
+}
+
+fn reduction_result(ty: str, node: Val) -> Val {
+    if node.s != "#split" { return clone_val(node) }
+    let first = reduction_result(ty, node.kids[0usize])
+    let last = reduction_result(ty, node.kids[1usize])
+    reduction_add(ty, first, last)
+}
+
 fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
     let os = m.funcs[fi].rvals[rvi].ops_start
     let ol = m.funcs[fi].rvals[rvi].ops_len
@@ -1024,6 +1092,18 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
     if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
     if match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
         let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+        if mname == "#reduce_init" {
+            return (true, reduction_init(target, locals[lid]), String.new())
+        }
+        if mname == "#reduce_push" || mname == "#reduce_done" {
+            let ty = locals[lid].s.clone()
+            if mname == "#reduce_done" {
+                return (true, reduction_result(ty.as_str(), locals[lid].kids[0usize]), String.new())
+            }
+            let value = eval_op(m, fi, os + 1u32, locals.as_slice())
+            reduction_push(ty.as_str(), mut locals[lid].kids[0usize], value)
+            return (true, val_unit(), String.new())
+        }
         if mname == "#range_take" && lid < locals.len() && locals[lid].s == "#range" {
             return advance_range(mut locals[lid])
         }

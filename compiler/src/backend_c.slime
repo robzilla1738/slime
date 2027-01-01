@@ -764,7 +764,8 @@ fn emit_array_typedef(mut out: String, arr_ty: str) {
     out.push_str("struct "); out.push_str(c_ty(arr_ty).as_str()); out.push_str(" { ")
     out.push_str(c_ty(et.as_str()).as_str())
     out.push_str(" ptr[")
-    out.push_str(al.as_str())
+    // ISO C requires physical storage even for a logical zero-length array.
+    out.push_str(if al == "0" { "1" } else { al.as_str() })
     out.push_str("]; size_t len; };\n")
 }
 
@@ -1186,6 +1187,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
     }
     match ast.exprs[eu].kind {
         .Try => concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str()),
+        .For => concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str()),
         .Int => {
             if ast.exprs[eu].suffix.len() > 0usize { return ast.exprs[eu].suffix.clone() }
             if is_int_ty(expected) { return String.from(expected) }
@@ -1586,8 +1588,76 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
 /// Emits `for pat in lo..hi`, `lo..=hi`, or over a `Vec<T>` / `[T; N]` / `[T]`.
 /// The induction variable advances before the body, so `continue` is safe and
 /// an inclusive range ending at the type's maximum never overflows.
+fn emit_parallel(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eu: usize) -> String {
+    let source = ast.exprs[eu].a
+    let block = ast.exprs[eu].b
+    let pat = ast.exprs[eu].u32_val
+    let collection = concrete_type(ast, cg.checked.instances, cg.active,
+        cg.checked.expr_types[cg.mod_off + source.to_usize()].as_str())
+    let result = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
+    let range = collection.starts_with("Range<")
+    let elem = if collection.starts_with("[") { let (et, _) = split_array_ty(collection.as_str()); et }
+        else { String.from(generic_inner(collection.as_str())) }
+    let expr = emit_expr(prog, ast, mut cg, source, collection.as_str())
+    let input = save_value(mut cg, collection.as_str(), expr.as_str())
+    let id = fresh_tmp(mut cg)
+    let mut callback = String.from("static slime_partial sl_map")
+    callback.push_str(id.as_str()); callback.push_str("(void **sl_env, size_t sl_index) {\n")
+    let mut registration = String.from("  void *env")
+    registration.push_str(id.as_str()); registration.push_str("[] = { &"); registration.push_str(input.as_str())
+    let pointers = capture_locals(mut cg, mut registration, mut callback)
+    registration.push_str(" };\n")
+    emit_stmt(mut cg, registration.as_str())
+    let prefix = cg.stmt_buf.len()
+    let count = cg.cleanup_count
+    cg.cleanup_count = 0u32
+    cg.depth += 1u32
+    let depth = cg.depth
+    let mut typed = String.from("  const ")
+    typed.push_str(c_ty(collection.as_str()).as_str()); typed.push_str(" *sl_input = sl_env[0];\n")
+    emit_stmt(mut cg, typed.as_str())
+    let value = if range {
+        let mut item = String.from("(")
+        item.push_str(c_ty(elem.as_str()).as_str())
+        item.push_str(")(sl_input->first + sl_input->stride * sl_index)")
+        item
+    } else { String.from("sl_input->ptr[sl_index]") }
+    if ast.pats[pat.to_usize()].kids_len == 2u32 {
+        let start = ast.pats[pat.to_usize()].kids_start.to_usize()
+        emit_pat_binds(prog, ast, mut cg, ast.pat_ids[start], "sl_index", "usize")
+        emit_pat_binds(prog, ast, mut cg, ast.pat_ids[start + 1usize], value.as_str(), elem.as_str())
+    } else { emit_pat_binds(prog, ast, mut cg, pat, value.as_str(), elem.as_str()) }
+    let contribution = emit_block_stmts(prog, ast, mut cg, block, result.as_str())
+    let rendered = cg.stmt_buf.clone()
+    callback.push_str(rendered[prefix..rendered.len()])
+    let field = if result == "f32" { "single" } else if result == "f64" || result == "float" { "real" } else { "integer" }
+    let kind = if result == "()" { "SL_UNIT" } else if result == "bool" { "SL_BOOL" }
+        else if field == "single" { "SL_F32" } else if field == "real" { "SL_F64" } else { "SL_INTEGER" }
+    callback.push_str("  return (slime_partial){ ."); callback.push_str(field)
+    callback.push_str(" = "); callback.push_str(contribution.as_str()); callback.push_str(" };\n}\n\n")
+    cg.handlers.push_str(callback.as_str())
+    cg.stmt_buf = String.from(rendered[0usize..prefix])
+    pop_vars(mut cg, depth)
+    cg.depth -= 1u32
+    cg.cleanup_count = count
+    for i in 0usize..pointers.len() { cg.vars[i].is_ptr = pointers[i] }
+    let mut call = String.from("slime_reduce(env")
+    call.push_str(id.as_str()); call.push_str(", sl_map"); call.push_str(id.as_str())
+    call.push_str(if range { ", slime_parallel_length(" } else { ", " })
+    call.push_str(input.as_str()); call.push_str(if range { "), " } else { ".len, " })
+    call.push_str(kind); call.push_str(")."); call.push_str(field)
+    if result == "()" {
+        emit_stmt(mut cg, "  (void)"); emit_stmt(mut cg, call.as_str()); emit_stmt(mut cg, ";\n")
+        return String.from("0")
+    }
+    let mut cast = String.from("(")
+    cast.push_str(c_ty(result.as_str()).as_str()); cast.push_str(")"); cast.push_str(call.as_str())
+    save_value(mut cg, result.as_str(), cast.as_str())
+}
+
 fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
     let eu = eid.to_usize()
+    if ast.exprs[eu].suffix == "par" { return emit_parallel(prog, ast, mut cg, eu) }
     let ea = ast.exprs[eu].a
     let eb = ast.exprs[eu].b
     let pat = ast.exprs[eu].u32_val
@@ -2080,12 +2150,7 @@ fn emit_binding(prog: ResolvedProgram, ast: Ast, mut cg: Cg, pid: u32, val_c: st
 /// Emit a separate function with references to lexical locals. The caller
 /// owns the environment for the lifetime of this registration. A later
 /// shadowing declaration never changes the addresses captured here.
-fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: bool) {
-    let id = fresh_tmp(mut cg)
-    let mut callback = String.from("static void sl_cleanup")
-    callback.push_str(id.as_str()); callback.push_str("(void **sl_env) {\n")
-    let mut registration = String.from("  void *env")
-    registration.push_str(id.as_str()); registration.push_str("[] = { NULL")
+fn capture_locals(mut cg: Cg, mut registration: String, mut callback: String) -> Vec<bool> {
     let mut pointers: Vec<bool> = Vec.new()
     let mut i = 0usize
     while i < cg.vars.len() {
@@ -2098,6 +2163,16 @@ fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: 
         cg.vars[i].is_ptr = true
         i += 1usize
     }
+    pointers
+}
+
+fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: bool) {
+    let id = fresh_tmp(mut cg)
+    let mut callback = String.from("static void sl_cleanup")
+    callback.push_str(id.as_str()); callback.push_str("(void **sl_env) {\n")
+    let mut registration = String.from("  void *env")
+    registration.push_str(id.as_str()); registration.push_str("[] = { NULL")
+    let pointers = capture_locals(mut cg, mut registration, mut callback)
     registration.push_str(" };\n  slime_guard guard"); registration.push_str(id.as_str())
     registration.push_str(";\n  slime_push_guard(&guard"); registration.push_str(id.as_str())
     registration.push_str(", sl_cleanup"); registration.push_str(id.as_str())
@@ -2117,7 +2192,7 @@ fn emit_guard(prog: ResolvedProgram, ast: Ast, mut cg: Cg, body: u32, on_error: 
     cg.handlers.push_str(callback.as_str())
     cg.stmt_buf = String.from(rendered[0usize..prefix])
     cg.cleanup_count = count + 1u32
-    i = 0usize
+    let mut i = 0usize
     while i < pointers.len() { cg.vars[i].is_ptr = pointers[i]; i += 1usize }
     emit_stmt(mut cg, registration.as_str())
 }
@@ -3401,6 +3476,7 @@ fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected
             let mut o = String.from("((")
             o.push_str(c_ty(at.as_str()).as_str())
             o.push_str("){ .ptr = { ")
+            if ell == 0u32 { o.push_str("0") }
             let mut i = 0u32
             while i < ell {
                 if i > 0u32 { o.push_str(", ") }
@@ -4699,7 +4775,8 @@ fn emit_scalar(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: str, 
 }
 
 fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str, els: u32, ell: u32, expected: str) -> String {
-    let bt = infer_ty(prog, ast, cg, ea, "unknown")
+    let hint = if (m == "as_slice" || m == "as_mut_slice") && expected.starts_with("[") { expected } else { "unknown" }
+    let bt = infer_ty(prog, ast, cg, ea, hint)
     if bt.starts_with("Range<") && (m == "rev" || m == "step_by") {
         let value = emit_expr(prog, ast, mut cg, ea, bt.as_str())
         let range = save_value(mut cg, bt.as_str(), value.as_str())
@@ -4929,7 +5006,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         emit_stmt(mut cg, line.as_str())
         return String.from("0")
     }
-    let base = emit_borrowed(prog, ast, mut cg, ea, "unknown")
+    let base = emit_borrowed(prog, ast, mut cg, ea, hint)
     if m == "trunc_i32" || m == "trunc_i64" {
         let mut call = String.from("SLIME_CAST(")
         call.push_str(m[6usize..m.len()])
