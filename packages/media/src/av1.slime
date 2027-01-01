@@ -1,6 +1,7 @@
 //! AV1 low-delay streams and reduced still pictures with 8-bit intra reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
+use super.av1_restore.{Restoration, Unit, initial_unit}
 use super.mp4.{av1_track}
 use super.ivf.{Ivf}
 use super.av1_motion.{Field, Motion, Sample, blank}
@@ -629,6 +630,8 @@ struct Slot {
 
 @copy
 struct Header {
+    lr_type: [usize; 3],
+    lr_size: [usize; 3],
     temporal: bool,
     ages: [usize; 7],
     refs: [usize; 7],
@@ -757,6 +760,8 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     }
     let mut levels = [0i32; 4]
     let mut sharp = 0usize
+    let mut lr_type = [0usize; 3]
+    let mut lr_size = [64usize; 3]
     let mut damping = 3usize
     let mut cdef_bits = 0usize
     let mut strengths = [0usize; 16]
@@ -793,7 +798,17 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
         if seq.restoration {
             let planes = if seq.mono { 1usize } else { 3usize }
             for i in 0usize..planes {
-                if r.read(data, 2usize) != 0usize { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1731u32)) }
+                lr_type[i] = r.read(data, 2usize)
+            }
+            let chroma = lr_type[1usize] != 0usize || lr_type[2usize] != 0usize
+            if chroma || lr_type[0usize] != 0usize {
+                let mut shift = r.read(data, 1usize)
+                if seq.sb == 32usize { shift += 1usize }
+                else if shift != 0usize { shift += r.read(data, 1usize) }
+                lr_size[0usize] = 64usize << shift.to_u32()
+                let half = chroma && seq.sub == 2usize && r.flag(data)
+                lr_size[1usize] = if half { lr_size[0usize] / 2usize } else { lr_size[0usize] }
+                lr_size[2usize] = lr_size[1usize]
             }
         }
     }
@@ -810,7 +825,7 @@ fn frame_header(data: [u8], mut seq: Sequence, split: bool, mut grid: Grid, slot
     }
     if seq.grain && r.flag(data) { return Err(media_err(.UnsupportedFeature, r.pos / 8usize, 1705u32)) }
     r.align(data, split)?
-    Ok(Header { inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
+    Ok(Header { lr_type: lr_type, lr_size: lr_size, inter: inter, integer: integer, high: high, filter: filter, select_ref: select_ref, primary: primary,
                 temporal: temporal, refs: refs, ages: ages, indices: indices, hint: hint, refresh: refresh, update: update,
                 adapt: adapt, screen: screen, copy: copy, offset: r.pos / 8usize, lossless: lossless,
                 base: base, delta: delta, dc: dc, ac: ac, qm: qm, levels: levels, sharp: sharp,
@@ -852,6 +867,8 @@ impl Entropy {
             r.video_base = r.cdf.len()
             r.initialize(VIDEO_CDF)
         }
+        r.initialize([11570u32, 32768u32, 0u32, 16855u32, 32768u32, 0u32,
+                      9413u32, 22581u32, 32768u32, 0u32])
         for i in 0usize..15usize { r.value = r.value * 2u32 + 1u32 - r.bit(data) }
         r
     }
@@ -928,6 +945,93 @@ impl Entropy {
             if self.bit(data) != 0u32 { return Err(media_err(.InvalidData, self.pos / 8usize, 1714u32)) }
         }
         Ok(())
+    }
+}
+
+// Each restoration coefficient is coded about the last value for the
+// same plane in this tile, including when another filter intervenes.
+fn recenter(r: i32, v: i32) -> i32 {
+    if v > 2i32 * r { return v }
+    if v % 2i32 == 0i32 { r + v / 2i32 } else { r - (v + 1i32) / 2i32 }
+}
+
+impl Entropy {
+    fn subexp(mut self, data: [u8], size: usize, k: usize) -> usize {
+        let mut start = 0usize
+        let mut bits = k
+        loop {
+            let width = 1usize << bits.to_u32()
+            if size - start <= 3usize * width {
+                let n = size - start
+                let length = ceil_log(1usize, n)
+                let cutoff = (1usize << length.to_u32()) - n
+                let short = self.literals(data, length - 1usize)
+                if short < cutoff { return start + short }
+                return start + short * 2usize - cutoff + self.literals(data, 1usize)
+            }
+            if !self.literal(data) { return start + self.literals(data, bits) }
+            if start != 0usize { bits += 1usize }
+            start += width
+        }
+    }
+
+    fn coefficient(mut self, data: [u8], low: i32, size: usize, k: usize, last: i32) -> i32 {
+        let v = self.subexp(data, size, k).to_i32()
+        let r = last - low
+        if r * 2i32 <= size.to_i32() { return low + recenter(r, v) }
+        let end = size.to_i32() - 1i32
+        low + end - recenter(end - r, v)
+    }
+
+    fn read_unit(mut self, data: [u8], mode: usize, chroma: bool, previous: Unit) -> Unit {
+        let base = self.cdf.len() - 10usize
+        let mut unit = previous
+        unit.kind = if mode == 2usize { self.symbol(data, base, 2usize) }
+                    else if mode == 3usize { 2usize * self.symbol(data, base + 3usize, 2usize) }
+                    else { self.symbol(data, base + 6usize, 3usize) }
+        if unit.kind == 1usize {
+            let low = [-5i32, -23i32, -17i32]
+            for pass in 0usize..2usize {
+                for j in 0usize..3usize {
+                    let i = pass * 3usize + j
+                    unit.taps[i] = if chroma && j == 0usize { 0i32 } else {
+                        self.coefficient(data, low[j], 16usize << j.to_u32(), j + 1usize, previous.taps[i])
+                    }
+                }
+            }
+        }
+        if unit.kind == 2usize {
+            unit.set = self.literals(data, 4usize)
+            unit.wide = if unit.set >= 10usize && unit.set < 14usize { 0i32 } else {
+                self.coefficient(data, -96i32, 128usize, 4usize, previous.wide)
+            }
+            unit.source = if unit.set >= 14usize { 95i32 } else {
+                self.coefficient(data, -32i32, 128usize, 4usize, previous.source)
+            }
+        }
+        unit
+    }
+
+    // Unit origins follow the frame grid even when a tile cuts through
+    // a unit. A small final fragment belongs to the preceding unit.
+    fn restoration(mut self, data: [u8], mut grid: Restoration, mut prev: [Unit; 3],
+                   x: usize, y: usize, side: usize) {
+        for p in 0usize..3usize {
+            let plane = grid.planes[p]
+            if plane.mode == 0usize { continue }
+            let span = plane.size * plane.scale
+            let row = (y + span - 1usize) / span
+            let col = (x + span - 1usize) / span
+            let rows = min(plane.rows, (y + side + span - 1usize) / span)
+            let cols = min(plane.cols, (x + side + span - 1usize) / span)
+            for j in row..rows {
+                for i in col..cols {
+                    let unit = self.read_unit(data, plane.mode, p != 0usize, prev[p])
+                    grid.units[plane.start + j * plane.cols + i] = unit
+                    prev[p] = unit
+                }
+            }
+        }
     }
 }
 
@@ -2715,7 +2819,7 @@ impl Plane {
 }
 
 impl Tile {
-    fn postprocess(mut self) {
+    fn postprocess(mut self, grid: Restoration) {
         self.y.deblock(self.seq, self.header, 0usize, self.motion)
         if !self.seq.mono {
             self.u.deblock(self.seq, self.header, 1usize, self.motion)
@@ -2725,12 +2829,21 @@ impl Tile {
         for i in 0usize..16usize {
             if self.header.strengths[i] != 0usize { active = true }
         }
-        if !active { return }
+        if !active && grid.units.len() == 0usize { return }
         // The direction and every neighborhood read must see the same
         // deblocked picture, never another pixel's enhanced result.
         let luma = self.y.snapshot()
         let u = self.u.snapshot()
         let v = self.v.snapshot()
+        if active { self.cdef_filter(luma.as_slice(), u.as_slice(), v.as_slice()) }
+        if grid.units.len() != 0usize {
+            grid.apply(0usize, mut self.y.pixels, luma.as_slice(), self.y.width * 4usize)
+            grid.apply(1usize, mut self.u.pixels, u.as_slice(), self.u.width * 4usize)
+            grid.apply(2usize, mut self.v.pixels, v.as_slice(), self.v.width * 4usize)
+        }
+    }
+
+    fn cdef_filter(mut self, luma: [u8], u: [u8], v: [u8]) {
         let stride = self.y.width
         let side = 8usize / self.seq.sub
         let damping = self.header.damping
@@ -2741,12 +2854,12 @@ impl Tile {
                 let at = y * 2usize * stride + x * 2usize
                 if self.y.seen[at] >= 64u8 && self.y.seen[at + 1usize] >= 64u8 &&
                    self.y.seen[at + stride] >= 64u8 && self.y.seen[at + stride + 1usize] >= 64u8 { continue }
-                let (dir, variance) = direction(luma.as_slice(), stride * 4usize, x * 8usize, y * 8usize)
-                self.y.enhance(luma.as_slice(), x * 8usize, y * 8usize, 8usize, false, self.header.strengths[idx], damping, dir, variance)
+                let (dir, variance) = direction(luma, stride * 4usize, x * 8usize, y * 8usize)
+                self.y.enhance(luma, x * 8usize, y * 8usize, 8usize, false, self.header.strengths[idx], damping, dir, variance)
                 if !self.seq.mono {
                     let strength = self.header.strengths[idx + 8usize]
-                    self.u.enhance(u.as_slice(), x * side, y * side, side, true, strength, damping - 1usize, dir, variance)
-                    self.v.enhance(v.as_slice(), x * side, y * side, side, true, strength, damping - 1usize, dir, variance)
+                    self.u.enhance(u, x * side, y * side, side, true, strength, damping - 1usize, dir, variance)
+                    self.v.enhance(v, x * side, y * side, side, true, strength, damping - 1usize, dir, variance)
                 }
             }
         }
@@ -2831,10 +2944,15 @@ impl Tile {
         }
     }
 
-    fn reconstruct(mut self, data: [u8], frames: [Av1Still]) -> Result<(), MediaError> {
+    fn reconstruct(mut self, data: [u8], frames: [Av1Still], mut grid: Restoration,
+                   x: usize, y: usize) -> Result<(), MediaError> {
         let sb = self.seq.sb
+        let mut prev = [initial_unit(); 3]
         for j in 0usize..((self.y.height + sb - 1usize) / sb) {
             for i in 0usize..((self.y.width + sb - 1usize) / sb) {
+                if grid.units.len() != 0usize {
+                    self.r.restoration(data, mut grid, mut prev, (x + i * sb) * 4usize, (y + j * sb) * 4usize, sb * 4usize)
+                }
                 self.partition(data, frames, i * sb, j * sb, sb)?
             }
         }
@@ -2876,6 +2994,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
         }
         decoder.motion.overlay(slots[header.refs[1usize]].saved.as_slice(), header.ages[1usize])
     }
+    let mut restoration = Restoration.new(seq.width, seq.height, seq.sub, header.lr_type, header.lr_size)
     decoder.r.inherit(header, slots.as_slice())?
     let save = !seq.still && header.refresh != 0usize
     let mut initial: Vec<u32> = Vec.new()
@@ -2883,7 +3002,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
         for i in 0usize..decoder.r.cdf.len() { initial.push(decoder.r.cdf[i]) }
     }
     if spans.len() == 1usize {
-        decoder.reconstruct(first, frames)?
+        decoder.reconstruct(first, frames, mut restoration, 0usize, 0usize)?
     } else {
         let cols = grid.x.len() - 1usize
         for i in 0usize..spans.len() {
@@ -2895,7 +3014,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             let th = min(h, grid.y[cy + 1usize] * seq.sb) - y
             let payload = data[spans[i].start..spans[i].end]
             let mut part = init_tile(payload, seq, header, tw, th, true)
-            part.reconstruct(payload, frames)?
+            part.reconstruct(payload, frames, mut restoration, x, y)?
             decoder.place(part, x, y)
         }
     }
@@ -2923,7 +3042,7 @@ fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span],
             slots[i] = Slot { alt_hint: alt, saved: saved, index: frames.len(), hint: header.hint, valid: spans.len() == 1usize, cdf: cdf }
         }
     }
-    if !header.lossless { decoder.postprocess() }
+    if !header.lossless { decoder.postprocess(restoration) }
     let mut pixels: Vec<u8> = Vec.new()
     append_plane(mut pixels, decoder.y, seq.width, seq.height)
     if !seq.mono {

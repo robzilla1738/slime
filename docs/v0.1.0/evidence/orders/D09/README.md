@@ -1217,3 +1217,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 Out-of-file-order spans reconstructed the original RGBA bytes. Twelve rotation and mirror combinations matched independently rearranged pixel rows after a 19×12 clean aperture. Premultiplied colours matched scalar unpremultiplication. Seven malformed span, link or property cases preserved the prior output. Three earlier alpha, 24 lossless and 52 quantized cases passed with locked resolution and 19 VM tests. Build 21.61 s, driver 3,524,680 bytes (+16,848), new tests 0.23 s, earlier controls 7.89 s, VM 3.44 s. Fractional pixel boundaries, derived image grids and higher bit depth remain open. This work does not qualify D09 throughput or fuzz targets.
+
+## AV1 Wiener, self-guided and switchable restoration
+
+Proof 63d454f3, implementation b68ec6b2. On macOS 27.3.1 arm64 with Slime 0.0.10, Python 3.15.3, Pillow 13.0.0 and FFmpeg 9.1, the unfiltered control matched 116,886 bytes before this change. The Wiener frame failed with unsupported feature 1731. The reader now adapts the three CDFs, resets coefficient references per tile and locates units on the frame grid. The two filters use immutable CDEF pixels in each stripe and deblocked borders across stripes per [AV1 §7.17](https://aomediacodec.github.io/av1-spec/#loop-restoration-process).
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_restoration.py "$MCLI"
+for t in test_av1_quantized test_av1_temporal test_avif_items; do
+    time python3 -B packages/media/tests/$t.py "$MCLI"
+done
+time slime test packages/media --offline --no-record --json
+```
+
+Eight pictures matched libdav1d byte for byte, including partial stripes, chroma, a switchable frame and four tiles. The corresponding AVIF items decoded and all truncated OBU controls preserved prior output. Locked resolution, 52 earlier quantized images, four temporal streams, item metadata cases and 19 VM tests passed. Build 24.80 s, driver 3,526,136 bytes (+1,456), new checks 3.92 s, earlier controls 7.51 s, VM 3.49 s. This covers 8-bit planes. Higher bit depths, super-resolution, film grain, compound prediction and D09 fuzz and speed qualification remain open.
