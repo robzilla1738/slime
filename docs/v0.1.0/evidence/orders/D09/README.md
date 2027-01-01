@@ -795,3 +795,27 @@ time python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
 The six-frame audio-first WebM, matching BlockGroup stream and four visible frames after suppressing two references matched every expected byte. Nine malformed or unsupported inputs and two wrong-codec calls failed without partial output. Seven VP9 motion clips, VP8 video and WebM, four hidden VP8 reference packets, the 13 VM tests (2.36 s) and the locked dependency check passed. Native driver size grew from 3,024,520 to 3,041,080 bytes (+16,560). Initial build took 18.57 s and the final incremental one took 3.14 s. WebM proof took 0.55 s, VP9 video 3.09 s and VP8 video 0.65 s.
 
 This does not add laced or encrypted tracks, codec-level hidden pictures, VP9 superframes, compound prediction, segmentation, serial adaptation, rescaling, high bit depth, AV1 container playback or HEVC. Broader conformance, hardware, performance and fuzz targets remain open.
+
+### AV1 playback from IVF and WebM
+
+At `2fce9438`, the raw OBU control matched libdav1d and the driver returned unknown command for AV1 IVF. Implementation `fe39d435` uses a common bounded IVF reader for AV1 and VP9. It resolves AV1 OBUs within individual packet spans and supports WebM SimpleBlock and unlaced BlockGroup records. It checks the track dimensions, profile, level, tier, color flags and sequence header against the [Matroska AV1 codec mapping](https://github.com/ietf-wg-cellar/matroska-specification/blob/master/codec/av1.md) and [AV1 syntax](https://aomediacodec.github.io/av1-spec/). A track can store its only sequence header in CodecPrivate.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1, SVT-AV1 4.3.0 and libvpx 1.17.0.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_video.py "$MCLI"
+time python3 -B packages/media/tests/test_vp9_webm.py "$MCLI"
+time python3 -B packages/media/tests/test_vp8_video.py "$MCLI"
+```
+
+Three 128×96 SVT-AV1 pictures matched all 55,296 bytes from libdav1d in the raw control, IVF, WebM and a separate BlockGroup stream stripped of every in-band sequence header. Seven malformed WebM and four malformed IVF inputs were rejected, leaving the output untouched (0.81 s). The 14 VM cases passed in 2.95 s including a final unsized frame, the configuration record at byte zero and an OBU budget shared with the track metadata. The locked check, raw AV1 (1.52 s), VP9 video (3.34 s), VP9 WebM (0.59 s) and VP8 video (0.73 s) passed. The native test driver grew from 3,041,080 to 3,075,224 bytes (+34,144). Its build took 20.05 s.
+
+AV1 still requires one displayed keyframe per packet. Inter prediction, multiple pictures per temporal unit, hidden frames, high bit depth, laced or encrypted tracks, HEVC and wider format coverage remain open, as do the original fuzz, speed, hardware and cross-platform targets.
