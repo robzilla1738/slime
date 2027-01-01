@@ -4770,3 +4770,40 @@ test "next state observes old fields and returns the last hit" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_ordered_tasks() {
+    let source = r#"namespace ordered_tasks
+priv fn grow(n:u64, delta:u64)->Vec<u64>{
+    let out=Vec.new<u64>()
+    for i in 0..n {out.push(delta+i)}
+    out
+}
+pub fn collect(xs:[u64], delta:u64)->Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    std.tasks.par_map<u64, Vec<u64>>(xs, { count: u64 => grow(count,delta) })
+}
+test "parallel rows preserve source order and nested ownership through the join" {
+    provide { std.tasks.PoolTasks } {
+        let out=collect([0u64,2u64,4u64,1u64],9u64)
+        assert out.len()==4u64
+        assert out[0u64].len()==0u64
+        assert out[1u64][1u64]==10u64
+        assert out[2u64][3u64]==12u64
+        assert out[3u64][0u64]==9u64
+        let empty=collect([],23u64)
+        assert empty.len()==0u64
+    }
+}
+"#;
+    let dir = source_tree(
+        "ordered_tasks",
+        &[
+            ("package.blood", "Package { name: \"ordered_tasks\", caps: [.Scheduler] }\n"),
+            ("ordered_tasks.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
