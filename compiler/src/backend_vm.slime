@@ -8,7 +8,7 @@
 //! every read, so the interpreter has plain value semantics. Any MIR the VM
 //! cannot execute fails with an explicit error instead of a silent default.
 
-use crate.token.{Diag, diag_new}
+use crate.token.{Diag, diag_new, strip_underscores}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
 }
@@ -18,6 +18,8 @@ pub enum ValKind {
     Unit,
     Int,
     UInt,
+    F32,
+    F64,
     Bool,
     Str,
     Char,
@@ -27,6 +29,7 @@ pub enum ValKind {
 pub struct Val {
     pub kind: ValKind,
     pub i: i64,
+    pub f: f64,
     pub b: bool,
     pub s: String,     // `Str` text; `Agg` struct name or enum variant name
     pub c: u32,
@@ -40,12 +43,43 @@ pub struct VmResult {
     pub error: String,
 }
 
-fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
-fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, b: false, s: String.new(), c: v, kids: Vec.new() } }
-fn val_agg(name: str) -> Val { Val { kind: .Agg, i: 0i64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
+fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
+fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
+fn val_agg(name: str) -> Val { Val { kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
+
+fn val_f32(value: f32) -> Val {
+    let mut v = val_unit()
+    v.kind = .F32
+    v.f = value.to_f64()
+    v
+}
+
+fn val_f64(value: f64) -> Val {
+    let mut v = val_unit()
+    v.kind = .F64
+    v.f = value
+    v
+}
+
+fn is_float_value(v: Val) -> bool {
+    match v.kind { .F32 => true, .F64 => true, _ => false }
+}
+
+fn decimal_value(text: str, single: bool) -> Option<Val> {
+    if single {
+        return match text.parse.<f32>() {
+            Ok(f) => Some(val_f32(f)),
+            Err(_) => None,
+        }
+    }
+    match text.parse.<f64>() {
+        Ok(f) => Some(val_f64(f)),
+        Err(_) => None,
+    }
+}
 
 fn clone_val(v: Val) -> Val {
     let mut ks: Vec<Val> = Vec.with_capacity(v.kids.len())
@@ -54,7 +88,7 @@ fn clone_val(v: Val) -> Val {
         ks.push(clone_val(v.kids[k]))
         k += 1usize
     }
-    Val { kind: v.kind, i: v.i, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
+    Val { kind: v.kind, i: v.i, f: v.f, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
 }
 
 // UInt stores all 64 bits in the existing integer slot. High-bit values
@@ -104,6 +138,13 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
             let magnitude = parse_magnitude(m.funcs[fi].ops[oi].text.as_str())
             if wide_uint(m.funcs[fi].ops[oi].suffix.as_str()) { val_uint(magnitude) }
             else { val_int(magnitude.to_i64()) }
+        }
+        .FloatLit => {
+            let text = strip_underscores(m.funcs[fi].ops[oi].text.as_str())
+            match decimal_value(text.as_str(), m.funcs[fi].ops[oi].suffix.as_str() == "f32") {
+                Some(number) => number,
+                None => { assert false; val_unit() }
+            }
         }
         .BoolLit => val_bool(m.funcs[fi].ops[oi].bool_val),
         .StrLit => val_str(m.funcs[fi].ops[oi].text.as_str()),
@@ -160,6 +201,8 @@ fn val_to_string(v: Val) -> String {
             let _ = o.push_scalar(v.c)
             o
         }
+        .F32 => v.f.to_f32().to_string(),
+        .F64 => v.f.to_string(),
         .UInt => {
             let mut o = String.new()
             o.push_u64_dec(unsigned_bits(v.i))
@@ -241,6 +284,22 @@ fn vm_err(prefix: str, name: str) -> String {
 /// Checked integer conversion `x.to_T()`; traps out of range like Rust `slime`.
 fn conv_int(m_name: str, source: Val) -> (bool, Val, String) {
     let target = m_name[3usize..m_name.len()]
+    if is_float_value(source) {
+        let x = source.f
+        if target == "i32" && x >= -2147483648.0f64 && x < 2147483648.0f64 {
+            return (true, val_int(x.to_i32().to_i64()), String.new())
+        }
+        if target == "i64" && x >= -9223372036854775808.0f64 && x < 9223372036854775808.0f64 {
+            return (true, val_int(x.to_i64()), String.new())
+        }
+        if target == "u32" && x >= 0.0f64 && x < 4294967296.0f64 {
+            return (true, val_int(x.to_u32().to_i64()), String.new())
+        }
+        if target == "u64" && x >= 0.0f64 && x < 18446744073709551616.0f64 {
+            return (true, val_uint(x.to_u64()), String.new())
+        }
+        return (false, val_unit(), String.from("floating cast overflow"))
+    }
     let v = source.i
     let unsigned = match source.kind { .UInt => true, _ => false }
     if unsigned && !wide_uint(target) && v < 0i64 {
@@ -255,7 +314,7 @@ fn conv_int(m_name: str, source: Val) -> (bool, Val, String) {
     }
 }
 
-fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bool, Val, String) {
+fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
     let os = m.funcs[fi].rvals[rvi].ops_start
     let ol = m.funcs[fi].rvals[rvi].ops_len
     let mname_s = m.funcs[fi].rvals[rvi].name.clone()
@@ -305,6 +364,32 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bo
     if mname == "as_slice" && match recv.kind { .Agg => true, _ => false } {
         return (true, recv, String.new())
     }
+    if mname == "parse" && (target == "Result<f32,FmtError>" || target == "Result<f64,FmtError>") {
+        match decimal_value(recv.s.as_str(), target == "Result<f32,FmtError>") {
+            Some(value) => {
+                let mut ok = val_agg("Ok")
+                ok.kids.push(value)
+                return (true, ok, String.new())
+            }
+            None => {
+                let mut err = val_agg("Err")
+                err.kids.push(val_agg("BufferTooSmall"))
+                return (true, err, String.new())
+            }
+        }
+    }
+    if mname == "to_string" && is_float_value(recv) {
+        return (true, val_str(val_to_string(recv).as_str()), String.new())
+    }
+    if mname == "to_f32" || mname == "to_f64" {
+        let single = mname == "to_f32"
+        let result = match recv.kind {
+            .Int => if single { val_f32(recv.i.to_f32()) } else { val_f64(recv.i.to_f64()) },
+            .UInt => if single { val_f32(unsigned_bits(recv.i).to_f32()) } else { val_f64(unsigned_bits(recv.i).to_f64()) },
+            _ => if single { val_f32(recv.f.to_f32()) } else { val_f64(recv.f) },
+        }
+        return (true, result, String.new())
+    }
     if mname == "clone" || mname == "as_str" || mname == "to_string" || mname == "to_owned" {
         return (true, recv, String.new())
     }
@@ -341,6 +426,30 @@ fn slice_value(base: Val, lo: Val, hi: Val, inclusive: bool) -> (bool, Val, Stri
     while i < b {
         result.kids.push(clone_val(base.kids[i]))
         i += 1usize
+    }
+    (true, result, String.new())
+}
+
+fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
+    let x = a.f
+    let y = b.f
+    if op == 2u32 { return (true, val_bool(x == y), String.new()) }
+    if op == 3u32 { return (true, val_bool(x != y), String.new()) }
+    if op == 4u32 { return (true, val_bool(x < y), String.new()) }
+    if op == 5u32 { return (true, val_bool(x <= y), String.new()) }
+    if op == 6u32 { return (true, val_bool(x > y), String.new()) }
+    if op == 7u32 { return (true, val_bool(x >= y), String.new()) }
+    let single = match a.kind { .F32 => true, _ => false }
+    let result = if op == 13u32 {
+        if single { val_f32(x.to_f32() + y.to_f32()) } else { val_f64(x + y) }
+    } else if op == 14u32 {
+        if single { val_f32(x.to_f32() - y.to_f32()) } else { val_f64(x - y) }
+    } else if op == 15u32 {
+        if single { val_f32(x.to_f32() * y.to_f32()) } else { val_f64(x * y) }
+    } else if op == 16u32 {
+        if single { val_f32(x.to_f32() / y.to_f32()) } else { val_f64(x / y) }
+    } else {
+        return (false, val_unit(), String.from("unsupported float operation"))
     }
     (true, result, String.new())
 }
@@ -425,7 +534,10 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                         }
                         .Unary => {
                             let a = eval_op(m, fi, os, locals.as_slice())
-                            if oc == 0u32 {
+                            if oc == 0u32 && is_float_value(a) {
+                                out_v = match a.kind { .F32 => val_f32(-a.f.to_f32()), _ => val_f64(-a.f) }
+                            }
+                            else if oc == 0u32 {
                                 let i64_min = -9223372036854775807i64 - 1i64
                                 let dst_ty = m.funcs[fi].locals[dst].ty.clone()
                                 if a.i == i64_min {
@@ -447,7 +559,15 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                             let b = eval_op(m, fi, os + 1u32, locals.as_slice())
                             let au = match a.kind { .UInt => true, _ => false }
                             let bu = match b.kind { .UInt => true, _ => false }
-                            if au || (bu && oc != 11u32 && oc != 12u32) {
+                            if is_float_value(a) || is_float_value(b) {
+                                if !is_float_value(a) || !is_float_value(b) {
+                                    return (false, val_unit(), String.from("invalid mixed numeric operation"))
+                                }
+                                let (ok, rv, err) = float_binary(oc, a, b)
+                                if !ok { return (false, val_unit(), err) }
+                                out_v = rv
+                            }
+                            else if au || (bu && oc != 11u32 && oc != 12u32) {
                                 let (ok, rv, err) = unsigned_binary(oc, unsigned_bits(a.i), unsigned_bits(b.i))
                                 if !ok { return (false, val_unit(), err) }
                                 out_v = rv
@@ -637,7 +757,7 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
                             }
                         }
                         .MethodCall => {
-                            let (ok, rv, err) = exec_method(m, fi, rvi, mut locals)
+                            let (ok, rv, err) = exec_method(m, fi, rvi, m.funcs[fi].locals[dst].ty.as_str(), mut locals)
                             if !ok { return (false, val_unit(), err) }
                             out_v = rv
                         }
