@@ -636,3 +636,66 @@ nominal and method specialization, all trait and inference rules,
 same-named record types across modules in the backends, imported
 reflection, complete concurrency execution, all target ports and full
 stage parity remain open. A01, A17 and A41 retain their requirements.
+
+## Receiver calls and concrete record layouts
+
+At `ed01af7c` the free-function control passed. The VM reported unsupported
+methods, C emitted unresolved type names for record fields, and the checker
+accepted a conflicting argument. Proofs `fbc89399`, `585a0a55` and `272243f9`
+exercise those cases, static and mutable receivers, nested layouts, imported
+helpers, inherited Copy bounds, early returns and growing record types.
+
+Implementation `7584c5d3` preserves the impl target and binds its parameters
+before the method parameters. Concrete record fields drive C layout and
+dependency ordering. Both backends use the checked receiver and call site.
+The borrow checker includes the receiver in the argument sequence. Returning
+branches use their own last-use positions, while loop exits retain the enclosing
+lifetime. Merge `896a6795` incorporates the independently reviewed math changes
+and qualifies method instances with their defining module.
+
+Local arm64 Mac, macOS 27.3.1, Clang 23.1.8, Python 3.15.3 and Slime 0.0.10
+seed. Set SLIME to the absolute path of the seed binary. For the before run
+set Z03_SLIMEC to the previous stage two and use the first proof commit.
+
+```sh
+python3 -B compiler/tests/generic_receivers.py -v
+```
+
+For the combined proof use a fresh relative bootstrap directory.
+
+```sh
+export Z03_WORK=target/z03/combined
+export SLIMEC_CC="$(command -v clang)"
+bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/$Z03_WORK/s2/slimec"
+python3 -B -m unittest discover -s compiler/tests -p '*.py'
+```
+
+All 84 focused cases passed in 14.557 seconds. All 25 generated programs
+matched, including three traps. Stages two and three produced identical C
+(SHA-256 `a63fbef440fa6679c8e6f14d7e026abcc5535b1d02608ec134feb4777975ea86`)
+and binaries (`80ca5f863bb0db5e072e35b126bca92eef993cf91dee337891ac83d5a1d34a03`).
+The seed build took 7.728 seconds and the two self-builds took 3.095 and
+2.938 seconds. The stage-two executable increased from 527,592 bytes with
+the initial math changes to 544,488 bytes with both repairs. This is a local
+self-hosting measurement. Guarded performance and binary sizes remain open.
+
+From the combined checkout at `b872a4e7` with the same Z03_SLIMEC, checks
+passed for 57/57 std paths, 185/185 package paths and 8/8 examples.
+
+```sh
+python3 -B - <<'PY'
+import glob, os, subprocess
+for pattern in ('std/*.slime', 'packages/*/src/*.slime', 'examples/*.slime'):
+    files = sorted(glob.glob(pattern))
+    bad = [f for f in files if subprocess.run([os.environ['Z03_SLIMEC'], 'check', f],
+                                              capture_output=True, timeout=8).returncode]
+    print(len(files) - len(bad), len(files), pattern, bad)
+PY
+```
+
+These counts cover checking only. Full package execution, generic payload
+enum layouts, disambiguating same-named generic C record tags from different
+modules, exact diagnostic code parity, other hosts and the full stage oracle
+remain open. Rust currently reports a return mismatch when an impl renames
+the record's parameter. This is tracked separately from receiver execution.
