@@ -99,6 +99,43 @@ class CopyBounds(unittest.TestCase):
                             self.assertGreater(run.returncode, 0)
                             self.assertIn("E0403", [d["code"] for d in diagnostics])
 
+    def test_grouped_super_import(self):
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            root = Path(work)
+            entry = root / "main.slime"
+            record = "pub struct Token { value: i32 }"
+            (root / "extra.slime").write_text("@copy\n" + record)
+            (root / "child.slime").write_text("""
+                use super.{Token}
+                fn replace(mut xs: Vec<Token>, item: Token) -> i32 {
+                    let old = xs[0usize]
+                    xs[0usize] = item
+                    old.value
+                }
+            """)
+            for attr in ("", "@copy\n"):
+                entry.write_text("mod extra\nmod child\n" + attr + record)
+                run = subprocess.run([os.environ["Z03_SLIMEC"], "check", entry],
+                                     capture_output=True, text=True, timeout=10)
+                diagnostics = json.loads(run.stdout)["diags"]
+                if attr:
+                    self.assertEqual(run.returncode, 0, diagnostics)
+                else:
+                    self.assertGreater(run.returncode, 0)
+                    self.assertIn("E0403", [d["code"] for d in diagnostics])
+
+    def test_inner_break_still_reaches_outer_backedge(self):
+        self.check("""
+            fn consume(take old: String) {}
+            fn invalid(flag: bool) {
+                let mut x = String.new()
+                while flag {
+                    consume(take x)
+                    loop { break }
+                }
+            }
+        """, "E0404")
+
     def test_generic_shadows_nominal(self):
         self.check("""
             @copy
@@ -174,7 +211,8 @@ class CopyBounds(unittest.TestCase):
 
     def test_library(self):
         for path in ("std/ring.slime", "std/ordered_map.slime", "std/slotmap.slime",
-                     "std/smallvec.slime", "packages/media/src/webp.slime"):
+                     "std/smallvec.slime", "packages/media/src/webp.slime",
+                     "packages/dispatch_live/src/lib.slime"):
             with self.subTest(path=path):
                 subprocess.run([os.environ["Z03_SLIMEC"], "check", path], check=True,
                                capture_output=True, text=True, timeout=10)
