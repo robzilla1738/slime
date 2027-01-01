@@ -218,7 +218,18 @@ pub struct CheckResult {
     pub opaque_returns: Option<Box<HashMap<DefId, Ty>>>,
 }
 
+fn exclusive_slice_init(hir: &HirModule, types: &HirIdMap<Ty>, expr: &HirExpr) -> bool {
+    let HirExprKind::MethodCall { base, method, .. } = &expr.kind else { return false };
+    method == "as_mut_slice"
+        && views::collection_return_loan(hir, types, base, method, types.get(&expr.id)) == Some(true)
+}
+
 impl CheckResult {
+    /// Whether the initializer produces a built-in exclusive slice loan.
+    pub fn is_exclusive_slice_init(&self, hir: &HirModule, expr: &HirExpr) -> bool {
+        exclusive_slice_init(hir, &self.expr_types, expr)
+    }
+
     /// Returns `true` if `id` is a string literal visibly coerced into an owned `String`.
     pub fn is_coerced_string_literal(&self, id: HirId) -> bool {
         self.coerced_string_literals

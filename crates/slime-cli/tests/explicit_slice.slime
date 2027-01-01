@@ -1,0 +1,10 @@
+fn update(mut slice: [u64]) { slice[0usize] = 42u64 }
+pub fn main() -> i32 {
+    let mut owner: Vec<u64> = Vec.new()
+    owner.push(3u64)
+    let mut view: [u64] = owner.as_mut_slice()
+    update(mut view)
+    assert view[0usize] == 42u64
+    assert owner[0usize] == 42u64
+    0i32
+}
