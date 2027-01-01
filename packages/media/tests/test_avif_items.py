@@ -117,7 +117,15 @@ def exercise(cli, folder):
     bad = bytearray(rewrite(source, split=True))
     pos = bad.index(b"iloc") + 18 + 8
     bad[pos:pos+4] = (len(bad)-1).to_bytes(4, "big")
-    for data in [bad, rewrite(source, [(b"irot", bytes([4]))]),
+    wrong_target = bytearray(path.read_bytes())
+    wrong_target[wrong_target.index(b"prem") + 9] = 1
+    # The alpha association must agree with the primary item. Drop only
+    # alpha's mirror while preserving its rotation.
+    unequal = bytearray(rewrite(source, [(b"irot", bytes([1])), (b"imir", bytes([0]))]))
+    pos = unequal.index(b"ipma") - 4
+    last = pos + int.from_bytes(unequal[pos:pos+4], "big") - 1
+    unequal[last] = 0
+    for data in [bad, wrong_target, unequal, rewrite(source, [(b"irot", bytes([4]))]),
                  rewrite(source, [(b"imir", bytes([2]))]),
                  rewrite(source, [(b"clap", clap[:4] + bytes(4) + clap[8:])]),
                  rewrite(source, [(b"clap", clap[:-1])])]:
