@@ -1,6 +1,7 @@
 """Compare display-order Annex B and decode-order MP4 against FFmpeg."""
 from pathlib import Path
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,18 @@ def exercise(cli, root):
     assert order != list(range(frames))
     size = 130 * 94 * 3 // 2
     compare(cli, movie, "mp4-h264", b"".join(expected[i*size:(i+1)*size] for i in order))
+    # Open GOPs use ordinary intra slices between IDRs. A scene change
+    # must not flush references retained for the intervening B pictures.
+    fade = root / "fade.h264"
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=144x112,fade=t=in:s=0:n=15",
+           "-frames:v", "37", "-threads", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+           "-x264-params", "cabac-idc=2:b-adapt=2:keyint=12:open-gop=1", fade)
+    trace = subprocess.run(["ffmpeg", "-i", fade, "-c", "copy", "-bsf:v", "trace_headers",
+                            "-f", "null", "-"], capture_output=True, text=True, check=True).stderr
+    kinds = re.findall(r"nal_unit_type\s+\d+ = (\d+)|slice_type\s+\d+ = (\d+)", trace)
+    assert any(a[0] == "1" and b[1] == "7" for a, b in zip(kinds, kinds[1:]))
+    compare(cli, fade, "h264-video", ffmpeg("-i", fade, "-fps_mode", "passthrough",
+                                             "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"))
     prior = root / "prior.yuv"
     prior.write_bytes(b"prior")
     path.write_bytes(path.read_bytes()[:-51])
