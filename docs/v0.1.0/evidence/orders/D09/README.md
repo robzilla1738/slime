@@ -1460,3 +1460,27 @@ time slime test packages/media --offline --no-record --json
 ```
 
 All three frames matched byte for byte. Durations including 70,119 ms, loop count 769 and background ARGB matched exactly. First-frame decoding succeeded under a one-canvas cap. Playback rejected insufficient output, frame and aggregate chunk budgets and seven malformed containers without changing the preceding output. Prior VP8L, VP8, ANMF, ALPH and disposal controls passed. Locked resolution and 21 VM tests passed. Native build 44.79 s, driver 4,162,744 bytes (+64), playback 0.27 s, controls 0.38 s and VM 3.64 s. First-frame decoding still validates later frames. Hardware verification and D09 fuzz and throughput qualification remain open.
+
+## Chained Ogg Opus recordings
+
+Proof 6bd4ef7b, iterator-count correction 74c547b4 and implementation 8a449bd3. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1. Individual links met the libopus threshold before implementation, but a second stereo link failed with UnsupportedFeature 1042. Once the join worked, the proof needed to count an iterator. Independent Ogg lace counts confirmed 8 and 23 packets.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_opus_chains.py "$MCLI"
+time PYTHONPATH=packages/media/tests python3 -B - "$MCLI" <<'PY'
+from pathlib import Path
+import tempfile,sys
+from closure_d09_tests import test_opus_interleaved
+with tempfile.TemporaryDirectory() as tmp:
+    test_opus_interleaved(sys.argv[1],Path(tmp))
+PY
+time python3 -B packages/media/tests/test_opus_surround.py "$MCLI"
+time python3 -B packages/media/tests/test_opus_framing.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+The two stereo recordings joined to exactly 9,600 frames, including with a multiplexed stream. The separate-link API retained all three recordings across the channel change. Each link exceeded 30 dB SNR against libopus and chained output matched the separately decoded links byte for byte. Five damaged chains and three cumulative budget failures preserved prior output. The exact coded-sample cap passed. Prior serial filtering, surround, packet framing and 21 VM cases passed with locked resolution. Native build 41.65 s, driver 4,180,008 bytes (+17,264), proof 0.66 s, serial 0.09 s, surround 0.54 s, framing 0.63 s, VM 3.68 s. The probe continues to report the first logical Opus stream. A single PCM cannot express a rate or channel-count change. Packet loss and DTX concealment, hardware verification and D09 throughput and fuzz qualification remain open.

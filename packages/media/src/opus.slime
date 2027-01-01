@@ -245,7 +245,8 @@ fn packet_layout(pkt: [u8], offset: usize, delimited: bool, mut layout: Layout) 
 /// Parses an Ogg/Opus file verifying every page's Ogg CRC-32, `OpusHead`, `OpusTags`, and packet TOCs.
 pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
     let mut decoder = Decoder.new()
-    walk_ogg(data, limits, false, mut decoder)
+    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize }
+    walk_ogg(data, limits, false, mut decoder, mut cursor)
 }
 
 struct Decoder {
@@ -468,7 +469,16 @@ fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usiz
     Ok(())
 }
 
-fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder) -> Result<OpusStreamInfo, MediaError> {
+// Page and packet ceilings cover every link. The scan ends immediately
+// before the next Opus BOS, never in a continued packet or another stream.
+struct OggCursor {
+    split: bool,
+    pages: usize,
+    packets: usize,
+    end: usize,
+}
+
+fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder, mut cursor: OggCursor) -> Result<OpusStreamInfo, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 1020u32))
     }
@@ -494,14 +504,9 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
     let mut serial = 0u32
     let mut head_latched = false
     let mut last_granule = 0u64
-    let mut total_pages = 0usize
     let mut pending_pkt: Vec<u8> = Vec.new()
     let mut streams = Streams { count: 0usize, coupled: 0usize, map: [0u8; 255], states: Vec.new() }
     while pos < data.len() {
-        total_pages += 1usize
-        if total_pages > limits.max_frames {
-            return Err(media_err(.LimitExceeded, pos, 1022u32))
-        }
         if data.len().saturating_sub(pos) < 27usize {
             return Err(media_err(.Truncated, pos, 1023u32))
         }
@@ -525,6 +530,14 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
         let page_end = checked_add_usize(pos + hdr_len, body_len, pos)?
         if page_end > data.len() {
             return Err(media_err(.Truncated, pos + hdr_len, 1027u32))
+        }
+        if cursor.split && ended && data[pos + 5usize] & 2u8 != 0u8 &&
+           match_bytes8(data[(pos + hdr_len)..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
+            break
+        }
+        cursor.pages += 1usize
+        if cursor.pages > limits.max_frames {
+            return Err(media_err(.LimitExceeded, pos, 1022u32))
         }
         // Verify Ogg page CRC-32 with bytes 22..26 zeroed.
         let want_crc = read_u32_le(data, pos + 22usize)?
@@ -572,6 +585,7 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
                 return Err(media_err(.InvalidData, pos, 1044u32))
             }
         }
+        if cursor.split && data[pos + 5usize] & 4u8 != 0u8 { ended = true }
         pages += 1usize
         if granule != 0xffffffffffffffffu64 {
             last_granule = granule
@@ -591,7 +605,8 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
             bp += sl
             if sl < 255usize {
                 packets += 1usize
-                if packets > limits.max_frames {
+                cursor.packets += 1usize
+                if cursor.packets > limits.max_frames {
                     return Err(media_err(.LimitExceeded, bp, 1030u32))
                 }
                 if !saw_head {
@@ -624,6 +639,7 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
         return Err(media_err(.InvalidHeader, 0usize, 1032u32))
     }
     if decode && !ended { return Err(media_err(.Truncated, pos, 1045u32)) }
+    cursor.end = pos
     Ok(OpusStreamInfo {
         head: head,
         serial_number: serial,
@@ -634,14 +650,54 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder)
     })
 }
 
-/// Decodes SILK at 8, 12, or 16 kHz, and CELT, Hybrid or mixed modes at 48 kHz. Ogg positions always count 48 kHz ticks.
+/// Decode each selected logical Opus stream with independent predictor
+/// history, pre-skip, gain and end trim. Returned links can have different
+/// channel layouts and sample rates. Account for all coded samples even
+/// when some are removed by trimming.
+pub fn decode_opus_chain(data: [u8], limits: MediaLimits) -> Result<Vec<AudioPcm>, MediaError> {
+    if data.is_empty() { return Err(media_err(.Empty, 0usize, 1020u32)) }
+    let mut cap = limits
+    let mut cursor = OggCursor { split: true, pages: 0usize, packets: 0usize, end: 0usize }
+    let mut serials: Map<u32, usize> = Map.new()
+    let mut links: Vec<AudioPcm> = Vec.new()
+    let mut start = 0usize
+    while start < data.len() {
+        let mut decoder = Decoder.new()
+        let info = walk_ogg(data[start..data.len()], cap, false, mut decoder, mut cursor)?
+        if serials.get(info.serial_number).is_some() {
+            return Err(media_err(.InvalidHeader, start, 1069u32))
+        }
+        serials.insert(info.serial_number, start)
+        let end = start + cursor.end
+        // The first pass determines the output clock for mixed modes.
+        // The second pass never consumes pages from the following link.
+        let mut read = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize }
+        let decoded = walk_ogg(data[start..end], cap, true, mut decoder, mut read)?
+        let coded = decoder.samples.len()
+        cap.max_samples -= coded.to_u64()
+        cap.max_output_bytes -= coded * 4usize
+        let pcm = finish(take decoder, decoded.head, decoded.last_granule)?
+        links.push(take pcm)
+        start = end
+    }
+    Ok(links)
+}
+
+/// Decode one or more Ogg Opus links with a common output format.
+/// Single-rate SILK retains its 8, 12 or 16 kHz clock. CELT, Hybrid and
+/// mixed modes use 48 kHz. Use decode_opus_chain for format changes.
 pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
-    let mut decoder = Decoder.new()
-    // Resolve a common output clock before allocating any PCM. A stream
-    // containing only one SILK rate keeps its native-rate representation.
-    let _ = walk_ogg(data, limits, false, mut decoder)?
-    let info = walk_ogg(data, limits, true, mut decoder)?
-    finish(take decoder, info.head, info.last_granule)
+    let mut links = decode_opus_chain(data, limits)?
+    let Some(head) = links.remove(0usize) else { return Err(media_err(.Empty, 0usize, 1020u32)) }
+    let mut first = head
+    for i in 0usize..links.len() {
+        if links[i].channels != first.channels || links[i].sample_rate != first.sample_rate {
+            return Err(media_err(.UnsupportedFeature, 0usize, 1042u32))
+        }
+        for j in 0usize..links[i].samples.len() { first.samples.push(links[i].samples[j]) }
+        first.frames += links[i].frames
+    }
+    Ok(first)
 }
 
 @copy
