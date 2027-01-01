@@ -93,3 +93,21 @@ Measured against 1-core release Rust scalar (`step_physics_world_scalar`):
   - `cargo test --locked --offline --release -p slime-forks -- --nocapture`: `w03_forks` **6/6**, `w03_review_spruce_adversarial` **7/7**, `w2c_webgpu_vulkan` **2/2** (**0/1,000** bit mismatches across scalar CPU, Metal GPU, and Chrome WebGPU × 240 ticks; `1,000/1,000` pull-outs; subnormal & `+Inf` collision edge cases exact; `ShaderInvalid` rejected on empty & non-empty batches; WGSL FMA mutant diverges; bad SPIR-V & Metal-as-Vulkan rejected; `webgpu_ok wall_ms=6963.70`).
   - `cargo clippy --locked --offline --no-deps -p slime-forks --all-targets -- -D warnings`: **0w/0e**.
 - **Still open:** Live Vulkan driver execution requires a host with Vulkan headers/ICD (`glslangValidator`/`vulkaninfo` absent on this macOS host); discrete mid-range GPU 100× figure and `forks(...)` syntax remain open.
+
+## Wave 2E Addendum — `forks(start, count) |mut world, i| { ... }` Syntax & Lowering
+
+- Parsed contextual `forks(start, count) |mut world, i| { ... }` in `crates/slime-syntax/src/forms/expression/primary.rs` (ordinary `forks(...)` calls without trailing `|...|` stay unchanged) via reserved `BuiltinSym::FnForks` (`__slime_forks`) without modifying `slime-pkg`/`slime-db`/`slime-cli`.
+- Type-checked in `crates/slime-check/src/calls/builtins.rs`, enforcing `@copy` snapshots (no cross-fork aliasing), integer counts, exact 2-param `|mut world, i|` bindings (`i: u64`), pure effect-isolated bodies (`active_caps` cleared), and `Vec<R>` return typing (or `Vec<W>` for `Unit` bodies).
+- Lowered in `crates/slime-lower/src/calls/direct.rs` to deterministic per-iteration world copies backed by `TableNew` / `TableInsert` with checked non-negative conversion on signed counts.
+- Verified with `crates/slime-lower/tests/w03_forks_syntax.rs` across VM and Cranelift JIT (including negative count traps, `Console` rejection, and non-`Copy` rejection).
+
+## Wave 1C Addendum (Opt-in `MATH_MODE`)
+
+Added `MATH_MODE <default|safe|fast>` to `runtime/slime-rt-gpu/slime_gpu_metal.m` and `NativeGpuDriver::set_math_mode` in `crates/slime-gpu/src/native_rt.rs`. `"default"` preserves `options: nil` so default pure-`u32` IEEE-754 RN exactness is completely unchanged; `"safe"` enables `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise` (macOS 15+, `fastMathEnabled = NO` fallback); unknown modes fail closed with `E_GPU_UNSUPPORTED`.
+
+Verified on live Apple Metal 4:
+```sh
+cargo test --locked --offline -p slime-gpu --test w1c_native_rt_and_gpu
+```
+- `w03_metal_math_mode_opt_in_and_default_preserved`: `ok` (safe-mode division kernel bit-exact vs `f32::to_bits()`, invalid mode rejected, default/fast restored).
+- Still open: `forks(start, n) |mut world, i| { ... }` compiler syntax/lowering and non-Metal backends in `crates/slime-forks/src/gpu.rs`.

@@ -336,3 +336,58 @@ python3 -B packages/media/tests/test_w1f_d09.py "$OUT/media_cli/media_cli"
 
 - **Lossy WebP `VP8 ` keyframe decoding** (RFC 6386 boolean arithmetic coder + intra modes + DCT/WHT + loop filter) remains explicit `UnsupportedCodec` — zero fake pixels.
 - AV1/MP3/Opus/video frame synthesis, SVG CSS specificity beyond tag/`.class`/`#id`/inline order, multi-element `<clipPath>` / arbitrary SVG filter graphs, 1B-iteration fuzzing, and official conformance suites remain open.
+
+## Wave 2D Addendum (Lossy WebP `VP8 `/`ANMF`, OpenType `GPOS` Format 2, SVG Golden Checks)
+
+- **Branch:** `v0.1.0/feat/w2d-d09-y06-q06` (base `da1b269d`, macOS `arm64`, `slime 0.0.10`, `cwebp`/`dwebp`/`webpmux`, `PIL`, Python 3.15).
+- **No personal paths or secrets.**
+
+### Changes
+
+1. **Pure-Slime RFC 6386 lossy WebP `VP8 ` keyframe decoder (`packages/media/src/vp8.slime`, wired into `packages/media/src/webp.slime` & `lib.slime`):**
+   - Implements the boolean entropy coder, segmentation & loop-filter headers, token probability updates, DCT partitions, Y2 WHT & 4x4 iDCT, 16x16 / 8x8 / all 10 4x4 `B_PRED` intra prediction modes, simple & normal loop filtering, and BT.601 limited-range YUV420 -> RGBA8 conversion with strict `MediaLimits` bounds checks.
+   - Wired into both `decode_webp` and `decode_webp_animation` (`ANMF` `VP8 ` subframes); inter-frames (`tag & 1 != 0`) and `ALPH`+`VP8 ` explicitly return `UnsupportedFeature` (zero silent drops).
+   - Fixed three bugs caught during differential testing against `dwebp -nofancy`:
+     - `predict_4x4`: guarded `mb_y0 > 0usize` before `mb_y0 - 1usize` for top-right neighbors in row 0.
+     - `decode_kf_ymode`: decoded the RFC 6386 balanced binary tree (`0 -> B_PRED`, `10 -> DC|V`, `11 -> H|TM`) instead of a linear chain.
+     - `predict_4x4` `B_VL_PRED` (mode 7): fixed `dst[11]` (`avg3(e0, e1, e2)`) and `dst[15]` (`avg3(e1, e2, e3)`) per RFC 6386 Section 12.3.
+2. **OpenType `GPOS` LookupType 2 Format 2 (`packages/media/src/opentype.slime`):**
+   - Added `ot_class_def` (Format 1 & Format 2) and class-based `PairPos` Format 2 using `checked_mul_u64`/`checked_add_usize`, wired into `shape_text` when `kern` is absent.
+3. **Tests & self-test:**
+   - Added `packages/media/src/lib.slime` runnable self-test (`"media sniff, vp8 negative controls, and svg text/gradients"`).
+   - Updated `packages/media/tests/test_d09_codecs_gpu.py` (`[webp-vp8]` now expects `InvalidMagic` on all-zero bogus `VP8 ` payload because real `VP8 ` keyframes are decoded).
+   - Added `packages/media/tests/test_w2d_d09.py` (17 real `cwebp`/`dwebp -nofancy` VP8 keyframes, mixed `VP8 `+`VP8L` `ANMF` blend/dispose animation, 5 malformed/inter/`ALPH`+`VP8 ` negative controls, `GPOS` Format 2 class `PairPos`, and SVG `<text>`/`<linearGradient>`/`<radialGradient>` golden checks).
+
+### Commands & Observed Output
+
+```sh
+slime check packages/media --offline
+slime test packages/media --offline --no-record --json
+slime build packages/media/tests/cli --out "$OUT/bins/media_cli" --target native --offline
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+python3 -B packages/media/tests/test_w2d_d09.py "$OUT/bins/media_cli/media_cli"
+python3 -B packages/media/tests/round2_regressions.py "$OUT/bins/media_cli/media_cli"
+python3 -B packages/media/tests/closure_d09_tests.py "$OUT/bins/media_cli/media_cli"
+python3 -B packages/media/tests/test_d09_codecs_gpu.py "$OUT/bins/media_cli/media_cli"
+python3 -B packages/media/tests/test_w1f_d09.py "$OUT/bins/media_cli/media_cli"
+```
+
+- `slime check packages/media --offline`: `ok: package media (1 package(s) checked, 0 errors)`
+- `slime test packages/media --offline --no-record --json`: **`passed: 1, failed: 0`** (`111.834 ms`)
+- `media_cli` (dev ARM64 Mach-O): `1,243,544 B` raw / `978,872 B` code (+84.9 KiB vs Wave 1F `1,158,616 B` due to the new RFC 6386 VP8 decoder); `slime check --locked --offline`: `0 errors` (`packages/media/tests/cli/slime.lock` updated)
+- `test_w2d_d09.py`: **`ALL WAVE 2D D09 TESTS PASSED`**
+  - `vp8-keyframes`: **17/17**, `worst_mae=0.3333`, `worst_max=1` (`vstripe_q80_f0`, `chk16_q95_f0`, `chk16_q95_def`, `cb48x32_q95_f0` all `mae=0.000 max=0`; gradients, odd `37x23`, `q=30..95`, `-segments 4`, `-partition_limit 0`, normal & simple loop filters all `max <= 1` vs `dwebp -nofancy`)
+  - `vp8-anmf-animation`: mixed `VP8 `+`VP8L` blend/dispose verified
+  - `vp8-negative-controls`: **5/5** rejected (`InvalidHeader` short/bad-magic, `UnsupportedFeature` inter-frame/`ALPH`+`VP8 `, `Truncated` short partition)
+  - `gpos-format2`: class-based `PairPos` (`ClassDef1` fmt 1, `ClassDef2` fmt 2) returned `-55` / `0`
+  - `svg-text-gradients`: linear + radial gradients + `54` white text glyph pixels verified
+- `round2_regressions.py`: **ALL 21 PASSED**
+- `closure_d09_tests.py`: **ALL PASSED** (`12/12` progressive JPEG `prog_vs_base_MAE=0.0000`)
+- `test_d09_codecs_gpu.py`: **ALL PASSED**
+- `test_w1f_d09.py`: **ALL PASSED**
+
+### Still Honestly Open
+
+- Chroma upsampling uses nearest-neighbor (`px >> 1`) matching `dwebp -nofancy`; libwebp's default fancy triangle chroma filter is not yet implemented.
+- `ALPH`+`VP8 ` (lossy WebP with alpha plane) and VP8 inter-frames remain explicit `UnsupportedFeature`.
+- AV1/MP3/Opus/video frame synthesis, 1B-iteration fuzzing, and official conformance suites remain open.

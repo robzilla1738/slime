@@ -192,3 +192,13 @@ Re-ran `x07_audio_hosts_e2e` on exact Candidate #3 `f5646d35` (including the fin
   - `audio_abi_rejects_malformed_effect_signatures`: ok
   - `synth_and_effect_build_and_match_across_three_hosts`: ok
 - Remaining external requirement (`--open`): physical audio interface (DAC/ADC) and real DAW host with OS real-time thread priority.
+
+## Wave 1C Addendum (OS RT Thread Priority & Concurrent WebGPU Waveform)
+
+- Wired `tools/audio/x07_rt_thread.h` (`slime_promote_audio_rt_thread`) into `tools/audio/x07_standalone_host.c` and `tools/audio/x07_clap_host.c`, logging `rt=<mode>` before the timed soak loop.
+- Wired concurrent WebGPU waveform bar rendering matching `apps/slime_synth/main.slime`'s `wave_vert`/`wave_frag` shader into `tools/audio/x07_worklet_verify.mjs` (`--browser`), reporting `webgpu=pass|unavailable|no_adapter` and `waveBars=<N>` alongside the 2D canvas loop.
+
+Verified:
+- `tools/audio/x07_rt_thread.h` compiled cleanly with `clang -std=c11 -O2 -Wall -Wextra -Werror`.
+- `node --check tools/audio/x07_worklet_verify.mjs`: `NODE_CHECK_OK`.
+- Still open: live `--browser` execution with freshly built `web-worklet` `.wasm`/`.worklet.mjs` cartridges (not built inside this runtime-only wave) and cross-host 64-sample hardware audio runs.

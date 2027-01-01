@@ -7,6 +7,7 @@ pub mod gpu
 pub mod png
 pub mod jpeg
 pub mod webp
+pub mod vp8
 pub mod avif
 pub mod svg
 pub mod opentype
@@ -135,4 +136,23 @@ pub fn sniff_format(data: [u8]) -> MediaFormat {
         }
     }
     .Unknown
+}
+
+test "media sniff, vp8 negative controls, and svg text/gradients" {
+    let lim = MediaLimits.strict_default()
+    let empty: [u8; 0] = []
+    assert sniff_format(empty) == .Unknown
+    assert vp8.decode_vp8_keyframe(empty, lim).is_err()
+    let bad_vp8: [u8; 10] = [0u8, 0u8, 0u8, 0x9du8, 0x01u8, 0x2au8, 1u8, 0u8, 1u8, 0u8]
+    assert vp8.decode_vp8_keyframe(bad_vp8, lim).is_err()
+    // Inter-frame (bit 0 = 1) must fail closed.
+    let inter_vp8: [u8; 12] = [1u8, 0u8, 0u8, 0x9du8, 0x01u8, 0x2au8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert vp8.decode_vp8_keyframe(inter_vp8, lim).is_err()
+
+    let svg_src = "<svg width=\"32\" height=\"16\"><defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"#ff0000\"/><stop offset=\"1\" stop-color=\"#0000ff\"/></linearGradient></defs><rect x=\"0\" y=\"0\" width=\"32\" height=\"16\" fill=\"url(#g)\"/><text x=\"2\" y=\"12\" font-size=\"7\" fill=\"#ffffff\">HI</text></svg>"
+    let img = svg.render_svg(svg_src, lim)?
+    assert img.width == 32u32 && img.height == 16u32
+    assert img.pixels[0usize] > img.pixels[2usize]
+    let right_i = 31usize * 4usize
+    assert img.pixels[right_i + 2usize] > img.pixels[right_i]
 }

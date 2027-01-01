@@ -519,6 +519,64 @@ impl Checker<'_> {
                 self.diagnostics.push(d);
             }
         }
+        if f.attrs.is_lanes {
+            let is_lane_ty = |t: &Ty| {
+                matches!(
+                    t,
+                    Ty::Bool
+                        | Ty::Int(
+                            IntTy::I8
+                                | IntTy::U8
+                                | IntTy::I16
+                                | IntTy::U16
+                                | IntTy::I32
+                                | IntTy::U32
+                                | IntTy::I64
+                                | IntTy::U64
+                        )
+                        | Ty::Float(FloatTy::F32 | FloatTy::F64)
+                        | Ty::Error
+                )
+            };
+            for p in &f.params {
+                if let Some(pty) = self.local_types.get(&p.local) {
+                    let resolved = self.tctx.zonk(pty, true);
+                    if !is_lane_ty(&resolved) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "`@lanes` parameter must resolve to a scalar primitive type",
+                            )
+                            .with_code("E0216")
+                            .with_primary(p.span, format!("found `{resolved:?}`")),
+                        );
+                    }
+                }
+            }
+            if let Some(ret) = self.cur_ret_ty.as_ref() {
+                let resolved = self.tctx.zonk(ret, true);
+                if !is_lane_ty(&resolved) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "`@lanes` return type must resolve to a scalar primitive type",
+                        )
+                        .with_code("E0216")
+                        .with_primary(f.span, format!("found `{resolved:?}`")),
+                    );
+                }
+            }
+            if let Some(caps) = self.inferred_caps.get(&f.def_id).filter(|c| !c.is_empty()) {
+                let list = caps.iter().cloned().collect::<Vec<_>>().join(", ");
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`@lanes` function `{}` must be pure (uses {list})",
+                        f.name
+                    ))
+                    .with_code("E0216")
+                    .with_primary(f.span, "remove capability effects from `@lanes` function"),
+                );
+            }
+        }
+
         if self.module_has_linear {
             linear::check_fn(
                 self.hir,

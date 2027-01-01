@@ -412,6 +412,8 @@ pub enum BuiltinSym {
     FnFmtInto,
     /// Reverse-mode automatic differentiation `grad(f)(args...) -> (value, grads)`.
     FnGrad,
+    /// Speculative deterministic fan-out `forks(start, count) |mut world, i| { ... }`.
+    FnForks,
     /// GPU fused multiply-add.
     Fma,
 }
@@ -606,6 +608,7 @@ impl BuiltinSym {
             "dbg" => Self::FnDbg,
             "fmt_into" => Self::FnFmtInto,
             "grad" => Self::FnGrad,
+            "__slime_forks" => Self::FnForks,
             _ => return None,
         })
     }

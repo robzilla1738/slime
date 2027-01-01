@@ -19,6 +19,8 @@ pub use ops.{
     CmpOp, FilterPred, JoinKind, AggKind, AggSpec, WindowKind, WindowSpec,
     filter_frame, stable_join, group_by_agg, apply_window,
     sort_frame_by_col, limit_frame,
+    parallel_filter_i64_sum, parallel_filter_frame,
+    parallel_group_sum_i64, parallel_sort_frame_by_col,
 }
 pub use plan.{
     PlanReport, PlanQuery, execute_plan_query, plan_report_to_json,
@@ -33,4 +35,31 @@ pub use io.{
 }
 pub use chart.{
     render_bar_chart_svg, render_line_chart_svg, render_histogram_svg,
+}
+
+test "parallel chunked filter, group sum, and sort match single-threaded ops" {
+    let csv = "k,v\nb,30\na,10\nb,\na,5\nc,20\na,15\n"
+    let cnames: [str; 2] = ["k", "v"]
+    let ctypes: [ColType; 2] = [.Utf8, .Int64]
+    let df = parse_csv_frame(csv.as_bytes(), cnames, ctypes)?
+    assert parallel_filter_i64_sum(df, "v", .Ge, 15i64, 2usize)? == 65i64
+    let preds: [FilterPred] = [FilterPred.i64_cmp("v", .Ge, 15i64)]
+    let f1 = filter_frame(df, preds)?
+    let f2 = parallel_filter_frame(df, preds, 2usize)?
+    assert f1.rows == f2.rows && f1.rows == 3usize
+    assert f2.cols[1usize].i64_vals[0usize] == f1.cols[1usize].i64_vals[0usize]
+    assert f2.cols[1usize].i64_vals[1usize] == f1.cols[1usize].i64_vals[1usize]
+    assert f2.cols[1usize].i64_vals[2usize] == f1.cols[1usize].i64_vals[2usize]
+
+    let g = parallel_group_sum_i64(df, "k", "v", 2usize)?
+    assert g.rows == 3usize
+    assert g.cols[0usize].str_vals[0usize].as_str() == "b" && g.cols[1usize].i64_vals[0usize] == 30i64
+    assert g.cols[0usize].str_vals[1usize].as_str() == "a" && g.cols[1usize].i64_vals[1usize] == 30i64
+    assert g.cols[0usize].str_vals[2usize].as_str() == "c" && g.cols[1usize].i64_vals[2usize] == 20i64
+
+    let s1 = sort_frame_by_col(df, "v", true)?
+    let s2 = parallel_sort_frame_by_col(df, "v", true, 2usize)?
+    assert s1.rows == s2.rows && s2.rows == 6usize
+    assert s2.cols[1usize].i64_vals[0usize] == 30i64
+    assert !s2.cols[1usize].is_valid(5usize)
 }

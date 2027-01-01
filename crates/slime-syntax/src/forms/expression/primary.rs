@@ -134,6 +134,9 @@ impl<'a> Parser<'a> {
                 if name == "par" && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::For) {
                     return self.parse_par_for_expr();
                 }
+                if name == "forks" && self.is_forks_expr_start() {
+                    return self.parse_forks_expr();
+                }
                 if name == "yield" && self.starts_yield_operand() {
                     return self.parse_yield_expr();
                 }
@@ -266,6 +269,86 @@ impl<'a> Parser<'a> {
                     span: start,
                 }
             }
+        }
+    }
+
+    fn is_forks_expr_start(&self) -> bool {
+        if self.peek_at(1).map(|t| &t.kind) != Some(&TokenKind::LParen) {
+            return false;
+        }
+        let mut idx = 2usize;
+        let mut paren = 1usize;
+        while let Some(tok) = self.peek_at(idx) {
+            match &tok.kind {
+                TokenKind::LParen => paren += 1,
+                TokenKind::RParen => {
+                    paren -= 1;
+                    if paren == 0 {
+                        return matches!(
+                            self.peek_at(idx + 1).map(|t| &t.kind),
+                            Some(TokenKind::Pipe | TokenKind::PipePipe)
+                        );
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    fn parse_forks_expr(&mut self) -> Expr {
+        let start_span = self.bump().span; // contextual `forks`
+        let _ = self.expect(&TokenKind::LParen, " to open `forks(start, count)`");
+        let init = self.parse_expr(true);
+        let init_span = init.span;
+        let _ = self.expect(
+            &TokenKind::Comma,
+            " between snapshot and count in `forks(start, count)`",
+        );
+        let count = self.parse_expr(true);
+        let count_span = count.span;
+        let _ = self.expect(&TokenKind::RParen, " to close `forks(start, count)`");
+        let closure = self.parse_closure_expr();
+        let closure_span = closure.span;
+        let span = start_span.merge(closure_span);
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Path(Path {
+                        segments: vec![PathSegment {
+                            ident: Ident::new("__slime_forks", start_span),
+                            generics: Vec::new(),
+                            span: start_span,
+                        }],
+                        span: start_span,
+                    }),
+                    span: start_span,
+                }),
+                turbofish: Vec::new(),
+                args: vec![
+                    CallArg {
+                        label: None,
+                        mode: ArgMode::Normal,
+                        value: init,
+                        span: init_span,
+                    },
+                    CallArg {
+                        label: None,
+                        mode: ArgMode::Normal,
+                        value: count,
+                        span: count_span,
+                    },
+                    CallArg {
+                        label: None,
+                        mode: ArgMode::Normal,
+                        value: closure,
+                        span: closure_span,
+                    },
+                ],
+            },
+            span,
         }
     }
 }

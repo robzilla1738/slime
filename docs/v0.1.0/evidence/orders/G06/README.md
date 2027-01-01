@@ -234,3 +234,26 @@ python3 -B ../metal-c10-report.py > ../metal-c10.json
 ```
 
 The collector rebuilds the runtime and regenerates the fixtures before running the unfiltered hardware suite. It checks the runtime, shader and layout digests again after the tests. The reported result file has SHA-256 `f5fee88e3b397912a7d5a39b3d0d15b29ed96942f3f7fbf65b3103e02eb857e2`. Other toolchains or hardware may produce different results.
+
+## Wave 1C Addendum (Vulkan & D3D12 Native Runtime Upgrades)
+
+- **`runtime/slime-rt-gpu/slime_gpu_vulkan.c`:** Raised binding limit `16 -> 30` (`SLIME_GPU_MAX_DISPATCH_BUFS`), fixed zero-length descriptor tail ranges via a shared 4-byte zeroed `g_zero_buf`, added 2D storage images (`CREATE_TEX`, `READ_TEX`, SPIR-V `OpTypeImage`/`StorageImage` detection, `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` pool/dispatch + image layout barriers), guarded subgroup flags with `VK_SHADER_STAGE_COMPUTE_BIT`, chained Vulkan 1.2/1.3 `shaderSubgroupExtendedTypes`/`subgroupSizeControl`, and added `COPY`.
+- **`runtime/slime-rt-gpu/slime_gpu_d3d12.c`:** Implemented real Windows D3D12 `COBJMACROS` compute runtime (`ALLOC`/`FREE`/`WRITE`/`READ` using `DEFAULT`+`UPLOAD`+`READBACK` heaps, `COMPILE` via `D3DCompile` `cs_5_0`, `COPY` via `CopyBufferRegion`, direct & `ExecuteIndirect` `DISPATCH`, `POLL`/`WAIT` via `ID3D12Fence` with `UINT64_MAX` device-lost guard). `PROBE` intentionally remains at `.features_json = ""`, `.max_queues = 0`, `.subgroup_size = 0` until verified on physical Windows D3D12 hardware (keeping `g06_contracts_and_features` honest and unmodified).
+- **Line ratchet:** Compacted pure formatting in `runtime/slime-rt-gpu/` (`1632 -> 1584` lines); `FULL_RUNTIME_LINES=46329/46397` (68 lines of headroom).
+
+Verified (Homebrew Clang 23.1.8, mingw-w64 GCC 14.0.0):
+```sh
+python3 -B runtime/contracts/check_contracts.py
+bash runtime/slime-rt-gpu/build.sh
+x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -c runtime/slime-rt-gpu/slime_gpu_d3d12.c -o /tmp/w1c_d3d12_win64.o
+cargo test --locked --offline -p slime-gpu --test g06_contracts_and_features --test g06_metal_execution --test g05_metal_lifecycle --test w1c_native_rt_and_gpu
+cargo clippy --locked --offline --no-deps -p slime-gpu --all-targets -- -D warnings
+```
+- `check_contracts.py`: `contracts OK` (`46329/46397`).
+- `x86_64-w64-mingw32-gcc`: `MINGW_D3D12_OK` (0 warnings).
+- `g06_contracts_and_features`: `8 passed; 0 failed`.
+- `g06_metal_execution`: `5 passed; 0 failed` (`197.71s`).
+- `g05_metal_lifecycle`: `1 passed; 0 failed` (`22.28s`).
+- `w1c_native_rt_and_gpu`: `3 passed; 0 failed`.
+- `clippy --no-deps -p slime-gpu --all-targets -- -D warnings`: 0 warnings, 0 errors.
+- Still open: Vulkan SDK headers absent on this macOS host (compiled explicit stub here; needs Linux Lavapipe/hardware Vulkan compile+run), physical Windows D3D12 execution, and multi-vendor discrete/integrated GPU runs.

@@ -290,8 +290,79 @@ if (values.browser) {
   } else {
     const workletSrc = fs.readFileSync(workletPath, "utf8");
     const ringSrc = fs.readFileSync(ringModPath, "utf8");
-    const html = `<!doctype html><meta charset="utf-8"><canvas id="c" width="320" height="180"></canvas><script type="module">
+    const html = `<!doctype html><meta charset="utf-8"><canvas id="c" width="320" height="180"></canvas><canvas id="wg" width="320" height="180"></canvas><script type="module">
 ${ringSrc}
+// Matches apps/slime_synth/main.slime (@gpu(vertex) wave_vert / @gpu(fragment) wave_frag).
+const WAVE_WGSL = \`
+struct WaveBar { pos: vec2<f32>, size: vec2<f32>, level: f32, pad0: f32, pad1: f32, pad2: f32, tint: vec4<f32> };
+struct WaveVarying { @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+@group(0) @binding(0) var<storage, read> bars: array<WaveBar>;
+@vertex
+fn wave_vert(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> WaveVarying {
+  let corners = array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0));
+  let bar = bars[ii];
+  let uv = corners[vi % 4u];
+  let h = max(0.05, abs(bar.level));
+  let p = vec2<f32>(bar.pos.x + uv.x * bar.size.x, bar.pos.y + uv.y * bar.size.y * h);
+  var out: WaveVarying;
+  out.clip_pos = vec4<f32>(p * 2.0 - vec2<f32>(1.0, 1.0), 0.0, 1.0);
+  out.uv = uv;
+  out.color = vec4<f32>(bar.tint.rgb * (0.4 + h * 0.8), bar.tint.a);
+  return out;
+}
+@fragment
+fn wave_frag(input: WaveVarying) -> @location(0) vec4<f32> {
+  let glow = clamp(1.0 - abs(input.uv.x - 0.5) * 1.4, 0.25, 1.0);
+  return vec4<f32>(input.color.rgb * glow, input.color.a);
+}
+\`;
+async function renderWebGpuWave(samples) {
+  if (!navigator.gpu) return { status: "unavailable", draws: 0 };
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) return { status: "no_adapter", draws: 0 };
+  const device = await adapter.requestDevice();
+  const canvas = document.getElementById("wg");
+  const wctx = canvas.getContext("webgpu");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  wctx.configure({ device, format, alphaMode: "opaque" });
+  const barCount = 32;
+  const barData = new Float32Array(barCount * 12);
+  const stride = Math.max(1, Math.floor(samples.length / barCount));
+  for (let i = 0; i < barCount; i++) {
+    let peak = 0;
+    for (let j = i * stride; j < Math.min(samples.length, (i + 1) * stride); j++) {
+      peak = Math.max(peak, Math.abs(samples[j]));
+    }
+    const base = i * 12;
+    barData[base + 0] = (i / barCount) + 0.004;
+    barData[base + 1] = 0.1;
+    barData[base + 2] = (1.0 / barCount) - 0.008;
+    barData[base + 3] = 0.8;
+    barData[base + 4] = peak;
+    barData[base + 8] = 0.15; barData[base + 9] = 0.72; barData[base + 10] = 1.0; barData[base + 11] = 1.0;
+  }
+  const barBuf = device.createBuffer({ size: barData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(barBuf, 0, barData);
+  const mod = device.createShaderModule({ code: WAVE_WGSL });
+  const pipe = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: mod, entryPoint: "wave_vert" },
+    fragment: { module: mod, entryPoint: "wave_frag", targets: [{ format }] },
+    primitive: { topology: "triangle-strip" },
+  });
+  const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: barBuf } }] });
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginRenderPass({ colorAttachments: [{ view: wctx.getCurrentTexture().createView(), clearValue: { r: 0.05, g: 0.06, b: 0.08, a: 1 }, loadOp: "clear", storeOp: "store" }] });
+  pass.setPipeline(pipe);
+  pass.setBindGroup(0, bg);
+  pass.draw(4, barCount);
+  pass.end();
+  device.queue.submit([enc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  barBuf.destroy();
+  device.destroy();
+  return { status: "pass", draws: barCount };
+}
 window.__run = async () => {
   const ctx = document.getElementById("c").getContext("2d");
   let frames = 0;
@@ -322,11 +393,12 @@ window.__run = async () => {
   }
   node.connect(ac.destination);
   const rendered = await ac.startRendering();
+  const ch0 = rendered.getChannelData(0);
+  const webgpu = await renderWebGpuWave(ch0);
   clearInterval(timer);
   URL.revokeObjectURL(wUrl);
-  const ch0 = rendered.getChannelData(0);
   let peak = 0; for (let i = 0; i < ch0.length; i++) peak = Math.max(peak, Math.abs(ch0[i]));
-  return { isolated: crossOriginIsolated, peak, blocks: ring.blocks, fault: ring.faultCode, frames };
+  return { isolated: crossOriginIsolated, peak, blocks: ring.blocks, fault: ring.faultCode, frames, webgpu };
 };
 </script>`;
     const server = http.createServer((_req, res) => {
@@ -372,7 +444,7 @@ window.__run = async () => {
       assert.equal(r.isolated, true);
       assert.equal(r.fault, 0);
       assert.ok(r.blocks >= 16 && r.peak > 0.05 && r.peak <= 1.0, JSON.stringify(r));
-      console.log(`[worklet:${values.kind}] browser=PASS chrome=${path.basename(chromeBin)} isolated=${r.isolated} blocks=${r.blocks} fault=${r.fault} peak=${r.peak.toFixed(4)} canvasFrames=${r.frames}`);
+      console.log(`[worklet:${values.kind}] browser=PASS chrome=${path.basename(chromeBin)} isolated=${r.isolated} blocks=${r.blocks} fault=${r.fault} peak=${r.peak.toFixed(4)} canvasFrames=${r.frames} webgpu=${r.webgpu.status} waveBars=${r.webgpu.draws}`);
       ws.close();
     } finally {
       if (chrome.exitCode === null) {

@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include "x07_host_metrics.h"
+#include "x07_rt_thread.h"
 
 #if defined(X07_HOST_EFFECT)
 #include "slime_audio_fx.h"
@@ -313,6 +314,7 @@ int main(int argc, char **argv) {
     }
 
     wait_for_workers(&wctx.running, cpu_burn + 1u);
+    const char *rt_mode = slime_promote_audio_rt_thread(frames, 48000.0);
     const uint64_t period_ns = (uint64_t)llround((double)frames * 1000000000.0 / 48000.0);
     int64_t a0 = alloc_bytes_in_use();
     uint32_t nan_inf = 0u;
@@ -360,8 +362,8 @@ int main(int argc, char **argv) {
     free(lat_ns);
     free(state);
 
-    printf("[standalone:%s] blocks=%u frames=%u period=%.3fus cpuBurn=%u p50=%.3fus p95=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%u allocDelta=%lld nanInf=%u dropped=%u peak=%.4f hotswap=%s renderIters=%llu\n",
-           X07_KIND, blocks, frames, (double)period_ns / 1000.0, cpu_burn,
+    printf("[standalone:%s] blocks=%u frames=%u period=%.3fus cpuBurn=%u rt=%s p50=%.3fus p95=%.3fus p99=%.3fus p99.99=%.3fus max=%.3fus underruns=%u allocDelta=%lld nanInf=%u dropped=%u peak=%.4f hotswap=%s renderIters=%llu\n",
+           X07_KIND, blocks, frames, (double)period_ns / 1000.0, cpu_burn, rt_mode,
            p50, p95, p99, p9999, mx, underruns, (long long)alloc_delta, nan_inf, dropped, peak,
            swap_ok ? "PASS" : "FAIL", (unsigned long long)riters);
     if (!swap_ok || alloc_delta != 0 || nan_inf != 0 || dropped != 0) return 1;
