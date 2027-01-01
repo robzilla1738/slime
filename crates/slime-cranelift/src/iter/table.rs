@@ -1035,9 +1035,10 @@ pub(crate) extern "C" fn rt_table_retain_mut(
         host.drop_pending_for(tbl_handle, None);
         let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
         let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
-        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize))
+        let callback = host.module.functions.get(callback_id as usize).ok_or(TrapCode::Panic)?;
+        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize, callback.retain_handle().is_some()))
     });
-    let (orig_len, elem_ty, elem_size) = match setup {
+    let (orig_len, elem_ty, elem_size, indexed) = match setup {
         Some(Ok(v)) => v,
         Some(Err(code)) => return err_code(code),
         None => return err_code(TrapCode::Panic),
@@ -1046,11 +1047,23 @@ pub(crate) extern "C" fn rt_table_retain_mut(
     let mut keep = Vec::with_capacity(orig_len as usize);
     let mut row_buf = with_host_mut(ctx, |host| host.alloc_buf_zeroed(elem_size))
         .unwrap_or_else(|| AlignedBuf::new_zeroed(elem_size));
-    let mut cb_args = Vec::with_capacity(1 + extras.len());
+    let mut cb_args = Vec::with_capacity(1 + usize::from(indexed) + extras.len());
+    // The dispatcher passes aggregate arguments by address. Keep one
+    // guarded 12-byte handle buffer alive for this retain operation.
+    let mut id_buf = indexed.then(|| {
+        with_host_mut(ctx, |host| host.alloc_buf_zeroed(12))
+            .unwrap_or_else(|| AlignedBuf::new_zeroed(12))
+    });
 
     for dense_idx in 0..orig_len {
         let read_res = with_host_mut(ctx, |host| {
             let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+            if let Some(buf) = &mut id_buf {
+                let id = tbl.instance.handle_at(dense_idx)?;
+                if !write_raw_handle(buf.as_mut_ptr(), id) {
+                    return Err(TrapCode::Panic);
+                }
+            }
             let row = tbl.instance.read_row(dense_idx as usize);
             if elem_size > 0 {
                 let module = Arc::clone(&host.module);
@@ -1117,6 +1130,13 @@ pub(crate) extern "C" fn rt_table_retain_mut(
         })
         .unwrap_or((0, 0));
         cb_args.clear();
+        let id_region = id_buf.as_mut().and_then(|buf| {
+            cb_args.push(buf.as_mut_ptr() as u64);
+            with_host_mut(ctx, |host| host.shadow.register_heap(
+                buf.guard_id(), buf.as_mut_ptr() as usize, 12,
+                RegionKind::TableRowBorrow, true, true,
+            ))
+        });
         cb_args.push(row_buf.as_mut_ptr() as u64);
         cb_args.extend_from_slice(&extras);
         let mut ret_byte = [0u8; 1];
@@ -1124,6 +1144,11 @@ pub(crate) extern "C" fn rt_table_retain_mut(
         let can_st = with_host_mut(ctx, |host| {
             let st = host.check_buf_canary(&row_buf, row_epoch);
             host.shadow.retire_heap(row_sid, RetireReason::ScopeExit);
+            if let (Some(buf), Some((sid, epoch))) = (&id_buf, id_region) {
+                let id_status = host.check_buf_canary(buf, epoch);
+                host.shadow.retire_heap(sid, RetireReason::ScopeExit);
+                if id_status != 0 { return id_status; }
+            }
             st
         })
         .unwrap_or(0);

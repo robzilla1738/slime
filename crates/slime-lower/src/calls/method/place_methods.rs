@@ -1,6 +1,83 @@
 use super::*;
 
 impl<'a> MirLowerCtx<'a> {
+    fn table_callback(
+        &mut self,
+        bc: &mut BodyCtx,
+        method: &str,
+        elem: Type,
+        callback: &HirExpr,
+        span: MirSpan,
+    ) -> Option<(FuncId, Vec<Operand>)> {
+        let HirExprKind::Closure { params, body, .. } = &callback.kind else {
+            return self.resolve_callback(bc, callback);
+        };
+        let row = Type::Ref { mutable: true, inner: Box::new(elem.clone()) };
+        if method == "retain_id_mut" {
+            let (_, tid) = self.ensure_table_type(elem);
+            return Some(self.synthesize_closure_callback(
+                bc, "retain_id_cb", vec![Type::Handle(tid), row], params, Type::Bool,
+                body, span, &[false, true], false,
+            ));
+        }
+        let (prefix, inputs, result) = match method {
+            "retain_mut" => ("retain_cb", vec![row], Type::Bool),
+            "for_each_pair_mut" => ("pair_cb", vec![row.clone(), row], Type::Unit),
+            "pair_mut" => {
+                let result = match self.check.expr_types.get(&callback.id)?.clone() {
+                    Ty::Fn { ret, .. } | Ty::Closure { ret, .. } => self.lower_checked_ty(&ret),
+                    _ => return None,
+                };
+                ("pair_mut_cb", vec![row.clone(), row], result)
+            }
+            _ => return None,
+        };
+        Some(self.synthesize_table_callback(bc, prefix, inputs, params, result, body, span))
+    }
+
+    /// The table runtime takes a unit callback and owns the row writebacks.
+    /// Pass the result slot as an extra mutable capture, preserving the
+    /// callback's actual type and the runtime's duplicate-ID check.
+    fn pair_result_adapter(&mut self, target: FuncId, option: EnumId, span: MirSpan) -> FuncId {
+        let name = format!("__pair_result_{}", self.synth_counter);
+        self.synth_counter += 1;
+        let callee = &self.module.functions[target.index()];
+        let mut func = Function::new(name, Type::Unit, span);
+        func.is_no_alloc = callee.is_no_alloc;
+        func.is_real_time = callee.is_real_time;
+        func.is_may_park = callee.is_may_park;
+        func.is_worker_blocking = callee.is_worker_blocking;
+        func.needs = callee.needs.clone();
+        let mut args = Vec::new();
+        for param in callee.param_locals() {
+            let local = func.add_param(param.name.clone(), param.ty.clone(), param.mutable, span);
+            args.push(self.read_place_op(&func, Place::local(local)));
+        }
+        let dst = func.add_param(
+            "result", Type::Ref { mutable: true, inner: Box::new(Type::Enum(option)) }, false, span,
+        );
+        let entry = func.add_block();
+        func.entry_block = entry;
+        let mut bc = BodyCtx::empty(func, entry);
+        let result = self.emit_direct_call(&mut bc, target, args, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(dst).deref(),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum { enum_id: option, variant: 1 },
+                operands: vec![result],
+            },
+            span,
+        });
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit), span,
+        });
+        self.module.intern_sig(slime_mir::FuncSig {
+            params: bc.func.param_locals().iter().map(|p| p.ty.clone()).collect(),
+            ret: Type::Unit,
+        });
+        self.module.add_function(bc.func)
+    }
+
     pub(super) fn lower_place_method(
         &mut self,
         bc: &mut BodyCtx,
@@ -244,172 +321,89 @@ impl<'a> MirLowerCtx<'a> {
                         bc.cur_block = join_bb;
                         return Some(has);
                     }
-                    "retain_mut" => {
-                        let resolved = match args.first().map(|a| &a.value.kind) {
-                            Some(HirExprKind::Closure { params, body, .. }) => {
-                                let elem = self.module.table_types[etid.index()].elem_ty.clone();
-                                Some(self.synthesize_table_callback(
-                                    bc,
-                                    "retain_cb",
-                                    vec![Type::Ref {
-                                        mutable: true,
-                                        inner: Box::new(elem),
-                                    }],
-                                    params,
-                                    Type::Bool,
-                                    body,
-                                    span,
-                                ))
-                            }
-                            Some(HirExprKind::Path { res: Resolution::Local(id), .. }) => {
-                                bc.callbacks.get(id).cloned()
-                            }
-                            _ => None,
-                        };
-                        if let Some((cb_id, extra_args)) = resolved {
-                            let extra_args = self.reborrow_callback_extras(bc, extra_args, span);
-                            bc.emit(Statement::TableRetainMut {
-                                table: place,
-                                callback: cb_id,
-                                extra_args,
-                                span,
-                            });
-                        }
+                    "reserve" if args.len() == 1 => {
+                        let raw = self.lower_expr(bc, &args[0].value);
+                        let additional = self.coerce_u32_index(bc, raw, span);
+                        bc.emit(Statement::TableReserve { table: place, additional, span });
                         return Some(Operand::Const(ConstValue::Unit));
                     }
-                    "for_each_pair_mut" => {
-                        let resolved = match args.first().map(|a| &a.value.kind) {
-                            Some(HirExprKind::Closure { params, body, .. }) => {
-                                let elem = self.module.table_types[etid.index()].elem_ty.clone();
-                                let r = Type::Ref {
-                                    mutable: true,
-                                    inner: Box::new(elem),
-                                };
-                                Some(self.synthesize_table_callback(
-                                    bc,
-                                    "pair_cb",
-                                    vec![r.clone(), r],
-                                    params,
-                                    Type::Unit,
-                                    body,
-                                    span,
-                                ))
-                            }
-                            Some(HirExprKind::Path { res: Resolution::Local(id), .. }) => {
-                                bc.callbacks.get(id).cloned()
-                            }
-                            _ => None,
-                        };
-                        if let Some((cb_id, extra_args)) = resolved {
-                            let extra_args = self.reborrow_callback_extras(bc, extra_args, span);
-                            bc.emit(Statement::TableForEachPairMut {
-                                table: place,
-                                callback: cb_id,
-                                extra_args,
-                                span,
-                            });
-                        }
+                    "clear" if args.is_empty() => {
+                        let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                        collections::Rows::new_table(self, elem, place).clear(self, bc, span);
+                        return Some(Operand::Const(ConstValue::Unit));
+                    }
+                    "retain_mut" | "retain_id_mut" | "for_each_pair_mut" if args.len() == 1 => {
+                        let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                        let (callback, captures) = self.table_callback(bc, method, elem, &args[0].value, span)?;
+                        let extra_args = self.reborrow_callback_extras(bc, captures, span);
+                        bc.emit(if method == "for_each_pair_mut" {
+                            Statement::TableForEachPairMut { table: place, callback, extra_args, span }
+                        } else {
+                            Statement::TableRetainMut { table: place, callback, extra_args, span }
+                        });
                         return Some(Operand::Const(ConstValue::Unit));
                     }
                     "pair_mut" if args.len() == 3 => {
-                        let ha = self.lower_expr(bc, &args[0].value);
-                        let hb = self.lower_expr(bc, &args[1].value);
-                        let resolved = match &args[2].value.kind {
-                            HirExprKind::Closure { params, body, .. } => {
-                                let elem = self.module.table_types[etid.index()].elem_ty.clone();
-                                let r = Type::Ref {
-                                    mutable: true,
-                                    inner: Box::new(elem),
-                                };
-                                Some(self.synthesize_table_callback(
-                                    bc,
-                                    "pair_mut_cb",
-                                    vec![r.clone(), r],
-                                    params,
-                                    Type::Unit,
-                                    body,
-                                    span,
-                                ))
-                            }
-                            HirExprKind::Path { res: Resolution::Local(id), .. } => {
-                                bc.callbacks.get(id).cloned()
-                            }
-                            _ => None,
-                        };
-                        let eid = self.ensure_option_enum(Type::Unit);
-                        let out = bc.new_temp(Type::Enum(eid), span);
-                        let has_a = bc.value(
-                            Type::Bool,
-                            Rvalue::TableContains {
-                                table: place.clone(),
-                                handle: ha.clone(),
-                            },
-                            span,
-                        );
-                        let has_b = bc.value(
-                            Type::Bool,
-                            Rvalue::TableContains {
-                                table: place.clone(),
-                                handle: hb.clone(),
-                            },
-                            span,
-                        );
-                        let both = bc.value(
-                            Type::Bool,
-                            Rvalue::BinaryOp {
-                                op: BinOp::And,
-                                lhs: has_a,
-                                rhs: has_b,
-                            },
-                            span,
-                        );
-                        let some_bb = bc.func.add_block();
-                        let none_bb = bc.func.add_block();
-                        let join_bb = bc.func.add_block();
-                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                            cond: both,
-                            then_block: some_bb,
-                            else_block: none_bb,
-                            span,
-                        });
-                        bc.cur_block = some_bb;
-                        if let Some((cb_id, extra_args)) = resolved {
-                            let extra_args = self.reborrow_callback_extras(bc, extra_args, span);
-                            bc.emit(Statement::TablePairMut {
-                                table: place,
-                                handle_a: ha,
-                                handle_b: hb,
-                                callback: cb_id,
-                                extra_args,
-                                span,
-                            });
-                        }
+                        let left = self.lower_expr(bc, &args[0].value);
+                        let right = self.lower_expr(bc, &args[1].value);
+                        let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                        let (callback, captures) = self.table_callback(bc, method, elem, &args[2].value, span)?;
+                        let result = self.module.functions[callback.index()].ret_ty.clone();
+                        let option = self.ensure_option_enum(result.clone());
+                        let out = bc.new_temp(Type::Enum(option), span);
                         bc.emit(Statement::Assign {
                             place: Place::local(out),
                             rvalue: Rvalue::Aggregate {
-                                kind: AggregateKind::Enum {
-                                    enum_id: eid,
-                                    variant: 1,
-                                },
-                                operands: vec![Operand::Const(ConstValue::Unit)],
-                            },
-                            span,
-                        });
-                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
-                        bc.cur_block = none_bb;
-                        bc.emit(Statement::Assign {
-                            place: Place::local(out),
-                            rvalue: Rvalue::Aggregate {
-                                kind: AggregateKind::Enum {
-                                    enum_id: eid,
-                                    variant: 0,
-                                },
+                                kind: AggregateKind::Enum { enum_id: option, variant: 0 },
                                 operands: Vec::new(),
                             },
                             span,
                         });
-                        bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
-                        bc.cur_block = join_bb;
+                        let mut present = |handle| bc.value(
+                            Type::Bool, Rvalue::TableContains { table: place.clone(), handle }, span,
+                        );
+                        let lhs = present(left.clone());
+                        let rhs = present(right.clone());
+                        let both = bc.value(Type::Bool, Rvalue::BinaryOp { op: BinOp::And, lhs, rhs }, span);
+                        let live = bc.func.add_block();
+                        let done = bc.func.add_block();
+                        bc.fork(both, live, done, span);
+                        bc.cur_block = live;
+                        let mut extra_args = self.reborrow_callback_extras(bc, captures, span);
+                        let target = if result == Type::Unit {
+                            callback
+                        } else {
+                            let dst = bc.new_temp(
+                                Type::Ref { mutable: true, inner: Box::new(Type::Enum(option)) }, span,
+                            );
+                            bc.emit(Statement::Assign {
+                                place: Place::local(dst),
+                                rvalue: Rvalue::Borrow { mutable: true, place: Place::local(out) },
+                                span,
+                            });
+                            extra_args.push(Operand::Move(Place::local(dst)));
+                            self.pair_result_adapter(callback, option, span)
+                        };
+                        bc.emit(Statement::TablePairMut {
+                            table: place,
+                            handle_a: left,
+                            handle_b: right,
+                            callback: target,
+                            extra_args,
+                            span,
+                        });
+                        if result == Type::Unit {
+                            bc.emit(Statement::Assign {
+                                place: Place::local(out),
+                                rvalue: Rvalue::Aggregate {
+                                    kind: AggregateKind::Enum { enum_id: option, variant: 1 },
+                                    operands: vec![Operand::Const(ConstValue::Unit)],
+                                },
+                                span,
+                            });
+                        }
+                        bc.jumps(done);
+                        bc.cur_block = done;
                         return Some(self.read_place_op(&bc.func, Place::local(out)));
                     }
                     "into_columns" => {

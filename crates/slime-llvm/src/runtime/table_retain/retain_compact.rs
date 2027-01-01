@@ -9,6 +9,7 @@ pub(crate) struct Compaction<'a> {
     pub row: &'a RowLayout<'a>,
     pub meta: &'a TableMeta<'a>,
     pub callback: &'a str,
+    pub id_source: Option<&'a str>,
     pub args: &'a [String],
     pub drop_ty: Option<&'a Type>,
 }
@@ -62,7 +63,7 @@ impl Compaction<'_> {
         let dead = em.next_lbl("ret_cmp_drop");
         let retired = em.next_lbl("ret_cmp_djoin");
         let loaded = emit_load_row_to_buf(em, self.row, r);
-        let keep = emit_callback_call(em, self.callback, self.row.row_buf, self.args);
+        let keep = emit_callback_call(em, self.callback, self.row.row_buf, self.args, self.id_source, r);
         let _ = writeln!(em.out, "  br i1 {keep}, label %{live}, label %{dead}");
         let _ = writeln!(em.out, "{live}:");
         let (_, slot) = self.move_row(em, r, w, &loaded);
@@ -104,7 +105,7 @@ impl Compaction<'_> {
         let [r, w, tail, len] = cursor;
         let [nr, nw, nt, nl] = next;
         let loaded = emit_load_row_to_buf(em, self.row, r);
-        let keep = emit_callback_call(em, self.callback, self.row.row_buf, self.args);
+        let keep = emit_callback_call(em, self.callback, self.row.row_buf, self.args, self.id_source, r);
         // w < r leaves a private hole. A rejected value there is overwritten
         // by the next survivor or lies beyond the new logical length.
         let (id, slot) = self.move_row(em, r, w, &loaded);

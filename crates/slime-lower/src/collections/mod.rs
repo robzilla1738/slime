@@ -22,6 +22,10 @@ pub(crate) struct Rows {
 }
 
 impl Rows {
+    pub(super) fn new_table(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
+        let (_, table_id) = ctx.ensure_table_type(elem.clone());
+        Self { at, elem, table_id }
+    }
     fn new_buffer(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
         let (_, table_id) = ctx.buffer_for_elem(elem.clone());
         Self { at, elem, table_id }
@@ -137,7 +141,7 @@ impl Rows {
         self.remove_raw(b, index, swap, s);
         val
     }
-    fn clear(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, s: MirSpan) {
+    pub(super) fn clear(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, s: MirSpan) {
         let n = self.len(b, s);
         b.dense_loop(n, s, |b, _| {
             let len = self.len(b, s);

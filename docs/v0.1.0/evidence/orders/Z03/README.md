@@ -1854,3 +1854,30 @@ wc -c "$root/s2/slimec" "$root/s2/slimec.c"
 export Z03_SLIMEC="$PWD/$root/s2/slimec"
 python3 -B compiler/tests/table_pair_alias.py
 ```
+
+### Seed table parity for self-hosting
+
+On macOS 27.3.1 arm64 with Rust 1.100.1, Slime 0.0.10, Clang 23.1.8, Python 3.15.3
+and Node 26.15.1, proof c061abca passed its ordinary retain control. Reserve
+and ID-aware retain failed with E0323 and the callback result in pair_mut was
+typed as unit in MIR. Additional cases in b17dea91 exposed E_COPY_NON_COPY
+when moving a String field out of a removed row.
+
+Implementation 7ee1614a gives the callback the original live handle while
+compacting, propagates its pair result, lowers reserve and clear and moves owned
+fields out of temporaries. Eight external cases passed on VM, JIT, native and
+Wasm, including slot reuse and stale IDs. The first seven took 8.914 s and the
+reuse case 0.86 s. Five L03 table checks, the sibling-field ownership check and
+strict library Clippy passed. The incremental debug build took 13.88 s and the
+CLI was 166,528,976 bytes. These figures do not qualify release performance.
+This does not cover all other table methods or the self-hosted C backend.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --offline -p slime-cli
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-lower/tests/table_callbacks.py -v
+cargo test --locked --offline -p slime-cli --test l03_recursive_structures table_
+cargo test --locked --offline -p slime-lower --test aggregate_drop moving_one_field_keeps_the_other_owned_until_exit
+cargo clippy --locked --offline --no-deps --lib -p slime-mir -p slime-lower -p slime-vm -p slime-cranelift -p slime-llvm -- -D warnings
+wc -c target/debug/slime
+```

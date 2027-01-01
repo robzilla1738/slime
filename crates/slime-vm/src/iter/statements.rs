@@ -113,12 +113,17 @@ impl<'m> Vm<'m> {
                 for ea in extra_args {
                     extras.push(self.eval_operand(frame_idx, ea, *span)?);
                 }
+                let indexed = self.module.functions[callback.index()].retain_handle().is_some();
                 let orig_len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
                 let mut keep = Vec::with_capacity(orig_len as usize);
                 for dense_idx in 0..orig_len {
                     let row = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(dense_idx as usize)))?;
                     let tid = self.alloc_temp(row);
-                    let mut cb_args = Vec::with_capacity(1 + extras.len());
+                    let mut cb_args = Vec::with_capacity(1 + usize::from(indexed) + extras.len());
+                    if indexed {
+                        let id = self.with_table(frame_idx, table, *span, |t| t.handle_at(dense_idx))?;
+                        cb_args.push(Value::Handle(id));
+                    }
                     cb_args.push(Value::Ref(RefTarget::Temp {
                         id: tid,
                         steps: Vec::new(),
