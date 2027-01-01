@@ -1637,3 +1637,21 @@ time slime test packages/media --offline --no-record --json
 ```
 
 110 frames matched FFmpeg. Cases include B pictures, 4×4 only, mixed 4×4 and 8×8, CAVLC, CABAC, sequence inheritance, explicit defaults, picture overrides, chroma and MP4. A delta of +128 and truncated data both failed without replacing prior output. Matrix storage is 224 fixed weight bytes per active parameter set. Native build 44.87 s, driver 4,318,184 bytes (+16,880 over aa701f92). New cases 0.80 s, retained comparisons 2.88 s, 24 VM tests 3.64 s. Transform bypass, long-term references, high bit depth, hardware, fuzz and throughput qualification remain open.
+
+### AV1 per-segment quantization and loop filtering
+
+Proof 488528ec and implementation 90c6c079. macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13.0.0 and FFmpeg 9.1. The previous decoder matched the control stream with adaptive quantization off and stopped at 1712 as soon as libaom enabled variance-based segmentation. The implementation decodes spatial maps and predicted IDs, inherits maps and feature data independently, and applies signed per-segment quantization and loop-filter changes.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_segments.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_bidirectional.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_lossless.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+37 displayed pictures matched libdav1d exactly in 2.18 s. Three quantized streams at different qualities and speeds carry signed deltas and reuse saved maps. An independent rewrite changes four filter channels on every segment in one keyframe and produces different pixels that also match libdav1d. All four truncations failed without replacing output. Prior tiled, bidirectional and lossless comparisons passed in 1.43 s, 9.08 s and 2.06 s. The 25 VM tests include every legal predictor and alphabet size (3.83 s). Native build 50.60 s, driver 4,351,576 bytes (+33,392 over 714d85d4). Segment state uses one byte per padded 4×4 cell for the tile and each saved map, with at most eight reference slots. Temporal ID updates and mixed lossless blocks still need independent streams. Forced references, segment skip and global-motion flags, high bit depth, hardware, fuzz and throughput qualification remain open.
