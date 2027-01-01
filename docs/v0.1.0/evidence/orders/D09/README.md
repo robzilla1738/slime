@@ -842,3 +842,42 @@ time python3 -B packages/media/tests/test_av1_containers.py "$MCLI"
 All 12 cropped, three-slice AVC pictures matched FFmpeg in an audio-first fast-start movie, a single chunk with trailing metadata, a 64-bit offset table and a stream repacked with two-byte lengths. Four additional AVC pictures with one-byte lengths and three AV1 pictures matched the independent decoders. Fifteen malformed streams preserved the prior output, and two wrong-codec calls failed. The MP4 proof took 0.55 s. The 15 VM cases passed in 2.69 s, including fixed sample sizes, two chunk runs in separate media ranges, a frame limit and an overrun. Locked resolution and focused AVC intra (1.09 s), AVC video (0.41 s) and AV1 container (0.29 s) regressions passed. Native test driver size grew from 3,075,224 to 3,093,032 bytes (+17,808). Initial build 19.08 s, final incremental build 3.27 s.
 
 Output is in decode order. This path handles self-contained tracks with increasing offsets and a single description. It does not implement presentation timing, edit lists, fragmented playback, compact sample sizes, multiple AVC parameter sets or the remaining prediction and profile features above. HEVC, performance, fuzz and hardware qualification remain open.
+
+### HEVC intra playback
+
+At `a87d0d9d` an AVC control decoded while the HEVC command returned unknown command. Implementation `8695f9d4` shares bounded NAL and bit readers between AVC and HEVC. It reconstructs Annex B IDR pictures with CABAC, prediction and transform trees, coefficient groups, quantization, integer inverse transforms, intra prediction, deblocking and sample adaptive offsets. The normative syntax and integer tables come from [ITU-T H.265, August 2021](https://www.itu.int/rec/T-REC-H.265-202108-S/en), clauses 7–9. The decoder stores two pre-offset rows per active plane during offset classification.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, FFmpeg 9.1 and x265 4.4.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B packages/media/tests/test_h264.py "$MCLI"
+time python3 -B packages/media/tests/test_h264_video.py "$MCLI"
+time python3 -B packages/media/tests/test_mp4_video.py "$MCLI"
+```
+
+The first detailed gradient exposed a CABAC suffix ordering error. Both position prefixes must precede their suffixes, and 4:2:0 chroma uses a diagonal scan at 8×8. With those corrections all 13 source pictures and four more with CABAC zero words matched FFmpeg byte for byte, including cropped, lossless and filtered pictures. Six malformed or wrong-codec inputs preserved the prior output. The HEVC proof took 0.97 s. All 16 VM tests passed in 2.93 s, including exact sample values and NAL, frame and cumulative output limits. The locked check and focused AVC intra (1.53 s), AVC video (0.65 s) and MP4 (1.45 s) tests passed. The native driver grew from 3,093,032 to 3,180,264 bytes (+87,232). Final build took 18.97 s.
+
+The current path needs 8-bit progressive 4:2:0 single-layer, single-slice IDR pictures. Inter prediction, multiple slices, tiles, wavefront synchronization, high bit depth, custom scaling lists, extensions, HEVC MP4 playback, complete conformance, fuzz, hardware and speed qualification remain open.
+
+#### HEVC quantization repair after independent review
+
+The independent 194×126 CRF 23 clip exposed 31,174 wrong bytes in seven pictures at `f4364d9d`. Fixed QP hid the error. A late quantizer delta in a group containing several coding units was incorrectly assigned to earlier units that had no residual. Deblocking and neighboring group predictions then used that changed value. Commit `4ecf1f03` adds two five-frame CRF 24 cases with 16- and 32-pixel quantizer groups. Commit `14aa0e07` stores the quantizer at each leaf coding unit as specified in clause 8.6.1.
+
+Same machine and tools. REVIEW points to the separate review checkout during independent testing.
+
+```sh
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_hevc.py "$MCLI"
+time python3 -B "$REVIEW/packages/media/tests/review_hevc_crops.py" "$MCLI"
+```
+
+All samples now match FFmpeg in the original cases, ten additional pictures (318,600 bytes across both clips) and the unchanged seven-picture review. The locked check passed. Rebuild 14.98 s, native test 0.93 s, independent case 0.14 s. The driver remained 3,180,264 bytes. No change to the profile limits or acceptance targets.

@@ -1,6 +1,7 @@
 //! H.264 baseline, progressive 8-bit 4:2:0 I/P video in Annex B and MP4.
 //! Fixed-resolution pictures with ordered slices and one short-term reference. Output is planar I420.
 
+use super.nal.{Bits, rbsp, NalStream}
 use super.mp4.{Span, avc_track}
 use super.common.{MediaError, MediaLimits, media_err, alloc_zeroed_bytes}
 
@@ -10,105 +11,17 @@ pub struct AvcPicture {
     pub pixels: Vec<u8>,
 }
 
-struct Bits {
-    bytes: Vec<u8>,
-    pos: usize,
-    failed: bool,
-}
-
-impl Bits {
-    fn read(mut self, n: u32) -> u32 {
-        let mut v = 0u32
-        let mut i = 0u32
-        while i < n {
-            let at = self.pos / 8usize
-            if at >= self.bytes.len() {
-                self.failed = true
-                return 0u32
-            }
-            let shift = 7u32 - (self.pos % 8usize).to_u32()
-            v = v * 2u32 + ((self.bytes[at].to_u32() >> shift) & 1u32)
-            self.pos += 1usize
-            i += 1u32
+fn vlc(mut b: Bits, table: usize) -> usize {
+    let mut node = ROOTS[table]
+    loop {
+        let child = VLC[node + b.read(1u32).to_usize()]
+        if child < 0i32 { return (-1i32 - child).to_usize() }
+        if child == 0i32 || b.failed {
+            b.failed = true
+            return 0usize
         }
-        v
+        node = child.to_usize()
     }
-
-    fn flag(mut self) -> bool { self.read(1u32) != 0u32 }
-
-    fn prefix(mut self) -> u32 {
-        let mut n = 0u32
-        while !self.flag() {
-            if self.failed || n >= 23u32 {
-                self.failed = true
-                return 0u32
-            }
-            n += 1u32
-        }
-        n
-    }
-
-    fn ue(mut self) -> u32 {
-        let n = self.prefix()
-        (1u32 << n) - 1u32 + self.read(n)
-    }
-
-    fn se(mut self) -> i32 {
-        let v = self.ue().to_i32()
-        if v % 2i32 == 0i32 { -(v / 2i32) } else { (v + 1i32) / 2i32 }
-    }
-
-    fn data_end(self) -> usize {
-        let mut n = self.bytes.len() * 8usize
-        let mut last = self.bytes[self.bytes.len() - 1usize]
-        while last & 1u8 == 0u8 && last != 0u8 {
-            n -= 1usize
-            last = last >> 1u32
-        }
-        n - 1usize
-    }
-
-    fn finish(mut self) -> bool {
-        if self.failed || !self.flag() { return false }
-        while self.pos % 8usize != 0usize {
-            if self.flag() { return false }
-        }
-        self.pos / 8usize == self.bytes.len()
-    }
-
-    fn vlc(mut self, table: usize) -> usize {
-        let mut node = ROOTS[table]
-        loop {
-            let child = VLC[node + self.read(1u32).to_usize()]
-            if child < 0i32 { return (-1i32 - child).to_usize() }
-            if child == 0i32 || self.failed {
-                self.failed = true
-                return 0usize
-            }
-            node = child.to_usize()
-        }
-    }
-}
-
-fn rbsp(data: [u8], start: usize, end: usize) -> Result<Bits, MediaError> {
-    let mut bytes: Vec<u8> = Vec.with_capacity(end - start)
-    let mut zeros = 0usize
-    let mut i = start
-    while i < end {
-        let b = data[i]
-        if zeros == 2usize && b == 3u8 {
-            if i + 1usize == end || data[i + 1usize] > 3u8 {
-                return Err(media_err(.InvalidData, i, 1400u32))
-            }
-            zeros = 0usize
-        } else {
-            if zeros == 2usize && b < 3u8 { return Err(media_err(.InvalidData, i, 1401u32)) }
-            bytes.push(b)
-            zeros = if b == 0u8 { zeros + 1usize } else { 0usize }
-        }
-        i += 1usize
-    }
-    Ok(Bits { bytes: bytes, pos: 0usize, failed: false })
 }
 
 @copy
@@ -265,10 +178,10 @@ const SCAN: [usize; 16] = [
 ]
 
 fn residual(mut b: Bits, nc: usize, max_coeff: usize, mut coeff: [i64; 16]) -> Result<u8, MediaError> {
-    let token = if max_coeff == 4usize { b.vlc(3usize) }
-        else if nc < 2usize { b.vlc(0usize) }
-        else if nc < 4usize { b.vlc(1usize) }
-        else if nc < 8usize { b.vlc(2usize) }
+    let token = if max_coeff == 4usize { vlc(mut b, 3usize) }
+        else if nc < 2usize { vlc(mut b, 0usize) }
+        else if nc < 4usize { vlc(mut b, 1usize) }
+        else if nc < 8usize { vlc(mut b, 2usize) }
         else {
             let raw = b.read(6u32).to_usize()
             if raw == 3usize { 0usize } else { raw + 4usize }
@@ -300,7 +213,7 @@ fn residual(mut b: Bits, nc: usize, max_coeff: usize, mut coeff: [i64; 16]) -> R
     }
     let mut zeros = 0usize
     if n < max_coeff {
-        zeros = b.vlc(if max_coeff == 4usize { 18usize + n } else { 3usize + n })
+        zeros = vlc(mut b, if max_coeff == 4usize { 18usize + n } else { 3usize + n })
     }
     if zeros + n > max_coeff { return Err(media_err(.InvalidData, b.pos / 8usize, 1414u32)) }
     let start = if max_coeff == 15usize { 1usize } else { 0usize }
@@ -309,7 +222,7 @@ fn residual(mut b: Bits, nc: usize, max_coeff: usize, mut coeff: [i64; 16]) -> R
         let dst = if max_coeff == 4usize { index } else { SCAN[index] }
         coeff[dst] = levels[i]
         if zeros > 0usize && i + 1usize < n {
-            let run = b.vlc(if zeros > 6usize { 28usize } else { 21usize + zeros })
+            let run = vlc(mut b, if zeros > 6usize { 28usize } else { 21usize + zeros })
             if run > zeros { return Err(media_err(.InvalidData, b.pos / 8usize, 1415u32)) }
             zeros -= run
         }
@@ -1239,68 +1152,20 @@ fn finish_frame(mut frame: Frame, seq: Sequence, mut result: Vec<u8>) -> Result<
     Ok(())
 }
 
-struct NalStream {
-    pos: usize,
-    end: usize,
-    chunks: usize,
-    kind: u8,
-    limit: usize,
-    length_bytes: usize,
-}
-
-impl NalStream {
-    fn unit(mut self, data: [u8]) -> Result<Span, MediaError> {
-        if self.chunks >= self.limit { return Err(media_err(.LimitExceeded, self.pos, 1430u32)) }
-        self.chunks += 1usize
-        let prefix = self.pos
-        if self.length_bytes > 0usize {
-            if self.end - self.pos < self.length_bytes { return Err(media_err(.Truncated, prefix, 1930u32)) }
-            let mut bytes = 0usize
-            for i in 0usize..self.length_bytes {
-                bytes = bytes * 256usize + data[self.pos].to_usize()
-                self.pos += 1usize
-            }
-            if bytes < 2usize || bytes > self.end - self.pos {
-                return Err(media_err(.InvalidData, prefix, 1931u32))
-            }
-            let start = self.pos
-            self.pos += bytes
-            return Ok(Span { start: start, end: self.pos })
+fn next_nal(mut stream: NalStream, data: [u8], expected: u8) -> Result<Bits, MediaError> {
+    while stream.pos < stream.end {
+        let span = stream.unit(data)?
+        let header = data[span.start]
+        let kind = header & 31u8
+        if header & 128u8 != 0u8 { return Err(media_err(.InvalidHeader, span.start, 1432u32)) }
+        if kind == 6u8 || kind == 9u8 || kind == 12u8 { continue }
+        stream.kind = kind
+        if (expected != 0u8 && kind != expected) || header & 96u8 == 0u8 {
+            return Err(media_err(.UnsupportedFeature, span.start, 1433u32))
         }
-        while self.pos < self.end && data[self.pos] == 0u8 { self.pos += 1usize }
-        if self.pos - prefix < 2usize || self.end - self.pos < 2usize || data[self.pos] != 1u8 {
-            return Err(media_err(.InvalidMagic, prefix, 1431u32))
-        }
-        let start = self.pos + 1usize
-        self.pos += 2usize
-        let mut zeros = 0usize
-        while self.pos < self.end {
-            let octet = data[self.pos]
-            if octet == 1u8 && zeros >= 2usize { break }
-            zeros = if octet == 0u8 { zeros + 1usize } else { 0usize }
-            self.pos += 1usize
-        }
-        let end = self.pos - zeros
-        if self.pos < self.end { self.pos = end }
-        if end <= start + 1usize { return Err(media_err(.InvalidHeader, start, 1432u32)) }
-        Ok(Span { start: start, end: end })
+        return rbsp(data, span.start + 1usize, span.end)
     }
-
-    fn next(mut self, data: [u8], expected: u8) -> Result<Bits, MediaError> {
-        while self.pos < self.end {
-            let span = self.unit(data)?
-            let header = data[span.start]
-            let kind = header & 31u8
-            if header & 128u8 != 0u8 { return Err(media_err(.InvalidHeader, span.start, 1432u32)) }
-            if kind == 6u8 || kind == 9u8 || kind == 12u8 { continue }
-            self.kind = kind
-            if (expected != 0u8 && kind != expected) || header & 96u8 == 0u8 {
-                return Err(media_err(.UnsupportedFeature, span.start, 1433u32))
-            }
-            return rbsp(data, span.start + 1usize, span.end)
-        }
-        Err(media_err(.Truncated, self.pos, 1434u32))
-    }
+    Err(media_err(.Truncated, stream.pos, 1434u32))
 }
 
 pub struct AvcVideo {
@@ -1316,9 +1181,9 @@ fn decode_stream(data: [u8], limits: MediaLimits, single: bool) -> Result<AvcVid
         return Err(media_err(.LimitExceeded, 0usize, 1436u32))
     }
     let mut stream = NalStream { pos: 0usize, end: data.len(), length_bytes: 0usize, chunks: 0usize, limit: limits.max_chunks, kind: 0u8 }
-    let mut sps = stream.next(data, 7u8)?
+    let mut sps = next_nal(mut stream, data, 7u8)?
     let seq = read_sequence(mut sps, limits)?
-    let mut params = stream.next(data, 8u8)?
+    let mut params = next_nal(mut stream, data, 8u8)?
     let pps = read_params(mut params, seq)?
     let samples: Vec<Span> = Vec.new()
     decode_frames(data, limits, single, mut stream, samples.as_slice(), seq, pps)
@@ -1343,16 +1208,16 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
         if count >= limits.max_frames || count >= limits.max_output_bytes / frame_bytes {
             return Err(media_err(.LimitExceeded, stream.pos, 1446u32))
         }
-        let mut first = stream.next(data, 0u8)?
+        let mut first = next_nal(mut stream, data, 0u8)?
         if !indexed && stream.kind == 7u8 {
             let next = read_sequence(mut first, limits)?
             if next.width != seq.width || next.height != seq.height {
                 return Err(media_err(.UnsupportedFeature, stream.pos, 1447u32))
             }
             seq = next
-            let mut update = stream.next(data, 8u8)?
+            let mut update = next_nal(mut stream, data, 8u8)?
             pps = read_params(mut update, seq)?
-            first = stream.next(data, 5u8)?
+            first = next_nal(mut stream, data, 5u8)?
         }
         let kind = stream.kind
         let predictive = kind == 1u8
@@ -1363,7 +1228,7 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
         let mut frame = new_frame(seq)
         read_slice(mut first, seq, pps, mut frame, refs.as_slice(), predictive, number)?
         while frame.filters.len() < seq.cols * seq.rows {
-            let mut slice = stream.next(data, kind)?
+            let mut slice = next_nal(mut stream, data, kind)?
             read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), predictive, number)?
         }
         if indexed {

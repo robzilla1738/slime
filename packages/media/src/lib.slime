@@ -15,7 +15,14 @@ mod vp9_transform
 mod vp9_motion
 mod vp9_entropy
 pub mod vp9
+mod nal
 pub mod h264
+mod hevc_cabac
+mod hevc_transform
+mod hevc_intra
+mod hevc_header
+mod hevc_filter
+pub mod hevc
 mod av1_tables
 mod av1_transform
 mod av1_motion
@@ -502,4 +509,41 @@ test "AV1 track header at byte zero shares the packet OBU budget" {
     assert frames.len() == 1usize && frames[0usize].pixels.len() == 6144usize
     assert frames[0usize].pixels[0usize] == 81u8 && frames[0usize].pixels[4096usize] == 90u8
     assert frames[0usize].pixels[6143usize] == 240u8
+}
+
+test "HEVC frame, output and NAL limits use the whole IDR sequence" {
+    // x265 4.4 red 16x16 with optional encoder SEI stripped. FFmpeg's
+    // independent decoder returns 256, 64 and 64 constant samples.
+    let picture = [
+        0u8, 0u8, 1u8, 64u8, 1u8, 12u8, 1u8, 255u8, 255u8, 4u8, 8u8, 0u8,
+        0u8, 3u8, 0u8, 159u8, 168u8, 0u8, 0u8, 3u8, 0u8, 0u8, 30u8, 186u8,
+        2u8, 64u8, 0u8, 0u8, 1u8, 66u8, 1u8, 1u8, 4u8, 8u8, 0u8, 0u8,
+        3u8, 0u8, 159u8, 168u8, 0u8, 0u8, 3u8, 0u8, 0u8, 30u8, 160u8, 136u8,
+        69u8, 150u8, 234u8, 175u8, 11u8, 192u8, 90u8, 2u8, 0u8, 0u8, 3u8, 0u8,
+        2u8, 0u8, 0u8, 3u8, 0u8, 50u8, 16u8, 0u8, 0u8, 1u8, 68u8, 1u8,
+        193u8, 113u8, 129u8, 164u8, 128u8, 0u8, 0u8, 1u8, 40u8, 1u8, 172u8, 92u8,
+        218u8, 203u8, 254u8, 76u8, 167u8, 253u8, 191u8, 76u8, 60u8, 201u8, 120u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_chunks = 3usize
+    assert hevc.decode_hevc_video(picture, limits).is_err()
+    limits.max_chunks = 12usize
+    let mut stream: Vec<u8> = Vec.new()
+    for frame in 0usize..3usize {
+        for i in 0usize..picture.len() { stream.push(picture[i]) }
+    }
+    limits.max_frames = 2usize
+    assert hevc.decode_hevc_video(stream.as_slice(), limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_output_bytes = 1151usize
+    assert hevc.decode_hevc_video(stream.as_slice(), limits).is_err()
+    limits.max_output_bytes = 1152usize
+    let result = hevc.decode_hevc_video(stream.as_slice(), limits)?
+    assert result.width == 16u32 && result.height == 16u32 && result.frame_count == 3usize
+    assert result.pixels.len() == 1152usize
+    for i in 0usize..1152usize {
+        let at = i % 384usize
+        let expected = if at < 256usize { 81u8 } else if at < 320usize { 90u8 } else { 240u8 }
+        assert result.pixels[i] == expected
+    }
 }
