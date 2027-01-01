@@ -1472,9 +1472,10 @@ fn project(mut frame: Frame, src: Reference, bx: usize, by: usize, stride: usize
 }
 
 fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, refs: [Reference],
-              previous: i64, retained: bool, predictive: bool, expected_number: u32) -> Result<(), MediaError> {
+              previous: i64, retained: bool, idr: bool, expected_number: u32) -> Result<(), MediaError> {
     let first = b.ue().to_usize()
     let slice_type = b.ue()
+    let predictive = !idr && slice_type != 2u32 && slice_type != 7u32
     let bi = predictive && (slice_type == 1u32 || slice_type == 6u32)
     let expected_type = if bi { 1u32 } else if predictive { 0u32 } else { 2u32 }
     if first != frame.filters.len() || (slice_type != expected_type && slice_type != expected_type + 5u32) ||
@@ -1483,7 +1484,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
     }
     let parent = b.ue()
     let frame_num = b.read(seq.frame_bits)
-    let id = if predictive { 0u32 } else { b.ue() }
+    let id = if idr { b.ue() } else { 0u32 }
     if parent != pps.id || frame_num != expected_number || id > 65535u32 {
         return Err(media_err(.InvalidHeader, 0usize, 1421u32))
     }
@@ -1496,7 +1497,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         poc = b.se()
         if pps.bottom_poc { delta_poc = b.se() }
     }
-    let top = if seq.poc_type == 0u32 { picture_order(previous, poc, seq.poc_bits) } else { 0i64 }
+    let top = if idr { poc.to_i64() } else if seq.poc_type == 0u32 { picture_order(previous, poc, seq.poc_bits) } else { 0i64 }
     let order = if delta_poc < 0i32 { top + delta_poc.to_i64() } else { top }
     let mut lists = [empty_list(); 2]
     let mut marking = 0u32
@@ -1524,10 +1525,12 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             if b.flag() { lists[i].modify(mut b, refs, frame_num, 1u32 << seq.frame_bits)? }
         }
         if pps.weighted && !bi { lists[0usize].weight_table(mut b)? }
-        if retained { marking = retire(mut b, refs, frame_num, 1u32 << seq.frame_bits)? }
-    } else {
+    }
+    if idr {
         marking = b.read(2u32)
         if marking & 1u32 != 0u32 { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1444u32)) }
+    } else if retained {
+        marking = retire(mut b, refs, frame_num, 1u32 << seq.frame_bits)?
     }
     if first == 0usize {
         frame.bi = bi
@@ -1770,6 +1773,13 @@ fn decode_stream(data: [u8], limits: MediaLimits, single: bool) -> Result<AvcVid
     decode_frames(data, limits, single, mut stream, samples.as_slice(), seq, pps, None)
 }
 
+fn same_layout(a: Sequence, b: Sequence) -> bool {
+    a.cols == b.cols && a.rows == b.rows && a.left == b.left && a.top == b.top &&
+    a.profile == b.profile && a.max_refs == b.max_refs && a.direct8 == b.direct8 &&
+    a.frame_bits == b.frame_bits && a.poc_type == b.poc_type && a.poc_bits == b.poc_bits &&
+    a.poc_zero == b.poc_zero && a.id == b.id
+}
+
 fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalStream,
                  samples: [Span], initial: Sequence, params: PictureParams, config: Option<Config>) -> Result<AvcVideo, MediaError> {
     let mut seq = initial
@@ -1797,29 +1807,34 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
             if next.width != seq.width || next.height != seq.height {
                 return Err(media_err(.UnsupportedFeature, stream.pos, 1447u32))
             }
-            seq = next
             let mut update = next_nal(mut stream, data, 8u8, pps.cabac, config)?
-            pps = read_params(mut update, seq)?
-            first = next_nal(mut stream, data, 5u8, pps.cabac, config)?
+            pps = read_params(mut update, next)?
+            first = next_nal(mut stream, data, 0u8, pps.cabac, config)?
+            // A repeated parameter set can precede a non-IDR intra slice.
+            // Reuse the reference pool only with unchanged decoded layout.
+            if stream.kind & 31u8 != 5u8 && !same_layout(seq, next) {
+                return Err(media_err(.UnsupportedFeature, stream.pos, 1447u32))
+            }
+            seq = next
         }
         let kind = stream.kind & 31u8
         let retained = stream.kind & 96u8 != 0u8
-        let predictive = kind == 1u8
-        if kind != 5u8 && (!predictive || count == 0usize || single) {
+        let idr = kind == 5u8
+        if !idr && (kind != 1u8 || count == 0usize || single) {
             return Err(media_err(.UnsupportedFeature, stream.pos, 1448u32))
         }
-        if !predictive {
+        if idr {
             number = 0u32
             previous = 0i64
             orders = Vec.new()
             refs = Vec.with_capacity(seq.max_refs)
         }
         let mut frame = new_frame(seq)
-        read_slice(mut first, seq, pps, mut frame, refs.as_slice(), previous, retained, predictive, number)?
+        read_slice(mut first, seq, pps, mut frame, refs.as_slice(), previous, retained, idr, number)?
         while frame.filters.len() < seq.cols * seq.rows {
             let mut slice = next_nal(mut stream, data, kind, pps.cabac, config)?
             if (stream.kind & 96u8 != 0u8) != retained { return Err(media_err(.InvalidHeader, stream.pos, 2018u32)) }
-            read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), previous, retained, predictive, number)?
+            read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), previous, retained, idr, number)?
         }
         if indexed {
             while stream.pos < stream.end {
@@ -1860,7 +1875,7 @@ fn decode_frames(data: [u8], limits: MediaLimits, single: bool, mut stream: NalS
         count += 1usize
         if retained && seq.max_refs > 0usize && (count < samples.len() || (!indexed && stream.pos < stream.end)) {
             let colocated = field(frame, refs.as_slice(), seq)
-            let slot = destination(mut refs, seq.max_refs, if predictive { frame.marking } else { 0u32 })?
+            let slot = destination(mut refs, seq.max_refs, if idr { 0u32 } else { frame.marking })?
             let reference = Reference { active: true, serial: count, order: frame.order, number: frame.number,
                                         colocated: colocated, y: frame.y_plane, u: frame.u_plane, v: frame.v_plane }
             if slot == refs.len() { refs.push(reference) } else { refs[slot] = reference }
@@ -1878,7 +1893,9 @@ pub fn decode_h264_idr(data: [u8], limits: MediaLimits) -> Result<AvcPicture, Me
 
 /// Decode an Annex B stream beginning with an IDR. P pictures select from a sliding
 /// short-term reference window with optional list reordering and explicit
-/// weights. Output is tightly packed planar I420.
+/// weights. Type-0 picture order supports I, P and B pictures with 8x8
+/// direct inference and implicit or default biprediction weights. Output
+/// is tightly packed planar I420 in display order for type 0.
 pub fn decode_h264_video(data: [u8], limits: MediaLimits) -> Result<AvcVideo, MediaError> {
     decode_stream(data, limits, false)
 }
