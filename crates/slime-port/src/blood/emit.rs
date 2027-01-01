@@ -2743,6 +2743,18 @@ impl BloodCtx<'_> {
                     .map(|(types, _)| type_components(types).collect())
                     .unwrap_or_default();
                 let mut scope = BTreeMap::new();
+                // A generic view passed straight through an identity closure
+                // gets its concrete scalar width from the callback's result.
+                if let ([Pattern::Ident(arg)], [Stmt::Expr(Expr::Ident(value,_))], [input])=(params.as_slice(),body.as_slice(),inputs.as_slice()) {
+                    if arg==value && input.starts_with("view ") {
+                        if let Some((_,ret))=expected_ty.and_then(|ty|ty.rsplit_once(") -> ")) {
+                            if is_int_type_name(ret) || is_float_type_name(ret) || ret=="bool" {
+                                let id=safe_ident(arg);
+                                return format!("|{id}: view {ret}| {{ {id}.copied() }}");
+                            }
+                        }
+                    }
+                }
                 let mut reads=String::new();
                 let ps: Vec<String> = params
                     .iter()
