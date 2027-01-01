@@ -307,7 +307,7 @@ pub enum Stmt {
     /// `fail expr`.
     Fail(Expr, usize),
     /// `break`.
-    Break(usize),
+    Break(Option<Box<Expr>>, usize),
     /// `continue`.
     Continue(usize),
     /// `defer stmt_or_expr`.
@@ -328,6 +328,8 @@ pub enum Stmt {
         ty: Option<TypeExpr>,
         /// Iterator or range expression.
         iter: Expr,
+        /// Value when the loop exhausts the range.
+        exhausted: Option<Vec<Stmt>>,
         /// Loop body statements.
         body: Vec<Stmt>,
         /// 1-based line number.

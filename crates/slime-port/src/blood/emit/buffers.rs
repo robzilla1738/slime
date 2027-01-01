@@ -9,18 +9,124 @@ type Arg = (bool, bool, Expr);
 pub(super) enum View {
     Alias(String),
     Range(String),
+    Choice {
+        flag: String,
+        yes: String,
+        no: String,
+    },
 }
 
 impl View {
     pub(super) fn value(&self) -> String {
         match self {
             Self::Alias(name) => name.clone(),
+            Self::Choice { flag, yes, no } => format!(
+                "(if {flag} {{ {} }} else {{ {} }})",
+                Self::Range(yes.clone()).value(),
+                Self::Range(no.clone()).value()
+            ),
             Self::Range(name) => format!("{name}[{name}_lo..{name}_hi]"),
         }
     }
 }
 
 impl BloodCtx<'_> {
+    /// Keep every interpolated string alive for as long as the row of views.
+    /// Existing named text is borrowed in place, never moved into a new array.
+    pub(super) fn text_row(&mut self, id: &str, values: &[Expr]) -> Option<(Vec<String>, String)> {
+        if !values
+            .iter()
+            .any(|e| self.infer_expr_type(e).as_deref() == Some("String"))
+            || values
+                .iter()
+                .any(|e| !matches!(self.infer_expr_type(e).as_deref(), Some("String" | "str")))
+        {
+            return None;
+        }
+        let mut bindings = Vec::new();
+        let mut refs = Vec::new();
+        for (i, item) in values.iter().enumerate() {
+            let storage = format!("_blood_row_{id}_{i}");
+            if matches!(item, Expr::Ident(..) | Expr::Field(..) | Expr::Str(..)) {
+                refs.push(self.render_expr(item, Some("str")));
+            } else {
+                bindings.push(format!("let {storage} = {}", self.render_expr(item, None)));
+                refs.push(if self.infer_expr_type(item).as_deref() == Some("String") {
+                    format!("{storage}.as_str()")
+                } else {
+                    storage
+                });
+            }
+        }
+        Some((bindings, format!("[{}]", refs.join(", "))))
+    }
+
+    /// A conditional slice expression is a shared view in Slime. Capture its
+    /// branch once, and project each write directly through the selected loan.
+    pub(super) fn bind_range_choice(&mut self, id: &str, init: &Expr, line: usize) -> bool {
+        let Expr::If {
+            cond,
+            then_body,
+            else_body: Some(other),
+            ..
+        } = init
+        else {
+            return false;
+        };
+        let Expr::Block(else_body, _) = other.as_ref() else {
+            return false;
+        };
+        let origin = |branch: &[Stmt]| {
+            let [Stmt::Expr(Expr::Ident(name, _))] = branch else {
+                return None;
+            };
+            let View::Range(prefix) = self.view_aliases.get(&safe_ident(name))? else {
+                return None;
+            };
+            Some((prefix.clone(), self.lookup_type(&safe_ident(name))?))
+        };
+        let (Some((yes, ty)), Some((no, ty2))) = (origin(then_body), origin(else_body)) else {
+            return false;
+        };
+        if ty != ty2 {
+            return false;
+        }
+        let flag = format!("_blood_branch_{id}_{line}");
+        let condition = self.render_expr(cond, Some("bool"));
+        self.em.writeln(&format!("let {flag} = {condition}"));
+        self.bind_local(id, ty);
+        self.view_aliases
+            .insert(id.into(), View::Choice { flag, yes, no });
+        true
+    }
+
+    pub(super) fn emit_chosen_write(&mut self, stmt: &Stmt, target: &Expr) -> bool {
+        let Expr::Index(base, ..) = target else {
+            return false;
+        };
+        let Expr::Ident(name, _) = base.as_ref() else {
+            return false;
+        };
+        let id = safe_ident(name);
+        let Some(View::Choice { flag, yes, no }) = self.view_aliases.get(&id).cloned() else {
+            return false;
+        };
+        self.em.writeln(&format!("if {flag} {{"));
+        for (i, row) in [&yes, &no].iter().enumerate() {
+            if i == 1 {
+                self.em.writeln("} else {");
+            }
+            self.em.indent += 1;
+            self.view_aliases
+                .insert(id.clone(), View::Range((*row).clone()));
+            self.emit_stmt(stmt, false);
+            self.em.indent -= 1;
+        }
+        self.em.writeln("}");
+        self.view_aliases.insert(id, View::Choice { flag, yes, no });
+        true
+    }
+
     /// Bind a non-copy indexed record as a short slice. Capture the index
     /// once and retain the original storage loan until the binding expires.
     pub(super) fn bind_index_loan(&mut self, id: &str, init: &Expr, line: usize) -> bool {
@@ -33,10 +139,9 @@ impl BloodCtx<'_> {
         let Some(ty) = self.infer_expr_type(init) else {
             return false;
         };
-        let holds_record = self
-            .struct_fields
-            .iter()
-            .any(|((record, _), field)| record == &ty && self.equality.contains(field));
+        let holds_record = self.struct_fields.iter().any(|((record, _), field)| {
+            record == &ty && (field == "String" || self.equality.contains(field))
+        });
         if !self.equality.contains(&ty) && !holds_record {
             return false;
         }
@@ -172,6 +277,18 @@ impl BloodCtx<'_> {
         };
         let class = path(receiver);
         let method = method.as_str();
+        if let ("get", [at]) = (method, args) {
+            if self
+                .infer_expr_type(receiver)
+                .is_some_and(|t| t.starts_with("Vec<"))
+            {
+                return Some(format!(
+                    "{}[{}]",
+                    self.render_expr(receiver, None),
+                    self.render_as_usize(&at.2)
+                ));
+            }
+        }
         if matches!(method, "write_spare_u8" | "write_zeroed_u8")
             && self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>")
         {

@@ -865,13 +865,13 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Fail(expr, line));
         }
         if self.eat_kw("break") {
-            let _ = if !self.check_sym(";") && !self.check_sym("}") && self.cur().line == line {
+            let value = if !self.check_sym(";") && !self.check_sym("}") && self.cur().line == line {
                 Some(self.parse_expr(true)?)
             } else {
                 None
             };
             self.eat_sym(";");
-            return Ok(Stmt::Break(line));
+            return Ok(Stmt::Break(value.map(Box::new),line));
         }
         if self.eat_kw("continue") {
             self.eat_sym(";");
@@ -907,7 +907,9 @@ impl<'a> Parser<'a> {
             let consuming = !is_mut && self.eat_kw("move");
             let iter = self.parse_expr(false)?;
             let body = self.parse_block()?;
+            let exhausted = if self.eat_kw("else") { Some(self.parse_block()?) } else { None };
             return Ok(Stmt::For {
+                exhausted,
                 consuming,
                 ty,
                 is_mut,
@@ -945,7 +947,7 @@ impl<'a> Parser<'a> {
                         MatchArm {
                             pat: Pattern::Wild,
                             guard: None,
-                            body: Expr::Block(vec![Stmt::Break(line)], line),
+                            body: Expr::Block(vec![Stmt::Break(None,line)], line),
                         },
                     ],
                     line,
