@@ -1918,3 +1918,34 @@ slice comparisons (1.32 s) and 26 VM tests (3.55 s) passed.
 Driver build 50.52 s, 4,486,408 bytes (+17,104). Scope stays progressive
 4:2:0. Twelve-bit HEVC, dependent or partial-row slices, tiles and
 long-term references remain open.
+
+### 10-bit AV1 pictures and playback
+
+Proof 15379e19 passed an 8-bit control on af4e5a34 and stopped at the
+missing high-depth command. 4e7ae6d7 adds container checks. Correction
+2577b2c4 compares the valid twelve-picture prefix with dav1d and
+requires a one-byte short OBU to fail. The initial five-byte cut
+removed a whole delimiter and a complete show-existing-frame OBU.
+Implementation 3d752886 widens the inverse row transform, uses the
+10-bit quantizers and scales CDEF strengths before variance adjustment.
+The 8-bit path keeps byte-packed planes. macOS 27.3.1 arm64, Slime
+release seed 44fc823d, Python 3.15.3 and FFmpeg 9.1 with SVT and dav1d.
+
+```sh
+OUT=$(mktemp -d)
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+MCLI="$OUT/media_cli/media_cli"
+stat -f %z "$MCLI"
+slime check --offline --locked packages/media/tests/cli/src/main.slime
+time python3 -B packages/media/tests/test_av1_main10.py "$MCLI"
+time python3 -B packages/media/tests/test_av1_inter.py "$MCLI"
+time slime test packages/media --offline --no-record --json
+```
+
+All 2,419,956 10-bit samples matched dav1d across keyframes, filtered
+pictures, low-delay and hierarchical streams, IVF, WebM and MP4,
+including presentation order and the valid prefix. The truncated
+OBU and both depth mismatches preserved output (2.03 s). The 8-bit
+inter comparison passed in 1.40 s, locked check passed and all 26 VM
+tests passed in 3.83 s. Build 45.58 s, driver 4,487,880 bytes (+1,472).
+12-bit output, super-resolution and grain synthesis remain open.
