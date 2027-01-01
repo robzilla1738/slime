@@ -3145,3 +3145,70 @@ No VM media parity or full qualification is claimed. Stages two and
 three produced identical binaries and C in 20.87, 6.91 and 6.18 s
 including the seed step. Stage two grew by 160 bytes to 1,104,616 bytes.
 Generated C grew by 6,689 bytes to 2,949,521.
+
+### Native buffer ownership and temporary views
+
+Proof ce588863, 6b6fb492, 8f85768c, 80893a78 and 9e7455f2. Implementation
+6fde8478, 7bd3f820, 0e4af9ec, a4d19afe and 2d6587ad. On arm64 macOS
+27.3.1 with Rust 1.100.1, Clang 23.1.8 and Python 3.15.3, use release
+seed 44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/buffers/$d; done
+root=target/z03/buffers
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+/usr/bin/time -l "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+for suite in buffer_lifetime native_maps owned_utf8; do
+    echo "$suite"
+    python3 -B "compiler/tests/$suite.py"
+done
+"$Z03_SLIMEC" test packages/media/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/media"
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record
+root=target/z03/buffers
+clang -std=c11 -gline-tables-only -fno-omit-frame-pointer -fsanitize=address -O0 "$root/s2/slimec.c" -lm -pthread -o "$root/check-address" >"$root/address-build.log" 2>&1
+python3 -B -c 'import sys; sys.path.insert(0, "compiler/tests"); from native_order_lifetime import PROGRAM; print(PROGRAM)' >"$root/cache.slime"
+"$root/check-address" build "$root/cache.slime" --rt compiler/rt/slime_selfhost_rt.c -o "$root/cache"
+"$root/cache"
+```
+
+The empty control balanced originally. Early returns and overwrites
+left nine live allocations, the nested record test left nine, and
+the vector call left three. Guards now follow buffer transfers, release
+nested live elements before backing storage, and distinguish borrowed
+reads from moves. Temporary receivers live through their consuming call.
+Views selected in a branch use storage in the enclosing scope.
+A sanitizer caught premature cleanup in a conditional text argument.
+The original ordered collection compiler probe subsequently passed
+under AddressSanitizer. A separate sanitized rebuild hit a local memory
+cap and is not counted as passed.
+
+Twelve lifetime cases (zero remaining allocations each), seven ordered
+collection cases and five owned UTF-8 cases passed. The native media
+suite passed 23/23 and mobile_core VM passed 4/4. An intermediate
+compiler also passed the VM VP8 packet test at about 150 MiB observed
+RSS. This does not establish full media VM coverage. Stage two and three
+were byte-identical including C. Builds took 18.15, 9.22 and 9.23 s.
+The final build step reported 492,896,256 bytes maximum resident size
+including the C compiler. Compiler size grew from 1,104,616 to 1,306,280
+bytes (+18.26%) and C from 2,949,521 to 3,871,614 bytes. This exceeds
+the size gate. Tagged owner lifetimes, corpus parity and performance
+qualification remain open.
+
+Additional checks passed on a4d19afe before the final generic vector
+specialization and text conversion repair. With its stage two set as
+Z03_SLIMEC these cover the earlier ordered owner, table, cleanup,
+storage and optional controls.
+
+```bash
+for suite in native_map_moves native_order_lifetime native_table_lifetime scoped_cleanup collection_storage native_optional_storage; do
+    python3 -B "compiler/tests/$suite.py"
+done
+```
