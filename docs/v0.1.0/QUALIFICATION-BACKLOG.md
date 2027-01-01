@@ -110,3 +110,7 @@ Stage two reached 697,720 bytes. Check Clang unsigned 128-bit support on each ta
 ### Follow-ups 71–78
 
 The release port reader measured 1,989,376 bytes, up 4.85% from 1,897,296. The debug Rust migrator measured 10,511,584 bytes, the self-hosted compiler 731,512 bytes and the media driver 3,284,280 bytes. Measure these against qualified artifacts before any acceptance decision. Keep the 18 unfinished Blood packages, anonymous closures, remaining codec profiles and 135 additional top-level packages visible as implementation work. [Evidence](evidence/orders/Q10/january-progress.md#staged-follow-ups-7178)
+
+### Through follow-up 128
+
+Track the native media test driver at 4,026,824 bytes (+380,352 with multistream Opus), the release port reader at 2,340,336 bytes (+5.52%) and stage two at 882,792 bytes. Compare to qualified artifacts before deciding the size gate. The 131 standard cases passed on the self-hosted VM. Native parity, the remaining 13 pinned Blood packages and whole-crate Rust conversions are still implementation work. [Reproduction](evidence/orders/Q10/january-progress.md#staged-follow-ups-121128)

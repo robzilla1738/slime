@@ -612,3 +612,69 @@ check.__globals__["PROGRAM"] = Path("crates/slime-lower/tests/review_table_spars
 check()
 PY
 ```
+
+## Staged follow-ups 121–128
+
+These are reviewed increments on the staging line. The candidate remains on hold.
+
+| Merge | Work | Result |
+| --- | --- | --- |
+| 55ad7318 | [Evaluation order](../Z02/ordered-reads.md) | Reads before mutable loans and fields of temporary rows. Nested writes remain rejected. |
+| 6880fac3 | [AV1](../D09/README.md) | Alternate references and affine motion on 78 displayed frames plus an independent pause case. |
+| 9b0d2754 | [Blood migration](../Z02/README.md) | Seven pinned packages pass. All 58 Fuzzy tests and a separate case passed on Blood and JIT. The additional case also passed on VM. |
+| 8ada80a2 | AV1 | Bidirectional temporal motion on 69 frames plus an independent reversal. |
+| 5011edd3 | [Self-hosted VM](../Z03/README.md) | All 131 standard library tests passed. Stage two and three C sources and binaries matched. Native coverage is separate. |
+| ab848b90 | AV1 | Compound blending on 68 frames and an independent reflected sequence. |
+| ca193b7d | [Rust conversion](../Z01/into-string.md) | Mixed Unicode, empty and owned arguments passed. Named bounds still need work. |
+| ed6e8628 | Ogg Opus | Independent five-channel noise, 10,006 frames per channel in Vorbis order. Relative RMS error below 0.0000004. Previous framing and transition cases and 21 VM controls passed. |
+
+Darwin 27.3 arm64, Rust 1.100.1, Python 3.15.3, LLVM 23, FFmpeg 9.1.
+Use the corresponding submitted revision for each proof. Set MCLI to the
+native media driver, SRC to the pinned Fuzzy source, BLOOD_BIN to Blood
+0.0.27 and SLIME_BIN and Z03_SLIMEC to the seed and stage two compilers
+as in the linked evidence. Use a fresh OUT directory.
+
+```sh
+for name in av1_pause av1_bidir av1_blend opus_multistream; do
+    python3 -B "packages/media/tests/review_$name.py" "$MCLI"
+done
+cargo test --offline --locked -p slime-migrate --test review_text_impl
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+check.__globals__["PROGRAM"] = Path("crates/slime-lower/tests/review_field_flags.slime").read_text()
+check()
+PY
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+mkdir -p "$OUT/source"; cp -R "$SRC"/. "$OUT/source/"
+cp crates/slime-port/tests/review_fuzzy.blood "$OUT/source/"
+(cd "$OUT/source" && "$BLOOD_BIN" test --offline) >"$OUT/native.log" 2>&1 || { tail -16 "$OUT/native.log"; exit 1; }
+tail -4 "$OUT/native.log"
+cargo build --offline --locked -p slime-port >"$OUT/build.log" 2>&1
+target/debug/slime-port pkg blood "$OUT/source" -o "$OUT/translated" --json >"$OUT/report.json"
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend jit --jobs 2 >"$OUT/jit.log" 2>&1 || { tail -12 "$OUT/jit.log"; exit 1; }
+tail -2 "$OUT/jit.log"
+"$SLIME_BIN" test "$OUT/translated" --no-record --offline --backend vm --filter review >"$OUT/vm.log" 2>&1; tail -2 "$OUT/vm.log"
+mkdir -p target/stage3
+"$Z03_SLIMEC" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o target/stage3/slimec
+cmp target/stage2/slimec.c target/stage3/slimec.c
+cmp target/stage2/slimec target/stage3/slimec
+for t in stdlib_execution reflection_checks generic_calls; do
+    python3 -B "compiler/tests/$t.py" >"target/$t.log" 2>&1 || { tail -9 target/$t.log; exit 1; }
+    tail -4 target/$t.log
+done
+
+export SLIME_GRANT_FS_ROOT="$PWD"
+python3 -B - <<'PY'
+from pathlib import Path
+import json,os,subprocess
+passed=total=0
+for source in sorted(Path("std").glob("*.slime")):
+    data=json.loads(subprocess.check_output([os.environ["Z03_SLIMEC"],"test",source,"--json","--no-record"],timeout=25))
+    passed+=data["passed"]
+    total+=data["executed"]
+print("VM",passed,total)
+assert passed == total == 131
+PY
+```

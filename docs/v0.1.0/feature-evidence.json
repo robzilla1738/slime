@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "8e71951f0537aca12951232f182e6c0a62406a0b",
-    "note": "Low-rate Layer III, AV1 loop restoration and AVIF item transforms and grids passed focused decoder comparisons. Wider video profiles, shaping, devices and qualification remain open.",
+    "commit": "ed6e86281d5e7d7ff7d0ee1729678e51519acd3b",
+    "note": "AV1 alternate references, bidirectional motion and compound prediction and Opus multistream decoding passed independent controls. More profiles, hardware and qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "8e71951f0537aca12951232f182e6c0a62406a0b",
-    "note": "120 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "ed6e86281d5e7d7ff7d0ee1729678e51519acd3b",
+    "note": "128 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "4948c2244c77f111a84c52d900fceaf8190af7fc",
-    "note": "Direct Display writes and formatted values translate with grouped import resolution. Stateful formatters retain a diagnostic. Full project checks, remaining migrations, external corpus tests and speed targets remain open.",
+    "commit": "ca193b7d430eaa01a7509c0ef5cddf11a94ce444",
+    "note": "Anonymous Into<String> conversions passed mixed ownership and Unicode controls. Named generic parameters and whole-crate coverage remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "0b6f735ba9efeefa5354e9186cf238947d80c152",
-    "note": "Six of 20 Blood packages completed pinned suites. Unicode 18 simple mappings, disjoint input and output fields and borrowed row collection have focused proof. Fuzzy and remaining migrations are open.",
+    "commit": "9b0d2754c48f4cb60f1fa0c7da27230950bfdd2c",
+    "note": "Seven of 20 pinned Blood packages passed. Fuzzy had 59 matching reference and JIT cases with one added review case. CBOR and remaining migrations are open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "6a3f51dbfe8b9e462e79cd68b2f3b51943b2ebfa",
-    "note": "Self-hosted VM passed 124/131 standard cases. Rust seed table callbacks and statistics passed four engines. Self-hosted native tables, remaining VM cases and wider compiler parity remain open.",
+    "commit": "5011edd3c381d9d13cd44c23de7afe579bb3d658",
+    "note": "The self-hosted VM passed 131/131 standard cases and stages two and three were byte-identical. Self-hosted native execution and wider parity remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
