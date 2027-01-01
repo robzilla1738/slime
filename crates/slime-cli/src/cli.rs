@@ -141,8 +141,14 @@ pub fn help_text() -> String {
 pub fn usage_for(sub: &str) -> Option<String> {
     let mut blocks = find(sub)?.help.iter().collect::<Vec<_>>();
     blocks.sort_by_key(|block| block.order);
+    let prefix = format!("  {sub} ");
     Some(blocks.into_iter()
-        .map(|block| format!("slime {}", block.text.trim_start()))
+        .flat_map(|block| block.text.lines())
+        .map(|line| if line.starts_with(&prefix) {
+            format!("slime {}", line.trim_start())
+        } else {
+            line.to_owned()
+        })
         .collect::<Vec<_>>()
         .join("\n"))
 }
