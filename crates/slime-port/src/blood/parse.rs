@@ -594,7 +594,21 @@ impl<'a> Parser<'a> {
             let is_take = self.eat_kw("take") || self.eat_kw("move");
             let pname = self.expect_ident()?;
             let ty = if self.eat_sym(":") {
-                Some(self.parse_type()?)
+                let mut parsed=self.parse_type()?;
+                if self.eat_sym("->") {
+                    let args=match parsed {
+                        TypeExpr::Tuple(fields)=>fields,
+                        TypeExpr::Unit=>Vec::new(),
+                        arg=>vec![arg],
+                    };
+                    let ret=self.parse_type()?;
+                    let sources=self.parse_cap_clause("from")?;
+                    if !sources.is_empty() && sources.as_slice()!=[pname.as_str()] {
+                        return Err((line,"callback with borrowed result requires explicit capture support".into()));
+                    }
+                    parsed=TypeExpr::Callback(args,Box::new(ret));
+                }
+                Some(parsed)
             } else {
                 None
             };
@@ -616,6 +630,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let origins=self.parse_cap_clause("from")?;
+        ret_view |= !origins.is_empty();
         let mut needs = Vec::new();
         let mut fails = Vec::new();
         loop {
@@ -658,6 +674,7 @@ impl<'a> Parser<'a> {
             params,
             ret_ty,
             ret_view,
+            origins,
             needs,
             fails,
             body,
@@ -851,7 +868,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("return") {
-            let expr = if self.check_sym("}") || self.check_sym(";") || self.cur().line > line {
+            let expr = if self.check_sym("}") || self.check_sym(",") || self.check_sym(";") || self.cur().line > line {
                 None
             } else {
                 Some(self.parse_expr(true)?)
@@ -865,7 +882,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Fail(expr, line));
         }
         if self.eat_kw("break") {
-            let value = if !self.check_sym(";") && !self.check_sym("}") && self.cur().line == line {
+            let value = if !self.check_sym(";") && !self.check_sym("}") && !self.check_sym(",") && self.cur().line == line {
                 Some(self.parse_expr(true)?)
             } else {
                 None
@@ -878,7 +895,11 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Continue(line));
         }
         if self.eat_kw("errdefer") {
-            let expr = self.parse_expr(true)?;
+            let mut expr = self.parse_expr(true)?;
+            if let Some(op)=self.eat_assign_op(){
+                let value=self.parse_expr(true)?;
+                expr=Expr::Block(vec![Stmt::Assign{target:expr,op,value,line}],line);
+            }
             self.eat_sym(";");
             return Ok(Stmt::ErrDefer(Box::new(expr), line));
         }
@@ -889,7 +910,9 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("assert") {
             let cond = self.parse_expr(true)?;
-            let msg = if self.eat_sym(",") {
+            let arm_end=self.check_sym(",") && (self.peek(1).is_some_and(|next|next.line>self.line() || matches!(next.kind,TokKind::Sym("}"))) ||
+                self.peek(2).is_some_and(|t|matches!(t.kind,TokKind::Sym("=>"))));
+            let msg = if !arm_end && self.eat_sym(",") {
                 Some(self.parse_expr(true)?)
             } else {
                 None
@@ -1015,6 +1038,7 @@ impl<'a> Parser<'a> {
 
     fn looks_like_record_pattern(&self) -> bool {
         if !self.check_sym("{") || !self.looks_like_struct_lit() {return false}
+        if matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(name)) if matches!(name.as_str(),"return"|"continue"|"break")){return false;}
         // A one-name branch body in 'if value is .Tag { name } else'
         // is not a shorthand field binding.
         !(matches!(self.peek(2).map(|t|&t.kind),Some(TokKind::Sym("}"))) &&
@@ -1311,7 +1335,7 @@ impl<'a> Parser<'a> {
                 };
                 continue;
             }
-            if self.check_sym("{") && matches!(&expr,Expr::Field(..)|Expr::Call {..}) &&
+            if allow_struct && self.check_sym("{") && matches!(&expr,Expr::Field(..)|Expr::Call {..}) &&
                 matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Ident(_))) &&
                 matches!(self.peek(2).map(|t|&t.kind),Some(TokKind::Sym(","))) &&
                 matches!(self.peek(3).map(|t|&t.kind),Some(TokKind::Ident(_))) &&
@@ -1329,7 +1353,7 @@ impl<'a> Parser<'a> {
                 else {expr=Expr::Call{callee:Box::new(expr),args:vec![cb],type_args:vec![],line};}
                 continue;
             }
-            if self.check_sym("{") && matches!(&expr, Expr::Call { .. }) {
+            if allow_struct && self.check_sym("{") && matches!(&expr, Expr::Call { .. }) {
                 let offset = if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "mut") { 3 } else { 2 };
                 if matches!(self.peek(offset).map(|t| &t.kind), Some(TokKind::Sym("=>"))) {
                     self.expect_sym("{")?;

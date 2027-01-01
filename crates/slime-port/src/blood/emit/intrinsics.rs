@@ -84,7 +84,7 @@ impl BloodCtx<'_> {
                 | "cbrt" | "min" | "max" | "clamp" | "copysign" | "from_bits" | "fma"
                 | "rem_euclid",
             ) => Some(class[4..].into()),
-            ("std.perf", "heap_allocs") => Some("u64".into()),
+            ("std.perf", "heap_allocs" | "heap_bytes") => Some("u64".into()),
             ("std.num", "parse_f64" | "parse_f64_bytes") => {
                 Some("Result<f64, _BloodNumError>".into())
             }
@@ -98,7 +98,14 @@ impl BloodCtx<'_> {
                 Some(self.decoded_result())
             }
             ("std.text", "from_utf8_slice") => Some(self.decoded_result()),
-            ("std.text", "show") if self.compact_text => Some("_BloodText".into()),
+            ("std.text", "show") => Some(
+                if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                }
+                .into(),
+            ),
             ("std.text", "fold_char" | "lower_char" | "upper_char" | "Char") => Some("u32".into()),
             ("std.text", "from_scalar") => Some("String".into()),
             ("std.text.Char", "check") => Some("Option<u32>".into()),
@@ -109,7 +116,9 @@ impl BloodCtx<'_> {
             ("std.simd.f32x4" | "std.simd.f64x4", "splat" | "from_array") => {
                 Some(format!("_Blood_{}", &class[9..]))
             }
-            ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new") => Some("Vec<u8>".into()),
+            ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new" | "from_vec") => {
+                Some("Vec<u8>".into())
+            }
             ("std.simd.i16x16", "lane") => Some("i16".into()),
             (
                 "std.simd.u8x16" | "std.simd.u8x32" | "std.simd.i16x16",
@@ -125,6 +134,15 @@ impl BloodCtx<'_> {
                 "load_u64_le" | "load_u64_be" | "find_byte3" | "find_byte2" | "find_byte",
             )
             | ("std.slice", "copy_bytes") => Some("u64".into()),
+            (_, "view") => {
+                let value = self.infer_expr_type(owner)?;
+                Some(value.strip_prefix("Box<")?.strip_suffix('>')?.to_owned())
+            }
+            (_, "try_pop") => {
+                let value = self.infer_expr_type(owner)?;
+                let elem = value.strip_prefix("Vec<")?.strip_suffix('>')?;
+                Some(format!("Option<{elem}>"))
+            }
             (_, "view_of" | "view_of_mut") => {
                 let value = self.infer_expr_type(owner)?;
                 let elem = value.strip_prefix("Vec<")?.strip_suffix('>')?;
@@ -355,8 +373,9 @@ impl BloodCtx<'_> {
                 self.render_expr(&args[0].2, Some("f64"))
             ));
         }
-        if class == "std.perf" && method == "heap_allocs" && args.is_empty() {
-            return Some("heap_allocs()".into());
+        if class == "std.perf" && matches!(method, "heap_allocs" | "heap_bytes") && args.is_empty()
+        {
+            return Some(format!("{method}()"));
         }
         if class == "std.num" {
             if let Some(value) = self.numeric_call(method, args) {
@@ -512,6 +531,7 @@ impl BloodCtx<'_> {
             };
         }
         match (class, method, args) {
+            ("std.bytes.Bytes", "from_vec", [v]) => return Some(self.render_expr(&v.2, None)),
             ("std.bytes.Bytes", "new", []) => return Some("Vec.<u8>.new()".into()),
             ("std.bytes.Bytes", "with_capacity", [n]) => {
                 return Some(format!(
@@ -548,6 +568,58 @@ impl BloodCtx<'_> {
                     self.render_expr(&value.2, ty.as_deref()),
                     self.render_expr(&lo.2, ty.as_deref()),
                     self.render_expr(&hi.2, ty.as_deref())
+                ));
+            }
+            ("std.bytes", "validate_utf8", [x]) => {
+                self.declare_malformed_utf8();
+                self.declare(
+                    "checked_utf8",
+                    "fn _blood_valid_utf8(bytes:[u8]) -> Result<(), Malformed> {
+    if let Some(_) = str.view_utf8(bytes) { return Ok(()) }
+    Err(_blood_malformed(bytes,0usize))
+}",
+                );
+                return Some(format!(
+                    "_blood_valid_utf8({})",
+                    self.render_expr(&x.2, Some("[u8]"))
+                ));
+            }
+            ("std.hash", "fnv1a_from", [seed, data]) => {
+                self.declare(
+                    method,
+                    "fn _blood_fnv1a_from(seed:u64, bytes:[u8]) -> u64 {
+    let mut h = seed
+    for i in 0usize..bytes.len() { h=(h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64) }
+    h
+}",
+                );
+                return Some(format!(
+                    "_blood_fnv1a_from({}, {})",
+                    self.render_expr(&seed.2, Some("u64")),
+                    self.render_expr(&data.2, Some("[u8]"))
+                ));
+            }
+            ("std.bytes", "cmp", [a, b]) => {
+                self.declare(
+                    "ordering",
+                    "@copy\npub enum Ordering { Less, Equal, Greater }",
+                );
+                self.declare(
+                    "byte_cmp",
+                    "fn _blood_bytes_cmp(a:[u8], b:[u8]) -> Ordering {
+    let mut i=0usize
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i+=1usize
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}",
+                );
+                return Some(format!(
+                    "_blood_bytes_cmp({}, {})",
+                    self.render_expr(&a.2, Some("[u8]")),
+                    self.render_expr(&b.2, Some("[u8]"))
                 ));
             }
             ("std.bytes", "common_prefix_len", [a, b]) => {
@@ -717,6 +789,23 @@ impl BloodCtx<'_> {
                     self.render_expr(owner, None)
                 ))
             }
+            (ty, "try_pop", []) if ty.starts_with("Vec<") => {
+                Some(format!("{}.pop()", self.render_expr(owner, None)))
+            }
+            (ty, "view", []) if ty.starts_with("Box<") => {
+                Some(format!("{}.get()", self.render_expr(owner, None)))
+            }
+            ("f32" | "f64", "is_nan", []) => {
+                let (mask, inf) = if ty == "f64" {
+                    ("0x7fff_ffff_ffff_ffffu64", "0x7ff0_0000_0000_0000u64")
+                } else {
+                    ("0x7fff_ffffu32", "0x7f80_0000u32")
+                };
+                Some(format!(
+                    "(({}.to_bits() & {mask}) > {inf})",
+                    self.render_expr(owner, None)
+                ))
+            }
             ("u64", "trailing_zeros" | "leading_zeros" | "count_ones", []) => Some(format!(
                 "{}.{method}().to_u64()",
                 self.render_expr(owner, None)
@@ -830,6 +919,14 @@ impl BloodCtx<'_> {
                 | "push_u16_le"
                 | "push_u32_le"
                 | "push_u64_le"
+                | "push_u16_be"
+                | "push_u24_be"
+                | "push_u32_be"
+                | "push_u64_be"
+                | "push_hex_decoded"
+                | "consume"
+                | "into_str"
+                | "into_vec"
         ) {
             return None;
         }
@@ -906,10 +1003,50 @@ impl BloodCtx<'_> {
                     self.render_expr(&v.2, Some("u8"))
                 ))
             }
-            ("push_u16_le" | "push_u32_le" | "push_u64_le", [v]) => {
+            ("into_vec", []) => Some(recv),
+            ("into_str", []) => {
+                self.declare_utf8_decode();
+                Some(format!("_blood_decode({recv}.as_slice())"))
+            }
+            ("consume", [v]) => {
+                self.declare(
+                    method,
+                    "fn _blood_consume(mut out: Vec<u8>, n: usize) {
+    assert n <= out.len()
+    let rem = out.len()-n
+    for i in 0usize..rem { out[i] = out[n+i] }
+    out.truncate(rem)
+}",
+                );
+                Some(format!(
+                    "_blood_consume(mut {recv}, {})",
+                    self.render_as_usize(&v.2)
+                ))
+            }
+            ("push_hex_decoded", [v]) => {
+                self.standard_error("std.Malformed");
+                self.declare(method, include_str!("hex.slime"));
+                Some(format!(
+                    "_blood_push_hex(mut {recv}, {})",
+                    self.render_expr(&v.2, Some("str"))
+                ))
+            }
+            (
+                "push_u16_le" | "push_u32_le" | "push_u64_le" | "push_u16_be" | "push_u24_be"
+                | "push_u32_be" | "push_u64_be",
+                [v],
+            ) => {
                 let t = &method[5..8];
                 let count = t[1..].parse::<usize>().ok()? / 8;
+                let t = if t == "u24" { "u32" } else { t };
                 let pushes = (0..count)
+                    .map(|i| {
+                        if method.ends_with("_be") {
+                            count - 1 - i
+                        } else {
+                            i
+                        }
+                    })
                     .map(|i| format!("    out.push(((value >> {}u32) & 255{t}).to_u8())", i * 8))
                     .collect::<Vec<_>>()
                     .join("\n");

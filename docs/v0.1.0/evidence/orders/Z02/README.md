@@ -1154,3 +1154,91 @@ value-producing iterators still need work. The corpus scan now parses
 tests. Seven packages have passed all their pinned tests on JIT.
 Thirteen packages, the full 85% target and cross-platform qualification
 are outstanding.
+
+## January 1 · Blood CBOR, streaming callbacks and mutable fields
+
+Reader d1241c69 parsed 4 of 10 files, found 88 functions, 162 comments
+and no tests, and emitted a package with 57 checker diagnostics. Independent
+controls 1bbff049, 7b6ef342, 4c4cbc18, 984e79f7 and 9b4cff16 cover view
+origins, callback order, early returns in fallible blocks, checked writes,
+network byte order, derived text, sorting and disjoint field accesses.
+ab3314e1 gives two new fixtures distinct scratch directories when running
+in parallel. Changes b0cded8c, 37f924e4, a69989bc and 7e68d3e7 brought the
+original suite to 47/48.
+
+The last failure was the split UTF-8 sequence in an indefinite string.
+Slime reports where the invalid sequence begins. Blood reports the
+rejected continuation or the first missing byte. Control b610bbbb failed
+on truncation. Fix 9275f067 uses Slime's strict stream decoder at the
+error boundary, preserving the normal zero-copy validation path.
+
+Use the engine tree at 61396d9a with [read-only projections](box-reads.md),
+[allocation counters](heap-bytes.md) and [mutable slice sorting](window-sort.md).
+Set ENGINE_TREE, BLOOD_SRC, BLOOD_BIN and OUT as in the Fuzzy proof.
+Darwin 27.3 arm64, Rust 1.100.1, Clang 23.1.8 and Blood 0.0.27.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --offline --locked -p slime-cli)
+(cd "$ENGINE_TREE" && CARGO_TARGET_DIR="$ENGINE_TREE/target" cargo build --offline --locked --release -p slime-cli)
+export SLIME_BIN="$ENGINE_TREE/target/debug/slime"
+cargo build --offline --locked -p slime-port
+cargo build --offline --locked --release -p slime-port
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+export PORT="${CARGO_TARGET_DIR:-target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/cbor" && "$BLOOD_BIN" test --offline) >"$OUT/cbor.native" 2>&1
+"${CARGO_TARGET_DIR:-target}/debug/slime-port" pkg blood "$OUT/source/pkg/cbor" -o "$OUT/debug" --json >"$OUT/debug.json"
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$ENGINE_TREE/target/release/slime" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+cmp "$OUT/debug/src/cbor_tests.slime" "$OUT/ports/cbor/src/cbor_tests.slime"
+python3 - "$OUT/ports" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+reports = [json.loads(p.read_text()) for p in root.glob("*.json")]
+assert len(reports) == 20
+for key in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(key, sum(r[key] for r in reports))
+r = json.loads((root / "cbor.json").read_text())
+assert r["parse_errors"] == r["obligations_count"] == 0 and not r["diag_counts"]
+assert r["prod_fns_clean"] == r["prod_fns_total"] == 311
+assert r["test_fns_clean"] == r["test_fns_total"] == 48
+assert r["comments_total"] == r["comments_emitted"] == 683
+PY
+"$SLIME_BIN" test "$OUT/ports/cbor" --offline --no-record --backend vm --filter 'Doc indefinite strings' --filter 'RFC 8949 Appendix A: unsigned' --filter 'Encoder and Decoder typed' --filter 'Doc.encode and encode_deterministic preallocate' --filter 'zero heap allocations verified' >"$OUT/cbor.vm" 2>&1
+"$ENGINE_TREE/target/release/slime" test "$OUT/ports/cbor" --backend jit --jobs 2 --offline --no-record >"$OUT/cbor.jit" 2>&1
+wc -c "$PORT" "$OUT/ports/cbor/src/cbor_tests.slime"
+shasum -a 256 "$OUT/cbor.native" "$OUT/ports/cbor/src/cbor_tests.slime" "$OUT/cbor.vm" "$OUT/cbor.jit"
+```
+
+Native Blood and Slime JIT each passed all 48 original tests, including
+the 65,536 half-float round trips, canonical key sorting, malformed
+sequences, depth limits, scratch cleanup and both exact allocation
+budgets. JIT took 10.26 seconds overall, 3.26 seconds compiling and
+6.66 seconds executing. All five selected VM tests passed in 1.67
+seconds. Debug and release readers emitted identical 420,581-byte
+modules. The 36 linked Blood checks and strict reader Clippy passed.
+
+SHA-256 in command order was
+`874f533a8f0a139e622e1445a2eb882ba69f16d7da0e66b0f8c17a4f5dd7ba6a`,
+`456a28f7610e62f8a66fbad57752767097e216a72a7e0d82bc224fa98fb038f3`,
+`ec5194341f11675aba02b7c6a285113cd0db65daa86c4e3ffeba70e952a1de1c` and
+`5a3ffce101efd333d22495253509867aaa9949f448fc169e4407ab7fcc9c1993`.
+
+The optimized reader built in 22.46 seconds and grew from 2,340,336
+to 2,396,128 bytes (+2.38%). Track reader size and large deterministic
+map cleanup time for qualification. Scope here is valid Blood source.
+Narrow private mutable-method calls require a statically identifiable
+single receiver field. This pass does not handle arbitrary combinations
+of fields and side effects. Whole-corpus parsing is now 164/247 files,
+3,473 functions and 843 tests. Eight packages have passed the full
+native and JIT suites. Twelve packages, the corpus target and release
+qualification remain open.

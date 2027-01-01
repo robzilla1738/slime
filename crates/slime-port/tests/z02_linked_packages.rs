@@ -2006,3 +2006,207 @@ test "prepare both arguments before updating the receiver once" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_borrow_origin_and_callbacks_keep_ranges_and_order() {
+    let source = r#"namespace events
+pub fn tail(skip: u64, data: [u8]) -> [u8] from { data } {
+    data[skip..data.len()]
+}
+pub fn visit(data: [u8], on_event: (u64, u8) -> () from { on_event }) {
+    let i = 0u64
+    loop {
+        if i == data.len() { break }
+        let b = data[i]
+        match b {
+            0 => break,
+            _ => on_event(i, b),
+        }
+        i += 1
+    }
+}
+test "trim and iterate until terminator" {
+    let data: [u8; 5] = [9u8, 12, 11, 0, 4]
+    let total = 0u64
+    visit(tail(1, data)) { i, byte =>
+        total += (i+1) * byte.to_u64()
+    }
+    assert total == 34u64
+}
+"#;
+    let dir = source_tree("events", &[
+        ("package.blood", "Package { name: \"events\", caps: [] }\n"),
+        ("events.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_try_scope_keeps_prior_mutations_and_short_circuits_remaining_calls() {
+    let source = r#"namespace traces
+@derive(Copy)
+pub struct Problem { pub at: u64 }
+pub fn visit(mut pos:u64, limit:u64) fails { Problem } {
+    if pos == limit { fail Problem { at: pos } }
+    pos += 1
+}
+test "first error leaves exactly the successful prefix" {
+    let count = 0u64
+    let stopped: bool = try {
+        visit(mut count, 1)?
+        visit(mut count, 1)?
+        visit(mut count, 7)?
+        false
+    } catch {
+        Problem { at } => at == 1,
+    }
+    assert stopped
+    assert count == 1
+    let missing: Option<u64> = .None
+    assert (missing ?? 9u64) == 9u64
+}
+"#;
+    let dir = source_tree("traces", &[
+        ("package.blood", "Package { name: \"traces\", caps: [] }\n"),
+        ("traces.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_wire_buffers_append_network_words_and_preserve_failed_writes() {
+    let source = r#"namespace wire
+test "hex rollback and network byte order" {
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_u16_be(0x1234u16)
+    out.push_u24_be(0x00abcdefu32)
+    let failed = try { out.push_hex_decoded("11Zf")? } catch {
+        std.Malformed { at } => at,
+    }
+    assert failed == 2u64 && out.len() == 5
+    let n = out.push_hex_decoded("aF10")?
+    assert n == 2 && out.len() == 7
+    assert out[0] == 0x12 && out[1] == 0x34 && out[2] == 0xab && out[4] == 0xef
+    let rejected: bool = try { out.set(7, 8u8)?; false } catch {
+        std.NotFound { .. } => true,
+    }
+    assert rejected
+    out.consume(4)
+    assert out.len() == 3 && out[0] == 0xef && out[1] == 0xaf
+    assert (out.try_pop() ?? 0u8) == 0x10
+}
+"#;
+    let dir = source_tree("wire", &[
+        ("package.blood", "Package { name: \"wire\", caps: [] }\n"),
+        ("wire.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 1);
+}
+
+#[test]
+fn blood_nested_display_and_keyed_subslice_sort() {
+    let source = r#"namespace records
+@derive(Copy, Show)
+pub enum Tag { Normal, Custom { id:u64, offset:u8 } }
+@derive(Copy, Show)
+pub struct Item { pub id:u64, pub tag: Tag }
+test "derived show retains type labels, order, and option" {
+    let item = Item {id:3u64,tag:Tag.Custom { id:42u64, offset:4u8 }}
+    let opt:Option<Item> = .Some(item)
+    let text: str = std.text.show(opt)
+    assert text == "Option.Some { value: Item { id: 3, tag: Tag.Custom { id: 42, offset: 4 } } }"
+}
+test "sort a view by captured key" {
+    let rows: Vec<u64> = Vec.new<u64>()
+    rows.push(100u64)
+    rows.push(1u64)
+    rows.push(3u64)
+    rows.push(2u64)
+    let key = 3u64
+    let slice = rows.slice_mut(1u64,4u64)
+    std.slice.sort_unstable_by(mut slice) { a, b => std.Ord.cmp(a ^ key, b ^ key) }
+    assert rows[0] == 100 && rows[1] == 3 && rows[2] == 2 && rows[3] == 1
+}
+"#;
+    let dir = source_tree("records_display", &[
+        ("package.blood", "Package { name: \"records\", caps: [] }\n"),
+        ("records.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 0, 2);
+}
+
+#[test]
+fn blood_separate_fields_keep_borrowed_input_live_while_writing_output() {
+    let source = r#"namespace writes
+pub struct Mail {
+    pub payload: Vec<u8>
+    pub dest: Vec<u8>
+    pub index: u64
+}
+priv fn Mail.append(mut m:Mail, bytes:[u8]) {
+    if m.dest.len() < 10 { m.dest.push_bytes(bytes) }
+}
+priv fn Mail.advance(mut state:Mail) {
+    state.index += 1
+}
+pub fn Mail.transfer(mut state:Mail) {
+    let input = state.payload.view_of()
+    state.advance()
+    state.append(input[state.index..input.len()])
+}
+test "nonoverlapping receiver paths" {
+    let mail = Mail { payload:Vec.new<u8>(), dest:Vec.new<u8>(), index:0 }
+    mail.payload.push(7u8)
+    mail.payload.push(42u8)
+    mail.transfer()
+    assert mail.dest.len() == 1 && mail.dest[0] == 42
+}
+"#;
+    let dir = source_tree("writes_projection", &[
+        ("package.blood", "Package { name: \"writes\", caps: [] }\n"),
+        ("writes.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 3, 1);
+}
+
+#[test]
+fn blood_invalid_utf8_reports_the_offending_continuation_or_end() {
+    let source = r#"namespace offsets
+pub fn malformed(input:[u8])->u64 {
+    try { std.bytes.validate_utf8(input)?; 99u64 } catch { std.Malformed { at } => at }
+}
+test "reject at first unavailable or illegal byte" {
+    let truncated: [u8; 2] = [65u8, 194]
+    let bad: [u8; 3] = [224u8, 143, 191]
+    let noncontinuation: [u8; 3] = [239u8, 190, 65]
+    let valid: [u8;3] = [239u8, 190, 128]
+    assert malformed(truncated) == 2
+    assert malformed(bad) == 1
+    assert malformed(noncontinuation) == 2
+    assert malformed(valid) == 99
+}
+"#;
+    let dir = source_tree("offsets_utf8", &[
+        ("package.blood", "Package { name: \"offsets\", caps: [] }\n"),
+        ("offsets.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}

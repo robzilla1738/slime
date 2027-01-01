@@ -158,6 +158,8 @@ pub struct FnDecl {
     pub ret_ty: Option<TypeExpr>,
     /// Borrowed return tied to the source receiver or parameter.
     pub ret_view: bool,
+    /// Explicitly named owners of a returned view.
+    pub origins: Vec<String>,
     /// Blood `needs { ... }` capability set.
     pub needs: Vec<String>,
     /// Blood `fails { ... }` error type set.
@@ -229,6 +231,8 @@ pub enum TypeExpr {
     Slice(Box<TypeExpr>),
     /// Tuple type `(A, B)`.
     Tuple(Vec<TypeExpr>),
+    /// A non-escaping callback argument.
+    Callback(Vec<TypeExpr>,Box<TypeExpr>),
     /// Unit type `()`.
     Unit,
 }
