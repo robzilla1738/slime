@@ -1835,7 +1835,40 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
     let mut row_pat = NO_NODE
     let mut stores: Vec<MirStmt> = Vec.new()
     let mut v_l = 0u32
-    if is_range {
+    let iterator = receiver_call(checked, off + eu)
+    if iterator.is_some() {
+        let site = iterator.unwrap()
+        let coll_ty = expr_ty(checked, off, ea)
+        let receiver = lower_expr(ast, checked, off, mut c, ea)
+        let state = new_temp(mut c, coll_ty.as_str())
+        assign_to(mut c, state, use_rv(receiver))
+        let cur = c.cur_bb
+        set_term(mut c, cur, goto_term(hdr_bb))
+        c.cur_bb = hdr_bb
+        let os = op_local(mut c, state)
+        let ms = c.f.arg_modes.len().to_u32()
+        c.f.arg_modes.push(.Mut)
+        let mut target = checked.receivers[site].module_name.clone()
+        target.push_str(".")
+        let leaf = match dispatch(checked.instances, c.active, off + eu) {
+            Some(id) => instance_label(checked, id),
+            None => checked.receivers[site].name.clone(),
+        }
+        target.push_str(leaf.as_str())
+        let option = concrete_type(ast, checked.instances, c.active, checked.receivers[site].iterator_result.as_str())
+        et = String.from(option[7usize..option.len() - 1usize])
+        let next = emit_assign_rval(mut c, option.as_str(), MirRval {
+            kind: .Call, op_code: 0u32, name: target, ops_start: os, ops_len: 1u32,
+            modes_start: ms, names_start: 0u32,
+        })
+        let some = emit_tag_check(mut c, next, "Some")
+        set_term(mut c, hdr_bb, MirTerm { kind: .Branch, cond_op: some, target_a: pre_bb, target_b: exit_bb, msg: String.new() })
+        c.cur_bb = pre_bb
+        let value = field_rval_of(mut c, next, "__payload0")
+        v_l = new_temp(mut c, et.as_str())
+        assign_to(mut c, v_l, use_rv(value))
+        set_term(mut c, pre_bb, goto_term(body_bb))
+    } else if is_range {
         let ru = ea.to_usize()
         let lo_e = ast.exprs[ru].a
         let hi_e = ast.exprs[ru].b

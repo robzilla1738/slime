@@ -1571,6 +1571,40 @@ fn emit_for(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32) -> String {
         return String.from("0")
     }
     let coll_ty = infer_ty(prog, ast, cg, ea, "unknown")
+    match receiver_call(cg.checked, cg.mod_off + eu) {
+        Some(site) => {
+            let owner = cg.checked.receivers[site].module_id
+            let item = cg.checked.receivers[site].item
+            let impl_id = prog.mods[owner].ast.items[item].impl_ty
+            let base = prog.mods[owner].ast.tys[impl_id.to_usize()].name.clone()
+            let si = match specialized_signature(ast, cg, eu) {
+                Some(id) => id,
+                None => match find_module_fn(cg, method_leaf(prog.mods[owner].ast, item).as_str(), base.as_str(), prog.mods[owner].name.as_str()) {
+                    Some(id) => id,
+                    None => return String.from("SLIME_UNRESOLVED_ITERATOR"),
+                },
+            }
+            let initial = emit_expr(prog, ast, mut cg, ea, coll_ty.as_str())
+            let state = save_value(mut cg, coll_ty.as_str(), initial.as_str())
+            let et = unwrap_gen(cg.fns[si].ret_ty.as_str(), "Option<")
+            emit_stmt(mut cg, "  for (;;) {\n")
+            cg.depth += 1u32
+            let d0 = cg.depth
+            let mut next = emit_receiver(prog, ast, mut cg, si, state.as_str(), 0u32, 0u32)
+            let mut stop = String.from("  if (!")
+            stop.push_str(next.as_str())
+            stop.push_str(".tag) break;\n")
+            emit_stmt(mut cg, stop.as_str())
+            next.push_str(".val")
+            emit_pat_binds(prog, ast, mut cg, pat, next.as_str(), et.as_str())
+            emit_loop_body(prog, ast, mut cg, eb, ast.exprs[eu].text.as_str())
+            pop_vars(mut cg, d0)
+            cg.depth -= 1u32
+            emit_stmt(mut cg, "  }\n")
+            return String.from("0")
+        }
+        None => {}
+    }
     let mut et = String.from("unknown")
     if coll_ty.starts_with("Vec<") {
         et = unwrap_gen(coll_ty.as_str(), "Vec<")

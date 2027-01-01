@@ -30,6 +30,7 @@ pub struct ReceiverCall {
     pub module_id: usize,
     pub item: usize,
     pub has_self: bool,
+    pub iterator_result: String,
     pub mode: ParamMode,
 }
 
@@ -1036,7 +1037,7 @@ fn check_conversion(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, source:
                 label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
                 let first = prog.mods[mi].ast.items[item].params_start.to_usize()
                 ctx.receivers.push(ReceiverCall {
-                    slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: false,
+                    slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: false, iterator_result: String.new(),
                     module_name: prog.mods[mi].name.clone(), mode: prog.mods[mi].ast.params[first].mode,
                 })
             }
@@ -1047,7 +1048,7 @@ fn check_conversion(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, source:
     if !found { ctx.diags.push(diag_new("E0313", "incompatible propagated error type", start, end)) }
 }
 
-fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str) -> String {
+fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str, expected: str) -> String {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m, None => return String.from("unknown"),
     }
@@ -1056,14 +1057,14 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
     let has_self = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
     let mut actuals: Vec<String> = Vec.new()
     if has_self { actuals.push(String.from(owner)) }
-    if has_self && match prog.mods[mi].ast.params[first].mode { .Mut => true, _ => false } {
+    if has_self && !match ast.exprs[eu].kind { .For => true, _ => false } && match prog.mods[mi].ast.params[first].mode { .Mut => true, _ => false } {
         mark_write(ast, mut ctx, ast.exprs[eu].a)
     }
     let mut label = prog.syms[symbol].owner.clone()
     label.push_str("__")
     label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
     ctx.receivers.push(ReceiverCall {
-        slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: has_self,
+        slot: ctx.ty_off + eu, name: label, module_id: mi, item: item, has_self: has_self, iterator_result: String.new(),
         module_name: prog.mods[mi].name.clone(),
         mode: if has_self { prog.mods[mi].ast.params[first].mode } else { ParamMode.Read },
     })
@@ -1073,7 +1074,7 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
         actuals.push(ctx.expr_tys[ctx.ty_off + ast.call_args[ai].value.to_usize()].clone())
         ai += 1usize
     }
-    match checked_signature(prog, ast, mut ctx, eu, symbol, actuals.as_slice(), "unknown") {
+    match checked_signature(prog, ast, mut ctx, eu, symbol, actuals.as_slice(), expected) {
         Some((ret, arity)) => {
             if arity.to_usize() != actuals.len() {
                 ctx.diags.push(diag_new("E0309", "wrong method argument count", ast.exprs[eu].start, ast.exprs[eu].end))
@@ -2382,7 +2383,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     set_expr_ty(mut ctx, ea, ns.as_str())
                     match receiver_symbol(prog, ctx.caller_mod, ns.as_str(), m) {
                         Some(symbol) => {
-                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str())
+                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str(), expected)
                             set_expr_ty(mut ctx, eid, ty.as_str())
                             return ty
                         }
@@ -2492,7 +2493,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let m = etext.as_str()
             match receiver_symbol(prog, ctx.caller_mod, base_ty.as_str(), m) {
                 Some(symbol) => {
-                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str())
+                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected)
                     set_expr_ty(mut ctx, eid, ty.as_str())
                     return ty
                 }
@@ -2809,7 +2810,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             let reflected = if ebool { reflection_element(prog, ast, mut ctx, ea) } else { None }
             let elem_ty = match reflected {
                 Some(desc) => desc,
-                None => check_for_iter(prog, ast, mut ctx, ea),
+                None => check_for_iter(prog, ast, mut ctx, eu, ea),
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
             let parallel = esuf == "par"
@@ -3114,7 +3115,7 @@ fn has_str_in(list: [String], s: str) -> bool {
 }
 
 /// Checks the iterable of a runtime `for` loop and returns the element type.
-fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, ea: u32) -> String {
+fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, ea: u32) -> String {
     if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return String.from("unknown") }
     let au = ea.to_usize()
     let is_range = match ast.exprs[au].kind { .Range => true, _ => false }
@@ -3156,6 +3157,18 @@ fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, ea: u32) -
     if it.starts_with("Set<") { return String.from(generic_inner(it.as_str())) }
     if it.starts_with("Vec<") { return unwrap_generic_arg(it.as_str(), "Vec<") }
     if it.starts_with("[") && it.ends_with("]") { return array_elem_ty(it.as_str()) }
+    match receiver_symbol(prog, ctx.caller_mod, it.as_str(), "next") {
+        Some(symbol) => {
+            let next = check_method(prog, ast, mut ctx, eu, symbol, it.as_str(), "unknown")
+            let i = ctx.receivers.len() - 1usize
+            ctx.receivers[i].iterator_result = next.clone()
+            if !ctx.receivers[i].has_self || !match ctx.receivers[i].mode { .Mut => true, _ => false } ||
+                !next.starts_with("Option<") {
+                ctx.diags.push(diag_new("E0301", "iterator requires next(mut self) returning Option", ast.exprs[au].start, ast.exprs[au].end))
+            } else { return unwrap_generic_arg(next.as_str(), "Option<") }
+        }
+        None => {}
+    }
     String.from("unknown")
 }
 

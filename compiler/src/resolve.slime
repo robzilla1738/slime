@@ -164,7 +164,8 @@ fn load_module_rec(
         let iid = parsed.ast.top_items[ti].to_usize()
         match parsed.ast.items[iid].kind {
             .Use => {
-                let path = parsed.ast.items[iid].name.as_str()
+                let use_name = parsed.ast.items[iid].name.clone()
+                let path = use_name.as_str()
                 if path.starts_with("std.") {
                     let b = path.as_bytes()
                     let mut end = 4usize
