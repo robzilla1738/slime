@@ -3692,7 +3692,10 @@ test "narrow signed capacity is the distance across zero" {
     let dir = source_tree(
         "signed_spans",
         &[
-            ("package.blood", "Package { name: \"signed_spans\", caps: [] }\n"),
+            (
+                "package.blood",
+                "Package { name: \"signed_spans\", caps: [] }\n",
+            ),
             ("signed_spans.blood", source),
         ],
     );
