@@ -116,6 +116,11 @@ fn xorshift64(mut s: u64) -> u64 {
     x
 }
 
+fn append_signed(mut s: String, value: i32) {
+    if value < 0i32 { s.push_str("-"); s.push_u64_dec((-value.to_i64()).to_u64()) }
+    else { s.push_u64_dec(value.to_u64()) }
+}
+
 fn parse_u64(s: str) -> u64 {
     let b = s.as_bytes()
     let mut acc = 0u64
@@ -625,8 +630,12 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "font-shape" && Process.arg_count() >= 4u32 {
-        match shape_text(sl, Process.arg(3u32), lim) {
+    if (cmd == "font-shape" || cmd == "font-layout") && Process.arg_count() >= 4u32 {
+        let mut bounds = lim
+        if cmd == "font-layout" && Process.arg_count() >= 5u32 {
+            bounds.max_output_bytes = parse_u64(Process.arg(4u32)).to_usize()
+        }
+        match shape_text(sl, Process.arg(3u32), bounds) {
             Ok(gs) => {
                 let mut s = String.from("OK count=")
                 s.push_u64_dec(gs.len().to_u64())
@@ -635,7 +644,15 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
                     s.push_str(" ")
                     s.push_u64_dec(gs[i].glyph_id.to_u64())
                     s.push_str(":")
-                    s.push_u64_dec(gs[i].x_advance.to_u64())
+                    append_signed(mut s, gs[i].x_advance)
+                    if cmd == "font-layout" {
+                        s.push_str(":")
+                        s.push_u64_dec(gs[i].cluster.to_u64())
+                        s.push_str(":")
+                        append_signed(mut s, gs[i].x_offset)
+                        s.push_str(":")
+                        append_signed(mut s, gs[i].y_offset)
+                    }
                     i += 1usize
                 }
                 println(s.as_str())
