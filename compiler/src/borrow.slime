@@ -25,6 +25,7 @@ struct LocalState {
     moved: bool,
     move_reason: MoveReason,
     scope_depth: u32,
+    borrowed_text: bool,
     view_of: String,
     last_use_pos: u32,
 }
@@ -155,10 +156,23 @@ fn root_ident_of_expr(ast: Ast, eid: u32) -> Option<String> {
 fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: BorrowCtx, eid: u32) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.new() }
     let eu = eid.to_usize()
+    let source = checked.view_sources[mod_off + eu]
+    if source != NO_NODE {
+        let owner = view_owner_of_init(ast, checked, mod_off, ctx, source)
+        if owner.len() != 0usize { return owner }
+        match root_ident_of_expr(ast, source) {
+            Some(name) => return name,
+            None => {}
+        }
+        if match ast.exprs[source.to_usize()].kind { .Array => true, _ => false } {
+            return String.from("#temporary")
+        }
+        return String.new()
+    }
     let base = match ast.exprs[eu].kind {
         .MethodCall => {
             let m = ast.exprs[eu].text.clone()
-            if m != "as_str" && m != "as_bytes" && m != "as_slice" && m != "as_view" { return String.new() }
+            if m != "unwrap" && m != "as_str" && m != "as_bytes" && m != "as_slice" && m != "as_view" { return String.new() }
             ast.exprs[eu].a
         }
         .Index => ast.exprs[eu].a,
@@ -168,7 +182,7 @@ fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: Borro
     if base == NO_NODE { return String.new() }
     let bu = base.to_usize()
     let ty = checked.expr_types[mod_off + bu].clone()
-    let view = ty == "str" || (ty.starts_with("[") && !ty.contains(";"))
+    let view = ty == "Option<str>" || ty == "str" || (ty.starts_with("[") && !ty.contains(";"))
     if view && match ast.exprs[bu].kind { .Path => true, _ => false } {
         // Rebinding a view does not mutate its referent. Keep the original
         // owner alive through copies and sub-slices of that view.
@@ -182,6 +196,53 @@ fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: Borro
         Some(name) => name,
         None => view_owner_of_init(ast, checked, mod_off, ctx, base),
     }
+}
+
+fn text_view(ast: Ast, checked: CheckResult, off: usize, ctx: BorrowCtx, eid: u32) -> bool {
+    if eid == NO_NODE { return false }
+    let eu = eid.to_usize()
+    let ty = checked.expr_types[off + eu].clone()
+    if ty == "Option<str>" { return true }
+    if ty != "str" { return false }
+    match ast.exprs[eu].kind {
+        .Path => match find_local(ctx, ast.exprs[eu].text.as_str()) {
+            Some(i) => ctx.locals[i].borrowed_text,
+            None => false,
+        },
+        .MethodCall => ast.exprs[eu].text == "unwrap" && text_view(ast, checked, off, ctx, ast.exprs[eu].a),
+        .Index => text_view(ast, checked, off, ctx, ast.exprs[eu].a),
+        _ => false,
+    }
+}
+
+fn check_text_escape(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, depth: u32) {
+    if !text_view(ast, checked, off, ctx, eid) { return }
+    let owner = view_owner_of_init(ast, checked, off, ctx, eid)
+    let local = match find_local(ctx, owner.as_str()) {
+        Some(i) => ctx.locals[i].scope_depth >= depth,
+        None => owner == "#temporary",
+    }
+    if local {
+        let eu = eid.to_usize()
+        ctx.diags.push(diag_new("E_BORROW_ESCAPE", "returned text outlives its byte storage", ast.exprs[eu].start, ast.exprs[eu].end))
+    }
+}
+
+// A successful Some pattern carries the original loan until the payload's
+// last read, including let-else and conditional destructuring.
+fn bind_text_payload(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, pid: u32, use_map: [(String, u32)]) {
+    if pid == NO_NODE || checked.expr_types[off + eid.to_usize()] != "Option<str>" { return }
+    let pu = pid.to_usize()
+    if ast.pats[pu].kids_len != 1u32 || (ast.pats[pu].name != "Some" && ast.pats[pu].name != ".Some") { return }
+    let child = ast.pat_ids[ast.pats[pu].kids_start.to_usize()].to_usize()
+    if !match ast.pats[child].kind { .Ident => true, _ => false } { return }
+    let owner = view_owner_of_init(ast, checked, off, ctx, eid)
+    let name = ast.pats[child].name.clone()
+    ctx.locals.push(LocalState {
+        name: name.clone(), is_mut: ast.pats[child].is_mut, is_mut_view: false, is_copy: true,
+        moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
+        borrowed_text: true, view_of: owner, last_use_pos: lookup_last_use(use_map, name.as_str()),
+    })
 }
 
 fn compute_last_use_pos_expr(ast: Ast, eid: u32, mut use_pos: Vec<(String, u32)>) {
@@ -304,13 +365,15 @@ fn lookup_last_use(use_pos: [(String, u32)], name: str) -> u32 {
     0u32
 }
 
-fn has_live_view(ctx: BorrowCtx, owner: str, at_pos: u32) -> bool {
+fn view_conflict(ctx: BorrowCtx, owner: str, at_pos: u32) -> String {
     let mut i = 0usize
     while i < ctx.locals.len() {
-        if ctx.locals[i].view_of.as_str() == owner && ctx.locals[i].last_use_pos > at_pos { return true }
+        if ctx.locals[i].view_of.as_str() == owner && ctx.locals[i].last_use_pos > at_pos {
+            return String.from(if ctx.locals[i].borrowed_text { "E_ALIAS_CONFLICT" } else { "E0403" })
+        }
         i += 1usize
     }
-    false
+    String.new()
 }
 
 fn conflicts(ctx: BorrowCtx, local: usize, write: bool, position: u32) -> bool {
@@ -332,10 +395,11 @@ fn check_loan(mut ctx: BorrowCtx, idx: usize, write: bool, start: u32, end: u32)
 }
 
 fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, end: u32) {
-    if has_live_view(ctx, name, end) {
+    let conflict = view_conflict(ctx, name, end)
+    if conflict.len() != 0usize {
         let mut msg = String.from("cannot move or mutate `")
         msg.push_str(name); msg.push_str("` while a borrowed view of it is still used later")
-        ctx.diags.push(diag_new("E0403", msg.as_str(), start, end))
+        ctx.diags.push(diag_new(conflict.as_str(), msg.as_str(), start, end))
     }
     match find_local(ctx, name) {
         Some(idx) => {
@@ -757,7 +821,7 @@ fn borrow_closure(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: 
         ctx.locals.push(LocalState {
             name: name, is_mut: ty.starts_with("mut "), is_mut_view: false, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
-            view_of: String.new(), last_use_pos: end,
+            borrowed_text: false, view_of: String.new(), last_use_pos: end,
         })
         i += 1usize
     }
@@ -860,7 +924,10 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         .If => {
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
             let before = snapshot_moved(ctx)
+            let mark = ctx.locals.len()
+            if ebool { bind_text_payload(ast, checked, mod_off, mut ctx, ea, ast.exprs[eu].u32_val, use_pos) }
             borrow_branch(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
+            while ctx.locals.len() > mark { let _ = ctx.locals.pop() }
             let after_then = snapshot_moved(ctx)
             let then_div = expr_always_diverges(ast, eb)
             restore_moved(mut ctx, before.as_slice())
@@ -885,8 +952,11 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                 restore_moved(mut ctx, before.as_slice())
                 let ag = ast.match_arms[ai].guard
                 let ab = ast.match_arms[ai].body
+                let mark = ctx.locals.len()
+                bind_text_payload(ast, checked, mod_off, mut ctx, ea, ast.match_arms[ai].pat, use_pos)
                 if ag != NO_NODE { borrow_expr(prog, checked, mod_off, ast, mut ctx, ag, use_pos) }
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, ab, use_pos)
+                while ctx.locals.len() > mark { let _ = ctx.locals.pop() }
                 if !expr_always_diverges(ast, ab) {
                     if !any_live { merged = snapshot_moved(ctx) }
                     any_live = true
@@ -905,7 +975,10 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         .While => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
         .For => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
         .Continue => loop_edge(mut ctx, ast.exprs[eu].text.as_str(), false, est, een),
-        .Return => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Return => {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            check_text_escape(ast, checked, mod_off, mut ctx, ea, 2u32)
+        }
         .Break => {
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
             loop_edge(mut ctx, ast.exprs[eu].text.as_str(), true, est, een)
@@ -1006,17 +1079,20 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                             .Index => copy_flag && ty_name.as_str() != "unknown" && ty_name.as_str() != "str" && !ty_name.starts_with("["),
                             _ => false,
                         }
+                        let text_loan = text_view(ast, checked, mod_off, ctx, s_ex)
                         let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
                             name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
                             scope_depth: ctx.scope_depth,
+                            borrowed_text: text_loan,
                             view_of: final_view_of, last_use_pos: lu,
                         })
                     }
                     _ => {}
                 }
                 if s_else != NO_NODE { borrow_block(prog, checked, mod_off, ast, mut ctx, s_else, use_pos) }
+                bind_text_payload(ast, checked, mod_off, mut ctx, s_ex, s_pat, use_pos)
             }
             .Assign => {
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, s_val, use_pos)
@@ -1032,8 +1108,9 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                             match ast.exprs[s_ex.to_usize()].kind {
                                 .Path => {
                                     check_loan(mut ctx, li, true, s_st, s_en)
-                                    if has_live_view(ctx, rn.as_str(), s_en) {
-                                        ctx.diags.push(diag_new("E0403", "cannot mutate owner while a derived view is still used later", s_st, s_en))
+                                    let conflict = view_conflict(ctx, rn.as_str(), s_en)
+                                    if conflict.len() != 0usize {
+                                        ctx.diags.push(diag_new(conflict.as_str(), "cannot mutate owner while a derived view is still used later", s_st, s_en))
                                     }
                                     ctx.locals[li].moved = false
                                     ctx.locals[li].move_reason = .Ordinary
@@ -1054,6 +1131,8 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
         si += 1usize
     }
     borrow_expr(prog, checked, mod_off, ast, mut ctx, tail, use_pos)
+    let depth = ctx.scope_depth
+    check_text_escape(ast, checked, mod_off, mut ctx, tail, depth)
     // A nested guard can capture both an outer registration's locals
     // and its own block's locals. Forward only the former to that scope.
     let mut read = first_read
@@ -1103,7 +1182,7 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         ctx.locals.push(LocalState {
             name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: 1u32,
-            view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
+            borrowed_text: false, view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
     }

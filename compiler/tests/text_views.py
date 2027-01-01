@@ -67,6 +67,30 @@ class TextViews(unittest.TestCase):
             }
         """, "-128\n18446744073709551615\n127\nfalse\ntrue\n")
 
+    def test_payload_loan(self):
+        source = """
+            fn checked(bytes: [u8]) -> Option<str> from bytes { bytes.as_utf8() }
+            pub fn main() {
+                let mut bytes = [31u8, 65u8, 66u8]
+                let part = bytes[1usize..3usize]
+                let Some(text) = checked(part) else { return }
+                println(text)
+                bytes[2usize] = 255u8
+                println(checked(bytes).is_none())
+            }
+        """
+        self.compare(source, "AB\ntrue\n")
+        with tempfile.TemporaryDirectory(dir=".") as work:
+            path = Path(work) / "main.slime"
+            path.write_text(source.replace("println(text)", "")
+                            .replace("println(checked(bytes).is_none())", "println(text)"))
+            for tool, code in [("SLIME", "E0404"), ("Z03_SLIMEC", "E_ALIAS_CONFLICT")]:
+                with self.subTest(tool=tool):
+                    check = subprocess.run([os.environ[tool], "check", path], text=True,
+                                           capture_output=True, timeout=15)
+                    self.assertNotEqual(check.returncode, 0)
+                    self.assertIn(code, check.stdout + check.stderr)
+
     def test_invalid_loans(self):
         for code, text in [
             ("E_BORROW_ESCAPE", """fn leak() -> Option<str> {

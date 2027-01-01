@@ -72,6 +72,7 @@ pub struct CheckResult {
     pub imported_calls: Vec<(usize, String)>,
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
+    pub view_sources: Vec<u32>,
     pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
     pub mod_type_offsets: Vec<u32>,
 }
@@ -111,6 +112,7 @@ struct CheckCtx {
     cur_mod: String,
     diags: Vec<Diag>,
     expr_tys: Vec<String>,
+    view_sources: Vec<u32>,
     module_calls: Vec<bool>,
     ty_off: usize,           // offset of the current module's slots in `expr_tys`
     copy_params: Vec<String>,
@@ -865,6 +867,22 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     let n = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
     let offset = if actuals.len() > ast.exprs[eu].list_len.to_usize() { 1u32 } else { 0u32 }
     record_forwards(ast, mut ctx, eu, mi, prog.mods[mi].ast.items[item].params_start + offset)
+    // Resolve declared return borrows to expression IDs in the caller.
+    if prog.mods[mi].ast.items[item].from_hint.len() > 0usize {
+        let mut i = 0u32
+        while i < prog.mods[mi].ast.items[item].params_len {
+            let pi = (prog.mods[mi].ast.items[item].params_start + i).to_usize()
+            if prog.mods[mi].ast.params[pi].name == prog.mods[mi].ast.items[item].from_hint {
+                if i < offset {
+                    ctx.view_sources[ctx.ty_off + eu] = ast.exprs[eu].a
+                } else if i - offset < ast.exprs[eu].list_len {
+                    ctx.view_sources[ctx.ty_off + eu] = ast.call_args[(ast.exprs[eu].list_start + (i - offset)).to_usize()].value
+                }
+                break
+            }
+            i += 1u32
+        }
+    }
     if n == 0usize {
         let mut i = 0usize
         while i < actuals.len() && i < prog.mods[mi].ast.items[item].params_len.to_usize() {
@@ -2298,6 +2316,17 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ty = match lookup_method_sig(prog, ns.as_str(), m) {
                         Some(rt) => rt,
                         None => {
+                            if m == "view_utf8" && ns == "str" {
+                                if ell != 1u32 {
+                                    ctx.diags.push(diag_new("E0309", "str.view_utf8 requires one byte view", est, een))
+                                } else if slice_type(arg_tys[0usize].as_str()) != "[u8]" {
+                                    ctx.diags.push(diag_new("E0304", "str.view_utf8 requires bytes", est, een))
+                                } else {
+                                    ctx.view_sources[ctx.ty_off + eu] = ast.call_args[els.to_usize()].value
+                                }
+                                set_expr_ty(mut ctx, eid, "Option<str>")
+                                return String.from("Option<str>")
+                            }
                             if m == "from_bits" && (ns == "f32" || ns == "f64") {
                                 let target = if ns == "f32" { "u32" } else { "u64" }
                                 if ell != 1u32 {
@@ -2468,10 +2497,22 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ctx.diags.push(diag_new("E0310", "unsupported floating-point conversion", est, een))
                 }
             }
-            if base_ty == "str" && m == "parse" && ast.exprs[eu].ty_len == 1u32 {
+            if m == "as_utf8" && slice_type(base_ty.as_str()) == "[u8]" {
+                if ell != 0u32 {
+                    ctx.diags.push(diag_new("E0309", "as_utf8 requires no arguments", est, een))
+                }
+                ctx.view_sources[ctx.ty_off + eu] = ea
+                set_expr_ty(mut ctx, eid, "Option<str>")
+                return String.from("Option<str>")
+            }
+            if (base_ty == "str" || base_ty == "String") && m == "parse" {
+                if ast.exprs[eu].ty_len != 1u32 || ell != 0u32 {
+                    ctx.diags.push(diag_new("E0309", "parse requires one type and no arguments", est, een))
+                    return ty
+                }
                 let ty_id = ast.ty_ids[ast.exprs[eu].ty_start.to_usize()]
                 let parsed = ty_to_str(ast, ty_id)
-                if parsed == "f32" || parsed == "f64" {
+                if parsed == "bool" || is_int_ty(parsed.as_str()) || parsed == "f32" || parsed == "f64" {
                     ty = String.from("Result<")
                     ty.push_str(parsed.as_str())
                     ty.push_str(",FmtError>")
@@ -3247,7 +3288,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         in_cleanup: false, cleanup_loops: Vec.new(),
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
-        diags: Vec.new(), expr_tys: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),
+        diags: Vec.new(), expr_tys: Vec.new(), view_sources: Vec.new(), module_calls: Vec.new(), ty_off: 0usize, copy_params: Vec.new(), ty_params: Vec.new(),
     }
     let mut links: Vec<GenericCall> = Vec.new()
     let mut offsets: Vec<u32> = Vec.new()
@@ -3262,6 +3303,7 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
             ctx.closure_ids.push(NO_NODE)
             ctx.origins.push(NO_NODE)
             ctx.expr_tys.push(String.from("unknown"))
+            ctx.view_sources.push(NO_NODE)
             ctx.module_calls.push(false)
             ei += 1usize
         }
@@ -3341,5 +3383,5 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         li += 1usize
     }
     let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
-    CheckResult { exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    CheckResult { exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }
 }
