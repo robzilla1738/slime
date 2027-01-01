@@ -19,7 +19,7 @@ check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"
 check.__globals__["PROGRAM"] = Path("crates/slime-lower/tests/deep_pop.slime").read_text()
 check()
 PY
-cargo test --offline -q --locked -p slime-lower --test collections --test empty_collection_accounting --test t06_collections_parity --test scoped_collections --test aggregate_drop 
+cargo test --offline -q --locked -p slime-lower --test collections --test empty_collection_accounting --test t06_collections_parity --test scoped_collections --test aggregate_drop
 cargo clippy -q --offline --locked -p slime-lower --no-deps --lib -- -D warnings
 wc -c "$SLIME_BIN"
 ```
