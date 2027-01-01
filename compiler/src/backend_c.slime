@@ -748,15 +748,21 @@ fn c_ty_ready(prog: ResolvedProgram, t: str, done: [String]) -> bool {
     true
 }
 
+// Pointers in slices and vectors may reference an aggregate before its
+// by-value dependencies are complete. Give each such layout a C tag.
+fn forward_layout(mut out: String, ty: str) {
+    let name = c_ty(ty)
+    out.push_str("typedef struct "); out.push_str(name.as_str())
+    out.push_str(" "); out.push_str(name.as_str()); out.push_str(";\n")
+}
+
 fn emit_array_typedef(mut out: String, arr_ty: str) {
     let (et, al) = split_array_ty(arr_ty)
-    out.push_str("typedef struct { ")
+    out.push_str("struct "); out.push_str(c_ty(arr_ty).as_str()); out.push_str(" { ")
     out.push_str(c_ty(et.as_str()).as_str())
     out.push_str(" ptr[")
     out.push_str(al.as_str())
-    out.push_str("]; size_t len; } ")
-    out.push_str(c_ty(arr_ty).as_str())
-    out.push_str(";\n")
+    out.push_str("]; size_t len; };\n")
 }
 
 fn is_struct_ty(prog: ResolvedProgram, name: str) -> bool {
@@ -851,8 +857,10 @@ fn emit_vec_fns_only(mut out: String, elem_ty: str) {
     vname.push_str(m.as_str())
     let mut sl_name = String.from("sl_g_sl_")
     sl_name.push_str(m.as_str())
-    let mut opt_name = String.from("sl_g_opt_")
-    opt_name.push_str(m.as_str())
+    let mut opt_ty = String.from("Option<")
+    opt_ty.push_str(elem_ty)
+    opt_ty.push_str(">")
+    let opt_name = c_ty(opt_ty.as_str())
 
     out.push_str("static inline ")
     out.push_str(vname.as_str())
@@ -924,11 +932,9 @@ fn emit_slice_typedef(mut out: String, elem_ty: str) {
 fn emit_opt_typedef(mut out: String, elem_ty: str) {
     let m = mangle_ty(elem_ty)
     let ct = c_ty(elem_ty)
-    out.push_str("typedef struct { uint8_t tag; ")
+    out.push_str("struct sl_g_opt_"); out.push_str(m.as_str()); out.push_str(" { uint8_t tag; ")
     out.push_str(ct.as_str())
-    out.push_str(" val; } sl_g_opt_")
-    out.push_str(m.as_str())
-    out.push_str(";\n")
+    out.push_str(" val; };\n")
 }
 
 fn emit_res_typedef(mut out: String, pair: str) {
@@ -940,13 +946,11 @@ fn emit_res_typedef(mut out: String, pair: str) {
     name.push_str(mangle_ty(parts[0usize].as_str()).as_str())
     name.push_str("__")
     name.push_str(mangle_ty(parts[1usize].as_str()).as_str())
-    out.push_str("typedef struct { uint8_t tag; ")
+    out.push_str("struct "); out.push_str(name.as_str()); out.push_str(" { uint8_t tag; ")
     out.push_str(ok_t.as_str())
     out.push_str(" ok; ")
     out.push_str(er_t.as_str())
-    out.push_str(" err; } ")
-    out.push_str(name.as_str())
-    out.push_str(";\n")
+    out.push_str(" err; };\n")
 }
 
 fn emit_tup_fwd(mut out: String, key: str) {
@@ -1061,7 +1065,7 @@ fn collect_all_types(prog: ResolvedProgram, mut cg: Cg) {
     while vi < cg.reg.vecs.len() {
         let e = cg.reg.vecs[vi].clone()
         if e.as_str() != "u8" {
-            push_uniq(mut cg.reg.opts, e.as_str())
+            if e != "String" { push_uniq(mut cg.reg.opts, e.as_str()) }
             push_uniq(mut cg.reg.slices, e.as_str())
         }
         vi += 1usize
@@ -5344,7 +5348,7 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
     while vci < cg.reg.vecs.len() {
         let e = cg.reg.vecs[vci].clone()
         if e.as_str() != "u8" {
-            push_uniq(mut cg.reg.opts, e.as_str())
+            if e != "String" { push_uniq(mut cg.reg.opts, e.as_str()) }
             push_uniq(mut cg.reg.slices, e.as_str())
         }
         vci += 1usize
@@ -5395,14 +5399,6 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         if cg.reg.vecs[gi].as_str() != "u8" { emit_vec_forward(mut out, cg.reg.vecs[gi].as_str()) }
         gi += 1usize
     }
-    gi = 0usize
-    while gi < cg.reg.slices.len() { emit_slice_typedef(mut out, cg.reg.slices[gi].as_str()); gi += 1usize }
-    gi = 0usize
-    while gi < cg.reg.vecs.len() {
-        if cg.reg.vecs[gi].as_str() != "u8" { emit_vec_typedef_only(mut out, cg.reg.vecs[gi].as_str()) }
-        gi += 1usize
-    }
-
     // 2. Definitions of fixed arrays, tuples, options, results, structs, and
     //    payload enums, each emitted once every by-value dependency is
     //    complete (registration / source order otherwise).
@@ -5458,6 +5454,19 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
         d_kind.push(5u32); d_key.push(rt); d_mi.push(gi); d_iid.push(0usize)
         gi += 1usize
     }
+    gi = 0usize
+    while gi < d_key.len() {
+        if d_kind[gi] != 3u32 { forward_layout(mut out, d_key[gi].as_str()) }
+        gi += 1usize
+    }
+    gi = 0usize
+    while gi < cg.reg.slices.len() { emit_slice_typedef(mut out, cg.reg.slices[gi].as_str()); gi += 1usize }
+    gi = 0usize
+    while gi < cg.reg.vecs.len() {
+        if cg.reg.vecs[gi].as_str() != "u8" { emit_vec_typedef_only(mut out, cg.reg.vecs[gi].as_str()) }
+        gi += 1usize
+    }
+
     mi = 0usize
     while mi < prog.mods.len() {
         let mut ti = 0usize
@@ -5618,7 +5627,7 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
     if kind == 4u32 { emit_opt_typedef(mut out, cg.reg.opts[mi].as_str()); return }
     if kind == 6u32 {
         let parts = split_top_comma(generic_inner(key))
-        out.push_str("typedef struct { ")
+        out.push_str("struct "); out.push_str(c_ty(key).as_str()); out.push_str(" { ")
         if parts[0usize] == "()" { out.push_str("void") }
         else { out.push_str(c_ty(parts[0usize].as_str()).as_str()) }
         out.push_str(" (*call)(void **")
@@ -5629,7 +5638,7 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
             if owns_tables(cg.owners.as_slice(), parts[i].as_str()) { out.push_str(" *") }
             i += 1usize
         }
-        out.push_str("); void **env; } "); out.push_str(c_ty(key).as_str()); out.push_str(";\n")
+        out.push_str("); void **env; };\n")
         return
     }
     if kind == 5u32 { emit_res_typedef(mut out, cg.reg.ress[mi].as_str()); return }
