@@ -2441,3 +2441,30 @@ test "repeated callbacks" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_spilled_text_equality_does_not_depend_on_append_history() {
+    let source = r#"namespace labels
+@derive(Eq)
+pub enum Label { Empty, Text(str) }
+@budget(max_heap_allocs: 0)
+priv fn inline_label() -> Label { .Text("xy") }
+test "constructed in different chunks" {
+    let a:Label = .Text(std.text.repeat("xy", 13u64))
+    assert a == .Text("xyxyxyxyxyxyxyxyxyxyxyxyxy")
+    assert a != .Text("xyxyxyxyxyxyxyxyxyxyxyxyxz")
+    assert inline_label() == .Text("xy")
+}
+"#;
+    let dir = source_tree(
+        "labels_spill",
+        &[
+            ("package.blood", "Package { name: \"labels\", caps: [] }\n"),
+            ("labels.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
