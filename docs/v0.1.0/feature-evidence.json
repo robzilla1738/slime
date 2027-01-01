@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "ef6736b6ff1d4d6644172e0a2c33ead44a123cb6",
-    "note": "260 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "9f87f6cfdc16c74c8547cfb360e447ee24531365",
+    "note": "263 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -486,8 +486,8 @@
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "e28b06f171f91726ba948a0415e9026a7a9f7bb0",
-    "note": "Concrete generic static trait dispatch passed independent four-engine review. The K-means package reached 77/77 JIT tests; a 78th independent case exposed a nested provider check gap still being repaired.",
+    "commit": "9f87f6cfdc16c74c8547cfb360e447ee24531365",
+    "note": "Nested lexical providers, bundled SHA-256 lifecycle and 78/78 pinned K-means JIT parity passed independent focused review. Six pinned package ports, bundled Ed25519/X25519 VM budget and final qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

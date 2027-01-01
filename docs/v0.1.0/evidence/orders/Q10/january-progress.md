@@ -1235,3 +1235,42 @@ PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/o
 
 All four checks passed. These are staged implementation checks, not formal
 acceptance or final candidate qualification.
+
+## Staging merges 261–263
+
+- 41b17761 shares lexical provider discovery across tests, function lowering
+  and capability checking. Independent array-element providers passed VM and
+  JIT, and the previously failing K-means reviewer case checked and passed.
+  The checker still rejects a sibling call outside the provider body. See
+  [provider expressions](../Z02/provider-expressions.md).
+- 18896034 bundles the existing `std.crypto` source and adds an explicit
+  SHA-256 context wipe/reset lifecycle. A reviewer interleaved two contexts,
+  hashed 1,025 bytes across multiple blocks, and matched independent Python
+  SHA-256 constants on VM, JIT, native and Wasm. The Rust differential and
+  standard module check passed. Existing bundled Ed25519/X25519 cases exceed
+  the default VM step budget; that qualification gap remains open. See
+  [SHA context](../Z02/sha-context.md).
+- 9f87f6cf translates the pinned K-means package with 218 production
+  functions and all 78 tests, including an independent given-centers case.
+  Blood passed 78/78; translated Slime JIT passed 78/78 with zero reuse in
+  42.09 seconds. Six pinned package ports remain incomplete. See
+  [linked package evidence](../Z02/README.md).
+
+The reviewer used these focused commands in clean worktrees. The source
+pages contain build setup and the rest of the author commands.
+
+```sh
+../jan-provider-expr/target/debug/slime test crates/slime-lower/tests/review_provider_array.slime --backend vm --no-record --json
+../jan-provider-expr/target/debug/slime test crates/slime-lower/tests/review_provider_array.slime --backend jit --no-record --json
+../jan-provider-expr/target/debug/slime check target/review-kmeans-slime --json
+../jan-provider-expr/target/debug/slime test target/review-kmeans-slime --backend jit --no-record --json --jobs 2
+../jan-sha-wipe/target/debug/slime check std/crypto/tests/review_interleaved_sha.slime --json
+for b in vm jit native; do ../jan-sha-wipe/target/debug/slime run std/crypto/tests/review_interleaved_sha.slime --backend "$b" --no-record --json; done
+../jan-sha-wipe/target/debug/slime build std/crypto/tests/review_interleaved_sha.slime --target wasm -o target/review-interleaved-wasm
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-pkg --test sha_context
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-stdlib --test stdlib_check all_std_modules_parse_format_roundtrip_and_type_check
+```
+
+The Wasm review called `main()` and checked both its result and trap code;
+both were zero. Formal acceptance and cross-platform qualification remain
+open.
