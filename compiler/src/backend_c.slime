@@ -59,6 +59,8 @@ struct LoopExit {
 }
 
 struct Cg {
+    retaining: bool,
+    slots: Vec<(String, String)>,
     keys: Vec<String>,
     walks: Vec<String>,
     equality_types: Vec<String>,
@@ -3015,6 +3017,49 @@ fn emit_default(mut cg: Cg, node: DefaultNode) -> String {
 }
 
 fn emit_borrowed(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
+    if !cg.retaining && eid != NO_NODE && eid.to_usize() < ast.exprs.len() &&
+       match ast.exprs[eid.to_usize()].kind { .If => true, .Block => true, .Match => true, _ => false } {
+        let ty = cg.checked.expr_types[cg.mod_off + eid.to_usize()].clone()
+        if ty == "str" || (ty.starts_with("[") && slice_type(ty.as_str()) == ty) {
+            return retain_branch(prog, ast, mut cg, eid, expected)
+        }
+    }
+    emit_value(prog, ast, mut cg, eid, expected)
+}
+
+/// Put a temporary behind a branch result in the scope that consumes it.
+/// One guard covers all alternatives, including early exits. Only the
+/// chosen arm constructs a backing and the other slots stay empty.
+fn retain_branch(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
+    let mut prefix = String.new()
+    swap(mut prefix, mut cg.stmt_buf)
+    cg.retaining = true
+    cg.cleanup_count += 1u32
+    let result = emit_value(prog, ast, mut cg, eid, expected)
+    cg.retaining = false
+    let id = fresh_tmp(mut cg)
+    let mut entries = String.from("  slime_receiver_slot receivers")
+    entries.push_str(id.as_str()); entries.push_str("[] = { ")
+    let mut i = cg.slots.len()
+    while i > 0usize {
+        i -= 1usize
+        let ct = c_ty(cg.slots[i].1.as_str())
+        prefix.push_str("  "); prefix.push_str(ct.as_str()); prefix.push_str(" ")
+        prefix.push_str(cg.slots[i].0.as_str()); prefix.push_str(" = {0};\n")
+        entries.push_str("{ "); entries.push_str(ct.as_str()); entries.push_str("_drop, &")
+        entries.push_str(cg.slots[i].0.as_str()); entries.push_str(" }, ")
+    }
+    cg.slots.clear()
+    entries.push_str("{0} };\n  slime_guard scope")
+    entries.push_str(id.as_str()); entries.push_str(";\n  slime_push_guard(&scope")
+    entries.push_str(id.as_str()); entries.push_str(", slime_release_receivers, (void *[]){ receivers")
+    entries.push_str(id.as_str()); entries.push_str(" }, false);\n")
+    prefix.push_str(entries.as_str()); prefix.push_str(cg.stmt_buf.as_str())
+    cg.stmt_buf = prefix
+    result
+}
+
+fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: str) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.from("0") }
     let eu = eid.to_usize()
     if match ast.exprs[eu].kind { .Call => true, .MethodCall => true, _ => false } {
@@ -4581,6 +4626,15 @@ fn read_operand(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, ty: str) 
     let base = emit_borrowed(prog, ast, mut cg, eid, ty)
     if match ast.exprs[eid.to_usize()].kind { .Path => true, .Field => true, .Index => true, _ => false } ||
         !owns_tables(cg.owners.as_slice(), ty) { return base }
+    if cg.retaining {
+        let temp = fresh_tmp(mut cg)
+        cg.slots.push((temp.clone(), String.from(ty)))
+        let mut init = String.from("  ")
+        init.push_str(owner_helper(ty, "_replace").as_str()); init.push_str("(&")
+        init.push_str(temp.as_str()); init.push_str(", "); init.push_str(base.as_str()); init.push_str(");\n")
+        emit_stmt(mut cg, init.as_str())
+        return temp
+    }
     let saved = save_value(mut cg, ty, base.as_str())
     emit_table_guard(mut cg, saved.as_str(), ty)
     saved
@@ -5449,6 +5503,7 @@ fn emit_test_entry(mut out: String, cg: Cg) {
 /// Emits complete, deterministic, standalone ISO C11 for `prog`.
 pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_source: str, testing: bool) -> String {
     let mut cg = Cg {
+        retaining: false, slots: Vec.new(),
         keys: Vec.new(), walks: Vec.new(),
         equality_types: Vec.new(),
         test_body: false,

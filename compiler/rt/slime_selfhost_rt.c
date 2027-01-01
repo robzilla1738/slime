@@ -43,6 +43,18 @@ typedef struct slime_guard {
     bool on_error;
 } slime_guard;
 
+/* Branch-local view receivers need storage in the consuming scope.
+ * Each slot starts empty. No heap box or duplicate backing is needed. */
+typedef struct {
+    void (*drop)(void **);
+    void *slot;
+} slime_receiver_slot;
+
+static void slime_release_receivers(void **captures) {
+    for (slime_receiver_slot *it = captures[0]; it->drop; ++it)
+        it->drop(&it->slot);
+}
+
 static _Thread_local slime_guard *slime_top_guard;
 
 static void slime_push_guard(slime_guard *guard, void (*run)(void **),
