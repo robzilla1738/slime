@@ -6,7 +6,17 @@ use super.vp9_tables.{
     DEFAULT_8, ROW_8, COL_8, DEFAULT_16, ROW_16, COL_16, DEFAULT_32,
 }
 
+// Two counters per probability node, zero followed by one. The same bank
+// spans all tiles. Static keyframe trees lie beyond its last entry.
+const TX: usize = 1584usize
+const SKIP: usize = TX + 12usize
+pub const INTER_BASE: usize = SKIP + 3usize
+pub const MV_BASE: usize = INTER_BASE + 127usize
+const UV: usize = MV_BASE + 69usize
+const STATIC: usize = UV + 90usize
+
 pub struct Range {
+    counts: Vec<u32>,
     pos: usize,
     width: usize,
     value: usize,
@@ -19,6 +29,7 @@ pub struct Model {
     skip: [u8; 3],
     coef: [u8; 1584],
     pub inter: [u8; 127],
+    uv: [u8; 90],
     pub motion: [u8; 69],
 }
 
@@ -28,11 +39,34 @@ fn recenter(v: usize, m: usize) -> usize {
 }
 
 impl Range {
-    pub fn new(data: [u8]) -> Result<Range, MediaError> {
+    pub fn new(collect: bool) -> Range {
+        let mut counts: Vec<u32> = Vec.new()
+        if collect {
+            counts = Vec.with_capacity(STATIC * 2usize)
+            for i in 0usize..(STATIC * 2usize) { counts.push(0u32) }
+        }
+        Range { pos: 0usize, width: 0usize, value: 0usize, invalid: false, counts: counts }
+    }
+
+    pub fn start(mut self, data: [u8]) -> Result<(), MediaError> {
         if data.len() == 0usize { return Err(media_err(.Truncated, 0usize, 1800u32)) }
-        let mut r = Range { pos: 8usize, width: 255usize, value: data[0usize].to_usize(), invalid: false }
-        if r.read(data, 128u8) { return Err(media_err(.InvalidData, 0usize, 1801u32)) }
-        Ok(r)
+        self.pos = 8usize
+        self.width = 255usize
+        self.value = data[0usize].to_usize()
+        self.invalid = false
+        if self.read(data, 128u8) { return Err(media_err(.InvalidData, 0usize, 1801u32)) }
+        Ok(())
+    }
+
+    pub fn note(mut self, node: usize, value: bool) {
+        let index = 2usize * node + (if value { 1usize } else { 0usize })
+        if index < self.counts.len() { self.counts[index] += 1u32 }
+    }
+
+    pub fn decision(mut self, data: [u8], table: [u8], base: usize, node: usize) -> bool {
+        let result = self.read(data, table[node])
+        self.note(base + node, result)
+        result
     }
 
     pub fn read(mut self, data: [u8], p: u8) -> bool {
@@ -92,7 +126,17 @@ impl Range {
     }
 
     pub fn split(mut self, data: [u8], model: Model, key: bool, context: usize, rows: bool, cols: bool) -> usize {
-        if !key { return self.partition(data, model.inter, 79usize + context * 3usize, rows, cols) }
+        if !key {
+            let at = 79usize + context * 3usize
+            let split = self.partition(data, model.inter, at, rows, cols)
+            // The edge of a frame can imply branches. Adapt from the whole
+            // partition symbol even if only a subset of its bits was coded.
+            for i in 0usize..3usize {
+                self.note(INTER_BASE + at + i, split > i)
+                if split == i { break }
+            }
+            return split
+        }
         self.partition(data, PARTITION, context * 3usize, rows, cols)
     }
 
@@ -104,7 +148,7 @@ impl Range {
     }
 
     pub fn skip(mut self, data: [u8], model: Model, context: usize) -> bool {
-        self.read(data, model.skip[context])
+        self.decision(data, model.skip, SKIP, context)
     }
 
     pub fn tx_size(mut self, data: [u8], model: Model, maximum: usize, high: bool) -> usize {
@@ -112,54 +156,89 @@ impl Range {
         if model.mode != 4usize { return if model.mode < maximum { model.mode } else { maximum } }
         let start = maximum * (maximum - 1usize) + (if high { maximum } else { 0usize })
         let mut size = 0usize
-        while size < maximum && self.read(data, model.tx[start + size]) { size += 1usize }
+        while size < maximum && self.decision(data, model.tx, TX, start + size) { size += 1usize }
         size
     }
 
-    fn mode(mut self, data: [u8], probs: [u8], at: usize) -> usize {
-        if !self.read(data, probs[at]) { return 0usize }
-        if !self.read(data, probs[at + 1usize]) { return 9usize }
-        if !self.read(data, probs[at + 2usize]) { return 1usize }
-        if !self.read(data, probs[at + 3usize]) {
-            if !self.read(data, probs[at + 4usize]) { return 2usize }
-            return if self.read(data, probs[at + 5usize]) { 5usize } else { 4usize }
+    fn mode(mut self, data: [u8], probs: [u8], base: usize, at: usize) -> usize {
+        if !self.decision(data, probs, base, at) { return 0usize }
+        if !self.decision(data, probs, base, at + 1usize) { return 9usize }
+        if !self.decision(data, probs, base, at + 2usize) { return 1usize }
+        if !self.decision(data, probs, base, at + 3usize) {
+            if !self.decision(data, probs, base, at + 4usize) { return 2usize }
+            return if self.decision(data, probs, base, at + 5usize) { 5usize } else { 4usize }
         }
-        if !self.read(data, probs[at + 6usize]) { return 3usize }
-        if !self.read(data, probs[at + 7usize]) { return 8usize }
-        if self.read(data, probs[at + 8usize]) { 7usize } else { 6usize }
+        if !self.decision(data, probs, base, at + 6usize) { return 3usize }
+        if !self.decision(data, probs, base, at + 7usize) { return 8usize }
+        if self.decision(data, probs, base, at + 8usize) { 7usize } else { 6usize }
     }
 
     pub fn luma(mut self, data: [u8], top: usize, left: usize) -> usize {
-        self.mode(data, LUMA, (top * 10usize + left) * 9usize)
+        self.mode(data, LUMA, STATIC, (top * 10usize + left) * 9usize)
     }
 
     pub fn intra(mut self, data: [u8], model: Model, group: usize) -> usize {
-        self.mode(data, model.inter, 43usize + 9usize * group)
+        self.mode(data, model.inter, INTER_BASE, 43usize + 9usize * group)
     }
 
-    pub fn chroma(mut self, data: [u8], key: bool, y_mode: usize) -> usize {
-        if !key { return self.mode(data, INTER_UV, y_mode * 9usize) }
-        self.mode(data, CHROMA, y_mode * 9usize)
+    pub fn chroma(mut self, data: [u8], model: Model, key: bool, y_mode: usize) -> usize {
+        if !key { return self.mode(data, model.uv, UV, y_mode * 9usize) }
+        self.mode(data, CHROMA, STATIC, y_mode * 9usize)
+    }
+}
+
+// VP9 section 8.4.1. Widen before multiplying the observations so
+// even a very skewed, full-resolution coefficient context cannot overflow.
+fn merge(mut table: [u8], counts: [u32], base: usize, sat: u64, maximum: u64) {
+    for i in 0usize..table.len() {
+        let node = (base + i) * 2usize
+        let zero = counts[node].to_u64()
+        let total = zero + counts[node + 1usize].to_u64()
+        if total == 0u64 { continue }
+        let ratio = (256u64 * zero + total / 2u64) / total
+        let p = if ratio == 0u64 { 1u64 } else if ratio > 255u64 { 255u64 } else { ratio }
+        let weight = if total >= sat { maximum } else { maximum * total / sat }
+        table[i] = ((table[i].to_u64() * (256u64 - weight) + p * weight + 128u64) / 256u64).to_u8()
     }
 }
 
 impl Model {
+    // Serial refresh starts from the saved probabilities before the compressed
+    // header. Only the first inter frame after a key uses the larger factor.
+    pub fn adapt(mut self, r: Range, header: Model, key: bool, previous_key: bool) {
+        let c = r.counts.as_slice()
+        merge(mut self.coef, c, 0usize, 24u64, if !key && previous_key { 128u64 } else { 112u64 })
+        if key {
+            // Intra pictures retain compressed-header updates outside the
+            // coefficient trees. Only inter pictures reload and adapt those.
+            self.tx = header.tx
+            self.skip = header.skip
+            return
+        }
+        merge(mut self.tx, c, TX, 20u64, 128u64)
+        merge(mut self.skip, c, SKIP, 20u64, 128u64)
+        merge(mut self.inter, c, INTER_BASE, 20u64, 128u64)
+        merge(mut self.motion, c, MV_BASE, 20u64, 128u64)
+        merge(mut self.uv, c, UV, 20u64, 128u64)
+    }
+
     pub fn defaults() -> Model {
         Model {
             mode: 0usize, skip: [192u8, 128u8, 64u8],
             tx: [100u8, 66u8, 20u8, 152u8, 15u8, 101u8, 3u8, 136u8, 37u8, 5u8, 52u8, 13u8],
-            coef: COEF, inter: INTER, motion: MOTION,
+            coef: COEF, inter: INTER, motion: MOTION, uv: INTER_UV,
         }
     }
 
     pub fn snapshot(self) -> Model {
-        Model { mode: self.mode, tx: self.tx, skip: self.skip, coef: self.coef, inter: self.inter, motion: self.motion }
+        Model { mode: self.mode, tx: self.tx, skip: self.skip, coef: self.coef, inter: self.inter, motion: self.motion, uv: self.uv }
     }
 }
 
 pub fn probabilities(mut model: Model, data: [u8], lossless: bool, key: bool, switchable: bool,
                      hp: bool, compounds: bool) -> Result<(), MediaError> {
-    let mut r = Range.new(data)?
+    let mut r = Range.new(false)
+    r.start(data)?
     let mut mode = if lossless { 0usize } else { r.bits(data, 2usize) }
     if mode == 3usize && r.read(data, 128u8) { mode = 4usize }
     model.mode = mode
@@ -274,10 +353,11 @@ impl Range {
             let b = band(tx, i)
             let ctx = if i == 0usize { context } else { neighbor(cache, n, pos, kind) }
             let at = base + (if b == 0usize { 0usize } else { 18usize * b - 9usize }) + 3usize * ctx
-            if check && !self.read(data, model.coef[at]) { return i > 0usize }
-            check = self.read(data, model.coef[at + 1usize])
+            if check && !self.decision(data, model.coef, 0usize, at) { return i > 0usize }
+            check = self.decision(data, model.coef, 0usize, at + 1usize)
             if check {
                 let tok = self.token(data, model.coef[at + 2usize])
+                self.note(at + 2usize, tok > 1usize)
                 cache[pos] = CLASS[tok]
                 let value = self.magnitude(data, tok)
                 values[pos] = if self.read(data, 128u8) { -value } else { value }

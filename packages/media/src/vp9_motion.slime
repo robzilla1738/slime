@@ -2,7 +2,7 @@
 //! Motion vectors use eighths of a luma sample. Field locations are 8x8 cells.
 use super.common.{media_err, MediaError}
 use super.vp9_tables.{SEARCH, SUBPEL}
-use super.vp9_entropy.{Range, Model}
+use super.vp9_entropy.{Range, Model, INTER_BASE, MV_BASE}
 
 @copy
 pub struct MV {
@@ -195,7 +195,7 @@ impl Field {
             if self.cells[pos - self.width].reference == 0usize { count += 1usize }
         }
         let ctx = if count == 2usize { 3usize } else if available == 1usize { 2usize * count } else { count }
-        r.read(data, model.inter[29usize + ctx])
+        r.decision(data, model.inter, INTER_BASE, 29usize + ctx)
     }
 
     pub fn read(self, data: [u8], mut r: Range, model: Model, reg: Region,
@@ -212,7 +212,7 @@ impl Field {
         let filter = if params.filter < 4usize { params.filter } else {
             let ctx = if a.filter == b.filter || b.filter == 3usize { a.filter }
                       else if a.filter == 3usize { b.filter } else { 3usize }
-            tree(data, mut r, model.inter, 21usize + 2usize * ctx, 2usize)
+            tree(data, mut r, model.inter, INTER_BASE, 21usize + 2usize * ctx, 2usize)
         }
         let mut out = Motion { reference: reference, mode: mode, filter: filter, vectors: [zero(); 4] }
         let w = if reg.shape == 0usize || reg.shape == 1usize { 1usize } else { 2usize }
@@ -223,7 +223,7 @@ impl Field {
                 if small { mode = read_mode(data, mut r, model, list.context) }
                 let mut v = zero()
                 if mode == 3usize {
-                    v = new_mv(data, mut r, model, nearest, params.hp && precise(nearest))
+                    v = new_mv(data, mut r, model, nearest, params.hp)
                     if v.x <= -16384i32 || v.x >= 16383i32 || v.y <= -16384i32 || v.y >= 16383i32 {
                         return Err(media_err(.InvalidData, pos, 1851u32))
                     }
@@ -263,56 +263,61 @@ fn read_reference(data: [u8], mut r: Range, model: Model, a: usize, b: usize, bo
         first = 4usize * bit(a + b == 1usize)
         second = if a + b == 1usize { 2usize + bit(both) } else { 4usize * bit(a + b == 2usize) }
     }
-    if !r.read(data, model.inter[33usize + 2usize * first]) { return 1usize }
-    2usize + bit(r.read(data, model.inter[34usize + 2usize * second]))
+    if !r.decision(data, model.inter, INTER_BASE, 33usize + 2usize * first) { return 1usize }
+    2usize + bit(r.decision(data, model.inter, INTER_BASE, 34usize + 2usize * second))
 }
 
-fn tree(data: [u8], mut r: Range, probs: [u8], at: usize, n: usize) -> usize {
+fn tree(data: [u8], mut r: Range, probs: [u8], base: usize, at: usize, n: usize) -> usize {
     let mut i = 0usize
-    while i < n && r.read(data, probs[at + i]) { i += 1usize }
+    while i < n && r.decision(data, probs, base, at + i) { i += 1usize }
     i
 }
 
 fn read_mode(data: [u8], mut r: Range, model: Model, ctx: usize) -> usize {
-    let n = tree(data, mut r, model.inter, ctx * 3usize, 3usize)
+    let n = tree(data, mut r, model.inter, INTER_BASE, ctx * 3usize, 3usize)
     if n == 0usize { 2usize } else if n == 3usize { 3usize } else { n - 1usize }
 }
 
 fn mv_class(data: [u8], mut r: Range, p: [u8], at: usize) -> usize {
-    if !r.read(data, p[at]) { return 0usize }
-    if !r.read(data, p[at + 1usize]) { return 1usize }
-    if !r.read(data, p[at + 2usize]) { return 2usize + bit(r.read(data, p[at + 3usize])) }
-    if !r.read(data, p[at + 4usize]) { return 4usize + bit(r.read(data, p[at + 5usize])) }
-    if !r.read(data, p[at + 6usize]) { return 6usize }
-    if !r.read(data, p[at + 7usize]) { return 7usize + bit(r.read(data, p[at + 8usize])) }
-    9usize + bit(r.read(data, p[at + 9usize]))
+    if !r.decision(data, p, MV_BASE, at) { return 0usize }
+    if !r.decision(data, p, MV_BASE, at + 1usize) { return 1usize }
+    if !r.decision(data, p, MV_BASE, at + 2usize) { return 2usize + bit(r.decision(data, p, MV_BASE, at + 3usize)) }
+    if !r.decision(data, p, MV_BASE, at + 4usize) { return 4usize + bit(r.decision(data, p, MV_BASE, at + 5usize)) }
+    if !r.decision(data, p, MV_BASE, at + 6usize) { return 6usize }
+    if !r.decision(data, p, MV_BASE, at + 7usize) { return 7usize + bit(r.decision(data, p, MV_BASE, at + 8usize)) }
+    9usize + bit(r.decision(data, p, MV_BASE, at + 9usize))
 }
 
-fn component(data: [u8], mut r: Range, p: [u8], k: usize, hp: bool) -> i32 {
+fn component(data: [u8], mut r: Range, p: [u8], k: usize, allow_hp: bool, hp: bool) -> i32 {
     let at = 3usize + 22usize * k
-    let negative = r.read(data, p[at])
+    let negative = r.decision(data, p, MV_BASE, at)
     let class = mv_class(data, mut r, p, at + 1usize)
     let mut d = 0usize
     let mut f = 47usize + 9usize * k
     if class == 0usize {
-        d = bit(r.read(data, p[at + 11usize]))
+        d = bit(r.decision(data, p, MV_BASE, at + 11usize))
         f += 3usize * d
     } else {
         d = 1usize << class.to_u32()
-        for i in 0usize..class { d += bit(r.read(data, p[at + 12usize + i])) << i.to_u32() }
+        for i in 0usize..class { d += bit(r.decision(data, p, MV_BASE, at + 12usize + i)) << i.to_u32() }
         f += 6usize
     }
-    let frac = tree(data, mut r, p, f, 3usize)
-    let low = if hp { bit(r.read(data, p[65usize + 2usize * k + bit(class != 0usize)])) } else { 1usize }
-    let amount = (d * 8usize + frac * 2usize + low + 1usize).to_i32()
+    let frac = tree(data, mut r, p, MV_BASE, f, 3usize)
+    // A large predictor implies the low bit, but the reconstructed
+    // vector still contributes to high-precision counts when enabled.
+    let node = 65usize + 2usize * k + bit(class != 0usize)
+    let low = !hp || r.read(data, p[node])
+    if allow_hp { r.note(MV_BASE + node, low) }
+    let amount = (d * 8usize + frac * 2usize + bit(low) + 1usize).to_i32()
     if negative { -amount } else { amount }
 }
 
-fn new_mv(data: [u8], mut r: Range, model: Model, base: MV, hp: bool) -> MV {
-    let joint = tree(data, mut r, model.motion, 0usize, 3usize)
+fn new_mv(data: [u8], mut r: Range, model: Model, base: MV, allow_hp: bool) -> MV {
+    let hp = allow_hp && precise(base)
+    let joint = tree(data, mut r, model.motion, MV_BASE, 0usize, 3usize)
     let mut out = base
-    if joint >= 2usize { out.y += component(data, mut r, model.motion, 0usize, hp) }
-    if joint % 2usize == 1usize { out.x += component(data, mut r, model.motion, 1usize, hp) }
+    if joint >= 2usize { out.y += component(data, mut r, model.motion, 0usize, allow_hp, hp) }
+    if joint % 2usize == 1usize { out.x += component(data, mut r, model.motion, 1usize, allow_hp, hp) }
     out
 }
 
