@@ -62,70 +62,17 @@ impl Emitter {
                         }
                     }
                 }
-                let pat = self.render_pat(&local.pat);
-                let (lhs, ty_ann) = match &local.pat {
-                    Pat::Type(pt) => {
-                        let p = self.render_pat(&pt.pat);
-                        let t = translate_type(&pt.ty, self.self_ty_name.as_deref());
-                        if let Some((code, msg)) = t.note {
-                            self.flag(code, line, msg);
-                        }
-                        if let Pat::Ident(pi) = pt.pat.as_ref() {
-                            let depth = if self.in_unsafe { 0 } else { safe_ref_depth_of_type(&pt.ty) };
-                            self.bind_local_info(escape_ident(&pi.ident.to_string()), t.text.clone(), depth);
-                        } else {
-                            self.bind_pat_shadow_types(&pt.pat);
-                        }
-                        (p, Some(t.text))
+                let mut line_buf = String::from("let ");
+                if let Pat::Type(pt) = &local.pat {
+                    line_buf.push_str(&self.render_pat(&pt.pat));
+                    let ty = translate_type(&pt.ty, self.self_ty_name.as_deref());
+                    if let Some((code, msg)) = ty.note {
+                        self.flag(code, line, msg);
                     }
-                    Pat::Ident(pi) => {
-                        let name = escape_ident(&pi.ident.to_string());
-                        if name != "_" {
-                            let inferred = local
-                                .init
-                                .as_ref()
-                                .and_then(|init| self.infer_simple_expr_type(&init.expr))
-                                .unwrap_or_else(|| "unknown".to_owned());
-                            let depth = if self.in_unsafe || pi.mutability.is_some() {
-                                0
-                            } else {
-                                local
-                                    .init
-                                    .as_ref()
-                                    .map_or(0, |init| self.safe_ref_depth_of_expr(&init.expr))
-                            };
-                            self.bind_local_info(name, inferred, depth);
-                        }
-                        (pat, None)
-                    }
-                    Pat::Tuple(pt) => {
-                        let elem_tys: Option<Vec<String>> = local
-                            .init
-                            .as_ref()
-                            .and_then(|init| self.infer_simple_expr_type(&init.expr))
-                            .map(|t| self.index.resolve_type_alias(&t).to_owned())
-                            .and_then(|t| split_tuple_types(&t).map(|v| v.into_iter().map(str::to_owned).collect()));
-                        if let Some(tys) = elem_tys {
-                            for (idx, el) in pt.elems.iter().enumerate() {
-                                let ety = tys.get(idx).map(String::as_str);
-                                self.bind_pat_safe_refs_typed(el, false, ety);
-                            }
-                        } else {
-                            self.bind_pat_shadow_types(&local.pat);
-                        }
-                        (pat, None)
-                    }
-                    _ => {
-                        self.bind_pat_shadow_types(&local.pat);
-                        (pat, None)
-                    }
-                };
-                let mut line_buf = String::new();
-                line_buf.push_str("let ");
-                line_buf.push_str(&lhs);
-                if let Some(ty) = ty_ann {
                     line_buf.push_str(": ");
-                    line_buf.push_str(&ty);
+                    line_buf.push_str(&ty.text);
+                } else {
+                    line_buf.push_str(&self.render_pat(&local.pat));
                 }
                 if let Some(init) = &local.init {
                     line_buf.push_str(" = ");
@@ -150,6 +97,8 @@ impl Emitter {
                     self.flag("M_UNINIT_LET", line, "uninitialized `let` binding needs an explicit initializer in Slime");
                     line_buf.push_str(" = /* uninitialized */ ()");
                 }
+                // Neither the initializer nor its else branch sees the new bindings.
+                self.bind_local_pattern(local);
                 let ob_prefix = self.drain_pending_obligations();
                 if !ob_prefix.is_empty() {
                     self.out.push_str(&ob_prefix);
@@ -628,7 +577,7 @@ impl Emitter {
                     && matches!(self.infer_simple_expr_type(&mc.receiver).as_deref(), Some("str" | "String"))
                 {
                     Some("Option<str>".to_owned())
-                } else if m == "filter" && mc.args.len() == 1 {
+                } else if matches!(m.as_str(), "filter" | "or_else") && mc.args.len() == 1 {
                     let recv_ty = self.infer_simple_expr_type(&mc.receiver)?;
                     if recv_ty.starts_with("Option<") {
                         Some(recv_ty)
@@ -1216,6 +1165,26 @@ impl Emitter {
         }
     }
 
+    fn bind_local_pattern(&mut self, local: &syn::Local) {
+        let init = local.init.as_ref().map(|i| i.expr.as_ref());
+        if let Pat::Ident(pi) = &local.pat {
+            let name = escape_ident(&pi.ident.to_string());
+            if name != "_" {
+                let ty = init.and_then(|expr| self.infer_simple_expr_type(expr))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let depth = if self.in_unsafe || pi.mutability.is_some() {
+                    0
+                } else {
+                    init.map_or(0, |expr| self.safe_ref_depth_of_expr(expr))
+                };
+                self.bind_local_info(name, ty, depth);
+            }
+            return;
+        }
+        let ty = init.and_then(|expr| self.infer_simple_expr_type(expr));
+        self.bind_pat_safe_refs_typed(&local.pat, false, ty.as_deref());
+    }
+
     fn bind_let_cond_shadows(&mut self, cond: &Expr) {
         match cond {
             Expr::Let(el) => {
@@ -1514,6 +1483,44 @@ impl Emitter {
             }
             _ => false,
         }
+    }
+
+    fn payload_closure_hint(&self, expr: &Expr) -> Option<ForIterInfo> {
+        let ty = self.infer_simple_expr_type(expr)?;
+        let ty = self.index.resolve_type_alias(&ty);
+        if self.file_local_names.contains(ty.split('<').next()?) {
+            return None;
+        }
+        let payload = extract_option_or_result_ok(ty)?;
+        self.is_safe_non_ptr_ty(payload).then(|| {
+            self.for_iter_info_from_ty(payload, self.option_or_result_safe_ref_depth(expr) > 0)
+        })
+    }
+
+    fn method_closure_hint(&self, method: &str, receiver: &Expr) -> Option<ForIterInfo> {
+        if self.in_unsafe {
+            return None;
+        }
+        let hint = match method {
+            "and_then" => return self.payload_closure_hint(receiver),
+            "map" => self.payload_closure_hint(receiver),
+            "sort_by_key" | "dedup_by_key" | "retain" => {
+                self.infer_simple_expr_type(receiver).and_then(|raw| {
+                    let resolved = self.index.resolve_type_alias(&raw);
+                    if !is_known_safe_container(resolved) {
+                        return None;
+                    }
+                    let elem = extract_elem_type(resolved)?;
+                    self.is_safe_non_ptr_ty(elem)
+                        .then(|| self.for_iter_info_from_ty(elem, true))
+                })
+            }
+            "any" | "all" | "find" | "filter" | "filter_map" | "position" | "rposition"
+            | "for_each" | "flat_map" | "take_while" | "skip_while" | "partition"
+            | "max_by_key" | "min_by_key" | "inspect" => None,
+            _ => return None,
+        };
+        hint.or_else(|| self.infer_iter_closure_hint(receiver))
     }
 
     fn infer_iter_closure_hint(&self, expr: &Expr) -> Option<ForIterInfo> {
@@ -2095,36 +2102,6 @@ impl Emitter {
         if let Some(parsed) = self.typed_text_parse(emc, &recv) {
             return parsed;
         }
-        let iter_closure_hint = if emc.args.len() == 1
-            && matches!(emc.args.first(), Some(Expr::Closure(_)))
-            && matches!(
-                method.as_str(),
-                "any" | "all" | "find" | "filter" | "map" | "filter_map"
-                    | "position" | "rposition" | "for_each" | "flat_map"
-                    | "take_while" | "skip_while" | "partition"
-                    | "sort_by_key" | "dedup_by_key" | "retain"
-                    | "max_by_key" | "min_by_key" | "inspect"
-            )
-        {
-            let slice_elem_hint = if !self.in_unsafe
-                && matches!(method.as_str(), "sort_by_key" | "dedup_by_key" | "retain")
-            {
-                self.infer_simple_expr_type(&emc.receiver).and_then(|raw| {
-                    let resolved = self.index.resolve_type_alias(&raw);
-                    if !is_known_safe_container(resolved) {
-                        return None;
-                    }
-                    let elem = extract_elem_type(resolved)?;
-                    self.is_safe_non_ptr_ty(elem)
-                        .then(|| self.for_iter_info_from_ty(elem, true))
-                })
-            } else {
-                None
-            };
-            slice_elem_hint.or_else(|| self.infer_iter_closure_hint(&emc.receiver))
-        } else {
-            None
-        };
         let is_bool_pred = emc.args.len() == 1
             && matches!(
                 method.as_str(),
@@ -2132,8 +2109,9 @@ impl Emitter {
                     | "take_while" | "skip_while" | "partition" | "retain"
             );
         let mut args = if let Some(Expr::Closure(cl)) = emc.args.first().filter(|_| emc.args.len() == 1) {
-            if iter_closure_hint.is_some() || is_bool_pred {
-                vec![self.render_closure_with_hint(cl, iter_closure_hint, is_bool_pred)]
+            let hint = self.method_closure_hint(&method, &emc.receiver);
+            if hint.is_some() || is_bool_pred {
+                vec![self.render_closure_with_hint(cl, hint, is_bool_pred)]
             } else {
                 self.render_call_args(&emc.args)
             }
