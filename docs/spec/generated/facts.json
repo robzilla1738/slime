@@ -3211,6 +3211,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/bipartite_graph/slime.toml",
+      "name": "bipartite_graph",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/bit_set/slime.toml",
       "name": "bit_set",
       "raw_edition": "0.5",
@@ -3378,6 +3391,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/core_numbers/slime.toml",
+      "name": "core_numbers",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/crc_hash/slime.toml",
@@ -3409,6 +3435,32 @@
       "manifest": "packages/csv_table/slime.toml",
       "name": "csv_table",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/cut_vertices/slime.toml",
+      "name": "cut_vertices",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/dag_schedule/slime.toml",
+      "name": "dag_schedule",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3718,6 +3770,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/graph_square/slime.toml",
+      "name": "graph_square",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/gray_morphology/slime.toml",
       "name": "gray_morphology",
       "raw_edition": "0.5",
@@ -3759,6 +3824,19 @@
       "links": [],
       "manifest": "packages/histogram_equalize/slime.toml",
       "name": "histogram_equalize",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/hop_distance/slime.toml",
+      "name": "hop_distance",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4381,6 +4459,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/spanning_forest/slime.toml",
+      "name": "spanning_forest",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/stats_online/slime.toml",
       "name": "stats_online",
       "raw_edition": "0.5",
@@ -4397,6 +4488,19 @@
       "manifest": "packages/stream_parser/slime.toml",
       "name": "scan",
       "raw_edition": "<omitted>",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/strong_components/slime.toml",
+      "name": "strong_components",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4513,6 +4617,32 @@
       "links": [],
       "manifest": "packages/toml_config/slime.toml",
       "name": "toml_config",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/transitive_closure/slime.toml",
+      "name": "transitive_closure",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/triangle_count/slime.toml",
+      "name": "triangle_count",
       "raw_edition": "0.5",
       "targets": [
         "native",
