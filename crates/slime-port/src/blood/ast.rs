@@ -137,6 +137,8 @@ pub struct Param {
     pub name: String,
     /// Parameter type (omitted only for bare `self`).
     pub ty: Option<TypeExpr>,
+    /// Default expression evaluated only when omitted.
+    pub default: Option<Expr>,
 }
 
 /// Function declaration.
@@ -184,6 +186,8 @@ pub struct ConstDecl {
 pub struct TestDecl {
     /// Test label.
     pub name: String,
+    /// A u64 test seed, run over Blood's default eight cases.
+    pub seed: Option<String>,
     /// Blood `needs { ... }` capabilities.
     pub needs: Vec<String>,
     /// Body statements.
@@ -306,6 +310,8 @@ pub enum Stmt {
     Continue(usize),
     /// `defer stmt_or_expr`.
     Defer(Box<Expr>, usize),
+    /// Cleanup that executes only on failure.
+    ErrDefer(Box<Expr>, usize),
     /// `assert expr [, msg]`.
     Assert(Expr, Option<Expr>, usize),
     /// `for var in iter { body }`.
@@ -314,6 +320,8 @@ pub enum Stmt {
         is_mut: bool,
         /// Loop binding, potentially nested tuple or record pattern.
         var: Pattern,
+        /// Optional explicit iteration element type.
+        ty: Option<TypeExpr>,
         /// Iterator or range expression.
         iter: Expr,
         /// Loop body statements.
@@ -379,6 +387,8 @@ pub enum Expr {
     Field(Box<Expr>, String, usize),
     /// Index access `base[idx]`.
     Index(Box<Expr>, Box<Expr>, usize),
+    /// Open-ended slice bounds, with either endpoint absent.
+    OpenRange(Option<Box<Expr>>, Option<Box<Expr>>, usize),
     /// Function or method call.
     Call {
         /// Callee expression.
@@ -461,6 +471,7 @@ impl Expr {
             | Self::StructLit { line: l, .. }
             | Self::Field(_, _, l)
             | Self::Index(_, _, l)
+            | Self::OpenRange(_, _, l)
             | Self::Call { line: l, .. }
             | Self::Unary(_, _, l)
             | Self::Binary(_, _, _, l)

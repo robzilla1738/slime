@@ -729,3 +729,95 @@ This tool-size increase remains recorded for optimization and review.
 The standard IO source grew from 44,617 to 50,153 bytes. The corpus run
 uses VM and JIT for the full package. Four-engine decimal parity alone
 does not qualify native or Wasm execution of all 50 package tests.
+
+## Pinned LZ4 block and frame package
+
+Reader commit `dccd5f6c` builds on `00a79ddd`. Run it with the compiler from
+`5215abc2`, which supplies dense buffer capacity and runtime heap counts.
+The host was macOS 27.3.1 arm64 with Rust 1.100.1, LLVM 23 and Blood
+0.0.27 (fcb6d629). The same pinned sources produced zero parsed files out
+of ten on the prior reader. Its empty output checked successfully, so the
+proof counts files, functions and tests separately.
+
+Proof `63930851` checks typed loops, open slices, default arguments and
+the eighth seeded run. Proof `a0166511` checks a warmed and a growing
+vector under an identical zero-allocation ceiling. The earlier reader
+rejected both paths statically. The pinned Blood guide in
+`docs/guide/perf.md` specifies runtime budgets on functions. The reader
+checks the measured allocation delta on every normal or error return,
+including when the attribute omits the runtime flag. The growing call
+fails as required. The check fires at function exit, while Blood can
+trap at the allocating instruction itself. Proof `95d62e1f` covers
+overlapping writes, bounded loans, spare cursor rollback, initialized
+tail bytes and short commits.
+
+Use local checkouts `BLOOD_SRC` and `CAPACITY_TREE` at the revisions below.
+Set `BLOOD_BIN` to the Blood executable and `OUT` to a fresh scratch path.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_JOBS=2
+(cd "$CAPACITY_TREE" && cargo build --locked --offline -p slime-cli)
+export SLIME_BIN="$CAPACITY_TREE/target/debug/slime"
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+cargo build --release --offline --locked -p slime-port
+export PORT="${CARGO_TARGET_DIR:-$PWD/target}/release/slime-port"
+mkdir -p "$OUT/source" "$OUT/ports" "$OUT/checksum"
+paths=$(python3 -c 'import json; print(" ".join(x["path"] for x in json.load(open("docs/v0.1.0/evidence/orders/Z02/open20_manifest.json"))["blood"]))')
+git -C "$BLOOD_SRC" archive b3b3ac58df3326d9992321c99a4e23195970d8d3 LICENSE $paths | tar -x -C "$OUT/source"
+(cd "$OUT/source/pkg/lz4" && "$BLOOD_BIN" test --offline) >"$OUT/native.log" 2>&1
+for src in "$OUT/source/pkg/"*; do
+    dst="$OUT/ports/$(basename "$src")"
+    "$PORT" pkg blood "$src" -o "$dst" --json >"$dst.json"
+    "$SLIME_BIN" check "$dst" --json >"$dst.check" || echo "incomplete $dst"
+done
+python3 - "$OUT/ports" <<'PY'
+from pathlib import Path
+import json, sys
+reports = [json.loads(p.read_text()) for p in Path(sys.argv[1]).glob("*.json")]
+assert len(reports) == 20
+for k in ("files_total", "parse_errors", "prod_fns_total", "test_fns_total"):
+    print(k, sum(r[k] for r in reports))
+r = next(r for r in reports if r["package"] == "lz4")
+assert r["files_total"] == 10 and r["parse_errors"] == 0
+assert r["prod_fns_clean"] == r["prod_fns_total"] == 126
+assert r["test_fns_clean"] == r["test_fns_total"] == 107
+PY
+"$SLIME_BIN" test "$OUT/ports/lz4" --no-record --offline --backend jit --jobs 2 >"$OUT/jit.log" 2>&1
+tail -1 "$OUT/native.log"
+tail -1 "$OUT/jit.log"
+for file in package xxh32 xxh32_tests; do
+    cp "$OUT/source/pkg/lz4/$file.blood" "$OUT/checksum/"
+done
+(cd "$OUT/checksum" && "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$OUT/checksum" -o "$OUT/checksum-port" --json
+"$SLIME_BIN" test "$OUT/checksum-port" --backend vm --offline --no-record
+"$SLIME_BIN" test "$OUT/ports/ansi" --backend jit --offline --no-record
+"$SLIME_BIN" test "$OUT/ports/color" --backend jit --offline --no-record
+wc -c "$PORT" "$OUT/ports/lz4/src/block.slime"
+shasum -a 256 "$OUT/native.log" "$OUT/jit.log" "$OUT/ports/lz4/src/block.slime"
+```
+
+All 14 focused migration checks passed and strict crate Clippy passed.
+The reader emitted all 126 functions, 107 tests and 279 comments from
+5,076 lines, with no port diagnostics or obligations. The original Blood
+suite passed 107/107 without skips, including eight seeded tests with
+eight cases each. The unmodified checksum subset passed 6/6 on Blood
+and Slime VM (25.05 seconds on VM). The ANSI and color regressions
+passed 14/14 and 50/50 on JIT.
+The full Slime JIT suite passed 107/107 in 101.66 seconds, including
+the overlapping distance-copy, 8 MiB legacy frame, valid and malformed
+checksums, dictionary reuse and allocation limits. SHA-256 values for
+the native log, JIT log and 251,644-byte generated module respectively
+are `e599bd2fca505193e2e7e5c2c0aa8bb7bc772ee7e594a537ed5267a3be71fd4f`,
+`41683896ad3ef39ed161fa9f4f53a7ec50f87e1d36c19602bfaf0ef5e813ce8f` and
+`5cef61d0b72dd1fad6d5617f61d540ac4ea03102b6fd30d661b9f80bf25fe4b0`.
+
+The 18.62-second release reader build grew from 1,989,376 to 2,059,440
+bytes (+3.52%). Keep that tool-size miss on the optimization backlog.
+The 20-package scan now parses 122/247 files, 2,374 functions and 562
+tests, up from 99 files, 2,026 functions and 358 tests. Only three full
+Blood packages have native-source parity so far. The remaining 17,
+the 85% language-wide target and full VM, native and Wasm execution
+of LZ4 remain open. This run covers the default eight-case seed set.

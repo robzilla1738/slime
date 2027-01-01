@@ -2,7 +2,7 @@
 //! and bit i in a comparison mask always corresponds to lane i.
 use super::{BloodCtx, Expr};
 
-fn path(expr: &Expr) -> Option<String> {
+pub(super) fn path(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Ident(name, _) => Some(name.clone()),
         Expr::Field(base, name, _) => Some(format!("{}.{name}", path(base)?)),
@@ -25,6 +25,17 @@ impl BloodCtx<'_> {
         self.helpers
             .entry(name.to_owned())
             .or_insert_with(|| body.to_owned());
+    }
+
+    pub(super) fn declare_bytes_eq(&mut self) {
+        self.declare(
+            "bytes_eq",
+            "fn _blood_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false } }
+    true
+}",
+        );
     }
 
     pub(super) fn declare_type(&mut self, name: &str) {
@@ -68,9 +79,10 @@ impl BloodCtx<'_> {
                 Some(format!("_Blood_{}", &class[9..]))
             }
             ("std.bytes.Bytes", "with_capacity" | "zeroed" | "new") => Some("Vec<u8>".into()),
-            ("std.simd.u8x16" | "std.simd.u8x32", "load" | "splat") => {
+            ("std.simd.u8x16" | "std.simd.u8x32", "load" | "splat" | "swizzle") => {
                 Some(format!("_Blood_{}", class.strip_prefix("std.simd.")?))
             }
+            ("std.rand", "stream_bytes") => Some("Vec<u8>".into()),
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.bytes", "load_u16_le") => Some("u16".into()),
             ("std.bytes", "load_u32_le") => Some("u32".into()),
@@ -81,7 +93,9 @@ impl BloodCtx<'_> {
                 let elem = value.strip_prefix("Vec<")?.strip_suffix('>')?;
                 Some(format!("[{elem}]"))
             }
-            (_, "next") if self.infer_expr_type(owner).as_deref() == Some("_BloodRng") => {
+            (_, "next" | "below")
+                if self.infer_expr_type(owner).as_deref() == Some("_BloodRng") =>
+            {
                 Some("u64".into())
             }
             (_, "trailing_zeros" | "leading_zeros" | "count_ones") => self.infer_expr_type(owner),
@@ -231,6 +245,26 @@ impl BloodCtx<'_> {
                         self.render_as_usize(&at.2)
                     ))
                 }
+                ("swizzle", [v, indices]) => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v: {ty}, indices: {ty}) -> {ty} {{
+    let mut result = [0u8; {n}]
+    for i in 0usize..{n}usize {{
+        let index = indices[i].to_usize()
+        if index < 16usize {{ result[i] = v[i / 16usize * 16usize + index] }}
+    }}
+    result
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {})",
+                        self.render_expr(&v.2, None),
+                        self.render_expr(&indices.2, None)
+                    ))
+                }
                 ("store", [v, b, at]) => {
                     self.declare(
                         &name,
@@ -269,15 +303,62 @@ impl BloodCtx<'_> {
                 );
                 return Some(format!("_blood_zeroed({})", self.render_as_usize(&n.2)));
             }
-            ("std.bytes", "eq", [a, b]) => {
+            ("std.test", "assert_msg", [cond, msg]) => {
+                let value = self.render_expr(&cond.2, Some("bool"));
+                let text = self.render_expr(&msg.2, Some("str"));
+                return Some(format!("{{ assert {value}, {text} }}"));
+            }
+            ("std.num", "clamp", [value, lo, hi]) => {
+                let ty = args.iter().find_map(|arg| self.infer_expr_type(&arg.2));
+                return Some(format!(
+                    "({}).max({}).min({})",
+                    self.render_expr(&value.2, ty.as_deref()),
+                    self.render_expr(&lo.2, ty.as_deref()),
+                    self.render_expr(&hi.2, ty.as_deref())
+                ));
+            }
+            ("std.bytes", "common_prefix_len", [a, b]) => {
                 self.declare(
-                    "bytes_eq",
-                    "fn _blood_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0usize..a.len() { if a[i] != b[i] { return false } }
-    true
+                    method,
+                    "fn _blood_common_prefix_len(a: [u8], b: [u8]) -> u64 {
+    let n = a.len().min(b.len())
+    for i in 0usize..n { if a[i] != b[i] { return i.to_u64() } }
+    n.to_u64()
 }",
                 );
+                return Some(format!(
+                    "_blood_common_prefix_len({}, {})",
+                    self.render_expr(&a.2, Some("[u8]")),
+                    self.render_expr(&b.2, Some("[u8]"))
+                ));
+            }
+            (
+                "std.bytes",
+                "store_u16_le_slice" | "store_u32_le_slice" | "store_u64_le_slice",
+                [b, at, value],
+            ) => {
+                let ty = &method[6..9];
+                let count = ty[1..].parse::<usize>().ok()? / 8;
+                self.declare(
+                    method,
+                    &format!(
+                        "fn _blood_{method}(at: usize, value: {ty}, mut data: [u8]) {{
+    assert at <= data.len() && data.len() - at >= {count}usize
+    for i in 0usize..{count}usize {{
+        data[at+i] = (value.wrapping_shr(i.to_u32() * 8u32) & 255{ty}).to_u8()
+    }}
+}}"
+                    ),
+                );
+                return Some(format!(
+                    "_blood_{method}({}, {}, mut {})",
+                    self.render_as_usize(&at.2),
+                    self.render_expr(&value.2, Some(ty)),
+                    self.render_expr(&b.2, None)
+                ));
+            }
+            ("std.bytes", "eq", [a, b]) => {
+                self.declare_bytes_eq();
                 return Some(format!(
                     "_blood_bytes_eq({}, {})",
                     self.render_expr(&a.2, Some("[u8]")),
@@ -338,6 +419,16 @@ impl BloodCtx<'_> {
                     self.render_expr(&src.2, Some("[u8]"))
                 ));
             }
+            ("std.rand", "stream_bytes", [seed, count]) => {
+                self.declare_type("_BloodRng");
+                self.declare("next", NEXT);
+                self.declare("stream", STREAM);
+                return Some(format!(
+                    "_blood_stream({}, {})",
+                    self.render_expr(&seed.2, Some("u64")),
+                    self.render_expr(&count.2, Some("u64"))
+                ));
+            }
             ("std.rand", "seeded", [seed]) => {
                 self.declare_type("_BloodRng");
                 return Some(format!(
@@ -356,12 +447,86 @@ impl BloodCtx<'_> {
         }
         let ty = self.infer_expr_type(owner)?;
         match (ty.as_str(), method, args) {
+            ("u64" | "u32" | "u16", "to_u32" | "to_u16" | "to_u8", []) => {
+                // Blood unsigned narrowing retains the low bits. Slime's
+                // checked cast needs an explicit mask before conversion.
+                let bits = method.strip_prefix("to_u")?.parse::<u32>().ok()?;
+                let source = ty.strip_prefix('u')?.parse::<u32>().ok()?;
+                if bits >= source {
+                    return None;
+                }
+                let mask = (1u64 << bits) - 1;
+                Some(format!(
+                    "(({}) & {mask}{ty}).{method}()",
+                    self.render_expr(owner, None)
+                ))
+            }
             ("u64", "trailing_zeros" | "leading_zeros" | "count_ones", []) => Some(format!(
                 "{}.{method}().to_u64()",
                 self.render_expr(owner, None)
             )),
             ("_Blood_boolx4" | "_Blood_boolx16" | "_Blood_boolx32", "bitmask", []) => {
                 Some(self.render_expr(owner, None))
+            }
+            ("_BloodRng", "range_u64", [lo, hi]) => {
+                self.declare("next", NEXT);
+                self.declare("below", BELOW);
+                self.declare(
+                    method,
+                    "fn _blood_range_u64(mut r: _BloodRng, lo:u64, hi:u64) -> u64 {
+    if lo >= hi { return lo }
+    lo + _blood_below(mut r, hi - lo)
+}",
+                );
+                Some(format!(
+                    "_blood_range_u64(mut {}, {}, {})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&lo.2, Some("u64")),
+                    self.render_expr(&hi.2, Some("u64"))
+                ))
+            }
+            ("_BloodRng", "shuffle", [xs]) => {
+                self.declare("next", NEXT);
+                self.declare("below", BELOW);
+                self.declare(
+                    method,
+                    "fn _blood_shuffle<T: Copy>(mut r: _BloodRng, mut xs: [T]) {
+    let mut i = xs.len()
+    while i > 1usize {
+        let j = _blood_below(mut r, i.to_u64()).to_usize()
+        i -= 1usize
+        if j != i { xs.swap(i, j) }
+    }
+}",
+                );
+                Some(format!(
+                    "_blood_shuffle(mut {}, mut {})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&xs.2, None)
+                ))
+            }
+            (ty, "to_vec", []) if ty.starts_with("[u8") => {
+                self.declare(
+                    "to_vec",
+                    "fn _blood_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0usize..bytes.len() { out.push(bytes[i]) }
+    out
+}",
+                );
+                Some(format!(
+                    "_blood_bytes_to_vec({})",
+                    self.render_expr(owner, None)
+                ))
+            }
+            ("_BloodRng", "below", [limit]) => {
+                self.declare("next", NEXT);
+                self.declare("below", BELOW);
+                Some(format!(
+                    "_blood_below(mut {}, {})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&limit.2, Some("u64"))
+                ))
             }
             ("_BloodRng", "next", []) => {
                 self.declare("next", NEXT);
@@ -378,7 +543,15 @@ impl BloodCtx<'_> {
                 };
                 Some(format!("{}.{method}()", self.render_expr(owner, None)))
             }
-            ("Vec<u8>", _, _) => self.bytes_method(owner, method, args),
+            ("Vec<u8>", _, _) => {
+                let operation = match method {
+                    "resize_u8" => "resize",
+                    "reserve_u8" => "reserve",
+                    "push_str" => "push_bytes",
+                    other => other,
+                };
+                self.bytes_method(owner, operation, args)
+            }
             _ => None,
         }
     }
@@ -392,6 +565,8 @@ impl BloodCtx<'_> {
         if !matches!(
             method,
             "push_byte"
+                | "copy_within"
+                | "copy_from_slice"
                 | "push_bytes"
                 | "set"
                 | "reserve"
@@ -404,6 +579,41 @@ impl BloodCtx<'_> {
         }
         let recv = self.render_expr(owner, None);
         match (method, args) {
+            ("copy_from_slice", [dst, src, start, n]) => {
+                self.declare(method,"fn _blood_copy_from_slice(mut out: Vec<u8>, dst: usize, src: [u8], start: usize, n: usize) {
+    assert dst <= out.len() && n <= out.len() - dst
+    assert start <= src.len() && n <= src.len() - start
+    for i in 0usize..n { out[dst+i] = src[start+i] }
+}");
+                Some(format!(
+                    "_blood_copy_from_slice(mut {recv}, {}, {}, {}, {})",
+                    self.render_as_usize(&dst.2),
+                    self.render_expr(&src.2, Some("[u8]")),
+                    self.render_as_usize(&start.2),
+                    self.render_as_usize(&n.2)
+                ))
+            }
+            ("copy_within", [dst, src, n]) => {
+                self.declare(
+                    method,
+                    "fn _blood_copy_within(mut out: Vec<u8>, dst: usize, src: usize, n: usize) {
+    assert dst <= out.len() && n <= out.len() - dst
+    assert src <= out.len() && n <= out.len() - src
+    if dst > src {
+        let mut i = n
+        while i > 0usize { i -= 1usize; out[dst+i] = out[src+i] }
+    } else {
+        for i in 0usize..n { out[dst+i] = out[src+i] }
+    }
+}",
+                );
+                Some(format!(
+                    "_blood_copy_within(mut {recv}, {}, {}, {})",
+                    self.render_as_usize(&dst.2),
+                    self.render_as_usize(&src.2),
+                    self.render_as_usize(&n.2)
+                ))
+            }
             ("push_byte", [v]) => Some(format!(
                 "{recv}.push({})",
                 self.render_expr(&v.2, Some("u8"))
@@ -429,13 +639,13 @@ impl BloodCtx<'_> {
             ("resize", [n, v]) => {
                 self.declare(
                     method,
-                    "fn _blood_resize(mut out: Vec<u8>, n: usize, v: u8) {
+                    "fn _blood_resize(n: usize, v: u8, mut out: Vec<u8>) {
     if n < out.len() { out.truncate(n) }
     while out.len() < n { out.push(v) }
 }",
                 );
                 Some(format!(
-                    "_blood_resize(mut {recv}, {}, {})",
+                    "_blood_resize({}, {}, mut {recv})",
                     self.render_as_usize(&n.2),
                     self.render_expr(&v.2, Some("u8"))
                 ))
@@ -462,6 +672,29 @@ impl BloodCtx<'_> {
         }
     }
 }
+
+const BELOW: &str = "fn _blood_below(mut rng: _BloodRng, n: u64) -> u64 {
+    assert n > 0u64
+    let skipped = 0u64.wrapping_sub(n) % n
+    let mut word = _blood_next(mut rng)
+    while word < skipped { word = _blood_next(mut rng) }
+    word % n
+}";
+
+const STREAM: &str = "fn _blood_stream(seed: u64, length: u64) -> Vec<u8> {
+    let mut rng = _BloodRng { state: seed }
+    let mut bytes: Vec<u8> = Vec.with_capacity(length.to_usize())
+    let mut remain = length
+    while remain != 0u64 {
+        let word = _blood_next(mut rng)
+        let take = remain.min(8u64)
+        for i in 0u32..take.to_u32() {
+            bytes.push(((word >> (56u32 - 8u32 * i)) & 255u64).to_u8())
+        }
+        remain -= take
+    }
+    bytes
+}";
 
 const NEXT: &str = "fn _blood_next(mut rng: _BloodRng) -> u64 {
     rng.state = rng.state.wrapping_add(11400714819323198485u64)

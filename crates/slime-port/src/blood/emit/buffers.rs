@@ -1,0 +1,422 @@
+//! Blood Vec.slice copies, whereas buf.slice_u8 and Vec.slice_mut are views.
+//! Keep those operations distinct even though both containers lower to Vec.
+use super::intrinsics::path;
+use super::{safe_ident, BloodCtx, Expr, Pattern, Stmt, TypeExpr};
+
+type Arg = (bool, bool, Expr);
+
+#[derive(Clone)]
+pub(super) enum View {
+    Alias(String),
+    Range(String),
+}
+
+impl View {
+    pub(super) fn value(&self) -> String {
+        match self {
+            Self::Alias(name) => name.clone(),
+            Self::Range(name) => format!("{name}[{name}_lo..{name}_hi]"),
+        }
+    }
+}
+
+impl BloodCtx<'_> {
+    pub(super) fn loan_element(&mut self, base: &Expr, index: &Expr) -> Option<String> {
+        let Expr::Ident(id, _) = base else {
+            return None;
+        };
+        let View::Range(name) = self.view_aliases.get(&safe_ident(id))?.clone() else {
+            return None;
+        };
+        self.declare(
+            "loan_index",
+            "fn _blood_loan_index(lo: usize, hi: usize, at: usize) -> usize {
+    assert at < hi - lo
+    lo + at
+}",
+        );
+        Some(format!(
+            "{name}[_blood_loan_index({name}_lo, {name}_hi, {})]",
+            self.render_as_usize(index)
+        ))
+    }
+
+    // A named range is shared in Slime. Capture a writable whole view and
+    // evaluate the endpoints once, then reborrow the range at the call.
+    pub(super) fn mutable_range(
+        &mut self,
+        name: &str,
+        init: &Expr,
+    ) -> Option<(String, View, String)> {
+        let Expr::Call {
+            callee,
+            args,
+            type_args,
+            ..
+        } = init
+        else {
+            return None;
+        };
+        let Expr::Field(base, method, _) = callee.as_ref() else {
+            return None;
+        };
+        if !matches!(method.as_str(), "slice_mut" | "slice_u8_mut") {
+            return None;
+        }
+        let ty = self.buffer_type(callee, type_args, args, None)?;
+        let [lo, hi] = args.as_slice() else {
+            return None;
+        };
+        let source = self.render_expr(base, None);
+        let l = self.render_as_usize(&lo.2);
+        let h = self.render_as_usize(&hi.2);
+        let prefix = format!("_blood_loan_{name}");
+        let setup=format!("let {prefix}_lo = {l}\nlet {prefix}_hi = {h}\nlet mut {prefix} = {source}.as_mut_slice()\nassert {prefix}_lo <= {prefix}_hi && {prefix}_hi <= {prefix}.len()");
+        Some((setup, View::Range(prefix), ty))
+    }
+
+    pub(super) fn buffer_type(
+        &self,
+        callee: &Expr,
+        types: &[TypeExpr],
+        args: &[Arg],
+        expected: Option<&str>,
+    ) -> Option<String> {
+        let Expr::Field(receiver, method, _) = callee else {
+            return None;
+        };
+        if matches!(
+            path(receiver).as_deref(),
+            Some("std.buf" | "Vec" | "std.Vec")
+        ) {
+            return match method.as_str() {
+                "zeroed_u8" | "with_capacity_u8" => Some("Vec<u8>".into()),
+                "new" | "from_fn" | "filled" | "with_capacity" => {
+                    let elem = types
+                        .first()
+                        .map(|t| self.fmt_type(t))
+                        .or_else(|| {
+                            expected?
+                                .strip_prefix("Vec<")?
+                                .strip_suffix('>')
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| self.infer_expr_type(&args.get(1)?.2))?;
+                    Some(format!("Vec<{elem}>"))
+                }
+                _ => None,
+            };
+        }
+        if !matches!(
+            method.as_str(),
+            "slice" | "slice_mut" | "slice_u8" | "slice_u8_mut" | "cap"
+        ) {
+            return None;
+        }
+        let ty = self.infer_expr_type(receiver)?;
+        let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+        match method.as_str() {
+            "slice" => Some(ty),
+            "cap" => Some("u64".into()),
+            _ => Some(format!("[{elem}]")),
+        }
+    }
+
+    pub(super) fn buffer_call(
+        &mut self,
+        callee: &Expr,
+        types: &[TypeExpr],
+        args: &[Arg],
+        expected: Option<&str>,
+    ) -> Option<String> {
+        let Expr::Field(receiver, method, _) = callee else {
+            return None;
+        };
+        let class = path(receiver);
+        let method = method.as_str();
+        if matches!(method, "write_spare_u8" | "write_zeroed_u8")
+            && self.infer_expr_type(receiver).as_deref() == Some("Vec<u8>")
+        {
+            return if method == "write_spare_u8" {
+                self.write_spare(receiver, args)
+            } else {
+                self.write_zeroed(receiver, args, false)
+            };
+        }
+        if class.as_deref() == Some("std.mem") && method == "replace" {
+            let [(true, _, target), (_, _, value)] = args else {
+                return None;
+            };
+            let ty = types
+                .first()
+                .map(|t| self.fmt_type(t))
+                .or_else(|| self.infer_expr_type(target))?;
+            if !ty.starts_with("Vec<") {
+                return None;
+            }
+            let name = format!(
+                "_blood_replace_{}",
+                ty.strip_prefix("Vec<")?.strip_suffix('>')?
+            );
+            self.declare(
+                &name,
+                &format!(
+                    "fn {name}(mut target: {ty}, take value: {ty}) -> {ty} {{
+    let mut previous = value
+    swap(mut target, mut previous)
+    previous
+}}"
+                ),
+            );
+            return Some(format!(
+                "{name}(mut {}, take {})",
+                self.render_expr(target, None),
+                self.render_expr(value, Some(&ty))
+            ));
+        }
+        let ty = self.buffer_type(callee, types, args, expected)?;
+        if !matches!(class.as_deref(), Some("std.buf" | "Vec" | "std.Vec")) {
+            let source = self.render_expr(receiver, None);
+            if method == "cap" && args.is_empty() {
+                return Some(format!("{source}.capacity().to_u64()"));
+            }
+            let [lo, hi] = args else { return None };
+            let l = self.render_as_usize(&lo.2);
+            let h = self.render_as_usize(&hi.2);
+            let view = if method.ends_with("_mut") {
+                "as_mut_slice"
+            } else {
+                "as_slice"
+            };
+            let range = format!("{source}.{view}()[{l}..{h}]");
+            if method == "slice" {
+                let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+                let name = format!("_blood_slice_{elem}");
+                self.declare(
+                    &name,
+                    &format!(
+                        "fn {name}(src: [{elem}]) -> {ty} {{
+    let mut out: {ty} = Vec.with_capacity(src.len())
+    for i in 0usize..src.len() {{ out.push(src[i]) }}
+    out
+}}"
+                    ),
+                );
+                return Some(format!("{name}({range})"));
+            }
+            return Some(range);
+        }
+        let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+        match (method, args) {
+            ("new", []) => Some(format!("Vec.<{elem}>.with_capacity(0usize)")),
+            ("with_capacity_u8" | "with_capacity", [n]) => Some(format!(
+                "Vec.<{elem}>.with_capacity({})",
+                self.render_as_usize(&n.2)
+            )),
+            ("filled", [n, _]) | ("zeroed_u8", [n]) => {
+                let value = args
+                    .get(1)
+                    .map_or_else(|| "0u8".to_owned(), |v| self.render_expr(&v.2, Some(elem)));
+                let name = format!("_blood_filled_{elem}");
+                self.declare(
+                    &name,
+                    &format!(
+                        "fn {name}(count: usize, value: {elem}) -> {ty} {{
+    let mut out: {ty} = Vec.with_capacity(count)
+    for i in 0usize..count {{ out.push(value) }}
+    out
+}}"
+                    ),
+                );
+                Some(format!("{name}({}, {value})", self.render_as_usize(&n.2)))
+            }
+            ("from_fn", [n, (_, _, Expr::Closure { params, body, .. })]) => {
+                let [Pattern::Ident(param)] = params.as_slice() else {
+                    return None;
+                };
+                let [Stmt::Expr(expr)] = body.as_slice() else {
+                    return None;
+                };
+                let index = safe_ident(param);
+                let length = self.render_expr(&n.2, Some("u64"));
+                self.local_types.push(Default::default());
+                self.bind_local(&index, "u64".into());
+                let value = self.render_expr(expr, Some(elem));
+                self.local_types.pop();
+                Some(format!(
+                    "{{
+    let _blood_count = {length}
+    let mut _blood_values: {ty} = Vec.with_capacity(_blood_count.to_usize())
+    for {index} in 0u64.._blood_count {{ _blood_values.push({value}) }}
+    _blood_values
+}}"
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+// Keep the whole prefix available for a distance copy. As in Blood's spare
+// writer, an overlapping read can see bytes written earlier in the same copy.
+const SPARE_WRITER: &str = "struct _BloodSpareWriter { data: Vec<u8>, limit: usize, start: usize }
+impl _BloodSpareWriter {
+    fn total_len(self) -> u64 { self.data.len().to_u64() }
+    fn capacity(self) -> u64 { (self.limit - self.start).to_u64() }
+    fn push(mut self, byte: u8) {
+        assert self.data.len() < self.limit
+        self.data.push(byte)
+    }
+    fn remaining(self) -> u64 { (self.limit - self.data.len()).to_u64() }
+    fn written_len(self) -> u64 { (self.data.len() - self.start).to_u64() }
+    fn push_bytes(mut self, bytes: [u8]) {
+        assert bytes.len() <= self.limit - self.data.len()
+        for i in 0usize..bytes.len() { self.data.push(bytes[i]) }
+    }
+    fn copy_within(mut self, distance: u64, count: u64) {
+        let d = distance.to_usize()
+        let n = count.to_usize()
+        assert d > 0usize && d <= self.data.len() && n <= self.limit - self.data.len()
+        for i in 0usize..n {
+            let byte = self.data[self.data.len() - d]
+            self.data.push(byte)
+        }
+    }
+}";
+
+impl BloodCtx<'_> {
+    fn write_spare(&mut self, receiver: &Expr, args: &[Arg]) -> Option<String> {
+        let [count, (_, _, Expr::Closure { params, body, .. })] = args else {
+            return None;
+        };
+        let [Pattern::Ident(id)] = params.as_slice() else {
+            return None;
+        };
+        let dst = self.render_expr(receiver, None);
+        let n = self.render_as_usize(&count.2);
+        let writer = safe_ident(id);
+        self.declare("spare_writer", SPARE_WRITER);
+        self.local_types.push(Default::default());
+        self.bind_local(&writer, "_BloodSpareWriter".into());
+        let content = self.render_inline_block(body);
+        self.local_types.pop();
+        Some(format!("{{
+    let _blood_more = {n}
+    let _blood_base = {dst}.len()
+    {dst}.reserve(_blood_more)
+    let mut {writer} = _BloodSpareWriter {{ data: Vec.with_capacity(0usize), limit: _blood_base + _blood_more, start: _blood_base }}
+    swap(mut {writer}.data, mut {dst})
+    let mut _blood_commit = false
+    defer {{
+        swap(mut {writer}.data, mut {dst})
+        if !_blood_commit {{ {dst}.truncate(_blood_base) }}
+    }}
+    {content}
+    _blood_commit = true
+    {writer}.written_len()
+}}"))
+    }
+
+    // Keep a fallible callback's Result intact so an enclosing catch can
+    // transform its error after the vector has been restored.
+    fn write_zeroed(&mut self, receiver: &Expr, args: &[Arg], as_result: bool) -> Option<String> {
+        let [count, (_, _, Expr::Closure { params, body, .. })] = args else {
+            return None;
+        };
+        let [Pattern::Ident(id)] = params.as_slice() else {
+            return None;
+        };
+        let callback = match body.as_slice() {
+            [Stmt::Expr(Expr::TryQ(call, _))] if as_result => Some(call),
+            _ if as_result => return None,
+            _ => None,
+        };
+        let dst = self.render_expr(receiver, None);
+        let n = self.render_as_usize(&count.2);
+        let id = safe_ident(id);
+        let prev = self
+            .view_aliases
+            .insert(id.clone(), View::Range("_blood_all".into()));
+        self.local_types.push(Default::default());
+        self.bind_local(&id, "[u8]".into());
+        let run = if let Some(call) = callback {
+            self.render_expr(call, None)
+        } else {
+            format!("{{ {} }}", self.render_inline_block(body))
+        };
+        self.local_types.pop();
+        if let Some(s) = prev {
+            self.view_aliases.insert(id, s);
+        } else {
+            self.view_aliases.remove(&id);
+        }
+        let (annot, keep) = if as_result {
+            (
+                "",
+                "match _blood_result { Ok(size) => size.to_usize(), Err(_) => 0usize }",
+            )
+        } else {
+            (": u64", "_blood_result.to_usize()")
+        };
+        Some(format!(
+            "{{
+    let _blood_more = {n}
+    let _blood_all_lo = {dst}.len()
+    let _blood_all_hi = _blood_all_lo + _blood_more
+    let mut _blood_commit = _blood_all_lo
+    defer {{ {dst}.truncate(_blood_commit) }}
+    {dst}.reserve(_blood_more)
+    while {dst}.len() < _blood_all_hi {{ {dst}.push(0u8) }}
+    let mut _blood_all = {dst}.as_mut_slice()
+    let _blood_result{annot} = {run}
+    let _blood_keep = {keep}
+    if _blood_keep > _blood_more {{ {dst}.truncate(_blood_all_lo); assert false }}
+    _blood_commit = _blood_all_lo + _blood_keep
+    _blood_result
+}}"
+        ))
+    }
+
+    fn branch_result(&mut self, stmts: &[Stmt]) -> Option<String> {
+        match stmts {
+            [Stmt::Expr(Expr::TryQ(inner, _))] => Some(self.render_expr(inner, None)),
+            [Stmt::Expr(Expr::Call { callee, args, .. })] => {
+                let Expr::Field(receiver, method, _) = callee.as_ref() else {
+                    return None;
+                };
+                if method != "write_zeroed_u8"
+                    || self.infer_expr_type(receiver).as_deref() != Some("Vec<u8>")
+                {
+                    return None;
+                }
+                self.write_zeroed(receiver, args, true)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn conditional_result(&mut self, expr: &Expr) -> Option<String> {
+        let Expr::Unary("try", body, _) = expr else {
+            return None;
+        };
+        let Expr::Block(stmts, _) = body.as_ref() else {
+            return None;
+        };
+        let [Stmt::Expr(Expr::If {
+            cond,
+            then_body,
+            else_body: Some(no),
+            ..
+        })] = stmts.as_slice()
+        else {
+            return None;
+        };
+        let Expr::Block(other, _) = no.as_ref() else {
+            return None;
+        };
+        let test = self.render_expr(cond, Some("bool"));
+        let a = self.branch_result(then_body)?;
+        let b = self.branch_result(other)?;
+        Some(format!("if {test} {{ {a} }} else {{ {b} }}"))
+    }
+}

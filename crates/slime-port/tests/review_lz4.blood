@@ -1,0 +1,13 @@
+namespace lz4
+
+test "nonzero subrange keeps both guards and reaches into a five byte dictionary" {
+    let wire: Vec<u8> = [9, 5, 0, 80, 49, 50, 51, 52, 53]
+    let dst = Vec.filled(27, 0xeeu8)
+    dst.copy_from_slice(2, b"abcde", 0, 5)
+    let window = dst.slice_mut(2, 25)
+    let count = decompress_block_slice(wire.view_of(), mut window, 5)?
+    assert count == 18
+    assert dst[0] == 0xee && dst[1] == 0xee
+    assert dst[25] == 0xee && dst[26] == 0xee
+    assert std.bytes.eq(dst.view_of()[2..25], b"abcdeabcdeabcdeabc12345")
+}
