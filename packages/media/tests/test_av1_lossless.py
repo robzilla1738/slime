@@ -15,7 +15,12 @@ def encode(path, name, width, height, subsampling):
     for y in range(height):
         for x in range(width):
             v = rng.randrange(256)
+            colors = [(255, 15, 0), (0, 0, 255), (20, 198, 80), (30, 20, 80),
+                      (255, 255, 24), (34, 134, 219), (230, 90, 75), (93, 120, 147)]
             color = {
+                "checker": (255, 0, 0) if (x//4 + y//4) % 2 else (0, 0, 255),
+                "stripes": colors[((x//3 + 2*y//5) % 5)],
+                "tiles": colors[(x//7 + y//6) % 8],
                 "gray": (v, v, v),
                 "noise": (rng.randrange(256), rng.randrange(256), rng.randrange(256)),
                 "flat": (45, 22, 19),
@@ -62,6 +67,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         for size in [("gray", 4, 4), ("noise", 8, 8), ("gradient", 16, 16), ("noise", 16, 16),
                      ("gray", 32, 32), ("gradient", 55, 33), ("gradient", 64, 64),
-                     ("flat", 130, 70), ("flat", 24, 16)]:
+                     ("flat", 130, 70), ("flat", 24, 16), ("checker", 24, 24),
+                     ("stripes", 31, 32), ("tiles", 83, 70)]:
             for sub in ("4:4:4", "4:2:0"):
                 check(cli, Path(tmp), *size, sub)
