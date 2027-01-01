@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-CANDIDATE_BASE_SHA = "5e616e42c6c055b3935fbe04d47acdc96454a154"
+CANDIDATE_BASE_SHA = "34fcce2fc918c5fd8aa9a715825f13ee4ba78e13"
 LEDGER_SHA = "9ad5a5901fcc98af33c584079f48318067ae077a"
 DEFAULT_LEDGER_REF = LEDGER_SHA
 DEFAULT_EVIDENCE_REL = "docs/v0.1.0/evidence/orders/Q10/README.md"

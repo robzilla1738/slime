@@ -252,7 +252,7 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "d94a44cefa13a0151ee7932a6b45fec43adc049c",
+    "commit": "34fcce2fc918c5fd8aa9a715825f13ee4ba78e13",
     "note": "Draft audit in progress. Five feature areas and same-source qualification remain open. No release authorized.",
     "proof": "evidence/orders/Q10/README.md",
     "state": "In progress"

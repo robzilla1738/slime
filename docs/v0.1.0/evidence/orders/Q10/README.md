@@ -1,6 +1,6 @@
 # Slime v0.1.0 review draft
 
-- **Candidate base revision:** `68a02adc754237fbf9595666be20ab4ee69435ce`
+- **Candidate base revision:** `34fcce2fc918c5fd8aa9a715825f13ee4ba78e13`
 - **Ledger snapshot:** `9ad5a5901fcc98af33c584079f48318067ae077a`
 - **Internal decision:** **`HOLD`**
 - **Publication authorized:** false
