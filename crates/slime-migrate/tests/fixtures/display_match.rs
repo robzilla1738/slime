@@ -13,7 +13,7 @@ impl fmt::Display for Label {
             Self::Width(0) => write!(sink, "unset"),
             Self::Width(n) => write!(sink, "\"{n}\""),
             Self::State(enabled) => match enabled {
-                true => write!(sink, "{}", "ready"),
+                true => write!(sink, "{}", "ready".trim()),
                 false => sink.write_str("off"),
             },
         }
