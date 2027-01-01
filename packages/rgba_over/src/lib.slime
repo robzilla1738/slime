@@ -1,0 +1,38 @@
+//! Composite foreground over background in straight-alpha RGBA8.
+
+@copy
+pub enum OverError { InvalidShape, Capacity }
+
+@no_alloc
+pub fn over(front: [u8], back: [u8], mut dst: [u8]) -> Result<usize, OverError> {
+    if front.len() != back.len() || front.len() % 4usize != 0usize { return Err(.InvalidShape) }
+    if dst.len() < front.len() { return Err(.Capacity) }
+    for pixel in 0usize..(front.len() / 4usize) {
+        let i = pixel * 4usize
+        let alpha = front[i + 3usize].to_u32()
+        let a = alpha * 255u32
+        let b = back[i + 3usize].to_u32() * (255u32 - alpha)
+        let total = a + b
+        for c in 0usize..3usize {
+            let value = a * front[i + c].to_u32() + b * back[i + c].to_u32()
+            dst[i + c] = if total == 0u32 { 0u8 } else { ((value + total / 2u32) / total).to_u8() }
+        }
+        dst[i + 3usize] = ((total + 127u32) / 255u32).to_u8()
+    }
+    Ok(front.len())
+}
+
+test "example" {
+    let mut pixel = [0u8; 4]
+    assert over([255u8,0u8,0u8,128u8], [0u8,0u8,255u8,255u8], mut pixel)? == 4usize
+    assert pixel[0usize] == 128u8 && pixel[2usize] == 127u8 && pixel[3usize] == 255u8
+}
+
+test "boundaries" {
+    let mut pixel = [17u8; 4]
+    assert over([0u8; 3], [1u8; 3], mut pixel).is_err()
+    assert over([1u8; 8], [2u8; 8], mut pixel).is_err()
+    assert pixel[0usize] == 17u8
+    over([1u8,2u8,3u8,0u8], [99u8,4u8,1u8,0u8], mut pixel)?
+    for i in 0usize..4usize { assert pixel[i] == 0u8 }
+}

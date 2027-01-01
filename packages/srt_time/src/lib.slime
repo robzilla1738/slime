@@ -1,0 +1,85 @@
+//! Parse and print the timing line of a SubRip subtitle cue.
+
+@copy
+pub enum CueError { InvalidTime, InvalidRange, Capacity }
+
+@no_alloc
+fn number(src: [u8], at: usize, digits: usize) -> Result<u64, CueError> {
+    let mut result = 0u64
+    for i in 0usize..digits {
+        let b = src[at + i]
+        if b < 48u8 || b > 57u8 { return Err(.InvalidTime) }
+        result = result * 10u64 + (b - 48u8).to_u64()
+    }
+    Ok(result)
+}
+
+@no_alloc
+fn clock(src: [u8], at: usize) -> Result<u64, CueError> {
+    if src[at + 2usize] != 58u8 || src[at + 5usize] != 58u8 || src[at + 8usize] != 44u8 {
+        return Err(.InvalidTime)
+    }
+    let hours = number(src, at, 2usize)?
+    let mins = number(src, at + 3usize, 2usize)?
+    let secs = number(src, at + 6usize, 2usize)?
+    if mins > 59u64 || secs > 59u64 { return Err(.InvalidTime) }
+    let ms = number(src, at + 9usize, 3usize)?
+    Ok(hours * 3600000u64 + mins * 60000u64 + secs * 1000u64 + ms)
+}
+
+@no_alloc
+pub fn parse(line: str) -> Result<(u64, u64), CueError> {
+    let data = line.as_bytes()
+    if data.len() != 29usize { return Err(.InvalidTime) }
+    let arrow = " --> "
+    for i in 0usize..5usize {
+        if data[12usize + i] != arrow.as_bytes()[i] { return Err(.InvalidTime) }
+    }
+    let start = clock(data, 0usize)?
+    let end = clock(data, 17usize)?
+    if start >= end { return Err(.InvalidRange) }
+    Ok((start, end))
+}
+
+@no_alloc
+fn write_clock(value: u64, at: usize, mut dst: [u8]) {
+    let mut rest = value
+    for i in 0usize..12usize {
+        let j = at + 11usize - i
+        if i == 3usize { dst[j] = 44u8 }
+        else if i == 6usize || i == 9usize { dst[j] = 58u8 }
+        else {
+            let radix = if i == 5usize || i == 8usize { 6u64 } else { 10u64 }
+            dst[j] = 48u8 + (rest % radix).to_u8()
+            rest = rest / radix
+        }
+    }
+}
+
+@no_alloc
+pub fn format_range(start: u64, end: u64, mut dst: [u8]) -> Result<usize, CueError> {
+    if start >= end || end >= 360000000u64 { return Err(.InvalidRange) }
+    if dst.len() < 29usize { return Err(.Capacity) }
+    let arrow = " --> "
+    for i in 0usize..5usize { dst[12usize + i] = arrow.as_bytes()[i] }
+    write_clock(start, 0usize, mut dst)
+    write_clock(end, 17usize, mut dst)
+    Ok(29usize)
+}
+
+test "example" {
+    let (start, end) = parse("00:00:58,050 --> 00:01:03,240")?
+    assert start == 58050u64 && end == 63240u64
+    let mut line = [0u8; 29]
+    assert format_range(start, end, mut line)? == 29usize && line[28usize] == 48u8
+}
+
+test "boundaries" {
+    assert parse("00:00:60,000 --> 00:02:03,000").is_err()
+    assert parse("00:00:00,001 --> 00:00:00,001").is_err()
+    assert parse("00:00:00.001 --> 00:00:00,002").is_err()
+    assert parse("00:00:00,000 --> 99:59:59,999").is_ok()
+    let mut line = [77u8; 28]
+    assert format_range(0u64, 360000000u64, mut line).is_err()
+    assert format_range(0u64, 1u64, mut line).is_err() && line[0usize] == 77u8
+}
