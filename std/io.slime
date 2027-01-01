@@ -996,6 +996,19 @@ fn pow10_exact_f64(k: i32) -> f64 {
 /// malformed exponents, and finite overflow to infinity.
 @no_alloc
 pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    parse_finite_decimal(bytes, start, end, false)
+}
+
+/// Parses a finite decimal with optional sign and optional integer digits
+/// before a decimal fraction. Accepts +3, .5 and -.5e2. A decimal point
+/// must have a digit after it. Error offsets refer to the original input.
+@no_alloc
+pub fn parse_signed_decimal_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    parse_finite_decimal(bytes, start, end, true)
+}
+
+@no_alloc
+fn parse_finite_decimal(bytes: [u8], start: usize, end: usize, signed_fraction: bool) -> Result<f64, NumParseError> {
     if start >= end || end > bytes.len() {
         return Err(NumParseError { offset: start, kind: .Empty })
     }
@@ -1009,9 +1022,12 @@ pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, Num
         return Err(NumParseError { offset: start, kind: .InvalidDigit })
     }
 
-    // Must have at least one integer digit.
+    if signed_fraction && !neg && bytes[pos] == 43u8 {
+        pos += 1usize
+        if pos == end { return Err(NumParseError { offset: pos, kind: .InvalidDigit }) }
+    }
     let first_d = ascii_digit_u64(bytes[pos])
-    if first_d >= 10u64 {
+    if first_d >= 10u64 && !(signed_fraction && bytes[pos] == 46u8) {
         return Err(NumParseError { offset: pos, kind: .InvalidDigit })
     }
 
