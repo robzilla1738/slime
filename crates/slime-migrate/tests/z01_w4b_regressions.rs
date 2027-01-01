@@ -177,3 +177,57 @@ fn super_glob_expansion_breaks_mod_reexport_cycle_cleanly() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&out);
 }
+
+#[test]
+fn super_glob_preserves_sibling_reexports_non_glob_siblings_and_dep_roots() {
+    let base = unique_tmp("super-glob-r2");
+    let dep = base.join("dep_pkg");
+    let cr = base.join("hub_crate");
+    let out = base.join("out");
+    fs::create_dir_all(dep.join("src/sub")).expect("mkdir dep");
+    fs::create_dir_all(cr.join("src/hub")).expect("mkdir hub");
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname = \"dep_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("dep Cargo.toml");
+    fs::write(dep.join("src/lib.rs"), "pub struct Alpha;\npub mod sub;\n").expect("dep lib");
+    fs::write(dep.join("src/sub/mod.rs"), "pub struct Beta;\n").expect("dep sub");
+
+    fs::write(
+        cr.join("Cargo.toml"),
+        "[package]\nname = \"hub_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep_pkg = { path = \"../dep_pkg\" }\n",
+    )
+    .expect("cr Cargo.toml");
+    fs::write(cr.join("src/ext.rs"), "pub struct Shared;\n").expect("ext.rs");
+    fs::write(cr.join("src/lib.rs"), "pub mod ext;\npub mod hub;\n").expect("lib.rs");
+    fs::write(
+        cr.join("src/hub/mod.rs"),
+        "pub mod a;\npub mod c;\npub mod b;\nuse a::*;\nuse c::Helper;\nuse dep_pkg::Alpha;\n",
+    )
+    .expect("hub/mod.rs");
+    fs::write(cr.join("src/hub/a.rs"), "pub use crate::ext::Shared;\n").expect("a.rs");
+    fs::write(cr.join("src/hub/c.rs"), "pub struct Helper;\n").expect("c.rs");
+    fs::write(
+        cr.join("src/hub/b.rs"),
+        "use super::*;\npub fn f(s: Shared, h: Helper, x: dep_pkg::sub::Beta) -> dep_pkg::sub::Beta { let _ = (s, h); x }\n",
+    )
+    .expect("b.rs");
+
+    let _rep = translate_crate(&cr, &out, &MigrateOptions::default()).expect("translate crate");
+    let b_slime = fs::read_to_string(out.join("src/hub/b.slime")).expect("read b.slime");
+    assert!(
+        b_slime.contains("use crate.hub.a.*"),
+        "sibling `pub use` re-export must be preserved:\n{b_slime}"
+    );
+    assert!(
+        b_slime.contains("use crate.hub.c.Helper") && !b_slime.contains("\nuse c.Helper"),
+        "non-glob sibling import must rewrite to `crate.hub.c.Helper`:\n{b_slime}"
+    );
+    assert!(
+        b_slime.contains("mod dep_pkg") && b_slime.contains("pub use dep_pkg.*"),
+        "uncovered `dep_pkg::sub::Beta` must keep `dep_pkg` implicit dep module:\n{b_slime}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
