@@ -989,3 +989,53 @@ The evaluator covers integer types through 64 bits on this host.
 Noninteger expression folding, 128-bit and other target widths, compound
 symbolic dimensions with unspecialized generics, exhaustive corpus parity
 and cross-host qualification remain open.
+
+#### Early return and error conversion
+
+The explicit match in `23adcb18` passed. The original interpreter and C
+both skipped the callee under `?`, printing 1 twice instead of 9 and
+none for a generic chain. Five invalid uses passed checking. Further
+cases at `5543a217`, `34f2df7c` and `412a6b72` cover short circuiting,
+direct constructors, ordered argument effects and exact dispatch for two
+source error types. In C a failed argument originally skipped two earlier
+calls whose effects were still pending.
+
+`12328cb9` lowers propagation to a success branch and an early return.
+It builds the enclosing function's return type even when the success
+payload changes. A single matching concrete From implementation runs
+only on the error path. An ordinary inherent method is insufficient.
+The new checker cases require E0313 on all six invalid programs.
+
+On the same Darwin arm64 host and tools as the integer proof, from the
+repository root with SLIME set to the absolute Rust seed path.
+
+```sh
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/propagation/$d; done
+root=target/z03/propagation
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+python3 -B compiler/tests/early_returns.py
+python3 -B compiler/tests/mutable_places.py
+python3 -B compiler/tests/nominal_execution.py
+python3 -B compiler/tests/declaration_failures.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/generic_calls.py
+```
+
+60 focused methods passed. The three builds took 7.777, 4.474 and 3.409
+seconds. Stages two and three matched byte for byte. The stage two
+executable grew from 596,856 to 613,512 bytes and C from 1,656,725 to
+1,787,052 bytes. Track the 16,656-byte compiler increase for final
+qualification. The aggregate source check loop at `a16f6620` passed 57/57
+standard library, 214/214 package and 8/8 example paths.
+
+Open work includes generic From implementations, full alias resolution,
+running test blocks through the stage compiler, scoped cleanup, trap
+propagation, cross-target checks and guarded size and speed qualification.
