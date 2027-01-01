@@ -2,7 +2,7 @@
 //! multi-node, multi-device cluster topologies with explicit link-byte accounting
 //! and replay-safe side-effect boundary tagging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use slime_mir::graph::{
@@ -34,6 +34,10 @@ pub enum ClusterError {
     MissingBuffer(BufferId),
     /// Node references an unknown predecessor in `after`.
     MissingNode(MirNodeId),
+    /// Multiple nodes share the same MIR [`MirNodeId`].
+    DuplicateNode(MirNodeId),
+    /// Multiple outputs claim the same logical [`BufferHandle`].
+    DuplicateProducer(BufferHandle),
     /// Buffer shape lacks a static byte bound required for deterministic placement.
     UnsupportedShape {
         /// Name of the buffer whose shape cannot be statically sized.
@@ -68,6 +72,14 @@ impl fmt::Display for ClusterError {
             Self::EmptyGraph => write!(f, "E_GRAPH_EMPTY: MIR compute graph has no nodes"),
             Self::MissingBuffer(id) => write!(f, "E_MISSING_BUFFER: buffer {} not declared", id.0),
             Self::MissingNode(id) => write!(f, "E_MISSING_NODE: node {} not declared", id.0),
+            Self::DuplicateNode(id) => {
+                write!(f, "E_DUPLICATE_NODE: node {} declared more than once", id.0)
+            }
+            Self::DuplicateProducer(buf) => write!(
+                f,
+                "E_DUPLICATE_PRODUCER: buffer {}@{} has more than one producer",
+                buf.id.0, buf.version.0
+            ),
             Self::UnsupportedShape { buffer, reason } => {
                 write!(f, "E_UNSUPPORTED_SHAPE: buffer `{buffer}`: {reason}")
             }
@@ -210,6 +222,12 @@ fn buffer_byte_len(graph: &ComputeGraph, id: BufferId) -> Result<u64, ClusterErr
                 reason: "zero-byte buffer capacity".to_owned(),
             });
         }
+        if cap % 4 != 0 {
+            return Err(ClusterError::UnsupportedShape {
+                buffer: decl.name.clone(),
+                reason: format!("buffer byte capacity {cap} is not 4-byte aligned"),
+            });
+        }
         return Ok(cap);
     }
     let elem = elem_byte_size(&decl.elem_ty, &decl.name)?;
@@ -258,10 +276,11 @@ pub fn place_mir_compute_graph(
         .nodes
         .iter()
         .any(|n| n.devices.iter().any(|d| matches!(d, DeviceKind::Cpu)));
-    let has_gpu = cluster
+    let first_gpu = cluster
         .nodes
         .iter()
-        .any(|n| n.devices.iter().any(|d| matches!(d, DeviceKind::Gpu(_))));
+        .flat_map(|n| n.devices.iter().copied())
+        .find(|d| matches!(d, DeviceKind::Gpu(_)));
 
     let mut mir_to_stage: BTreeMap<MirNodeId, StageId> = BTreeMap::new();
     let mut stages = Vec::with_capacity(graph.nodes.len());
@@ -270,10 +289,14 @@ pub fn place_mir_compute_graph(
 
     for (idx, node) in graph.nodes.iter().enumerate() {
         let sid = StageId(idx as u32);
-        mir_to_stage.insert(node.id, sid);
+        if mir_to_stage.insert(node.id, sid).is_some() {
+            return Err(ClusterError::DuplicateNode(node.id));
+        }
         for out in &node.outputs {
             let _ = buffer_byte_len(graph, out.buffer.id)?;
-            producers.insert(out.buffer, node.id);
+            if producers.insert(out.buffer, node.id).is_some() {
+                return Err(ClusterError::DuplicateProducer(out.buffer));
+            }
         }
         let mut mem_bytes = 0u64;
         for edge in node.inputs.iter().chain(node.outputs.iter()) {
@@ -287,23 +310,22 @@ pub fn place_mir_compute_graph(
             || matches!(node.purity, PurityContract::GpuDraw);
         let (op, prefers_gpu, pinned_device, purity, idempotent, replay_safe) = match &node.purity {
             PurityContract::Pure => {
-                if needs_gpu && !has_gpu {
-                    return Err(ClusterError::NoCompatibleDevice {
+                let pin_gpu = if needs_gpu {
+                    Some(first_gpu.ok_or_else(|| ClusterError::NoCompatibleDevice {
                         node: node.name.clone(),
                         reason: "render node requires a GPU device".to_owned(),
-                    });
-                }
-                let pin_gpu = needs_gpu.then_some(DeviceKind::Gpu(0));
+                    })?)
+                } else {
+                    None
+                };
                 (base_op, prefers_gpu_op, pin_gpu, MirPurityTag::Pure, true, true)
             }
             PurityContract::GpuDraw => {
-                if !has_gpu {
-                    return Err(ClusterError::NoCompatibleDevice {
-                        node: node.name.clone(),
-                        reason: "GpuDraw node requires a GPU device".to_owned(),
-                    });
-                }
-                (base_op, true, Some(DeviceKind::Gpu(0)), MirPurityTag::GpuDraw, false, false)
+                let gpu = first_gpu.ok_or_else(|| ClusterError::NoCompatibleDevice {
+                    node: node.name.clone(),
+                    reason: "GpuDraw node requires a GPU device".to_owned(),
+                })?;
+                (base_op, true, Some(gpu), MirPurityTag::GpuDraw, false, false)
             }
             PurityContract::ImpureEffect { capability, .. } => {
                 if needs_gpu {
@@ -391,11 +413,14 @@ pub fn place_mir_compute_graph(
         }
     }
 
+    let mut after_edges: Vec<(usize, usize)> = Vec::new();
     for node in &graph.nodes {
+        let dst_idx = mir_to_stage[&node.id].0 as usize;
         for &dep in &node.after {
-            if !mir_to_stage.contains_key(&dep) {
+            let Some(&dep_stage) = mir_to_stage.get(&dep) else {
                 return Err(ClusterError::MissingNode(dep));
-            }
+            };
+            after_edges.push((dep_stage.0 as usize, dst_idx));
         }
         for input in &node.inputs {
             if let Some(&src_mir) = producers.get(&input.buffer) {
@@ -408,6 +433,39 @@ pub fn place_mir_compute_graph(
                 return Err(ClusterError::MissingBuffer(input.buffer.id));
             }
         }
+    }
+
+    // Validate acyclicity across buffer edges and `after`-ordering edges together
+    // without adding synthetic zero-payload edges that would skew link-byte totals.
+    let mut indeg = vec![0usize; stages.len()];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); stages.len()];
+    for e in &edges {
+        adj[e.src.0 as usize].push(e.dst.0 as usize);
+        indeg[e.dst.0 as usize] += 1;
+    }
+    for (u, v) in after_edges {
+        adj[u].push(v);
+        indeg[v] += 1;
+    }
+    let mut queue: VecDeque<usize> = indeg
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d == 0).then_some(i))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    if visited != stages.len() {
+        return Err(ClusterError::PlacementFailed(
+            "E_GRAPH_CYCLE: cycle detected in compute graph".to_owned(),
+        ));
     }
 
     let cluster_graph = ClusterGraph {

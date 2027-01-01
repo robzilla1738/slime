@@ -351,11 +351,90 @@ fn mir_compute_graph_rejects_unplaceable_and_invalid_graphs_fail_closed() {
         Err(ClusterError::PlacementFailed(_))
     ));
 
-    let mut bad_after = valid_graph;
+    let mut bad_after = valid_graph.clone();
     bad_after.nodes[0].after.push(slime_mir::graph::NodeId(42));
     assert!(matches!(
         place_mir_compute_graph(&bad_after, &topo),
         Err(ClusterError::MissingNode(_))
     ));
+
+    // Self-cycle and 2-node cycle through `after` ordering must fail closed.
+    let mut self_after = valid_graph.clone();
+    let self_id = self_after.nodes[0].id;
+    self_after.nodes[0].after.push(self_id);
+    assert!(matches!(
+        place_mir_compute_graph(&self_after, &topo),
+        Err(ClusterError::PlacementFailed(msg)) if msg.contains("E_GRAPH_CYCLE")
+    ));
+
+    let mut after_cycle = valid_graph.clone();
+    let n0_id = after_cycle.nodes[0].id;
+    let n1_id = after_cycle.nodes[1].id;
+    after_cycle.nodes[0].after.push(n1_id);
+    after_cycle.nodes[1].after.push(n0_id);
+    assert!(matches!(
+        place_mir_compute_graph(&after_cycle, &topo),
+        Err(ClusterError::PlacementFailed(msg)) if msg.contains("E_GRAPH_CYCLE")
+    ));
+
+    // Valid redundant `after` ordering alongside a buffer edge must succeed without double-counting bytes.
+    let mut redundant_after = valid_graph.clone();
+    redundant_after.nodes[2].after.push(n1_id);
+    let placed_redundant =
+        place_mir_compute_graph(&redundant_after, &topo).expect("acyclic after edge must succeed");
+    assert_eq!(
+        placed_redundant
+            .transfers
+            .iter()
+            .filter(|t| t.buffer_name == "reduced_sum")
+            .map(|t| t.bytes)
+            .sum::<u64>(),
+        4
+    );
+
+    // Duplicate MirNodeId must fail closed.
+    let mut dup_node = valid_graph.clone();
+    dup_node.nodes[1].id = dup_node.nodes[0].id;
+    assert_eq!(
+        place_mir_compute_graph(&dup_node, &topo).expect_err("duplicate node id"),
+        ClusterError::DuplicateNode(dup_node.nodes[0].id)
+    );
+
+    // Duplicate output BufferHandle across distinct nodes must fail closed.
+    let mut dup_producer = valid_graph.clone();
+    let shared_buf = dup_producer.nodes[0].outputs[0].buffer;
+    dup_producer.nodes[1].outputs[0].buffer = shared_buf;
+    assert_eq!(
+        place_mir_compute_graph(&dup_producer, &topo).expect_err("duplicate producer"),
+        ClusterError::DuplicateProducer(shared_buf)
+    );
+
+    // Unaligned byte_capacity on leaf output and external input must fail closed.
+    let mut unaligned_input = valid_graph.clone();
+    unaligned_input.buffers[0].byte_capacity = Some(5);
+    assert!(matches!(
+        place_mir_compute_graph(&unaligned_input, &topo),
+        Err(ClusterError::UnsupportedShape { .. })
+    ));
+    let mut unaligned_leaf = valid_graph.clone();
+    unaligned_leaf.buffers[3].byte_capacity = Some(6);
+    assert!(matches!(
+        place_mir_compute_graph(&unaligned_leaf, &topo),
+        Err(ClusterError::UnsupportedShape { .. })
+    ));
+
+    // RenderConsumer pins to the actual exposed GPU ID (Gpu(1)) when Gpu(0) is absent.
+    let gpu1_cluster = ClusterTopology {
+        nodes: vec![ClusterNode {
+            id: NodeId(0),
+            host: "gpu1-host".to_owned(),
+            devices: vec![DeviceKind::Cpu, DeviceKind::Gpu(1)],
+            mem_bytes: 1_048_576,
+            link_bw_bps: 10_000_000_000,
+        }],
+    };
+    let placed_gpu1 =
+        place_mir_compute_graph(&render, &gpu1_cluster).expect("render on Gpu(1) must succeed");
+    assert_eq!(placed_gpu1.placements[0].device, DeviceKind::Gpu(1));
     let _ = span;
 }
