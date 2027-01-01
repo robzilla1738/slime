@@ -1,0 +1,935 @@
+//! H.264 baseline, progressive 8-bit 4:2:0 IDR pictures in Annex B form.
+//! One fixed-resolution, single-slice picture per call. Output is planar I420.
+
+use super.common.{MediaError, MediaLimits, media_err, alloc_zeroed_bytes}
+
+pub struct AvcPicture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+struct Bits {
+    bytes: Vec<u8>,
+    pos: usize,
+    failed: bool,
+}
+
+impl Bits {
+    fn read(mut self, n: u32) -> u32 {
+        let mut v = 0u32
+        let mut i = 0u32
+        while i < n {
+            let at = self.pos / 8usize
+            if at >= self.bytes.len() {
+                self.failed = true
+                return 0u32
+            }
+            let shift = 7u32 - (self.pos % 8usize).to_u32()
+            v = v * 2u32 + ((self.bytes[at].to_u32() >> shift) & 1u32)
+            self.pos += 1usize
+            i += 1u32
+        }
+        v
+    }
+
+    fn flag(mut self) -> bool { self.read(1u32) != 0u32 }
+
+    fn prefix(mut self) -> u32 {
+        let mut n = 0u32
+        while !self.flag() {
+            if self.failed || n >= 23u32 {
+                self.failed = true
+                return 0u32
+            }
+            n += 1u32
+        }
+        n
+    }
+
+    fn ue(mut self) -> u32 {
+        let n = self.prefix()
+        (1u32 << n) - 1u32 + self.read(n)
+    }
+
+    fn se(mut self) -> i32 {
+        let v = self.ue().to_i32()
+        if v % 2i32 == 0i32 { -(v / 2i32) } else { (v + 1i32) / 2i32 }
+    }
+
+    fn finish(mut self) -> bool {
+        if self.failed || !self.flag() { return false }
+        while self.pos % 8usize != 0usize {
+            if self.flag() { return false }
+        }
+        self.pos / 8usize == self.bytes.len()
+    }
+
+    fn vlc(mut self, table: usize) -> usize {
+        let mut node = ROOTS[table]
+        loop {
+            let child = VLC[node + self.read(1u32).to_usize()]
+            if child < 0i32 { return (-1i32 - child).to_usize() }
+            if child == 0i32 || self.failed {
+                self.failed = true
+                return 0usize
+            }
+            node = child.to_usize()
+        }
+    }
+}
+
+fn rbsp(data: [u8], start: usize, end: usize) -> Result<Bits, MediaError> {
+    let mut bytes: Vec<u8> = Vec.with_capacity(end - start)
+    let mut zeros = 0usize
+    let mut i = start
+    while i < end {
+        let b = data[i]
+        if zeros == 2usize && b == 3u8 {
+            if i + 1usize == end || data[i + 1usize] > 3u8 {
+                return Err(media_err(.InvalidData, i, 1400u32))
+            }
+            zeros = 0usize
+        } else {
+            if zeros == 2usize && b < 3u8 { return Err(media_err(.InvalidData, i, 1401u32)) }
+            bytes.push(b)
+            zeros = if b == 0u8 { zeros + 1usize } else { 0usize }
+        }
+        i += 1usize
+    }
+    Ok(Bits { bytes: bytes, pos: 0usize, failed: false })
+}
+
+@copy
+struct Sequence {
+    id: u32,
+    cols: usize,
+    rows: usize,
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+    frame_bits: u32,
+    poc_type: u32,
+    poc_bits: u32,
+    poc_zero: bool,
+}
+
+@copy
+struct PictureParams {
+    id: u32,
+    bottom_poc: bool,
+    qp: i32,
+    chroma_offset: i32,
+    filter: bool,
+}
+
+fn skip_hrd(mut b: Bits) {
+    let n = b.ue() + 1u32
+    if n > 32u32 { b.failed = true; return }
+    b.read(8u32)
+    let mut i = 0u32
+    while i < n {
+        b.ue()
+        b.ue()
+        b.flag()
+        i += 1u32
+    }
+    b.read(20u32)
+}
+
+fn skip_vui(mut b: Bits) {
+    if b.flag() && b.read(8u32) == 255u32 { b.read(32u32) }
+    if b.flag() { b.flag() }
+    if b.flag() {
+        b.read(4u32)
+        if b.flag() { b.read(24u32) }
+    }
+    if b.flag() { b.ue(); b.ue() }
+    if b.flag() { b.read(32u32); b.read(32u32); b.flag() }
+    let nal = b.flag()
+    if nal { skip_hrd(mut b) }
+    let vcl = b.flag()
+    if vcl { skip_hrd(mut b) }
+    if nal || vcl { b.flag() }
+    b.flag()
+    if b.flag() {
+        b.flag()
+        for i in 0usize..6usize { b.ue() }
+    }
+}
+
+fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaError> {
+    let profile = b.read(8u32)
+    if profile != 66u32 && profile != 77u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1402u32)) }
+    let flags = b.read(8u32)
+    b.read(8u32)
+    let id = b.ue()
+    let frame_bits = b.ue() + 4u32
+    let poc_type = b.ue()
+    let mut poc_bits = 0u32
+    let mut poc_zero = false
+    if poc_type == 0u32 { poc_bits = b.ue() + 4u32 }
+    if poc_type == 1u32 {
+        poc_zero = b.flag()
+        b.se()
+        b.se()
+        let n = b.ue()
+        if n > 255u32 { return Err(media_err(.InvalidHeader, 0usize, 1403u32)) }
+        for i in 0usize..n.to_usize() { b.se() }
+    }
+    let refs = b.ue()
+    b.flag()
+    let cols = b.ue().to_usize() + 1usize
+    let rows = b.ue().to_usize() + 1usize
+    if !b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1404u32)) }
+    b.flag()
+    let mut left = 0usize
+    let mut right = 0usize
+    let mut top = 0usize
+    let mut bottom = 0usize
+    if b.flag() {
+        left = 2usize * b.ue().to_usize()
+        right = 2usize * b.ue().to_usize()
+        top = 2usize * b.ue().to_usize()
+        bottom = 2usize * b.ue().to_usize()
+    }
+    if b.flag() { skip_vui(mut b) }
+    if !b.finish() || flags & 3u32 != 0u32 || refs > 16u32 || id > 31u32 ||
+       frame_bits > 16u32 || poc_type > 2u32 || poc_bits > 16u32 {
+        return Err(media_err(.InvalidHeader, b.pos / 8usize, 1405u32))
+    }
+    if left + right >= cols * 16usize || top + bottom >= rows * 16usize {
+        return Err(media_err(.InvalidDimensions, 0usize, 1406u32))
+    }
+    let width = cols * 16usize - left - right
+    let height = rows * 16usize - top - bottom
+    let mbs = cols.to_u64() * rows.to_u64()
+    // Apply resource limits to the coded picture as well as its crop.
+    // Only macroblock alignment may exceed the caller's visible dimensions.
+    let coded = mbs * 256u64
+    let padding = (width.to_u64() + height.to_u64()) * 15u64 + 225u64
+    let charge = coded.saturating_sub(padding)
+    if mbs > 139264u64 || charge > limits.max_pixels || charge * 3u64 / 2u64 > limits.max_output_bytes.to_u64() ||
+       cols.to_u64() * 16u64 > limits.max_width.to_u64() + 15u64 ||
+       rows.to_u64() * 16u64 > limits.max_height.to_u64() + 15u64 ||
+       width > limits.max_width.to_usize() || height > limits.max_height.to_usize() ||
+       width.to_u64() * height.to_u64() > limits.max_pixels ||
+       width.to_u64() * height.to_u64() * 3u64 / 2u64 > limits.max_output_bytes.to_u64() {
+        return Err(media_err(.LimitExceeded, 0usize, 1407u32))
+    }
+    Ok(Sequence { id: id, cols: cols, rows: rows, left: left, top: top, width: width, height: height,
+                  frame_bits: frame_bits, poc_type: poc_type, poc_bits: poc_bits, poc_zero: poc_zero })
+}
+
+fn read_params(mut b: Bits, seq: Sequence) -> Result<PictureParams, MediaError> {
+    let id = b.ue()
+    let parent = b.ue()
+    if b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1408u32)) }
+    let bottom_poc = b.flag()
+    if b.ue() != 0u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1409u32)) }
+    let l0 = b.ue()
+    let l1 = b.ue()
+    b.read(3u32)
+    let qp = 26i32 + b.se()
+    b.se()
+    let offset = b.se()
+    let filter = b.flag()
+    b.flag()
+    if b.flag() { return Err(media_err(.UnsupportedFeature, 0usize, 1410u32)) }
+    if !b.finish() || id > 255u32 || parent != seq.id || qp < 0i32 || qp > 51i32 ||
+       offset < -12i32 || offset > 12i32 || l0 > 31u32 || l1 > 31u32 {
+        return Err(media_err(.InvalidHeader, b.pos / 8usize, 1411u32))
+    }
+    Ok(PictureParams { id: id, bottom_poc: bottom_poc, qp: qp, chroma_offset: offset, filter: filter })
+}
+
+const SCAN: [usize; 16] = [
+    0usize,1usize,4usize,8usize,5usize,2usize,3usize,6usize,
+    9usize,12usize,13usize,10usize,7usize,11usize,14usize,15usize,
+]
+
+fn residual(mut b: Bits, nc: usize, max_coeff: usize, mut coeff: [i64; 16]) -> Result<u8, MediaError> {
+    let token = if max_coeff == 4usize { b.vlc(3usize) }
+        else if nc < 2usize { b.vlc(0usize) }
+        else if nc < 4usize { b.vlc(1usize) }
+        else if nc < 8usize { b.vlc(2usize) }
+        else {
+            let raw = b.read(6u32).to_usize()
+            if raw == 3usize { 0usize } else { raw + 4usize }
+        }
+    let n = token / 4usize
+    let ones = token % 4usize
+    if b.failed || n > max_coeff || ones > n { return Err(media_err(.InvalidData, b.pos / 8usize, 1412u32)) }
+    if n == 0usize { return Ok(0u8) }
+    let mut levels = [0i64; 16]
+    let mut suffix = if n > 10usize && ones < 3usize { 1u32 } else { 0u32 }
+    for i in 0usize..n {
+        if i < ones {
+            levels[i] = if b.flag() { -1i64 } else { 1i64 }
+        } else {
+            let prefix = b.prefix()
+            let bits = if prefix >= 15u32 { prefix - 3u32 }
+                       else if prefix == 14u32 && suffix == 0u32 { 4u32 } else { suffix }
+            let base = if prefix > 15u32 { 15u32 } else { prefix }
+            let mut code = (base << suffix) + b.read(bits)
+            if prefix >= 15u32 && suffix == 0u32 { code += 15u32 }
+            if prefix >= 16u32 { code += (1u32 << (prefix - 3u32)) - 4096u32 }
+            if i == ones && ones < 3usize { code += 2u32 }
+            let magnitude = (code >> 1u32) + 1u32
+            if magnitude > 32768u32 { return Err(media_err(.InvalidData, b.pos / 8usize, 1413u32)) }
+            levels[i] = if code & 1u32 == 0u32 { magnitude.to_i64() } else { -magnitude.to_i64() }
+            if suffix == 0u32 { suffix = 1u32 }
+            if suffix < 6u32 && magnitude > (3u32 << (suffix - 1u32)) { suffix += 1u32 }
+        }
+    }
+    let mut zeros = 0usize
+    if n < max_coeff {
+        zeros = b.vlc(if max_coeff == 4usize { 18usize + n } else { 3usize + n })
+    }
+    if zeros + n > max_coeff { return Err(media_err(.InvalidData, b.pos / 8usize, 1414u32)) }
+    let start = if max_coeff == 15usize { 1usize } else { 0usize }
+    for i in 0usize..n {
+        let index = start + (n - 1usize - i) + zeros
+        let dst = if max_coeff == 4usize { index } else { SCAN[index] }
+        coeff[dst] = levels[i]
+        if zeros > 0usize && i + 1usize < n {
+            let run = b.vlc(if zeros > 6usize { 28usize } else { 21usize + zeros })
+            if run > zeros { return Err(media_err(.InvalidData, b.pos / 8usize, 1415u32)) }
+            zeros -= run
+        }
+    }
+    if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 1416u32)) }
+    Ok(n.to_u8())
+}
+// H.264 tables 9-5 and 9-7 through 9-10, compiled into binary prefix trees.
+// Roots group four coefficient contexts, 15 luma and three chroma zero
+// tables and seven run tables. A negative child encodes -(symbol + 1).
+const ROOTS: [usize; 29] = [
+    0usize, 124usize, 248usize, 372usize, 398usize, 430usize, 458usize, 484usize, 508usize, 530usize, 550usize, 568usize,
+    584usize, 598usize, 610usize, 620usize, 628usize, 634usize, 638usize, 640usize, 646usize, 650usize, 652usize, 654usize,
+    658usize, 664usize, 672usize, 682usize, 694usize,
+]
+const VLC: [i32; 724] = [
+    2i32, -1i32, 4i32, -6i32, 6i32, -11i32, 8i32, 120i32, 10i32, 116i32, 12i32, 110i32,
+    14i32, 104i32, 16i32, 98i32, 18i32, 92i32, 20i32, 78i32, 22i32, 64i32, 24i32, 50i32,
+    26i32, 36i32, 28i32, 30i32, 0i32, -54i32, 32i32, 34i32, -65i32, -67i32, -66i32, -61i32,
+    38i32, 44i32, 40i32, 42i32, -68i32, -63i32, -62i32, -57i32, 46i32, 48i32, -64i32, -59i32,
+    -58i32, -53i32, 52i32, 58i32, 54i32, 56i32, -60i32, -55i32, -50i32, -49i32, 60i32, 62i32,
+    -56i32, -51i32, -46i32, -45i32, 66i32, 72i32, 68i32, 70i32, -52i32, -47i32, -42i32, -41i32,
+    74i32, 76i32, -48i32, -43i32, -38i32, -37i32, 80i32, 86i32, 82i32, 84i32, -33i32, -39i32,
+    -34i32, -29i32, 88i32, 90i32, -44i32, -35i32, -30i32, -25i32, 94i32, 96i32, -40i32, -31i32,
+    -26i32, -21i32, 100i32, 102i32, -36i32, -27i32, -22i32, -17i32, 106i32, 108i32, -32i32, -23i32,
+    -18i32, -13i32, 112i32, 114i32, -28i32, -19i32, -14i32, -9i32, 118i32, -20i32, -24i32, -15i32,
+    122i32, -16i32, -10i32, -5i32, 126i32, 246i32, 128i32, 242i32, 130i32, 232i32, 132i32, 226i32,
+    134i32, 220i32, 136i32, 214i32, 138i32, 208i32, 140i32, 194i32, 142i32, 180i32, 144i32, 166i32,
+    146i32, 156i32, 148i32, 150i32, 0i32, -64i32, 152i32, 154i32, -68i32, -67i32, -66i32, -65i32,
+    158i32, 164i32, 160i32, 162i32, -62i32, -61i32, -63i32, -58i32, -59i32, -57i32, 168i32, 174i32,
+    170i32, 172i32, -60i32, -55i32, -54i32, -53i32, 176i32, 178i32, -56i32, -51i32, -50i32, -49i32,
+    182i32, 188i32, 184i32, 186i32, -45i32, -47i32, -46i32, -41i32, 190i32, 192i32, -52i32, -43i32,
+    -42i32, -37i32, 196i32, 202i32, 198i32, 200i32, -48i32, -39i32, -38i32, -33i32, 204i32, 206i32,
+    -44i32, -35i32, -34i32, -29i32, 210i32, 212i32, -40i32, -31i32, -30i32, -25i32, 216i32, 218i32,
+    -21i32, -27i32, -26i32, -17i32, 222i32, 224i32, -36i32, -23i32, -22i32, -13i32, 228i32, 230i32,
+    -32i32, -19i32, -18i32, -9i32, 234i32, 240i32, 236i32, 238i32, -28i32, -15i32, -14i32, -5i32,
+    -24i32, -10i32, 244i32, -11i32, -20i32, -16i32, -6i32, -1i32, 250i32, 358i32, 252i32, 344i32,
+    254i32, 330i32, 256i32, 316i32, 258i32, 302i32, 260i32, 288i32, 262i32, 276i32, 264i32, 270i32,
+    266i32, 268i32, 0i32, -65i32, -68i32, -67i32, 272i32, 274i32, -66i32, -61i32, -64i32, -63i32,
+    278i32, 284i32, 280i32, 282i32, -62i32, -57i32, -60i32, -59i32, 286i32, -54i32, -58i32, -53i32,
+    290i32, 296i32, 292i32, 294i32, -49i32, -55i32, -50i32, -45i32, 298i32, 300i32, -56i32, -51i32,
+    -46i32, -41i32, 304i32, 310i32, 306i32, 308i32, -52i32, -47i32, -42i32, -37i32, 312i32, 314i32,
+    -48i32, -43i32, -38i32, -33i32, 318i32, 324i32, 320i32, 322i32, -29i32, -25i32, -39i32, -21i32,
+    326i32, 328i32, -44i32, -35i32, -34i32, -17i32, 332i32, 338i32, 334i32, 336i32, -13i32, -31i32,
+    -30i32, -9i32, 340i32, 342i32, -40i32, -27i32, -26i32, -5i32, 346i32, 352i32, 348i32, 350i32,
+    -22i32, -23i32, -18i32, -19i32, 354i32, 356i32, -14i32, -36i32, -15i32, -10i32, 360i32, 366i32,
+    362i32, 364i32, -32i32, -28i32, -24i32, -20i32, 368i32, 370i32, -16i32, -11i32, -6i32, -1i32,
+    374i32, -6i32, 376i32, -1i32, 378i32, -11i32, 380i32, 392i32, 382i32, 390i32, 384i32, 388i32,
+    -20i32, 386i32, -19i32, -18i32, -15i32, -14i32, -17i32, -13i32, 394i32, 396i32, -9i32, -16i32,
+    -10i32, -5i32, 400i32, -1i32, 402i32, 428i32, 404i32, 426i32, 406i32, 424i32, 408i32, 422i32,
+    410i32, 420i32, 412i32, 418i32, 414i32, 416i32, 0i32, -16i32, -15i32, -14i32, -13i32, -12i32,
+    -11i32, -10i32, -9i32, -8i32, -7i32, -6i32, -5i32, -4i32, -3i32, -2i32, 432i32, 452i32,
+    434i32, 448i32, 436i32, 446i32, 438i32, 444i32, 440i32, 442i32, -15i32, -14i32, -13i32, -12i32,
+    -11i32, -10i32, -9i32, -8i32, 450i32, -5i32, -7i32, -6i32, 454i32, 456i32, -4i32, -3i32,
+    -2i32, -1i32, 460i32, 478i32, 462i32, 474i32, 464i32, 472i32, 466i32, 470i32, 468i32, -13i32,
+    -14i32, -12i32, -11i32, -10i32, -9i32, -6i32, 476i32, -8i32, -5i32, -1i32, 480i32, 482i32,
+    -7i32, -4i32, -3i32, -2i32, 486i32, 502i32, 488i32, 498i32, 490i32, 496i32, 492i32, 494i32,
+    -13i32, -12i32, -11i32, -1i32, -10i32, -8i32, 500i32, -9i32, -4i32, -3i32, 504i32, 506i32,
+    -7i32, -6i32, -5i32, -2i32, 510i32, 524i32, 512i32, 520i32, 514i32, 518i32, 516i32, -11i32,
+    -12i32, -10i32, -9i32, -3i32, 522i32, -8i32, -2i32, -1i32, 526i32, 528i32, -7i32, -6i32,
+    -5i32, -4i32, 532i32, 544i32, 534i32, 542i32, 536i32, -10i32, 538i32, -9i32, 540i32, -2i32,
+    -11i32, -1i32, -8i32, -7i32, 546i32, 548i32, -6i32, -5i32, -4i32, -3i32, 552i32, 564i32,
+    554i32, 562i32, 556i32, -9i32, 558i32, -8i32, 560i32, -2i32, -10i32, -1i32, -7i32, -5i32,
+    566i32, -6i32, -4i32, -3i32, 570i32, 582i32, 572i32, 580i32, 574i32, -8i32, 576i32, -2i32,
+    578i32, -3i32, -9i32, -1i32, -7i32, -4i32, -6i32, -5i32, 586i32, 596i32, 588i32, -7i32,
+    590i32, -6i32, 592i32, -3i32, 594i32, -8i32, -2i32, -1i32, -5i32, -4i32, 600i32, 608i32,
+    602i32, -6i32, 604i32, -3i32, 606i32, -7i32, -2i32, -1i32, -5i32, -4i32, 612i32, -5i32,
+    614i32, 618i32, 616i32, -3i32, -1i32, -2i32, -4i32, -6i32, 622i32, -4i32, 624i32, -3i32,
+    626i32, -5i32, -1i32, -2i32, 630i32, -3i32, 632i32, -4i32, -1i32, -2i32, 636i32, -3i32,
+    -1i32, -2i32, -1i32, -2i32, 642i32, -1i32, 644i32, -2i32, -4i32, -3i32, 648i32, -1i32,
+    -3i32, -2i32, -2i32, -1i32, -2i32, -1i32, 656i32, -1i32, -3i32, -2i32, 660i32, 662i32,
+    -4i32, -3i32, -2i32, -1i32, 666i32, 670i32, 668i32, -3i32, -5i32, -4i32, -2i32, -1i32,
+    674i32, 680i32, 676i32, 678i32, -6i32, -5i32, -4i32, -3i32, -2i32, -1i32, 684i32, 690i32,
+    686i32, 688i32, -2i32, -3i32, -5i32, -4i32, 692i32, -1i32, -7i32, -6i32, 696i32, 718i32,
+    698i32, 716i32, 700i32, -7i32, 702i32, -8i32, 704i32, -9i32, 706i32, -10i32, 708i32, -11i32,
+    710i32, -12i32, 712i32, -13i32, 714i32, -14i32, 0i32, -15i32, -6i32, -5i32, 720i32, 722i32,
+    -4i32, -3i32, -2i32, -1i32,
+]
+const INTRA_PATTERN: [usize; 48] = [
+    47usize, 31usize, 15usize, 0usize, 23usize, 27usize, 29usize, 30usize, 7usize, 11usize, 13usize, 14usize,
+    39usize, 43usize, 45usize, 46usize, 16usize, 3usize, 5usize, 10usize, 12usize, 19usize, 21usize, 26usize,
+    28usize, 35usize, 37usize, 42usize, 44usize, 1usize, 2usize, 4usize, 8usize, 17usize, 18usize, 20usize,
+    24usize, 6usize, 9usize, 22usize, 25usize, 32usize, 33usize, 34usize, 36usize, 40usize, 38usize, 41usize,
+]
+const ALPHA: [i32; 52] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 4i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32,
+    12i32, 13i32, 15i32, 17i32, 20i32, 22i32, 25i32, 28i32, 32i32, 36i32, 40i32, 45i32,
+    50i32, 56i32, 63i32, 71i32, 80i32, 90i32, 101i32, 113i32, 127i32, 144i32, 162i32, 182i32,
+    203i32, 226i32, 255i32, 255i32,
+]
+const BETA: [i32; 52] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 2i32, 2i32, 2i32, 3i32, 3i32, 3i32, 3i32, 4i32,
+    4i32, 4i32, 6i32, 6i32, 7i32, 7i32, 8i32, 8i32, 9i32, 9i32, 10i32, 10i32,
+    11i32, 11i32, 12i32, 12i32, 13i32, 13i32, 14i32, 14i32, 15i32, 15i32, 16i32, 16i32,
+    17i32, 17i32, 18i32, 18i32,
+]
+const TC3: [i32; 52] = [
+    0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    0i32, 0i32, 0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+    1i32, 1i32, 1i32, 2i32, 2i32, 2i32, 2i32, 3i32, 3i32, 3i32, 4i32, 4i32,
+    4i32, 5i32, 6i32, 6i32, 7i32, 8i32, 9i32, 10i32, 11i32, 13i32, 14i32, 16i32,
+    18i32, 20i32, 23i32, 25i32,
+]
+
+fn clip(v: i32, low: i32, high: i32) -> i32 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+fn pixel(v: i32) -> u8 { clip(v, 0i32, 255i32).to_u8() }
+
+fn chroma_qp(q: i32, offset: i32) -> i32 {
+    let map = [29i32,30i32,31i32,32i32,32i32,33i32,34i32,34i32,35i32,35i32,36i32,
+               36i32,37i32,37i32,37i32,38i32,38i32,38i32,39i32,39i32,39i32,39i32]
+    let index = clip(q + offset, 0i32, 51i32)
+    if index < 30i32 { index } else { map[(index - 30i32).to_usize()] }
+}
+
+fn scale(q: i32, parity: usize) -> i64 {
+    let levels = [10i64,13i64,16i64, 11i64,14i64,18i64, 13i64,16i64,20i64,
+                  14i64,18i64,23i64, 16i64,20i64,25i64, 18i64,23i64,29i64]
+    levels[(q % 6i32).to_usize() * 3usize + parity] << (q / 6i32).to_u32()
+}
+
+// The separable inverse integer transform and luma DC Hadamard differ
+// in the odd inputs to the same butterfly.
+fn transform(mut block: [i64; 16], hadamard: bool) {
+    for pass in 0usize..2usize {
+        let step = if pass == 0usize { 1usize } else { 4usize }
+        for k in 0usize..4usize {
+            let i = if pass == 0usize { k * 4usize } else { k }
+            let a = block[i]
+            let b = block[i + step]
+            let c = block[i + 2usize * step]
+            let d = block[i + 3usize * step]
+            let sum = a + c
+            let diff = a - c
+            let odd1 = if hadamard { b + d } else { b + (d >> 1u32) }
+            let odd2 = if hadamard { b - d } else { (b >> 1u32) - d }
+            block[i] = sum + odd1
+            block[i + step] = diff + odd2
+            block[i + 2usize * step] = diff - odd2
+            block[i + 3usize * step] = sum - odd1
+        }
+    }
+}
+
+fn add_block(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, q: i32,
+             mut block: [i64; 16], separate_dc: bool) {
+    for i in 0usize..16usize {
+        if i != 0usize || !separate_dc {
+            block[i] *= scale(q, i % 2usize + (i / 4usize) % 2usize)
+        }
+    }
+    transform(mut block, false)
+    for i in 0usize..16usize {
+        let pos = (y + i / 4usize) * stride + x + i % 4usize
+        let value = plane[pos].to_i64() + ((block[i] + 32i64) >> 6u32)
+        plane[pos] = if value < 0i64 { 0u8 } else if value > 255i64 { 255u8 } else { value.to_u8() }
+    }
+}
+
+fn mean(a: i32, b: i32) -> i32 { (a + b + 1i32) >> 1u32 }
+
+fn smooth(a: i32, b: i32, c: i32) -> i32 { (a + 2i32 * b + c + 2i32) >> 2u32 }
+
+// Index 8 is the corner. Increasing indices walk right along the top,
+// decreasing indices walk down the left. Transpose symmetric modes.
+fn directional(edge: [i32; 17], x: usize, y: usize, mode: usize) -> i32 {
+    if mode == 0usize { return edge[9usize + x] }
+    if mode == 1usize { return edge[7usize - y] }
+    if mode == 3usize {
+        let i = 9usize + x + y
+        return smooth(edge[i], edge[i + 1usize], edge[if i == 15usize { 16usize } else { i + 2usize }])
+    }
+    if mode == 4usize {
+        let i = 8usize + x - y
+        return smooth(edge[i - 1usize], edge[i], edge[i + 1usize])
+    }
+    let transpose = mode == 6usize || mode == 8usize
+    let a = if transpose { y.to_i32() } else { x.to_i32() }
+    let b = if transpose { x.to_i32() } else { y.to_i32() }
+    let dir = if transpose { -1i32 } else { 1i32 }
+    if mode >= 7usize {
+        let i = 8i32 + dir * (1i32 + a + (b >> 1u32))
+        let j = (i + dir).to_usize()
+        if b % 2i32 == 0i32 { return mean(edge[i.to_usize()], edge[j]) }
+        return smooth(edge[i.to_usize()], edge[j], edge[(i + 2i32 * dir).to_usize()])
+    }
+    let z = 2i32 * a - b
+    if z >= 0i32 && z % 2i32 == 0i32 {
+        let i = 8i32 + dir * (z / 2i32)
+        return mean(edge[i.to_usize()], edge[(i + dir).to_usize()])
+    }
+    let delta = if z < 0i32 { z + 1i32 } else { (z + 1i32) / 2i32 }
+    let i = (8i32 + dir * delta).to_usize()
+    smooth(edge[i - 1usize], edge[i], edge[i + 1usize])
+}
+
+fn predict4(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, mode: usize) -> Result<(), MediaError> {
+    let need_left = mode == 1usize || mode == 8usize || (mode >= 4usize && mode <= 6usize)
+    let need_top = mode != 1usize && mode != 2usize && mode != 8usize
+    if (need_left && x == 0usize) || (need_top && y == 0usize) {
+        return Err(media_err(.InvalidData, y * stride + x, 1417u32))
+    }
+    let mut edge = [128i32; 17]
+    let mut sum = 0i32
+    let mut count = 0i32
+    if x > 0usize && y > 0usize { edge[8usize] = plane[(y - 1usize) * stride + x - 1usize].to_i32() }
+    if x > 0usize {
+        for i in 0usize..4usize {
+            edge[7usize - i] = plane[(y + i) * stride + x - 1usize].to_i32()
+            sum += edge[7usize - i]
+        }
+        for i in 0usize..4usize { edge[i] = edge[4usize] }
+        count += 4i32
+    }
+    if y > 0usize {
+        let extend = x + 4usize == stride || (x % 16usize == 12usize && y % 16usize != 0usize) ||
+                     (x % 8usize == 4usize && y % 8usize == 4usize)
+        for i in 0usize..8usize {
+            edge[9usize + i] = if i >= 4usize && extend { edge[12usize] }
+                else { plane[(y - 1usize) * stride + x + i].to_i32() }
+            if i < 4usize { sum += edge[9usize + i] }
+        }
+        count += 4i32
+    }
+    let dc = if count == 0i32 { 128i32 } else { (sum + count / 2i32) / count }
+    for j in 0usize..4usize {
+        for i in 0usize..4usize {
+            let v = if mode == 2usize { dc } else { directional(edge, i, j, mode) }
+            plane[(y + j) * stride + x + i] = v.to_u8()
+        }
+    }
+    Ok(())
+}
+
+// Use the Intra16x16 numbering for both luma and chroma here.
+fn predict_large(mut plane: Vec<u8>, stride: usize, x: usize, y: usize,
+                 size: usize, mode: usize) -> Result<(), MediaError> {
+    if ((mode == 0usize || mode == 3usize) && y == 0usize) ||
+       ((mode == 1usize || mode == 3usize) && x == 0usize) {
+        return Err(media_err(.InvalidData, y * stride + x, 1418u32))
+    }
+    let mut top = [0i32; 17]
+    let mut left = [0i32; 17]
+    let mut sums = [0i32; 4]
+    for i in 0usize..size {
+        let part = if size == 8usize { i / 4usize } else { 0usize }
+        if y > 0usize {
+            top[i + 1usize] = plane[(y - 1usize) * stride + x + i].to_i32()
+            sums[part] += top[i + 1usize]
+        }
+        if x > 0usize {
+            left[i + 1usize] = plane[(y + i) * stride + x - 1usize].to_i32()
+            sums[2usize + part] += left[i + 1usize]
+        }
+    }
+    let mut dc = [128i32; 4]
+    let n = if size == 8usize { 4i32 } else { 16i32 }
+    for i in 0usize..4usize {
+        let a = sums[i % 2usize]
+        let b = sums[2usize + i / 2usize]
+        if x > 0usize && y > 0usize && (i == 0usize || i == 3usize) {
+            dc[i] = (a + b + n) / (2i32 * n)
+        } else if y > 0usize && (x == 0usize || i == 1usize) {
+            dc[i] = (a + n / 2i32) / n
+        } else if x > 0usize { dc[i] = (b + n / 2i32) / n }
+    }
+    let half = size / 2usize
+    let mut h = 0i32
+    let mut v = 0i32
+    if mode == 3usize {
+        top[0usize] = plane[(y - 1usize) * stride + x - 1usize].to_i32()
+        left[0usize] = top[0usize]
+        for k in 0usize..half {
+            let d = k + 1usize
+            h += d.to_i32() * (top[half + d] - top[half - d])
+            v += d.to_i32() * (left[half + d] - left[half - d])
+        }
+        if size == 8usize {
+            h = (17i32 * h + 16i32) >> 5u32
+            v = (17i32 * v + 16i32) >> 5u32
+        } else {
+            h = (5i32 * h + 32i32) >> 6u32
+            v = (5i32 * v + 32i32) >> 6u32
+        }
+    }
+    let base = (left[size] + top[size]) * 16i32 + 16i32
+    for j in 0usize..size {
+        for i in 0usize..size {
+            let part = if size == 8usize { j / 4usize * 2usize + i / 4usize } else { 0usize }
+            let value = if mode == 0usize { top[i + 1usize] } else if mode == 1usize { left[j + 1usize] }
+                else if mode == 2usize { dc[part] }
+                else { (base + h * (i.to_i32() + 1i32 - half.to_i32()) + v * (j.to_i32() + 1i32 - half.to_i32())) >> 5u32 }
+            plane[(y + j) * stride + x + i] = pixel(value)
+        }
+    }
+    Ok(())
+}
+
+fn nc(counts: [u8], stride: usize, idx: usize) -> usize {
+    if idx < stride { return if idx == 0usize { 0usize } else { counts[idx - 1usize].to_usize() } }
+    let above = counts[idx - stride].to_usize()
+    if idx % stride == 0usize { return above }
+    (above + counts[idx - 1usize].to_usize() + 1usize) / 2usize
+}
+
+const BLOCKS: [usize; 16] = [
+    0usize,1usize,4usize,5usize,2usize,3usize,6usize,7usize,
+    8usize,9usize,12usize,13usize,10usize,11usize,14usize,15usize,
+]
+
+fn intra_modes(mut b: Bits, mut modes: Vec<u8>, stride: usize, start: usize, small: bool) -> Result<(), MediaError> {
+    for k in 0usize..16usize {
+        let i = BLOCKS[k]
+        let idx = start + i / 4usize * stride + i % 4usize
+        let mut mode = 2u8
+        if small {
+            if idx >= stride && idx % stride != 0usize {
+                let a = modes[idx - stride]
+                let l = modes[idx - 1usize]
+                mode = if a < l { a } else { l }
+            }
+            if !b.flag() {
+                let rem = b.read(3u32).to_u8()
+                mode = if rem < mode { rem } else { rem + 1u8 }
+            }
+        }
+        modes[idx] = mode
+    }
+    if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 1419u32)) }
+    Ok(())
+}
+
+fn luma(mut b: Bits, mut plane: Vec<u8>, mut counts: Vec<u8>, modes: [u8],
+        stride: usize, x: usize, y: usize, kind: usize, pattern: usize, qp: i32) -> Result<(), MediaError> {
+    let bs = stride / 4usize
+    let first = y / 4usize * bs + x / 4usize
+    let mut dc = [0i64; 16]
+    if kind != 0usize {
+        predict_large(mut plane, stride, x, y, 16usize, (kind - 1usize) % 4usize)?
+        residual(mut b, nc(counts.as_slice(), bs, first), 16usize, mut dc)?
+        transform(mut dc, true)
+    }
+    for k in 0usize..16usize {
+        let i = BLOCKS[k]
+        let idx = first + i / 4usize * bs + i % 4usize
+        let bx = x + (i % 4usize) * 4usize
+        let by = y + (i / 4usize) * 4usize
+        if kind == 0usize { predict4(mut plane, stride, bx, by, modes[idx].to_usize())? }
+        let mut block = [0i64; 16]
+        if pattern & (1usize << (k / 4usize).to_u32()) != 0usize {
+            let max_coeff = if kind == 0usize { 16usize } else { 15usize }
+            counts[idx] = residual(mut b, nc(counts.as_slice(), bs, idx), max_coeff, mut block)?
+        }
+        if kind != 0usize { block[0usize] = (dc[i] * scale(qp, 0usize) + 2i64) >> 2u32 }
+        if block[0usize] != 0i64 || counts[idx] != 0u8 {
+            add_block(mut plane, stride, bx, by, qp, mut block, kind != 0usize)
+        }
+    }
+    Ok(())
+}
+
+fn chroma(mut b: Bits, mut plane: Vec<u8>, mut counts: Vec<u8>, stride: usize, x: usize,
+          y: usize, pattern: usize, qp: i32, mode: usize, dc: [i64; 16]) -> Result<(), MediaError> {
+    let modes = [2usize,1usize,0usize,3usize]
+    predict_large(mut plane, stride, x, y, 8usize, modes[mode])?
+    if pattern < 16usize { return Ok(()) }
+    let bs = stride / 4usize
+    for k in 0usize..4usize {
+        let bx = x + (k % 2usize) * 4usize
+        let by = y + (k / 2usize) * 4usize
+        let idx = by / 4usize * bs + bx / 4usize
+        let mut block = [0i64; 16]
+        if pattern >= 32usize {
+            counts[idx] = residual(mut b, nc(counts.as_slice(), bs, idx), 15usize, mut block)?
+        }
+        let sx = if k % 2usize == 0usize { 1i64 } else { -1i64 }
+        let sy = if k / 2usize == 0usize { 1i64 } else { -1i64 }
+        let value = dc[0usize] + sx * dc[1usize] + sy * dc[2usize] + sx * sy * dc[3usize]
+        block[0usize] = (value * scale(qp, 0usize)) >> 1u32
+        add_block(mut plane, stride, bx, by, qp, mut block, true)
+    }
+    Ok(())
+}
+
+fn pcm(mut b: Bits, mut plane: Vec<u8>, mut counts: Vec<u8>, stride: usize, x: usize, y: usize, size: usize) {
+    for j in 0usize..size {
+        for i in 0usize..size {
+            plane[(y + j) * stride + x + i] = b.read(8u32).to_u8()
+            counts[(y + j) / 4usize * (stride / 4usize) + (x + i) / 4usize] = 16u8
+        }
+    }
+}
+
+fn distance(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+fn deblock(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, size: usize, vertical: bool,
+           edge: usize, qp: i32, alpha_offset: i32, beta_offset: i32) {
+    let index = clip(qp + alpha_offset, 0i32, 51i32).to_usize()
+    let alpha = ALPHA[index]
+    let beta = BETA[clip(qp + beta_offset, 0i32, 51i32).to_usize()]
+    if alpha == 0i32 || beta == 0i32 { return }
+    let step = if vertical { 1usize } else { stride }
+    let along = if vertical { stride } else { 1usize }
+    let start = y * stride + x + edge * step
+    for i in 0usize..size {
+        let base = start + i * along
+        let p0 = plane[base - step].to_i32()
+        let p1 = plane[base - 2usize * step].to_i32()
+        let p2 = plane[base - 3usize * step].to_i32()
+        let q0 = plane[base].to_i32()
+        let q1 = plane[base + step].to_i32()
+        let q2 = plane[base + 2usize * step].to_i32()
+        let delta = distance(p0, q0)
+        if delta >= alpha || distance(p0, p1) >= beta || distance(q0, q1) >= beta { continue }
+        let ap = size == 16usize && distance(p0, p2) < beta
+        let aq = size == 16usize && distance(q0, q2) < beta
+        if edge == 0usize {
+            let strong = delta < (alpha >> 2u32) + 2i32
+            if strong && ap {
+                let p3 = plane[base - 4usize * step].to_i32()
+                plane[base - step] = ((p2 + 2i32 * (p1 + p0 + q0) + q1 + 4i32) >> 3u32).to_u8()
+                plane[base - 2usize * step] = ((p2 + p1 + p0 + q0 + 2i32) >> 2u32).to_u8()
+                plane[base - 3usize * step] = ((2i32 * p3 + 3i32 * p2 + p1 + p0 + q0 + 4i32) >> 3u32).to_u8()
+            } else { plane[base - step] = ((2i32 * p1 + p0 + q1 + 2i32) >> 2u32).to_u8() }
+            if strong && aq {
+                let q3 = plane[base + 3usize * step].to_i32()
+                plane[base] = ((q2 + 2i32 * (q1 + q0 + p0) + p1 + 4i32) >> 3u32).to_u8()
+                plane[base + step] = ((q2 + q1 + q0 + p0 + 2i32) >> 2u32).to_u8()
+                plane[base + 2usize * step] = ((2i32 * q3 + 3i32 * q2 + q1 + q0 + p0 + 4i32) >> 3u32).to_u8()
+            } else { plane[base] = ((2i32 * q1 + q0 + p1 + 2i32) >> 2u32).to_u8() }
+        } else {
+            let t = TC3[index]
+            let mut bound = t
+            if size == 8usize { bound += 1i32 }
+            if ap {
+                bound += 1i32
+                let d = (p2 + mean(p0, q0) - 2i32 * p1) >> 1u32
+                plane[base - 2usize * step] = pixel(p1 + clip(d, -t, t))
+            }
+            if aq {
+                bound += 1i32
+                let d = (q2 + mean(p0, q0) - 2i32 * q1) >> 1u32
+                plane[base + step] = pixel(q1 + clip(d, -t, t))
+            }
+            let change = clip((4i32 * (q0 - p0) + p1 - q1 + 4i32) >> 3u32, -bound, bound)
+            plane[base - step] = pixel(p0 + change)
+            plane[base] = pixel(q0 - change)
+        }
+    }
+}
+
+fn filter_plane(mut plane: Vec<u8>, cols: usize, size: usize, qps: [u8], a: i32, b: i32) {
+    for mb in 0usize..qps.len() {
+        let x = mb % cols * size
+        let y = mb / cols * size
+        for axis in 0usize..2usize {
+            let vertical = axis == 0usize
+            for j in 0usize..(size / 4usize) {
+                let mut q = qps[mb].to_i32()
+                if j == 0usize {
+                    if (vertical && x == 0usize) || (!vertical && y == 0usize) { continue }
+                    let neighbor = if vertical { mb - 1usize } else { mb - cols }
+                    q = mean(q, qps[neighbor].to_i32())
+                }
+                deblock(mut plane, cols * size, x, y, size, vertical, j * 4usize, q, a, b)
+            }
+        }
+    }
+}
+
+fn append_cropped(mut result: Vec<u8>, plane: [u8], seq: Sequence, divisor: usize) {
+    let stride = seq.cols * 16usize / divisor
+    for y in 0usize..(seq.height / divisor) {
+        let start = (seq.top / divisor + y) * stride + seq.left / divisor
+        for x in 0usize..(seq.width / divisor) { result.push(plane[start + x]) }
+    }
+}
+
+fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams) -> Result<AvcPicture, MediaError> {
+    let first = b.ue()
+    let slice_type = b.ue()
+    if first != 0u32 || (slice_type != 2u32 && slice_type != 7u32) {
+        return Err(media_err(.UnsupportedFeature, 0usize, 1420u32))
+    }
+    if b.ue() != pps.id || b.read(seq.frame_bits) != 0u32 || b.ue() > 65535u32 {
+        return Err(media_err(.InvalidHeader, 0usize, 1421u32))
+    }
+    if seq.poc_type == 0u32 {
+        b.read(seq.poc_bits)
+        if pps.bottom_poc { b.se() }
+    } else if seq.poc_type == 1u32 && !seq.poc_zero {
+        b.se()
+        if pps.bottom_poc { b.se() }
+    }
+    b.read(2u32)
+    let mut qp = pps.qp + b.se()
+    let disable = if pps.filter { b.ue() } else { 0u32 }
+    let mut alpha = 0i32
+    let mut beta = 0i32
+    if pps.filter && disable != 1u32 {
+        alpha = 2i32 * b.se()
+        beta = 2i32 * b.se()
+    }
+    if b.failed || disable > 2u32 || qp < 0i32 || qp > 51i32 ||
+       alpha < -12i32 || alpha > 12i32 || beta < -12i32 || beta > 12i32 {
+        return Err(media_err(.InvalidHeader, b.pos / 8usize, 1422u32))
+    }
+    let count = seq.cols * seq.rows
+    let stride = seq.cols * 16usize
+    let mut y_plane = alloc_zeroed_bytes(count * 256usize)
+    let mut u_plane = alloc_zeroed_bytes(count * 64usize)
+    let mut v_plane = alloc_zeroed_bytes(count * 64usize)
+    let mut modes = alloc_zeroed_bytes(count * 16usize)
+    let mut y_counts = alloc_zeroed_bytes(count * 16usize)
+    let mut u_counts = alloc_zeroed_bytes(count * 4usize)
+    let mut v_counts = alloc_zeroed_bytes(count * 4usize)
+    let mut q_y = alloc_zeroed_bytes(count)
+    let mut q_c = alloc_zeroed_bytes(count)
+    for mb in 0usize..count {
+        let x = mb % seq.cols * 16usize
+        let y = mb / seq.cols * 16usize
+        let kind = b.ue().to_usize()
+        if b.failed || kind > 25usize { return Err(media_err(.InvalidData, b.pos / 8usize, 1423u32)) }
+        intra_modes(mut b, mut modes, stride / 4usize, (y / 4usize) * (stride / 4usize) + x / 4usize, kind == 0usize)?
+        if kind == 25usize {
+            while b.pos % 8usize != 0usize {
+                if b.failed || b.flag() { return Err(media_err(.InvalidData, b.pos / 8usize, 1424u32)) }
+            }
+            pcm(mut b, mut y_plane, mut y_counts, stride, x, y, 16usize)
+            pcm(mut b, mut u_plane, mut u_counts, stride / 2usize, x / 2usize, y / 2usize, 8usize)
+            pcm(mut b, mut v_plane, mut v_counts, stride / 2usize, x / 2usize, y / 2usize, 8usize)
+            q_c[mb] = chroma_qp(0i32, pps.chroma_offset).to_u8()
+            continue
+        }
+        let c_mode = b.ue().to_usize()
+        if c_mode > 3usize { return Err(media_err(.InvalidData, b.pos / 8usize, 1425u32)) }
+        let mut pattern = 0usize
+        if kind == 0usize {
+            let code = b.ue().to_usize()
+            if code >= 48usize { return Err(media_err(.InvalidData, b.pos / 8usize, 1426u32)) }
+            pattern = INTRA_PATTERN[code]
+        } else {
+            pattern = ((kind - 1usize) / 4usize % 3usize) * 16usize
+            if kind > 12usize { pattern += 15usize }
+        }
+        if pattern != 0usize || kind != 0usize {
+            let delta = b.se()
+            if delta < -26i32 || delta > 25i32 { return Err(media_err(.InvalidData, b.pos / 8usize, 1427u32)) }
+            qp = (qp + delta + 52i32) % 52i32
+        }
+        let cq = chroma_qp(qp, pps.chroma_offset)
+        q_y[mb] = qp.to_u8()
+        q_c[mb] = cq.to_u8()
+        luma(mut b, mut y_plane, mut y_counts, modes.as_slice(), stride, x, y, kind, pattern, qp)?
+        let mut u_dc = [0i64; 16]
+        let mut v_dc = [0i64; 16]
+        if pattern >= 16usize {
+            residual(mut b, 0usize, 4usize, mut u_dc)?
+            residual(mut b, 0usize, 4usize, mut v_dc)?
+        }
+        chroma(mut b, mut u_plane, mut u_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, u_dc)?
+        chroma(mut b, mut v_plane, mut v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, v_dc)?
+    }
+    if !b.finish() { return Err(media_err(.InvalidData, b.pos / 8usize, 1428u32)) }
+    if disable != 1u32 {
+        filter_plane(mut y_plane, seq.cols, 16usize, q_y.as_slice(), alpha, beta)
+        filter_plane(mut u_plane, seq.cols, 8usize, q_c.as_slice(), alpha, beta)
+        filter_plane(mut v_plane, seq.cols, 8usize, q_c.as_slice(), alpha, beta)
+    }
+    let mut result: Vec<u8> = Vec.with_capacity(seq.width * seq.height * 3usize / 2usize)
+    append_cropped(mut result, y_plane.as_slice(), seq, 1usize)
+    append_cropped(mut result, u_plane.as_slice(), seq, 2usize)
+    append_cropped(mut result, v_plane.as_slice(), seq, 2usize)
+    Ok(AvcPicture { width: seq.width.to_u32(), height: seq.height.to_u32(), pixels: result })
+}
+
+struct AnnexB {
+    pos: usize,
+    chunks: usize,
+    limit: usize,
+}
+
+impl AnnexB {
+    fn next(mut self, data: [u8], expected: u8) -> Result<Bits, MediaError> {
+        while self.pos < data.len() {
+            if self.chunks >= self.limit { return Err(media_err(.LimitExceeded, self.pos, 1430u32)) }
+            self.chunks += 1usize
+            let prefix = self.pos
+            while self.pos < data.len() && data[self.pos] == 0u8 { self.pos += 1usize }
+            if self.pos - prefix < 2usize || data.len() - self.pos < 2usize || data[self.pos] != 1u8 {
+                return Err(media_err(.InvalidMagic, prefix, 1431u32))
+            }
+            let header = data[self.pos + 1usize]
+            let kind = header & 31u8
+            self.pos += 2usize
+            let start = self.pos
+            let mut zeros = 0usize
+            while self.pos < data.len() {
+                let octet = data[self.pos]
+                if octet == 1u8 && zeros >= 2usize { break }
+                zeros = if octet == 0u8 { zeros + 1usize } else { 0usize }
+                self.pos += 1usize
+            }
+            let end = self.pos - zeros
+            if self.pos < data.len() { self.pos = end }
+            if header & 128u8 != 0u8 || end <= start {
+                return Err(media_err(.InvalidHeader, start, 1432u32))
+            }
+            if kind == 6u8 || kind == 9u8 || kind == 12u8 { continue }
+            if kind != expected || header & 96u8 == 0u8 {
+                return Err(media_err(.UnsupportedFeature, start, 1433u32))
+            }
+            return rbsp(data, start, end)
+        }
+        Err(media_err(.Truncated, self.pos, 1434u32))
+    }
+}
+
+/// Decode one Annex B access unit with in-band SPS and PPS parameter sets.
+/// Reject multi-slice, interlaced, CABAC and predictive video explicitly.
+pub fn decode_h264_idr(data: [u8], limits: MediaLimits) -> Result<AvcPicture, MediaError> {
+    if data.len() == 0usize { return Err(media_err(.Empty, 0usize, 1435u32)) }
+    if data.len() > limits.max_input_bytes || limits.max_frames == 0usize {
+        return Err(media_err(.LimitExceeded, 0usize, 1436u32))
+    }
+    let mut stream = AnnexB { pos: 0usize, chunks: 0usize, limit: limits.max_chunks }
+    let mut sps = stream.next(data, 7u8)?
+    let seq = read_sequence(mut sps, limits)?
+    let mut params = stream.next(data, 8u8)?
+    let pps = read_params(mut params, seq)?
+    let mut slice = stream.next(data, 5u8)?
+    if stream.pos != data.len() { return Err(media_err(.UnsupportedFeature, stream.pos, 1437u32)) }
+    read_slice(mut slice, seq, pps)
+}

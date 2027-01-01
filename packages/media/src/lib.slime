@@ -8,6 +8,7 @@ pub mod png
 pub mod jpeg
 pub mod webp
 pub mod vp8
+pub mod h264
 pub mod avif
 pub mod svg
 pub mod opentype
@@ -186,4 +187,33 @@ test "VP8 packet, output and reference bounds" {
     assert video.pixels[1536usize] == 41u8
     assert video.pixels[2560usize] == 240u8
     assert video.pixels[2816usize] == 110u8
+}
+
+test "H264 baseline picture bounds and planar samples" {
+    // 16x16 red libx264 stream at QP 26 with the optional SEI removed.
+    let input = [
+        0u8, 0u8, 0u8, 1u8, 103u8, 66u8, 192u8, 10u8, 221u8, 236u8,
+        4u8, 64u8, 0u8, 0u8, 3u8, 0u8, 64u8, 0u8, 0u8, 12u8,
+        131u8, 196u8, 137u8, 224u8, 0u8, 0u8, 0u8, 1u8, 104u8, 206u8,
+        50u8, 200u8, 0u8, 0u8, 1u8, 101u8, 136u8, 132u8, 58u8, 17u8,
+        138u8, 0u8, 2u8, 16u8, 241u8, 192u8, 0u8, 64u8, 214u8, 56u8,
+        0u8, 8u8, 111u8, 96u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_output_bytes = 383usize
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_output_bytes = 384usize
+    limits.max_chunks = 2usize
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_chunks = 3usize
+    limits.max_pixels = 255u64
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_pixels = 256u64
+    let picture = h264.decode_h264_idr(input, limits)?
+    assert picture.width == 16u32 && picture.height == 16u32
+    assert picture.pixels.len() == 384usize
+    for i in 0usize..384usize {
+        let sample = if i < 256usize { 81u8 } else if i < 320usize { 90u8 } else { 240u8 }
+        assert picture.pixels[i] == sample
+    }
 }
