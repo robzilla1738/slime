@@ -132,6 +132,35 @@ impl BloodCtx<'_> {
         Some(self.borrowed_methods.specialize(owner, &args, ty))
     }
 
+    pub(super) fn method_inputs(
+        &self,
+        receiver: &str,
+        method: &str,
+        types: &[TypeExpr],
+    ) -> (Vec<String>, Vec<bool>) {
+        let (owner, mut args) = split_application(receiver).unwrap_or((receiver, vec![]));
+        let key = safe_ident(&format!("{owner}.{method}"));
+        let explicit = types.iter().map(|t| self.fmt_type(t)).collect::<Vec<_>>();
+        args.extend(explicit.iter().map(String::as_str));
+        let inputs = self
+            .fn_param_types
+            .get(&key)
+            .and_then(|v| v.get(1..))
+            .unwrap_or_default();
+        let modes = self
+            .fn_param_muts
+            .get(&key)
+            .and_then(|v| v.get(1..))
+            .unwrap_or_default();
+        (
+            inputs
+                .iter()
+                .map(|ty| self.borrowed_methods.specialize(&key, &args, ty))
+                .collect(),
+            modes.to_vec(),
+        )
+    }
+
     pub(super) fn call_result(
         &self,
         receiver: &str,

@@ -2050,6 +2050,16 @@ impl BloodCtx<'_> {
                     .filter(|_| found.len() == 1)
                     .map(String::as_str)
             });
+            if let ("Some" | "Err" | "Ok",[sub])=(name.as_str(),args.as_slice()) {
+                self.bind_record_fields(sub,variant_input(name,expected),scope);
+            }
+            if let Some((owner,fields))=self.positional_record(name,owner,args.len()){
+                for (p,field) in args.iter().zip(fields) {
+                    let ty=self.field_type(&format!("{owner}.{name}"),&field);
+                    bind_match_pat_type(p,ty.as_deref(),scope);
+                    self.bind_record_fields(p,ty.as_deref(),scope);
+                }
+            }
             if let Some(types)=owner.and_then(|t|self.tuple_payloads.get(&(t.trim_start_matches("view ").to_owned(),id))) {
                 for (p,ty) in args.iter().zip(types){
                     bind_match_pat_type(p,Some(ty),scope);
@@ -2117,7 +2127,7 @@ impl BloodCtx<'_> {
                         let parts=fields.into_iter().zip(args).map(|(field,pat)|format!("{field}: {}",self.render_pattern(pat))).collect::<Vec<_>>();
                         return format!("{owner}.{} {{ {} }}",safe_ident(name),parts.join(", "));
                     }
-                    let parts: Vec<String> = args.iter().map(|e| self.render_pattern(e)).collect();
+                    let parts: Vec<String> = args.iter().map(|e| self.pattern_at(e,variant_input(name,expected))).collect();
                     format!("{head}({})", parts.join(", "))
                 }
             }
@@ -2699,13 +2709,18 @@ impl BloodCtx<'_> {
                     .map(|(types, _)| type_components(types).collect())
                     .unwrap_or_default();
                 let mut scope = BTreeMap::new();
+                let mut reads=String::new();
                 let ps: Vec<String> = params
                     .iter()
                     .enumerate()
                     .map(|(i, p)| {
                         let ty = inputs.get(i).copied().unwrap_or("");
                         let value = ty.trim_start_matches("mut ");
-                        if !value.is_empty() {
+                        if let (Some(inner),Pattern::Ident(name))=(value.strip_prefix("view ").filter(|t|is_int_type_name(t)||is_float_type_name(t)||*t=="bool"),p) {
+                            let id=safe_ident(name);
+                            reads.push_str(&format!("let {id} = {id}.copied()\n"));
+                            bind_match_pat_type(p,Some(inner),&mut scope);
+                        } else if !value.is_empty() {
                             bind_match_pat_type(p, Some(value), &mut scope);
                         }
                         let mode = if value == ty { "" } else { "mut " };
@@ -2715,7 +2730,7 @@ impl BloodCtx<'_> {
                 self.local_types.push(scope);
                 let bs = self.render_inline_block(body);
                 self.local_types.pop();
-                format!("|{}| {{ {bs} }}", ps.join(", "))
+                format!("|{}| {{ {reads}{bs} }}", ps.join(", "))
             }
             Expr::SpecialBlock { kind, body, line } => {
                 let code = match kind.as_str() {
@@ -2812,6 +2827,9 @@ impl BloodCtx<'_> {
             }
         }
         if let Expr::Field(owner,method,_) = callee {
+            if method=="to_owned" && args.is_empty() && self.infer_expr_type(owner).is_some_and(|t|is_float_type_name(&t)||is_int_type_name(&t)||t=="bool") {
+                return self.render_expr(owner,None);
+            }
             if method=="clone" && args.is_empty() {
                 if let Some(ty) = self.infer_expr_type(owner) {
                     let inner=ty.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')).unwrap_or(&ty);
@@ -2890,7 +2908,7 @@ impl BloodCtx<'_> {
                 (self.fn_param_types.get(&name).cloned().unwrap_or_default(),self.fn_param_muts.get(&name).cloned().unwrap_or_default())
             }
             Expr::Field(owner,method,_) => {
-                let id = self.infer_expr_type(owner).map(|t|safe_ident(&format!("{t}.{method}"))).unwrap_or_default();
+                let ty = self.infer_expr_type(owner).unwrap_or_default();
                 if method=="push" && args.len()==1 {
                     if let Some(ty)=self.infer_expr_type(owner){
                         if let Some(elem)=ty.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')) {
@@ -2900,9 +2918,7 @@ impl BloodCtx<'_> {
                         }
                     }
                 }
-                let types=self.fn_param_types.get(&id).and_then(|v|v.get(1..)).unwrap_or_default();
-                let modes=self.fn_param_muts.get(&id).and_then(|v|v.get(1..)).unwrap_or_default();
-                (types.to_vec(),modes.to_vec())
+                self.method_inputs(&ty,method,type_args)
             }
             Expr::Ident(n, _) => {
                 let sn = safe_ident(n);
@@ -3141,6 +3157,15 @@ fn split_and<'a>(expr: &'a Expr,out:&mut Vec<&'a Expr>) {
     } else {out.push(expr)}
 }
 
+fn variant_input<'a>(name:&str, expected:Option<&'a str>)->Option<&'a str> {
+    let types=match name {
+        "Some"=>expected?.strip_prefix("Option<"),
+        "Ok" | "Err"=>expected?.strip_prefix("Result<"),
+        _=>None,
+    }?.strip_suffix('>')?;
+    type_components(types).nth(usize::from(name=="Err"))
+}
+
 fn bind_match_pat_type(pat: &Pattern, scrut_ty: Option<&str>, scope: &mut BTreeMap<String, String>) {
     let Some(st) = scrut_ty else { return };
     let st=if st=="_BloodOptionalText" {"Option<str>"} else {st};
@@ -3154,15 +3179,7 @@ fn bind_match_pat_type(pat: &Pattern, scrut_ty: Option<&str>, scope: &mut BTreeM
             }
         }
         Pattern::Variant { name, args, .. } if args.len() == 1 => {
-            let inner = match name.as_str() {
-                "Some" => st.strip_prefix("Option<"),
-                "Ok" | "Err" => st.strip_prefix("Result<"),
-                _ => None,
-            };
-            if let Some(types) = inner.and_then(|s| s.strip_suffix('>')) {
-                let ty = type_components(types).nth(usize::from(name == "Err"));
-                bind_match_pat_type(&args[0], ty, scope);
-            }
+            bind_match_pat_type(&args[0], variant_input(name,Some(st)), scope);
         }
         _ => {}
     }
