@@ -55,10 +55,15 @@ int main(void) {
     slime_task_scope_set_limit(scope, 3);
     assert(slime_task_scope_spawn(scope, 0, "compact recv", receive, empty));
     assert(slime_task_scope_spawn_fiber(scope, 0, "fiber recv", receive_fiber, empty));
-    assert(slime_task_scope_spawn(scope, 0, "compact send", send_value, full));
+    slime_task_id_t sender = slime_task_scope_spawn(scope, 0, "compact send", send_value, full);
+    assert(sender);
     assert(!slime_task_scope_spawn(scope, 0, "pending", send_value, empty));
     assert(slime_task_scope_join_all(scope, NULL, NULL, NULL) == SLIME_SCOPE_DEADLOCK);
     assert(!slime_task_pool_parked_count(pool));
+    /* The cancelled send owns a queued result until the caller reclaims it. */
+    int rejected;
+    assert(slime_chan_take_send_wait_result(full, sender, &rejected) == -3);
+    assert(rejected == 41);
     assert(!slime_chan_waiter_count(empty) && !slime_chan_waiter_count(full));
     slime_task_scope_destroy(scope);
     slime_chan_destroy(empty);
