@@ -2928,6 +2928,12 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
     // short-circuited operand may never register its guards at runtime.
     if cg.cleanup_count > mark {
         let ty = infer_ty(prog, ast, cg, eid, expected)
+        // Views do not transfer their backing. Leave any receiver guards
+        // with the outer expression until it has consumed the entire view.
+        if ty == "str" || (ty.starts_with("[") && slice_type(ty.as_str()) == ty) ||
+           cg.checked.view_sources[cg.mod_off + eid.to_usize()] != NO_NODE {
+            return value
+        }
         let result = finish_scope(mut cg, mark, ty.as_str(), value.as_str())
         cg.cleanup_count = mark
         return result
