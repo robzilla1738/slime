@@ -1,8 +1,9 @@
 //! OpenType / TrueType (sfnt) font parser, text shaper, and `glyf` contour reader.
 //! Supports `head`, `maxp`, `hhea`, `hmtx`, `cmap` (formats 0, 4, 6, 12), `loca`
 //! (short & long), `glyf` (simple + compound with recursion limit), `kern`
-//! (format 0), default Latin and Arabic GSUB single and ligature substitutions and GPOS pair advances.
+//! (format 0), script-selected GSUB substitutions and GPOS pair and mark positioning.
 
+use text.norm.{compose_pair, combining_class}
 use super.arabic.{block, joining, forms, ISOL, FINA, MEDI, INIT, MARK, HIDDEN}
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -392,10 +393,75 @@ const ARAB: u32 = 0x61726162u32
 const LATN: u32 = 0x6c61746eu32
 const DFLT: u32 = 0x44464c54u32
 
+const HEBR: u32 = 0x68656272u32
+const GREK: u32 = 0x6772656bu32
+const CYRL: u32 = 0x6379726cu32
+
+// A zero tag is neutral. A script conflict selects DFLT instead of
+// guessing the direction of a mixed paragraph.
+fn script_of(cp: u32) -> u32 {
+    if block(cp) { return ARAB }
+    if cp >= 0x0590u32 && cp <= 0x05ffu32 || cp >= 0xfb1du32 && cp <= 0xfb4fu32 { return HEBR }
+    if cp >= 0x0370u32 && cp <= 0x03ffu32 || cp >= 0x1f00u32 && cp <= 0x1fffu32 { return GREK }
+    if cp >= 0x0400u32 && cp <= 0x052fu32 || cp >= 0xa640u32 && cp <= 0xa69fu32 ||
+       cp >= 0x1c80u32 && cp <= 0x1c8fu32 { return CYRL }
+    if cp <= 0x40u32 || cp >= 0x5bu32 && cp <= 0x60u32 || cp >= 0x7bu32 && cp <= 0xbfu32 ||
+       cp >= 0x2000u32 && cp <= 0x206fu32 || combining_class(cp) != 0u8 { return 0u32 }
+    if latin_run_character(cp) { LATN } else { DFLT }
+}
+
+// Hebrew composition lookups consume shin/sin dots and dagesh before
+// vowel points. Preserve input order between marks of the same class.
+fn mark_order(cp: u32) -> u8 {
+    let c = combining_class(cp)
+    if c < 10u8 || c > 25u8 { return c }
+    // Shin dot, sin dot, dagesh, rafe, holam, reduced vowels, full
+    // vowels, sheva, hiriq, qubuts and meteg use distinct script order.
+    let order = [22u8, 15u8, 16u8, 17u8, 23u8, 18u8, 19u8, 20u8,
+                 21u8, 14u8, 24u8, 12u8, 25u8, 13u8, 10u8, 11u8]
+    order[(c - 10u8).to_usize()]
+}
+
+fn order_marks(mut scalars: Vec<u32>, start: usize, end: usize) {
+    let mut ordered = true
+    for i in (start + 1usize)..end {
+        if mark_order(scalars[i - 1usize]) > mark_order(scalars[i]) { ordered = false; break }
+    }
+    if ordered { return }
+    // Counting sort keeps very long combining sequences linear.
+    let mut offsets = [0usize; 256]
+    for i in start..end { offsets[mark_order(scalars[i]).to_usize()] += 1usize }
+    let mut sum = 0usize
+    for i in 0usize..256usize {
+        let count = offsets[i]
+        offsets[i] = sum
+        sum += count
+    }
+    let mut sorted: Vec<u32> = Vec.with_capacity(end - start)
+    for i in start..end { sorted.push(0u32) }
+    for i in start..end {
+        let c = mark_order(scalars[i]).to_usize()
+        sorted[offsets[c]] = scalars[i]
+        offsets[c] += 1usize
+    }
+    for i in start..end { scalars[i] = sorted[i - start] }
+}
+
 /// Shape one horizontal script run, preserving UTF-8 byte clusters.
-/// Arabic text is supplied in logical order and returned in visual order.
+/// Arabic and Hebrew text is supplied in logical order and returned in visual order.
 /// Split mixed-direction paragraphs into runs before calling.
 pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<ShapedGlyph>, MediaError> {
+    shape_run(data, text, limits, false)
+}
+
+/// Position glyphs with the legacy kern adjustment split across adjacent
+/// advance cells. The second origin is shifted by the remaining amount,
+/// preserving the same painted positions and total width as shape_text.
+pub fn layout_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<ShapedGlyph>, MediaError> {
+    shape_run(data, text, limits, true)
+}
+
+fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Result<Vec<ShapedGlyph>, MediaError> {
     let tables = parse_sfnt_tables(data, limits)?
     let metrics = probe_font(data, limits)?
     let Some(cmap) = find_table(tables.as_slice(), tag4(99u8, 109u8, 97u8, 112u8)) else {
@@ -414,13 +480,13 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
     let capacity = limits.max_output_bytes / 32usize
     let mut gids: Vec<u16> = Vec.new()
     let mut clusters: Vec<usize> = Vec.new()
-    let mut latin = true
-    let mut arabic = true
-    let mut has_arabic = false
+    let mut scalars: Vec<u32> = Vec.new()
+    let mut offsets: Vec<usize> = Vec.new()
+    let mut selected = 0u32
     let mut masks: Vec<u8> = Vec.new()
     let mut i = 0usize
     while i < tb.len() {
-        if gids.len() >= capacity { return Err(media_err(.LimitExceeded, i, 1031u32)) }
+        if scalars.len() >= capacity { return Err(media_err(.LimitExceeded, i, 1031u32)) }
         let cluster = i
         let b0 = tb[i].to_u32()
         let mut cp = 0xfffdu32
@@ -440,26 +506,64 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
         } else {
             return Err(media_err(.InvalidData, i, 952u32))
         }
-        let gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, cp, metrics.num_glyphs)?
-        if !latin_run_character(cp) { latin = false }
-        if block(cp) { has_arabic = true }
-        else if !((cp >= 0x20u32 && cp <= 0x40u32) || (cp >= 0x2000u32 && cp <= 0x206fu32)) {
-            arabic = false
+        let tag = script_of(cp)
+        if tag != 0u32 {
+            if selected == 0u32 { selected = tag }
+            else if tag != selected { selected = DFLT }
         }
-        masks.push(joining(cp))
+        scalars.push(cp)
+        offsets.push(cluster)
+    }
+    let script = if selected == 0u32 { LATN } else { selected }
+    let rtl = script == ARAB || script == HEBR
+    let compose = script == HEBR || script == LATN || script == GREK || script == CYRL
+    let mut pos = 0usize
+    let mut marked = false
+    while pos < scalars.len() {
+        let mut cp = scalars[pos]
+        let mut gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, cp, metrics.num_glyphs)?
+        let cluster = offsets[pos]
+        let starter = gids.len()
         gids.push(gid)
         clusters.push(cluster)
+        masks.push(if script == ARAB { joining(cp) } else { 0u8 })
+        pos += 1usize
+        if !compose || pos == scalars.len() || combining_class(scalars[pos]) == 0u8 { continue }
+        let start = pos
+        while pos < scalars.len() && combining_class(scalars[pos]) != 0u8 { pos += 1usize }
+        if pos - start > 1usize { order_marks(mut scalars, start, pos) }
+        let mut blocked = 0u8
+        for j in start..pos {
+            let accent = scalars[j]
+            let class = mark_order(accent)
+            // Compose only when the font has a glyph for the result.
+            // Otherwise preserve both glyphs for GSUB and GPOS.
+            if class > blocked {
+                let combined = compose_pair(cp, accent)
+                if combined != 0u32 {
+                    gid = cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, combined, metrics.num_glyphs)?
+                    if gid != 0u16 {
+                        cp = combined
+                        gids[starter] = gid
+                        continue
+                    }
+                }
+            }
+            gids.push(cmap_lookup(data, cmap.offset, cmap.length, sub_off, fmt, accent, metrics.num_glyphs)?)
+            clusters.push(cluster)
+            masks.push(MARK)
+            marked = true
+            blocked = class
+        }
     }
-    let rtl = arabic && has_arabic
-    let script = if rtl { ARAB } else if latin { LATN } else { DFLT }
     let mut components: Vec<u16> = Vec.new()
-    if rtl {
-        forms(mut masks, mut clusters)
+    if script == ARAB { forms(mut masks, mut clusters) }
+    if marked || rtl {
         for i in 0usize..masks.len() { components.push(0u16) }
     }
     if let Some(gsub) = find_table(tables.as_slice(), tag4(71u8, 83u8, 85u8, 66u8)) {
         let enabled = default_lookups(data, gsub, script, limits)?
-        substitute(data, gsub, mut gids, mut clusters, mut masks, mut components, rtl, enabled.as_slice(), 0u16, metrics.num_glyphs, limits)?
+        substitute(data, gsub, mut gids, mut clusters, mut masks, mut components, script == ARAB, enabled.as_slice(), 0u16, metrics.num_glyphs, limits)?
     }
     let mut out: Vec<ShapedGlyph> = Vec.with_capacity(gids.len())
     let space = if rtl {
@@ -467,7 +571,7 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
     } else { 0u16 }
     for index in 0usize..gids.len() {
         let gid = if rtl && masks[index] & HIDDEN != 0u8 { space } else { gids[index] }
-        let adv = if rtl && masks[index] & (MARK | HIDDEN) != 0u8 { 0i32 }
+        let adv = if masks[index] & (MARK | HIDDEN) != 0u8 { 0i32 }
                   else { glyph_advance(data, hmtx, metrics.num_hmetrics, gid)? }
         out.push(ShapedGlyph {
             glyph_id: gid,
@@ -482,17 +586,19 @@ pub fn shape_text(data: [u8], text: str, limits: MediaLimits) -> Result<Vec<Shap
     if let Some(gpos) = gpos_opt {
         let enabled = default_lookups(data, gpos, script, limits)?
         positioned = position_pairs(data, gpos, mut out, enabled.as_slice(), limits)?
-        if rtl {
-            position_marks(data, gpos, mut out, masks.as_slice(), components.as_slice(), enabled.as_slice(), limits)?
+        if marked || rtl {
+            position_marks(data, gpos, mut out, masks.as_slice(), components.as_slice(), enabled.as_slice(), rtl, limits)?
         }
     }
     if !positioned {
         if let Some(kt) = kern_opt {
             for i in 1usize..out.len() {
                 let k = kern_pair_fmt0(data, kt, out[i - 1usize].glyph_id, out[i].glyph_id)?
-                let mut glyph = out[i - 1usize]
-                glyph.x_advance += k
-                out[i - 1usize] = glyph
+                let before = if split_kern { k >> 1u32 } else { k }
+                let after = k - before
+                out[i - 1usize].x_advance += before
+                out[i].x_advance += after
+                out[i].x_offset = checked_coord_i32(out[i].x_offset.to_f64() + after.to_f64(), kt.offset)?
             }
         }
     }
@@ -1119,10 +1225,10 @@ fn adjust(data: [u8], start: usize, fmt: u16, glyph: ShapedGlyph) -> Result<Shap
     for i in 0usize..4usize {
         if (fmt & (1u16 << i.to_u32())) == 0u16 { continue }
         let delta = read_i16_be(data, pos)?.to_i32()
-        if i == 0usize { out.x_offset += delta }
-        else if i == 1usize { out.y_offset += delta }
-        else if i == 2usize { out.x_advance += delta }
-        else { out.y_advance += delta }
+        if i == 0usize { out.x_offset = checked_coord_i32(out.x_offset.to_f64() + delta.to_f64(), pos)? }
+        else if i == 1usize { out.y_offset = checked_coord_i32(out.y_offset.to_f64() + delta.to_f64(), pos)? }
+        else if i == 2usize { out.x_advance = checked_coord_i32(out.x_advance.to_f64() + delta.to_f64(), pos)? }
+        else { out.y_advance = checked_coord_i32(out.y_advance.to_f64() + delta.to_f64(), pos)? }
         pos += 2usize
     }
     Ok(out)
@@ -1223,14 +1329,112 @@ fn attach_mark(data: [u8], sub: usize, end: usize, kind: u16, base: ShapedGlyph,
 }
 
 // A zero-advance RTL mark and its parent share an origin after reversal.
+fn position_one_mark(data: [u8], sub: usize, end: usize, op: u16, glyphs: [ShapedGlyph],
+                     base: usize, pos: usize, component: u16, rtl: bool, limits: MediaLimits) -> Result<Option<ShapedGlyph>, MediaError> {
+    if op == 6u16 && pos == base + 1usize { return Ok(None) }
+    let parent = if op == 6u16 { pos - 1usize } else { base }
+    if let Some(mark) = attach_mark(data, sub, end, op, glyphs[parent], glyphs[pos], component, limits)? {
+        let mut anchored = mark
+        if !rtl && parent == base {
+            anchored.x_offset = checked_coord_i32(mark.x_offset.to_f64() - glyphs[base].x_advance.to_f64(), sub)?
+        }
+        return Ok(Some(anchored))
+    }
+    Ok(None)
+}
+
+// GPOS chaining contextual positioning, format 3. Backtrack coverages are
+// nearest first. Lookahead starts after the complete input sequence.
+fn mark_context(data: [u8], sub: usize, end: usize, glyphs: [ShapedGlyph],
+                pos: usize, limits: MediaLimits) -> Result<Option<(usize, usize)>, MediaError> {
+    if read_u16_be(data, sub)? != 3u16 { return Ok(None) }
+    let mut cursor = sub + 2usize
+    let mut input = 0usize
+    for part in 0usize..3usize {
+        let n = layout_count(data, cursor, end, 2usize, limits)?
+        cursor += 2usize
+        if part == 0usize {
+            if n > pos { return Ok(None) }
+        } else if n > glyphs.len() - pos - input { return Ok(None) }
+        for i in 0usize..n {
+            let idx = if part == 0usize { pos - i - 1usize } else { pos + input + i }
+            let list = relative(data, sub, cursor + 2usize * i, end, 4usize)?
+            if ot_coverage_index(data, list, end, glyphs[idx].glyph_id)? < 0i32 { return Ok(None) }
+        }
+        if part == 1usize {
+            if n == 0usize { return Err(media_err(.InvalidData, cursor, 1051u32)) }
+            input = n
+        }
+        cursor += 2usize * n
+    }
+    Ok(Some((cursor, input)))
+}
+
+fn single_adjust(data: [u8], sub: usize, end: usize, glyph: ShapedGlyph, limits: MediaLimits) -> Result<Option<ShapedGlyph>, MediaError> {
+    let fmt = read_u16_be(data, sub)?
+    let coverage = relative(data, sub, sub + 2usize, end, 4usize)?
+    let index = ot_coverage_index(data, coverage, end, glyph.glyph_id)?
+    if index < 0i32 { return Ok(None) }
+    let value = read_u16_be(data, sub + 4usize)?
+    if value > 255u16 { return Err(media_err(.InvalidData, sub, 1052u32)) }
+    let size = ot_value_record_size(value)
+    let mut offset = sub + 6usize
+    if fmt == 2u16 {
+        let length = layout_count(data, offset, end, size, limits)?
+        if index.to_usize() >= length { return Err(media_err(.InvalidData, offset, 1053u32)) }
+        offset += 2usize + index.to_usize() * size
+    } else if fmt != 1u16 { return Err(media_err(.UnsupportedFeature, sub, 1054u32)) }
+    if size > end - offset { return Err(media_err(.Truncated, sub, 1055u32)) }
+    Ok(Some(adjust(data, offset, value, glyph)?))
+}
+
+// Resolve only leaf operations here. A font cannot recurse through a
+// positioning record that refers back to this or another context table.
+fn apply_mark_records(data: [u8], list: usize, end: usize, cursor: usize, input: usize,
+                      mut glyphs: Vec<ShapedGlyph>, masks: [u8], components: [u16], base: usize,
+                      pos: usize, rtl: bool, limits: MediaLimits) -> Result<(), MediaError> {
+    let records = layout_count(data, cursor, end, 4usize, limits)?
+    let count = layout_count(data, list, end, 2usize, limits)?
+    for k in 0usize..records {
+        let record = cursor + 2usize + k * 4usize
+        let item = read_u16_be(data, record)?.to_usize()
+        let i = read_u16_be(data, record + 2usize)?.to_usize()
+        if item >= input || i >= count { return Err(media_err(.InvalidData, record, 1056u32)) }
+        let target = pos + item
+        let mut parent = base
+        for j in pos..target {
+            if masks[j] != MARK { parent = j }
+        }
+        let lookup = relative(data, list, list + 2usize + i * 2usize, end, 6usize)?
+        let kind = read_u16_be(data, lookup)?
+        let n = layout_count(data, lookup + 4usize, end, 2usize, limits)?
+        for j in 0usize..n {
+            let (op, sub) = layout_subtable(data, lookup, end, kind, j, 9u16)?
+            if op == 1u16 {
+                if let Some(mark) = single_adjust(data, sub, end, glyphs[target], limits)? {
+                    glyphs[target] = mark
+                    break
+                }
+            } else if op >= 4u16 && op <= 6u16 && masks[target] == MARK {
+                if let Some(mark) = position_one_mark(data, sub, end, op, glyphs.as_slice(), parent, target,
+                                                       components[target], rtl, limits)? {
+                    glyphs[target] = mark
+                    break
+                }
+            } else { return Err(media_err(.UnsupportedFeature, sub, 1057u32)) }
+        }
+    }
+    Ok(())
+}
+
 fn position_marks(data: [u8], table: SfntTable, mut glyphs: Vec<ShapedGlyph>, masks: [u8],
-                  components: [u16], enabled: [u8], limits: MediaLimits) -> Result<(), MediaError> {
+                  components: [u16], enabled: [u8], rtl: bool, limits: MediaLimits) -> Result<(), MediaError> {
     let (list, end) = ot_lookup_list_offset(data, table)?
     for i in 0usize..enabled.len() {
         if enabled[i] == 0u8 { continue }
         let lookup = relative(data, list, list + 2usize + i * 2usize, end, 6usize)?
         let kind = read_u16_be(data, lookup)?
-        if kind != 4u16 && kind != 5u16 && kind != 6u16 && kind != 9u16 { continue }
+        if kind != 4u16 && kind != 5u16 && kind != 6u16 && kind != 8u16 && kind != 9u16 { continue }
         let length = layout_count(data, lookup + 4usize, end, 2usize, limits)?
         let mut base = glyphs.len()
         for pos in 0usize..glyphs.len() {
@@ -1238,12 +1442,18 @@ fn position_marks(data: [u8], table: SfntTable, mut glyphs: Vec<ShapedGlyph>, ma
             if base == glyphs.len() { continue }
             for j in 0usize..length {
                 let (op, sub) = layout_subtable(data, lookup, end, kind, j, 9u16)?
-                if op != 4u16 && op != 5u16 && op != 6u16 { continue }
-                if op == 6u16 && pos == base + 1usize { continue }
-                let parent = if op == 6u16 { pos - 1usize } else { base }
-                if let Some(mark) = attach_mark(data, sub, end, op, glyphs[parent], glyphs[pos], components[pos], limits)? {
-                    glyphs[pos] = mark
-                    break
+                if op == 8u16 {
+                    if let Some(context) = mark_context(data, sub, end, glyphs.as_slice(), pos, limits)? {
+                        let (records, input) = context
+                        apply_mark_records(data, list, end, records, input, mut glyphs, masks, components, base, pos, rtl, limits)?
+                        break
+                    }
+                } else if op >= 4u16 && op <= 6u16 {
+                    if let Some(mark) = position_one_mark(data, sub, end, op, glyphs.as_slice(), base, pos,
+                                                           components[pos], rtl, limits)? {
+                        glyphs[pos] = mark
+                        break
+                    }
                 }
             }
         }
@@ -1318,7 +1528,7 @@ fn relative(data: [u8], base: usize, at: usize, end: usize, required: usize) -> 
 }
 
 fn default_feature(tag: u32, positioning: bool) -> bool {
-    if positioning { return tag == 0x6b65726eu32 } // kern
+    if positioning { return tag == 0x6b65726eu32 || tag == 0x6d61726bu32 || tag == 0x6d6b6d6bu32 } // kern, mark, mkmk
     // ccmp, locl, rlig, liga and clig, excluding discretionary alternates.
     tag == 0x63636d70u32 || tag == 0x6c6f636cu32 || tag == 0x726c6967u32 ||
     tag == 0x6c696761u32 || tag == 0x636c6967u32
@@ -1362,17 +1572,13 @@ fn default_lookups(data: [u8], table: SfntTable, requested: u32, limits: MediaLi
         let entry = features + 2usize + 6usize * idx
         let tag = read_u32_be(data, entry)?
         let mut phase = if i == 0usize || default_feature(tag, positioning) { 1u8 } else { 0u8 }
-        if requested == ARAB {
-            if positioning {
-                if tag == 0x6d61726bu32 || tag == 0x6d6b6d6bu32 { phase = 1u8 }
-            } else {
-                if tag == 0x69736f6cu32 { phase = ISOL }
-                if tag == 0x66696e61u32 { phase = FINA }
-                if tag == 0x6d656469u32 { phase = MEDI }
-                if tag == 0x696e6974u32 { phase = INIT }
-                if tag == 0x726c6967u32 { phase = 32u8 } // rlig before liga
-                if tag == 0x6c696761u32 || tag == 0x636c6967u32 { phase = 64u8 }
-            }
+        if requested == ARAB && !positioning {
+            if tag == 0x69736f6cu32 { phase = ISOL }
+            if tag == 0x66696e61u32 { phase = FINA }
+            if tag == 0x6d656469u32 { phase = MEDI }
+            if tag == 0x696e6974u32 { phase = INIT }
+            if tag == 0x726c6967u32 { phase = 32u8 } // rlig before liga
+            if tag == 0x6c696761u32 || tag == 0x636c6967u32 { phase = 64u8 }
         }
         if phase == 0u8 { continue }
         let feature = relative(data, features, entry + 4usize, end, 4usize)?
@@ -1471,6 +1677,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
     let count = layout_count(data, list, end, 2usize, limits)?
     // Apply joining features after composition but before required ligatures,
     // independent of how a font happened to order its lookup records.
+    let tracked = !components.is_empty()
     let stages = if rtl { 7u32 } else { 1u32 }
     for stage in 0u32..stages {
         let phase = 1u8 << stage
@@ -1481,7 +1688,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
             if kind != 1u16 && kind != 4u16 && kind != 7u16 { continue }
             if only != 0u16 && kind != 7u16 && only != kind { continue }
             let n = layout_count(data, lookup + 4usize, end, 2usize, limits)?
-            let ignore_marks = rtl && read_u16_be(data, lookup + 2usize)? & 8u16 != 0u16
+            let ignore_marks = tracked && read_u16_be(data, lookup + 2usize)? & 8u16 != 0u16
             let mut src = 0usize
             let mut dst = 0usize
             while src < gids.len() {
@@ -1497,7 +1704,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                     clusters[dst] = clusters[src]
                     masks[dst] = masks[src]
                 }
-                if rtl { components[dst] = components[src] }
+                if tracked { components[dst] = components[src] }
                 dst += 1usize
                 // Restore skipped marks after the ligature and remember
                 // which input component supplies each attachment anchor.
@@ -1525,7 +1732,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
             }
             while gids.len() > dst {
                 let _ = gids.pop()
-                if rtl { let _ = components.pop() }
+                if tracked { let _ = components.pop() }
                 if only == 0u16 { let _ = clusters.pop(); let _ = masks.pop() }
             }
         }
