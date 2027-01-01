@@ -1,6 +1,8 @@
 """Decode x264 Main-profile CABAC video with intra and motion partitions."""
 from pathlib import Path
 import sys
+import subprocess
+import re
 import tempfile
 
 from test_h264 import decode, ffmpeg
@@ -31,6 +33,7 @@ def exercise(cli, root):
         ("static", "color=yellow:size=64x64", "", 7),
         ("motion", "testsrc2=size=130x94:rate=13", "partitions=all", 8),
         ("fractional", "testsrc=size=158x82,scroll=h=0.021:v=0.017", "cabac-idc=1", 7),
+        ("fade", "testsrc2=size=96x64:rate=10,fade=t=in:s=0:n=10", "weightp=2", 11),
         ("refresh", "testsrc2=size=176x112:rate=12", "cabac-idc=2:slices=3:keyint=4", 10),
     ]:
         path = root / (name + ".h264")
@@ -38,11 +41,22 @@ def exercise(cli, root):
         compare(cli, path, "h264-video", expected)
         if frames == 1:
             compare(cli, path, "h264-idr", expected)
+        if name in ("fade", "fractional", "refresh"):
+            trace = subprocess.run(["ffmpeg", "-i", path, "-c:v", "copy", "-bsf:v", "trace_headers",
+                                    "-f", "null", "-"], text=True, capture_output=True, check=True).stderr
+            if name == "fade":
+                assert re.search(r"luma_weight_l0_flag\[0\]\s+1 = 1", trace)
+            else:
+                table = 1 if name == "fractional" else 2
+                assert re.search(rf"cabac_init_idc\s+[01]+ = {table}", trace)
         print(name, "exact", len(expected))
     movie = root / "indexed.mp4"
     ffmpeg("-i", path, "-c:v", "copy", movie)
     compare(cli, movie, "mp4-h264", expected)
     data = path.read_bytes()
+    padded = root / "padding.h264"
+    padded.write_bytes(data + bytes([0, 0, 3, 0, 0, 3]))
+    compare(cli, padded, "h264-video", expected)
     bad = root / "bad.h264"
     prior = root / "prior.yuv"
     prior.write_bytes(b"prior")
