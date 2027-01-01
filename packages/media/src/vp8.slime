@@ -1889,3 +1889,14 @@ pub fn decode_vp8_ivf(data: [u8], limits: MediaLimits) -> Result<Vp8Video, Media
     }
     decode_vp8_packets(data, packets.as_slice(), width, height, limits)
 }
+
+test "VP8 inverse transform preserves the high bits of a dequantized coefficient" {
+    // A single 2^16 coefficient cancels the fixed-point denominator exactly.
+    let mut block = [0i32; 16]
+    block[4usize] = 65536i32
+    vp8_idct4x4(mut block)
+    assert block[0usize] == 10703i32
+    assert block[4usize] == 4434i32
+    assert block[8usize] == -4433i32
+    assert block[12usize] == -10703i32
+}
