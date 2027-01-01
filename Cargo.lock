@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "slime-cluster"
-version = "0.1.0"
+version = "0.0.10"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
