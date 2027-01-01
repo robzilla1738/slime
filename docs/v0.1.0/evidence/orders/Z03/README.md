@@ -1853,6 +1853,7 @@ cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
 wc -c "$root/s2/slimec" "$root/s2/slimec.c"
 export Z03_SLIMEC="$PWD/$root/s2/slimec"
 python3 -B compiler/tests/table_pair_alias.py
+```
 
 ### Seed table parity for self-hosting
 
