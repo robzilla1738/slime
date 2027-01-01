@@ -4978,3 +4978,42 @@ test "max heap order follows the declared fields and pop exhausts cleanly" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_window_collections() {
+    let source = r#"namespace window_collections
+pub struct Part { weights:Vec<f64> }
+pub fn total(parts:[Part])->f64{
+    let total:f64=0.0
+    for i in 0u64..parts.len() { for w in parts[i].weights { total+=w } }
+    total
+}
+pub fn select(xs:Vec<f64>, k:u64)->Option<f64> {
+    let sub=xs[1u64..xs.len()].to_vec()
+    sub.get_cloned(k)
+}
+test "read nested rows and shuffle a subrange without touching its tail" {
+    let rng=std.rand.seeded(12u64)
+    let row:Vec<f64> = [0.0f64,4.0f64,5.0f64,2.0f64]
+    rng.shuffle(mut row.slice_mut(1u64,row.len()-1u64))
+    assert row[0u64]==0.0f64 && row[3u64]==2.0f64
+    assert select(row,2u64) is .Some(n) && n==2.0f64
+    assert select(row,3u64) is .None
+    let parts=Vec.new<Part>()
+    parts.push(Part {weights:move row})
+    let bound=4.0*(total(parts)+4.0)*std.f64.EPSILON
+    assert bound.is_finite() && total(parts)==11.0f64
+}
+"#;
+    let dir = source_tree(
+        "window_collections",
+        &[
+            ("package.blood", "Package { name: \"window_collections\", caps: [] }\n"),
+            ("window_collections.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
