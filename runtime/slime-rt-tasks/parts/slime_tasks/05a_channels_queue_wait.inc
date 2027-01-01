@@ -759,10 +759,13 @@ static void chan_clear_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid)
     wg_clear_wait_locked(chan->pool, tid);
 }
 
-static void chan_set_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid) {
+static void chan_set_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid, uint8_t kind) {
     st_mutex_lock(&chan->pool->mu);
     st_task_entry_t *te = slot_get_locked(chan->pool, tid);
-    if (te) te->waiting_chan = chan;
+    if (te) {
+        te->waiting_chan = chan;
+        te->chan_wait = kind;
+    }
     wg_set_wait_locked(chan->pool, tid, chan->id, chan->label);
     st_mutex_unlock(&chan->pool->mu);
 }
@@ -1112,7 +1115,7 @@ int slime_chan_poll_send_wait(
                 sw_heap_fix_locked(chan, chan->sw_heap_len++, existing);
             }
         }
-        chan_set_task_wait_locked(chan, task_id);
+        chan_set_task_wait_locked(chan, task_id, has_deadline ? ST_WAIT_EXTERNAL : ST_CHAN_SEND);
         if (has_deadline) chan_note_deadline_locked(chan, deadline_ns);
         st_mutex_unlock(&chan->mu);
         publish_wakes(&skipped_wakes, chan->pool);
@@ -1167,7 +1170,7 @@ int slime_chan_poll_send_wait(
         sw_heap_fix_locked(chan, chan->sw_heap_len++, idx);
     }
     note_peak_sw(chan);
-    chan_set_task_wait_locked(chan, task_id);
+    chan_set_task_wait_locked(chan, task_id, has_deadline ? ST_WAIT_EXTERNAL : ST_CHAN_SEND);
     if (has_deadline) {
         chan_note_deadline_locked(chan, deadline_ns);
     }
@@ -1374,7 +1377,7 @@ int slime_chan_poll_recv_wait_seq(
             }
         }
     }
-    chan_set_task_wait_locked(chan, task_id);
+    chan_set_task_wait_locked(chan, task_id, has_deadline ? ST_WAIT_EXTERNAL : ST_CHAN_RECV);
     if (has_deadline) {
         chan_note_deadline_locked(chan, deadline_ns);
     }

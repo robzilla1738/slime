@@ -194,6 +194,7 @@ typedef enum st_task_status_t {
 
 typedef struct st_fiber_t st_fiber_t;
 
+enum { ST_WAIT_EXTERNAL, ST_CHAN_RECV, ST_CHAN_SEND };
 typedef struct st_task_entry_t {
     slime_task_id_t id;
     slime_task_scope_t *scope;
@@ -203,6 +204,7 @@ typedef struct st_task_entry_t {
     bool use_fiber;
     bool fiber_started;
     bool permit_reserved;
+    uint8_t chan_wait;
     st_fiber_t *fiber;
     slime_lock_t *waiting_lock;
     slime_chan_t *waiting_chan;
@@ -1675,32 +1677,36 @@ static void cancel_scope_tasks(slime_task_pool_t *pool, slime_task_scope_t *scop
     st_mutex_unlock(&pool->mu);
 }
 
+/* Protected by pool->mu. A timer or external wake can still make progress. */
+static const char *internal_wait_locked(const st_task_entry_t *e) {
+#if ST_HAS_FIBERS
+    if (e->fiber) return e->fiber->internal_wait;
+#endif
+    if (!e->waiting_chan || e->chan_wait == ST_WAIT_EXTERNAL) return NULL;
+    return e->chan_wait == ST_CHAN_RECV ? "Chan.recv_wait" : "Chan.send_wait";
+}
+
 /* Only the external submitter of a closed group may conclude that admission
  * is blocked. A nested fiber cannot know whether its parent will spawn more
  * work. The pool mutex protects the transition to PARKED and all wakeups. */
 static bool closed_deadlock_locked(slime_task_scope_t *scope) {
-#if ST_HAS_FIBERS
     slime_task_pool_t *pool = scope->pool;
     if (!scope->closed_world || scope->cancelled || pool->retiring ||
         !pool->slots_len || pool->parked_count != pool->slots_len) return false;
     for (size_t i = 0; i < pool->slots_cap; ++i) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
             if (!e->scope->closed_world || e->frame.cancelled ||
-                !e->fiber || !e->fiber->internal_wait) return false;
+                !internal_wait_locked(e)) return false;
         }
     }
     fprintf(stderr, "task deadlock: no runnable child, timer or external wait\n");
     for (size_t i = 0; i < pool->slots_cap; ++i) {
         for (st_task_entry_t *e = pool->slots[i]; e; e = e->slot_next) {
             fprintf(stderr, "task #%llu waits for %s\n",
-                    (unsigned long long)e->id, e->fiber->internal_wait);
+                    (unsigned long long)e->id, internal_wait_locked(e));
         }
     }
     return true;
-#else
-    (void)scope;
-    return false;
-#endif
 }
 
 static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **list) {
@@ -1810,6 +1816,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
     }
     atomic_store_explicit(&e->status, ST_RUNNING, memory_order_release);
     e->woken = 0;
+    e->chan_wait = ST_WAIT_EXTERNAL;
     e->last_worker = widx;
     atomic_fetch_sub_explicit(&pool->ready_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&pool->running_count, 1, memory_order_relaxed);
@@ -2001,12 +2008,8 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         st_mutex_unlock(&pool->mu);
         /* Remove from sync wait queues before decrementing scope->remaining so join_all
          * callers may safely destroy locks/channels immediately upon return. */
-        if (wl) {
-            lock_remove_waiter(wl, tid);
-        }
-        if (wc) {
-            chan_remove_waiter(wc, tid);
-        }
+        if (wl) lock_remove_waiter(wl, tid);
+        if (wc) chan_remove_waiter(wc, tid);
         if (trapped) {
             uint8_t *old_trap_bytes = NULL;
             st_mutex_lock(&pool->mu);
@@ -3553,10 +3556,13 @@ static void chan_clear_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid)
     wg_clear_wait_locked(chan->pool, tid);
 }
 
-static void chan_set_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid) {
+static void chan_set_task_wait_locked(slime_chan_t *chan, slime_task_id_t tid, uint8_t kind) {
     st_mutex_lock(&chan->pool->mu);
     st_task_entry_t *te = slot_get_locked(chan->pool, tid);
-    if (te) te->waiting_chan = chan;
+    if (te) {
+        te->waiting_chan = chan;
+        te->chan_wait = kind;
+    }
     wg_set_wait_locked(chan->pool, tid, chan->id, chan->label);
     st_mutex_unlock(&chan->pool->mu);
 }
@@ -3906,7 +3912,7 @@ int slime_chan_poll_send_wait(
                 sw_heap_fix_locked(chan, chan->sw_heap_len++, existing);
             }
         }
-        chan_set_task_wait_locked(chan, task_id);
+        chan_set_task_wait_locked(chan, task_id, has_deadline ? ST_WAIT_EXTERNAL : ST_CHAN_SEND);
         if (has_deadline) chan_note_deadline_locked(chan, deadline_ns);
         st_mutex_unlock(&chan->mu);
         publish_wakes(&skipped_wakes, chan->pool);
@@ -3961,7 +3967,7 @@ int slime_chan_poll_send_wait(
         sw_heap_fix_locked(chan, chan->sw_heap_len++, idx);
     }
     note_peak_sw(chan);
-    chan_set_task_wait_locked(chan, task_id);
+    chan_set_task_wait_locked(chan, task_id, has_deadline ? ST_WAIT_EXTERNAL : ST_CHAN_SEND);
     if (has_deadline) {
         chan_note_deadline_locked(chan, deadline_ns);
     }
@@ -4168,7 +4174,7 @@ int slime_chan_poll_recv_wait_seq(
             }
         }
     }
-    chan_set_task_wait_locked(chan, task_id);
+    chan_set_task_wait_locked(chan, task_id, has_deadline ? ST_WAIT_EXTERNAL : ST_CHAN_RECV);
     if (has_deadline) {
         chan_note_deadline_locked(chan, deadline_ns);
     }
