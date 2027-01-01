@@ -2570,3 +2570,33 @@ test "private nested record and optional buffers" {
     }
     check(SourceLang::Blood, &dir, 1, 2, 1);
 }
+
+#[test]
+fn blood_generic_method_declarations_bind_the_instantiated_receiver() {
+    let source = r#"namespace roster
+pub struct Roster<N, E> { pub node:N, pub edge:E, pub count:u64 }
+pub fn Roster.bump<N,E>(mut r:Roster<N,E>, step:u64) {
+    r.count += step
+}
+pub fn Roster.size<N,E>(r:Roster<N,E>) -> u64 { r.count }
+test "distinct receiver arguments" {
+    let a=Roster<u64,bool> { node:3u64, edge:false, count:2u64 }
+    let b=Roster<bool,u32> { node:true, edge:8u32, count:4u64 }
+    a.bump(b.size())
+    b.bump(a.size())
+    assert a.size() == 6u64
+    assert b.size() == 10u64
+}
+"#;
+    let dir = source_tree(
+        "roster_generics",
+        &[
+            ("package.blood", "Package { name: \"roster\", caps: [] }\n"),
+            ("roster.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
