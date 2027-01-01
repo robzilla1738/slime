@@ -3,7 +3,6 @@
 //! Never relaxes checked integer overflow or IEEE-754 floating-point semantics:
 //! only selects legal hardware instruction sets and canonical ABI datalayouts.
 
-use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::emit::{CodegenError, Target};
@@ -351,7 +350,11 @@ fn probe_clang_target(triple: &str, cpu_flag: Option<&str>, simd128: bool) -> (S
     use std::io::Write;
     use std::process::Stdio;
 
-    let mut cmd = Command::new("clang");
+    let Ok(mut cmd) = crate::compiler::command("clang") else {
+        // This optional probe cannot emit an artifact. The driver reports
+        // the configuration error before compiling or linking anything.
+        return (default_cpu_name(triple).to_owned(), Vec::new());
+    };
     cmd.args(["-target", triple]);
     if let Some(flag) = cpu_flag {
         cmd.arg(flag);

@@ -409,7 +409,7 @@ pub struct BoundResult {
 pub fn bind_header(opts: &BindOptions) -> Result<BoundResult, BindError> {
     let header_path = &opts.header;
     let ast_json = run_clang_ast_json(opts)?;
-    let macro_defs = run_clang_macros(opts).unwrap_or_default();
+    let macro_defs = run_clang_macros(opts)?;
     let header_text = fs::read_to_string(header_path).unwrap_or_default();
     let mut header_macro_names = collect_header_macro_names(&header_text);
 
@@ -1020,6 +1020,7 @@ fn detect_linear_handles(
         ("init", "end", "init/end"),
         ("prepare", "finalize", "prepare/finalize"),
         ("alloc", "free", "alloc/free"),
+        ("new", "free", "new/free"),
     ];
 
     // Map canonical handle type -> list of (func_name, ctor_stem, pattern_idx).
@@ -1172,42 +1173,30 @@ fn propose_ownership_note(f: &BoundFunc, handles: &[LinearHandlePair]) -> String
     }
 }
 
-fn unwrap_handle_name(
+/// Count pointer layers through typedefs. A handle, a caller-owned slot
+/// containing a handle, and a by-value struct have distinct calling conventions.
+fn mutable_record(
     ty: &CType,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     structs: &BTreeMap<String, BoundStruct>,
-    depth: usize,
     long_is_64: bool,
-) -> Option<String> {
-    if depth > 6 {
-        return None;
-    }
-    match ty {
-        CType::Ptr { pointee, .. } => {
-            if matches!(pointee.as_ref(), CType::Void) {
-                return None;
+) -> Option<(String, usize)> {
+    let mut pointers = 0;
+    let mut current = ty.clone();
+    let mut seen = BTreeSet::new();
+    loop {
+        match current {
+            CType::Ptr { pointee, const_pointee: false } if pointers < 2 => {
+                pointers += 1;
+                current = *pointee;
             }
-            unwrap_handle_name(pointee, raw_typedefs, structs, depth + 1, long_is_64)
+            CType::Named(name) if structs.contains_key(&name) => return Some((name, pointers)),
+            CType::Named(name) if seen.insert(name.clone()) => {
+                let (qt, dq) = raw_typedefs.get(&name)?;
+                current = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
+            }
+            _ => return None,
         }
-        CType::Named(name) => {
-            if structs.contains_key(name) {
-                return Some(name.clone());
-            }
-            if let Some((qt, dq)) = raw_typedefs.get(name) {
-                let target = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
-                if !matches!(&target, CType::Named(n) if n == name) {
-                    if let Some(found) = unwrap_handle_name(&target, raw_typedefs, structs, depth + 1, long_is_64)
-                    {
-                        return Some(found);
-                    }
-                }
-                if matches!(target, CType::Ptr { .. }) {
-                    return Some(name.clone());
-                }
-            }
-            None
-        }
-        _ => None,
     }
 }
 
@@ -1218,18 +1207,21 @@ fn candidate_ctor_handles(
     long_is_64: bool,
 ) -> Vec<String> {
     let mut handles = Vec::new();
-    if let Some(h) = unwrap_handle_name(&f.ret, raw_typedefs, structs, 0, long_is_64) {
-        handles.push(h);
+    if let Some((name, 1)) = mutable_record(&f.ret, raw_typedefs, structs, long_is_64) {
+        handles.push(name);
     }
-    for p in &f.params {
-        // Out-parameter `T **` (e.g., `sqlite3_open(const char*, sqlite3**)`)
-        // or caller-allocated init `T *` (e.g., `deflateInit_(z_streamp, ...)`).
-        let is_out_or_mut = matches!(&p.ty, CType::Ptr { const_pointee: false, .. });
-        if is_out_or_mut {
-            if let Some(h) = unwrap_handle_name(&p.ty, raw_typedefs, structs, 0, long_is_64) {
-                handles.push(h);
-            }
+    // Prefer an explicit T * return or T ** out slot (sqlite3_open). For
+    // in-place construction the caller supplies T * storage (deflateInit_).
+    let mut in_place = Vec::new();
+    for param in &f.params {
+        match mutable_record(&param.ty, raw_typedefs, structs, long_is_64) {
+            Some((name, 2)) => handles.push(name),
+            Some((name, 1)) => in_place.push(name),
+            _ => {}
         }
+    }
+    if handles.is_empty() {
+        handles = in_place;
     }
     handles.sort();
     handles.dedup();
@@ -1242,8 +1234,13 @@ fn candidate_dtor_handle(
     structs: &BTreeMap<String, BoundStruct>,
     long_is_64: bool,
 ) -> Option<String> {
-    let first = f.params.first()?;
-    unwrap_handle_name(&first.ty, raw_typedefs, structs, 0, long_is_64)
+    // The generated close(take self) passes exactly one T *. Keep complex
+    // cleanup APIs and callback setters available with their full raw signature.
+    let [handle] = f.params.as_slice() else { return None };
+    let (name, 1) = mutable_record(&handle.ty, raw_typedefs, structs, long_is_64)? else {
+        return None;
+    };
+    Some(name)
 }
 
 fn find_typedef_record_id(node: &Json) -> Option<&str> {
@@ -2074,7 +2071,7 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
 }
 
 fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
-    let mut cmd = clang_base_cmd(opts);
+    let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-Xclang", "-ast-dump=json", "-fsyntax-only"])
         .arg(&opts.header);
     let output = cmd
@@ -2089,7 +2086,7 @@ fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
 }
 
 fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
-    let mut cmd = clang_base_cmd(opts);
+    let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-dM", "-E"]).arg(&opts.header);
     let output = cmd
         .output()
@@ -2102,14 +2099,14 @@ fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
     String::from_utf8(output.stdout).map_err(|e| BindError::InvalidAstJson(e.to_string()))
 }
 
-fn clang_base_cmd(opts: &BindOptions) -> Command {
-    let mut cmd = Command::new("clang");
+fn clang_base_cmd(opts: &BindOptions) -> Result<Command, BindError> {
+    let mut cmd = crate::compiler::command("clang").map_err(BindError::ToolIo)?;
     if let Some(triple) = &opts.target_triple {
         cmd.arg(format!("--target={triple}"));
     }
     if let Some(sysroot) = &opts.sysroot {
         cmd.arg("-isysroot").arg(sysroot);
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(target_os = "macos") && Path::new(cmd.get_program()).is_relative() {
         if let Ok(out) = Command::new("xcrun").arg("--show-sdk-path").output() {
             if out.status.success() {
                 let sdk = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -2125,7 +2122,7 @@ fn clang_base_cmd(opts: &BindOptions) -> Command {
     for def in &opts.defines {
         cmd.arg(format!("-D{def}"));
     }
-    cmd
+    Ok(cmd)
 }
 
 fn collect_header_macro_names(text: &str) -> BTreeSet<String> {

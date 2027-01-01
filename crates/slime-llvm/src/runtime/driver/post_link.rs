@@ -121,8 +121,8 @@ pub fn link_c_entries_for_cpu(
             .map_err(|e| CodegenError::new(format!("cannot stage C exports: {e}")))?;
         // Clang chooses the aggregate calling convention when it lowers the C
         // wrapper. Changing only the final object's target is already too late.
-        let compiler = || {
-            let mut cmd = Command::new("clang");
+        let compiler = || -> Result<Command, CodegenError> {
+            let mut cmd = crate::compiler::command("clang").map_err(CodegenError::new)?;
             cmd.envs(sanitize_env_for_repro())
                 .args(repro_c_flags(&tmp, false));
             if is_cross_triple(triple) {
@@ -134,10 +134,10 @@ pub fn link_c_entries_for_cpu(
             if !is_windows_triple(triple) {
                 cmd.arg("-fPIC");
             }
-            cmd
+            Ok(cmd)
         };
-        run(compiler().args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
-        let mut c_cmd = compiler();
+        run(compiler()?.args(["-x", "ir", "-emit-llvm", "-c"]).arg(&ll).arg("-o").arg(&bc))?;
+        let mut c_cmd = compiler()?;
         c_cmd.current_dir(&tmp);
         let linked = run(c_cmd.args([
             "-std=c11", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
