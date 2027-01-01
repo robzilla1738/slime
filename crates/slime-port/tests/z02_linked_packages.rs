@@ -966,3 +966,42 @@ void test_meter(void) {
     run(&dir, "./meter", &[]);
     check(SourceLang::C, &dir.join("pkg"), 2, 2, 1);
 }
+
+#[test]
+fn c_static_struct_state_flows_across_modules_and_repeated_calls() {
+    let dir = source_tree(
+        "state",
+        &[
+            ("pkg/clock.h", "unsigned tick(void); unsigned pair(void);\n"),
+            ("pkg/count.c", r#"#include "clock.h"
+#define START { 7u }
+struct Count { unsigned value; };
+static struct Count state = START;
+static unsigned next(struct Count *c) {
+    c->value += 2u;
+    return c->value;
+}
+unsigned tick(void) { return next(&state); }
+"#),
+            ("pkg/pair.c", r#"#include "clock.h"
+unsigned pair(void) {
+    unsigned a = tick();
+    unsigned b = tick();
+    return a * 100u + b;
+}
+"#),
+            ("pkg/test_clock.c", r#"#include <assert.h>
+#include "clock.h"
+void test_clock(void) {
+    assert(pair() == 911u);
+    assert(tick() == 13u);
+    assert(pair() == 1517u);
+}
+"#),
+            ("runner.c", "void test_clock(void); int main(void) { test_clock(); return 0; }"),
+        ],
+    );
+    run(&dir, "clang", &["-std=c11", "pkg/count.c", "pkg/pair.c", "pkg/test_clock.c", "runner.c", "-o", "clock"]);
+    run(&dir, "./clock", &[]);
+    check(SourceLang::C, &dir.join("pkg"), 3, 3, 1);
+}
