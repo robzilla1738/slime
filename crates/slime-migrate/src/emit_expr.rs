@@ -2688,9 +2688,9 @@ impl syn::parse::Parse for MatchesArgs {
     }
 }
 
-struct WriteArgs {
-    dst: Expr,
-    rest: proc_macro2::TokenStream,
+pub(crate) struct WriteArgs {
+    pub(crate) dst: Expr,
+    pub(crate) rest: proc_macro2::TokenStream,
 }
 
 impl syn::parse::Parse for WriteArgs {

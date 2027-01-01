@@ -1,3 +1,4 @@
+//! Compare Rust Display adapters against their translated Slime methods.
 #[path = "fixtures/display.rs"]
 mod reference;
 
@@ -14,7 +15,7 @@ fn custom_trait_is_not_the_standard_display_adapter() {
     let output = translate_source(
         "use user::fmt; impl fmt::Display for A { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(\"ok\") } }",
         "lib.rs", &MigrateOptions::default()
-    ).unwrap();
+    ).expect("translate formatter");
     assert!(output.slime_source.contains("impl fmt.Display for A"));
 }
 
@@ -23,7 +24,7 @@ fn formatter_state_needs_manual_review() {
     let output = translate_source(
         "impl std::fmt::Display for A { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.pad(\"ok\") } }",
         "lib.rs", &MigrateOptions::default()
-    ).unwrap();
+    ).expect("translate formatter");
     assert!(output.functions[0]
         .diag_codes
         .iter()
@@ -67,4 +68,20 @@ fn run_translation(name: &str, src: &str, tests: usize) {
         module.slime_source,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn inspecting_the_formatter_inside_a_write_keeps_the_diagnostic() {
+    for body in [
+        r#"f.write_str(if f.alternate() { "alt" } else { "plain" })"#,
+        r#"write!(f, "{}", f.width().unwrap_or(0))"#,
+    ] {
+        let source = format!("impl core::fmt::Display for A {{ fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ {body} }} }}");
+        let output =
+            translate_source(&source, "lib.rs", &MigrateOptions::default()).expect("parse");
+        assert!(output.functions[0]
+            .diag_codes
+            .iter()
+            .any(|code| code == "M_DISPLAY"));
+    }
 }

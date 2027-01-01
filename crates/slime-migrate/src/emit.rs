@@ -34,6 +34,7 @@ pub struct FnRecord {
 
 /// Active emission context shared across item, statement, and expression emitters.
 pub struct Emitter {
+    pub(crate) display_paths: BTreeSet<String>,
     /// Helpers needed in this module, isolated across nested modules.
     pub(crate) float_casts: crate::emit_expr::float_cast::FloatCasts,
     pub(crate) cast_prefix: String,
@@ -127,6 +128,7 @@ impl Emitter {
             cast_prefix.push_str(&"_".repeat(longest + 1));
         }
         Self {
+            display_paths: BTreeSet::new(),
             float_casts: Default::default(),
             cast_prefix,
             out: String::with_capacity(src.len()),
