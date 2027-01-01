@@ -130,6 +130,7 @@ impl BloodCtx<'_> {
                 Some("Result<f32, _BloodNumError>".into())
             }
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
+            ("std.text", "next_grapheme_bytes" | "grapheme_width") => Some("u64".into()),
             ("std.text", "cmp") => Some("Ordering".into()),
             ("std.text", "with_capacity") if self.compact_text => Some("_BloodText".into()),
             ("std.text", "with_capacity") => Some("String".into()),
