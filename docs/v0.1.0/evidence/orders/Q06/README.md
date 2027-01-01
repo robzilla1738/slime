@@ -256,3 +256,36 @@ nested examples. Imports alone do not establish useful consumption.
 Independent attacks, docs-only third-party programs, compatibility and
 downgrade testing across targets, the full 300 useful packages including
 200 grant-free, maintainers and five permitted external projects remain open.
+
+## Data structures, indexing and streaming search
+
+At `92bf5c34` all ten new consumer examples failed with missing manifests
+while the COBS client passed. At `1dfd376c` all eleven separate offline
+clients execute the documented assertions. The two Q09 inventory checks
+each independently discovered 101 manifests instead of 91 before their
+exact expected counts were raised in `eb269370`.
+
+Darwin 27.3 arm64, Python 3.15, Slime 0.0.10 from `34fcce2f`. Set
+SLIME_BIN to the absolute path of the optimized compiler.
+
+```sh
+python3 -B bench/v008/packages/tests/test_structure_consumers.py -v
+python3 -B bench/v008/packages/ecosystem_audit.py --slime "$SLIME_BIN" --strict-trusted
+python3 -B tools/spec_facts.py --check
+python3 -B tools/q05/build_offline_help.py --check
+python3 -B bench/v010/q09/tests/test_q09_rehearsal.py Q09RehearsalTests.test_dependency_and_license_inventory_complete
+python3 -B bench/v010/q09/tests/test_review_spruce_q09_adversarial.py ReviewSpruceQ09AdversarialTests.test_inventory_accuracy_and_no_personal_paths
+```
+
+The downstream cases took 0.113 s. The ten new sources total 26,790 bytes.
+They include 20 tests covering invalid state and growth, all field widths
+and alignments through 64 bits, stable duplicate keys, 720 permutations,
+overlapping matches across chunks, all ranges of a 31-item tree, forest
+cycles, repeated wraparound and comparison to an independent bitmap.
+
+All 101 manifests check and verify. There are 100 library import probes,
+95 grant-free entries and 187 tests in 98 entries. Generated facts list
+93 packages. Offline help is 175,398 bytes. These counts include examples
+and are not a qualification tally. Full three-agent proof, broader fuzzing,
+cross-target and downgrade validation, the 300/200 package goals and
+external maintainer and project evidence remain open.
