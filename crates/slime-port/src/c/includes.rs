@@ -178,6 +178,11 @@ impl Processor {
         }
         let negated = expr.starts_with('!');
         let expr = expr.strip_prefix('!').unwrap_or(expr).trim();
+        // The reader always targets C. An undefined __cplusplus expands to
+        // zero in #if, including the guards around extern "C" blocks.
+        if expr == "__cplusplus" && !self.defined.contains(expr) {
+            return Some(negated);
+        }
         let rest = expr.strip_prefix("defined")?.trim();
         let name = rest
             .strip_prefix('(')

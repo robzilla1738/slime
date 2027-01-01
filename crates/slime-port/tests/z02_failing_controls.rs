@@ -221,6 +221,7 @@ fn c_indexed_structs_stay_slices_and_overlapping_borrows_need_review() {
         r#"
 struct Point { int x; };
 int second(const struct Point *points) { return points[1].x; }
+size_t storage(const struct Point *points) { int x = points[0].x; return sizeof(points); }
 void bump(struct Point *a, const struct Point *b) { a->x += b->x; }
 void overlapping(void) { struct Point p = {1}; bump(&p, &p); }
 "#,
@@ -229,4 +230,5 @@ void overlapping(void) { struct Point p = {1}; bump(&p, &p); }
     ).expect("valid C");
     assert!(module.slime_source.contains("points: [Point]"), "{}", module.slime_source);
     assert!(module.diagnostics.iter().any(|diag| diag.code == "M_C_ALIAS"));
+    assert!(!module.diagnostics.iter().any(|diag| diag.code == "M_C_SIZEOF"));
 }

@@ -84,6 +84,8 @@ pub enum Item {
     Fn(FnDecl),
     /// Global variable or constant declaration.
     Global {
+        /// Storage is private to this translation unit.
+        is_static: bool,
         /// Variable name.
         name: String,
         /// Variable type.
@@ -236,6 +238,8 @@ pub enum Expr {
     Ident(String, usize),
     /// Brace initializer `{ a, b, ... }`.
     InitList(Vec<Expr>, usize),
+    /// Struct initializer with an explicit field designator.
+    Designated(String, Box<Expr>, usize),
     /// C cast `(T)expr`.
     Cast(CType, Box<Expr>, usize),
     /// `sizeof(T)` or `sizeof expr`.
@@ -275,6 +279,7 @@ impl Expr {
             | Self::Char(_, l)
             | Self::Ident(_, l)
             | Self::InitList(_, l)
+            | Self::Designated(_, _, l)
             | Self::Cast(_, _, l)
             | Self::Sizeof(_, l)
             | Self::Unary(_, _, l)

@@ -450,6 +450,7 @@ pub fn port_package(
 
     report.files_total = files.len();
     let mut package = package::Package::default();
+    let mut c_files = Vec::new();
     let mut c_headers = c::Headers::default();
     let mut go_groups = go::Packages::default();
     let mut blood_package = blood::Package::default();
@@ -470,21 +471,24 @@ pub fn port_package(
             }
             continue;
         }
-        let translated = if lang == SourceLang::C {
-            c::translate_unit(src_dir, &mut c_headers, &text, &label, is_test).map(|(m, unit)| (m, Some(unit)))
-        } else {
-            port_source(lang, &text, &label, is_test).map(|m| (m, None))
-        };
-        match translated {
-            Ok((module, unit)) => {
-                let path = package.add_file(rel, module, &mut report)?;
-                if let Some(unit) = unit {
-                    package.link_c(path, &unit);
-                }
+        if lang == SourceLang::C {
+            match c::prepare(src_dir, &mut c_headers, &text, &label, is_test) {
+                Ok(file) => c_files.push(file),
+                Err(PortError::Parse { .. }) => report.parse_errors += 1,
+                Err(other) => return Err(other),
             }
+            continue;
+        }
+        match port_source(lang, &text, &label, is_test) {
+            Ok(module) => { package.add_file(rel, module, &mut report)?; }
             Err(PortError::Parse { .. }) => report.parse_errors += 1,
             Err(other) => return Err(other),
         }
+    }
+    for (module, unit) in c::link(c_files) {
+        let source = module.source_path.clone();
+        let path = package.add_file(Path::new(&source), module, &mut report)?;
+        package.link_c(path, &unit);
     }
     if lang == SourceLang::Go {
         for (dir, module) in go_groups.emit(src_dir) {
