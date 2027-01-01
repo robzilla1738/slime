@@ -4829,3 +4829,27 @@ pub fn rows(xs:[u64])->Vec<u64> {
         assert!(problem.to_string().contains("Scheduler"),"{problem}");
     }
 }
+
+#[test]
+fn blood_real_constants() {
+    let source = r#"namespace real_constants
+priv const INF:f64=std.f64.INFINITY
+priv const BAD:f64=std.f64.NAN
+pub fn large(x:f64)->bool {x<INF && BAD!=BAD}
+test "positive infinity and quiet NaN survive as constants" {
+    assert large(1.0e200)
+    assert !large(INF)
+}
+"#;
+    let dir = source_tree(
+        "real_constants",
+        &[
+            ("package.blood", "Package { name: \"real_constants\", caps: [] }\n"),
+            ("real_constants.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
