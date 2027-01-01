@@ -161,6 +161,8 @@ impl Checker<'_> {
             }
         }
         self.view_branches.end(&mut self.borrowed_views);
+        // Only reachable arm exits contribute a type at the join.
+        let diverges = merged_moved.is_none();
         self.moved_locals = merged_moved.unwrap_or(before_moved);
         let ty = self.tctx.zonk(&sc_resolved, true);
         if let Some(diagnostic) = check_match_exhaustiveness(
@@ -168,7 +170,7 @@ impl Checker<'_> {
         ) {
             self.diagnostics.push(diagnostic);
         }
-        out_ty
+        if diverges { Ty::Never } else { out_ty }
     }
 
     pub(crate) fn bind_positional<'t>(&mut self, span: Span, patterns: &[HirPattern], types: impl ExactSizeIterator<Item = &'t Ty>) {
