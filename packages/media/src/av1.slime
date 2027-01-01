@@ -33,6 +33,7 @@ fn read_leb128(data: [u8], pos: usize, end: usize) -> Result<(u64, usize), Media
 
 /// Parses AV1 Open Bitstream Units inside a coded AVIF item payload.
 pub fn parse_av1_obus(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Obu>, MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 707u32)) }
     let mut out: Vec<Av1Obu> = Vec.new()
     let mut pos = 0usize
     let end = data.len()
@@ -42,7 +43,7 @@ pub fn parse_av1_obus(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Obu>, Me
         }
         let hdr = data[pos]
         pos += 1usize
-        if (hdr & 0x80u8) != 0u8 {
+        if (hdr & 0x81u8) != 0u8 {
             return Err(media_err(.InvalidData, pos - 1usize, 711u32))
         }
         let obu_type = (hdr.to_u32() >> 3u32) & 0x0fu32
@@ -52,6 +53,7 @@ pub fn parse_av1_obus(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Obu>, Me
             if pos >= end {
                 return Err(media_err(.Truncated, pos, 712u32))
             }
+            if (data[pos] & 7u8) != 0u8 { return Err(media_err(.InvalidData, pos, 708u32)) }
             pos += 1usize
         }
         let payload_len = if has_size {
@@ -405,6 +407,7 @@ fn frame_header(data: [u8], seq: Sequence, split: bool) -> Result<Header, MediaE
     let mut r = Bits { pos: 0usize, truncated: false }
     let adapt = !r.flag(data)
     let screen = r.flag(data)
+    if screen { let _force_integer_mv = r.flag(data) }
     if seq.superres && r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1707u32)) }
     if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1708u32)) }
     let copy = screen && r.flag(data)
