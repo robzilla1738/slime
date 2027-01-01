@@ -46,6 +46,15 @@ impl<'a> LowerCtx<'a> {
                     None => mod_cond.clone(),
                 });
             }
+            if !matches!(item.kind, ItemKind::Fn(_)) {
+                if let Some(lanes) = attrs.lanes {
+                    self.diagnostics.push(
+                        Diagnostic::error("`@lanes` may only be applied to a function")
+                            .with_code("E0216")
+                            .with_primary(lanes.span, "expected `fn` item"),
+                    );
+                }
+            }
             let hash = hash_item(item);
             match &item.kind {
                 ItemKind::Mod(m) => {
@@ -86,6 +95,11 @@ impl<'a> LowerCtx<'a> {
                     });
                 }
                 ItemKind::Fn(f) => {
+                    if let Some(lanes) = attrs.lanes {
+                        if let Err(diag) = slime_syntax::lanes::validate_lanes_fn(f, lanes) {
+                            self.diagnostics.push(*diag);
+                        }
+                    }
                     let id = self.alloc_def(
                         f.name.name.clone(),
                         DefKind::Fn,

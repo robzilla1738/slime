@@ -83,3 +83,10 @@ Measured against 1-core release Rust scalar (`step_physics_world_scalar`):
 - **Proposed `forks(...)` compiler syntax:** `forks(start, n) |mut world, i| { ... }` sugar and lowering from arbitrary Slime closures into GPU shaders are not implemented in `slime-syntax`/`slime-lower`/`slime-llvm`; `crates/slime-forks` and `std/forks.slime` provide the library foundation and explicit backends today.
 - **Other OSes/backends:** Vulkan/D3D12/WebGPU GPU fork kernels, Linux x86-64 AVX2/AVX-512, and Windows runs were not executed on this macOS arm64 host.
 - **Guarded binary size/speed:** Adds standalone crate `crates/slime-forks` and `std/forks.slime`; does not modify `slime-cli` or existing compiler crates/runtimes.
+
+## Wave 2E Addendum — `forks(start, count) |mut world, i| { ... }` Syntax & Lowering
+
+- Parsed contextual `forks(start, count) |mut world, i| { ... }` in `crates/slime-syntax/src/forms/expression/primary.rs` (ordinary `forks(...)` calls without trailing `|...|` stay unchanged) via reserved `BuiltinSym::FnForks` (`__slime_forks`) without modifying `slime-pkg`/`slime-db`/`slime-cli`.
+- Type-checked in `crates/slime-check/src/calls/builtins.rs`, enforcing `@copy` snapshots (no cross-fork aliasing), integer counts, exact 2-param `|mut world, i|` bindings (`i: u64`), pure effect-isolated bodies (`active_caps` cleared), and `Vec<R>` return typing (or `Vec<W>` for `Unit` bodies).
+- Lowered in `crates/slime-lower/src/calls/direct.rs` to deterministic per-iteration world copies backed by `TableNew` / `TableInsert` with checked non-negative conversion on signed counts.
+- Verified with `crates/slime-lower/tests/w03_forks_syntax.rs` across VM and Cranelift JIT (including negative count traps, `Console` rejection, and non-`Copy` rejection).

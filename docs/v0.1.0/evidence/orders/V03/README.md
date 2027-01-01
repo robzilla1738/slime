@@ -216,3 +216,10 @@ Single-shot timing noise (`check_ms` / `release_build_ms`, no hot-path compiler 
   - `crates/slime-llvm/src/runtime/tables.rs` split into `tables.rs` (`890L`) + `tables/type_helpers.rs` (`914L`), and `tests/v03_simd_matrix.rs` split into `v03_simd_matrix/main.rs` (`1,337L`) + `round2.rs` (`224L`); `h10_split_layout` now passes.
   - `k08_smooth_f32` `--strict-nan` (`69.6%` on `znver5` AVX-512F; Apple M5 Max `--strict-nan` `13/20 >= 80%`, `71.0%–106.4%`): `lanes_ifconv.rs:115-129` already defers qNaN canonicalization (`fcmp uno` + `select`) to the single function exit — minimal 2-op sequence; the C hand-tuned baselines (`ht_k08_smooth_f32` in `v03_bench20.rs:608,769`) omit qNaN canonicalization and were intentionally left unmodified rather than weakening the baseline.
   - Windows x86-64 and Linux ARM64 physical hosts were not run.
+
+## Wave 2E Addendum — `@lanes` End-to-End Wiring (HIR -> Check -> Lower -> MIR)
+
+- Retained parsed `LanesAttr` options in `crates/slime-hir/src/attrs.rs` (rejecting duplicates/param-site usage with `E0216`), validated `FnItem` signatures and rejected non-fn `@lanes` in `crates/slime-hir/src/forms/item/registration.rs`.
+- Enforced resolved scalar-primitive types and zero inferred host capabilities in `crates/slime-check/src/checker/items.rs`.
+- Added `crates/slime-mir/src/simd/mod.rs` (`LanesMetadata`, `validate_lanes_metadata`, `lanes_metadata_for`), wired `lanes_metadata` on `slime_mir::Module`, validated entries in `check_execution_classes`, and populated metadata in `crates/slime-lower/src/core/bodies.rs`.
+- Verified with `crates/slime-lower/tests/v03_lanes_wiring.rs` (positive + 7 fail-closed negative controls).
