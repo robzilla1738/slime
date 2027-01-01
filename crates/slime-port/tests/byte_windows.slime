@@ -1,0 +1,32 @@
+// Append to scan.slime. Compare every binary 8-byte haystack against
+// every binary pattern through length 5. Both sentinel bytes are excluded.
+fn brute(hay: [u8], pattern: [u8]) -> u64 {
+    for at in 1usize..(10usize - pattern.len()) {
+        let mut same = true
+        for i in 0usize..pattern.len() {
+            if hay[at + i] != pattern[i] { same = false }
+        }
+        if same { return at.to_u64() }
+    }
+    9u64
+}
+
+pub fn main() -> i32 {
+    let mut hay = [0u8; 10]
+    let mut pattern = [0u8; 5]
+    for bits in 0u32..256u32 {
+        for i in 0usize..8usize {
+            hay[i + 1usize] = ((bits >> i.to_u32()) & 1u32).to_u8()
+        }
+        for n in 0usize..6usize {
+            for p in 0u32..(1u32 << n.to_u32()) {
+                for i in 0usize..n {
+                    pattern[i] = ((p >> i.to_u32()) & 1u32).to_u8()
+                }
+                let got = _blood_find_bytes(hay, 1u64, 9u64, pattern[0usize..n])
+                if got != brute(hay, pattern[0usize..n]) { return 1 }
+            }
+        }
+    }
+    0
+}

@@ -4151,6 +4151,92 @@ test "conditional counts read the receiver before mutation" {
 }
 
 #[test]
+fn blood_reader_views() {
+    let source = r#"namespace reader_views
+@derive(Copy)
+pub struct Tape { bytes:[u8], offset:u64 }
+pub fn Tape.window(cursor:Tape) -> [u8] { cursor.bytes[cursor.offset..cursor.bytes.len()] }
+test "copied view methods keep receiver lifetime" {
+    let t=Tape { bytes:"xyz", offset:1u64 }
+    assert t.window().len()==2u64
+    assert t.window()[0u64]==121u8
+}
+"#;
+    let dir = source_tree(
+        "reader_views",
+        &[
+            ("package.blood", "Package { name: \"reader_views\", caps: [] }\n"),
+            ("reader_views.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_repeated_search() {
+    let source = r#"namespace repeated_search
+@budget(max_steps: 1_000_000, max_heap_allocs: 0)
+pub fn locate(data:[u8], base:u64, end:u64, what:[u8]) -> u64 {
+    std.bytes.find(data,base,end,what)
+}
+test "long repeated prefixes stay bounded with no scratch allocation" {
+    let bytes=Vec.filled(512u64,82u8)
+    let needle=Vec.filled(190u64,82u8)
+    needle[189u64] = 67u8
+    assert locate(bytes.view_of(),0u64,512u64,needle.view_of()) == 512u64
+    bytes[511u64] = 67u8
+    assert locate(bytes.view_of(),9u64,512u64,needle.view_of()) == 322u64
+    assert locate(bytes.view_of(),9u64,511u64,needle.view_of()) == 511u64
+    assert locate("cbbababbabax",1u64,10u64,"babb") == 4u64
+    assert locate("abbbabababa",0u64,11u64,"abababa") == 4u64
+    assert locate("",0u64,0u64,"") == 0u64
+}
+"#;
+    let dir = source_tree(
+        "repeated_search",
+        &[
+            ("package.blood", "Package { name: \"repeated_search\", caps: [] }\n"),
+            ("repeated_search.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
+fn blood_linear_scan() {
+    let source = r#"namespace linear_scan
+@budget(max_steps: 500_000, max_heap_allocs: 0)
+pub fn locate(data:[u8], what:[u8]) -> u64 {
+    std.bytes.find(data,0u64,data.len(),what)
+}
+test "non-periodic suffix cannot trigger repeated scans" {
+    let bytes=Vec.filled(2039u64,0xffu8)
+    let target=Vec.filled(503u64,0xffu8)
+    assert locate(bytes.view_of(),target.view_of()) == 0u64
+    target[502u64] = 0u8
+    assert locate(bytes.view_of(),target.view_of()) == 2039u64
+}
+"#;
+    let dir = source_tree(
+        "linear_scan",
+        &[
+            ("package.blood", "Package { name: \"linear_scan\", caps: [] }\n"),
+            ("linear_scan.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
+
+#[test]
 fn blood_const_blocks() {
     let source = r#"namespace const_blocks
 priv const COUNT: u64 = {
