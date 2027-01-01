@@ -470,6 +470,11 @@ fn vp8_iwht4x4(mut blk: [i32; 16]) {
     }
 }
 
+// Dequantization can produce 20-bit inputs. Shift before narrowing to i32.
+fn scale_q16(value: i32, factor: i32) -> i32 {
+    ((value.to_i64() * factor.to_i64()) >> 16u32).to_i32()
+}
+
 fn vp8_idct4x4(mut blk: [i32; 16]) {
     let c1 = 20091i32
     let c2 = 35468i32
@@ -482,11 +487,11 @@ fn vp8_idct4x4(mut blk: [i32; 16]) {
         let ip12 = blk[12usize + i]
         let a1 = ip0 + ip8
         let b1 = ip0 - ip8
-        let t1 = (ip4 * c2) >> 16u32
-        let t2 = ip12 + ((ip12 * c1) >> 16u32)
+        let t1 = scale_q16(ip4, c2)
+        let t2 = ip12 + scale_q16(ip12, c1)
         let c_ = t1 - t2
-        let t3 = ip4 + ((ip4 * c1) >> 16u32)
-        let t4 = (ip12 * c2) >> 16u32
+        let t3 = ip4 + scale_q16(ip4, c1)
+        let t4 = scale_q16(ip12, c2)
         let d_ = t3 + t4
         tmp[i] = a1 + d_
         tmp[12usize + i] = a1 - d_
@@ -503,11 +508,11 @@ fn vp8_idct4x4(mut blk: [i32; 16]) {
         let ip3 = tmp[r + 3usize]
         let a1 = ip0 + ip2
         let b1 = ip0 - ip2
-        let t1 = (ip1 * c2) >> 16u32
-        let t2 = ip3 + ((ip3 * c1) >> 16u32)
+        let t1 = scale_q16(ip1, c2)
+        let t2 = ip3 + scale_q16(ip3, c1)
         let c_ = t1 - t2
-        let t3 = ip1 + ((ip1 * c1) >> 16u32)
-        let t4 = (ip3 * c2) >> 16u32
+        let t3 = ip1 + scale_q16(ip1, c1)
+        let t4 = scale_q16(ip3, c2)
         let d_ = t3 + t4
         blk[r] = (a1 + d_ + 4i32) >> 3u32
         blk[r + 3usize] = (a1 - d_ + 4i32) >> 3u32
