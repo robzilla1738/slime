@@ -1068,7 +1068,63 @@ impl<'a> MirLowerCtx<'a> {
                 let wide = emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span);
                 return emit_cast(bc, CastKind::F64ToI64Checked, wide, Type::I64, span);
             }
-            ("trunc_i32" | "round_i32" | "ceil_i32" | "floor_i32", Type::F64) => {
+            ("to_u64", Type::F64 | Type::F32) => {
+                let wide = if matches!(rty, Type::F32) {
+                    emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span)
+                } else {
+                    recv
+                };
+                let split = Operand::Const(ConstValue::F64(9_223_372_036_854_775_808.0));
+                let high = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp { op: BinOp::Ge, lhs: wide.clone(), rhs: split.clone() },
+                    span,
+                );
+                return bc.select_operand(
+                    Type::U64,
+                    high,
+                    span,
+                    |bc| {
+                        let shifted = bc.value(
+                            Type::F64,
+                            Rvalue::BinaryOp { op: BinOp::FSub, lhs: wide.clone(), rhs: split.clone() },
+                            span,
+                        );
+                        let signed = emit_cast(bc, CastKind::F64ToI64Checked, shifted, Type::I64, span);
+                        let base = emit_cast(bc, CastKind::I64ToU64Checked, signed, Type::U64, span);
+                        bc.value(
+                            Type::U64,
+                            Rvalue::BinaryOp {
+                                op: BinOp::WrapAdd,
+                                lhs: base,
+                                rhs: Operand::Const(ConstValue::U64(1u64 << 63)),
+                            },
+                            span,
+                        )
+                    },
+                    |bc| {
+                        let neg = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::Lt,
+                                lhs: wide.clone(),
+                                rhs: Operand::Const(ConstValue::F64(0.0)),
+                            },
+                            span,
+                        );
+                        let clamped = bc.select_operand(
+                            Type::F64,
+                            neg,
+                            span,
+                            |_| Operand::Const(ConstValue::F64(-1.0)),
+                            |_| wide.clone(),
+                        );
+                        let signed = emit_cast(bc, CastKind::F64ToI64Checked, clamped, Type::I64, span);
+                        emit_cast(bc, CastKind::I64ToU64Checked, signed, Type::U64, span)
+                    },
+                );
+            }
+            ("to_i32" | "trunc_i32" | "round_i32" | "ceil_i32" | "floor_i32", Type::F64) => {
                 let recv = match method {
                     "round_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span),
                     "ceil_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FCeil, operand: recv }, span),
@@ -1082,7 +1138,7 @@ impl<'a> MirLowerCtx<'a> {
             ("to_f32", Type::U32) => return emit_cast(bc, CastKind::U32ToF32, recv, Type::F32, span),
             ("to_f64", Type::F32) => return emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span),
             ("to_f32", Type::F64) => return emit_cast(bc, CastKind::F64ToF32, recv, Type::F32, span),
-            ("trunc_i32" | "round_i32" | "ceil_i32" | "floor_i32", Type::F32) => {
+            ("to_i32" | "trunc_i32" | "round_i32" | "ceil_i32" | "floor_i32", Type::F32) => {
                 let recv = match method {
                     "round_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span),
                     "ceil_i32" => bc.value(rty, Rvalue::UnaryOp { op: UnOp::FCeil, operand: recv }, span),

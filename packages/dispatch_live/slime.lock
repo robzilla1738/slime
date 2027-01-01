@@ -16,7 +16,9 @@ origin = "path"
 [[package]]
 name = "dispatch_live"
 version = "0.1.0"
-source = "sha256:15f9f85b056a0a2858b175860007db84970c7e22a52a8a3a7513229e0023b552"
-sha256 = "15f9f85b056a0a2858b175860007db84970c7e22a52a8a3a7513229e0023b552"
+source = "sha256:f5fccc258d0094eccd5c2f03f44aabbb18175eea75350b8508a37062664b1035"
+sha256 = "f5fccc258d0094eccd5c2f03f44aabbb18175eea75350b8508a37062664b1035"
 dependencies = ["crypto"]
 origin = "path"
+slime = ">=0.0.10"
+license = "MIT OR Apache-2.0"

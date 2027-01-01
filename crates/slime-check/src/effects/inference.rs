@@ -228,7 +228,22 @@ impl<'a> Scan<'a> {
                         self.direct
                             .extend(needs.iter().filter(|cap| !provided.contains(*cap)).cloned());
                     }
-                    None => {}
+                    None => {
+                        if let HirExprKind::Path {
+                            res:
+                                Resolution::Builtin(
+                                    slime_hir::BuiltinSym::FnPrint
+                                    | slime_hir::BuiltinSym::FnPrintln
+                                    | slime_hir::BuiltinSym::FnDbg,
+                                ),
+                            ..
+                        } = &callee.kind
+                        {
+                            if !provided.contains("Console") {
+                                self.direct.insert("Console".to_owned());
+                            }
+                        }
+                    }
                 }
                 for a in args {
                     self.expr(&a.value, provided);
@@ -439,4 +454,40 @@ pub(crate) fn missing_pub_cap_diagnostic(f: &HirFn, cap: &str, call_span: Span) 
         }
     }
     diag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slime_diagnostics::FileId;
+    use slime_syntax::Edition;
+
+    #[test]
+    fn infer_private_uses_tracks_print_println_dbg_builtins() {
+        let src = r#"
+fn uses_print() { print("a") }
+fn uses_println() { println("b") }
+fn uses_dbg(x: i32) -> i32 { dbg(x) }
+fn pure_fn(x: i32) -> i32 { x + 1 }
+fn via_helper() { uses_println() }
+"#;
+        let parsed = slime_syntax::parse_with_edition(FileId(0), src, Edition::V05);
+        assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics);
+        let hir = slime_hir::lower_module(slime_hir::ModuleId(0), &parsed.module);
+        assert!(!hir.diagnostics.has_errors(), "{:?}", hir.diagnostics);
+        let inferred = infer_private_uses(&hir);
+        let caps_of = |name: &str| {
+            let (&id, _) = hir
+                .fns
+                .iter()
+                .find(|(_, f)| f.name == name)
+                .unwrap_or_else(|| panic!("missing fn `{name}`"));
+            inferred.get(&id).cloned().unwrap_or_default()
+        };
+        assert!(caps_of("uses_print").contains("Console"));
+        assert!(caps_of("uses_println").contains("Console"));
+        assert!(caps_of("uses_dbg").contains("Console"));
+        assert!(caps_of("via_helper").contains("Console"));
+        assert!(!caps_of("pure_fn").contains("Console"));
+    }
 }

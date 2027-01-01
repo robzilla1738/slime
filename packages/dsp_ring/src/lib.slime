@@ -93,3 +93,33 @@ pub fn run_dsp_kernel() -> i32 {
     let y2 = biquad_step(mut bq, 2.0f32)
     ((out + s4 + s8 + y1 + y2) * 100.0f32).round_i32()
 }
+
+test "ring buffer wraps and preserves FIFO delay order" {
+    let mut r: Ring<f32, 4> = ring_new(0.0f32)
+    assert ring_push_read(mut r, 1.0f32) == 0.0f32
+    assert ring_push_read(mut r, 2.0f32) == 0.0f32
+    assert ring_push_read(mut r, 3.0f32) == 0.0f32
+    assert ring_push_read(mut r, 4.0f32) == 0.0f32
+    assert ring_push_read(mut r, 5.0f32) == 1.0f32
+    assert ring_push_read(mut r, 6.0f32) == 2.0f32
+    assert r.head == 2usize
+}
+
+test "delay line, biquad step, and kernel match hand calculation" {
+    assert sum_array([1.0f32, 2.0f32, 3.0f32, 4.0f32]) == 10.0f32
+    assert delay_line_sum([1.0f32, 2.0f32, 3.0f32, 4.0f32]) == 10.0f32
+    let mut bq = Biquad {
+        b0: 0.5f32,
+        b1: 0.25f32,
+        b2: 0.0f32,
+        a1: -0.25f32,
+        a2: 0.0f32,
+        x1: 0.0f32,
+        x2: 0.0f32,
+        y1: 0.0f32,
+        y2: 0.0f32,
+    }
+    assert biquad_step(mut bq, 4.0f32) == 2.0f32
+    assert biquad_step(mut bq, 2.0f32) == 2.5f32
+    assert run_dsp_kernel() == 2950i32
+}

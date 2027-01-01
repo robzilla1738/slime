@@ -125,3 +125,9 @@ Round 2 verification results:
 Round 3 verification results:
 - `node --test bench/v010/speed_lab/test_speed_lab.mjs`: **4/4 pass** (`75.0 ms`).
 - `node bench/v010/speed_lab/verify_lab.mjs` (`loadavg [6.1, 17.07, 32.89]`): `calibration_sigma_0_4pct_30pairs` `20/20` caught / `0/100` null false alarms; `compiled_growth_attack` `20/20` quadratic caught (`slope = 1.9791, r2 = 1.0`) / `0/20` linear false alarms; live host probes (`crit_t = 5.2022`, `n = 12`): `same` `0.999309` (`ci9996 [0.919104, 1.091497]`, `boot95 [0.9672, 1.0299]`, `inconclusive`), `slow` `1.017984` (`ci9996 [0.983912, 1.041421]`, `boot95 [1.0009, 1.0216]`, `inconclusive`).
+
+## Wave 1A Addendum — Float-to-Integer Method Parity (`to_i32`, `to_i64`, `to_u64`)
+
+- Added `to_i32`, `to_i64`, and `to_u64` to float receivers in `crates/slime-check/src/calls/methods.rs` (matching GPU `slime-lower/src/gpu/entry.rs` `to_i32` / `trunc_i32` support).
+- Wired `to_i32` (matching `trunc_i32`) and full-range checked `to_u64` (splitting at `2^63` and trapping on negative, `NaN`, `Inf`, and `>= 2^64` without modifying `slime-mir/`) for `f32`/`f64` in `crates/slime-lower/src/calls/method.rs`.
+- Verified with `crates/slime-lower/tests/q03_float_int_cast_parity.rs` across VM, Cranelift JIT, and GPU shader lowering.
