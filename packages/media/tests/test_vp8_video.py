@@ -61,11 +61,30 @@ def main(cli, root):
         "wrong codec": ivf[:8] + b"VP90" + ivf[12:],
         "size": ivf[:32] + b"\xff" * 4 + ivf[36:],
         "missing frame": ivf[:44+size],
+        "short partition": (ivf[:24] + struct.pack("<I", 1) + ivf[28:32]
+                            + struct.pack("<I", size-4) + ivf[36:40+size]),
     }.items():
         bad.write_bytes(data)
         result = decode(cli, "vp8-ivf", bad, root / "bad.yuv", check=False)
         assert result.returncode == 1 and b"ERR " in result.stderr, (name, result)
     print("invalid inputs rejected")
+
+    # The VP8 track is second, with audio blocks interspersed across clusters.
+    webm = root / "motion.webm"
+    ffmpeg("-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-i", str(root / "motion.ivf"),
+           "-map", "0:a", "-map", "1:v", "-c:a", "libopus", "-c:v", "copy", "-shortest",
+           "-cluster_time_limit", "150", str(webm))
+    assert webm.read_bytes().count(b"\x1f\x43\xb6\x75") > 2
+    decode(cli, "webm-vp8", webm, root / "webm.yuv")
+    assert (root / "webm.yuv").read_bytes() == (root / "motion.yuv").read_bytes()
+    for label, data in {
+        "truncated segment": webm.read_bytes()[:-1],
+        "wrong codec": webm.read_bytes().replace(b"V_VP8", b"V_VP9"),
+    }.items():
+        bad.write_bytes(data)
+        result = decode(cli, "webm-vp8", bad, root / "bad.yuv", check=False)
+        assert result.returncode == 1 and b"ERR " in result.stderr, (label, result)
+    print("WebM exact, invalid tracks and truncation rejected")
 
 
 if __name__ == "__main__":
