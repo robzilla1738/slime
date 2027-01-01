@@ -10,7 +10,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, method_leaf, receiver_call, ty_to_str}
+use crate.check.{CheckResult, ScalarConstant, base_type_head, constant_at, imported_module, method_leaf, receiver_call, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -845,6 +845,60 @@ fn lower_constant(mut c: LowerCtx, literal: ScalarConstant, ty: str) -> u32 {
     })
 }
 
+fn variant_rv(name: str, payload: u32) -> MirRval {
+    MirRval {
+        kind: .EnumLit, op_code: 0u32, name: String.from(name),
+        ops_start: payload, ops_len: if payload == NO_NODE { 0u32 } else { 1u32 },
+        modes_start: 0u32, names_start: 0u32,
+    }
+}
+
+/// Snapshot the receiver first. Even a successful unwrap_or must
+/// evaluate its fallback exactly once, including mutations and traps.
+fn lower_wrapped(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx,
+                 eu: usize, source: str, result_ty: str) -> u32 {
+    let name = ast.exprs[eu].text.clone()
+    let base = lower_expr(ast, checked, off, mut c, ast.exprs[eu].a)
+    if name == "is_some" { return emit_tag_check(mut c, base, "Some") }
+    if name == "is_none" { return emit_tag_check(mut c, base, "None") }
+    if name == "is_ok" { return emit_tag_check(mut c, base, "Ok") }
+    if name == "is_err" { return emit_tag_check(mut c, base, "Err") }
+    let value = emit_assign_rval(mut c, source, use_rv(base))
+    let result = new_temp(mut c, result_ty)
+    let optional = name == "ok" || name == "err"
+    let eager = name == "unwrap_or" || name == "ok_or"
+    if eager {
+        let arg = ast.call_args[ast.exprs[eu].list_start.to_usize()].value
+        let fallback = lower_expr(ast, checked, off, mut c, arg)
+        if name == "ok_or" { assign_to(mut c, result, variant_rv("Err", fallback)) }
+        else { assign_to(mut c, result, use_rv(fallback)) }
+    } else if optional { assign_to(mut c, result, variant_rv("None", NO_NODE)) }
+    let tag = if source.starts_with("Option<") { "Some" } else if name == "err" { "Err" } else { "Ok" }
+    let ok = emit_tag_check(mut c, value, tag)
+    let cur = c.cur_bb
+    let success = new_block(mut c)
+    let done = new_block(mut c)
+    let failure = if eager || optional { done } else { new_block(mut c) }
+    set_term(mut c, cur, MirTerm {
+        kind: .Branch, cond_op: ok, target_a: success, target_b: failure, msg: String.new(),
+    })
+    c.cur_bb = success
+    let payload = field_rval_of(mut c, value, "__payload0")
+    if optional { assign_to(mut c, result, variant_rv("Some", payload)) }
+    else if name == "ok_or" { assign_to(mut c, result, variant_rv("Ok", payload)) }
+    else { assign_to(mut c, result, use_rv(payload)) }
+    set_term(mut c, success, MirTerm {
+        kind: .Goto, cond_op: NO_NODE, target_a: done, target_b: 0u32, msg: String.new(),
+    })
+    if !eager && !optional {
+        set_term(mut c, failure, MirTerm {
+            kind: .Trap, cond_op: NO_NODE, target_a: 0u32, target_b: 0u32, msg: String.from("missing success payload"),
+        })
+    }
+    c.cur_bb = done
+    op_local(mut c, result)
+}
+
 fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u32) -> u32 {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() {
         return op_unit(mut c)
@@ -1120,6 +1174,10 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     has_self = checked.receivers[site].has_self
                 }
                 None => {}
+            }
+            let recv = expr_ty(checked, off, ea)
+            if target.len() == 0usize && wrapped_method(recv.as_str(), etext.as_str()) {
+                return lower_wrapped(ast, checked, off, mut c, eu, recv.as_str(), ety.as_str())
             }
             let mut arg_ops: Vec<u32> = Vec.new()
             let mut arg_modes_l: Vec<ParamMode> = Vec.new()

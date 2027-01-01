@@ -1,0 +1,9 @@
+fn select(take_left: bool, left: Option<i32>, right: Option<i32>) -> Option<i32> {
+    let item = if take_left { left? } else { right? }
+    Some(item * 2i32)
+}
+fn main() {
+    println(select(false, None, Some(17i32)).unwrap_or(1i32))
+    println(select(true, None, Some(17i32)).unwrap_or(2i32))
+    println(select(true, Some(13i32), None).unwrap_or(3i32))
+}
