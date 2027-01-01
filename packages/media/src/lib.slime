@@ -38,6 +38,7 @@ mod av1_motion
 pub mod av1
 pub mod avif
 pub mod svg
+mod arabic
 pub mod opentype
 pub mod wav
 pub mod flac
