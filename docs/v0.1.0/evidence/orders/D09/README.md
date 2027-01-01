@@ -697,3 +697,28 @@ PYTHONPATH=packages/media/tests python3 -B -c 'import differential,sys; differen
 All 52 new comparisons (51 quantized pictures and a quality-100 chart) plus the previous 24 lossless pictures matched every plane byte from libdav1d. Inputs included noise, gradients, solid colors, site artwork, a harbor rendering and chart screenshots, up to 512×384. The 4:4:4 RGB conversions matched Pillow to one level. Three alpha planes matched exactly and 15 malformed cases returned errors. VM tests passed 10/10 in 438 ms, including input truncation, transform samples, vector bounds, decode delay and a subsampled footprint. The locked CLI check passed. The red comparison helper passed with a Pillow-encoded equivalent because this FFmpeg build lacks the libaom encoder. The red image reported zero leaked bytes. The development CLI grew from 2,252,584 to 2,537,416 bytes (+284,832). The native build with motion compensation took 14.12 seconds and the final incremental build took 2.93 seconds.
 
 This remains a single-tile 8-bit reduced-header decoder. Multiple tiles, segmentation, local loop-filter deltas, Wiener and self-guided restoration, film grain, high bit depth, super-resolution, inter frames, animation, grid items and color management remain open. The original hardware, speed, billion-run fuzz and independent conformance targets remain open. No qualification or release is asserted.
+
+### AV1 keyframe streams and tile groups
+
+The control and independent decoder comparison at `9507c96a` passed for the reduced-header still and failed with UnsupportedCodec 1703 on an ordinary 128×96 keyframe at `86a382d1`. The standalone test correction at `9c9f7588` accounts for FFmpeg's space-padded header trace columns. Implementation `65bbc12f` adds full sequence and shown keyframe headers, explicit and uniform tile grids, contiguous tile groups, independent per-tile arithmetic and prediction contexts, and cross-tile deblocking and enhancement. The public video path bounds frame count and cumulative decoded bytes. The still path rejects a second frame.
+
+macOS 27.3.1 arm64, Slime 0.0.10, Python 3.15.3, Pillow 13, FFmpeg 9.1 with SVT-AV1 4.3.0 and libdav1d.
+
+```sh
+OUT=$(mktemp -d)
+MCLI="$OUT/media_cli/media_cli"
+time slime build packages/media/tests/cli --out "$OUT/media_cli" --target native --offline
+stat -f %z "$MCLI"
+slime check --locked --offline packages/media/tests/cli/src/main.slime
+slime test packages/media --offline --no-record --json
+time python3 -B packages/media/tests/test_av1_video.py "$MCLI"
+(
+  cd "$OUT"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=320x256:rate=3 -frames:v 3 -c:v libsvtav1 -preset 10 -crf 32 -g 1 -svtav1-params tile-columns=1:tile-rows=1 -pix_fmt yuv420p -f obu -y clip.obu
+  SLIME_GRANT_FS_ROOT="$PWD" leaks --atExit -- "$MCLI" av1-video clip.obu clip.raw
+)
+```
+
+The locked package check and 11/11 VM tests passed (2.33 s). The native driver grew from 2,537,416 to 2,621,320 bytes (+83,904). Its build took 17.59 s and the differential test took 1.43 s. All 20 SVT-AV1 keyframes matched every decoded planar byte from libdav1d, as did the AVIF control, split four-group frame and separately repacked nonuniform grid. Malformed group order, gaps, duplicates, truncation, excessive tile lengths and inter prediction were rejected. Three frames of four tiles each reported zero leaked bytes.
+
+Remaining AV1 work includes predictive and hidden frames, container playback, timed decoder models, segmentation, local loop-filter deltas, restoration, film grain, super-resolution, high bit depth and animation. Hardware, performance and billion-run fuzz qualification remain open. This is implementation evidence only.
