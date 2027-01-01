@@ -1,0 +1,65 @@
+"""Byte-exact decoded planes from synthetic VP8 video, compared with FFmpeg."""
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def ffmpeg(*args):
+    return subprocess.check_output(["ffmpeg", "-loglevel", "error", *args])
+
+
+def check(cli, root, name, source, frames, *opts):
+    path = root / f"{name}.ivf"
+    out = path.with_suffix(".yuv")
+    ffmpeg("-f", "lavfi", "-i", source, "-frames:v", str(frames),
+           "-pix_fmt", "yuv420p", "-c:v", "libvpx", "-threads", "1", *opts, str(path))
+    ivf = path.read_bytes()
+    size = struct.unpack_from("<I", ivf, 32)[0]
+    first = ivf[44:44+size]
+    assert not first[0] & 1
+    if frames > 1:
+        assert ivf[56+size] & 1, "expected an inter frame"
+    if name == "solid":
+        # Existing WebP keyframe decoder is the control.
+        payload = b"WEBPVP8 " + struct.pack("<I", size) + first + bytes(size % 2)
+        webp = root / "key.webp"
+        webp.write_bytes(b"RIFF" + struct.pack("<I", len(payload)) + payload)
+        subprocess.run([cli, "webp-decode", webp, root / "key.rgba"], check=True)
+    reference = ffmpeg("-c:v", "vp8", "-i", str(path), "-pix_fmt", "yuv420p",
+                       "-f", "rawvideo", "-")
+    subprocess.run([cli, "vp8-ivf", path, out], check=True)
+    actual = out.read_bytes()
+    assert len(actual) == len(reference), (name, len(actual), len(reference))
+    if actual != reference:
+        first = next(i for i, pair in enumerate(zip(actual, reference)) if pair[0] != pair[1])
+        raise AssertionError((name, "first differing byte", first, actual[first], reference[first]))
+    print(name, "exact", len(actual), "bytes")
+    return ivf, size
+
+
+def main(cli, root):
+    ivf, size = check(cli, root, "solid", "color=blue:size=32x32", 5)
+    check(cli, root, "crop", "testsrc2=size=70x50", 10, "-g", "5")
+    check(cli, root, "motion", "testsrc2=size=160x112:rate=10", 20, "-b:v", "150k")
+    check(cli, root, "realtime", "testsrc2=size=128x96", 15,
+          "-deadline", "realtime", "-cpu-used", "8")
+    bad = root / "bad.ivf"
+    for name, data in {
+        "truncated": ivf[:-1],
+        "wrong dimensions": ivf[:12] + b"\xff\xff" + ivf[14:],
+        "no reference": ivf[:24] + struct.pack("<I", 4) + ivf[28:32] + ivf[44+size:],
+        "wrong codec": ivf[:8] + b"VP90" + ivf[12:],
+        "size": ivf[:32] + b"\xff" * 4 + ivf[36:],
+        "missing frame": ivf[:44+size],
+    }.items():
+        bad.write_bytes(data)
+        result = subprocess.run([cli, "vp8-ivf", bad, root / "bad.yuv"], capture_output=True)
+        assert result.returncode == 1 and b"ERR " in result.stderr, (name, result)
+    print("invalid inputs rejected")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tempdir:
+        main(sys.argv[1], Path(tempdir))
