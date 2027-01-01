@@ -4705,3 +4705,30 @@ test "return transfers a payload from the consumed field" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_variant_defaults() {
+    let source = r#"namespace variant_defaults
+@derive(Copy)
+pub enum Steps { By { size:u64=3 }, Unit }
+pub fn span(s:Steps)->u64 {
+    match s { .By {size} => size, .Unit => 1 }
+}
+test "defaults and explicit variants retain their stride" {
+    assert span(.By {}) == 3u64
+    assert span(Steps.By {size:9}) == 9u64
+    assert span(.Unit) == 1u64
+}
+"#;
+    let dir = source_tree(
+        "variant_defaults",
+        &[
+            ("package.blood", "Package { name: \"variant_defaults\", caps: [] }\n"),
+            ("variant_defaults.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
