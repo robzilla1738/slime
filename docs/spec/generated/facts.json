@@ -3261,6 +3261,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/byte_glob/slime.toml",
+      "name": "byte_glob",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/cache/slime.toml",
@@ -3833,11 +3846,50 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/lcs_sequence/slime.toml",
+      "name": "lcs_sequence",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/least_rotation/slime.toml",
+      "name": "least_rotation",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/lens_core/slime.toml",
       "name": "lens_core",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/line_index/slime.toml",
+      "name": "line_index",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3950,6 +4002,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/newline_codec/slime.toml",
+      "name": "newline_codec",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/object_store/slime.toml",
@@ -4019,6 +4084,19 @@
       "links": [],
       "manifest": "packages/packbits/slime.toml",
       "name": "packbits",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/palindrome/slime.toml",
+      "name": "palindrome",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4329,8 +4407,34 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/suffix_array/slime.toml",
+      "name": "suffix_array",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/summed_area/slime.toml",
       "name": "summed_area",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/tab_expand/slime.toml",
+      "name": "tab_expand",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4459,6 +4563,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/utf8_scan/slime.toml",
+      "name": "utf8_scan",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/uuid_ulid/slime.toml",
       "name": "uuid_ulid",
       "raw_edition": "0.5",
@@ -4513,6 +4630,19 @@
       "links": [],
       "manifest": "packages/window_quantile/slime.toml",
       "name": "window_quantile",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/word_wrap/slime.toml",
+      "name": "word_wrap",
       "raw_edition": "0.5",
       "targets": [
         "native",
