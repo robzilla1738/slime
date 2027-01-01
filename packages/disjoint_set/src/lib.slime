@@ -1,0 +1,91 @@
+//! Merge components by size with path compression. Pass equal-sized parent and size buffers initialized together. Keep the buffers paired between calls. Size is meaningful only at a root.
+
+@copy
+pub enum DisjointSetError {
+    Index,
+    InvalidForest,
+}
+
+@no_alloc
+pub fn initialize(mut parent: [usize], mut sizes: [usize]) -> Result<(), DisjointSetError> {
+    if parent.len() != sizes.len() { return Err(.InvalidForest) }
+    for i in 0usize..parent.len() {
+        parent[i] = i
+        sizes[i] = 1usize
+    }
+    Ok(())
+}
+
+@no_alloc
+fn root(mut parent: [usize], node: usize) -> Result<usize, DisjointSetError> {
+    if node >= parent.len() { return Err(.Index) }
+    let mut at = node
+    let mut steps = 0usize
+    while parent[at] != at {
+        at = parent[at]
+        steps += 1usize
+        if at >= parent.len() || steps >= parent.len() { return Err(.InvalidForest) }
+    }
+    let mut i = node
+    while i != at {
+        let next = parent[i]
+        parent[i] = at
+        i = next
+    }
+    Ok(at)
+}
+
+@no_alloc
+pub fn connected(mut parent: [usize], a: usize, b: usize) -> Result<bool, DisjointSetError> {
+    let left = root(mut parent, a)?
+    Ok(left == root(mut parent, b)?)
+}
+
+@no_alloc
+pub fn component_size(mut parent: [usize], sizes: [usize], node: usize) -> Result<usize, DisjointSetError> {
+    if sizes.len() != parent.len() { return Err(.InvalidForest) }
+    let r = root(mut parent, node)?
+    Ok(sizes[r])
+}
+
+@no_alloc
+pub fn join(mut parent: [usize], mut sizes: [usize], a: usize, b: usize) -> Result<bool, DisjointSetError> {
+    if sizes.len() != parent.len() { return Err(.InvalidForest) }
+    let mut x = root(mut parent, a)?
+    let mut y = root(mut parent, b)?
+    if x == y { return Ok(false) }
+    if sizes[x] < sizes[y] {
+        let temp = x
+        x = y
+        y = temp
+    }
+    if sizes[x] > parent.len() || sizes[y] > parent.len() - sizes[x] { return Err(.InvalidForest) }
+    parent[y] = x
+    sizes[x] += sizes[y]
+    Ok(true)
+}
+
+test "public operations and failure boundaries" {
+    let mut parent = [0usize; 6]
+    let mut sizes = [0usize; 6]
+    initialize(mut parent, mut sizes)?
+    assert join(mut parent, mut sizes, 3usize, 5usize)?
+    assert join(mut parent, mut sizes, 1usize, 5usize)?
+    assert !join(mut parent, mut sizes, 1usize, 3usize)?
+    assert component_size(mut parent, sizes, 1usize)? == 3usize
+    assert connected(mut parent, 3usize, 5usize)?
+    assert !connected(mut parent, 0usize, 1usize)?
+    assert join(mut parent, mut sizes, 0usize, 6usize).is_err()
+}
+
+test "cycle detection and growing forest" {
+    let mut cycle = [1usize, 0usize]
+    assert connected(mut cycle, 0usize, 1usize).is_err()
+    let mut parent = [0usize; 128]
+    let mut counts = [0usize; 128]
+    initialize(mut parent, mut counts)?
+    for i in 1usize..128usize {
+        assert join(mut parent, mut counts, i, i / 2usize)?
+        assert component_size(mut parent, counts, i)? == i + 1usize
+    }
+}

@@ -3185,6 +3185,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/bit_stream/slime.toml",
+      "name": "bit_stream",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/bloom_filter/slime.toml",
       "name": "bloom_filter",
       "raw_edition": "0.5",
@@ -3226,6 +3239,19 @@
       "links": [],
       "manifest": "packages/cbor_wire/slime.toml",
       "name": "cbor_wire",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/circular_deque/slime.toml",
+      "name": "circular_deque",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3417,6 +3443,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/disjoint_set/slime.toml",
+      "name": "disjoint_set",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/dispatch_live/slime.toml",
@@ -3474,6 +3513,19 @@
       "manifest": "packages/edge_science/slime.toml",
       "name": "edge_science",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/fenwick_tree/slime.toml",
+      "name": "fenwick_tree",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3575,6 +3627,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/interval_set/slime.toml",
+      "name": "interval_set",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/ip_cidr/slime.toml",
       "name": "ip_cidr",
       "raw_edition": "0.5",
@@ -3590,6 +3655,19 @@
       "links": [],
       "manifest": "packages/jwt_jose/slime.toml",
       "name": "jwt_jose",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/kmp_search/slime.toml",
+      "name": "kmp_search",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3669,6 +3747,19 @@
       "manifest": "packages/model_import/slime.toml",
       "name": "model_import",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/move_to_front/slime.toml",
+      "name": "move_to_front",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3768,6 +3859,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/permutation/slime.toml",
+      "name": "permutation",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/priority_queue/slime.toml",
@@ -3799,6 +3903,32 @@
       "manifest": "packages/queue/slime.toml",
       "name": "queue",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/radix_sort/slime.toml",
+      "name": "radix_sort",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/range_min/slime.toml",
+      "name": "range_min",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
