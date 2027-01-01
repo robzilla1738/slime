@@ -4,8 +4,8 @@
 //! value types (`Vec<T>`, `[T]`, `Option<T>`, `Result<T, E>`, tuples, arrays),
 //! tagged enums, methods, `mut` pass-by-pointer, and `Fs`/`Process`/`Console`.
 
-use crate.instantiate.{concrete_type, const_argument, dispatch, specialize_type}
-use crate.reflection.{Descriptor, expand_schema, projection, property}
+use crate.instantiate.{concrete_type, const_argument, specialize_type}
+use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
 use crate.token.{IntBase, strip_underscores, wide_magnitude}
 use crate.ast.{
     nominal_name, type_key,
@@ -1110,7 +1110,7 @@ fn collect_fn_sigs(prog: ResolvedProgram, mut cg: Cg) {
 }
 
 fn specialized_signature(ast: Ast, cg: Cg, eu: usize) -> Option<usize> {
-    match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu) {
+    match dispatch(cg.checked.instances, cg.active, cg.mod_off + eu, cg.descriptors.as_slice()) {
         Some(id) => return Some(cg.first_instance + id),
         None => {}
     }
@@ -2879,7 +2879,7 @@ fn emit_expr(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: st
                 return result
             }
             if etext == "parse" && !cg.checked.module_calls[cg.mod_off + eu] {
-                let parsed = cg.checked.expr_types[cg.mod_off + eu].clone()
+                let parsed = concrete_type(ast, cg.checked.instances, cg.active, cg.checked.expr_types[cg.mod_off + eu].as_str())
                 let actual = infer_ty(prog, ast, cg, ea, "str")
                 let source = emit_expr(prog, ast, mut cg, ea, actual.as_str())
                 let text = borrow_view(actual.as_str(), source.as_str(), "str")

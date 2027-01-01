@@ -1,8 +1,8 @@
 //! Typed CFG Middle Intermediate Representation (MIR), AST->MIR lowering,
 //! CFG verifier, constant folding, and canonical deterministic printer.
 
-use crate.instantiate.{concrete_type, const_argument, dispatch}
-use crate.reflection.{Descriptor, expand_schema, projection, property}
+use crate.instantiate.{concrete_type, const_argument}
+use crate.reflection.{Descriptor, dispatch, expand_schema, projection, property}
 use crate.token.{Diag, diag_new}
 use crate.ast.{
     nominal_name, type_key,
@@ -1182,7 +1182,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 store_places(mut c, mut stores)
                 return if swap { op_unit(mut c) } else { old }
             }
-            let leaf = match dispatch(checked.instances, c.active, off + eu) {
+            let leaf = match dispatch(checked.instances, c.active, off + eu, c.descriptors.as_slice()) {
                 Some(id) => instance_label(checked, id),
                 None => callee_to_name(ast, ea),
             }
@@ -1274,7 +1274,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     }
                     let mut cn = ns
                     cn.push_str(".")
-                    match dispatch(checked.instances, c.active, off + eu) {
+                    match dispatch(checked.instances, c.active, off + eu, c.descriptors.as_slice()) {
                         Some(id) => cn.push_str(instance_label(checked, id).as_str()),
                         None => cn.push_str(etext.as_str()),
                     }
@@ -1294,7 +1294,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 Some(site) => {
                     target = checked.receivers[site].module_name.clone()
                     target.push_str(".")
-                    let leaf = match dispatch(checked.instances, c.active, off + eu) {
+                    let leaf = match dispatch(checked.instances, c.active, off + eu, c.descriptors.as_slice()) {
                         Some(id) => instance_label(checked, id),
                         None => checked.receivers[site].name.clone(),
                     }
@@ -1850,7 +1850,7 @@ fn lower_for(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: u
         c.f.arg_modes.push(.Mut)
         let mut target = checked.receivers[site].module_name.clone()
         target.push_str(".")
-        let leaf = match dispatch(checked.instances, c.active, off + eu) {
+        let leaf = match dispatch(checked.instances, c.active, off + eu, c.descriptors.as_slice()) {
             Some(id) => instance_label(checked, id),
             None => checked.receivers[site].name.clone(),
         }

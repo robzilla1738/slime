@@ -9,7 +9,7 @@ use crate.ast.{
     nominal_name, type_key,
     Ast, BlockNode, ExprKind, ItemKind, NO_NODE, Param, ParamMode, PatKind, StmtKind, TyKind, TyNode,
 }
-use crate.instantiate.{GenericCall, Instances, build_instances, expands_recursively, specialize_type, type_parameter}
+use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
 use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_type}
@@ -739,7 +739,7 @@ fn function_signature(prog: ResolvedProgram, symbol: usize, arg_tys: [String]) -
     Some((sub, prog.mods[mi].ast.items[iu].params_len))
 }
 
-fn infer_generic(ast: Ast, item: usize, formal: str, actual: str, mut args: Vec<String>) -> bool {
+pub fn infer_generic(ast: Ast, item: usize, formal: str, actual: str, mut args: Vec<String>) -> bool {
     if actual == "unknown" || actual == "never" { return true }
     let mut i = 0usize
     while i < args.len() {
@@ -911,10 +911,37 @@ fn constrain_producer(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, arg: u
     }
 }
 
-fn formal_type(ast: Ast, item: usize, i: usize) -> String {
+pub fn formal_type(ast: Ast, item: usize, i: usize) -> String {
     let pi = ast.items[item].params_start.to_usize() + i
     let tid = if ast.params[pi].is_self { ast.items[item].impl_ty } else { ast.params[pi].ty }
     ty_to_str(ast, tid)
+}
+
+// A projection from a type parameter selects a different concrete field
+// each time the schema is unrolled. Preserve that dependency for dispatch.
+fn projected_argument(ast: Ast, ctx: CheckCtx, eu: usize, offset: u32) -> (u32, u32) {
+    let mut i = 0u32
+    while i < ast.exprs[eu].list_len {
+        let arg = ast.call_args[(ast.exprs[eu].list_start + i).to_usize()].value.to_usize()
+        let field = ast.exprs[arg].b.to_usize()
+        if field < ast.exprs.len() && match ast.exprs[arg].kind { .Field => true, _ => false } {
+            let mut j = ctx.vars.len()
+            while j > 0usize {
+                j -= 1usize
+                if ctx.vars[j].name != ast.exprs[field].text { continue }
+                if ctx.vars[j].ty != "ComptimeField" || ctx.vars[j].initializer == NO_NODE { break }
+                let source = ctx.vars[j].initializer
+                let iter = ast.exprs[source.to_usize()].a.to_usize()
+                let base = ast.exprs[iter].a.to_usize()
+                if has_str_in(ctx.ty_params.as_slice(), ast.exprs[base].text.as_str()) {
+                    return (source, i + offset)
+                }
+                break
+            }
+        }
+        i += 1u32
+    }
+    (NO_NODE, NO_NODE)
 }
 
 fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String], expected: str) -> Option<(String, u32)> {
@@ -1006,7 +1033,9 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
         i += 1usize
     }
     let ret = specialize_type(prog.mods[mi].ast, item, args.as_slice(), original.as_str())
+    let (source, param) = projected_argument(ast, ctx, eu, offset)
     ctx.generic_calls.push(GenericCall {
+        source: source, param: param,
         caller_mod: ctx.caller_mod, caller_item: ctx.caller_item, slot: ctx.ty_off + eu,
         module_id: mi, item_id: item, args: args,
     })
@@ -2673,7 +2702,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
                 let ty_id = ast.ty_ids[ast.exprs[eu].ty_start.to_usize()]
                 let parsed = ty_to_str(ast, ty_id)
-                if parsed == "bool" || is_int_ty(parsed.as_str()) || parsed == "f32" || parsed == "f64" {
+                if parsed == "bool" || is_int_ty(parsed.as_str()) || parsed == "f32" || parsed == "f64" ||
+                    has_str_in(ctx.ty_params.as_slice(), parsed.as_str()) {
                     ty = String.from("Result<")
                     ty.push_str(parsed.as_str())
                     ty.push_str(",FmtError>")
@@ -2879,6 +2909,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 None => check_for_iter(prog, ast, mut ctx, eu, ea),
             }
             bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
+            if elem_ty == "ComptimeField" && ctx.vars.len() > 0usize {
+                let i = ctx.vars.len() - 1usize
+                if ctx.vars[i].name == ast.pats[eu32.to_usize()].name { ctx.vars[i].initializer = eid }
+            }
             let parallel = esuf == "par"
             let body = check_loop(prog, ast, mut ctx, eb, if parallel { expected } else { "()" }, etext.as_str())
             pop_scope(mut ctx)
@@ -3378,6 +3412,7 @@ fn field_instances(prog: ResolvedProgram, mi: usize, owner: usize, tid: u32, mut
                 if prog.mods[target_mod].ast.items[item].ty_params_len.to_usize() == count {
                     let text = ty_to_str(prog.mods[mi].ast, tid)
                     links.push(GenericCall {
+                        source: NO_NODE, param: NO_NODE,
                         caller_mod: mi, caller_item: owner, slot: t, module_id: target_mod,
                         item_id: item, args: split_top_comma(generic_inner(text.as_str())),
                     })
@@ -3458,7 +3493,7 @@ pub fn lift_closures(mut prog: ResolvedProgram, checked: CheckResult) {
     }
 }
 
-pub fn check_program(prog: ResolvedProgram) -> CheckResult {
+pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
     let mut ctx = CheckCtx {
         exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),
@@ -3561,6 +3596,6 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
         }
         li += 1usize
     }
-    let instances = build_instances(prog, ctx.generic_calls.as_slice(), mut ctx.diags)
-    CheckResult { exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }
+    let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
+    (CheckResult { exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }

@@ -1,11 +1,13 @@
 //! Compile-time expansion shared by MIR and C. Descriptors live only while
 //! lowering one iteration, so neither backend allocates descriptor objects.
 
-use crate.instantiate.{Instances, concrete_type}
+use crate.instantiate.{Instances, concrete_type, specialize_type}
 use crate.ast.{Ast, ExprKind, ItemKind, NO_NODE}
-use crate.check.{base_type_head, generic_inner, is_copy_primitive, ty_to_str}
+use crate.check.{array_elem_ty, base_type_head, generic_inner, split_top_comma, is_copy_primitive, ty_to_str}
 
 pub struct Descriptor {
+    pub source: u32,
+    pub schema: String,
     pub binding: String,
     pub name: String,
     pub ty: String,
@@ -14,6 +16,24 @@ pub struct Descriptor {
     pub count: u32,
     pub variant: bool,
     pub member: usize,
+}
+
+pub fn dispatch(instances: Instances, active: u32, slot: usize, stack: [Descriptor]) -> Option<usize> {
+    let mut i = 0usize
+    while i < instances.calls.len() {
+        if instances.calls[i].caller == active && instances.calls[i].slot == slot {
+            if instances.calls[i].source == NO_NODE { return Some(instances.calls[i].target.to_usize()) }
+            let mut j = stack.len()
+            while j > 0usize {
+                j -= 1usize
+                if stack[j].source == instances.calls[i].source && stack[j].index == instances.calls[i].index {
+                    return Some(instances.calls[i].target.to_usize())
+                }
+            }
+        }
+        i += 1usize
+    }
+    None
 }
 
 fn binding_index(stack: [Descriptor], name: str) -> Option<usize> {
@@ -36,28 +56,53 @@ fn find_item(ast: Ast, name: str, variant: bool) -> Option<usize> {
     None
 }
 
+fn reflected_target(ast: Ast, base: usize, instances: Instances, active: u32) -> String {
+    if !match ast.exprs[base].kind { .TypeApply => true, _ => false } {
+        return concrete_type(ast, instances, active, ast.exprs[base].text.as_str())
+    }
+    let mut target = ast.exprs[ast.exprs[base].a.to_usize()].text.clone()
+    target.push_str("<")
+    let mut i = 0u32
+    while i < ast.exprs[base].ty_len {
+        if i > 0u32 { target.push_str(",") }
+        let tid = ast.ty_ids[(ast.exprs[base].ty_start + i).to_usize()]
+        let ty = ty_to_str(ast, tid)
+        target.push_str(concrete_type(ast, instances, active, ty.as_str()).as_str())
+        i += 1u32
+    }
+    target.push_str(">")
+    target
+}
+
 pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instances, active: u32) -> Option<Vec<Descriptor>> {
     let iter = ast.exprs[eu].a.to_usize()
     if iter >= ast.exprs.len() || !match ast.exprs[iter].kind { .Field => true, _ => false } { return None }
     let base = ast.exprs[iter].a.to_usize()
     if base >= ast.exprs.len() { return None }
     let variants = ast.exprs[iter].text == "variants"
-    let base_name = concrete_type(ast, instances, active, ast.exprs[base].text.as_str())
+    let base_name = reflected_target(ast, base, instances, active)
+    let mut schema = base_name.clone()
     let target = base_name.as_str()
     let (first, count) = match binding_index(stack, target) {
         Some(k) => {
             if !stack[k].variant || variants { return None }
+            schema = stack[k].schema.clone()
             (stack[k].start, stack[k].count)
         }
-        None => match find_item(ast, target, variants) {
+        None => match find_item(ast, base_type_head(target), variants) {
             Some(i) => {
-                if ast.items[i].ty_params_len != 0u32 { return None }
                 (ast.items[i].fields_start, ast.items[i].fields_len)
             }
             None => return None,
         },
     }
     if count > 1024u32 { return None }
+    let owner = match find_item(ast, base_type_head(schema.as_str()), variants || schema != base_name) {
+        Some(i) => i,
+        None => return None,
+    }
+    let args = split_top_comma(generic_inner(schema.as_str()))
+    if args.len() != ast.items[owner].ty_params_len.to_usize() { return None }
     let pat = ast.exprs[eu].u32_val.to_usize()
     let mut out: Vec<Descriptor> = Vec.new()
     // Consumers pop descriptors in declaration order.
@@ -68,12 +113,16 @@ pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instan
         let binding = ast.pats[pat].name.clone()
         if variants {
             out.push(Descriptor {
+                source: eu.to_u32(), schema: schema.clone(),
                 binding: binding, name: ast.variants[k].name.clone(), ty: String.new(), index: i,
                 start: ast.variants[k].fields_start, count: ast.variants[k].fields_len, variant: true, member: k,
             })
         } else {
+            let raw = ty_to_str(ast, ast.fields[k].ty)
             out.push(Descriptor {
-                binding: binding, name: ast.fields[k].name.clone(), ty: ty_to_str(ast, ast.fields[k].ty),
+                source: eu.to_u32(), schema: schema.clone(),
+                binding: binding, name: ast.fields[k].name.clone(),
+                ty: specialize_type(ast, owner, args.as_slice(), raw.as_str()),
                 index: i, start: 0u32, count: 0u32, variant: false, member: k,
             })
         }
@@ -120,6 +169,17 @@ pub fn property(ast: Ast, eu: usize, stack: [Descriptor]) -> Option<(String, Str
         return Some((String.from(if stack[i].variant && key == "index" { "u32" } else { "usize" }), s))
     }
     let ty = stack[i].ty.as_str()
+    if key == "element_ty" || key == "key_ty" {
+        let mut value = String.new()
+        if key == "element_ty" && ty.starts_with("[") { value = array_elem_ty(ty) }
+        else if ty.starts_with("Map<") {
+            let parts = split_top_comma(generic_inner(ty))
+            if parts.len() == 2usize { value = parts[if key == "key_ty" { 0usize } else { 1usize }].clone() }
+        } else if key == "element_ty" && (ty.starts_with("Vec<") || ty.starts_with("Option<")) {
+            value = String.from(generic_inner(ty))
+        }
+        return Some((String.from("str"), value))
+    }
     let flag = if stack[i].variant {
         if key == "is_struct" { ast.variants[stack[i].member].is_struct }
         else if key == "is_tuple" { ast.variants[stack[i].member].is_tuple }

@@ -1,0 +1,101 @@
+//! Expand checked generic calls, including per-field descriptor dispatch.
+use crate.ast.{NO_NODE}
+use crate.token.{Diag, diag_new}
+use crate.resolve.{ResolvedProgram}
+use crate.check.{check_bodies, CheckResult, formal_type, infer_generic}
+use crate.reflection.{Descriptor, expand_schema}
+use crate.instantiate.{Dispatch, GenericCall, Instance, Instances, concrete_type, expands_recursively}
+
+pub fn check_program(prog: ResolvedProgram) -> CheckResult {
+    let (initial, calls) = check_bodies(prog)
+    let mut result = initial
+    result.instances = build_instances(prog, calls.as_slice(), mut result.diags)
+    result
+}
+
+fn same_arguments(a: [String], b: [String]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32) {
+    if call.source != NO_NODE {
+        let empty: Vec<Descriptor> = Vec.new()
+        match expand_schema(prog.mods[call.caller_mod].ast, call.source.to_usize(), empty.as_slice(), instances, caller) {
+            Some(fields) => {
+                let mut i = 0usize
+                while i < fields.len() {
+                    instantiate_member(prog, mut instances, call, caller, fields[i].index, fields[i].ty.as_str())
+                    i += 1usize
+                }
+                return
+            }
+            None => {}
+        }
+    }
+    instantiate_member(prog, mut instances, call, caller, NO_NODE, "")
+}
+
+fn instantiate_member(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32, index: u32, field: str) {
+    let mut args: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < call.args.len() {
+        let actual = concrete_type(prog.mods[call.caller_mod].ast, instances, caller, call.args[i].as_str())
+        args.push(actual)
+        i += 1usize
+    }
+    if index != NO_NODE && call.param < prog.mods[call.module_id].ast.items[call.item_id].params_len {
+        let formal = formal_type(prog.mods[call.module_id].ast, call.item_id, call.param.to_usize())
+        let _ = infer_generic(prog.mods[call.module_id].ast, call.item_id, formal.as_str(), field, mut args)
+    }
+    let mut target = 0usize
+    while target < instances.bodies.len() {
+        if instances.bodies[target].module_id == call.module_id && instances.bodies[target].item_id == call.item_id &&
+            same_arguments(instances.bodies[target].args.as_slice(), args.as_slice()) { break }
+        target += 1usize
+    }
+    if target == instances.bodies.len() {
+        let mut name = String.from("sl_instance_")
+        name.push_u64_dec(target.to_u64())
+        instances.bodies.push(Instance {
+            module_id: call.module_id, item_id: call.item_id, args: args, name: name,
+        })
+    }
+    instances.calls.push(Dispatch {
+        source: if index == NO_NODE { NO_NODE } else { call.source }, index: index,
+        caller: caller, slot: call.slot, target: target.to_u32(),
+    })
+}
+
+pub fn build_instances(prog: ResolvedProgram, calls: [GenericCall], mut diags: Vec<Diag>) -> Instances {
+    let mut instances = Instances { bodies: Vec.new(), calls: Vec.new() }
+    let mut i = 0usize
+    while i < calls.len() {
+        if prog.mods[calls[i].caller_mod].ast.items[calls[i].caller_item].ty_params_len == 0u32 {
+            instantiate_call(prog, mut instances, calls[i], NO_NODE)
+        }
+        i += 1usize
+    }
+    let mut cursor = 0usize
+    while cursor < instances.bodies.len() {
+        i = 0usize
+        while i < calls.len() {
+            if calls[i].caller_mod == instances.bodies[cursor].module_id && calls[i].caller_item == instances.bodies[cursor].item_id {
+                if expands_recursively(prog, calls, calls[i]) {
+                    let pos = prog.mods[calls[i].module_id].ast.items[calls[i].item_id].start
+                    diags.push(diag_new("E0408", "unbounded generic specialization", pos, pos))
+                    return instances
+                }
+                instantiate_call(prog, mut instances, calls[i], cursor.to_u32())
+            }
+            i += 1usize
+        }
+        cursor += 1usize
+    }
+    instances
+}
