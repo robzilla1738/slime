@@ -47,6 +47,12 @@ fn explicit_alternate_does_not_erase_outer_moves() {
     }
 }
 
+#[test]
+fn back_edge_does_not_revive_an_outer_local() {
+    assert_move("for i in 0usize..2usize { if i == 0usize { let gone = v; continue }; return v.len() }; 0usize");
+    assert_move("for i in 0usize..2usize { if i == 0usize { let gone = v; continue } else { assert b }; return v.len() }; 0usize");
+}
+
 fn assert_move(body: &str) {
     let found = errors(&format!(
         "fn f(take v: Vec<u8>, b: bool) -> usize {{ {body} }}"
