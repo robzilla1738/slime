@@ -1574,3 +1574,40 @@ test "same hash with replacement and order-sensitive payload" {
     }
     check(SourceLang::Blood, &dir, 2, 3, 1);
 }
+
+#[test]
+fn blood_wide_quotients_carries_and_signed_limb_roundtrip() {
+    let source = r#"namespace widths
+@budget(max_heap_allocs: 0)
+pub fn ratio(n: u64) -> (u64, u64) fails { std.DivByZero, std.Overflow } {
+    let p = std.u64.mul_wide(n, n)
+    std.u64.div_rem_wide(p, n)?
+}
+test "wide independent answers" {
+    let (sum, carry) = std.u64.carrying_add(std.u64.MAX, std.u64.MAX, true)
+    assert sum == std.u64.MAX && carry
+    let (dif, borrow) = std.u64.borrowing_sub(0u64, std.u64.MAX, true)
+    assert dif == 0u64 && borrow
+    let p = std.u64.mul_wide(std.u64.MAX, std.u64.MAX)
+    assert p.hi == 18446744073709551614u64 && p.lo == 1u64
+    let (q, rem) = ratio(std.u64.MAX)?
+    assert q == std.u64.MAX && rem == 0u64
+}
+test "negative multiword dividend" {
+    let base = std.bigint.BigInt.one().shl(128u64)
+    let value = base.add(std.bigint.BigInt.from_u64(7u64)).neg()
+    let (q, r) = value.div_rem(std.bigint.BigInt.from_u64(10u64))?
+    assert q.to_str() == "-34028236692093846346337460743176821146"
+    assert r.to_i64_checked()? == -3i64
+    assert base.bit_len() == 129u64
+}
+"#;
+    let dir = source_tree("widths", &[
+        ("package.blood", "Package { name: \"widths\", caps: [] }\n"),
+        ("widths.blood", source),
+    ]);
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 2);
+}
