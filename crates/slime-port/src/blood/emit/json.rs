@@ -10,7 +10,6 @@ impl BloodCtx<'_> {
         self.declare("json", include_str!("json.slime"));
         for (name, local) in [
             ("std.json.JsonSliceCursor", "_BloodJsonCursor"),
-            ("std.utf8.escape_json_bytes", "_blood_escape"),
             ("std.utf8.unescape_json_bytes", "_blood_unescape"),
         ] {
             self.required.insert(name.into(), local.into());
@@ -26,7 +25,51 @@ impl BloodCtx<'_> {
         let full = path(callee)?;
         let method = full.strip_prefix("std.json.")?;
         self.declare_json();
+        if matches!(method, "key_eq" | "key_str") {
+            let text = if self.compact_text {
+                "_BloodText"
+            } else {
+                "String"
+            };
+            self.declare(
+                "json_keys",
+                &include_str!("json_keys.slime").replace("_KeyText", text),
+            );
+        }
         match (method, types, args) {
+            ("str_encoded_len", [], [s]) => Some(format!(
+                "_blood_json_str_encoded_len({})",
+                self.render_expr(&s.2, Some("str"))
+            )),
+            ("push_str", [], [out, s]) => Some(format!(
+                "_blood_json_push_str(mut {}, {})",
+                self.render_expr(&out.2, None),
+                self.render_expr(&s.2, Some("str"))
+            )),
+            ("put_str" | "put", [], [out, at, s]) => {
+                let op = if method == "put_str" { "string" } else { "raw" };
+                Some(format!(
+                    "_blood_json_{op}({}, mut {}, mut {})",
+                    self.render_expr(&s.2, Some("str")),
+                    self.render_expr(&out.2, None),
+                    self.render_expr(&at.2, Some("u64"))
+                ))
+            }
+            ("skip_value_at", [], [src, at, depth]) => Some(format!(
+                "_blood_json_skip_value({}, mut {}, {})",
+                self.render_expr(&src.2, Some("[u8]")),
+                self.render_expr(&at.2, Some("u64")),
+                self.render_expr(&depth.2, Some("u64"))
+            )),
+            ("key_eq", [], [src, want]) => Some(format!(
+                "_blood_json_key_eq({}, {})",
+                self.render_expr(&src.2, Some("[u8]")),
+                self.render_expr(&want.2, Some("str"))
+            )),
+            ("key_str", [], [src]) => Some(format!(
+                "_blood_json_key_str({})",
+                self.render_expr(&src.2, Some("[u8]"))
+            )),
             ("skip_ws" | "find_escape" | "get_str" | "lex", [], [src, at]) => {
                 let kind = if matches!(method, "get_str" | "lex") {
                     "mut "

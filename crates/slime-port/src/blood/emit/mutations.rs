@@ -151,6 +151,7 @@ impl BloodCtx<'_> {
                                 | "insert_copy"
                                 | "remove_copy"
                                 | "push_u64"
+                                | "push_i64"
                                 | "remove"
                                 | "swap"
                                 | "reverse"

@@ -1850,3 +1850,45 @@ SHA-256 in command order is
 `4ef1a626c63e75232856eb0b3da623b90813f4def13ed4163f731a90f18abd43`.
 The cumulative implementation count reaches fifteen. JSON-RPC, JWT, KV,
 log and math have outstanding implementation work.
+
+## JSON-RPC checkpoint, package still open
+
+On Apple silicon macOS 27.3.1 with Rust 1.100.1, Blood 0.0.27 and a
+debug Slime CLI from 0d420951, three focused cases passed in 2.87s
+including compilation. The proof commits b97a342f, 2310a473 and abe26ab6
+exposed escaping borrowed keys, missing escaped key comparisons and
+missing bounded string output respectively. Changes ebac1f3b, 4d3284a0
+and fd5d6e51 introduce owned keys, byte lookups, surrogate-aware key
+decoding, signed byte formatting and bounded JSON writes. The tests
+compare with native Blood, including the exact short destination count.
+
+With BLOOD_SRC set to a local source checkout, BLOOD_BIN and SLIME_BIN
+set to those compilers and OUT an empty scratch directory, run
+
+```sh
+cargo build --offline --locked -p slime-port
+export PORT="${CARGO_TARGET_DIR:-target}/debug/slime-port"
+time cargo test --offline --locked -q -p slime-port --test z02_linked_packages -- blood_owned_keys blood_key_text blood_json_bytes
+mkdir -p "$OUT/source" "$OUT/orig"
+pin=b3b3ac58df3326d9992321c99a4e23195970d8d3
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/jsonrpc | tar -x -C "$OUT/source"
+git -C "$BLOOD_SRC" archive "$pin" LICENSE pkg/jsonrpc | tar -x -C "$OUT/orig"
+(cd "$OUT/orig/pkg/jsonrpc" && BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 "$BLOOD_BIN" test --offline) >"$OUT/native" 2>&1
+"$PORT" pkg blood "$OUT/source/pkg/jsonrpc" -o "$OUT/jsonrpc" --json >"$OUT/jsonrpc.json"
+wc -c "$PORT" "$OUT/jsonrpc/src/client.slime"
+shasum -a 256 "$OUT/native" "$OUT/jsonrpc/src/client.slime"
+"$SLIME_BIN" check "$OUT/jsonrpc" --json >"$OUT/jsonrpc.check"
+```
+
+Blood passed 40/40 in 3.21s. The debug reader is 10,822,320 bytes,
+generated source 292,186 bytes. SHA-256 of the Blood log and generated
+source respectively was
+`ac123af1c60032b9c697badffdf5e01761126c51d5107b24e2d395b28519e22c` and
+`a40104ad4cee3f2f3f4a69554d2687e0f63cfeec3f6558a32cfc2e361a951fad`.
+Slime still reports 130 diagnostics. All seven files parsed and the
+reader marked 231/235 production functions clean, but no package parity
+is claimed. Resume with strict Pull parsing, scalar Json codecs, optional
+text ownership, ordinary handler identifiers, generic layouts and callback
+error propagation. Keep strict surrogate rejection separate from replacement
+in plain key decoding. JSON-RPC, JWT, KV, log and math remain open. No
+qualification or performance comparison was run for this checkpoint.

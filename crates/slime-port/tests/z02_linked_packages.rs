@@ -5525,3 +5525,121 @@ test "hex decode honors prefix writes and length checks" {
     }
     check(SourceLang::Blood, &dir, 1, 1, 1);
 }
+
+#[test]
+fn blood_owned_keys() {
+    let source = r#"namespace owned_keys
+struct Registry { ids:Map<str,u8> }
+fn add(mut reg:Registry, key:str) {
+    reg.ids.insert(key.clone(), 7u8)
+}
+fn pop(mut reg:Registry,key:str)->bool {
+    reg.ids.remove(key) is .Some(_)
+}
+test "pending keys outlive their input and invalid UTF-8 is absent" {
+    let state=Registry { ids:Map.new<str,u8>() }
+    {
+        let key=std.text.repeat("μ",18u64)
+        add(mut state,key)
+    }
+    let lookup=std.text.repeat("μ",18u64)
+    assert state.ids.contains_str(lookup)
+    assert state.ids.contains_bytes(lookup)
+    assert !state.ids.contains_bytes([255u8])
+    assert pop(mut state,lookup)
+    assert state.ids.is_empty()
+}
+"#;
+    let dir = source_tree(
+        "owned_keys",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"owned_keys\", caps: [] }\n",
+            ),
+            ("owned_keys.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_key_text() {
+    let source = r#"namespace key_text
+@budget(max_heap_allocs: 0)
+fn matches_key(raw:[u8], want:str)->bool {
+    std.json.key_eq(raw,want)
+}
+fn unpack(raw:[u8])->str {
+    let value:str=std.json.key_str(raw) catch {
+        std.json.Bad { .. } => return "bad"
+    }
+    value
+}
+test "escaped JSON keys compare without allocation and reject bad escapes" {
+    assert matches_key("a\\u0062\\n","ab\n")
+    assert matches_key("x\\ud83d\\ude80","x🚀")
+    assert !matches_key("\\ud83d","")
+    assert !matches_key("a\"b","a\"b")
+    assert unpack("a\\u0062")=="ab"
+    assert unpack("\\uD800")=="�"
+    assert matches_key("\\ud83d","�")
+    assert unpack("\\x")=="bad"
+}
+"#;
+    let dir = source_tree(
+        "key_text",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"key_text\", caps: [] }\n",
+            ),
+            ("key_text.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 2, 1);
+}
+
+#[test]
+fn blood_json_bytes() {
+    let source = r#"namespace json_bytes
+@budget(max_heap_allocs:0)
+fn emit(mut out: std.bytes.Bytes, text:str) {
+    std.json.push_str(mut out,text)
+    out.push_i64(-9223372036854775807i64 - 1i64)
+}
+test "preallocated JSON output preserves exact count and empty tail sizing" {
+    let value:str = "μ\n\\\""
+    let n = std.json.str_encoded_len(value)
+    let dst:[u8;4]=[0u8;4]
+    let at:u64 = 0u64
+    std.json.put_str(mut dst,mut at,value)
+    assert at == n
+    let buf = std.bytes.Bytes.with_capacity(96u64)
+    emit(mut buf,value)
+    assert buf.len()==n+20u64
+    assert dst[0u64] == 34u8 && dst[1u64] == 206u8
+    assert buf.into_str_lossy()=="\"μ\\n\\\\\\\"\"-9223372036854775808"
+}
+"#;
+    let dir = source_tree(
+        "json_bytes",
+        &[
+            (
+                "package.blood",
+                "Package { name: \"json_bytes\", caps: [] }\n",
+            ),
+            ("json_bytes.blood", source),
+        ],
+    );
+    if let Ok(bin) = std::env::var("BLOOD_BIN") {
+        run(&dir, &bin, &["test", "--offline"]);
+    }
+    check(SourceLang::Blood, &dir, 1, 1, 1);
+}
