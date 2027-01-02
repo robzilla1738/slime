@@ -42,7 +42,7 @@ static void feed_101_and_tail(uint64_t h, const uint8_t *tail, size_t tlen, int 
     enc_net_read(h, (const uint8_t *)req, strlen(req), 100u);
     enc_net_write(h, buf, rlen + tlen, 200u);
     rec_conn_t *c = find_or_alloc_conn_locked(h, 0);
-    assert(c != NULL && c->ws_upgraded == 1 && c->tx_len == 0u);
+    assert(c != NULL && c->ws_upgraded == 1 && c->tx.len == 0u);
     int got_gap = (atomic_load(&s_rec_dropped_events) > drops0 || s_rec_complete == 0);
     assert(got_gap == expect_gap);
 }}
@@ -55,9 +55,14 @@ int main(void) {{
     /* Coalesced 101 + malformed RSV bit frame: must fail closed with gap. */
     const uint8_t bad_rsv[] = {{ 0xC1, 0x00 }};
     feed_101_and_tail(102u, bad_rsv, sizeof(bad_rsv), 1);
-    /* Coalesced 101 + truncated WS header: must fail closed with gap. */
+    /* Coalesced 101 + truncated WS header: stays buffered while open, fails closed on close. */
     const uint8_t bad_trunc[] = {{ 0x81 }};
-    feed_101_and_tail(103u, bad_trunc, sizeof(bad_trunc), 1);
+    feed_101_and_tail(103u, bad_trunc, sizeof(bad_trunc), 0);
+    rec_conn_t *c_trunc = find_or_alloc_conn_locked(103u, 0);
+    assert(c_trunc != NULL && c_trunc->ws[1].have == 1u);
+    uint64_t drops_open = atomic_load(&s_rec_dropped_events);
+    enc_net_close(103u, 300u);
+    assert(atomic_load(&s_rec_dropped_events) > drops_open && s_rec_complete == 0);
     /* Coalesced 101 + oversized ping (126 bytes): must fail closed with gap. */
     uint8_t bad_ping[4 + 126] = {{ 0x89, 126, 0, 126 }};
     feed_101_and_tail(104u, bad_ping, sizeof(bad_ping), 1);
