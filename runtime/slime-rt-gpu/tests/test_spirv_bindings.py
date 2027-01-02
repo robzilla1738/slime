@@ -111,7 +111,46 @@ int main(void) {
         return 4;
     }
 
-    puts("test_spirv_bindings: OK (count=3, SB/UB/SI, set0 default, set1 ignored, b30 rejected)");
+    /* 3. spirv_has_fast_math: clean SPIR-V (plus NoContraction=42 and FPFastMathMode=0) -> 0. */
+    if (spirv_has_fast_math(spv, p) != 0 || spirv_has_fast_math(hdr, 3) != 0) {
+        fprintf(stderr, "FAIL: clean/short SPIR-V flagged as fast math\n");
+        return 5;
+    }
+    uint32_t ok_nc[16]; size_t op = 0;
+    op = append_inst(ok_nc, op, hdr, 5);
+    const uint32_t nc[] = { w_hdr(71, 3), 10, 42 };          /* NoContraction */
+    const uint32_t fm0[] = { w_hdr(71, 4), 10, 40, 0u };     /* FPFastMathMode=0 */
+    op = append_inst(ok_nc, op, nc, 3);
+    op = append_inst(ok_nc, op, fm0, 4);
+    if (spirv_has_fast_math(ok_nc, op) != 0) {
+        fprintf(stderr, "FAIL: NoContraction/zero-mask flagged as fast math\n");
+        return 6;
+    }
+    /* 4. OpDecorate and OpMemberDecorate FPFastMathMode != 0 -> 1. */
+    uint32_t fm[16]; size_t fp = 0;
+    fp = append_inst(fm, fp, hdr, 5);
+    const uint32_t fmd[] = { w_hdr(71, 4), 10, 40, 0x10u };  /* Fast */
+    fp = append_inst(fm, fp, fmd, 4);
+    if (spirv_has_fast_math(fm, fp) != 1) {
+        fprintf(stderr, "FAIL: OpDecorate FPFastMathMode not detected\n");
+        return 7;
+    }
+    uint32_t fmm[16]; size_t mp = 0;
+    mp = append_inst(fmm, mp, hdr, 5);
+    const uint32_t fmmd[] = { w_hdr(72, 5), 10, 0, 40, 0x1u }; /* Member NotNaN */
+    mp = append_inst(fmm, mp, fmmd, 5);
+    if (spirv_has_fast_math(fmm, mp) != 1) {
+        fprintf(stderr, "FAIL: OpMemberDecorate FPFastMathMode not detected\n");
+        return 8;
+    }
+    /* Truncated instruction claiming wc=9 must stop safely without OOB read. */
+    uint32_t trunc[8] = { hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], w_hdr(71, 9), 10, 40 };
+    if (spirv_has_fast_math(trunc, 8) != 0) {
+        fprintf(stderr, "FAIL: truncated SPIR-V flagged as fast math\n");
+        return 9;
+    }
+
+    puts("test_spirv_bindings: OK (count=3, SB/UB/SI, set0 default, set1 ignored, b30 rejected, fast-math scanner OK)");
     return 0;
 }
 """
@@ -128,14 +167,19 @@ def main() -> int:
         src,
         re.S,
     )
-    if not m:
-        print(f"FAIL: detect_spirv_bindings not found in {src_path}", file=sys.stderr)
+    m_fm = re.search(
+        r"static int spirv_has_fast_math\(.*?\n\}\n",
+        src,
+        re.S,
+    )
+    if not m or not m_fm:
+        print(f"FAIL: SPIR-V helpers not found in {src_path}", file=sys.stderr)
         return 2
     with tempfile.TemporaryDirectory(prefix="slime-vk-spv-") as td:
         c_file = os.path.join(td, "test.c")
         exe = os.path.join(td, "test")
         with open(c_file, "w", encoding="utf-8") as f:
-            f.write(MOCK_VK_HDR + "\n" + m.group(0) + "\n" + TEST_MAIN_C)
+            f.write(MOCK_VK_HDR + "\n" + m_fm.group(0) + "\n" + m.group(0) + "\n" + TEST_MAIN_C)
         subprocess.run(
             ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", c_file, "-o", exe],
             check=True,

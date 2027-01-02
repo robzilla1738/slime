@@ -916,6 +916,13 @@ mod native {
             h: u32,
             fmt: &str,
         ) -> Result<(), GpuError> {
+            let bpp = tex_bpp(fmt).ok_or_else(|| {
+                GpuError::new(GpuErrorKind::Unsupported, format!("unsupported texture format `{fmt}`"))
+            })?;
+            let total = u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or_else(|| GpuError::new(GpuErrorKind::OutOfMemory, "texture byte size overflow"))?;
             let cfmt = CString::new(fmt)
                 .map_err(|_| GpuError::new(GpuErrorKind::Unsupported, "texture format contains NUL"))?;
             let mut err = [0u8; 512];
@@ -925,13 +932,6 @@ mod native {
             if rc != 0 {
                 return Err(err_from_buf(&err));
             }
-            let bpp = tex_bpp(fmt).ok_or_else(|| {
-                GpuError::new(GpuErrorKind::Unsupported, format!("unsupported texture format `{fmt}`"))
-            })?;
-            let total = u64::from(w)
-                .checked_mul(u64::from(h))
-                .and_then(|px| px.checked_mul(bpp))
-                .ok_or_else(|| GpuError::new(GpuErrorKind::OutOfMemory, "texture byte size overflow"))?;
             self.tex_sizes.entry(id).or_insert(total);
             Ok(())
         }

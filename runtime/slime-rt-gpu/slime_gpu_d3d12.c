@@ -61,7 +61,7 @@ static int d3d_wait_val(uint64_t val) {
     return cur >= val || (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(g_fence, val, g_fence_event)) && WaitForSingleObject(g_fence_event, INFINITE) == WAIT_OBJECT_0);
 }
 static void d3d_idle_q(ID3D12CommandQueue *q) { if (q && g_fence) { uint64_t v = g_next_fence++; if (SUCCEEDED(ID3D12CommandQueue_Signal(q, g_fence, v))) d3d_wait_val(v); } }
-static void d3d_idle(void) { d3d_idle_q(g_queues[0]); d3d_idle_q(g_gfx_queue); }
+static void d3d_idle(void) { for (int i = 0; i < SLIME_GPU_MAX_QUEUES; i++) d3d_idle_q(g_queues[i]); d3d_idle_q(g_gfx_queue); }
 static void shutdown_d3d12(void) {
     d3d_idle(); reset_resources();
     for (int i = 0; i < SLIME_GPU_MAX_QUEUES; i++) { d3d_rel(g_queues[i]); g_queues[i] = NULL; }
@@ -110,12 +110,10 @@ static void probe_d3d12(void) {
     char name[256] = "D3D12 Adapter", features[320]; WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, (int)sizeof(name), NULL, NULL);
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1 = {0}; int o1 = SUCCEEDED(ID3D12Device_CheckFeatureSupport(g_dev, D3D12_FEATURE_D3D12_OPTIONS1, &opts1, (UINT)sizeof(opts1)));
     D3D12_FEATURE_DATA_ARCHITECTURE1 arch1 = {0}; int a1 = SUCCEEDED(ID3D12Device_CheckFeatureSupport(g_dev, D3D12_FEATURE_ARCHITECTURE1, &arch1, (UINT)sizeof(arch1)));
-    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5 = {0}; int o5 = SUCCEEDED(ID3D12Device_CheckFeatureSupport(g_dev, D3D12_FEATURE_D3D12_OPTIONS5, &opts5, (UINT)sizeof(opts5)));
     uint32_t sg = (o1 && opts1.WaveOps && opts1.WaveLaneCountMin > 0) ? (uint32_t)opts1.WaveLaneCountMin : 0u;
     const char *cls = a1 ? (arch1.UMA ? "INTEGRATED_GPU" : "DISCRETE_GPU") : (desc.DedicatedVideoMemory > (512ULL << 20) ? "DISCRETE_GPU" : "INTEGRATED_GPU");
-    snprintf(features, sizeof(features), "\"storage_atomics_u32\",\"storage_atomics_i32\",\"storage_textures\",\"indirect_dispatch\",\"async_readback\",\"multi_queue\"%s%s%s%s",
-             g_has_timestamps ? ",\"timestamp_query\"" : "", (o1 && opts1.WaveOps) ? ",\"subgroups\",\"subgroup_ballot\",\"subgroup_arithmetic\",\"subgroup_shuffle\"" : "",
-             (o1 && opts1.Int64ShaderOps) ? ",\"int64\"" : "", (o5 && opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1) ? ",\"ray_query\"" : "");
+    snprintf(features, sizeof(features), "\"storage_atomics_u32\",\"storage_atomics_i32\",\"indirect_dispatch\",\"async_readback\",\"multi_queue\"%s",
+             g_has_timestamps ? ",\"timestamp_query\"" : "");
     SlimeGpuProbe p = { .backend = "d3d12", .device_name = name, .vendor = slime_gpu_vendor_name(desc.VendorId), .vendor_id = desc.VendorId, .device_id = desc.DeviceId,
         .architecture = "d3d12", .driver_version = "D3D12_FL12_0", .device_class = cls, .epoch = g_epoch,
         .max_buffer_bytes = (uint64_t)(desc.DedicatedVideoMemory ? desc.DedicatedVideoMemory : (256ULL << 20)),
@@ -160,11 +158,12 @@ static int exec_wait(ID3D12CommandQueue *q, ID3D12CommandAllocator *al, ID3D12Gr
 }
 static int submit_cmd(uint32_t qidx, ID3D12CommandAllocator *al, ID3D12GraphicsCommandList *cl, ID3D12Resource *tmp, ID3D12QueryHeap *qh, ID3D12Resource *ts_rb, int async_mode, uint64_t *out_f, uint64_t *out_ns) {
     if (FAILED(ID3D12GraphicsCommandList_Close(cl))) { d3d_rel(ts_rb); d3d_rel(qh); d3d_rel(tmp); d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "cmd Close failed"); return 0; }
-    ID3D12CommandList *ls[1] = { (ID3D12CommandList *)cl }; ID3D12CommandQueue_ExecuteCommandLists(g_queues[qidx], 1, ls);
     int fslot; SLIME_GPU_FIND_FREE(g_fences, SLIME_GPU_MAX_FENCES, active, fslot);
     if (fslot < 0) for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) if (ID3D12Fence_GetCompletedValue(g_fence) >= g_fences[i].fence_id) { d3d_release_fence(&g_fences[i]); fslot = i; break; }
+    if (fslot < 0) { d3d_rel(ts_rb); d3d_rel(qh); d3d_rel(tmp); d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "D3D12 fence table full"); return 0; }
+    ID3D12CommandList *ls[1] = { (ID3D12CommandList *)cl }; ID3D12CommandQueue_ExecuteCommandLists(g_queues[qidx], 1, ls);
     uint64_t fid = g_next_fence++;
-    if (fslot < 0 || FAILED(ID3D12CommandQueue_Signal(g_queues[qidx], g_fence, fid))) { d3d_rel(ts_rb); d3d_rel(qh); d3d_rel(tmp); d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(fslot < 0 ? SLIME_GPU_ERR_OOM : SLIME_GPU_ERR_QUEUE_FAULT, fslot < 0 ? "D3D12 fence table full" : "Signal failed"); return 0; }
+    if (FAILED(ID3D12CommandQueue_Signal(g_queues[qidx], g_fence, fid))) { d3d_rel(ts_rb); d3d_rel(qh); d3d_rel(tmp); d3d_rel(cl); d3d_rel(al); slime_gpu_reply_err(SLIME_GPU_ERR_QUEUE_FAULT, "Signal failed"); return 0; }
     g_fences[fslot] = (D3DFence){ 1, qh && ts_rb, 0, fid, 0, al, cl, tmp, ts_rb, qh };
     if (out_f) *out_f = fid;
     if (async_mode) { if (out_ns) *out_ns = 0; if (!g_rt_inproc) { printf("OK {\"fence\":%" PRIu64 "}\n", fid); fflush(stdout); } }

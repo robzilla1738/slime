@@ -978,15 +978,12 @@ fn g06_d3d12_probe_is_honest_and_ptx_lowers_fields_vectors_and_valid_opcodes() {
     for required in [
         "D3D12_FEATURE_DATA_D3D12_OPTIONS1",
         "D3D12_FEATURE_DATA_ARCHITECTURE1",
-        "D3D12_FEATURE_DATA_D3D12_OPTIONS5",
         "ID3D12Device_CheckFeatureSupport",
         ".max_queues = SLIME_GPU_MAX_QUEUES,",
         ".subgroup_size = sg,",
         "D3D12_QUERY_HEAP_TYPE_TIMESTAMP",
         "GetTimestampFrequency",
-        "opts1.WaveOps",
-        "opts1.Int64ShaderOps",
-        "D3D12_RAYTRACING_TIER_1_1",
+        "for (int i = 0; i < SLIME_GPU_MAX_QUEUES; i++) d3d_idle_q(g_queues[i]);",
         "do_create_tex",
         "do_read_tex",
         "do_render_quad",
@@ -994,8 +991,23 @@ fn g06_d3d12_probe_is_honest_and_ptx_lowers_fields_vectors_and_valid_opcodes() {
     ] {
         assert!(d3d_src.contains(required), "D3D12 source missing real capability/feature `{required}`");
     }
-    for fake in ["storage_atomics_f32", "matrix_units", "float64", "half_float"] {
-        assert!(!d3d_src.contains(fake), "D3D12 source must not advertise unimplemented feature `{fake}`");
+    for fake in [
+        "storage_atomics_f32",
+        "matrix_units",
+        "float64",
+        "half_float",
+        "storage_textures",
+        "subgroups",
+        "subgroup_ballot",
+        "subgroup_arithmetic",
+        "subgroup_shuffle",
+        "int64",
+        "ray_query",
+    ] {
+        assert!(
+            !d3d_src.contains(&format!("\\\"{fake}\\\"")),
+            "D3D12 source must not advertise unimplemented feature `{fake}`"
+        );
     }
 
     // 1. Struct Field under Std140 (padded offsets: 0, 16, 32, 40) + Std430 Array<Struct> Assign/Read.

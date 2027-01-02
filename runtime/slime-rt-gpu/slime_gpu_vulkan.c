@@ -39,6 +39,14 @@ static VkPipeSlot *find_pipe(uint32_t id) { SLIME_GPU_FIND_ID(g_pipes, SLIME_GPU
 static VkFenceSlot *find_fence(uint64_t f) { SLIME_GPU_FIND_ID(g_fences, SLIME_GPU_MAX_FENCES, active, fence_id, f); }
 
 static int id_in_list(const uint32_t *arr, uint32_t n, uint32_t v) { for (uint32_t i = 0; i < n; i++) if (arr[i] == v) return 1; return 0; }
+static int spirv_has_fast_math(const uint32_t *spv, size_t nwords) {
+    for (size_t pos = 5; pos < nwords; ) {
+        uint32_t wc = spv[pos] >> 16, op = spv[pos] & 0xffffu; if (wc == 0 || pos + wc > nwords) break;
+        if ((op == 71u && wc >= 4u && spv[pos + 2] == 40u && spv[pos + 3] != 0u) || (op == 72u && wc >= 5u && spv[pos + 3] == 40u && spv[pos + 4] != 0u)) return 1;
+        pos += wc;
+    }
+    return 0;
+}
 static int detect_spirv_bindings(const uint32_t *spv, size_t nwords, VkDescriptorType types[SLIME_GPU_MAX_DISPATCH_BUFS], uint32_t *out_count) {
     for (uint32_t i = 0; i < SLIME_GPU_MAX_DISPATCH_BUFS; i++) types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (nwords < 5) { *out_count = 0; return 1; }
@@ -212,6 +220,7 @@ static void do_free(uint32_t id) {
 static void do_compile(uint32_t id, uint32_t tx, uint32_t ty, uint32_t tz, const char *entry, const uint32_t *spv, uint32_t slen) {
     if (g_device_lost) { slime_gpu_reply_err(SLIME_GPU_ERR_DEVICE_LOST, "Vulkan device epoch is lost; call RECOVER"); return; }
     if (!entry || !spv || !slen || (slen % 4)) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "bad COMPILE payload (expected SPIR-V binary)"); return; }
+    if ((g_math_mode == 1 || g_math_mode == 2) && spirv_has_fast_math(spv, (size_t)(slen / 4u))) { slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "SPIR-V FPFastMathMode rejected under strict/safe MATH_MODE"); return; }
     VkDescriptorType btypes[SLIME_GPU_MAX_DISPATCH_BUFS]; uint32_t nb = 0;
     if (!detect_spirv_bindings(spv, (size_t)(slen / 4u), btypes, &nb)) { slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "SPIR-V binding slot exceeds Vulkan runtime limit (30)"); return; }
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = slen, .pCode = spv };
@@ -298,8 +307,9 @@ fail:
     vk_discard_cmd(VK_NULL_HANDLE, cmd, qp, dset);
 }
 static void do_math_mode(const char *m) {
-    if (!slime_gpu_parse_math_mode(m, &g_math_mode)) { slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "MATH_MODE must be default, strict, safe, or fast"); return; }
-    if (!g_rt_inproc) { printf("OK {\"math_mode\":\"%s\"}\n", m); fflush(stdout); }
+    int mode = 0; if (!slime_gpu_parse_math_mode(m, &mode)) { slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "MATH_MODE must be default, strict, safe, or fast"); return; }
+    if (mode == 3) { slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "Vulkan runtime executes precompiled SPIR-V; MATH_MODE fast requires offline compilation"); return; }
+    g_math_mode = mode; if (!g_rt_inproc) { printf("OK {\"math_mode\":\"%s\"}\n", m); fflush(stdout); }
 }
 static void do_create_tex(uint32_t id, uint32_t w, uint32_t h, const char *fmt_s) {
     static const VkFormat fmts[5] = { VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32G32B32A32_SFLOAT };
@@ -334,6 +344,7 @@ static void do_render_quad(uint32_t w, uint32_t h, const char *vs, const char *f
     uint64_t bytes = 0; if (!slime_gpu_check_tex_bytes(w, h, 4u, &bytes)) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "RENDER_QUAD dimensions invalid"); return; }
     if (!slime_gpu_check_out_buf(bytes, dst, cap, out_len)) return;
     if (!vs || !fs || !spv || !spv_len || (spv_len % 4u)) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "invalid RENDER_QUAD SPIR-V payload"); return; }
+    if ((g_math_mode == 1 || g_math_mode == 2) && spirv_has_fast_math(spv, (size_t)(spv_len / 4u))) { slime_gpu_reply_err(SLIME_GPU_ERR_UNSUPPORTED, "SPIR-V FPFastMathMode rejected under strict/safe MATH_MODE"); return; }
     VkShaderModule mod = VK_NULL_HANDLE; VkRenderPass rp = VK_NULL_HANDLE; VkPipelineLayout playout = VK_NULL_HANDLE; VkPipeline pipe = VK_NULL_HANDLE;
     VkTexSlot rt = {0}; VkFramebuffer fb = VK_NULL_HANDLE; VkBufSlot stage = {0}; VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE;
     const char *ec = SLIME_GPU_ERR_SHADER, *em = "vkCreateShaderModule rejected SPIR-V";
