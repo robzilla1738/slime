@@ -132,6 +132,7 @@ impl<'a> MirLowerCtx<'a> {
             callbacks: HashMap::new(),
             template_aliases: HashMap::new(),
             row_overrides: HashMap::new(),
+            columns_view_origins: HashMap::new(),
             is_ref_param: HashMap::new(),
             loop_stack: Vec::new(),
             terminated: false,

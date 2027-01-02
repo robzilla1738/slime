@@ -697,5 +697,447 @@ fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
         },
     ));
 
+    // ------------------------------------------------------------------
+    // 6. HTTP Chunked, HTTP/3 Framing & QPACK Parsers (C05/S05 trap-freedom)
+    // ------------------------------------------------------------------
+    // Real `std/http.slime:1113` `chunked_ready` failing control: without upper length bound,
+    // `pos + 2usize` / `pos + sz + 2usize` / `t + 3usize` can overflow `usize`.
+    let mut chunked_ov = ContractOverride {
+        requires: vec!["body_start <= raw.len()".to_owned()],
+        ensures_binder: Some("out".to_owned()),
+        ensures: vec!["true".to_owned()],
+        replace: true,
+        ..ContractOverride::default()
+    };
+    chunked_ov.loops.insert(0, LoopSpec { invariants: vec!["pos <= raw.len()".to_owned()], decreases: None });
+    chunked_ov.loops.insert(1, LoopSpec { invariants: vec!["pos <= cr && cr <= raw.len()".to_owned()], decreases: Some("raw.len() - cr".to_owned()) });
+    chunked_ov.loops.insert(2, LoopSpec { invariants: vec!["pos <= se && se <= le && le < raw.len()".to_owned()], decreases: Some("le - se".to_owned()) });
+    chunked_ov.loops.insert(3, LoopSpec { invariants: vec!["pos <= se && se <= le && le < raw.len()".to_owned()], decreases: Some("se - pos".to_owned()) });
+    chunked_ov.loops.insert(4, LoopSpec { invariants: vec!["pos <= k && k <= se && se < raw.len()".to_owned()], decreases: Some("se - k".to_owned()) });
+    chunked_ov.loops.insert(5, LoopSpec { invariants: vec!["pos <= t && t <= raw.len()".to_owned()], decreases: Some("raw.len() - t".to_owned()) });
+    out.push((
+        TargetSpec {
+            id: "control_fail.http_chunked_ready_overflow",
+            file: "std/http.slime",
+            function: "chunked_ready",
+            expect_failure: true,
+            inline_source: None,
+        },
+        chunked_ov,
+    ));
+
+    // Overflow-safe HTTP chunked header/frame bounds step (mirrors `std/http.slime:1140-1154`).
+    // Verifies zero index/arithmetic traps when checking trailing CRLF and chunk payload bounds
+    // via subtraction (`n - pos`) instead of overflowing addition (`pos + sz + 2`).
+    out.push((
+        TargetSpec {
+            id: "parser.http_chunked_step_guarded",
+            file: "inline:http_chunked_step_guarded",
+            function: "chunked_step_guarded",
+            expect_failure: false,
+            inline_source: Some(
+                "fn chunked_step_guarded(raw: [u8], pos: usize, sz: usize) -> Option<usize> {\n\
+                     let n = raw.len()\n\
+                     if pos > n { return None }\n\
+                     let rem = n - pos\n\
+                     if sz == 0usize {\n\
+                         if rem < 2usize { return None }\n\
+                         if raw[pos] == 13u8 && raw[pos + 1usize] == 10u8 {\n\
+                             return Some(pos + 2usize)\n\
+                         }\n\
+                         return None\n\
+                     }\n\
+                     if rem < 2usize || sz > rem - 2usize { return None }\n\
+                     if raw[pos + sz] != 13u8 || raw[pos + sz + 1usize] != 10u8 {\n\
+                         return None\n\
+                     }\n\
+                     Some(pos + sz + 2usize)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec![
+                "implies(out.is_some(), out.unwrap() <= raw.len() && out.unwrap() >= pos)".to_owned(),
+            ],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Mutated negative control for chunked step: unguarded `pos + sz + 2usize > n` overflows `usize`.
+    out.push((
+        TargetSpec {
+            id: "control_fail.http_chunked_step_overflow",
+            file: "inline:http_chunked_step_overflow",
+            function: "chunked_step_bug",
+            expect_failure: true,
+            inline_source: Some(
+                "fn chunked_step_bug(raw: [u8], pos: usize, sz: usize) -> Option<usize> {\n\
+                     let n = raw.len()\n\
+                     if pos > n || sz > n { return None }\n\
+                     if pos + sz + 2usize > n { return None }\n\
+                     if raw[pos + sz] != 13u8 || raw[pos + sz + 1usize] != 10u8 {\n\
+                         return None\n\
+                     }\n\
+                     Some(pos + sz + 2usize)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["implies(out.is_some(), out.unwrap() <= raw.len())".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Inline mirror of `crates/slime-net/src/quic.rs:106` `decode_varint`.
+    let mut h3_varint_ov = ContractOverride {
+        ensures_binder: Some("out".to_owned()),
+        ensures: vec![
+            "implies(out.is_some(), out.unwrap() <= 4611686018427387903u64)".to_owned(),
+        ],
+        replace: true,
+        ..ContractOverride::default()
+    };
+    h3_varint_ov.loops.insert(
+        0,
+        LoopSpec {
+            invariants: vec![
+                "len == 1usize || len == 2usize || len == 4usize || len == 8usize".to_owned(),
+                "pos < buf.len() && len <= buf.len() - pos".to_owned(),
+                "1usize <= i && i <= len".to_owned(),
+                "implies(i == 1usize, v < 64u64)".to_owned(),
+                "implies(i == 2usize, v < 16384u64)".to_owned(),
+                "implies(i == 3usize, v < 4194304u64)".to_owned(),
+                "implies(i == 4usize, v < 1073741824u64)".to_owned(),
+                "implies(i == 5usize, v < 274877906944u64)".to_owned(),
+                "implies(i == 6usize, v < 70368744177664u64)".to_owned(),
+                "implies(i == 7usize, v < 18014398509481984u64)".to_owned(),
+                "implies(i == 8usize, v < 4611686018427387904u64)".to_owned(),
+            ],
+            decreases: Some("len - i".to_owned()),
+        },
+    );
+    out.push((
+        TargetSpec {
+            id: "parser.h3_decode_varint",
+            file: "inline:h3_decode_varint",
+            function: "h3_decode_varint",
+            expect_failure: false,
+            inline_source: Some(
+                "fn h3_decode_varint(buf: [u8], pos: usize) -> Option<u64> {\n\
+                     if pos >= buf.len() { return None }\n\
+                     let first = buf[pos]\n\
+                     let tag = first >> 6u8\n\
+                     let len = if tag == 0u8 { 1usize }\n\
+                         else if tag == 1u8 { 2usize }\n\
+                         else if tag == 2u8 { 4usize }\n\
+                         else { 8usize }\n\
+                     if len > buf.len() - pos { return None }\n\
+                     let mut v = (first & 63u8).to_u64()\n\
+                     let mut i = 1usize\n\
+                     while i < len {\n\
+                         v = (v << 8u64) | buf[pos + i].to_u64()\n\
+                         i = i + 1usize\n\
+                     }\n\
+                     Some(v)\n\
+                 }\n",
+            ),
+        },
+        h3_varint_ov,
+    ));
+
+    // Mutated negative control: missing remaining-bytes guard before `buf[pos + i]` read.
+    out.push((
+        TargetSpec {
+            id: "control_fail.h3_decode_varint_oob",
+            file: "inline:h3_decode_varint_oob",
+            function: "h3_decode_varint_bug",
+            expect_failure: true,
+            inline_source: Some(
+                "fn h3_decode_varint_bug(buf: [u8], pos: usize) -> Option<u64> {\n\
+                     if pos >= buf.len() { return None }\n\
+                     let first = buf[pos]\n\
+                     let tag = first >> 6u8\n\
+                     let len = if tag == 0u8 { 1usize }\n\
+                         else if tag == 1u8 { 2usize }\n\
+                         else if tag == 2u8 { 4usize }\n\
+                         else { 8usize }\n\
+                     let mut v = (first & 63u8).to_u64()\n\
+                     let mut i = 1usize\n\
+                     while i < len {\n\
+                         v = (v << 8u64) | buf[pos + i].to_u64()\n\
+                         i = i + 1usize\n\
+                     }\n\
+                     Some(v)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["true".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Inline mirror of `crates/slime-net/src/http3.rs:198-224` `H3Frame::decode_one`
+    // frame-length overflow & reserved-frame-type guard.
+    out.push((
+        TargetSpec {
+            id: "parser.h3_frame_bounds",
+            file: "inline:h3_frame_bounds",
+            function: "h3_frame_bounds",
+            expect_failure: false,
+            inline_source: Some(
+                "fn h3_frame_bounds(buf_len: usize, pos: usize, ftype: u64, flen: usize) -> Option<usize> {\n\
+                     if pos > buf_len { return None }\n\
+                     if flen > buf_len - pos { return None }\n\
+                     if ftype == 2u64 || ftype == 6u64 || ftype == 8u64 || ftype == 9u64 {\n\
+                         return None\n\
+                     }\n\
+                     Some(pos + flen)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec![
+                "implies(out.is_some(), out.unwrap() >= pos && out.unwrap() <= buf_len && ftype != 2u64 && ftype != 6u64 && ftype != 8u64 && ftype != 9u64)".to_owned(),
+            ],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Mutated negative control: unguarded `pos + flen > buf_len` overflows `usize`.
+    out.push((
+        TargetSpec {
+            id: "control_fail.h3_frame_bounds_overflow",
+            file: "inline:h3_frame_bounds_overflow",
+            function: "h3_frame_bounds_bug",
+            expect_failure: true,
+            inline_source: Some(
+                "fn h3_frame_bounds_bug(buf_len: usize, pos: usize, flen: usize) -> Option<usize> {\n\
+                     if pos > buf_len { return None }\n\
+                     if pos + flen > buf_len { return None }\n\
+                     Some(pos + flen)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["implies(out.is_some(), out.unwrap() <= buf_len)".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Inline mirror of `crates/slime-net/src/qpack.rs:373-404` `decode_required_insert_count`
+    // with overflow-safe preconditions against `total_inserts + max_entries` and `max_wrapped + encoded`.
+    out.push((
+        TargetSpec {
+            id: "parser.qpack_decode_ric",
+            file: "inline:qpack_decode_ric",
+            function: "qpack_decode_ric",
+            expect_failure: false,
+            inline_source: Some(
+                "fn qpack_decode_ric(encoded: u64, total_inserts: u64, max_table_capacity: u64) -> Option<u64> {\n\
+                     if encoded == 0u64 { return Some(0u64) }\n\
+                     let max_entries = max_table_capacity / 32u64\n\
+                     if max_entries == 0u64 { return None }\n\
+                     if max_entries > 4611686018427387903u64 { return None }\n\
+                     let full_range = 2u64 * max_entries\n\
+                     if encoded > full_range { return None }\n\
+                     if total_inserts > 18446744073709551615u64 - max_entries { return None }\n\
+                     let max_value = total_inserts + max_entries\n\
+                     let max_wrapped = (max_value / full_range) * full_range\n\
+                     if max_wrapped > 18446744073709551615u64 - encoded { return None }\n\
+                     let mut ric = (max_wrapped + encoded) - 1u64\n\
+                     if ric > max_value {\n\
+                         if ric <= full_range { return None }\n\
+                         ric = ric - full_range\n\
+                     }\n\
+                     if ric == 0u64 { return None }\n\
+                     Some(ric)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec![
+                "implies(encoded == 0u64, out.is_some() && out.unwrap() == 0u64)".to_owned(),
+                "implies(out.is_some() && encoded != 0u64, out.unwrap() >= 1u64 && out.unwrap() <= total_inserts + max_table_capacity / 32u64)".to_owned(),
+            ],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Failing control mirroring `crates/slime-net/src/qpack.rs:391-393` without overflow guards.
+    out.push((
+        TargetSpec {
+            id: "control_fail.qpack_decode_ric_overflow",
+            file: "inline:qpack_decode_ric_overflow",
+            function: "qpack_decode_ric_bug",
+            expect_failure: true,
+            inline_source: Some(
+                "fn qpack_decode_ric_bug(encoded: u64, total_inserts: u64, max_table_capacity: u64) -> Option<u64> {\n\
+                     if encoded == 0u64 { return Some(0u64) }\n\
+                     let max_entries = max_table_capacity / 32u64\n\
+                     if max_entries == 0u64 { return None }\n\
+                     if max_entries > 4611686018427387903u64 { return None }\n\
+                     let full_range = 2u64 * max_entries\n\
+                     if encoded > full_range { return None }\n\
+                     let max_value = total_inserts + max_entries\n\
+                     let max_wrapped = (max_value / full_range) * full_range\n\
+                     let mut ric = max_wrapped + encoded - 1u64\n\
+                     if ric > max_value {\n\
+                         if ric <= full_range { return None }\n\
+                         ric = ric - full_range\n\
+                     }\n\
+                     if ric == 0u64 { return None }\n\
+                     Some(ric)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec!["true".to_owned()],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
+    // Inline mirror of RFC 7541/9204 QPACK/HPACK prefix-integer decode (`slime-net/src/hpack.rs`).
+    let mut qpack_int_ov = ContractOverride {
+        requires: vec!["prefix_bits >= 1u8 && prefix_bits <= 8u8".to_owned()],
+        ensures_binder: Some("out".to_owned()),
+        ensures: vec!["true".to_owned()],
+        replace: true,
+        ..ContractOverride::default()
+    };
+    qpack_int_ov.loops.insert(
+        0,
+        LoopSpec {
+            invariants: vec![
+                "shift <= 63u64".to_owned(),
+                "pos <= buf.len()".to_owned(),
+            ],
+            decreases: Some("buf.len() - pos".to_owned()),
+        },
+    );
+    out.push((
+        TargetSpec {
+            id: "parser.qpack_prefix_int",
+            file: "inline:qpack_prefix_int",
+            function: "qpack_decode_int",
+            expect_failure: false,
+            inline_source: Some(
+                "fn qpack_decode_int(buf: [u8], start: usize, prefix_bits: u8) -> Option<u64> {\n\
+                     if start >= buf.len() { return None }\n\
+                     let mask = if prefix_bits == 8u8 { 255u8 } else { (1u8 << prefix_bits) - 1u8 }\n\
+                     let first = buf[start] & mask\n\
+                     if first < mask { return Some(first.to_u64()) }\n\
+                     let mut val = mask.to_u64()\n\
+                     let mut pos = start + 1usize\n\
+                     let mut shift = 0u64\n\
+                     while pos < buf.len() {\n\
+                         let b = buf[pos]\n\
+                         pos = pos + 1usize\n\
+                         if shift >= 64u64 { return None }\n\
+                         let payload = (b & 127u8).to_u64()\n\
+                         let max_payload = 18446744073709551615u64 >> shift\n\
+                         if payload > max_payload { return None }\n\
+                         let add = payload << shift\n\
+                         if val > 18446744073709551615u64 - add { return None }\n\
+                         val = val + add\n\
+                         if (b & 128u8) == 0u8 { return Some(val) }\n\
+                         if shift >= 56u64 { return None }\n\
+                         shift = shift + 7u64\n\
+                     }\n\
+                     None\n\
+                 }\n",
+            ),
+        },
+        qpack_int_ov,
+    ));
+
+    // Mutated negative control: missing shift/add overflow guard in prefix-integer decode.
+    let mut qpack_int_bug_ov = ContractOverride {
+        requires: vec!["prefix_bits >= 1u8 && prefix_bits <= 8u8".to_owned()],
+        ensures_binder: Some("out".to_owned()),
+        ensures: vec!["true".to_owned()],
+        replace: true,
+        ..ContractOverride::default()
+    };
+    qpack_int_bug_ov.loops.insert(
+        0,
+        LoopSpec {
+            invariants: vec![
+                "start < buf.len() && pos >= start + 1usize && pos <= buf.len()".to_owned(),
+                "shift == (pos - (start + 1usize)).to_u64() * 7u64".to_owned(),
+                "forall(j, start + 1usize, pos, buf[j] >= 128u8)".to_owned(),
+            ],
+            decreases: None,
+        },
+    );
+    out.push((
+        TargetSpec {
+            id: "control_fail.qpack_prefix_int_shift_overflow",
+            file: "inline:qpack_prefix_int_shift_overflow",
+            function: "qpack_decode_int_bug",
+            expect_failure: true,
+            inline_source: Some(
+                "fn qpack_decode_int_bug(buf: [u8], start: usize, prefix_bits: u8) -> Option<u64> {\n\
+                     if start >= buf.len() { return None }\n\
+                     let mask = if prefix_bits == 8u8 { 255u8 } else { (1u8 << prefix_bits) - 1u8 }\n\
+                     let first = buf[start] & mask\n\
+                     if first < mask { return Some(first.to_u64()) }\n\
+                     let mut val = mask.to_u64()\n\
+                     let mut pos = start + 1usize\n\
+                     let mut shift = 0u64\n\
+                     while pos < buf.len() {\n\
+                         let b = buf[pos]\n\
+                         pos = pos + 1usize\n\
+                         let add = ((b & 127u8).to_u64()) << shift\n\
+                         val = val + add\n\
+                         if (b & 128u8) == 0u8 { return Some(val) }\n\
+                         shift = shift + 7u64\n\
+                     }\n\
+                     None\n\
+                 }\n",
+            ),
+        },
+        qpack_int_bug_ov,
+    ));
+
+    // Inline QPACK static-table index validation (RFC 9204 Appendix A: 99 entries, 0..=98).
+    out.push((
+        TargetSpec {
+            id: "parser.qpack_static_index",
+            file: "inline:qpack_static_index",
+            function: "qpack_static_index",
+            expect_failure: false,
+            inline_source: Some(
+                "fn qpack_static_index(idx: usize) -> Option<usize> {\n\
+                     if idx >= 99usize { return None }\n\
+                     Some(idx)\n\
+                 }\n",
+            ),
+        },
+        ContractOverride {
+            ensures_binder: Some("out".to_owned()),
+            ensures: vec![
+                "out.is_some() == (idx < 99usize)".to_owned(),
+                "implies(out.is_some(), out.unwrap() < 99usize)".to_owned(),
+            ],
+            replace: true,
+            ..ContractOverride::default()
+        },
+    ));
+
     out
 }

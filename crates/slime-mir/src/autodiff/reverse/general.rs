@@ -875,8 +875,7 @@ pub(super) fn build_general_reverse(
             if let Some(flush) = imm_flushes.get(&(bb.id, si)) {
                 emit_accum_into(
                     module,
-                    ctx.func,
-                    ctx.cur_bb,
+                    &mut ctx,
                     flush.dst.clone(),
                     &flush.ty,
                     Operand::copy_local(flush.aid),

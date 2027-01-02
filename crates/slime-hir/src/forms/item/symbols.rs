@@ -3,8 +3,31 @@
 use crate::forms::prelude::*;
 
 impl<'a> LowerCtx<'a> {
+    pub(crate) fn qualified_value_def(&self, span: Span, segments: &[String]) -> Option<DefId> {
+        let name = self.names.qualified(span, segments)?;
+        if let Some(&ext_id) = self.extern_fn_symbols.get(&name) {
+            if segments[0] != "crate" && segments[0] != "super" {
+                return Some(ext_id);
+            }
+        }
+        self.symbols.get(&name).copied()
+    }
+
     pub(crate) fn lookup_def(&self, span: Span, name: &str) -> Option<DefId> {
-        self.symbols.get(self.names.symbol(span, name)?).copied()
+        let target = self.names.symbol(span, name)?;
+        if let Some(&ext_id) = self.extern_fn_symbols.get(target) {
+            let ext_span = self.defs[ext_id.0 as usize].span;
+            let same_ext_scope = span.file == ext_span.file
+                && self.names.scope_span(span) == self.names.scope_span(ext_span);
+            let fn_def = self.symbols.get(target).map(|id| self.defs[id.0 as usize].span);
+            let same_fn_scope = fn_def.is_some_and(|fs| {
+                span.file == fs.file && self.names.scope_span(span) == self.names.scope_span(fs)
+            });
+            if same_ext_scope || (name != target && same_fn_scope) {
+                return Some(ext_id);
+            }
+        }
+        self.symbols.get(target).copied()
     }
 
     // Type positions retain aliases for generic substitution. Constructors,

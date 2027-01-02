@@ -79,37 +79,50 @@ pub(super) fn adj_place(
     let base = resolve_adj_entry(p.local, adj_local, borrow_env)?;
     let mut ty = work.locals[p.local.index()].ty.clone();
     let mut projs = Vec::with_capacity(p.projections.len());
+    let mut downcast_variant: Option<u32> = None;
     for (pi, pr) in p.projections.iter().enumerate() {
         match pr {
             Projection::Deref => {
                 let Type::Ref { inner, .. } = ty else { return None };
                 ty = *inner;
+                downcast_variant = None;
                 if !(pi == 0 && base.is_owned_value) {
                     projs.push(Projection::Deref);
                 }
             }
-            Projection::Field(idx) => match ty {
-                Type::Struct(sid) => {
-                    let layout = tmap.struct_layout(sid)?;
-                    let t_idx = (*layout.field_map.get(*idx as usize)?)?;
-                    ty = module.structs[sid.index()].fields[*idx as usize].ty.clone();
+            Projection::Field(idx) => {
+                if let Some(variant) = downcast_variant.take() {
+                    let Type::Enum(eid) = ty else { return None };
+                    let layout = tmap.enum_layout(eid)?;
+                    let t_idx = (*layout.variant_field_maps.get(variant as usize)?.get(*idx as usize)?)?;
+                    ty = module.enums[eid.index()].variants[variant as usize].payload[*idx as usize].clone();
                     projs.push(Projection::Field(t_idx));
+                    continue;
                 }
-                Type::Tuple(ref elems) => {
-                    let (fm, cnt) = tmap.tuple_field_map(module, elems);
-                    let t_idx = (*fm.get(*idx as usize)?)?;
-                    ty = elems[*idx as usize].clone();
-                    if cnt > 1 {
+                match ty {
+                    Type::Struct(sid) => {
+                        let layout = tmap.struct_layout(sid)?;
+                        let t_idx = (*layout.field_map.get(*idx as usize)?)?;
+                        ty = module.structs[sid.index()].fields[*idx as usize].ty.clone();
                         projs.push(Projection::Field(t_idx));
                     }
+                    Type::Tuple(ref elems) => {
+                        let (fm, cnt) = tmap.tuple_field_map(module, elems);
+                        let t_idx = (*fm.get(*idx as usize)?)?;
+                        ty = elems[*idx as usize].clone();
+                        if cnt > 1 {
+                            projs.push(Projection::Field(t_idx));
+                        }
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
+                        ty = Type::F32;
+                        projs.push(Projection::Field(*idx));
+                    }
+                    _ => return None,
                 }
-                Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
-                    ty = Type::F32;
-                    projs.push(Projection::Field(*idx));
-                }
-                _ => return None,
-            },
+            }
             Projection::Index(idx_l) => {
+                downcast_variant = None;
                 let mapped_idx = if let Some(saved_op) = saved_idx.get(idx_l) {
                     let ity = work.locals[idx_l.index()].ty.clone();
                     ctx.ensure_local(saved_op.clone(), &ity)
@@ -128,7 +141,12 @@ pub(super) fn adj_place(
                     _ => return None,
                 }
             }
-            Projection::Downcast(_) => return None,
+            Projection::Downcast(variant) => {
+                let Type::Enum(eid) = ty else { return None };
+                let _ = tmap.enum_layout(eid)?;
+                downcast_variant = Some(*variant);
+                projs.push(Projection::Downcast(*variant));
+            }
         }
     }
     Some(Place {
@@ -289,6 +307,7 @@ pub(super) fn project_borrow_place(
 ) -> Result<Vec<Projection>, AutodiffError> {
     let mut projs = Vec::new();
     let mut cur_ty = work.locals[src.local.index()].ty.clone();
+    let mut downcast_variant: Option<u32> = None;
     for (pi, pr) in src.projections.iter().enumerate() {
         match pr {
             Projection::Deref => {
@@ -301,60 +320,99 @@ pub(super) fn project_borrow_place(
                     ));
                 };
                 cur_ty = *inner;
+                downcast_variant = None;
                 if !(pi == 0 && src_is_owned) {
                     projs.push(Projection::Deref);
                 }
             }
-            Projection::Field(fi) => match cur_ty {
-                Type::Struct(sid) => {
-                    let Some(lay) = tmap.struct_layout(sid) else {
+            Projection::Field(fi) => {
+                if let Some(variant) = downcast_variant.take() {
+                    let Type::Enum(eid) = cur_ty else {
                         return Err(AutodiffError::new(
                             "E_AD_UNSUPPORTED_TYPE",
-                            "borrowed struct has no differentiable layout",
+                            "downcast borrow target is not an enum",
                             orig_name,
                             stmt_span,
                         ));
                     };
-                    let Some(ti) = lay.field_map.get(*fi as usize).copied().flatten() else {
+                    let Some(lay) = tmap.enum_layout(eid) else {
                         return Err(AutodiffError::new(
                             "E_AD_UNSUPPORTED_TYPE",
-                            "borrowed struct field is not differentiable",
+                            "borrowed enum has no differentiable layout",
                             orig_name,
                             stmt_span,
                         ));
                     };
-                    cur_ty = module.structs[sid.index()].fields[*fi as usize].ty.clone();
+                    let Some(ti) = lay
+                        .variant_field_maps
+                        .get(variant as usize)
+                        .and_then(|fm| fm.get(*fi as usize))
+                        .copied()
+                        .flatten()
+                    else {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            "borrowed enum payload field is not differentiable",
+                            orig_name,
+                            stmt_span,
+                        ));
+                    };
+                    cur_ty = module.enums[eid.index()].variants[variant as usize].payload[*fi as usize].clone();
                     projs.push(Projection::Field(ti));
+                    continue;
                 }
-                Type::Tuple(ref elems) => {
-                    let (fm, cnt) = tmap.tuple_field_map(module, elems);
-                    let Some(ti) = fm.get(*fi as usize).copied().flatten() else {
-                        return Err(AutodiffError::new(
-                            "E_AD_UNSUPPORTED_TYPE",
-                            "borrowed tuple field is not differentiable",
-                            orig_name,
-                            stmt_span,
-                        ));
-                    };
-                    cur_ty = elems[*fi as usize].clone();
-                    if cnt > 1 {
+                match cur_ty {
+                    Type::Struct(sid) => {
+                        let Some(lay) = tmap.struct_layout(sid) else {
+                            return Err(AutodiffError::new(
+                                "E_AD_UNSUPPORTED_TYPE",
+                                "borrowed struct has no differentiable layout",
+                                orig_name,
+                                stmt_span,
+                            ));
+                        };
+                        let Some(ti) = lay.field_map.get(*fi as usize).copied().flatten() else {
+                            return Err(AutodiffError::new(
+                                "E_AD_UNSUPPORTED_TYPE",
+                                "borrowed struct field is not differentiable",
+                                orig_name,
+                                stmt_span,
+                            ));
+                        };
+                        cur_ty = module.structs[sid.index()].fields[*fi as usize].ty.clone();
                         projs.push(Projection::Field(ti));
                     }
+                    Type::Tuple(ref elems) => {
+                        let (fm, cnt) = tmap.tuple_field_map(module, elems);
+                        let Some(ti) = fm.get(*fi as usize).copied().flatten() else {
+                            return Err(AutodiffError::new(
+                                "E_AD_UNSUPPORTED_TYPE",
+                                "borrowed tuple field is not differentiable",
+                                orig_name,
+                                stmt_span,
+                            ));
+                        };
+                        cur_ty = elems[*fi as usize].clone();
+                        if cnt > 1 {
+                            projs.push(Projection::Field(ti));
+                        }
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 => {
+                        cur_ty = Type::F32;
+                        projs.push(Projection::Field(*fi));
+                    }
+                    _ => {
+                        return Err(AutodiffError::new(
+                            "E_AD_UNSUPPORTED_TYPE",
+                            format!("unsupported field borrow projection on `{cur_ty:?}`"),
+                            orig_name,
+                            stmt_span,
+                        ));
+                    }
                 }
-                Type::Vec2 | Type::Vec3 | Type::Vec4 => {
-                    cur_ty = Type::F32;
-                    projs.push(Projection::Field(*fi));
-                }
-                _ => {
-                    return Err(AutodiffError::new(
-                        "E_AD_UNSUPPORTED_TYPE",
-                        format!("unsupported field borrow projection on `{cur_ty:?}`"),
-                        orig_name,
-                        stmt_span,
-                    ));
-                }
-            },
+            }
             Projection::Index(il) => {
+                downcast_variant = None;
                 match cur_ty {
                     Type::Array(elem, _) | Type::Slice { elem, .. } => {
                         cur_ty = *elem;
@@ -381,13 +439,25 @@ pub(super) fn project_borrow_place(
                     .push((cap, Operand::copy_local(map_local(*il))));
                 projs.push(Projection::Index(cap));
             }
-            Projection::Downcast(_) => {
-                return Err(AutodiffError::new(
-                    "E_AD_UNSUPPORTED_TYPE",
-                    "enum downcast borrow projection is not differentiable",
-                    orig_name,
-                    stmt_span,
-                ));
+            Projection::Downcast(variant) => {
+                let Type::Enum(eid) = cur_ty else {
+                    return Err(AutodiffError::new(
+                        "E_AD_UNSUPPORTED_TYPE",
+                        "cannot downcast non-enum borrow projection",
+                        orig_name,
+                        stmt_span,
+                    ));
+                };
+                if tmap.enum_layout(eid).is_none() {
+                    return Err(AutodiffError::new(
+                        "E_AD_UNSUPPORTED_TYPE",
+                        "borrowed enum has no differentiable layout",
+                        orig_name,
+                        stmt_span,
+                    ));
+                }
+                downcast_variant = Some(*variant);
+                projs.push(Projection::Downcast(*variant));
             }
         }
     }

@@ -1145,6 +1145,35 @@ impl<'a> LowerCtx<'a> {
                     stmts.push(VStmt::Continue);
                     None
                 }
+                ExprKind::Loop { label: None, body } => {
+                    self.lower_while_stmt(
+                        None,
+                        body,
+                        env,
+                        expected_ret,
+                        expected_ret_size,
+                        is_target,
+                        &mut stmts,
+                    )?;
+                    None
+                }
+                ExprKind::While {
+                    label: None,
+                    pattern: None,
+                    cond,
+                    body,
+                } => {
+                    self.lower_while_stmt(
+                        Some(cond),
+                        body,
+                        env,
+                        expected_ret,
+                        expected_ret_size,
+                        is_target,
+                        &mut stmts,
+                    )?;
+                    None
+                }
                 ExprKind::MethodCall {
                     base,
                     method,
@@ -1301,6 +1330,44 @@ impl<'a> LowerCtx<'a> {
                             return Ok(());
                         }
                         _ => return Err("unsupported `let ... else` pattern in verifier".to_owned()),
+                    }
+                }
+                if let PatternKind::Ident { name, .. } = &pattern.kind {
+                    if let ExprKind::If { pattern: None, else_branch: Some(_), .. } = &init.kind {
+                        if let Some((bind_ty, bind_sz, branch_stmt)) = self.try_lower_let_if_with_return(
+                            &name.name,
+                            init,
+                            env,
+                            hint.as_ref(),
+                            hint_sz,
+                            expected_ret,
+                            expected_ret_size,
+                        )? {
+                            let default_val = match &bind_ty {
+                                Ty::Bool => Value::Bool(false),
+                                Ty::Unit => Value::Unit,
+                                Ty::Int { signed, bits } => Value::Int {
+                                    signed: *signed,
+                                    bits: *bits,
+                                    val: 0,
+                                    is_size: bind_sz,
+                                },
+                                _ => {
+                                    return Err(
+                                        "unsupported diverging `if` binding type in verifier"
+                                            .to_owned(),
+                                    );
+                                }
+                            };
+                            env.insert(name.name.clone(), (bind_ty.clone(), bind_sz));
+                            out.push(VStmt::Let {
+                                name: name.name.clone(),
+                                ty: bind_ty,
+                                init: VExpr::new(VExprKind::Lit(default_val), env[&name.name].0.clone()),
+                            });
+                            out.push(branch_stmt);
+                            return Ok(());
+                        }
                     }
                 }
                 let init_v = self.lower_expr(init, env, hint.as_ref(), hint_sz)?;
@@ -1500,37 +1567,16 @@ impl<'a> LowerCtx<'a> {
                     });
                     Ok(())
                 }
+                ExprKind::Loop { label: None, body } => {
+                    self.lower_while_stmt(None, body, env, expected_ret, expected_ret_size, is_target, out)
+                }
                 ExprKind::While {
                     label: None,
                     pattern: None,
                     cond,
                     body,
                 } => {
-                    let loop_idx = self.loop_counter;
-                    self.loop_counter += 1;
-                    self.header_loops_seen += 1;
-                    let c = self.lower_expr(cond, env, Some(&Ty::Bool), false)?;
-                    ensure_bool(&c, "while")?;
-                    let (invariants, decreases) =
-                        self.lower_loop_spec(is_target, loop_idx, env)?;
-                    let (mut b_stmts, b_tail) = self.lower_block(
-                        body,
-                        &mut env.clone(),
-                        expected_ret,
-                        expected_ret_size,
-                        is_target,
-                        true,
-                    )?;
-                    if let Some(t) = b_tail {
-                        b_stmts.push(VStmt::Expr(t));
-                    }
-                    out.push(VStmt::While {
-                        cond: c,
-                        invariants,
-                        decreases,
-                        body: b_stmts,
-                    });
-                    Ok(())
+                    self.lower_while_stmt(Some(cond), body, env, expected_ret, expected_ret_size, is_target, out)
                 }
                 ExprKind::For {
                     label: None,
@@ -1605,6 +1651,166 @@ impl<'a> LowerCtx<'a> {
             },
             other => Err(format!("unsupported statement `{other:?}` in verifier")),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_let_if_with_return(
+        &mut self,
+        target_name: &str,
+        expr: &Expr,
+        env: &mut BTreeMap<String, (Ty, bool)>,
+        hint: Option<&Ty>,
+        hint_sz: bool,
+        expected_ret: Option<&Ty>,
+        expected_ret_size: bool,
+    ) -> Result<Option<(Ty, bool, VStmt)>, String> {
+        let ExprKind::If {
+            pattern: None,
+            cond,
+            then_branch,
+            else_branch: Some(else_br),
+        } = &expr.kind
+        else {
+            return Ok(None);
+        };
+        let cv = self.lower_expr(cond, env, Some(&Ty::Bool), false)?;
+        ensure_bool(&cv, "if")?;
+        let (ts, tt) = self.lower_block(
+            then_branch,
+            &mut env.clone(),
+            expected_ret,
+            expected_ret_size,
+            false,
+            false,
+        )?;
+        let (es, et, else_has_ret) = match else_br {
+            ElseBranch::Block(b) => {
+                let (s, t) = self.lower_block(
+                    b,
+                    &mut env.clone(),
+                    expected_ret,
+                    expected_ret_size,
+                    false,
+                    false,
+                )?;
+                let has_r = s.iter().any(|st| matches!(st, VStmt::Return(_)));
+                (s, t, has_r)
+            }
+            ElseBranch::If(nested) => {
+                if let Some((ty, sz, nested_stmt)) = self.try_lower_let_if_with_return(
+                    target_name,
+                    nested,
+                    env,
+                    hint,
+                    hint_sz,
+                    expected_ret,
+                    expected_ret_size,
+                )? {
+                    let mut then_body = ts;
+                    let then_has_ret = then_body.iter().any(|st| matches!(st, VStmt::Return(_)));
+                    if let Some(tval) = tt {
+                        then_body.push(VStmt::Assign {
+                            target: AssignTarget::Var(target_name.to_owned()),
+                            value: tval,
+                        });
+                    } else if !then_has_ret {
+                        return Ok(None);
+                    }
+                    return Ok(Some((
+                        ty,
+                        sz,
+                        VStmt::If {
+                            cond: cv,
+                            then_body,
+                            else_body: vec![nested_stmt],
+                        },
+                    )));
+                }
+                let nested_v = self.lower_expr(nested, env, hint, hint_sz)?;
+                (Vec::new(), Some(nested_v), false)
+            }
+        };
+        let then_has_ret = ts.iter().any(|st| matches!(st, VStmt::Return(_)));
+        if !then_has_ret && !else_has_ret {
+            return Ok(None);
+        }
+        let val_ty = match (&tt, &et, hint) {
+            (Some(t), _, _) => t.ty.clone(),
+            (_, Some(e), _) => e.ty.clone(),
+            (_, _, Some(h)) => h.clone(),
+            _ => return Ok(None),
+        };
+        let val_sz = match (&tt, &et) {
+            (Some(t), _) => {
+                (matches!(t.ty, Ty::Int { .. }) && hint_sz)
+                    || then_branch
+                        .tail
+                        .as_deref()
+                        .is_some_and(|e| expr_is_size(e, env))
+            }
+            (_, Some(e)) => matches!(e.ty, Ty::Int { .. }) && hint_sz,
+            _ => hint_sz,
+        };
+        let mut then_body = ts;
+        if let Some(tval) = tt {
+            then_body.push(VStmt::Assign {
+                target: AssignTarget::Var(target_name.to_owned()),
+                value: tval,
+            });
+        }
+        let mut else_body = es;
+        if let Some(eval) = et {
+            else_body.push(VStmt::Assign {
+                target: AssignTarget::Var(target_name.to_owned()),
+                value: eval,
+            });
+        }
+        Ok(Some((
+            val_ty,
+            val_sz,
+            VStmt::If {
+                cond: cv,
+                then_body,
+                else_body,
+            },
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_while_stmt(
+        &mut self,
+        cond: Option<&Expr>,
+        body: &Block,
+        env: &mut BTreeMap<String, (Ty, bool)>,
+        expected_ret: Option<&Ty>,
+        expected_ret_size: bool,
+        is_target: bool,
+        out: &mut Vec<VStmt>,
+    ) -> Result<(), String> {
+        let loop_idx = self.loop_counter;
+        self.loop_counter += 1;
+        self.header_loops_seen += 1;
+        let c = match cond {
+            Some(ce) => {
+                let lowered = self.lower_expr(ce, env, Some(&Ty::Bool), false)?;
+                ensure_bool(&lowered, "while")?;
+                lowered
+            }
+            None => VExpr::new(VExprKind::Lit(Value::Bool(true)), Ty::Bool),
+        };
+        let (invariants, decreases) = self.lower_loop_spec(is_target, loop_idx, env)?;
+        let (mut b_stmts, b_tail) =
+            self.lower_block(body, &mut env.clone(), expected_ret, expected_ret_size, is_target, true)?;
+        if let Some(t) = b_tail {
+            b_stmts.push(VStmt::Expr(t));
+        }
+        out.push(VStmt::While {
+            cond: c,
+            invariants,
+            decreases,
+            body: b_stmts,
+        });
+        Ok(())
     }
 
     fn lower_loop_spec(

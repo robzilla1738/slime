@@ -595,7 +595,7 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) -> (Type, Operand, bool) {
         if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
-            if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+            if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_) | Ty::ColumnsView { .. })) {
                 let mutable = param_mode == ParamMode::Mut;
                 let op = self.lower_columns_project(bc, base, args, mutable, span);
                 let ty = self.operand_ty(&bc.func, &op);

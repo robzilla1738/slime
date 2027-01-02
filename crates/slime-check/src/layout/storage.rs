@@ -428,6 +428,45 @@ impl Checker<'_> {
                     fields,
                 })
             }
+            (Ty::ColumnsView { elem, fields: allowed }, "project") => {
+                let mut fields = Vec::with_capacity(args.len());
+                for a in args {
+                    if a.label.is_some() || a.mode != ArgMode::Normal {
+                        self.diagnostics.push(
+                            Diagnostic::error("column projection takes bare field names")
+                                .with_code("E0302")
+                                .with_primary(a.span, "expected field name"),
+                        );
+                        continue;
+                    }
+                    if let HirExprKind::Path { segments, .. } = &a.value.kind {
+                        if segments.len() == 1 {
+                            let name = &segments[0];
+                            if !allowed.contains(name) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "column `{name}` is not present in projected view"
+                                    ))
+                                    .with_code("E0302")
+                                    .with_primary(a.span, "field was excluded by outer projection"),
+                                );
+                            }
+                            fields.push(name.clone());
+                            continue;
+                        }
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error("column projection takes bare field names")
+                            .with_code("E0302")
+                            .with_primary(a.span, "expected field name"),
+                    );
+                }
+                self.validate_columns_view_fields(elem, &fields, call_span);
+                Some(Ty::ColumnsView {
+                    elem: elem.clone(),
+                    fields,
+                })
+            }
             (Ty::Columns(elem), "into_table") => {
                 if !args.is_empty() {
                     self.diagnostics.push(
@@ -509,7 +548,7 @@ impl Checker<'_> {
     ) -> Option<(PlacePath, Option<Vec<String>>)> {
         if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
             if method == "project" {
-                let place = self.extract_place_path(base)?;
+                let place = self.extract_place_path_and_cols(base)?.0;
                 let mut fields = Vec::with_capacity(args.len());
                 for a in args {
                     if let HirExprKind::Path { segments, .. } = &a.value.kind {

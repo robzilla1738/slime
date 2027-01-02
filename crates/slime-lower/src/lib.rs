@@ -195,6 +195,27 @@ pub fn compile_source_with_target_context(
     edition: slime_syntax::Edition,
     target_context: Option<slime_syntax::targets::TargetContext>,
 ) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+    compile_source_inner(source, pointer_width, edition, target_context, None)
+}
+
+/// Checks an embedded `std/<name>.slime` module under its own edition with built-in inherent
+/// `impl` permission (matching `slime_hir::lower_std_module_for_target`).
+pub fn compile_std_source_for_target_with_edition(
+    name: &str,
+    source: &str,
+    pointer_width: PointerWidth,
+    edition: slime_syntax::Edition,
+) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+    compile_source_inner(source, pointer_width, edition, None, Some(name))
+}
+
+fn compile_source_inner(
+    source: &str,
+    pointer_width: PointerWidth,
+    edition: slime_syntax::Edition,
+    target_context: Option<slime_syntax::targets::TargetContext>,
+    std_module: Option<&str>,
+) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
     let expanded = expand::expand_source(
         source,
         pointer_width,
@@ -210,7 +231,12 @@ pub fn compile_source_with_target_context(
             parsed.diagnostics.into_vec(),
         ));
     }
-    let mut hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
+    let mut hir = match std_module {
+        Some(name) => {
+            slime_hir::lower_std_module_for_target(ModuleId(0), name, &parsed.module, pointer_width)
+        }
+        None => lower_module_for_target(ModuleId(0), &parsed.module, pointer_width),
+    };
     hir.target_context = target_context;
     let mut hir_diags = hir.diagnostics.as_slice().to_vec();
     slime_hir::check_unresolved_imports(&hir, &mut hir_diags);

@@ -123,14 +123,12 @@ impl<'a> LowerCtx<'a> {
                 // resolve cleanly to `HirExprKind::Path(Variant)`.
                 if let Some(segs) = expr_segments_with_field(base, &field.name) {
                     if self.lexical(&segs[0]).is_none() {
-                        if let Some(name) = self.names.qualified(expr.span, &segs) {
-                            if let Some(&did) = self.symbols.get(&name) {
-                                return HirExpr {
-                                    id,
-                                    kind: HirExprKind::Path { segments: segs, res: Resolution::Def(self.constructor_def(did)) },
-                                    span: expr.span,
-                                };
-                            }
+                        if let Some(did) = self.qualified_value_def(expr.span, &segs) {
+                            return HirExpr {
+                                id,
+                                kind: HirExprKind::Path { segments: segs, res: Resolution::Def(self.constructor_def(did)) },
+                                span: expr.span,
+                            };
                         }
                         if let Some(res) = self.variant_path(&segs, expr.span) {
                             return HirExpr {
@@ -156,8 +154,7 @@ impl<'a> LowerCtx<'a> {
                 let type_args = self.lower_generic_args(turbofish, false);
                 if let Some(segs) = expr_segments_with_field(base, &method.name) {
                     if self.lexical(&segs[0]).is_none() {
-                        let callee = self.names.qualified(expr.span, &segs)
-                            .and_then(|name| self.symbols.get(&name).copied())
+                        let callee = self.qualified_value_def(expr.span, &segs)
                             .or_else(|| self.alias_static(&segs, expr.span));
                         if let Some(did) = callee {
                             let callee = HirExpr {

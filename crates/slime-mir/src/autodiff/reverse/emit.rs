@@ -499,7 +499,7 @@ pub(super) fn emit_rev_intrinsic_call(
         if let Some(contrib) = emit_reverse_intrinsic(ctx, &intr, &dty, x_op, Operand::copy_local(g)) {
             if let Operand::Copy(ap) | Operand::Move(ap) = &args[0] {
                 if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, &BTreeMap::new(), ctx, tmap) {
-                    emit_accum_into(module, ctx.func, ctx.cur_bb, a_adj, &dty, contrib, false, *cspan);
+                    emit_accum_into(module, ctx, a_adj, &dty, contrib, false, *cspan);
                 }
             }
         }
@@ -880,7 +880,7 @@ pub(super) fn emit_reverse_stmt(
                 } else {
                     false
                 };
-                emit_accum_into(module, ctx.func, ctx.cur_bb, a_adj, ty, delta, is_zero, sp);
+                emit_accum_into(module, ctx, a_adj, ty, delta, is_zero, sp);
             };
 
             match rvalue {
@@ -1009,7 +1009,62 @@ pub(super) fn emit_reverse_stmt(
                                 }
                             }
                         }
-                        AggregateKind::Enum { .. } => {}
+                        AggregateKind::Enum { enum_id, variant } => {
+                            if let Some(layout) = tmap.enum_layout(*enum_id) {
+                                let fmap = &layout.variant_field_maps[*variant as usize];
+                                let ftypes = &layout.variant_fields[*variant as usize];
+                                let mut pending: Vec<(Place, bool, Type, u32)> = Vec::new();
+                                for (i, op) in operands.iter().enumerate() {
+                                    if let Some(tidx) = fmap[i] {
+                                        if let Operand::Copy(ap) | Operand::Move(ap) = op {
+                                            if active_locals.contains(&ap.local) {
+                                                if let Some(a_adj) = adj_place(module, work, ap, adj_local, borrow_env, map_local, saved_idx, ctx, tmap) {
+                                                    pending.push((a_adj, ap.is_plain_local(), ftypes[tidx as usize].clone(), tidx));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !pending.is_empty() {
+                                    let tag = ctx.assign_new("__ad_etag", Type::U32, Rvalue::EnumTag(Place::local(g_local)));
+                                    let ok = ctx.binop(BinOp::Eq, Type::Bool, Operand::copy_local(tag), Operand::Const(ConstValue::U32(*variant)));
+                                    let zero_flags: Vec<bool> = pending
+                                        .iter()
+                                        .map(|(a, is_plain, _, _)| {
+                                            if *is_plain {
+                                                let resolved = rstate.resolve_adj(a.local);
+                                                rstate.zero_adjs.remove(&resolved)
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .collect();
+                                    ctx.branch_if(
+                                        Operand::copy_local(ok),
+                                        |tc| {
+                                            for ((mut a_adj, is_plain, ft, tidx), is_zero) in pending.iter().cloned().zip(zero_flags.iter().copied()) {
+                                                if is_plain {
+                                                    a_adj.local = rstate.resolve_adj(a_adj.local);
+                                                }
+                                                let elem_g = Operand::Copy(Place::local(g_local).downcast(*variant).field(tidx));
+                                                emit_accum_into(module, tc, a_adj, &ft, elem_g, is_zero, span);
+                                            }
+                                        },
+                                        |ec| {
+                                            for ((mut a_adj, is_plain, ft, _), is_zero) in pending.iter().cloned().zip(zero_flags.iter().copied()) {
+                                                if is_zero {
+                                                    if is_plain {
+                                                        a_adj.local = rstate.resolve_adj(a_adj.local);
+                                                    }
+                                                    let z = emit_zero_value(module, ec.func, ec.cur_bb, &ft, span);
+                                                    ec.assign(a_adj, Rvalue::Use(z));
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}

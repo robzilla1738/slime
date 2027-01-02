@@ -115,6 +115,7 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) has_secrets: bool,
     pub(crate) defs: Vec<DefInfo>,
     pub(crate) symbols: HashMap<String, DefId>,
+    pub(crate) extern_fn_symbols: HashMap<String, DefId>,
     pub(crate) cond_groups: HashMap<DefId, Vec<DefId>>,
     pub(crate) item_def_ids: HashMap<(u32, u32, u32), DefId>,
     pub(crate) imports: Vec<HirImport>,
@@ -188,6 +189,7 @@ impl<'a> LowerCtx<'a> {
             has_secrets: false,
             defs: Vec::with_capacity(module.items.len()),
             symbols: HashMap::with_capacity(module.items.len()),
+            extern_fn_symbols: HashMap::new(),
             cond_groups: HashMap::new(),
             item_def_ids: HashMap::new(),
             imports: Vec::new(),
@@ -332,7 +334,8 @@ impl<'a> LowerCtx<'a> {
 
     pub(crate) fn register_symbol(&mut self, name: &str, def_id: DefId, span: Span) {
         if let Some(&prev) = self.symbols.get(name) {
-            let compatible = self.defs.get(prev.0 as usize).zip(self.defs.get(def_id.0 as usize)).is_some_and(|(a, b)| {
+            let pair = self.defs.get(prev.0 as usize).zip(self.defs.get(def_id.0 as usize));
+            let compatible = pair.is_some_and(|(a, b)| {
                 a.attrs.when_cond.is_some()
                     && b.attrs.when_cond.is_some()
                     && matches!(
@@ -349,6 +352,30 @@ impl<'a> LowerCtx<'a> {
                     .or_insert_with(|| vec![prev]);
                 members.push(def_id);
                 return;
+            }
+            // Root-package safe facades (e.g. `mod raw { extern "c" fn foo }` wrapped by
+            // `pub fn foo { raw.foo() }`) keep unmangled C symbol names across distinct
+            // module scopes. Keep `Fn` in `symbols` and retain `ExternFn` separately so
+            // both wrapper exports and `raw.foo` / `use raw.{foo as __raw_foo}` resolve.
+            if !self.names.is_empty() {
+                if let Some((a, b)) = pair {
+                    let distinct_scope = a.span.file != b.span.file
+                        || self.names.scope_span(a.span) != self.names.scope_span(b.span);
+                    if distinct_scope {
+                        match (a.kind, b.kind) {
+                            (DefKind::ExternFn, DefKind::Fn) => {
+                                self.extern_fn_symbols.entry(name.to_owned()).or_insert(prev);
+                                self.symbols.insert(name.to_owned(), def_id);
+                                return;
+                            }
+                            (DefKind::Fn, DefKind::ExternFn) => {
+                                self.extern_fn_symbols.entry(name.to_owned()).or_insert(def_id);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             let prev_span = self.defs.get(prev.0 as usize).map(|d| d.span);
             let mut diag = Diagnostic::error(format!("duplicate top-level definition `{name}`"))

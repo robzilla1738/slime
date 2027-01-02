@@ -1299,6 +1299,7 @@ pub(crate) struct BodyCtx {
     moved_owned: std::collections::HashSet<LocalId>,
     secret_hir_locals: std::collections::HashSet<HirLocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
+    columns_view_origins: HashMap<LocalId, Option<Place>>,
     yield_stub: Option<FuncId>,
     yield_defers: Vec<(BlockId, Vec<HirExpr>)>,
 }
@@ -1326,6 +1327,7 @@ impl BodyCtx {
             moved_owned: std::collections::HashSet::new(),
             secret_hir_locals: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
+            columns_view_origins: HashMap::new(),
             yield_stub: None,
             yield_defers: Vec::new(),
         }
@@ -1389,6 +1391,36 @@ impl BodyCtx {
     }
 
     fn emit(&mut self, stmt: Statement) {
+        if let Statement::Assign { place, rvalue, .. } = &stmt {
+            if place.is_plain_local() {
+                let is_view = matches!(
+                    self.func.locals[place.local.index()].ty,
+                    Type::ColumnsView { .. }
+                );
+                let new_origin = match rvalue {
+                    Rvalue::ColumnsProject { columns, .. } => Some(columns.clone()),
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
+                        self.columns_view_origins.get(&src.local).cloned().flatten()
+                    }
+                    _ => None,
+                };
+                if is_view
+                    || new_origin.is_some()
+                    || self.columns_view_origins.contains_key(&place.local)
+                {
+                    match self.columns_view_origins.get_mut(&place.local) {
+                        None => {
+                            self.columns_view_origins.insert(place.local, new_origin);
+                        }
+                        Some(slot @ Some(_)) if *slot != new_origin => {
+                            // Conflicting or unknown backing columns across paths: fail closed.
+                            *slot = None;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
         self.func.block_mut(self.cur_block).push(stmt);
     }
 }
