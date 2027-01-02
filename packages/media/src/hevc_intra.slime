@@ -99,14 +99,24 @@ pub struct Plane {
     pub height: usize,
     pub pixels: Vec<u8>,
     pub extra: u32,
-    pub slice_top: usize,
     done: Vec<u8>,
+}
+
+@copy
+pub struct IntraBounds {
+    pub ctu: usize,
+    pub cx: usize,
+    pub cy: usize,
+    pub left: bool,
+    pub above: bool,
+    pub tl: bool,
+    pub tr: bool,
 }
 
 impl Plane {
     pub fn create(width: usize, height: usize, extra: u32) -> Plane {
         let bytes = if extra == 0u32 { 1usize } else { 2usize }
-        Plane { slice_top: 0usize, width: width, height: height, extra: extra,
+        Plane { width: width, height: height, extra: extra,
                 pixels: alloc_zeroed_bytes(width * height * bytes),
                 done: alloc_zeroed_bytes(width * height / 16usize) }
     }
@@ -128,22 +138,33 @@ impl Plane {
         }
     }
 
-    fn pixel(self, x: usize, y: usize) -> i32 {
-        if y < self.slice_top || x >= self.width || y >= self.height || self.done[(y / 4usize) * (self.width / 4usize) + x / 4usize] == 0u8 {
+    fn pixel(self, x: usize, y: usize, bounds: IntraBounds) -> i32 {
+        if x >= self.width || y >= self.height { return -1i32 }
+        let tx = x / bounds.ctu
+        let ty = y / bounds.ctu
+        if tx != bounds.cx || ty != bounds.cy {
+            let ok = if tx + 1usize == bounds.cx && ty == bounds.cy { bounds.left }
+                     else if tx == bounds.cx && ty + 1usize == bounds.cy { bounds.above }
+                     else if tx + 1usize == bounds.cx && ty + 1usize == bounds.cy { bounds.tl }
+                     else if tx == bounds.cx + 1usize && ty + 1usize == bounds.cy { bounds.tr }
+                     else { false }
+            if !ok { return -1i32 }
+        }
+        if self.done[(y / 4usize) * (self.width / 4usize) + x / 4usize] == 0u8 {
             return -1i32
         }
         self.read(y * self.width + x)
     }
 
     pub fn reconstruct(mut self, x: usize, y: usize, n: usize, mode: usize, color: bool,
-                       strong: bool, mut values: [i32; 1024]) {
+                       strong: bool, bounds: IntraBounds, mut values: [i32; 1024]) {
         // Walk from bottom-left to top-right. Extend the first available
         // neighbor backwards and repeat the previous sample across gaps.
         let mut p = [-1i32; 129]
-        if x > 0usize && y > 0usize { p[64usize] = self.pixel(x - 1usize, y - 1usize) }
+        if x > 0usize && y > 0usize { p[64usize] = self.pixel(x - 1usize, y - 1usize, bounds) }
         for i in 0usize..(2usize * n) {
-            if x > 0usize { p[63usize - i] = self.pixel(x - 1usize, y + i) }
-            if y > 0usize { p[65usize + i] = self.pixel(x + i, y - 1usize) }
+            if x > 0usize { p[63usize - i] = self.pixel(x - 1usize, y + i, bounds) }
+            if y > 0usize { p[65usize + i] = self.pixel(x + i, y - 1usize, bounds) }
         }
         let first = 64usize - 2usize * n
         let end = 65usize + 2usize * n
