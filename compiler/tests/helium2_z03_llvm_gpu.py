@@ -432,6 +432,96 @@ pub fn main() {
     println(erv.is_err())
 }
 """),
+            ("enum_diff_payload_types", """
+@copy
+enum E {
+    A(i32),
+    B(f64),
+}
+fn eval(e: E) -> i32 {
+    match e {
+        .A(i) => i + 10i32,
+        .B(f) => if f > 2.0f64 { 20i32 } else { 2i32 },
+    }
+}
+pub fn main() {
+    println(eval(E.A(5i32)))
+    println(eval(E.B(3.5f64)))
+    println(eval(E.B(1.5f64)))
+}
+"""),
+            ("enum_struct_float_empty", """
+@copy
+struct Inner { x: i32, y: i32 }
+@copy
+enum Val {
+    Pair(Inner, i32),
+    Float(f64),
+    Empty,
+}
+fn eval_val(v: Val) -> i32 {
+    match v {
+        Val.Pair(inn, k) => inn.x * 10i32 + inn.y + k,
+        Val.Float(f) => if f > 1.25f64 { 77i32 } else { 11i32 },
+        Val.Empty => -1i32,
+    }
+}
+pub fn main() {
+    println(eval_val(Val.Pair(Inner { x: 3i32, y: 4i32 }, 5i32)))
+    println(eval_val(Val.Float(2.5f64)))
+    println(eval_val(Val.Float(0.5f64)))
+    println(eval_val(Val.Empty))
+}
+"""),
+            ("enum_int_vs_string", """
+enum S {
+    A(i32),
+    B(String),
+}
+fn score(s: S) -> i32 {
+    match s {
+        .A(n) => n * 2i32,
+        .B(txt) => txt.len().to_i32(),
+    }
+}
+pub fn main() {
+    println(score(S.A(21i32)))
+    println(score(S.B(String.from("hello"))))
+}
+"""),
+            ("enum_same_size_and_offset", """
+@copy
+enum N {
+    I(i32),
+    U(u32),
+    F(f32),
+}
+@copy
+enum O {
+    P(u8, i32),
+    Q(u64, i32),
+}
+fn eval_n(n: N) -> i32 {
+    match n {
+        .I(i) => i,
+        .U(u) => u.to_i32() + 100i32,
+        .F(f) => if f > 0.5f32 { 200i32 } else { -200i32 },
+    }
+}
+fn eval_o(o: O) -> i32 {
+    match o {
+        .P(b, x) => b.to_i32() + x,
+        .Q(w, x) => w.to_i32() + x,
+    }
+}
+pub fn main() {
+    println(eval_n(N.I(-7i32)))
+    println(eval_n(N.U(5u32)))
+    println(eval_n(N.F(1.5f32)))
+    println(eval_o(O.P(3u8, 40i32)))
+    println(eval_o(O.Q(10u64, 50i32)))
+}
+"""),
         ]
         for name, src in cases:
             with self.subTest(name=name):
@@ -787,7 +877,10 @@ fn safe_norm2(v: vec2) -> vec2 {
                                     capture_output=True, text=True, timeout=20)
                 self.assertEqual(rn.returncode, 0, rn.stdout + rn.stderr)
                 n_msl = Path(str(np) + ".msl").read_text()
+                n_wgsl = Path(str(np) + ".wgsl").read_text()
                 self.assertIn("slime_normalize(", n_msl)
+                for dead_fn in ("fn slime_normalize2", "fn slime_normalize3", "fn slime_normalize4"):
+                    self.assertNotIn(dead_fn, n_wgsl, f"dead WGSL helper emitted: {dead_fn}")
                 rpc.compile(5, 64, 1, 1, "safe_norm2_entry", n_msl)
                 n_in = struct.pack("<6f", 0.0, 0.0, 3.0, 4.0, 1e-20, 0.0)
                 n_sent = struct.pack("<I", 0xDEADBEEF) * (64 * 2)
@@ -808,7 +901,72 @@ fn safe_norm2(v: vec2) -> vec2 {
                 self.assertEqual(n2[1], 0.0)
                 for i in range(3, 64):
                     self.assertEqual(struct.unpack_from("<2I", n_out, i * 8), (0xDEADBEEF, 0xDEADBEEF))
-                print(f"\n  [metal-live] device={rpc.probe.get('device_name', 'unknown')} particle=67/67+61tail dispatch=5/5+59tail div_rn+round=7/7+57tail media_bt601=2/2+62tail norm2=3/3+61tail EXACT")
+
+                # Verify @uniform divergent std140 structs (array + nested struct + mat2 + hex @workgroup_size).
+                u140_src = root / "u_std140.slime"
+                u140_src.write_text("""
+@copy
+struct U { a: f32, b: [f32; 2] }
+@copy
+struct Outer { tag: f32, inn: U }
+@cpu_gpu
+@workgroup_size(0x10)
+fn sample_u(x: f32, @uniform u: U) -> f32 { x + u.a + u.b[1usize] }
+@cpu_gpu
+@workgroup_size(16)
+fn sample_outer(x: f32, @uniform o: Outer) -> f32 { x + o.tag + o.inn.a + o.inn.b[1usize] }
+""")
+                up = root / "u_std140"
+                ru = subprocess.run([self.s2, "build", "--emit-shaders", "-o", str(up), str(u140_src)],
+                                    capture_output=True, text=True, timeout=20)
+                self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
+                u_man = json.loads(Path(str(up) + ".shaders.json").read_text())
+                u_wgsl = Path(str(up) + ".wgsl").read_text()
+                u_msl = Path(str(up) + ".msl").read_text()
+                validate_wgsl_structure(u_wgsl, u_man)
+                self.assertIn("@workgroup_size(16, 1, 1)", u_wgsl)
+                self.assertEqual(u_man["structs"]["U"]["std140_size"], 48)
+                self.assertEqual(u_man["structs"]["U"]["std140_align"], 16)
+                self.assertEqual(u_man["structs"]["Outer"]["std140_size"], 64)
+                self.assertEqual(u_man["structs"]["Outer"]["std140_align"], 16)
+                u_assert = root / "u_assert.metal"
+                u_assert.write_text(
+                    u_msl
+                    + '\nstatic_assert(sizeof(_sl_std140_U) == 48 && alignof(_sl_std140_U) == 16, "U std140");\n'
+                    + 'static_assert(__builtin_offsetof(_sl_std140_U, b) == 16, "U.b offset");\n'
+                    + 'static_assert(sizeof(_sl_std140_Outer) == 64 && alignof(_sl_std140_Outer) == 16, "Outer std140");\n'
+                    + 'static_assert(__builtin_offsetof(_sl_std140_Outer, inn) == 16, "Outer.inn offset");\n'
+                )
+                umr = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", str(u_assert), "-o", str(root / "ua.air")],
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(umr.returncode, 0, umr.stderr + "\n" + u_msl)
+                rpc.compile(6, 16, 1, 1, "sample_u_entry", u_msl)
+                rpc.compile(7, 16, 1, 1, "sample_outer_entry", u_msl)
+                # Pack std140 U: a=2.0 @ 0, pad[12], b[0]=100.0 @ 16 (pad 12), b[1]=3.5 @ 32 (pad 12) => 48 bytes.
+                u_buf = struct.pack("<f12x f12x f12x", 2.0, 100.0, 3.5)
+                # Pack std140 Outer: tag=10.0 @ 0, pad[12], inn=u_buf @ 16 => 64 bytes.
+                o_buf = struct.pack("<f12x", 10.0) + u_buf
+                xs_u = struct.pack("<2f", 1.0, 4.0)
+                u_sent = struct.pack("<I", 0xDEADBEEF) * 16
+                rpc.alloc(51, len(xs_u), 1 | 16)
+                rpc.alloc(52, len(u_buf), 2 | 16)
+                rpc.alloc(53, len(u_sent), 1 | 8 | 16)
+                rpc.alloc(54, 4, 2 | 16)
+                rpc.alloc(55, len(o_buf), 2 | 16)
+                rpc.alloc(56, len(u_sent), 1 | 8 | 16)
+                rpc.write(51, xs_u)
+                rpc.write(52, u_buf)
+                rpc.write(53, u_sent)
+                rpc.write(54, struct.pack("<I", 2))
+                rpc.write(55, o_buf)
+                rpc.write(56, u_sent)
+                rpc.dispatch(6, 1, 1, 1, [51, 52, 53, 54])
+                rpc.dispatch(7, 1, 1, 1, [51, 55, 56, 54])
+                u_out = rpc.read(53, len(u_sent))
+                o_out = rpc.read(56, len(u_sent))
+                self.assertEqual(struct.unpack_from("<2f", u_out, 0), (6.5, 9.5))
+                self.assertEqual(struct.unpack_from("<2f", o_out, 0), (16.5, 19.5))
+                print(f"\n  [metal-live] device={rpc.probe.get('device_name', 'unknown')} particle=67/67+61tail dispatch=5/5+59tail div_rn+round=7/7+57tail media_bt601=2/2+62tail norm2=3/3+61tail std140_u+outer=EXACT")
             finally:
                 rpc.close()
 
@@ -823,6 +981,14 @@ fn safe_norm2(v: vec2) -> vec2 {
             ("bad_type_string", "@cpu_gpu\nfn bad(x: String) -> f32 { 0.0f32 }", "non-host-shareable"),
             ("non_copy_struct", "struct Bad { x: f32 }\n@cpu_gpu\nfn bad(b: Bad) -> f32 { b.x }", "@copy"),
             ("zero_wg", "@cpu_gpu\n@workgroup_size(0)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("neg_wg", "@cpu_gpu\n@workgroup_size(-4)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("huge_wg", "@cpu_gpu\n@workgroup_size(2048)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("prod_wg", "@cpu_gpu\n@workgroup_size(32, 32, 2)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("empty_wg", "@cpu_gpu\n@workgroup_size()\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("four_wg", "@cpu_gpu\n@workgroup_size(1, 2, 3, 4)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("trailing_comma_wg", "@cpu_gpu\n@workgroup_size(4,)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("float_wg", "@cpu_gpu\n@workgroup_size(64.0f32)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
+            ("ident_wg", "@cpu_gpu\n@workgroup_size(N)\nfn bad(x: f32) -> f32 { x }", "@workgroup_size"),
         ]
         with tempfile.TemporaryDirectory(dir=".") as td:
             root = Path(td)

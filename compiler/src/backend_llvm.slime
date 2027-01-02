@@ -45,6 +45,7 @@ struct LlvmCtx {
     cur_mod: String,
     cur_ret_ty: String,
     resolved_tys: Vec<String>,
+    stmt_variants: Vec<String>,
     has_cleanup: bool,
     cur_bb: u32,
 }
@@ -684,31 +685,326 @@ fn find_enum_variant(e: MirEnum, vname: str) -> Option<usize> {
     None
 }
 
-fn resolve_enum_field_idx(e: MirEnum, fname: str) -> Option<(usize, usize)> {
-    // Search for `fname` or `__payloadN` across variants.
-    if fname.starts_with("__payload") {
-        let idx = parse_u64_str(fname[9usize..fname.len()]).to_usize()
-        let mut vi = 0usize
-        while vi < e.variant_names.len() {
-            if idx < e.variant_field_lens[vi].to_usize() {
-                return Some((vi, idx))
+fn resolve_enum_field_idx_for_variant(m: MirModule, ei: usize, fname: str, active_var: str) -> Option<(usize, usize)> {
+    // 1. Prefer the CFG-proved active variant from `__tag_is` / constructor.
+    if active_var.len() > 0usize {
+        match find_enum_variant(m.enums[ei], active_var) {
+            Some(vi) => {
+                let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+                let fl = m.enums[ei].variant_field_lens[vi].to_usize()
+                if fname.starts_with("__payload") {
+                    let idx = parse_u64_str(fname[9usize..fname.len()]).to_usize()
+                    if idx < fl { return Some((vi, idx)) }
+                    return None
+                }
+                let mut j = 0usize
+                while j < fl {
+                    if m.enums[ei].field_names[fs + j].as_str() == fname { return Some((vi, j)) }
+                    j += 1usize
+                }
+                return None
             }
-            vi += 1usize
+            None => {}
         }
-        return None
     }
+    // 2. Fallback ONLY when unambiguous across every matching variant (same field type AND byte offset).
+    let mut found_vi = 0usize
+    let mut found_fj = 0usize
+    let mut found_off = 0usize
+    let mut found = false
+    let mut found_ty = String.new()
     let mut vi = 0usize
-    while vi < e.variant_names.len() {
-        let fs = e.variant_field_starts[vi].to_usize()
-        let fl = e.variant_field_lens[vi].to_usize()
-        let mut j = 0usize
-        while j < fl {
-            if e.field_names[fs + j].as_str() == fname { return Some((vi, j)) }
-            j += 1usize
+    while vi < m.enums[ei].variant_names.len() {
+        let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+        let fl = m.enums[ei].variant_field_lens[vi].to_usize()
+        let mut match_j = fl
+        if fname.starts_with("__payload") {
+            let idx = parse_u64_str(fname[9usize..fname.len()]).to_usize()
+            if idx < fl { match_j = idx }
+        } else {
+            let mut j = 0usize
+            while j < fl {
+                if m.enums[ei].field_names[fs + j].as_str() == fname { match_j = j; break }
+                j += 1usize
+            }
+        }
+        if match_j < fl {
+            let ty_s = m.enums[ei].field_tys[fs + match_j].clone()
+            let off = enum_variant_field_offset(m, ei, vi, match_j)
+            if !found {
+                found = true
+                found_vi = vi
+                found_fj = match_j
+                found_off = off
+                found_ty = ty_s
+            } else if found_ty.as_str() != ty_s.as_str() || found_off != off {
+                return None
+            }
         }
         vi += 1usize
     }
+    if found { return Some((found_vi, found_fj)) }
     None
+}
+
+fn fact_set(mut lids: Vec<u32>, mut vars: Vec<String>, lid: u32, vname: str) {
+    let mut i = 0usize
+    while i < lids.len() {
+        if lids[i] == lid {
+            vars[i] = String.from(vname)
+            return
+        }
+        i += 1usize
+    }
+    lids.push(lid)
+    vars.push(String.from(vname))
+}
+
+fn fact_kill(mut lids: Vec<u32>, mut vars: Vec<String>, lid: u32) {
+    let mut i = 0usize
+    while i < lids.len() {
+        if lids[i] == lid {
+            vars[i] = String.new()
+            return
+        }
+        i += 1usize
+    }
+}
+
+fn fact_get(lids: [u32], vars: [String], lid: u32) -> String {
+    let mut i = 0usize
+    while i < lids.len() {
+        if lids[i] == lid { return vars[i].clone() }
+        i += 1usize
+    }
+    String.new()
+}
+
+fn fact_merge_into(
+    mut bb_vis: Vec<bool>,
+    mut bb_starts: Vec<usize>,
+    mut bb_lens: Vec<usize>,
+    mut pool_lids: Vec<u32>,
+    mut pool_vars: Vec<String>,
+    target: usize,
+    in_lids: [u32],
+    in_vars: [String],
+    add_lid: u32,
+    add_var: str,
+) -> bool {
+    let mut eff_lids: Vec<u32> = Vec.new()
+    let mut eff_vars: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < in_lids.len() {
+        if in_vars[i].len() > 0usize {
+            eff_lids.push(in_lids[i])
+            eff_vars.push(in_vars[i].clone())
+        }
+        i += 1usize
+    }
+    if add_var.len() > 0usize {
+        fact_set(mut eff_lids, mut eff_vars, add_lid, add_var)
+    }
+    if !bb_vis[target] {
+        bb_vis[target] = true
+        bb_starts[target] = pool_lids.len()
+        bb_lens[target] = eff_lids.len()
+        i = 0usize
+        while i < eff_lids.len() {
+            pool_lids.push(eff_lids[i])
+            pool_vars.push(eff_vars[i].clone())
+            i += 1usize
+        }
+        return true
+    }
+    // Intersect existing incoming facts with `eff_*` (must hold on every incoming edge).
+    let st = bb_starts[target]
+    let ln = bb_lens[target]
+    let mut changed = false
+    i = 0usize
+    while i < ln {
+        if pool_vars[st + i].len() > 0usize {
+            let incoming = fact_get(eff_lids.as_slice(), eff_vars.as_slice(), pool_lids[st + i])
+            if incoming.as_str() != pool_vars[st + i].as_str() {
+                pool_vars[st + i] = String.new()
+                changed = true
+            }
+        }
+        i += 1usize
+    }
+    changed
+}
+
+// Forward must-dataflow pass recording the active enum variant leaf for every
+// `.Field` statement based on `__tag_is` true-branch edges and constructors.
+fn compute_stmt_variants(f: MirFunc) -> Vec<String> {
+    let nbb = f.blocks.len()
+    let mut stmt_vars: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < f.stmts.len() {
+        stmt_vars.push(String.new())
+        i += 1usize
+    }
+    if nbb == 0usize { return stmt_vars }
+
+    let mut bb_vis: Vec<bool> = Vec.new()
+    let mut bb_starts: Vec<usize> = Vec.new()
+    let mut bb_lens: Vec<usize> = Vec.new()
+    let mut pool_lids: Vec<u32> = Vec.new()
+    let mut pool_vars: Vec<String> = Vec.new()
+    let mut bi = 0usize
+    while bi < nbb {
+        bb_vis.push(false)
+        bb_starts.push(0usize)
+        bb_lens.push(0usize)
+        bi += 1usize
+    }
+    bb_vis[0usize] = true
+
+    let max_passes = nbb * 2usize + 8usize
+    let mut pass = 0usize
+    while pass < max_passes {
+        let mut changed = false
+        bi = 0usize
+        while bi < nbb {
+            if !bb_vis[bi] { bi += 1usize; continue }
+            let mut cur_lids: Vec<u32> = Vec.new()
+            let mut cur_vars: Vec<String> = Vec.new()
+            let mut tc_cond: Vec<u32> = Vec.new()
+            let mut tc_base: Vec<u32> = Vec.new()
+            let mut tc_var: Vec<String> = Vec.new()
+            let b0 = bb_starts[bi]
+            let bl = bb_lens[bi]
+            i = 0usize
+            while i < bl {
+                if pool_vars[b0 + i].len() > 0usize {
+                    cur_lids.push(pool_lids[b0 + i])
+                    cur_vars.push(pool_vars[b0 + i].clone())
+                }
+                i += 1usize
+            }
+            let s0 = f.blocks[bi].stmts_start.to_usize()
+            let sl = f.blocks[bi].stmts_len.to_usize()
+            let mut sj = 0usize
+            while sj < sl {
+                let sti = s0 + sj
+                if match f.stmts[sti].kind { .Assign => true, _ => false } {
+                    let dst = f.stmts[sti].dst
+                    let rvi = f.stmts[sti].rval.to_usize()
+                    let os = f.rvals[rvi].ops_start.to_usize()
+                    // Kill any in-block `__tag_is` fact invalidated by reassigning `dst`.
+                    let mut ti_k = 0usize
+                    while ti_k < tc_cond.len() {
+                        if tc_cond[ti_k] == dst || tc_base[ti_k] == dst {
+                            tc_var[ti_k] = String.new()
+                        }
+                        ti_k += 1usize
+                    }
+                    match f.rvals[rvi].kind {
+                        .MethodCall => {
+                            if f.rvals[rvi].name.as_str() == "__tag_is" &&
+                               f.rvals[rvi].ops_len >= 2u32 &&
+                               match f.ops[os].kind { .Local => true, _ => false } &&
+                               match f.ops[os + 1usize].kind { .StrLit => true, _ => false } {
+                                let raw_p = f.ops[os + 1usize].text.clone()
+                                let leaf_p = String.from(last_seg(raw_p.as_str()))
+                                let mut upd = false
+                                let mut ti_u = 0usize
+                                while ti_u < tc_cond.len() {
+                                    if tc_cond[ti_u] == dst {
+                                        tc_base[ti_u] = f.ops[os].u32_val
+                                        tc_var[ti_u] = leaf_p.clone()
+                                        upd = true
+                                        break
+                                    }
+                                    ti_u += 1usize
+                                }
+                                if !upd {
+                                    tc_cond.push(dst)
+                                    tc_base.push(f.ops[os].u32_val)
+                                    tc_var.push(leaf_p)
+                                }
+                            }
+                            fact_kill(mut cur_lids, mut cur_vars, dst)
+                        }
+                        .Field => {
+                            if f.rvals[rvi].ops_len >= 1u32 && match f.ops[os].kind { .Local => true, _ => false } {
+                                let av = fact_get(cur_lids.as_slice(), cur_vars.as_slice(), f.ops[os].u32_val)
+                                if av.len() > 0usize { stmt_vars[sti] = av }
+                            }
+                            fact_kill(mut cur_lids, mut cur_vars, dst)
+                        }
+                        .Use => {
+                            let mut prop = String.new()
+                            if f.rvals[rvi].ops_len >= 1u32 && match f.ops[os].kind { .Local => true, _ => false } {
+                                prop = fact_get(cur_lids.as_slice(), cur_vars.as_slice(), f.ops[os].u32_val)
+                            }
+                            fact_kill(mut cur_lids, mut cur_vars, dst)
+                            if prop.len() > 0usize { fact_set(mut cur_lids, mut cur_vars, dst, prop.as_str()) }
+                        }
+                        .EnumLit => {
+                            let raw_n = f.rvals[rvi].name.clone()
+                            fact_set(mut cur_lids, mut cur_vars, dst, last_seg(raw_n.as_str()))
+                        }
+                        .StructLit => {
+                            let raw_n = f.rvals[rvi].name.clone()
+                            if raw_n.contains(".") {
+                                fact_set(mut cur_lids, mut cur_vars, dst, last_seg(raw_n.as_str()))
+                            } else {
+                                fact_kill(mut cur_lids, mut cur_vars, dst)
+                            }
+                        }
+                        _ => fact_kill(mut cur_lids, mut cur_vars, dst),
+                    }
+                }
+                sj += 1usize
+            }
+            match f.blocks[bi].term.kind {
+                .Goto => {
+                    let ta = f.blocks[bi].term.target_a.to_usize()
+                    if ta < nbb {
+                        if fact_merge_into(mut bb_vis, mut bb_starts, mut bb_lens, mut pool_lids, mut pool_vars, ta, cur_lids.as_slice(), cur_vars.as_slice(), 0u32, "") {
+                            changed = true
+                        }
+                    }
+                }
+                .Branch => {
+                    let ta = f.blocks[bi].term.target_a.to_usize()
+                    let tb = f.blocks[bi].term.target_b.to_usize()
+                    let mut add_lid = 0u32
+                    let mut add_var = String.new()
+                    let cop = f.blocks[bi].term.cond_op.to_usize()
+                    if cop < f.ops.len() && match f.ops[cop].kind { .Local => true, _ => false } {
+                        let clid = f.ops[cop].u32_val
+                        let mut ti = 0usize
+                        while ti < tc_cond.len() {
+                            if tc_cond[ti] == clid {
+                                add_lid = tc_base[ti]
+                                add_var = tc_var[ti].clone()
+                                break
+                            }
+                            ti += 1usize
+                        }
+                    }
+                    if ta < nbb {
+                        if fact_merge_into(mut bb_vis, mut bb_starts, mut bb_lens, mut pool_lids, mut pool_vars, ta, cur_lids.as_slice(), cur_vars.as_slice(), add_lid, add_var.as_str()) {
+                            changed = true
+                        }
+                    }
+                    if tb < nbb {
+                        if fact_merge_into(mut bb_vis, mut bb_starts, mut bb_lens, mut pool_lids, mut pool_vars, tb, cur_lids.as_slice(), cur_vars.as_slice(), 0u32, "") {
+                            changed = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+            bi += 1usize
+        }
+        if !changed { break }
+        pass += 1usize
+    }
+    stmt_vars
 }
 
 fn is_unknown_ty(t: str) -> bool {
@@ -733,7 +1029,7 @@ fn op_inferred_ty(f: MirFunc, tys: [String], oid: u32) -> String {
     }
 }
 
-fn infer_local_tys(m: MirModule, f: MirFunc) -> Vec<String> {
+fn infer_local_tys(m: MirModule, f: MirFunc, stmt_vars: [String]) -> Vec<String> {
     let mut tys: Vec<String> = Vec.new()
     let mut i = 0usize
     while i < f.locals.len() {
@@ -786,7 +1082,7 @@ fn infer_local_tys(m: MirModule, f: MirFunc) -> Vec<String> {
                                         None => {
                                             match find_enum(m, bt.as_str()) {
                                                 Some(ei) => {
-                                                    match resolve_enum_field_idx(m.enums[ei], fname) {
+                                                    match resolve_enum_field_idx_for_variant(m, ei, fname, stmt_vars[si].as_str()) {
                                                         Some((vi, fj)) => {
                                                             let fs = m.enums[ei].variant_field_starts[vi].to_usize()
                                                             inferred = m.enums[ei].field_tys[fs + fj].clone()
@@ -1707,7 +2003,8 @@ fn emit_func_ref(m: MirModule, f: MirFunc, mut ctx: LlvmCtx) -> Result<String, S
     ctx.cur_fn_name = f.name.clone()
     ctx.cur_mod = f.mod_name.clone()
     ctx.cur_ret_ty = f.ret_ty.clone()
-    ctx.resolved_tys = infer_local_tys(m, f)
+    ctx.stmt_variants = compute_stmt_variants(f)
+    ctx.resolved_tys = infer_local_tys(m, f, ctx.stmt_variants.as_slice())
     ctx.has_cleanup = false
 
     let mut bi = 0usize
@@ -1820,9 +2117,10 @@ fn emit_func_ref(m: MirModule, f: MirFunc, mut ctx: LlvmCtx) -> Result<String, S
 }
 
 fn emit_stmt(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, sti: usize) -> Result<(), String> {
-    emit_stmt_ref(m, mut ctx, f, f.stmts[sti].kind, f.stmts[sti].dst, f.stmts[sti].idx_op, f.stmts[sti].field.as_str(), f.stmts[sti].rval)
+    let active_var_s = if sti < ctx.stmt_variants.len() { ctx.stmt_variants[sti].clone() } else { String.new() }
+    emit_stmt_ref(m, mut ctx, f, f.stmts[sti].kind, f.stmts[sti].dst, f.stmts[sti].idx_op, f.stmts[sti].field.as_str(), f.stmts[sti].rval, active_var_s.as_str())
 }
-fn emit_stmt_ref(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, st_kind: MStmtKind, st_dst: u32, st_idx_op: u32, st_field: str, st_rval: u32) -> Result<(), String> {
+fn emit_stmt_ref(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, st_kind: MStmtKind, st_dst: u32, st_idx_op: u32, st_field: str, st_rval: u32, active_var: str) -> Result<(), String> {
     match st_kind {
         .Assign => {
             let dst = st_dst.to_usize()
@@ -2254,13 +2552,15 @@ fn emit_stmt_ref(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, st_kind: MStmtKind,
                             None => {
                                 match find_enum(m, bt.as_str()) {
                                     Some(ei) => {
-                                        match resolve_enum_field_idx(m.enums[ei], fname) {
+                                        match resolve_enum_field_idx_for_variant(m, ei, fname, active_var) {
                                             Some((vi, fj)) => {
+                                                let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+                                                let exact_ty_s = m.enums[ei].field_tys[fs + fj].clone()
                                                 let off = enum_variant_field_offset(m, ei, vi, fj)
-                                                let val = emit_enum_payload_load(m, mut ctx, bv.as_str(), bt.as_str(), off, dst_ty)
+                                                let val = emit_enum_payload_load(m, mut ctx, bv.as_str(), bt.as_str(), off, exact_ty_s.as_str())
                                                 emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
                                             }
-                                            None => return Err(String.from("llvm backend: unknown enum payload field")),
+                                            None => return Err(String.from("llvm backend: unknown or ambiguous enum payload field")),
                                         }
                                     }
                                     None => return Err(String.from("llvm backend: field access on unsupported type")),
@@ -3264,6 +3564,7 @@ pub fn emit_llvm_module(m: MirModule, test_mode: bool) -> Result<String, String>
         cur_mod: String.new(),
         cur_ret_ty: String.new(),
         resolved_tys: Vec.new(),
+        stmt_variants: Vec.new(),
         has_cleanup: false,
         cur_bb: 0u32,
     }

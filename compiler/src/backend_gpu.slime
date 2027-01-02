@@ -370,26 +370,60 @@ fn scan_module_kernels(prog: ResolvedProgram, mut ctx: GpuCtx, mi: usize, src_by
             }
             if k < toks.len() && token_is(toks[k], .LParen) {
                 k += 1usize
-                let mut dims: Vec<u32> = Vec.new()
-                while k < toks.len() && !token_is(toks[k], .RParen) {
-                    if token_is(toks[k], .Int) && aname == "workgroup_size" {
-                        dims.push(parse_u32_lit(toks[k].text.as_str()))
+                if aname == "workgroup_size" {
+                    let mut dims: Vec<u64> = Vec.new()
+                    let mut expect_int = true
+                    while k < toks.len() && !token_is(toks[k], .RParen) {
+                        if expect_int {
+                            if !token_is(toks[k], .Int) {
+                                return Err(String.from("gpu backend: @workgroup_size requires positive integer literals"))
+                            }
+                            let clean = strip_underscores(toks[k].text.as_str())
+                            match unsigned_magnitude(toks[k].base, clean.as_str()) {
+                                Some(v) => dims.push(v),
+                                None => return Err(String.from("gpu backend: @workgroup_size integer overflow")),
+                            }
+                            expect_int = false
+                        } else {
+                            if !token_is(toks[k], .Comma) {
+                                return Err(String.from("gpu backend: @workgroup_size arguments must be comma-separated positive integers"))
+                            }
+                            expect_int = true
+                        }
+                        k += 1usize
+                    }
+                    if k >= toks.len() || !token_is(toks[k], .RParen) {
+                        return Err(String.from("gpu backend: unterminated @workgroup_size"))
                     }
                     k += 1usize
-                }
-                if k < toks.len() { k += 1usize }
-                if aname == "workgroup_size" {
-                    if dims.len() == 0usize || dims[0usize] == 0u32 {
-                        return Err(String.from("gpu backend: @workgroup_size must be positive"))
+                    if dims.len() == 0usize || dims.len() > 3usize || expect_int {
+                        return Err(String.from("gpu backend: @workgroup_size requires 1 to 3 positive integer dimensions"))
                     }
-                    wg_x = dims[0usize]
+                    if dims[0usize] == 0u64 || dims[0usize] > 256u64 {
+                        return Err(String.from("gpu backend: @workgroup_size X must be in 1..=256"))
+                    }
+                    wg_x = dims[0usize].to_u32()
                     if dims.len() >= 2usize {
-                        if dims[1usize] == 0u32 { return Err(String.from("gpu backend: @workgroup_size Y must be positive")) }
-                        wg_y = dims[1usize]
+                        if dims[1usize] == 0u64 || dims[1usize] > 256u64 {
+                            return Err(String.from("gpu backend: @workgroup_size Y must be in 1..=256"))
+                        }
+                        wg_y = dims[1usize].to_u32()
                     }
                     if dims.len() >= 3usize {
-                        if dims[2usize] == 0u32 { return Err(String.from("gpu backend: @workgroup_size Z must be positive")) }
-                        wg_z = dims[2usize]
+                        if dims[2usize] == 0u64 || dims[2usize] > 64u64 {
+                            return Err(String.from("gpu backend: @workgroup_size Z must be in 1..=64"))
+                        }
+                        wg_z = dims[2usize].to_u32()
+                    }
+                    if wg_x.to_u64() * wg_y.to_u64() * wg_z.to_u64() > 256u64 {
+                        return Err(String.from("gpu backend: @workgroup_size total invocations (X*Y*Z) must be <= 256"))
+                    }
+                } else {
+                    let mut pdepth = 1u32
+                    while k < toks.len() && pdepth > 0u32 {
+                        if token_is(toks[k], .LParen) { pdepth += 1u32 }
+                        else if token_is(toks[k], .RParen) { pdepth -= 1u32 }
+                        k += 1usize
                     }
                 }
             }
@@ -1315,111 +1349,293 @@ fn emit_shared_helpers(ctx: GpuCtx, wgsl: bool, mut out: String) {
             out.push_str("}\n\n")
         }
     }
-    if ctx.need_norm2 {
-        if wgsl {
-            out.push_str("fn slime_normalize2(x: vec2<f32>) -> vec2<f32> {\n")
-            out.push_str("    let len = length(x);\n")
-            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
-            out.push_str("    let scaled = x * 0x1p+74f;\n")
-            out.push_str("    let squares = (scaled * 2.0f) * scaled;\n")
-            out.push_str("    let whole = floor(squares);\n")
-            out.push_str("    let fraction = squares - whole;\n")
-            out.push_str("    let m = (bitcast<vec2<u32>>(x) & vec2<u32>(0x7fffffu)) | vec2<u32>(0x800000u);\n")
-            out.push_str("    let low = (m * m) & vec2<u32>(0xffffffu);\n")
-            out.push_str("    let above = (low > vec2<u32>(0u)) & (low < vec2<u32>(0x800000u));\n")
-            out.push_str("    let up = (fraction > vec2<f32>(0.5f)) | ((fraction == vec2<f32>(0.5f)) & above);\n")
-            out.push_str("    let units = whole + select(vec2<f32>(0.0f), vec2<f32>(1.0f), up);\n")
-            out.push_str("    let sum = dot(units, vec2<f32>(0.5f));\n")
-            out.push_str("    if (sum == 0.0f) { return vec2<f32>(0.0f); }\n")
-            out.push_str("    return scaled / sqrt(sum);\n}\n\n")
-        } else {
-            out.push_str("static inline float2 slime_normalize(float2 x) {\n")
-            out.push_str("    float len = precise::sqrt(dot(x, x));\n")
-            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
-            out.push_str("    float2 scaled = x * 0x1p+74f;\n")
-            out.push_str("    float2 squares = (scaled * 2.0f) * scaled;\n")
-            out.push_str("    float2 whole = floor(squares);\n")
-            out.push_str("    float2 fraction = squares - whole;\n")
-            out.push_str("    uint2 m = (as_type<uint2>(x) & uint2(0x7fffffu)) | uint2(0x800000u);\n")
-            out.push_str("    uint2 low = (m * m) & uint2(0xffffffu);\n")
-            out.push_str("    bool2 above = (low > uint2(0u)) & (low < uint2(0x800000u));\n")
-            out.push_str("    bool2 up = (fraction > float2(0.5f)) | ((fraction == float2(0.5f)) & above);\n")
-            out.push_str("    float2 units = whole + select(float2(0.0f), float2(1.0f), up);\n")
-            out.push_str("    float sum = dot(units, float2(0.5f));\n")
-            out.push_str("    if (sum == 0.0f) { return float2(0.0f); }\n")
-            out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
-        }
+    if ctx.need_norm2 && !wgsl {
+        out.push_str("static inline float2 slime_normalize(float2 x) {\n")
+        out.push_str("    float len = precise::sqrt(dot(x, x));\n")
+        out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+        out.push_str("    float2 scaled = x * 0x1p+74f;\n")
+        out.push_str("    float2 squares = (scaled * 2.0f) * scaled;\n")
+        out.push_str("    float2 whole = floor(squares);\n")
+        out.push_str("    float2 fraction = squares - whole;\n")
+        out.push_str("    uint2 m = (as_type<uint2>(x) & uint2(0x7fffffu)) | uint2(0x800000u);\n")
+        out.push_str("    uint2 low = (m * m) & uint2(0xffffffu);\n")
+        out.push_str("    bool2 above = (low > uint2(0u)) & (low < uint2(0x800000u));\n")
+        out.push_str("    bool2 up = (fraction > float2(0.5f)) | ((fraction == float2(0.5f)) & above);\n")
+        out.push_str("    float2 units = whole + select(float2(0.0f), float2(1.0f), up);\n")
+        out.push_str("    float sum = dot(units, float2(0.5f));\n")
+        out.push_str("    if (sum == 0.0f) { return float2(0.0f); }\n")
+        out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
     }
-    if ctx.need_norm3 {
-        if wgsl {
-            out.push_str("fn slime_normalize3(x: vec3<f32>) -> vec3<f32> {\n")
-            out.push_str("    let len = length(x);\n")
-            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
-            out.push_str("    let scaled = x * 0x1p+74f;\n")
-            out.push_str("    let squares = (scaled * 2.0f) * scaled;\n")
-            out.push_str("    let whole = floor(squares);\n")
-            out.push_str("    let fraction = squares - whole;\n")
-            out.push_str("    let m = (bitcast<vec3<u32>>(x) & vec3<u32>(0x7fffffu)) | vec3<u32>(0x800000u);\n")
-            out.push_str("    let low = (m * m) & vec3<u32>(0xffffffu);\n")
-            out.push_str("    let above = (low > vec3<u32>(0u)) & (low < vec3<u32>(0x800000u));\n")
-            out.push_str("    let up = (fraction > vec3<f32>(0.5f)) | ((fraction == vec3<f32>(0.5f)) & above);\n")
-            out.push_str("    let units = whole + select(vec3<f32>(0.0f), vec3<f32>(1.0f), up);\n")
-            out.push_str("    let sum = dot(units, vec3<f32>(0.5f));\n")
-            out.push_str("    if (sum == 0.0f) { return vec3<f32>(0.0f); }\n")
-            out.push_str("    return scaled / sqrt(sum);\n}\n\n")
-        } else {
-            out.push_str("static inline float3 slime_normalize(float3 x) {\n")
-            out.push_str("    float len = precise::sqrt(dot(x, x));\n")
-            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
-            out.push_str("    float3 scaled = x * 0x1p+74f;\n")
-            out.push_str("    float3 squares = (scaled * 2.0f) * scaled;\n")
-            out.push_str("    float3 whole = floor(squares);\n")
-            out.push_str("    float3 fraction = squares - whole;\n")
-            out.push_str("    uint3 m = (as_type<uint3>(x) & uint3(0x7fffffu)) | uint3(0x800000u);\n")
-            out.push_str("    uint3 low = (m * m) & uint3(0xffffffu);\n")
-            out.push_str("    bool3 above = (low > uint3(0u)) & (low < uint3(0x800000u));\n")
-            out.push_str("    bool3 up = (fraction > float3(0.5f)) | ((fraction == float3(0.5f)) & above);\n")
-            out.push_str("    float3 units = whole + select(float3(0.0f), float3(1.0f), up);\n")
-            out.push_str("    float sum = dot(units, float3(0.5f));\n")
-            out.push_str("    if (sum == 0.0f) { return float3(0.0f); }\n")
-            out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
-        }
+    if ctx.need_norm3 && !wgsl {
+        out.push_str("static inline float3 slime_normalize(float3 x) {\n")
+        out.push_str("    float len = precise::sqrt(dot(x, x));\n")
+        out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+        out.push_str("    float3 scaled = x * 0x1p+74f;\n")
+        out.push_str("    float3 squares = (scaled * 2.0f) * scaled;\n")
+        out.push_str("    float3 whole = floor(squares);\n")
+        out.push_str("    float3 fraction = squares - whole;\n")
+        out.push_str("    uint3 m = (as_type<uint3>(x) & uint3(0x7fffffu)) | uint3(0x800000u);\n")
+        out.push_str("    uint3 low = (m * m) & uint3(0xffffffu);\n")
+        out.push_str("    bool3 above = (low > uint3(0u)) & (low < uint3(0x800000u));\n")
+        out.push_str("    bool3 up = (fraction > float3(0.5f)) | ((fraction == float3(0.5f)) & above);\n")
+        out.push_str("    float3 units = whole + select(float3(0.0f), float3(1.0f), up);\n")
+        out.push_str("    float sum = dot(units, float3(0.5f));\n")
+        out.push_str("    if (sum == 0.0f) { return float3(0.0f); }\n")
+        out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
     }
-    if ctx.need_norm4 {
-        if wgsl {
-            out.push_str("fn slime_normalize4(x: vec4<f32>) -> vec4<f32> {\n")
-            out.push_str("    let len = length(x);\n")
-            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
-            out.push_str("    let scaled = x * 0x1p+74f;\n")
-            out.push_str("    let squares = (scaled * 2.0f) * scaled;\n")
-            out.push_str("    let whole = floor(squares);\n")
-            out.push_str("    let fraction = squares - whole;\n")
-            out.push_str("    let m = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffu)) | vec4<u32>(0x800000u);\n")
-            out.push_str("    let low = (m * m) & vec4<u32>(0xffffffu);\n")
-            out.push_str("    let above = (low > vec4<u32>(0u)) & (low < vec4<u32>(0x800000u));\n")
-            out.push_str("    let up = (fraction > vec4<f32>(0.5f)) | ((fraction == vec4<f32>(0.5f)) & above);\n")
-            out.push_str("    let units = whole + select(vec4<f32>(0.0f), vec4<f32>(1.0f), up);\n")
-            out.push_str("    let sum = dot(units, vec4<f32>(0.5f));\n")
-            out.push_str("    if (sum == 0.0f) { return vec4<f32>(0.0f); }\n")
-            out.push_str("    return scaled / sqrt(sum);\n}\n\n")
-        } else {
-            out.push_str("static inline float4 slime_normalize(float4 x) {\n")
-            out.push_str("    float len = precise::sqrt(dot(x, x));\n")
-            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
-            out.push_str("    float4 scaled = x * 0x1p+74f;\n")
-            out.push_str("    float4 squares = (scaled * 2.0f) * scaled;\n")
-            out.push_str("    float4 whole = floor(squares);\n")
-            out.push_str("    float4 fraction = squares - whole;\n")
-            out.push_str("    uint4 m = (as_type<uint4>(x) & uint4(0x7fffffu)) | uint4(0x800000u);\n")
-            out.push_str("    uint4 low = (m * m) & uint4(0xffffffu);\n")
-            out.push_str("    bool4 above = (low > uint4(0u)) & (low < uint4(0x800000u));\n")
-            out.push_str("    bool4 up = (fraction > float4(0.5f)) | ((fraction == float4(0.5f)) & above);\n")
-            out.push_str("    float4 units = whole + select(float4(0.0f), float4(1.0f), up);\n")
-            out.push_str("    float sum = dot(units, float4(0.5f));\n")
-            out.push_str("    if (sum == 0.0f) { return float4(0.0f); }\n")
-            out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
-        }
+    if ctx.need_norm4 && !wgsl {
+        out.push_str("static inline float4 slime_normalize(float4 x) {\n")
+        out.push_str("    float len = precise::sqrt(dot(x, x));\n")
+        out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+        out.push_str("    float4 scaled = x * 0x1p+74f;\n")
+        out.push_str("    float4 squares = (scaled * 2.0f) * scaled;\n")
+        out.push_str("    float4 whole = floor(squares);\n")
+        out.push_str("    float4 fraction = squares - whole;\n")
+        out.push_str("    uint4 m = (as_type<uint4>(x) & uint4(0x7fffffu)) | uint4(0x800000u);\n")
+        out.push_str("    uint4 low = (m * m) & uint4(0xffffffu);\n")
+        out.push_str("    bool4 above = (low > uint4(0u)) & (low < uint4(0x800000u));\n")
+        out.push_str("    bool4 up = (fraction > float4(0.5f)) | ((fraction == float4(0.5f)) & above);\n")
+        out.push_str("    float4 units = whole + select(float4(0.0f), float4(1.0f), up);\n")
+        out.push_str("    float sum = dot(units, float4(0.5f));\n")
+        out.push_str("    if (sum == 0.0f) { return float4(0.0f); }\n")
+        out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
     }
+}
+
+fn collect_std140_struct(prog: ResolvedProgram, ty: str, mut need_names: Vec<String>) -> Result<(), String> {
+    if is_host_shareable_scalar(ty) || is_vec_ty(ty) || is_mat_ty(ty) { return Ok(()) }
+    if is_array_ty(ty) {
+        let (et, _) = split_array_ty(ty)
+        return collect_std140_struct(prog, et.as_str(), mut need_names)
+    }
+    let head = base_type_head(ty)
+    if !is_std140_divergent(prog, head)? { return Ok(()) }
+    if has_str(need_names.as_slice(), head) { return Ok(()) }
+    match find_struct_def(prog, head) {
+        Some((smi, siid)) => {
+            let fs = prog.mods[smi].ast.items[siid].fields_start.to_usize()
+            let fl = prog.mods[smi].ast.items[siid].fields_len.to_usize()
+            let mut fi = 0usize
+            while fi < fl {
+                let fty = ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[fs + fi].ty)
+                collect_std140_struct(prog, fty.as_str(), mut need_names)?
+                fi += 1usize
+            }
+            need_names.push(String.from(head))
+            Ok(())
+        }
+        None => Err(String.from("gpu backend: missing @uniform struct definition")),
+    }
+}
+
+fn std140_wgsl_vec4(et: str) -> Result<(str, str), String> {
+    if et == "f32" { return Ok(("vec4<f32>", ".x")) }
+    if et == "vec2" { return Ok(("vec4<f32>", ".xy")) }
+    if et == "vec3" { return Ok(("vec4<f32>", ".xyz")) }
+    if et == "vec4" { return Ok(("vec4<f32>", "")) }
+    if et == "i32" { return Ok(("vec4<i32>", ".x")) }
+    if et == "vec2i" { return Ok(("vec4<i32>", ".xy")) }
+    if et == "vec3i" { return Ok(("vec4<i32>", ".xyz")) }
+    if et == "vec4i" { return Ok(("vec4<i32>", "")) }
+    if et == "u32" { return Ok(("vec4<u32>", ".x")) }
+    if et == "vec2u" { return Ok(("vec4<u32>", ".xy")) }
+    if et == "vec3u" { return Ok(("vec4<u32>", ".xyz")) }
+    if et == "vec4u" { return Ok(("vec4<u32>", "")) }
+    Err(String.from("gpu backend: unsupported std140 array element type in WGSL"))
+}
+
+fn emit_std140_wrappers(prog: ResolvedProgram, ctx: GpuCtx, wgsl: bool, mut out: String) -> Result<(), String> {
+    // Identify every @uniform struct (and nested divergent struct) whose std140 layout diverges from std430.
+    let mut need_names: Vec<String> = Vec.new()
+    let mut ki = 0usize
+    while ki < ctx.kernels.len() {
+        let mut pi = 0usize
+        while pi < ctx.kernels[ki].params.len() {
+            if ctx.kernels[ki].params[pi].is_uniform {
+                let pty_s = ctx.kernels[ki].params[pi].ty.clone()
+                collect_std140_struct(prog, pty_s.as_str(), mut need_names)?
+            }
+            pi += 1usize
+        }
+        ki += 1usize
+    }
+    let mut ni = 0usize
+    while ni < need_names.len() {
+        let s_nm = need_names[ni].clone()
+        match find_struct_def(prog, s_nm.as_str()) {
+            Some((smi, siid)) => {
+                let fs = prog.mods[smi].ast.items[siid].fields_start.to_usize()
+                let fl = prog.mods[smi].ast.items[siid].fields_len.to_usize()
+                let (sz140, al140) = layout_of(prog, s_nm.as_str(), true, 0usize)?
+                if wgsl {
+                    out.push_str("struct _sl_std140_")
+                    out.push_str(s_nm.as_str())
+                    out.push_str(" {\n")
+                    let mut fi = 0usize
+                    while fi < fl {
+                        let fty = ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[fs + fi].ty)
+                        let fnm = prog.mods[smi].ast.fields[fs + fi].name.clone()
+                        out.push_str("    ")
+                        if is_array_ty(fty.as_str()) {
+                            let (et, ls) = split_array_ty(fty.as_str())
+                            if is_host_shareable_scalar(et.as_str()) || is_vec_ty(et.as_str()) {
+                                let (v4_ty, _) = std140_wgsl_vec4(et.as_str())?
+                                out.push_str("@align(16) "); out.push_str(fnm.as_str()); out.push_str(": array<"); out.push_str(v4_ty); out.push_str(", "); out.push_str(ls.as_str()); out.push_str(">,\n")
+                            } else if is_std140_divergent(prog, et.as_str())? {
+                                let eh = base_type_head(et.as_str())
+                                out.push_str("@align(16) "); out.push_str(fnm.as_str()); out.push_str(": array<_sl_std140_"); out.push_str(eh); out.push_str(", "); out.push_str(ls.as_str()); out.push_str(">,\n")
+                            } else if !is_mat_ty(et.as_str()) && !is_array_ty(et.as_str()) {
+                                out.push_str("@align(16) "); out.push_str(fnm.as_str()); out.push_str(": array<"); out.push_str(wgsl_ty(et.as_str()).as_str()); out.push_str(", "); out.push_str(ls.as_str()); out.push_str(">,\n")
+                            } else {
+                                return Err(String.from("gpu backend: nested std140 uniform array type unsupported"))
+                            }
+                        } else if fty == "mat2" {
+                            out.push_str("@align(16) "); out.push_str(fnm.as_str()); out.push_str("_c0: vec4<f32>,\n    @align(16) "); out.push_str(fnm.as_str()); out.push_str("_c1: vec4<f32>,\n")
+                        } else if is_std140_divergent(prog, fty.as_str())? {
+                            let fh = base_type_head(fty.as_str())
+                            out.push_str("@align(16) "); out.push_str(fnm.as_str()); out.push_str(": _sl_std140_"); out.push_str(fh); out.push_str(",\n")
+                        } else {
+                            out.push_str(fnm.as_str()); out.push_str(": "); out.push_str(wgsl_ty(fty.as_str()).as_str()); out.push_str(",\n")
+                        }
+                        fi += 1usize
+                    }
+                    out.push_str("};\n\nfn _sl_unpack_")
+                    out.push_str(s_nm.as_str()); out.push_str("(s: _sl_std140_"); out.push_str(s_nm.as_str()); out.push_str(") -> "); out.push_str(s_nm.as_str()); out.push_str(" {\n    return "); out.push_str(s_nm.as_str()); out.push_str("(")
+                    fi = 0usize
+                    while fi < fl {
+                        if fi > 0usize { out.push_str(", ") }
+                        let fty = ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[fs + fi].ty)
+                        let fnm = prog.mods[smi].ast.fields[fs + fi].name.clone()
+                        if is_array_ty(fty.as_str()) {
+                            let (et, ls) = split_array_ty(fty.as_str())
+                            let n = parse_u32_lit(ls.as_str()).to_usize()
+                            out.push_str("array<"); out.push_str(wgsl_ty(et.as_str()).as_str()); out.push_str(", "); out.push_str(ls.as_str()); out.push_str(">(")
+                            let mut ei = 0usize
+                            while ei < n {
+                                if ei > 0usize { out.push_str(", ") }
+                                if is_host_shareable_scalar(et.as_str()) || is_vec_ty(et.as_str()) {
+                                    let (_, comp) = std140_wgsl_vec4(et.as_str())?
+                                    out.push_str("s."); out.push_str(fnm.as_str()); out.push_str("["); out.push_u64_dec(ei.to_u64()); out.push_str("]"); out.push_str(comp)
+                                } else if is_std140_divergent(prog, et.as_str())? {
+                                    let eh = base_type_head(et.as_str())
+                                    out.push_str("_sl_unpack_"); out.push_str(eh); out.push_str("(s."); out.push_str(fnm.as_str()); out.push_str("["); out.push_u64_dec(ei.to_u64()); out.push_str("])")
+                                } else {
+                                    out.push_str("s."); out.push_str(fnm.as_str()); out.push_str("["); out.push_u64_dec(ei.to_u64()); out.push_str("]")
+                                }
+                                ei += 1usize
+                            }
+                            out.push_str(")")
+                        } else if fty == "mat2" {
+                            out.push_str("mat2x2<f32>(s."); out.push_str(fnm.as_str()); out.push_str("_c0.xy, s."); out.push_str(fnm.as_str()); out.push_str("_c1.xy)")
+                        } else if is_std140_divergent(prog, fty.as_str())? {
+                            let fh = base_type_head(fty.as_str())
+                            out.push_str("_sl_unpack_"); out.push_str(fh); out.push_str("(s."); out.push_str(fnm.as_str()); out.push_str(")")
+                        } else {
+                            out.push_str("s."); out.push_str(fnm.as_str())
+                        }
+                        fi += 1usize
+                    }
+                    out.push_str(");\n}\n\n")
+                } else {
+                    out.push_str("struct alignas(")
+                    out.push_u64_dec(al140.to_u64())
+                    out.push_str(") _sl_std140_")
+                    out.push_str(s_nm.as_str())
+                    out.push_str(" {\n")
+                    let mut off = 0usize
+                    let mut fi = 0usize
+                    while fi < fl {
+                        let fty = ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[fs + fi].ty)
+                        let fnm = prog.mods[smi].ast.fields[fs + fi].name.clone()
+                        let (fsz, fal) = layout_of(prog, fty.as_str(), true, 0usize)?
+                        let aligned = round_up(off, fal)
+                        if aligned > off {
+                            out.push_str("    unsigned char _pad_f")
+                            out.push_u64_dec(fi.to_u64()); out.push_str("[")
+                            out.push_u64_dec((aligned - off).to_u64()); out.push_str("];\n")
+                            off = aligned
+                        }
+                        if is_array_ty(fty.as_str()) {
+                            let (et, ls) = split_array_ty(fty.as_str())
+                            if is_mat_ty(et.as_str()) || is_array_ty(et.as_str()) {
+                                return Err(String.from("gpu backend: nested std140 uniform array type unsupported"))
+                            }
+                            let (es, ea) = layout_of(prog, et.as_str(), true, 0usize)?
+                            let stride_a = max_usize(ea, 16usize)
+                            let stride = round_up(es, stride_a)
+                            out.push_str("    struct alignas("); out.push_u64_dec(stride_a.to_u64()); out.push_str(") { ")
+                            if is_std140_divergent(prog, et.as_str())? {
+                                out.push_str("_sl_std140_"); out.push_str(base_type_head(et.as_str()))
+                            } else {
+                                if et == "vec3" || et == "vec3i" || et == "vec3u" { out.push_str("alignas(16) ") }
+                                out.push_str(msl_ty(et.as_str(), true).as_str())
+                            }
+                            out.push_str(" v;")
+                            if stride > es {
+                                out.push_str(" unsigned char _p["); out.push_u64_dec((stride - es).to_u64()); out.push_str("];")
+                            }
+                            out.push_str(" } "); out.push_str(fnm.as_str()); out.push_str("["); out.push_str(ls.as_str()); out.push_str("];\n")
+                        } else if fty == "mat2" {
+                            out.push_str("    alignas(16) float2 "); out.push_str(fnm.as_str()); out.push_str("_c0; unsigned char _p0_"); out.push_u64_dec(fi.to_u64()); out.push_str("[8];\n")
+                            out.push_str("    alignas(16) float2 "); out.push_str(fnm.as_str()); out.push_str("_c1; unsigned char _p1_"); out.push_u64_dec(fi.to_u64()); out.push_str("[8];\n")
+                        } else if is_std140_divergent(prog, fty.as_str())? {
+                            out.push_str("    alignas("); out.push_u64_dec(fal.to_u64()); out.push_str(") _sl_std140_")
+                            out.push_str(base_type_head(fty.as_str())); out.push_str(" "); out.push_str(fnm.as_str()); out.push_str(";\n")
+                        } else {
+                            out.push_str("    ")
+                            if fty == "vec3" || fty == "vec3i" || fty == "vec3u" { out.push_str("alignas(16) ") }
+                            out.push_str(msl_ty(fty.as_str(), true).as_str()); out.push_str(" "); out.push_str(fnm.as_str()); out.push_str(";\n")
+                        }
+                        off += fsz
+                        fi += 1usize
+                    }
+                    if sz140 > off {
+                        out.push_str("    unsigned char _pad_end["); out.push_u64_dec((sz140 - off).to_u64()); out.push_str("];\n")
+                    }
+                    out.push_str("};\n\nstatic inline ")
+                    out.push_str(s_nm.as_str()); out.push_str(" _sl_unpack_"); out.push_str(s_nm.as_str()); out.push_str("(constant _sl_std140_"); out.push_str(s_nm.as_str()); out.push_str("& s) {\n    "); out.push_str(s_nm.as_str()); out.push_str(" r;\n")
+                    fi = 0usize
+                    while fi < fl {
+                        let fty = ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[fs + fi].ty)
+                        let fnm = prog.mods[smi].ast.fields[fs + fi].name.clone()
+                        if is_array_ty(fty.as_str()) {
+                            let (et, ls) = split_array_ty(fty.as_str())
+                            let n = parse_u32_lit(ls.as_str()).to_usize()
+                            let et_div = is_std140_divergent(prog, et.as_str())?
+                            let mut ei = 0usize
+                            while ei < n {
+                                out.push_str("    r."); out.push_str(fnm.as_str()); out.push_str("["); out.push_u64_dec(ei.to_u64()); out.push_str("] = ")
+                                if et_div {
+                                    out.push_str("_sl_unpack_"); out.push_str(base_type_head(et.as_str())); out.push_str("(s."); out.push_str(fnm.as_str()); out.push_str("["); out.push_u64_dec(ei.to_u64()); out.push_str("].v);\n")
+                                } else {
+                                    out.push_str("s."); out.push_str(fnm.as_str()); out.push_str("["); out.push_u64_dec(ei.to_u64()); out.push_str("].v;\n")
+                                }
+                                ei += 1usize
+                            }
+                        } else if fty == "mat2" {
+                            out.push_str("    r."); out.push_str(fnm.as_str()); out.push_str(" = float2x2(s."); out.push_str(fnm.as_str()); out.push_str("_c0, s."); out.push_str(fnm.as_str()); out.push_str("_c1);\n")
+                        } else if is_std140_divergent(prog, fty.as_str())? {
+                            out.push_str("    r."); out.push_str(fnm.as_str()); out.push_str(" = _sl_unpack_"); out.push_str(base_type_head(fty.as_str())); out.push_str("(s."); out.push_str(fnm.as_str()); out.push_str(");\n")
+                        } else {
+                            out.push_str("    r."); out.push_str(fnm.as_str()); out.push_str(" = s."); out.push_str(fnm.as_str()); out.push_str(";\n")
+                        }
+                        fi += 1usize
+                    }
+                    out.push_str("    return r;\n}\n\n")
+                }
+            }
+            None => return Err(String.from("gpu backend: missing @uniform struct definition")),
+        }
+        ni += 1usize
+    }
+    Ok(())
+}
+
+fn is_std140_divergent(prog: ResolvedProgram, ty: str) -> Result<bool, String> {
+    if is_host_shareable_scalar(ty) || is_vec_ty(ty) || is_mat_ty(ty) || is_array_ty(ty) { return Ok(false) }
+    let (sz430, al430) = layout_of(prog, ty, false, 0usize)?
+    let (sz140, al140) = layout_of(prog, ty, true, 0usize)?
+    Ok(sz140 != sz430 || al140 != al430)
 }
 
 fn emit_structs(prog: ResolvedProgram, ctx: GpuCtx, wgsl: bool, mut out: String) -> Result<(), String> {
@@ -1580,7 +1796,12 @@ pub fn emit_gpu_shaders(prog: ResolvedProgram, source_path: str, edition: Editio
         let mpath = prog.mods[mi].path.clone()
         match Fs.read_bytes(mpath.as_str()) {
             Ok(bytes) => scan_module_kernels(prog, mut ctx, mi, bytes.as_slice())?,
-            Err(_) => {}
+            Err(_) => {
+                let mut msg = String.from("gpu backend: failed to read module source `")
+                msg.push_str(mpath.as_str())
+                msg.push_str("`")
+                return Err(msg)
+            }
         }
         mi += 1usize
     }
@@ -1599,6 +1820,7 @@ pub fn emit_gpu_shaders(prog: ResolvedProgram, source_path: str, edition: Editio
     // Build WGSL output.
     let mut wgsl = String.from("// Generated by Slime self-hosted GPU backend (backend_gpu.slime)\n\n")
     emit_structs(prog, ctx, true, mut wgsl)?
+    emit_std140_wrappers(prog, ctx, true, mut wgsl)?
     emit_shared_helpers(ctx, true, mut wgsl)
     let mut hi = 0usize
     while hi < ctx.helper_order.len() {
@@ -1624,6 +1846,7 @@ pub fn emit_gpu_shaders(prog: ResolvedProgram, source_path: str, edition: Editio
     msl.push_str("#pragma clang fp contract(off)\n")
     msl.push_str("using namespace metal;\n\n")
     emit_structs(prog, ctx, false, mut msl)?
+    emit_std140_wrappers(prog, ctx, false, mut msl)?
     emit_shared_helpers(ctx, false, mut msl)
     hi = 0usize
     while hi < ctx.helper_order.len() {
@@ -1715,37 +1938,53 @@ pub fn emit_gpu_shaders(prog: ResolvedProgram, source_path: str, edition: Editio
             bname.push_str(ctx.kernels[ki].params[pi].name.as_str())
             bname.push_str(prefix.as_str())
 
+            let pty_s = ctx.kernels[ki].params[pi].ty.clone()
+            let p_uni = ctx.kernels[ki].params[pi].is_uniform
+            let p_div = if p_uni { is_std140_divergent(prog, pty_s.as_str())? } else { false }
+            let p_head = base_type_head(pty_s.as_str())
             wgsl.push_str("@group(0) @binding(")
             wgsl.push_u64_dec(wgsl_binding.to_u64())
             wgsl.push_str(") var<")
-            if ctx.kernels[ki].params[pi].is_uniform {
+            if p_uni {
                 wgsl.push_str("uniform> ")
                 wgsl.push_str(bname.as_str())
                 wgsl.push_str(": ")
-                wgsl.push_str(wgsl_ty(ctx.kernels[ki].params[pi].ty.as_str()).as_str())
+                if p_div {
+                    wgsl.push_str("_sl_std140_"); wgsl.push_str(p_head)
+                } else {
+                    wgsl.push_str(wgsl_ty(pty_s.as_str()).as_str())
+                }
             } else {
                 wgsl.push_str("storage, read> ")
                 wgsl.push_str(bname.as_str())
                 wgsl.push_str(": array<")
-                wgsl.push_str(wgsl_ty(ctx.kernels[ki].params[pi].ty.as_str()).as_str())
+                wgsl.push_str(wgsl_ty(pty_s.as_str()).as_str())
                 wgsl.push_str(">")
             }
             wgsl.push_str(";\n")
 
             if pi > 0usize { msl_params.push_str(",\n"); call_args.push_str(", ") }
             msl_params.push_str("    ")
-            if ctx.kernels[ki].params[pi].is_uniform {
+            if p_uni {
                 msl_params.push_str("constant ")
-                msl_params.push_str(msl_ty(ctx.kernels[ki].params[pi].ty.as_str(), false).as_str())
+                if p_div {
+                    msl_params.push_str("_sl_std140_"); msl_params.push_str(p_head)
+                } else {
+                    msl_params.push_str(msl_ty(pty_s.as_str(), false).as_str())
+                }
                 msl_params.push_str("& ")
                 msl_params.push_str(bname.as_str())
                 msl_params.push_str(" [[buffer(")
                 msl_params.push_u64_dec(metal_slot.to_u64())
                 msl_params.push_str(")]]")
-                call_args.push_str(bname.as_str())
+                if p_div {
+                    call_args.push_str("_sl_unpack_"); call_args.push_str(p_head); call_args.push_str("("); call_args.push_str(bname.as_str()); call_args.push_str(")")
+                } else {
+                    call_args.push_str(bname.as_str())
+                }
             } else {
                 msl_params.push_str("const device ")
-                msl_params.push_str(msl_ty(ctx.kernels[ki].params[pi].ty.as_str(), false).as_str())
+                msl_params.push_str(msl_ty(pty_s.as_str(), false).as_str())
                 msl_params.push_str("* ")
                 msl_params.push_str(bname.as_str())
                 msl_params.push_str(" [[buffer(")
