@@ -2,6 +2,7 @@
 name = "slime-test-allocator"
 version.workspace = true
 edition = "2021"
+license.workspace = true
 publish = false
 
 [lints.rust]
