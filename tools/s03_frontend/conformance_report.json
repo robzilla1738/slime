@@ -1,17 +1,17 @@
 {
   "schema": "slime.s03_frontend.report.v1",
-  "total_rows": 1090,
-  "matched_rows": 1069,
-  "match_pct": 98.07,
-  "works_accepted": 1023,
-  "works_total": 1039,
-  "trap_accepted_statically": 33,
-  "trap_total": 33,
-  "static_refused_caught": 13,
+  "total_rows": 1095,
+  "matched_rows": 1079,
+  "match_pct": 98.54,
+  "works_accepted": 1026,
+  "works_total": 1042,
+  "trap_accepted_statically": 35,
+  "trap_total": 35,
+  "static_refused_caught": 18,
   "static_refused_total": 18,
   "negative_controls_passed": 10,
   "negative_controls_total": 10,
-  "mismatch_count": 21,
+  "mismatch_count": 16,
   "sample_mismatches": [
     {
       "id": "feature.grammar_modules_aliases",
@@ -121,36 +121,6 @@
         "E0211"
       ],
       "program": "conformance/cases/feature/streaming_codecs_example.slime"
-    },
-    {
-      "id": "library.op.713",
-      "expected": "refused:E0310",
-      "got": "accepted",
-      "program": "conformance/cases/op/713_desktop_window_clear.slime"
-    },
-    {
-      "id": "library.op.717",
-      "expected": "refused:E0310",
-      "got": "accepted",
-      "program": "conformance/cases/op/717_desktop_window_draw_image.slime"
-    },
-    {
-      "id": "library.op.721",
-      "expected": "refused:E0310",
-      "got": "accepted",
-      "program": "conformance/cases/op/721_desktop_window_measure_text.slime"
-    },
-    {
-      "id": "library.op.722",
-      "expected": "refused:E0310",
-      "got": "accepted",
-      "program": "conformance/cases/op/722_desktop_window_a11y_commit.slime"
-    },
-    {
-      "id": "library.op.723",
-      "expected": "refused:E0310",
-      "got": "accepted",
-      "program": "conformance/cases/op/723_desktop_window_menu_set.slime"
     },
     {
       "id": "library.builtin.String.slice.method",

@@ -108,6 +108,20 @@ fn run() -> bool uses { Desktop } {
         res = check_source(src)
         self.assertNotIn("E0310", [d.code for d in res.diagnostics])
 
+    def test_desktop_match_arm_binding_does_not_leak_to_later_ok_v(self) -> None:
+        src = """
+fn run() -> bool uses { Desktop } {
+    let mut w = match Desktop.open("App", 640u32, 480u32) { Ok(v) => v, Err(_) => { return false } }
+    let f = match w.open_file_dialog("a.txt", "*.txt") { Ok(v) => v, Err(_) => { let _ = w.close(); return false } }
+    assert match f.read(0u64, 4usize) { Ok(v) => v.len() == 0usize, Err(_) => false }
+    assert match f.close() { Ok(_) => true, Err(_) => false }
+    assert match w.close() { Ok(_) => true, Err(_) => false }
+    true
+}
+"""
+        res = check_source(src)
+        self.assertTrue(res.accepted, f"unrelated Ok(v) arm must not inherit DesktopWindow: {res.diagnostics}")
+
 
 if __name__ == "__main__":
     unittest.main()

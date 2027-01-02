@@ -123,6 +123,66 @@ def _load_net_methods() -> frozenset[str]:
     return frozenset(methods)
 
 
+@lru_cache(maxsize=1)
+def _load_handle_methods() -> dict[str, dict[str, tuple[int, int]]]:
+    """Load declared builtin handle method arities from contracts/v007_ops.toml."""
+    cfg = ROOT / "contracts" / "v007_ops.toml"
+    if not cfg.exists():
+        return {}
+    data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    handles: dict[str, dict[str, tuple[int, int]]] = {}
+    for entry in data.get("builtins", ()):
+        if not isinstance(entry, dict) or entry.get("kind") != "handle":
+            continue
+        receiver = entry.get("receiver")
+        method = entry.get("method")
+        if not isinstance(receiver, str) or not isinstance(method, str):
+            continue
+        params = entry.get("params", ())
+        n_params = len(params) if isinstance(params, list) else 0
+        min_a = entry.get("min_args", n_params)
+        max_a = entry.get("max_args", n_params)
+        handles.setdefault(receiver, {})[method] = (int(min_a), int(max_a))
+    return handles
+
+
+def _count_call_args(toks: list[Token], open_paren: int) -> int:
+    n = len(toks)
+    j = open_paren + 1
+    if j < n and toks[j].text == ")":
+        return 0
+    depth = 1
+    count = 1
+    has_item = False
+    while j < n and depth > 0:
+        tx = toks[j].text
+        if tx in ("(", "[", "{"):
+            depth += 1
+            has_item = True
+        elif tx in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                return count if has_item else max(0, count - 1)
+        elif depth == 1 and tx == ",":
+            count += 1
+            has_item = False
+        else:
+            has_item = True
+        j += 1
+    return count if has_item else 0
+
+
+def _is_desktop_open_at(toks: list[Token], idx: int) -> bool:
+    return (
+        idx + 3 < len(toks)
+        and toks[idx].kind == "IDENT"
+        and toks[idx].text == "Desktop"
+        and toks[idx + 1].text == "."
+        and toks[idx + 2].text == "open"
+        and toks[idx + 3].text == "("
+    )
+
+
 def _norm_base_ty(ty: str) -> str:
     t = ty.strip()
     if t.startswith("(") and t.endswith(")"):
@@ -295,6 +355,11 @@ def _check_body_semantics(
     view_loans: dict[str, list[str]] = {}  # loan_var -> list of parent paths (e.g. ["stock", "stock.product"])
     int_lit_vals: dict[str, int] = {}
     local_tys: dict[str, str] = {}
+    handle_locals: dict[str, str] = {}
+    handle_scopes: list[dict[str, str]] = []
+    pending_arm_handle: tuple[str, str] | None = None
+    arm_expr_handle: tuple[int, str, str] | None = None
+    handle_methods = _load_handle_methods()
     str_view_params: set[str] = set()
     declared_locals: set[str] = set(all_items.keys()) | set(BUILTIN_VALUES) | set(_load_v007_builtin_names())
     for st in structs.values():
@@ -435,6 +500,8 @@ def _check_body_semantics(
         # Track conditional depth for GPU divergent barrier & early-return linear checks
         if t.kind == "KW" and t.text == "if":
             brace_stack.append("if")
+        elif t.kind == "KW" and t.text == "match" and _is_desktop_open_at(toks, i + 1):
+            brace_stack.append("desktop_match")
         elif t.text == "spawn" and i + 1 < n and toks[i + 1].text == "{":
             brace_stack.append("spawn")
         elif t.kind == "KW" and t.text == "with" and i + 1 < n and toks[i + 1].text == "{":
@@ -445,9 +512,15 @@ def _check_body_semantics(
                 j += 1
             brace_stack.append("with_hdr")
         elif t.kind == "OP" and t.text == "{":
+            handle_scopes.append(handle_locals.copy())
+            if pending_arm_handle is not None:
+                handle_locals[pending_arm_handle[0]] = pending_arm_handle[1]
+                pending_arm_handle = None
             if brace_stack and brace_stack[-1] == "if":
                 if_depth += 1
                 brace_stack[-1] = "if_body"
+            elif brace_stack and brace_stack[-1] == "desktop_match":
+                brace_stack[-1] = "desktop_match_body"
             elif brace_stack and brace_stack[-1] == "spawn":
                 spawn_depth += 1
                 brace_stack[-1] = "spawn_body"
@@ -458,6 +531,10 @@ def _check_body_semantics(
             else:
                 brace_stack.append("{")
         elif t.kind == "OP" and t.text == "}":
+            if arm_expr_handle is not None and len(brace_stack) == arm_expr_handle[0]:
+                arm_expr_handle = None
+            if handle_scopes:
+                handle_locals = handle_scopes.pop()
             if brace_stack:
                 top = brace_stack.pop()
                 if top == "if_body":
@@ -551,6 +628,52 @@ def _check_body_semantics(
             if net_methods and meth not in net_methods and not meth.startswith("_"):
                 diags.append(Diagnostic("E0310", f"unknown method `Net.{meth}`", toks[i + 2].line, toks[i + 2].col))
 
+        # Handle binding inside `match Desktop.open(...) { Ok([mut] v) => ... }`
+        if (
+            brace_stack
+            and brace_stack[-1] == "desktop_match_body"
+            and t.kind == "IDENT"
+            and t.text == "Ok"
+            and i + 3 < n
+            and toks[i + 1].text == "("
+        ):
+            vi = i + 2 + (1 if toks[i + 2].kind == "KW" and toks[i + 2].text == "mut" else 0)
+            if vi + 2 < n and toks[vi].kind == "IDENT" and toks[vi + 1].text == ")" and toks[vi + 2].text == "=>":
+                arm_var = toks[vi].text
+                if vi + 3 < n and toks[vi + 3].text == "{":
+                    pending_arm_handle = (arm_var, "DesktopWindow")
+                else:
+                    arm_expr_handle = (len(brace_stack), arm_var, "DesktopWindow")
+
+        if t.kind == "OP" and t.text == "," and arm_expr_handle is not None and len(brace_stack) == arm_expr_handle[0]:
+            arm_expr_handle = None
+
+        # Known builtin handle method name & arity check (from contracts/v007_ops.toml)
+        active_hk = handle_locals.get(t.text) if t.kind == "IDENT" else None
+        if active_hk is None and arm_expr_handle is not None and t.kind == "IDENT" and t.text == arm_expr_handle[1]:
+            active_hk = arm_expr_handle[2]
+        if (
+            active_hk is not None
+            and i + 3 < n
+            and toks[i + 1].text == "."
+            and toks[i + 2].kind == "IDENT"
+            and toks[i + 3].text == "("
+            and (i == 0 or toks[i - 1].text != ".")
+        ):
+            meth = toks[i + 2].text
+            table = handle_methods.get(active_hk, {})
+            argc = _count_call_args(toks, i + 3)
+            bounds = table.get(meth)
+            if table and (bounds is None or argc < bounds[0] or argc > bounds[1]):
+                diags.append(
+                    Diagnostic(
+                        "E0310",
+                        f"unknown method `{meth}` (or wrong argument count {argc}) on handle `{active_hk}`",
+                        toks[i + 2].line,
+                        toks[i + 2].col,
+                    )
+                )
+
         # Direct effect checks inside pub fn
         if item.kind == "fn" and item.is_pub and t.kind == "IDENT" and t.text in EFFECT_CALLS:
             if i == 0 or toks[i - 1].text != ".":
@@ -620,6 +743,16 @@ def _check_body_semantics(
                     eq_i += 1
                 if eq_i + 1 < n and toks[eq_i].text == "=":
                     rhs = toks[eq_i + 1]
+                    if _is_desktop_open_at(toks, eq_i + 1) or (
+                        rhs.kind == "KW" and rhs.text == "match" and _is_desktop_open_at(toks, eq_i + 2)
+                    ):
+                        handle_locals[vname] = "DesktopWindow"
+                    elif rhs.kind == "IDENT" and rhs.text in handle_locals and (
+                        eq_i + 2 >= n or toks[eq_i + 2].text != "."
+                    ):
+                        handle_locals[vname] = handle_locals[rhs.text]
+                    else:
+                        handle_locals.pop(vname, None)
                     # Track struct construction `let a = Owned { ... }`
                     if rhs.kind == "IDENT" and rhs.text in structs:
                         if structs[rhs.text].is_linear:
