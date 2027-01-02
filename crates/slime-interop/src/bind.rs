@@ -2158,6 +2158,7 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
             || enum_sanitized.contains(&name)
             || const_names.contains(&name)
             || wrapper_names.contains(&name)
+            || td.target.to_slime() == name
         {
             continue;
         }

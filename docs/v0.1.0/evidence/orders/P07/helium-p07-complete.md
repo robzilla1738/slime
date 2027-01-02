@@ -74,3 +74,12 @@ cargo clippy --offline --no-deps -p slime-interop --all-targets -- -D warnings
 - **Pre-existing `slime-check` `Ptr<Struct>` / `MutPtr<Struct>` lending:** automatic single-call lending supports scalars and byte slices only, so struct-pointer functions stay in `raw.slime`.
 - **Full hosted SDK-free libc:** `include/slime-portable/inttypes.h` covers freestanding C11 format macros and `imaxdiv_t` only; hosted POSIX/Apple SDK/glibc headers (`stdio.h`, `stdlib.h`, `pthread.h`, etc.) and OS linker libraries remain host inputs.
 - **External/platform items:** Windows x86-64 host execution, quiet-machine `RATIO` qualification, `tools/dist/package_toolchain.sh` archive bundling of Linux companion, and full `slime-cli` workspace tests remain open.
+
+## Round 2 Review Fix (`#203` / `#204`)
+
+- Fast-forwarded `origin/v0.1.0/review/helium-p07-complete` (`3bb591c4`, `crates/slime-interop/tests/p07_review_helium_complete.rs`) verbatim with zero edits to the review test.
+- Added `|| td.target.to_slime() == name` to the typedef skip guard in `crates/slime-interop/src/bind.rs` (`emit_safe_wrapper_source`), matching `emit_slime_source` (`if target != name`) so self-alias typedefs (e.g. `typedef int i32;`, `typedef uint64_t u64;`, `typedef _Bool bool;`) never emit dangling `pub use raw.{i32}` re-exports.
+- **Verification (macOS ARM64, clean `helium-p07-complete-r2` target dir deleted after push):**
+  - `cargo test --locked --offline -p slime-interop --test p07_review_helium_complete --test p07_complete_abi_and_hosts --no-fail-fast -- --nocapture`: `p07_review_helium_complete` **3/3 ok** (`0.15s`), `p07_complete_abi_and_hosts` **3/3 ok** (`5.09s`; live `release/slime` was already verified in Round 1 and not rebuilt for this 1-line typedef skip).
+  - `cargo clippy --locked --offline --no-deps -p slime-interop --all-targets -- -D warnings`: **0 warnings, 0 errors** (`6.13s`).
+
