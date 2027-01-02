@@ -493,7 +493,7 @@
   },
   "Z03": {
     "commit": "6799ada64155072b598ef532844c8c210dfdc731",
-    "note": "Standalone self-hosted slimec (26 modules, 0 diags) achieves cross-OS bit-identical stage2.c == stage3.c across macOS ARM64 & Linux x86-64 (6,440,583 B, SHA-256 fb8057b3...), 04_landing_flight 5/5 VM + 5/5 Native, 377/377 VM + 377/377 Native corpus, standalone LLVM 23 IR + WGSL/MSL GPU emitters, incremental DB + stdio LSP (4.43 ms p50 on 111k lines), and explicit |...| -> T closure return types. Wasm Clock, non-Apple GPU validation, and full Rust compiler replacement decision remain open.",
+    "note": "Standalone self-hosted slimec (26 modules, 0 diags) achieves cross-OS bit-identical stage2.c == stage3.c across macOS ARM64 & Linux x86-64 (6,440,583 B, SHA-256 fb8057b3...), 04_landing_flight 5/5 VM + 5/5 Native, 377/377 VM + 377/377 Native corpus, standalone LLVM 23 IR + WGSL/MSL GPU emitters, incremental DB + stdio LSP (4.79 ms warm p50 / 5.21 ms p95 on 111,079 lines; Lane B 4.98 ms on 6b140246), and explicit |...| -> T closure return types. Wasm Clock, non-Apple GPU validation, and full Rust compiler replacement decision remain open.",
     "proof": "evidence/orders/Z03/helium2-z03-core.md",
     "state": "Missing functionality"
   },
