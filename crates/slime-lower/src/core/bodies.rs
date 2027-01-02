@@ -44,6 +44,7 @@ impl<'a> MirLowerCtx<'a> {
                             let new_span = Self::mir_span(hfn.span);
                             let callees_ok = all_allowed || function.has_allowed_func_ids(allowed);
                             if callees_ok
+                                && (old_span.is_synthetic() || function.all_spans_within(old_span))
                                 && function.relocate_source_spans_in_place(old_span, new_span)
                                 && registered_function_matches(
                                     &function,
@@ -137,7 +138,8 @@ impl<'a> MirLowerCtx<'a> {
                                     None => true,
                                     Some(map) => function.remap_function_ids(fid, map).is_some(),
                                 };
-                                if function.relocate_source_spans_in_place(old_span, new_span)
+                                if (old_span.is_synthetic() || function.all_spans_within(old_span))
+                                    && function.relocate_source_spans_in_place(old_span, new_span)
                                     && remap_ok
                                     && registered_function_matches(
                                         &function,
@@ -198,7 +200,10 @@ impl<'a> MirLowerCtx<'a> {
                     if old_source.is_some() && old_source == new_source {
                         let old_span = Self::mir_span(previous.span);
                         let new_span = Self::mir_span(hfn.span);
-                        if let Some(mut function) = previous_fn.relocated_source_spans(old_span, new_span) {
+                        if let Some(mut function) = (old_span.is_synthetic() || previous_fn.all_spans_within(old_span))
+                            .then(|| previous_fn.relocated_source_spans(old_span, new_span))
+                            .flatten()
+                        {
                             if function.remap_function_ids(fid, &ids.old_to_new).is_some()
                                 && registered_function_matches(&function, &self.module.functions[fid.index()]) {
                                 for (span, message) in old.previous.assertion_messages.range(old_span..) {

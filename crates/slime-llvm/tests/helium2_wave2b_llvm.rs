@@ -529,18 +529,28 @@ fn t07_missing_source_fallback_map_set_task_and_aggregate_dbg_value() {
     assert!(ir.contains("name: \"Map\""), "missing Map DWARF builder:\n{ir}");
     assert!(ir.contains("name: \"Set\""), "missing Set DWARF builder:\n{ir}");
     assert!(ir.contains("name: \"Task\""), "missing Task DWARF builder:\n{ir}");
+    // Aggregate locals keep `@llvm.dbg.declare` so LLVM SROA decomposes them into
+    // field-level `DW_OP_LLVM_fragment` `#dbg_value` records. Emitting whole-aggregate
+    // `@llvm.dbg.value` clobbers those fragments and causes LLVM 23 SelectionDAG to
+    // drop `DW_AT_location` (and dead composite type DIEs like `E`) under `-O2`/`-O3`.
     assert!(
-        ir.contains("call void @llvm.dbg.value(metadata %struct.S0 "),
-        "missing struct aggregate dbg.value:\n{ir}"
+        ir.contains("call void @llvm.dbg.declare(metadata ptr %l"),
+        "missing dbg.declare for aggregate locals:\n{ir}"
     );
     assert!(
-        ir.contains("call void @llvm.dbg.value(metadata { i32, i32 } "),
-        "missing tuple aggregate dbg.value:\n{ir}"
+        ir.contains("call void @llvm.dbg.value(metadata i32 "),
+        "missing scalar dbg.value:\n{ir}"
     );
-    assert!(
-        ir.contains("call void @llvm.dbg.value(metadata %enum.E0 "),
-        "missing enum aggregate dbg.value:\n{ir}"
-    );
+    for bad in [
+        "call void @llvm.dbg.value(metadata %struct.S0 ",
+        "call void @llvm.dbg.value(metadata { i32, i32 } ",
+        "call void @llvm.dbg.value(metadata %enum.E0 ",
+    ] {
+        assert!(
+            !ir.contains(bad),
+            "whole-aggregate dbg.value `{bad}` clobbers SROA fragments:\n{ir}"
+        );
+    }
 
     // Compile with clang -O2 -gdwarf-4 (and -O0 -gdwarf-4 for full composite DIEs) and verify with llvm-dwarfdump!
     let dir = temp_dir("t07");
@@ -935,9 +945,14 @@ fn w03_fork_gpu_emits_inproc_metal_and_vulkan_d3d12_dispatch_paths() {
         ..Default::default()
     };
     let ir = emit_module(&m, &opts).expect("emit w03").llvm_ir;
+    let expected_metal_lib = if opts.native_triple.contains("apple") {
+        "libslime_gpu_metal.dylib"
+    } else {
+        "libslime_gpu_metal.so"
+    };
     for needle in [
         "SLIME_GPU_METAL_LIB",
-        "libslime_gpu_metal.dylib",
+        expected_metal_lib,
         "SLIME_GPU_VULKAN",
         "SLIME_GPU_D3D12",
         "slime_gpu_inproc_init",

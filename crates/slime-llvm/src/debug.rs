@@ -54,8 +54,10 @@ fn bits(bytes: u32) -> u64 {
 
 /// Extracts `(ty, val, local_id)` from `store <ty> <val>, ptr %l<id>[, align N]`
 /// so `-O2`/`-O3` builds anchor `@llvm.dbg.value` before `mem2reg` eliminates allocas.
-/// Supports scalars, pointers, vectors, arrays, structs, tuples, and enums when the
-/// stored value is a representable SSA register, scalar literal, or `zeroinitializer`.
+/// Deliberately limited to scalars and pointers: emitting whole-aggregate
+/// `@llvm.dbg.value` clobbers `@llvm.dbg.declare` and SROA's per-field
+/// `DW_OP_LLVM_fragment` `#dbg_value` records, leaving poisoned/dropped locations
+/// in LLVM 23 SelectionDAG (aggregate locals rely on `dbg.declare` + SROA).
 fn parse_local_store(line: &str) -> Option<(&str, &str, u32)> {
     let rest = line.strip_prefix("store ")?;
     let (lhs, rhs) = rest.split_once(", ptr %l")?;
@@ -67,42 +69,12 @@ fn parse_local_store(line: &str) -> Option<(&str, &str, u32)> {
     if !(after.is_empty() || after.starts_with(',')) {
         return None;
     }
-    let (ty, val) = split_ty_val(lhs)?;
-    if matches!(val, "undef" | "poison") || val.starts_with('{') || val.starts_with('[') {
-        return None;
-    }
-    let supported_scalar = matches!(
-        ty,
-        "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr"
-    );
-    let supported_agg = ty.starts_with("%struct.")
-        || ty.starts_with("%enum.")
-        || ty.starts_with("%slime.")
-        || ty.starts_with('{')
-        || ty.starts_with('[');
-    if supported_scalar || supported_agg {
+    let (ty, val) = lhs.rsplit_once(' ')?;
+    if matches!(ty, "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr") {
         Some((ty, val, id_str.parse().ok()?))
     } else {
         None
     }
-}
-
-fn split_ty_val(lhs: &str) -> Option<(&str, &str)> {
-    let s = lhs.trim();
-    let mut depth = 0i32;
-    let mut split_at = None;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '{' | '[' | '<' | '(' => depth += 1,
-            '}' | ']' | '>' | ')' => depth -= 1,
-            ' ' if depth == 0 => split_at = Some(i),
-            _ => {}
-        }
-    }
-    let idx = split_at?;
-    let ty = s[..idx].trim();
-    let val = s[idx + 1..].trim();
-    (!ty.is_empty() && !val.is_empty()).then_some((ty, val))
 }
 
 fn is_slot_buffer_ty(m: &Module, ty: &Type) -> bool {
