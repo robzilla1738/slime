@@ -1,0 +1,976 @@
+//! Pure-Slime RFC 8878 Zstandard frame decompressor (safe, zero `trusted`).
+//!
+//! Supports Raw, RLE, and Compressed blocks, Raw/RLE/Compressed/Treeless
+//! Huffman literals (1-stream and 4-stream, direct and FSE-compressed weights),
+//! Predefined/RLE/FSE/Repeat sequence tables, repeat offsets, multi-frame
+//! concatenation, and XXH64 content-checksum verification.
+
+fn read_u16_le(b: [u8], pos: usize) -> Result<u16, String> {
+    if pos + 2usize > b.len() { return Err(String.from("zstd truncated u16")) }
+    Ok(b[pos].to_u16() | (b[pos + 1usize].to_u16() << 8u32))
+}
+
+fn read_u24_le(b: [u8], pos: usize) -> Result<u32, String> {
+    if pos + 3usize > b.len() { return Err(String.from("zstd truncated u24")) }
+    Ok(b[pos].to_u32() | (b[pos + 1usize].to_u32() << 8u32) | (b[pos + 2usize].to_u32() << 16u32))
+}
+
+fn read_u64_unchecked(data: [u8], pos: usize) -> u64 {
+    let lo = data[pos].to_u64() | (data[pos + 1usize].to_u64() << 8u32) | (data[pos + 2usize].to_u64() << 16u32) | (data[pos + 3usize].to_u64() << 24u32)
+    let hi = data[pos + 4usize].to_u64() | (data[pos + 5usize].to_u64() << 8u32) | (data[pos + 6usize].to_u64() << 16u32) | (data[pos + 7usize].to_u64() << 24u32)
+    lo | (hi << 32u32)
+}
+
+fn read_u32_le(b: [u8], pos: usize) -> Result<u32, String> {
+    if pos + 4usize > b.len() { return Err(String.from("zstd truncated u32")) }
+    Ok(
+        b[pos].to_u32() |
+        (b[pos + 1usize].to_u32() << 8u32) |
+        (b[pos + 2usize].to_u32() << 16u32) |
+        (b[pos + 3usize].to_u32() << 24u32)
+    )
+}
+
+fn read_u64_le(b: [u8], pos: usize) -> Result<u64, String> {
+    let lo = read_u32_le(b, pos)?.to_u64()
+    let hi = read_u32_le(b, pos + 4usize)?.to_u64()
+    Ok(lo | (hi << 32u32))
+}
+
+fn rotl64(x: u64, r: u32) -> u64 {
+    (x << r) | (x >> (64u32 - r))
+}
+
+fn xxh64_round(acc: u64, input: u64) -> u64 {
+    let p1 = 0x9E3779B185EBCA87u64
+    let p2 = 0xC2B2AE3D27D4EB4Fu64
+    rotl64(acc.wrapping_add(input.wrapping_mul(p2)), 31u32).wrapping_mul(p1)
+}
+
+fn xxh64_merge(acc: u64, val: u64) -> u64 {
+    let p1 = 0x9E3779B185EBCA87u64
+    let p4 = 0x85EBCA77C2B2AE63u64
+    let v = xxh64_round(0u64, val)
+    (acc ^ v).wrapping_mul(p1).wrapping_add(p4)
+}
+
+fn xxh64_seed0(data: [u8]) -> u64 {
+    let p1 = 0x9E3779B185EBCA87u64
+    let p2 = 0xC2B2AE3D27D4EB4Fu64
+    let p3 = 0x165667B19E3779F9u64
+    let p4 = 0x85EBCA77C2B2AE63u64
+    let p5 = 0x27D4EB2F165667C5u64
+    let n = data.len()
+    let mut i = 0usize
+    let mut h: u64 = 0u64
+    if n >= 32usize {
+        let mut v1 = p1.wrapping_add(p2)
+        let mut v2 = p2
+        let mut v3 = 0u64
+        let mut v4 = 0u64.wrapping_sub(p1)
+        while i + 32usize <= n {
+            v1 = xxh64_round(v1, read_u64_unchecked(data, i))
+            v2 = xxh64_round(v2, read_u64_unchecked(data, i + 8usize))
+            v3 = xxh64_round(v3, read_u64_unchecked(data, i + 16usize))
+            v4 = xxh64_round(v4, read_u64_unchecked(data, i + 24usize))
+            i += 32usize
+        }
+        h = rotl64(v1, 1u32).wrapping_add(rotl64(v2, 7u32)).wrapping_add(rotl64(v3, 12u32)).wrapping_add(rotl64(v4, 18u32))
+        h = xxh64_merge(h, v1)
+        h = xxh64_merge(h, v2)
+        h = xxh64_merge(h, v3)
+        h = xxh64_merge(h, v4)
+    } else {
+        h = p5
+    }
+    h = h.wrapping_add(n.to_u64())
+    while i + 8usize <= n {
+        h = h ^ xxh64_round(0u64, read_u64_unchecked(data, i))
+        h = rotl64(h, 27u32).wrapping_mul(p1).wrapping_add(p4)
+        i += 8usize
+    }
+    if i + 4usize <= n {
+        let w32 = data[i].to_u64() | (data[i + 1usize].to_u64() << 8u32) | (data[i + 2usize].to_u64() << 16u32) | (data[i + 3usize].to_u64() << 24u32)
+        h = h ^ w32.wrapping_mul(p1)
+        h = rotl64(h, 23u32).wrapping_mul(p2).wrapping_add(p3)
+        i += 4usize
+    }
+    while i < n {
+        h = h ^ data[i].to_u64().wrapping_mul(p5)
+        h = rotl64(h, 11u32).wrapping_mul(p1)
+        i += 1usize
+    }
+    h = h ^ (h >> 33u32)
+    h = h.wrapping_mul(p2)
+    h = h ^ (h >> 29u32)
+    h = h.wrapping_mul(p3)
+    h ^ (h >> 32u32)
+}
+
+fn highbit_u32(x: u32) -> u32 {
+    let mut v = x
+    let mut r = 0u32
+    while v > 1u32 {
+        v = v >> 1u32
+        r += 1u32
+    }
+    r
+}
+
+struct FseTable {
+    accuracy_log: u32,
+    syms: Vec<u8>,
+    nb_bits: Vec<u8>,
+    baselines: Vec<u32>,
+}
+
+impl FseTable {
+    fn empty() -> FseTable {
+        FseTable { accuracy_log: 0u32, syms: Vec.new(), nb_bits: Vec.new(), baselines: Vec.new() }
+    }
+
+    fn is_ready(self) -> bool {
+        self.syms.len() > 0usize
+    }
+}
+
+fn build_fse_rle(sym: u8) -> FseTable {
+    let mut syms: Vec<u8> = Vec.new()
+    let mut nb_bits: Vec<u8> = Vec.new()
+    let mut baselines: Vec<u32> = Vec.new()
+    syms.push(sym)
+    nb_bits.push(0u8)
+    baselines.push(0u32)
+    FseTable { accuracy_log: 0u32, syms, nb_bits, baselines }
+}
+
+fn build_fse_table(norm: [i32], accuracy_log: u32) -> Result<FseTable, String> {
+    if accuracy_log > 9u32 { return Err(String.from("zstd fse accuracy_log out of range")) }
+    let table_size = 1usize << accuracy_log
+    let mask = table_size - 1usize
+    let mut raw_syms: Vec<u8> = Vec.with_capacity(table_size)
+    let mut next_state: Vec<u32> = Vec.with_capacity(norm.len())
+    let mut k = 0usize
+    while k < table_size { raw_syms.push(0u8); k += 1usize }
+    k = 0usize
+    while k < norm.len() { next_state.push(0u32); k += 1usize }
+
+    let mut high = table_size
+    let mut total = 0i32
+    let mut s = 0usize
+    while s < norm.len() {
+        let c = norm[s]
+        if c == -1i32 {
+            if high == 0usize { return Err(String.from("zstd fse lowprob overflow")) }
+            high -= 1usize
+            raw_syms[high] = s.to_u8()
+            next_state[s] = 1u32
+            total += 1i32
+        } else if c > 0i32 {
+            next_state[s] = c.to_u32()
+            total += c
+        } else if c < -1i32 {
+            return Err(String.from("zstd fse negative count"))
+        }
+        s += 1usize
+    }
+    if total != table_size.to_i32() { return Err(String.from("zstd fse count sum mismatch")) }
+
+    let step = (table_size >> 1u32) + (table_size >> 3u32) + 3usize
+    let mut pos = 0usize
+    s = 0usize
+    while s < norm.len() {
+        let c = norm[s]
+        if c > 0i32 {
+            let mut n = 0i32
+            while n < c {
+                raw_syms[pos] = s.to_u8()
+                pos = (pos + step) & mask
+                while pos >= high {
+                    pos = (pos + step) & mask
+                }
+                n += 1i32
+            }
+        }
+        s += 1usize
+    }
+    if pos != 0usize { return Err(String.from("zstd fse spread position mismatch")) }
+
+    let mut nb_bits: Vec<u8> = Vec.with_capacity(table_size)
+    let mut baselines: Vec<u32> = Vec.with_capacity(table_size)
+    k = 0usize
+    while k < table_size {
+        let sym = raw_syms[k].to_usize()
+        let ns = next_state[sym]
+        next_state[sym] = ns + 1u32
+        let nb = accuracy_log - highbit_u32(ns)
+        nb_bits.push(nb.to_u8())
+        baselines.push((ns << nb) - table_size.to_u32())
+        k += 1usize
+    }
+    Ok(FseTable { accuracy_log, syms: raw_syms, nb_bits, baselines })
+}
+
+fn read_fse_ncount(src: [u8], start: usize, max_log: u32) -> Result<(Vec<i32>, u32, usize), String> {
+    if start >= src.len() { return Err(String.from("zstd truncated fse header")) }
+    let mut bit_pos = start * 8usize
+    let total_bits = src.len() * 8usize
+    let read_bits = |bp: usize, nbits: u32| -> u32 {
+        let mut val = 0u32
+        let mut i = 0u32
+        while i < nbits {
+            let ab = bp + i.to_usize()
+            if ab < total_bits {
+                let byte = src[ab >> 3u32]
+                let bit = (byte >> (ab & 7usize).to_u32()) & 1u8
+                val = val | (bit.to_u32() << i)
+            }
+            i += 1u32
+        }
+        val
+    }
+    let accuracy_log = read_bits(bit_pos, 4u32) + 5u32
+    bit_pos += 4usize
+    if accuracy_log > max_log { return Err(String.from("zstd fse accuracy_log exceeds max")) }
+    let mut remaining = (1i32 << accuracy_log) + 1i32
+    let mut threshold = 1i32 << accuracy_log
+    let mut nb_bits = accuracy_log + 1u32
+    let mut norm: Vec<i32> = Vec.new()
+    let mut prev_zero = false
+    while remaining > 1i32 && norm.len() < 256usize {
+        if bit_pos >= total_bits { return Err(String.from("zstd truncated fse counts")) }
+        if prev_zero {
+            let mut zeros = 0u32
+            loop {
+                let v = read_bits(bit_pos, 2u32)
+                bit_pos += 2usize
+                zeros += v
+                if v != 3u32 { break }
+            }
+            let mut z = 0u32
+            while z < zeros { norm.push(0i32); z += 1u32 }
+        }
+        let max_v = 2i32 * threshold - 1i32 - remaining
+        let val_all = read_bits(bit_pos, nb_bits).to_i32()
+        let low_mask = threshold - 1i32
+        let small = val_all & low_mask
+        let mut count_plus1 = 0i32
+        if small < max_v {
+            count_plus1 = small
+            bit_pos += (nb_bits - 1u32).to_usize()
+        } else {
+            let mut v = val_all
+            bit_pos += nb_bits.to_usize()
+            if v >= threshold {
+                v = v - max_v
+            }
+            count_plus1 = v
+        }
+        let count = count_plus1 - 1i32
+        if count == -1i32 {
+            remaining -= 1i32
+        } else {
+            remaining -= count
+        }
+        if remaining < 1i32 { return Err(String.from("zstd fse remaining underflow")) }
+        norm.push(count)
+        prev_zero = count == 0i32
+        while remaining < threshold {
+            nb_bits -= 1u32
+            threshold = threshold >> 1u32
+        }
+    }
+    if remaining != 1i32 { return Err(String.from("zstd fse remaining != 1")) }
+    let consumed = (bit_pos + 7usize) >> 3u32
+    if consumed > src.len() { return Err(String.from("zstd fse header overrun")) }
+    Ok((norm, accuracy_log, consumed))
+}
+
+struct BwdBits {
+    bit_offset: usize, // remaining unread bits starting from bit 0 of slice
+}
+
+impl BwdBits {
+    fn init(slice: [u8]) -> Result<BwdBits, String> {
+        if slice.len() == 0usize { return Err(String.from("zstd empty bitstream")) }
+        let last = slice[slice.len() - 1usize]
+        if last == 0u8 { return Err(String.from("zstd zero sentinel byte")) }
+        let hb = highbit_u32(last.to_u32()).to_usize()
+        let used = (slice.len() - 1usize) * 8usize + hb
+        Ok(BwdBits { bit_offset: used })
+    }
+
+    fn read_msb(mut self, slice: [u8], nbits: u32) -> Result<u32, String> {
+        if nbits == 0u32 { return Ok(0u32) }
+        if nbits.to_usize() > self.bit_offset {
+            return Err(String.from("zstd bitstream underflow"))
+        }
+        self.bit_offset -= nbits.to_usize()
+        let mut val = 0u32
+        let mut i = 0u32
+        while i < nbits {
+            let ab = self.bit_offset + i.to_usize()
+            let bit = (slice[ab >> 3u32] >> (ab & 7usize).to_u32()) & 1u8
+            val = val | (bit.to_u32() << i)
+            i += 1u32
+        }
+        Ok(val)
+    }
+
+    fn peek_msb_padded(self, slice: [u8], nbits: u32) -> u32 {
+        if nbits == 0u32 { return 0u32 }
+        let mut val = 0u32
+        let mut i = 0u32
+        while i < nbits {
+            let pos_from_end = i.to_usize() + 1usize
+            if self.bit_offset >= pos_from_end {
+                let ab = self.bit_offset - pos_from_end
+                let bit = (slice[ab >> 3u32] >> (ab & 7usize).to_u32()) & 1u8
+                val = (val << 1u32) | bit.to_u32()
+            } else {
+                val = val << 1u32
+            }
+            i += 1u32
+        }
+        val
+    }
+
+    fn consume_up_to(mut self, nbits: u32) {
+        let k = nbits.to_usize()
+        if k >= self.bit_offset { self.bit_offset = 0usize } else { self.bit_offset -= k }
+    }
+}
+
+struct HuffTable {
+    max_bits: u32,
+    syms: Vec<u8>,
+    lens: Vec<u8>,
+}
+
+impl HuffTable {
+    fn empty() -> HuffTable {
+        HuffTable { max_bits: 0u32, syms: Vec.new(), lens: Vec.new() }
+    }
+
+    fn is_ready(self) -> bool {
+        self.max_bits > 0u32
+    }
+}
+
+fn build_huff_table(weights: [u8]) -> Result<HuffTable, String> {
+    if weights.len() == 0usize { return Err(String.from("zstd empty huffman weights")) }
+    let mut sum = 0u32
+    let mut max_w = 0u32
+    let mut i = 0usize
+    while i < weights.len() {
+        let w = weights[i].to_u32()
+        if w > 11u32 { return Err(String.from("zstd huffman weight > 11")) }
+        if w > 0u32 {
+            sum += 1u32 << (w - 1u32)
+            if w > max_w { max_w = w }
+        }
+        i += 1usize
+    }
+    if sum == 0u32 { return Err(String.from("zstd zero huffman weight sum")) }
+    let mut max_bits = highbit_u32(sum) + 1u32
+    let total = 1u32 << max_bits
+    let left = total - sum
+    if left == 0u32 || (left & (left - 1u32)) != 0u32 {
+        return Err(String.from("zstd invalid huffman last weight"))
+    }
+    let last_w = highbit_u32(left) + 1u32
+    if last_w > max_bits { max_bits = last_w }
+    if max_bits > 11u32 { return Err(String.from("zstd huffman max_bits > 11")) }
+
+    let mut all_lens: Vec<u8> = Vec.with_capacity(weights.len() + 1usize)
+    let mut rank_cnt: Vec<u32> = Vec.with_capacity(12usize)
+    i = 0usize
+    while i < 12usize { rank_cnt.push(0u32); i += 1usize }
+    i = 0usize
+    while i < weights.len() {
+        let w = weights[i].to_u32()
+        let len = if w == 0u32 { 0u32 } else { max_bits + 1u32 - w }
+        all_lens.push(len.to_u8())
+        rank_cnt[len.to_usize()] += 1u32
+        i += 1usize
+    }
+    let last_len = max_bits + 1u32 - last_w
+    all_lens.push(last_len.to_u8())
+    rank_cnt[last_len.to_usize()] += 1u32
+
+    let mut rank_start: Vec<u32> = Vec.with_capacity(13usize)
+    i = 0usize
+    while i < 13usize { rank_start.push(0u32); i += 1usize }
+    let mut cur = 0u32
+    let mut b = max_bits
+    while b >= 1u32 {
+        rank_start[b.to_usize()] = cur
+        let span = 1u32 << (max_bits - b)
+        cur += rank_cnt[b.to_usize()] * span
+        b -= 1u32
+    }
+    let table_sz = 1usize << max_bits
+    if cur != table_sz.to_u32() { return Err(String.from("zstd huffman table incomplete")) }
+    let mut syms: Vec<u8> = Vec.with_capacity(table_sz)
+    let mut lens: Vec<u8> = Vec.with_capacity(table_sz)
+    i = 0usize
+    while i < table_sz { syms.push(0u8); lens.push(0u8); i += 1usize }
+
+    i = 0usize
+    while i < all_lens.len() {
+        let ln = all_lens[i].to_u32()
+        if ln > 0u32 {
+            let start = rank_start[ln.to_usize()].to_usize()
+            let span = 1usize << (max_bits - ln)
+            let mut j = 0usize
+            while j < span {
+                syms[start + j] = i.to_u8()
+                lens[start + j] = ln.to_u8()
+                j += 1usize
+            }
+            rank_start[ln.to_usize()] += span.to_u32()
+        }
+        i += 1usize
+    }
+    Ok(HuffTable { max_bits, syms, lens })
+}
+
+fn read_huff_table(src: [u8], pos: usize) -> Result<(HuffTable, usize), String> {
+    if pos >= src.len() { return Err(String.from("zstd truncated huffman header")) }
+    let hdr = src[pos].to_u32()
+    let p = pos + 1usize
+    let mut weights: Vec<u8> = Vec.new()
+    if hdr >= 128u32 {
+        let n_syms = (hdr - 127u32).to_usize()
+        let n_bytes = (n_syms + 1usize) / 2usize
+        if n_bytes > src.len() - p { return Err(String.from("zstd truncated direct huffman weights")) }
+        let mut i = 0usize
+        while i < n_syms {
+            let byte = src[p + (i >> 1u32)]
+            let w = if (i & 1usize) == 0usize { byte >> 4u32 } else { byte & 0x0Fu8 }
+            weights.push(w)
+            i += 1usize
+        }
+        let tbl = build_huff_table(weights.as_slice())?
+        return Ok((tbl, p + n_bytes))
+    }
+    let comp_sz = hdr.to_usize()
+    if comp_sz > src.len() - p { return Err(String.from("zstd truncated fse huffman weights")) }
+    let sub = src[p..(p + comp_sz)]
+    let (norm, alog, hdr_end) = read_fse_ncount(sub, 0usize, 6u32)?
+    let fse = build_fse_table(norm.as_slice(), alog)?
+    if hdr_end >= sub.len() { return Err(String.from("zstd missing huffman fse payload")) }
+    let stream = sub[hdr_end..sub.len()]
+    let mut br = BwdBits.init(stream)?
+    let mut st1 = br.read_msb(stream, fse.accuracy_log)?.to_usize()
+    let mut st2 = br.read_msb(stream, fse.accuracy_log)?.to_usize()
+    loop {
+        if weights.len() >= 255usize { return Err(String.from("zstd too many huffman weights")) }
+        weights.push(fse.syms[st1])
+        let nb1 = fse.nb_bits[st1].to_u32()
+        if br.bit_offset < nb1.to_usize() {
+            weights.push(fse.syms[st2])
+            break
+        }
+        let add1 = br.read_msb(stream, nb1)?
+        st1 = (fse.baselines[st1] + add1).to_usize()
+        weights.push(fse.syms[st2])
+        let nb2 = fse.nb_bits[st2].to_u32()
+        if br.bit_offset < nb2.to_usize() {
+            weights.push(fse.syms[st1])
+            break
+        }
+        let add2 = br.read_msb(stream, nb2)?
+        st2 = (fse.baselines[st2] + add2).to_usize()
+    }
+    let tbl = build_huff_table(weights.as_slice())?
+    Ok((tbl, p + comp_sz))
+}
+
+fn decode_huff_stream(stream: [u8], tbl: HuffTable, out_len: usize, mut out: Vec<u8>) -> Result<(), String> {
+    let mut br = BwdBits.init(stream)?
+    let max_b = tbl.max_bits
+    let mut i = 0usize
+    while i < out_len {
+        let code = br.peek_msb_padded(stream, max_b).to_usize()
+        let sym = tbl.syms[code]
+        let ln = tbl.lens[code].to_u32()
+        if ln == 0u32 || ln.to_usize() > br.bit_offset {
+            return Err(String.from("zstd huffman stream decode error"))
+        }
+        br.consume_up_to(ln)
+        out.push(sym)
+        i += 1usize
+    }
+    if br.bit_offset != 0usize { return Err(String.from("zstd huffman stream trailing bits")) }
+    Ok(())
+}
+
+fn predef_ll() -> Result<FseTable, String> {
+    let d: [i32; 36] = [
+        4i32, 3i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32,
+        2i32, 1i32, 1i32, 1i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32,
+        2i32, 3i32, 2i32, 1i32, 1i32, 1i32, 1i32, 1i32, -1i32, -1i32, -1i32, -1i32,
+    ]
+    build_fse_table(d, 6u32)
+}
+
+fn predef_ml() -> Result<FseTable, String> {
+    let d: [i32; 53] = [
+        1i32, 4i32, 3i32, 2i32, 2i32, 2i32, 2i32, 2i32, 2i32, 1i32, 1i32, 1i32,
+        1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+        1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+        1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, -1i32, -1i32,
+        -1i32, -1i32, -1i32, -1i32, -1i32,
+    ]
+    build_fse_table(d, 6u32)
+}
+
+fn predef_of() -> Result<FseTable, String> {
+    let d: [i32; 29] = [
+        1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 2i32, 2i32, 2i32, 1i32, 1i32, 1i32,
+        1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32,
+        -1i32, -1i32, -1i32, -1i32, -1i32,
+    ]
+    build_fse_table(d, 5u32)
+}
+
+fn ll_base_bits(code: u32) -> Result<(u32, u32), String> {
+    if code <= 15u32 { return Ok((code, 0u32)) }
+    if code == 16u32 { return Ok((16u32, 1u32)) }
+    if code == 17u32 { return Ok((18u32, 1u32)) }
+    if code == 18u32 { return Ok((20u32, 1u32)) }
+    if code == 19u32 { return Ok((22u32, 1u32)) }
+    if code == 20u32 { return Ok((24u32, 2u32)) }
+    if code == 21u32 { return Ok((28u32, 2u32)) }
+    if code == 22u32 { return Ok((32u32, 3u32)) }
+    if code == 23u32 { return Ok((40u32, 3u32)) }
+    if code == 24u32 { return Ok((48u32, 4u32)) }
+    if code == 25u32 { return Ok((64u32, 6u32)) }
+    if code == 26u32 { return Ok((128u32, 7u32)) }
+    if code == 27u32 { return Ok((256u32, 8u32)) }
+    if code == 28u32 { return Ok((512u32, 9u32)) }
+    if code == 29u32 { return Ok((1024u32, 10u32)) }
+    if code == 30u32 { return Ok((2048u32, 11u32)) }
+    if code == 31u32 { return Ok((4096u32, 12u32)) }
+    if code == 32u32 { return Ok((8192u32, 13u32)) }
+    if code == 33u32 { return Ok((16384u32, 14u32)) }
+    if code == 34u32 { return Ok((32768u32, 15u32)) }
+    if code == 35u32 { return Ok((65536u32, 16u32)) }
+    Err(String.from("zstd invalid ll code"))
+}
+
+fn ml_base_bits(code: u32) -> Result<(u32, u32), String> {
+    if code <= 31u32 { return Ok((code + 3u32, 0u32)) }
+    if code == 32u32 { return Ok((35u32, 1u32)) }
+    if code == 33u32 { return Ok((37u32, 1u32)) }
+    if code == 34u32 { return Ok((39u32, 1u32)) }
+    if code == 35u32 { return Ok((41u32, 1u32)) }
+    if code == 36u32 { return Ok((43u32, 2u32)) }
+    if code == 37u32 { return Ok((47u32, 2u32)) }
+    if code == 38u32 { return Ok((51u32, 3u32)) }
+    if code == 39u32 { return Ok((59u32, 3u32)) }
+    if code == 40u32 { return Ok((67u32, 4u32)) }
+    if code == 41u32 { return Ok((83u32, 4u32)) }
+    if code == 42u32 { return Ok((99u32, 5u32)) }
+    if code == 43u32 { return Ok((131u32, 7u32)) }
+    if code == 44u32 { return Ok((259u32, 8u32)) }
+    if code == 45u32 { return Ok((515u32, 9u32)) }
+    if code == 46u32 { return Ok((1027u32, 10u32)) }
+    if code == 47u32 { return Ok((2051u32, 11u32)) }
+    if code == 48u32 { return Ok((4099u32, 12u32)) }
+    if code == 49u32 { return Ok((8195u32, 13u32)) }
+    if code == 50u32 { return Ok((16387u32, 14u32)) }
+    if code == 51u32 { return Ok((32771u32, 15u32)) }
+    if code == 52u32 { return Ok((65539u32, 16u32)) }
+    Err(String.from("zstd invalid ml code"))
+}
+
+fn load_seq_table(
+    src: [u8],
+    pos: usize,
+    mode: u32,
+    max_log: u32,
+    kind: u32, // 0=LL, 1=OF, 2=ML
+    prev: FseTable,
+) -> Result<(FseTable, usize), String> {
+    if mode == 0u32 {
+        let t = if kind == 0u32 { predef_ll()? } else if kind == 1u32 { predef_of()? } else { predef_ml()? }
+        return Ok((t, pos))
+    }
+    if mode == 1u32 {
+        if pos >= src.len() { return Err(String.from("zstd truncated rle fse symbol")) }
+        return Ok((build_fse_rle(src[pos]), pos + 1usize))
+    }
+    if mode == 2u32 {
+        let (norm, alog, next) = read_fse_ncount(src, pos, max_log)?
+        let t = build_fse_table(norm.as_slice(), alog)?
+        return Ok((t, next))
+    }
+    if !prev.is_ready() { return Err(String.from("zstd repeat mode without prior table")) }
+    Ok((clone_fse(prev), pos))
+}
+
+fn clone_fse(t: FseTable) -> FseTable {
+    let mut syms: Vec<u8> = Vec.with_capacity(t.syms.len())
+    let mut nb_bits: Vec<u8> = Vec.with_capacity(t.nb_bits.len())
+    let mut baselines: Vec<u32> = Vec.with_capacity(t.baselines.len())
+    let mut i = 0usize
+    while i < t.syms.len() {
+        syms.push(t.syms[i])
+        nb_bits.push(t.nb_bits[i])
+        baselines.push(t.baselines[i])
+        i += 1usize
+    }
+    FseTable { accuracy_log: t.accuracy_log, syms, nb_bits, baselines }
+}
+
+struct ZstdState {
+    huff: HuffTable,
+    ll_tbl: FseTable,
+    of_tbl: FseTable,
+    ml_tbl: FseTable,
+    rep1: usize,
+    rep2: usize,
+    rep3: usize,
+}
+
+fn decode_literals(block: [u8], mut st: ZstdState) -> Result<(Vec<u8>, usize), String> {
+    if block.len() == 0usize { return Err(String.from("zstd empty compressed block")) }
+    let b0 = block[0usize].to_u32()
+    let ltype = b0 & 3u32
+    let size_fmt = (b0 >> 2u32) & 3u32
+    let mut p = 0usize
+    let mut regen_sz = 0usize
+    let mut comp_sz = 0usize
+    let mut four_streams = false
+
+    if ltype == 0u32 || ltype == 1u32 {
+        if size_fmt == 0u32 || size_fmt == 2u32 {
+            regen_sz = (b0 >> 3u32).to_usize()
+            p = 1usize
+        } else if size_fmt == 1u32 {
+            if block.len() < 2usize { return Err(String.from("zstd truncated lit header")) }
+            regen_sz = ((b0 >> 4u32) | (block[1usize].to_u32() << 4u32)).to_usize()
+            p = 2usize
+        } else {
+            if block.len() < 3usize { return Err(String.from("zstd truncated lit header")) }
+            regen_sz = ((b0 >> 4u32) | (block[1usize].to_u32() << 4u32) | (block[2usize].to_u32() << 12u32)).to_usize()
+            p = 3usize
+        }
+        let mut lits: Vec<u8> = Vec.with_capacity(regen_sz)
+        if ltype == 0u32 {
+            if regen_sz > block.len() - p { return Err(String.from("zstd truncated raw literals")) }
+            let mut i = 0usize
+            while i < regen_sz { lits.push(block[p + i]); i += 1usize }
+            return Ok((lits, p + regen_sz))
+        }
+        if p >= block.len() { return Err(String.from("zstd truncated rle literal")) }
+        let val = block[p]
+        let mut i = 0usize
+        while i < regen_sz { lits.push(val); i += 1usize }
+        return Ok((lits, p + 1usize))
+    }
+
+    if size_fmt == 0u32 {
+        if block.len() < 3usize { return Err(String.from("zstd truncated comp lit header")) }
+        let h = block[0usize].to_u32() | (block[1usize].to_u32() << 8u32) | (block[2usize].to_u32() << 16u32)
+        regen_sz = ((h >> 4u32) & 0x3FFu32).to_usize()
+        comp_sz = ((h >> 14u32) & 0x3FFu32).to_usize()
+        p = 3usize
+    } else if size_fmt == 1u32 {
+        if block.len() < 3usize { return Err(String.from("zstd truncated comp lit header")) }
+        let h = block[0usize].to_u32() | (block[1usize].to_u32() << 8u32) | (block[2usize].to_u32() << 16u32)
+        regen_sz = ((h >> 4u32) & 0x3FFu32).to_usize()
+        comp_sz = ((h >> 14u32) & 0x3FFu32).to_usize()
+        four_streams = true
+        p = 3usize
+    } else if size_fmt == 2u32 {
+        if block.len() < 4usize { return Err(String.from("zstd truncated comp lit header")) }
+        let h = block[0usize].to_u32() | (block[1usize].to_u32() << 8u32) | (block[2usize].to_u32() << 16u32) | (block[3usize].to_u32() << 24u32)
+        regen_sz = ((h >> 4u32) & 0x3FFFu32).to_usize()
+        comp_sz = ((h >> 18u32) & 0x3FFFu32).to_usize()
+        four_streams = true
+        p = 4usize
+    } else {
+        if block.len() < 5usize { return Err(String.from("zstd truncated comp lit header")) }
+        let h = block[0usize].to_u32() | (block[1usize].to_u32() << 8u32) | (block[2usize].to_u32() << 16u32) | (block[3usize].to_u32() << 24u32)
+        regen_sz = ((h >> 4u32) & 0x3FFFFu32).to_usize()
+        comp_sz = (((h >> 22u32) & 0x3FFu32) | (block[4usize].to_u32() << 10u32)).to_usize()
+        four_streams = true
+        p = 5usize
+    }
+    if comp_sz > block.len() - p { return Err(String.from("zstd truncated compressed literals")) }
+    let end = p + comp_sz
+    let mut sp = p
+    if ltype == 2u32 {
+        let (tbl, next_p) = read_huff_table(block[0usize..end], p)?
+        st.huff = tbl
+        sp = next_p
+    } else if !st.huff.is_ready() {
+        return Err(String.from("zstd treeless literals without prior huffman table"))
+    }
+    let mut lits: Vec<u8> = Vec.with_capacity(regen_sz)
+    if !four_streams {
+        decode_huff_stream(block[sp..end], st.huff, regen_sz, mut lits)?
+    } else {
+        if end - sp < 6usize { return Err(String.from("zstd truncated huffman jump table")) }
+        let c1 = read_u16_le(block, sp)?.to_usize()
+        let c2 = read_u16_le(block, sp + 2usize)?.to_usize()
+        let c3 = read_u16_le(block, sp + 4usize)?.to_usize()
+        let s1 = sp + 6usize
+        if c1 > end - s1 { return Err(String.from("zstd huffman stream 1 overrun")) }
+        let s2 = s1 + c1
+        if c2 > end - s2 { return Err(String.from("zstd huffman stream 2 overrun")) }
+        let s3 = s2 + c2
+        if c3 > end - s3 { return Err(String.from("zstd huffman stream 3 overrun")) }
+        let s4 = s3 + c3
+        let r_base = (regen_sz + 3usize) / 4usize
+        let r4 = regen_sz - 3usize * r_base
+        decode_huff_stream(block[s1..s2], st.huff, r_base, mut lits)?
+        decode_huff_stream(block[s2..s3], st.huff, r_base, mut lits)?
+        decode_huff_stream(block[s3..s4], st.huff, r_base, mut lits)?
+        decode_huff_stream(block[s4..end], st.huff, r4, mut lits)?
+    }
+    Ok((lits, end))
+}
+
+fn decode_compressed_block(
+    block: [u8],
+    mut st: ZstdState,
+    mut out: Vec<u8>,
+    frame_start: usize,
+    max_out: usize,
+    window_size: usize,
+) -> Result<(), String> {
+    let (lits, mut p) = decode_literals(block, mut st)?
+    if p >= block.len() { return Err(String.from("zstd missing sequences count")) }
+    let b0 = block[p].to_usize()
+    p += 1usize
+    let mut num_seq = 0usize
+    if b0 == 0usize {
+        if lits.len() > max_out - out.len() { return Err(String.from("zstd output limit exceeded")) }
+        let mut i = 0usize
+        while i < lits.len() { out.push(lits[i]); i += 1usize }
+        return Ok(())
+    } else if b0 < 128usize {
+        num_seq = b0
+    } else if b0 < 255usize {
+        if p >= block.len() { return Err(String.from("zstd truncated sequences count")) }
+        num_seq = ((b0 - 128usize) << 8u32) + block[p].to_usize()
+        p += 1usize
+    } else {
+        if p + 2usize > block.len() { return Err(String.from("zstd truncated sequences count")) }
+        num_seq = read_u16_le(block, p)?.to_usize() + 0x7F00usize
+        p += 2usize
+    }
+    if p >= block.len() { return Err(String.from("zstd missing symbol compression modes")) }
+    let modes = block[p].to_u32()
+    p += 1usize
+    if (modes & 3u32) != 0u32 { return Err(String.from("zstd reserved sequence mode bits set")) }
+    let ll_mode = (modes >> 6u32) & 3u32
+    let of_mode = (modes >> 4u32) & 3u32
+    let ml_mode = (modes >> 2u32) & 3u32
+    let (ll_t, p1) = load_seq_table(block, p, ll_mode, 9u32, 0u32, st.ll_tbl)?
+    let (of_t, p2) = load_seq_table(block, p1, of_mode, 8u32, 1u32, st.of_tbl)?
+    let (ml_t, p3) = load_seq_table(block, p2, ml_mode, 9u32, 2u32, st.ml_tbl)?
+    st.ll_tbl = clone_fse(ll_t)
+    st.of_tbl = clone_fse(of_t)
+    st.ml_tbl = clone_fse(ml_t)
+
+    let stream = block[p3..block.len()]
+    let mut br = BwdBits.init(stream)?
+    let mut ll_st = br.read_msb(stream, ll_t.accuracy_log)?.to_usize()
+    let mut of_st = br.read_msb(stream, of_t.accuracy_log)?.to_usize()
+    let mut ml_st = br.read_msb(stream, ml_t.accuracy_log)?.to_usize()
+
+    let mut lit_pos = 0usize
+    let mut s = 0usize
+    while s < num_seq {
+        let ll_code = ll_t.syms[ll_st].to_u32()
+        let of_code = of_t.syms[of_st].to_u32()
+        let ml_code = ml_t.syms[ml_st].to_u32()
+        let (ll_base, ll_eb) = ll_base_bits(ll_code)?
+        let (ml_base, ml_eb) = ml_base_bits(ml_code)?
+        if of_code > 31u32 { return Err(String.from("zstd invalid offset code")) }
+        let of_extra = br.read_msb(stream, of_code)?
+        let ml_extra = br.read_msb(stream, ml_eb)?
+        let ll_extra = br.read_msb(stream, ll_eb)?
+        let lit_len = (ll_base + ll_extra).to_usize()
+        let match_len = (ml_base + ml_extra).to_usize()
+        let of_val = ((1u32 << of_code) + of_extra).to_usize()
+
+        let mut offset = 0usize
+        if of_val > 3usize {
+            offset = of_val - 3usize
+            st.rep3 = st.rep2
+            st.rep2 = st.rep1
+            st.rep1 = offset
+        } else {
+            let sel = if lit_len == 0usize { of_val + 1usize } else { of_val }
+            if sel == 1usize {
+                offset = st.rep1
+            } else if sel == 2usize {
+                offset = st.rep2
+                st.rep2 = st.rep1
+                st.rep1 = offset
+            } else if sel == 3usize {
+                offset = st.rep3
+                st.rep3 = st.rep2
+                st.rep2 = st.rep1
+                st.rep1 = offset
+            } else {
+                if st.rep1 <= 1usize { return Err(String.from("zstd invalid repeat offset - 1")) }
+                offset = st.rep1 - 1usize
+                st.rep3 = st.rep2
+                st.rep2 = st.rep1
+                st.rep1 = offset
+            }
+        }
+        if lit_len > lits.len() - lit_pos { return Err(String.from("zstd literal length exceeds buffer")) }
+        if lit_len > max_out - out.len() { return Err(String.from("zstd output limit exceeded")) }
+        let mut li = 0usize
+        while li < lit_len {
+            out.push(lits[lit_pos + li])
+            li += 1usize
+        }
+        lit_pos += lit_len
+
+        let produced = out.len() - frame_start
+        if offset == 0usize || offset > produced || (window_size > 0usize && offset > window_size) {
+            return Err(String.from("zstd invalid match offset"))
+        }
+        if match_len > max_out - out.len() { return Err(String.from("zstd output limit exceeded")) }
+        let mut mi = 0usize
+        while mi < match_len {
+            let b = out[out.len() - offset]
+            out.push(b)
+            mi += 1usize
+        }
+
+        if s + 1usize < num_seq {
+            let ll_add = br.read_msb(stream, ll_t.nb_bits[ll_st].to_u32())?
+            let ml_add = br.read_msb(stream, ml_t.nb_bits[ml_st].to_u32())?
+            let of_add = br.read_msb(stream, of_t.nb_bits[of_st].to_u32())?
+            ll_st = (ll_t.baselines[ll_st] + ll_add).to_usize()
+            ml_st = (ml_t.baselines[ml_st] + ml_add).to_usize()
+            of_st = (of_t.baselines[of_st] + of_add).to_usize()
+        }
+        s += 1usize
+    }
+    let rem = lits.len() - lit_pos
+    if rem > max_out - out.len() { return Err(String.from("zstd output limit exceeded")) }
+    let mut ri = 0usize
+    while ri < rem {
+        out.push(lits[lit_pos + ri])
+        ri += 1usize
+    }
+    Ok(())
+}
+
+/// Decompresses one or more concatenated RFC 8878 Zstandard frames up to `max_out` bytes.
+pub fn zstd_decompress_limited(src: [u8], max_out: usize) -> Result<Vec<u8>, String> {
+    if max_out > 268435456usize { return Err(String.from("zstd output cap exceeds 256 MiB")) }
+    let mut out: Vec<u8> = Vec.new()
+    let mut pos = 0usize
+    while pos < src.len() {
+        let magic = read_u32_le(src, pos)?
+        if magic != 0xFD2FB528u32 { return Err(String.from("zstd bad frame magic")) }
+        pos += 4usize
+        if pos >= src.len() { return Err(String.from("zstd truncated frame descriptor")) }
+        let fhd = src[pos]
+        pos += 1usize
+        if (fhd & 0x08u8) != 0u8 { return Err(String.from("zstd reserved frame header bit set")) }
+        let fcs_flag = ((fhd >> 6u32) & 3u8).to_u32()
+        let single_seg = (fhd & 0x20u8) != 0u8
+        let has_checksum = (fhd & 0x04u8) != 0u8
+        let dict_flag = (fhd & 0x03u8).to_u32()
+        let mut window_size = 0usize
+        if !single_seg {
+            if pos >= src.len() { return Err(String.from("zstd truncated window descriptor")) }
+            let wd = src[pos].to_u32()
+            pos += 1usize
+            let exp = wd >> 3u32
+            let mant = wd & 7u32
+            let base = 1u64 << (10u32 + exp)
+            let win_u64 = base + ((base >> 3u32) * mant.to_u64())
+            if win_u64 > 134217728u64 { return Err(String.from("zstd window exceeds 128 MiB limit")) }
+            window_size = win_u64.to_usize()
+        }
+        if dict_flag != 0u32 {
+            let dlen = if dict_flag == 1u32 { 1usize } else if dict_flag == 2u32 { 2usize } else { 4usize }
+            if dlen > src.len() - pos { return Err(String.from("zstd truncated dict id")) }
+            return Err(String.from("zstd external dictionary unsupported"))
+        }
+        let fcs_len = if fcs_flag == 0u32 {
+            if single_seg { 1usize } else { 0usize }
+        } else if fcs_flag == 1u32 { 2usize } else if fcs_flag == 2u32 { 4usize } else { 8usize }
+        let mut has_fcs = false
+        let mut fcs = 0u64
+        if fcs_len > 0usize {
+            has_fcs = true
+            if fcs_len == 1usize {
+                if pos >= src.len() { return Err(String.from("zstd truncated fcs")) }
+                fcs = src[pos].to_u64(); pos += 1usize
+            } else if fcs_len == 2usize {
+                fcs = read_u16_le(src, pos)?.to_u64() + 256u64; pos += 2usize
+            } else if fcs_len == 4usize {
+                fcs = read_u32_le(src, pos)?.to_u64(); pos += 4usize
+            } else {
+                fcs = read_u64_le(src, pos)?; pos += 8usize
+            }
+            if fcs > (max_out - out.len()).to_u64() {
+                return Err(String.from("zstd frame content size exceeds output limit"))
+            }
+        }
+        let frame_start = out.len()
+        let mut st = ZstdState {
+            huff: HuffTable.empty(),
+            ll_tbl: FseTable.empty(),
+            of_tbl: FseTable.empty(),
+            ml_tbl: FseTable.empty(),
+            rep1: 1usize,
+            rep2: 4usize,
+            rep3: 8usize,
+        }
+        loop {
+            let bh = read_u24_le(src, pos)?
+            pos += 3usize
+            let last_block = (bh & 1u32) != 0u32
+            let btype = (bh >> 1u32) & 3u32
+            let bsize = (bh >> 3u32).to_usize()
+            if btype == 0u32 {
+                if bsize > src.len() - pos { return Err(String.from("zstd truncated raw block")) }
+                if bsize > max_out - out.len() { return Err(String.from("zstd output limit exceeded")) }
+                let mut i = 0usize
+                while i < bsize { out.push(src[pos + i]); i += 1usize }
+                pos += bsize
+            } else if btype == 1u32 {
+                if pos >= src.len() { return Err(String.from("zstd truncated rle block")) }
+                if bsize > max_out - out.len() { return Err(String.from("zstd output limit exceeded")) }
+                let val = src[pos]
+                pos += 1usize
+                let mut i = 0usize
+                while i < bsize { out.push(val); i += 1usize }
+            } else if btype == 2u32 {
+                if bsize > src.len() - pos { return Err(String.from("zstd truncated compressed block")) }
+                decode_compressed_block(src[pos..(pos + bsize)], mut st, mut out, frame_start, max_out, window_size)?
+                pos += bsize
+            } else {
+                return Err(String.from("zstd reserved block type"))
+            }
+            if last_block { break }
+        }
+        let produced = out.len() - frame_start
+        if has_fcs && produced.to_u64() != fcs {
+            return Err(String.from("zstd frame content size mismatch"))
+        }
+        if has_checksum {
+            let want = read_u32_le(src, pos)?
+            pos += 4usize
+            let got = (xxh64_seed0(out.as_slice()[frame_start..out.len()]) & 0xFFFFFFFFu64).to_u32()
+            if got != want { return Err(String.from("zstd content checksum mismatch")) }
+        }
+    }
+    Ok(out)
+}
