@@ -58,6 +58,22 @@ pub use common.{
     MediaFormat, MediaErrorKind, MediaError, MediaLimits,
     ImageRgba, AudioPcm,
 }
+pub use mp4.{
+    Track, Mp4Codec, Mp4Edit, Mp4FrameTime, Mp4Timeline, Mp4MovieClock,
+    Mp4SegmentRef, Mp4SegmentIndex, Mp4SampleMeta, Mp4TfraEntry,
+    Mp4TrackRandomAccess, Mp4SegmentFragment, Mp4SegmentInfo, Mp4SegmentState,
+    mp4_movie_clock, probe_mp4_segment, init_track, parse_init_edits,
+    segment_track, segment_track_next, timed_segment_track,
+    timed_segment_track_next, mp4_segment_clock,
+}
+pub use av1.{
+    decode_av1_main12, decode_av1_depth, decode_av1_still12,
+    decode_av1_packets12, decode_av1_ivf12, decode_mp4_av1_main12,
+    decode_mp4_av1_main12_timed, decode_av1_track12,
+}
+pub use hevc.{
+    decode_hevc_main12, decode_hevc_depth, decode_mp4_hevc_main12,
+}
 
 /// Sniffs media format from leading magic bytes without allocating.
 @no_alloc

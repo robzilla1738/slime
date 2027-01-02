@@ -235,7 +235,46 @@ def make_multi_stsd_frag_mp4(data: bytes, *, tfhd_desc: int | None = 2, trex_des
             return mp4_box(b"moof", rewrite_tree(body, 0, len(body), patch_moof))
         return None
 
-    return rewrite_tree(data, 0, len(data), patch_root)
+    old_moofs = [p for p, _bs, _e, tag in iter_boxes(data, 0, len(data)) if tag == b"moof"]
+    rebuilt = rewrite_tree(data, 0, len(data), patch_root)
+    new_moofs = [p for p, _bs, _e, tag in iter_boxes(rebuilt, 0, len(rebuilt)) if tag == b"moof"]
+    if len(old_moofs) != len(new_moofs):
+        return rebuilt
+    moof_map = dict(zip(old_moofs, new_moofs))
+
+    def patch_tfra(tag: bytes, body: bytes) -> bytes | None:
+        if tag != b"tfra" or len(body) < 16:
+            return None
+        ver = body[0]
+        sizes = word(body, 8)
+        traf_sz = ((sizes >> 4) & 3) + 1
+        trun_sz = ((sizes >> 2) & 3) + 1
+        samp_sz = (sizes & 3) + 1
+        count = word(body, 12)
+        b = bytearray(body)
+        pos = 16
+        step = (16 if ver == 1 else 8) + traf_sz + trun_sz + samp_sz
+        for _ in range(count):
+            if pos + step > len(b):
+                break
+            off_pos = pos + (8 if ver == 1 else 4)
+            if ver == 1:
+                old_off = struct.unpack(">Q", b[off_pos : off_pos + 8])[0]
+                if old_off in moof_map:
+                    b[off_pos : off_pos + 8] = struct.pack(">Q", moof_map[old_off])
+            else:
+                old_off = struct.unpack(">I", b[off_pos : off_pos + 4])[0]
+                if old_off in moof_map:
+                    b[off_pos : off_pos + 4] = struct.pack(">I", moof_map[old_off])
+            pos += step
+        return mp4_box(b"tfra", bytes(b))
+
+    def patch_mfra(tag: bytes, body: bytes) -> bytes | None:
+        if tag == b"mfra":
+            return mp4_box(b"mfra", rewrite_tree(body, 0, len(body), patch_tfra))
+        return None
+
+    return rewrite_tree(rebuilt, 0, len(rebuilt), patch_mfra)
 
 
 def make_two_sps_avc_mp4(root: Path) -> tuple[bytes, bytes]:
