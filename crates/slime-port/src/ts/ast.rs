@@ -131,6 +131,10 @@ pub struct SwitchCase {
 pub enum Stmt {
     /// Object binding, with fields, optional defaults, source, and line.
     ObjectBinding(Vec<(String, Option<Expr>)>, Expr, usize),
+    /// Array destructuring binding `const [a, , b] = expr`.
+    ArrayBinding(Vec<Option<String>>, Expr, usize),
+    /// Multiple comma-separated variable declarators in one statement.
+    Decls(Vec<Stmt>),
     /// `const`/`let`/`var` declaration.
     Var {
         /// True if `const`.
@@ -256,8 +260,10 @@ pub enum Expr {
     Array(Vec<Expr>, usize),
     /// Object literal `{ a: 1, b }`.
     Object(Vec<(String, Expr)>, usize),
-    /// Arrow function `(params) => body`.
+    /// Arrow or function expression `(params) => body`.
     Arrow {
+        /// True when declared `async`.
+        is_async: bool,
         /// Parameters.
         params: Vec<Param>,
         /// Optional return type.

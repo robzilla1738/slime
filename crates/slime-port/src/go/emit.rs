@@ -29,6 +29,8 @@ struct GoCtx {
     fn_ret_types: BTreeMap<String, Vec<String>>,
     /// Function parameter types for literal coercion.
     fn_param_types: BTreeMap<String, Vec<String>>,
+    /// Known concrete variadic functions mapping name -> `(fixed_count, elem_ty)`.
+    variadic_fns: BTreeMap<String, (usize, String)>,
     /// Active function's `Result` mode (`(T, error)` -> `Result<T, str>`).
     in_result_fn: bool,
     /// Active function's expected ok return type.
@@ -101,6 +103,7 @@ pub(crate) fn emit_linked(
         local_types: vec![BTreeMap::new()],
         fn_ret_types: BTreeMap::new(),
         fn_param_types: BTreeMap::new(),
+        variadic_fns: BTreeMap::new(),
         in_result_fn: false,
         cur_ret_ty: "()".to_owned(),
         results: Vec::new(),
@@ -134,6 +137,15 @@ pub(crate) fn emit_linked(
                     ctx.prefixes.insert(fname.clone());
                 }
                 ctx.fn_ret_types.insert(fname.clone(), ret);
+                if let Some(last) = f.params.last() {
+                    if let GoType::Variadic(inner) = &last.ty {
+                        let elem_ty = map_go_type(inner);
+                        if elem_ty != "Any" && !matches!(inner.as_ref(), GoType::Interface(_)) {
+                            ctx.variadic_fns
+                                .insert(fname.clone(), (f.params.len() - 1, elem_ty));
+                        }
+                    }
+                }
                 ctx.fn_param_types
                     .insert(fname, f.params.iter().map(|p| byte_strings::input(&p.ty, raw_strings)).collect());
             }
@@ -192,6 +204,9 @@ pub(crate) fn emit_linked(
                 line,
             } => {
                 ctx.em.flush_comments_before(*line);
+                if name == "_" {
+                    continue;
+                }
                 ctx.cur_iota = *iota;
                 let ts = ty
                     .as_ref()
@@ -423,9 +438,12 @@ impl GoCtx {
                 self.em
                     .diag("M_GO_CHAN", f.line, format!("parameter `{}` uses Go channel", p.name));
             }
-            if matches!(p.ty, GoType::Variadic(_)) {
-                self.em
-                    .diag("M_GO_VARIADIC", f.line, format!("variadic parameter `{}` mapped to Vec", p.name));
+            if let GoType::Variadic(inner) = &p.ty {
+                let elem_ty = map_go_type(inner);
+                if elem_ty == "Any" || matches!(inner.as_ref(), GoType::Interface(_)) {
+                    self.em
+                        .diag("M_GO_VARIADIC", f.line, format!("variadic parameter `{}` mapped to Vec", p.name));
+                }
             }
             if matches!(p.ty, GoType::Interface(_)) {
                 self.em
@@ -586,6 +604,7 @@ impl GoCtx {
     fn binding_type(&self, expr: &Expr) -> Option<String> {
         self.infer_expr_type(expr).or_else(|| match expr {
             Expr::Int(..) => Some("i64".to_owned()),
+            Expr::Unary("-" | "+" | "^", inner, _) => self.binding_type(inner),
             Expr::Ident(n, _) if matches!(n.as_str(), "true" | "false") => Some("bool".to_owned()),
             _ => None,
         })
@@ -905,6 +924,22 @@ impl GoCtx {
                 let v = val.as_deref().filter(|name| *name != "_").map(safe_ident);
                 let es = self.render_expr(expr, None);
                 let ty = self.infer_expr_type(expr);
+                if ty.as_deref().is_some_and(is_int_type) || matches!(expr, Expr::Int(..)) {
+                    let int_ty = ty.unwrap_or_else(|| "i64".to_owned());
+                    let range_hi = self.render_expr(expr, Some(&int_ty));
+                    let index = k.unwrap_or_else(|| format!("_go_index_{line}"));
+                    self.local_types.push(BTreeMap::new());
+                    self.em.writeln(&format!("for {index} in 0{int_ty}..{range_hi} {{"));
+                    self.em.indent += 1;
+                    self.bind_local(&index, int_ty);
+                    self.for_posts.push(None);
+                    self.emit_stmts(body);
+                    self.for_posts.pop();
+                    self.local_types.pop();
+                    self.em.indent -= 1;
+                    self.em.writeln("}");
+                    return;
+                }
                 let elem = ty.as_deref().and_then(|t| t.strip_prefix("Vec<")?.strip_suffix('>'));
                 self.local_types.push(BTreeMap::new());
                 if let (None, Some(value), Some(item)) = (&k, &v, elem) {
@@ -1371,6 +1406,21 @@ impl GoCtx {
                     GoType::Named(n) if n.is_empty() => expected_ty.unwrap_or("unknown").to_owned(),
                     _ => map_go_type(ty),
                 };
+                if let GoType::Map(k_ty, v_ty) = ty {
+                    let ks = map_go_type(k_ty);
+                    let vs = map_go_type(v_ty);
+                    let mut out = format!("{{ let mut _go_map_{line}: Map<{ks}, {vs}> = Map.new()\n");
+                    for (key, expr) in elems {
+                        let Some(key_expr) = key else {
+                            continue;
+                        };
+                        let k_val = self.render_expr(key_expr, Some(&ks));
+                        let v_val = self.render_expr(expr, Some(&vs));
+                        out.push_str(&format!("_go_map_{line}.insert({k_val}, {v_val})\n"));
+                    }
+                    out.push_str(&format!("_go_map_{line} }}"));
+                    return out;
+                }
                 if let GoType::Slice(inner) | GoType::Array(_, inner) = ty {
                     if let GoType::Array(len, _) = ty {
                         if len != "..." && len.parse::<usize>().ok() != Some(elems.len()) {
@@ -1417,34 +1467,56 @@ impl GoCtx {
             }
             Expr::FuncLit {
                 params,
+                results,
                 body,
                 line,
-                ..
             } => {
-                self.em
-                    .diag("M_GO_CLOSURE", *line, "verify Go closure captures and return type");
-                let ps: Vec<String> = params
-                    .iter()
-                    .map(|p| format!("{}: {}", safe_ident(&p.name), map_go_type(&p.ty)))
-                    .collect();
+                let mut closure_scope = BTreeMap::new();
+                let mut param_names = BTreeSet::new();
+                let mut ps = Vec::with_capacity(params.len());
+                let mut has_unsupported_sig = results.len() > 1;
+                for p in params {
+                    if matches!(p.ty, GoType::Chan(_) | GoType::Interface(_) | GoType::Variadic(_)) {
+                        has_unsupported_sig = true;
+                    }
+                    let pname = safe_ident(&p.name);
+                    let ty = map_go_type(&p.ty);
+                    closure_scope.insert(pname.clone(), ty.clone());
+                    param_names.insert(pname.clone());
+                    ps.push(format!("{pname}: {ty}"));
+                }
+                let mut lex_scopes = vec![param_names];
+                let mutates_capture = writes_outer_capture(body, &mut lex_scopes);
+                let ret_ty = match results.as_slice() {
+                    [] => "()".to_owned(),
+                    [r] if matches!(&r.ty, GoType::Named(n) if n == "error") => {
+                        has_unsupported_sig = true;
+                        "()".to_owned()
+                    }
+                    [r] => map_go_type(&r.ty),
+                    _ => "()".to_owned(),
+                };
+                let mut sub_scopes = self.local_types.clone();
+                sub_scopes.push(closure_scope);
                 let mut sub = GoCtx {
                     raw_strings: self.raw_strings,
                     byte_arrays: self.byte_arrays.clone(),
                     prefixes: self.prefixes.clone(),
                     clock: false,
                     helpers: BTreeSet::new(),
-                    current_results: vec![],
+                    current_results: results.iter().map(|r| map_go_type(&r.ty)).collect(),
                     em: PortEmitter::new(Vec::new(), 64),
                     local_imports: self.local_imports.clone(),
                     standard: self.standard.clone(),
                     uses_lowercase: false,
                     imported_members: BTreeSet::new(),
-                    local_types: self.local_types.clone(),
+                    local_types: sub_scopes,
                     fn_ret_types: self.fn_ret_types.clone(),
                     fn_param_types: self.fn_param_types.clone(),
+                    variadic_fns: self.variadic_fns.clone(),
                     in_result_fn: false,
-                    cur_ret_ty: "()".to_owned(),
-                    results: Vec::new(),
+                    cur_ret_ty: ret_ty.clone(),
+                    results: results.clone(),
                     cur_iota: 0,
                     in_test_file: self.in_test_file,
                     for_posts: Vec::new(),
@@ -1455,16 +1527,49 @@ impl GoCtx {
                     sub.emit_stmt(s);
                 }
                 self.uses_lowercase |= sub.uses_lowercase;
+                self.clock |= sub.clock;
+                self.helpers.extend(sub.helpers);
                 self.imported_members.extend(sub.imported_members);
-                let bs = sub
+                self.em.uses_trusted |= sub.em.uses_trusted;
+                self.em.capabilities.extend(sub.em.capabilities);
+                let had_inner_diag = !sub.em.diagnostics.is_empty();
+                for d in sub.em.diagnostics {
+                    self.em.diag(&d.code, d.line, d.message);
+                }
+                self.em.obligations.extend(sub.em.obligations);
+                if has_unsupported_sig || mutates_capture || had_inner_diag {
+                    self.em
+                        .diag("M_GO_CLOSURE", *line, "verify Go closure captures and return type");
+                }
+                let lines: Vec<&str> = sub
                     .em
                     .out
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                format!("fn({}) {{ {bs} }}", ps.join(", "))
+                    .collect();
+                let mut bs = String::new();
+                for (i, part) in lines.iter().enumerate() {
+                    if i > 0 {
+                        let prev = lines[i - 1];
+                        if prev.ends_with('{') || part.starts_with('}') {
+                            bs.push(' ');
+                        } else {
+                            bs.push_str("; ");
+                        }
+                    }
+                    bs.push_str(part);
+                }
+                let ret_clause = if ret_ty == "()" {
+                    String::new()
+                } else {
+                    format!(" -> {ret_ty}")
+                };
+                if ps.is_empty() {
+                    format!("||{ret_clause} {{ {bs} }}")
+                } else {
+                    format!("|{}|{ret_clause} {{ {bs} }}", ps.join(", "))
+                }
             }
             Expr::Unary(op, inner, line) => match *op {
                 "^" => format!("~({})", self.render_expr(inner, expected_ty)),
@@ -1579,6 +1684,17 @@ impl GoCtx {
     }
 
     fn render_call(&mut self, callee: &Expr, args: &[Expr], line: usize) -> String {
+        if let Expr::FuncLit { params, .. } = callee {
+            let ptypes: Vec<String> = params.iter().map(|p| map_go_type(&p.ty)).collect();
+            let c = self.render_expr(callee, None);
+            let rendered: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(i, a)| self.render_expr(a, ptypes.get(i).map(String::as_str)))
+                .collect();
+            let tmp = format!("_go_fn_{line}");
+            return format!("{{ let {tmp} = {c}\n{tmp}({}) }}", rendered.join(", "));
+        }
         if let Some(out) = self.library_call(callee, args) {
             return out;
         }
@@ -1630,6 +1746,38 @@ impl GoCtx {
                 .get(&callee_key)
                 .cloned()
                 .unwrap_or_default();
+            if let Some((fixed, elem_ty)) = self.variadic_fns.get(&callee_key).cloned() {
+                if args.len() >= fixed + skip_test {
+                    let mut rendered: Vec<String> = args
+                        .iter()
+                        .skip(skip_test)
+                        .take(fixed)
+                        .enumerate()
+                        .map(|(i, a)| self.render_expr(a, ptypes.get(i).map(String::as_str)))
+                        .collect();
+                    let trailing = &args[skip_test + fixed..];
+                    let packed = match trailing {
+                        [] => format!("Vec.<{elem_ty}>.new()"),
+                        [Expr::Unary("...", inner, _)] => self.render_expr(inner, None),
+                        items if items.iter().any(|e| matches!(e, Expr::Unary("...", ..))) => {
+                            self.em.diag("M_GO_VARIADIC", line, format!("mixed spread call to `{callee_key}` requires manual review"));
+                            let vals: Vec<String> = items.iter().map(|a| self.render_expr(a, Some(&elem_ty))).collect();
+                            vals.join(", ")
+                        }
+                        items => {
+                            let mut out = format!("{{ let mut _go_v_{line}: Vec<{elem_ty}> = Vec.new()\n");
+                            for a in items {
+                                let v = self.render_expr(a, Some(&elem_ty));
+                                out.push_str(&format!("_go_v_{line}.push({v})\n"));
+                            }
+                            out.push_str(&format!("_go_v_{line} }}"));
+                            out
+                        }
+                    };
+                    rendered.push(packed);
+                    return format!("{}({})", safe_ident(name), rendered.join(", "));
+                }
+            }
             let rendered: Vec<String> = args
                 .iter()
                 .enumerate()
@@ -1820,6 +1968,113 @@ fn collect_mut_targets(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+fn writes_outer_capture(stmts: &[Stmt], scopes: &mut Vec<BTreeSet<String>>) -> bool {
+    let is_local = |scopes: &[BTreeSet<String>], name: &str| {
+        scopes.iter().any(|scope| scope.contains(name))
+    };
+    for st in stmts {
+        match st {
+            Stmt::ShortVar(names, _, _) => {
+                if let Some(cur) = scopes.last_mut() {
+                    cur.extend(names.iter().map(|n| safe_ident(n)));
+                }
+            }
+            Stmt::Var(specs) => {
+                if let Some(cur) = scopes.last_mut() {
+                    for spec in specs {
+                        cur.extend(spec.names.iter().map(|n| safe_ident(n)));
+                    }
+                }
+            }
+            Stmt::Assign { lhs, .. } => {
+                for e in lhs {
+                    if let Some(root) = go_root_ident(e) {
+                        if !is_local(scopes, &safe_ident(&root)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Stmt::IncDec(e, _, _) => {
+                if let Some(root) = go_root_ident(e) {
+                    if !is_local(scopes, &safe_ident(&root)) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::If { init, then_body, else_body, .. } => {
+                scopes.push(BTreeSet::new());
+                let mut hit = false;
+                if let Some(i) = init {
+                    hit |= writes_outer_capture(std::slice::from_ref(i.as_ref()), scopes);
+                }
+                scopes.push(BTreeSet::new());
+                hit |= writes_outer_capture(then_body, scopes);
+                scopes.pop();
+                scopes.push(BTreeSet::new());
+                hit |= writes_outer_capture(else_body, scopes);
+                scopes.pop();
+                scopes.pop();
+                if hit {
+                    return true;
+                }
+            }
+            Stmt::For { init, post, body, .. } => {
+                scopes.push(BTreeSet::new());
+                let mut hit = false;
+                if let Some(i) = init {
+                    hit |= writes_outer_capture(std::slice::from_ref(i.as_ref()), scopes);
+                }
+                scopes.push(BTreeSet::new());
+                hit |= writes_outer_capture(body, scopes);
+                if let Some(p) = post {
+                    hit |= writes_outer_capture(std::slice::from_ref(p.as_ref()), scopes);
+                }
+                scopes.pop();
+                scopes.pop();
+                if hit {
+                    return true;
+                }
+            }
+            Stmt::ForRange { key, val, body, .. } => {
+                let mut loop_scope = BTreeSet::new();
+                if let Some(k) = key {
+                    loop_scope.insert(safe_ident(k));
+                }
+                if let Some(v) = val {
+                    loop_scope.insert(safe_ident(v));
+                }
+                scopes.push(loop_scope);
+                let hit = writes_outer_capture(body, scopes);
+                scopes.pop();
+                if hit {
+                    return true;
+                }
+            }
+            Stmt::Block(body, _) => {
+                scopes.push(BTreeSet::new());
+                let hit = writes_outer_capture(body, scopes);
+                scopes.pop();
+                if hit {
+                    return true;
+                }
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases {
+                    scopes.push(BTreeSet::new());
+                    let hit = writes_outer_capture(&c.body, scopes);
+                    scopes.pop();
+                    if hit {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn go_root_ident(e: &Expr) -> Option<String> {

@@ -30,6 +30,10 @@ struct CCtx {
     typedef_ctypes: BTreeMap<String, CType>,
     /// Struct/union definitions `(is_union, fields)` (for `sizeof(struct S)`).
     struct_ctypes: BTreeMap<String, (bool, Vec<(String, CType)>)>,
+    /// Function parameters declared with C array syntax (decay to LP64 pointers in `sizeof`).
+    cparam_arrays: BTreeSet<String>,
+    /// Integer enumerator values for constant folding and `sizeof` array dimensions.
+    enum_consts: BTreeMap<String, i64>,
     /// Object-like integer `#define` constants (for `sizeof(T[LEN])`).
     define_ints: BTreeMap<String, usize>,
     /// Parameter types of known functions.
@@ -86,6 +90,8 @@ pub(super) fn emit_linked(
         global_ctypes: BTreeMap::new(),
         typedef_ctypes: BTreeMap::new(),
         struct_ctypes: BTreeMap::new(),
+        cparam_arrays: BTreeSet::new(),
+        enum_consts: BTreeMap::new(),
         define_ints: BTreeMap::new(),
         fn_param_types: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
@@ -394,13 +400,13 @@ impl CCtx {
     }
 
     fn record_initializer(&mut self, tag: &str, elems: &[Expr]) -> String {
-        let fields = self.struct_fields[tag].clone();
+        let fields = self.struct_ctypes[tag].1.clone();
         let mut writes = BTreeSet::new();
         let mut cursor = 0;
         let mut parts = Vec::new();
         for element in elems {
             let value = if let Expr::Designated(name, value, line) = element {
-                let Some(index) = fields.iter().position(|(field, _)| field == &safe_ident(name)) else {
+                let Some(index) = fields.iter().position(|(field, _)| safe_ident(field) == safe_ident(name)) else {
                     self.em.diag("M_C_INIT", *line, format!("unknown field `{name}` on {tag}"));
                     continue;
                 };
@@ -409,27 +415,58 @@ impl CCtx {
             } else {
                 element
             };
-            let Some((name, ty)) = fields.get(cursor) else {
+            let Some((raw_name, fty)) = fields.get(cursor) else {
                 self.em.diag("M_C_INIT", value.line(), format!("excess initializer on {tag}"));
                 continue;
             };
+            let name = safe_ident(raw_name);
             if !writes.insert(cursor) {
                 self.em.diag("M_C_INIT", value.line(), format!("overlapping initializer for `{name}`"));
             }
-            parts.push(format!("{name}: {}", self.render_expr(value, Some(ty))));
+            parts.push(format!("{name}: {}", self.render_init_value(value, fty)));
             cursor += 1;
         }
         // C initializes any omitted fields as if they had static storage.
-        for (index, (name, ty)) in fields.iter().enumerate() {
+        for (index, (raw_name, fty)) in fields.iter().enumerate() {
             if !writes.contains(&index) {
-                if !is_int_type(ty) && !matches!(ty.as_str(), "bool" | "f32" | "f64") {
+                let name = safe_ident(raw_name);
+                let ty = self.storage_type(fty);
+                if !is_int_type(&ty) && !matches!(ty.as_str(), "bool" | "f32" | "f64") {
                     self.em.diag("M_C_INIT", elems.first().map_or(1, Expr::line),
                         format!("verify zero initialization for `{name}`"));
                 }
-                parts.push(format!("{name}: {}", default_value_for(ty)));
+                parts.push(format!("{name}: {}", self.zero(fty, &mut BTreeSet::new())));
             }
         }
         format!("{tag} {{ {} }}", parts.join(", "))
+    }
+
+    fn render_init_value(&mut self, value: &Expr, fty: &CType) -> String {
+        if let Expr::InitList(elems, _) = value {
+            if let Some((elem_ty, n)) = self.array(fty) {
+                let mut parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| self.render_init_value(e, &elem_ty))
+                    .collect();
+                if parts.len() == 1 && n > 1 && matches!(elems.first(), Some(Expr::Int(s, _)) if s == "0") {
+                    return format!("[{}; {n}]", parts[0]);
+                }
+                if parts.len() > n {
+                    self.em.diag("M_C_INIT", value.line(), "too many array initializer elements");
+                }
+                while parts.len() < n {
+                    parts.push(self.zero(&elem_ty, &mut BTreeSet::new()));
+                }
+                return format!("[{}]", parts.join(", "));
+            }
+            if fty.ptr_depth == 0 {
+                if let Some(sub_tag) = self.record(fty) {
+                    return self.record_initializer(&sub_tag, elems);
+                }
+            }
+        }
+        let ty = self.storage_type(fty);
+        self.render_expr(value, Some(&ty))
     }
 
     fn emit_item(&mut self, item: &Item) {
@@ -487,9 +524,13 @@ impl CCtx {
                 let mut next_val: i64 = 0;
                 for (vname, val_expr) in variants {
                     if let Some(e) = val_expr {
-                        if let Some(v) = eval_simple_int(e) {
+                        if let Some(v) = eval_simple_int_with(e, &self.enum_consts) {
                             next_val = v;
                         }
+                    }
+                    self.enum_consts.insert(vname.clone(), next_val);
+                    if let Ok(n) = usize::try_from(next_val) {
+                        self.define_ints.insert(vname.clone(), n);
                     }
                     let lit = if next_val < 0 {
                         format!("({next_val}i32)")
@@ -574,6 +615,7 @@ impl CCtx {
 
         let mut scope = BTreeMap::new();
         let mut cscope = BTreeMap::new();
+        let prev_param_arrays = std::mem::take(&mut self.cparam_arrays);
         let mut params_out = Vec::new();
         let mut shadow_mut_params: Vec<(String, String)> = Vec::new();
         let mut mut_written = BTreeSet::new();
@@ -638,6 +680,9 @@ impl CCtx {
             }
             scope.insert(pname.clone(), ty.clone());
             // Keep the source declaration intact for LP64 sizeof(pointer).
+            if !p.ty.array_dims.is_empty() {
+                self.cparam_arrays.insert(p.name.clone());
+            }
             cscope.insert(p.name.clone(), p.ty.clone());
             let kw = if pmut { "mut " } else { "" };
             params_out.push(format!("{kw}{pname}: {ty}"));
@@ -697,6 +742,7 @@ impl CCtx {
         self.local_constants.pop();
         self.local_ctypes.pop();
         self.local_types.pop();
+        self.cparam_arrays = prev_param_arrays;
         self.cur_ret_ty = prev_ret;
         self.em.indent -= 1;
         self.em.writeln("}");
@@ -1096,6 +1142,9 @@ impl CCtx {
                     if name == "printf" && !self.fn_param_types.contains_key(name) {
                         if let Some(output) = self.printf(args) { return output; }
                     }
+                    if name == "puts" && args.len() == 1 && !self.fn_param_types.contains_key(name) {
+                        return format!("println({})", self.render_expr(&args[0], Some("str")));
+                    }
                     if name == "assert" && args.len() == 1 {
                         return format!("assert {}", self.render_cond(&args[0]));
                     }
@@ -1117,7 +1166,9 @@ impl CCtx {
                     .find(|(name, _)| *name == safe_ident(field))
                     .map(|(_, ty)| ty.clone())
             }
-            Expr::Ident(n, _) => self.lookup_type(&safe_ident(n)),
+            Expr::Ident(n, _) => self
+                .lookup_type(&safe_ident(n))
+                .or_else(|| self.enum_consts.contains_key(n).then(|| "i32".to_owned())),
             Expr::Int(s, _) => {
                 let lower = s.to_ascii_lowercase();
                 if lower.ends_with("ull") || lower.ends_with("ul") {
@@ -1253,6 +1304,14 @@ impl CCtx {
                 if self.is_union_ctype(ty) {
                     self.flag_union_use(*line, format!("cast to union-backed type `{}`", ty.base));
                 }
+                if let Expr::InitList(elems, _) = inner.as_ref() {
+                    if let Some(tag) = self.record(ty) {
+                        return self.record_initializer(&tag, elems);
+                    }
+                    if ty.ptr_depth == 0 && !ty.array_dims.is_empty() {
+                        return self.render_init_value(inner, ty);
+                    }
+                }
                 let dst = map_c_type(ty);
                 if self.numeric_argument && matches!(ty.base.as_str(), "intptr_t" | "uintptr_t") {
                     if let Expr::Unary("&", addr, _) = inner.as_ref() {
@@ -1346,6 +1405,12 @@ impl CCtx {
                     if let Expr::Ident(name, _) = base.as_ref() {
                         if self.record_ref(base).is_some() {
                             return format!("{}.{}", safe_ident(name), safe_ident(field));
+                        }
+                    }
+                    if let Expr::Unary("&", inner, _) = base.as_ref() {
+                        if self.value_record_ctype(inner).is_some() {
+                            let b = self.render_expr(inner, None);
+                            return format!("{b}.{}", safe_ident(field));
                         }
                     }
                     self.em
@@ -1451,19 +1516,109 @@ impl CCtx {
         if s.is_empty() {
             return None;
         }
-        // Single identifier: check local/global variable CType first, then typedef/type names.
-        if !s.contains([' ', '*', '[', ']', '(', ')']) {
+        // Single identifier: check parameter-array decay, local/global variable CType, then enum consts.
+        if !s.contains([' ', '*', '[', ']', '(', ')', '.', '-', '>', '"', '\'']) {
+            if self.cparam_arrays.contains(s) {
+                return Some(8);
+            }
             for scope in self.local_ctypes.iter().rev() {
                 if let Some(ty) = scope.get(s) {
                     return self.layout_of_ctype(ty, &mut BTreeSet::new()).map(|(sz, _)| sz);
                 }
             }
-            if let Some(ty) = self.global_ctypes.get(s) {
+            if let Some(ty) = self.global_ctypes.get(&safe_ident(s)).or_else(|| self.global_ctypes.get(s)) {
                 return self.layout_of_ctype(ty, &mut BTreeSet::new()).map(|(sz, _)| sz);
             }
+            if self.enum_consts.contains_key(s) {
+                return Some(4);
+            }
         }
-        let ty = parse_sizeof_ctype(s)?;
-        self.layout_of_ctype(&ty, &mut BTreeSet::new()).map(|(sz, _)| sz)
+        if let Some(ty) = parse_sizeof_ctype(s) {
+            if let Some((sz, _)) = self.layout_of_ctype(&ty, &mut BTreeSet::new()) {
+                return Some(sz);
+            }
+        }
+        let expr = super::parse::parse_sizeof_expr(s)?;
+        self.sizeof_expr(&expr)
+    }
+
+    fn sizeof_expr(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Str(s, _) => s.len().checked_add(1),
+            Expr::Char(..) => Some(4),
+            Expr::Int(raw, _) => {
+                let lower = raw.to_ascii_lowercase();
+                Some(if lower.ends_with("ll") || lower.ends_with('l') { 8 } else { 4 })
+            }
+            Expr::Float(raw, _) => Some(if raw.ends_with('f') || raw.ends_with('F') { 4 } else { 8 }),
+            Expr::Ident(name, _) if self.cparam_arrays.contains(name) => Some(8),
+            Expr::Ident(name, _) if self.enum_consts.contains_key(name) && self.local_ctype(name).is_none() => Some(4),
+            _ => {
+                let ty = self.expr_ctype(expr)?;
+                if ty.base == "void" && ty.ptr_depth == 0 {
+                    return None;
+                }
+                self.layout_of_ctype(&ty, &mut BTreeSet::new()).map(|(sz, _)| sz)
+            }
+        }
+    }
+
+    fn expr_ctype(&self, expr: &Expr) -> Option<CType> {
+        match expr {
+            Expr::Ident(name, _) => {
+                if self.cparam_arrays.contains(name) {
+                    let mut ty = self.local_ctype(name)?.clone();
+                    ty.array_dims.clear();
+                    ty.ptr_depth += 1;
+                    return Some(ty);
+                }
+                self.local_ctype(name).cloned()
+            }
+            Expr::Unary("*", inner, _) => {
+                let mut ty = self.expr_ctype(inner)?;
+                if !ty.array_dims.is_empty() {
+                    ty.array_dims.remove(0);
+                    return Some(ty);
+                }
+                if ty.ptr_depth == 0 {
+                    return None;
+                }
+                ty.ptr_depth -= 1;
+                Some(ty)
+            }
+            Expr::Index(base, _, _) => {
+                let mut ty = self.expr_ctype(base)?;
+                if !ty.array_dims.is_empty() {
+                    ty.array_dims.remove(0);
+                    return Some(ty);
+                }
+                if ty.ptr_depth == 0 {
+                    return None;
+                }
+                ty.ptr_depth -= 1;
+                Some(ty)
+            }
+            Expr::Member { base, field, is_arrow, .. } => {
+                let owner = self.expr_ctype(base)?;
+                if *is_arrow != (owner.ptr_depth == 1) || !owner.array_dims.is_empty() {
+                    return None;
+                }
+                let tag = self.record(&owner)?;
+                let (_, fields) = self.struct_ctypes.get(&tag)?;
+                fields.iter().find(|(n, _)| n == field).map(|(_, ty)| ty.clone())
+            }
+            Expr::Cast(ty, _, _) => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
+    fn value_record_ctype(&self, expr: &Expr) -> Option<CType> {
+        let ty = self.expr_ctype(expr)?;
+        if ty.ptr_depth == 0 && ty.array_dims.is_empty() && self.record(&ty).is_some() {
+            Some(ty)
+        } else {
+            None
+        }
     }
 
     /// Computes `(size, align)` under LP64 rules; returns `None` for unions,
@@ -1664,7 +1819,12 @@ fn default_value_for(ty: &str) -> String {
 }
 
 fn eval_simple_int(expr: &Expr) -> Option<i64> {
+    eval_simple_int_with(expr, &BTreeMap::new())
+}
+
+fn eval_simple_int_with(expr: &Expr, consts: &BTreeMap<String, i64>) -> Option<i64> {
     match expr {
+        Expr::Ident(name, _) => consts.get(name).copied(),
         Expr::Int(s, _) => {
             let clean = s.trim_end_matches(['u', 'U', 'l', 'L']);
             if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
@@ -1673,10 +1833,23 @@ fn eval_simple_int(expr: &Expr) -> Option<i64> {
                 clean.parse::<i64>().ok()
             }
         }
-        Expr::Unary("-", inner, _) => eval_simple_int(inner).map(|v| -v),
-        Expr::Binary("<<", l, r, _) => Some(eval_simple_int(l)? << eval_simple_int(r)?),
-        Expr::Binary("+", l, r, _) => Some(eval_simple_int(l)? + eval_simple_int(r)?),
-        Expr::Binary("-", l, r, _) => Some(eval_simple_int(l)? - eval_simple_int(r)?),
+        Expr::Unary("-", inner, _) => eval_simple_int_with(inner, consts)?.checked_neg(),
+        Expr::Unary("~", inner, _) => Some(!eval_simple_int_with(inner, consts)?),
+        Expr::Binary("<<", l, r, _) => {
+            let shift = u32::try_from(eval_simple_int_with(r, consts)?).ok()?;
+            eval_simple_int_with(l, consts)?.checked_shl(shift)
+        }
+        Expr::Binary(">>", l, r, _) => {
+            let shift = u32::try_from(eval_simple_int_with(r, consts)?).ok()?;
+            eval_simple_int_with(l, consts)?.checked_shr(shift)
+        }
+        Expr::Binary("+", l, r, _) => eval_simple_int_with(l, consts)?.checked_add(eval_simple_int_with(r, consts)?),
+        Expr::Binary("-", l, r, _) => eval_simple_int_with(l, consts)?.checked_sub(eval_simple_int_with(r, consts)?),
+        Expr::Binary("*", l, r, _) => eval_simple_int_with(l, consts)?.checked_mul(eval_simple_int_with(r, consts)?),
+        Expr::Binary("/", l, r, _) => eval_simple_int_with(l, consts)?.checked_div(eval_simple_int_with(r, consts)?),
+        Expr::Binary("|", l, r, _) => Some(eval_simple_int_with(l, consts)? | eval_simple_int_with(r, consts)?),
+        Expr::Binary("&", l, r, _) => Some(eval_simple_int_with(l, consts)? & eval_simple_int_with(r, consts)?),
+        Expr::Binary("^", l, r, _) => Some(eval_simple_int_with(l, consts)? ^ eval_simple_int_with(r, consts)?),
         _ => None,
     }
 }

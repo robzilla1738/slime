@@ -295,7 +295,7 @@ pub(super) fn analyze(units: &[(&str, &CUnit)]) -> Vec<Plan> {
     for ((i, f), usage) in &graph {
         let plan = &mut plans[*i];
         let effects = plan.effects.entry(f.clone()).or_default();
-        if usage.calls.contains("printf") {
+        if usage.calls.contains("printf") || usage.calls.contains("puts") {
             effects.insert("Console".into());
         }
         if usage.calls.contains("time") {
