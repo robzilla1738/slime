@@ -196,6 +196,9 @@ impl Uses {
                 }
                 self.expr(inner);
             }
+            Expr::Unary("!", inner, _) => {
+                self.cond_expr(inner);
+            }
             Expr::Designated(_, e, _)
             | Expr::Cast(_, e, _)
             | Expr::Unary(_, e, _)
@@ -239,12 +242,16 @@ impl Uses {
                             self.non_scalar_ptrs.insert(name.clone());
                         }
                     }
+                } else if matches!(*op, "&&" | "||") {
+                    self.cond_expr(a);
+                    self.cond_expr(b);
+                    return;
                 }
                 self.expr(a);
                 self.expr(b);
             }
             Expr::Ternary(a, b, c, _) => {
-                self.expr(a);
+                self.cond_expr(a);
                 self.expr(b);
                 self.expr(c);
             }
@@ -280,14 +287,14 @@ impl Uses {
                 else_s,
                 ..
             } => {
-                self.expr(cond);
+                self.cond_expr(cond);
                 self.stmt(then_s);
                 if let Some(s) = else_s {
                     self.stmt(s);
                 }
             }
             Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
-                self.expr(cond);
+                self.cond_expr(cond);
                 self.stmt(body);
             }
             Stmt::For {
@@ -301,7 +308,7 @@ impl Uses {
                     self.stmt(s);
                 }
                 if let Some(e) = cond {
-                    self.expr(e);
+                    self.cond_expr(e);
                 }
                 if let Some(e) = step {
                     self.expr(e);
@@ -328,6 +335,25 @@ impl Uses {
             | Stmt::Goto(..)
             | Stmt::Asm(..)
             | Stmt::Empty(_) => {}
+        }
+    }
+
+    fn cond_expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Ident(name, _) => {
+                self.non_scalar_ptrs.insert(name.clone());
+                self.expr(e);
+            }
+            Expr::Unary("!", inner, _) => self.cond_expr(inner),
+            Expr::Binary("&&" | "||", a, b, _) => {
+                self.cond_expr(a);
+                self.cond_expr(b);
+            }
+            Expr::Binary(",", a, b, _) => {
+                self.expr(a);
+                self.cond_expr(b);
+            }
+            _ => self.expr(e),
         }
     }
 }

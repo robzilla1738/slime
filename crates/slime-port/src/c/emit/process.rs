@@ -173,6 +173,12 @@ impl CCtx {
             format!("{rendered}.as_bytes()")
         } else if ty.as_deref().is_some_and(|t| t.starts_with("[u8;")) {
             format!("{rendered}.as_slice()")
+        } else if let Expr::Ident(n, _) = expr {
+            if let Some(off) = self.slice_cursor_params.get(&safe_ident(n)) {
+                format!("{rendered}[{off}..{rendered}.len()]")
+            } else {
+                rendered
+            }
         } else {
             rendered
         }

@@ -40,6 +40,8 @@ struct Processor {
     /// Platform LP64 macros consulted inside `#if`/`#elif`/`#ifdef` only.
     predefined: BTreeMap<String, String>,
     output: Expanded,
+    output_lines: Vec<String>,
+    define_lines: BTreeMap<String, usize>,
     lines: usize,
 }
 
@@ -61,6 +63,10 @@ pub(super) fn expand(root: &Path, label: &str, src: &str) -> Result<Expanded, Po
             line,
             message,
         })?;
+    if !state.output_lines.is_empty() {
+        state.output.source = state.output_lines.join("\n");
+        state.output.source.push('\n');
+    }
     Ok(state.output)
 }
 
@@ -258,7 +264,9 @@ impl Processor {
                                 let name = first_ident(&args);
                                 self.is_defined(name)
                             }
-                            _ => self.eval_if(&args).unwrap_or(false),
+                            _ => self
+                                .eval_if(&args)
+                                .ok_or_else(|| (line, format!("unsupported or invalid #if condition: {args}")))?,
                         };
                     stack.push((enabled, cond));
                     enabled = cond;
@@ -267,9 +275,16 @@ impl Processor {
                     let Some((outer, taken)) = stack.last_mut() else {
                         return Err((line, format!("unexpected #{key}")));
                     };
-                    enabled = *outer
-                        && !*taken
-                        && (key == "else" || self.eval_if(&args).unwrap_or(false));
+                    enabled = if *outer && !*taken {
+                        if key == "else" {
+                            true
+                        } else {
+                            self.eval_if(&args)
+                                .ok_or_else(|| (line, format!("unsupported or invalid #elif condition: {args}")))?
+                        }
+                    } else {
+                        false
+                    };
                     *taken |= enabled;
                 }
                 "endif" => {
@@ -298,15 +313,22 @@ impl Processor {
                 }
                 "define" => {
                     if let Some((name, mac)) = parse_macro_def(&args) {
+                        if let Some(prev_line) = self.define_lines.remove(&name) {
+                            if let Some(slot) = self.output_lines.get_mut(prev_line) {
+                                slot.clear();
+                            }
+                        }
                         let keep_const = mac.params.is_none()
                             && !mac.body.is_empty()
                             && !matches!(
                                 name.as_str(),
                                 "stdin" | "stdout" | "stderr" | "NULL" | "EOF" | "true" | "false"
                             );
-                        self.macros.insert(name, mac);
+                        self.macros.insert(name.clone(), mac);
                         if keep_const {
+                            let idx = self.output_lines.len();
                             self.emit(path, &format!("#define {args}"));
+                            self.define_lines.insert(name, idx);
                         }
                     }
                 }
@@ -314,6 +336,12 @@ impl Processor {
                     let name = first_ident(&args);
                     if !name.is_empty() {
                         self.macros.remove(name);
+                        self.predefined.remove(name);
+                        if let Some(prev_line) = self.define_lines.remove(name) {
+                            if let Some(slot) = self.output_lines.get_mut(prev_line) {
+                                slot.clear();
+                            }
+                        }
                     }
                 }
                 "error" => return Err((line, format!("#error {args}"))),
@@ -502,8 +530,14 @@ impl Processor {
     fn eval_if(&self, expr: &str) -> Option<bool> {
         let expanded = self.expand_text(expr, true);
         let toks = lex_pp_expr(&expanded)?;
+        if toks.is_empty() {
+            return None;
+        }
         let mut p = PpParser { toks: &toks, pos: 0 };
         let val = p.parse_ternary()?;
+        if p.pos != toks.len() {
+            return None;
+        }
         Some(val.0 != 0)
     }
 
@@ -571,8 +605,7 @@ impl Processor {
         if self.active.len() > 1 {
             self.output.headers.insert(self.lines, path.to_owned());
         }
-        self.output.source.push_str(row);
-        self.output.source.push('\n');
+        self.output_lines.push(row.to_owned());
     }
 }
 
@@ -1091,7 +1124,8 @@ impl PpParser<'_> {
                 return None;
             }
             let f = self.parse_ternary()?;
-            return Some(if cond.0 != 0 { t } else { f });
+            let unsigned = t.1 || f.1;
+            return Some((if cond.0 != 0 { t.0 } else { f.0 }, unsigned));
         }
         Some(cond)
     }

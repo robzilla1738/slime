@@ -4,13 +4,13 @@
   "files_total": 147,
   "parse_errors": 45,
   "prod_fns_total": 1141,
-  "prod_fns_clean": 480,
-  "clean_prod_pct": 42.07,
+  "prod_fns_clean": 337,
+  "clean_prod_pct": 29.54,
   "test_fns_total": 867,
   "test_fns_clean": 622,
   "slime_check_ok": 0,
-  "diag_counts": { "M_C_ADDR_OF": 1945, "M_C_ALLOC": 472, "M_C_ARRAY": 25, "M_C_ARROW": 2724, "M_C_FALLTHROUGH": 123, "M_C_GOTO": 988, "M_C_INC_DEC_EXPR": 619, "M_C_INIT": 33, "M_C_LABEL": 236, "M_C_MUT_GLOBAL": 202, "M_C_PRINTF": 140, "M_C_RAW_PTR": 9704, "M_C_SIZEOF": 235, "M_C_UNION": 12, "M_C_VARIADIC": 12 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 147, "M_C_ALLOC": 134, "M_C_ARRAY": 5, "M_C_ARROW": 113, "M_C_FALLTHROUGH": 18, "M_C_GOTO": 24, "M_C_INC_DEC_EXPR": 33, "M_C_INIT": 3, "M_C_LABEL": 24, "M_C_MUT_GLOBAL": 4, "M_C_PRINTF": 24, "M_C_RAW_PTR": 565, "M_C_SIZEOF": 20, "M_C_UNION": 3, "M_C_VARIADIC": 12 },
+  "diag_counts": { "M_C_ADDR_OF": 3210, "M_C_ALLOC": 472, "M_C_ARRAY": 25, "M_C_ARROW": 3400, "M_C_FALLTHROUGH": 123, "M_C_GOTO": 988, "M_C_INC_DEC_EXPR": 621, "M_C_INIT": 33, "M_C_LABEL": 236, "M_C_MUT_GLOBAL": 202, "M_C_PRINTF": 140, "M_C_RAW_PTR": 11465, "M_C_SIZEOF": 287, "M_C_UNION": 423, "M_C_VARIADIC": 12 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 213, "M_C_ALLOC": 134, "M_C_ARRAY": 5, "M_C_ARROW": 227, "M_C_FALLTHROUGH": 18, "M_C_GOTO": 24, "M_C_INC_DEC_EXPR": 35, "M_C_INIT": 3, "M_C_LABEL": 24, "M_C_MUT_GLOBAL": 4, "M_C_PRINTF": 24, "M_C_RAW_PTR": 531, "M_C_SIZEOF": 44, "M_C_UNION": 284, "M_C_VARIADIC": 12 },
   "items": [
 {
   "lang": "c",
@@ -30,8 +30,8 @@
   "uses_trusted": true,
   "obligations_count": 440,
   "capabilities": ["Console", "Process"],
-  "diag_counts": { "M_C_ADDR_OF": 1200, "M_C_ALLOC": 204, "M_C_ARRAY": 2, "M_C_ARROW": 2168, "M_C_FALLTHROUGH": 72, "M_C_GOTO": 959, "M_C_INC_DEC_EXPR": 540, "M_C_LABEL": 223, "M_C_MUT_GLOBAL": 162, "M_C_PRINTF": 7, "M_C_RAW_PTR": 8449, "M_C_SIZEOF": 6, "M_C_UNION": 12 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 41, "M_C_ALLOC": 61, "M_C_ARROW": 51, "M_C_FALLTHROUGH": 4, "M_C_GOTO": 11, "M_C_INC_DEC_EXPR": 17, "M_C_LABEL": 11, "M_C_MUT_GLOBAL": 1, "M_C_PRINTF": 4, "M_C_RAW_PTR": 178, "M_C_SIZEOF": 1, "M_C_UNION": 3 }
+  "diag_counts": { "M_C_ADDR_OF": 1200, "M_C_ALLOC": 204, "M_C_ARRAY": 2, "M_C_ARROW": 2168, "M_C_FALLTHROUGH": 72, "M_C_GOTO": 959, "M_C_INC_DEC_EXPR": 540, "M_C_LABEL": 223, "M_C_MUT_GLOBAL": 162, "M_C_PRINTF": 7, "M_C_RAW_PTR": 10186, "M_C_SIZEOF": 6, "M_C_UNION": 12 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 41, "M_C_ALLOC": 61, "M_C_ARROW": 51, "M_C_FALLTHROUGH": 4, "M_C_GOTO": 11, "M_C_INC_DEC_EXPR": 17, "M_C_LABEL": 11, "M_C_MUT_GLOBAL": 1, "M_C_PRINTF": 4, "M_C_RAW_PTR": 182, "M_C_SIZEOF": 1, "M_C_UNION": 3 }
 },
 {
   "lang": "c",
@@ -72,7 +72,7 @@
   "uses_trusted": true,
   "obligations_count": 40,
   "capabilities": [],
-  "diag_counts": { "M_C_ADDR_OF": 2, "M_C_ALLOC": 35, "M_C_ARROW": 132, "M_C_FALLTHROUGH": 13, "M_C_GOTO": 7, "M_C_INC_DEC_EXPR": 3, "M_C_LABEL": 2, "M_C_RAW_PTR": 72, "M_C_SIZEOF": 67, "M_C_VARIADIC": 2 },
+  "diag_counts": { "M_C_ADDR_OF": 2, "M_C_ALLOC": 35, "M_C_ARROW": 132, "M_C_FALLTHROUGH": 13, "M_C_GOTO": 7, "M_C_INC_DEC_EXPR": 3, "M_C_LABEL": 2, "M_C_RAW_PTR": 102, "M_C_SIZEOF": 67, "M_C_VARIADIC": 2 },
   "dirty_prod_by_diag": { "M_C_ADDR_OF": 1, "M_C_ALLOC": 17, "M_C_ARROW": 8, "M_C_FALLTHROUGH": 3, "M_C_GOTO": 2, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 2, "M_C_RAW_PTR": 19, "M_C_SIZEOF": 9, "M_C_VARIADIC": 2 }
 },
 {
@@ -83,18 +83,18 @@
   "files_total": 7,
   "parse_errors": 0,
   "prod_fns_total": 21,
-  "prod_fns_clean": 14,
-  "clean_prod_pct": 66.67,
+  "prod_fns_clean": 12,
+  "clean_prod_pct": 57.14,
   "test_fns_total": 3,
   "test_fns_clean": 1,
   "comments_total": 95,
   "comments_emitted": 95,
   "result_conversions": 0,
   "uses_trusted": true,
-  "obligations_count": 0,
+  "obligations_count": 1,
   "capabilities": ["Console", "Process"],
-  "diag_counts": { "M_C_ADDR_OF": 2, "M_C_ARRAY": 1, "M_C_INC_DEC_EXPR": 7, "M_C_MUT_GLOBAL": 4, "M_C_PRINTF": 3, "M_C_RAW_PTR": 11, "M_C_SIZEOF": 3 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 2, "M_C_INC_DEC_EXPR": 6, "M_C_MUT_GLOBAL": 1, "M_C_RAW_PTR": 6 }
+  "diag_counts": { "M_C_ADDR_OF": 5, "M_C_ARRAY": 1, "M_C_INC_DEC_EXPR": 7, "M_C_MUT_GLOBAL": 4, "M_C_PRINTF": 3, "M_C_RAW_PTR": 7, "M_C_SIZEOF": 3, "M_C_UNION": 14 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 3, "M_C_INC_DEC_EXPR": 6, "M_C_MUT_GLOBAL": 1, "M_C_RAW_PTR": 4, "M_C_UNION": 8 }
 },
 {
   "lang": "c",
@@ -188,18 +188,18 @@
   "files_total": 4,
   "parse_errors": 0,
   "prod_fns_total": 62,
-  "prod_fns_clean": 50,
-  "clean_prod_pct": 80.65,
+  "prod_fns_clean": 7,
+  "clean_prod_pct": 11.29,
   "test_fns_total": 2,
   "test_fns_clean": 0,
   "comments_total": 51,
   "comments_emitted": 51,
   "result_conversions": 0,
   "uses_trusted": true,
-  "obligations_count": 10,
+  "obligations_count": 11,
   "capabilities": ["Console", "Process"],
-  "diag_counts": { "M_C_ADDR_OF": 4, "M_C_ALLOC": 7, "M_C_FALLTHROUGH": 3, "M_C_GOTO": 5, "M_C_INC_DEC_EXPR": 6, "M_C_INIT": 22, "M_C_LABEL": 1, "M_C_MUT_GLOBAL": 1, "M_C_PRINTF": 3, "M_C_RAW_PTR": 17 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 1, "M_C_ALLOC": 5, "M_C_FALLTHROUGH": 1, "M_C_GOTO": 1, "M_C_INC_DEC_EXPR": 1, "M_C_LABEL": 1, "M_C_PRINTF": 2, "M_C_RAW_PTR": 10 }
+  "diag_counts": { "M_C_ADDR_OF": 34, "M_C_ALLOC": 7, "M_C_ARROW": 292, "M_C_FALLTHROUGH": 3, "M_C_GOTO": 5, "M_C_INC_DEC_EXPR": 7, "M_C_INIT": 22, "M_C_LABEL": 1, "M_C_MUT_GLOBAL": 1, "M_C_PRINTF": 3, "M_C_RAW_PTR": 34, "M_C_SIZEOF": 39, "M_C_UNION": 59 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 13, "M_C_ALLOC": 5, "M_C_ARROW": 42, "M_C_FALLTHROUGH": 1, "M_C_GOTO": 1, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 1, "M_C_PRINTF": 2, "M_C_RAW_PTR": 12, "M_C_SIZEOF": 15, "M_C_UNION": 50 }
 },
 {
   "lang": "c",
@@ -219,8 +219,8 @@
   "uses_trusted": true,
   "obligations_count": 33,
   "capabilities": ["Console", "Process"],
-  "diag_counts": { "M_C_ADDR_OF": 283, "M_C_ALLOC": 7, "M_C_ARROW": 236, "M_C_INC_DEC_EXPR": 2, "M_C_MUT_GLOBAL": 13, "M_C_PRINTF": 40, "M_C_RAW_PTR": 86, "M_C_VARIADIC": 5 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 21, "M_C_ALLOC": 1, "M_C_ARROW": 7, "M_C_INC_DEC_EXPR": 1, "M_C_MUT_GLOBAL": 1, "M_C_RAW_PTR": 28, "M_C_VARIADIC": 5 }
+  "diag_counts": { "M_C_ADDR_OF": 283, "M_C_ALLOC": 7, "M_C_ARROW": 236, "M_C_INC_DEC_EXPR": 2, "M_C_MUT_GLOBAL": 13, "M_C_PRINTF": 40, "M_C_RAW_PTR": 109, "M_C_VARIADIC": 5 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 21, "M_C_ALLOC": 1, "M_C_ARROW": 7, "M_C_INC_DEC_EXPR": 1, "M_C_MUT_GLOBAL": 1, "M_C_RAW_PTR": 29, "M_C_VARIADIC": 5 }
 },
 {
   "lang": "c",
@@ -230,18 +230,18 @@
   "files_total": 2,
   "parse_errors": 0,
   "prod_fns_total": 156,
-  "prod_fns_clean": 36,
-  "clean_prod_pct": 23.08,
+  "prod_fns_clean": 15,
+  "clean_prod_pct": 9.62,
   "test_fns_total": 18,
   "test_fns_clean": 2,
   "comments_total": 229,
   "comments_emitted": 229,
   "result_conversions": 0,
   "uses_trusted": true,
-  "obligations_count": 21,
+  "obligations_count": 22,
   "capabilities": ["Console"],
-  "diag_counts": { "M_C_ADDR_OF": 12, "M_C_ALLOC": 8, "M_C_ARROW": 36, "M_C_GOTO": 6, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 2, "M_C_MUT_GLOBAL": 11, "M_C_PRINTF": 2, "M_C_RAW_PTR": 471, "M_C_VARIADIC": 1 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 9, "M_C_ALLOC": 7, "M_C_ARROW": 13, "M_C_GOTO": 2, "M_C_INC_DEC_EXPR": 1, "M_C_LABEL": 2, "M_C_MUT_GLOBAL": 1, "M_C_PRINTF": 1, "M_C_RAW_PTR": 115, "M_C_VARIADIC": 1 }
+  "diag_counts": { "M_C_ADDR_OF": 15, "M_C_ALLOC": 8, "M_C_ARROW": 204, "M_C_GOTO": 6, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 2, "M_C_MUT_GLOBAL": 11, "M_C_PRINTF": 2, "M_C_RAW_PTR": 349, "M_C_SIZEOF": 13, "M_C_UNION": 236, "M_C_VARIADIC": 1 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 10, "M_C_ALLOC": 7, "M_C_ARROW": 43, "M_C_GOTO": 2, "M_C_INC_DEC_EXPR": 1, "M_C_LABEL": 2, "M_C_MUT_GLOBAL": 1, "M_C_PRINTF": 1, "M_C_RAW_PTR": 75, "M_C_SIZEOF": 9, "M_C_UNION": 122, "M_C_VARIADIC": 1 }
 },
 {
   "lang": "c",
@@ -251,18 +251,18 @@
   "files_total": 8,
   "parse_errors": 0,
   "prod_fns_total": 309,
-  "prod_fns_clean": 177,
-  "clean_prod_pct": 57.28,
+  "prod_fns_clean": 100,
+  "clean_prod_pct": 32.36,
   "test_fns_total": 2,
   "test_fns_clean": 2,
   "comments_total": 462,
   "comments_emitted": 462,
   "result_conversions": 0,
   "uses_trusted": true,
-  "obligations_count": 137,
+  "obligations_count": 138,
   "capabilities": ["Console", "Process"],
-  "diag_counts": { "M_C_ADDR_OF": 109, "M_C_ALLOC": 81, "M_C_ARRAY": 21, "M_C_FALLTHROUGH": 6, "M_C_INIT": 8, "M_C_MUT_GLOBAL": 3, "M_C_PRINTF": 4, "M_C_RAW_PTR": 220, "M_C_SIZEOF": 19, "M_C_VARIADIC": 1 },
-  "dirty_prod_by_diag": { "M_C_ADDR_OF": 51, "M_C_ALLOC": 16, "M_C_ARRAY": 4, "M_C_FALLTHROUGH": 5, "M_C_INIT": 2, "M_C_PRINTF": 4, "M_C_RAW_PTR": 108, "M_C_SIZEOF": 2, "M_C_VARIADIC": 1 }
+  "diag_counts": { "M_C_ADDR_OF": 1338, "M_C_ALLOC": 81, "M_C_ARRAY": 21, "M_C_ARROW": 216, "M_C_FALLTHROUGH": 6, "M_C_INC_DEC_EXPR": 1, "M_C_INIT": 8, "M_C_MUT_GLOBAL": 3, "M_C_PRINTF": 4, "M_C_RAW_PTR": 231, "M_C_SIZEOF": 19, "M_C_UNION": 102, "M_C_VARIADIC": 1 },
+  "dirty_prod_by_diag": { "M_C_ADDR_OF": 103, "M_C_ALLOC": 16, "M_C_ARRAY": 4, "M_C_ARROW": 42, "M_C_FALLTHROUGH": 5, "M_C_INC_DEC_EXPR": 1, "M_C_INIT": 2, "M_C_PRINTF": 4, "M_C_RAW_PTR": 109, "M_C_SIZEOF": 2, "M_C_UNION": 101, "M_C_VARIADIC": 1 }
 },
 {
   "lang": "c",
@@ -282,7 +282,7 @@
   "uses_trusted": true,
   "obligations_count": 89,
   "capabilities": ["Console", "Process"],
-  "diag_counts": { "M_C_ADDR_OF": 271, "M_C_ALLOC": 79, "M_C_INC_DEC_EXPR": 54, "M_C_MUT_GLOBAL": 2, "M_C_PRINTF": 55, "M_C_RAW_PTR": 165, "M_C_SIZEOF": 124 },
+  "diag_counts": { "M_C_ADDR_OF": 271, "M_C_ALLOC": 79, "M_C_INC_DEC_EXPR": 54, "M_C_MUT_GLOBAL": 2, "M_C_PRINTF": 55, "M_C_RAW_PTR": 194, "M_C_SIZEOF": 124 },
   "dirty_prod_by_diag": { "M_C_ALLOC": 3, "M_C_RAW_PTR": 9 }
 },
 {
@@ -303,7 +303,7 @@
   "uses_trusted": true,
   "obligations_count": 12,
   "capabilities": [],
-  "diag_counts": { "M_C_ADDR_OF": 2, "M_C_ALLOC": 10, "M_C_ARROW": 12, "M_C_GOTO": 3, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 2, "M_C_RAW_PTR": 19 },
+  "diag_counts": { "M_C_ADDR_OF": 2, "M_C_ALLOC": 10, "M_C_ARROW": 12, "M_C_GOTO": 3, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 2, "M_C_RAW_PTR": 28 },
   "dirty_prod_by_diag": { "M_C_ADDR_OF": 1, "M_C_ALLOC": 5, "M_C_ARROW": 7, "M_C_GOTO": 2, "M_C_INC_DEC_EXPR": 2, "M_C_LABEL": 2, "M_C_RAW_PTR": 9 }
 },
 {
@@ -366,7 +366,7 @@
   "uses_trusted": true,
   "obligations_count": 6,
   "capabilities": [],
-  "diag_counts": { "M_C_ALLOC": 5, "M_C_ARROW": 5, "M_C_FALLTHROUGH": 1, "M_C_GOTO": 4, "M_C_INC_DEC_EXPR": 3, "M_C_LABEL": 2, "M_C_RAW_PTR": 21 },
+  "diag_counts": { "M_C_ALLOC": 5, "M_C_ARROW": 5, "M_C_FALLTHROUGH": 1, "M_C_GOTO": 4, "M_C_INC_DEC_EXPR": 3, "M_C_LABEL": 2, "M_C_RAW_PTR": 50 },
   "dirty_prod_by_diag": { "M_C_ALLOC": 2, "M_C_ARROW": 1, "M_C_FALLTHROUGH": 1, "M_C_GOTO": 2, "M_C_INC_DEC_EXPR": 3, "M_C_LABEL": 2, "M_C_RAW_PTR": 9 }
 },
 {
@@ -429,7 +429,7 @@
   "uses_trusted": true,
   "obligations_count": 46,
   "capabilities": [],
-  "diag_counts": { "M_C_ADDR_OF": 27, "M_C_ALLOC": 19, "M_C_ARROW": 70, "M_C_FALLTHROUGH": 20, "M_C_RAW_PTR": 65 },
+  "diag_counts": { "M_C_ADDR_OF": 27, "M_C_ALLOC": 19, "M_C_ARROW": 70, "M_C_FALLTHROUGH": 20, "M_C_RAW_PTR": 67 },
   "dirty_prod_by_diag": { "M_C_ADDR_OF": 4, "M_C_ALLOC": 8, "M_C_ARROW": 10, "M_C_FALLTHROUGH": 2, "M_C_RAW_PTR": 26 }
 }
   ]

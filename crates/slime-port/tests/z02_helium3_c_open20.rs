@@ -163,7 +163,7 @@ int main(void) {
 }
 
 #[test]
-fn c_tagged_union_scalar_out_mem_cleanup_and_array_ptr_match_clang() {
+fn c_scalar_out_mem_cleanup_and_array_ptr_match_clang() {
     let d = tmpdir("features");
     let c_src = r#"
 #include <stdint.h>
@@ -172,14 +172,6 @@ fn c_tagged_union_scalar_out_mem_cleanup_and_array_ptr_match_clang() {
 #include <string.h>
 
 typedef uint8_t mat2_t[2][2];
-
-struct TaggedVal {
-    uint8_t type;
-    union {
-        int32_t i;
-        uint32_t u;
-    } as;
-};
 
 struct Box1 { int32_t x; };
 
@@ -220,11 +212,10 @@ cleanup:
 }
 
 int main(void) {
-    struct TaggedVal tv;
-    memset(&tv, 0, sizeof(tv));
-    tv.type = 1u;
-    tv.as.i = 10;
-    bump_scalar(&tv.as.i, 7);
+    struct Box1 z;
+    memset(&z, 0, sizeof(z));
+    z.x = 10;
+    bump_scalar(&z.x, 7);
 
     uint8_t buf[4] = { 0, 0, 0, 0 };
     fill_mat((mat2_t *)buf, 3u);
@@ -244,7 +235,7 @@ int main(void) {
     int32_t c1 = cleanup_sum(-1);
     int32_t c2 = cleanup_sum(4);
     printf("%d,%u,%d,%d,%d,%d,%d,%d,%d,%d\n",
-        tv.as.i, sum_bytes_void(dst, 4), b1->x, pv, av, arr[1], zero_f, c1, c2, (int)!(0));
+        z.x, sum_bytes_void(dst, 4), b1->x, pv, av, arr[1], zero_f, c1, c2, (int)!(0));
     return 0;
 }
 "#;
@@ -267,7 +258,9 @@ fn negative_controls_remain_honestly_flagged() {
     let c_src = r#"
 union RawPun { int i; float f; };
 struct Untagged { union RawPun r; };
+struct TaggedUnion { int tag; union { int i; int j; } u; };
 int use_raw_union(struct Untagged u) { return u.r.i; }
+int use_tagged_union(struct TaggedUnion t) { return t.u.i; }
 int use_raw_void(void *p) { return p != 0 ? 1 : 0; }
 int error_only_goto(int x) {
     if (x < 0) goto fail;
@@ -292,6 +285,7 @@ int alias_plus_step(unsigned char *buf, int n) {
     let m = port_source(SourceLang::C, c_src, "neg.c", false).expect("port neg");
     for (fn_name, code) in [
         ("use_raw_union", "M_C_UNION"),
+        ("use_tagged_union", "M_C_UNION"),
         ("use_raw_void", "M_C_RAW_PTR"),
         ("error_only_goto", "M_C_GOTO"),
         ("nested_loop_goto", "M_C_GOTO"),

@@ -1185,7 +1185,8 @@ impl<'a> Parser<'a> {
         ) || self.typedef_names.contains(w);
         // Scan to matching `)` and ensure the token after is not a binary terminator (`;`, `,`, `)`).
         let mut depth = 0usize;
-        let mut saw_ptr_before_close = false;
+        let mut saw_ptr_cast = false;
+        let mut ptr_phase = false;
         let mut i = self.pos;
         while i < self.toks.len() {
             match &self.toks[i].kind {
@@ -1193,7 +1194,7 @@ impl<'a> Parser<'a> {
                 TokKind::Sym(")") => {
                     depth -= 1;
                     if depth == 0 {
-                        if !is_ty && !saw_ptr_before_close {
+                        if !is_ty && !saw_ptr_cast {
                             return false;
                         }
                         let after = self.toks.get(i + 1).map(|t| &t.kind);
@@ -1211,15 +1212,22 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokKind::Sym("*") if depth == 1 && i > self.pos + 1 => {
-                    let prev = &self.toks[i - 1].kind;
-                    let next = self.toks.get(i + 1).map(|t| &t.kind);
-                    if matches!(prev, TokKind::Ident(_) | TokKind::Sym("*"))
-                        && matches!(next, Some(TokKind::Sym(")" | "*")))
-                    {
-                        saw_ptr_before_close = true;
+                    if i == self.pos + 2 {
+                        saw_ptr_cast = true;
+                        ptr_phase = true;
+                    } else if !ptr_phase {
+                        saw_ptr_cast = false;
                     }
                 }
+                TokKind::Ident(q)
+                    if depth == 1
+                        && ptr_phase
+                        && matches!(q.as_str(), "const" | "volatile" | "restrict") => {}
                 TokKind::Eof => return false,
+                _ if depth == 1 && ptr_phase => {
+                    saw_ptr_cast = false;
+                    ptr_phase = false;
+                }
                 _ => {}
             }
             i += 1;

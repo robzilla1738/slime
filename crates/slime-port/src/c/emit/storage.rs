@@ -41,11 +41,27 @@ impl CCtx {
 
     pub(super) fn storage_type(&self, ty: &CType) -> String {
         if let Some((elem, dims)) = self.array_dims_eval(ty) {
-            let mut out = map_c_type(&elem);
+            let mut out = if elem.is_struct && elem.ptr_depth == 0 {
+                let id = super::ctype_base_ident(&elem);
+                if self.shadowed_struct_tags.contains(&id) {
+                    format!("c_struct_{id}")
+                } else {
+                    map_c_type(&elem)
+                }
+            } else {
+                map_c_type(&elem)
+            };
             for n in dims.iter().rev() {
                 out = format!("[{out}; {n}]");
             }
             out
+        } else if ty.is_struct && ty.ptr_depth == 0 {
+            let id = super::ctype_base_ident(ty);
+            if self.shadowed_struct_tags.contains(&id) {
+                format!("c_struct_{id}")
+            } else {
+                map_c_type(ty)
+            }
         } else {
             map_c_type(ty)
         }

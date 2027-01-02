@@ -42,10 +42,12 @@ struct CCtx {
     fn_ret_types: BTreeMap<String, String>,
     /// Struct field names for lowering C brace initializers `{ a, b }` cleanly.
     struct_fields: BTreeMap<String, Vec<(String, String)>>,
-    /// Union tag names, typedef aliases, and structs containing untagged unions transitively.
+    /// Union tag names, typedef aliases, and structs containing unions transitively.
     union_types: BTreeSet<String>,
-    /// Unions that appear solely inside tagged structs (with a scalar/enum/fn_ptr tag) and never standalone.
-    tagged_union_types: BTreeSet<String>,
+    /// Struct tags colliding with a non-self `typedef` in the separate C tag namespace.
+    shadowed_struct_tags: BTreeSet<String>,
+    /// Local variables mutated inside the active function (disqualifies read-only snapshot copies).
+    cur_mut_written: BTreeSet<String>,
     /// Global variable names whose type touches an untagged union.
     union_globals: BTreeSet<String>,
     /// Function parameters lowered from single-scalar `T *` to `mut T` / `T` borrows.
@@ -115,7 +117,8 @@ pub(super) fn emit_linked(
         fn_ret_types: BTreeMap::new(),
         struct_fields: BTreeMap::new(),
         union_types: BTreeSet::new(),
-        tagged_union_types: BTreeSet::new(),
+        shadowed_struct_tags: BTreeSet::new(),
+        cur_mut_written: BTreeSet::new(),
         union_globals: BTreeSet::new(),
         scalar_borrow_params: BTreeSet::new(),
         fn_scalar_borrows: BTreeMap::new(),
@@ -199,87 +202,14 @@ pub(super) fn emit_linked(
         }
     }
 
-    // Classify unions: standalone or untagged unions stay strictly in `union_types`
-    // (preserving `M_C_UNION`), while unions embedded strictly inside a struct that
-    // carries a discriminant field (`tagged_union_types`) lower as product structs.
-    let mut raw_unions: BTreeSet<String> = ctx.union_types.clone();
-    let mut ru_changed = true;
-    while ru_changed {
-        ru_changed = false;
-        for item in &unit.items {
-            if let Item::Typedef { name, ty, .. } = item {
-                if ty.is_union || raw_unions.contains(&ctype_base_ident(ty)) {
-                    ru_changed |= raw_unions.insert(safe_ident(name));
-                }
-            }
+    // Struct tags and typedef names share separate namespaces in C11.
+    for sname in ctx.struct_ctypes.keys() {
+        if ctx.typedef_ctypes.contains_key(sname) {
+            ctx.shadowed_struct_tags.insert(sname.clone());
         }
     }
-    let mut standalone_unions = BTreeSet::new();
-    let mark_standalone = |ty: &CType, out: &mut BTreeSet<String>| {
-        let id = ctype_base_ident(ty);
-        if ty.is_union || raw_unions.contains(&id) {
-            out.insert(id);
-        }
-    };
-    let mut in_tagged_struct = BTreeSet::new();
-    for item in &unit.items {
-        match item {
-            Item::Global { ty, .. } => mark_standalone(ty, &mut standalone_unions),
-            Item::Fn(f) => {
-                mark_standalone(&f.ret_ty, &mut standalone_unions);
-                for p in &f.params {
-                    mark_standalone(&p.ty, &mut standalone_unions);
-                }
-                if let Some(body) = &f.body {
-                    scan_standalone_unions_stmts(body, &raw_unions, &mut standalone_unions);
-                }
-            }
-            Item::Struct { is_union: false, fields, .. } => {
-                let has_tag = fields.len() >= 2
-                    && fields.iter().any(|(_, fty)| {
-                        fty.ptr_depth == 0
-                            && fty.array_dims.is_empty()
-                            && !fty.is_union
-                            && !raw_unions.contains(&ctype_base_ident(fty))
-                            && !ctx.struct_fields.contains_key(&ctype_base_ident(fty))
-                    });
-                for (_, fty) in fields {
-                    let id = ctype_base_ident(fty);
-                    if fty.is_union || raw_unions.contains(&id) {
-                        if has_tag && fty.ptr_depth == 0 && fty.array_dims.is_empty() {
-                            in_tagged_struct.insert(id);
-                        } else {
-                            standalone_unions.insert(id);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    // Propagate standalone taint through typedef chains.
-    let mut st_changed = true;
-    while st_changed {
-        st_changed = false;
-        for item in &unit.items {
-            if let Item::Typedef { name, ty, .. } = item {
-                let sname = safe_ident(name);
-                let base = ctype_base_ident(ty);
-                if standalone_unions.contains(&base) {
-                    st_changed |= standalone_unions.insert(sname);
-                } else if standalone_unions.contains(&sname) && raw_unions.contains(&base) {
-                    st_changed |= standalone_unions.insert(base);
-                }
-            }
-        }
-    }
-    for u in in_tagged_struct {
-        if !standalone_unions.contains(&u) {
-            ctx.tagged_union_types.insert(u.clone());
-            ctx.union_types.remove(&u);
-        }
-    }
-    // Propagate remaining untagged union taint through typedef aliases and enclosing structs.
+    // Every C union (standalone or embedded) stays flagged `M_C_UNION` until
+    // true overlapping byte-layout storage is lowered with clang parity.
     let mut changed = true;
     while changed {
         changed = false;
@@ -490,15 +420,35 @@ impl CCtx {
             return None;
         }
         let mut tag = ctype_base_ident(ty);
+        if ty.is_struct && self.struct_fields.contains_key(&tag) {
+            return Some(if self.shadowed_struct_tags.contains(&tag) {
+                format!("c_struct_{tag}")
+            } else {
+                tag
+            });
+        }
         for _ in 0..=self.typedef_ctypes.len() {
+            if let Some(base) = self.typedef_ctypes.get(&tag) {
+                if base.ptr_depth != 0 || !base.array_dims.is_empty() {
+                    break;
+                }
+                if base.is_struct {
+                    let btag = ctype_base_ident(base);
+                    if self.struct_fields.contains_key(&btag) {
+                        return Some(if self.shadowed_struct_tags.contains(&btag) {
+                            format!("c_struct_{btag}")
+                        } else {
+                            btag
+                        });
+                    }
+                }
+                tag = ctype_base_ident(base);
+                continue;
+            }
             if self.struct_fields.contains_key(&tag) {
                 return Some(tag);
             }
-            let base = self.typedef_ctypes.get(&tag)?;
-            if base.ptr_depth != 0 || !base.array_dims.is_empty() {
-                break;
-            }
-            tag = ctype_base_ident(base);
+            break;
         }
         None
     }
@@ -614,9 +564,6 @@ impl CCtx {
 
     fn is_union_ctype(&self, ty: &CType) -> bool {
         let id = ctype_base_ident(ty);
-        if self.tagged_union_types.contains(&id) {
-            return false;
-        }
         ty.is_union || self.union_types.contains(&id)
     }
 
@@ -736,7 +683,7 @@ impl CCtx {
                     safe_ident(name)
                 };
                 self.em.flush_comments_before(*line);
-                if *is_union && !self.tagged_union_types.contains(&sname) {
+                if *is_union {
                     self.em.diag(
                         "M_C_UNION",
                         *line,
@@ -749,9 +696,12 @@ impl CCtx {
                         &format!("union {name}"),
                         "Verify active union member discipline and byte layout.",
                     );
-                } else if *is_union {
-                    self.em.writeln(&format!("// C tagged union payload `{name}` (guarded by enclosing tag field)"));
                 }
+                let emitted_name = if !*is_union && self.shadowed_struct_tags.contains(&sname) {
+                    format!("c_struct_{sname}")
+                } else {
+                    sname.clone()
+                };
                 let has_non_copy = fields.iter().any(|(_, fty)| {
                     fty.fn_sig.is_some()
                         || self
@@ -762,7 +712,7 @@ impl CCtx {
                 if !has_non_copy {
                     self.em.writeln("@copy");
                 }
-                self.em.writeln(&format!("pub struct {sname} {{"));
+                self.em.writeln(&format!("pub struct {emitted_name} {{"));
                 self.em.indent += 1;
                 for (fname, fty) in fields {
                     self.em
@@ -888,6 +838,7 @@ impl CCtx {
         let mut shadow_mut_params: Vec<(String, String)> = Vec::new();
         let mut mut_written = BTreeSet::new();
         collect_written_locals(body, &mut mut_written);
+        let prev_mut_written = std::mem::replace(&mut self.cur_mut_written, mut_written.clone());
 
         let process = process::has_argv(f);
         let executable = process || (f.name == "main" && f.params.is_empty() && f.ret_ty.base == "int");
@@ -1131,6 +1082,7 @@ impl CCtx {
         self.byte_void_params = prev_byte_void;
         self.array_ptr_params = prev_array_ptrs;
         self.slice_cursor_params = prev_slice_cursors;
+        self.cur_mut_written = prev_mut_written;
         self.cur_ret_ty = prev_ret;
         self.em.indent -= 1;
         self.em.writeln("}");
@@ -1253,14 +1205,21 @@ impl CCtx {
                         return;
                     }
                     // A local read-only struct borrow (`const T *p = &x;` or `const T *p = q;`)
-                    // is safe to copy into an immutable local `T` when `T` is a `@copy` record.
+                    // is safe to copy into an immutable local `T` only when the source is
+                    // never mutated in this function.
                     let ro_record = if ty.ptr_depth == 1 && ty.is_const {
                         self.record(ty).filter(|_| match init {
                             Some(Expr::Unary("&", inner, _)) => {
-                                self.value_record_ctype(inner)
-                                    .is_some_and(|t| self.record(&t) == self.record(ty))
+                                !expr_root_ident(inner)
+                                    .is_some_and(|r| self.cur_mut_written.contains(&safe_ident(&r)))
+                                    && self
+                                        .value_record_ctype(inner)
+                                        .is_some_and(|t| self.record(&t) == self.record(ty))
                             }
-                            Some(e @ Expr::Ident(..)) => self.record_ref(e) == self.record(ty),
+                            Some(e @ Expr::Ident(n, _)) => {
+                                !self.cur_mut_written.contains(&safe_ident(n))
+                                    && self.record_ref(e) == self.record(ty)
+                            }
                             _ => false,
                         })
                     } else {
@@ -2048,6 +2007,11 @@ impl CCtx {
                             return format!("{sname}.as_bytes()[0usize]");
                         }
                         if self.lookup_type(&sname).is_some_and(|t| t.starts_with('[') && !t.contains(';')) {
+                            self.em.diag(
+                                "M_C_RAW_PTR",
+                                *line,
+                                format!("pointer dereference `*{name}` requires non-null proof or slice migration"),
+                            );
                             return format!("{sname}[0usize]");
                         }
                     }
@@ -2531,67 +2495,49 @@ impl CCtx {
             if !visiting.insert(key.clone()) {
                 return None;
             }
-            let res = if let Some((is_union, fields)) = self.struct_ctypes.get(&key) {
-                if fields.is_empty() || (*is_union && !self.tagged_union_types.contains(&key)) {
-                    None
-                } else if *is_union {
-                    let mut max_size = 0usize;
-                    let mut max_align = 1usize;
-                    let mut ok = true;
-                    for (_, fty) in fields {
-                        let Some((fsz, fal)) = self.layout_of_ctype(fty, visiting) else {
-                            ok = false;
-                            break;
-                        };
-                        max_size = max_size.max(fsz);
-                        max_align = max_align.max(fal.max(1));
-                    }
-                    if ok {
-                        let rem = max_size % max_align;
-                        let sz = if rem != 0 {
-                            max_size.checked_add(max_align - rem)?
-                        } else {
-                            max_size
-                        };
-                        Some((sz, max_align))
-                    } else {
-                        None
-                    }
-                } else {
-                    let mut offset = 0usize;
-                    let mut max_align = 1usize;
-                    let mut ok = true;
-                    for (_, fty) in fields {
-                        let Some((fsz, fal)) = self.layout_of_ctype(fty, visiting) else {
-                            ok = false;
-                            break;
-                        };
-                        let align = fal.max(1);
-                        let rem = offset % align;
-                        if rem != 0 {
-                            offset = offset.checked_add(align - rem)?;
-                        }
-                        offset = offset.checked_add(fsz)?;
-                        max_align = max_align.max(align);
-                    }
-                    if ok {
-                        let rem = offset % max_align;
-                        if rem != 0 {
-                            offset = offset.checked_add(max_align - rem)?;
-                        }
-                        Some((offset, max_align))
-                    } else {
-                        None
-                    }
+            let struct_res = |visiting: &mut BTreeSet<String>| {
+                let (is_union, fields) = self.struct_ctypes.get(&key)?;
+                if fields.is_empty() || *is_union {
+                    return None;
                 }
-            } else if let Some(target) = self.typedef_ctypes.get(&key) {
+                let mut offset = 0usize;
+                let mut max_align = 1usize;
+                let mut ok = true;
+                for (_, fty) in fields {
+                    let Some((fsz, fal)) = self.layout_of_ctype(fty, visiting) else {
+                        ok = false;
+                        break;
+                    };
+                    let align = fal.max(1);
+                    let rem = offset % align;
+                    if rem != 0 {
+                        offset = offset.checked_add(align - rem)?;
+                    }
+                    offset = offset.checked_add(fsz)?;
+                    max_align = max_align.max(align);
+                }
+                if ok {
+                    let rem = offset % max_align;
+                    if rem != 0 {
+                        offset = offset.checked_add(max_align - rem)?;
+                    }
+                    Some((offset, max_align))
+                } else {
+                    None
+                }
+            };
+            let typedef_res = |visiting: &mut BTreeSet<String>| {
+                let target = self.typedef_ctypes.get(&key)?;
                 if target.fn_sig.is_some() {
                     Some((8usize, 8usize))
                 } else {
                     self.layout_of_ctype(target, visiting)
                 }
+            };
+            let res = if ty.is_struct || ty.is_union {
+                struct_res(visiting)
             } else {
-                None
+                typedef_res(visiting).or_else(|| struct_res(visiting))
             };
             visiting.remove(&key);
             res?
@@ -2824,6 +2770,26 @@ fn collect_written_expr(expr: &Expr, out: &mut BTreeSet<String>) {
                 out.insert(safe_ident(&root));
             }
         }
+        Expr::Call(callee, args, _) => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if matches!(name.as_str(), "memcpy" | "memmove" | "memset") {
+                    if let Some(dst) = args.first() {
+                        let inner = match dst {
+                            Expr::Cast(_, x, _) | Expr::Unary("&", x, _) => x.as_ref(),
+                            Expr::Binary("+", base, _, _) => base.as_ref(),
+                            other => other,
+                        };
+                        if let Some(root) = expr_root_ident(inner) {
+                            out.insert(safe_ident(&root));
+                        }
+                    }
+                }
+            }
+            collect_written_expr(callee, out);
+            for a in args {
+                collect_written_expr(a, out);
+            }
+        }
         Expr::Binary(_, l, r, _) => {
             collect_written_expr(l, out);
             collect_written_expr(r, out);
@@ -3038,7 +3004,25 @@ impl CCtx {
                     && self.infer_expr_type(a).as_deref().is_some_and(|t| t.starts_with('[') && t.contains(';'))
                     && !s.ends_with(".as_slice()")
                 {
-                    s.push_str(".as_slice()");
+                    if mp_set.contains(&i) {
+                        s = format!("{s}[0usize..{s}.len()]");
+                    } else {
+                        s.push_str(".as_slice()");
+                    }
+                }
+            } else {
+                let inner = match a {
+                    Expr::Cast(_, x, _) => x.as_ref(),
+                    other => other,
+                };
+                if let Expr::Ident(n, _) = inner {
+                    if self.slice_cursor_params.contains_key(&safe_ident(n)) {
+                        self.em.diag(
+                            "M_C_RAW_PTR",
+                            a.line(),
+                            format!("cursor-stepped slice `{n}` passed to undeclared function `{name}`"),
+                        );
+                    }
                 }
             }
             if mp_set.contains(&i)
@@ -3299,117 +3283,19 @@ fn scan_slice_cursor_expr(
     }
 }
 
-fn scan_standalone_unions_stmts(
-    stmts: &[Stmt],
-    raw_unions: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    for st in stmts {
-        match st {
-            Stmt::VarDecl { ty, init, .. } => {
-                let id = ctype_base_ident(ty);
-                if ty.is_union || raw_unions.contains(&id) {
-                    out.insert(id);
-                }
-                if let Some(e) = init {
-                    scan_standalone_unions_expr(e, raw_unions, out);
-                }
-            }
-            Stmt::Declarations(ss) | Stmt::Block(ss, _) => {
-                scan_standalone_unions_stmts(ss, raw_unions, out);
-            }
-            Stmt::If { cond, then_s, else_s, .. } => {
-                scan_standalone_unions_expr(cond, raw_unions, out);
-                scan_standalone_unions_stmts(std::slice::from_ref(then_s.as_ref()), raw_unions, out);
-                if let Some(el) = else_s {
-                    scan_standalone_unions_stmts(std::slice::from_ref(el.as_ref()), raw_unions, out);
-                }
-            }
-            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
-                scan_standalone_unions_expr(cond, raw_unions, out);
-                scan_standalone_unions_stmts(std::slice::from_ref(body.as_ref()), raw_unions, out);
-            }
-            Stmt::For { init, cond, step, body, .. } => {
-                if let Some(i) = init {
-                    scan_standalone_unions_stmts(std::slice::from_ref(i.as_ref()), raw_unions, out);
-                }
-                if let Some(c) = cond {
-                    scan_standalone_unions_expr(c, raw_unions, out);
-                }
-                if let Some(s) = step {
-                    scan_standalone_unions_expr(s, raw_unions, out);
-                }
-                scan_standalone_unions_stmts(std::slice::from_ref(body.as_ref()), raw_unions, out);
-            }
-            Stmt::Switch { expr, cases, .. } => {
-                scan_standalone_unions_expr(expr, raw_unions, out);
-                for c in cases {
-                    scan_standalone_unions_stmts(&c.body, raw_unions, out);
-                }
-            }
-            Stmt::Label(_, inner, _) => {
-                scan_standalone_unions_stmts(std::slice::from_ref(inner.as_ref()), raw_unions, out);
-            }
-            Stmt::Return(Some(e), _) | Stmt::Expr(e, _) => {
-                scan_standalone_unions_expr(e, raw_unions, out);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn scan_standalone_unions_expr(
-    e: &Expr,
-    raw_unions: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    match e {
-        Expr::Cast(ty, inner, _) => {
-            let id = ctype_base_ident(ty);
-            if ty.is_union || raw_unions.contains(&id) {
-                out.insert(id);
-            }
-            scan_standalone_unions_expr(inner, raw_unions, out);
-        }
-        Expr::Sizeof(what, _) => {
-            if let Some(ty) = parse_sizeof_ctype(what) {
-                let id = ctype_base_ident(&ty);
-                if ty.is_union || raw_unions.contains(&id) {
-                    out.insert(id);
-                }
-            }
-        }
-        Expr::InitList(es, _) => {
-            for x in es {
-                scan_standalone_unions_expr(x, raw_unions, out);
-            }
-        }
-        Expr::Call(f, args, _) => {
-            scan_standalone_unions_expr(f, raw_unions, out);
-            for a in args {
-                scan_standalone_unions_expr(a, raw_unions, out);
-            }
-        }
-        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::ArrayDesignated(a, b, _) => {
-            scan_standalone_unions_expr(a, raw_unions, out);
-            scan_standalone_unions_expr(b, raw_unions, out);
-        }
-        Expr::Ternary(a, b, c, _) => {
-            scan_standalone_unions_expr(a, raw_unions, out);
-            scan_standalone_unions_expr(b, raw_unions, out);
-            scan_standalone_unions_expr(c, raw_unions, out);
-        }
-        Expr::Designated(_, x, _)
-        | Expr::Unary(_, x, _)
-        | Expr::Postfix(_, x, _)
-        | Expr::Member { base: x, .. } => scan_standalone_unions_expr(x, raw_unions, out),
-        _ => {}
-    }
-}
-
 /// Detect a single trailing cleanup label `L:` where every `goto L;` jumps
 /// forward and normal control flow falls through into `L:` (never an
 /// error-only label bypassed by an earlier `return`).
+fn always_exits(st: &Stmt) -> bool {
+    match st {
+        Stmt::Return(..) | Stmt::Goto(..) => true,
+        Stmt::Block(ss, _) | Stmt::Declarations(ss) => ss.iter().any(always_exits),
+        Stmt::If { then_s, else_s: Some(el), .. } => always_exits(then_s) && always_exits(el),
+        Stmt::Label(_, inner, _) => always_exits(inner),
+        _ => false,
+    }
+}
+
 fn split_cleanup_goto(body: &[Stmt]) -> Option<(&[Stmt], String, Vec<Stmt>)> {
     let label_pos = body.iter().position(|s| matches!(s, Stmt::Label(..)))?;
     if label_pos == 0 {
@@ -3419,8 +3305,8 @@ fn split_cleanup_goto(body: &[Stmt]) -> Option<(&[Stmt], String, Vec<Stmt>)> {
         return None;
     };
     let prefix = &body[..label_pos];
-    // Reject if prefix ends with an unconditional return/goto (error-only jump target).
-    if matches!(prefix.last(), Some(Stmt::Return(..))) {
+    // Reject if prefix always exits unconditionally (error-only jump target).
+    if prefix.iter().any(always_exits) {
         return None;
     }
     let mut gotos = BTreeSet::new();
