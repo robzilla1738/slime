@@ -417,16 +417,20 @@ fn emit_go_type_defs_and_conv(
             for v in &e.variants {
                 if let Some(p) = &v.payload {
                     let _ = writeln!(out, "    case {}:\n        C.slime_go_set_{ename}_{}(&out, {})", v.tag, v.name, go_expr_to_c(module, p, &format!("v.{}", to_pascal_case(&v.name))));
+                } else {
+                    let _ = writeln!(out, "    case {}:", v.tag);
                 }
             }
-            out.push_str("    }\n    return out\n}\n\n");
+            out.push_str("    default:\n        panic(\"slime: invalid enum tag\")\n    }\n    return out\n}\n\n");
             let _ = writeln!(out, "func fromC_{ename}(c C.{ename}) {ename} {{\n    out := {ename}{{Tag: int32(c.tag)}}\n    switch out.Tag {{");
             for v in &e.variants {
                 if let Some(p) = &v.payload {
                     let _ = writeln!(out, "    case {}:\n        out.{} = {}", v.tag, to_pascal_case(&v.name), go_expr_from_c(module, p, &format!("C.slime_go_get_{ename}_{}(c)", v.name)));
+                } else {
+                    let _ = writeln!(out, "    case {}:", v.tag);
                 }
             }
-            out.push_str("    }\n    return out\n}\n\n");
+            out.push_str("    default:\n        panic(\"slime: invalid enum tag\")\n    }\n    return out\n}\n\n");
         }
         AbiType::Tuple(elems) => {
             let name = format!("Slime{}", module.mangle_type_name(ty));
@@ -466,7 +470,7 @@ fn emit_go_type_defs_and_conv(
             );
             let _ = writeln!(
                 out,
-                "func fromC_{name}(c C.{name}) {name} {{\n    return {name}{{IsSome: c.is_some != 0, Value: {}}}\n}}\n",
+                "func fromC_{name}(c C.{name}) {name} {{\n    out := {name}{{IsSome: c.is_some != 0}}\n    if out.IsSome {{ out.Value = {} }}\n    return out\n}}\n",
                 go_expr_from_c(module, inner, "c.value")
             );
         }
@@ -609,7 +613,10 @@ fn go_needs_c_tmp(module: &ExportModule) -> bool {
 }
 
 fn go_needs_str_from_c(module: &ExportModule) -> bool {
-    module.functions.iter().any(|f| go_type_contains(module, &f.ret, &|t| matches!(t, AbiType::Str)))
+    module.functions.iter().any(|f| {
+        go_type_contains(module, &f.ret, &|t| matches!(t, AbiType::Str))
+            || f.params.iter().any(|p| go_type_contains(module, &p.ty, &|t| matches!(t, AbiType::Str)))
+    })
         || module.structs.iter().any(|s| s.fields.iter().any(|f| go_type_contains(module, &f.ty, &|t| matches!(t, AbiType::Str))))
         || module.enums.iter().any(|e| e.variants.iter().filter_map(|v| v.payload.as_ref()).any(|p| go_type_contains(module, p, &|t| matches!(t, AbiType::Str))))
 }

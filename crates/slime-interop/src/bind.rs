@@ -75,6 +75,9 @@ pub struct BindOptions {
     pub emit_safe_wrappers: bool,
     /// Optional fixed-arity C11 trampoline specifications emitted for variadic declarations.
     pub variadic_trampolines: Vec<VariadicWrapperSpec>,
+    /// Confine `clang` bindgen subprocesses with OS network/write sandboxing (defaults to `true`
+    /// on macOS via `sandbox-exec`, and fails closed when explicitly enabled on unsupported hosts).
+    pub sandbox_bindgen: bool,
 }
 
 impl BindOptions {
@@ -98,6 +101,7 @@ impl BindOptions {
             include_umbrella_siblings: false,
             emit_safe_wrappers: false,
             variadic_trampolines: Vec::new(),
+            sandbox_bindgen: cfg!(target_os = "macos"),
         }
     }
 }
@@ -2074,9 +2078,8 @@ fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
     let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-Xclang", "-ast-dump=json", "-fsyntax-only"])
         .arg(&opts.header);
-    let output = cmd
-        .output()
-        .map_err(|e| BindError::ToolIo(e.to_string()))?;
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen)
+        .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -2088,9 +2091,8 @@ fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
 fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
     let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-dM", "-E"]).arg(&opts.header);
-    let output = cmd
-        .output()
-        .map_err(|e| BindError::ToolIo(e.to_string()))?;
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen)
+        .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -2773,6 +2775,21 @@ pub struct VariadicWrapperSpec {
     pub extra_args: Vec<CType>,
 }
 
+fn is_c_or_slime_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
+            | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
+            | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+            | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
+            | "volatile" | "while" | "as" | "async" | "await" | "fn" | "impl" | "in" | "let"
+            | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "self" | "Self"
+            | "trait" | "true" | "false" | "type" | "use" | "where"
+            | "uses" | "needs" | "take" | "defer" | "errdefer" | "test"
+            | "capability" | "export" | "linear" | "copy"
+    )
+}
+
 fn is_clean_c_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false };
@@ -2843,9 +2860,10 @@ pub fn emit_variadic_trampolines(
     }
     for t in &bound.typedefs { used.insert(t.name.clone()); }
     for c in &bound.constants { used.insert(c.name.clone()); }
+    for lh in &bound.linear_handles { used.insert(lh.wrapper_name.clone()); }
 
     for spec in specs {
-        if !is_clean_c_ident(&spec.wrapper_name) {
+        if !is_clean_c_ident(&spec.wrapper_name) || is_c_or_slime_keyword(&spec.wrapper_name) {
             return Err(BindError::Io(format!(
                 "invalid wrapper identifier `{}`",
                 spec.wrapper_name
@@ -2924,10 +2942,30 @@ pub fn emit_variadic_trampolines(
     Ok((c_out, slime_out))
 }
 
-/// Renders explicit diagnostics for every skipped variadic C function.
+/// Renders explicit diagnostics for every skipped variadic C function,
+/// distinguishing wrappable declarations from unsupported fixed-signature ABI shapes.
 pub fn format_variadic_wrapper_notes(bound: &BoundHeader) -> String {
     let mut out = String::new();
     for sk in bound.skipped.iter().filter(|s| s.reason.contains("variadic")) {
+        if let Some(decl) = bound.variadics.iter().find(|v| v.name == sk.name) {
+            let bad_shape = ctype_to_c_decl(&decl.ret).err().or_else(|| {
+                decl.params.iter().find_map(|p| {
+                    if matches!(p.ty, CType::Void) {
+                        Some(BindError::Io(format!("void fixed parameter `{}`", p.name)))
+                    } else {
+                        ctype_to_c_decl(&p.ty).err()
+                    }
+                })
+            });
+            if let Some(err) = bad_shape {
+                let _ = writeln!(
+                    out,
+                    "variadic `{}`: {} — unsupported ABI shape for generated trampoline ({err})",
+                    sk.name, sk.reason
+                );
+                continue;
+            }
+        }
         let _ = writeln!(
             out,
             "variadic `{}`: {} — use `emit_variadic_trampolines` to generate typed fixed-arity C wrappers",
