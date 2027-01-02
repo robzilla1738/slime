@@ -32,7 +32,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <stdatomic.h>
 #include <pthread.h>
 
 /* Each entry and its captures live in the declaring lexical scope.
@@ -1334,7 +1333,11 @@ static inline void slime_eprintln_str(slime_str s) {
     if (s.len) fwrite(s.ptr, 1, s.len, stderr);
     fputc('\n', stderr);
 }
-static inline void slime_println_i64(int64_t v) { printf("%" PRId64 "\n", v); }
+static inline void slime_print_i64(int64_t v, bool newline) {
+    printf("%" PRId64, v);
+    if (newline) putchar('\n');
+}
+static inline void slime_println_i64(int64_t v) { slime_print_i64(v, true); }
 static inline void slime_print_u128(slime_u128 v, bool newline) {
     char digits[39];
     size_t n = 0;
@@ -1342,8 +1345,39 @@ static inline void slime_print_u128(slime_u128 v, bool newline) {
     while (n) putchar(digits[--n]);
     if (newline) putchar('\n');
 }
-static inline void slime_println_u64(uint64_t v) { printf("%" PRIu64 "\n", v); }
-static inline void slime_println_bool(bool v) { puts(v ? "true" : "false"); }
+static inline void slime_print_u64(uint64_t v, bool newline) {
+    printf("%" PRIu64, v);
+    if (newline) putchar('\n');
+}
+static inline void slime_println_u64(uint64_t v) { slime_print_u64(v, true); }
+static inline void slime_print_bool(bool v, bool newline) {
+    fputs(v ? "true" : "false", stdout);
+    if (newline) putchar('\n');
+}
+static inline void slime_println_bool(bool v) { slime_print_bool(v, true); }
+static inline void slime_print_char(uint32_t cp, bool newline) {
+    uint8_t buf[4];
+    size_t len = 0;
+    if (cp <= 0x7Fu) {
+        buf[len++] = (uint8_t)cp;
+    } else if (cp <= 0x7FFu) {
+        buf[len++] = (uint8_t)(0xC0u | (cp >> 6));
+        buf[len++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else if (cp <= 0xFFFFu) {
+        buf[len++] = (uint8_t)(0xE0u | (cp >> 12));
+        buf[len++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        buf[len++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else if (cp <= 0x10FFFFu) {
+        buf[len++] = (uint8_t)(0xF0u | (cp >> 18));
+        buf[len++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        buf[len++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        buf[len++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else {
+        buf[0] = 0xEFu; buf[1] = 0xBFu; buf[2] = 0xBDu; len = 3;
+    }
+    fwrite(buf, 1, len, stdout);
+    if (newline) fputc('\n', stdout);
+}
 
 /* Process capability */
 static inline uint32_t slime_process_arg_count(void) {
@@ -1965,16 +1999,34 @@ static inline slime_atomic_u64 slime_atomic_u64_new(uint64_t v) {
     atomic_init(p, v);
     return (slime_atomic_u64){ p };
 }
+static inline void slime_atomic_u64_drop(void **args) {
+    slime_atomic_u64 *a = (slime_atomic_u64 *)args[0];
+    free(a->cell);
+    a->cell = NULL;
+}
+static inline slime_atomic_u64 slime_atomic_u64_take(slime_atomic_u64 *a) {
+    slime_atomic_u64 out = *a;
+    a->cell = NULL;
+    return out;
+}
+static inline void slime_atomic_u64_replace(slime_atomic_u64 *a, slime_atomic_u64 v) {
+    slime_atomic_u64_drop((void *[]){ a });
+    *a = v;
+}
 static inline uint64_t slime_atomic_u64_load(slime_atomic_u64 a) {
+    if (!a.cell) slime_trap("AtomicU64 dropped");
     return atomic_load_explicit(a.cell, memory_order_seq_cst);
 }
 static inline void slime_atomic_u64_store(slime_atomic_u64 a, uint64_t v) {
+    if (!a.cell) slime_trap("AtomicU64 dropped");
     atomic_store_explicit(a.cell, v, memory_order_seq_cst);
 }
 static inline uint64_t slime_atomic_u64_fetch_add(slime_atomic_u64 a, uint64_t d) {
+    if (!a.cell) slime_trap("AtomicU64 dropped");
     return atomic_fetch_add_explicit(a.cell, d, memory_order_seq_cst);
 }
 static inline uint64_t slime_atomic_u64_cas(slime_atomic_u64 a, uint64_t exp, uint64_t des) {
+    if (!a.cell) slime_trap("AtomicU64 dropped");
     atomic_compare_exchange_strong_explicit(a.cell, &exp, des, memory_order_seq_cst, memory_order_seq_cst);
     return exp;
 }
@@ -1985,16 +2037,461 @@ static inline slime_atomic_bool slime_atomic_bool_new(bool v) {
     atomic_init(p, v);
     return (slime_atomic_bool){ p };
 }
+static inline void slime_atomic_bool_drop(void **args) {
+    slime_atomic_bool *a = (slime_atomic_bool *)args[0];
+    free(a->cell);
+    a->cell = NULL;
+}
+static inline slime_atomic_bool slime_atomic_bool_take(slime_atomic_bool *a) {
+    slime_atomic_bool out = *a;
+    a->cell = NULL;
+    return out;
+}
+static inline void slime_atomic_bool_replace(slime_atomic_bool *a, slime_atomic_bool v) {
+    slime_atomic_bool_drop((void *[]){ a });
+    *a = v;
+}
 static inline bool slime_atomic_bool_load(slime_atomic_bool a) {
+    if (!a.cell) slime_trap("AtomicBool dropped");
     return atomic_load_explicit(a.cell, memory_order_seq_cst);
 }
 static inline void slime_atomic_bool_store(slime_atomic_bool a, bool v) {
+    if (!a.cell) slime_trap("AtomicBool dropped");
     atomic_store_explicit(a.cell, v, memory_order_seq_cst);
 }
 static inline bool slime_atomic_bool_swap(slime_atomic_bool a, bool v) {
+    if (!a.cell) slime_trap("AtomicBool dropped");
     return atomic_exchange_explicit(a.cell, v, memory_order_seq_cst);
 }
-static inline bool slime_atomic_bool_cas(slime_atomic_bool a, bool exp, bool des) {
-    atomic_compare_exchange_strong_explicit(a.cell, &exp, des, memory_order_seq_cst, memory_order_seq_cst);
-    return exp;
+
+/* Deterministic programmable-history replay runtime (`Tape`, `Run`, `Branch`). */
+typedef void (*slime_replay_step_fn)(void *world, const void *input, const void *params);
+typedef void (*slime_replay_gen_fn)(void **env, uint32_t tick, void *out);
+typedef bool (*slime_replay_pred_fn)(void **env, const void *world);
+typedef void (*slime_replay_obs_fn)(void **env, const void *world, void *out);
+
+typedef struct {
+    _Atomic uint32_t rc;
+    uint8_t *data;
+    size_t len;
+    size_t elem_size;
+    slime_walk visit;
+} slime_replay_tape_obj;
+
+typedef struct { slime_replay_tape_obj *p; } slime_replay_tape;
+
+typedef struct {
+    uint32_t start_tick;
+    slime_replay_step_fn step_fn;
+    uint8_t *params;
+} slime_replay_seg;
+
+typedef struct {
+    uint32_t tick;
+    uint8_t *state;
+} slime_replay_ckpt;
+
+typedef struct {
+    _Atomic uint32_t rc;
+    slime_replay_tape_obj *tape;
+    uint32_t ticks;
+    size_t world_size;
+    slime_walk world_visit;
+    size_t params_size;
+    slime_walk params_visit;
+    slime_replay_seg *segs;
+    size_t segs_len;
+    slime_replay_ckpt *ckpts;
+    size_t ckpts_len;
+    size_t ckpts_cap;
+} slime_replay_run_obj;
+
+typedef struct { slime_replay_run_obj *p; } slime_replay_run;
+
+typedef struct {
+    slime_replay_tape_obj *tape;
+    uint32_t after_tick;
+    size_t world_size;
+    slime_walk world_visit;
+    size_t params_size;
+    slime_walk params_visit;
+    uint8_t *origin;
+    uint8_t *state;
+    slime_replay_step_fn step_fn;
+    uint8_t *params;
+    slime_replay_seg *prefix_segs;
+    size_t prefix_segs_len;
+} slime_replay_branch_obj;
+
+typedef struct { slime_replay_branch_obj *p; } slime_replay_branch;
+
+static inline uint8_t *slime_replay_copy_buf(const void *src, size_t size, slime_walk visit) {
+    if (!src || size == 0) return NULL;
+    uint8_t *dst = (uint8_t *)slime_xmalloc(size);
+    memcpy(dst, src, size);
+    if (visit) visit(dst, SL_DUP, 0);
+    return dst;
+}
+static inline void slime_replay_free_buf(uint8_t *buf, slime_walk visit) {
+    if (!buf) return;
+    if (visit) visit(buf, SL_FREE, 0);
+    free(buf);
+}
+
+static inline slime_replay_tape_obj *slime_replay_tape_retain_obj(slime_replay_tape_obj *o) {
+    if (o) atomic_fetch_add_explicit(&o->rc, 1u, memory_order_relaxed);
+    return o;
+}
+static inline void slime_replay_tape_release_obj(slime_replay_tape_obj *o) {
+    if (!o) return;
+    if (atomic_fetch_sub_explicit(&o->rc, 1u, memory_order_acq_rel) == 1u) {
+        if (o->visit) {
+            for (size_t i = 0; i < o->len; ++i) o->visit(o->data + i * o->elem_size, SL_FREE, 0);
+        }
+        free(o->data);
+        free(o);
+    }
+}
+static inline slime_replay_tape slime_replay_tape_clone(slime_replay_tape t) {
+    return (slime_replay_tape){ slime_replay_tape_retain_obj(t.p) };
+}
+static inline void slime_replay_tape_drop(void **args) {
+    slime_replay_tape *t = (slime_replay_tape *)args[0];
+    slime_replay_tape_release_obj(t->p);
+    t->p = NULL;
+}
+static inline slime_replay_tape slime_replay_tape_take(slime_replay_tape *t) {
+    slime_replay_tape out = *t;
+    t->p = NULL;
+    return out;
+}
+static inline void slime_replay_tape_replace(slime_replay_tape *t, slime_replay_tape v) {
+    slime_replay_tape_drop((void *[]){ t });
+    *t = v;
+}
+
+static inline slime_replay_tape slime_replay_tape_generate(
+    uint32_t len, size_t elem_size, slime_walk visit, slime_replay_gen_fn gen, void **env
+) {
+    if (elem_size && (size_t)len > SIZE_MAX / elem_size) slime_trap("tape allocation overflow");
+    slime_replay_tape_obj *o = (slime_replay_tape_obj *)slime_xmalloc(sizeof(*o));
+    atomic_init(&o->rc, 1u);
+    o->len = (size_t)len;
+    o->elem_size = elem_size ? elem_size : 1u;
+    o->visit = visit;
+    o->data = len ? (uint8_t *)slime_xmalloc((size_t)len * o->elem_size) : NULL;
+    for (uint32_t t = 0; t < len; ++t) gen(env, t, o->data + (size_t)t * o->elem_size);
+    return (slime_replay_tape){ o };
+}
+static inline size_t slime_replay_tape_len(slime_replay_tape t) {
+    return t.p ? t.p->len : 0u;
+}
+static inline bool slime_replay_tape_get(slime_replay_tape t, uint32_t tick, void *out) {
+    if (!t.p || (size_t)tick >= t.p->len) return false;
+    memcpy(out, t.p->data + (size_t)tick * t.p->elem_size, t.p->elem_size);
+    if (t.p->visit) t.p->visit(out, SL_DUP, 0);
+    return true;
+}
+
+static inline void slime_replay_run_push_ckpt(slime_replay_run_obj *r, uint32_t tick, const void *state) {
+    if (r->ckpts_len == r->ckpts_cap) {
+        size_t nc = r->ckpts_cap ? r->ckpts_cap * 2u : 8u;
+        r->ckpts = (slime_replay_ckpt *)slime_xrealloc(r->ckpts, nc * sizeof(*r->ckpts));
+        r->ckpts_cap = nc;
+    }
+    r->ckpts[r->ckpts_len++] = (slime_replay_ckpt){ tick, slime_replay_copy_buf(state, r->world_size, r->world_visit) };
+}
+static inline slime_replay_seg slime_replay_run_seg_for(const slime_replay_run_obj *r, uint32_t tick) {
+    slime_replay_seg cur = r->segs[0];
+    for (size_t i = 1; i < r->segs_len; ++i) {
+        if (r->segs[i].start_tick <= tick) cur = r->segs[i];
+        else break;
+    }
+    return cur;
+}
+static inline slime_replay_run_obj *slime_replay_run_retain_obj(slime_replay_run_obj *o) {
+    if (o) atomic_fetch_add_explicit(&o->rc, 1u, memory_order_relaxed);
+    return o;
+}
+static inline void slime_replay_run_release_obj(slime_replay_run_obj *o) {
+    if (!o) return;
+    if (atomic_fetch_sub_explicit(&o->rc, 1u, memory_order_acq_rel) == 1u) {
+        slime_replay_tape_release_obj(o->tape);
+        for (size_t i = 0; i < o->segs_len; ++i) slime_replay_free_buf(o->segs[i].params, o->params_visit);
+        free(o->segs);
+        for (size_t i = 0; i < o->ckpts_len; ++i) slime_replay_free_buf(o->ckpts[i].state, o->world_visit);
+        free(o->ckpts);
+        free(o);
+    }
+}
+static inline slime_replay_run slime_replay_run_clone(slime_replay_run r) {
+    return (slime_replay_run){ slime_replay_run_retain_obj(r.p) };
+}
+static inline void slime_replay_run_drop(void **args) {
+    slime_replay_run *r = (slime_replay_run *)args[0];
+    slime_replay_run_release_obj(r->p);
+    r->p = NULL;
+}
+static inline slime_replay_run slime_replay_run_take(slime_replay_run *r) {
+    slime_replay_run out = *r;
+    r->p = NULL;
+    return out;
+}
+static inline void slime_replay_run_replace(slime_replay_run *r, slime_replay_run v) {
+    slime_replay_run_drop((void *[]){ r });
+    *r = v;
+}
+
+static inline void slime_replay_branch_drop(void **args) {
+    slime_replay_branch *b = (slime_replay_branch *)args[0];
+    slime_replay_branch_obj *o = b->p;
+    if (o) {
+        slime_replay_tape_release_obj(o->tape);
+        slime_replay_free_buf(o->origin, o->world_visit);
+        slime_replay_free_buf(o->state, o->world_visit);
+        slime_replay_free_buf(o->params, o->params_visit);
+        for (size_t i = 0; i < o->prefix_segs_len; ++i) slime_replay_free_buf(o->prefix_segs[i].params, o->params_visit);
+        free(o->prefix_segs);
+        free(o);
+        b->p = NULL;
+    }
+}
+static inline slime_replay_branch slime_replay_branch_take(slime_replay_branch *b) {
+    slime_replay_branch out = *b;
+    b->p = NULL;
+    return out;
+}
+static inline void slime_replay_branch_replace(slime_replay_branch *b, slime_replay_branch v) {
+    slime_replay_branch_drop((void *[]){ b });
+    *b = v;
+}
+
+static inline slime_replay_run slime_replay_simulate(
+    const void *init, slime_replay_tape tape, uint32_t ticks,
+    const void *params, size_t world_size, slime_walk world_visit,
+    size_t params_size, slime_walk params_visit, slime_replay_step_fn step_fn
+) {
+    if (!tape.p || (size_t)ticks > tape.p->len) slime_trap("simulate tick count exceeds tape length");
+    if (!step_fn) slime_trap("missing @step function for simulate");
+    slime_replay_run_obj *r = (slime_replay_run_obj *)slime_xmalloc(sizeof(*r));
+    atomic_init(&r->rc, 1u);
+    r->tape = slime_replay_tape_retain_obj(tape.p);
+    r->ticks = ticks;
+    r->world_size = world_size;
+    r->world_visit = world_visit;
+    r->params_size = params_size;
+    r->params_visit = params_visit;
+    r->segs_len = 1u;
+    r->segs = (slime_replay_seg *)slime_xmalloc(sizeof(slime_replay_seg));
+    r->segs[0] = (slime_replay_seg){ 0u, step_fn, slime_replay_copy_buf(params, params_size, params_visit) };
+    r->ckpts = NULL; r->ckpts_len = 0u; r->ckpts_cap = 0u;
+    uint8_t *cur = slime_replay_copy_buf(init, world_size, world_visit);
+    slime_replay_run_push_ckpt(r, 0u, cur);
+    for (uint32_t t = 0; t < ticks; ++t) {
+        step_fn(cur, tape.p->data + (size_t)t * tape.p->elem_size, r->segs[0].params);
+        uint32_t nt = t + 1u;
+        if (nt % 8u == 0u || nt == ticks) slime_replay_run_push_ckpt(r, nt, cur);
+    }
+    slime_replay_free_buf(cur, world_visit);
+    return (slime_replay_run){ r };
+}
+
+static inline bool slime_replay_run_at(slime_replay_run run, uint32_t tick, void *out) {
+    slime_replay_run_obj *r = run.p;
+    if (!r || tick > r->ticks || r->ckpts_len == 0u) return false;
+    size_t best = 0u;
+    for (size_t i = 0; i < r->ckpts_len; ++i) {
+        if (r->ckpts[i].tick == tick) {
+            memcpy(out, r->ckpts[i].state, r->world_size);
+            if (r->world_visit) r->world_visit(out, SL_DUP, 0);
+            return true;
+        }
+        if (r->ckpts[i].tick < tick && r->ckpts[i].tick >= r->ckpts[best].tick) best = i;
+    }
+    uint8_t *cur = slime_replay_copy_buf(r->ckpts[best].state, r->world_size, r->world_visit);
+    for (uint32_t t = r->ckpts[best].tick; t < tick; ++t) {
+        slime_replay_seg seg = slime_replay_run_seg_for(r, t);
+        seg.step_fn(cur, r->tape->data + (size_t)t * r->tape->elem_size, seg.params);
+    }
+    memcpy(out, cur, r->world_size);
+    free(cur);
+    return true;
+}
+
+static inline void slime_replay_run_final(slime_replay_run run, void *out) {
+    if (!slime_replay_run_at(run, run.p ? run.p->ticks : 0u, out)) slime_trap("missing final state");
+}
+
+static inline bool slime_replay_run_first(
+    slime_replay_run run, slime_replay_pred_fn pred, void **env, uint32_t *tick_out, void *world_out
+) {
+    slime_replay_run_obj *r = run.p;
+    if (!r || r->ckpts_len == 0u) return false;
+    uint8_t *cur = slime_replay_copy_buf(r->ckpts[0].state, r->world_size, r->world_visit);
+    if (pred(env, cur)) {
+        *tick_out = 0u;
+        memcpy(world_out, cur, r->world_size);
+        free(cur);
+        return true;
+    }
+    for (uint32_t t = 0; t < r->ticks; ++t) {
+        slime_replay_seg seg = slime_replay_run_seg_for(r, t);
+        seg.step_fn(cur, r->tape->data + (size_t)t * r->tape->elem_size, seg.params);
+        if (pred(env, cur)) {
+            *tick_out = t + 1u;
+            memcpy(world_out, cur, r->world_size);
+            free(cur);
+            return true;
+        }
+    }
+    slime_replay_free_buf(cur, r->world_visit);
+    return false;
+}
+
+static inline bool slime_replay_run_branch(slime_replay_run run, uint32_t after, slime_replay_branch *out) {
+    slime_replay_run_obj *r = run.p;
+    if (!r || after > r->ticks) return false;
+    uint8_t *st = (uint8_t *)slime_xmalloc(r->world_size ? r->world_size : 1u);
+    if (!slime_replay_run_at(run, after, st)) { free(st); return false; }
+    slime_replay_branch_obj *b = (slime_replay_branch_obj *)slime_xmalloc(sizeof(*b));
+    b->tape = slime_replay_tape_retain_obj(r->tape);
+    b->after_tick = after;
+    b->world_size = r->world_size;
+    b->world_visit = r->world_visit;
+    b->params_size = r->params_size;
+    b->params_visit = r->params_visit;
+    b->origin = slime_replay_copy_buf(r->ckpts[0].state, r->world_size, r->world_visit);
+    b->state = st;
+    slime_replay_seg active = slime_replay_run_seg_for(r, after);
+    b->step_fn = active.step_fn;
+    b->params = slime_replay_copy_buf(active.params, r->params_size, r->params_visit);
+    size_t keep = 0u;
+    for (size_t i = 0; i < r->segs_len; ++i) {
+        if (r->segs[i].start_tick < after || r->segs[i].start_tick == 0u) ++keep;
+    }
+    if (keep == 0u) keep = 1u;
+    b->prefix_segs = (slime_replay_seg *)slime_xmalloc(keep * sizeof(slime_replay_seg));
+    b->prefix_segs_len = 0u;
+    for (size_t i = 0; i < r->segs_len; ++i) {
+        if (r->segs[i].start_tick < after || r->segs[i].start_tick == 0u) {
+            b->prefix_segs[b->prefix_segs_len++] = (slime_replay_seg){
+                r->segs[i].start_tick, r->segs[i].step_fn,
+                slime_replay_copy_buf(r->segs[i].params, r->params_size, r->params_visit)
+            };
+        }
+    }
+    if (b->prefix_segs_len == 0u) {
+        b->prefix_segs[b->prefix_segs_len++] = (slime_replay_seg){
+            active.start_tick, active.step_fn,
+            slime_replay_copy_buf(active.params, r->params_size, r->params_visit)
+        };
+    }
+    out->p = b;
+    return true;
+}
+
+static inline bool slime_replay_branch_set_params(slime_replay_branch *br, const void *params) {
+    if (!br || !br->p) return false;
+    slime_replay_branch_obj *b = br->p;
+    slime_replay_free_buf(b->params, b->params_visit);
+    b->params = slime_replay_copy_buf(params, b->params_size, b->params_visit);
+    return true;
+}
+
+static inline bool slime_replay_branch_run(slime_replay_branch *br, uint32_t add_ticks, slime_replay_run *out) {
+    if (!br || !br->p) return false;
+    slime_replay_branch_obj *b = br->p;
+    if (add_ticks > UINT32_MAX - b->after_tick) return false;
+    uint32_t end_tick = b->after_tick + add_ticks;
+    if ((size_t)end_tick > b->tape->len) return false;
+    slime_replay_run_obj *r = (slime_replay_run_obj *)slime_xmalloc(sizeof(*r));
+    atomic_init(&r->rc, 1u);
+    r->tape = slime_replay_tape_retain_obj(b->tape);
+    r->ticks = end_tick;
+    r->world_size = b->world_size;
+    r->world_visit = b->world_visit;
+    r->params_size = b->params_size;
+    r->params_visit = b->params_visit;
+    r->segs_len = b->prefix_segs_len + 1u;
+    r->segs = (slime_replay_seg *)slime_xmalloc(r->segs_len * sizeof(slime_replay_seg));
+    for (size_t i = 0; i < b->prefix_segs_len; ++i) {
+        r->segs[i] = (slime_replay_seg){
+            b->prefix_segs[i].start_tick, b->prefix_segs[i].step_fn,
+            slime_replay_copy_buf(b->prefix_segs[i].params, b->params_size, b->params_visit)
+        };
+    }
+    r->segs[b->prefix_segs_len] = (slime_replay_seg){
+        b->after_tick, b->step_fn,
+        slime_replay_copy_buf(b->params, b->params_size, b->params_visit)
+    };
+    r->ckpts = NULL; r->ckpts_len = 0u; r->ckpts_cap = 0u;
+    slime_replay_run_push_ckpt(r, 0u, b->origin);
+    if (b->after_tick > 0u) slime_replay_run_push_ckpt(r, b->after_tick, b->state);
+    uint8_t *cur = slime_replay_copy_buf(b->state, b->world_size, b->world_visit);
+    for (uint32_t t = b->after_tick; t < end_tick; ++t) {
+        b->step_fn(cur, b->tape->data + (size_t)t * b->tape->elem_size, b->params);
+        uint32_t nt = t + 1u;
+        if (nt % 8u == 0u || nt == end_tick) slime_replay_run_push_ckpt(r, nt, cur);
+    }
+    slime_replay_free_buf(cur, b->world_visit);
+    out->p = r;
+    return true;
+}
+
+static inline bool slime_replay_run_replay(slime_replay_run run, const void *params, slime_replay_run *out) {
+    slime_replay_run_obj *r = run.p;
+    if (!r || r->ckpts_len == 0u || r->segs_len == 0u) return false;
+    slime_replay_tape t = { r->tape };
+    *out = slime_replay_simulate(r->ckpts[0].state, t, r->ticks, params ? params : r->segs[0].params,
+                                 r->world_size, r->world_visit, r->params_size, r->params_visit, r->segs[0].step_fn);
+    return true;
+}
+
+static inline bool slime_replay_run_diff(
+    slime_replay_run ra, slime_replay_run rb, slime_replay_obs_fn obs, void **env,
+    size_t obs_size, slime_walk obs_visit, slime_same obs_eq,
+    bool *found_out, uint32_t *tick_out, void *left_out, void *right_out
+) {
+    slime_replay_run_obj *a = ra.p;
+    slime_replay_run_obj *b = rb.p;
+    if (!a || !b || a->ckpts_len == 0u || b->ckpts_len == 0u) return false;
+    uint32_t common = a->ticks < b->ticks ? a->ticks : b->ticks;
+    uint8_t *ca = slime_replay_copy_buf(a->ckpts[0].state, a->world_size, a->world_visit);
+    uint8_t *cb = slime_replay_copy_buf(b->ckpts[0].state, b->world_size, b->world_visit);
+    uint8_t *oa = (uint8_t *)slime_xmalloc(obs_size ? obs_size : 1u);
+    uint8_t *ob = (uint8_t *)slime_xmalloc(obs_size ? obs_size : 1u);
+    *found_out = false;
+    obs(env, ca, oa); obs(env, cb, ob);
+    bool same = obs_eq ? obs_eq(oa, ob) : (memcmp(oa, ob, obs_size) == 0);
+    if (!same) {
+        *found_out = true; *tick_out = 0u;
+        memcpy(left_out, oa, obs_size); memcpy(right_out, ob, obs_size);
+        free(oa); free(ob);
+        slime_replay_free_buf(ca, a->world_visit); slime_replay_free_buf(cb, b->world_visit);
+        return true;
+    }
+    slime_replay_free_buf(oa, obs_visit); slime_replay_free_buf(ob, obs_visit);
+    oa = (uint8_t *)slime_xmalloc(obs_size ? obs_size : 1u);
+    ob = (uint8_t *)slime_xmalloc(obs_size ? obs_size : 1u);
+    for (uint32_t t = 0; t < common; ++t) {
+        slime_replay_seg sa = slime_replay_run_seg_for(a, t);
+        slime_replay_seg sb = slime_replay_run_seg_for(b, t);
+        sa.step_fn(ca, a->tape->data + (size_t)t * a->tape->elem_size, sa.params);
+        sb.step_fn(cb, b->tape->data + (size_t)t * b->tape->elem_size, sb.params);
+        obs(env, ca, oa); obs(env, cb, ob);
+        same = obs_eq ? obs_eq(oa, ob) : (memcmp(oa, ob, obs_size) == 0);
+        if (!same) {
+            *found_out = true; *tick_out = t + 1u;
+            memcpy(left_out, oa, obs_size); memcpy(right_out, ob, obs_size);
+            free(oa); free(ob);
+            slime_replay_free_buf(ca, a->world_visit); slime_replay_free_buf(cb, b->world_visit);
+            return true;
+        }
+        slime_replay_free_buf(oa, obs_visit); slime_replay_free_buf(ob, obs_visit);
+        oa = (uint8_t *)slime_xmalloc(obs_size ? obs_size : 1u);
+        ob = (uint8_t *)slime_xmalloc(obs_size ? obs_size : 1u);
+    }
+    free(oa); free(ob);
+    slime_replay_free_buf(ca, a->world_visit); slime_replay_free_buf(cb, b->world_visit);
+    return true;
 }

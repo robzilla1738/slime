@@ -118,6 +118,7 @@ pub struct MirFunc {
     pub owner: String,      // struct/enum name if method
     pub mod_name: String,
     pub ret_ty: String,
+    pub is_step: bool,
     pub param_count: u32,
     pub locals: Vec<MirLocal>,
     pub blocks: Vec<MirBlock>,
@@ -195,6 +196,7 @@ fn new_func(name: str, orig: str, owner: str, mod_name: str, ret_ty: str) -> Mir
         owner: String.from(owner),
         mod_name: String.from(mod_name),
         ret_ty: String.from(ret_ty),
+        is_step: false,
         param_count: 0u32,
         locals: Vec.new(),
         blocks: Vec.new(),
@@ -1282,6 +1284,27 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                 Some(id) => instance_label(checked, id),
                 None => callee_to_name(ast, ea),
             }
+            if leaf == "simulate" && arg_ops.len() >= 2usize {
+                let mut re_ops: Vec<u32> = Vec.new()
+                let mut re_modes: Vec<ParamMode> = Vec.new()
+                re_ops.push(arg_ops[0usize]); re_modes.push(arg_modes_l[0usize])
+                re_ops.push(arg_ops[1usize]); re_modes.push(arg_modes_l[1usize])
+                let mut ticks_op = NO_NODE
+                let mut params_op = NO_NODE
+                let mut k0 = 2usize
+                while k0 < arg_ops.len() {
+                    let lbl_s = ast.call_args[els.to_usize() + k0].label.clone()
+                    let lbl = lbl_s.as_str()
+                    if lbl == "ticks" || (lbl.len() == 0usize && k0 == 2usize) { ticks_op = arg_ops[k0] }
+                    else if lbl == "params" || (lbl.len() == 0usize && k0 == 3usize) { params_op = arg_ops[k0] }
+                    k0 += 1usize
+                }
+                if ticks_op == NO_NODE { ticks_op = op_int(mut c, "0") }
+                re_ops.push(ticks_op); re_modes.push(ParamMode.Read)
+                if params_op != NO_NODE { re_ops.push(params_op); re_modes.push(ParamMode.Read) }
+                arg_ops = re_ops
+                arg_modes_l = re_modes
+            }
             let callee_name = match imported_module(checked, off + eu) {
                 Some(module) => {
                     let mut path = module
@@ -1356,7 +1379,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path || table_ctor {
                 let ns = if table_ctor { String.from("table") } else { ast.exprs[ea.to_usize()].text.clone() }
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (table_ctor || (ns == "Console" && etext == "eprintln") || ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (table_ctor || (ns == "Console" && etext == "eprintln") || ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || ns.as_str() == "Tape" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -2241,6 +2264,7 @@ fn lower_fn(ast: Ast, checked: CheckResult, off: usize, mod_name: str, it_idx: u
         en_i += 1usize
     }
     c.cur_bb = new_block(mut c)
+    c.f.is_step = ast.items[it_idx].is_step
     let ps = ast.items[it_idx].params_start.to_usize()
     let pl = ast.items[it_idx].params_len.to_usize()
     c.f.param_count = pl.to_u32()

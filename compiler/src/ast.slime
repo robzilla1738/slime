@@ -368,6 +368,7 @@ pub struct ItemNode {
     pub is_copy: bool,
     pub is_no_alloc: bool,
     pub is_trusted: bool,
+    pub is_step: bool,
     pub name: String,
     pub extra: String,       // trait name for impl Trait for T; abi for extern; use path; test name
     pub impl_trait: u32,     // full trait application attached to a method
