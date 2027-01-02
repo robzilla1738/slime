@@ -58,8 +58,7 @@ impl CCtx {
         default_value_for(&map_c_type(ty))
     }
 
-    /// A fixed array field decays to its first element. Only lower an offset
-    /// when we can prove the exact borrowed element is in bounds.
+    /// Lower `&s.field`, `&p->field`, or bounded `p->arr_field[+ offset]` borrows.
     pub(super) fn field_borrow(
         &mut self,
         arg: &Expr,
@@ -67,6 +66,35 @@ impl CCtx {
         record: &str,
         borrows: &mut BTreeMap<String, bool>,
     ) -> Option<String> {
+        if let Expr::Unary("&", inner, _) = arg {
+            if let Expr::Member { base, field, is_arrow, .. } = inner.as_ref() {
+                let (root_name, root_const) = self.member_root(base)?;
+                let target_ty = self.expr_ctype(inner)?;
+                if target_ty.ptr_depth != 0
+                    || !target_ty.array_dims.is_empty()
+                    || self.record(&target_ty)? != record
+                    || (!param.is_const && (root_const || target_ty.is_const))
+                {
+                    return None;
+                }
+                let owner = self.local_ctype(&root_name)?;
+                if *is_arrow != (owner.ptr_depth == 1) && !matches!(base.as_ref(), Expr::Member { .. }) {
+                    return None;
+                }
+                self.record_borrow(&root_name, param, arg.line(), borrows);
+                let mode = if param.is_const { "" } else { "mut " };
+                let rendered_base = if *is_arrow {
+                    if let Expr::Ident(n, _) = base.as_ref() {
+                        safe_ident(n)
+                    } else {
+                        return None;
+                    }
+                } else {
+                    self.render_expr(base, None)
+                };
+                return Some(format!("{mode}{rendered_base}.{}", safe_ident(field)));
+            }
+        }
         let (field, offset) = match arg {
             Expr::Binary("+", lhs, rhs, _) => {
                 (lhs.as_ref(), usize::try_from(eval_simple_int(rhs)?).ok()?)
@@ -102,21 +130,39 @@ impl CCtx {
         {
             return None;
         }
-        // Conservative with multiple references to the same owning record.
-        if let Some(previous) = borrows.insert(name.clone(), !param.is_const) {
-            if previous || !param.is_const {
-                self.em.diag(
-                    "M_C_ALIAS",
-                    arg.line(),
-                    format!("overlapping borrow of {name}"),
-                );
-            }
-        }
+        self.record_borrow(name, param, arg.line(), borrows);
         let mode = if param.is_const { "" } else { "mut " };
         Some(format!(
             "{mode}{}.{}[{offset}usize]",
             safe_ident(name),
             safe_ident(field)
         ))
+    }
+
+    fn member_root(&self, expr: &Expr) -> Option<(String, bool)> {
+        match expr {
+            Expr::Ident(name, _) => Some((name.clone(), self.local_ctype(name)?.is_const)),
+            Expr::Member { base, .. } => self.member_root(base),
+            _ => None,
+        }
+    }
+
+    fn record_borrow(
+        &mut self,
+        owner: &str,
+        param: &CType,
+        line: usize,
+        borrows: &mut BTreeMap<String, bool>,
+    ) {
+        // Conservative with multiple references to the same owning record.
+        if let Some(previous) = borrows.insert(owner.to_owned(), !param.is_const) {
+            if previous || !param.is_const {
+                self.em.diag(
+                    "M_C_ALIAS",
+                    line,
+                    format!("overlapping borrow of {owner}"),
+                );
+            }
+        }
     }
 }
