@@ -415,4 +415,3 @@ pub(super) fn emit_child_drive_native(
     let _ = writeln!(em.out, "  br label %bb{next_bb}");
     Ok(())
 }
-

@@ -438,4 +438,3 @@ fn emit_task_wrapper(
     let _ = writeln!(out, "  ret i32 2");
     let _ = writeln!(out, "}}\n");
 }
-
