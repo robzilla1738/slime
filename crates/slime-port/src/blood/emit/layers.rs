@@ -104,93 +104,137 @@ impl BloodCtx<'_> {
             "pub capability Crypto {{}}\n@copy\nstruct _BloodCap_Crypto {{}}\n@copy\nenum _BloodCryptoProvider {{\n    {},\n}}\nimpl _BloodCryptoProvider {{\n",
             variants.join(",\n    ")
         );
-        let dispatch = |method: &str,
-                        sig: &str,
-                        ret: &str,
-                        default_body: &str,
-                        custom_layers: &[LayerDecl]|
-         -> String {
+        let specs: [(&str, &str, &str, &str, &str, &str); 6] = [
+            (
+                "hmac_sha256",
+                ", key: [u8], data: [u8]",
+                "key, data",
+                "Result<[u8; 32], _BloodCryptoError>",
+                "Ok(_blood_hmac_sha256(key, data))",
+                "Err(_BloodCryptoError.Unsupported)",
+            ),
+            (
+                "hmac_sha384",
+                ", key: [u8], data: [u8]",
+                "key, data",
+                "Result<[u8; 48], _BloodCryptoError>",
+                "Ok(_blood_hmac_sha384(key, data))",
+                "Err(_BloodCryptoError.Unsupported)",
+            ),
+            (
+                "hmac_sha512",
+                ", key: [u8], data: [u8]",
+                "key, data",
+                "Result<[u8; 64], _BloodCryptoError>",
+                "Ok(_blood_hmac_sha512(key, data))",
+                "Err(_BloodCryptoError.Unsupported)",
+            ),
+            (
+                "ed25519_public_key",
+                ", seed: [u8]",
+                "seed",
+                "Result<[u8; 32], _BloodCryptoError>",
+                "_blood_ed25519_public_key(seed)",
+                "Err(_BloodCryptoError.Unsupported)",
+            ),
+            (
+                "ed25519_sign",
+                ", seed: [u8], msg: [u8]",
+                "seed, msg",
+                "Result<[u8; 64], _BloodCryptoError>",
+                "_blood_ed25519_sign(seed, msg)",
+                "Err(_BloodCryptoError.Unsupported)",
+            ),
+            (
+                "ed25519_verify",
+                ", pk: [u8; 32], msg: [u8], sig: [u8; 64]",
+                "pk, msg, sig",
+                "bool",
+                "_blood_ed25519_verify(pk, msg, sig)",
+                "false",
+            ),
+        ];
+        for (method, sig, arg_names, ret, default_body, missing_body) in specs {
             let mut arms = vec![format!(".Unaudited => {{ {default_body} }}")];
-            for l in custom_layers {
+            for l in &custom_layers {
                 let v = safe_ident(&l.name);
-                if let Some(m) = l.methods.iter().find(|m| m.name == method) {
-                    let body = m
-                        .body
-                        .as_deref()
-                        .map(|stmts| match stmts {
-                            [Stmt::Fail(Expr::Field(_, err_var, _), _)] => {
-                                format!("Err(_BloodCryptoError.{})", safe_ident(err_var))
-                            }
-                            [Stmt::Fail(Expr::DotVariant { name, .. }, _)] => {
-                                format!("Err(_BloodCryptoError.{})", safe_ident(name))
-                            }
-                            [Stmt::Expr(Expr::Bool(b, _))] => format!("{b}"),
-                            _ => default_body.to_owned(),
-                        })
-                        .unwrap_or_else(|| default_body.to_owned());
-                    arms.push(format!(".{v} => {{ {body} }}"));
+                if let Some(helper) = self.crypto_layer_fns.get(&(v.clone(), method.to_owned())) {
+                    arms.push(format!(".{v} => {{ {helper}({arg_names}) }}"));
                 } else {
-                    arms.push(format!(".{v} => {{ {default_body} }}"));
+                    self.em.diag(
+                        "M_BLOOD_LAYER",
+                        l.line,
+                        format!(
+                            "crypto.Crypto layer `{}` does not provide `{method}`; refusing fallback to Unaudited",
+                            l.name
+                        ),
+                    );
+                    arms.push(format!(".{v} => {{ {missing_body} }}"));
                 }
             }
-            format!("    fn {method}(self{sig}) -> {ret} {{\n        match self {{\n            {},\n        }}\n    }}\n", arms.join(",\n            "))
-        };
-        code.push_str(&dispatch(
-            "hmac_sha256",
-            ", key: [u8], data: [u8]",
-            "Result<[u8; 32], _BloodCryptoError>",
-            "Ok(_blood_hmac_sha256(key, data))",
-            &custom_layers,
-        ));
-        code.push_str(&dispatch(
-            "hmac_sha384",
-            ", key: [u8], data: [u8]",
-            "Result<[u8; 48], _BloodCryptoError>",
-            "Ok(_blood_hmac_sha384(key, data))",
-            &custom_layers,
-        ));
-        code.push_str(&dispatch(
-            "hmac_sha512",
-            ", key: [u8], data: [u8]",
-            "Result<[u8; 64], _BloodCryptoError>",
-            "Ok(_blood_hmac_sha512(key, data))",
-            &custom_layers,
-        ));
-        code.push_str(&dispatch(
-            "ed25519_public_key",
-            ", seed: [u8]",
-            "Result<[u8; 32], _BloodCryptoError>",
-            "_blood_ed25519_public_key(seed)",
-            &custom_layers,
-        ));
-        code.push_str(&dispatch(
-            "ed25519_sign",
-            ", seed: [u8], msg: [u8]",
-            "Result<[u8; 64], _BloodCryptoError>",
-            "_blood_ed25519_sign(seed, msg)",
-            &custom_layers,
-        ));
-        code.push_str(&dispatch(
-            "ed25519_verify",
-            ", pk: [u8; 32], msg: [u8], sig: [u8; 64]",
-            "bool",
-            "_blood_ed25519_verify(pk, msg, sig)",
-            &custom_layers,
-        ));
+            code.push_str(&format!(
+                "    fn {method}(self{sig}) -> {ret} {{\n        match self {{\n            {},\n        }}\n    }}\n",
+                arms.join(",\n            ")
+            ));
+        }
         code.push('}');
         self.declare("crypto_provider", &code);
+    }
+
+    pub(super) fn is_direct_crypto_result(&self, expr: &Expr) -> bool {
+        let Expr::Call { callee, .. } = expr else {
+            return false;
+        };
+        self.current_failure.as_deref() == Some("_BloodCryptoError")
+            && matches!(
+                super::intrinsics::path(callee).as_deref(),
+                Some(
+                    "crypto.Crypto.hmac_sha256"
+                        | "crypto.Crypto.hmac_sha384"
+                        | "crypto.Crypto.hmac_sha512"
+                        | "crypto.Crypto.ed25519_public_key"
+                        | "crypto.Crypto.ed25519_sign"
+                        | "crypto.hmac.sha256"
+                        | "crypto.hmac.sha384"
+                        | "crypto.hmac.sha512"
+                )
+            )
     }
 
     pub(super) fn emit_layer_item(&mut self, layer: &LayerDecl) {
         self.index_layer(layer);
         self.em.flush_comments_before(layer.line);
-        // Crypto layers are compiled directly into `_BloodCryptoProvider`.
+        // Crypto layers compile each implemented method into a real helper called by `_BloodCryptoProvider`.
         if layer
             .provides
             .iter()
             .any(|p| p == "crypto.Crypto" || p == "Crypto")
         {
             self.uses_crypto_provider = true;
+            let lname = safe_ident(&layer.name);
+            for m in &layer.methods {
+                if !matches!(
+                    m.name.as_str(),
+                    "hmac_sha256"
+                        | "hmac_sha384"
+                        | "hmac_sha512"
+                        | "ed25519_public_key"
+                        | "ed25519_sign"
+                        | "ed25519_verify"
+                ) {
+                    continue;
+                }
+                if m.body.is_some() {
+                    let mut f = m.clone();
+                    let helper = format!("_blood_layer_{lname}_{}", safe_ident(&m.name));
+                    f.name = helper.clone();
+                    f.is_pub = false;
+                    f.needs.clear();
+                    self.emit_fn(&f, None);
+                    self.crypto_layer_fns
+                        .insert((lname.clone(), m.name.clone()), helper);
+                }
+            }
             return;
         }
         // Emit a typed struct representing the layer's parameters and methods so

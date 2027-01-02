@@ -87,7 +87,7 @@ fn _blood_json_key_eq_raw(bytes: [u8], start: u64, end: u64, want: str) -> bool 
 }
 // Each byte contributes at most six output bytes. Use one encoder for
 // lengths, bounded writes and appending to an already reserved buffer.
-fn _blood_json_encoded(b: u8, mut buf: [u8]) -> usize {
+fn _blood_json_encoded_case(b: u8, mut buf: [u8], lower: bool) -> usize {
     if b >= 32u8 && b != 34u8 && b != 92u8 {
         buf[0] = b
         return 1usize
@@ -104,8 +104,12 @@ fn _blood_json_encoded(b: u8, mut buf: [u8]) -> usize {
     buf[3] = 48u8
     buf[4] = 48u8 + b / 16u8
     let low = b % 16u8
-    buf[5] = if low < 10u8 { 48u8 + low } else { 87u8 + low }
+    let hex_base = if lower { 87u8 } else { 55u8 }
+    buf[5] = if low < 10u8 { 48u8 + low } else { hex_base + low }
     6usize
+}
+fn _blood_json_encoded(b: u8, mut buf: [u8]) -> usize {
+    _blood_json_encoded_case(b, mut buf, true)
 }
 fn _blood_json_str_encoded_len(text: str) -> u64 {
     let mut n = 2u64
@@ -113,9 +117,9 @@ fn _blood_json_str_encoded_len(text: str) -> u64 {
     for b in text.as_bytes() { n += _blood_json_encoded(b, mut tmp).to_u64() }
     n
 }
-fn _blood_json_push_escape_byte_with(mut out: Vec<u8>, b: u8, _lower: bool) {
+fn _blood_json_push_escape_byte_with(mut out: Vec<u8>, b: u8, lower: bool) {
     let mut tmp = [0u8; 6]
-    let n = _blood_json_encoded(b, mut tmp)
+    let n = _blood_json_encoded_case(b, mut tmp, lower)
     for i in 0usize..n { out.push(tmp[i]) }
 }
 fn _blood_json_push_str_bytes(mut out: Vec<u8>, bytes: [u8]) {

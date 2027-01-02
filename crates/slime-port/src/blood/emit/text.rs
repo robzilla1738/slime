@@ -334,6 +334,7 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 ("std.text","push_byte",[s,b]) => return Some(format!("{}.push_byte({})",self.render_expr(&s.2,None),self.render_expr(&b.2,Some("u8")))),
                 ("std.text","push_scalar",[s,cp]) => {
                     self.declare("text_push_scalar", "fn _blood_text_push_scalar(mut dst: _BloodText, cp: u32) {
+    assert cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
     if cp < 0x80u32 { dst.push_byte(cp.to_u8()) }
     else if cp < 0x800u32 {
         dst.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
@@ -405,6 +406,7 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 }
                 ("push_scalar", [s, cp]) => {
                     self.declare("str_push_scalar", "fn _blood_str_push_scalar(mut dst: String, cp: u32) {
+    assert cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
     let mut b = [0u8; 4]
     let n = if cp < 0x80u32 {
         b[0usize] = cp.to_u8()

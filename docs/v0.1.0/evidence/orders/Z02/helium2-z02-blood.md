@@ -175,3 +175,34 @@ done
    - Both packages now translate at `100.00%` clean prod/test functions with `0` diagnostics and `0` `E0101` parse errors, and their pure `std.log` layout, RFC 3339, JSON byte escaping, hex, ASCII case-eq, `std.Ordering`, `layer` setup, `try_linearizable`, and XXH64 primitives are tested and executed on Slime VM.
    - Full `slime check` (`0` errors) and execution of `log`'s file/rotation/queue/stderr/ring tests and `kv`'s WAL/SST/recovery/SimNet/Nemesis tests remain blocked by Slime runtime/language features outside `slime-port` ownership: user-defined runtime capability methods (`E0315` for `std.Log`, `std.sys.{Fs,Clock,Env,Stdio,Net,Poll,Random}`, `std.sim.*`, `RtFsLogCtrl`, `SvCountCtrl`), shared interior mutability (`Shared<Mutex<T>>` without `mut` receiver), `std.hash.wyhash` exact Blood v0.0.27 specification (unmatched against standard v4/final3 constants; left unstubbed), and `verify.ReachTracker` / `SimFs` / `SimNetStore` harnesses.
 3. **No mocks or silent fallbacks:** Unimplemented OS/sim/capability APIs are left visibly unresolved rather than stubbed to pass `slime check`.
+
+## Round 2 Review Fixes (`z02_review_beta_blood_adversarial`)
+
+Merged `origin/v0.1.0/review/helium2-z02-blood` (`ea5862ba06ebc9224ac7e4c1371216aee6803008`) verbatim (`crates/slime-port/tests/z02_review_beta_blood_adversarial.rs` untouched) and fixed all 6 review blockers plus the `push_scalar` Unicode guard:
+
+1. **Custom `crypto.Crypto` layer bodies (`emit/layers.rs`):** Compiled every implemented `crypto.Crypto` layer method body via `self.emit_fn` into `_blood_layer_<Layer>_<method>` helpers (no silent fallback to `.Unaudited`). Omitted or bodyless methods emit `M_BLOOD_LAYER` and fail closed (`Err(_BloodCryptoError.Unsupported)` / `false`).
+2. **Direct `crypto.Crypto.*` / `crypto.hmac.*` returns (`emit.rs`, `emit/layers.rs`):** Added `is_direct_crypto_result` so `return` / tail / match-arm emission in `fails { crypto.Error }` functions does not double-wrap `Ok(Result<...>)`, and mapped `crypto.Error.*` in `namespace_value` and `record_pattern_head`.
+3. **`linear struct` (`emit.rs`):** Checked `has_attr(&st.attrs, "linear")` in both `copy_records` initialization and `emit_struct` so `linear` structs are never auto-annotated `@copy`.
+4. **Aliased `Pull.read_str_bytes` (`emit.rs`):** Propagated `pull_sources` across `let q = p` aliases, cleared stale `pull_sources` on shadowing `let` bindings, and replaced the phantom `"raw"` fallback with an explicit `M_BLOOD_JSON_PULL_SRC` diagnostic.
+5. **`Pull` mutability (`emit/mutations.rs`):** Added `"read_f64"` and `"read_str_bytes"` to the mutating-method set so `Pull` bindings become `mut`.
+6. **JSON escape hex case (`emit/json.slime`):** Added `_blood_json_encoded_case(b, mut buf, lower)` and forwarded `lower` from `_blood_json_push_escape_byte_with` (`lower = false` emits uppercase `\u001F`).
+7. **Unicode guard (`emit/text.rs`):** Added `assert cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)` to `_blood_text_push_scalar` and `_blood_str_push_scalar`.
+8. **Own test update (`tests/z02_helium2_blood_jwt.rs`):** Completed the remaining 4 methods on `FailingCrypto` to match `jwt/jwt_tests.blood` after tightening omitted-method diagnostics.
+
+### Round 2 Verification (using shared `.slime-local/shared-64783de0/slime`)
+
+- `cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors**.
+- **10 Rust suites (`187/187 PASS`):**
+  - `z02_review_beta_blood_adversarial`: **`7 passed; 0 failed`** (`0.11s`, verbatim untouched)
+  - `z02_blood_parity`: `1 passed; 0 failed` (`0.07s`)
+  - `z02_helium2_blood_jwt`: `2 passed; 0 failed` (`0.07s`)
+  - `z02_helium2_blood_log_kv`: `3 passed; 0 failed` (`0.03s`)
+  - `z02_helium2_blood_math`: `3 passed; 0 failed` (`0.02s`)
+  - `z02_linked_packages`: `153 passed; 0 failed` (`4.30s`)
+  - `z02_review_birch_w4c_adversarial`: `4 passed; 0 failed` (`0.00s`)
+  - `z02_review_helium_blood20`: `4 passed; 0 failed` (`0.08s`)
+  - `z02_review_helium_port25_adversarial`: `6 passed; 0 failed` (`2.35s`)
+  - `z02_w4c_multilang_parity`: `4 passed; 0 failed` (`0.45s`)
+- **20/20 pinned Blood packages:** `NOT_100PCT=0` — all 20 packages remain `parse_errors=0`, `100.00%` clean prod/test functions, `100%` comments emitted, `diag_counts={}` (`jwt` now reports `204/204` prod fns because the 6 compiled `FailingCrypto` layer helpers are emitted as real functions).
+- `slime check`: `0 errors, 0 warnings` on `jwt/pkg/src/encode.slime`, `jsonrpc/pkg/src/client.slime`, and `math/pkg/src/tex/layout/constructs.slime`.
+- JIT (`--backend jit --no-record --jobs 2`): `jwt` **`43 passed; 0 failed`** (`12757.35 ms; compile 12508.07 ms, run 44.68 ms`), `jsonrpc` **`40 passed; 0 failed`** (`5885.98 ms; compile 5624.66 ms, run 25.21 ms`), `math/dmat` **`74 passed; 0 failed`** (`2345.22 ms; compile 2232.52 ms, run 22.55 ms`).

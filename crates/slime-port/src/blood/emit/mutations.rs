@@ -169,6 +169,8 @@ impl BloodCtx<'_> {
                                 | "read_str_raw"
                                 | "read_raw"
                                 | "read_i64"
+                                | "read_f64"
+                                | "read_str_bytes"
                                 | "read_null"
                                 | "enter_object"
                                 | "enter_array"

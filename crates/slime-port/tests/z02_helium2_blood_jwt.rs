@@ -111,6 +111,18 @@ priv layer FailingCrypto: crypto.Crypto {
     fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { crypto.Error } {
         fail crypto.Error.Backend
     }
+    fn hmac_sha384(key: [u8], data: [u8]) -> [u8; 48] fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn hmac_sha512(key: [u8], data: [u8]) -> [u8; 64] fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn ed25519_public_key(seed: [u8]) -> [u8; 32] fails { crypto.Error } {
+        fail crypto.Error.Unsupported
+    }
+    fn ed25519_sign(seed: [u8], msg: [u8]) -> [u8; 64] fails { crypto.Error } {
+        fail crypto.Error.Backend
+    }
     fn ed25519_verify(pk: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
         false
     }

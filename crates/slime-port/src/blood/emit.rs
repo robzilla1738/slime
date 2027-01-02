@@ -62,6 +62,7 @@ struct BloodCtx<'a> {
     uses_crypto_provider: bool,
     active_crypto_provider: Option<String>,
     crypto_fns: BTreeSet<String>,
+    crypto_layer_fns: BTreeMap<(String, String), String>,
     pull_sources: BTreeMap<String, String>,
     /// True when the active function carries `@overflow(wrap)`.
     wrapping_ops: bool,
@@ -177,6 +178,7 @@ pub(super) fn emit_linked(
         uses_crypto_provider: false,
         active_crypto_provider: None,
         crypto_fns: BTreeSet::new(),
+        crypto_layer_fns: BTreeMap::new(),
         pull_sources: BTreeMap::new(),
         wrapping_ops: false,
         uses_workers: file.uses_workers,
@@ -238,7 +240,9 @@ pub(super) fn emit_linked(
         }),
         ord_fields:BTreeMap::new(),
         copy_records: items().filter_map(|item| match item {
-            Item::Struct(st) if derives_copy(&st.attrs) => Some(safe_ident(&st.name)),
+            Item::Struct(st) if derives_copy(&st.attrs) && !has_attr(&st.attrs, "linear") => {
+                Some(safe_ident(&st.name))
+            }
             _ => None,
         }).collect(),
         view_return_owners: items().filter_map(|item| match item {
@@ -1028,7 +1032,9 @@ impl BloodCtx<'_> {
         let table = self.enum_tables.iter().any(|id| self.local_types[0].get(id) == Some(&name))
             && st.fields.iter().all(|f| matches!(f.ty, TypeExpr::Array(..)));
         let owns_text = st.fields.iter().any(|field| self.fmt_type(&field.ty) == "str");
-        let all_copy = !self.copy_records.contains(&name)
+        let is_linear = has_attr(&st.attrs, "linear");
+        let all_copy = !is_linear
+            && !self.copy_records.contains(&name)
             && !self.view_return_owners.contains(&name)
             && !st.fields.is_empty()
             && !view
@@ -1045,7 +1051,7 @@ impl BloodCtx<'_> {
         if all_copy {
             self.copy_records.insert(name.clone());
         }
-        if !owns_text && (derives_copy(&st.attrs) || table || all_copy) {
+        if !is_linear && !owns_text && (derives_copy(&st.attrs) || table || all_copy) {
             self.em.writeln("@copy");
         }
         let vis = if st.is_pub { "pub " } else { "" };
@@ -2001,11 +2007,14 @@ impl BloodCtx<'_> {
                         if let Expr::Field(pull, meth, _) = callee.as_ref() {
                             if meth == "read_str_bytes" && args.len() == 1 {
                                 let pull_s = self.render_expr(pull, None);
-                                let src_s = self
-                                    .pull_sources
-                                    .get(&pull_s)
-                                    .cloned()
-                                    .unwrap_or_else(|| "raw".into());
+                                let Some(src_s) = self.pull_sources.get(&pull_s).cloned() else {
+                                    self.em.diag(
+                                        "M_BLOOD_JSON_PULL_SRC",
+                                        *line,
+                                        "cannot determine source slice for std.json.Pull.read_str_bytes",
+                                    );
+                                    return;
+                                };
                                 let scratch_s = self.render_expr(&args[0].2, None);
                                 let q = if is_try { "?" } else { "" };
                                 let n_var = format!("_blood_sb_len_{line}");
@@ -2093,6 +2102,7 @@ impl BloodCtx<'_> {
                             .or_else(|| self.infer_expr_type(init))
                             .unwrap_or_default();
                         self.view_aliases.remove(&sname);
+                        self.pull_sources.remove(&sname);
                         if let Expr::Call { callee, args, .. } = init {
                             if intrinsics::path(callee).as_deref() == Some("std.json.Pull.with_surrogates") {
                                 if let Some(first) = args.first() {
@@ -2105,6 +2115,10 @@ impl BloodCtx<'_> {
                                         self.pull_sources.insert(sname.clone(), src_var);
                                     }
                                 }
+                            }
+                        } else if let Expr::Ident(rhs, _) = init {
+                            if let Some(src) = self.pull_sources.get(&safe_ident(rhs)).cloned() {
+                                self.pull_sources.insert(sname.clone(), src);
                             }
                         }
                         if !inferred.is_empty() {
@@ -2217,7 +2231,7 @@ impl BloodCtx<'_> {
                     Some(e) => {
                         let expected = self.cur_ret_ty.clone();
                         let s = self.render_expr(e, expected.as_deref());
-                        if self.in_fails_fn {
+                        if self.in_fails_fn && !self.is_direct_crypto_result(e) {
                             self.em.writeln(&format!("return Ok({s})"));
                         } else {
                             self.em.writeln(&format!("return {s}"));
@@ -2455,7 +2469,7 @@ impl BloodCtx<'_> {
                     None
                 };
                 let s = self.render_expr(expr, expected.as_deref());
-                if is_tail && self.in_fails_fn {
+                if is_tail && self.in_fails_fn && !self.is_direct_crypto_result(expr) {
                     self.em.writeln(&format!("Ok({s})"));
                 } else if !is_tail && self.in_fails_fn && self.propagates_visitor_failure(expr) {
                     self.em.writeln(&format!("{s}?"));
@@ -2601,7 +2615,7 @@ impl BloodCtx<'_> {
                         }
                         other => {
                             let b = self.render_arm(other, tail_ret.as_deref(), &mut_bindings);
-                            if is_tail && self.in_fails_fn {
+                            if is_tail && self.in_fails_fn && !self.is_direct_crypto_result(other) {
                                 self.em.writeln(&format!("{head} => Ok({b}),"));
                             } else {
                                 self.em.writeln(&format!("{head} => {b},"));
@@ -3376,6 +3390,7 @@ impl BloodCtx<'_> {
             [a, b, c, d] if a == "std" && b == "sys" && c == "OpenHow" => format!("_BloodOpenHow.{d}"),
             [a, b, c, d] if a == "std" && b == "enc" && c == "Case" => format!("_BloodCase.{d}"),
             [a, b, c] if a == "std" && b == "Ordering" => format!("Ordering.{c}"),
+            [a, b, c] if a == "crypto" && b == "Error" => format!("_BloodCryptoError.{c}"),
             _ => path
                 .iter()
                 .map(|p| if p.is_empty() { String::new() } else { safe_ident(p) })
@@ -3424,6 +3439,12 @@ impl BloodCtx<'_> {
             if matches!(rest, "Less" | "Equal" | "Greater") {
                 self.declare("ordering", "@copy\npub enum Ordering { Less, Equal, Greater }");
                 return Some(format!("Ordering.{rest}"));
+            }
+        }
+        if let Some(rest) = joined.strip_prefix("crypto.Error.") {
+            if !rest.contains('.') {
+                self.declare_crypto_support();
+                return Some(format!("_BloodCryptoError.{}", safe_ident(rest)));
             }
         }
         if let Some(rest) = joined.strip_prefix("std.enc.Case.") {
