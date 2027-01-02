@@ -669,15 +669,24 @@ impl TieredSession {
         self.host.drop_count = 0;
         self.host.stdout.clear();
         let ret_ty = func.ret_ty.clone();
-        let mut raw_args = Vec::with_capacity(args.len());
+        // Direct arguments each occupy one ABI word. Keep a small call's
+        // slots local, while aggregate storage remains registered as usual.
+        let mut inline = [0u64; 8];
+        let mut overflow;
+        let raw_args = if args.len() <= inline.len() {
+            &mut inline[..args.len()]
+        } else {
+            overflow = vec![0u64; args.len()];
+            overflow.as_mut_slice()
+        };
         let mut agg_bufs = Vec::new();
-        for (decl, val) in func.locals.iter().take(func.param_count).zip(args) {
+        for ((decl, val), slot) in func.locals.iter().zip(args).zip(raw_args.iter_mut()) {
             if is_direct_arg_type(&decl.ty) {
-                raw_args.push(encode_direct_arg(&decl.ty, val).map_err(|code| VmError::Trap {
+                *slot = encode_direct_arg(&decl.ty, val).map_err(|code| VmError::Trap {
                     code,
                     message: code.as_str().to_owned(),
                     span: Span::synthetic(),
-                })?);
+                })?;
             } else {
                 let sz = type_size_abi(&self.module, &decl.ty).map_err(VmError::Runtime)? as usize;
                 let mut buf = self.host.alloc_buf_zeroed(sz);
@@ -695,7 +704,7 @@ impl TieredSession {
                         message: code.as_str().to_owned(),
                         span: Span::synthetic(),
                     })?;
-                raw_args.push(buf.as_mut_ptr() as u64);
+                *slot = buf.as_mut_ptr() as u64;
                 agg_bufs.push(buf);
             }
         }
@@ -724,7 +733,7 @@ impl TieredSession {
         let (status, capture) = caps_slot.with_caps(caps, |installed| {
             self.host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(&self.dispatch, &mut self.host, max_depth, |ctx_ptr| {
-                let st = call_dispatch(ctx_ptr, func_id.0, &raw_args, ret_buf.as_bytes_mut());
+                let st = call_dispatch(ctx_ptr, func_id.0, raw_args, ret_buf.as_bytes_mut());
                 let cap = if st != 0 {
                     read_trap_capture(ctx_ptr)
                 } else {
