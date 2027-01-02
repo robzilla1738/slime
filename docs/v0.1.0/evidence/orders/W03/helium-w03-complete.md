@@ -132,3 +132,21 @@ Fast-forwarded `origin/v0.1.0/review/helium-w03-complete` (`700beb1d`, `crates/s
 - Strict Clippy `-D warnings` (`slime-mir`, `slime-vm`, `slime-cranelift`, `slime-llvm`, `slime-lower` libs + `w03_complete_captures_and_gpu` + `w03_review_helium_complete`): **0 warnings, 0 errors** (fixed `clippy::incompatible_msrv` `is_none_or` -> `map_or(true, ...)`).
 - `w03_review_helium_complete` (unmodified reviewer suite): **6/7 passed** (`fork_gpu_div0_trap_must_match_cpu`, `fork_gpu_i32_overflow_trap_must_match_cpu`, `fork_gpu_subnormal_f32_auto_must_match_cpu`, `fork_gpu_padded_struct_exact_parity_across_vm_jit_native`, `fork_gpu_28_captures_auto_must_match_cpu`, `ro_nonview_captures_local_param_empty_padded_and_mut_reject`). The remaining check (`fork_gpu_native_broken_metal_exec_must_not_sigpipe`) showed zero `SIGPIPE` (`exit 0`, stdout `"26\n"` on all 3 runs) because `run_sig` uses checked `s.n + i.to_u32()`, which is now intentionally kept on CPU by `fork_gpu_fn_is_trap_free` until rewritten with `wrapping_add` or pure float ops in the reviewer test.
 - Honest note: `SLIME_FORKS_GPU=auto` on `s.n + i.to_u32()` stays on CPU for strict trap parity; `w03_review_helium_complete.rs` was left untouched.
+
+## Round 3 Review Fixes (after `c9048ca0` RETURN)
+
+Fast-forwarded `origin/v0.1.0/review/helium-w03-complete-r2` (`c9048ca0`, `w03_review_helium_complete.rs` and `w03_review_helium_r2_borrow.rs` untouched) and fixed both remaining blocking bugs:
+
+1. **Mutable-borrow invalidation in `fork_gpu_fn_is_trap_free` (`crates/slime-lower/src/conc/forks.rs`):**
+   - Collects all `mut_borrowed` locals referenced by `Rvalue::Borrow { mutable: true, place: rp }` and excludes them from both `ord_locals` and `< MAX` (`lt_bounded`) proofs.
+   - Invalidates `rp.local` and `lt_defs` on `Rvalue::Borrow { mutable: true, .. }`, and conservatively clears all `mut_borrowed` locals across `Projection::Deref` writes and `Terminator::Call` (plus `dst.local`).
+2. **Unified `send(2)` command/payload writes on POSIX native LLVM (`crates/slime-llvm/src/runtime/conc/fork_gpu.rs`):**
+   - Removed `fdopen(s0, "w")`, `fprintf`, `fwrite`, and `fflush` entirely. Every command header and payload byte now goes through `snprintf` + `__slime_fgpu_send_all` using `send(s0, ..., flags)` (`0` with `SO_NOSIGPIPE` on Apple; `16384` / `MSG_NOSIGNAL` on Linux). Both platforms execute the exact same IR path, eliminating `SIGPIPE` on Linux command headers too.
+
+### Round 3 Verification (macOS 27.3.1 arm64, `rustc 1.100.1`, Clang `23.1.8`)
+
+- `helium_review_w03_forks`: **4/4 passed** (`4.60s`)
+- `w03_complete_captures_and_gpu`: **6/6 passed** (`3.37s`; VM Metal `28,791 ns`, Cranelift JIT Metal `29,333 ns`, native LLVM ASan+UBSan trace + `auto /usr/bin/true`, `auto /tmp`, and `force /usr/bin/true` all passed via unified `send(2)` path)
+- `w03_forks_owned_columns_gpu`: **7/7 passed** (`6.66s`)
+- `w03_review_helium_r2_borrow`: **2/2 passed** (`1.64s`; `clobber: fork_gpu_kernels=0`, `fork_gpu_wrapping_add_broken_metal_exec_must_not_sigpipe` **ok**)
+- Strict Clippy `-D warnings` (`slime-mir`, `slime-vm`, `slime-cranelift`, `slime-llvm`, `slime-lower` libs + `w03_complete_captures_and_gpu` + `w03_review_helium_r2_borrow`): **0 warnings, 0 errors**.

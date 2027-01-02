@@ -3,6 +3,8 @@
 //! Emits **0 bytes** when `m.fork_gpu_kernels` is empty, on `wasm32`, or on Windows native targets.
 //! Talks the existing `slime_gpu_metal` stdio RPC protocol (`SLIME_GPU_METAL` env var) with zero
 //! changes to `runtime/` and zero extra link libraries beyond libc.
+//! All writes go through `send(2)` on a `SOCK_STREAM` `socketpair` (`SO_NOSIGPIPE` on Apple,
+//! `MSG_NOSIGNAL` on Linux), so a crashed or exiting runtime binary never kills the host with `SIGPIPE`.
 
 use std::fmt::Write as _;
 
@@ -47,6 +49,7 @@ pub(super) fn emit_helpers(out: &mut String, m: &Module, options: &CodegenOption
         return;
     }
     let is_apple = options.native_triple.contains("apple");
+    let send_flags = if is_apple { 0i32 } else { 16384i32 /* MSG_NOSIGNAL */ };
     let (st_mode_off, st_mode_ty) = if is_apple {
         (4u32, "i16")
     } else if options.native_triple.starts_with("aarch64") {
@@ -61,6 +64,7 @@ declare i32 @access(ptr, i32) nounwind
 declare i32 @stat(ptr, ptr) nounwind
 declare i32 @socketpair(i32, i32, i32, ptr) nounwind
 declare i32 @setsockopt(i32, i32, i32, ptr, i32) nounwind
+declare i64 @send(i32, ptr, i64, i32) nounwind
 declare i32 @dup(i32) nounwind
 declare i32 @fork() nounwind
 declare i32 @dup2(i32, i32) nounwind
@@ -68,9 +72,7 @@ declare i32 @close(i32) nounwind
 declare i32 @execl(ptr, ptr, ...) nounwind
 declare void @_exit(i32) noreturn nounwind
 declare ptr @fdopen(i32, ptr) nounwind
-declare i32 @fprintf(ptr, ptr, ...) nounwind
-declare i64 @fwrite(ptr, i64, i64, ptr) nounwind
-declare i32 @fflush(ptr) nounwind
+declare i32 @snprintf(ptr, i64, ptr, ...) nounwind
 declare ptr @fgets(ptr, i32, ptr) nounwind
 declare i32 @fgetc(ptr) nounwind
 declare i64 @fread(ptr, i64, i64, ptr) nounwind
@@ -95,7 +97,6 @@ declare i32 @dprintf(i32, ptr, ...) nounwind
         ("@.fgpu.son", "on"),
         ("@.fgpu.strue", "true"),
         ("@.fgpu.rmode", "r"),
-        ("@.fgpu.wmode", "w"),
         ("@.fgpu.okpfx", "OK "),
         ("@.fgpu.cmd_probe", "PROBE\n"),
         ("@.fgpu.cmd_safe", "MATH_MODE safe\n"),
@@ -116,9 +117,6 @@ declare i32 @dprintf(i32, ptr, ...) nounwind
         ("@.fgpu.err_read", "short readback from slime_gpu_metal"),
     ] {
         emit_cstr(out, name, val);
-    }
-    if !is_apple {
-        out.push_str("declare i64 @send(i32, ptr, i64, i32) nounwind\n");
     }
 
     out.push_str(
@@ -221,30 +219,10 @@ done:
 bad:
   ret i1 false
 }
-"#,
-    );
-    if is_apple {
-        out.push_str(
-            r#"
-define internal i1 @__slime_fgpu_write_all(ptr %wf, i32 %wfd, ptr %buf, i64 %len) nounwind #0 {
+
+define internal i1 @__slime_fgpu_send_all(i32 %wfd, ptr %buf, i64 %len) nounwind #0 {
 entry:
-  %wn = call i64 @fwrite(ptr %buf, i64 1, i64 %len, ptr %wf)
-  %fl = call i32 @fflush(ptr %wf)
-  %ok1 = icmp eq i64 %wn, %len
-  %ok2 = icmp eq i32 %fl, 0
-  %ok = and i1 %ok1, %ok2
-  ret i1 %ok
-}
-"#,
-        );
-    } else {
-        out.push_str(
-            r#"
-define internal i1 @__slime_fgpu_write_all(ptr %wf, i32 %wfd, ptr %buf, i64 %len) nounwind #0 {
-entry:
-  %fl0 = call i32 @fflush(ptr %wf)
-  %flb = icmp ne i32 %fl0, 0
-  br i1 %flb, label %fail, label %loop
+  br label %loop
 loop:
   %off = phi i64 [ 0, %entry ], [ %noff, %step ]
   %done = icmp uge i64 %off, %len
@@ -252,8 +230,11 @@ loop:
 step:
   %rem = sub i64 %len, %off
   %p = getelementptr i8, ptr %buf, i64 %off
-  %s = call i64 @send(i32 %wfd, ptr %p, i64 %rem, i32 16384)
-  %bad = icmp sle i64 %s, 0
+"#,
+    );
+    let _ = writeln!(out, "  %s = call i64 @send(i32 %wfd, ptr %p, i64 %rem, i32 {send_flags})");
+    out.push_str(
+        r#"  %bad = icmp sle i64 %s, 0
   %noff = add i64 %off, %s
   br i1 %bad, label %fail, label %loop
 ok:
@@ -261,12 +242,22 @@ ok:
 fail:
   ret i1 false
 }
-"#,
-        );
-    }
-    out.push_str(
-        r#"
-define internal i1 @__slime_fgpu_upload_rep(ptr %wf, i32 %wfd, ptr %rf, ptr %line, i32 %bid, ptr %elem, i32 %elem_sz, i64 %count) nounwind #0 {
+
+define internal i1 @__slime_fgpu_send_fmt(i32 %wfd, ptr %buf, i32 %n) nounwind #0 {
+entry:
+  %neg = icmp slt i32 %n, 0
+  %ov = icmp sge i32 %n, 512
+  %bad = or i1 %neg, %ov
+  br i1 %bad, label %fail, label %go
+go:
+  %n64 = zext i32 %n to i64
+  %ok = call i1 @__slime_fgpu_send_all(i32 %wfd, ptr %buf, i64 %n64)
+  ret i1 %ok
+fail:
+  ret i1 false
+}
+
+define internal i1 @__slime_fgpu_upload_rep(i32 %wfd, ptr %rf, ptr %line, i32 %bid, ptr %elem, i32 %elem_sz, i64 %count) nounwind #0 {
 entry:
   %esz = zext i32 %elem_sz to i64
   %z = icmp eq i64 %esz, 0
@@ -277,13 +268,12 @@ chk_ov:
   br i1 %ov, label %fail, label %do_alloc
 do_alloc:
   %tot = mul i64 %esz, %count
-  %a1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_alloc, i32 %bid, i64 %tot, i32 "#,
+  %an = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_alloc, i32 %bid, i64 %tot, i32 "#,
     );
     let _ = writeln!(out, "{USAGE_STORAGE_RW})");
     out.push_str(
-        r#"  %a2 = call i32 @fflush(ptr %wf)
-  %afbad = icmp ne i32 %a2, 0
-  br i1 %afbad, label %fail, label %wait_alloc
+        r#"  %asok = call i1 @__slime_fgpu_send_fmt(i32 %wfd, ptr %line, i32 %an)
+  br i1 %asok, label %wait_alloc, label %fail
 wait_alloc:
   %aok = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %aok, label %alloc_buf, label %fail
@@ -316,8 +306,14 @@ rep_next:
   %ni = add i64 %i, 1
   br label %rep_loop
 send:
-  %w1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_write, i32 %bid, i64 %tot)
-  %wrok = call i1 @__slime_fgpu_write_all(ptr %wf, i32 %wfd, ptr %buf, i64 %tot)
+  %wn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_write, i32 %bid, i64 %tot)
+  %wsok = call i1 @__slime_fgpu_send_fmt(i32 %wfd, ptr %line, i32 %wn)
+  br i1 %wsok, label %send_body, label %free_fail
+free_fail:
+  call void @free(ptr %buf)
+  ret i1 false
+send_body:
+  %wrok = call i1 @__slime_fgpu_send_all(i32 %wfd, ptr %buf, i64 %tot)
   call void @free(ptr %buf)
   br i1 %wrok, label %wait_ok, label %fail
 wait_ok:
@@ -327,19 +323,18 @@ fail:
   ret i1 false
 }
 
-define internal i1 @__slime_fgpu_upload_ord(ptr %wf, i32 %wfd, ptr %rf, ptr %line, i32 %bid, i64 %count) nounwind #0 {
+define internal i1 @__slime_fgpu_upload_ord(i32 %wfd, ptr %rf, ptr %line, i32 %bid, i64 %count) nounwind #0 {
 entry:
   %ov = icmp ugt i64 %count, 2305843009213693951
   br i1 %ov, label %fail, label %do_alloc
 do_alloc:
   %tot = mul i64 %count, 8
-  %a1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_alloc, i32 %bid, i64 %tot, i32 "#,
+  %an = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_alloc, i32 %bid, i64 %tot, i32 "#,
     );
     let _ = writeln!(out, "{USAGE_STORAGE_RW})");
     out.push_str(
-        r#"  %a2 = call i32 @fflush(ptr %wf)
-  %afbad = icmp ne i32 %a2, 0
-  br i1 %afbad, label %fail, label %wait_alloc
+        r#"  %asok = call i1 @__slime_fgpu_send_fmt(i32 %wfd, ptr %line, i32 %an)
+  br i1 %asok, label %wait_alloc, label %fail
 wait_alloc:
   %aok = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %aok, label %alloc_buf, label %fail
@@ -358,8 +353,14 @@ body:
   %ni = add i64 %i, 1
   br label %loop
 send:
-  %w1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_write, i32 %bid, i64 %tot)
-  %wrok = call i1 @__slime_fgpu_write_all(ptr %wf, i32 %wfd, ptr %buf, i64 %tot)
+  %wn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_write, i32 %bid, i64 %tot)
+  %wsok = call i1 @__slime_fgpu_send_fmt(i32 %wfd, ptr %line, i32 %wn)
+  br i1 %wsok, label %send_body, label %free_fail
+free_fail:
+  call void @free(ptr %buf)
+  ret i1 false
+send_body:
+  %wrok = call i1 @__slime_fgpu_send_all(i32 %wfd, ptr %buf, i64 %tot)
   call void @free(ptr %buf)
   br i1 %wrok, label %wait_ok, label %fail
 wait_ok:
@@ -422,10 +423,7 @@ chk_mode:
     );
     let _ = writeln!(out, "  %sm_p = getelementptr i8, ptr %st_buf, i64 {st_mode_off}");
     let _ = writeln!(out, "  %sm_raw = load {st_mode_ty}, ptr %sm_p, align 1");
-    let _ = writeln!(
-        out,
-        "  %sm_u32 = zext {st_mode_ty} %sm_raw to i32"
-    );
+    let _ = writeln!(out, "  %sm_u32 = zext {st_mode_ty} %sm_raw to i32");
     out.push_str(
         r#"  %sm_fmt = and i32 %sm_u32, 61440
   %is_reg = icmp eq i32 %sm_fmt, 32768
@@ -507,64 +505,46 @@ dup_fail:
   %wp_df = call i32 @waitpid(i32 %pid, ptr %wst, i32 0)
   br label %bad_spawn
 do_fdopen:
-  %wf = call ptr @fdopen(i32 %s0, ptr @.fgpu.wmode)
   %rf = call ptr @fdopen(i32 %rfd, ptr @.fgpu.rmode)
-  %wfn = icmp eq ptr %wf, null
   %rfn = icmp eq ptr %rf, null
-  %fbad = or i1 %wfn, %rfn
-  br i1 %fbad, label %fdopen_fail, label %rpc_init
+  br i1 %rfn, label %fdopen_fail, label %rpc_init
 fdopen_fail:
-  br i1 %wfn, label %fd_w_raw, label %fd_w_file
-fd_w_raw:
   %cwraw = call i32 @close(i32 %s0)
-  br label %fd_r_chk
-fd_w_file:
-  %cwfile = call i32 @fclose(ptr %wf)
-  br label %fd_r_chk
-fd_r_chk:
-  br i1 %rfn, label %fd_r_raw, label %fd_r_file
-fd_r_raw:
   %crraw = call i32 @close(i32 %rfd)
-  br label %wait_spawn_fail
-fd_r_file:
-  %crfile = call i32 @fclose(ptr %rf)
-  br label %wait_spawn_fail
-wait_spawn_fail:
   %wp0 = call i32 @waitpid(i32 %pid, ptr %wst, i32 0)
   br label %bad_spawn
 rpc_init:
-  %wp_p = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_probe)
-  %fp_p = call i32 @fflush(ptr %wf)
-  %fp_pb = icmp ne i32 %fp_p, 0
-  br i1 %fp_pb, label %rpc_err, label %rpc_probe_ok
+  %ps_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr @.fgpu.cmd_probe, i64 6)
+  br i1 %ps_ok, label %rpc_probe_ok, label %rpc_err
 rpc_probe_ok:
   %ok_p = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_p, label %rpc_safe, label %rpc_err
 rpc_safe:
-  %wp_s = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_safe)
-  %fp_s = call i32 @fflush(ptr %wf)
-  %fp_sb = icmp ne i32 %fp_s, 0
-  br i1 %fp_sb, label %rpc_err, label %rpc_safe_ok
+  %ss_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr @.fgpu.cmd_safe, i64 15)
+  br i1 %ss_ok, label %rpc_safe_ok, label %rpc_err
 rpc_safe_ok:
   %ok_s = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_s, label %rpc_compile, label %rpc_err
 rpc_compile:
-  %wp_c = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_compile, i32 %wg, i32 %k_entry_len, i32 %k_msl_len)
+  %cn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_compile, i32 %wg, i32 %k_entry_len, i32 %k_msl_len)
+  %cs_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %cn)
+  br i1 %cs_ok, label %rpc_compile_ent, label %rpc_err
+rpc_compile_ent:
   %el64 = zext i32 %k_entry_len to i64
   %ml64 = zext i32 %k_msl_len to i64
-  %we_ok = call i1 @__slime_fgpu_write_all(ptr %wf, i32 %s0, ptr %k_entry, i64 %el64)
+  %we_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr %k_entry, i64 %el64)
   br i1 %we_ok, label %rpc_compile_msl, label %rpc_err
 rpc_compile_msl:
-  %wm_ok = call i1 @__slime_fgpu_write_all(ptr %wf, i32 %s0, ptr %k_msl, i64 %ml64)
+  %wm_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr %k_msl, i64 %ml64)
   br i1 %wm_ok, label %rpc_compile_ok, label %rpc_err
 rpc_compile_ok:
   %ok_c = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_c, label %rpc_world, label %rpc_err
 rpc_world:
-  %ok_w = call i1 @__slime_fgpu_upload_rep(ptr %wf, i32 %s0, ptr %rf, ptr %line, i32 1, ptr %world_ptr, i32 %world_sz, i64 %len)
+  %ok_w = call i1 @__slime_fgpu_upload_rep(i32 %s0, ptr %rf, ptr %line, i32 1, ptr %world_ptr, i32 %world_sz, i64 %len)
   br i1 %ok_w, label %rpc_ord, label %rpc_err
 rpc_ord:
-  %ok_o = call i1 @__slime_fgpu_upload_ord(ptr %wf, i32 %s0, ptr %rf, ptr %line, i32 2, i64 %len)
+  %ok_o = call i1 @__slime_fgpu_upload_ord(i32 %s0, ptr %rf, ptr %line, i32 2, i64 %len)
   br i1 %ok_o, label %rpc_caps_init, label %rpc_err
 rpc_caps_init:
   br label %rpc_caps_loop
@@ -579,7 +559,7 @@ rpc_caps_body:
   %csp = getelementptr i32, ptr %cap_szs, i64 %ci64
   %csz = load i32, ptr %csp, align 4
   %cbid = add i32 %ci, 3
-  %ok_cap = call i1 @__slime_fgpu_upload_rep(ptr %wf, i32 %s0, ptr %rf, ptr %line, i32 %cbid, ptr %cptr, i32 %csz, i64 %len)
+  %ok_cap = call i1 @__slime_fgpu_upload_rep(i32 %s0, ptr %rf, ptr %line, i32 %cbid, ptr %cptr, i32 %csz, i64 %len)
   br i1 %ok_cap, label %rpc_caps_next, label %rpc_err
 rpc_caps_next:
   %nci = add i32 %ci, 1
@@ -592,25 +572,23 @@ rpc_out:
   br i1 %out_ov, label %rpc_err, label %rpc_out_alloc
 rpc_out_alloc:
   %out_tot = mul i64 %len, %osz64
-  %oa1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_alloc, i32 %out_id, i64 %out_tot, i32 "#,
+  %oan = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_alloc, i32 %out_id, i64 %out_tot, i32 "#,
     );
     let _ = writeln!(out, "{USAGE_STORAGE_RW})");
     out.push_str(
-        r#"  %oa2 = call i32 @fflush(ptr %wf)
-  %oa2b = icmp ne i32 %oa2, 0
-  br i1 %oa2b, label %rpc_err, label %rpc_out_ok
+        r#"  %oa_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %oan)
+  br i1 %oa_ok, label %rpc_out_ok, label %rpc_err
 rpc_out_ok:
   %ok_oa = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_oa, label %rpc_cnt, label %rpc_err
 rpc_cnt:
   %cnt_id = add i32 %out_id, 1
-  %ca1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_alloc, i32 %cnt_id, i64 16, i32 "#,
+  %can = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_alloc, i32 %cnt_id, i64 16, i32 "#,
     );
     let _ = writeln!(out, "{USAGE_UNIFORM_DST})");
     out.push_str(
-        r#"  %ca2 = call i32 @fflush(ptr %wf)
-  %ca2b = icmp ne i32 %ca2, 0
-  br i1 %ca2b, label %rpc_err, label %rpc_cnt_ok
+        r#"  %ca_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %can)
+  br i1 %ca_ok, label %rpc_cnt_ok, label %rpc_err
 rpc_cnt_ok:
   %ok_ca = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_ca, label %rpc_cnt_write, label %rpc_err
@@ -620,8 +598,11 @@ rpc_cnt_write:
   store i64 0, ptr %cnt_hi, align 4
   %cnt32 = trunc i64 %len to i32
   store i32 %cnt32, ptr %cnt_buf, align 4
-  %cw1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_write, i32 %cnt_id, i64 16)
-  %cw_ok = call i1 @__slime_fgpu_write_all(ptr %wf, i32 %s0, ptr %cnt_buf, i64 16)
+  %cwn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_write, i32 %cnt_id, i64 16)
+  %cws_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %cwn)
+  br i1 %cws_ok, label %rpc_cnt_body, label %rpc_err
+rpc_cnt_body:
+  %cw_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr %cnt_buf, i64 16)
   br i1 %cw_ok, label %rpc_cnt_ack, label %rpc_err
 rpc_cnt_ack:
   %ok_cw = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
@@ -631,29 +612,30 @@ rpc_disp:
   %cnt_up = add i32 %cnt32, %wgm1
   %gx = udiv i32 %cnt_up, %wg
   %nbinds = add i32 %cnt_id, 0
-  %dh = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_disp_hdr, i32 %gx, i32 %nbinds)
-  br label %bind_loop
+  %dhn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_disp_hdr, i32 %gx, i32 %nbinds)
+  %dhs_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %dhn)
+  br i1 %dhs_ok, label %bind_loop, label %rpc_err
 bind_loop:
-  %bi = phi i32 [ 1, %rpc_disp ], [ %nbi, %bind_body ]
+  %bi = phi i32 [ 1, %rpc_disp ], [ %nbi, %bind_sent ]
   %bdone = icmp ugt i32 %bi, %nbinds
   br i1 %bdone, label %disp_send, label %bind_body
 bind_body:
-  %bp = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_disp_bind, i32 %bi)
+  %bpn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_disp_bind, i32 %bi)
+  %bps_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %bpn)
+  br i1 %bps_ok, label %bind_sent, label %rpc_err
+bind_sent:
   %nbi = add i32 %bi, 1
   br label %bind_loop
 disp_send:
-  %dnl = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.nl)
-  %df = call i32 @fflush(ptr %wf)
-  %dfb = icmp ne i32 %df, 0
-  br i1 %dfb, label %rpc_err, label %rpc_disp_ack
+  %dnl_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr @.fgpu.nl, i64 1)
+  br i1 %dnl_ok, label %rpc_disp_ack, label %rpc_err
 rpc_disp_ack:
   %ok_d = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_d, label %rpc_read, label %rpc_err
 rpc_read:
-  %rd1 = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_read, i32 %out_id, i64 %out_tot)
-  %rd2 = call i32 @fflush(ptr %wf)
-  %rd2b = icmp ne i32 %rd2, 0
-  br i1 %rd2b, label %rpc_err, label %rpc_read_ack
+  %rdn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %line, i64 512, ptr @.fgpu.cmd_read, i32 %out_id, i64 %out_tot)
+  %rds_ok = call i1 @__slime_fgpu_send_fmt(i32 %s0, ptr %line, i32 %rdn)
+  br i1 %rds_ok, label %rpc_read_ack, label %rpc_err
 rpc_read_ack:
   %ok_r = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
   br i1 %ok_r, label %rpc_read_body, label %rpc_err
@@ -662,10 +644,9 @@ rpc_read_body:
   %rshort = icmp ne i64 %rn, %out_tot
   br i1 %rshort, label %rpc_read_err, label %rpc_ok
 rpc_ok:
-  %qt = call i32 (ptr, ptr, ...) @fprintf(ptr %wf, ptr @.fgpu.cmd_quit)
-  %qf = call i32 @fflush(ptr %wf)
+  %qs_ok = call i1 @__slime_fgpu_send_all(i32 %s0, ptr @.fgpu.cmd_quit, i64 5)
   %qok = call i1 @__slime_fgpu_expect_ok(ptr %rf, ptr %line, i32 512)
-  %cwo = call i32 @fclose(ptr %wf)
+  %cwo = call i32 @close(i32 %s0)
   %cro = call i32 @fclose(ptr %rf)
   %wpo = call i32 @waitpid(i32 %pid, ptr %wst, i32 0)
   %tr = call ptr @getenv(ptr @.fgpu.env_trace)
@@ -681,13 +662,13 @@ do_tr:
 ret_gpu:
   ret i32 1
 rpc_err:
-  %cwe = call i32 @fclose(ptr %wf)
+  %cwe = call i32 @close(i32 %s0)
   %cre = call i32 @fclose(ptr %rf)
   %wpe = call i32 @waitpid(i32 %pid, ptr %wst, i32 0)
   %r_er = call i32 @__slime_fgpu_fail(i32 %mode, ptr @.fgpu.err_rpc)
   ret i32 %r_er
 rpc_read_err:
-  %cwr = call i32 @fclose(ptr %wf)
+  %cwr = call i32 @close(i32 %s0)
   %crr = call i32 @fclose(ptr %rf)
   %wpr = call i32 @waitpid(i32 %pid, ptr %wst, i32 0)
   %r_rr = call i32 @__slime_fgpu_fail(i32 %mode, ptr @.fgpu.err_read)

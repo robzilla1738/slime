@@ -651,14 +651,31 @@ fn fork_gpu_fn_is_trap_free(
             .all(|pr| matches!(pr, slime_mir::Projection::Field(_) | slime_mir::Projection::Deref))
     };
 
-    // Track locals strictly holding `ord_param` (never overwritten with another value).
+    // Any local whose address is taken mutably may be overwritten through aliasing
+    // or callee calls; exclude it from both ordinal-bound and `< MAX` proofs.
+    let mut mut_borrowed = BTreeSet::new();
+    for blk in &func.blocks {
+        for st in &blk.stmts {
+            if let Statement::Assign {
+                rvalue: Rvalue::Borrow { mutable: true, place: rp },
+                ..
+            } = st
+            {
+                mut_borrowed.insert(rp.local);
+            }
+        }
+    }
+
+    // Track locals strictly holding `ord_param` (never overwritten or mutably borrowed).
     let mut ord_locals = BTreeSet::new();
     if let Some(op) = ord_param {
-        ord_locals.insert(op);
+        if !mut_borrowed.contains(&op) {
+            ord_locals.insert(op);
+        }
     }
     loop {
         let mut changed = false;
-        let mut reassigned_non_ord = BTreeSet::new();
+        let mut reassigned_non_ord = mut_borrowed.clone();
         for blk in &func.blocks {
             for st in &blk.stmts {
                 if let Statement::Assign { place, rvalue, .. } = st {
@@ -710,11 +727,16 @@ fn fork_gpu_fn_is_trap_free(
                     cur.remove(&place.local);
                     lt_defs.remove(&place.local);
                     lt_defs.retain(|_, &mut tracked| tracked != place.local);
+                    if let Rvalue::Borrow { mutable: true, place: rp } = rvalue {
+                        cur.remove(&rp.local);
+                        lt_defs.retain(|_, &mut tracked| tracked != rp.local);
+                    }
                     if let Rvalue::BinaryOp { op, lhs, rhs } = rvalue {
                         let maybe_k = match op {
                             BinOp::Lt => match (lhs, operand_ty(rhs)) {
                                 (Operand::Copy(p) | Operand::Move(p), Some(rty))
                                     if p.projections.is_empty()
+                                        && !mut_borrowed.contains(&p.local)
                                         && is_unsigned_int(&rty)
                                         && func.locals.get(p.local.index()).is_some_and(|l| l.ty == rty) =>
                                 {
@@ -725,6 +747,7 @@ fn fork_gpu_fn_is_trap_free(
                             BinOp::Gt => match (rhs, operand_ty(lhs)) {
                                 (Operand::Copy(p) | Operand::Move(p), Some(lty))
                                     if p.projections.is_empty()
+                                        && !mut_borrowed.contains(&p.local)
                                         && is_unsigned_int(&lty)
                                         && func.locals.get(p.local.index()).is_some_and(|l| l.ty == lty) =>
                                 {
@@ -738,6 +761,9 @@ fn fork_gpu_fn_is_trap_free(
                             lt_defs.insert(place.local, k);
                         }
                     }
+                } else if place.projections.iter().any(|pr| matches!(pr, slime_mir::Projection::Deref)) {
+                    cur.retain(|l| !mut_borrowed.contains(l));
+                    lt_defs.retain(|_, tracked| !mut_borrowed.contains(tracked));
                 }
             }
         }
@@ -745,7 +771,17 @@ fn fork_gpu_fn_is_trap_free(
         if let Terminator::Branch { cond: Operand::Copy(cp) | Operand::Move(cp), .. } = &blk.terminator {
             if cp.projections.is_empty() {
                 if let Some(&k) = lt_defs.get(&cp.local) {
-                    then_facts.insert(k);
+                    if !mut_borrowed.contains(&k) {
+                        then_facts.insert(k);
+                    }
+                }
+            }
+        }
+        if let Terminator::Call { dst, .. } = &blk.terminator {
+            cur.retain(|l| !mut_borrowed.contains(l));
+            if let Some(dp) = dst {
+                if dp.projections.is_empty() {
+                    cur.remove(&dp.local);
                 }
             }
         }
@@ -926,6 +962,11 @@ fn fork_gpu_fn_is_trap_free(
                     }
                     if place.projections.is_empty() {
                         cur.remove(&place.local);
+                    } else if place.projections.iter().any(|pr| matches!(pr, slime_mir::Projection::Deref)) {
+                        cur.retain(|l| !mut_borrowed.contains(l));
+                    }
+                    if let Rvalue::Borrow { mutable: true, place: rp } = rvalue {
+                        cur.remove(&rp.local);
                     }
                 }
                 Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
