@@ -664,7 +664,18 @@
    "agent": "helium-candidate",
    "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
    "since": "2027-01-01T23:57:41Z",
-   "until": "2027-01-02T12:32:04Z"
+   "until": "2027-01-02T17:29:41Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "HANDOFF.md",
+    "bench/v008/verify",
+    "bench/v010/q10",
+    "docs/v0.1.0/FEATURES.md",
+    "docs/v0.1.0/HANDOFF.md",
+    "docs/v0.1.0/QUALIFICATION-BACKLOG.md",
+    "docs/v0.1.0/feature-evidence.json"
+   ]
   }
  },
  "held": {},
