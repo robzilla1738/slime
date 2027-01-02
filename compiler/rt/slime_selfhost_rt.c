@@ -1998,3 +1998,37 @@ static inline bool slime_atomic_bool_cas(slime_atomic_bool a, bool exp, bool des
     atomic_compare_exchange_strong_explicit(a.cell, &exp, des, memory_order_seq_cst, memory_order_seq_cst);
     return exp;
 }
+
+// Z03-IDE Stdio seam (mirrors runtime/slime-rt-io/slime_cap_process.c)
+static slime_res_bytes slime_stdio_read_bytes(size_t limit) {
+    slime_res_bytes r;
+    r.tag = 1; r.ok.ptr = NULL; r.ok.len = 0; r.ok.cap = 0; r.err = 8;
+    if (limit > 1048576u) { r.err = 14; return r; }
+    if (limit == 0u) { r.tag = 0; r.err = 0; return r; }
+    uint8_t *buf = (uint8_t *)malloc(limit);
+    if (!buf) { r.err = 14; return r; }
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, buf, limit);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        free(buf);
+        if (n == 0) { r.tag = 0; r.err = 0; }
+        return r;
+    }
+    r.tag = 0; r.ok.ptr = buf; r.ok.len = (size_t)n; r.ok.cap = limit; r.err = 0;
+    return r;
+}
+static slime_res_unit slime_stdio_write_bytes(slime_bytes_slice data) {
+    slime_res_unit r = { 0, 0 };
+    if (data.len == 0u) return r;
+    if (fwrite(data.ptr, 1u, data.len, stdout) != data.len) {
+        r.tag = 1; r.err = 8;
+    }
+    return r;
+}
+static slime_res_unit slime_stdio_flush(void) {
+    slime_res_unit r = { 0, 0 };
+    if (fflush(stdout) != 0) { r.tag = 1; r.err = 8; }
+    return r;
+}

@@ -2049,6 +2049,11 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
         return Some(String.from("Result<(),IoError>"))
     }
     if cap == "Console" && method == "eprintln" { return Some(String.from("()")) }
+    // Z03-IDE Stdio seam
+    if cap == "Stdio" {
+        if method == "read_bytes" { return Some(String.from("Result<Vec<u8>,IoError>")) }
+        if method == "write_bytes" || method == "flush" { return Some(String.from("Result<(),IoError>")) }
+    }
     if cap == "String" && (method == "new" || method == "with_capacity" || method == "from") {
         return Some(String.from("String"))
     }

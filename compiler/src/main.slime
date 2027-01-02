@@ -30,6 +30,8 @@ mod backend_vm
 mod testing
 mod backend_c
 mod backend_wasm
+mod db
+mod lsp
 
 use token.{Diag, Edition, IntBase, push_json_str, unsigned_magnitude}
 use lexer.{lex_bytes, format_lex_json}
@@ -44,6 +46,8 @@ use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
 use backend_vm.{run_mir_main}
 use backend_c.{emit_c_program}
 use backend_wasm.{emit_wasm_module}
+use db.{db_check_entry_incremental, format_inc_stats_json}
+use lsp.{lsp_serve}
 
 fn print_diags_json(diags: [Diag]) -> String {
     let mut out = String.from("[")
@@ -81,10 +85,10 @@ fn bytes_to_str_lossy(src: [u8]) -> String {
     out
 }
 
-pub fn main() uses { Process, Fs, Console } {
+pub fn main() uses { Process, Fs, Console, Stdio } {
     let argc = Process.arg_count()
-    if argc < 3u32 {
-        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|emit-wasm|build> [--edition 0.4|0.5] [--backend vm|native] [--target native|wasm] [-o <out>] [--rt <path>] <file>")
+    if argc < 2u32 {
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|emit-wasm|build|lsp> [--edition 0.4|0.5] [--incremental] [--cache <path>] [--backend vm|native] [--target native|wasm] [-o <out>] [--rt <path>] <file>")
         Process.exit(2)
         return
     }
@@ -92,6 +96,8 @@ pub fn main() uses { Process, Fs, Console } {
     let mut edition = Edition.V04
     let mut file_path = String.new()
     let mut out_path = String.new()
+    let mut cache_path = String.new()
+    let mut incremental = false
     let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
     let mut target = String.from("native")
     let mut filters: Vec<String> = Vec.new()
@@ -159,6 +165,12 @@ pub fn main() uses { Process, Fs, Console } {
                 Process.exit(2)
                 return
             }
+        } else if cmd == "check" && a.as_str() == "--incremental" {
+            incremental = true
+        } else if cmd == "check" && a.as_str() == "--cache" && idx + 1u32 < argc {
+            idx += 1u32
+            cache_path = Process.arg(idx)
+            incremental = true
         } else if cmd == "test" && (a.starts_with("-") || file_path.len() > 0usize) {
             Console.eprintln("unexpected test argument")
             Process.exit(2)
@@ -167,6 +179,11 @@ pub fn main() uses { Process, Fs, Console } {
             file_path = a
         }
         idx += 1u32
+    }
+    if cmd.as_str() == "lsp" {
+        let rc = lsp_serve(edition)
+        if rc != 0 { Process.exit(rc) }
+        return
     }
     if file_path.len() == 0usize {
         Console.eprintln("missing input file")
@@ -220,6 +237,26 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "check" {
+        if incremental {
+            let cp = if cache_path.len() > 0usize {
+                cache_path.clone()
+            } else {
+                let mut d = file_path.clone()
+                d.push_str(".slimec-inc")
+                d
+            }
+            let (mod_count, all, st) = db_check_entry_incremental(file_path.as_str(), cp.as_str(), edition)
+            let mut out = String.from("{\"modules\":")
+            out.push_u64_dec(mod_count.to_u64())
+            out.push_str(",\"diags\":")
+            out.push_str(print_diags_json(all.as_slice()).as_str())
+            out.push_str(",\"incremental\":")
+            out.push_str(format_inc_stats_json(st).as_str())
+            out.push_str("}")
+            println(out.as_str())
+            if all.len() > 0usize { Process.exit(1) }
+            return
+        }
         let res = resolve_check(file_path.as_str(), edition)
         let mut checked = check_program(res)
         let bdiags = borrow_check_program(res, mut checked)

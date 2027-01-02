@@ -1250,7 +1250,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     None => match constant_at(cg.checked, cg.mod_off + eu) {
                         Some(_) => cg.checked.expr_types[cg.mod_off + eu].clone(),
                         None => {
-                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || nm == "FmtError" || nm == "AtomicU64" || nm == "AtomicBool" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
+                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "Stdio" || nm == "IoError" || nm == "FmtError" || nm == "AtomicU64" || nm == "AtomicBool" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
                                 type_key(ast, nm)
                             } else {
                                 String.from(expected)
@@ -1371,6 +1371,11 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                         return String.from("Result<(),IoError>")
                     }
                     if ns == "Console" { return String.from("()") }
+                    // Z03-IDE Stdio seam
+                    if ns == "Stdio" {
+                        if m == "read_bytes" { return String.from("Result<Vec<u8>,IoError>") }
+                        return String.from("Result<(),IoError>")
+                    }
                     if is_enum_ty(prog, type_key(ast, ns).as_str()) { return type_key(ast, ns) }
                     match find_fn_sig(cg, m, ns) {
                         Some(si) => cg.fns[si].ret_ty.clone(),
@@ -1442,6 +1447,11 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 return String.from("Result<(),IoError>")
             }
             if bt == "Console" { return String.from("()") }
+            // Z03-IDE Stdio seam
+            if bt == "Stdio" {
+                if m == "read_bytes" { return String.from("Result<Vec<u8>,IoError>") }
+                return String.from("Result<(),IoError>")
+            }
             match find_fn_sig(cg, m, bt.as_str()) {
                 Some(si) => return cg.fns[si].ret_ty.clone(),
                 None => {}
@@ -4441,6 +4451,18 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 emit_stmt(mut cg, line.as_str())
                 return String.from("0")
             }
+            // Z03-IDE Stdio seam
+            if ns == "Stdio" {
+                if m == "read_bytes" {
+                    let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "usize")
+                    let mut o = String.from("slime_stdio_read_bytes("); o.push_str(av.as_str()); o.push_str(")"); return o
+                }
+                if m == "write_bytes" {
+                    let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "[u8]")
+                    let mut o = String.from("slime_stdio_write_bytes("); o.push_str(av.as_str()); o.push_str(")"); return o
+                }
+                if m == "flush" { return String.from("slime_stdio_flush()") }
+            }
             String.from("0")
         }
         _ => String.from("0"),
@@ -5330,6 +5352,18 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         let mut line = String.from("  slime_eprintln_str("); line.push_str(av.as_str()); line.push_str(");\n")
         emit_stmt(mut cg, line.as_str())
         return String.from("0")
+    }
+    // Z03-IDE Stdio seam
+    if bt == "Stdio" {
+        if m == "read_bytes" {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "usize")
+            let mut o = String.from("slime_stdio_read_bytes("); o.push_str(av.as_str()); o.push_str(")"); return o
+        }
+        if m == "write_bytes" {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "[u8]")
+            let mut o = String.from("slime_stdio_write_bytes("); o.push_str(av.as_str()); o.push_str(")"); return o
+        }
+        if m == "flush" { return String.from("slime_stdio_flush()") }
     }
     let base = read_operand(prog, ast, mut cg, ea, bt.as_str())
     if m == "trunc_i32" || m == "trunc_i64" {
