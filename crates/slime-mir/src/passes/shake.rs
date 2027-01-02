@@ -224,6 +224,13 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                             visit_op(&Operand::FuncRef(*df));
                         }
                     }
+                    MirIntrinsic::OnceGet { init_fn, elem_ty, drop_fn, .. } => {
+                        mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        visit_op(&Operand::FuncRef(*init_fn));
+                        if let Some(df) = drop_fn {
+                            visit_op(&Operand::FuncRef(*df));
+                        }
+                    }
                     MirIntrinsic::SharedClone { shared_struct }
                     | MirIntrinsic::SharedRefCount { shared_struct }
                     | MirIntrinsic::WeakClone { weak_struct: shared_struct }

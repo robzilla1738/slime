@@ -388,6 +388,8 @@ pub struct HirTypeAlias {
 pub struct HirConst {
     /// Folded integer initializer with checked intermediate values.
     pub integer: Option<i128>,
+    /// True when declared with `@once` (thread-safe lazy once-initialized storage).
+    pub is_once: bool,
     /// Definition ID.
     pub def_id: DefId,
     /// Name.

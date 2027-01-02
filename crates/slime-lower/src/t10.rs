@@ -56,6 +56,8 @@ pub(super) struct T10State {
     pub(super) trait_self_override: Option<(DefId, Ty)>,
     default_trait_methods: HashMap<(DefId, DefId, Type), FuncId>,
     pub(super) generators: HashMap<DefId, (StructId, FuncId, Type, Option<FuncId>)>,
+    pub(super) once_getters: HashMap<DefId, FuncId>,
+    once_counter: u32,
 }
 
 /// Returns `true` if `ty` is or transitively contains a `T10` owned heap handle
@@ -392,6 +394,85 @@ impl<'a> MirLowerCtx<'a> {
         self.module.fat_ptr_structs.insert(sid, FatPtrDef { owned: true });
         self.t10.closure_structs.insert(key, sid);
         sid
+    }
+
+    pub(super) fn closure_sig_for_struct(&self, sid: StructId) -> Option<(Vec<Type>, Type)> {
+        self.t10
+            .closure_structs
+            .iter()
+            .find(|(_, &s)| s == sid)
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Lowers an `@once const` item into a lazy initializer function, optional drop
+    /// helper, and a `MirIntrinsic::OnceGet` getter stub.
+    pub(super) fn ensure_once_getter(&mut self, did: DefId) -> FuncId {
+        if let Some(&fid) = self.t10.once_getters.get(&did) {
+            return fid;
+        }
+        let c = self.hir.consts[&did].clone();
+        let id = self.t10.once_counter;
+        self.t10.once_counter += 1;
+        let span = Self::mir_span(c.span);
+        let saved_type_args = std::mem::take(&mut self.type_args);
+        let elem_ty = self.lower_hir_type(&c.ty);
+        let is_copy = self.module.is_type_copy(&elem_ty);
+        let ret_ty = if is_copy {
+            elem_ty.clone()
+        } else {
+            Type::Ref { mutable: false, inner: Box::new(elem_ty.clone()) }
+        };
+        // Reserve both stub and init FuncIds before lowering the body so cyclic
+        // `@once` references terminate lowering and trap at runtime.
+        let mut init_stub = Function::new(format!("__once_init_{id}"), elem_ty.clone(), span);
+        init_stub.blocks.clear();
+        let init_fid = self.module.add_function(init_stub);
+        let mut getter = Function::new(format!("__once_get_{id}"), ret_ty, span);
+        getter.intrinsic = Some(MirIntrinsic::OnceGet {
+            id,
+            init_fn: init_fid,
+            elem_ty: elem_ty.clone(),
+            drop_fn: None,
+        });
+        let getter_fid = self.module.add_function(getter);
+        self.t10.once_getters.insert(did, getter_fid);
+
+        let mut init_fn = Function::new(format!("__once_init_{id}"), elem_ty.clone(), span);
+        let entry = init_fn.add_block();
+        init_fn.entry_block = entry;
+        let mut ibc = BodyCtx::empty(init_fn, entry);
+        ibc.owned_scopes.push(Vec::new());
+        let val = if let Some(ref expr) = c.value {
+            let v = self.lower_expr_coerced(&mut ibc, expr, &elem_ty, span);
+            mark_moved_expr(&mut ibc, expr);
+            v
+        } else {
+            super::default_const_for_type(&elem_ty)
+        };
+        if !ibc.terminated {
+            if let Operand::Move(p) | Operand::Copy(p) = &val {
+                if p.is_plain_local() {
+                    mark_moved_local(&mut ibc, p.local);
+                }
+            }
+            self.emit_all_owned_drops(&mut ibc, span);
+            ibc.func.block_mut(ibc.cur_block).set_term(Terminator::Return {
+                value: if elem_ty == Type::Unit { Operand::Const(ConstValue::Unit) } else { val },
+                span,
+            });
+        }
+        ibc.func.needs = self.helper_needs(&ibc.func);
+        ibc.func.id = init_fid;
+        self.module.functions[init_fid.index()] = ibc.func;
+        let drop_fn = self.ensure_t10_drop_fn(&elem_ty);
+        self.module.functions[getter_fid.index()].intrinsic = Some(MirIntrinsic::OnceGet {
+            id,
+            init_fn: init_fid,
+            elem_ty,
+            drop_fn,
+        });
+        self.type_args = saved_type_args;
+        getter_fid
     }
 
     fn alloc_slot(&mut self, key: SlotKey, params: Vec<Type>, ret: Type) -> u32 {

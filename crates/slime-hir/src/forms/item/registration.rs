@@ -37,6 +37,8 @@ impl<'a> LowerCtx<'a> {
             if matches!(item.kind, ItemKind::Test(_)) { continue; }
             let mut attrs = if matches!(item.kind, ItemKind::Fn(_)) {
                 crate::attrs::validate_fn_attrs(&item.attrs, &mut self.diagnostics)
+            } else if matches!(item.kind, ItemKind::Const(_)) {
+                crate::attrs::validate_const_attrs(&item.attrs, &mut self.diagnostics)
             } else {
                 validate_attrs(&item.attrs, false, &mut self.diagnostics)
             };

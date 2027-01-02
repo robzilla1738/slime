@@ -281,7 +281,7 @@ pub(crate) extern "C" fn rt_columns_len(
         if let Err(st) = host.shadow_check_write(out_ptr, 4) {
             return st;
         }
-        let Some(cols) = host.columns.get(&handle) else {
+        let Some(cols) = host.read_columns(handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         if write_raw_u32(out_ptr, cols.instance.len()) { ok() } else { err_code(TrapCode::Panic) }
@@ -298,7 +298,7 @@ pub(crate) extern "C" fn rt_columns_cap(
         if let Err(st) = host.shadow_check_write(out_ptr, 4) {
             return st;
         }
-        let Some(cols) = host.columns.get(&handle) else {
+        let Some(cols) = host.read_columns(handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         if write_raw_u32(out_ptr, cols.instance.capacity) { ok() } else { err_code(TrapCode::Panic) }
@@ -546,15 +546,23 @@ pub(crate) extern "C" fn rt_columns_get_at(
             return st;
         }
         let module = Arc::clone(&host.module);
-        let Some(mut cols) = host.columns.remove(&handle) else {
-            return err_code(TrapCode::StaleHandle);
+        let (elem_ty, len, res) = if handle & crate::conc::ONCE_HANDLE_BIT != 0 {
+            let Some(cols) = host.read_columns(handle) else {
+                return err_code(TrapCode::StaleHandle);
+            };
+            (cols.elem_ty.clone(), cols.instance.len(), cols.instance.get_at(idx))
+        } else {
+            let Some(mut cols) = host.columns.remove(&handle) else {
+                return err_code(TrapCode::StaleHandle);
+            };
+            let res = cols
+                .flush_dirty(&module)
+                .and_then(|()| cols.instance.get_at(idx));
+            let elem_ty = cols.elem_ty.clone();
+            let len = cols.instance.len();
+            host.columns.insert(handle, cols);
+            (elem_ty, len, res)
         };
-        let res = cols
-            .flush_dirty(&module)
-            .and_then(|()| cols.instance.get_at(idx));
-        let elem_ty = cols.elem_ty.clone();
-        let len = cols.instance.len();
-        host.columns.insert(handle, cols);
         let val = match res {
             Ok(v) => v,
             Err(code) => {
@@ -915,9 +923,21 @@ pub(crate) extern "C" fn rt_columns_with_at(
         let (row, elem_ty, elem_size) = if let Some(id) = row_id {
             host.flush_table_borrows(Some(handle))?;
             host.drop_pending_for(handle, None);
-            let tbl = host.tables.get(&handle).ok_or(TrapCode::StaleHandle)?;
+            let tbl = if is_mut {
+                host.tables.get(&handle)
+            } else {
+                host.read_table(handle)
+            }
+            .ok_or(TrapCode::StaleHandle)?;
             let size = type_size_abi(&module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
             (tbl.instance.get(id)?, tbl.elem_ty.clone(), size as usize)
+        } else if !is_mut && handle & crate::conc::ONCE_HANDLE_BIT != 0 {
+            let cols = host.read_columns(handle).ok_or(TrapCode::StaleHandle)?;
+            if idx >= cols.instance.len() {
+                return Err(TrapCode::OutOfBounds);
+            }
+            let elem_size = type_size_abi(&module, &cols.elem_ty).map_err(|_| TrapCode::Panic)?;
+            (cols.instance.read_row(idx as usize), cols.elem_ty.clone(), elem_size as usize)
         } else {
             let mut cols = host.columns.remove(&handle).ok_or(TrapCode::StaleHandle)?;
             let mut can_st = 0;

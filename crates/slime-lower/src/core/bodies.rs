@@ -521,9 +521,14 @@ impl<'a> MirLowerCtx<'a> {
             bc.locals.insert(p.local, ml);
             if matches!(bc.func.locals[i].ty, Type::Ref { .. }) {
                 bc.is_ref_param.insert(ml, true);
-            } else if let Some(pty) = p.ty.as_ref() {
-                let chk_ty = slime_check::resolve_hir_type(self.hir, pty);
-                self.mark_secret_local(&mut bc, ml, &chk_ty);
+            } else {
+                if p.mode == ParamMode::Take {
+                    t10::track_owned_local(&self.module, &mut bc, ml);
+                }
+                if let Some(pty) = p.ty.as_ref() {
+                    let chk_ty = slime_check::resolve_hir_type(self.hir, pty);
+                    self.mark_secret_local(&mut bc, ml, &chk_ty);
+                }
             }
         }
 

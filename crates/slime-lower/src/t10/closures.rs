@@ -401,6 +401,20 @@ impl<'a> MirLowerCtx<'a> {
         sig: ClosureSig<'_>,
         span: MirSpan,
     ) -> Operand {
+        self.lower_closure_value_inner(bc, params, body, sig, false, span)
+    }
+
+    /// Lowers a closure literal into a heap fat pointer, optionally borrowing
+    /// captures in place when the closure only lives for a synchronous call.
+    pub(in crate::mir_lower) fn lower_closure_value_inner(
+        &mut self,
+        bc: &mut BodyCtx,
+        params: &[(ParamMode, HirPattern, Option<HirType>)],
+        body: &HirExpr,
+        sig: ClosureSig<'_>,
+        borrow_caps: bool,
+        span: MirSpan,
+    ) -> Operand {
         let kind = sig.kind;
         let param_chk = sig.params;
         let ret_chk = sig.ret;
@@ -427,10 +441,12 @@ impl<'a> MirLowerCtx<'a> {
         collect_free_locals_expr(body, &bound, &mut free_hls);
         let mut_free_hls = self.check.mutable_captures(self.hir, body, &bound);
 
-        // Pack captured outer locals into a dedicated env struct (Copy values snapshot, owned values move).
+        // Pack captured outer locals into a dedicated env struct. Escaping closures
+        // snapshot Copy values and move owned values; synchronous borrowed closures
+        // borrow mutable and non-Copy captures so caller state stays intact.
         let mut env_fields: Vec<FieldDef> = Vec::new();
         let mut env_ops: Vec<Operand> = Vec::new();
-        let mut cap_entries: Vec<(HirLocal, Type)> = Vec::new();
+        let mut cap_entries: Vec<(HirLocal, Type, bool, bool)> = Vec::new();
         for hl in &free_hls {
             let Some(&outer_ml) = bc.locals.get(hl) else { continue };
             let mut outer_place = Place::local(outer_ml);
@@ -438,7 +454,32 @@ impl<'a> MirLowerCtx<'a> {
                 outer_place = outer_place.deref();
             }
             let cty = self.place_ty(&bc.func, &outer_place);
-            let op = if self.module.is_type_copy(&cty) {
+            let is_mut_cap = mut_free_hls.contains(hl);
+            let is_copy = self.module.is_type_copy(&cty);
+            if borrow_caps && (is_mut_cap || !is_copy) {
+                let ref_ty = Type::Ref { mutable: is_mut_cap, inner: Box::new(cty.clone()) };
+                let rtmp = bc.new_temp(ref_ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(rtmp),
+                    rvalue: Rvalue::Borrow { mutable: is_mut_cap, place: outer_place },
+                    span,
+                });
+                let op = if is_mut_cap {
+                    Operand::Move(Place::local(rtmp))
+                } else {
+                    Operand::Copy(Place::local(rtmp))
+                };
+                env_fields.push(FieldDef {
+                    name: format!("c{}", env_ops.len()),
+                    ty: ref_ty,
+                    span,
+                    default_value: None,
+                });
+                env_ops.push(op);
+                cap_entries.push((*hl, cty, true, is_mut_cap));
+                continue;
+            }
+            let op = if is_copy {
                 Operand::Copy(outer_place)
             } else {
                 let v = self.read_place_op(&bc.func, outer_place);
@@ -446,7 +487,7 @@ impl<'a> MirLowerCtx<'a> {
                 v
             };
             let frozen_ml = bc.value_local(op, cty.clone(), span);
-            let frozen = if self.module.is_type_copy(&cty) {
+            let frozen = if is_copy {
                 Operand::Copy(Place::local(frozen_ml))
             } else {
                 Operand::Move(Place::local(frozen_ml))
@@ -458,10 +499,11 @@ impl<'a> MirLowerCtx<'a> {
                 default_value: None,
             });
             env_ops.push(frozen);
-            cap_entries.push((*hl, cty));
+            cap_entries.push((*hl, cty, false, is_mut_cap));
         }
 
         let env_is_empty = env_ops.is_empty();
+        let env_has_ref = env_fields.iter().any(|f| matches!(f.ty, Type::Ref { .. }));
         let env_sid = self.module.add_struct(StructDef {
             id: StructId(0),
             name: format!("__Env_{}", self.synth_counter),
@@ -470,6 +512,9 @@ impl<'a> MirLowerCtx<'a> {
             is_world: false,
             span,
         });
+        if env_has_ref {
+            self.module.view_structs.insert(env_sid);
+        }
         let env_ty = Type::Struct(env_sid);
         let env_local = bc.new_temp(env_ty.clone(), span);
         bc.emit(Statement::Assign {
@@ -516,14 +561,15 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         // Alias captured HIR locals to fields of `*env` (reading Copy/non-Copy or mutating in place!).
-        for (fi, (hl, cty)) in cap_entries.iter().enumerate() {
-            let mut_cap = env_is_mut && mut_free_hls.contains(hl);
+        for (fi, (hl, cty, is_borrowed_ref, is_mut_cap)) in cap_entries.iter().enumerate() {
+            let mut_cap = env_is_mut && *is_mut_cap;
             let field_place = Place::local(env_param).deref().field(fi as u32);
             let ref_ty = Type::Ref { mutable: mut_cap, inner: Box::new(cty.clone()) };
             let rml = wbc.new_temp(ref_ty, span);
+            let borrow_target = if *is_borrowed_ref { field_place.deref() } else { field_place };
             wbc.emit(Statement::Assign {
                 place: Place::local(rml),
-                rvalue: Rvalue::Borrow { mutable: mut_cap, place: field_place },
+                rvalue: Rvalue::Borrow { mutable: mut_cap, place: borrow_target },
                 span,
             });
             wbc.is_ref_param.insert(rml, true);
@@ -618,6 +664,256 @@ impl<'a> MirLowerCtx<'a> {
         self.read_place_op(&bc.func, Place::local(dst))
     }
 
+    /// Packages a pre-bound callback `(cb_fid, extra_args)` into a `Fn`/`FnMut`/`FnOnce` fat pointer.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::mir_lower) fn wrap_callback_as_closure(
+        &mut self,
+        bc: &mut BodyCtx,
+        cb_fid: FuncId,
+        extra_args: Vec<Operand>,
+        slot_params: Vec<Type>,
+        slot_ret: Type,
+        allow_mut_cap: bool,
+        allow_refs: bool,
+        span: MirSpan,
+    ) -> Operand {
+        let cap_tys: Vec<Type> = extra_args.iter().map(|op| self.operand_ty(&bc.func, op)).collect();
+        let has_mut_ref = cap_tys.iter().any(|t| matches!(t, Type::Ref { mutable: true, .. }));
+        let has_any_ref = cap_tys.iter().any(|t| matches!(t, Type::Ref { .. }));
+        if has_mut_ref && !allow_mut_cap {
+            self.diagnostics.push(
+                slime_diagnostics::Diagnostic::error("`Fn` closure cannot mutably capture a local")
+                    .with_code("E0405")
+                    .with_primary(
+                        slime_diagnostics::Span::new(
+                            slime_diagnostics::FileId(span.file),
+                            span.start,
+                            span.end,
+                        ),
+                        "use `FnMut(...)` for mutable captures",
+                    ),
+            );
+            return Operand::Const(ConstValue::Unit);
+        }
+        if has_any_ref && !allow_refs {
+            return self.unsupported_value(
+                span,
+                "a closure borrowing a local cannot escape as a stored closure; annotate it with `Fn`/`FnMut`/`FnOnce` or pass it inline",
+            );
+        }
+        let extra_args = self.reborrow_callback_extras(bc, extra_args, span);
+        let fat_sid = self.ensure_closure_struct(slot_params.clone(), slot_ret.clone());
+        let slot = self.alloc_slot(
+            SlotKey::ClosureCall { params: slot_params.clone(), ret: slot_ret.clone() },
+            slot_params.clone(),
+            slot_ret.clone(),
+        );
+        let env_is_empty = extra_args.is_empty();
+        let env_fields: Vec<FieldDef> = cap_tys
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| FieldDef {
+                name: format!("c{i}"),
+                ty: ty.clone(),
+                span,
+                default_value: None,
+            })
+            .collect();
+        let env_ops: Vec<Operand> = extra_args
+            .into_iter()
+            .zip(&cap_tys)
+            .map(|(op, ty)| {
+                let frozen_ml = bc.value_local(op, ty.clone(), span);
+                if matches!(ty, Type::Ref { mutable: true, .. }) || !self.module.is_type_copy(ty) {
+                    Operand::Move(Place::local(frozen_ml))
+                } else {
+                    Operand::Copy(Place::local(frozen_ml))
+                }
+            })
+            .collect();
+        let env_has_ref = env_fields.iter().any(|f| matches!(f.ty, Type::Ref { .. }));
+        let env_sid = self.module.add_struct(StructDef {
+            id: StructId(0),
+            name: format!("__Env_{}", self.synth_counter),
+            fields: env_fields,
+            is_copy: env_is_empty,
+            is_world: false,
+            span,
+        });
+        if env_has_ref {
+            self.module.view_structs.insert(env_sid);
+        }
+        let env_ty = Type::Struct(env_sid);
+        let env_local = bc.new_temp(env_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(env_local),
+            rvalue: Rvalue::Aggregate { kind: AggregateKind::Struct(env_sid), operands: env_ops },
+            span,
+        });
+        let wrap_name = format!("__closure_call_{}", self.synth_counter);
+        self.synth_counter += 1;
+        let mut wfn = Function::new(wrap_name, slot_ret.clone(), span);
+        let env_param = wfn.add_param(
+            "env",
+            Type::Ref { mutable: has_mut_ref, inner: Box::new(env_ty.clone()) },
+            true,
+            span,
+        );
+        let entry = wfn.add_block();
+        wfn.entry_block = entry;
+        let mut wbc = BodyCtx::empty(wfn, entry);
+        wbc.is_ref_param.insert(env_param, true);
+        let mut call_args = Vec::with_capacity(slot_params.len() + cap_tys.len());
+        for (i, pty) in slot_params.iter().enumerate() {
+            let is_ref = matches!(pty, Type::Ref { .. });
+            let ml = wbc.func.add_param(format!("_p{i}"), pty.clone(), is_ref, span);
+            if is_ref {
+                wbc.is_ref_param.insert(ml, true);
+            }
+            call_args.push(self.read_place_op(&wbc.func, Place::local(ml)));
+        }
+        for (fi, cty) in cap_tys.iter().enumerate() {
+            let fp = Place::local(env_param).deref().field(fi as u32);
+            if matches!(cty, Type::Ref { mutable: true, .. }) {
+                let re = wbc.new_temp(cty.clone(), span);
+                wbc.emit(Statement::Assign {
+                    place: Place::local(re),
+                    rvalue: Rvalue::Borrow { mutable: true, place: fp.deref() },
+                    span,
+                });
+                call_args.push(Operand::Move(Place::local(re)));
+            } else {
+                call_args.push(self.read_place_op(&wbc.func, fp));
+            }
+        }
+        let body_val = self.emit_direct_call(&mut wbc, cb_fid, call_args, span);
+        if !wbc.terminated {
+            wbc.func.block_mut(wbc.cur_block).set_term(Terminator::Return {
+                value: if slot_ret == Type::Unit { Operand::Const(ConstValue::Unit) } else { body_val },
+                span,
+            });
+        }
+        wbc.func.needs = self.helper_needs(&wbc.func);
+        let wrap_fid = self.module.add_function(wbc.func);
+        let mut methods: Vec<FuncId> = Vec::with_capacity(slot as usize + 1);
+        for s in 0..slot {
+            methods.push(self.ensure_slot_trap_fn(s));
+        }
+        methods.push(wrap_fid);
+        let vt_id = self.module.add_vtable(VtableDef {
+            id: VtableId(0),
+            concrete_ty: env_ty.clone(),
+            drop_fn: None,
+            methods,
+        });
+        let dst = bc.new_temp(Type::Struct(fat_sid), span);
+        let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
+        let next_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(make_fid),
+            args: vec![Operand::Move(Place::local(env_local))],
+            dst: Some(Place::local(dst)),
+            next: next_bb,
+            span,
+        });
+        bc.cur_block = next_bb;
+        self.read_place_op(&bc.func, Place::local(dst))
+    }
+
+    /// Packages a first-class function pointer (`Type::Func`) into a `Fn`/`FnMut`/`FnOnce` fat pointer.
+    pub(in crate::mir_lower) fn wrap_func_value_as_closure(
+        &mut self,
+        bc: &mut BodyCtx,
+        fn_op: Operand,
+        slot_params: Vec<Type>,
+        slot_ret: Type,
+        span: MirSpan,
+    ) -> Operand {
+        let fn_ty = self.operand_ty(&bc.func, &fn_op);
+        let fat_sid = self.ensure_closure_struct(slot_params.clone(), slot_ret.clone());
+        let slot = self.alloc_slot(
+            SlotKey::ClosureCall { params: slot_params.clone(), ret: slot_ret.clone() },
+            slot_params.clone(),
+            slot_ret.clone(),
+        );
+        let env_sid = self.module.add_struct(StructDef {
+            id: StructId(0),
+            name: format!("__Env_{}", self.synth_counter),
+            fields: vec![FieldDef { name: "fp".into(), ty: fn_ty.clone(), span, default_value: None }],
+            is_copy: true,
+            is_world: false,
+            span,
+        });
+        let env_ty = Type::Struct(env_sid);
+        let env_local = bc.new_temp(env_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(env_local),
+            rvalue: Rvalue::Aggregate { kind: AggregateKind::Struct(env_sid), operands: vec![fn_op] },
+            span,
+        });
+        let wrap_name = format!("__closure_call_{}", self.synth_counter);
+        self.synth_counter += 1;
+        let mut wfn = Function::new(wrap_name, slot_ret.clone(), span);
+        let env_param = wfn.add_param(
+            "env",
+            Type::Ref { mutable: false, inner: Box::new(env_ty.clone()) },
+            true,
+            span,
+        );
+        let entry = wfn.add_block();
+        wfn.entry_block = entry;
+        let mut wbc = BodyCtx::empty(wfn, entry);
+        wbc.is_ref_param.insert(env_param, true);
+        let mut call_args = Vec::with_capacity(slot_params.len());
+        for (i, pty) in slot_params.iter().enumerate() {
+            let is_ref = matches!(pty, Type::Ref { .. });
+            let ml = wbc.func.add_param(format!("_p{i}"), pty.clone(), is_ref, span);
+            if is_ref {
+                wbc.is_ref_param.insert(ml, true);
+            }
+            call_args.push(self.read_place_op(&wbc.func, Place::local(ml)));
+        }
+        let target = self.read_place_op(&wbc.func, Place::local(env_param).deref().field(0));
+        let dst = (slot_ret != Type::Unit).then(|| wbc.new_temp(slot_ret.clone(), span));
+        let next_bb = wbc.func.add_block();
+        wbc.func.block_mut(wbc.cur_block).set_term(Terminator::Call {
+            callee: target,
+            args: call_args,
+            dst: dst.map(Place::local),
+            next: next_bb,
+            span,
+        });
+        wbc.cur_block = next_bb;
+        let body_val = dst
+            .map(|l| self.read_place_op(&wbc.func, Place::local(l)))
+            .unwrap_or(Operand::Const(ConstValue::Unit));
+        wbc.func.block_mut(wbc.cur_block).set_term(Terminator::Return { value: body_val, span });
+        let wrap_fid = self.module.add_function(wbc.func);
+        let mut methods: Vec<FuncId> = Vec::with_capacity(slot as usize + 1);
+        for s in 0..slot {
+            methods.push(self.ensure_slot_trap_fn(s));
+        }
+        methods.push(wrap_fid);
+        let vt_id = self.module.add_vtable(VtableDef {
+            id: VtableId(0),
+            concrete_ty: env_ty.clone(),
+            drop_fn: None,
+            methods,
+        });
+        let dst_fat = bc.new_temp(Type::Struct(fat_sid), span);
+        let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
+        let next_fat = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(make_fid),
+            args: vec![Operand::Move(Place::local(env_local))],
+            dst: Some(Place::local(dst_fat)),
+            next: next_fat,
+            span,
+        });
+        bc.cur_block = next_fat;
+        self.read_place_op(&bc.func, Place::local(dst_fat))
+    }
+
     /// Lowers calling a stored `Fn` / `FnMut` / `FnOnce` value via `FatPtrCall`.
     pub(in crate::mir_lower) fn lower_closure_call(
         &mut self,
@@ -677,6 +973,7 @@ impl<'a> MirLowerCtx<'a> {
             None,
             &mut wv,
             None,
+            None,
             span,
         );
         call_args.push(r_op);
@@ -689,6 +986,7 @@ impl<'a> MirLowerCtx<'a> {
                 expected,
                 None,
                 &mut wv,
+                None,
                 None,
                 span,
             );

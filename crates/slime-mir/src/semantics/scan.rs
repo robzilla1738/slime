@@ -686,6 +686,7 @@ pub(super) fn mir_direct_contract(module: &Module, func: &Function) -> FunctionC
             | MirIntrinsic::SharedGet { .. }
             | MirIntrinsic::SharedRefCount { .. }
             | MirIntrinsic::SharedDrop { .. }
+            | MirIntrinsic::OnceGet { .. }
             | MirIntrinsic::WeakDowngrade { .. }
             | MirIntrinsic::WeakClone { .. }
             | MirIntrinsic::WeakUpgrade { .. }

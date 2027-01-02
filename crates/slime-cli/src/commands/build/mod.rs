@@ -410,7 +410,13 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
     } else if matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet) {
         for f in &mir.functions {
-            if f.gpu_stage.is_none() && f.needs.is_empty() && !f.name.starts_with("__test_") {
+            if f.gpu_stage.is_none()
+                && f.needs.is_empty()
+                && f.intrinsic.is_none()
+                && f.extern_c.is_none()
+                && !f.name.starts_with("__test_")
+                && (f.is_pub || !f.name.starts_with("__"))
+            {
                 wasm_exports.push(f.name.clone());
             }
         }

@@ -488,6 +488,41 @@ impl<'m> Vm<'m> {
                 self.exec_extern_call_intrinsic(extern_id, &ext_modes, args, span)
             }
 
+            MirIntrinsic::OnceGet { id, init_fn, .. } => {
+                if let Some(&hid) = self.once_cells.get(&id) {
+                    return if ret_is_ref {
+                        Ok(Value::Ref(RefTarget::Heap { alloc_id: hid, steps: Vec::new() }))
+                    } else {
+                        self.heap_cells
+                            .get(&hid)
+                            .cloned()
+                            .ok_or_else(|| VmError::Runtime("missing @once cell storage".into()))
+                    };
+                }
+                if !self.once_initializing.insert(id) {
+                    return Err(self.record_trap(
+                        TrapCode::Panic,
+                        TrapOperandKind::None,
+                        u64::from(id),
+                        0,
+                        "re-entrant @once initialization",
+                        span,
+                    ));
+                }
+                let res = self.run_nested_call(init_fn, Vec::new(), span, caps, tracer);
+                self.once_initializing.remove(&id);
+                let val = res?;
+                let hid = self.next_heap_id;
+                self.next_heap_id += 1;
+                self.heap_cells.insert(hid, val.clone());
+                self.once_cells.insert(id, hid);
+                if ret_is_ref {
+                    Ok(Value::Ref(RefTarget::Heap { alloc_id: hid, steps: Vec::new() }))
+                } else {
+                    Ok(val)
+                }
+            }
+
             _ => unreachable!("intrinsic routed to wrong operation group"),
         }
     }
