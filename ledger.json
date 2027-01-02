@@ -659,30 +659,7 @@
    "reviewer": "y04-reviewer"
   }
  },
- "active": {
-  "Q10": {
-   "agent": "helium-candidate",
-   "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
-   "commit": "82bfcdfdbb7220f5e41085e0293cfdf881439299",
-   "evidence": "docs/v0.1.0/evidence/orders/Q10/README.md",
-   "returned": "Factual error in 4 files (Q10/README.md:24, feature-evidence.json:496, FEATURES.md:92, HANDOFF.md:13): '4.43 ms p50 on 111k lines' does not appear in Z03 evidence or compiler/ (typo from #566). Actual evidence: helium2-z03-ide.md:91 reports 4.79 ms warm p50 (5.21 ms p95) on 111,079 lines (lines 93/106 cite 4.33 ms / 5.07 ms); Lane B #516 measured 4.98 ms warm p50 on 100k lines.",
-   "since": "2027-01-02T13:08:54Z",
-   "submitted": "2027-01-02T19:06:49Z",
-   "until": "2027-01-03T07:14:49Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "HANDOFF.md",
-    "bench/v008/verify",
-    "bench/v010/q10/verify_candidate.py",
-    "docs/v0.1.0/FEATURES.md",
-    "docs/v0.1.0/HANDOFF.md",
-    "docs/v0.1.0/QUALIFICATION-BACKLOG.md",
-    "docs/v0.1.0/evidence/orders/Q10/README.md",
-    "docs/v0.1.0/feature-evidence.json"
-   ]
-  }
- },
+ "active": {},
  "held": {},
  "provisional": {
   "B05": {
@@ -1454,5 +1431,27 @@
    "second": "helium-spruce"
   }
  },
- "review": {}
+ "review": {
+  "Q10": {
+   "agent": "helium-candidate",
+   "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
+   "commit": "0e780090dcb172797d04085292d5336a720e4dc9",
+   "evidence": "docs/v0.1.0/evidence/orders/Q10/README.md",
+   "returned": "Factual error in 4 files (Q10/README.md:24, feature-evidence.json:496, FEATURES.md:92, HANDOFF.md:13): '4.43 ms p50 on 111k lines' does not appear in Z03 evidence or compiler/ (typo from #566). Actual evidence: helium2-z03-ide.md:91 reports 4.79 ms warm p50 (5.21 ms p95) on 111,079 lines (lines 93/106 cite 4.33 ms / 5.07 ms); Lane B #516 measured 4.98 ms warm p50 on 100k lines.",
+   "since": "2027-01-02T13:08:54Z",
+   "submitted": "2027-01-02T19:19:10Z",
+   "writes": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/qualify-linux.yml",
+    "HANDOFF.md",
+    "bench/v008/verify",
+    "bench/v010/q10/verify_candidate.py",
+    "docs/v0.1.0/FEATURES.md",
+    "docs/v0.1.0/HANDOFF.md",
+    "docs/v0.1.0/QUALIFICATION-BACKLOG.md",
+    "docs/v0.1.0/evidence/orders/Q10/README.md",
+    "docs/v0.1.0/feature-evidence.json"
+   ]
+  }
+ }
 }
