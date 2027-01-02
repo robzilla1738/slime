@@ -120,3 +120,23 @@ Note on `Item::Const` change: switching `emit.rs` from `c.name.contains('.')` to
 - `math/tex/layout/constructs.slime` (sub-package outside Blood v0.0.27's 74 tests): `130` check errors and `5` `M_BLOOD_LAYOUT` diagnostics at lines `11297-11302` (`Node`, `PlacedItem`, `StyleState`, `ParseError`, `FontError`).
 - `slime test --backend native` is not supported by the current CLI (`expected vm|jit`).
 - No `cdc18ee3` release binary size/speed comparison or Linux/Windows host runs were performed for this order branch.
+
+## Round 2 Review Fixes (`#168`, `6835f99b`)
+
+Fast-forwarded `origin/v0.1.0/review/helium-z02-blood` (`6835f99b`, `crates/slime-port/tests/z02_review_helium_blood20.rs` untouched) and resolved both bugs plus the bonus nit (`3 files changed, 11 insertions(+), 6 deletions(-)`):
+
+1. `crates/slime-port/src/blood/emit/intrinsics.rs`: in `hypot`, return `+Inf` (`{ty}.from_bits({exponent})`) when `ax == inf || ay == inf` and `ax + ay` when `ax != ax || ay != ay` before `m = ax.max(ay)`, so `hypot(Inf, NaN) == Inf`, `hypot(NaN, Inf) == Inf`, and `hypot(NaN, 3.0) == NaN` match IEEE 754 / Blood v0.0.27.
+2. `crates/slime-port/src/blood/emit.rs` (`eq_field_expr`) & `crates/slime-port/src/blood/emit/json.rs` (`derive_json`): extended `Vec<elem>` equality in `eq_field_expr` to handle `_BloodText` (`.as_str()`) and `_BloodOptionalText` (`.view()`), parenthesized `!({elem_cmp})` in `_blood_eq_rows_*` (`!` binds tighter than `==`), and routed `derive_json`'s `Vec<String>` / `Vec<_BloodText>` equality through `self.eq_field_expr`.
+3. `crates/slime-port/src/blood/emit/json.rs`: checked `let _tok = _blood_json_lex(bytes, mut at); if _tok != .Null { return Err(_blood_bad(_ws, _tok)) }` explicitly when decoding `Option<T>` null tokens.
+
+### Round 2 Verification (macOS ARM64, `rustc 1.100.1`, LLVM 23.1.8)
+
+- `z02_review_helium_blood20`: **4 passed; 0 failed** (`0.12s`)
+- `z02_review_helium_port25_adversarial`: **6 passed; 0 failed** (`5.23s`)
+- `z02_blood_parity`: **1 passed; 0 failed** (`0.13s`)
+- `z02_w4c_multilang_parity`: **4 passed; 0 failed** (`3.98s`)
+- `z02_linked_packages -- blood_`: **131 passed; 0 failed** (`22 filtered out`, `1.16s`)
+- `cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings`: **0 warnings, 0 errors** (`4.30s`)
+- `r2_jsonrpc/pkg` JIT: `0 errors`, **`40 passed; 0 failed`** (`32391.18 ms; compile 31258.78 ms, run 52.95 ms`)
+- `r2_math/pkg/src/dmat.slime` JIT: `0 errors, 0 warnings`, **`74 passed; 0 failed`** (`12460.87 ms; compile 12121.01 ms, run 20.39 ms`)
+- Artifacts: `debug/slime-port` (`11,316,064 B`, `2074a823969f6163135c2ce155a0c294f211c006d3381d6c08cb750e0e34f202`), `r2_jsonrpc/pkg/src/client.slime` (`331,509 B`, `bb55f4c6c24059b2dd232078bfe21f6ca11e23e8b6d039b587c1209b169f0d60`), `r2_math/pkg/src/dmat.slime` (`387,298 B`, `6ee53dedc72b18eab4ac046f28af52a10cfe2bfdd6936259c03a6a13d61493ac`).
