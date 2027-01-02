@@ -5,12 +5,14 @@
 //! via `slime_gpu::NativeGpuDriver`, while allowing any copy to be pulled out
 //! and replayed alone.
 
+pub mod columns;
 pub mod domains;
 pub mod effect_guard;
 pub mod gpu;
 pub mod grouping;
 pub mod physics;
 
+pub use columns::{MatchColumns, RetryColumns, ShopColumns};
 pub use domains::{
     build_match_forks, build_retry_forks, build_shop_forks, run_domain_parallel, select_best_fork,
     step_match_world, step_retry_world, step_shop_world, verify_domain_pullout, MatchWorld,
@@ -18,9 +20,11 @@ pub use domains::{
 };
 pub use effect_guard::{ensure_pure_fork, EffectViolation, HostEffect};
 pub use gpu::{
-    find_chrome_executable, run_physics_metal_gpu, run_physics_vulkan_gpu,
-    run_physics_webgpu_chrome, GpuForkRun, PHYSICS_MSL_FMA_MUTANT, PHYSICS_MSL_SOURCE,
-    PHYSICS_WGSL_FMA_MUTANT, PHYSICS_WGSL_SOURCE,
+    dispatch_compiled_fork_metal, find_chrome_executable, run_physics_metal_gpu,
+    run_physics_metal_gpu_with_math_mode, run_physics_vulkan_gpu, run_physics_webgpu_chrome,
+    CompiledGpuForkRun, GpuForkRun, MetalMathMode, PHYSICS_MSL_FMA_MUTANT,
+    PHYSICS_MSL_NATIVE_F32_SOURCE, PHYSICS_MSL_SOURCE, PHYSICS_WGSL_FMA_MUTANT,
+    PHYSICS_WGSL_SOURCE,
 };
 pub use grouping::ForkPermutation;
 pub use physics::{

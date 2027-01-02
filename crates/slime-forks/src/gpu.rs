@@ -15,9 +15,9 @@ use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use slime_gpu::{
-    BufferDesc, BufferUsage, DispatchMode, GpuBackendDriver, GpuBackendKind, GpuDeviceClass,
-    GpuDeviceInfo, GpuDeviceLimits, GpuError, GpuErrorKind, GpuFeatureFlags, MemoryKind,
-    NativeGpuDriver, QueueId,
+    BufferDesc, BufferUsage, CompiledGpuBundle, DispatchMode, GpuBackendDriver, GpuBackendKind,
+    GpuDeviceClass, GpuDeviceInfo, GpuDeviceLimits, GpuError, GpuErrorKind, GpuFeatureFlags,
+    MemoryKind, NativeGpuDriver, QueueId,
 };
 
 use crate::physics::{PhysicsColumns, PhysicsWorld, PHYSICS_WORDS_PER_WORLD};
@@ -944,6 +944,299 @@ pub struct GpuForkRun {
     pub worlds: Vec<PhysicsWorld>,
 }
 
+/// Opt-in Metal shader math compilation mode mapped to `slime_gpu_metal`'s
+/// `MATH_MODE` command (`default` preserves exact pure-`u32` shaders untouched;
+/// `safe` enables `MTLMathModeSafe` + `MTLMathFloatingPointFunctionsPrecise`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetalMathMode {
+    /// Leave `MTLCompileOptions` unset (`nil`).
+    #[default]
+    Default,
+    /// Non-contracted hardware floating point (`MTLMathModeSafe` +
+    /// `#pragma clang fp contract(off)`). Note: Apple Silicon GPU hardware
+    /// still flushes subnormal `f32` results to zero (FTZ) on native `float`
+    /// `+`/`-`/`*`; use [`PHYSICS_MSL_SOURCE`] (pure-`u32` soft-float) when
+    /// subnormal-exact IEEE-754 parity is required.
+    Safe,
+    /// Driver fast math (explicit opt-in only; never used for exact parity).
+    Fast,
+}
+
+impl MetalMathMode {
+    /// Protocol mode string passed to `NativeGpuDriver::set_math_mode`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Safe => "safe",
+            Self::Fast => "fast",
+        }
+    }
+}
+
+/// Hybrid hardware `f32` physics compute shader for opt-in
+/// [`MetalMathMode::Safe`]: disables FMA contraction via
+/// `#pragma clang fp contract(off)` (because Metal 4 `MTLMathModeSafe` alone
+/// still contracts `a * b + c` on Apple Silicon!), runs `+`, `-`, `*`, and
+/// comparisons on native hardware `float` (**FTZ on subnormals** on Apple GPUs —
+/// `MTLCompileOptions` exposes no denorm-preserve flag), and computes `sqrt`
+/// and `/` via exact round-to-nearest-even `fsqrt_exact`/`fdiv_exact`.
+/// [`PHYSICS_MSL_SOURCE`] (pure-`u32` soft-float) remains the sole
+/// subnormal-exact, fast-math-immune default.
+pub const PHYSICS_MSL_NATIVE_F32_SOURCE: &str = r#"#pragma clang fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+
+constant uint BODIES = 8;
+constant float DT = 1.0f / 60.0f;
+constant float DAMP = 0.995f;
+constant float GRAVITY_Y = -9.8f;
+constant float BOUND_MIN = -8.0f;
+constant float BOUND_MAX = 8.0f;
+
+static inline float clamp_b(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static inline float fdiv_exact(float af, float bf) {
+    uint a = as_type<uint>(af);
+    uint b = as_type<uint>(bf);
+    uint sign = (a ^ b) & 0x80000000u;
+    uint xa = a & 0x7fffffffu;
+    uint xb = b & 0x7fffffffu;
+    if (xa > 0x7f800000u || xb > 0x7f800000u) return as_type<float>(0x7fc00000u);
+    if ((xa == 0x7f800000u && xb == 0x7f800000u) || (xa == 0u && xb == 0u)) return as_type<float>(0x7fc00000u);
+    if (xa == 0x7f800000u || xb == 0u) return as_type<float>(sign | 0x7f800000u);
+    if (xa == 0u || xb == 0x7f800000u) return as_type<float>(sign);
+    int ea = int(xa >> 23u);
+    int eb = int(xb >> 23u);
+    uint ma = xa & 0x7fffffu;
+    uint mb = xb & 0x7fffffu;
+    if (ea == 0) { uint lz = clz(ma) - 8u; ma <<= lz; ea = 1 - int(lz); } else { ma |= 0x800000u; }
+    if (eb == 0) { uint lz = clz(mb) - 8u; mb <<= lz; eb = 1 - int(lz); } else { mb |= 0x800000u; }
+    int er = ea - eb + 127;
+    ulong num = ulong(ma);
+    ulong den = ulong(mb);
+    ulong q = 0UL;
+    if (num >= den) {
+        q = 1UL;
+        num -= den;
+    } else {
+        er -= 1;
+        num <<= 1u;
+        q = 1UL;
+        num -= den;
+    }
+    for (uint k = 0; k < 25u; k++) {
+        num <<= 1u;
+        q <<= 1u;
+        if (num >= den) {
+            q |= 1UL;
+            num -= den;
+        }
+    }
+    if (num != 0UL) q |= 1UL;
+    if (er <= 0) {
+        int sub = 1 - er;
+        if (sub > 27) return as_type<float>(sign);
+        ulong mask = (1UL << uint(sub)) - 1UL;
+        ulong st = ((q & mask) != 0UL) ? 1UL : 0UL;
+        q = (q >> uint(sub)) | st;
+        er = 0;
+    }
+    if (er >= 255) return as_type<float>(sign | 0x7f800000u);
+    uint gr = uint(q & 3UL);
+    uint mant = uint(q >> 2u);
+    if (gr > 2u || (gr == 2u && (mant & 1u) != 0u)) {
+        mant += 1u;
+        if (er == 0 && mant >= 0x800000u) {
+            er = 1;
+        } else if (mant >= 0x1000000u) {
+            mant >>= 1u;
+            er += 1;
+            if (er >= 255) return as_type<float>(sign | 0x7f800000u);
+        }
+    }
+    if (er == 0) return as_type<float>(sign | mant);
+    return as_type<float>(sign | (uint(er) << 23u) | (mant & 0x7fffffu));
+}
+
+static inline float fsqrt_exact(float af) {
+    uint a = as_type<uint>(af);
+    if (a == 0u || a == 0x80000000u) return af;
+    uint xa = a & 0x7fffffffu;
+    if ((a & 0x80000000u) != 0u || xa > 0x7f800000u) return as_type<float>(0x7fc00000u);
+    if (xa == 0x7f800000u) return af;
+    int e = int(xa >> 23u);
+    uint m = xa & 0x7fffffu;
+    if (e == 0) {
+        uint lz = clz(m) - 8u;
+        m <<= lz;
+        e = 1 - int(lz);
+    } else {
+        m |= 0x800000u;
+    }
+    int eu = e - 127;
+    if ((eu & 1) != 0) {
+        m <<= 1u;
+        eu -= 1;
+    }
+    int er = (eu >> 1) + 127;
+    ulong n = ulong(m) << 27u;
+    ulong r = 0UL;
+    ulong bit = 1UL << 50u;
+    while (bit > n) bit >>= 2u;
+    while (bit != 0UL) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >> 1u) + bit;
+        } else {
+            r >>= 1u;
+        }
+        bit >>= 2u;
+    }
+    if (n != 0UL) r |= 1UL;
+    uint gr = uint(r & 3UL);
+    uint mant = uint(r >> 2u);
+    if (gr > 2u || (gr == 2u && (mant & 1u) != 0u)) {
+        mant += 1u;
+        if (mant >= 0x1000000u) {
+            mant >>= 1u;
+            er += 1;
+        }
+    }
+    return as_type<float>((uint(er) << 23u) | (mant & 0x7fffffu));
+}
+
+kernel void slime_forks_physics_native_f32(
+    device const float *in_cols [[buffer(0)]],
+    device float *out_cols [[buffer(1)]],
+    constant uint4 *params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint count = params[0].x;
+    uint ticks = params[0].y;
+    if (gid >= count) return;
+
+    float gx = in_cols[gid];
+    float gdt_x = gx * DT;
+    float gdt_y = GRAVITY_Y * DT;
+    float px[BODIES], py[BODIES], vx[BODIES], vy[BODIES];
+    float rad[BODIES], inv_m[BODIES], rest[BODIES];
+
+    for (uint i = 0; i < BODIES; i++) {
+        uint f = 1u + i * 7u;
+        px[i] = in_cols[f * count + gid];
+        py[i] = in_cols[(f + 1u) * count + gid];
+        vx[i] = in_cols[(f + 2u) * count + gid];
+        vy[i] = in_cols[(f + 3u) * count + gid];
+        rad[i] = in_cols[(f + 4u) * count + gid];
+        inv_m[i] = in_cols[(f + 5u) * count + gid];
+        rest[i] = in_cols[(f + 6u) * count + gid];
+    }
+
+    for (uint t = 0; t < ticks; t++) {
+        for (uint i = 0; i < BODIES; i++) {
+            if (inv_m[i] > 0.0f) {
+                vx[i] = (vx[i] + gdt_x) * DAMP;
+                vy[i] = (vy[i] + gdt_y) * DAMP;
+                px[i] = px[i] + vx[i] * DT;
+                py[i] = py[i] + vy[i] * DT;
+            }
+        }
+        for (uint i = 0; i < BODIES; i++) {
+            for (uint j = i + 1u; j < BODIES; j++) {
+                float inv_sum = inv_m[i] + inv_m[j];
+                if (!(inv_sum > 0.0f)) continue;
+                float dx = px[j] - px[i];
+                float dy = py[j] - py[i];
+                float dist_sq = dx * dx + dy * dy;
+                float min_dist = rad[i] + rad[j];
+                if (!(min_dist > 0.0f && dist_sq < min_dist * min_dist)) continue;
+                float nx = 1.0f;
+                float ny = 0.0f;
+                float dist = 0.0f;
+                if (dist_sq > 0.0f) {
+                    dist = fsqrt_exact(dist_sq);
+                    nx = fdiv_exact(dx, dist);
+                    ny = fdiv_exact(dy, dist);
+                }
+                float pen = min_dist - dist;
+                float s_a = pen * fdiv_exact(inv_m[i], inv_sum);
+                float s_b = pen * fdiv_exact(inv_m[j], inv_sum);
+                px[i] = px[i] - nx * s_a;
+                py[i] = py[i] - ny * s_a;
+                px[j] = px[j] + nx * s_b;
+                py[j] = py[j] + ny * s_b;
+
+                float rvx = vx[j] - vx[i];
+                float rvy = vy[j] - vy[i];
+                float vn = rvx * nx + rvy * ny;
+                if (vn < 0.0f) {
+                    float min_r = (rest[i] <= rest[j]) ? rest[i] : rest[j];
+                    float e = clamp_b(min_r, 0.0f, 1.0f);
+                    float jj = fdiv_exact(-(1.0f + e) * vn, inv_sum);
+                    float ix = nx * jj;
+                    float iy = ny * jj;
+                    vx[i] = vx[i] - ix * inv_m[i];
+                    vy[i] = vy[i] - iy * inv_m[i];
+                    vx[j] = vx[j] + ix * inv_m[j];
+                    vy[j] = vy[j] + iy * inv_m[j];
+                }
+            }
+        }
+        for (uint i = 0; i < BODIES; i++) {
+            if (!(inv_m[i] > 0.0f)) continue;
+            float e = clamp_b(rest[i], 0.0f, 1.0f);
+            if ((px[i] - rad[i]) < BOUND_MIN) {
+                px[i] = BOUND_MIN + rad[i];
+                if (vx[i] < 0.0f) vx[i] = (-vx[i]) * e;
+            } else if ((px[i] + rad[i]) > BOUND_MAX) {
+                px[i] = BOUND_MAX - rad[i];
+                if (vx[i] > 0.0f) vx[i] = (-vx[i]) * e;
+            }
+            if ((py[i] - rad[i]) < BOUND_MIN) {
+                py[i] = BOUND_MIN + rad[i];
+                if (vy[i] < 0.0f) vy[i] = (-vy[i]) * e;
+            } else if ((py[i] + rad[i]) > BOUND_MAX) {
+                py[i] = BOUND_MAX - rad[i];
+                if (vy[i] > 0.0f) vy[i] = (-vy[i]) * e;
+            }
+        }
+    }
+
+    out_cols[gid] = gx;
+    for (uint i = 0; i < BODIES; i++) {
+        uint f = 1u + i * 7u;
+        out_cols[f * count + gid] = px[i];
+        out_cols[(f + 1u) * count + gid] = py[i];
+        out_cols[(f + 2u) * count + gid] = vx[i];
+        out_cols[(f + 3u) * count + gid] = vy[i];
+        out_cols[(f + 4u) * count + gid] = rad[i];
+        out_cols[(f + 5u) * count + gid] = inv_m[i];
+        out_cols[(f + 6u) * count + gid] = rest[i];
+    }
+}
+"#;
+
+/// Measured output from executing a compiler-lowered [`CompiledGpuBundle`] on Metal.
+#[derive(Clone, Debug)]
+pub struct CompiledGpuForkRun {
+    /// Hardware device metadata from the native Metal runtime probe.
+    pub device: GpuDeviceInfo,
+    /// Number of fork lanes dispatched.
+    pub count: u32,
+    /// Hardware kernel execution time (`cb.GPUEndTime - cb.GPUStartTime` when available).
+    pub gpu_kernel_ns: Option<u64>,
+    /// Total host wall-clock time including upload, dispatch, wait, and readback.
+    pub total_wall_ns: u64,
+    /// Total bytes uploaded + read back.
+    pub transfer_bytes: u64,
+    /// Raw little-endian output column bytes read back from the GPU.
+    pub output_bytes: Vec<u8>,
+}
+
 /// Run `worlds` through `slime_gpu_metal` using either exact or mutant MSL.
 /// Never falls back to CPU on error.
 pub fn run_physics_metal_gpu(
@@ -953,6 +1246,26 @@ pub fn run_physics_metal_gpu(
     entry_name: &str,
     shader_source: &str,
 ) -> Result<GpuForkRun, GpuError> {
+    run_physics_metal_gpu_with_math_mode(
+        runtime_binary,
+        worlds,
+        ticks,
+        entry_name,
+        shader_source,
+        MetalMathMode::Default,
+    )
+}
+
+/// Run `worlds` through `slime_gpu_metal` with an explicit [`MetalMathMode`].
+/// Never falls back to CPU on error.
+pub fn run_physics_metal_gpu_with_math_mode(
+    runtime_binary: &Path,
+    worlds: &[PhysicsWorld],
+    ticks: u32,
+    entry_name: &str,
+    shader_source: &str,
+    math_mode: MetalMathMode,
+) -> Result<GpuForkRun, GpuError> {
     run_physics_native_gpu(
         runtime_binary,
         GpuBackendKind::Metal,
@@ -960,7 +1273,171 @@ pub fn run_physics_metal_gpu(
         ticks,
         entry_name,
         shader_source.as_bytes(),
+        Some(math_mode),
     )
+}
+
+/// Dispatch a compiler-lowered pointwise [`CompiledGpuBundle`] (for example from
+/// surface `forks(...)` -> `lower_mir_fn_to_gpu` -> `compile_gpu_module`) on a
+/// live Apple Metal runtime. Always compiles/validates the pipeline even when
+/// `count == 0`, and never falls back to CPU on error.
+pub fn dispatch_compiled_fork_metal(
+    runtime_binary: &Path,
+    bundle: &CompiledGpuBundle,
+    inputs: &[&[u8]],
+    count: u32,
+    output_byte_size: u64,
+    math_mode: MetalMathMode,
+) -> Result<CompiledGpuForkRun, GpuError> {
+    let entry = bundle.manifest.entry_points.first().ok_or_else(|| {
+        GpuError::new(
+            GpuErrorKind::ShaderInvalid,
+            "compiled GPU bundle has no entry points",
+        )
+    })?;
+    let expected_inputs = entry
+        .pointwise
+        .as_ref()
+        .map(|pw| pw.inputs.len())
+        .unwrap_or(inputs.len());
+    if inputs.len() != expected_inputs {
+        return Err(GpuError::new(
+            GpuErrorKind::Validation,
+            format!(
+                "fork GPU kernel `{}` expects {expected_inputs} input buffers, got {}",
+                entry.source_name,
+                inputs.len()
+            ),
+        ));
+    }
+    if inputs.len() + 2 > 30 {
+        return Err(GpuError::new(
+            GpuErrorKind::Validation,
+            format!(
+                "fork GPU kernel `{}` requires {} Metal buffer slots (max 30)",
+                entry.source_name,
+                inputs.len() + 2
+            ),
+        ));
+    }
+    let width = entry
+        .pointwise
+        .as_ref()
+        .map(|pw| pw.width)
+        .unwrap_or(64)
+        .max(1);
+    let mut driver = NativeGpuDriver::spawn(runtime_binary)?;
+    let device = driver.device_info().clone();
+    if device.backend != GpuBackendKind::Metal {
+        return Err(GpuError::new(
+            GpuErrorKind::Validation,
+            format!(
+                "expected Metal backend from {}, got {:?}",
+                runtime_binary.display(),
+                device.backend
+            ),
+        ));
+    }
+    driver.set_math_mode(math_mode.as_str())?;
+    let msl_src = if math_mode == MetalMathMode::Safe
+        && !bundle.shaders.msl.starts_with("#pragma clang fp contract(off)")
+    {
+        format!("#pragma clang fp contract(off)\n{}", bundle.shaders.msl)
+    } else {
+        bundle.shaders.msl.clone()
+    };
+    driver.compile_pipeline(
+        1,
+        &entry.msl_name,
+        [width, 1, 1],
+        msl_src.as_bytes(),
+    )?;
+    if count == 0 {
+        return Ok(CompiledGpuForkRun {
+            device,
+            count: 0,
+            gpu_kernel_ns: Some(0),
+            total_wall_ns: 0,
+            transfer_bytes: 0,
+            output_bytes: Vec::new(),
+        });
+    }
+    let usage = BufferUsage::STORAGE
+        .union(BufferUsage::COPY_DST)
+        .union(BufferUsage::COPY_SRC);
+    let wall_start = Instant::now();
+    let mut bindings = Vec::with_capacity(inputs.len() + 2);
+    let mut transfer_bytes = 0u64;
+    for (idx, bytes) in inputs.iter().enumerate() {
+        if bytes.is_empty() {
+            return Err(GpuError::new(
+                GpuErrorKind::Validation,
+                format!("input buffer {idx} is empty for count={count}"),
+            ));
+        }
+        let bid = (idx + 1) as u32;
+        driver.alloc_buffer(
+            bid,
+            &BufferDesc {
+                label: format!("fork_in_{idx}"),
+                byte_size: bytes.len() as u64,
+                usage,
+                memory: MemoryKind::DeviceLocal,
+            },
+        )?;
+        driver.write_buffer(bid, 0, bytes)?;
+        transfer_bytes += bytes.len() as u64;
+        bindings.push((bid, 0));
+    }
+    let out_id = (inputs.len() + 1) as u32;
+    driver.alloc_buffer(
+        out_id,
+        &BufferDesc {
+            label: "fork_out".into(),
+            byte_size: output_byte_size.max(4),
+            usage,
+            memory: MemoryKind::DeviceLocal,
+        },
+    )?;
+    bindings.push((out_id, 0));
+    let cnt_id = out_id + 1;
+    let mut cnt_bytes = [0u8; 16];
+    cnt_bytes[0..4].copy_from_slice(&count.to_le_bytes());
+    driver.alloc_buffer(
+        cnt_id,
+        &BufferDesc {
+            label: "fork_count".into(),
+            byte_size: 16,
+            usage: BufferUsage::UNIFORM.union(BufferUsage::COPY_DST),
+            memory: MemoryKind::DeviceLocal,
+        },
+    )?;
+    driver.write_buffer(cnt_id, 0, &cnt_bytes)?;
+    transfer_bytes += cnt_bytes.len() as u64;
+    bindings.push((cnt_id, 0));
+    let (_fence, gpu_kernel_ns) = driver.submit_dispatch(
+        QueueId(0),
+        1,
+        DispatchMode::Direct([count.div_ceil(width), 1, 1]),
+        &bindings,
+        &[],
+        true,
+        false,
+    )?;
+    let output_bytes = driver.read_buffer(out_id, 0, output_byte_size)?;
+    transfer_bytes += output_bytes.len() as u64;
+    let total_wall_ns = wall_start.elapsed().as_nanos() as u64;
+    for bid in 1..=cnt_id {
+        let _ = driver.release_buffer(bid);
+    }
+    Ok(CompiledGpuForkRun {
+        device,
+        count,
+        gpu_kernel_ns,
+        total_wall_ns,
+        transfer_bytes,
+        output_bytes,
+    })
 }
 
 /// Run `worlds` through `slime_gpu_vulkan` using validated SPIR-V compute bytes.
@@ -980,6 +1457,7 @@ pub fn run_physics_vulkan_gpu(
         ticks,
         entry_name,
         spirv_bytes,
+        None,
     )
 }
 
@@ -1007,6 +1485,7 @@ fn run_physics_native_gpu(
     ticks: u32,
     entry_name: &str,
     shader_bytes: &[u8],
+    math_mode: Option<MetalMathMode>,
 ) -> Result<GpuForkRun, GpuError> {
     let mut driver = NativeGpuDriver::spawn(runtime_binary)?;
     let device = driver.device_info().clone();
@@ -1020,6 +1499,9 @@ fn run_physics_native_gpu(
                 device.backend
             ),
         ));
+    }
+    if let Some(mode) = math_mode {
+        driver.set_math_mode(mode.as_str())?;
     }
     let count = worlds.len();
     let count_u32 = u32::try_from(count).map_err(|_| {
