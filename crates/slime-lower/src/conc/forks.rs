@@ -1,4 +1,5 @@
-//! Run independent copies over the verified disjoint-write worker ABI.
+//! Run independent copies over the verified disjoint-write worker ABI,
+//! and emit a validated GPU compute kernel candidate when eligible.
 use super::*;
 
 pub(crate) struct ForkMap<'a> {
@@ -7,7 +8,8 @@ pub(crate) struct ForkMap<'a> {
     ordinal: HirLocal,
     captures: Vec<HirLocal>,
     snapshot: LocalId,
-    fill: Operand,
+    output_chk: Ty,
+    output_ty: Type,
     retain_world: bool,
 }
 
@@ -19,13 +21,89 @@ impl MirLowerCtx<'_> {
             && self.fork_fields_are_plain(ty)
     }
 
-    // The parent remains parked until every worker finishes. An immutable
-    // input slice can use the existing scoped worker ABI, but neither the
-    // world nor the result may carry a reference back to the caller.
+    // Read-only captures may be borrowed slices, immutable column projections,
+    // nested view structs/arrays around those views, or immutable references to
+    // plain non-drop records. Neither the world nor the output may carry views.
     fn fork_capture(&self, ty: &Type) -> bool {
+        self.fork_capture_inner(ty, false)
+    }
+
+    fn fork_capture_inner(&self, ty: &Type, inside_ref: bool) -> bool {
         match ty {
             Type::Slice { mutable: false, elem } => self.fork_value(elem),
+            Type::ColumnsView {
+                mutable: false,
+                elem_type,
+                fields,
+            } => {
+                let Some(tdef) = self.module.table_types.get(elem_type.index()) else {
+                    return false;
+                };
+                let cols = self.module.soa_columns_for(&tdef.elem_ty);
+                fields.iter().all(|&fi| {
+                    cols.get(fi as usize)
+                        .is_some_and(|(_, col_ty)| self.fork_value(col_ty))
+                })
+            }
+            Type::Ref { mutable: false, inner } if !inside_ref => {
+                self.fork_capture_inner(inner, true)
+            }
+            Type::Array(element, _) => self.fork_capture_inner(element, inside_ref),
+            Type::Struct(id) => {
+                if self.module.fat_ptr_structs.contains_key(id)
+                    || self.module.type_needs_drop(ty)
+                    || self.module.is_type_linear(ty)
+                {
+                    return false;
+                }
+                let fields_ok = self.module.structs[id.index()]
+                    .fields
+                    .iter()
+                    .all(|f| self.fork_capture_inner(&f.ty, inside_ref));
+                if !fields_ok {
+                    return false;
+                }
+                let has_view_field = self.module.structs[id.index()]
+                    .fields
+                    .iter()
+                    .any(|f| self.ty_has_view(&f.ty));
+                !has_view_field || self.module.view_structs.contains(id)
+            }
+            other if inside_ref => {
+                !self.module.type_needs_drop(other)
+                    && !self.module.is_type_linear(other)
+                    && self.fork_fields_are_plain(other)
+            }
             other => self.fork_value(other),
+        }
+    }
+
+    // Owned heap values returned by each fork are safe in the disjoint-write
+    // worker ABI when every slot starts with a fresh zero-capacity empty owner
+    // and no borrowed views, handles, closures, or linear values cross out.
+    fn fork_output(&self, ty: &Type) -> bool {
+        if self.fork_value(ty) {
+            return true;
+        }
+        if self.module.is_type_linear(ty) || self.ty_has_view(ty) {
+            return false;
+        }
+        match ty {
+            Type::Table(etid) => {
+                let Some(tdef) = self.module.table_types.get(etid.index()) else {
+                    return false;
+                };
+                tdef.buffer.is_some() && self.fork_value(&tdef.elem_ty)
+            }
+            Type::Struct(id) => {
+                !self.module.view_structs.contains(id)
+                    && !self.module.fat_ptr_structs.contains_key(id)
+                    && self.module.structs[id.index()]
+                        .fields
+                        .iter()
+                        .all(|f| self.fork_output(&f.ty))
+            }
+            _ => false,
         }
     }
 
@@ -59,6 +137,60 @@ impl MirLowerCtx<'_> {
         }
     }
 
+    fn can_build_fork_default(&mut self, ty: &Ty, seen: &mut std::collections::HashSet<slime_hir::DefId>) -> bool {
+        let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+        match &concrete {
+            Ty::Unit | Ty::Bool | Ty::String => true,
+            Ty::Int(_) => matches!(
+                self.lower_checked_ty(&concrete),
+                Type::I32 | Type::I64 | Type::U32 | Type::U64
+            ),
+            Ty::Float(_) => matches!(self.lower_checked_ty(&concrete), Type::F32 | Type::F64),
+            Ty::VecList(_) | Ty::Option(_) => true,
+            Ty::Array(elem, Some(slime_check::ConstLen::Value(_))) => {
+                self.can_build_fork_default(elem, seen)
+            }
+            Ty::Tuple(elems) => elems.iter().all(|e| self.can_build_fork_default(e, seen)),
+            Ty::Named(did, args) => {
+                if !seen.insert(*did) {
+                    return false;
+                }
+                let ok = if let Some(s) = self.hir.structs.get(did) {
+                    s.fields.iter().all(|f| {
+                        let ft = slime_check::ty::subst_ty(
+                            &slime_check::resolve_hir_type(self.hir, &f.ty),
+                            args,
+                        );
+                        self.can_build_fork_default(&ft, seen)
+                    })
+                } else if let Some(e) = self.hir.enums.get(did) {
+                    e.variants.iter().any(|v| match &v.kind {
+                        slime_hir::HirVariantKind::Unit => true,
+                        slime_hir::HirVariantKind::Tuple(ts) => ts.iter().all(|t| {
+                            let ft = slime_check::ty::subst_ty(
+                                &slime_check::resolve_hir_type(self.hir, t),
+                                args,
+                            );
+                            self.can_build_fork_default(&ft, seen)
+                        }),
+                        slime_hir::HirVariantKind::Struct(fs) => fs.iter().all(|f| {
+                            let ft = slime_check::ty::subst_ty(
+                                &slime_check::resolve_hir_type(self.hir, &f.ty),
+                                args,
+                            );
+                            self.can_build_fork_default(&ft, seen)
+                        }),
+                    })
+                } else {
+                    false
+                };
+                seen.remove(did);
+                ok
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn prepare_fork_map<'a>(
         &mut self,
         bc: &mut BodyCtx,
@@ -67,6 +199,7 @@ impl MirLowerCtx<'_> {
         output: &Ty,
         span: MirSpan,
     ) -> Option<ForkMap<'a>> {
+        let _ = span;
         let HirExprKind::Closure { params, body, .. } = &closure.kind else {
             return None;
         };
@@ -92,21 +225,22 @@ impl MirLowerCtx<'_> {
         }
         let retain_world = matches!(self.check.expr_types.get(&body.id), Some(Ty::Unit));
         let ty = self.lower_checked_ty(output);
-        if !self.fork_value(&ty) {
+        if !self.fork_output(&ty) {
             return None;
         }
-        let fill = if ty == bc.func.locals[snapshot.index()].ty {
-            Operand::copy_local(snapshot)
-        } else {
-            self.build_default_operand(bc, output, span, &mut Default::default())?
-        };
+        if ty != bc.func.locals[snapshot.index()].ty
+            && !self.can_build_fork_default(output, &mut Default::default())
+        {
+            return None;
+        }
         Some(ForkMap {
             body: block,
             world,
             ordinal,
             captures,
             snapshot,
-            fill,
+            output_chk: output.clone(),
+            output_ty: ty,
             retain_world,
         })
     }
@@ -122,6 +256,8 @@ impl MirLowerCtx<'_> {
     ) {
         // Establish all slots before borrowing the backing store. No worker
         // can append, reallocate or observe a partially initialized vector.
+        // Build owned default slots inside the loop so every slot gets its own
+        // distinct zero-capacity owner (never moving one handle across slots).
         let i = bc.value_local(Operand::Const(ConstValue::U64(0)), Type::U64, span);
         let test = bc.func.add_block();
         let fill = bc.func.add_block();
@@ -139,11 +275,17 @@ impl MirLowerCtx<'_> {
         );
         bc.fork(more, fill, dispatch, span);
         bc.cur_block = fill;
+        let slot_val = if map.output_ty == bc.func.locals[map.snapshot.index()].ty {
+            Operand::copy_local(map.snapshot)
+        } else {
+            self.build_default_operand(bc, &map.output_chk, span, &mut Default::default())
+                .expect("checked fork default operand")
+        };
         bc.value(
             Type::Handle(table_id),
             Rvalue::TableInsert {
                 table: Place::local(output),
-                value: map.fill,
+                value: slot_val,
             },
             span,
         );
@@ -179,6 +321,26 @@ impl MirLowerCtx<'_> {
             index_base: slime_mir::ParIndexBase::Const(0),
             binder_signed_i32: false,
         };
+        let gpu_eligible_sig = self.fork_value(&bc.func.locals[map.snapshot.index()].ty)
+            && self.fork_value(&map.output_ty)
+            && map
+                .captures
+                .iter()
+                .all(|hl| self.fork_value(&bc.func.locals[bc.locals[hl].index()].ty));
+        let capture_meta: Vec<(HirLocal, Type, Option<slime_mir::NarrowShape>)> = if gpu_eligible_sig {
+            map.captures
+                .iter()
+                .map(|hl| {
+                    let ml = bc.locals[hl];
+                    let ty = bc.func.locals[ml.index()].ty.clone();
+                    let shape = bc.func.place_narrow_shape(&self.module, &Place::local(ml));
+                    (*hl, ty, shape)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let snapshot_ty = bc.func.locals[map.snapshot.index()].ty.clone();
         let spec = ParReduceSpec {
             len_u64: Operand::copy_local(count),
             ctx_op: env.ctx_u64.clone(),
@@ -196,5 +358,259 @@ impl MirLowerCtx<'_> {
             writes: Some(writes),
         };
         self.emit_par_for_reduce(bc, spec, span);
+        if gpu_eligible_sig {
+            self.try_emit_fork_gpu_kernel(
+                map.body,
+                map.world,
+                map.ordinal,
+                map.retain_world,
+                snapshot_ty,
+                map.output_ty,
+                &capture_meta,
+                span,
+            );
+        }
+    }
+
+    /// Synthesize a pure pointwise MIR element function (`__fork_gpu_*`) for an
+    /// eligible `forks(...)` body and validate it through `lower_mir_fn_to_gpu`.
+    /// When the body fails GPU legality/target checks (e.g. heap allocation,
+    /// unsupported ops), remove the candidate cleanly so CPU fallback is honest.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_fork_gpu_kernel(
+        &mut self,
+        body: &HirBlock,
+        world: HirLocal,
+        ordinal: HirLocal,
+        retain_world: bool,
+        world_ty: Type,
+        output_ty: Type,
+        captures: &[(HirLocal, Type, Option<slime_mir::NarrowShape>)],
+        span: MirSpan,
+    ) {
+        if hir_block_has_nested_concurrency(body) {
+            return;
+        }
+        let name = format!("__fork_gpu_{}", self.synth_counter);
+        self.synth_counter += 1;
+        let ret_ty = if retain_world {
+            world_ty.clone()
+        } else {
+            output_ty
+        };
+        let mut gf = Function::new(name.clone(), ret_ty.clone(), span);
+        let p_world = gf.add_param("world", world_ty.clone(), false, span);
+        let p_ord = gf.add_param("ordinal", Type::U64, false, span);
+        let mut cap_params = Vec::with_capacity(captures.len());
+        for (idx, (hl, ty, shape)) in captures.iter().enumerate() {
+            let p = gf.add_param(format!("cap{idx}"), ty.clone(), false, span);
+            if let Some(sh) = shape {
+                crate::mir_lower::core::types::insert_local_shape(&mut gf, p, sh.clone());
+            }
+            cap_params.push((*hl, p));
+        }
+        let entry = gf.add_block();
+        gf.entry_block = entry;
+        let mut gbc = BodyCtx::empty(gf, entry);
+        let w_local = gbc.func.add_local("__fork_world", world_ty, true, span);
+        gbc.emit(Statement::Assign {
+            place: Place::local(w_local),
+            rvalue: Rvalue::Use(Operand::copy_local(p_world)),
+            span,
+        });
+        gbc.locals.insert(world, w_local);
+        gbc.locals.insert(ordinal, p_ord);
+        for (hl, p) in cap_params {
+            gbc.locals.insert(hl, p);
+        }
+        let prev_diags = self.diagnostics.len();
+        let prev_fns = self.module.functions.len();
+        let result = self.lower_block_coerced(&mut gbc, body, (!retain_world).then_some(&ret_ty));
+        let new_diags = self.diagnostics.len() > prev_diags;
+        let spawned_fns = self.module.functions.len() != prev_fns;
+        self.diagnostics.truncate(prev_diags);
+        if new_diags || spawned_fns {
+            return;
+        }
+        if !gbc.terminated {
+            let value = if retain_world {
+                Operand::copy_local(w_local)
+            } else {
+                let Some(v) = result else {
+                    return;
+                };
+                v
+            };
+            gbc.func
+                .block_mut(gbc.cur_block)
+                .set_term(Terminator::Return { value, span });
+        }
+        let gfid = self.module.add_function(gbc.func);
+        let ok = crate::gpu_from_mir::lower_mir_fn_to_gpu(
+            &name,
+            &self.module,
+            gfid,
+            None,
+            slime_mir::passes::gpu::GpuTargetProfile::portable_emulated_64(),
+            64,
+        )
+        .is_ok();
+        if !ok && self.module.functions.len() == prev_fns + 1 {
+            self.module.functions.pop();
+        }
+    }
+}
+
+fn hir_block_has_nested_concurrency(block: &HirBlock) -> bool {
+    block.stmts.iter().any(|stmt| match &stmt.kind {
+        HirStmtKind::Let {
+            init, else_branch, ..
+        } => {
+            hir_expr_has_nested_concurrency(init)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(hir_block_has_nested_concurrency)
+        }
+        HirStmtKind::Assign { target, value, .. } => {
+            hir_expr_has_nested_concurrency(target) || hir_expr_has_nested_concurrency(value)
+        }
+        HirStmtKind::Expr { expr, .. }
+        | HirStmtKind::Defer { body: expr }
+        | HirStmtKind::ErrDefer { body: expr } => hir_expr_has_nested_concurrency(expr),
+        HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
+    }) || block
+        .tail
+        .as_deref()
+        .is_some_and(hir_expr_has_nested_concurrency)
+}
+
+fn hir_expr_has_nested_concurrency(expr: &HirExpr) -> bool {
+    match &expr.kind {
+        HirExprKind::Call { callee, args, .. } => {
+            matches!(
+                &callee.kind,
+                HirExprKind::Path {
+                    res: Resolution::Builtin(
+                        BuiltinSym::FnForks
+                            | BuiltinSym::FnParFor
+                            | BuiltinSym::FnTasks
+                            | BuiltinSym::FnSpawn
+                    ),
+                    ..
+                }
+            ) || hir_expr_has_nested_concurrency(callee)
+                || args
+                    .iter()
+                    .any(|a| hir_expr_has_nested_concurrency(&a.value))
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
+            hir_block_has_nested_concurrency(b)
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            hir_expr_has_nested_concurrency(cond)
+                || hir_block_has_nested_concurrency(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(hir_expr_has_nested_concurrency)
+        }
+        HirExprKind::While { cond, body, .. } => {
+            hir_expr_has_nested_concurrency(cond) || hir_block_has_nested_concurrency(body)
+        }
+        HirExprKind::For { iter, body, .. } => {
+            hir_expr_has_nested_concurrency(iter) || hir_block_has_nested_concurrency(body)
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            hir_expr_has_nested_concurrency(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(hir_expr_has_nested_concurrency)
+                        || hir_expr_has_nested_concurrency(&a.body)
+                })
+        }
+        HirExprKind::Provide { providers, body } => {
+            providers.iter().any(hir_expr_has_nested_concurrency)
+                || hir_block_has_nested_concurrency(body)
+        }
+        HirExprKind::ComptimeFor { body, .. } => hir_block_has_nested_concurrency(body),
+        HirExprKind::When {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            hir_block_has_nested_concurrency(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(hir_expr_has_nested_concurrency)
+        }
+        HirExprKind::MethodCall { base, args, .. } => {
+            hir_expr_has_nested_concurrency(base)
+                || args
+                    .iter()
+                    .any(|a| hir_expr_has_nested_concurrency(&a.value))
+        }
+        HirExprKind::Closure { body, .. }
+        | HirExprKind::Unary { expr: body, .. }
+        | HirExprKind::Try(body)
+        | HirExprKind::Field { base: body, .. }
+        | HirExprKind::FieldProject { base: body, .. }
+        | HirExprKind::TypeApply { expr: body, .. }
+        | HirExprKind::Yield(body)
+        | HirExprKind::Return(Some(body))
+        | HirExprKind::Break {
+            value: Some(body), ..
+        } => hir_expr_has_nested_concurrency(body),
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | HirExprKind::ArrayRepeat {
+            value: lhs,
+            count: rhs,
+            ..
+        } => hir_expr_has_nested_concurrency(lhs) || hir_expr_has_nested_concurrency(rhs),
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            es.iter().any(hir_expr_has_nested_concurrency)
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            fields
+                .iter()
+                .any(|(_, e, _)| hir_expr_has_nested_concurrency(e))
+                || rest.as_deref().is_some_and(hir_expr_has_nested_concurrency)
+        }
+        HirExprKind::Range { start, end, .. } => {
+            start.as_deref().is_some_and(hir_expr_has_nested_concurrency)
+                || end.as_deref().is_some_and(hir_expr_has_nested_concurrency)
+        }
+        HirExprKind::MapLit(entries) => entries.iter().any(|(k, v)| {
+            hir_expr_has_nested_concurrency(k) || hir_expr_has_nested_concurrency(v)
+        }),
+        HirExprKind::Assert { cond, message } => {
+            hir_expr_has_nested_concurrency(cond)
+                || message
+                    .as_deref()
+                    .is_some_and(hir_expr_has_nested_concurrency)
+        }
+        HirExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+            slime_hir::HirFormatPart::Expr { expr, .. } => hir_expr_has_nested_concurrency(expr),
+            _ => false,
+        }),
+        HirExprKind::EnumShorthand {
+            args: Some(args), ..
+        } => args
+            .iter()
+            .any(|a| hir_expr_has_nested_concurrency(&a.value)),
+        HirExprKind::Literal(_)
+        | HirExprKind::Path { .. }
+        | HirExprKind::EnumShorthand { args: None, .. }
+        | HirExprKind::Break { value: None, .. }
+        | HirExprKind::Continue { .. }
+        | HirExprKind::Return(None)
+        | HirExprKind::Error => false,
     }
 }

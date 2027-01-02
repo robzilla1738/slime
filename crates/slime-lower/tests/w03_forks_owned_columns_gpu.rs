@@ -470,12 +470,13 @@ pub fn run_cpu_only_fork() -> i32 {
     if let Some(rt) = metal_runtime_path() {
         let mut drv = NativeGpuDriver::spawn(&rt).expect("spawn Metal");
         drv.set_math_mode("safe").expect("MTLMathModeSafe");
+        let msl = format!("#pragma clang fp contract(off)\n{}", bundle.shaders.msl);
         let entry = &bundle.manifest.entry_points[0];
         drv.compile_pipeline(
             1,
             &entry.msl_name,
             [64, 1, 1],
-            bundle.shaders.msl.as_bytes(),
+            msl.as_bytes(),
         )
         .expect("compile lowered forks MSL on Metal");
 
@@ -576,3 +577,56 @@ pub fn run_cpu_only_fork() -> i32 {
         eprintln!("SKIP live Metal dispatch: SLIME_GPU_METAL not set");
     }
 }
+
+#[test]
+fn nested_forks_and_owned_string_results_stay_clean() {
+    let nested_src = r#"
+pub fn run_nested_forks() -> i32 {
+    let out = forks(1u64, 8u64) |mut w, i| {
+        let inner = forks(w + i, 4u64) |mut iw, j| {
+            iw += j
+        }
+        let mut s = 0u64
+        for v in inner { s += v }
+        w = s
+    }
+    let mut total = 0u64
+    for v in out { total += v }
+    total.to_i32()
+}
+"#;
+    let mir_n = support::compile_mir_opts("fork_nested_forks", nested_src, PointerWidth::W64, Edition::V05, None, false);
+    // Outer + inner = 2 parallel maps; outer GPU candidate must bail cleanly instead of duplicating inner par_leaf fns.
+    assert_eq!(par_write_maps(&mir_n), 2);
+    // Sum over i=0..8 of sum_{j=0..4}(1 + i + j) = sum_{i=0..8}(4 + 4i + 6) = sum_{i=0..8}(10 + 4i) = 80 + 4*28 = 192.
+    support::run_4_backends_i32("fork_nested_forks", nested_src, &[("run_nested_forks", 192)], true);
+
+    let str_src = r#"
+pub fn run_string_results() -> i32 {
+    let mut out = forks(0u64, 16u64) |mut w, i| {
+        let mut s: String = String.new()
+        s.push_str("ok")
+        if (i % 2u64) == 0u64 { s.push_str("!") }
+        s
+    }
+    let mut bytes = 0usize
+    while out.len() > 0usize {
+        match out.pop() {
+            Some(s) => bytes += s.len(),
+            None => return -1i32,
+        }
+    }
+    bytes.to_i32()
+}
+"#;
+    let mir_s = support::compile_mir_opts("fork_str_ret", str_src, PointerWidth::W64, Edition::V05, None, false);
+    assert_eq!(par_write_maps(&mir_s), 1);
+    let mut vm = Vm::new(&mir_s);
+    assert_eq!(vm.call_by_name("run_string_results", vec![]).expect("vm"), Value::I32(40));
+    assert_eq!(vm.alloc_count, vm.free_count, "VM string alloc/free mismatch");
+    let mut jit = LiveSession::new(mir_s, JitOptions::default().with_verify(true)).expect("jit");
+    assert_eq!(jit.call_by_name("run_string_results", vec![]).expect("jit"), Value::I32(40));
+    assert_eq!(jit.alloc_count(), jit.free_count(), "JIT string alloc/free mismatch");
+    support::run_4_backends_i32("fork_str_ret", str_src, &[("run_string_results", 40)], true);
+}
+
