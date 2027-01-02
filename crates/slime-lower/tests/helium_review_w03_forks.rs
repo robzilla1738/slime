@@ -237,22 +237,18 @@ pub fn run_closure() -> i32 {
         .filter(|n| n.starts_with("__fork_gpu_"))
         .collect();
     assert!(gpu_fns.is_empty(), "closure fork should not retain gpu fn: {gpu_fns:?}");
-    // Count how many inner closure functions exist with body `z + s.x + i`
-    // (excluding the outer `forks()` env helpers `__t12_env_*`).
-    let inner_dups = mir
+    // Count synthesized inner `__let_closure_*` functions (must be exactly 1,
+    // no duplicate leaked by an aborted `try_emit_fork_gpu_kernel` lowering).
+    let inner_closures: Vec<&str> = mir
         .functions
         .iter()
-        .filter(|f| {
-            f.param_count == 1
-                && f.name != "run_closure"
-                && !f.name.contains("par")
-                && !f.name.starts_with("__t12_env_")
-        })
-        .count();
+        .map(|f| f.name.as_str())
+        .filter(|n| n.starts_with("__let_closure_"))
+        .collect();
     assert_eq!(
-        inner_dups,
+        inner_closures.len(),
         1,
-        "expected exactly 1 inner closure function (count={inner_dups}, closures={synth_closures:?}, all={:?})",
+        "expected exactly 1 inner closure function (found={inner_closures:?}, closures={synth_closures:?}, all={:?})",
         mir.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
