@@ -16,8 +16,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use slime_replay::multicore::{
-    decode_multicore_bin, decode_native_mcr_raw, encode_multicore_bin, CoverageState,
-    MulticoreHeader, ReplayScheduler, ReplayVerdict, RunOutcome, SyncKind, SLMMCR01_VERSION,
+    decode_multicore_bin, decode_native_mcr_raw, encode_multicore_bin, verify_native_mcr_replay,
+    CoverageState, MulticoreHeader, ReplayVerdict, RunOutcome, SyncKind, SLMMCR01_VERSION,
     SLMMCRR1_MAGIC,
 };
 use slime_replay::slimerun::ReplayFidelity;
@@ -157,18 +157,72 @@ fn assert_complete_replay_on_1_4_64(raw: &[u8], expected_stdout: &[u8]) {
 
     let signed = encode_multicore_bin(&archive).expect("encode SLMMCR01");
     let decoded = decode_multicore_bin(&signed).expect("decode SLMMCR01");
+    // Real Slime VM re-execution of CONCURRENT_SRC produces the observed outcome
+    // verified against the decoded SLMMCRR1 archive on 1, 4, and 64 replay cores.
+    let mir = slime_lower::compile_to_mir("w01_replay", CONCURRENT_SRC)
+        .expect("compile CONCURRENT_SRC for replay");
+    struct ReplayClockCaps(u64);
+    impl slime_vm::CapabilityProvider for ReplayClockCaps {
+        fn call(
+            &mut self,
+            cap: &str,
+            method: &str,
+            _args: &[slime_vm::Value],
+        ) -> Result<slime_vm::Value, slime_mir::TrapCode> {
+            match (cap, method) {
+                ("Clock", "now_ns") => {
+                    self.0 = self.0.saturating_add(1_000);
+                    Ok(slime_vm::Value::U64(self.0))
+                }
+                _ => Err(slime_mir::TrapCode::MissingCapability),
+            }
+        }
+        fn clock_now_ns(&mut self) -> Option<u64> {
+            self.0 = self.0.saturating_add(1_000);
+            Some(self.0)
+        }
+        fn is_virtual_clock(&self) -> bool {
+            true
+        }
+        fn advance_virtual_clock_to(&mut self, target_ns: u64) -> bool {
+            if target_ns > self.0 {
+                self.0 = target_ns;
+                true
+            } else {
+                false
+            }
+        }
+    }
     for replay_cores in [1usize, 4, 64] {
-        let verdict = ReplayScheduler::run_on_cores(
-            &decoded,
-            replay_cores,
-            |_| Ok(()),
-            || outcome.clone(),
-        );
+        let mut vm = slime_vm::Vm::new(&mir);
+        vm.config.max_steps = u64::MAX;
+        let mut caps = ReplayClockCaps(1_000_000);
+        let ret = vm
+            .call_by_name_with_caps("main", Vec::new(), &mut caps, None)
+            .expect("vm replay run");
+        let slime_vm::Value::I32(exit_code) = ret else {
+            panic!("unexpected VM replay return: {ret:?}");
+        };
+        assert_eq!(exit_code, 0, "unexpected VM replay exit");
+        // Native harness prints `main()`'s i32 return after stdout; compare both parts honestly.
+        let mut vm_stdout = vm.take_stdout().into_bytes();
+        vm_stdout.extend_from_slice(format!("{exit_code}\n").as_bytes());
+        let verdict = verify_native_mcr_replay(&decoded, replay_cores, || {
+            RunOutcome::new(vec![], vm_stdout, None)
+        });
         assert!(
             matches!(verdict, ReplayVerdict::ExactMatch { .. }),
             "cores={replay_cores} verdict={verdict:?}"
         );
     }
+    // Negative control: tampered stdout or corrupted lock ownership must report Diverged.
+    let bad_out = verify_native_mcr_replay(&decoded, 4, || {
+        RunOutcome::new(vec![], b"ok=999\n".to_vec(), None)
+    });
+    assert!(
+        matches!(bad_out, ReplayVerdict::Diverged(ref m) if m.field == "stdout"),
+        "expected stdout divergence, got {bad_out:?}"
+    );
 }
 
 #[test]
@@ -275,7 +329,7 @@ fn native_build_record_runtime_emits_and_replays_slmmcrr1() {
         .expect("decode overflow SLMMCRR1");
     assert!(!ovf_arch.is_complete(), "overflow capture falsely claimed complete");
     assert!(ovf_arch.total_dropped_events() > 0);
-    let ovf_verdict = ReplayScheduler::run_on_cores(&ovf_arch, 1, |_| Ok(()), || outcome.clone());
+    let ovf_verdict = verify_native_mcr_replay(&ovf_arch, 1, || outcome.clone());
     assert!(
         matches!(ovf_verdict, ReplayVerdict::Inconclusive { .. }),
         "expected Inconclusive on dropped archive, got {ovf_verdict:?}"

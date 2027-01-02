@@ -1043,8 +1043,8 @@ fn fix_with_checker(
         }
         if migrate_braces {
             if let Some(mode) = double_brace_mode {
-                if let Ok(raw_edits) = plan_v04_double_brace_edits(file_name, &current, mode) {
-                    if !raw_edits.is_empty() {
+                match plan_v04_double_brace_edits(file_name, &current, mode) {
+                    Ok(raw_edits) if !raw_edits.is_empty() => {
                         let (candidate, accepted) = apply_non_overlapping_edits(&current, &raw_edits);
                         if candidate != current {
                             let (_, cand_diags) = check_fn(&candidate);
@@ -1059,6 +1059,12 @@ fn fix_with_checker(
                                 skipped += accepted.len();
                             }
                         }
+                    }
+                    Ok(_) => {}
+                    Err(msg) => {
+                        current_diags.push(Diagnostic::error(msg).with_code("E0201"));
+                        current_errors = error_count(&current_diags);
+                        skipped += 1;
                     }
                 }
             }
