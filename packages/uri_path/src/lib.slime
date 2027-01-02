@@ -44,6 +44,9 @@ pub fn is_safe_relative_path(path: [u8]) -> bool {
     }
     let mut seg_start = 0usize
     for i in 0usize..path.len() + 1usize {
+        if i < path.len() && (path[i] == 0u8 || path[i] == 92u8) {
+            return false
+        }
         if i == path.len() || path[i] == 47u8 {
             let seg_len = i - seg_start
             if seg_len == 2usize && path[seg_start] == 46u8 && path[seg_start + 1usize] == 46u8 {
