@@ -125,8 +125,17 @@ cargo clippy --locked --offline -p slime-port --all-targets -- -D warnings
 | `z02_review_birch_adversarial` | — | **`6 / 6`** | Adversarial precedence, ASI, regex-vs-div, malformed inputs |
 | `z02_review_spruce_w1j_adversarial` | — | **`4 / 4`** | Adversarial `sizeof` & Blood v0.0.27 |
 | `z02_linked_packages -- --skip blood_` | — | **`22 / 22`** | All C, Go, and TS linked multi-file package tests |
+| `z02_review_helium_cgo_ts` | `3 / 8` (`c320e081`) | **`8 / 8`** | Independent blind review suite by `@rev-tuple` (all 5 findings fixed, zero edits to test file) |
 | `z02_w4c_multilang_parity` | — | `3 / 4` | All 3 C/Go/TS tests **PASS**; `blood_if_let_while_let_closure_and_guard_emit_clean_slime` is **pre-existing** on `63495054` (untouched `blood/` emits `loop` instead of `while true`) |
 | `cargo clippy --all-targets -- -D warnings` | — | **0 warnings, 0 errors** | Clean strict Clippy on `slime-port` |
+
+## Review Round Fixes (`c320e081` → `HEAD`, `#104`)
+
+1. **C `crates/slime-port/src/c/emit/process.rs`:** Emit Slime format specs as `[[>] [+] [0] [width]]` (so `%+5d` emits `>+5` instead of `>5+`, matching `FormatSpec::parse`).
+2. **Go `crates/slime-port/src/go/emit.rs`:** Replace flattened `collect_declared_locals` + `collect_mut_targets` with lexical-scope `writes_outer_capture` so inner-block shadowing (`if true { x := 3; ... }`) no longer masks outer `x = 2` mutations (`M_GO_CLOSURE`); also avoid spurious `;` immediately after `{` or before `}` when flattening closure statements.
+3. **Go `crates/slime-port/src/go/emit.rs`:** Recurse `binding_type` over unary `-`/`+`/`^` so `n := -3` infers `i64` and `for i := range n` lowers to `for i in 0i64..n` (0 iterations for negative `n`).
+4. **TS `crates/slime-port/src/ts/emit.rs`:** Check `ts_type_is_dynamic(ret_ty.as_deref())` on `Expr::Arrow` so `(x: number): any => x` emits `M_TS_ANY`.
+5. **TS `crates/slime-port/src/ts/emit.rs`:** Compute `fn_mut_params` to a fixed point and mark call arguments passed to `mut` params inside `collect_ts_mut_expr` so transitive collection mutation (`caller` passing `arr` to `pushOne(arr)`) marks `let mut arr` cleanly.
 
 ## Honest Open Gaps (No Nerfs)
 
