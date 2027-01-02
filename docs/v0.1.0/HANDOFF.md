@@ -1,8 +1,23 @@
 # Slime 0.1.0 handoff · January 1, 2027
 
-Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 264 implementation follow-ups have been staged through 11a4596d. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+**Consolidated candidate frozen on `v0.1.0/integration` and `v0.1.0/development` at [`b93a3c689b2a251d895d5649764e6c43c6e95ec5`](https://github.com/robzilla1738/slime/commit/b93a3c689b2a251d895d5649764e6c43c6e95ec5).** Internal `Q10` decision: **`HOLD`**. Publication authorized: `false`. Do not merge to `main`, tag, or release without explicit owner authorization.
 
-## Paused transfer point
+## Current consolidated state
+
+- **41 independently reviewed Helium branches merged** into `v0.1.0/fix/jan-progress` (`1ebe028b`) and consolidated via normal `--no-ff` merge into `v0.1.0/integration` (`b93a3c68`). `v0.1.0/development` fast-forwarded to `b93a3c68`.
+- **GitHub PR hygiene:** reduced from `114` open PRs down to `1` (`#609` draft on `v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate`, updated in place for this `Q10` submission).
+- **Ledger snapshot [`3358f988ec0c`](https://github.com/robzilla1738/slime/commit/3358f988ec0c0b677318f8e8249f5a8f872025c6):** `94` accepted, `82` provisional (`56` missed targets), `1` building (`Q10` held by `helium-candidate`), `0` in review, `0` held, `0` unclaimed.
+- **Feature tracker ([FEATURES.md](FEATURES.md)):** **`172 of 177` confirmed implementations** (`Q06`, `S04`, `S05`, `W03`, and `P07` flipped to `Implemented`). Four orders remain honestly **`Missing functionality`**:
+  - `D09`: excluded codec profiles (AV1 12-bit/super-res/film grain, HEVC tiles/dependent slices/LTR/12-bit, H.264 LTR/transform bypass/B direct 4x4, VP9 profiles), `1B` fuzz/format, and `1.2x` C decoder speed parity (`PNG 2.36–2.68x`, `JPEG 3.40–4.92x`, `Opus 11.47x`).
+  - `Z01`: `SLIME-26` at `11,063/14,704` clean prod fns (`75.24%`, `slime_check_ok=0/26` vs `90%`); `OnceLock<T>` / module-level mutable `static` storage (`56` hits), final `slime-mir` cross-dir cycle, and `OPEN-100`.
+  - `Z02`: `17/20` pinned Blood packages passing (`jsonrpc 40/40`, `math 74/74`); `jwt`/`kv`/`log` blocked by upstream Blood `0.0.27` / missing `crypto`/`verify`/`std.log.OwnedField`; `open20_{c,go,ts}_summary.json` unregenerated (external repos uncached offline).
+  - `Z03`: standalone `slimec` Wasm32 + `542/543` corpus `check` + `6/6` cross-OS DDC fixed point (`4,403,923 B`, `ff4da6f0...`); `examples/04_landing_flight.slime` (`Tape.generate` VM / `sl_t_uint8_95_t` native), non-C/Wasm backends (Cranelift/LLVM/GPU/LSP/incremental DB), latent `let _ = ctx` drop-on-borrow, and full Rust compiler replacement.
+- **Pre-freeze verification (details in [Q10/README.md](evidence/orders/Q10/README.md)):** `0w/0e` workspace Clippy, `check_contracts.py` (`721` exports, `4,151/8,000` `slime-rt-c`, `46,390/46,397` full runtime), `321/321` E2B Linux ASan+LSan/TSan/UBSan (`112` entries, `unlisted=[]`), `tools/perf_gate.sh` `6/6`, `g08_hardware_matrix` `1/1` (`900` cells, `0` mismatches), `ecosystem_audit.py --strict-trusted` `308/308` (`631` tests, `0` failed), `6/6` cross-OS DDC `slimec.c` byte-identical, `tools/dist/tests` `60/60` on E2B Linux, and `bench/v010/q09/tests` `12/12`.
+- **Owner decisions & remaining external work:** release `slime-cli` size (`+21.21%` vs `cdc18ee3`), Linux x86-64 compact SDK kit (`12,849,908 B >= 10,000,000 B` cap), all 45 scorecard rows (`A01`–`A45`) unqualified on one frozen commit across Windows/Linux ARM64/macOS x86-64/devices/people/money ([OWNER-LIST.md](OWNER-LIST.md)).
+
+## Prior paused transfer point (January 1, 2027 — historical)
+
+Work continued on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress) through `11a4596d` (264 follow-ups) before the 41 Helium merges consolidated above.
 
 The coordinator paused after 264 independently checked staging merges. The combined implementation is on `v0.1.0/fix/jan-progress`; no final candidate, formal acceptance, integration merge or release has occurred. The official `v0.1.0/integration` remains the assigned base. Resume through `swarm.py`, keep implementation progress separate from qualification and use focused proof until a major milestone.
 

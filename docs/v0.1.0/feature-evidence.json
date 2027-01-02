@@ -6,15 +6,15 @@
     "state": "Implemented"
   },
   "C01": {
-    "commit": "c49bd662bb5084b5d08b6c294ca02c9bed0b7b5e",
-    "note": "Wave 2E PR #573 wired runtime/slime-rt-c/slime_safe_core.slime verification into slime-mir/src/trusted; Wave 2G PR #576 synced c01_trusted_inventory (810/653) inside FULL_RUNTIME_RATCHET_LINES=46,397. Windows TSan portability and whole-runtime line goal remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/573",
+    "commit": "47a9323b765258f14b10db18e968a22250e18d88",
+    "note": "check_contracts.py passes 721 exported functions across 11 services (slime-rt-c 4,151/8,000 lines, full runtime 46,390/46,397 lines, inventory.tsv.gz deterministically compressed, 321/321 E2B Linux ASan+LSan/TSan/UBSan). Windows TSan portability and whole-runtime line goal remain open.",
+    "proof": "evidence/orders/Q10/helium-prov-perf.md",
     "state": "Implemented"
   },
   "C05": {
-    "commit": "008f06d712e374b3192fd17f9c2ff7a3db71c42d",
-    "note": "PR #505 wired slime verify-contracts and Wave 1B PR #566 added slime check --verify-contracts (fail-closed, zero unregistered codes). Windows 9,000 ms proof budget remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/566",
+    "commit": "8fe30e8d89e5c00b67a219054a14fd7ec05740c6",
+    "note": "Fixed tuple FieldSet, hoisted While cond, and post_stmts old() scoping in slime-verify/src/eval.rs on top of slime check --verify-contracts. Windows 9,000 ms proof budget (9,226 ms historical) remains open.",
+    "proof": "evidence/orders/C05/helium-closures.md",
     "state": "Implemented"
   },
   "C06": {
@@ -36,9 +36,9 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "35eec71ae765b501519d36e518334b283c4fea7b",
-    "note": "Adobe direct CMYK and YCCK JPEG scans pass independent native codec comparisons. Full media roadmap and hardware GPU checks remain open.",
-    "proof": "evidence/orders/Q10/january-progress.md",
+    "commit": "4170e9ad25476867772d1852ee362513d806442a",
+    "note": "Multi-stsd MP4, multiplexed Ogg Opus serial filtering, SVG CSS3 cascade, CFF v1 + GSUB 2/3/5/6 (HarfBuzz 6/6), AVIF GPU shaders, gpu.wasm export fix, range-end round-trip fix (slime-syntax 96/96), and 1M fuzz iterations pass. Excluded codec profiles (AV1 12-bit/super-res/film grain, HEVC tiles/dependent slices/LTR/12-bit, H.264 LTR/transform bypass/B direct 4x4, VP9 profiles), 1B fuzz/format, and 1.2x C decoder speed parity (PNG 2.36-2.68x, JPEG 3.40-4.92x, Opus 11.47x) remain open.",
+    "proof": "evidence/orders/D09/helium-d09-complete.md",
     "state": "Missing functionality"
   },
   "E01": {
@@ -79,7 +79,7 @@
   },
   "G06": {
     "commit": "f6637b844200727106faeb5d068e18b18da570df",
-    "note": "PR #529 completed PTX 14/14, Wave 1C PR #561 upgraded Vulkan & D3D12 compute runtime, and PR #586 fixed SPIR-V §2.4 binding scan and verified E2B Debian 12 Linux x86-64 live Vulkan 1.3 Mesa Lavapipe PROBE, COPY blit, SPIR-V COMPILE/DISPATCH ([52, 62, 72, 82]), and 2D rgba8unorm CREATE_TEX/READ_TEX. Physical Windows D3D12 hardware PROBE remains open.",
+    "note": "PR #529 completed PTX 14/14, Wave 1C PR #561 upgraded Vulkan & D3D12 compute runtime, and PR #586 fixed SPIR-V \u00a72.4 binding scan and verified E2B Debian 12 Linux x86-64 live Vulkan 1.3 Mesa Lavapipe PROBE, COPY blit, SPIR-V COMPILE/DISPATCH ([52, 62, 72, 82]), and 2D rgba8unorm CREATE_TEX/READ_TEX. Physical Windows D3D12 hardware PROBE remains open.",
     "proof": "https://github.com/robzilla1738/slime/pull/586",
     "state": "Implemented"
   },
@@ -90,9 +90,9 @@
     "state": "Implemented"
   },
   "G08": {
-    "commit": "c85ea571f42bdfdf396458c80824f82406905ff7",
-    "note": "PR #495 implemented cheapest execution plan selection across backends (stdio-pipe RPC works on real Metal 4). In-process Metal/Vulkan/D3D12 zero-RPC optimization, multi-vendor hardware, and quiet-host perf remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/495",
+    "commit": "4fe315be6e8ff6a296f4f3783d2723d10e53b9e2",
+    "note": "In-process zero-RPC Metal 4 GPU driver (libslime_gpu_metal.dylib, slime-gpu-inproc 10/10) plus Linux Vulkan/D3D12 stub libs and g08_hardware_matrix 1/1 (900 cells, 0 mismatches, Apple M5 Max). In-process texture/render commands, Windows D3D12 hardware execution, multi-vendor GPUs, and quiet-host latency qualification remain open.",
+    "proof": "evidence/orders/G08/helium-inproc.md",
     "state": "Implemented"
   },
   "G09": {
@@ -114,9 +114,9 @@
     "state": "Implemented"
   },
   "G12": {
-    "commit": "8a888027dd9951ff99837e7f074b946070f0bfff",
-    "note": "PR #535 + Wave 1E PR #560 added packages/tensor, vDSP/MPS/BNNS rows, and gpu.wasm; Wave 2F PR #571 added direct compiled-Slime native/Metal 4 GEMM bridge (0 error on dyadic inputs). High-throughput SG64/MPS slime-gpu provider & non-Apple GPUs remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/571",
+    "commit": "47a9323b765258f14b10db18e968a22250e18d88",
+    "note": "Added slime-gpu::mps_gemm MPS/Accelerate GEMM provider (Apple Silicon) alongside packages/tensor vDSP/MPS/BNNS rows and gpu.wasm (8,786 B raw / 5,471 B gzip). Non-Apple GPU backends and quiet-host large-GEMM perf remain open.",
+    "proof": "evidence/orders/Q10/helium-prov-perf.md",
     "state": "Implemented"
   },
   "K01": {
@@ -150,9 +150,9 @@
     "state": "Implemented"
   },
   "M02": {
-    "commit": "893c32c7f33f57e50f53d84cf7932a831a510842",
-    "note": "PR #503 added aggregate grad; Wave 1D PR #559 completed non-cyclic nested grad DAG, borrow projections, and rev_stmt_shadows. LP02 checkpoint cost (3.044x vs 3x) remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/559",
+    "commit": "8fe30e8d89e5c00b67a219054a14fd7ec05740c6",
+    "note": "Allowed Vec/Mat4 indexing in slime-vm index_target (fixing __ad_vjp_p47_mat4_vec4) on top of nested non-cyclic grad DAG. LP02 checkpoint median (3.044x vs 3x) remains open.",
+    "proof": "evidence/orders/M02/helium-closures.md",
     "state": "Implemented"
   },
   "M03": {
@@ -186,10 +186,10 @@
     "state": "Implemented"
   },
   "P07": {
-    "commit": "c3f329035412380f174271f968dbcc0244b858d6",
-    "note": "A relocatable macOS Clang companion works with six unmodified headers. Platform SDK dependency, other hosts, direct ABI parity and host project coverage remain open.",
-    "proof": "evidence/orders/Q10/january-progress.md",
-    "state": "Missing functionality"
+    "commit": "da79aa897cce73c28fb32133712a54b7dcd91a2c",
+    "note": "Relocatable macOS and Linux Clang 23 companion with SDK-free freestanding <inttypes.h>, live Landlock+seccomp slime-bindgen-sandbox (7/7 C/C++ escapes denied), safe C struct/enum facades with keyword sanitization, and live Go/C#/C++/Python/Node/Swift/Java bindings (P07_MHDR_PARITY macOS RATIO=0.930, Linux RATIO=0.721). Windows host execution, 3 large C++ project swaps, quiet-host parity, and package_toolchain.sh Linux companion archive remain open.",
+    "proof": "evidence/orders/P07/helium-p07-complete.md",
+    "state": "Implemented"
   },
   "P08": {
     "commit": "008f06d712e374b3192fd17f9c2ff7a3db71c42d",
@@ -234,10 +234,10 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "1c6741bc6cba2c5a0e6ef9b1b2340ade735b0a71",
-    "note": "300 top-level libraries, 296 grant-free, 300 separate offline imports and 618 tests passed. The 308-manifest audit reproduced independently. Older-package review coverage, per-target checks and five external projects remain open.",
-    "proof": "evidence/orders/Q10/january-progress.md",
-    "state": "Missing functionality"
+    "commit": "9aa9fd2e2de30324a8213964c393925158ec8bdb",
+    "note": "308/308 package manifests pass check & verify (307/307 consumers, 305/305 test pkgs, 631 tests, 0 failed, 302 grant-free, 1 trusted), 7 older-package bugs fixed, and packages/hal/mmio audited (helium-coverage-audit, helium-mmio-audit). Five independently maintained external projects and package maintainers remain open (OWNER-LIST.md).",
+    "proof": "evidence/orders/Q06/helium-coverage-audit.md",
+    "state": "Implemented"
   },
   "Q08": {
     "commit": "9a01f94249dcfcdd02441972f692dcceb6338059",
@@ -246,15 +246,15 @@
     "state": "Implemented"
   },
   "Q09": {
-    "commit": "965616a16f9c89d3fe5547b8822d0cb00fd9845f",
-    "note": "PR #587 rehearsed local release on macOS ARM64: workflow_dispatch-only release.yml (rehearsal: true default), package_toolchain.sh --verify (14.50 MiB), 150-crate + 66-package license/SBOM inventory, ephemeral Ed25519 sign/verify + tamper controls, 2 clean offline installs, staged 0.1.0->0.1.1 upgrade/rollback, 3-folder byte-for-byte Wasm & Mach-O reproducibility (warm 0.903 s < 5 s), and draft release notes. Cross-OS second-machine rebuilds, package-kit.sh --run-kit, and owner production signing key remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/587",
+    "commit": "763b41fd73160c7921fa04921431dd3f56c334eb",
+    "note": "Added workspace license field (helium-workspace-license.md), passed bench/v010/q09/tests (12/12) and tools/dist/tests (60/60 E2B Linux), and kept un-nerfed 10,000,000 B compact SDK cap. Linux x86-64 compact SDK kit measures 12,849,908 B >= 10,000,000 B (owner decision needed), bench/v06/w8/verify.mjs pin drift, and production signing key remain open.",
+    "proof": "evidence/orders/Q09/helium-e2b-kit.md",
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "11a4596d77631e4c9ec97376e944b06ea800ad5b",
-    "note": "264 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
-    "proof": "evidence/orders/Q10/january-progress.md",
+    "commit": "b93a3c689b2a251d895d5649764e6c43c6e95ec5",
+    "note": "Consolidated v0.1.0/integration candidate b93a3c68 (41 independently reviewed branches merged, 172/177 confirmed implementations). Internal decision: HOLD. 4 Missing functionality orders, 45 unqualified gates, +21.21% release binary size vs cdc18ee3, 12.85 MB Linux kit vs 10 MB cap, and OWNER-LIST.md items remain open.",
+    "proof": "evidence/orders/Q10/README.md",
     "state": "In progress"
   },
   "R02": {
@@ -282,16 +282,16 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "ef6736b6ff1d4d6644172e0a2c33ead44a123cb6",
-    "note": "Pollable tasks with discard and cancellation hooks use compact JIT frames in dynamic and static scopes. Independent boundary, hook-once and unsupported fiber controls passed; network waits and million-task qualification remain open.",
-    "proof": "evidence/orders/Q10/january-progress.md",
-    "state": "Missing functionality"
+    "commit": "1ebe028b5213937a3cbf5aca0e0ab909a7040c61",
+    "note": "Compact JIT and native LLVM coroutine frames for NetWait, zero-fiber scope deadlines, nested TaskSpawn, modular native_coro (<1,500 lines/file), frame-drop LSan cleanup, and secret alloc_sz frame slots verified with detect_leaks=1 on macOS ARM64 & E2B Linux x86-64 (321/321 runtime sanitizers, 28/28 slime-llvm). Windows compact NetWait, 100k real sockets, 1M-task sanitizer run, and <100 ns switch qualification remain open.",
+    "proof": "evidence/orders/S04/helium-s04-complete.md",
+    "state": "Implemented"
   },
   "S05": {
-    "commit": "7bbf0bc369f131b593dc7810fc55d21538cf5702",
-    "note": "Protected HTTP/3 passes VM, JIT and native Slime checks on macOS arm64, including the installed SDK. Cross-target checks and qualification remain.",
-    "proof": "evidence/orders/Q10/january-progress.md",
-    "state": "Missing functionality"
+    "commit": "b726f00eea6f0424911f94c2f90635b10576157f",
+    "note": "Protected HTTP/3 with cert-chain validation, surface H3Client.open_with_deadline / H3Server.receive_with_deadline, shared slime-io AdmissionBudget, Linux native H3 deadline.py (5/5 pairs), and zero-alloc std/http.slime (H3DerBundle moved to crates/slime-stdlib/tests/h3_der_bundle.rs). C runtime/slime-rt-io shared budget, C05 parser trap-freedom proofs, 1B fuzz runs, >= hyper throughput, and Windows/Linux ARM64/macOS x86-64 remain open.",
+    "proof": "evidence/orders/S05/helium-s05-complete.md",
+    "state": "Implemented"
   },
   "S06": {
     "commit": "407601c0d0a9d1c5040c0bc3749326e4166eb14a",
@@ -306,9 +306,9 @@
     "state": "Implemented"
   },
   "T02": {
-    "commit": "f6637b844200727106faeb5d068e18b18da570df",
-    "note": "Wave 1B PR #566 defaulted effectful 8-arg handle_request services to RecordMode::Failed (+0 B pure), PR #582 closed both Wave 2G C runtime notes (coalesced 101+WS & resolve_host mutex), and PR #586 fixed GCC 12 -Werror=sign-compare in slime_runtime_record.c (all 5 amalgamated C11 runtimes clean under Linux GCC 12 -Wall -Wextra -Werror). Arbitrary main() recording & quiet-host 30-pair >=98% throughput remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/586",
+    "commit": "316e1032ab2ebd59d107187fc8e85d63614681ef",
+    "note": "Defaulted effectful main() runs to RecordMode::Failed alongside 8-arg handle_request services; t02_recording_e2e 4/4 and t02_review_e2e_adversarial 6/6 pass after S04 NetWait fixes, and stale rec_conn.tx_len / ws_adv test assertions updated (fb0cdd7f). Cross-OS quiet-host recording overhead qualification remains open.",
+    "proof": "evidence/orders/Q10/helium-prov-perf.md",
     "state": "Implemented"
   },
   "T05": {
@@ -354,10 +354,10 @@
     "state": "Implemented"
   },
   "W03": {
-    "commit": "90dcc823ba5c4b8f44593b87aac00aaa03c20127",
-    "note": "Read-only borrowed slices can run in parallel alongside plain inputs. Owned state, nested input shapes, column layout and GPU work remain open.",
-    "proof": "evidence/orders/Q10/january-progress.md",
-    "state": "Missing functionality"
+    "commit": "da79aa897cce73c28fb32133712a54b7dcd91a2c",
+    "note": "Read-only borrowed slices and non-view Vec/String/columns parallel fork captures, column layout, and automatic trap-free Metal GPU dispatch with POSIX MSG_NOSIGNAL (Linux st_mode zext fix verified across IR & runtime; Apple GPU FTZ disclosed, PHYSICS_MSL_SOURCE pure-u32 subnormal-exact). Discrete mid-range GPU 100x figure (OWNER-LIST.md), live Vulkan execution, and quiet-host perf remain open.",
+    "proof": "evidence/orders/W03/helium-w03-complete.md",
+    "state": "Implemented"
   },
   "X02": {
     "commit": "f6cee2b0eb012fad57d5b505239cc40f5e79eafe",
@@ -366,9 +366,9 @@
     "state": "Implemented"
   },
   "X03": {
-    "commit": "9a01f94249dcfcdd02441972f692dcceb6338059",
-    "note": "PR #522 fixed Windows StateId/installer guards and Wave 1H PR #574 updated tools/dist/desktop_installers.py (0.1.1 .deb/.so/.dSYM checks). Code signing and live Linux/Windows installer runs remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/574",
+    "commit": "763b41fd73160c7921fa04921431dd3f56c334eb",
+    "note": "Linux .deb/AppImage packaging verified on E2B Linux x86-64 (Python 3.12 NO_ZSTD_CLI, tools/dist/tests 60/60 OK after Python 3.12 dataclass fix in da79aa89). Physical desktop/IME/accessibility/scaling/drag/clean-install checks remain open (OWNER-LIST.md).",
+    "proof": "evidence/orders/X03/helium-e2b-linux.md",
     "state": "Implemented"
   },
   "X04": {
@@ -456,9 +456,9 @@
     "state": "Implemented"
   },
   "Y09": {
-    "commit": "bfe09a4cbb14b94b7dca89a69b382515a03afc3c",
-    "note": "PR #507 delivered large-codebase refactors, LSP features, and editor plugins. 53.63 ms vs 50 ms busy-host, GUI IDEs, and cross-OS remain open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/507",
+    "commit": "1ecbafbc4fb19b64171d739c0df758516c22549d",
+    "note": "Lazy zero-clone bounded legal_next_calls (UTF-8 boundary safe; 1M-line 200k-fn file: debug 4.03x/3.53x faster, release 10.81 ms / 14.42 ms < 50 ms) plus EnumShorthand projection dep fix clearing r13_repo_attack (50f090eb, 3/3 100k edits). Quiet-host prove_y09.py stdio LSP rerun (incl. didChange_1m_ms), GUI editors, cross-OS, and external trials remain open.",
+    "proof": "evidence/orders/Y09/helium-closures.md",
     "state": "Implemented"
   },
   "Y10": {
@@ -468,9 +468,9 @@
     "state": "Implemented"
   },
   "Y11": {
-    "commit": "e4265d5b9785a83c69ce615b1a40e0d815357510",
-    "note": "PR #552 verified contributor extension docs (cli=51 in PR #566) and Wave 2B PR #568 delivered standalone clean-room draft S03 front-end passing 1,069/1,090 (98.07%; 5 Window.* target/cap refusals disclosed).",
-    "proof": "https://github.com/robzilla1738/slime/pull/568",
+    "commit": "65c133087692d9f73187dcfa6d507a4644bf4790",
+    "note": "Closed all 5 DesktopWindow handle refusals in tools/s03_frontend/checker.py: 1,079/1,095 (98.54%), static refusals 18/18, traps 35/35, works 1,026/1,042, negative controls 10/10. Remaining 16 works mismatches and external outside-contributor trial remain open.",
+    "proof": "evidence/orders/Y11/helium-window-handles.md",
     "state": "Implemented"
   },
   "Y12": {
@@ -480,27 +480,27 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "ae986d86e9953b59409d52f97952fcbb53cf344e",
-    "note": "Text patterns, inline globs and Option callbacks passed independent Rust and translated Slime checks. UTF-8 boundary and map_or follow-ups remain under review.",
-    "proof": "evidence/orders/Q10/january-progress.md",
+    "commit": "02fcebd829103f9cda6bc4cf7bf1b37d322bf9b7",
+    "note": "SLIME-26 reached 11,063/14,704 clean prod fns (75.24%, +107 fns vs prior; slime_check_ok=0/26 vs 90% target) with static-view/char-alias/map_or/cycle closures merged. OnceLock<T> / module-level mutable static storage (56 hits; Slime lacks static), final slime-mir cross-dir cycle (ir -> ops -> ops.check -> passes.verify -> ir), and OPEN-100 remain open.",
+    "proof": "evidence/orders/Z01/helium-z01-slime26.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "11a4596d77631e4c9ec97376e944b06ea800ad5b",
-    "note": "Fifteen of 20 pinned Blood packages now have linked implementation proof; independent Merkle SHA-256 tree oracle and all 28 native/JIT tests passed. JSON-RPC, JWT, KV, log and math remain open; crypto VM step budget and qualification are unresolved.",
-    "proof": "evidence/orders/Q10/january-progress.md",
+    "commit": "adbaf7fe6b953c704e415b3231b795ed21c49c4f",
+    "note": "17 of 20 pinned Blood packages pass (jsonrpc 40/40 and math 74/74 JIT pass; hypot(Inf,NaN), compact _BloodText Vec Eq, and C/Go/TS closures merged; std/crypto VM step budget fixed). jwt/kv/log remain blocked by upstream Blood 0.0.27 / missing crypto/verify/std.log.OwnedField, and open20_{c,go,ts}_summary.json remain unregenerated (external repos uncached offline).",
+    "proof": "evidence/orders/Z02/helium-blood20.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "b4d05802ef54dce23d815c0510add8847867924d",
-    "note": "Self-hosted compiler compound ownership and consuming receiver lifetime passed. Two compiler stages matched at 1,358,376 bytes. More functionality and qualification remain.",
-    "proof": "evidence/orders/Q10/january-progress.md",
+    "commit": "94327843e14ea228743e6908abd02befdf7762fe",
+    "note": "Standalone slimec adds deterministic Wasm32 backend, high u32 literal wrap, strict shift RHS checks, tensor/crypto/atomic/media fixes, 542/543 corpus check, and 6/6 cross-OS DDC fixed point (stage2.c 4,403,923 B, SHA-256 ff4da6f0...). examples/04_landing_flight.slime (Tape.generate VM / sl_t_uint8_95_t native), non-C/Wasm backends (Cranelift/LLVM/GPU/LSP/incremental DB), latent let _ = ctx drop-on-borrow, and full Rust compiler replacement remain open.",
+    "proof": "evidence/orders/Z03/helium-z03-standalone.md",
     "state": "Missing functionality"
   },
   "Z04": {
-    "commit": "f6637b844200727106faeb5d068e18b18da570df",
-    "note": "PR #521 shipped DDC verifier, Wave 1H PR #574 added --target c seed, and E2B Debian 12 Linux x86-64 proved cross-OS/cross-arch/cross-compiler DDC fixed point (macOS ARM64 Clang 23 == Linux x86-64 GCC 12.2 == Linux x86-64 Clang 14.0.6, SHA-256 851643af5ed36824bba156c1819713ea7da9a9bce0fb6981a5f29420f2fd03f5). Windows MSVC bootstrap check remains open.",
-    "proof": "https://github.com/robzilla1738/slime/pull/586",
+    "commit": "94327843e14ea228743e6908abd02befdf7762fe",
+    "note": "6/6 generated slimec.c files byte-identical across macOS ARM64 Clang 23, E2B Linux x86-64 Clang 23, and E2B Linux x86-64 GCC 13.3 (4,403,923 B, SHA-256 ff4da6f0fbfdb7d044c13603f9078e1e5203bc1676248a1824abea760ebcff37) with 3/3 stage2==stage3 native pairs. Windows MSVC bootstrap check remains open.",
+    "proof": "evidence/orders/Z03/helium-z03-standalone.md",
     "state": "Implemented"
   },
   "Z05": {

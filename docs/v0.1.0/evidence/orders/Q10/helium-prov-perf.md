@@ -23,7 +23,7 @@
 ```sh
 export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
-export CARGO_TARGET_DIR="/Users/rcourson/Documents/Vibe/slime/.slime-local/targets/helium-prov-perf"
+export CARGO_TARGET_DIR="$PWD/.slime-local/targets/helium-prov-perf"
 
 python3 -B runtime/contracts/check_contracts.py
 cargo test --locked --offline -p slime-llvm --lib facts::target::tests

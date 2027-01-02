@@ -2,7 +2,18 @@
 
 [Feature progress](FEATURES.md) · [Acceptance targets](SCORECARD.md) · [Previous measurements](STABILIZATION.md) · [Handoff](HANDOFF.md)
 
-## January 1 implementation review
+## Consolidated candidate (`b93a3c68`) · January 1, 2027
+
+The [Q10 HOLD candidate dossier](evidence/orders/Q10/README.md) pins consolidated `v0.1.0/integration` and `v0.1.0/development` at [`b93a3c689b2a251d895d5649764e6c43c6e95ec5`](https://github.com/robzilla1738/slime/commit/b93a3c689b2a251d895d5649764e6c43c6e95ec5) (41 independently reviewed Helium branches staged onto `v0.1.0/fix/jan-progress` at `1ebe028b` and merged with normal `--no-ff`). Ledger [`3358f988ec0c`](https://github.com/robzilla1738/slime/commit/3358f988ec0c0b677318f8e8249f5a8f872025c6) records **94 accepted**, **82 provisional** (**56 missed targets**), **1 building (`Q10`)**, **0 in review**, **0 held**, and **0 unclaimed**.
+
+Implementation progress stays strictly separate from release qualification: **[FEATURES.md](FEATURES.md) counts 172 of 177 confirmed implementations** after flipping `Q06`, `S04`, `S05`, `W03`, and `P07` to `Implemented` (`Q06`: 308/308 manifests, 631 tests; `S04`: compact native/JIT `NetWait` + frame-drop LSan + secret `alloc_sz`; `S05`: surface H3 deadlines + shared `slime-io` `AdmissionBudget`; `W03`: non-view fork captures + trap-free Metal auto-dispatch + Linux `MSG_NOSIGNAL`; `P07`: Linux/macOS Clang 23 companion + freestanding `<inttypes.h>` + Landlock+seccomp sandbox + live multi-host parity). Four orders stay honestly **`Missing functionality`**: **`D09`**, **`Z01`**, **`Z02`**, and **`Z03`**.
+
+Key remaining qualification blockers (none nerfed):
+- **Size/perf guards:** release `slime-cli` grew `+21.21%` vs `cdc18ee3` (`39,842,208 B` on `50f090eb` vs `32,885,376 B` on `cdc18ee3`; exact `b93a3c68` measurement recorded in [Q10/README.md](evidence/orders/Q10/README.md)); Linux x86-64 compact SDK kit measures `12,849,908 B >= 10,000,000 B` (owner decision required; cap unchanged).
+- **Non-blocking harness / cross-OS notes:** `g08_inproc_parity` shares a PID temp dir under parallel test threads (10/10 at `--test-threads=1`); `t13_live_c_libs` hardcodes `target/release/slime`; `bench/v06/w8/verify.mjs` pin drift; `sdl3.pc` absent on E2B Linux image (2 SDL3 runtime tests `MISSING_PKG`).
+- **External `OWNER-LIST.md` & cross-OS campaign:** all 45 scorecard rows (`A01`–`A45`) remain `OPEN` until same-source qualification runs across Windows, Linux ARM64, macOS x86-64, physical GPUs/devices/boards, audio hardware, quiet dual-host rigs, human trials, signing keys, and security audit.
+
+## January 1 implementation review (prior staging history)
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
@@ -135,8 +146,8 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 
 | Group | Orders |
 | --- | --- |
-| Identified implementation gaps (9) | `D09`, `Q06`, `Z01`, `Z02`, `Z03`, `S04`, `S05`, `P07`, `W03` |
-| Other provisional orders (73) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
+| Remaining `Missing functionality` (4) | `D09`, `Z01`, `Z02`, `Z03` |
+| Other provisional orders — software shipped, qualification / external / perf open (78) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P07`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q06`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S04`, `S05`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `W03`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
 
 ## Earlier baseline observations (retained for audit continuity)
 
