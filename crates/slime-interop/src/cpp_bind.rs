@@ -26,7 +26,8 @@ pub struct CppBindOptions {
     /// C++ standard flag (default `"c++17"`).
     pub std: String,
     /// Confine `clang++` bindgen subprocesses with OS network/write sandboxing (defaults to `true`
-    /// on macOS via `sandbox-exec`, and fails closed when explicitly enabled on unsupported hosts).
+    /// on macOS via `sandbox-exec`; on Linux uses `slime-bindgen-sandbox` via
+    /// `SLIME_BINDGEN_SANDBOX` or sibling `bin/slime-bindgen-sandbox`, failing closed if absent).
     pub sandbox_bindgen: bool,
 }
 
@@ -134,7 +135,13 @@ pub fn bind_cpp_header(opts: &CppBindOptions) -> Result<CppBoundHeader, BindErro
     }
     cmd.args(["-Xclang", "-ast-dump=json", "-fsyntax-only"])
         .arg(&opts.header);
-    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen)
+    let sandbox_paths = crate::c_sandbox::BindgenSandboxPaths::for_header(
+        &opts.header,
+        &opts.include_dirs,
+        None,
+        None,
+    );
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen, &sandbox_paths)
         .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(

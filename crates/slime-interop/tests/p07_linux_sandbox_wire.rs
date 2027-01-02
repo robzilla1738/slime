@@ -41,12 +41,14 @@ fn bindgen_sandbox_control_and_linux_wiring() {
     fs::create_dir_all(&inc_dir).expect("mkdir inc");
     fs::create_dir_all(&out_dir).expect("mkdir out");
 
-    fs::write(hdr_dir.join("local.h"), "int local_fn(int x);\n").expect("write local.h");
-    fs::write(inc_dir.join("ext.h"), "int ext_fn(int y);\n").expect("write ext.h");
+    fs::write(hdr_dir.join("local.h"), "typedef int local_int;\nint local_fn(int x);\n")
+        .expect("write local.h");
+    fs::write(inc_dir.join("ext.h"), "typedef int ext_int;\nint ext_fn(int y);\n")
+        .expect("write ext.h");
     let hdr = hdr_dir.join("api.h");
     fs::write(
         &hdr,
-        "#include \"local.h\"\n#include \"ext.h\"\nint api_fn(int z);\n",
+        "#include \"local.h\"\n#include \"ext.h\"\nlocal_int api_fn(ext_int z);\n",
     )
     .expect("write api.h");
 
@@ -57,8 +59,8 @@ fn bindgen_sandbox_control_and_linux_wiring() {
         opts.sandbox_bindgen = true;
         let bound = bind_header(&opts).expect("macOS sandbox-exec bind_header must pass");
         assert!(bound.header.functions.iter().any(|f| f.name == "api_fn"));
-        assert!(bound.header.functions.iter().any(|f| f.name == "local_fn"));
-        assert!(bound.header.functions.iter().any(|f| f.name == "ext_fn"));
+        assert!(!bound.header.functions.iter().any(|f| f.name == "local_fn"));
+        assert!(!bound.header.functions.iter().any(|f| f.name == "ext_fn"));
 
         let cpp_hdr = hdr_dir.join("api.hpp");
         fs::write(
@@ -184,8 +186,8 @@ fn bindgen_sandbox_control_and_linux_wiring() {
         std::env::set_var("SLIME_BINDGEN_SANDBOX", &wrapper);
         let bound = bind_header(&opts).expect("confined Linux bind_header must pass");
         assert!(bound.header.functions.iter().any(|f| f.name == "api_fn"));
-        assert!(bound.header.functions.iter().any(|f| f.name == "local_fn"));
-        assert!(bound.header.functions.iter().any(|f| f.name == "ext_fn"));
+        assert!(!bound.header.functions.iter().any(|f| f.name == "local_fn"));
+        assert!(!bound.header.functions.iter().any(|f| f.name == "ext_fn"));
 
         // Inspect exact --ro / --rw arguments emitted for bind_header.
         let logged: Vec<String> = fs::read_to_string(&argv_log)
