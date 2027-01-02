@@ -547,6 +547,9 @@ impl<'a> FnEmitter<'a> {
             Operand::Copy(p) | Operand::Move(p) => {
                 let (ptr, ty, place_shape) = self.resolve_place_shaped(p, view::Access::Read, &mut None)?;
                 let val = self.load_resolved(p, &ptr, &ty, place_shape, matches!(op, Operand::Move(_)));
+                if p.is_plain_local() && self.canonical_float_locals.contains(&p.local) {
+                    self.canonical_float_regs.insert(val.clone());
+                }
                 Ok((val, ty))
             }
         }
@@ -597,7 +600,8 @@ impl<'a> FnEmitter<'a> {
                 && matches!(ty, Type::F32 | Type::F64)
                 && place.projections.iter().any(|pr| {
                     matches!(pr, Projection::Deref | Projection::Index(_))
-                });
+                })
+                && !self.is_canonical_float_value(val, ty);
             if escaped_float {
                 let is_f32 = *ty == Type::F32;
                 let lty = if is_f32 { "float" } else { "double" };

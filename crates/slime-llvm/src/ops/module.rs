@@ -1238,6 +1238,103 @@ entry:
             }
         }
     }
+
+    let mut attr_group_ir = attr_group_ir;
+    if !m.lanes_metadata.is_empty() {
+        let mut next_mv_attr = attr_group_ir
+            .lines()
+            .filter(|l| l.starts_with("attributes #"))
+            .count()
+            .max(1);
+        let tiers = crate::simd::multiversion::default_tiers_for_triple(triple, options.simd128);
+        let mut mv_decls = std::collections::BTreeSet::new();
+        let mut mv_init_fns = Vec::new();
+        let scalar_loop_md = tbaa.scalar_loop(debug.as_mut());
+        let cold_true_md = Some(tbaa.cold_true);
+        for (&fid, meta) in &m.lanes_metadata {
+            let func = m.functions.get(fid.index()).ok_or_else(|| {
+                CodegenError::new(format!(
+                    "`@lanes` metadata references missing function id {}",
+                    fid.0
+                ))
+            })?;
+            let lanes_opts = crate::simd::lanes_ifconv::LanesOptions {
+                strict_nan: !func.is_fast_math,
+                explicit_lanes: meta.lanes,
+                scalar_loop_md,
+                cold_true_md,
+            };
+            let bundle = crate::simd::multiversion::emit_multiversion_lanes_with_ctor(
+                func,
+                &func.name,
+                triple,
+                &tiers,
+                lanes_opts,
+                next_mv_attr,
+                false,
+            )
+            .map_err(|e| CodegenError::new(format!("@lanes multiversion `{}`: {e}", func.name)))?;
+            next_mv_attr += 1 + tiers.len();
+            out.push_str(&bundle.ir);
+            out.push('\n');
+            mv_decls.extend(bundle.decls);
+            for grp in bundle.attr_groups {
+                let _ = writeln!(attr_group_ir, "{grp}");
+            }
+            if let Some(init_fn) = bundle.init_fn {
+                mv_init_fns.push(init_fn);
+            }
+            for suffix in ["_dispatch", "_resolve", "_select_with_mask", "_selected_tier"] {
+                let sym = format!("{}{suffix}", func.name);
+                if !exported.contains(&sym) {
+                    exported.push(sym);
+                }
+            }
+        }
+        for decl in mv_decls {
+            if !out.contains(&decl) {
+                let _ = writeln!(out, "{decl}");
+            }
+        }
+        if !mv_init_fns.is_empty() && !out.contains("@llvm.global_ctors =") {
+            let refs: Vec<&str> = mv_init_fns.iter().map(String::as_str).collect();
+            out.push_str(&crate::simd::multiversion::emit_combined_global_ctors(&refs));
+        }
+    }
+
+    finish_emitted_module(
+        out,
+        debug,
+        tbaa,
+        trap_msgs,
+        attr_group_ir,
+        options,
+        triple,
+        resolved_cpu,
+        specializations,
+        exported,
+        uses_alloc,
+        uses_tables,
+        trap_table,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_emitted_module(
+    mut out: String,
+    debug: Option<DebugInfo<'_>>,
+    tbaa: crate::tbaa::Tbaa,
+    trap_msgs: TrapMsgs,
+    attr_group_ir: String,
+    options: &CodegenOptions,
+    triple: &str,
+    resolved_cpu: crate::ResolvedCpu,
+    specializations: std::collections::BTreeMap<String, EmissionCost>,
+    exported: Vec<String>,
+    uses_alloc: bool,
+    uses_tables: bool,
+    trap_table: TrapTable,
+) -> Result<EmittedModule, CodegenError> {
     if let Some(debug) = debug {
         debug.finish(&mut out);
     } else {

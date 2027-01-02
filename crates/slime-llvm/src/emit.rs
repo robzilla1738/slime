@@ -397,6 +397,8 @@ pub(crate) struct FnEmitter<'a> {
     pub(crate) pgo_gen: Option<&'a profile::instrument::PgoGenPlan>,
     pub(crate) pgo_use: Option<&'a profile::apply::PgoApply>,
     pub(crate) coro_mode: Option<CoroMode>,
+    pub(crate) canonical_float_regs: std::collections::HashSet<String>,
+    pub(crate) canonical_float_locals: std::collections::HashSet<LocalId>,
 }
 
 struct OutlineCtx {

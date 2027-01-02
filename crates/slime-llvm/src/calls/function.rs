@@ -310,17 +310,20 @@ pub(crate) fn emit_function(
             options,
             worker.is_some(),
             false,
+            false,
             frame_bytes,
             track_stack,
             &tbaa.cold_trap_false(),
         );
         em.tracked_stack_bytes = tracked;
     } else {
+        let is_leaf = crate::limits::is_call_free_leaf(f);
         let (saved, tracked) = crate::limits::emit_entry_guards(
             &mut em.out,
             options,
             worker.is_some(),
             depth_plan.needs_check(f.id),
+            is_leaf,
             frame_bytes,
             track_stack,
             &tbaa.cold_trap_false(),
@@ -354,6 +357,7 @@ pub(crate) fn emit_function(
             continue;
         }
         em.cur_block = Some(block.id.0);
+        em.canonical_float_locals.clear();
         let _ = writeln!(em.out, "bb{}:", block.id.0);
         if let Some(pg) = em.pgo_gen {
             pg.emit_block_entry(&mut em.out, f.id.0, block.id.0);
