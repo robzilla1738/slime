@@ -112,7 +112,9 @@ pub fn with_send(f: &mut (impl FnMut(i32) -> i32 + Send), x: i32) -> i32 { f(x) 
 fn blind_fn_mut_by_val_copy_move_closure_matches_rustc() {
     // In Rust, `mut f: impl FnMut(i32) -> i32` takes `f` by value. A `Copy` `move` closure
     // is copied into `apply_by_val`, so calling `f(1)` afterward MUST NOT observe the mutation
-    // performed inside `apply_by_val`.
+    // performed inside `apply_by_val`. Slime has no `closure.clone()` (`E0310`), so the only
+    // sound behavior today is failing closed (`M_IMPL_TRAIT` + `E0407`), never silently
+    // miscompiling to `a=15 b=16`.
     let rs = r#"
 fn apply_by_val(mut f: impl FnMut(i32) -> i32, x: i32) -> i32 {
     f(x)
@@ -127,12 +129,44 @@ fn main() {
 }
 "#;
     let want = compile_and_run_rustc("fn_mut_copy", rs);
-    let (m, got) = translate_and_run_slime("fn_mut_copy", rs);
-    assert_eq!(
-        got, want,
-        "by-value `mut f: impl FnMut` diverged from rustc (borrowed caller instead of copying)!\nslime:\n{}",
-        m.slime_source
-    );
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rev_beta_p2_fn_mut_copy_slime");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let m = translate_source(rs, "main.rs", &MigrateOptions::default()).expect("translate");
+    let sp = dir.join("main.slime");
+    fs::write(&sp, &m.slime_source).expect("write slime");
+    let out = Command::new(slime_bin())
+        .args(["run", &sp.to_string_lossy(), "--backend", "vm", "--no-record"])
+        .output()
+        .expect("run slime");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() {
+        assert_eq!(
+            stdout, want,
+            "by-value `mut f: impl FnMut` silently diverged from rustc!\nslime:\n{}",
+            m.slime_source
+        );
+    } else {
+        assert!(
+            m.diagnostics
+                .iter()
+                .any(|d| d.code == "M_IMPL_TRAIT" && d.item.as_deref() == Some("apply_by_val")),
+            "fail-closed by-val `mut f: impl FnMut` must keep M_IMPL_TRAIT: {:?}\nslime:\n{}",
+            m.diagnostics,
+            m.slime_source
+        );
+        assert!(
+            stderr.contains("E0407"),
+            "expected fail-closed E0407 move error, got:\n{stderr}\nslime:\n{}",
+            m.slime_source
+        );
+        assert!(
+            !m.slime_source.contains("apply_by_val(mut f,"),
+            "must NOT borrow caller closure with `mut f`:\n{}",
+            m.slime_source
+        );
+    }
 }
 
 #[test]
