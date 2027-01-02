@@ -744,13 +744,11 @@ def check_update_transition(
     return True, f"upgrade {installed_version} -> {candidate_version}"
 
 
-def _write_deterministic_tar_gz(src: Path, out_tar_gz: Path) -> tuple[int, Path]:
+def _write_deterministic_tar_gz_entries(entries: list[tuple[str, Path]], out_tar_gz: Path) -> tuple[int, Path]:
     out_tar_gz.parent.mkdir(parents=True, exist_ok=True)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:") as tf:
-        items = sorted([src] + list(src.rglob("*"))) if src.is_dir() else [src]
-        for item in items:
-            rel = src.name if item == src else f"{src.name}/{item.relative_to(src).as_posix()}"
+        for rel, item in sorted(entries, key=lambda pair: pair[0]):
             info = tarfile.TarInfo(name=rel)
             info.uid = 0
             info.gid = 0
@@ -771,6 +769,15 @@ def _write_deterministic_tar_gz(src: Path, out_tar_gz: Path) -> tuple[int, Path]
     sha_path = Path(f"{out_tar_gz}.sha256")
     sha_path.write_text(f"{hashlib.sha256(gz_bytes).hexdigest()}  {out_tar_gz.name}\n", encoding="utf-8")
     return len(gz_bytes), sha_path
+
+
+def _write_deterministic_tar_gz(src: Path, out_tar_gz: Path) -> tuple[int, Path]:
+    items = sorted([src] + list(src.rglob("*"))) if src.is_dir() else [src]
+    entries = [
+        (src.name if item == src else f"{src.name}/{item.relative_to(src).as_posix()}", item)
+        for item in items
+    ]
+    return _write_deterministic_tar_gz_entries(entries, out_tar_gz)
 
 
 def _openssl_sign_and_verify_ed25519(manifest_path: Path, key_path: Path) -> tuple[Path, bool]:
@@ -1017,7 +1024,7 @@ def _rehearse_linux_deb(
         d.mkdir(parents=True, exist_ok=True)
     members = parse_ar_members(deb_path)
     with _open_deb_tar(members[2][0], members[2][1]) as dt:
-        dt.extractall(install_root)
+        dt.extractall(install_root, filter="data")
     real_exe = install_root / f"usr/lib/{spec.slug}/{spec.slug}"
     if not real_exe.is_file():
         real_exe = install_root / f"usr/bin/{spec.slug}"
@@ -1060,7 +1067,16 @@ def _rehearse_linux_deb(
                 up_exe = upgrade_root / f"usr/lib/{spec.slug}/{spec.slug}"
                 if not up_exe.is_file():
                     up_exe = upgrade_root / f"usr/bin/{spec.slug}"
-                up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+                up_lib_dir = upgrade_root / f"usr/lib/{spec.slug}"
+                up_env = {**offline_env}
+                prev_ld = [p for p in up_env.get("LD_LIBRARY_PATH", "").split(":") if p and p != str(lib_dir)]
+                if up_lib_dir.is_dir():
+                    up_env["LD_LIBRARY_PATH"] = ":".join([str(up_lib_dir), *prev_ld])
+                elif prev_ld:
+                    up_env["LD_LIBRARY_PATH"] = ":".join(prev_ld)
+                else:
+                    up_env.pop("LD_LIBRARY_PATH", None)
+                up_run = subprocess.run([str(up_exe), "--window-test"], env=up_env, capture_output=True, text=True)
                 upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
             except Exception as exc:
                 upgrade_ok = False
@@ -1248,11 +1264,11 @@ def cmd_package(args: argparse.Namespace) -> int:
                     )
                     if so_syms:
                         tar_out = symbols_dir / f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"
-                        with tarfile.open(tar_out, "w:gz") as tf:
-                            for sp in so_syms:
-                                tf.add(sp, arcname=sp.name)
+                        sz, _ = _write_deterministic_tar_gz_entries(
+                            [(sp.name, sp) for sp in so_syms], tar_out
+                        )
                         sym_archives.append(tar_out)
-                        debug_bytes += tar_out.stat().st_size
+                        debug_bytes += sz
                         produced_files.append(tar_out)
             sym_archive = next(
                 (p for p in sym_archives if p.name == f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"),
