@@ -431,16 +431,21 @@ pub(super) fn emit_lock_scope_par(
                     let _ = writeln!(out, "  %s = inttoptr i64 %p0 to ptr");
                 }
                 let _ = writeln!(out, "  %cp = inttoptr i64 %p1 to ptr");
-                let native_bytes = discard
-                    .is_none()
-                    .then(|| workers.coro.and_then(|p| p.root_frame_bytes(*task_fn)))
-                    .flatten();
+                let native_bytes = workers.coro.and_then(|p| p.root_frame_bytes(*task_fn));
                 if let Some(frame_bytes) = native_bytes {
-                    let _ = writeln!(
-                        out,
-                        "  %tid = call i64 @slime_task_scope_spawn(ptr %s, i32 {frame_bytes}, ptr @__slime_tlabel, ptr @__slime_ntask_wrap_{}, ptr %cp)",
-                        f.id.0
-                    );
+                    if discard.is_some() {
+                        let _ = writeln!(
+                            out,
+                            "  %tid = call i64 @slime_task_scope_spawn_guarded(ptr %s, i32 {frame_bytes}, ptr @__slime_tlabel, ptr @__slime_ntask_wrap_{}, ptr %cp, ptr @__slime_discard_{})",
+                            f.id.0, f.id.0
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  %tid = call i64 @slime_task_scope_spawn(ptr %s, i32 {frame_bytes}, ptr @__slime_tlabel, ptr @__slime_ntask_wrap_{}, ptr %cp)",
+                            f.id.0
+                        );
+                    }
                 } else {
                     let guard = discard.map_or_else(|| "null".to_string(), |_| format!("@__slime_discard_{}", f.id.0));
                     let _ = writeln!(

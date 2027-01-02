@@ -25,6 +25,7 @@ pub(crate) struct FrameLayout {
     pub(crate) wait_chan_off: Option<u32>,
     pub(crate) wait_out_off: Option<u32>,
     pub(crate) wait_dl_off: Option<u32>,
+    pub(crate) srun_ctx_off: Option<u32>,
 }
 
 pub(crate) const NATIVE_FRAME_HDR_BYTES: u32 = 24;
@@ -41,6 +42,10 @@ pub(crate) struct CoroPlan {
     pub(crate) needs_unlock_cb: bool,
     pub(crate) uses_chan_recv_wait: bool,
     pub(crate) uses_chan_send_wait: bool,
+    pub(crate) uses_chan_select: bool,
+    pub(crate) uses_scope_join: bool,
+    pub(crate) uses_scope_dl_join: bool,
+    pub(crate) uses_task_scope_run: bool,
     pub(crate) uses_lock_poll: bool,
     pub(crate) uses_lock_with_coro: bool,
 }
@@ -58,7 +63,7 @@ pub(crate) enum SuspendKind {
     LockAcquire,
     LockWith { elem_ty: Type, callback: FuncId },
     TaskScopeJoin,
-    TaskScopeRun { tasks: Vec<FuncId>, on_cancel: Vec<FuncId> },
+    TaskScopeRun { intr_fid: FuncId, tasks: Vec<FuncId>, on_cancel: Vec<FuncId> },
     CoroCall(FuncId),
     IndirectCall(FuncSigId),
 }
@@ -195,9 +200,10 @@ impl CoroPlan {
         plan
     }
 
-    /// Analyzes statically pollable native `TaskSpawn` (`discard: None`) and `TaskScopeRun`
-    /// roots that transitively suspend on `ChanRecvWait`, `ChanSendWait`, `LockAcquire`, or
-    /// `LockWith`. Non-pollable roots stay on the OS fiber path untouched.
+    /// Analyzes statically pollable native `TaskSpawn` and `TaskScopeRun`
+    /// roots that transitively suspend on `ChanRecvWait`, `ChanSendWait`,
+    /// `ChanSelectWait`, `LockAcquire`, `LockWith`, `TaskScopeJoin`, or
+    /// `TaskScopeRun`. Non-pollable roots stay on the OS fiber path untouched.
     pub(crate) fn analyze_native(
         m: &Module,
         options: &CodegenOptions,
@@ -208,7 +214,7 @@ impl CoroPlan {
         let mut candidates = BTreeSet::new();
         for f in &m.functions {
             match &f.intrinsic {
-                Some(MirIntrinsic::TaskSpawn { task_fn, discard: None, .. }) => {
+                Some(MirIntrinsic::TaskSpawn { task_fn, .. }) => {
                     candidates.insert(*task_fn);
                 }
                 Some(MirIntrinsic::TaskScopeRun { tasks, .. }) => {
@@ -247,6 +253,9 @@ impl CoroPlan {
                     match intr {
                         MirIntrinsic::ChanRecvWait { .. }
                         | MirIntrinsic::ChanSendWait { .. }
+                        | MirIntrinsic::ChanSelectWait
+                        | MirIntrinsic::TaskScopeJoin
+                        | MirIntrinsic::TaskScopeRun { .. }
                         | MirIntrinsic::LockAcquire => {
                             has_suspend = true;
                             local_seeds.push(fid);
@@ -257,10 +266,7 @@ impl CoroPlan {
                             local_callers.push((*callback, fid));
                             stack.push(*callback);
                         }
-                        MirIntrinsic::ChanSelectWait
-                        | MirIntrinsic::NetWait { .. }
-                        | MirIntrinsic::TaskScopeJoin
-                        | MirIntrinsic::TaskScopeRun { .. }
+                        MirIntrinsic::NetWait { .. }
                         | MirIntrinsic::TaskSpawn { .. }
                         | MirIntrinsic::ParForReduce { .. }
                         | MirIntrinsic::FatPtrCall { .. } => {
@@ -362,6 +368,12 @@ impl CoroPlan {
             match &m.functions[fid.index()].intrinsic {
                 Some(MirIntrinsic::ChanRecvWait { .. }) => plan.uses_chan_recv_wait = true,
                 Some(MirIntrinsic::ChanSendWait { .. }) => plan.uses_chan_send_wait = true,
+                Some(MirIntrinsic::ChanSelectWait) => plan.uses_chan_select = true,
+                Some(MirIntrinsic::TaskScopeJoin) => plan.uses_scope_join = true,
+                Some(MirIntrinsic::TaskScopeRun { .. }) => {
+                    plan.uses_scope_join = true;
+                    plan.uses_task_scope_run = true;
+                }
                 Some(MirIntrinsic::LockAcquire) => plan.uses_lock_poll = true,
                 Some(MirIntrinsic::LockWith { callback, .. }) => {
                     plan.uses_lock_poll = true;
@@ -372,6 +384,7 @@ impl CoroPlan {
                 _ => {}
             }
         }
+        plan.uses_scope_dl_join = plan.uses_scope_join && crate::emit::conc::module_uses_task_deadlines(m);
         for (&root, sub) in &root_subgraphs {
             let needs_free = sub.iter().any(|&fid| {
                 let f = &m.functions[fid.index()];
@@ -443,6 +456,7 @@ impl CoroPlan {
                     Some(MirIntrinsic::TaskScopeJoin) => Some(SuspendKind::TaskScopeJoin),
                     Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
                         Some(SuspendKind::TaskScopeRun {
+                            intr_fid: *fid,
                             tasks: tasks.clone(),
                             on_cancel: on_cancel.clone(),
                         })
@@ -851,6 +865,7 @@ fn compute_frame_layout(
     let mut need_wait_chan = false;
     let mut need_wait_out = false;
     let mut need_wait_dl = false;
+    let mut need_srun_ctx = false;
 
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut uses = BTreeSet::new();
@@ -917,7 +932,18 @@ fn compute_frame_layout(
                         SuspendKind::LockAcquire => {
                             need_lock_blk = true;
                         }
-                        SuspendKind::TaskScopeJoin | SuspendKind::TaskScopeRun { .. } => {}
+                        SuspendKind::TaskScopeJoin => {
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_wait_out = true;
+                            }
+                        }
+                        SuspendKind::TaskScopeRun { .. } => {
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_srun_ctx = true;
+                            }
+                        }
                     }
                 }
                 for a in args {
@@ -1038,6 +1064,12 @@ fn compute_frame_layout(
         off += 8;
         slot
     });
+    let srun_ctx_off = need_srun_ctx.then(|| {
+        off = align_up(off, 8);
+        let slot = off;
+        off += 16;
+        slot
+    });
 
     FrameLayout {
         total_bytes: align_up(off, 8).max(hdr_bytes),
@@ -1049,6 +1081,7 @@ fn compute_frame_layout(
         wait_chan_off,
         wait_out_off,
         wait_dl_off,
+        srun_ctx_off,
     }
 }
 

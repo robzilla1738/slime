@@ -1089,32 +1089,53 @@ int main(void) {{
 #[test]
 fn native_non_pollable_task_falls_back_to_fiber_and_pure_module_has_zero_coro_decls() {
     let mut m = Module::new("s04_fallback");
-    let sel_wait = add_intr(
+    let etid = m.add_table_type("T", Type::U64);
+    let tbl_tid = m.add_table("ts", etid);
+    let tbl_ref = Type::Ref { inner: Box::new(Type::Table(etid)), mutable: true };
+    let net_wait = add_intr(
         &mut m,
-        "__sel_wait",
+        "__net_wait",
         vec![
-            ("chs", Type::Ref { inner: Box::new(Type::U64), mutable: false }),
-            ("n", Type::U64),
+            ("net", Type::U64),
+            ("conns", tbl_ref.clone()),
+            ("lst", tbl_ref.clone()),
             ("dl", Type::U64),
+            ("ch", Type::U64),
+            ("ready", tbl_ref),
         ],
         Type::I32,
-        MirIntrinsic::ChanSelectWait,
+        MirIntrinsic::NetWait { elem_ty: Type::U64 },
     );
-    let sel_task = {
-        let mut f = Function::new("sel_task", Type::I32, sp());
-        let _p = f.add_param("ctx", Type::U64, false, sp());
-        let ch = f.add_local("ch", Type::U64, true, sp());
-        let cp = f.add_local("cp", Type::Ref { inner: Box::new(Type::U64), mutable: false }, false, sp());
+    let net_task = {
+        let mut f = Function::new("net_task", Type::I32, sp());
+        let h = f.add_param("ctx", Type::U64, false, sp());
+        let conns = f.add_local("conns", Type::Table(etid), true, sp());
+        let r = f.add_local("r", Type::Ref { inner: Box::new(Type::Table(etid)), mutable: true }, false, sp());
         let rc = f.add_local("rc", Type::I32, false, sp());
         let bb0 = f.add_block();
         let bb1 = f.add_block();
         f.entry_block = bb0;
         let b0 = f.block_mut(bb0);
-        b0.push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
-        b0.push(Statement::Assign { place: Place::local(cp), rvalue: Rvalue::Borrow { place: Place::local(ch), mutable: false }, span: sp() });
+        b0.push(Statement::Assign {
+            place: Place::local(conns),
+            rvalue: Rvalue::TableNew { table_id: tbl_tid, capacity: Operand::Const(ConstValue::U32(0)) },
+            span: sp(),
+        });
+        b0.push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::Borrow { place: Place::local(conns), mutable: true },
+            span: sp(),
+        });
         b0.set_term(Terminator::Call {
-            callee: Operand::FuncRef(sel_wait),
-            args: vec![Operand::copy_local(cp), Operand::Const(ConstValue::U64(1)), Operand::Const(ConstValue::U64(u64::MAX))],
+            callee: Operand::FuncRef(net_wait),
+            args: vec![
+                Operand::copy_local(h),
+                Operand::copy_local(r),
+                Operand::copy_local(r),
+                Operand::Const(ConstValue::U64(u64::MAX)),
+                Operand::Const(ConstValue::U64(0)),
+                Operand::copy_local(r),
+            ],
             dst: Some(Place::local(rc)),
             next: bb1,
             span: sp(),
@@ -1127,7 +1148,7 @@ fn native_non_pollable_task_falls_back_to_fiber_and_pure_module_has_zero_coro_de
         "__fb_spawn",
         vec![("sc", Type::U64), ("ctx", Type::U64)],
         Type::U64,
-        MirIntrinsic::TaskSpawn { task_fn: sel_task, on_cancel: None, discard: None },
+        MirIntrinsic::TaskSpawn { task_fn: net_task, on_cancel: None, discard: None },
     );
     let run = {
         let mut f = Function::new("spawn_fb", Type::U64, sp());

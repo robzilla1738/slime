@@ -636,6 +636,24 @@ SLIME_RT_CONTRACT(
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
     int,
+    slime_chan_poll_select,
+    (slime_chan_t *const *chans, size_t count, slime_task_id_t task_id, bool has_deadline, uint64_t deadline_ns, uint64_t now_ns, bool cancelled),
+    "chans=borrowed_in (read-only array of caller-owned channel pointers valid for this call; callee does not free)",
+    "returns ready index (>=0), -1 all closed/empty, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking, or SLIME_CHAN_PENDING(-5); never unwinds",
+    "any thread (channel internal mutex); channel lifetimes managed by caller"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    void,
+    slime_chan_select_disarm,
+    (slime_chan_t *const *chans, size_t count, slime_task_id_t task_id),
+    "chans=borrowed_in (read-only array of caller-owned channel pointers valid for this call; callee does not free)",
+    "no error return; removes any select registrations for task_id; never unwinds",
+    "any thread (channel internal mutex); channel lifetimes managed by caller"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    int,
     slime_chan_poll_recv_wait,
     (slime_chan_t *chan, slime_task_id_t task_id, bool has_deadline, uint64_t deadline_ns, uint64_t now_ns, bool cancelled, void *out_item),
     "chan=borrowed_opaque (caller-owned channel/wait context borrowed for this call; callee does not free; channel operations lock internally); out_item=borrowed_out (caller-owned storage written for this call; caller keeps ownership)",
@@ -1022,6 +1040,15 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
+    int,
+    slime_task_scope_poll_join,
+    (slime_task_scope_t *scope, slime_task_id_t waiter_tid, slime_task_id_t *out_trap_task, const char **out_trap_msg),
+    "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); out_trap_task=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_trap_msg=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)",
+    "returns slime_scope_status_t (0..3), SLIME_SCOPE_PENDING(-1) while waiting, or -4 on allocation failure; never unwinds",
+    "any thread (pool mutex); destroy scope only after status >= 0"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
     slime_scope_status_t,
     slime_task_scope_join_all,
     (slime_task_scope_t *scope, slime_task_id_t *out_trap_task, const char **out_trap_msg, slime_deadlock_report_t *out_deadlock),
@@ -1071,6 +1098,15 @@ SLIME_RT_CONTRACT(
     slime_task_scope_spawn,
     (slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx),
     "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees)",
+    "returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds",
+    "any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
+    slime_task_id_t,
+    slime_task_scope_spawn_guarded,
+    (slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx, void (*discard)(void *)),
+    "scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=owned_to_callback_on_admission (on rejection ownership stays with submitter; once admitted step or discard owns task_ctx exactly once); discard=callback/context retained until task completes or is discarded; guarded spawn transfers task_ctx ownership on admission",
     "returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds",
     "any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls"
 )

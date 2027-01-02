@@ -492,21 +492,50 @@ int main(void) {
 #[test]
 fn non_pollable_roots_stay_on_fibers() {
     let mut m = Module::new("s04_birch_fallback");
-    let lk_sel = add_intr(
+    let etid = m.add_table_type("T", Type::U64);
+    let tbl_tid = m.add_table("ts", etid);
+    let tbl_ref = Type::Ref { inner: Box::new(Type::Table(etid)), mutable: true };
+    let net_wait = add_intr(
         &mut m,
-        "chan_sel",
-        vec![("h", Type::U64)],
+        "net_wait",
+        vec![
+            ("net", Type::U64),
+            ("conns", tbl_ref.clone()),
+            ("lst", tbl_ref.clone()),
+            ("dl", Type::U64),
+            ("ch", Type::U64),
+            ("ready", tbl_ref),
+        ],
         Type::I32,
-        MirIntrinsic::ChanSelectWait,
+        MirIntrinsic::NetWait { elem_ty: Type::U64 },
     );
-    let task_sel = {
-        let mut f = Function::new("task_sel", Type::Unit, sp());
+    let task_net = {
+        let mut f = Function::new("task_net", Type::Unit, sp());
         let h = f.add_param("h", Type::U64, false, sp());
+        let conns = f.add_local("conns", Type::Table(etid), true, sp());
+        let r = f.add_local("r", Type::Ref { inner: Box::new(Type::Table(etid)), mutable: true }, false, sp());
         let b0 = f.add_block();
         let b1 = f.add_block();
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(conns),
+            rvalue: Rvalue::TableNew { table_id: tbl_tid, capacity: Operand::Const(ConstValue::U32(0)) },
+            span: sp(),
+        });
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::Borrow { place: Place::local(conns), mutable: true },
+            span: sp(),
+        });
         f.block_mut(b0).set_term(Terminator::Call {
-            callee: Operand::FuncRef(lk_sel),
-            args: vec![Operand::copy_local(h)],
+            callee: Operand::FuncRef(net_wait),
+            args: vec![
+                Operand::copy_local(h),
+                Operand::copy_local(r),
+                Operand::copy_local(r),
+                Operand::Const(ConstValue::U64(u64::MAX)),
+                Operand::Const(ConstValue::U64(0)),
+                Operand::copy_local(r),
+            ],
             dst: None,
             next: b1,
             span: sp(),
@@ -514,20 +543,20 @@ fn non_pollable_roots_stay_on_fibers() {
         f.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
         m.add_function(f)
     };
-    let spawn_sel = add_intr(
+    let spawn_net = add_intr(
         &mut m,
-        "spawn_sel",
+        "spawn_net",
         vec![("s", Type::U64), ("h", Type::U64)],
         Type::U64,
-        MirIntrinsic::TaskSpawn { task_fn: task_sel, on_cancel: None, discard: None },
+        MirIntrinsic::TaskSpawn { task_fn: task_net, on_cancel: None, discard: None },
     );
-    let mut sp_pub = m.functions[spawn_sel.index()].clone();
-    sp_pub.name = "spawn_sel_pub".into();
+    let mut sp_pub = m.functions[spawn_net.index()].clone();
+    sp_pub.name = "spawn_net_pub".into();
     sp_pub.is_pub = true;
     m.entry_points = vec![m.add_function(sp_pub)];
 
     let ir = emit_module(&m, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, ..CodegenOptions::default() })
         .expect("emit fallback").llvm_ir;
-    assert!(!ir.contains("@__slime_ncoro_"), "ChanSelectWait root must stay on fiber:\n{ir}");
+    assert!(!ir.contains("@__slime_ncoro_"), "NetWait root must stay on fiber:\n{ir}");
     assert!(ir.contains("slime_task_scope_spawn_fiber"), "expected fiber fallback");
 }

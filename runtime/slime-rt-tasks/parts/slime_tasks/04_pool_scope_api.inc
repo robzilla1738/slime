@@ -414,6 +414,7 @@ slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool) {
 }
 
 slime_task_scope_t *slime_task_scope_create_closed(slime_task_pool_t *pool) {
+    if (!pool && st_cur_scope) pool = st_cur_scope->pool;
     slime_task_scope_t *s = slime_task_scope_create(pool);
     if (s) s->closed_world = true;
     return s;
@@ -590,6 +591,9 @@ static slime_task_id_t task_scope_spawn_internal(
 slime_task_id_t slime_task_scope_spawn(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx) {
     return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, false, NULL);
 }
+slime_task_id_t slime_task_scope_spawn_guarded(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx, void (*discard)(void *)) {
+    return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, false, discard);
+}
 slime_task_id_t slime_task_scope_spawn_fiber_guarded(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx, void (*discard)(void *)) {
     return task_scope_spawn_internal(scope, frame_bytes, call_site, step, task_ctx, true, discard);
 }
@@ -613,57 +617,74 @@ uint64_t slime_task_scope_stat(slime_task_scope_t *scope, uint64_t field) {
     return v;
 }
 
+static slime_scope_status_t scope_status_locked(
+    slime_task_scope_t *scope, slime_task_id_t *out_trap_task, const char **out_trap_msg) {
+    if (scope->has_trap) {
+        if (out_trap_task) *out_trap_task = scope->trap_task;
+        if (out_trap_msg) *out_trap_msg = scope->trap_msg;
+        return SLIME_SCOPE_TRAPPED;
+    }
+    return scope->deadlocked ? SLIME_SCOPE_DEADLOCK : SLIME_SCOPE_OK;
+}
+int slime_task_scope_poll_join(
+    slime_task_scope_t *scope, slime_task_id_t waiter_tid,
+    slime_task_id_t *out_trap_task, const char **out_trap_msg) {
+    if (!scope || !scope->pool) return SLIME_SCOPE_ERR;
+    slime_task_pool_t *pool = scope->pool;
+    st_mutex_lock(&pool->mu);
+    st_task_entry_t *we = waiter_tid ? slot_get_locked(pool, waiter_tid) : NULL;
+    if (scope->remaining && we && we->frame.cancelled && !scope->cancelled) {
+        st_mutex_unlock(&pool->mu);
+        cancel_scope_tasks(pool, scope);
+        st_mutex_lock(&pool->mu);
+        we = waiter_tid ? slot_get_locked(pool, waiter_tid) : NULL;
+    }
+    if (!scope->remaining) {
+        if (we && we->waiting_scope == scope) we->waiting_scope = NULL;
+        slime_scope_status_t st = scope_status_locked(scope, out_trap_task, out_trap_msg);
+        st_mutex_unlock(&pool->mu);
+        return (int)st;
+    }
+    if (!scope_add_heap_waiter_locked(&scope->joiners, waiter_tid)) {
+        st_mutex_unlock(&pool->mu);
+        return -4;
+    }
+    if (we) we->waiting_scope = scope;
+    st_mutex_unlock(&pool->mu);
+    return SLIME_SCOPE_PENDING;
+}
 slime_scope_status_t slime_task_scope_join_all(
     slime_task_scope_t *scope,
     slime_task_id_t *out_trap_task,
     const char **out_trap_msg,
     slime_deadlock_report_t *out_deadlock) {
-    if (!scope || !scope->pool) {
-        return SLIME_SCOPE_ERR;
-    }
+    if (!scope || !scope->pool) return SLIME_SCOPE_ERR;
     slime_task_pool_t *pool = scope->pool;
     if (pool->deterministic) {
         for (;;) {
             st_mutex_lock(&pool->mu);
             size_t rem = scope->remaining;
             st_mutex_unlock(&pool->mu);
-            if (rem == 0) {
-                break;
-            }
+            if (!rem) break;
             slime_task_id_t tid = 0;
             if (queue_pop_front(&pool->queues[0], &tid)) {
                 (void)run_one_task(pool, tid, 0);
             } else if (out_deadlock && slime_task_pool_detect_deadlock(pool, out_deadlock)) {
                 return SLIME_SCOPE_DEADLOCK;
             } else {
-                /* No runnable work is not a successful join. The driver can
-                 * deliver an external event or cancel and then retry. */
                 return SLIME_SCOPE_ERR;
             }
         }
     } else {
         for (;;) {
             st_mutex_lock(&pool->mu);
-            if (scope->remaining == 0) {
-                st_mutex_unlock(&pool->mu);
-                break;
-            }
+            if (!scope->remaining) { st_mutex_unlock(&pool->mu); break; }
             scope_wait_locked(scope, &scope->joiners);
             st_mutex_unlock(&pool->mu);
         }
     }
     st_mutex_lock(&pool->mu);
-    bool has_trap = scope->has_trap;
-    bool deadlocked = scope->deadlocked;
-    if (has_trap) {
-        if (out_trap_task) {
-            *out_trap_task = scope->trap_task;
-        }
-        if (out_trap_msg) {
-            *out_trap_msg = scope->trap_msg;
-        }
-    }
+    slime_scope_status_t st = scope_status_locked(scope, out_trap_task, out_trap_msg);
     st_mutex_unlock(&pool->mu);
-    if (has_trap) return SLIME_SCOPE_TRAPPED;
-    return deadlocked ? SLIME_SCOPE_DEADLOCK : SLIME_SCOPE_OK;
+    return st;
 }
