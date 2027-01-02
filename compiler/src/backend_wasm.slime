@@ -243,7 +243,11 @@ fn emit_operand(mut code: Vec<u8>, mut ctx: WasmCtx, f: MirFunc, oid: u32, targe
             let mag = parse_u64_lit(f.ops[oi].text.as_str())
             let wide = is_wide_ty(target_ty) || is_wide_ty(f.ops[oi].suffix.as_str())
             if wide { emit_i64_const(mut code, u64_as_i64(mag)) }
-            else { emit_i32_const(mut code, u64_as_i64(mag).to_i32()) }
+            else {
+                let u = mag.to_u32()
+                let bits32 = if u <= 2147483647u32 { u.to_i32() } else { ~(~u).to_i32() }
+                emit_i32_const(mut code, bits32)
+            }
         }
         .BoolLit => emit_i32_const(mut code, if f.ops[oi].bool_val { 1i32 } else { 0i32 }),
         .CharLit => emit_i32_const(mut code, f.ops[oi].u32_val.to_i32()),

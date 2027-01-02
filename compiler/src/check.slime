@@ -2614,7 +2614,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 if !is_int_ty(lt.as_str()) && lt.as_str() != "unknown" {
                     ctx.diags.push(diag_new("E0301", "shift left-hand side must be an integer", est, een))
                 }
-                if rt.as_str() != "unknown" && rt.as_str() != "u32" && rt.as_str() != "u8" && rt.as_str() != "u16" && rt.as_str() != "usize" && rt.as_str() != "int" {
+                if rt.as_str() != "unknown" && rt.as_str() != "u32" && rt.as_str() != "u8" && rt.as_str() != "u16" && rt.as_str() != "int" {
                     ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
                 }
                 ty = if lt.as_str() != "unknown" { lt } else { rt }
