@@ -20,7 +20,11 @@ down from 540 at f131a12f on the same CLI. Check log SHA-256
 `c16df0d3faebaac2cacdb64e34792269d03a2466de297de4a503ae4c70efb85c`.
 
 Persistent iterators, GPU, corpus, quiet speed and release size are
-still open. The reviewer's separate fixture remains with the reviewer.
+still open. Subsequent review resolution of `helium_review_first_item.rs`
+(including the `9ce6d5a5` control, `char` type aliases, `Some`/block/`if`
+`Option::map_or` receivers, early `return` callbacks, and parenthesized
+borrowed `String` arguments) is recorded in
+[helium-z01-closures.md](helium-z01-closures.md).
 
 ```sh
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1
