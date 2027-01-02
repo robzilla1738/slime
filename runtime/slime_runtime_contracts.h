@@ -815,6 +815,15 @@ SLIME_RT_CONTRACT(
 )
 SLIME_RT_CONTRACT(
     "slime-rt-tasks",
+    void,
+    slime_frame_set_step_on_cancel,
+    (slime_task_frame_t *frame, bool enabled),
+    "frame=borrowed_opaque (scheduler-owned slime_task_frame_t passed to step; callee does not free)",
+    "no error return; NULL frame is ignored; never unwinds",
+    "owning task/fiber thread only (frame is not shared)"
+)
+SLIME_RT_CONTRACT(
+    "slime-rt-tasks",
     bool,
     slime_frame_read_bytes,
     (const slime_task_frame_t *frame, uint32_t offset, void *dst, size_t len),

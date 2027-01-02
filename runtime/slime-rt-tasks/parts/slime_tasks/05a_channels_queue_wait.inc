@@ -1313,6 +1313,9 @@ int slime_chan_poll_recv_wait_seq(
     }
     if (cancelled || (has_deadline && now_ns >= deadline_ns)) {
         remove_recv_locked(chan, task_id);
+        st_mutex_lock(&chan->pool->mu);
+        chan_clear_task_wait_locked(chan, task_id);
+        st_mutex_unlock(&chan->pool->mu);
         st_mutex_unlock(&chan->mu);
         return cancelled ? -3 : -2;
     }

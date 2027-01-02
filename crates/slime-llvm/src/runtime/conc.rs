@@ -1055,17 +1055,31 @@ pub(crate) fn emit_conc_intrinsic(
                     },
                     other => panic!("NetWait param 5 must be &mut Table, got {other:?}"),
                 };
+                let conns_is_buf = matches!(
+                    f.param_locals().get(1).map(|p| &p.ty),
+                    Some(Type::Ref { inner, .. }) if matches!(
+                        inner.as_ref(),
+                        Type::Table(id) if m.table_types[id.index()].buffer.is_some()
+                    )
+                );
                 let _ = writeln!(out, "  br label %nw_entry");
                 let _ = writeln!(out, "nw_entry:");
-                let _ = writeln!(out, "  %conns_cols = load ptr, ptr %p1");
-                let _ = writeln!(out, "  %cols_ok = icmp ne ptr %conns_cols, null");
-                let _ = writeln!(out, "  br i1 %cols_ok, label %nw_c0, label %nw_hc0");
-                let _ = writeln!(out, "nw_c0:");
-                let _ = writeln!(out, "  %conns_c0 = load ptr, ptr %conns_cols");
-                let _ = writeln!(out, "  br label %nw_hc0");
-                let _ = writeln!(out, "nw_hc0:");
-                let _ = writeln!(out, "  %conns_ptr = phi ptr [ null, %nw_entry ], [ %conns_c0, %nw_c0 ]");
-                let _ = writeln!(out, "  %conns_len_p = getelementptr %slime.Table, ptr %p1, i32 0, i32 1");
+                let rb_pred = if conns_is_buf {
+                    let _ = writeln!(out, "  %conns_ptr = load ptr, ptr %p1");
+                    let _ = writeln!(out, "  %conns_len_p = getelementptr %slime.Buffer, ptr %p1, i32 0, i32 1");
+                    "nw_entry"
+                } else {
+                    let _ = writeln!(out, "  %conns_cols = load ptr, ptr %p1");
+                    let _ = writeln!(out, "  %cols_ok = icmp ne ptr %conns_cols, null");
+                    let _ = writeln!(out, "  br i1 %cols_ok, label %nw_c0, label %nw_hc0");
+                    let _ = writeln!(out, "nw_c0:");
+                    let _ = writeln!(out, "  %conns_c0 = load ptr, ptr %conns_cols");
+                    let _ = writeln!(out, "  br label %nw_hc0");
+                    let _ = writeln!(out, "nw_hc0:");
+                    let _ = writeln!(out, "  %conns_ptr = phi ptr [ null, %nw_entry ], [ %conns_c0, %nw_c0 ]");
+                    let _ = writeln!(out, "  %conns_len_p = getelementptr %slime.Table, ptr %p1, i32 0, i32 1");
+                    "nw_hc0"
+                };
                 let _ = writeln!(out, "  %conns_len32 = load i32, ptr %conns_len_p");
                 let _ = writeln!(out, "  %conns_len = zext i32 %conns_len32 to i64");
                 let _ = writeln!(out, "  %stk_buf = alloca [128 x i64], align 8");
@@ -1076,7 +1090,7 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %hp_buf = call ptr @malloc(i64 %rbytes)");
                 let _ = writeln!(out, "  br label %have_rb");
                 let _ = writeln!(out, "have_rb:");
-                let _ = writeln!(out, "  %rbuf = phi ptr [ %stk_buf, %nw_hc0 ], [ %hp_buf, %alloc_rb ]");
+                let _ = writeln!(out, "  %rbuf = phi ptr [ %stk_buf, %{rb_pred} ], [ %hp_buf, %alloc_rb ]");
                 let _ = writeln!(out, "  %kind_p = alloca i32, align 4");
                 let _ = writeln!(out, "  %rcnt_p = alloca i64, align 8");
                 let _ = writeln!(out, "  %ch = inttoptr i64 %p2 to ptr");

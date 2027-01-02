@@ -201,6 +201,7 @@ typedef struct st_task_entry_t {
     bool fiber_started;
     bool permit_reserved;
     bool waiting_submit;
+    bool step_on_cancel;
     uint8_t chan_wait;
     st_fiber_t *fiber;
     slime_lock_t *waiting_lock;

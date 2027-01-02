@@ -510,6 +510,10 @@ extern "c" {
     // errors: returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds
     // threads: owning task/fiber thread only (frame is not shared)
     pub fn slime_frame_disarm_on_cancel(frame: MutPtr<slime_task_frame_t>, resource_slot: u32) -> bool
+    // ownership: frame=borrowed_opaque (scheduler-owned slime_task_frame_t passed to step; callee does not free)
+    // errors: no error return; NULL frame is ignored; never unwinds
+    // threads: owning task/fiber thread only (frame is not shared)
+    pub fn slime_frame_set_step_on_cancel(frame: MutPtr<slime_task_frame_t>, enabled: bool)
     // ownership: frame=borrowed_in (read-only pointer to slime_task_frame_t; caller retains ownership for the call); dst=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds
     // threads: owning task/fiber thread only (frame bytes not shared)

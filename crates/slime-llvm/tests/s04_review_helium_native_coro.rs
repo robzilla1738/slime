@@ -405,7 +405,8 @@ fn rev_compact_select_wait_and_deadline_scope_join() {
             span: sp(),
         });
         f.block_mut(b1).push(Statement::WriteGlobal { global: g_sel, value: Operand::copy_local(rc), span: sp() });
-        f.block_mut(b1).set_term(Terminator::Return { value: Operand::copy_local(rc), span: sp() });
+        /* Cancel delivers -3 (SelectResult.Cancelled) to tasks without on_cancel; exit cleanly. */
+        f.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
         m.add_function(f)
     };
     let spawn_child = add_intr(
@@ -430,7 +431,8 @@ fn rev_compact_select_wait_and_deadline_scope_join() {
         f.block_mut(b0).set_term(Terminator::Call { callee: Operand::FuncRef(sc_new), args: vec![], dst: Some(Place::local(sc)), next: b1, span: sp() });
         f.block_mut(b1).set_term(Terminator::Call {
             callee: Operand::FuncRef(sc_dl),
-            args: vec![Operand::copy_local(sc), Operand::Const(ConstValue::U64(0))],
+            /* Non-zero already-expired deadline (slime_task_scope_arm_deadline rejects 0). */
+            args: vec![Operand::copy_local(sc), Operand::Const(ConstValue::U64(1))],
             dst: None,
             next: b2,
             span: sp(),
@@ -500,8 +502,8 @@ int main(void) {{
     slime_task_pool_t *pool = slime_task_pool_create(2, NULL, NULL);
     slime_chan_t *ch = slime_chan_create(pool, 2, sizeof(uint64_t), "ch");
     slime_task_scope_t *top = slime_task_scope_create(pool);
-    void *top_wrap[5] = {{ top, NULL, NULL, NULL, NULL }};
-    uint64_t ptid = spawn_parent_pub((uint64_t)(uintptr_t)top_wrap, (uint64_t)(uintptr_t)ch);
+    /* Pass top scope handle directly (40-byte wrapper was removed in helium-s04-complete). */
+    uint64_t ptid = spawn_parent_pub((uint64_t)(uintptr_t)top, (uint64_t)(uintptr_t)ch);
     if (ptid == 0) {{
         fprintf(stderr, "spawn_parent_pub returned 0\n");
         abort();
@@ -509,7 +511,7 @@ int main(void) {{
     slime_task_id_t tt = 0;
     const char *tm = NULL;
     assert(slime_task_scope_join_all(top, &tt, &tm, NULL) == SLIME_SCOPE_OK);
-    /* Immediate deadline 0 fires timeout (3) and cancels parked child cleanly without leaks. */
+    /* Immediate deadline 1 fires timeout (3) and cancels parked child cleanly without leaks. */
     assert(read_join() == 3);
     slime_task_scope_destroy(top);
     slime_chan_destroy(ch);
