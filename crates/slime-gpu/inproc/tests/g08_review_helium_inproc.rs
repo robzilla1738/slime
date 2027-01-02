@@ -121,6 +121,8 @@ fn open_invalid_and_missing_symbols_fail_closed() {
 #[test]
 fn inproc_busy_serializes_concurrent_threads() {
     let lib = rt_out_dir().join("libslime_gpu_metal.dylib");
+    let t1_entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let t1_enter_sig = Arc::clone(&t1_entered);
     let t1_released = Arc::new(AtomicBool::new(false));
     let t1_flag = Arc::clone(&t1_released);
     let lib1 = lib.clone();
@@ -128,6 +130,11 @@ fn inproc_busy_serializes_concurrent_threads() {
 
     let h1 = thread::spawn(move || {
         let mut drv = InprocGpuDriver::open(&lib1).expect("t1 open");
+        {
+            let mut started = t1_enter_sig.0.lock().unwrap_or_else(|e| e.into_inner());
+            *started = true;
+            t1_enter_sig.1.notify_one();
+        }
         drv.alloc_buffer(1, &buf_desc(16)).expect("t1 alloc");
         drv.write_buffer(1, 0, &0x1122_3344u32.to_le_bytes()).expect("t1 write");
         thread::sleep(Duration::from_millis(180));
@@ -138,7 +145,12 @@ fn inproc_busy_serializes_concurrent_threads() {
         Instant::now()
     });
 
-    thread::sleep(Duration::from_millis(30));
+    {
+        let mut started = t1_entered.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*started {
+            started = t1_entered.1.wait(started).unwrap_or_else(|e| e.into_inner());
+        }
+    }
     let h2 = thread::spawn(move || {
         let mut drv = InprocGpuDriver::open(&lib2).expect("t2 open");
         assert!(

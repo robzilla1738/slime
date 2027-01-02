@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use slime_gpu::{
@@ -15,6 +16,7 @@ use slime_gpu::{
 use slime_gpu_inproc::InprocGpuDriver;
 
 fn build_rt() -> PathBuf {
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
     if let Ok(p) = std::env::var("SLIME_GPU_RT_DIR") {
         let dir = PathBuf::from(p);
         if dir.exists() {
@@ -22,7 +24,8 @@ fn build_rt() -> PathBuf {
         }
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let out = std::env::temp_dir().join(format!("slime_g08_rt_{}", std::process::id()));
+    let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("slime_g08_rt_{}_{}", std::process::id(), seq));
     let status = Command::new("bash")
         .arg(root.join("runtime/slime-rt-gpu/build.sh"))
         .arg(&out)
@@ -271,4 +274,69 @@ fn inproc_stub_and_missing_lib_fail_closed() {
         .expect("d3d12 stub must fail closed");
     assert_eq!(err.kind, GpuErrorKind::Unsupported);
     assert!(InprocGpuDriver::open(&rt_dir.join("does_not_exist.so")).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn inproc_storage_texture_and_render_quad_match_rpc_bit_exact() {
+    const TEX_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void paint_tex(
+    texture2d<uint, access::write> out_tex [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    uint w = out_tex.get_width();
+    uint h = out_tex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    uint val = (gid.y << 16) ^ (gid.x * 2654435761u) ^ 0xA5A5u;
+    out_tex.write(uint4(val, 0u, 0u, 0u), gid);
+}
+"#;
+    const QUAD_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct VsOut { float4 pos [[position]]; float2 uv; };
+vertex VsOut vs_quad(uint vid [[vertex_id]]) {
+    float2 p = float2((vid & 1u) ? 1.0 : -1.0, (vid & 2u) ? 1.0 : -1.0);
+    VsOut o; o.pos = float4(p, 0.0, 1.0); o.uv = p * 0.5 + 0.5; return o;
+}
+fragment float4 fs_quad(VsOut in [[stage_in]]) {
+    return float4(in.uv.x, in.uv.y, 0.25, 1.0);
+}
+"#;
+
+    let rt_dir = build_rt();
+    let mut rpc = NativeGpuDriver::spawn(&rt_dir.join("slime_gpu_metal")).expect("spawn rpc");
+    let mut ip = InprocGpuDriver::open(&rt_dir.join("libslime_gpu_metal.dylib")).expect("open inproc");
+
+    rpc.set_math_mode("strict").expect("rpc strict math mode");
+    ip.set_math_mode("strict").expect("ip strict math mode");
+
+    rpc.compile_pipeline(7, "paint_tex", [4, 4, 1], TEX_MSL.as_bytes()).expect("rpc compile tex");
+    ip.compile_pipeline(7, "paint_tex", [4, 4, 1], TEX_MSL.as_bytes()).expect("ip compile tex");
+
+    rpc.create_storage_texture(1, 8, 8, "r32uint").expect("rpc create_tex");
+    ip.create_storage_texture(1, 8, 8, "r32uint").expect("ip create_tex");
+
+    rpc.submit_dispatch_with_textures(QueueId(0), 7, DispatchMode::Direct([2, 2, 1]), &[], &[1], &[], false)
+        .expect("rpc tex dispatch");
+    ip.submit_dispatch_with_textures(QueueId(0), 7, DispatchMode::Direct([2, 2, 1]), &[], &[1], &[], false)
+        .expect("ip tex dispatch");
+
+    let rpc_tex = rpc.read_storage_texture(1).expect("rpc read_tex");
+    let ip_tex = ip.read_storage_texture(1).expect("ip read_tex");
+    assert_eq!(rpc_tex.len(), 8 * 8 * 4);
+    assert_eq!(ip_tex, rpc_tex, "inproc READ_TEX diverged from stdio RPC");
+
+    let rpc_quad = rpc.render_quad(8, 8, "vs_quad", "fs_quad", QUAD_MSL).expect("rpc render_quad");
+    let ip_quad = ip.render_quad(8, 8, "vs_quad", "fs_quad", QUAD_MSL).expect("ip render_quad");
+    assert_eq!(rpc_quad.len(), 8 * 8 * 4);
+    assert_eq!(ip_quad, rpc_quad, "inproc RENDER_QUAD diverged from stdio RPC");
+    assert!(ip_quad.chunks_exact(4).any(|px| px[3] == 255), "rendered quad alpha must be opaque");
+
+    // Fail-closed checks for texture/render entry points.
+    assert_eq!(ip.create_storage_texture(2, 0, 8, "r32uint").expect_err("zero tex").kind, GpuErrorKind::Unsupported);
+    assert_eq!(ip.create_storage_texture(2, 8, 8, "bogus").expect_err("bad fmt").kind, GpuErrorKind::Unsupported);
+    assert_eq!(ip.read_storage_texture(999).expect_err("missing tex").kind, GpuErrorKind::StaleHandle);
+    assert_eq!(ip.render_quad(0, 8, "vs_quad", "fs_quad", QUAD_MSL).expect_err("zero quad").kind, GpuErrorKind::ShaderInvalid);
 }

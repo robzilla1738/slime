@@ -53,5 +53,8 @@ SLIME_GPU_EXPORT int slime_gpu_inproc_dispatch(const SlimeGpuInprocDispatch *d, 
 SLIME_GPU_EXPORT int slime_gpu_inproc_copy(uint32_t qidx, int async_mode, uint32_t dst_id, uint64_t dst_off, uint32_t src_id, uint64_t src_off, uint64_t len, const uint64_t *waits, uint32_t nwaits, uint64_t *fence, uint64_t *gpu_ns, char *err, size_t ecap);
 SLIME_GPU_EXPORT int slime_gpu_inproc_poll(uint64_t fence, int *done, uint64_t *gpu_ns, char *err, size_t ecap);
 SLIME_GPU_EXPORT int slime_gpu_inproc_wait(uint64_t fence, uint64_t *gpu_ns, char *err, size_t ecap);
+SLIME_GPU_EXPORT int slime_gpu_inproc_create_tex(uint32_t id, uint32_t w, uint32_t h, const char *fmt, char *err, size_t ecap);
+SLIME_GPU_EXPORT int slime_gpu_inproc_read_tex(uint32_t id, uint8_t *dst, uint64_t cap, uint64_t *out_len, char *err, size_t ecap);
+SLIME_GPU_EXPORT int slime_gpu_inproc_render_quad(uint32_t w, uint32_t h, const char *vs_entry, const char *fs_entry, const uint8_t *src, uint32_t src_len, uint8_t *dst, uint64_t cap, uint64_t *out_len, char *err, size_t ecap);
 #endif
 #endif /* SLIME_GPU_RT_H */
