@@ -1,4 +1,4 @@
-//! VP9 Profile 0 and Profile 2 pictures in cropped planar 4:2:0.
+//! VP9 Profiles 0, 1, 2 and 3 pictures in cropped planar 4:2:0/4:2:2/4:4:0/4:4:4/RGB.
 //! Bitstream and decoding process specification v0.7 sections 6 and 8.
 use super.ivf.{Ivf}
 use super.common.{
@@ -7,7 +7,7 @@ use super.common.{
 }
 use super.vp9_entropy.{Range, Model, probabilities}
 use super.vp9_transform.{inverse}
-use super.vp9_motion.{Field, Motion, Region, Parameters, predict, intra}
+use super.vp9_motion.{Field, Motion, Region, Parameters, predict, predict_scaled, intra}
 use super.vp9_tables.{DC, AC, DC12, AC12}
 // VP9 and AV1 share the same 10-bit quantizers and packed sample layout.
 use super.av1_tables.{DC_Q10, AC_Q10}
@@ -23,6 +23,10 @@ pub struct Vp9Video {
 fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
 fn max(a: usize, b: usize) -> usize { if a > b { a } else { b } }
 fn clip(a: i32) -> i32 { if a < 0i32 { 0i32 } else if a > 255i32 { 255i32 } else { a } }
+fn chroma_dim(dim: usize, sub: usize) -> usize { if sub == 0usize { dim } else { (dim + 1usize) / 2usize } }
+fn plane_samples(w: usize, h: usize, sub_x: usize, sub_y: usize) -> usize {
+    w * h + 2usize * chroma_dim(w, sub_x) * chroma_dim(h, sub_y)
+}
 
 struct Bits {
     pos: usize,
@@ -116,8 +120,26 @@ fn adjusted(base: i32, value: i32, absolute: bool) -> i32 {
 }
 
 @copy
+struct Slot {
+    offset: usize,
+    width: usize,
+    height: usize,
+    sub_x: usize,
+    sub_y: usize,
+    profile: usize,
+    pool: usize,
+}
+
+fn empty_slot() -> Slot {
+    Slot { offset: 0usize, width: 0usize, height: 0usize, sub_x: 1usize, sub_y: 1usize, profile: 0usize, pool: 0usize }
+}
+
+@copy
 struct Header {
+    profile: usize,
     extra: u32,
+    sub_x: usize,
+    sub_y: usize,
     segments: Segments,
     independent: bool,
     shown: bool,
@@ -130,11 +152,13 @@ struct Header {
     save: bool,
     parallel: bool,
     params: Parameters,
-    refs: [usize; 3],
+    ref_slots: [Slot; 3],
     deltas: [i32; 6],
     apply_delta: bool,
     width: usize,
     height: usize,
+    render_width: usize,
+    render_height: usize,
     level: i32,
     sharp: usize,
     lossless: bool,
@@ -150,15 +174,22 @@ struct Header {
 
 const DEFAULT_DELTA: [i32; 6] = [1i32, 0i32, -1i32, -1i32, 0i32, 0i32]
 
-// A reference slot points at an immutable prefix of the caller's final
-// output. Multiple slots may alias one picture without copying its pixels.
+// A reference slot with pool == 0 points at an immutable prefix of the caller's
+// final output. Scaled reference frames with coded size != output size are stored
+// in the bounded 8-entry `scaled` pool so inter prediction reads unscaled coded pixels.
 struct Stream {
     segments: Segments,
     map: Vec<u8>,
     width: usize,
     height: usize,
-    slots: [usize; 8],
+    prev_width: usize,
+    prev_height: usize,
+    sub_x: usize,
+    sub_y: usize,
+    profile: usize,
+    slots: [Slot; 8],
     valid_slots: usize,
+    scaled: Vec<Vec<u8>>,
     deltas: [i32; 6],
     contexts: Vec<Model>,
     previous_key: bool,
@@ -170,7 +201,11 @@ struct Stream {
 fn stream(width: usize, height: usize) -> Stream {
     let mut contexts: Vec<Model> = Vec.new()
     for i in 0usize..4usize { contexts.push(Model.defaults()) }
-    Stream { segments: defaults(), map: Vec.new(), width: width, height: height, slots: [0usize; 8], valid_slots: 0usize, deltas: DEFAULT_DELTA,
+    let mut scaled: Vec<Vec<u8>> = Vec.with_capacity(8usize)
+    for i in 0usize..8usize { scaled.push(Vec.new()) }
+    Stream { segments: defaults(), map: Vec.new(), width: width, height: height,
+             prev_width: width, prev_height: height, sub_x: 1usize, sub_y: 1usize, profile: 0usize,
+             slots: [empty_slot(); 8], valid_slots: 0usize, scaled: scaled, deltas: DEFAULT_DELTA,
              contexts: contexts, previous_key: true, previous_shown: false,
              previous: Field.new(0usize, 0usize), pixels: Vec.new() }
 }
@@ -179,9 +214,15 @@ fn header(data: [u8], limits: MediaLimits, state: Stream, extra: u32) -> Result<
     let mut r = Bits { pos: 0usize, invalid: false }
     if data.len() < 1usize { return Err(media_err(.Truncated, 0usize, 1820u32)) }
     if r.read(data, 2usize) != 2usize { return Err(media_err(.InvalidMagic, 0usize, 1821u32)) }
-    // profile_low_bit, profile_high_bit, show_existing_frame.
-    let prefix = if extra == 0u32 { 0usize } else { 2usize }
-    if r.read(data, 3usize) != prefix { return Err(media_err(.UnsupportedFeature, 0usize, 1822u32)) }
+    // profile_low_bit, profile_high_bit, optional profile-3 reserved_zero, show_existing_frame.
+    let profile_low = r.read(data, 1usize)
+    let profile_high = r.read(data, 1usize)
+    let profile = profile_low + 2usize * profile_high
+    if profile == 3usize && r.flag(data) { return Err(media_err(.InvalidHeader, 0usize, 1822u32)) }
+    if (profile == 0usize || profile == 1usize) != (extra == 0u32) {
+        return Err(media_err(.UnsupportedFeature, 0usize, 1822u32))
+    }
+    if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1822u32)) }
     let key = !r.flag(data)
     let shown = r.flag(data)
     let resilient = r.flag(data)
@@ -189,23 +230,49 @@ fn header(data: [u8], limits: MediaLimits, state: Stream, extra: u32) -> Result<
     let independent = intra_frame || resilient
     let mut params = Parameters { hp: false, previous: !independent && state.previous_shown,
                                   filter: 0usize, signs: [false; 4] }
-    let mut refs = [0usize; 3]
+    let mut ref_slots = [empty_slot(); 3]
     let reset = if key || resilient { 3usize } else { r.read(data, 2usize) }
     let mut width = state.width
     let mut height = state.height
+    let mut sub_x = state.sub_x
+    let mut sub_y = state.sub_y
     let mut explicit = true
     if intra_frame {
         if r.read(data, 24usize) != 0x498342usize { return Err(media_err(.InvalidMagic, 1usize, 1823u32)) }
-        if key || extra != 0u32 {
+        if key || profile > 0usize {
             if extra != 0u32 && r.flag(data) != (extra == 4u32) {
                 return Err(media_err(.UnsupportedFeature, 4usize, 1822u32))
             }
-            if r.read(data, 3usize) == 7usize { return Err(media_err(.InvalidHeader, 4usize, 1824u32)) }
-            let _full_range = r.flag(data)
+            let color_space = r.read(data, 3usize)
+            if color_space != 7usize {
+                let _full_range = r.flag(data)
+                if profile == 1usize || profile == 3usize {
+                    sub_x = r.read(data, 1usize)
+                    sub_y = r.read(data, 1usize)
+                    if sub_x == 1usize && sub_y == 1usize {
+                        return Err(media_err(.InvalidHeader, 4usize, 1824u32))
+                    }
+                    if r.flag(data) { return Err(media_err(.InvalidHeader, 4usize, 1824u32)) }
+                } else {
+                    sub_x = 1usize
+                    sub_y = 1usize
+                }
+            } else {
+                if profile == 0usize || profile == 2usize {
+                    return Err(media_err(.InvalidHeader, 4usize, 1824u32))
+                }
+                sub_x = 0usize
+                sub_y = 0usize
+                if r.flag(data) { return Err(media_err(.InvalidHeader, 4usize, 1824u32)) }
+            }
+        } else {
+            sub_x = 1usize
+            sub_y = 1usize
         }
     }
-    // Hidden intra-only frames refresh selected slots and inherit Profile 0
-    // color defaults. Keyframes always initialize every reference slot.
+    // Hidden intra-only frames refresh selected slots. Keyframes always
+    // initialize every reference slot. Profile 0 intra-only frames inherit
+    // 4:2:0 defaults; profiles 1-3 code color_config on intra-only frames too.
     let refresh = if key { 255usize } else { r.read(data, 8usize) }
     if !intra_frame {
         for i in 0usize..3usize {
@@ -213,11 +280,16 @@ fn header(data: [u8], limits: MediaLimits, state: Stream, extra: u32) -> Result<
             if (state.valid_slots & (1usize << slot.to_u32())) == 0usize {
                 return Err(media_err(.InvalidHeader, 0usize, 1853u32))
             }
-            refs[i] = state.slots[slot]
+            ref_slots[i] = state.slots[slot]
             params.signs[i + 1usize] = r.flag(data)
         }
         for i in 0usize..3usize {
-            if r.flag(data) { explicit = false; break }
+            if r.flag(data) {
+                width = ref_slots[i].width
+                height = ref_slots[i].height
+                explicit = false
+                break
+            }
         }
     }
     if explicit {
@@ -225,7 +297,26 @@ fn header(data: [u8], limits: MediaLimits, state: Stream, extra: u32) -> Result<
         height = r.read(data, 16usize) + 1usize
     }
     let _ = validate_image_rgba_bytes(width.to_u32(), height.to_u32(), limits, 4usize)?
-    if r.flag(data) { return Err(media_err(.UnsupportedFeature, 8usize, 1825u32)) }
+    let mut render_width = width
+    let mut render_height = height
+    if r.flag(data) {
+        render_width = r.read(data, 16usize) + 1usize
+        render_height = r.read(data, 16usize) + 1usize
+        let _ = validate_image_rgba_bytes(render_width.to_u32(), render_height.to_u32(), limits, 4usize)?
+    }
+    if !intra_frame {
+        for i in 0usize..3usize {
+            let rs = ref_slots[i]
+            if rs.sub_x != sub_x || rs.sub_y != sub_y {
+                return Err(media_err(.InvalidHeader, 0usize, 1848u32))
+            }
+            if 2usize * rs.width < width || rs.width > 16usize * width ||
+               2usize * rs.height < height || rs.height > 16usize * height {
+                return Err(media_err(.InvalidDimensions, 0usize, 1849u32))
+            }
+        }
+        if width != state.prev_width || height != state.prev_height { params.previous = false }
+    }
     if !intra_frame {
         params.hp = r.flag(data)
         params.filter = 4usize
@@ -267,9 +358,11 @@ fn header(data: [u8], limits: MediaLimits, state: Stream, extra: u32) -> Result<
     if r.invalid || count == 0usize || count >= data.len() - offset {
         return Err(media_err(.Truncated, offset, 1829u32))
     }
-    Ok(Header { extra: extra, intra_frame: intra_frame, reset_context: reset_context,
+    Ok(Header { profile: profile, extra: extra, sub_x: sub_x, sub_y: sub_y, intra_frame: intra_frame, reset_context: reset_context,
                 shown: shown, key: key, refresh: refresh, reset: reset, context: context, save: save, parallel: parallel,
-                params: params, refs: refs, deltas: deltas, apply_delta: apply_delta, width: width, height: height, level: level, sharp: sharp, lossless: lossless,
+                params: params, ref_slots: ref_slots, deltas: deltas, apply_delta: apply_delta,
+                width: width, height: height, render_width: render_width, render_height: render_height,
+                level: level, sharp: sharp, lossless: lossless,
                 q: q, ydc: ydc, udc: udc, uac: uac, segments: segments, independent: independent,
                 cols: cols, rows: rows, offset: offset, end: offset + count })
 }
@@ -353,6 +446,7 @@ struct Block {
     h: usize,
     tx: usize,
     skip: bool,
+    split: bool,
     modes: [usize; 4],
     uv: usize,
     tile_x: usize,
@@ -396,14 +490,14 @@ impl Plane {
         }
     }
 
-    fn decode(mut self, data: [u8], mut r: Range, model: Model, hdr: Header, block: Block, plane: usize, prev: [u8]) -> Result<bool, MediaError> {
+    fn decode(mut self, data: [u8], mut r: Range, model: Model, hdr: Header, block: Block, plane: usize, state: Stream) -> Result<bool, MediaError> {
         let mut has_coefficients = false
         let p = min(1usize, plane)
+        let sub_x = if p == 0usize { 0usize } else { hdr.sub_x }
+        let sub_y = if p == 0usize { 0usize } else { hdr.sub_y }
         let inter = block.motion.reference != 0usize
-        let scale = 1usize + p
-        let width = (hdr.width + p) / scale
-        let height = (hdr.height + p) / scale
-        let plane_offset = if p == 0usize { 0usize } else { hdr.width * hdr.height + (plane - 1usize) * width * height }
+        let scale_x = 1usize + sub_x
+        let scale_y = 1usize + sub_y
         let refs = [block.motion.reference, block.motion.second]
         let passes = if block.motion.second > 0usize { 2usize } else { 1usize }
         let mut level = block.level
@@ -413,10 +507,10 @@ impl Plane {
             if inter { delta += hdr.deltas[if block.motion.mode == 2usize { 4usize } else { 5usize }] }
             level = min(63usize, clip(level + (delta << shift)).to_usize()).to_i32()
         }
-        let x0 = block.x / scale
-        let y0 = block.y / scale
-        let w = block.w / scale
-        let h = block.h / scale
+        let x0 = block.x / scale_x
+        let y0 = block.y / scale_y
+        let w = block.w / scale_x
+        let h = block.h / scale_y
         let mut tx = block.tx
         while (1usize << tx.to_u32()) > min(w, h) { tx -= 1usize }
         let step = 1usize << tx.to_u32()
@@ -434,7 +528,7 @@ impl Plane {
                     let mut left = 0u8
                     for k in 0usize..step {
                         if x + k < self.width { top = top | self.top[x + k] }
-                        if y + k < self.height && x > block.tile_x / scale { left = left | self.left[y + k] }
+                        if y + k < self.height && x > block.tile_x / scale_x { left = left | self.left[y + k] }
                     }
                     let kind = if inter || p != 0usize || tx == 3usize || hdr.lossless { 0usize } else { TX_TYPE[mode] }
                     if r.coefficients(data, model, p != 0usize, inter, tx, kind, (top + left).to_usize(), self.extra, mut values) {
@@ -445,16 +539,43 @@ impl Plane {
                     if r.invalid { return Err(media_err(.Truncated, 0usize, 1830u32)) }
                 }
                 if inter {
+                    let bytes = sample_size(self.extra)
                     for k in 0usize..passes {
-                        let bytes = sample_size(self.extra)
-                        let offset = hdr.refs[refs[k] - 1usize] + plane_offset * bytes
-                        let mv = block.motion.vector(k, min(1usize, j) * 2usize + min(1usize, i), p > 0usize)
-                        predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
-                                prev[offset..(offset + width * height * bytes)], width, height, mv, p > 0usize,
-                                block.motion.filter, values, k > 0usize, k + 1usize == passes, self.extra)
+                        let rs = hdr.ref_slots[refs[k] - 1usize]
+                        let rw = chroma_dim(rs.width, if p == 0usize { 0usize } else { rs.sub_x })
+                        let rh = chroma_dim(rs.height, if p == 0usize { 0usize } else { rs.sub_y })
+                        let plane_offset = if p == 0usize { 0usize } else { rs.width * rs.height + (plane - 1usize) * rw * rh }
+                        let offset = rs.offset + plane_offset * bytes
+                        let end = offset + rw * rh * bytes
+                        let mv = block.motion.vector(k, min(1usize, j) * 2usize + min(1usize, i), sub_x, sub_y)
+                        let bx_luma = if block.split && sub_x == 0usize { x * 4usize } else { block.x * 4usize }
+                        let by_luma = if block.split && sub_y == 0usize { y * 4usize } else { block.y * 4usize }
+                        if rs.pool == 0usize {
+                            if rs.width == hdr.width && rs.height == hdr.height {
+                                predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
+                                        state.pixels[offset..end], rw, rh, mv, sub_x, sub_y,
+                                        block.motion.filter, values, k > 0usize, k + 1usize == passes, self.extra)
+                            } else {
+                                predict_scaled(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
+                                               bx_luma, by_luma,
+                                               state.pixels[offset..end], rw, rh, rs.width, rs.height, hdr.width, hdr.height,
+                                               mv, sub_x, sub_y, block.motion.filter, values,
+                                               k > 0usize, k + 1usize == passes, self.extra)
+                            }
+                        } else if rs.width == hdr.width && rs.height == hdr.height {
+                            predict(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
+                                    state.scaled[rs.pool - 1usize][offset..end], rw, rh, mv, sub_x, sub_y,
+                                    block.motion.filter, values, k > 0usize, k + 1usize == passes, self.extra)
+                        } else {
+                            predict_scaled(mut self.pixels, self.width * 4usize, x * 4usize, y * 4usize, step * 4usize,
+                                           bx_luma, by_luma,
+                                           state.scaled[rs.pool - 1usize][offset..end], rw, rh, rs.width, rs.height, hdr.width, hdr.height,
+                                           mv, sub_x, sub_y, block.motion.filter, values,
+                                           k > 0usize, k + 1usize == passes, self.extra)
+                        }
                     }
                 } else {
-                    self.predict(x * 4usize, y * 4usize, step * 4usize, mode, x > block.tile_x / scale, (i + 1usize) * step < w, values)
+                    self.predict(x * 4usize, y * 4usize, step * 4usize, mode, x > block.tile_x / scale_x, (i + 1usize) * step < w, values)
                 }
                 for k in x..min(x + step, self.width) { self.top[k] = nonzero }
                 for k in y..min(y + step, self.height) {
@@ -474,9 +595,9 @@ impl Plane {
         Ok(has_coefficients)
     }
 
-    fn mark_skip(mut self, block: Block, scale: usize) {
-        for y in (block.y / scale)..min(self.height, (block.y + block.h) / scale) {
-            for x in (block.x / scale)..min(self.width, (block.x + block.w) / scale) {
+    fn mark_skip(mut self, block: Block, scale_x: usize, scale_y: usize) {
+        for y in (block.y / scale_y)..min(self.height, (block.y + block.h) / scale_y) {
+            for x in (block.x / scale_x)..min(self.width, (block.x + block.w) / scale_x) {
                 let at = y * self.width + x
                 self.sizes[at] = self.sizes[at] | 4u8
             }
@@ -602,18 +723,18 @@ impl Picture {
             dc: [quantizer(q + self.hdr.ydc, self.hdr.extra, true), quantizer(q + self.hdr.udc, self.hdr.extra, true)],
             ac: [quantizer(q, self.hdr.extra, false), quantizer(q + self.hdr.uac, self.hdr.extra, false)],
             level: min(63usize, level.to_usize()).to_i32(),
-            motion: motion, x: x, y: y, w: w, h: h, tx: tx, skip: skip, modes: modes, uv: uv, tile_x: start,
+            motion: motion, x: x, y: y, w: w, h: h, tx: tx, skip: skip, split: reg.shape < 3usize, modes: modes, uv: uv, tile_x: start,
         }
-        let has_y = self.y.decode(data, mut r, self.model, self.hdr, block, 0usize, state.pixels.as_slice())?
-        let has_u = self.u.decode(data, mut r, self.model, self.hdr, block, 1usize, state.pixels.as_slice())?
-        let has_v = self.v.decode(data, mut r, self.model, self.hdr, block, 2usize, state.pixels.as_slice())?
+        let has_y = self.y.decode(data, mut r, self.model, self.hdr, block, 0usize, state)?
+        let has_u = self.u.decode(data, mut r, self.model, self.hdr, block, 1usize, state)?
+        let has_v = self.v.decode(data, mut r, self.model, self.hdr, block, 2usize, state)?
         // VP9 6.4.4 infers skip for full-sized inter blocks which
         // signalled residuals but coded no nonzero transform coefficients.
         if inter && !skip && reg.shape >= 3usize && !has_y && !has_u && !has_v {
             skip = true
-            self.y.mark_skip(block, 1usize)
-            self.u.mark_skip(block, 2usize)
-            self.v.mark_skip(block, 2usize)
+            self.y.mark_skip(block, 1usize, 1usize)
+            self.u.mark_skip(block, 1usize + self.hdr.sub_x, 1usize + self.hdr.sub_y)
+            self.v.mark_skip(block, 1usize + self.hdr.sub_x, 1usize + self.hdr.sub_y)
         }
         for i in x..min(x + w, self.y.width) {
             self.top[i] = Neighbor { predicted: predicted, size: bw, mode: modes[2usize + i % 2usize], skip: skip, tx: tx }
@@ -663,7 +784,43 @@ impl Picture {
     }
 }
 
-fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> {
+fn resample_plane(src: [u8], src_stride: usize, sw: usize, sh: usize,
+                  mut dst: Vec<u8>, dw: usize, dh: usize, extra: u32) {
+    let denom_x = max(1usize, dw).to_u64()
+    let denom_y = max(1usize, dh).to_u64()
+    for y in 0usize..dh {
+        let sy_fp = ((2u64 * y.to_u64() + 1u64) * sw_or_sh(sh) << 15u32) / denom_y
+        let sy_center = if sy_fp > 32768u64 { sy_fp - 32768u64 } else { 0u64 }
+        let y0 = min(sh - 1usize, (sy_center >> 16u32).to_usize())
+        let y1 = min(sh - 1usize, y0 + 1usize)
+        let wy = (sy_center & 65535u64)
+        for x in 0usize..dw {
+            let sx_fp = ((2u64 * x.to_u64() + 1u64) * sw_or_sh(sw) << 15u32) / denom_x
+            let sx_center = if sx_fp > 32768u64 { sx_fp - 32768u64 } else { 0u64 }
+            let x0 = min(sw - 1usize, (sx_center >> 16u32).to_usize())
+            let x1 = min(sw - 1usize, x0 + 1usize)
+            let wx = (sx_center & 65535u64)
+            let p00 = read_sample(src, y0 * src_stride + x0, extra).to_u64()
+            let p01 = read_sample(src, y0 * src_stride + x1, extra).to_u64()
+            let p10 = read_sample(src, y1 * src_stride + x0, extra).to_u64()
+            let p11 = read_sample(src, y1 * src_stride + x1, extra).to_u64()
+            let top = p00 * (65536u64 - wx) + p01 * wx
+            let bot = p10 * (65536u64 - wx) + p11 * wx
+            let val = ((top * (65536u64 - wy) + bot * wy + (1u64 << 31u32)) >> 32u32).to_i32()
+            let sample = pixel_clip(val, extra)
+            if extra == 0u32 {
+                dst.push(sample.to_u8())
+            } else {
+                dst.push((sample & 255i32).to_u8())
+                dst.push((sample >> 8u32).to_u8())
+            }
+        }
+    }
+}
+
+fn sw_or_sh(v: usize) -> u64 { v.to_u64() }
+
+fn append(data: [u8], hdr: Header, mut state: Stream, limits: MediaLimits) -> Result<(), MediaError> {
     if hdr.independent && hdr.reset == 3usize {
         for i in 0usize..4usize { state.contexts[i] = Model.defaults() }
     } else if hdr.independent && hdr.reset == 2usize {
@@ -678,14 +835,20 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
     state.deltas = hdr.deltas
     let w = (hdr.width + 7usize) / 8usize
     let h = (hdr.height + 7usize) / 8usize
+    let cw_cells = (2usize * w) >> hdr.sub_x.to_u32()
+    let ch_cells = (2usize * h) >> hdr.sub_y.to_u32()
     let mut top: Vec<Neighbor> = Vec.new()
     let mut left: Vec<Neighbor> = Vec.new()
     for i in 0usize..(2usize * w) { top.push(empty()) }
     for i in 0usize..(2usize * h) { left.push(empty()) }
-    if hdr.independent { state.map = Vec.new() }
+    if hdr.independent || hdr.width != state.prev_width || hdr.height != state.prev_height {
+        state.map = Vec.new()
+    }
     let map = if hdr.segments.update { alloc_zeroed_bytes(w * h) } else { Vec.new() }
     let mut pic = Picture { map: map, field: Field.new(w, h), tile_end: w, hdr: hdr, model: model, top: top, left: left,
-                            y: Plane.new(2usize * w, 2usize * h, hdr.extra), u: Plane.new(w, h, hdr.extra), v: Plane.new(w, h, hdr.extra) }
+                            y: Plane.new(2usize * w, 2usize * h, hdr.extra),
+                            u: Plane.new(cw_cells, ch_cells, hdr.extra),
+                            v: Plane.new(cw_cells, ch_cells, hdr.extra) }
     let mut pos = hdr.end
     for j in 0usize..hdr.rows {
         for i in 0usize..hdr.cols {
@@ -708,19 +871,75 @@ fn append(data: [u8], hdr: Header, mut state: Stream) -> Result<(), MediaError> 
     if hdr.segments.update { state.map = pic.map }
     state.previous_key = hdr.key
     state.previous_shown = hdr.shown
+    state.prev_width = hdr.width
+    state.prev_height = hdr.height
+    state.sub_x = hdr.sub_x
+    state.sub_y = hdr.sub_y
+    state.profile = hdr.profile
     if hdr.level > 0i32 {
-        pic.y.filter(hdr, false)
-        pic.u.filter(hdr, true)
-        pic.v.filter(hdr, true)
+        pic.y.filter(hdr, 0usize, 0usize)
+        pic.u.filter(hdr, hdr.sub_x, hdr.sub_y)
+        pic.v.filter(hdr, hdr.sub_x, hdr.sub_y)
     }
     state.previous = pic.field
     state.valid_slots = state.valid_slots | hdr.refresh
-    for i in 0usize..8usize {
-        if (hdr.refresh & (1usize << i.to_u32())) != 0usize { state.slots[i] = state.pixels.len() }
+    let cw = chroma_dim(hdr.width, hdr.sub_x)
+    let ch = chroma_dim(hdr.height, hdr.sub_y)
+    if hdr.width == state.width && hdr.height == state.height {
+        let base = state.pixels.len()
+        for i in 0usize..8usize {
+            if (hdr.refresh & (1usize << i.to_u32())) != 0usize {
+                state.slots[i] = Slot { offset: base, width: hdr.width, height: hdr.height,
+                                        sub_x: hdr.sub_x, sub_y: hdr.sub_y, profile: hdr.profile, pool: 0usize }
+            }
+        }
+        pic.y.append(mut state.pixels, hdr.width, hdr.height)
+        pic.u.append(mut state.pixels, cw, ch)
+        pic.v.append(mut state.pixels, cw, ch)
+    } else {
+        if hdr.refresh != 0usize {
+            let mut used = 0usize
+            for i in 0usize..8usize {
+                if (hdr.refresh & (1usize << i.to_u32())) == 0usize && state.slots[i].pool > 0usize {
+                    used = used | (1usize << (state.slots[i].pool - 1usize).to_u32())
+                }
+            }
+            let mut live_bytes = 0usize
+            let mut chosen = 0usize
+            for p in 0usize..8usize {
+                if (used & (1usize << p.to_u32())) == 0usize {
+                    state.scaled[p] = Vec.new()
+                    if chosen == 0usize { chosen = p + 1usize }
+                } else {
+                    live_bytes += state.scaled[p].len()
+                }
+            }
+            let coded_bytes = plane_samples(hdr.width, hdr.height, hdr.sub_x, hdr.sub_y) * sample_size(hdr.extra)
+            if chosen == 0usize || coded_bytes > limits.max_output_bytes ||
+               state.pixels.len() > limits.max_output_bytes - coded_bytes ||
+               live_bytes > limits.max_output_bytes - coded_bytes - state.pixels.len() {
+                return Err(media_err(.LimitExceeded, 0usize, 1844u32))
+            }
+            let mut raw: Vec<u8> = Vec.with_capacity(coded_bytes)
+            pic.y.append(mut raw, hdr.width, hdr.height)
+            pic.u.append(mut raw, cw, ch)
+            pic.v.append(mut raw, cw, ch)
+            state.scaled[chosen - 1usize] = raw
+            for i in 0usize..8usize {
+                if (hdr.refresh & (1usize << i.to_u32())) != 0usize {
+                    state.slots[i] = Slot { offset: 0usize, width: hdr.width, height: hdr.height,
+                                            sub_x: hdr.sub_x, sub_y: hdr.sub_y, profile: hdr.profile, pool: chosen }
+                }
+            }
+        }
+        let ow = state.width
+        let oh = state.height
+        let ocw = chroma_dim(ow, hdr.sub_x)
+        let och = chroma_dim(oh, hdr.sub_y)
+        resample_plane(pic.y.pixels.as_slice(), pic.y.width * 4usize, hdr.width, hdr.height, mut state.pixels, ow, oh, hdr.extra)
+        resample_plane(pic.u.pixels.as_slice(), pic.u.width * 4usize, cw, ch, mut state.pixels, ocw, och, hdr.extra)
+        resample_plane(pic.v.pixels.as_slice(), pic.v.width * 4usize, cw, ch, mut state.pixels, ocw, och, hdr.extra)
     }
-    pic.y.append(mut state.pixels, hdr.width, hdr.height)
-    pic.u.append(mut state.pixels, (hdr.width + 1usize) / 2usize, (hdr.height + 1usize) / 2usize)
-    pic.v.append(mut state.pixels, (hdr.width + 1usize) / 2usize, (hdr.height + 1usize) / 2usize)
     Ok(())
 }
 
@@ -742,10 +961,14 @@ pub fn decode_vp9_keyframe_depth(data: [u8], depth: u32, limits: MediaLimits) ->
     let extra = depth_offset(depth)?
     let mut state = stream(0usize, 0usize)
     let hdr = header(data, limits, state, extra)?
-    let count = hdr.width * hdr.height + 2usize * ((hdr.width + 1usize) / 2usize) * ((hdr.height + 1usize) / 2usize)
+    let count = plane_samples(hdr.width, hdr.height, hdr.sub_x, hdr.sub_y)
     if count > limits.max_output_bytes / sample_size(extra) { return Err(media_err(.LimitExceeded, 0usize, 1844u32)) }
     if !hdr.shown { return Err(media_err(.InvalidHeader, 0usize, 1856u32)) }
-    append(data, hdr, mut state)?
+    state.width = hdr.width
+    state.height = hdr.height
+    state.prev_width = hdr.width
+    state.prev_height = hdr.height
+    append(data, hdr, mut state, limits)?
     Ok(Vp9Video { width: hdr.width, height: hdr.height, frame_count: 1usize, pixels: state.pixels })
 }
 
@@ -793,6 +1016,36 @@ pub fn decode_vp9_packets(data: [u8], packets: [Vp9Packet], width: u32, height: 
     decode_vp9_packets_depth(data, packets, width, height, 8u32, limits)
 }
 
+fn resample_from_scaled(raw: [u8], rw: usize, rh: usize, sub_x: usize, sub_y: usize,
+                        mut dst: Vec<u8>, w: usize, h: usize, extra: u32) {
+    let bytes = sample_size(extra)
+    let rcw = chroma_dim(rw, sub_x)
+    let rch = chroma_dim(rh, sub_y)
+    let ocw = chroma_dim(w, sub_x)
+    let och = chroma_dim(h, sub_y)
+    let u_off = rw * rh * bytes
+    let v_off = u_off + rcw * rch * bytes
+    resample_plane(raw[0usize..u_off], rw, rw, rh, mut dst, w, h, extra)
+    resample_plane(raw[u_off..v_off], rcw, rcw, rch, mut dst, ocw, och, extra)
+    resample_plane(raw[v_off..raw.len()], rcw, rcw, rch, mut dst, ocw, och, extra)
+}
+
+fn parse_show_existing(frame: [u8], extra: u32) -> Option<(usize, usize)> {
+    if frame.len() == 1usize {
+        let b = frame[0usize]
+        let tag = b & 248u8
+        if extra == 0u32 && tag == 136u8 { return Some((0usize, (b & 7u8).to_usize())) }
+        if extra == 0u32 && tag == 168u8 { return Some((1usize, (b & 7u8).to_usize())) }
+        if extra != 0u32 && tag == 152u8 { return Some((2usize, (b & 7u8).to_usize())) }
+        return None
+    }
+    if extra != 0u32 && frame.len() == 2usize && (frame[0usize] & 252u8) == 180u8 && (frame[1usize] & 127u8) == 0u8 {
+        let slot = ((frame[0usize] & 3u8).to_usize() << 1u32) | ((frame[1usize] >> 7u32).to_usize())
+        return Some((3usize, slot))
+    }
+    None
+}
+
 pub fn decode_vp9_packets_depth(data: [u8], packets: [Vp9Packet], width: u32, height: u32,
                                 depth: u32, limits: MediaLimits) -> Result<Vp9Video, MediaError> {
     let extra = depth_offset(depth)?
@@ -802,10 +1055,9 @@ pub fn decode_vp9_packets_depth(data: [u8], packets: [Vp9Packet], width: u32, he
     let _ = validate_image_rgba_bytes(width, height, limits, 0usize)?
     let w = width.to_usize()
     let h = height.to_usize()
-    let count = w * h + 2usize * ((w + 1usize) / 2usize) * ((h + 1usize) / 2usize)
-    let stride = count * sample_size(extra)
-    if packets.len() > limits.max_output_bytes / stride { return Err(media_err(.LimitExceeded, 0usize, 1844u32)) }
-    let cap = min(limits.max_output_bytes / stride, min(limits.max_frames, limits.max_chunks))
+    let min_stride = plane_samples(w, h, 1usize, 1usize) * sample_size(extra)
+    if packets.len() > limits.max_output_bytes / min_stride { return Err(media_err(.LimitExceeded, 0usize, 1844u32)) }
+    let cap = min(limits.max_output_bytes / min_stride, min(limits.max_frames, limits.max_chunks))
     let mut frames: Vec<Vp9Packet> = Vec.with_capacity(packets.len())
     let mut pos = 0usize
     for i in 0usize..packets.len() {
@@ -817,27 +1069,51 @@ pub fn decode_vp9_packets_depth(data: [u8], packets: [Vp9Packet], width: u32, he
         pos = packet.end
     }
     let mut visible = 0usize
+    let mut stride = min_stride
+    let mut format_locked = false
     let mut state = stream(w, h)
-    state.pixels = Vec.with_capacity(stride * frames.len())
     for i in 0usize..frames.len() {
         let packet = frames[i]
         let frame = data[packet.start..packet.end]
-        let show = if extra == 0u32 { 136u8 } else { 152u8 }
-        if frame.len() == 1usize && (frame[0usize] & 248u8) == show {
-            let slot = (frame[0usize] & 7u8).to_usize()
-            if (state.valid_slots & (1usize << slot.to_u32())) == 0usize {
-                return Err(media_err(.InvalidHeader, packet.start, 1853u32))
+        match parse_show_existing(frame, extra) {
+            Some((show_profile, slot)) => {
+                if (state.valid_slots & (1usize << slot.to_u32())) == 0usize {
+                    return Err(media_err(.InvalidHeader, packet.start, 1853u32))
+                }
+                let src_slot = state.slots[slot]
+                if src_slot.profile != show_profile {
+                    return Err(media_err(.InvalidHeader, packet.start, 1854u32))
+                }
+                if src_slot.pool == 0usize {
+                    let src = src_slot.offset
+                    for k in 0usize..stride {
+                        let value = state.pixels[src + k]
+                        state.pixels.push(value)
+                    }
+                } else {
+                    resample_from_scaled(state.scaled[src_slot.pool - 1usize].as_slice(),
+                                         src_slot.width, src_slot.height, src_slot.sub_x, src_slot.sub_y,
+                                         mut state.pixels, w, h, extra)
+                }
             }
-            let src = state.slots[slot]
-            for k in 0usize..stride {
-                let value = state.pixels[src + k]
-                state.pixels.push(value)
+            None => {
+                let hdr = header(frame, limits, state, extra)?
+                if !format_locked {
+                    if hdr.width != w || hdr.height != h { return Err(media_err(.InvalidDimensions, packet.start, 1847u32)) }
+                    stride = plane_samples(w, h, hdr.sub_x, hdr.sub_y) * sample_size(extra)
+                    if frames.len() > limits.max_output_bytes / stride { return Err(media_err(.LimitExceeded, packet.start, 1844u32)) }
+                    state.pixels = Vec.with_capacity(stride * frames.len())
+                    format_locked = true
+                } else {
+                    if hdr.sub_x != state.sub_x || hdr.sub_y != state.sub_y {
+                        return Err(media_err(.InvalidHeader, packet.start, 1848u32))
+                    }
+                    let coded_bytes = plane_samples(hdr.width, hdr.height, hdr.sub_x, hdr.sub_y) * sample_size(extra)
+                    if coded_bytes > limits.max_output_bytes { return Err(media_err(.LimitExceeded, packet.start, 1844u32)) }
+                }
+                append(frame, hdr, mut state, limits)?
+                if !hdr.shown { frames[i].invisible = true }
             }
-        } else {
-            let hdr = header(frame, limits, state, extra)?
-            if hdr.width != w || hdr.height != h { return Err(media_err(.InvalidDimensions, packet.start, 1847u32)) }
-            append(frame, hdr, mut state)?
-            if !hdr.shown { frames[i].invisible = true }
         }
         if !frames[i].invisible { visible += 1usize }
     }
@@ -930,27 +1206,30 @@ fn filter_edge(mut pixels: Vec<u8>, q: usize, step: usize, width: usize, level: 
 }
 
 impl Plane {
-    fn filter(mut self, hdr: Header, chroma: bool) {
-        let sb = if chroma { 8usize } else { 16usize }
+    fn filter(mut self, hdr: Header, sub_x: usize, sub_y: usize) {
+        let sb_x = 16usize >> sub_x.to_u32()
+        let sb_y = 16usize >> sub_y.to_u32()
         let stride = self.width * 4usize
-        for j in 0usize..((self.height + sb - 1usize) / sb) {
-            for i in 0usize..((self.width + sb - 1usize) / sb) {
+        for j in 0usize..((self.height + sb_y - 1usize) / sb_y) {
+            for i in 0usize..((self.width + sb_x - 1usize) / sb_x) {
                 for pass in 0usize..2usize {
                     let step = if pass == 0usize { 1usize } else { stride }
                     let along = if pass == 0usize { stride } else { 1usize }
                     let length = if pass == 0usize { self.width } else { self.height }
-                    for y in (j * sb)..min(self.height, (j + 1usize) * sb) {
-                        for x in (i * sb)..min(self.width, (i + 1usize) * sb) {
+                    let edge_sub = if pass == 0usize { sub_x } else { sub_y }
+                    for y in (j * sb_y)..min(self.height, (j + 1usize) * sb_y) {
+                        for x in (i * sb_x)..min(self.width, (i + 1usize) * sb_x) {
                             let edge = if pass == 0usize { x } else { y }
-                            // The chroma filter takes its mode, transform and level
-                            // from the upper-left luma cell in each aligned 2x2 group.
-                            let cell = if chroma { (y - y % 2usize) * self.width + x - x % 2usize }
-                                       else { y * self.width + x }
+                            // Horizontally/vertically subsampled chroma axes take their mode,
+                            // transform and level from the upper-left cell of each aligned 2-cell pair.
+                            let cy = if sub_y == 1usize { y - y % 2usize } else { y }
+                            let cx = if sub_x == 1usize { x - x % 2usize } else { x }
+                            let cell = cy * self.width + cx
                             let flags = self.sizes[cell].to_usize()
                             let tx = flags & 3usize
-                            let boundary = (!chroma || edge % 2usize == 0usize) && (flags & (8usize << pass.to_u32())) != 0usize
+                            let boundary = (edge_sub == 0usize || edge % 2usize == 0usize) && (flags & (8usize << pass.to_u32())) != 0usize
                             if !boundary && (flags & 4usize) != 0usize { continue }
-                            if chroma && pass == 1usize && y % 2usize != 0usize && self.width % 2usize != 0usize && x + 1usize == self.width {
+                            if sub_x == 1usize && pass == 1usize && y % 2usize != 0usize && self.width % 2usize != 0usize && x + 1usize == self.width {
                                 continue
                             }
                             let level = self.levels[cell].to_i32()

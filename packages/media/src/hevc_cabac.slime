@@ -83,23 +83,39 @@ pub struct Cabac {
     engine: Arithmetic,
 }
 
+fn init_states(qp: i32, table: usize) -> [u8; 155] {
+    let mut states = [0u8; 155]
+    for i in 0usize..states.len() {
+        let value = if i < 148usize { INIT[table * 148usize + i] } else { INTER[i - 148usize] }
+        let m = (value / 16u8).to_i32() * 5i32 - 45i32
+        let n = (value % 16u8).to_i32() * 8i32 - 16i32
+        let init = if qp < 0i32 { 0i32 } else { qp }
+        let raw = ((m * init) >> 4u32) + n
+        let pre = if raw < 1i32 { 1i32 } else if raw > 126i32 { 126i32 } else { raw }
+        states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
+                    else { (2i32 * (pre - 64i32) + 1i32).to_u8() }
+    }
+    states
+}
+
 impl Cabac {
     pub fn start(take input: Bits, qp: i32, table: usize) -> Cabac {
-        let mut states = [0u8; 155]
-        for i in 0usize..states.len() {
-            let value = if i < 148usize { INIT[table * 148usize + i] } else { INTER[i - 148usize] }
-            let m = (value / 16u8).to_i32() * 5i32 - 45i32
-            let n = (value % 16u8).to_i32() * 8i32 - 16i32
-            let init = if qp < 0i32 { 0i32 } else { qp }
-            let raw = ((m * init) >> 4u32) + n
-            let pre = if raw < 1i32 { 1i32 } else if raw > 126i32 { 126i32 } else { raw }
-            states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
-                        else { (2i32 * (pre - 64i32) + 1i32).to_u8() }
-        }
+        let states = init_states(qp, table)
         let mut r = Cabac { bits: input, state: states, synchronized: states, engine: Arithmetic.create() }
         r.engine.start(mut r.bits)
         r
     }
+
+    // Dependent slice segments (H.265 9.3.2.6) preserve context probabilities
+    // from the preceding segment and restart only the arithmetic decoder.
+    pub fn resume(take input: Bits, state: [u8; 155], sync: [u8; 155]) -> Cabac {
+        let mut r = Cabac { bits: input, state: state, synchronized: sync, engine: Arithmetic.create() }
+        r.engine.start(mut r.bits)
+        r
+    }
+
+    pub fn save_state(self) -> [u8; 155] { self.state }
+    pub fn save_sync(self) -> [u8; 155] { self.synchronized }
 
     // In wavefront mode the second CTU's probability states seed the
     // following row, while range and offset restart on a byte boundary.
@@ -107,7 +123,8 @@ impl Cabac {
         self.synchronized = self.state
     }
 
-    pub fn restart(mut self, start: usize, expected: usize) -> bool {
+    pub fn restart_subset(mut self, start: usize, expected: usize, check_len: bool,
+                          reset_tables: bool, qp: i32, table: usize) -> bool {
         if !self.end() || self.bits.failed || self.bits.pos == 0usize { return false }
         let final_bit = self.bits.pos - 1usize
         let mask = 128u8 >> (final_bit % 8usize).to_u32()
@@ -115,20 +132,32 @@ impl Cabac {
         while self.bits.pos % 8usize != 0usize {
             if self.bits.flag() { return false }
         }
-        // Entry offsets count emulation-prevention bytes, but the reader
-        // stores the unescaped RBSP. Recount only this completed row.
-        let end = self.bits.pos / 8usize
-        let mut bytes = end - start
-        let mut zeros = 0usize
-        for i in start..end {
-            let value = self.bits.bytes[i]
-            if zeros == 2usize && value <= 3u8 { bytes += 1usize; zeros = 0usize }
-            zeros = if value == 0u8 { zeros + 1usize } else { 0usize }
+        if check_len {
+            // Entry offsets count emulation-prevention bytes, but the reader
+            // stores the unescaped RBSP. Recount only this completed subset.
+            let end = self.bits.pos / 8usize
+            let mut bytes = end - start
+            let mut zeros = 0usize
+            for i in start..end {
+                let value = self.bits.bytes[i]
+                if zeros == 2usize && value <= 3u8 { bytes += 1usize; zeros = 0usize }
+                zeros = if value == 0u8 { zeros + 1usize } else { 0usize }
+            }
+            if bytes != expected { return false }
         }
-        if bytes != expected { return false }
-        self.state = self.synchronized
+        if reset_tables {
+            let fresh = init_states(qp, table)
+            self.state = fresh
+            self.synchronized = fresh
+        } else {
+            self.state = self.synchronized
+        }
         self.engine.start(mut self.bits)
         !self.bits.failed
+    }
+
+    pub fn restart(mut self, start: usize, expected: usize) -> bool {
+        self.restart_subset(start, expected, true, false, 0i32, 0usize)
     }
 
     pub fn bin(mut self, ctx: usize) -> bool {

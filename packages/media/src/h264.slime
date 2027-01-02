@@ -1,7 +1,7 @@
 //! H.264 Baseline, Main and High, progressive 8-bit 4:2:0 I/P/B video in Annex B and MP4.
 //! Fixed-resolution pictures with ordered slices and a sliding short-term reference window. Output is planar I420.
 
-use super.avc_transform.{add8, Scaling}
+use super.avc_transform.{add8, add8_bypass, Scaling}
 use super.avc_tables.{SCAN8}
 use super.avc_cabac.{Reader, SCAN}
 use super.nal.{picture_order, display_order, cabac_end, Bits, rbsp, NalStream}
@@ -44,6 +44,7 @@ struct Sequence {
     poc_bits: u32,
     poc_zero: bool,
     direct8: bool,
+    bypass: bool,
 }
 
 @copy
@@ -101,16 +102,18 @@ fn skip_vui(mut b: Bits) {
 
 fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaError> {
     let profile = b.read(8u32)
-    if profile != 66u32 && profile != 77u32 && profile != 100u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1402u32)) }
+    if profile != 66u32 && profile != 77u32 && profile != 100u32 && profile != 244u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1402u32)) }
     let flags = b.read(8u32)
     b.read(8u32)
     let id = b.ue()
     let mut scaling = Scaling.flat()
-    if profile == 100u32 {
-        // Progressive 8-bit 4:2:0 without transform bypass.
-        if b.ue() != 1u32 || b.ue() != 0u32 || b.ue() != 0u32 || b.flag() {
+    let mut bypass = false
+    if profile == 100u32 || profile == 244u32 {
+        // Progressive 8-bit 4:2:0, with optional lossless transform bypass.
+        if b.ue() != 1u32 || b.ue() != 0u32 || b.ue() != 0u32 {
             return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2004u32))
         }
+        bypass = b.flag()
         scaling.read(mut b, true)?
     }
     let frame_bits = b.ue() + 4u32
@@ -167,7 +170,7 @@ fn read_sequence(mut b: Bits, limits: MediaLimits) -> Result<Sequence, MediaErro
         return Err(media_err(.LimitExceeded, 0usize, 1407u32))
     }
     Ok(Sequence { scaling: scaling, profile: profile, id: id, cols: cols, rows: rows, left: left, top: top, width: width, height: height,
-                  max_refs: refs.to_usize(), frame_bits: frame_bits, poc_type: poc_type, poc_bits: poc_bits, poc_zero: poc_zero, direct8: direct8 })
+                  max_refs: refs.to_usize(), frame_bits: frame_bits, poc_type: poc_type, poc_bits: poc_bits, poc_zero: poc_zero, direct8: direct8, bypass: bypass })
 }
 
 fn read_params(mut b: Bits, seq: Sequence) -> Result<PictureParams, MediaError> {
@@ -192,7 +195,7 @@ fn read_params(mut b: Bits, seq: Sequence) -> Result<PictureParams, MediaError> 
     let mut cr_offset = offset
     if b.pos < b.data_end() {
         transform8 = b.flag()
-        if seq.profile != 100u32 {
+        if seq.profile != 100u32 && seq.profile != 244u32 {
             return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2005u32))
         }
         scaling.read(mut b, transform8)?
@@ -416,6 +419,35 @@ fn add_block(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, q: i32,
     }
 }
 
+// H.264 §8.5.12 transform bypass for 4x4 luma and chroma blocks.
+// dpcm_mode: 0 vertical accumulation, 1 horizontal accumulation, 2 direct add.
+fn add_block_bypass(mut plane: Vec<u8>, stride: usize, x: usize, y: usize,
+                    block: [i64; 16], dpcm_mode: usize) {
+    if dpcm_mode == 0usize {
+        for col in 0usize..4usize {
+            let mut acc = plane[(y - 1usize) * stride + x + col].to_i64()
+            for row in 0usize..4usize {
+                acc += block[row * 4usize + col]
+                plane[(y + row) * stride + x + col] = if acc < 0i64 { 0u8 } else if acc > 255i64 { 255u8 } else { acc.to_u8() }
+            }
+        }
+    } else if dpcm_mode == 1usize {
+        for row in 0usize..4usize {
+            let mut acc = plane[(y + row) * stride + x - 1usize].to_i64()
+            for col in 0usize..4usize {
+                acc += block[row * 4usize + col]
+                plane[(y + row) * stride + x + col] = if acc < 0i64 { 0u8 } else if acc > 255i64 { 255u8 } else { acc.to_u8() }
+            }
+        }
+    } else {
+        for i in 0usize..16usize {
+            let pos = (y + i / 4usize) * stride + x + i % 4usize
+            let value = plane[pos].to_i64() + block[i]
+            plane[pos] = if value < 0i64 { 0u8 } else if value > 255i64 { 255u8 } else { value.to_u8() }
+        }
+    }
+}
+
 fn mean(a: i32, b: i32) -> i32 { (a + b + 1i32) >> 1u32 }
 
 fn smooth(a: i32, b: i32, c: i32) -> i32 { (a + 2i32 * b + c + 2i32) >> 2u32 }
@@ -631,15 +663,17 @@ fn intra_modes(mut b: Bits, mut reader: Reader, mut modes: Vec<u8>, stride: usiz
 }
 
 fn luma8(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, modes: [u8],
-         stride: usize, x: usize, y: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool, weights: [u8; 64]) -> Result<(), MediaError> {
+         stride: usize, x: usize, y: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool, bypass: bool, weights: [u8; 64]) -> Result<(), MediaError> {
     let grid = stride / 4usize
     for k in 0usize..4usize {
         let bx = x + k % 2usize * 8usize
         let by = y + k / 2usize * 8usize
         let start = by / 4usize * grid + bx / 4usize
+        let mode = modes[start].to_usize()
+        let dpcm = bypass && !inter && (mode == 0usize || mode == 1usize)
         if !inter {
             let nb = within_mb(adj, bx - x, by - y)
-            predict_small(mut plane, stride, bx, by, 8usize, modes[start].to_usize(), nb)?
+            predict_small(mut plane, stride, bx, by, 8usize, mode, nb)?
         }
         if (pattern & (1usize << k.to_u32())) == 0usize { continue }
         let mut block = [0i64; 64]
@@ -658,21 +692,33 @@ fn luma8(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8
                 for j in 0usize..16usize { block[SCAN8[4usize * j + i]] = list[SCAN[j]] }
             }
         }
-        add8(mut plane, stride, bx, by, qp, mut block, weights)?
+        if bypass {
+            add8_bypass(mut plane, stride, bx, by, block, if dpcm { mode } else { 2usize })
+        } else {
+            add8(mut plane, stride, bx, by, qp, mut block, weights)?
+        }
     }
     Ok(())
 }
 
 fn luma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, modes: [u8],
-        stride: usize, x: usize, y: usize, kind: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool, weights: [u8; 16]) -> Result<(), MediaError> {
+        stride: usize, x: usize, y: usize, kind: usize, pattern: usize, qp: i32, adj: Neighbors, inter: bool, bypass: bool, weights: [u8; 16]) -> Result<(), MediaError> {
     let bs = stride / 4usize
     let first = y / 4usize * bs + x / 4usize
     let mut dc = [0i64; 16]
+    let i16_mode = if kind != 0usize { (kind - 1usize) % 4usize } else { 4usize }
+    let i16_dpcm = bypass && kind != 0usize && (i16_mode == 0usize || i16_mode == 1usize)
     if kind != 0usize {
-        predict_large(mut plane, stride, x, y, 16usize, (kind - 1usize) % 4usize, adj)?
+        if i16_dpcm {
+            if (i16_mode == 0usize && !adj.top) || (i16_mode == 1usize && !adj.left) {
+                return Err(media_err(.InvalidData, y * stride + x, 1418u32))
+            }
+        } else {
+            predict_large(mut plane, stride, x, y, 16usize, i16_mode, adj)?
+        }
         if reader.enabled { let _ = reader.dc(mut b, 0usize, 1u8, true, mut dc)? }
         else { let _ = residual(mut b, nc(counts.as_slice(), bs, first, adj), 16usize, mut dc)? }
-        transform(mut dc, true)
+        if !bypass { transform(mut dc, true) }
     }
     for k in 0usize..16usize {
         let i = BLOCKS[k]
@@ -680,24 +726,49 @@ fn luma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>
         let bx = x + (i % 4usize) * 4usize
         let by = y + (i / 4usize) * 4usize
         let nb = within_mb(adj, i % 4usize, i / 4usize)
-        if kind == 0usize && !inter { predict_small(mut plane, stride, bx, by, 4usize, modes[idx].to_usize(), nb)? }
+        let mode = modes[idx].to_usize()
+        let i4_dpcm = bypass && kind == 0usize && !inter && (mode == 0usize || mode == 1usize)
+        if kind == 0usize && !inter {
+            if i4_dpcm {
+                if (mode == 0usize && !nb.top) || (mode == 1usize && !nb.left) {
+                    return Err(media_err(.InvalidData, by * stride + bx, 1417u32))
+                }
+            } else {
+                predict_small(mut plane, stride, bx, by, 4usize, mode, nb)?
+            }
+        }
         let mut block = [0i64; 16]
         if pattern & (1usize << (k / 4usize).to_u32()) != 0usize {
             let category = if kind == 0usize { 2usize } else { 1usize }
             counts[idx] = block_coefficients(mut b, mut reader, counts.as_slice(), bs, idx, nb, category, !inter, mut block)?
         }
-        if kind != 0usize { block[0usize] = (dc[i] * scale(qp, 0usize) * weights[0usize].to_i64() + 32i64) >> 6u32 }
-        if block[0usize] != 0i64 || counts[idx] != 0u8 {
-            add_block(mut plane, stride, bx, by, qp, mut block, kind != 0usize, weights)
+        if kind != 0usize {
+            block[0usize] = if bypass { dc[i] } else { (dc[i] * scale(qp, 0usize) * weights[0usize].to_i64() + 32i64) >> 6u32 }
+        }
+        if i16_dpcm {
+            add_block_bypass(mut plane, stride, bx, by, block, i16_mode)
+        } else if i4_dpcm {
+            add_block_bypass(mut plane, stride, bx, by, block, mode)
+        } else if block[0usize] != 0i64 || counts[idx] != 0u8 {
+            if bypass { add_block_bypass(mut plane, stride, bx, by, block, 2usize) }
+            else { add_block(mut plane, stride, bx, by, qp, mut block, kind != 0usize, weights) }
         }
     }
     Ok(())
 }
 
 fn chroma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u8>, stride: usize, x: usize,
-          y: usize, pattern: usize, qp: i32, mode: usize, dc: [i64; 16], adj: Neighbors, weights: [u8; 16]) -> Result<(), MediaError> {
+          y: usize, pattern: usize, qp: i32, mode: usize, dc: [i64; 16], adj: Neighbors, bypass: bool, weights: [u8; 16]) -> Result<(), MediaError> {
     let modes = [2usize,1usize,0usize,3usize]
-    if mode < 4usize { predict_large(mut plane, stride, x, y, 8usize, modes[mode], adj)? }
+    let pred_mode = if mode < 4usize { modes[mode] } else { 4usize }
+    let c_dpcm = bypass && (pred_mode == 0usize || pred_mode == 1usize)
+    if c_dpcm && pattern >= 16usize {
+        if (pred_mode == 0usize && !adj.top) || (pred_mode == 1usize && !adj.left) {
+            return Err(media_err(.InvalidData, y * stride + x, 1418u32))
+        }
+    } else if mode < 4usize {
+        predict_large(mut plane, stride, x, y, 8usize, pred_mode, adj)?
+    }
     if pattern < 16usize { return Ok(()) }
     let bs = stride / 4usize
     for k in 0usize..4usize {
@@ -709,11 +780,16 @@ fn chroma(mut b: Bits, mut reader: Reader, mut plane: Vec<u8>, mut counts: Vec<u
         if pattern >= 32usize {
             counts[idx] = block_coefficients(mut b, mut reader, counts.as_slice(), bs, idx, nb, 4usize, mode < 4usize, mut block)?
         }
-        let sx = if k % 2usize == 0usize { 1i64 } else { -1i64 }
-        let sy = if k / 2usize == 0usize { 1i64 } else { -1i64 }
-        let value = dc[0usize] + sx * dc[1usize] + sy * dc[2usize] + sx * sy * dc[3usize]
-        block[0usize] = (value * scale(qp, 0usize) * weights[0usize].to_i64()) >> 5u32
-        add_block(mut plane, stride, bx, by, qp, mut block, true, weights)
+        if bypass {
+            block[0usize] = dc[k]
+            add_block_bypass(mut plane, stride, bx, by, block, if c_dpcm { pred_mode } else { 2usize })
+        } else {
+            let sx = if k % 2usize == 0usize { 1i64 } else { -1i64 }
+            let sy = if k / 2usize == 0usize { 1i64 } else { -1i64 }
+            let value = dc[0usize] + sx * dc[1usize] + sy * dc[2usize] + sx * sy * dc[3usize]
+            block[0usize] = (value * scale(qp, 0usize) * weights[0usize].to_i64()) >> 5u32
+            add_block(mut plane, stride, bx, by, qp, mut block, true, weights)
+        }
     }
     Ok(())
 }
@@ -758,6 +834,8 @@ struct Colocated {
 
 struct Reference {
     active: bool,
+    long_term: bool,
+    long_term_idx: u32,
     serial: usize,
     order: i64,
     number: u32,
@@ -765,6 +843,44 @@ struct Reference {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+}
+
+@copy
+struct MmcoOp {
+    op: u32,
+    arg1: u32,
+    arg2: u32,
+}
+
+@copy
+struct Marking {
+    adaptive: bool,
+    idr_flags: u32,
+    count: usize,
+    ops: [MmcoOp; 32],
+}
+
+fn empty_marking() -> Marking {
+    Marking { adaptive: false, idr_flags: 0u32, count: 0usize, ops: [MmcoOp { op: 0u32, arg1: 0u32, arg2: 0u32 }; 32] }
+}
+
+fn same_marking(a: Marking, b: Marking) -> bool {
+    if a.adaptive != b.adaptive || a.idr_flags != b.idr_flags || a.count != b.count { return false }
+    for i in 0usize..a.count {
+        if a.ops[i].op != b.ops[i].op || a.ops[i].arg1 != b.ops[i].arg1 || a.ops[i].arg2 != b.ops[i].arg2 {
+            return false
+        }
+    }
+    true
+}
+
+@copy
+struct AppliedMarking {
+    slot: usize,
+    long_term: bool,
+    long_term_idx: u32,
+    max_long_term_idx: i32,
+    mmco5: bool,
 }
 
 fn separation(later: i64, earlier: i64) -> i32 {
@@ -779,53 +895,215 @@ fn motion_scale(order: i64, past: i64, future: i64) -> i32 {
     clip((separation(order, past) * tx + 32i32) >> 6u32, -1024i32, 1023i32)
 }
 
-// §8.2.5. Marking takes effect only after this picture has finished using
-// the old references. A bit per occupied slot bounds the operation count.
-fn retire(mut b: Bits, refs: [Reference], number: u32, range: u32) -> Result<u32, MediaError> {
-    if !b.flag() { return Ok(0u32) }
-    let mut mask = 65536u32
+// §8.2.5.4. Parse and validate all MMCO ops (0..6) against a simulated DPB
+// snapshot; actual DPB mutations are deferred until the picture completes.
+fn retire(mut b: Bits, refs: [Reference], number: u32, range: u32, max_refs: usize, max_long_term_idx: i32) -> Result<Marking, MediaError> {
+    let mut marking = empty_marking()
+    if !b.flag() { return Ok(marking) }
+    marking.adaptive = true
+    let mut sim_active = [false; 16]
+    let mut sim_lt = [false; 16]
+    let mut sim_num = [0u32; 16]
+    let mut sim_lt_idx = [0u32; 16]
+    for i in 0usize..refs.len() {
+        if i >= 16usize { return Err(media_err(.InvalidData, b.pos / 8usize, 2012u32)) }
+        sim_active[i] = refs[i].active
+        sim_lt[i] = refs[i].long_term
+        sim_num[i] = refs[i].number
+        sim_lt_idx[i] = refs[i].long_term_idx
+    }
+    let mut sim_max_lt = max_long_term_idx
+    let mut has_mmco5 = false
+    let mut has_mmco6 = false
     loop {
         let op = b.ue()
-        if op == 0u32 && !b.failed { return Ok(mask) }
-        if op != 1u32 { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 2010u32)) }
-        let diff = b.ue()
-        if b.failed || diff >= range { return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32)) }
-        let target = (number + range - diff - 1u32) % range
-        let before = mask
-        for i in 0usize..refs.len() {
-            if refs[i].active && refs[i].number == target { mask = mask | (1u32 << i.to_u32()) }
+        if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 2010u32)) }
+        if op == 0u32 { return Ok(marking) }
+        if op > 6u32 || marking.count >= 32usize {
+            return Err(media_err(.InvalidData, b.pos / 8usize, 2010u32))
         }
-        if mask == before { return Err(media_err(.InvalidData, b.pos / 8usize, 2012u32)) }
+        let mut arg1 = 0u32
+        let mut arg2 = 0u32
+        if op == 1u32 {
+            let diff = b.ue()
+            if b.failed || diff >= range { return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32)) }
+            arg1 = diff
+            let target = (number + range - diff - 1u32) % range
+            let mut found = false
+            for i in 0usize..refs.len() {
+                if sim_active[i] && !sim_lt[i] && sim_num[i] == target {
+                    sim_active[i] = false
+                    found = true
+                }
+            }
+            if !found { return Err(media_err(.InvalidData, b.pos / 8usize, 2012u32)) }
+        } else if op == 2u32 {
+            let lt_pic = b.ue()
+            if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 2011u32)) }
+            arg1 = lt_pic
+            let mut found = false
+            for i in 0usize..refs.len() {
+                if sim_active[i] && sim_lt[i] && sim_lt_idx[i] == lt_pic {
+                    sim_active[i] = false
+                    found = true
+                }
+            }
+            if !found { return Err(media_err(.InvalidData, b.pos / 8usize, 2012u32)) }
+        } else if op == 3u32 {
+            let diff = b.ue()
+            let lt_idx = b.ue()
+            if b.failed || diff >= range || sim_max_lt < 0i32 || lt_idx > sim_max_lt.to_u32() {
+                return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32))
+            }
+            arg1 = diff
+            arg2 = lt_idx
+            let target = (number + range - diff - 1u32) % range
+            let mut matched = 16usize
+            for i in 0usize..refs.len() {
+                if sim_active[i] && !sim_lt[i] && sim_num[i] == target { matched = i; break }
+            }
+            if matched == 16usize { return Err(media_err(.InvalidData, b.pos / 8usize, 2012u32)) }
+            for i in 0usize..refs.len() {
+                if sim_active[i] && sim_lt[i] && sim_lt_idx[i] == lt_idx { sim_active[i] = false }
+            }
+            sim_lt[matched] = true
+            sim_lt_idx[matched] = lt_idx
+        } else if op == 4u32 {
+            let max_plus1 = b.ue()
+            if b.failed || max_plus1.to_usize() > max_refs {
+                return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32))
+            }
+            arg1 = max_plus1
+            sim_max_lt = max_plus1.to_i32() - 1i32
+            for i in 0usize..refs.len() {
+                if sim_active[i] && sim_lt[i] && sim_lt_idx[i].to_i32() > sim_max_lt {
+                    sim_active[i] = false
+                }
+            }
+        } else if op == 5u32 {
+            if has_mmco5 { return Err(media_err(.InvalidData, b.pos / 8usize, 2012u32)) }
+            for i in 0usize..refs.len() { sim_active[i] = false }
+            sim_max_lt = -1i32
+            has_mmco5 = true
+        } else {
+            let lt_idx = b.ue()
+            if b.failed || has_mmco6 || sim_max_lt < 0i32 || lt_idx > sim_max_lt.to_u32() {
+                return Err(media_err(.InvalidData, b.pos / 8usize, 2011u32))
+            }
+            arg1 = lt_idx
+            for i in 0usize..refs.len() {
+                if sim_active[i] && sim_lt[i] && sim_lt_idx[i] == lt_idx { sim_active[i] = false }
+            }
+            has_mmco6 = true
+        }
+        marking.ops[marking.count] = MmcoOp { op: op, arg1: arg1, arg2: arg2 }
+        marking.count += 1usize
     }
 }
 
-fn destination(mut refs: Vec<Reference>, limit: usize, mask: u32) -> Result<usize, MediaError> {
+fn apply_marking(mut refs: Vec<Reference>, limit: usize, marking: Marking, number: u32, range: u32,
+                 initial_max_lt: i32) -> Result<AppliedMarking, MediaError> {
+    let mut max_long_term_idx = initial_max_lt
+    let mut cur_lt = false
+    let mut cur_lt_idx = 0u32
+    let mut mmco5 = false
+    if marking.adaptive {
+        for k in 0usize..marking.count {
+            let cmd = marking.ops[k]
+            if cmd.op == 1u32 {
+                let target = (number + range - cmd.arg1 - 1u32) % range
+                for i in 0usize..refs.len() {
+                    if refs[i].active && !refs[i].long_term && refs[i].number == target {
+                        refs[i].active = false
+                    }
+                }
+            } else if cmd.op == 2u32 {
+                for i in 0usize..refs.len() {
+                    if refs[i].active && refs[i].long_term && refs[i].long_term_idx == cmd.arg1 {
+                        refs[i].active = false
+                    }
+                }
+            } else if cmd.op == 3u32 {
+                let target = (number + range - cmd.arg1 - 1u32) % range
+                let mut matched = refs.len()
+                for i in 0usize..refs.len() {
+                    if refs[i].active && !refs[i].long_term && refs[i].number == target {
+                        matched = i
+                        break
+                    }
+                }
+                if matched == refs.len() { return Err(media_err(.InvalidData, 0usize, 2012u32)) }
+                for i in 0usize..refs.len() {
+                    if refs[i].active && refs[i].long_term && refs[i].long_term_idx == cmd.arg2 {
+                        refs[i].active = false
+                    }
+                }
+                refs[matched].long_term = true
+                refs[matched].long_term_idx = cmd.arg2
+            } else if cmd.op == 4u32 {
+                max_long_term_idx = cmd.arg1.to_i32() - 1i32
+                for i in 0usize..refs.len() {
+                    if refs[i].active && refs[i].long_term && refs[i].long_term_idx.to_i32() > max_long_term_idx {
+                        refs[i].active = false
+                    }
+                }
+            } else if cmd.op == 5u32 {
+                for i in 0usize..refs.len() { refs[i].active = false }
+                max_long_term_idx = -1i32
+                mmco5 = true
+            } else if cmd.op == 6u32 {
+                for i in 0usize..refs.len() {
+                    if refs[i].active && refs[i].long_term && refs[i].long_term_idx == cmd.arg1 {
+                        refs[i].active = false
+                    }
+                }
+                cur_lt = true
+                cur_lt_idx = cmd.arg1
+            }
+        }
+    }
     let mut slot = refs.len()
-    let mut oldest = 0usize
+    let mut oldest = refs.len()
     for i in 0usize..refs.len() {
-        if mask & (1u32 << i.to_u32()) != 0u32 { refs[i].active = false }
         if !refs[i].active { slot = i }
-        if refs[i].serial < refs[oldest].serial { oldest = i }
+        else if !refs[i].long_term && (oldest == refs.len() || refs[i].serial < refs[oldest].serial) {
+            oldest = i
+        }
     }
-    if slot < limit { return Ok(slot) }
-    if mask != 0u32 { return Err(media_err(.InvalidData, 0usize, 2013u32)) }
-    Ok(oldest)
+    if slot < limit {
+        return Ok(AppliedMarking { slot: slot, long_term: cur_lt, long_term_idx: cur_lt_idx, max_long_term_idx: max_long_term_idx, mmco5: mmco5 })
+    }
+    if marking.adaptive || oldest == refs.len() {
+        return Err(media_err(.InvalidData, 0usize, 2013u32))
+    }
+    Ok(AppliedMarking { slot: oldest, long_term: cur_lt, long_term_idx: cur_lt_idx, max_long_term_idx: max_long_term_idx, mmco5: mmco5 })
 }
 
-// With direct_8x8_inference_flag, each future direct block uses one
-// corner of the co-located macroblock. Save its picture identity before
-// the decoded-picture buffer can reuse the corresponding slot.
+// Save co-located motion metadata at 8x8 corners (direct_8x8_inference_flag)
+// or full 4x4 grid (!direct_8x8_inference_flag) before DPB slot reuse.
 fn field(frame: Frame, refs: [Reference], seq: Sequence) -> Vec<Colocated> {
     let mut grid: Vec<Colocated> = Vec.new()
-    if seq.poc_type != 0u32 || !seq.direct8 { return grid }
-    for y in 0usize..(seq.rows * 2usize) {
-        for x in 0usize..(seq.cols * 2usize) {
-            let p = (y / 2usize * 4usize + y % 2usize * 3usize) * seq.cols * 4usize +
-                    x / 2usize * 4usize + x % 2usize * 3usize
-            let mut mv = frame.mvs[p]
-            if mv.reference < 0i32 && frame.bi { mv = frame.backward[p] }
-            let serial = if mv.reference < 0i32 { 0usize } else { refs[mv.slot].serial }
-            grid.push(Colocated { serial: serial, reference: mv.reference, x: mv.x, y: mv.y })
+    if seq.poc_type != 0u32 { return grid }
+    if seq.direct8 {
+        for y in 0usize..(seq.rows * 2usize) {
+            for x in 0usize..(seq.cols * 2usize) {
+                let p = (y / 2usize * 4usize + y % 2usize * 3usize) * seq.cols * 4usize +
+                        x / 2usize * 4usize + x % 2usize * 3usize
+                let mut mv = frame.mvs[p]
+                if mv.reference < 0i32 && frame.bi { mv = frame.backward[p] }
+                let serial = if mv.reference < 0i32 { 0usize } else { refs[mv.slot].serial }
+                grid.push(Colocated { serial: serial, reference: mv.reference, x: mv.x, y: mv.y })
+            }
+        }
+    } else {
+        for y in 0usize..(seq.rows * 4usize) {
+            for x in 0usize..(seq.cols * 4usize) {
+                let p = y * seq.cols * 4usize + x
+                let mut mv = frame.mvs[p]
+                if mv.reference < 0i32 && frame.bi { mv = frame.backward[p] }
+                let serial = if mv.reference < 0i32 { 0usize } else { refs[mv.slot].serial }
+                grid.push(Colocated { serial: serial, reference: mv.reference, x: mv.x, y: mv.y })
+            }
         }
     }
     grid
@@ -946,7 +1224,9 @@ fn direct_pair(col: Colocated, refs: [Reference], lists: [RefList; 2], order: i6
                spatial: bool, prediction: [Motion; 2]) -> Result<[Motion; 2], MediaError> {
     let mut pair = [vector(0i32); 2]
     if spatial {
-        let zero = col.reference == 0i32 && distance(col.x, 0i32) <= 1i32 && distance(col.y, 0i32) <= 1i32
+        let col_slot = lists[1usize].slots[0usize]
+        let zero = col_slot < refs.len() && !refs[col_slot].long_term &&
+                   col.reference == 0i32 && distance(col.x, 0i32) <= 1i32 && distance(col.y, 0i32) <= 1i32
         for i in 0usize..2usize {
             if !zero || prediction[i].reference != 0i32 { pair[i] = prediction[i] }
         }
@@ -958,12 +1238,22 @@ fn direct_pair(col: Colocated, refs: [Reference], lists: [RefList; 2], order: i6
             index += 1usize
         }
         if index == lists[0usize].count { return Err(media_err(.InvalidData, 0usize, 2014u32)) }
-        let factor = motion_scale(order, refs[lists[0usize].slots[index]].order, refs[lists[1usize].slots[0usize]].order)
+        let slot0 = lists[0usize].slots[index]
+        let slot1 = lists[1usize].slots[0usize]
         pair[0usize].reference = index.to_i32()
-        pair[0usize].x = (factor * col.x + 128i32) >> 8u32
-        pair[0usize].y = (factor * col.y + 128i32) >> 8u32
-        pair[1usize].x = pair[0usize].x - col.x
-        pair[1usize].y = pair[0usize].y - col.y
+        // §8.4.1.2.3: long-term refIdxL0 or td == 0 copies mvCol without POC scaling.
+        if refs[slot0].long_term || separation(refs[slot1].order, refs[slot0].order) == 0i32 {
+            pair[0usize].x = col.x
+            pair[0usize].y = col.y
+            pair[1usize].x = 0i32
+            pair[1usize].y = 0i32
+        } else {
+            let factor = motion_scale(order, refs[slot0].order, refs[slot1].order)
+            pair[0usize].x = (factor * col.x + 128i32) >> 8u32
+            pair[0usize].y = (factor * col.y + 128i32) >> 8u32
+            pair[1usize].x = pair[0usize].x - col.x
+            pair[1usize].y = pair[0usize].y - col.y
+        }
     }
     for i in 0usize..2usize {
         if pair[i].reference < 0i32 { continue }
@@ -979,7 +1269,7 @@ fn direct_pair(col: Colocated, refs: [Reference], lists: [RefList; 2], order: i6
 
 fn read_motion(mut b: Bits, mut reader: Reader, mut frame: Frame, stride: usize, first: usize,
                x: usize, y: usize, kind: usize, skip: bool, lists: [RefList; 2], refs: [Reference],
-               spatial: bool) -> Result<bool, MediaError> {
+               spatial: bool, direct8: bool) -> Result<bool, MediaError> {
     let bi = frame.bi
     let parts = layout(mut b, mut reader, bi, kind)?
     let w = parts.width
@@ -1024,15 +1314,17 @@ fn read_motion(mut b: Bits, mut reader: Reader, mut frame: Frame, stride: usize,
     }
     for k in 0usize..parts.count {
         let direct = parts.modes[k] == 0usize
-        let sw = if direct { 2usize } else if parts.shapes[k] >= 2usize { 1usize } else { w }
-        let sh = if direct { 2usize } else if parts.shapes[k] % 2usize != 0usize { 1usize } else { h }
+        let direct_step = if direct8 { 2usize } else { 1usize }
+        let sw = if direct { direct_step } else if parts.shapes[k] >= 2usize { 1usize } else { w }
+        let sh = if direct { direct_step } else if parts.shapes[k] % 2usize != 0usize { 1usize } else { h }
         for j in 0usize..(w * h / (sw * sh)) {
             let col = x + k * w % 4usize + j * sw % w
             let row = y + k * w / 4usize * h + j * sw / w * sh
             let mut pair = [vector(-1i32); 2]
             if direct {
                 let slot = lists[1usize].slots[0usize]
-                let at = row / 2usize * (stride / 2usize) + col / 2usize
+                let at = if direct8 { row / 2usize * (stride / 2usize) + col / 2usize }
+                         else { row * stride + col }
                 if slot >= refs.len() || at >= refs[slot].colocated.len() {
                     return Err(media_err(.InvalidData, b.pos / 8usize, 2016u32))
                 }
@@ -1178,13 +1470,18 @@ impl RefList {
             let mut j = n
             while j != 0usize {
                 let other = self.slots[j - 1usize]
-                let earlier = if !bi { refs[i].serial > refs[other].serial } else {
-                    let past = refs[i].order < order
-                    let same_side = past == (refs[other].order < order)
-                    if !same_side { past != backward }
-                    else if past { refs[i].order > refs[other].order }
-                    else { refs[i].order < refs[other].order }
-                }
+                let lt_a = refs[i].long_term
+                let lt_b = refs[other].long_term
+                let earlier = if lt_a != lt_b { !lt_a }
+                    else if lt_a { refs[i].long_term_idx < refs[other].long_term_idx }
+                    else if !bi { refs[i].serial > refs[other].serial }
+                    else {
+                        let past = refs[i].order < order
+                        let same_side = past == (refs[other].order < order)
+                        if !same_side { past != backward }
+                        else if past { refs[i].order > refs[other].order }
+                        else { refs[i].order < refs[other].order }
+                    }
                 if !earlier { break }
                 self.slots[j] = other
                 j -= 1usize
@@ -1207,24 +1504,35 @@ impl RefList {
         Ok(index)
     }
 
-    // §8.2.4.3.1. PicNum prediction wraps at MaxFrameNum. Insert at the
-    // current position and remove later copies, preserving earlier entries.
+    // §8.2.4.3.1. PicNum prediction wraps at MaxFrameNum; idc == 2 matches
+    // active long-term picture numbers. Insert at index and remove later copies.
     fn modify(mut self, mut b: Bits, refs: [Reference], current: u32, range: u32) -> Result<(), MediaError> {
         let mut number = current
         let mut index = 0usize
         loop {
             let op = b.ue()
+            if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 2008u32)) }
             if op == 3u32 { return Ok(()) }
-            if op == 2u32 { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1443u32)) }
-            let delta = b.ue()
-            if b.failed || op > 1u32 || delta >= range || index >= self.count {
+            if op > 2u32 || index >= self.count {
                 return Err(media_err(.InvalidData, b.pos / 8usize, 2008u32))
             }
-            number = if op == 0u32 { (number + range - delta - 1u32) % range }
-                     else { (number + delta + 1u32) % range }
             let mut slot = 16usize
-            for i in 0usize..refs.len() {
-                if refs[i].active && refs[i].number == number { slot = i; break }
+            if op == 2u32 {
+                let lt_pic = b.ue()
+                if b.failed { return Err(media_err(.Truncated, b.pos / 8usize, 2008u32)) }
+                for i in 0usize..refs.len() {
+                    if refs[i].active && refs[i].long_term && refs[i].long_term_idx == lt_pic { slot = i; break }
+                }
+            } else {
+                let delta = b.ue()
+                if b.failed || delta >= range {
+                    return Err(media_err(.InvalidData, b.pos / 8usize, 2008u32))
+                }
+                number = if op == 0u32 { (number + range - delta - 1u32) % range }
+                         else { (number + delta + 1u32) % range }
+                for i in 0usize..refs.len() {
+                    if refs[i].active && !refs[i].long_term && refs[i].number == number { slot = i; break }
+                }
             }
             if slot == 16usize { return Err(media_err(.InvalidData, b.pos / 8usize, 2009u32)) }
             let mut carried = slot
@@ -1422,7 +1730,7 @@ struct Frame {
     id: u32,
     poc: i32,
     delta: i32,
-    marking: u32,
+    marking: Marking,
 }
 
 fn new_frame(seq: Sequence) -> Frame {
@@ -1442,7 +1750,7 @@ fn new_frame(seq: Sequence) -> Frame {
         q_c: alloc_zeroed_bytes(count),
         q_cr: alloc_zeroed_bytes(count),
         filters: Vec.with_capacity(count),
-        id: 0u32, poc: 0i32, delta: 0i32, marking: 0u32,
+        id: 0u32, poc: 0i32, delta: 0i32, marking: empty_marking(),
     }
 }
 
@@ -1487,14 +1795,14 @@ fn project(mut frame: Frame, src: Reference, bx: usize, by: usize, stride: usize
 }
 
 fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, refs: [Reference],
-              previous: i64, retained: bool, idr: bool, expected_number: u32) -> Result<(), MediaError> {
+              previous: i64, retained: bool, idr: bool, expected_number: u32, max_long_term_idx: i32) -> Result<(), MediaError> {
     let first = b.ue().to_usize()
     let slice_type = b.ue()
     let predictive = !idr && slice_type != 2u32 && slice_type != 7u32
     let bi = predictive && (slice_type == 1u32 || slice_type == 6u32)
     let expected_type = if bi { 1u32 } else if predictive { 0u32 } else { 2u32 }
     if first != frame.filters.len() || (slice_type != expected_type && slice_type != expected_type + 5u32) ||
-       (bi && (seq.profile == 66u32 || seq.poc_type != 0u32 || !seq.direct8)) {
+       (bi && (seq.profile == 66u32 || seq.poc_type != 0u32)) {
         return Err(media_err(.UnsupportedFeature, 0usize, 1420u32))
     }
     let parent = b.ue()
@@ -1515,7 +1823,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
     let top = if idr { poc.to_i64() } else if seq.poc_type == 0u32 { picture_order(previous, poc, seq.poc_bits) } else { 0i64 }
     let order = if delta_poc < 0i32 { top + delta_poc.to_i64() } else { top }
     let mut lists = [empty_list(); 2]
-    let mut marking = 0u32
+    let mut marking = empty_marking()
     let spatial = bi && b.flag()
     if predictive {
         let override_count = b.flag()
@@ -1527,13 +1835,22 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         let n = lists[0usize].initialize(refs, order, bi, false)
         lists[0usize].count = last0.to_usize() + 1usize
         if bi {
-            lists[1usize].initialize(refs, order, bi, true)
+            let n1 = lists[1usize].initialize(refs, order, bi, true)
             lists[1usize].count = last1.to_usize() + 1usize
             // For identical lists §8.2.4.2.3 swaps the first two L1 entries.
-            if n > 1usize && lists[0usize].slots[0usize] == lists[1usize].slots[0usize] {
-                let first_slot = lists[1usize].slots[0usize]
-                lists[1usize].slots[0usize] = lists[1usize].slots[1usize]
-                lists[1usize].slots[1usize] = first_slot
+            if n > 1usize && n == n1 {
+                let mut identical_lists = true
+                for k in 0usize..n {
+                    if lists[0usize].slots[k] != lists[1usize].slots[k] {
+                        identical_lists = false
+                        break
+                    }
+                }
+                if identical_lists {
+                    let first_slot = lists[1usize].slots[0usize]
+                    lists[1usize].slots[0usize] = lists[1usize].slots[1usize]
+                    lists[1usize].slots[1usize] = first_slot
+                }
             }
         }
         for i in 0usize..(if bi { 2usize } else { 1usize }) {
@@ -1548,10 +1865,13 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         }
     }
     if idr {
-        marking = b.read(2u32)
-        if marking & 1u32 != 0u32 { return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1444u32)) }
+        let flags = b.read(2u32)
+        if b.failed || (flags & 1u32 != 0u32 && seq.max_refs == 0usize) {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 1444u32))
+        }
+        marking.idr_flags = flags
     } else if retained {
-        marking = retire(mut b, refs, frame_num, 1u32 << seq.frame_bits)?
+        marking = retire(mut b, refs, frame_num, 1u32 << seq.frame_bits, seq.max_refs, max_long_term_idx)?
     }
     if first == 0usize {
         frame.bi = bi
@@ -1565,7 +1885,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         frame.poc = poc
         frame.delta = delta_poc
         frame.marking = marking
-    } else if frame.id != id || frame.poc != poc || frame.delta != delta_poc || frame.marking != marking || frame.bi != bi {
+    } else if frame.id != id || frame.poc != poc || frame.delta != delta_poc || !same_marking(frame.marking, marking) || frame.bi != bi {
         return Err(media_err(.InvalidHeader, b.pos / 8usize, 1438u32))
     }
     let table = if pps.cabac && predictive { b.ue().to_usize() + 1usize } else { 0usize }
@@ -1620,7 +1940,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         intra_modes(mut b, mut reader, mut frame.modes, grid, start, small, transform8, adj)?
         if inter {
             large_parts = read_motion(mut b, mut reader, mut frame, grid, first, x / 4usize, y / 4usize,
-                                      mb_type, skipped, lists, refs, spatial)?
+                                      mb_type, skipped, lists, refs, spatial, seq.direct8)?
             predict_inter(mut frame, refs, x, y, stride, lists, pps.weight_b)
             if skipped {
                 frame.q_y[mb] = qp.to_u8()
@@ -1637,8 +1957,13 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             }
         }
         if kind == 25usize {
-            while b.pos % 8usize != 0usize {
-                if b.failed || b.flag() { return Err(media_err(.InvalidData, b.pos / 8usize, 1424u32)) }
+            if pps.cabac {
+                if b.failed || b.pos == 0usize { return Err(media_err(.InvalidData, b.pos / 8usize, 1424u32)) }
+                b.pos = (b.pos + 7usize) / 8usize * 8usize
+            } else {
+                while b.pos % 8usize != 0usize {
+                    if b.failed || b.flag() { return Err(media_err(.InvalidData, b.pos / 8usize, 1424u32)) }
+                }
             }
             pcm(mut b, mut frame.y_plane, mut frame.y_counts, stride, x, y, 16usize)
             pcm(mut b, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, 8usize)
@@ -1670,6 +1995,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             if delta < -26i32 || delta > 25i32 { return Err(media_err(.InvalidData, b.pos / 8usize, 1427u32)) }
             qp = (qp + delta + 52i32) % 52i32
         }
+        let mb_bypass = seq.bypass && qp == 0i32
         let cq = chroma_qp(qp, pps.chroma_offset)
         frame.q_y[mb] = qp.to_u8()
         frame.q_c[mb] = cq.to_u8()
@@ -1679,10 +2005,10 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         let base = group * 3usize
         if transform8 {
             luma8(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(),
-                  stride, x, y, pattern, qp, adj, inter, pps.scaling.large[group])?
+                  stride, x, y, pattern, qp, adj, inter, mb_bypass, pps.scaling.large[group])?
         } else {
             luma(mut b, mut reader, mut frame.y_plane, mut frame.y_counts, frame.modes.as_slice(),
-                 stride, x, y, kind, pattern, qp, adj, inter, pps.scaling.small[base])?
+                 stride, x, y, kind, pattern, qp, adj, inter, mb_bypass, pps.scaling.small[base])?
         }
         let mut u_dc = [0i64; 16]
         let mut v_dc = [0i64; 16]
@@ -1693,8 +2019,8 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
             let _ = residual(mut b, 0usize, 4usize, mut u_dc)?
             let _ = residual(mut b, 0usize, 4usize, mut v_dc)?
         }
-        chroma(mut b, mut reader, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, u_dc, adj, pps.scaling.small[base + 1usize])?
-        chroma(mut b, mut reader, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cr, c_mode, v_dc, adj, pps.scaling.small[base + 2usize])?
+        chroma(mut b, mut reader, mut frame.u_plane, mut frame.u_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cq, c_mode, u_dc, adj, mb_bypass, pps.scaling.small[base + 1usize])?
+        chroma(mut b, mut reader, mut frame.v_plane, mut frame.v_counts, stride / 2usize, x / 2usize, y / 2usize, pattern, cr, c_mode, v_dc, adj, mb_bypass, pps.scaling.small[base + 2usize])?
         if pps.cabac { done = reader.end(mut b) }
     }
     // CABAC consumes the stop bit as part of the terminating decision.
@@ -1799,6 +2125,7 @@ fn decode_stream(data: [u8], limits: MediaLimits, single: bool) -> Result<AvcVid
 fn same_layout(a: Sequence, b: Sequence) -> bool {
     a.cols == b.cols && a.rows == b.rows && a.left == b.left && a.top == b.top &&
     a.profile == b.profile && a.max_refs == b.max_refs && a.direct8 == b.direct8 &&
+    a.bypass == b.bypass &&
     a.frame_bits == b.frame_bits && a.poc_type == b.poc_type && a.poc_bits == b.poc_bits &&
     a.poc_zero == b.poc_zero && a.id == b.id
 }
@@ -1839,7 +2166,7 @@ fn parse_avcc_entry(data: [u8], span: Span, width: u32, height: u32, limits: Med
     }
     stream.pos += 1usize
     let unit = stream.unit(data)?
-    if seq.profile == 100u32 && end - stream.pos == 4usize {
+    if (seq.profile == 100u32 || seq.profile == 244u32) && end - stream.pos == 4usize {
         let p = stream.pos
         if data[p] != 253u8 || data[p + 1usize] != 248u8 || data[p + 2usize] != 248u8 || data[p + 3usize] != 0u8 {
             return Err(media_err(.UnsupportedFeature, p, 2006u32))
@@ -1873,6 +2200,7 @@ fn decode_frames_multi(data: [u8], limits: MediaLimits, single: bool, mut stream
     let frame_bytes = seq.width * seq.height * 3usize / 2usize
     let mut pixels: Vec<u8> = Vec.new()
     let mut refs: Vec<Reference> = Vec.new()
+    let mut max_long_term_idx = -1i32
     let mut previous = 0i64
     let mut orders: Vec<i64> = Vec.new()
     let mut count = 0usize
@@ -1934,13 +2262,14 @@ fn decode_frames_multi(data: [u8], limits: MediaLimits, single: bool, mut stream
             previous = 0i64
             orders = Vec.new()
             refs = Vec.with_capacity(seq.max_refs)
+            max_long_term_idx = -1i32
         }
         let mut frame = new_frame(seq)
-        read_slice(mut first, seq, pps, mut frame, refs.as_slice(), previous, retained, idr, number)?
+        read_slice(mut first, seq, pps, mut frame, refs.as_slice(), previous, retained, idr, number, max_long_term_idx)?
         while frame.filters.len() < seq.cols * seq.rows {
             let mut slice = next_nal(mut stream, data, kind, pps.cabac, active_config)?
             if (stream.kind & 96u8 != 0u8) != retained { return Err(media_err(.InvalidHeader, stream.pos, 2018u32)) }
-            read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), previous, retained, idr, number)?
+            read_slice(mut slice, seq, pps, mut frame, refs.as_slice(), previous, retained, idr, number, max_long_term_idx)?
         }
         if indexed {
             while stream.pos < stream.end {
@@ -1961,8 +2290,37 @@ fn decode_frames_multi(data: [u8], limits: MediaLimits, single: bool, mut stream
         count += 1usize
         if retained && seq.max_refs > 0usize && (count < samples.len() || (!indexed && stream.pos < stream.end)) {
             let colocated = field(frame, refs.as_slice(), seq)
-            let slot = destination(mut refs, seq.max_refs, if idr { 0u32 } else { frame.marking })?
-            let reference = Reference { active: true, serial: count, order: frame.order, number: frame.number,
+            let mut cur_lt = false
+            let mut cur_lt_idx = 0u32
+            let mut mmco5 = false
+            let slot = if idr {
+                if frame.marking.idr_flags & 1u32 != 0u32 {
+                    cur_lt = true
+                    cur_lt_idx = 0u32
+                    max_long_term_idx = 0i32
+                } else {
+                    max_long_term_idx = -1i32
+                }
+                0usize
+            } else {
+                let applied = apply_marking(mut refs, seq.max_refs, frame.marking, frame.number, 1u32 << seq.frame_bits, max_long_term_idx)?
+                max_long_term_idx = applied.max_long_term_idx
+                cur_lt = applied.long_term
+                cur_lt_idx = applied.long_term_idx
+                mmco5 = applied.mmco5
+                applied.slot
+            }
+            if mmco5 {
+                let temp = frame.order
+                frame.top -= temp
+                frame.order = 0i64
+                frame.number = 0u32
+                previous = frame.top
+                number = 1u32 % (1u32 << seq.frame_bits)
+                orders = Vec.new()
+            }
+            let reference = Reference { active: true, long_term: cur_lt, long_term_idx: cur_lt_idx,
+                                        serial: count, order: frame.order, number: frame.number,
                                         colocated: colocated, y: frame.y_plane, u: frame.u_plane, v: frame.v_plane }
             if slot == refs.len() { refs.push(reference) } else { refs[slot] = reference }
         }

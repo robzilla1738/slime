@@ -71,13 +71,17 @@ impl Wedge {
     }
 
     pub fn weight(self, col: usize, row: usize, scale: usize) -> i32 {
+        self.weight_xy(col, row, scale, scale)
+    }
+
+    pub fn weight_xy(self, col: usize, row: usize, scale_x: usize, scale_y: usize) -> i32 {
         let mut sum = 0i32
-        for j in 0usize..scale {
-            for i in 0usize..scale {
-                sum += self.value(col * scale + i, row * scale + j)
+        for j in 0usize..scale_y {
+            for i in 0usize..scale_x {
+                sum += self.value(col * scale_x + i, row * scale_y + j)
             }
         }
-        let n = (scale * scale).to_i32()
+        let n = (scale_x * scale_y).to_i32()
         if self.invert { sum = n * 64i32 - sum }
         (sum + n / 2i32) / n
     }
