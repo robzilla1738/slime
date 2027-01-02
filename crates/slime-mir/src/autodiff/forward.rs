@@ -209,8 +209,17 @@ fn transform_one_forward(
             span,
         });
         ctx.cur_bb = call_bb;
-        let dy = emit_forward_intrinsic(&mut ctx, intr, &orig.ret_ty, x, dx)
-            .unwrap_or_else(|| fzero(&orig.ret_ty));
+        let dy = emit_forward_intrinsic(&mut ctx, intr, &orig.ret_ty, x, dx).ok_or_else(|| {
+            AutodiffError::new(
+                "E_AD_UNSUPPORTED_OP",
+                format!(
+                    "intrinsic `{}` has no forward derivative rule",
+                    crate::ops::table::intrinsic_spec(intr).id
+                ),
+                &orig.name,
+                span,
+            )
+        })?;
         let pair = ctx.assign_new(
             "__ad_ret",
             Type::Tuple(vec![orig.ret_ty.clone(), orig.ret_ty.clone()]),
@@ -329,54 +338,76 @@ fn tangent_place(
         _ => ty.clone(),
     };
     let mut projs = Vec::with_capacity(p.projections.len());
+    let mut downcast_variant: Option<u32> = None;
     for pr in &p.projections {
         match pr {
             Projection::Deref => {
                 let Type::Ref { inner, .. } = ty else { return None };
                 ty = *inner;
                 tan_ty = ty.clone();
+                downcast_variant = None;
                 projs.push(Projection::Deref);
             }
-            Projection::Field(idx) => match ty {
-                Type::Struct(sid) => {
-                    let layout = tmap.struct_layout(sid)?;
-                    let t_idx = (*layout.field_map.get(*idx as usize)?)?;
-                    let fty = module.structs[sid.index()].fields[*idx as usize].ty.clone();
-                    ty = fty;
-                    tan_ty = layout.tangent_fields[t_idx as usize].clone();
+            Projection::Field(idx) => {
+                if let Some(variant) = downcast_variant.take() {
+                    let Type::Enum(eid) = ty else { return None };
+                    let layout = tmap.enum_layout(eid)?;
+                    let t_idx = (*layout.variant_field_maps.get(variant as usize)?.get(*idx as usize)?)?;
+                    let pty = module.enums[eid.index()].variants[variant as usize].payload[*idx as usize].clone();
+                    ty = pty;
+                    tan_ty = layout.variant_fields[variant as usize][t_idx as usize].clone();
                     projs.push(Projection::Field(t_idx));
+                    continue;
                 }
-                Type::Tuple(ref elems) => {
-                    let (fm, cnt) = tmap.tuple_field_map(module, elems);
-                    let t_idx = (*fm.get(*idx as usize)?)?;
-                    let ety = elems[*idx as usize].clone();
-                    ty = ety;
-                    tan_ty = ty.clone();
-                    if cnt > 1 {
+                match ty {
+                    Type::Struct(sid) => {
+                        let layout = tmap.struct_layout(sid)?;
+                        let t_idx = (*layout.field_map.get(*idx as usize)?)?;
+                        let fty = module.structs[sid.index()].fields[*idx as usize].ty.clone();
+                        ty = fty;
+                        tan_ty = layout.tangent_fields[t_idx as usize].clone();
                         projs.push(Projection::Field(t_idx));
                     }
+                    Type::Tuple(ref elems) => {
+                        let (fm, cnt) = tmap.tuple_field_map(module, elems);
+                        let t_idx = (*fm.get(*idx as usize)?)?;
+                        let ety = elems[*idx as usize].clone();
+                        ty = ety;
+                        tan_ty = ty.clone();
+                        if cnt > 1 {
+                            projs.push(Projection::Field(t_idx));
+                        }
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
+                        ty = Type::F32;
+                        tan_ty = Type::F32;
+                        projs.push(Projection::Field(*idx));
+                    }
+                    _ => return None,
                 }
-                Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
-                    ty = Type::F32;
-                    tan_ty = Type::F32;
-                    projs.push(Projection::Field(*idx));
+            }
+            Projection::Index(idx_l) => {
+                downcast_variant = None;
+                match ty {
+                    Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                        ty = *elem;
+                        tan_ty = ty.clone();
+                        projs.push(Projection::Index(map_orig_local(*idx_l)));
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
+                        ty = Type::F32;
+                        tan_ty = Type::F32;
+                        projs.push(Projection::Index(map_orig_local(*idx_l)));
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            },
-            Projection::Index(idx_l) => match ty {
-                Type::Array(elem, _) | Type::Slice { elem, .. } => {
-                    ty = *elem;
-                    tan_ty = ty.clone();
-                    projs.push(Projection::Index(map_orig_local(*idx_l)));
-                }
-                Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
-                    ty = Type::F32;
-                    tan_ty = Type::F32;
-                    projs.push(Projection::Index(map_orig_local(*idx_l)));
-                }
-                _ => return None,
-            },
-            Projection::Downcast(_) => return None,
+            }
+            Projection::Downcast(variant) => {
+                let Type::Enum(eid) = ty else { return None };
+                let _ = tmap.enum_layout(eid)?;
+                downcast_variant = Some(*variant);
+                projs.push(Projection::Downcast(*variant));
+            }
         }
     }
     Some((
@@ -616,9 +647,26 @@ fn emit_fwd_stmt(
                                 }
                                 kind.clone()
                             }
-                            AggregateKind::Enum { .. } => {
-                                ctx.assign(p_dst, Rvalue::Use(Operand::copy_local(tmp_p)));
-                                return Ok(());
+                            AggregateKind::Enum { enum_id, variant } => {
+                                let layout = tmap.enum_layout(*enum_id).cloned();
+                                let Some(layout) = layout else {
+                                    ctx.assign(p_dst, Rvalue::Use(Operand::copy_local(tmp_p)));
+                                    return Ok(());
+                                };
+                                let fmap = &layout.variant_field_maps[*variant as usize];
+                                let ftypes = &layout.variant_fields[*variant as usize];
+                                for (i, op) in operands.iter().enumerate() {
+                                    if let Some(tidx) = fmap[i] {
+                                        let ft = &ftypes[tidx as usize];
+                                        let dop = tan_operand(module, orig, op, tan_local, map_orig_local, tmap)
+                                            .unwrap_or_else(|| emit_zero_value(module, ctx.func, ctx.cur_bb, ft, *span));
+                                        d_ops.push(dop);
+                                    }
+                                }
+                                AggregateKind::Enum {
+                                    enum_id: layout.tangent_enum,
+                                    variant: *variant,
+                                }
                             }
                         };
                         let dty = tmap.value_tangent_type_ro(module, &p_ty).unwrap_or(p_ty.clone());

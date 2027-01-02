@@ -1299,6 +1299,7 @@ pub(crate) struct BodyCtx {
     moved_owned: std::collections::HashSet<LocalId>,
     secret_hir_locals: std::collections::HashSet<HirLocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
+    columns_view_origins: HashMap<LocalId, Place>,
     yield_stub: Option<FuncId>,
     yield_defers: Vec<(BlockId, Vec<HirExpr>)>,
 }
@@ -1326,6 +1327,7 @@ impl BodyCtx {
             moved_owned: std::collections::HashSet::new(),
             secret_hir_locals: std::collections::HashSet::new(),
             conc_locals: HashMap::new(),
+            columns_view_origins: HashMap::new(),
             yield_stub: None,
             yield_defers: Vec::new(),
         }
@@ -1389,6 +1391,25 @@ impl BodyCtx {
     }
 
     fn emit(&mut self, stmt: Statement) {
+        if let Statement::Assign { place, rvalue, .. } = &stmt {
+            if place.is_plain_local() {
+                match rvalue {
+                    Rvalue::ColumnsProject { columns, .. } => {
+                        self.columns_view_origins.insert(place.local, columns.clone());
+                    }
+                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
+                        if let Some(origin) = self.columns_view_origins.get(&src.local).cloned() {
+                            self.columns_view_origins.insert(place.local, origin);
+                        } else {
+                            self.columns_view_origins.remove(&place.local);
+                        }
+                    }
+                    _ => {
+                        self.columns_view_origins.remove(&place.local);
+                    }
+                }
+            }
+        }
         self.func.block_mut(self.cur_block).push(stmt);
     }
 }

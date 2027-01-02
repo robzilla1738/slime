@@ -870,6 +870,12 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
 
+        if method == "project"
+            && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_) | Ty::ColumnsView { .. }))
+        {
+            return self.lower_columns_project(bc, base, args, false, span);
+        }
+
         if let Some(value) = self.lower_place_method(bc, base, method, args, span) {
             return value;
         }

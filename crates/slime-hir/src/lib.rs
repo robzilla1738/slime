@@ -42,6 +42,7 @@ pub use slime_syntax::Edition;
 pub use std_imports::{
     attach_std_source_editions, check_unresolved_imports, parse_std_use, prune_std_items,
     register_std_sources, required_std_helpers, resolve_std_bindings, resolve_std_bindings_ast,
-    resolve_std_import, resolve_std_module, resolve_std_module_with_sources, std_reachable_methods,
+    resolve_std_import, resolve_std_module, resolve_std_module_with_sources, std_module_edition,
+    std_reachable_methods,
     StdItemFilter, StdUseTarget,
 };

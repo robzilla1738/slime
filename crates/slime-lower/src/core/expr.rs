@@ -471,7 +471,7 @@ impl<'a> MirLowerCtx<'a> {
                     Operand::Copy(self.as_view(bc, init, false, span))
                 } else if *is_mut {
                     if let HirExprKind::MethodCall { base, method, args, .. } = &init.kind {
-                        if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+                        if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_) | Ty::ColumnsView { .. })) {
                             self.lower_columns_project(bc, base, args, true, span)
                         } else if let Some(ref target_ty) = ann_ty {
                             self.lower_expr_coerced(bc, init, target_ty, span)

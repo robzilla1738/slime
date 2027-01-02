@@ -443,11 +443,43 @@ impl<'a> MirLowerCtx<'a> {
         mutable: bool,
         span: MirSpan,
     ) -> Operand {
-        let Some(place) = self.place_for_access(bc, base, mutable) else {
+        let mut root_expr = base;
+        let mut allowed_chain: Option<Vec<String>> = None;
+        while let HirExprKind::MethodCall { base: inner, method, args: inner_args, .. } = &root_expr.kind {
+            if method != "project" {
+                break;
+            }
+            let inner_names: Vec<String> = inner_args
+                .iter()
+                .filter_map(|a| match &a.value.kind {
+                    HirExprKind::Path { segments, .. } if segments.len() == 1 => {
+                        Some(segments[0].clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            allowed_chain = Some(match allowed_chain {
+                Some(cur) => cur.into_iter().filter(|n| inner_names.contains(n)).collect(),
+                None => inner_names,
+            });
+            root_expr = inner;
+        }
+        let Some(mut place) = self.place_for_access(bc, root_expr, mutable) else {
             return Operand::Const(ConstValue::Unit);
         };
-        let Type::Columns(etid) = self.place_ty(&bc.func, &place) else {
-            return Operand::Const(ConstValue::Unit);
+        let (etid, allowed_fields) = match self.place_ty(&bc.func, &place) {
+            Type::Columns(etid) => (etid, None),
+            Type::ColumnsView { mutable: view_mut, elem_type, fields } => {
+                if mutable && !view_mut {
+                    return self.unsupported_value(span, "cannot mutably project an immutable columns view");
+                }
+                let Some(origin) = bc.columns_view_origins.get(&place.local).cloned() else {
+                    return self.unsupported_value(span, "cannot re-project a columns view without a backing columns local");
+                };
+                place = origin;
+                (elem_type, Some(fields))
+            }
+            _ => return Operand::Const(ConstValue::Unit),
         };
         let elem = self.module.table_types[etid.index()].elem_ty.clone();
         let names: Vec<String> = args
@@ -459,7 +491,17 @@ impl<'a> MirLowerCtx<'a> {
                 _ => None,
             })
             .collect();
+        if let Some(ref outer_names) = allowed_chain {
+            if names.iter().any(|n| !outer_names.contains(n)) {
+                return self.unsupported_value(span, "projected column is excluded by outer projection");
+            }
+        }
         let fields = self.column_field_indices(&elem, &names);
+        if let Some(ref outer_fields) = allowed_fields {
+            if fields.iter().any(|fi| !outer_fields.contains(fi)) {
+                return self.unsupported_value(span, "projected column is excluded by outer projection");
+            }
+        }
         let view_ty = Type::ColumnsView {
             mutable,
             elem_type: etid,

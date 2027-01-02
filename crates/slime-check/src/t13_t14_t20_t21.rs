@@ -520,7 +520,7 @@ impl Checker<'_> {
             }
             let got = self.check_expr(&arg.value, None);
             let got_res = self.tctx.resolve(&got);
-            if let Some(lend) = resolve_extern_lend(&self.tctx, &ptr_ty, &got_res) {
+            if let Some(lend) = resolve_extern_lend(self.hir, &self.tctx, &ptr_ty, &got_res) {
                 if mutable {
                     if arg.mode != ArgMode::Mut {
                         self.diagnostics.push(
@@ -600,6 +600,35 @@ fn is_c_scalar(ty: &Ty) -> bool {
     )
 }
 
+fn is_c_lend_type(
+    hir: &HirModule,
+    tctx: &TypeCtx,
+    ty: &Ty,
+    visiting: &mut std::collections::BTreeSet<DefId>,
+) -> bool {
+    let resolved = tctx.resolve(ty);
+    if is_c_scalar(&resolved) {
+        return true;
+    }
+    match resolved {
+        Ty::Array(elem, _) => is_c_lend_type(hir, tctx, &elem, visiting),
+        Ty::Named(did, args) => {
+            if !visiting.insert(did) {
+                return false;
+            }
+            let ok = hir.structs.get(&did).is_some_and(|st| {
+                st.fields.iter().all(|f| {
+                    let fty = crate::ty::subst_ty(&crate::resolve_hir_type(hir, &f.ty), &args);
+                    is_c_lend_type(hir, tctx, &fty, visiting)
+                })
+            });
+            visiting.remove(&did);
+            ok
+        }
+        _ => false,
+    }
+}
+
 fn c_elem_compat(ptr_inner: &Ty, elem: &Ty) -> bool {
     ptr_inner == elem
         || matches!(
@@ -620,14 +649,23 @@ fn is_signed_narrow(ty: &Ty) -> bool {
     matches!(ty, Ty::Int(IntTy::I8 | IntTy::I16))
 }
 
-fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLend> {
+fn resolve_extern_lend(
+    hir: &HirModule,
+    tctx: &TypeCtx,
+    ptr_ty: &Ty,
+    got: &Ty,
+) -> Option<ExternLend> {
     let (mutable, raw_inner) = match ptr_ty {
         Ty::Ptr(t) => (false, t.as_ref()),
         Ty::MutPtr(t) => (true, t.as_ref()),
         _ => return None,
     };
     let inner = tctx.resolve(raw_inner);
-    if !is_c_scalar(&inner) {
+    let mut visiting = std::collections::BTreeSet::new();
+    let is_scalar = is_c_scalar(&inner);
+    let is_struct = matches!(inner, Ty::Named(_, _))
+        && is_c_lend_type(hir, tctx, &inner, &mut visiting);
+    if !is_scalar && !is_struct {
         return None;
     }
     if matches!(got, Ty::Ptr(_) | Ty::MutPtr(_)) {
@@ -644,11 +682,13 @@ fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLe
     match &bare {
         Ty::VecList(e) | Ty::Slice(e) | Ty::Array(e, _) => {
             let elem = tctx.resolve(e);
-            if is_c_scalar(&elem) && c_elem_compat(&inner, &elem) {
+            if c_elem_compat(&inner, &elem)
+                && (is_scalar && is_c_scalar(&elem) || is_struct && elem == inner)
+            {
                 return Some(ExternLend::Slice {
                     mutable,
-                    narrow_bits: narrow_bits_for(&elem),
-                    signed: is_signed_narrow(&elem),
+                    narrow_bits: if is_scalar { narrow_bits_for(&elem) } else { None },
+                    signed: is_scalar && is_signed_narrow(&elem),
                     elem,
                 });
             }
@@ -668,7 +708,7 @@ fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLe
                 signed: false,
             })
         }
-        other if is_c_scalar(other) && c_elem_compat(&inner, other) => {
+        other if is_scalar && is_c_scalar(other) && c_elem_compat(&inner, other) => {
             Some(ExternLend::ScalarRef {
                 mutable,
                 narrow_bits: narrow_bits_for(&inner),
@@ -676,6 +716,12 @@ fn resolve_extern_lend(tctx: &TypeCtx, ptr_ty: &Ty, got: &Ty) -> Option<ExternLe
                 elem: inner,
             })
         }
+        other if is_struct && *other == inner => Some(ExternLend::ScalarRef {
+            mutable,
+            narrow_bits: None,
+            signed: false,
+            elem: inner,
+        }),
         _ => None,
     }
 }

@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{AggregateKind, ConstValue, Function, Module, Operand, Rvalue, Statement};
 use crate::span::Span;
-use crate::types::{BlockId, FieldDef, LocalId, StructDef, StructId, Type};
+use crate::types::{BlockId, EnumDef, EnumId, FieldDef, LocalId, StructDef, StructId, Type, VariantDef};
 
+use super::derivatives::EmitCtx;
 use super::AutodiffError;
 
 /// Maps an original struct's fields onto a synthesized `@copy` shadow struct containing
@@ -20,11 +21,25 @@ pub struct TangentStructLayout {
     pub tangent_fields: Vec<Type>,
 }
 
+/// Maps an original enum's variants and payload fields onto a synthesized `@copy` shadow enum
+/// containing only differentiable payload fields (non-diff variants become unit variants).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TangentEnumLayout {
+    pub primal_enum: EnumId,
+    pub tangent_enum: EnumId,
+    /// For each variant, maps primal payload index -> `Some(tangent_payload_index)`.
+    pub variant_field_maps: Vec<Vec<Option<u32>>>,
+    /// Tangent payload field types per variant matching `tangent_enum.variants`.
+    pub variant_fields: Vec<Vec<Type>>,
+}
+
 /// Cached tangent type mappings for a single differentiation run over a [`Module`].
 #[derive(Clone, Debug, Default)]
 pub struct TangentMap {
     /// Original struct ID -> shadow tangent struct layout (`None` if struct has zero diff fields).
     pub structs: BTreeMap<StructId, Option<TangentStructLayout>>,
+    /// Original enum ID -> shadow tangent enum layout (`None` if enum has zero diff payloads).
+    pub enums: BTreeMap<EnumId, Option<TangentEnumLayout>>,
 }
 
 impl TangentMap {
@@ -34,36 +49,61 @@ impl TangentMap {
 
     /// Returns `true` if `ty` contains any differentiable floating-point leaf.
     pub fn is_differentiable(&self, module: &Module, ty: &Type) -> bool {
-        let mut visiting = BTreeSet::new();
-        self.is_diff_inner(module, ty, &mut visiting)
+        let mut visiting_structs = BTreeSet::new();
+        let mut visiting_enums = BTreeSet::new();
+        self.is_diff_inner(module, ty, &mut visiting_structs, &mut visiting_enums)
     }
 
-    fn is_diff_inner(&self, module: &Module, ty: &Type, visiting: &mut BTreeSet<StructId>) -> bool {
+    fn is_diff_inner(
+        &self,
+        module: &Module,
+        ty: &Type,
+        visiting: &mut BTreeSet<StructId>,
+        visiting_enums: &mut BTreeSet<EnumId>,
+    ) -> bool {
         match ty {
             Type::F32 | Type::F64 | Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => true,
-            Type::Tuple(elems) => elems.iter().any(|e| self.is_diff_inner(module, e, visiting)),
-            Type::Array(elem, _) => self.is_diff_inner(module, elem, visiting),
-            Type::Ref { inner, .. } => self.is_diff_inner(module, inner, visiting),
-            Type::Slice { elem, .. } => self.is_diff_inner(module, elem, visiting),
+            Type::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.is_diff_inner(module, e, visiting, visiting_enums)),
+            Type::Array(elem, _) => self.is_diff_inner(module, elem, visiting, visiting_enums),
+            Type::Ref { inner, .. } => self.is_diff_inner(module, inner, visiting, visiting_enums),
+            Type::Slice { elem, .. } => self.is_diff_inner(module, elem, visiting, visiting_enums),
             Type::ColumnsView { elem_type, fields, .. } => {
                 let Some(tt) = module.table_types.get(elem_type.index()) else {
                     return false;
                 };
                 let cols = module.soa_columns_for(&tt.elem_ty);
                 fields.iter().any(|&fi| {
-                    cols.get(fi as usize)
-                        .is_some_and(|(_, ct)| self.is_diff_inner(module, ct, visiting))
+                    cols.get(fi as usize).is_some_and(|(_, ct)| {
+                        self.is_diff_inner(module, ct, visiting, visiting_enums)
+                    })
                 })
             }
             Type::Struct(sid) => {
                 if !visiting.insert(*sid) {
                     return false;
                 }
-                let ok = module
-                    .structs
-                    .get(sid.index())
-                    .is_some_and(|s| s.fields.iter().any(|f| self.is_diff_inner(module, &f.ty, visiting)));
+                let ok = module.structs.get(sid.index()).is_some_and(|s| {
+                    s.fields
+                        .iter()
+                        .any(|f| self.is_diff_inner(module, &f.ty, visiting, visiting_enums))
+                });
                 visiting.remove(sid);
+                ok
+            }
+            Type::Enum(eid) => {
+                if !visiting_enums.insert(*eid) {
+                    return false;
+                }
+                let ok = module.enums.get(eid.index()).is_some_and(|e| {
+                    e.variants.iter().any(|v| {
+                        v.payload
+                            .iter()
+                            .any(|p| self.is_diff_inner(module, p, visiting, visiting_enums))
+                    })
+                });
+                visiting_enums.remove(eid);
                 ok
             }
             _ => false,
@@ -86,11 +126,22 @@ impl TangentMap {
                 self.is_differentiable(module, ty)
                     && def.fields.iter().all(|f| !f.ty.is_scoped_borrow() && !matches!(f.ty, Type::Table(_) | Type::Columns(_)))
             }
+            Type::Enum(eid) => {
+                let Some(def) = module.enums.get(eid.index()) else {
+                    return false;
+                };
+                self.is_differentiable(module, ty)
+                    && def.variants.iter().all(|v| {
+                        v.payload.iter().all(|p| {
+                            !p.is_scoped_borrow() && !matches!(p, Type::Table(_) | Type::Columns(_))
+                        })
+                    })
+            }
             _ => false,
         }
     }
 
-    /// Checks whether `ty` contains recursive structs or unsupported active enums.
+    /// Checks whether `ty` contains recursive structs or recursive enums.
     pub fn validate_diff_type(
         &self,
         module: &Module,
@@ -99,7 +150,8 @@ impl TangentMap {
         span: Span,
     ) -> Result<(), AutodiffError> {
         let mut visiting = BTreeSet::new();
-        self.validate_inner(module, ty, func_name, span, &mut visiting)
+        let mut visiting_enums = BTreeSet::new();
+        self.validate_inner(module, ty, func_name, span, &mut visiting, &mut visiting_enums)
     }
 
     fn validate_inner(
@@ -109,6 +161,7 @@ impl TangentMap {
         func_name: &str,
         span: Span,
         visiting: &mut BTreeSet<StructId>,
+        visiting_enums: &mut BTreeSet<EnumId>,
     ) -> Result<(), AutodiffError> {
         match ty {
             Type::Struct(sid) => {
@@ -122,37 +175,40 @@ impl TangentMap {
                 }
                 if let Some(def) = module.structs.get(sid.index()) {
                     for field in &def.fields {
-                        self.validate_inner(module, &field.ty, func_name, span, visiting)?;
+                        self.validate_inner(module, &field.ty, func_name, span, visiting, visiting_enums)?;
                     }
                 }
                 visiting.remove(sid);
                 Ok(())
             }
             Type::Enum(eid) => {
+                if !visiting_enums.insert(*eid) {
+                    return Err(AutodiffError::new(
+                        "E_AD_UNSUPPORTED_TYPE",
+                        format!("recursive enum {:?} cannot be differentiated", eid),
+                        func_name,
+                        span,
+                    ));
+                }
                 if let Some(def) = module.enums.get(eid.index()) {
-                    let has_float = def.variants.iter().any(|v| {
-                        v.payload.iter().any(|p| self.is_differentiable(module, p))
-                    });
-                    if has_float {
-                        return Err(AutodiffError::new(
-                            "E_AD_UNSUPPORTED_TYPE",
-                            format!("enum `{}` carrying differentiable payload is not supported", def.name),
-                            func_name,
-                            span,
-                        ));
+                    for v in &def.variants {
+                        for p in &v.payload {
+                            self.validate_inner(module, p, func_name, span, visiting, visiting_enums)?;
+                        }
                     }
                 }
+                visiting_enums.remove(eid);
                 Ok(())
             }
             Type::Tuple(elems) => {
                 for e in elems {
-                    self.validate_inner(module, e, func_name, span, visiting)?;
+                    self.validate_inner(module, e, func_name, span, visiting, visiting_enums)?;
                 }
                 Ok(())
             }
-            Type::Array(elem, _) => self.validate_inner(module, elem, func_name, span, visiting),
-            Type::Ref { inner, .. } => self.validate_inner(module, inner, func_name, span, visiting),
-            Type::Slice { elem, .. } => self.validate_inner(module, elem, func_name, span, visiting),
+            Type::Array(elem, _) => self.validate_inner(module, elem, func_name, span, visiting, visiting_enums),
+            Type::Ref { inner, .. } => self.validate_inner(module, inner, func_name, span, visiting, visiting_enums),
+            Type::Slice { elem, .. } => self.validate_inner(module, elem, func_name, span, visiting, visiting_enums),
             _ => Ok(()),
         }
     }
@@ -247,6 +303,62 @@ impl TangentMap {
                 );
                 Some(Type::Struct(tan_id))
             }
+            Type::Enum(eid) => {
+                if let Some(cached) = self.enums.get(eid) {
+                    return cached.as_ref().map(|l| Type::Enum(l.tangent_enum));
+                }
+                let def = module.enums.get(eid.index())?.clone();
+                let mut variant_field_maps = Vec::with_capacity(def.variants.len());
+                let mut variant_fields = Vec::with_capacity(def.variants.len());
+                let mut variant_defs = Vec::with_capacity(def.variants.len());
+                let mut any_diff = false;
+                for v in &def.variants {
+                    let mut fmap = Vec::with_capacity(v.payload.len());
+                    let mut tfields = Vec::new();
+                    for p in &v.payload {
+                        if let Some(pt) = self.tangent_type(module, p) {
+                            fmap.push(Some(tfields.len() as u32));
+                            tfields.push(pt);
+                            any_diff = true;
+                        } else {
+                            fmap.push(None);
+                        }
+                    }
+                    variant_field_maps.push(fmap);
+                    variant_defs.push(VariantDef {
+                        name: v.name.clone(),
+                        payload: tfields.clone(),
+                        span: v.span,
+                    });
+                    variant_fields.push(tfields);
+                }
+                if !any_diff {
+                    self.enums.insert(*eid, None);
+                    return None;
+                }
+                let base_name = format!("__ad_tan_enum_{}_{}", def.name, eid.0);
+                let tan_id = if let Some(existing) = module.enums.iter().find(|e| e.name == base_name) {
+                    existing.id
+                } else {
+                    module.add_enum(EnumDef {
+                        id: EnumId(0),
+                        name: base_name,
+                        variants: variant_defs,
+                        is_copy: true,
+                        span: def.span,
+                    })
+                };
+                self.enums.insert(
+                    *eid,
+                    Some(TangentEnumLayout {
+                        primal_enum: *eid,
+                        tangent_enum: tan_id,
+                        variant_field_maps,
+                        variant_fields,
+                    }),
+                );
+                Some(Type::Enum(tan_id))
+            }
             _ => None,
         }
     }
@@ -326,6 +438,7 @@ impl TangentMap {
                 }
             }
             Type::Struct(sid) => self.struct_layout(*sid).map(|l| Type::Struct(l.tangent_struct)),
+            Type::Enum(eid) => self.enum_layout(*eid).map(|l| Type::Enum(l.tangent_enum)),
             Type::Ref { mutable, inner } => Some(Type::Ref {
                 mutable: *mutable,
                 inner: Box::new(self.value_tangent_type_ro(_module, inner)?),
@@ -341,6 +454,11 @@ impl TangentMap {
     /// Returns the synthesized struct layout for `sid`, if any field is differentiable.
     pub fn struct_layout(&self, sid: StructId) -> Option<&TangentStructLayout> {
         self.structs.get(&sid).and_then(|o| o.as_ref())
+    }
+
+    /// Returns the synthesized enum layout for `eid`, if any variant payload is differentiable.
+    pub fn enum_layout(&self, eid: EnumId) -> Option<&TangentEnumLayout> {
+        self.enums.get(&eid).and_then(|o| o.as_ref())
     }
 }
 
@@ -364,6 +482,14 @@ pub fn scalar_one(ty: &Type) -> Option<ConstValue> {
         Type::F64 => Some(ConstValue::F64(1.0)),
         _ => None,
     }
+}
+
+/// Returns the preferred zero variant index for `def` (first unit variant, else variant `0`).
+pub fn enum_zero_variant(def: &EnumDef) -> u32 {
+    def.variants
+        .iter()
+        .position(|v| v.payload.is_empty())
+        .unwrap_or(0) as u32
 }
 
 /// Emits statements into `bb` that construct a zero value of tangent type `ty`.
@@ -431,6 +557,25 @@ pub fn emit_zero_value(
             });
             Operand::copy_local(tmp)
         }
+        Type::Enum(eid) => {
+            let def = &module.enums[eid.index()];
+            let z_var = enum_zero_variant(def);
+            let payload: Vec<Type> = def.variants[z_var as usize].payload.clone();
+            let ops: Vec<_> = payload
+                .iter()
+                .map(|pt| emit_zero_value(module, func, bb, pt, span))
+                .collect();
+            let tmp = func.add_local("__ad_zero", ty.clone(), true, span);
+            func.blocks[bb.index()].push(Statement::Assign {
+                place: crate::ir::Place::local(tmp),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Enum { enum_id: *eid, variant: z_var },
+                    operands: ops,
+                },
+                span,
+            });
+            Operand::copy_local(tmp)
+        }
         Type::Bool => Operand::Const(ConstValue::Bool(false)),
         Type::I32 => Operand::Const(ConstValue::I32(0)),
         Type::I64 => Operand::Const(ConstValue::I64(0)),
@@ -440,77 +585,76 @@ pub fn emit_zero_value(
     }
 }
 
-/// Emits component-wise addition `lhs + rhs` for any tangent value type `ty` into `bb`.
+/// Emits component-wise addition `lhs + rhs` for any tangent value type `ty` into `ctx`.
 pub fn emit_tangent_add(
     module: &Module,
-    func: &mut Function,
-    bb: BlockId,
+    ctx: &mut EmitCtx<'_>,
     ty: &Type,
     lhs: Operand,
     rhs: Operand,
     span: Span,
 ) -> LocalId {
-    use crate::ir::{BinOp, Place};
-    let out = func.add_local("__ad_add", ty.clone(), true, span);
+    use crate::ir::{BinOp, Place, Terminator};
+    let out = ctx.func.add_local("__ad_add", ty.clone(), true, span);
     match ty {
         Type::F32 | Type::F64 => {
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: Place::local(out),
                 rvalue: Rvalue::BinaryOp { op: BinOp::FAdd, lhs, rhs },
                 span,
             });
         }
         Type::Vec2 | Type::Vec3 | Type::Vec4 => {
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: Place::local(out),
                 rvalue: Rvalue::BinaryOp { op: BinOp::VecAdd, lhs, rhs },
                 span,
             });
         }
         Type::Mat4 => {
-            let l_tmp = ensure_local(func, bb, lhs, ty, span);
-            let r_tmp = ensure_local(func, bb, rhs, ty, span);
+            let l_tmp = ensure_local(ctx.func, ctx.cur_bb, lhs, ty, span);
+            let r_tmp = ensure_local(ctx.func, ctx.cur_bb, rhs, ty, span);
             let mut ops = Vec::with_capacity(16);
             for i in 0..16u32 {
-                let idx = func.add_local("__ad_mi", Type::U32, false, span);
-                func.blocks[bb.index()].push(Statement::Assign {
+                let idx = ctx.func.add_local("__ad_mi", Type::U32, false, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                     place: Place::local(idx),
                     rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i))),
                     span,
                 });
                 let le = Operand::Copy(Place::local(l_tmp).index(idx));
                 let re = Operand::Copy(Place::local(r_tmp).index(idx));
-                let sum = func.add_local("__ad_madd", Type::F32, true, span);
-                func.blocks[bb.index()].push(Statement::Assign {
+                let sum = ctx.func.add_local("__ad_madd", Type::F32, true, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                     place: Place::local(sum),
                     rvalue: Rvalue::BinaryOp { op: BinOp::FAdd, lhs: le, rhs: re },
                     span,
                 });
                 ops.push(Operand::copy_local(sum));
             }
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: Place::local(out),
                 rvalue: Rvalue::Aggregate { kind: AggregateKind::Mat4, operands: ops },
                 span,
             });
         }
         Type::Array(elem, n) => {
-            let l_tmp = ensure_local(func, bb, lhs, ty, span);
-            let r_tmp = ensure_local(func, bb, rhs, ty, span);
+            let l_tmp = ensure_local(ctx.func, ctx.cur_bb, lhs, ty, span);
+            let r_tmp = ensure_local(ctx.func, ctx.cur_bb, rhs, ty, span);
             let mut ops = Vec::with_capacity(*n as usize);
             for i in 0..*n {
-                let idx = func.add_local("__ad_ai", Type::U32, false, span);
-                func.blocks[bb.index()].push(Statement::Assign {
+                let idx = ctx.func.add_local("__ad_ai", Type::U32, false, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                     place: Place::local(idx),
                     rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i))),
                     span,
                 });
                 let le = Operand::Copy(Place::local(l_tmp).index(idx));
                 let re = Operand::Copy(Place::local(r_tmp).index(idx));
-                let s = emit_tangent_add(module, func, bb, elem, le, re, span);
+                let s = emit_tangent_add(module, ctx, elem, le, re, span);
                 ops.push(Operand::copy_local(s));
             }
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: Place::local(out),
                 rvalue: Rvalue::Aggregate {
                     kind: AggregateKind::Array((**elem).clone()),
@@ -520,24 +664,24 @@ pub fn emit_tangent_add(
             });
         }
         Type::Tuple(elems) => {
-            let l_tmp = ensure_local(func, bb, lhs, ty, span);
-            let r_tmp = ensure_local(func, bb, rhs, ty, span);
+            let l_tmp = ensure_local(ctx.func, ctx.cur_bb, lhs, ty, span);
+            let r_tmp = ensure_local(ctx.func, ctx.cur_bb, rhs, ty, span);
             let mut ops = Vec::with_capacity(elems.len());
             for (i, ety) in elems.iter().enumerate() {
                 let le = Operand::Copy(Place::local(l_tmp).field(i as u32));
                 let re = Operand::Copy(Place::local(r_tmp).field(i as u32));
-                let s = emit_tangent_add(module, func, bb, ety, le, re, span);
+                let s = emit_tangent_add(module, ctx, ety, le, re, span);
                 ops.push(Operand::copy_local(s));
             }
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: Place::local(out),
                 rvalue: Rvalue::Aggregate { kind: AggregateKind::Tuple, operands: ops },
                 span,
             });
         }
         Type::Struct(sid) => {
-            let l_tmp = ensure_local(func, bb, lhs, ty, span);
-            let r_tmp = ensure_local(func, bb, rhs, ty, span);
+            let l_tmp = ensure_local(ctx.func, ctx.cur_bb, lhs, ty, span);
+            let r_tmp = ensure_local(ctx.func, ctx.cur_bb, rhs, ty, span);
             let fields: Vec<Type> = module.structs[sid.index()]
                 .fields
                 .iter()
@@ -547,14 +691,172 @@ pub fn emit_tangent_add(
             for (i, fty) in fields.iter().enumerate() {
                 let le = Operand::Copy(Place::local(l_tmp).field(i as u32));
                 let re = Operand::Copy(Place::local(r_tmp).field(i as u32));
-                let s = emit_tangent_add(module, func, bb, fty, le, re, span);
+                let s = emit_tangent_add(module, ctx, fty, le, re, span);
                 ops.push(Operand::copy_local(s));
             }
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: Place::local(out),
                 rvalue: Rvalue::Aggregate { kind: AggregateKind::Struct(*sid), operands: ops },
                 span,
             });
+        }
+        Type::Enum(eid) => {
+            let l_tmp = ensure_local(ctx.func, ctx.cur_bb, lhs, ty, span);
+            let r_tmp = ensure_local(ctx.func, ctx.cur_bb, rhs, ty, span);
+            let def = module.enums[eid.index()].clone();
+            let z_var = enum_zero_variant(&def);
+            let l_tag = ctx.func.add_local("__ad_letag", Type::U32, true, span);
+            let r_tag = ctx.func.add_local("__ad_retag", Type::U32, true, span);
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(l_tag),
+                rvalue: Rvalue::EnumTag(Place::local(l_tmp)),
+                span,
+            });
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(r_tag),
+                rvalue: Rvalue::EnumTag(Place::local(r_tmp)),
+                span,
+            });
+            let same_tag = ctx.func.add_local("__ad_etsame", Type::Bool, true, span);
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(same_tag),
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs: Operand::copy_local(l_tag),
+                    rhs: Operand::copy_local(r_tag),
+                },
+                span,
+            });
+            let same_bb = ctx.func.add_block();
+            let diff_bb = ctx.func.add_block();
+            let merge_bb = ctx.func.add_block();
+            ctx.func.blocks[ctx.cur_bb.index()].set_term(Terminator::Branch {
+                cond: Operand::copy_local(same_tag),
+                then_block: same_bb,
+                else_block: diff_bb,
+                span,
+            });
+            // Same variant: add payload fields component-wise.
+            let mut targets = Vec::with_capacity(def.variants.len());
+            let mut otherwise = merge_bb;
+            for (vi, vdef) in def.variants.iter().enumerate() {
+                let vbb = ctx.func.add_block();
+                let mut vctx = EmitCtx::new(ctx.func, vbb, span);
+                let mut ops = Vec::with_capacity(vdef.payload.len());
+                for (fi, fty) in vdef.payload.iter().enumerate() {
+                    let le = Operand::Copy(Place::local(l_tmp).downcast(vi as u32).field(fi as u32));
+                    let re = Operand::Copy(Place::local(r_tmp).downcast(vi as u32).field(fi as u32));
+                    let s = emit_tangent_add(module, &mut vctx, fty, le, re, span);
+                    ops.push(Operand::copy_local(s));
+                }
+                vctx.func.blocks[vctx.cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(out),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum { enum_id: *eid, variant: vi as u32 },
+                        operands: ops,
+                    },
+                    span,
+                });
+                vctx.func.blocks[vctx.cur_bb.index()].set_term(Terminator::Goto(merge_bb));
+                if vi + 1 == def.variants.len() {
+                    otherwise = vbb;
+                } else {
+                    targets.push((vi as u64, vbb));
+                }
+            }
+            if def.variants.len() == 1 {
+                ctx.func.blocks[same_bb.index()].set_term(Terminator::Goto(otherwise));
+            } else {
+                ctx.func.blocks[same_bb.index()].set_term(Terminator::SwitchInt {
+                    discr: Operand::copy_local(l_tag),
+                    targets,
+                    otherwise,
+                    span,
+                });
+            }
+            // Different variants: preserve the non-zero operand when one holds the zero variant.
+            let l_is_zvar = ctx.func.add_local("__ad_elz", Type::Bool, true, span);
+            ctx.func.blocks[diff_bb.index()].push(Statement::Assign {
+                place: Place::local(l_is_zvar),
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs: Operand::copy_local(l_tag),
+                    rhs: Operand::Const(ConstValue::U32(z_var)),
+                },
+                span,
+            });
+            let take_r_bb = ctx.func.add_block();
+            let take_l_bb = ctx.func.add_block();
+            let z_payload = &def.variants[z_var as usize].payload;
+            if z_payload.is_empty() {
+                ctx.func.blocks[diff_bb.index()].set_term(Terminator::Branch {
+                    cond: Operand::copy_local(l_is_zvar),
+                    then_block: take_r_bb,
+                    else_block: take_l_bb,
+                    span,
+                });
+            } else {
+                // Non-unit zero variant: check scalar fields on `l` equal 0.0 when `l_tag == z_var`.
+                let chk_bb = ctx.func.add_block();
+                ctx.func.blocks[diff_bb.index()].set_term(Terminator::Branch {
+                    cond: Operand::copy_local(l_is_zvar),
+                    then_block: chk_bb,
+                    else_block: take_l_bb,
+                    span,
+                });
+                let mut cur_chk = chk_bb;
+                let mut all_zero = ctx.func.add_local("__ad_ez", Type::Bool, true, span);
+                ctx.func.blocks[cur_chk.index()].push(Statement::Assign {
+                    place: Place::local(all_zero),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
+                    span,
+                });
+                for (fi, fty) in z_payload.iter().enumerate() {
+                    if let Some(z) = scalar_zero(fty).filter(|_| matches!(fty, Type::F32 | Type::F64)) {
+                        let f_eq = ctx.func.add_local("__ad_efz", Type::Bool, true, span);
+                        ctx.func.blocks[cur_chk.index()].push(Statement::Assign {
+                            place: Place::local(f_eq),
+                            rvalue: Rvalue::BinaryOp {
+                                op: BinOp::Eq,
+                                lhs: Operand::Copy(Place::local(l_tmp).downcast(z_var).field(fi as u32)),
+                                rhs: Operand::Const(z),
+                            },
+                            span,
+                        });
+                        let next_all = ctx.func.add_local("__ad_ez2", Type::Bool, true, span);
+                        ctx.func.blocks[cur_chk.index()].push(Statement::Assign {
+                            place: Place::local(next_all),
+                            rvalue: Rvalue::BinaryOp {
+                                op: BinOp::And,
+                                lhs: Operand::copy_local(all_zero),
+                                rhs: Operand::copy_local(f_eq),
+                            },
+                            span,
+                        });
+                        all_zero = next_all;
+                    }
+                }
+                let _ = &mut cur_chk;
+                ctx.func.blocks[cur_chk.index()].set_term(Terminator::Branch {
+                    cond: Operand::copy_local(all_zero),
+                    then_block: take_r_bb,
+                    else_block: take_l_bb,
+                    span,
+                });
+            }
+            ctx.func.blocks[take_r_bb.index()].push(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Use(Operand::copy_local(r_tmp)),
+                span,
+            });
+            ctx.func.blocks[take_r_bb.index()].set_term(Terminator::Goto(merge_bb));
+            ctx.func.blocks[take_l_bb.index()].push(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Use(Operand::copy_local(l_tmp)),
+                span,
+            });
+            ctx.func.blocks[take_l_bb.index()].set_term(Terminator::Goto(merge_bb));
+            ctx.cur_bb = merge_bb;
         }
         _ => {}
     }
@@ -584,19 +886,105 @@ pub fn ensure_local(
 }
 
 /// Accumulates `delta` into mutable place `dst` (`dst += delta`, or `dst = delta` when `is_zero`).
+/// Handles enum `Downcast(v)` places soundly by checking `EnumTag` first (initializing variant `v`
+/// when the enum adjoint currently holds a different variant such as zero-init variant 0) and
+/// advances `ctx.cur_bb` to the merge block.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_accum_into(
     module: &Module,
-    func: &mut Function,
-    bb: BlockId,
+    ctx: &mut EmitCtx<'_>,
     dst: crate::ir::Place,
     ty: &Type,
     delta: Operand,
     is_zero: bool,
     span: Span,
 ) {
+    if let Some(dc_pos) = dst.projections.iter().position(|p| matches!(p, crate::ir::Projection::Downcast(_))) {
+        use crate::ir::{BinOp, Place, Projection, Terminator};
+        let Projection::Downcast(variant) = dst.projections[dc_pos] else { unreachable!() };
+        let enum_place = Place {
+            local: dst.local,
+            projections: dst.projections[..dc_pos].to_vec(),
+        };
+        let enum_ty = crate::passes::verify::place_type(module, ctx.func, &enum_place)
+            .map(|(t, _)| t)
+            .unwrap_or(Type::Unit);
+        if let Type::Enum(eid) = enum_ty {
+            let tag = ctx.func.add_local("__ad_etag", Type::U32, true, span);
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(tag),
+                rvalue: Rvalue::EnumTag(enum_place.clone()),
+                span,
+            });
+            let matches_tag = ctx.func.add_local("__ad_etok", Type::Bool, true, span);
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(matches_tag),
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs: Operand::copy_local(tag),
+                    rhs: Operand::Const(ConstValue::U32(variant)),
+                },
+                span,
+            });
+            let then_bb = ctx.func.add_block();
+            let else_bb = ctx.func.add_block();
+            let merge_bb = ctx.func.add_block();
+            ctx.func.blocks[ctx.cur_bb.index()].set_term(Terminator::Branch {
+                cond: Operand::copy_local(matches_tag),
+                then_block: then_bb,
+                else_block: else_bb,
+                span,
+            });
+            // Same variant: accumulate directly into the downcast field.
+            let mut tctx = EmitCtx::new(ctx.func, then_bb, span);
+            let sum = emit_tangent_add(module, &mut tctx, ty, Operand::Copy(dst.clone()), delta.clone(), span);
+            let t_end = tctx.cur_bb;
+            tctx.func.blocks[t_end.index()].push(Statement::Assign {
+                place: dst.clone(),
+                rvalue: Rvalue::Use(Operand::copy_local(sum)),
+                span,
+            });
+            tctx.func.blocks[t_end.index()].set_term(Terminator::Goto(merge_bb));
+            // Different variant (e.g., freshly zeroed unit variant): initialize variant `variant`.
+            let field_idx = dst.projections.get(dc_pos + 1).and_then(|p| match p {
+                Projection::Field(fi) => Some(*fi as usize),
+                _ => None,
+            });
+            let payload_tys = module.enums[eid.index()].variants[variant as usize].payload.clone();
+            let mut ops = Vec::with_capacity(payload_tys.len());
+            for (i, pt) in payload_tys.iter().enumerate() {
+                if Some(i) == field_idx && dst.projections.len() == dc_pos + 2 {
+                    ops.push(delta.clone());
+                } else {
+                    ops.push(emit_zero_value(module, ctx.func, else_bb, pt, span));
+                }
+            }
+            ctx.func.blocks[else_bb.index()].push(Statement::Assign {
+                place: enum_place,
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Enum { enum_id: eid, variant },
+                    operands: ops,
+                },
+                span,
+            });
+            let mut e_end = else_bb;
+            if dst.projections.len() > dc_pos + 2 {
+                let mut ectx = EmitCtx::new(ctx.func, else_bb, span);
+                let sum2 = emit_tangent_add(module, &mut ectx, ty, Operand::Copy(dst.clone()), delta, span);
+                e_end = ectx.cur_bb;
+                ectx.func.blocks[e_end.index()].push(Statement::Assign {
+                    place: dst,
+                    rvalue: Rvalue::Use(Operand::copy_local(sum2)),
+                    span,
+                });
+            }
+            ctx.func.blocks[e_end.index()].set_term(Terminator::Goto(merge_bb));
+            ctx.cur_bb = merge_bb;
+            return;
+        }
+    }
     if is_zero {
-        func.blocks[bb.index()].push(Statement::Assign {
+        ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
             place: dst,
             rvalue: Rvalue::Use(delta),
             span,
@@ -611,7 +999,7 @@ pub fn emit_accum_into(
         };
         if let Some(op) = op {
             let lhs = Operand::Copy(dst.clone());
-            func.blocks[bb.index()].push(Statement::Assign {
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
                 place: dst,
                 rvalue: Rvalue::BinaryOp { op, lhs, rhs: delta },
                 span,
@@ -619,8 +1007,8 @@ pub fn emit_accum_into(
             return;
         }
     }
-    let sum = emit_tangent_add(module, func, bb, ty, Operand::Copy(dst.clone()), delta, span);
-    func.blocks[bb.index()].push(Statement::Assign {
+    let sum = emit_tangent_add(module, ctx, ty, Operand::Copy(dst.clone()), delta, span);
+    ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
         place: dst,
         rvalue: Rvalue::Use(Operand::copy_local(sum)),
         span,

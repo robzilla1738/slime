@@ -58,7 +58,7 @@ impl<'m> Vm<'m> {
                         Value::Ref(rt) => self.read_ref_target(rt, span)?,
                         other => return Err(VmError::Runtime(format!("expected ref for extern ScalarRef, got {other:?}"))),
                     };
-                    bufs.push(Some(encode_extern_scalar(&inner, elem, *narrow_bits)?));
+                    bufs.push(Some(encode_extern_value(self.module, &inner, elem, *narrow_bits)?));
                 }
             }
         }
@@ -81,7 +81,7 @@ impl<'m> Vm<'m> {
                     let Value::Ref(rt) = val else {
                         return Err(VmError::Runtime("expected ref for mutable extern ScalarRef".into()));
                     };
-                    let decoded = decode_extern_scalar(buf, elem, *narrow_bits)?;
+                    let decoded = decode_extern_value(self.module, buf, elem, *narrow_bits)?;
                     self.mutate_target(rt, span, |root, steps| {
                         *step_mut(root, steps, span)? = decoded;
                         Ok(())
@@ -107,7 +107,7 @@ impl<'m> Vm<'m> {
             },
             other => return Err(VmError::Runtime(format!("expected slice for extern call, got {other:?}"))),
         };
-        let stride = extern_elem_byte_size(elem, narrow_bits)?;
+        let stride = extern_value_byte_size(self.module, elem, narrow_bits)?;
         let mut out = Vec::with_capacity(len.saturating_mul(stride));
         match &target {
             RefTarget::StaticBytes { bytes, .. } => {
@@ -125,14 +125,14 @@ impl<'m> Vm<'m> {
                                 return Err(trap(TrapCode::OutOfBounds, "extern buffer slice out of bounds", span));
                             }
                             for i in start..end {
-                                out.extend_from_slice(&encode_extern_scalar(&tbl.read_row(i), elem, narrow_bits)?);
+                                out.extend_from_slice(&encode_extern_value(self.module, &tbl.read_row(i), elem, narrow_bits)?);
                             }
                             Ok(())
                         }
                         Value::Array(items) => {
                             let slice = items.get(start..end).ok_or_else(|| trap(TrapCode::OutOfBounds, "extern array slice out of bounds", span))?;
                             for item in slice {
-                                out.extend_from_slice(&encode_extern_scalar(item, elem, narrow_bits)?);
+                                out.extend_from_slice(&encode_extern_value(self.module, item, elem, narrow_bits)?);
                             }
                             Ok(())
                         }
@@ -159,7 +159,7 @@ impl<'m> Vm<'m> {
             },
             other => return Err(VmError::Runtime(format!("expected mutable slice for extern call, got {other:?}"))),
         };
-        let stride = extern_elem_byte_size(elem, narrow_bits)?;
+        let stride = extern_value_byte_size(self.module, elem, narrow_bits)?;
         self.mutate_target(&target, span, |root, steps| {
             let base = step_mut(root, steps, span)?;
             let end = start.checked_add(len).ok_or_else(|| trap(TrapCode::OutOfBounds, "extern slice overflow", span))?;
@@ -170,7 +170,7 @@ impl<'m> Vm<'m> {
                     }
                     for i in 0..len {
                         let off = i * stride;
-                        let v = decode_extern_scalar(&buf[off..off + stride], elem, narrow_bits)?;
+                        let v = decode_extern_value(self.module, &buf[off..off + stride], elem, narrow_bits)?;
                         tbl.write_row(start + i, v).map_err(|code| trap(code, "extern buffer writeback", span))?;
                     }
                     Ok(())
@@ -179,13 +179,23 @@ impl<'m> Vm<'m> {
                     let slice = items.get_mut(start..end).ok_or_else(|| trap(TrapCode::OutOfBounds, "extern array slice out of bounds", span))?;
                     for (i, slot) in slice.iter_mut().enumerate() {
                         let off = i * stride;
-                        *slot = decode_extern_scalar(&buf[off..off + stride], elem, narrow_bits)?;
+                        *slot = decode_extern_value(self.module, &buf[off..off + stride], elem, narrow_bits)?;
                     }
                     Ok(())
                 }
                 bad => Err(VmError::Runtime(format!("unsupported mutable extern slice backing {bad:?}"))),
             }
         })
+    }
+}
+pub(crate) fn extern_value_byte_size(module: &Module, elem: &Type, narrow_bits: Option<u32>) -> Result<usize, VmError> {
+    match (elem, narrow_bits) {
+        (Type::Struct(_), None) | (Type::Array(_, _), None) => {
+            slime_mir::layout::type_size_align(module, elem, LayoutRule::Abi)
+                .map(|(sz, _)| sz as usize)
+                .ok_or_else(|| VmError::Runtime(format!("unsupported extern struct/array layout {elem:?}")))
+        }
+        _ => extern_elem_byte_size(elem, narrow_bits),
     }
 }
 pub(crate) fn extern_elem_byte_size(elem: &Type, narrow_bits: Option<u32>) -> Result<usize, VmError> {
@@ -195,6 +205,68 @@ pub(crate) fn extern_elem_byte_size(elem: &Type, narrow_bits: Option<u32>) -> Re
         (Type::I32 | Type::U32 | Type::F32, None) => Ok(4),
         (Type::I64 | Type::U64 | Type::F64, None) => Ok(8),
         _ => Err(VmError::Runtime(format!("unsupported extern element type {elem:?} (narrow={narrow_bits:?})"))),
+    }
+}
+pub(crate) fn encode_extern_value(module: &Module, val: &Value, elem: &Type, narrow_bits: Option<u32>) -> Result<Vec<u8>, VmError> {
+    match (elem, narrow_bits, val) {
+        (Type::Struct(sid), None, Value::Struct { fields, .. }) => {
+            let layout = slime_mir::layout::compute_struct_layout(module, *sid, LayoutRule::Abi)
+                .ok_or_else(|| VmError::Runtime(format!("missing ABI layout for struct {sid:?}")))?;
+            let def = &module.structs[sid.index()];
+            let mut out = vec![0u8; layout.size as usize];
+            for ((fdef, fval), fl) in def.fields.iter().zip(fields.iter()).zip(layout.fields.iter()) {
+                let bytes = encode_extern_value(module, fval, &fdef.ty, None)?;
+                let off = fl.offset as usize;
+                let end = off.checked_add(bytes.len()).filter(|&e| e <= out.len())
+                    .ok_or_else(|| VmError::Runtime("extern struct field overflow".into()))?;
+                out[off..end].copy_from_slice(&bytes);
+            }
+            Ok(out)
+        }
+        (Type::Array(inner, n), None, Value::Array(items)) => {
+            let stride = extern_value_byte_size(module, inner, None)?;
+            if items.len() != *n as usize {
+                return Err(VmError::Runtime("extern array length mismatch".into()));
+            }
+            let mut out = Vec::with_capacity(stride.saturating_mul(items.len()));
+            for item in items {
+                out.extend_from_slice(&encode_extern_value(module, item, inner, None)?);
+            }
+            Ok(out)
+        }
+        _ => encode_extern_scalar(val, elem, narrow_bits),
+    }
+}
+pub(crate) fn decode_extern_value(module: &Module, bytes: &[u8], elem: &Type, narrow_bits: Option<u32>) -> Result<Value, VmError> {
+    match (elem, narrow_bits) {
+        (Type::Struct(sid), None) => {
+            let layout = slime_mir::layout::compute_struct_layout(module, *sid, LayoutRule::Abi)
+                .ok_or_else(|| VmError::Runtime(format!("missing ABI layout for struct {sid:?}")))?;
+            if bytes.len() < layout.size as usize {
+                return Err(VmError::Runtime(format!("extern struct buffer too short: {} < {}", bytes.len(), layout.size)));
+            }
+            let def = &module.structs[sid.index()];
+            let mut fields = Vec::with_capacity(def.fields.len());
+            for (fdef, fl) in def.fields.iter().zip(layout.fields.iter()) {
+                let off = fl.offset as usize;
+                let end = off.checked_add(fl.size as usize).filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| VmError::Runtime("extern struct decode overflow".into()))?;
+                fields.push(decode_extern_value(module, &bytes[off..end], &fdef.ty, None)?);
+            }
+            Ok(Value::Struct { id: *sid, fields })
+        }
+        (Type::Array(inner, n), None) => {
+            let stride = extern_value_byte_size(module, inner, None)?;
+            let mut items = Vec::with_capacity(*n as usize);
+            for i in 0..*n as usize {
+                let off = i.checked_mul(stride).ok_or_else(|| VmError::Runtime("extern array decode overflow".into()))?;
+                let end = off.checked_add(stride).filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| VmError::Runtime("extern array buffer too short".into()))?;
+                items.push(decode_extern_value(module, &bytes[off..end], inner, None)?);
+            }
+            Ok(Value::Array(items))
+        }
+        _ => decode_extern_scalar(bytes, elem, narrow_bits),
     }
 }
 pub(crate) fn encode_extern_scalar(val: &Value, elem: &Type, narrow_bits: Option<u32>) -> Result<Vec<u8>, VmError> {

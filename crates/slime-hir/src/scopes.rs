@@ -71,6 +71,15 @@ impl ModuleScopes {
         result
     }
 
+    pub(crate) fn scope_span(&self, span: Span) -> Option<Span> {
+        self.files
+            .get(&span.file)?
+            .iter()
+            .filter(|(scope, _)| scope.start <= span.start && scope.end >= span.end)
+            .min_by_key(|(scope, _)| scope.end - scope.start)
+            .map(|(scope, _)| *scope)
+    }
+
     pub(crate) fn symbol<'a>(&'a self, span: Span, name: &'a str) -> Option<&'a str> {
         let Some(scopes) = self.files.get(&span.file) else {
             return Some(name);
