@@ -62,7 +62,7 @@ impl<'m> Vm<'m> {
         mut index: usize,
         span: Span,
     ) -> Result<RefTarget, VmError> {
-        // Vectors and matrices support `RefStep::Index` in `step_read`/`step_ref`/`step_mut`,
+        // Vectors and matrices support `RefStep::Index` in `step_read`/`step_replace`,
         // while `slice_window` stays strict (arrays/slices only) for iteration callers.
         let slice_opt = self.inspect_target(&target, span, |root, path| {
             match step_ref(root, path, span)? {

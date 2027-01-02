@@ -6,10 +6,10 @@
 ## Real gaps fixed
 
 1. **TDD failing test (`2fb91953`):** Added `tuple_fieldset_and_hoisted_while_cond_render_runnable_assertions` in `crates/slime-verify/tests/c05_eval_render_fix.rs`, which failed before the fix because replay rendering returned `Err(())` (`contract expression cannot be rendered as a runnable Slime assertion`).
-2. **`VExprKind::FieldSet` (`crates/slime-verify/src/eval.rs:2902-2943`):**
+2. **`VExprKind::FieldSet` (`crates/slime-verify/src/eval.rs`):**
    - Rendered numeric tuple updates (`.0`, `.1`, ...) by reconstructing a tuple literal from `src_tmp.k` with element `idx` replaced when `base.ty` is `Ty::Tuple(elems)` with `elems.len() >= 2 && idx < elems.len()`.
-   - Routed emitted statements to `self.pre_stmts` when `in_old` is true (and `self.post_stmts` otherwise) for both tuple and struct `FieldSet` (note: the new regression test exercises `in_old = false`, not a separate `old(...)` `FieldSet` case).
-3. **`VStmt::While` (`crates/slime-verify/src/eval.rs:3044-3056`):**
+   - Writes emitted statements unconditionally to `self.post_stmts` (fixed after review `8b63d084`: `hoist_old` redirects `sub.post_stmts` into `pre_body` before appending to `self.pre_stmts`, so writing directly to `self.pre_stmts` bypassed short-circuit guards and leaked block-local bindings). Same `self.post_stmts` fix applied to `ProbeDist0` and `emit_dec_loop`.
+3. **`VStmt::While` (`crates/slime-verify/src/eval.rs`):**
    - When `render_guarded(cond, in_old)` emits hoisted statements `cs`, rendered `while true { <cs> if !(<c>) { break } <b_s> }` instead of returning `Err(())`.
 
 ## Verification
@@ -17,13 +17,19 @@
 ```sh
 export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH"
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
-  cargo test --locked --offline -p slime-verify --test c05_eval_render_fix --test c05_review_adversarial
+  cargo test --locked --offline -p slime-vm --test m02_autodiff --test m02_vec_mat_index --test helium_review_m02_vec_mat
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
+  cargo test --locked --offline -p slime-verify --test c05_eval_render_fix --test c05_review_adversarial --test helium_review_c05_render
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
   cargo clippy --locked --offline --no-deps -p slime-mir -p slime-vm -p slime-verify --all-targets -- -D warnings
 ```
 
+- `helium_review_m02_vec_mat`: `3 passed; 0 failed` (`0.00s`).
+- `m02_autodiff`: `9 passed; 0 failed` (`0.55s`).
+- `m02_vec_mat_index`: `2 passed; 0 failed` (`0.00s`).
 - `c05_eval_render_fix`: `4 passed; 0 failed; 0 ignored` (`0.00s`), including `tuple_fieldset_and_hoisted_while_cond_render_runnable_assertions`.
-- `c05_review_adversarial`: `13 passed; 0 failed; 0 ignored` (`0.12s`).
+- `c05_review_adversarial`: `13 passed; 0 failed; 0 ignored` (`0.18s`).
+- `helium_review_c05_render`: `3 passed; 0 failed; 0 ignored` (`0.00s`), including both `old()` `FieldSet` scope/guard regressions.
 - `cargo clippy --locked --offline --no-deps -p slime-mir -p slime-vm -p slime-verify --all-targets -- -D warnings`: passed with zero warnings.
 
 ## Previously stale ledger notes confirmed already landed on `63495054`

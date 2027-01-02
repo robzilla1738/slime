@@ -2844,8 +2844,7 @@ impl<'a> ContractRenderCtx<'a> {
                 let found = self.fresh("__pd_found");
                 let len = self.fresh("__pd_len");
                 let idx = self.fresh("__pd_k");
-                let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
-                stmts.push_str(&format!(
+                self.post_stmts.push_str(&format!(
                     "    let mut {res} = 0usize\n    let mut {found} = false\n    let {len} = ({s}).len()\n    for {idx} in 0usize..{len} {{ if !{found} && ({s})[(({p}) + {idx}) % {len}]{field} == ({t}) {{ {res} = {idx}\n {found} = true }} }}\n    assert {found}\n"
                 ));
                 Ok(res)
@@ -2920,12 +2919,7 @@ impl<'a> ContractRenderCtx<'a> {
                             }
                         })
                         .collect();
-                    let stmts = if in_old {
-                        &mut *self.pre_stmts
-                    } else {
-                        &mut *self.post_stmts
-                    };
-                    stmts.push_str(&format!(
+                    self.post_stmts.push_str(&format!(
                         "    let {src_tmp} = {b}\n    let {dst_tmp} = ({})\n",
                         parts.join(", ")
                     ));
@@ -2934,12 +2928,8 @@ impl<'a> ContractRenderCtx<'a> {
                 let b = self.render_expr(base, in_old)?;
                 let v = self.render_expr(value, in_old)?;
                 let tmp = self.fresh("__fs");
-                let stmts = if in_old {
-                    &mut *self.pre_stmts
-                } else {
-                    &mut *self.post_stmts
-                };
-                stmts.push_str(&format!("    let mut {tmp} = {b}\n    {tmp}.{name} = {v}\n"));
+                self.post_stmts
+                    .push_str(&format!("    let mut {tmp} = {b}\n    {tmp}.{name} = {v}\n"));
                 Ok(tmp)
             }
             VExprKind::IndexSet { base, index, value } => {
@@ -3157,8 +3147,7 @@ impl<'a> ContractRenderCtx<'a> {
         let ok = self.fresh("__dec_ok");
         let val = self.fresh("__dec_val");
         let idx = self.fresh("__dc");
-        let stmts = if in_old { &mut *self.pre_stmts } else { &mut *self.post_stmts };
-        stmts.push_str(&format!(
+        self.post_stmts.push_str(&format!(
             "    let mut {ok} = ({st}) <= ({en}) && ({en}) <= ({b}).len()\n    let mut {val} = 0u64\n    if {ok} {{ for {idx} in ({st})..({en}) {{ let __db = ({b})[{idx}]\n if __db < 48u8 || __db > 57u8 {{ {ok} = false }} else {{ let __dd = (__db - 48u8).to_u64()\n if {val} > (18446744073709551615u64 - __dd) / 10u64 {{ {ok} = false }} else {{ {val} = {val} * 10u64 + __dd }} }} }} }}\n"
         ));
         Ok((ok, val))
