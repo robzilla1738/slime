@@ -1,92 +1,82 @@
 # Slime v0.1.0 candidate dossier (`Q10`)
 
-- **Candidate base revision:** `b93a3c689b2a251d895d5649764e6c43c6e95ec5`
-- **Ledger snapshot:** `3358f988ec0c0b677318f8e8249f5a8f872025c6`
+- **Candidate base revision:** `b5cea851e98059e8f4a3dc54c5988cc147ea5fd0`
+- **Ledger snapshot:** `058bcb569260d5cb8b0784ca8b2ad920003fc0d8`
 - **Internal decision:** **`HOLD`**
 - **Publication authorized:** false
 
-This dossier audits the consolidated `v0.1.0/integration` (and fast-forwarded `v0.1.0/development`) candidate at [`b93a3c68`](https://github.com/robzilla1738/slime/commit/b93a3c689b2a251d895d5649764e6c43c6e95ec5), built by merging 41 independently reviewed Helium branches onto `v0.1.0/fix/jan-progress` (`1ebe028b`) and consolidating via normal `--no-ff` merge. The compiler still identifies itself as `0.0.10`. No merge to `main`, tag, release, or publication is authorized.
+This dossier audits the consolidated `v0.1.0/integration` candidate at [`b5cea851`](https://github.com/robzilla1738/slime/commit/b5cea851e98059e8f4a3dc54c5988cc147ea5fd0), built by staging **21 independently reviewed Helium v2 tracks + 2 consolidation fixes (`fix-consolidate`, `fix-lsan`)** onto `v0.1.0/fix/helium-v2-staging` (`c820c074`, on top of `64783de0`, which itself consolidated 41 prior Helium branches onto `v0.1.0/fix/jan-progress`) and promoting via normal `--no-ff` merge. The compiler still identifies itself as `0.0.10`. No merge to `main`, tag, release, or publication is authorized.
 
-The [feature tracker](../../../FEATURES.md) records **172 of 177 confirmed implementations** (`Q06`, `S04`, `S05`, `W03`, and `P07` moved from `Missing functionality` to `Implemented`; **4 orders stay honestly `Missing functionality`**: `D09`, `Z01`, `Z02`, `Z03`). Ledger `3358f988ec0c` records **94 accepted**, **82 provisional** (**56 missed targets**), **1 active (`Q10`)**, **0 in review**, **0 held**, and **0 unclaimed**. All **45 scorecard rows (`A01`–`A45`) remain `OPEN`** pending same-source qualification across the full platform, hardware, performance, and human matrix.
+The [feature tracker](../../../FEATURES.md) records **172 of 177 confirmed implementations** (closing all achievable in-tree Wave 2A & Wave 2B provisional software gaps across `S04`, `V04`, `S05`, `S06`, `R12`, `G08`, `G06`, `Y07`, `Y11`, `X05`, `Y06`, `Q06`, `K01`, `Y10`, `Q09`, `P07`, `Q04`, `Q03`, `Q02`, `Q05`, `V03`, `T07`, `V02`, `W03`, `W01`, `M02`, `G09`, `G01`, `C05`, `T05`, `T09`, `T02`, `M04`, `L12`, `X09`, `Q08`, `K03`, and `X04`; **4 orders stay honestly `Missing functionality`**: `D09`, `Z01`, `Z02`, `Z03`). Ledger `058bcb569260` records **94 accepted**, **82 provisional** (**56 missed targets**), **1 active (`Q10`)**, **0 in review**, **0 held**, and **0 unclaimed**. All **45 scorecard rows (`A01`–`A45`) remain `OPEN`** pending same-source qualification across the full platform, hardware, performance, and human matrix.
 
 ## Machine and tool versions
 
 - **macOS ARM64 host:** `Darwin arm64`, `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Homebrew clang 23.1.8`, `LLD 23.1.8`, `Python 3.15.3`, `Node v26.15.1`, `git 2.56.1` (Apple M5 Max).
 - **E2B Linux x86-64 sandbox (`slime-linux-x64-v2`):** `Linux 6.1.190+ x86_64`, `nproc=4`, Landlock ABI `2`, `rustc 1.101.0`, `Ubuntu clang 23.1.8`, `Ubuntu GCC 13.3.0`, `Python 3.12.3`, `Node v22.24.0` (`sdl3.pc` absent on image).
 
-## Verification on frozen `b93a3c68`
+## Helium v2 consolidated tracks (`64783de0..c820c074`)
 
-Exact commands executed from a clean checkout of `b93a3c68` (with `Q10` dossier and verifier updates layered solely inside `bench/v010/q10/` and `docs/v0.1.0/{FEATURES,HANDOFF,QUALIFICATION-BACKLOG}.md`, `feature-evidence.json`, and `evidence/orders/Q10/README.md`):
+| Area | Tracks & tips | Summary |
+| --- | --- | --- |
+| `D09` | `d09-svg-font` (`29ea0699`), `d09-audio` (`7d5f38d9`), `d09-video` (`35315052`), `d09-combined-polish` (`a9022463`) | AV1 10/12b + superres + film grain, HEVC multi-tile/dep-slice/LTR/Main10/Main12, H.264 LTR/MMCO/lossless/Direct_4x4, VP9 P1/P3/scaled, MP1/MP2 + ISO CRC-16, Opus PLC/DTX + FFT IMDCT, standalone fMP4 + misplaced `pssh`, OpenType ctx 1/2 + GDEF mark sets + UAX #9 Bidi, SVG CSS3, `lib.slime` re-exports |
+| `Z01` | `z01-lang` (`d7fdc865`), `z01-migrate` (`5ee8b121`), `z01-phase2` (`7260a14e`) | `@once const` 4-engine lazy storage, capturing `Fn`/`FnOnce`/`FnMut`, Wasm32 closure exports, `SLIME-26` `11,647/14,765` (`78.88%`, `slime-mir` `0` cycles), `CRATES-20` `934/1,299` (`71.90%`) |
+| `Z02` | `z02-cgo-ts` (`c00f58fb`), `z02-blood` (`6357d7d6`) | Blood `20/20` pinned packages `100.00%` clean (`jwt` `43/43`, `jsonrpc` `40/40`, `math/dmat` `74/74`), C/Go/TS `100%` 60-module 4-engine parity, unmodified Go 1.27.5 stdlib `619/720` (`85.97%`) |
+| `Z03` | `z03-core` (`20f73920`), `z03-ide` (`858a1cb5`), `z03-backends` (`cbcb9690`), `z03-closure-ret` (`6799ada6`) | Standalone `slimec` (`26 modules, 0 diags`), cross-OS bit-identical `stage2.c == stage3.c` (`fb8057b3...`), `04_landing_flight` `5/5` VM + `5/5` Native, `377/377` VM + `377/377` Native corpus, LLVM 23 IR + WGSL/MSL GPU emitters, incremental DB + stdio LSP (`4.79 ms` warm p50 / `5.21 ms` p95 on `111,079` lines; Lane B `4.98 ms` on `6b140246`), `|...| -> T` closure return types |
+| Wave 2A | `prov-pkgs` (`84ea9b5c`), `prov-rt` (`13bc9217`), `prov-gpu` (`899343c8`), `prov-dist-tools` (`378e03ce`) | `Y11` `1,095/1,095`, `X05`, `Y06` Zstd/V2, `R12`, `Q06`, `K01`, `Y10`, `S04`, `V04`, `S06` epoll, `G08` tex/render, `G06` D3D12/Vulkan/PTX, `Y07` DXR HLSL, `Q09`, `P07`, `Q04`, `Q03`, `Q02`, `Q05` |
+| Wave 2B | `wave2b-bench-net` (`da356f0c`), `wave2b-mir-vm` (`ef8c2412`), `wave2b-cli-cluster` (`1f35ceee`), `wave2b-llvm` (`2e772c9d`) | `X09`, `Q08`, `S05` FFI budget, `Y07`, `K03`, `X04`, `M02`, `G09`, `W03`, `G01` `57/57 frontend_err=0`, `P07`, `C05`, `T05`, `T09`, `T02`, `M04`, `W01`, `L12`, `V03`, `D09` fast-path/leaf guard, `T07`, `V02`, `W03` in-proc GPU |
+| Consolidation | `fix-consolidate` (`20964489`), `fix-lsan` (`3336c75b`) | Fixed all 8 Lane A workspace failures (`t07` release DWARF `539/620`, Linux `.so`/`xcrun`, `H09`/`H10` splits, `Box<FnOnce>`, `all_spans_within`, `s07_select`, `v01_op_table`) and the `31 B` Linux LSan conditional `Box<FnOnce>` leak |
+
+## Consolidated verification (Lanes A–D + E2B LSan)
+
+All runs executed on isolated worktrees from `v0.1.0/fix/helium-v2-staging` (`6b140246` -> `75b58e8d` -> `c820c074`, ancestors of frozen `b5cea851`):
+
+| Lane | Revision | Host | Suite / gate | Observed result |
+| --- | --- | --- | --- | --- |
+| A | `6b140246` | macOS ARM64 | `cargo clippy --locked --workspace --all-targets -- -D warnings` (+ `inproc`, `slime-net-ffi` default & `secure-h3`) | **PASS (`0w/0e` across all 4 invocations)** |
+| A | `6b140246` | macOS ARM64 | `slime-wasm` + `slime-gpu/inproc` | **`15/15` PASS** + **`11/11` PASS** |
+| A | `6b140246` | macOS ARM64 | `SLIME_ENFORCE_TIMING=0 cargo test --locked --workspace --no-fail-fast` | **`1,413` bins, `5,950` passed, `23` ignored, `12` failed** — all `8` genuine failures fixed in `20964489` (independently verified in `5752aa8f`, Clippy `0w/0e`, `r13_repo_attack` `4/4` `679.52s`); all `4` env/load items passed standalone (`c7_coff_repro` `2/2`, `b04_dev_engine` `1/1`, `g10_explain_perf` `4/4`) |
+| B | `6b140246` | macOS ARM64 | `check_contracts.py`, `spec_facts.py --check`, `check_docs_codeblocks.sh`, `validate_editor.mjs` | **ALL PASS** (`721` exports, `slime-rt-c 4,151/8,000`, `FULL_RUNTIME 46,351/46,397`, `106` blocks, `36/36` keywords) |
+| B | `6b140246` | macOS ARM64 | `tools/s03_frontend/run_conformance.py` (`Y11`) + `ecosystem_audit.py --strict-trusted` (`Q06`) | **`1,095/1,095` (`100.0%`, `0` mismatches)** + **`308/308` (`641` tests, `0` failed, `302` grant-free, `1` trusted)** |
+| B | `6b140246` | macOS ARM64 | Combined `Z03` + `D09` + `W01` cross-crate pairing | `stage_bootstrap.sh` PASS (`stage2.c == stage3.c`, `6,440,583 B`, `fb8057b3...`, `26` mods / `0` diags), all Z03 suites PASS, `packages/media` **`33/33` VM + `33/33` JIT + all 15 suites** (`46/46` blind audio, `4/4` blind video, blind SVG/font), W01 `SLMMCRR1` + `.syms` byte-exact |
+| C | `6b140246` / `75b58e8d` | E2B Linux x86-64 | `run_sanitizers.py` + cross-OS DDC + `helium2_wave2b_llvm` + `test_compiler.py` | **`336/336` sanitizers PASS** (`0` failures; aborted at `sdl3.pc` missing on headless image — `3` tests unreached: `test_desktop_prompt`, `test_a11y_atspi`, `tls_interop`); **cross-OS `stage2.c` bit-identical (`fb8057b3...`)**; `helium2_wave2b_llvm` **`7/7`**; `test_compiler.py` **`5/5`**; `helium2_z03_core` **`9/9`**; `helium2_z03_db_lsp` **`6/6`**; `helium2_z03_llvm_gpu` `5/6` on `6b140246` (`4` `xcrun` errors) -> `OK (skipped=1)` on `75b58e8d`; `test_pack_archive` `4/4`; `s05_h3` PASS; `slime-replay` `4/4`; `slime-llvm` extra `23/23` |
+| C+LSan | `3336c75b` | E2B Linux x86-64 | `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1` (`slime-lower`) | **`23/23` PASS (`0` leaks, `0` double-drops)**: `d03_review_runtime_adversarial` `14/14`, `helium2_fix_lsan` `1/1`, `test_rev_beta_blind_fix_lsan` `4/4`, `test_rev_delta_blind_consolidate` `4/4` (fixes prior `31 B` conditional move leak) |
+| D | `c820c074` | macOS ARM64 (solo; bg `loadavg` `36–44`) | `tools/perf_gate.sh` (`SLIME_ENFORCE_TIMING=1 RUST_TEST_THREADS=1`) | **`6/6` PASS, `0` noisy** (DSP 64f p50 `0.008 ms`/worst `0.021 ms`, `w07` `1000` updates / `25,506` served / `0` failed / swap p50 `0 µs`, `memory-plateau` `1/1`) |
+| D | `c820c074` | macOS ARM64 (solo) | Paired D09 native codecs (`64783de0` vs `c820c074` on identical source; 5 pairs) | `media_cli` `4,738,696 -> 4,756,344 B` (`+0.37%`, `__text +0.03%`); **PNG `-34.07%` (`1.517x`)**, **JPEG `-45.41%` (`1.832x`)**, **Opus 20s `-0.50%` (`1.005x`, `280.79` vs `ffmpeg 69.84 ms`)** |
+| D | `c820c074` | macOS ARM64 (M5 Max) | Live Metal 4 matrix | `test_inproc_parity.py` **PASS**, `verify_gpu.mjs` **PASS** (`1M` instances **`3.876 ms` / `258 fps`**, `0` max byte diff), `verify_x09.py` **PASS** (`84` runs, `20` pairs, `reclaim=0 B`) |
+
+## Q10 dossier verification commands
 
 ```sh
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
-python3 -B runtime/contracts/check_contracts.py
-python3 -B runtime/tools/amalgamate.py --check
-python3 -B runtime/contracts/gen_slime_binding.py --check
-python3 -B tools/spec_facts.py --check
-python3 -B tools/gen_v007_api_docs.py --check
-python3 -B tools/q05/build_offline_help.py --check
-node tools/validate_editor.mjs
-python3 -B docs/v0.1.0/swarm.py verify --against cdc18ee3
-cargo build --locked --offline --release -p slime-cli
-python3 -B tools/dist/check-version.py target/release/slime
-target/release/slime test examples/01_hello_math.slime --no-record
-target/release/slime test examples/01_hello_math.slime --backend jit --no-record
-target/release/slime cluster verify
-python3 -B bench/v008/packages/ecosystem_audit.py --slime target/release/slime --strict-trusted
-cargo clippy --locked --offline --workspace --all-targets -- -D warnings
-python3 -B docs/v0.1.0/feature_progress.py --check
-python3 -B bench/v010/q10/verify_candidate.py --repo . --ledger-ref 3358f988ec0c0b677318f8e8249f5a8f872025c6
-python3 -B -m unittest discover -s bench/v010/q10/tests
+python3 -B docs/v0.1.0/feature_progress.py --check # reads live origin/v0.1.0/ledger (expected post-submit drift vs pinned 058bcb56)
+python3 -B bench/v010/q10/verify_candidate.py --repo . --ledger-ref 058bcb569260d5cb8b0784ca8b2ad920003fc0d8
+python3 -B -m unittest discover -s bench/v010/q10/tests -v
+python3 -B docs/v0.1.0/swarm.py verify --against b5cea851e98059e8f4a3dc54c5988cc147ea5fd0
 ```
 
-Observed results on `b93a3c68`:
+## Size, speed, and budget comparison (honest `HOLD` risks)
 
-- **Release `slime-cli` build:** `229 s` (`3m 49s`), **`39,859,952 B`**, SHA-256 `2bbe6ae6cdf611c88848e7db1c23ac83695cadbea7c5d5811f71348b63171417`.
-- **`check-version.py`:** PASS (`Slime 0.0.10 matches the workspace, lockfiles, browser, native runtime, HTTP library and distribution versions`).
-- **`examples/01_hello_math.slime`:** VM **3/3 passed** (`13.54 ms`); JIT **3/3 passed** (`19.81 ms; compile 14.46 ms, run 0.06 ms`).
-- **`slime cluster verify`:** PASS (`world=2 steps=6 kill_step=3 recoveries=1 sha256=d06d7efe8fdb4e32f8ff1028a28b86864a4784c776d40d0124d8502a0f00d5a8 parity_exact=true effects=6/6`).
-- **`ecosystem_audit.py --strict-trusted`:** PASS (`308/308` check & verify, `307/307` consumers, `305/305` test packages, **`631` tests executed, `0` failed**, `302` grant-free, `1` trusted, `trusted_unverified_self=[]`, `308` license/readme/compat, `87,994` LOC, `3,920,823 B`).
-- **Strict workspace Clippy (`-D warnings`):** PASS (**0 warnings, 0 errors**, `58.06 s`).
-- **Runtime contracts & amalgamations:** `check_contracts.py` PASS (`721` exported functions across `11` services; `slime-rt-c 4,151 / 8,000` lines; full runtime `46,390 / 46,397` lines; `7` lines headroom); `amalgamate.py --check` (`10` files); `gen_slime_binding.py --check` (`719` functions).
-- **Spec, API, offline help, editor, plan:** `spec_facts.py --check` (`compiler=0.0.10, keywords=36, stdlib=58, packages=300, cli=52, mcp=16, targets=29, diagnostics=275`), `gen_v007_api_docs.py --check`, `build_offline_help.py --check` (`192,192 B`, `20` offline sections), `validate_editor.mjs` (`46` regexes, `36/36` keywords), and `swarm.py verify --against cdc18ee3` (`177` orders, `45` gates, `28` inherited, `427` source items) all PASS.
-
-## Pre-freeze cross-OS, sanitizer, perf, and DDC evidence (ancestors of `b93a3c68`)
-
-Only the reviewed `helium-s04-lsan-fix` (`6cb4a3b7`, `+41/-0` in `slime-llvm` compact coroutine frame drop/secret `alloc_sz`) landed between `50f090eb` and `b93a3c68`. All runs below belong to the exact commits named:
-
-| Revision | Host | Suite / gate | Result |
-| --- | --- | --- | --- |
-| `50f090eb` | macOS ARM64 (quiet host) | `SLIME_BIN=<release> bash tools/perf_gate.sh` | **6/6 PASS, 0 noisy** (DSP 48 kHz 64f p99 `0.024 ms`, 128f `0.038 ms`, 256f `0.053 ms`, `0` underruns; `w07` `1000` updates / `24,575` served / `0` failed / swap p99 `1 µs`; `memory-plateau` `1/1`) |
-| `50f090eb` | macOS ARM64 (M5 Max) | `slime-vm::g08_hardware_matrix` | **1/1 PASS** (`154.71 s`, `900` verify cells, `0` mismatches; `fast_gpu_resident` `agg_ratio=1.045 upper95=1.095 <= 1.10`) |
-| `50f090eb` | macOS ARM64 | `slime-wasm` + `wasm32-unknown-unknown` + `slime-gpu/inproc` (`--test-threads=1`) | **15/15** + check OK + **10/10** |
-| `50f090eb` | macOS ARM64 | Bucket A suites with `SLIME_BIN` & `SLIME_GPU_METAL` | **46/46 PASS** across `9/9` binaries (`w03`, `g10`, `helium_review_first_item`, `blood20`, `port25`, `t13_live_c_libs`) |
-| `50f090eb` | E2B Linux x86-64 | `runtime/contracts/run_sanitizers.py` (`112` entries × ASan+LSan / TSan / UBSan) | **321/321 PASS** (`107×3`), `3` `COMPILE_OK` (`inproc_bench`), `0` FAIL, `0` TIMEOUT (`manifest_count=112 unlisted=[]`; `2` Darwin skipped, `2` SDL3 `MISSING_PKG`) |
-| `50f090eb` | E2B Linux x86-64 | `tools/toolchain/tests/` + `tools/dist/tests/` | **12/12 OK** + **60/60 OK** (`1` macOS codesign skip; incl. `test_review_maple_x03_adversarial 4/4`, `test_r10_standard_lock 1/1`) |
-| `50f090eb` | E2B Linux x86-64 | W03 / P07 (`w03_complete_captures_and_gpu`, `w03_review_helium_complete`, `w03_review_helium_linux_ir`, `p07_review_helium_complete`, `p07_review_helium_linux_wire`) | **12/12 PASS** (live Linux `MSG_NOSIGNAL` + compiled `slime-bindgen-sandbox` Landlock/seccomp) |
-| `6cb4a3b7` | macOS ARM64 + E2B Linux x86-64 | `slime-llvm` with `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1` | **28/28** macOS + **18/18** E2B Linux (`h10_split_layout`, `s04_complete_parity 4/4`, `s04_review_helium_lsan 3/3` — fixes the `1,736 B / 70 allocs` LSan leak found on `50f090eb` and adds secret `alloc_sz` frame slots) |
-| `5cd7014e` | macOS ARM64 Clang 23 + E2B Linux Clang 23 + GCC 13.3 | `compiler/tests/stage_bootstrap.sh` (`Z04` DDC fixed point) | **6/6 `slimec.c` byte-identical** (`4,403,923 B`, SHA-256 `ff4da6f0fbfdb7d044c13603f9078e1e5203bc1676248a1824abea760ebcff37`) + **3/3** `stage2==stage3` native pairs |
-| `5cd7014e` | macOS ARM64 | `docs/check_docs_codeblocks.sh`, `s03_frontend/run_conformance.py`, `bench/v010/q09/tests`, `wrapping-fold.py` | **106** doc blocks, **1,079/1,095** (`98.54%`, `18/18` refusals, `35/35` traps), **12/12** Q09 tests, `wrapping-fold` exit 0 (`126` fns, `30,870` results) |
-
-## Cost vs `cdc18ee3` and compact SDK kit
-
-- **Release `slime-cli` binary size (exceeds 1% guard — owner decision required):** `32,885,376 B` (`cdc18ee3`, built on the same macOS host in `5cd7014e` comparison) → **`39,859,952 B`** (`b93a3c68`): **`+6,974,576 B` (`+21.21%`)**. (`5cd7014e` was `39,861,008 B`; `50f090eb` was `39,842,208 B`.)
-- **Loaded-host `01_hello_math.slime` timing (`5cd7014e` vs `cdc18ee3`, NOT quiet-host):** `5.87 ms` → `8.07 ms` median (`+2.20 ms`, `+37.57%`) during a 5-way parallel wave; requires a quiet-host rerun against `cdc18ee3` under the 2% guard.
-- **Linux x86-64 compact SDK kit (`Q09`, cap unchanged at `10,000,000 B`):** **`12,849,908 B >= 10,000,000 B`** (`+2,849,908 B` over cap; see [Q09/helium-e2b-kit.md](../Q09/helium-e2b-kit.md)).
+- **Release `slime` binary (`c820c074`, SHA-256 `ac39a1a541b5f2446643d432c6821a81428d0a8c1e36a62399aae33cb92fd46c`):** **`40,393,456 B`** (`__text=24,758,816 B`)
+  - vs `64783de0` (`39,859,952 B`): **`+533,504 B` (`+1.34%`)** — exceeds `1%` guarded-binary cap; owner decision required.
+  - vs `cdc18ee3` (`32,885,376 B`, historical reference): **`+7,508,080 B` (`+22.83%`)** — exceeds `1%` guarded-binary cap; owner decision required.
+  - vs `tools/ci_perf_baseline.json` (`40,722,312 B`): **`-328,856 B` (`-0.81%`)**.
+- **Shared Metal binaries:** `slime_gpu_metal` `74,432 B` (`0124ebd9...`), `libslime_gpu_metal.dylib` `74,584 B` (`5a803446...`).
+- **Compact Linux x86-64 SDK kit (`Q09`, cap unchanged at `10,000,000 B`):** **`12,992,364 B >= 10,000,000 B`** (owner decision required; `package_toolchain.sh` `--with-clang` `21,514,052 B > 15 MiB` guard).
+- **Full runtime lines (`C01`):** `46,351 / 46,397` ratchet (`slime-rt-c` core `4,151 / 8,000`) vs brief's `8,000`-line whole-runtime target.
+- **`Q08` `--scale-95k` dev-watch:** `496–571 ms` vs `50.0 ms` budget (`[534.928, 495.609] ms` in `helium2-wave2b-bench-net.md`; `[505.511, 571.023] ms` in review; `Q08_DEV_WATCH_OVER_BUDGET`, honest fail-closed exit `1`).
 
 ## What is still open (honest `HOLD` reasons)
 
 1. **Four `Missing functionality` orders (no nerfs):**
-   - **`D09`:** excluded codec profiles (AV1 12-bit/super-res/film grain, HEVC tiles/dependent slices/LTR/12-bit, H.264 LTR/transform bypass/B direct 4x4, VP9 profiles), `1B` fuzz runs/format (`1M` passes), and `1.2×` C decoder speed parity (`PNG 2.36–2.68×`, `JPEG 3.40–4.92×`, `Opus 11.47×`).
-   - **`Z01`:** `SLIME-26` at `11,063 / 14,704` clean prod fns (`75.24%`, `slime_check_ok=0/26` vs `90%`); `OnceLock<T>` / module-level mutable `static` storage (`56` hits; Slime lacks `static`), final `slime-mir` cross-dir cycle (`ir -> ops -> ops.check -> passes.verify -> ir`), and `OPEN-100`.
-   - **`Z02`:** `17/20` pinned Blood packages pass (`jsonrpc 40/40`, `math 74/74`); `jwt`/`kv`/`log` remain blocked by upstream Blood `0.0.27` / missing `crypto`/`verify`/`std.log.OwnedField`; `open20_{c,go,ts}_summary.json` remain unregenerated (external repos uncached offline).
-   - **`Z03`:** standalone `slimec` Wasm32 + `542/543` corpus `check` + `6/6` cross-OS DDC match; `examples/04_landing_flight.slime` (`Tape.generate` VM / `sl_t_uint8_95_t` native), non-C/Wasm backends (Cranelift/LLVM/GPU/LSP/incremental DB), latent `let _ = ctx` drop-on-borrow, and full Rust compiler replacement remain open.
-2. **Size, budget, and harness items (no nerfs):** `slime-cli` `+21.21%` vs `cdc18ee3`, Linux SDK kit `12,849,908 B >= 10,000,000 B`, `C05` Windows proof budget `9,226 ms > 9,000 ms`, `M02` LP02 `3.044× > 3×`, `R18` quiet-host paired comparison, `bench/v06/w8/verify.mjs` historical pin drift, `g08_inproc_parity` shared PID temp dir under parallel threads, `t13_live_c_libs` hardcoded `target/release/slime`, `packages/media` `test_review_helium_d09_r2` / `media_cli` dev size, and `sdl3.pc` absent on E2B Linux.
-3. **Owner decisions, hardware, people, and money ([OWNER-LIST.md](../../../OWNER-LIST.md)):** Windows x86-64, Linux ARM64, macOS x86-64 CI/hardware; non-Apple GPUs (Vulkan/D3D12/WebGPU), physical iOS/Android phones, Cortex-M/RISC-V/bare-metal power-loss boards, audio interface/DAW, 64-core & 4-GPU cluster hosts, desktop IME clean installs; 20 new devs / 5 pilot users / 2 migration teams / 5 external package projects / real Rust service / outside contributor / security contact; external crypto audit, paid agent trials, signing identities, production Ed25519 key, and `Z06` moonshot decision (`bench/v010/moonshot/OWNER-DECISION-DOSSIER.md`).
+   - **`D09`:** official conformance vectors, `1B` fuzz runs/format, `1.2x` stretch parity (paired Opus `1.83x`; 20s batch `4.02x` vs `ffmpeg`), Windows/Linux media CI.
+   - **`Z01`:** `SLIME-26` `78.88%` (`11,647/14,765`) vs `90%`, `slime_check_ok=0/26`, dynamic `OnceLock::get_or_init(f)` surface API, and `OPEN-100`.
+   - **`Z02`:** `log`/`kv` Slime runtime capabilities (`Shared<Mutex<T>>`, `MemFs`/`SimFs`/`Net`/`Poll`, `std.Log`), `5` cyclic `math/constructs` tests at the 512-frame call-depth cap, and uncached offline `open20_{c,go,ts}_summary.json`.
+   - **`Z03`:** Wasm `Clock`, non-Apple GPU shader execution, and Rust compiler replacement decision.
+2. **Size, budget, and non-blocking follow-ups (no nerfs):** release `slime` `+1.34%` vs `64783de0` / `+22.83%` vs `cdc18ee3`, Linux SDK kit `12,992,364 B >= 10,000,000 B`, `C05` Windows `9,226 ms > 9,000 ms`, `M02` LP02 `3.044x > 3x`, `R18` quiet-host paired cold-start, `Q08 --scale-95k`, `sdl3.pc` absent on headless E2B Linux, `test_watch.rs:458` `all_spans_within`, `c7_coff_repro.rs:19` temp-dir race, `t10::merge_moved_branches` conditional-move drop flags, and LLVM 23 whole-aggregate `-O2` `dbg.value` location drop.
+3. **Owner decisions, hardware, people, and money ([OWNER-LIST.md](../../../OWNER-LIST.md)):** Windows x86-64, Linux ARM64, macOS x86-64 CI/hardware; non-Apple GPUs (NVIDIA/AMD/Intel/Qualcomm/ARM, real `<vulkan/vulkan.h>`, live Windows D3D12/DXR 1.1, CUDA `ptxas`), physical iOS/Android phones, Cortex-M/RISC-V/bare-metal power-loss boards, audio interface/DAW, 64-core & 4-GPU cluster hosts, desktop IME clean installs; 20 new devs / 5 pilot users / 2 migration teams / 5 external package projects / real Rust service / outside contributor / security contact; external crypto audit, paid agent trials, signing identities, production Ed25519 key, and `Z06` moonshot decision (`OWNER-LIST.md` left unmodified past candidate freeze per `verify_candidate.py`).
 
 ## Scorecard
 
-Counts below cover the 176 orders preceding `Q10` at ledger [`3358f988ec0c`](https://github.com/robzilla1738/slime/commit/3358f988ec0c0b677318f8e8249f5a8f872025c6). Historical reports stay linked for review; the final column tracks same-source qualification on `b93a3c68`.
+Counts below cover the 176 orders preceding `Q10` at ledger [`058bcb569260`](https://github.com/robzilla1738/slime/commit/058bcb569260d5cb8b0784ca8b2ad920003fc0d8). Historical reports stay linked for review; the final column tracks same-source qualification on `b5cea851`.
 
 | Row | Measure | Linked (Acc/Prov/Missed) | Key Evidence | Status on Candidate |
 | --- | --- | --- | --- | --- |
