@@ -314,18 +314,17 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
         return None;
     }
     let mut spec = String::new();
-    if let (Some(w), false) = (width, zero_pad) {
+    if width.is_some() && !zero_pad {
         spec.push('>');
-        let _ = write!(spec, "{w}");
     }
     if plus {
         spec.push('+');
     }
     if zero_pad {
         spec.push('0');
-        if let Some(w) = width {
-            let _ = write!(spec, "{w}");
-        }
+    }
+    if let Some(w) = width {
+        let _ = write!(spec, "{w}");
     }
     if is_float {
         let p = precision.unwrap_or(6);

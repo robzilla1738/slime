@@ -80,18 +80,8 @@ pub(super) fn emit_linked(
                     .unwrap_or_else(|| "()".to_owned())
             };
             ctx.fn_ret_types.insert(fname.clone(), ret);
-            let mut_locals = collect_ts_mut_locals(&f.body);
-            ctx.fn_mut_params.insert(
-                fname.clone(),
-                f.params
-                    .iter()
-                    .map(|p| {
-                        let mapped = p.ty.as_deref().map(map_ts_type).unwrap_or_else(|| "f64".to_owned());
-                        let is_coll = mapped.starts_with("Vec<") || mapped.starts_with("Map<");
-                        is_coll && mut_locals.contains(&safe_ident(&p.name))
-                    })
-                    .collect(),
-            );
+            ctx.fn_mut_params
+                .insert(fname.clone(), vec![false; f.params.len()]);
             ctx.fn_param_types.insert(
                 fname,
                 f.params
@@ -103,6 +93,31 @@ pub(super) fn emit_linked(
                     })
                     .collect(),
             );
+        }
+    }
+    loop {
+        let mut changed = false;
+        for item in &file.items {
+            let Item::Fn(f) = item else { continue };
+            if f.signature { continue; }
+            let fname = safe_ident(&f.name);
+            let mut_locals = collect_ts_mut_locals(&f.body, &ctx.fn_mut_params);
+            let next: Vec<bool> = f
+                .params
+                .iter()
+                .map(|p| {
+                    let mapped = p.ty.as_deref().map(map_ts_type).unwrap_or_else(|| "f64".to_owned());
+                    let is_coll = mapped.starts_with("Vec<") || mapped.starts_with("Map<");
+                    is_coll && mut_locals.contains(&safe_ident(&p.name))
+                })
+                .collect();
+            if ctx.fn_mut_params.get(&fname) != Some(&next) {
+                ctx.fn_mut_params.insert(fname, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -380,7 +395,7 @@ impl TsCtx {
             self.em.writeln(&format!("test {} {{", escape_slime_string(&name)));
             self.em.indent += 1;
             self.local_types.push(BTreeMap::new());
-            self.mut_locals = collect_ts_mut_locals(body);
+            self.mut_locals = collect_ts_mut_locals(body, &self.fn_mut_params);
             for s in body {
                 if self.plan.signatures.is_empty() || !self.checked_assertion(s) {
                     self.emit_stmt(s);
@@ -417,7 +432,7 @@ impl TsCtx {
                 .diag("M_TS_ANY", f.line, format!("function `{fname}` returns `any`/`unknown`"));
         }
         let prev_ret = std::mem::replace(&mut self.cur_ret_ty, ret_ty.clone());
-        let prev_mut = std::mem::replace(&mut self.mut_locals, collect_ts_mut_locals(&f.body));
+        let prev_mut = std::mem::replace(&mut self.mut_locals, collect_ts_mut_locals(&f.body, &self.fn_mut_params));
         let mut scope = BTreeMap::new();
         let mut params_out = Vec::new();
         let mut shadow_mut_params: Vec<(String, String)> = Vec::new();
@@ -864,9 +879,12 @@ impl TsCtx {
                     .collect();
                 format!("{{ {} }}", parts.join(", "))
             }
-            Expr::Arrow { is_async, params, body, line, .. } => {
+            Expr::Arrow { is_async, params, ret_ty, body, line } => {
                 if *is_async {
                     self.em.diag("M_TS_ASYNC", *line, "async arrow/function expression requires structured Slime tasks");
+                }
+                if ts_type_is_dynamic(ret_ty.as_deref()) {
+                    self.em.diag("M_TS_ANY", *line, "arrow/function expression returns `any`/`unknown`");
                 }
                 let mut scope = BTreeMap::new();
                 let mut ps = Vec::with_capacity(params.len());
@@ -892,7 +910,7 @@ impl TsCtx {
                     fn_ret_types: self.fn_ret_types.clone(),
                     fn_param_types: self.fn_param_types.clone(),
                     fn_mut_params: self.fn_mut_params.clone(),
-                    mut_locals: collect_ts_mut_locals(body),
+                    mut_locals: collect_ts_mut_locals(body, &self.fn_mut_params),
                     cur_ret_ty: "()".to_owned(),
                     for_steps: Vec::new(),
                     in_test_file: self.in_test_file,
@@ -1113,43 +1131,48 @@ fn returns_template(stmts: &[Stmt]) -> bool {
     })
 }
 
-fn collect_ts_mut_locals(stmts: &[Stmt]) -> BTreeSet<String> {
+fn collect_ts_mut_locals(
+    stmts: &[Stmt],
+    fn_mut_params: &BTreeMap<String, Vec<bool>>,
+) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for s in stmts {
         match s {
-            Stmt::Block(ss, _) | Stmt::Decls(ss) => out.extend(collect_ts_mut_locals(ss)),
+            Stmt::Block(ss, _) | Stmt::Decls(ss) => {
+                out.extend(collect_ts_mut_locals(ss, fn_mut_params));
+            }
             Stmt::Var { init: Some(e), .. } | Stmt::Return(Some(e), _) | Stmt::Expr(e, _) => {
-                collect_ts_mut_expr(e, &mut out);
+                collect_ts_mut_expr(e, fn_mut_params, &mut out);
             }
             Stmt::If { cond, then_s, else_s, .. } => {
-                collect_ts_mut_expr(cond, &mut out);
-                out.extend(collect_ts_mut_locals(std::slice::from_ref(then_s.as_ref())));
+                collect_ts_mut_expr(cond, fn_mut_params, &mut out);
+                out.extend(collect_ts_mut_locals(std::slice::from_ref(then_s.as_ref()), fn_mut_params));
                 if let Some(el) = else_s {
-                    out.extend(collect_ts_mut_locals(std::slice::from_ref(el.as_ref())));
+                    out.extend(collect_ts_mut_locals(std::slice::from_ref(el.as_ref()), fn_mut_params));
                 }
             }
             Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
-                collect_ts_mut_expr(cond, &mut out);
-                out.extend(collect_ts_mut_locals(std::slice::from_ref(body.as_ref())));
+                collect_ts_mut_expr(cond, fn_mut_params, &mut out);
+                out.extend(collect_ts_mut_locals(std::slice::from_ref(body.as_ref()), fn_mut_params));
             }
             Stmt::For { init, cond, step, body, .. } => {
                 if let Some(i) = init {
-                    out.extend(collect_ts_mut_locals(std::slice::from_ref(i.as_ref())));
+                    out.extend(collect_ts_mut_locals(std::slice::from_ref(i.as_ref()), fn_mut_params));
                 }
                 if let Some(c) = cond {
-                    collect_ts_mut_expr(c, &mut out);
+                    collect_ts_mut_expr(c, fn_mut_params, &mut out);
                 }
                 if let Some(st) = step {
-                    collect_ts_mut_expr(st, &mut out);
+                    collect_ts_mut_expr(st, fn_mut_params, &mut out);
                 }
-                out.extend(collect_ts_mut_locals(std::slice::from_ref(body.as_ref())));
+                out.extend(collect_ts_mut_locals(std::slice::from_ref(body.as_ref()), fn_mut_params));
             }
             Stmt::ForEach { body, .. } => {
-                out.extend(collect_ts_mut_locals(std::slice::from_ref(body.as_ref())));
+                out.extend(collect_ts_mut_locals(std::slice::from_ref(body.as_ref()), fn_mut_params));
             }
             Stmt::Switch { cases, .. } => {
                 for c in cases {
-                    out.extend(collect_ts_mut_locals(&c.body));
+                    out.extend(collect_ts_mut_locals(&c.body, fn_mut_params));
                 }
             }
             _ => {}
@@ -1158,7 +1181,11 @@ fn collect_ts_mut_locals(stmts: &[Stmt]) -> BTreeSet<String> {
     out
 }
 
-fn collect_ts_mut_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+fn collect_ts_mut_expr(
+    expr: &Expr,
+    fn_mut_params: &BTreeMap<String, Vec<bool>>,
+    out: &mut BTreeSet<String>,
+) {
     match expr {
         Expr::Binary(op, l, r, _) => {
             if matches!(*op, "=" | "+=" | "-=" | "*=" | "/=") {
@@ -1166,24 +1193,35 @@ fn collect_ts_mut_expr(expr: &Expr, out: &mut BTreeSet<String>) {
                     out.insert(safe_ident(n));
                 }
             }
-            collect_ts_mut_expr(l, out);
-            collect_ts_mut_expr(r, out);
+            collect_ts_mut_expr(l, fn_mut_params, out);
+            collect_ts_mut_expr(r, fn_mut_params, out);
         }
         Expr::Postfix("++post" | "--post", inner, _) | Expr::Unary("++pre" | "--pre", inner, _) => {
             if let Expr::Ident(n, _) = inner.as_ref() {
                 out.insert(safe_ident(n));
             }
-            collect_ts_mut_expr(inner, out);
+            collect_ts_mut_expr(inner, fn_mut_params, out);
         }
         Expr::Unary(_, inner, _) | Expr::Postfix(_, inner, _) | Expr::As(inner, _, _) => {
-            collect_ts_mut_expr(inner, out);
+            collect_ts_mut_expr(inner, fn_mut_params, out);
         }
         Expr::Ternary(c, t, f, _) => {
-            collect_ts_mut_expr(c, out);
-            collect_ts_mut_expr(t, out);
-            collect_ts_mut_expr(f, out);
+            collect_ts_mut_expr(c, fn_mut_params, out);
+            collect_ts_mut_expr(t, fn_mut_params, out);
+            collect_ts_mut_expr(f, fn_mut_params, out);
         }
         Expr::Call(callee, args, _) => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if let Some(pmuts) = fn_mut_params.get(&safe_ident(name)) {
+                    for (i, a) in args.iter().enumerate() {
+                        if pmuts.get(i).copied().unwrap_or(false) {
+                            if let Expr::Ident(n, _) = a {
+                                out.insert(safe_ident(n));
+                            }
+                        }
+                    }
+                }
+            }
             if let Expr::Member { base, field, .. } = callee.as_ref() {
                 if matches!(
                     field.as_str(),
@@ -1194,25 +1232,25 @@ fn collect_ts_mut_expr(expr: &Expr, out: &mut BTreeSet<String>) {
                     }
                 }
             }
-            collect_ts_mut_expr(callee, out);
+            collect_ts_mut_expr(callee, fn_mut_params, out);
             for a in args {
-                collect_ts_mut_expr(a, out);
+                collect_ts_mut_expr(a, fn_mut_params, out);
             }
         }
         Expr::Array(elems, _) => {
             for e in elems {
-                collect_ts_mut_expr(e, out);
+                collect_ts_mut_expr(e, fn_mut_params, out);
             }
         }
         Expr::Object(props, _) => {
             for (_, v) in props {
-                collect_ts_mut_expr(v, out);
+                collect_ts_mut_expr(v, fn_mut_params, out);
             }
         }
-        Expr::Member { base, .. } => collect_ts_mut_expr(base, out),
+        Expr::Member { base, .. } => collect_ts_mut_expr(base, fn_mut_params, out),
         Expr::Index(base, idx, _) => {
-            collect_ts_mut_expr(base, out);
-            collect_ts_mut_expr(idx, out);
+            collect_ts_mut_expr(base, fn_mut_params, out);
+            collect_ts_mut_expr(idx, fn_mut_params, out);
         }
         _ => {}
     }

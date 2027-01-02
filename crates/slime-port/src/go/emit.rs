@@ -604,6 +604,7 @@ impl GoCtx {
     fn binding_type(&self, expr: &Expr) -> Option<String> {
         self.infer_expr_type(expr).or_else(|| match expr {
             Expr::Int(..) => Some("i64".to_owned()),
+            Expr::Unary("-" | "+" | "^", inner, _) => self.binding_type(inner),
             Expr::Ident(n, _) if matches!(n.as_str(), "true" | "false") => Some("bool".to_owned()),
             _ => None,
         })
@@ -1471,7 +1472,7 @@ impl GoCtx {
                 line,
             } => {
                 let mut closure_scope = BTreeMap::new();
-                let mut closure_locals = BTreeSet::new();
+                let mut param_names = BTreeSet::new();
                 let mut ps = Vec::with_capacity(params.len());
                 let mut has_unsupported_sig = results.len() > 1;
                 for p in params {
@@ -1481,13 +1482,11 @@ impl GoCtx {
                     let pname = safe_ident(&p.name);
                     let ty = map_go_type(&p.ty);
                     closure_scope.insert(pname.clone(), ty.clone());
-                    closure_locals.insert(pname.clone());
+                    param_names.insert(pname.clone());
                     ps.push(format!("{pname}: {ty}"));
                 }
-                collect_declared_locals(body, &mut closure_locals);
-                let mut written = BTreeSet::new();
-                collect_mut_targets(body, &mut written);
-                let mutates_capture = written.iter().any(|w| !closure_locals.contains(w));
+                let mut lex_scopes = vec![param_names];
+                let mutates_capture = writes_outer_capture(body, &mut lex_scopes);
                 let ret_ty = match results.as_slice() {
                     [] => "()".to_owned(),
                     [r] if matches!(&r.ty, GoType::Named(n) if n == "error") => {
@@ -1542,14 +1541,25 @@ impl GoCtx {
                     self.em
                         .diag("M_GO_CLOSURE", *line, "verify Go closure captures and return type");
                 }
-                let bs = sub
+                let lines: Vec<&str> = sub
                     .em
                     .out
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                    .collect();
+                let mut bs = String::new();
+                for (i, part) in lines.iter().enumerate() {
+                    if i > 0 {
+                        let prev = lines[i - 1];
+                        if prev.ends_with('{') || part.starts_with('}') {
+                            bs.push(' ');
+                        } else {
+                            bs.push_str("; ");
+                        }
+                    }
+                    bs.push_str(part);
+                }
                 let ret_clause = if ret_ty == "()" {
                     String::new()
                 } else {
@@ -1960,46 +1970,111 @@ fn collect_mut_targets(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_declared_locals(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+fn writes_outer_capture(stmts: &[Stmt], scopes: &mut Vec<BTreeSet<String>>) -> bool {
+    let is_local = |scopes: &[BTreeSet<String>], name: &str| {
+        scopes.iter().any(|scope| scope.contains(name))
+    };
     for st in stmts {
         match st {
-            Stmt::ShortVar(names, _, _) => out.extend(names.iter().map(|n| safe_ident(n))),
+            Stmt::ShortVar(names, _, _) => {
+                if let Some(cur) = scopes.last_mut() {
+                    cur.extend(names.iter().map(|n| safe_ident(n)));
+                }
+            }
             Stmt::Var(specs) => {
-                for spec in specs {
-                    out.extend(spec.names.iter().map(|n| safe_ident(n)));
+                if let Some(cur) = scopes.last_mut() {
+                    for spec in specs {
+                        cur.extend(spec.names.iter().map(|n| safe_ident(n)));
+                    }
+                }
+            }
+            Stmt::Assign { lhs, .. } => {
+                for e in lhs {
+                    if let Some(root) = go_root_ident(e) {
+                        if !is_local(scopes, &safe_ident(&root)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Stmt::IncDec(e, _, _) => {
+                if let Some(root) = go_root_ident(e) {
+                    if !is_local(scopes, &safe_ident(&root)) {
+                        return true;
+                    }
                 }
             }
             Stmt::If { init, then_body, else_body, .. } => {
+                scopes.push(BTreeSet::new());
+                let mut hit = false;
                 if let Some(i) = init {
-                    collect_declared_locals(std::slice::from_ref(i.as_ref()), out);
+                    hit |= writes_outer_capture(std::slice::from_ref(i.as_ref()), scopes);
                 }
-                collect_declared_locals(then_body, out);
-                collect_declared_locals(else_body, out);
+                scopes.push(BTreeSet::new());
+                hit |= writes_outer_capture(then_body, scopes);
+                scopes.pop();
+                scopes.push(BTreeSet::new());
+                hit |= writes_outer_capture(else_body, scopes);
+                scopes.pop();
+                scopes.pop();
+                if hit {
+                    return true;
+                }
             }
-            Stmt::For { init, body, .. } => {
+            Stmt::For { init, post, body, .. } => {
+                scopes.push(BTreeSet::new());
+                let mut hit = false;
                 if let Some(i) = init {
-                    collect_declared_locals(std::slice::from_ref(i.as_ref()), out);
+                    hit |= writes_outer_capture(std::slice::from_ref(i.as_ref()), scopes);
                 }
-                collect_declared_locals(body, out);
+                scopes.push(BTreeSet::new());
+                hit |= writes_outer_capture(body, scopes);
+                if let Some(p) = post {
+                    hit |= writes_outer_capture(std::slice::from_ref(p.as_ref()), scopes);
+                }
+                scopes.pop();
+                scopes.pop();
+                if hit {
+                    return true;
+                }
             }
             Stmt::ForRange { key, val, body, .. } => {
+                let mut loop_scope = BTreeSet::new();
                 if let Some(k) = key {
-                    out.insert(safe_ident(k));
+                    loop_scope.insert(safe_ident(k));
                 }
                 if let Some(v) = val {
-                    out.insert(safe_ident(v));
+                    loop_scope.insert(safe_ident(v));
                 }
-                collect_declared_locals(body, out);
+                scopes.push(loop_scope);
+                let hit = writes_outer_capture(body, scopes);
+                scopes.pop();
+                if hit {
+                    return true;
+                }
             }
-            Stmt::Block(body, _) => collect_declared_locals(body, out),
+            Stmt::Block(body, _) => {
+                scopes.push(BTreeSet::new());
+                let hit = writes_outer_capture(body, scopes);
+                scopes.pop();
+                if hit {
+                    return true;
+                }
+            }
             Stmt::Switch { cases, .. } => {
                 for c in cases {
-                    collect_declared_locals(&c.body, out);
+                    scopes.push(BTreeSet::new());
+                    let hit = writes_outer_capture(&c.body, scopes);
+                    scopes.pop();
+                    if hit {
+                        return true;
+                    }
                 }
             }
             _ => {}
         }
     }
+    false
 }
 
 fn go_root_ident(e: &Expr) -> Option<String> {
