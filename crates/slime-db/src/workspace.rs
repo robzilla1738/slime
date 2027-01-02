@@ -19,7 +19,7 @@ use slime_pkg::{
 
 use crate::db::{SlimeDb, UpdateReport};
 use crate::hash::compute_package_projections;
-use crate::index::{CompletionItem, CompletionKind, HoverInfo, Location};
+use crate::index::{CompletionCollector, CompletionItem, CompletionKind, HoverInfo, Location};
 
 type DepProjMap = BTreeMap<String, BTreeSet<String>>;
 type ItemDepProjMap = BTreeMap<usize, DepProjMap>;
@@ -989,36 +989,59 @@ impl SlimeDb {
         self.hover(file, offset)
     }
 
-    /// Cross-package completions: appends public symbols exported by imported dependency packages.
+    /// Cross-package completions: appends public symbols exported by imported dependency packages
+    /// (for non-member positions; dot-member completion stays scoped to the receiver type).
     pub fn completions_cross_pkg(&self, file: FileId, offset: u32) -> Vec<CompletionItem> {
-        let mut items = self.completions(file, offset);
-        let mut seen: BTreeSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        self.collect_completions_cross_pkg(file, offset, None, None)
+    }
+
+    /// Bounded cross-package completions: when unique candidates exceed `limit`,
+    /// filters case-insensitively by `prefix` (if given) and stops at `limit`.
+    pub(crate) fn completions_cross_pkg_bounded(
+        &self,
+        file: FileId,
+        offset: u32,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Vec<CompletionItem> {
+        self.collect_completions_cross_pkg(file, offset, prefix, Some(limit))
+    }
+
+    fn collect_completions_cross_pkg(
+        &self,
+        file: FileId,
+        offset: u32,
+        prefix: Option<&str>,
+        limit: Option<usize>,
+    ) -> Vec<CompletionItem> {
+        let mut collector = CompletionCollector::new(prefix, limit);
+        if self.collect_completions_into(file, offset, &mut collector) {
+            return collector.finish();
+        }
         let Some(path) = self.file_path(file) else {
-            return items;
+            return collector.finish();
         };
         let Some(ws) = self.workspace.as_ref() else {
-            return items;
+            return collector.finish();
         };
         let Some(pkg_name) = ws.path_to_pkg.get(path) else {
-            return items;
+            return collector.finish();
         };
         let Some(pkg) = ws.packages.get(pkg_name) else {
-            return items;
+            return collector.finish();
         };
         for dep_canon in pkg.deps.values() {
             if let Some(dep) = ws.packages.get(dep_canon) {
                 for sym in &dep.public_items {
-                    if seen.insert(sym.clone()) {
-                        items.push(CompletionItem {
-                            label: sym.clone(),
-                            kind: CompletionKind::Function,
-                            detail: Some(format!("pub from {dep_canon}")),
-                        });
+                    if collector.push(sym, CompletionKind::Function, || {
+                        Some(format!("pub from {dep_canon}"))
+                    }) {
+                        return collector.finish();
                     }
                 }
             }
         }
-        items
+        collector.finish()
     }
 
     fn resolve_imported_item(&self, file: FileId, ident: &str) -> Option<(FileId, &HirModule)> {
