@@ -1,7 +1,7 @@
 //! Fixed-description, self-contained movie tracks in decode order.
 //! Use the file's chunk map and sample sizes. No media payload is copied.
 use super.common.{MediaError, MediaLimits, media_err, validate_image_rgba_bytes,
-                  read_u16_be, read_u32_be, read_u64_be}
+                  checked_mul_u64, read_u16_be, read_u32_be, read_u64_be}
 
 pub const HVC1: u32 = 0x68766331u32
 const HEV1: u32 = 0x68657631u32
@@ -30,6 +30,24 @@ const AVCC: u32 = 0x61766343u32
 pub const AV01: u32 = 0x61763031u32
 const AV1C: u32 = 0x61763143u32
 const URL: u32 = 0x75726c20u32
+const STYP: u32 = 0x73747970u32
+const SIDX: u32 = 0x73696478u32
+const MFRA: u32 = 0x6d667261u32
+const TFRA: u32 = 0x74667261u32
+const MFRO: u32 = 0x6d66726fu32
+const FREE: u32 = 0x66726565u32
+const SKIP: u32 = 0x736b6970u32
+const SOUN: u32 = 0x736f756eu32
+const ENCV: u32 = 0x656e6376u32
+const ENCA: u32 = 0x656e6361u32
+const SINF: u32 = 0x73696e66u32
+const SCHM: u32 = 0x7363686du32
+const SCHI: u32 = 0x73636869u32
+const TENC: u32 = 0x74656e63u32
+const FRMA: u32 = 0x66726d61u32
+const PSSH: u32 = 0x70737368u32
+const SAIZ: u32 = 0x7361697au32
+const SAIO: u32 = 0x7361696fu32
 
 pub fn mp4_box(data: [u8], pos: usize, limit_end: usize) -> Result<(usize, usize, usize), MediaError> {
     if limit_end.saturating_sub(pos) < 8usize {
@@ -114,16 +132,175 @@ struct Defaults {
     id: u32,
     description: u32,
     size: usize,
+    flags: u32,
 }
 
 @copy
 struct RunHeader {
+    id: u32,
     duration: u32,
     selected: bool,
     empty: bool,
+    default_base_is_moof: bool,
     base: usize,
     size: usize,
     description: usize,
+    flags: u32,
+}
+
+fn is_sync_sample_flags(flags: u32) -> bool {
+    (flags & 0x00010000u32) == 0u32 && ((flags >> 24u32) & 3u32) != 1u32
+}
+
+fn is_protection_box(kind: u32) -> bool {
+    kind == SINF || kind == SCHM || kind == SCHI || kind == TENC || kind == FRMA
+}
+
+fn is_segment_start(kind: u32) -> bool {
+    kind == STYP || kind == SIDX || kind == MOOF || kind == FREE || kind == SKIP || kind == MFRA
+}
+
+fn read_uint_be_len(data: [u8], pos: usize, n: usize) -> Result<u32, MediaError> {
+    if n == 0usize || n > 4usize || data.len().saturating_sub(pos) < n {
+        return Err(media_err(.Truncated, pos, 1981u32))
+    }
+    let mut value = 0u32
+    for i in 0usize..n {
+        value = (value << 8u32) | data[pos + i].to_u32()
+    }
+    Ok(value)
+}
+
+fn parse_tfdt(data: [u8], item: Span) -> Result<u64, MediaError> {
+    item.require(8usize)?
+    let flags = read_u32_be(data, item.start)?
+    let wide = flags == 0x01000000u32
+    if (!wide && flags != 0u32) || item.size() != (if wide { 12usize } else { 8usize }) {
+        return Err(media_err(.InvalidHeader, item.start, 2052u32))
+    }
+    let value = if wide { read_u64_be(data, item.start + 4usize)? }
+                else { read_u32_be(data, item.start + 4usize)?.to_u64() }
+    if value > 9223372036854775807u64 {
+        return Err(media_err(.InvalidData, item.start, 2053u32))
+    }
+    Ok(value)
+}
+
+fn default_flags_for(defaults: [Defaults], id: u32) -> u32 {
+    for i in 0usize..defaults.len() {
+        if defaults[i].id == id { return defaults[i].flags }
+    }
+    0u32
+}
+
+/// Segment index reference entry from an ISO BMFF `sidx` box.
+@copy
+pub struct Mp4SegmentRef {
+    pub reference_type: bool,
+    pub referenced_size: u32,
+    pub subsegment_duration: u32,
+    pub starts_with_sap: bool,
+    pub sap_type: u8,
+    pub sap_delta_time: u32,
+}
+
+/// Parsed `sidx` segment index box (version 0 or 1).
+pub struct Mp4SegmentIndex {
+    pub version: u8,
+    pub reference_id: u32,
+    pub timescale: u32,
+    pub earliest_presentation_time: u64,
+    pub first_offset: u64,
+    pub references: Vec<Mp4SegmentRef>,
+}
+
+/// Per-sample metadata extracted from a standalone `moof`/`traf`/`trun` run.
+@copy
+pub struct Mp4SampleMeta {
+    pub span: Span,
+    pub desc_index: u16,
+    pub duration: u32,
+    pub flags: u32,
+    pub is_sync: bool,
+    pub cts_offset: i64,
+}
+
+/// Track fragment random access entry from a `tfra` box (version 0 or 1).
+@copy
+pub struct Mp4TfraEntry {
+    pub time: u64,
+    pub moof_offset: u64,
+    pub traf_number: u32,
+    pub trun_number: u32,
+    pub sample_number: u32,
+}
+
+/// Parsed `tfra` box inside `mfra`. Length sizes store the raw 0..=3 ISO field.
+pub struct Mp4TrackRandomAccess {
+    pub version: u8,
+    pub track_id: u32,
+    pub length_size_of_traf_num: u8,
+    pub length_size_of_trun_num: u8,
+    pub length_size_of_sample_num: u8,
+    pub entries: Vec<Mp4TfraEntry>,
+}
+
+/// Parsed track fragment (`traf`) inside a standalone segment's `moof`.
+pub struct Mp4SegmentFragment {
+    pub sequence_number: u32,
+    pub origin: usize,
+    pub track_id: u32,
+    pub has_tfdt: bool,
+    pub base_decode_time: u64,
+    pub default_sample_duration: u32,
+    pub default_sample_size: u32,
+    pub default_sample_flags: u32,
+    pub sample_description_index: u32,
+    pub default_base_is_moof: bool,
+    pub duration_is_empty: bool,
+    pub samples: Vec<Mp4SampleMeta>,
+}
+
+/// Parsed standalone fragmented MP4 segment (`.m4s` / `styp`/`sidx`/`moof`/`mdat`/`mfra`).
+pub struct Mp4SegmentInfo {
+    pub major_brand: u32,
+    pub minor_version: u32,
+    pub compatible_brands: Vec<u32>,
+    pub has_styp: bool,
+    pub sidx: Vec<Mp4SegmentIndex>,
+    pub fragments: Vec<Mp4SegmentFragment>,
+    pub mdat: Vec<Span>,
+    pub mfra_size: usize,
+    pub has_mfra: bool,
+    pub tfra: Vec<Mp4TrackRandomAccess>,
+}
+
+/// Cursor carried across sequential `.m4s` segments decoded against one `init.mp4`.
+@copy
+pub struct Mp4SegmentState {
+    pub has_sequence: bool,
+    pub last_sequence: u32,
+    pub has_decode_time: bool,
+    pub next_decode_time: i64,
+}
+
+impl Mp4SegmentState {
+    pub fn initial() -> Mp4SegmentState {
+        Mp4SegmentState {
+            has_sequence: false,
+            last_sequence: 0u32,
+            has_decode_time: false,
+            next_decode_time: 0i64,
+        }
+    }
+}
+
+struct SegmentTop {
+    styp: Option<Span>,
+    sidx: Vec<Span>,
+    fragments: Vec<Fragment>,
+    mfra_origin: usize,
+    mfra_body: Option<Span>,
 }
 
 fn track_id(data: [u8], header: Span) -> Result<u32, MediaError> {
@@ -269,15 +446,8 @@ impl Mp4Timeline {
     }
 
     fn base(mut self, data: [u8], item: Span) -> Result<(), MediaError> {
-        item.require(8usize)?
-        let flags = read_u32_be(data, item.start)?
-        let wide = flags == 0x01000000u32
-        if (!wide && flags != 0u32) || item.size() != (if wide { 12usize } else { 8usize }) {
-            return Err(media_err(.InvalidHeader, item.start, 2052u32))
-        }
-        let value = if wide { read_u64_be(data, item.start + 4usize)? }
-                    else { read_u32_be(data, item.start + 4usize)?.to_u64() }
-        if value > 9223372036854775807u64 || value < self.next.to_u64() {
+        let value = parse_tfdt(data, item)?
+        if value < self.next.to_u64() {
             return Err(media_err(.InvalidData, item.start, 2053u32))
         }
         self.next = value.to_i64()
@@ -391,6 +561,16 @@ pub struct Track {
     pub in_bands: Vec<bool>,
     pub samples: Vec<Span>,
     pub sample_descs: Vec<u16>,
+    pub default_sample_flags: u32,
+    pub sample_flags: Vec<u32>,
+}
+
+impl Track {
+    /// Returns true if the sample flags indicate a sync (random-access) sample.
+    pub fn is_sample_sync(self, index: usize) -> bool {
+        if index >= self.sample_flags.len() { return true }
+        is_sync_sample_flags(self.sample_flags[index])
+    }
 }
 
 struct Reader {
@@ -446,6 +626,343 @@ impl Reader {
         Ok(())
     }
 
+    fn reject_protection(mut self, data: [u8], body: Span, depth: usize) -> Result<(), MediaError> {
+        let mut rest = body
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, depth)?
+            if is_protection_box(kind) || kind == PSSH {
+                return Err(media_err(.UnsupportedFeature, item.start, 1982u32))
+            }
+            rest.start = item.end
+        }
+        Ok(())
+    }
+
+    fn check_stsd_security(mut self, data: [u8], role: u32, stsd: Span) -> Result<(), MediaError> {
+        stsd.full(data, 8usize)?
+        let desc_count = read_u32_be(data, stsd.start + 4usize)?.to_usize()
+        if desc_count == 0usize { return Err(media_err(.InvalidHeader, stsd.start, 1909u32)) }
+        if desc_count > self.limits.max_chunks { return Err(media_err(.LimitExceeded, stsd.start, 1909u32)) }
+        let mut cursor = stsd.suffix(8usize)?
+        for i in 0usize..desc_count {
+            let (codec, entry) = self.next(data, cursor, 6usize)?
+            if codec == ENCV || codec == ENCA {
+                return Err(media_err(.UnsupportedFeature, entry.start, 1980u32))
+            }
+            let mut hdr_len = 0usize
+            if role == SOUN {
+                entry.require(28usize)?
+                let sound_ver = read_u16_be(data, entry.start + 8usize)?
+                if sound_ver == 0u16 { hdr_len = 28usize }
+                else if sound_ver == 1u16 { hdr_len = 44usize }
+                else if sound_ver == 2u16 { hdr_len = 64usize }
+            } else if role == VIDE || role == PICT || role == AUXV {
+                hdr_len = 78usize
+            }
+            if hdr_len > 0usize {
+                self.reject_protection(data, entry.suffix(hdr_len)?, 7usize)?
+            }
+            cursor.start = entry.end
+        }
+        Ok(())
+    }
+
+    fn check_mdia_security(mut self, data: [u8], mdia: Span, role: u32) -> Result<(), MediaError> {
+        let mut rest = mdia
+        let mut container: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 3usize)?
+            if kind == MINF { container = once(container, item)? }
+            rest.start = item.end
+        }
+        let Some(minf) = container else { return Ok(()) }
+        rest = minf
+        let mut reference: Option<Span> = None
+        let mut table: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 4usize)?
+            if kind == DINF { reference = once(reference, item)? }
+            if kind == STBL { table = once(table, item)? }
+            rest.start = item.end
+        }
+        if let Some(dinf) = reference { self.local(data, dinf)? }
+        let Some(stbl) = table else { return Ok(()) }
+        rest = stbl
+        let mut description: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 5usize)?
+            if kind == STSD { description = once(description, item)? }
+            rest.start = item.end
+        }
+        if let Some(stsd) = description { self.check_stsd_security(data, role, stsd)? }
+        Ok(())
+    }
+
+    fn check_trak_security(mut self, data: [u8], trak: Span) -> Result<(), MediaError> {
+        let mut rest = trak
+        let mut media: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 2usize)?
+            if kind == MDIA { media = once(media, item)? }
+            rest.start = item.end
+        }
+        let Some(mdia) = media else { return Ok(()) }
+        rest = mdia
+        let mut handler: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 3usize)?
+            if kind == HDLR { handler = once(handler, item)? }
+            rest.start = item.end
+        }
+        let Some(hdlr) = handler else { return Ok(()) }
+        hdlr.require(12usize)?
+        let role = read_u32_be(data, hdlr.start + 8usize)?
+        self.check_mdia_security(data, mdia, role)
+    }
+
+    fn parse_styp(mut self, data: [u8], item: Span) -> Result<(u32, u32, Vec<u32>), MediaError> {
+        if item.size() < 8usize || (item.size() - 8usize) % 4usize != 0usize {
+            return Err(media_err(.InvalidHeader, item.start, 1983u32))
+        }
+        let major = read_u32_be(data, item.start)?
+        let minor = read_u32_be(data, item.start + 4usize)?
+        let count = (item.size() - 8usize) / 4usize
+        if count > self.limits.max_chunks || count > self.remaining {
+            return Err(media_err(.LimitExceeded, item.start, 1983u32))
+        }
+        self.remaining -= count
+        let mut brands: Vec<u32> = Vec.with_capacity(count)
+        for i in 0usize..count {
+            brands.push(read_u32_be(data, item.start + 8usize + i * 4usize)?)
+        }
+        Ok((major, minor, brands))
+    }
+
+    fn parse_sidx(mut self, data: [u8], item: Span) -> Result<Mp4SegmentIndex, MediaError> {
+        item.require(24usize)?
+        let version = data[item.start]
+        let flags = read_u32_be(data, item.start)? & 0xffffffu32
+        if version > 1u8 { return Err(media_err(.UnsupportedFeature, item.start, 1985u32)) }
+        if flags != 0u32 { return Err(media_err(.InvalidHeader, item.start, 1985u32)) }
+        let hdr_len = if version == 1u8 { 32usize } else { 24usize }
+        item.require(hdr_len)?
+        let reference_id = read_u32_be(data, item.start + 4usize)?
+        let timescale = read_u32_be(data, item.start + 8usize)?
+        if reference_id == 0u32 || timescale == 0u32 {
+            return Err(media_err(.InvalidHeader, item.start, 1986u32))
+        }
+        let ept = if version == 1u8 { read_u64_be(data, item.start + 12usize)? }
+                  else { read_u32_be(data, item.start + 12usize)?.to_u64() }
+        let first_offset = if version == 1u8 { read_u64_be(data, item.start + 20usize)? }
+                           else { read_u32_be(data, item.start + 16usize)?.to_u64() }
+        let reserved = read_u16_be(data, item.start + (if version == 1u8 { 28usize } else { 20usize }))?
+        let ref_count = read_u16_be(data, item.start + (if version == 1u8 { 30usize } else { 22usize }))?.to_usize()
+        if reserved != 0u16 || ref_count == 0usize {
+            return Err(media_err(.InvalidHeader, item.start, 1987u32))
+        }
+        if ref_count > self.limits.max_chunks || ref_count > self.remaining {
+            return Err(media_err(.LimitExceeded, item.start, 1988u32))
+        }
+        self.remaining -= ref_count
+        if item.size() != hdr_len + ref_count * 12usize {
+            return Err(media_err(.InvalidHeader, item.start, 1989u32))
+        }
+        let max_u64 = 18446744073709551615u64
+        if first_offset > max_u64 - item.end.to_u64() {
+            return Err(media_err(.IntegerOverflow, item.start, 1990u32))
+        }
+        let mut cursor = item.end.to_u64() + first_offset
+        if cursor > data.len().to_u64() {
+            return Err(media_err(.InvalidData, item.start, 1991u32))
+        }
+        let mut refs: Vec<Mp4SegmentRef> = Vec.with_capacity(ref_count)
+        for i in 0usize..ref_count {
+            let at = item.start + hdr_len + i * 12usize
+            let w0 = read_u32_be(data, at)?
+            if (w0 & 0x80000000u32) != 0u32 {
+                return Err(media_err(.UnsupportedFeature, at, 1992u32))
+            }
+            let ref_size = w0 & 0x7fffffffu32
+            if ref_size < 8u32 {
+                return Err(media_err(.InvalidData, at, 1993u32))
+            }
+            if ref_size.to_u64() > max_u64 - cursor {
+                return Err(media_err(.IntegerOverflow, at, 1994u32))
+            }
+            let ref_start = cursor.to_usize()
+            cursor += ref_size.to_u64()
+            if cursor > data.len().to_u64() {
+                return Err(media_err(.InvalidData, at, 1995u32))
+            }
+            let _ = mp4_box(data, ref_start, cursor.to_usize())?
+            let sub_dur = read_u32_be(data, at + 4usize)?
+            let w2 = read_u32_be(data, at + 8usize)?
+            let sap_type = ((w2 >> 28u32) & 7u32).to_u8()
+            if sap_type == 7u8 { return Err(media_err(.InvalidHeader, at + 8usize, 1996u32)) }
+            refs.push(Mp4SegmentRef {
+                reference_type: false,
+                referenced_size: ref_size,
+                subsegment_duration: sub_dur,
+                starts_with_sap: (w2 & 0x80000000u32) != 0u32,
+                sap_type: sap_type,
+                sap_delta_time: w2 & 0x0fffffffu32,
+            })
+        }
+        Ok(Mp4SegmentIndex {
+            version: version,
+            reference_id: reference_id,
+            timescale: timescale,
+            earliest_presentation_time: ept,
+            first_offset: first_offset,
+            references: refs,
+        })
+    }
+
+    fn parse_mfra(mut self, data: [u8], mfra_origin: usize, body: Span,
+                  fragments: [Fragment]) -> Result<(usize, Vec<Mp4TrackRandomAccess>), MediaError> {
+        let mut rest = body
+        let mut mfro_span: Option<Span> = None
+        let mut last_was_mfro = false
+        let mut tfras: Vec<Mp4TrackRandomAccess> = Vec.new()
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 1usize)?
+            if last_was_mfro {
+                return Err(media_err(.InvalidHeader, item.start, 1997u32))
+            }
+            if kind == PSSH {
+                return Err(media_err(.UnsupportedFeature, item.start, 1982u32))
+            }
+            if kind == MFRO {
+                mfro_span = once(mfro_span, item)?
+                last_was_mfro = true
+            } else if kind == TFRA {
+                item.require(16usize)?
+                let version = data[item.start]
+                let flags = read_u32_be(data, item.start)? & 0xffffffu32
+                if version > 1u8 { return Err(media_err(.UnsupportedFeature, item.start, 1998u32)) }
+                if flags != 0u32 { return Err(media_err(.InvalidHeader, item.start, 1998u32)) }
+                let tid = read_u32_be(data, item.start + 4usize)?
+                let lens = read_u32_be(data, item.start + 8usize)?
+                if tid == 0u32 || (lens >> 6u32) != 0u32 {
+                    return Err(media_err(.InvalidHeader, item.start, 1999u32))
+                }
+                let l_traf_raw = ((lens >> 4u32) & 3u32).to_u8()
+                let l_trun_raw = ((lens >> 2u32) & 3u32).to_u8()
+                let l_sample_raw = (lens & 3u32).to_u8()
+                let l_traf = l_traf_raw.to_usize() + 1usize
+                let l_trun = l_trun_raw.to_usize() + 1usize
+                let l_sample = l_sample_raw.to_usize() + 1usize
+                let count = read_u32_be(data, item.start + 12usize)?.to_usize()
+                if count > self.limits.max_chunks || count > self.remaining {
+                    return Err(media_err(.LimitExceeded, item.start, 2090u32))
+                }
+                self.remaining -= count
+                let stride = (if version == 1u8 { 16usize } else { 8usize }) + l_traf + l_trun + l_sample
+                let bytes = checked_mul_u64(count.to_u64(), stride.to_u64(), item.start)?
+                if bytes != (item.size() - 16usize).to_u64() {
+                    return Err(media_err(.InvalidHeader, item.start, 2091u32))
+                }
+                let mut entries: Vec<Mp4TfraEntry> = Vec.with_capacity(count)
+                for i in 0usize..count {
+                    let mut p = item.start + 16usize + i * stride
+                    let time = if version == 1u8 { read_u64_be(data, p)? }
+                               else { read_u32_be(data, p)?.to_u64() }
+                    p += if version == 1u8 { 8usize } else { 4usize }
+                    let moof_offset = if version == 1u8 { read_u64_be(data, p)? }
+                                      else { read_u32_be(data, p)?.to_u64() }
+                    p += if version == 1u8 { 8usize } else { 4usize }
+                    let traf_num = read_uint_be_len(data, p, l_traf)?
+                    p += l_traf
+                    let trun_num = read_uint_be_len(data, p, l_trun)?
+                    p += l_trun
+                    let sample_num = read_uint_be_len(data, p, l_sample)?
+                    if traf_num == 0u32 || trun_num == 0u32 || sample_num == 0u32 {
+                        return Err(media_err(.InvalidData, p, 2092u32))
+                    }
+                    if mfra_origin > 0usize || !fragments.is_empty() {
+                        if moof_offset >= mfra_origin.to_u64() {
+                            return Err(media_err(.InvalidData, item.start, 2093u32))
+                        }
+                        let mut matched = false
+                        for fi in 0usize..fragments.len() {
+                            if fragments[fi].origin.to_u64() == moof_offset {
+                                matched = true
+                                break
+                            }
+                        }
+                        if !matched {
+                            return Err(media_err(.InvalidData, item.start, 2094u32))
+                        }
+                    }
+                    entries.push(Mp4TfraEntry {
+                        time: time,
+                        moof_offset: moof_offset,
+                        traf_number: traf_num,
+                        trun_number: trun_num,
+                        sample_number: sample_num,
+                    })
+                }
+                tfras.push(Mp4TrackRandomAccess {
+                    version: version,
+                    track_id: tid,
+                    length_size_of_traf_num: l_traf_raw,
+                    length_size_of_trun_num: l_trun_raw,
+                    length_size_of_sample_num: l_sample_raw,
+                    entries: entries,
+                })
+            }
+            rest.start = item.end
+        }
+        let mfro = required(mfro_span, body.start)?
+        mfro.full(data, 8usize)?
+        let actual = (body.end - mfra_origin).to_u64()
+        if mfro.size() != 8usize || read_u32_be(data, mfro.start + 4usize)?.to_u64() != actual {
+            return Err(media_err(.InvalidHeader, mfro.start, 2095u32))
+        }
+        Ok((body.end - mfra_origin, tfras))
+    }
+
+    fn scan_segment_top(mut self, data: [u8]) -> Result<SegmentTop, MediaError> {
+        if data.len() == 0usize { return Err(media_err(.Empty, 0usize, 1984u32)) }
+        let mut rest = Span { start: 0usize, end: data.len() }
+        let mut styp_span: Option<Span> = None
+        let mut sidx_boxes: Vec<Span> = Vec.new()
+        let mut fragments: Vec<Fragment> = Vec.new()
+        let mut mfra_origin = 0usize
+        let mut mfra_body: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 0usize)?
+            if rest.start == 0usize && !is_segment_start(kind) {
+                return Err(media_err(.InvalidMagic, 0usize, 1984u32))
+            }
+            if kind == PSSH {
+                return Err(media_err(.UnsupportedFeature, item.start, 1982u32))
+            }
+            if kind == FTYP || kind == MOOV {
+                return Err(media_err(.InvalidHeader, item.start, 1984u32))
+            }
+            if kind == STYP {
+                let _ = self.parse_styp(data, item)?
+                if styp_span.is_none() { styp_span = Some(item) }
+            }
+            if kind == SIDX { sidx_boxes.push(item) }
+            if kind == MOOF { fragments.push(Fragment { origin: rest.start, body: item }) }
+            if kind == MDAT { self.media.push(item) }
+            if kind == MFRA {
+                mfra_origin = rest.start
+                mfra_body = once(mfra_body, item)?
+            }
+            rest.start = item.end
+        }
+        Ok(SegmentTop {
+            styp: styp_span,
+            sidx: sidx_boxes,
+            fragments: fragments,
+            mfra_origin: mfra_origin,
+            mfra_body: mfra_body,
+        })
+    }
+
     fn track(mut self, data: [u8], trak: Span, wanted: u32, picture: bool, mut times: Mp4Timeline) -> Result<Option<Track>, MediaError> {
         let mut edits: Option<Span> = None
         let mut reference_to: Option<Span> = None
@@ -477,9 +994,10 @@ impl Reader {
         let hdlr = required(handler, mdia.start)?
         hdlr.require(12usize)?
         let role = read_u32_be(data, hdlr.start + 8usize)?
-        if picture {
-            if role != PICT && role != AUXV { return Ok(None) }
-        } else if role != VIDE { return Ok(None) }
+        if (picture && role != PICT && role != AUXV) || (!picture && role != VIDE) {
+            self.check_mdia_security(data, mdia, role)?
+            return Ok(None)
+        }
         let minf = required(container, mdia.start)?
         rest = minf
         let mut reference: Option<Span> = None
@@ -528,8 +1046,15 @@ impl Reader {
         let mut first_entry = Span { start: 0usize, end: 0usize }
         for di in 0usize..desc_count {
             let (codec, entry) = self.next(data, cursor, 6usize)?
+            if codec == ENCV || codec == ENCA {
+                return Err(media_err(.UnsupportedFeature, entry.start, 1980u32))
+            }
             if codec != wanted && !(wanted == HVC1 && codec == HEV1) {
-                if di == 0usize { return Ok(None) }
+                if di == 0usize {
+                    self.check_stsd_security(data, role, stsd)?
+                    if let Some(dinf) = reference { self.local(data, dinf)? }
+                    return Ok(None)
+                }
                 return Err(media_err(.UnsupportedFeature, entry.start, 1909u32))
             }
             entry.require(78usize)?
@@ -546,8 +1071,10 @@ impl Reader {
             } else if ew != w || eh != h {
                 return Err(media_err(.InvalidDimensions, entry.start, 1909u32))
             }
+            let entry_children = entry.suffix(78usize)?
+            self.reject_protection(data, entry_children, 7usize)?
             let tag = if codec == AVC1 { AVCC } else if codec == AV01 { AV1C } else { HVCC }
-            configs.push(self.child(data, entry.suffix(78usize)?, 7usize, tag)?)
+            configs.push(self.child(data, entry_children, 7usize, tag)?)
             in_bands.push(codec == HEV1)
             cursor.start = entry.end
         }
@@ -601,7 +1128,8 @@ impl Reader {
             timing = Some(time)
         }
         Ok(Some(Track { parent: parent_id, timing: timing, id: id, width: w, height: h, in_band: in_band,
-                        in_bands: in_bands, config: config, configs: configs, samples: samples, sample_descs: sample_descs }))
+                        in_bands: in_bands, config: config, configs: configs, samples: samples,
+                        sample_descs: sample_descs, default_sample_flags: 0u32, sample_flags: Vec.new() }))
     }
 
     fn index(self, data: [u8], offsets: Span, wide: bool, runs: Span, sizes: Span,
@@ -681,42 +1209,49 @@ impl Reader {
                 let id = read_u32_be(data, item.start + 4usize)?
                 let entry = read_u32_be(data, item.start + 8usize)?
                 let size = read_u32_be(data, item.start + 16usize)?.to_usize()
+                let flags = read_u32_be(data, item.start + 20usize)?
                 if item.size() != 24usize || id == 0u32 || entry == 0u32 {
                     return Err(media_err(.InvalidHeader, item.start, 1934u32))
                 }
-                result.push(Defaults { id: id, description: entry, size: size, duration: read_u32_be(data, item.start + 12usize)? })
+                result.push(Defaults { id: id, description: entry, size: size,
+                                       duration: read_u32_be(data, item.start + 12usize)?,
+                                       flags: flags })
             }
             rest.start = item.end
         }
         Ok(result)
     }
 
-    // A track may inherit its base offset from the preceding track fragment.
-    // Resolve defaults even for audio so its runs establish the correct end.
-    fn header(mut self, data: [u8], item: Span, defaults: [Defaults], wanted: u32, desc_count: usize,
-              origin: usize, inherited: usize) -> Result<RunHeader, MediaError> {
+    fn parse_tfhd(mut self, data: [u8], item: Span, defaults: [Defaults], has_defaults: bool,
+                  wanted: u32, desc_count: usize, origin: usize, inherited: usize) -> Result<RunHeader, MediaError> {
         item.require(8usize)?
         let flags = read_u32_be(data, item.start)?
         let id = read_u32_be(data, item.start + 4usize)?
         if flags & 0x03003bu32 != flags || flags & 0x020001u32 == 0x020001u32 {
             return Err(media_err(.UnsupportedFeature, item.start, 1935u32))
         }
-        // Bound the total lookup work across the movie as well as the number of boxes.
-        if defaults.len() > self.remaining { return Err(media_err(.LimitExceeded, item.start, 1936u32)) }
-        self.remaining -= defaults.len()
+        if id == 0u32 { return Err(media_err(.InvalidData, item.start, 1938u32)) }
         let mut description = 0u32
         let mut duration = 0u32
         let mut size = 0usize
-        for i in 0usize..defaults.len() {
-            if defaults[i].id == id {
-                if description != 0u32 { return Err(media_err(.InvalidData, item.start, 1937u32)) }
-                description = defaults[i].description
-                size = defaults[i].size
-                duration = defaults[i].duration
+        let mut sample_flags = 0u32
+        if has_defaults {
+            // Bound the total lookup work across the movie as well as the number of boxes.
+            if defaults.len() > self.remaining { return Err(media_err(.LimitExceeded, item.start, 1936u32)) }
+            self.remaining -= defaults.len()
+            for i in 0usize..defaults.len() {
+                if defaults[i].id == id {
+                    if description != 0u32 { return Err(media_err(.InvalidData, item.start, 1937u32)) }
+                    description = defaults[i].description
+                    size = defaults[i].size
+                    duration = defaults[i].duration
+                    sample_flags = defaults[i].flags
+                }
             }
+            if description == 0u32 { return Err(media_err(.InvalidData, item.start, 1938u32)) }
         }
-        if description == 0u32 { return Err(media_err(.InvalidData, item.start, 1938u32)) }
-        let mut base = if flags & 0x020000u32 != 0u32 { origin } else { inherited }
+        let default_base_is_moof = flags & 0x020000u32 != 0u32
+        let mut base = if default_base_is_moof { origin } else { inherited }
         let mut fields = item.suffix(8usize)?
         if flags & 1u32 != 0u32 {
             fields.require(8usize)?
@@ -740,12 +1275,26 @@ impl Reader {
             size = read_u32_be(data, fields.start)?.to_usize()
             fields = fields.suffix(4usize)?
         }
-        if flags & 32u32 != 0u32 { fields = fields.suffix(4usize)? }
-        if fields.size() != 0usize || description == 0u32 || (id == wanted && description.to_usize() > desc_count) {
+        if flags & 32u32 != 0u32 {
+            fields.require(4usize)?
+            sample_flags = read_u32_be(data, fields.start)?
+            fields = fields.suffix(4usize)?
+        }
+        if fields.size() != 0usize || (has_defaults && (description == 0u32 || (id == wanted && description.to_usize() > desc_count))) ||
+           (!has_defaults && (flags & 2u32 != 0u32) && description == 0u32) {
             return Err(media_err(.InvalidData, fields.start, 1940u32))
         }
-        Ok(RunHeader { duration: duration, selected: id == wanted, empty: flags & 65536u32 != 0u32,
-                       base: base, size: size, description: (description - 1u32).to_usize() })
+        let desc_idx = if description > 0u32 { (description - 1u32).to_usize() } else { 0usize }
+        Ok(RunHeader { id: id, duration: duration, selected: has_defaults && id == wanted,
+                       empty: flags & 65536u32 != 0u32, default_base_is_moof: default_base_is_moof,
+                       base: base, size: size, description: desc_idx, flags: sample_flags })
+    }
+
+    // A track may inherit its base offset from the preceding track fragment.
+    // Resolve defaults even for audio so its runs establish the correct end.
+    fn header(mut self, data: [u8], item: Span, defaults: [Defaults], wanted: u32, desc_count: usize,
+              origin: usize, inherited: usize) -> Result<RunHeader, MediaError> {
+        self.parse_tfhd(data, item, defaults, true, wanted, desc_count, origin, inherited)
     }
 
     fn payload_end(self, start: usize) -> Result<usize, MediaError> {
@@ -762,7 +1311,8 @@ impl Reader {
     }
 
     fn run(self, data: [u8], item: Span, header: RunHeader, previous: usize, desc_count: usize,
-           mut samples: Vec<Span>, mut sample_descs: Vec<u16>, mut times: Mp4Timeline) -> Result<usize, MediaError> {
+           mut samples: Vec<Span>, mut sample_descs: Vec<u16>, mut sample_flags: Vec<u32>,
+           mut times: Mp4Timeline) -> Result<usize, MediaError> {
         item.require(8usize)?
         let flags = read_u32_be(data, item.start)?
         let count = read_u32_be(data, item.start + 4usize)?.to_usize()
@@ -777,12 +1327,19 @@ impl Reader {
             start = run_offset(data, fields.start, header.base)?
             fields = fields.suffix(4usize)?
         }
-        if flags & 4u32 != 0u32 { fields = fields.suffix(4usize)? }
+        let mut first_flags = header.flags
+        if flags & 4u32 != 0u32 {
+            fields.require(4usize)?
+            first_flags = read_u32_be(data, fields.start)?
+            fields = fields.suffix(4usize)?
+        }
         let duration = if flags & 256u32 != 0u32 { 4usize } else { 0usize }
         let sized = flags & 512u32 != 0u32
+        let flagged = flags & 1024u32 != 0u32
         let mut stride = duration
         if sized { stride += 4usize }
-        if flags & 1024u32 != 0u32 { stride += 4usize }
+        let flag_off = stride
+        if flagged { stride += 4usize }
         if flags & 2048u32 != 0u32 { stride += 4usize }
         if fields.size().to_u64() != stride.to_u64() * count.to_u64() {
             return Err(media_err(.InvalidHeader, fields.start, 1943u32))
@@ -820,9 +1377,82 @@ impl Reader {
                 times.append(ticks, offset, at)?
             }
             if header.selected {
+                let sf = if flagged {
+                    read_u32_be(data, fields.start + i * stride + flag_off)?
+                } else if i == 0usize { first_flags } else { header.flags }
                 samples.push(Span { start: start, end: start + size })
+                sample_flags.push(sf)
                 if desc_count > 1usize { sample_descs.push(header.description.to_u16()) }
             }
+            start += size
+        }
+        Ok(start)
+    }
+
+    fn probe_run(self, data: [u8], item: Span, header: RunHeader, previous: usize,
+                 mut total_samples: Vec<usize>, mut out: Vec<Mp4SampleMeta>) -> Result<usize, MediaError> {
+        item.require(8usize)?
+        let flags = read_u32_be(data, item.start)?
+        let count = read_u32_be(data, item.start + 4usize)?.to_usize()
+        if flags & 0x01000f05u32 != flags || flags & 0x404u32 == 0x404u32 ||
+           (header.empty && count != 0usize) {
+            return Err(media_err(.InvalidHeader, item.start, 1942u32))
+        }
+        let mut fields = item.suffix(8usize)?
+        let mut start = previous
+        if flags & 1u32 != 0u32 {
+            fields.require(4usize)?
+            start = run_offset(data, fields.start, header.base)?
+            fields = fields.suffix(4usize)?
+        }
+        let mut first_flags = header.flags
+        if flags & 4u32 != 0u32 {
+            fields.require(4usize)?
+            first_flags = read_u32_be(data, fields.start)?
+            fields = fields.suffix(4usize)?
+        }
+        let duration = if flags & 256u32 != 0u32 { 4usize } else { 0usize }
+        let sized = flags & 512u32 != 0u32
+        let flagged = flags & 1024u32 != 0u32
+        let has_cts = flags & 2048u32 != 0u32
+        let mut stride = duration
+        if sized { stride += 4usize }
+        let flag_off = stride
+        if flagged { stride += 4usize }
+        if has_cts { stride += 4usize }
+        if fields.size().to_u64() != stride.to_u64() * count.to_u64() {
+            return Err(media_err(.InvalidHeader, fields.start, 1943u32))
+        }
+        if count == 0usize { return Ok(start) }
+        let limit = self.limits.max_frames.min(self.limits.max_chunks)
+        if count > limit.saturating_sub(total_samples[0usize]) {
+            return Err(media_err(.LimitExceeded, item.start, 1944u32))
+        }
+        let end = self.payload_end(start)?
+        if !out.is_empty() && start < out[out.len() - 1usize].span.end {
+            return Err(media_err(.InvalidData, item.start, 1945u32))
+        }
+        total_samples[0usize] += count
+        for i in 0usize..count {
+            let at = fields.start + i * stride
+            let size = if sized { read_u32_be(data, at + duration)?.to_usize() } else { header.size }
+            if size == 0usize || size > end - start {
+                return Err(media_err(.InvalidData, start, 1947u32))
+            }
+            let ticks = if duration > 0usize { read_u32_be(data, at)? } else { header.duration }
+            let sf = if flagged { read_u32_be(data, at + flag_off)? }
+                     else if i == 0usize { first_flags } else { header.flags }
+            let cts = if has_cts {
+                offset_ticks(read_u32_be(data, at + stride - 4usize)?, flags & 0x01000000u32 != 0u32)
+            } else { 0i64 }
+            out.push(Mp4SampleMeta {
+                span: Span { start: start, end: start + size },
+                desc_index: header.description.to_u16(),
+                duration: ticks,
+                flags: sf,
+                is_sync: is_sync_sample_flags(sf),
+                cts_offset: cts,
+            })
             start += size
         }
         Ok(start)
@@ -832,93 +1462,238 @@ impl Reader {
                 mut track: Track, mut times: Mp4Timeline) -> Result<u32, MediaError> {
         let mut rest = fragment.body
         let mut sequence: Option<Span> = None
-        let mut cursor = fragment.origin
-        let mut found = false
+        let mut trafs: Vec<Span> = Vec.new()
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 1usize)?
+            if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == MFHD { sequence = once(sequence, item)? }
-            if kind == TRAF {
-                found = true
-                let mut children = item
-                let mut header: Option<RunHeader> = None
-                let mut ran = false
-                let mut based = false
-                while children.start < children.end {
-                    let (tag, part) = self.next(data, children, 2usize)?
-                    if tag == TFHD {
-                        if header.is_some() { return Err(media_err(.InvalidHeader, part.start, 1948u32)) }
-                        let h = self.header(data, part, defaults, track.id, track.configs.len(), fragment.origin, cursor)?
-                        header = Some(h)
-                        cursor = h.base
-                    } else if tag == TFDT && times.active {
-                        if let Some(h) = header {
-                            if h.selected {
-                                if based || ran { return Err(media_err(.InvalidHeader, part.start, 2066u32)) }
-                                times.base(data, part)?
-                                based = true
-                            }
-                        } else { return Err(media_err(.InvalidHeader, part.start, 2067u32)) }
-                    } else if tag == TRUN {
-                        match header {
-                            Some(h) => { cursor = self.run(data, part, h, cursor, track.configs.len(), mut track.samples, mut track.sample_descs, mut times)? },
-                            None => { return Err(media_err(.InvalidHeader, part.start, 1949u32)) },
-                        }
-                        ran = true
-                    } else if tag == SENC {
-                        return Err(media_err(.UnsupportedFeature, part.start, 1950u32))
-                    }
-                    children.start = part.end
-                }
-                match header {
-                    Some(h) => {
-                        if !ran && !h.empty { return Err(media_err(.InvalidData, item.start, 1951u32)) }
-                    },
-                    None => { return Err(media_err(.InvalidHeader, item.start, 1952u32)) },
-                }
-            }
+            if kind == TRAF { trafs.push(item) }
             rest.start = item.end
+        }
+        let mut cursor = fragment.origin
+        for ti in 0usize..trafs.len() {
+            let item = trafs[ti]
+            let mut children = item
+            let mut header_span: Option<Span> = None
+            let mut tfdt_span: Option<Span> = None
+            let mut truns: Vec<Span> = Vec.new()
+            let mut ran = false
+            while children.start < children.end {
+                let (tag, part) = self.next(data, children, 2usize)?
+                if tag == SENC || tag == SAIZ || tag == SAIO || tag == PSSH {
+                    return Err(media_err(.UnsupportedFeature, part.start, 1950u32))
+                } else if tag == TFHD {
+                    if header_span.is_some() { return Err(media_err(.InvalidHeader, part.start, 1948u32)) }
+                    header_span = Some(part)
+                } else if tag == TFDT {
+                    if header_span.is_none() || tfdt_span.is_some() || ran {
+                        return Err(media_err(.InvalidHeader, part.start, 2066u32))
+                    }
+                    tfdt_span = Some(part)
+                } else if tag == TRUN {
+                    if header_span.is_none() { return Err(media_err(.InvalidHeader, part.start, 1949u32)) }
+                    truns.push(part)
+                    ran = true
+                }
+                children.start = part.end
+            }
+            let Some(tfhd_part) = header_span else { return Err(media_err(.InvalidHeader, item.start, 1952u32)) }
+            let h = self.header(data, tfhd_part, defaults, track.id, track.configs.len(), fragment.origin, cursor)?
+            cursor = h.base
+            if times.active && h.selected {
+                if let Some(tfdt_part) = tfdt_span { times.base(data, tfdt_part)? }
+            }
+            for ri in 0usize..truns.len() {
+                cursor = self.run(data, truns[ri], h, cursor, track.configs.len(), mut track.samples, mut track.sample_descs, mut track.sample_flags, mut times)?
+            }
+            if !ran && !h.empty { return Err(media_err(.InvalidData, item.start, 1951u32)) }
         }
         let seq = required(sequence, fragment.body.start)?
         seq.full(data, 8usize)?
-        if !found || seq.size() != 8usize { return Err(media_err(.InvalidHeader, seq.start, 1953u32)) }
+        if trafs.is_empty() || seq.size() != 8usize { return Err(media_err(.InvalidHeader, seq.start, 1953u32)) }
         Ok(read_u32_be(data, seq.start + 4usize)?)
+    }
+
+    fn probe_fragment(mut self, data: [u8], fragment: Fragment, mut total_samples: Vec<usize>,
+                      mut out: Vec<Mp4SegmentFragment>) -> Result<u32, MediaError> {
+        let mut rest = fragment.body
+        let mut sequence: Option<Span> = None
+        let mut trafs: Vec<Span> = Vec.new()
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 1usize)?
+            if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
+            if kind == MFHD { sequence = once(sequence, item)? }
+            if kind == TRAF { trafs.push(item) }
+            rest.start = item.end
+        }
+        let mut cursor = fragment.origin
+        let start_idx = out.len()
+        let empty_defaults: Vec<Defaults> = Vec.new()
+        for ti in 0usize..trafs.len() {
+            let item = trafs[ti]
+            let mut children = item
+            let mut header_span: Option<Span> = None
+            let mut tfdt_span: Option<Span> = None
+            let mut truns: Vec<Span> = Vec.new()
+            let mut ran = false
+            while children.start < children.end {
+                let (tag, part) = self.next(data, children, 2usize)?
+                if tag == SENC || tag == SAIZ || tag == SAIO || tag == PSSH {
+                    return Err(media_err(.UnsupportedFeature, part.start, 1950u32))
+                } else if tag == TFHD {
+                    if header_span.is_some() { return Err(media_err(.InvalidHeader, part.start, 1948u32)) }
+                    header_span = Some(part)
+                } else if tag == TFDT {
+                    if header_span.is_none() || tfdt_span.is_some() || ran {
+                        return Err(media_err(.InvalidHeader, part.start, 2066u32))
+                    }
+                    tfdt_span = Some(part)
+                } else if tag == TRUN {
+                    if header_span.is_none() { return Err(media_err(.InvalidHeader, part.start, 1949u32)) }
+                    truns.push(part)
+                    ran = true
+                }
+                children.start = part.end
+            }
+            let Some(tfhd_part) = header_span else { return Err(media_err(.InvalidHeader, item.start, 1952u32)) }
+            let h = self.parse_tfhd(data, tfhd_part, empty_defaults.as_slice(), false, 0u32, 0usize, fragment.origin, cursor)?
+            cursor = h.base
+            let mut has_tfdt = false
+            let mut base_decode_time = 0u64
+            if let Some(tfdt_part) = tfdt_span {
+                base_decode_time = parse_tfdt(data, tfdt_part)?
+                has_tfdt = true
+            }
+            let mut samples: Vec<Mp4SampleMeta> = Vec.new()
+            for ri in 0usize..truns.len() {
+                cursor = self.probe_run(data, truns[ri], h, cursor, mut total_samples, mut samples)?
+            }
+            if !ran && !h.empty { return Err(media_err(.InvalidData, item.start, 1951u32)) }
+            out.push(Mp4SegmentFragment {
+                sequence_number: 0u32,
+                origin: fragment.origin,
+                track_id: h.id,
+                has_tfdt: has_tfdt,
+                base_decode_time: base_decode_time,
+                default_sample_duration: h.duration,
+                default_sample_size: h.size.to_u32(),
+                default_sample_flags: h.flags,
+                sample_description_index: if h.description > 0usize { h.description.to_u32() + 1u32 } else { 0u32 },
+                default_base_is_moof: h.default_base_is_moof,
+                duration_is_empty: h.empty,
+                samples: samples,
+            })
+        }
+        let seq_span = required(sequence, fragment.body.start)?
+        seq_span.full(data, 8usize)?
+        if out.len() == start_idx || seq_span.size() != 8usize {
+            return Err(media_err(.InvalidHeader, seq_span.start, 1953u32))
+        }
+        let seq = read_u32_be(data, seq_span.start + 4usize)?
+        for i in start_idx..out.len() {
+            out[i].sequence_number = seq
+        }
+        Ok(seq)
+    }
+
+    fn load_moov(mut self, data: [u8], moov: Span, wanted: u32, mut times: Mp4Timeline) -> Result<(Track, Option<Span>), MediaError> {
+        let mut rest = moov
+        let mut track: Option<Track> = None
+        let mut extensions: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(data, rest, 1usize)?
+            if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
+            if times.playback && kind == MVHD { times.movie_header = once(times.movie_header, item)? }
+            if kind == MVEX { extensions = once(extensions, item)? }
+            if kind == TRAK {
+                if track.is_none() { track = self.track(data, item, wanted, false, mut times)? }
+                else { self.check_trak_security(data, item)? }
+            }
+            rest.start = item.end
+        }
+        let Some(selected) = track else { return Err(media_err(.UnsupportedCodec, 0usize, 1922u32)) }
+        Ok((selected, extensions))
+    }
+
+    fn load_init(mut self, init: [u8], wanted: u32, mut times: Mp4Timeline) -> Result<(Track, Vec<Defaults>), MediaError> {
+        if init.len() > self.limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1918u32)) }
+        let mut rest = Span { start: 0usize, end: init.len() }
+        let mut movie: Option<Span> = None
+        while rest.start < rest.end {
+            let (kind, item) = self.next(init, rest, 0usize)?
+            if rest.start == 0usize && (kind != FTYP || item.size() < 8usize) {
+                return Err(media_err(.InvalidMagic, 0usize, 1919u32))
+            }
+            if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
+            if kind == MOOF || kind == STYP || kind == SIDX || kind == MFRA {
+                return Err(media_err(.InvalidHeader, item.start, 1920u32))
+            }
+            if kind == MOOV { movie = once(movie, item)? }
+            rest.start = item.end
+        }
+        let (mut selected, extensions) = self.load_moov(init, required(movie, 0usize)?, wanted, mut times)?
+        if selected.id == 0u32 { return Err(media_err(.InvalidHeader, 0usize, 1921u32)) }
+        let defaults = self.defaults(init, required(extensions, 0usize)?)?
+        selected.default_sample_flags = default_flags_for(defaults.as_slice(), selected.id)
+        Ok((selected, defaults))
+    }
+
+    fn read_edits(mut self, data: [u8], times: Mp4Timeline, budget_bytes: usize) -> Result<(u32, Vec<Mp4Edit>), MediaError> {
+        let header = required(times.movie_header, 0usize)?
+        header.require(20usize)?
+        let version = read_u32_be(data, header.start)?
+        let wide = version == 0x01000000u32
+        if wide { header.require(32usize)? }
+        let scale = read_u32_be(data, header.start + (if wide { 20usize } else { 12usize }))?
+        if scale == 0u32 || (!wide && version != 0u32) {
+            return Err(media_err(.InvalidHeader, header.start, 2085u32))
+        }
+        let mut edits: Vec<Mp4Edit> = Vec.new()
+        if let Some(container) = times.edit_container {
+            let item = self.child(data, container, 3usize, ELST)?
+            let room = budget_bytes / 32usize - times.frames.len()
+            let count = if room < self.remaining { room } else { self.remaining }
+            edits = edit_list(data, item, count)?
+        }
+        Ok((scale, edits))
     }
 
     fn movie(mut self, data: [u8], wanted: u32, mut times: Mp4Timeline) -> Result<Track, MediaError> {
         if data.len() > self.limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1918u32)) }
         let mut rest = Span { start: 0usize, end: data.len() }
         let mut movie: Option<Span> = None
+        let mut sidx_boxes: Vec<Span> = Vec.new()
         let mut fragments: Vec<Fragment> = Vec.new()
+        let mut mfra_origin = 0usize
+        let mut mfra_body: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 0usize)?
             if rest.start == 0usize && (kind != FTYP || item.size() < 8usize) {
                 return Err(media_err(.InvalidMagic, 0usize, 1919u32))
             }
+            if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
+            if kind == STYP { let _ = self.parse_styp(data, item)? }
+            if kind == SIDX { sidx_boxes.push(item) }
             if kind == MOOF {
                 if movie.is_none() { return Err(media_err(.InvalidHeader, item.start, 1920u32)) }
                 fragments.push(Fragment { origin: rest.start, body: item })
             }
             if kind == MDAT { self.media.push(item) }
             if kind == MOOV { movie = once(movie, item)? }
+            if kind == MFRA {
+                mfra_origin = rest.start
+                mfra_body = once(mfra_body, item)?
+            }
             rest.start = item.end
         }
-        rest = required(movie, 0usize)?
-        let mut track: Option<Track> = None
-        let mut extensions: Option<Span> = None
-        while rest.start < rest.end {
-            let (kind, item) = self.next(data, rest, 1usize)?
-            if times.playback && kind == MVHD { times.movie_header = once(times.movie_header, item)? }
-            if kind == MVEX { extensions = once(extensions, item)? }
-            if kind == TRAK && track.is_none() { track = self.track(data, item, wanted, false, mut times)? }
-            rest.start = item.end
-        }
-        let mut selected = match track {
-            Some(value) => value,
-            None => { return Err(media_err(.UnsupportedCodec, 0usize, 1922u32)) },
+        let (mut selected, extensions) = self.load_moov(data, required(movie, 0usize)?, wanted, mut times)?
+        for i in 0usize..sidx_boxes.len() {
+            let _ = self.parse_sidx(data, sidx_boxes[i])?
         }
         if !fragments.is_empty() {
             if selected.id == 0u32 { return Err(media_err(.InvalidHeader, 0usize, 1921u32)) }
             let defaults = self.defaults(data, required(extensions, 0usize)?)?
+            selected.default_sample_flags = default_flags_for(defaults.as_slice(), selected.id)
             let mut previous = 0u32
             for i in 0usize..fragments.len() {
                 let seq = self.fragment(data, fragments[i], defaults, mut selected, mut times)?
@@ -927,6 +1702,9 @@ impl Reader {
                 }
                 previous = seq
             }
+        }
+        if let Some(body) = mfra_body {
+            let _ = self.parse_mfra(data, mfra_origin, body, fragments.as_slice())?
         }
         if selected.samples.is_empty() { return Err(media_err(.InvalidData, 0usize, 1956u32)) }
         Ok(selected)
@@ -1042,22 +1820,172 @@ pub fn mp4_movie_clock(data: [u8], codec: Mp4Codec, limits: MediaLimits) -> Resu
     let mut times = timeline(true)
     times.playback = true
     reader.movie(data, tag, mut times)?
-    let header = required(times.movie_header, 0usize)?
-    header.require(20usize)?
-    let version = read_u32_be(data, header.start)?
-    let wide = version == 0x01000000u32
-    if wide { header.require(32usize)? }
-    let scale = read_u32_be(data, header.start + (if wide { 20usize } else { 12usize }))?
-    if scale == 0u32 || (!wide && version != 0u32) {
-        return Err(media_err(.InvalidHeader, header.start, 2085u32))
+    let (scale, edits) = reader.read_edits(data, times, limits.max_output_bytes)?
+    times.sort()
+    Ok(Mp4MovieClock { media: times, timescale: scale, edits: edits })
+}
+
+/// Probe a standalone fragmented MP4 segment (`.m4s`) without requiring `ftyp` or `moov`.
+/// Records zero-copy `mdat` and sample spans, `styp`, `sidx`, `moof`/`traf`/`trun`, and `mfra`.
+pub fn probe_mp4_segment(data: [u8], limits: MediaLimits) -> Result<Mp4SegmentInfo, MediaError> {
+    if data.len() == 0usize { return Err(media_err(.Empty, 0usize, 1984u32)) }
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1918u32)) }
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    let top = reader.scan_segment_top(data)?
+    let mut major_brand = 0u32
+    let mut minor_version = 0u32
+    let mut compatible_brands: Vec<u32> = Vec.new()
+    let mut has_styp = false
+    if let Some(styp) = top.styp {
+        let (maj, min, brands) = reader.parse_styp(data, styp)?
+        major_brand = maj
+        minor_version = min
+        compatible_brands = brands
+        has_styp = true
     }
-    let mut edits: Vec<Mp4Edit> = Vec.new()
-    if let Some(container) = times.edit_container {
-        let item = reader.child(data, container, 3usize, ELST)?
-        let room = limits.max_output_bytes / 32usize - times.frames.len()
-        let count = if room < reader.remaining { room } else { reader.remaining }
-        edits = edit_list(data, item, count)?
+    let mut sidx: Vec<Mp4SegmentIndex> = Vec.with_capacity(top.sidx.len())
+    for i in 0usize..top.sidx.len() {
+        sidx.push(reader.parse_sidx(data, top.sidx[i])?)
     }
+    let mut fragments: Vec<Mp4SegmentFragment> = Vec.new()
+    let mut total_samples: Vec<usize> = Vec.with_capacity(1usize)
+    total_samples.push(0usize)
+    let mut previous = 0u32
+    for i in 0usize..top.fragments.len() {
+        let seq = reader.probe_fragment(data, top.fragments[i], mut total_samples, mut fragments)?
+        if i > 0usize && seq <= previous {
+            return Err(media_err(.InvalidData, top.fragments[i].origin, 1955u32))
+        }
+        previous = seq
+    }
+    let mut mfra_size = 0usize
+    let mut has_mfra = false
+    let mut tfra: Vec<Mp4TrackRandomAccess> = Vec.new()
+    if let Some(body) = top.mfra_body {
+        let (sz, parsed_tfra) = reader.parse_mfra(data, top.mfra_origin, body, top.fragments.as_slice())?
+        mfra_size = sz
+        has_mfra = true
+        tfra = parsed_tfra
+    }
+    if sidx.is_empty() && fragments.is_empty() && !has_mfra {
+        return Err(media_err(.InvalidHeader, 0usize, 1984u32))
+    }
+    Ok(Mp4SegmentInfo {
+        major_brand: major_brand,
+        minor_version: minor_version,
+        compatible_brands: compatible_brands,
+        has_styp: has_styp,
+        sidx: sidx,
+        fragments: fragments,
+        mdat: reader.media,
+        mfra_size: mfra_size,
+        has_mfra: has_mfra,
+        tfra: tfra,
+    })
+}
+
+/// Parse an initialization segment (`ftyp` + `moov` with `mvex`/`trex`).
+/// `config`/`configs` are zero-copy spans into `init`; `samples` is empty.
+pub fn init_track(init: [u8], codec: u32, limits: MediaLimits) -> Result<Track, MediaError> {
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    let mut unused = timeline(false)
+    let (track, _) = reader.load_init(init, codec, mut unused)?
+    Ok(track)
+}
+
+/// Extract `(movie_timescale, edits)` from an initialization segment's `mvhd` and `edts`/`elst`.
+pub fn parse_init_edits(init: [u8], codec: Mp4Codec, limits: MediaLimits) -> Result<(u32, Vec<Mp4Edit>), MediaError> {
+    let tag = match codec { .H264 => AVC1, .Hevc => HVC1, .Av1 => AV01 }
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    let mut times = timeline(true)
+    times.playback = true
+    let _ = reader.load_init(init, tag, mut times)?
+    reader.read_edits(init, times, limits.max_output_bytes)
+}
+
+fn run_segment(init: [u8], segment: [u8], codec: u32, mut state: Mp4SegmentState,
+               mut times: Mp4Timeline, limits: MediaLimits) -> Result<(Track, Reader), MediaError> {
+    if init.len() > limits.max_input_bytes || segment.len() > limits.max_input_bytes - init.len() {
+        return Err(media_err(.LimitExceeded, 0usize, 1918u32))
+    }
+    let mut reader = Reader { remaining: limits.max_chunks, limits: limits, media: Vec.new() }
+    let (mut selected, defaults) = reader.load_init(init, codec, mut times)?
+    let top = reader.scan_segment_top(segment)?
+    if top.fragments.is_empty() { return Err(media_err(.InvalidHeader, 0usize, 1984u32)) }
+    for i in 0usize..top.sidx.len() {
+        let _ = reader.parse_sidx(segment, top.sidx[i])?
+    }
+    if times.active && state.has_decode_time {
+        times.next = state.next_decode_time
+    }
+    let mut has_seq = state.has_sequence
+    let mut prev_seq = state.last_sequence
+    for i in 0usize..top.fragments.len() {
+        let seq = reader.fragment(segment, top.fragments[i], defaults, mut selected, mut times)?
+        if has_seq && seq <= prev_seq {
+            return Err(media_err(.InvalidData, top.fragments[i].origin, 1955u32))
+        }
+        has_seq = true
+        prev_seq = seq
+    }
+    if let Some(body) = top.mfra_body {
+        let _ = reader.parse_mfra(segment, top.mfra_origin, body, top.fragments.as_slice())?
+    }
+    if selected.samples.is_empty() { return Err(media_err(.InvalidData, 0usize, 1956u32)) }
+    state.has_sequence = has_seq
+    state.last_sequence = prev_seq
+    if times.active {
+        state.has_decode_time = true
+        state.next_decode_time = times.next
+    }
+    Ok((selected, reader))
+}
+
+/// Index a standalone `.m4s` segment against a separate `init.mp4`.
+/// `config`/`configs` are zero-copy spans into `init`; `samples` are zero-copy spans into `segment`.
+pub fn segment_track(init: [u8], segment: [u8], codec: u32, limits: MediaLimits) -> Result<Track, MediaError> {
+    let mut state = Mp4SegmentState.initial()
+    segment_track_next(init, segment, codec, mut state, limits)
+}
+
+/// Like `segment_track`, carrying sequence-number state across sequential `.m4s` segments.
+pub fn segment_track_next(init: [u8], segment: [u8], codec: u32, mut state: Mp4SegmentState,
+                          limits: MediaLimits) -> Result<Track, MediaError> {
+    let mut unused = timeline(false)
+    let (track, _) = run_segment(init, segment, codec, mut state, mut unused, limits)?
+    Ok(track)
+}
+
+/// Index a standalone `.m4s` segment with full decode/presentation timing against `init.mp4`.
+/// `config`/`configs` index `init`; `samples` index `segment`.
+pub fn timed_segment_track(init: [u8], segment: [u8], codec: u32,
+                           limits: MediaLimits) -> Result<(Track, Mp4Timeline, MediaLimits), MediaError> {
+    let mut state = Mp4SegmentState.initial()
+    timed_segment_track_next(init, segment, codec, mut state, limits)
+}
+
+/// Like `timed_segment_track`, enforcing monotonic `mfhd` sequence numbers and non-decreasing `tfdt`
+/// across sequential `.m4s` segments.
+pub fn timed_segment_track_next(init: [u8], segment: [u8], codec: u32, mut state: Mp4SegmentState,
+                                limits: MediaLimits) -> Result<(Track, Mp4Timeline, MediaLimits), MediaError> {
+    let mut times = timeline(true)
+    let (track, _) = run_segment(init, segment, codec, mut state, mut times, limits)?
+    times.sort()
+    let mut budget = limits
+    budget.max_output_bytes -= times.frames.len() * 32usize
+    Ok((track, times, budget))
+}
+
+/// Build an `Mp4MovieClock` (including `init`'s `mvhd` timescale and `edts`/`elst` edits)
+/// for a standalone `.m4s` segment without concatenating `init` and `segment`.
+pub fn mp4_segment_clock(init: [u8], segment: [u8], codec: Mp4Codec,
+                         limits: MediaLimits) -> Result<Mp4MovieClock, MediaError> {
+    let tag = match codec { .H264 => AVC1, .Hevc => HVC1, .Av1 => AV01 }
+    let mut state = Mp4SegmentState.initial()
+    let mut times = timeline(true)
+    times.playback = true
+    let (_, mut reader) = run_segment(init, segment, tag, mut state, mut times, limits)?
+    let (scale, edits) = reader.read_edits(init, times, limits.max_output_bytes)?
     times.sort()
     Ok(Mp4MovieClock { media: times, timescale: scale, edits: edits })
 }
@@ -1138,6 +2066,7 @@ pub fn avif_tracks(data: [u8], limits: MediaLimits) -> Result<(Track, Option<Tra
             return Err(media_err(.InvalidMagic, 0usize, 1967u32))
         }
         if kind == MOOF { return Err(media_err(.UnsupportedFeature, item.start, 1968u32)) }
+        if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
         if kind == MDAT { reader.media.push(item) }
         if kind == MOOV { movie = once(movie, item)? }
         rest.start = item.end
@@ -1149,6 +2078,7 @@ pub fn avif_tracks(data: [u8], limits: MediaLimits) -> Result<(Track, Option<Tra
     let mut parent = 0u32
     while rest.start < rest.end {
         let (kind, item) = reader.next(data, rest, 1usize)?
+        if kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
         if kind == TRAK {
             let mut unused = timeline(false)
             if let Some(track) = reader.track(data, item, AV01, true, mut unused)? {
@@ -1193,4 +2123,333 @@ test "MP4 timing keeps equal timestamps stable and rejects an invalid sample map
     assert line.append(1u32, 4i64, 0usize).is_err()
     assert offset_ticks(0xffffffffu32, true) == -1i64
     assert offset_ticks(0xffffffffu32, false) == 4294967295i64
+}
+
+fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+fn make_box(tag: u32, body: [u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.with_capacity(8usize + body.len())
+    push_be32(mut out, (8usize + body.len()).to_u32())
+    push_be32(mut out, tag)
+    for i in 0usize..body.len() { out.push(body[i]) }
+    out
+}
+
+fn patch_be32(mut buf: Vec<u8>, pos: usize, v: u32) {
+    buf[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+    buf[pos + 1usize] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[pos + 2usize] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[pos + 3usize] = (v & 0xffu32).to_u8()
+}
+
+fn inject_into_path(data: [u8], tag_pos: usize, extra: [u8]) -> Result<Vec<u8>, MediaError> {
+    let mut out: Vec<u8> = Vec.with_capacity(data.len() + extra.len())
+    let box_start = tag_pos - 4usize
+    let old_sz = read_u32_be(data, box_start)?.to_usize()
+    let insert_at = box_start + old_sz
+    for i in 0usize..insert_at { out.push(data[i]) }
+    for i in 0usize..extra.len() { out.push(extra[i]) }
+    for i in insert_at..data.len() { out.push(data[i]) }
+    Ok(out)
+}
+
+fn grow_be32(mut buf: Vec<u8>, pos: usize, delta: usize) -> Result<(), MediaError> {
+    let old = read_u32_be(buf, pos)?
+    patch_be32(mut buf, pos, old + delta.to_u32())
+    Ok(())
+}
+
+fn is_unsupported(res: Result<Track, MediaError>) -> bool {
+    match res {
+        Err(e) => e.kind == .UnsupportedFeature,
+        Ok(_) => false,
+    }
+}
+
+fn is_seg_unsupported(res: Result<Mp4SegmentInfo, MediaError>) -> bool {
+    match res {
+        Err(e) => e.kind == .UnsupportedFeature,
+        Ok(_) => false,
+    }
+}
+
+test "standalone ffmpeg DASH segments decode with sidx, flags, elst, and fail closed" {
+    let init: [u8; 789] = [
+        0x00u8, 0x00u8, 0x00u8, 0x1cu8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6fu8, 0x35u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8,
+        0x69u8, 0x73u8, 0x6fu8, 0x35u8, 0x69u8, 0x73u8, 0x6fu8, 0x36u8, 0x6du8, 0x70u8, 0x34u8, 0x31u8, 0x00u8, 0x00u8, 0x02u8, 0xf9u8,
+        0x6du8, 0x6fu8, 0x6fu8, 0x76u8, 0x00u8, 0x00u8, 0x00u8, 0x6cu8, 0x6du8, 0x76u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0xe8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x00u8, 0x00u8, 0x02u8, 0x20u8, 0x74u8, 0x72u8, 0x61u8, 0x6bu8, 0x00u8, 0x00u8, 0x00u8, 0x5cu8, 0x74u8, 0x6bu8, 0x68u8, 0x64u8,
+        0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8,
+        0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x24u8, 0x65u8, 0x64u8, 0x74u8, 0x73u8, 0x00u8, 0x00u8, 0x00u8, 0x1cu8,
+        0x65u8, 0x6cu8, 0x73u8, 0x74u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x98u8, 0x6du8, 0x64u8, 0x69u8, 0x61u8,
+        0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x6du8, 0x64u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x3eu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x55u8, 0xc4u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x2du8, 0x68u8, 0x64u8, 0x6cu8, 0x72u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x76u8, 0x69u8, 0x64u8, 0x65u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x56u8, 0x69u8, 0x64u8, 0x65u8, 0x6fu8, 0x48u8, 0x61u8, 0x6eu8, 0x64u8, 0x6cu8, 0x65u8, 0x72u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x43u8, 0x6du8, 0x69u8, 0x6eu8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x76u8, 0x6du8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x24u8, 0x64u8, 0x69u8, 0x6eu8,
+        0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x1cu8, 0x64u8, 0x72u8, 0x65u8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x0cu8, 0x75u8, 0x72u8, 0x6cu8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8,
+        0x03u8, 0x73u8, 0x74u8, 0x62u8, 0x6cu8, 0x00u8, 0x00u8, 0x00u8, 0xb7u8, 0x73u8, 0x74u8, 0x73u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xa7u8, 0x61u8, 0x76u8, 0x63u8, 0x31u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x10u8, 0x00u8, 0x48u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0xffu8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x2du8, 0x61u8,
+        0x76u8, 0x63u8, 0x43u8, 0x01u8, 0x42u8, 0xc0u8, 0x0au8, 0xffu8, 0xe1u8, 0x00u8, 0x15u8, 0x67u8, 0x42u8, 0xc0u8, 0x0au8, 0xdau8,
+        0x7bu8, 0x01u8, 0x10u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x80u8, 0xf1u8, 0x22u8, 0x6au8,
+        0x01u8, 0x00u8, 0x05u8, 0x68u8, 0xceu8, 0x0fu8, 0x2cu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x70u8, 0x61u8, 0x73u8, 0x70u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x62u8, 0x74u8, 0x72u8, 0x74u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x15u8, 0x90u8, 0x00u8, 0x00u8, 0x15u8, 0x90u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+        0x73u8, 0x74u8, 0x74u8, 0x73u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+        0x73u8, 0x74u8, 0x73u8, 0x63u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8,
+        0x73u8, 0x74u8, 0x73u8, 0x7au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x73u8, 0x74u8, 0x63u8, 0x6fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x28u8, 0x6du8, 0x76u8, 0x65u8, 0x78u8, 0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x74u8, 0x72u8, 0x65u8, 0x78u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x3du8, 0x75u8, 0x64u8, 0x74u8, 0x61u8,
+        0x00u8, 0x00u8, 0x00u8, 0x35u8, 0x6du8, 0x65u8, 0x74u8, 0x61u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x21u8,
+        0x68u8, 0x64u8, 0x6cu8, 0x72u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x6du8, 0x64u8, 0x69u8, 0x72u8,
+        0x61u8, 0x70u8, 0x70u8, 0x6cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x08u8, 0x69u8, 0x6cu8, 0x73u8, 0x74u8,
+    ]
+    let seg1: [u8; 229] = [
+        0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x73u8, 0x74u8, 0x79u8, 0x70u8, 0x6du8, 0x73u8, 0x64u8, 0x68u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x6du8, 0x73u8, 0x64u8, 0x68u8, 0x6du8, 0x73u8, 0x69u8, 0x78u8, 0x00u8, 0x00u8, 0x00u8, 0x34u8, 0x73u8, 0x69u8, 0x64u8, 0x78u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x3eu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x99u8, 0x00u8, 0x00u8, 0x1fu8, 0x40u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x70u8,
+        0x6du8, 0x6fu8, 0x6fu8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x6du8, 0x66u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x58u8, 0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x1cu8,
+        0x74u8, 0x66u8, 0x68u8, 0x64u8, 0x00u8, 0x02u8, 0x00u8, 0x38u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x0fu8, 0xa0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x74u8, 0x66u8, 0x64u8, 0x74u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x20u8,
+        0x74u8, 0x72u8, 0x75u8, 0x6eu8, 0x00u8, 0x00u8, 0x02u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x29u8,
+        0x6du8, 0x64u8, 0x61u8, 0x74u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x65u8, 0x88u8, 0x84u8, 0x04u8, 0xbcu8, 0x46u8, 0x28u8, 0x00u8,
+        0x0au8, 0x8bu8, 0xc7u8, 0x00u8, 0x01u8, 0x28u8, 0xd8u8, 0xe0u8, 0x00u8, 0x2fu8, 0xadu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8,
+        0x41u8, 0x9au8, 0x20u8, 0x11u8, 0xf5u8,
+    ]
+    let seg2: [u8; 229] = [
+        0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x73u8, 0x74u8, 0x79u8, 0x70u8, 0x6du8, 0x73u8, 0x64u8, 0x68u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x6du8, 0x73u8, 0x64u8, 0x68u8, 0x6du8, 0x73u8, 0x69u8, 0x78u8, 0x00u8, 0x00u8, 0x00u8, 0x34u8, 0x73u8, 0x69u8, 0x64u8, 0x78u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x3eu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x1fu8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x99u8, 0x00u8, 0x00u8, 0x1fu8, 0x40u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x70u8,
+        0x6du8, 0x6fu8, 0x6fu8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x6du8, 0x66u8, 0x68u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x58u8, 0x74u8, 0x72u8, 0x61u8, 0x66u8, 0x00u8, 0x00u8, 0x00u8, 0x1cu8,
+        0x74u8, 0x66u8, 0x68u8, 0x64u8, 0x00u8, 0x02u8, 0x00u8, 0x38u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x0fu8, 0xa0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x74u8, 0x66u8, 0x64u8, 0x74u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1fu8, 0x40u8, 0x00u8, 0x00u8, 0x00u8, 0x20u8,
+        0x74u8, 0x72u8, 0x75u8, 0x6eu8, 0x00u8, 0x00u8, 0x02u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x78u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x29u8,
+        0x6du8, 0x64u8, 0x61u8, 0x74u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0x65u8, 0x88u8, 0x82u8, 0x01u8, 0x3fu8, 0x11u8, 0x8au8, 0x00u8,
+        0x02u8, 0xb7u8, 0xf1u8, 0xc0u8, 0x00u8, 0x4bu8, 0x0eu8, 0x38u8, 0x00u8, 0x0cu8, 0x39u8, 0x60u8, 0x00u8, 0x00u8, 0x00u8, 0x05u8,
+        0x41u8, 0x9au8, 0x20u8, 0x10u8, 0xf5u8,
+    ]
+    let lim = MediaLimits.strict_default()
+    let info = probe_mp4_segment(seg1, lim)?
+    assert info.has_styp && info.major_brand == 0x6d736468u32 && info.compatible_brands.len() == 2usize
+    assert info.sidx.len() == 1usize && info.sidx[0usize].version == 1u8
+    assert info.sidx[0usize].timescale == 16000u32 && info.sidx[0usize].references.len() == 1usize
+    assert !info.sidx[0usize].references[0usize].reference_type
+    assert info.sidx[0usize].references[0usize].referenced_size == 153u32
+    assert info.sidx[0usize].references[0usize].subsegment_duration == 8000u32
+    assert info.sidx[0usize].references[0usize].starts_with_sap
+    assert info.fragments.len() == 1usize && info.fragments[0usize].sequence_number == 1u32
+    assert info.fragments[0usize].track_id == 1u32 && info.fragments[0usize].has_tfdt
+    assert info.fragments[0usize].base_decode_time == 0u64
+    assert info.fragments[0usize].default_sample_duration == 4000u32
+    assert info.fragments[0usize].default_sample_size == 24u32
+    assert info.fragments[0usize].default_sample_flags == 0x01010000u32
+    assert info.fragments[0usize].default_base_is_moof && !info.fragments[0usize].duration_is_empty
+    assert info.fragments[0usize].samples.len() == 2usize
+    assert info.fragments[0usize].samples[0usize].flags == 0x02000000u32 && info.fragments[0usize].samples[0usize].is_sync
+    assert info.fragments[0usize].samples[1usize].flags == 0x01010000u32 && !info.fragments[0usize].samples[1usize].is_sync
+    assert info.fragments[0usize].samples[0usize].span.start == 196usize && info.fragments[0usize].samples[0usize].span.end == 220usize
+    assert info.fragments[0usize].samples[1usize].span.start == 220usize && info.fragments[0usize].samples[1usize].span.end == 229usize
+    assert info.mdat.len() == 1usize && !info.has_mfra
+
+    // Reject ftyp-prefixed file in standalone segment probe.
+    assert probe_mp4_segment(init, lim).is_err()
+
+    // Decode init + seg1 + seg2 sequentially with monotonic sequence and tfdt checks.
+    let it = init_track(init, AVC1, lim)?
+    assert it.width == 16u32 && it.height == 16u32 && it.samples.is_empty()
+    let (mscale, edits) = parse_init_edits(init, .H264, lim)?
+    assert mscale == 1000u32 && edits.len() == 1usize && edits[0usize].media_time == 0i64
+    let mut state = Mp4SegmentState.initial()
+    let (t1, tl1, _) = timed_segment_track_next(init, seg1, AVC1, mut state, lim)?
+    assert t1.samples.len() == 2usize && t1.sample_flags[0usize] == 0x02000000u32 && t1.sample_flags[1usize] == 0x01010000u32
+    assert t1.is_sample_sync(0usize) && !t1.is_sample_sync(1usize)
+    assert tl1.frames[0usize].dts == 0i64 && tl1.frames[1usize].dts == 4000i64
+    assert state.has_sequence && state.last_sequence == 1u32 && state.next_decode_time == 8000i64
+    let (t2, tl2, _) = timed_segment_track_next(init, seg2, AVC1, mut state, lim)?
+    assert t2.samples.len() == 2usize && tl2.frames[0usize].dts == 8000i64 && tl2.frames[1usize].dts == 12000i64
+    assert state.last_sequence == 2u32 && state.next_decode_time == 16000i64
+    // Replaying seg1 violates monotonic sequence number.
+    assert timed_segment_track_next(init, seg1, AVC1, mut state, lim).is_err()
+    let clk = mp4_segment_clock(init, seg1, .H264, lim)?
+    assert clk.timescale == 1000u32 && clk.media.frames.len() == 2usize && clk.edits.len() == 1usize
+
+    // Fail-closed security checks: encv, enca, sinf/schm/schi/tenc/frma, pssh, senc/saiz/saio,
+    // external dref (flag=0, urn, count=2), sidx (reference_type=1, overflow, zero size), mfra.
+    let mut encv_init: Vec<u8> = Vec.with_capacity(init.len())
+    for i in 0usize..init.len() { encv_init.push(init[i]) }
+    patch_be32(mut encv_init, 457usize, ENCV)
+    assert is_unsupported(init_track(encv_init, AVC1, lim))
+    let mut enca_init: Vec<u8> = Vec.with_capacity(init.len())
+    for i in 0usize..init.len() { enca_init.push(init[i]) }
+    patch_be32(mut enca_init, 457usize, ENCA)
+    assert is_unsupported(init_track(enca_init, AVC1, lim))
+
+    let mut ext_dref: Vec<u8> = Vec.with_capacity(init.len())
+    for i in 0usize..init.len() { ext_dref.push(init[i]) }
+    ext_dref[428usize] = 0u8
+    assert is_unsupported(init_track(ext_dref, AVC1, lim))
+    let mut urn_dref: Vec<u8> = Vec.with_capacity(init.len())
+    for i in 0usize..init.len() { urn_dref.push(init[i]) }
+    patch_be32(mut urn_dref, 421usize, 0x75726e20u32)
+    assert is_unsupported(init_track(urn_dref, AVC1, lim))
+    let mut cnt2_dref: Vec<u8> = Vec.with_capacity(init.len())
+    for i in 0usize..init.len() { cnt2_dref.push(init[i]) }
+    patch_be32(mut cnt2_dref, 413usize, 2u32)
+    assert is_unsupported(init_track(cnt2_dref, AVC1, lim))
+
+    let empty_body: [u8; 0] = []
+    let prot_tags: [u32; 5] = [SINF, SCHM, SCHI, TENC, FRMA]
+    for pi in 0usize..5usize {
+        let pbox = make_box(prot_tags[pi], empty_body)
+        let mut with_prot = inject_into_path(init, 457usize, pbox)?
+        grow_be32(mut with_prot, 28usize, pbox.len())?
+        grow_be32(mut with_prot, 144usize, pbox.len())?
+        grow_be32(mut with_prot, 280usize, pbox.len())?
+        grow_be32(mut with_prot, 365usize, pbox.len())?
+        grow_be32(mut with_prot, 429usize, pbox.len())?
+        grow_be32(mut with_prot, 437usize, pbox.len())?
+        grow_be32(mut with_prot, 453usize, pbox.len())?
+        assert is_unsupported(init_track(with_prot, AVC1, lim))
+    }
+
+    // Inject pssh into moov (after mvex@688) and seg1 top level and moof.
+    let pssh_box = make_box(PSSH, empty_body)
+    let mut moov_pssh = inject_into_path(init, 692usize, pssh_box)?
+    grow_be32(mut moov_pssh, 28usize, pssh_box.len())?
+    assert is_unsupported(init_track(moov_pssh, AVC1, lim))
+
+    let mut with_pssh: Vec<u8> = Vec.with_capacity(seg1.len() + pssh_box.len())
+    for i in 0usize..seg1.len() { with_pssh.push(seg1[i]) }
+    for i in 0usize..pssh_box.len() { with_pssh.push(pssh_box[i]) }
+    assert is_seg_unsupported(probe_mp4_segment(with_pssh, lim))
+
+    let mut moof_pssh = inject_into_path(seg1, 104usize, pssh_box)?
+    grow_be32(mut moof_pssh, 76usize, pssh_box.len())?
+    grow_be32(mut moof_pssh, 64usize, pssh_box.len())?
+    assert is_seg_unsupported(probe_mp4_segment(moof_pssh, lim))
+
+    // Inject senc/saiz/saio into seg1 traf (moof@76, traf@100).
+    let traf_tags: [u32; 3] = [SENC, SAIZ, SAIO]
+    for ti in 0usize..3usize {
+        let bad_box = make_box(traf_tags[ti], empty_body)
+        let mut with_enc = inject_into_path(seg1, 104usize, bad_box)?
+        grow_be32(mut with_enc, 76usize, bad_box.len())?
+        grow_be32(mut with_enc, 100usize, bad_box.len())?
+        grow_be32(mut with_enc, 64usize, bad_box.len())?
+        assert is_seg_unsupported(probe_mp4_segment(with_enc, lim))
+    }
+
+    // sidx reference_type == 1 rejected as UnsupportedFeature.
+    let mut daisy_sidx: Vec<u8> = Vec.with_capacity(seg1.len())
+    for i in 0usize..seg1.len() { daisy_sidx.push(seg1[i]) }
+    daisy_sidx[64usize] = daisy_sidx[64usize] | 0x80u8
+    assert is_seg_unsupported(probe_mp4_segment(daisy_sidx, lim))
+
+    // sidx integer overflow in first_offset rejected.
+    let mut ovf_sidx: Vec<u8> = Vec.with_capacity(seg1.len())
+    for i in 0usize..seg1.len() { ovf_sidx.push(seg1[i]) }
+    patch_be32(mut ovf_sidx, 52usize, 0xffffffffu32)
+    patch_be32(mut ovf_sidx, 56usize, 0xffffffffu32)
+    assert probe_mp4_segment(ovf_sidx, lim).is_err()
+
+    // sidx zero referenced_size rejected.
+    let mut bad_sidx_sz: Vec<u8> = Vec.with_capacity(seg1.len())
+    for i in 0usize..seg1.len() { bad_sidx_sz.push(seg1[i]) }
+    patch_be32(mut bad_sidx_sz, 64usize, 0u32)
+    assert probe_mp4_segment(bad_sidx_sz, lim).is_err()
+
+    // Free-prefixed standalone moof+mdat segment succeeds without styp/sidx.
+    let free_box = make_box(FREE, empty_body)
+    let mut free_seg: Vec<u8> = Vec.with_capacity(free_box.len() + seg1.len() - 76usize)
+    for i in 0usize..free_box.len() { free_seg.push(free_box[i]) }
+    for i in 76usize..seg1.len() { free_seg.push(seg1[i]) }
+    let free_info = probe_mp4_segment(free_seg, lim)?
+    assert !free_info.has_styp && free_info.sidx.is_empty() && free_info.fragments.len() == 1usize
+
+    // Standalone sidx v0 + moof + mdat + mfra (tfra v0 + mfro) round-trips, and bad mfro fails.
+    let mut sidx0_body: Vec<u8> = Vec.new()
+    push_be32(mut sidx0_body, 0u32) // v0 flags=0
+    push_be32(mut sidx0_body, 1u32) // reference_id
+    push_be32(mut sidx0_body, 16000u32) // timescale
+    push_be32(mut sidx0_body, 0u32) // ept
+    push_be32(mut sidx0_body, 0u32) // first_offset
+    push_be32(mut sidx0_body, 1u32) // reserved=0, reference_count=1
+    push_be32(mut sidx0_body, 153u32) // ref_type=0, size=153
+    push_be32(mut sidx0_body, 8000u32) // subsegment_duration
+    push_be32(mut sidx0_body, 0x80000000u32) // starts_with_sap=1, sap_type=0, delta=0
+    let sidx0_box = make_box(SIDX, sidx0_body)
+    let moof_off = sidx0_box.len()
+    let mut tfra0_body: Vec<u8> = Vec.new()
+    push_be32(mut tfra0_body, 0u32) // v0 flags=0
+    push_be32(mut tfra0_body, 1u32) // track_id
+    push_be32(mut tfra0_body, 0u32) // length sizes 0,0,0 -> 1 byte each
+    push_be32(mut tfra0_body, 1u32) // entry count
+    push_be32(mut tfra0_body, 0u32) // time
+    push_be32(mut tfra0_body, moof_off.to_u32()) // moof_offset
+    tfra0_body.push(1u8); tfra0_body.push(1u8); tfra0_body.push(1u8)
+    let tfra0_box = make_box(TFRA, tfra0_body)
+    let mfra_total = 8usize + tfra0_box.len() + 16usize
+    let mut mfro_body: Vec<u8> = Vec.new()
+    push_be32(mut mfro_body, 0u32)
+    push_be32(mut mfro_body, mfra_total.to_u32())
+    let mfro_box = make_box(MFRO, mfro_body)
+    let mut mfra_body: Vec<u8> = Vec.new()
+    for i in 0usize..tfra0_box.len() { mfra_body.push(tfra0_box[i]) }
+    for i in 0usize..mfro_box.len() { mfra_body.push(mfro_box[i]) }
+    let mfra_box = make_box(MFRA, mfra_body)
+    let mut full_seg: Vec<u8> = Vec.new()
+    for i in 0usize..sidx0_box.len() { full_seg.push(sidx0_box[i]) }
+    for i in 76usize..seg1.len() { full_seg.push(seg1[i]) }
+    for i in 0usize..mfra_box.len() { full_seg.push(mfra_box[i]) }
+    let full_info = probe_mp4_segment(full_seg, lim)?
+    assert full_info.sidx.len() == 1usize && full_info.sidx[0usize].version == 0u8
+    assert full_info.has_mfra && full_info.mfra_size == mfra_total
+    assert full_info.tfra.len() == 1usize && full_info.tfra[0usize].version == 0u8
+    assert full_info.tfra[0usize].entries[0usize].moof_offset == moof_off.to_u64()
+    // Corrupt mfro size fails closed.
+    let last_idx = full_seg.len() - 4usize
+    patch_be32(mut full_seg, last_idx, (mfra_total + 1usize).to_u32())
+    assert probe_mp4_segment(full_seg, lim).is_err()
+    // Restore mfro, corrupt tfra moof_offset fails closed.
+    patch_be32(mut full_seg, last_idx, mfra_total.to_u32())
+    let moof_off_pos = full_seg.len() - 23usize
+    patch_be32(mut full_seg, moof_off_pos, (moof_off + 4usize).to_u32())
+    assert probe_mp4_segment(full_seg, lim).is_err()
 }

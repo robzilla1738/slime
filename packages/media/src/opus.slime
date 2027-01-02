@@ -292,20 +292,132 @@ struct Decoder {
     previous: u8,
     primed: bool,
     khz: usize,
+    last_bw_khz: u8,
+    last_duration_us: u32,
+    last_stereo: bool,
     samples: Vec<f32>,
 }
 
 impl Decoder {
     fn new() -> Decoder {
-        Decoder { silk: SilkDecoder.new(), celt: CeltDecoder.new(), up: Wideband.new(), previous: 0u8, primed: false, khz: 0usize, samples: Vec.new() }
+        Decoder {
+            silk: SilkDecoder.new(), celt: CeltDecoder.new(), up: Wideband.new(),
+            previous: 0u8, primed: false, khz: 0usize,
+            last_bw_khz: 20u8, last_duration_us: 20000u32, last_stereo: false,
+            samples: Vec.new(),
+        }
+    }
+
+    fn clamp_appended(mut self, start: usize) {
+        for i in start..self.samples.len() {
+            let v = self.samples[i]
+            if !(v >= -1.0f32 && v <= 1.0f32) {
+                self.samples[i] = if v > 1.0f32 { 1.0f32 } else if v < -1.0f32 { -1.0f32 } else { 0.0f32 }
+            }
+        }
+    }
+
+    fn conceal_with(mut self, config: u8, bw_khz: u8, duration_us: u32, stereo: bool,
+                    channels: usize, dtx: bool) -> Result<(), MediaError> {
+        let start = self.samples.len()
+        if self.khz != 48usize {
+            let ms = duration_us.to_usize() / 1000usize
+            if self.silk.khz == 0usize {
+                let count = ms * self.khz * channels
+                for _ in 0usize..count { self.samples.push(0.0f32) }
+            } else {
+                self.silk.conceal(self.khz, ms, stereo, channels, dtx, mut self.samples)?
+            }
+            self.clamp_appended(start)
+            if self.previous == 0u8 { self.previous = 1u8 }
+            self.last_bw_khz = bw_khz
+            self.last_duration_us = duration_us
+            self.last_stereo = stereo
+            return Ok(())
+        }
+        let mode = if config < 12u8 { 1u8 } else if config < 16u8 { 2u8 } else { 3u8 }
+        let end = if bw_khz == 4u8 { 13usize } else if bw_khz <= 8u8 { 17usize }
+                  else if bw_khz == 12u8 { 19usize } else { 21usize }
+        let rate = if mode == 1u8 { bw_khz.to_usize() * 2usize } else { 16usize }
+        let ms = duration_us.to_usize() / 1000usize
+        if mode == 1u8 {
+            let target = start + ms * 48usize * channels
+            if self.silk.khz == rate {
+                let mut low: Vec<f32> = Vec.new()
+                self.silk.conceal(rate, ms, stereo, channels, dtx, mut low)?
+                while self.samples.len() < target { self.samples.push(0.0f32) }
+                self.up.mix(low.as_slice(), channels, rate, mut self.samples, start)
+            } else {
+                while self.samples.len() < target { self.samples.push(0.0f32) }
+            }
+        } else if mode == 2u8 {
+            let lm = if ms == 10usize { 2i32 } else { 3i32 }
+            let mut low: Vec<f32> = Vec.new()
+            if self.silk.khz == 16usize {
+                self.silk.conceal(16usize, ms, stereo, channels, dtx, mut low)?
+            }
+            self.celt.conceal(lm, stereo, 17usize, end, channels, dtx, mut self.samples)?
+            if low.len() > 0usize {
+                self.up.mix(low.as_slice(), channels, 16usize, mut self.samples, start)
+            }
+        } else {
+            let lm = (config & 3u8).to_i32()
+            self.celt.conceal(lm, stereo, 0usize, end, channels, dtx, mut self.samples)?
+        }
+        self.clamp_appended(start)
+        if self.previous == 0u8 { self.previous = mode }
+        self.last_bw_khz = bw_khz
+        self.last_duration_us = duration_us
+        self.last_stereo = stereo
+        Ok(())
+    }
+
+    fn conceal(mut self, channels: usize, dtx: bool) -> Result<(), MediaError> {
+        if self.previous == 0u8 {
+            let count = self.last_duration_us.to_usize() * self.khz / 1000usize * channels
+            for _ in 0usize..count { self.samples.push(0.0f32) }
+            return Ok(())
+        }
+        let mode = self.previous
+        let config = if mode == 1u8 {
+            let bw_off = if self.last_bw_khz <= 4u8 { 0u8 } else if self.last_bw_khz <= 6u8 { 4u8 } else { 8u8 }
+            let dur_i = if self.last_duration_us <= 10000u32 { 0u8 }
+                else if self.last_duration_us <= 20000u32 { 1u8 }
+                else if self.last_duration_us <= 40000u32 { 2u8 } else { 3u8 }
+            bw_off + dur_i
+        } else if mode == 2u8 {
+            (if self.last_bw_khz <= 12u8 { 12u8 } else { 14u8 }) +
+                (if self.last_duration_us <= 10000u32 { 0u8 } else { 1u8 })
+        } else {
+            let bw_off = if self.last_bw_khz <= 4u8 { 16u8 } else if self.last_bw_khz <= 8u8 { 20u8 }
+                else if self.last_bw_khz <= 12u8 { 24u8 } else { 28u8 }
+            let dur_i = if self.last_duration_us <= 2500u32 { 0u8 }
+                else if self.last_duration_us <= 5000u32 { 1u8 }
+                else if self.last_duration_us <= 10000u32 { 2u8 } else { 3u8 }
+            bw_off + dur_i
+        }
+        let bw_khz = self.last_bw_khz
+        let dur_us = self.last_duration_us
+        let stereo = self.last_stereo
+        self.conceal_with(config, bw_khz, dur_us, stereo, channels, dtx)
     }
 
     fn decode(mut self, data: [u8], info: OpusPacketInfo, channels: usize) -> Result<(), MediaError> {
-        if data.len() < 2usize { return Err(media_err(.Truncated, 0usize, 1046u32)) }
+        // RFC 6716 §3.2.1 / §3.2.5: 0-length frame (1-byte TOC-only packet or
+        // code-3 0-length frame) invokes DTX/CNG or PLC continuation.
+        if data.len() == 0usize {
+            return self.conceal_with(info.config, info.bandwidth_khz, info.frame_duration_us,
+                                     info.stereo, channels, true)
+        }
         let mut r = Range.new(data)
         let ms = info.frame_duration_us.to_usize() / 1000usize
         if self.khz != 48usize {
-            return self.silk.decode(mut r, self.khz, ms, info.stereo, channels, mut self.samples)
+            self.silk.decode(mut r, self.khz, ms, info.stereo, channels, mut self.samples)?
+            self.previous = 1u8
+            self.last_bw_khz = info.bandwidth_khz
+            self.last_duration_us = info.frame_duration_us
+            self.last_stereo = info.stereo
+            return Ok(())
         }
         let mode = if info.config < 12u8 { 1u8 } else if info.config < 16u8 { 2u8 } else { 3u8 }
         let end = if info.bandwidth_khz == 4u8 { 13usize } else if info.bandwidth_khz <= 8u8 { 17usize }
@@ -365,6 +477,9 @@ impl Decoder {
         }
         self.previous = mode
         self.primed = suffix
+        self.last_bw_khz = info.bandwidth_khz
+        self.last_duration_us = info.frame_duration_us
+        self.last_stereo = info.stereo
         Ok(())
     }
 
@@ -423,8 +538,30 @@ impl Streams {
         }
     }
 
+    fn conceal(mut self, head: OpusHead, limits: MediaLimits, offset: usize,
+               mut output: Decoder) -> Result<(), MediaError> {
+        let channels = head.channels.to_usize()
+        let dur_us = if self.count > 0usize { self.states[0usize].last_duration_us.to_usize() }
+            else { output.last_duration_us.to_usize() }
+        let frames = dur_us * output.khz / 1000usize
+        let total = checked_add_usize(output.samples.len() / channels, frames, offset)?
+        let _ = validate_audio_samples(output.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, offset)?
+        let _ = validate_audio_samples(output.khz.to_u32() * 1000u32, (self.count + self.coupled).to_u32(),
+                                       frames.to_u64(), limits, offset)?
+        for stream in 0usize..self.count {
+            let width = if stream < self.coupled { 2usize } else { 1usize }
+            self.states[stream].samples.clear()
+            self.states[stream].conceal(width, false)?
+            if self.states[stream].samples.len() != frames * width {
+                return Err(media_err(.InvalidData, offset, 1056u32))
+            }
+        }
+        self.mix(channels, frames, mut output.samples)
+        Ok(())
+    }
+
     fn packet(mut self, bytes: [u8], head: OpusHead, limits: MediaLimits, offset: usize,
-              mut output: Decoder) -> Result<(), MediaError> {
+              lost: bool, mut output: Decoder) -> Result<(), MediaError> {
         let channels = head.channels.to_usize()
         let mut cursor = 0usize
         let mut duration = 0usize
@@ -438,7 +575,7 @@ impl Streams {
                 duration = micros
                 frames = micros * output.khz / 1000usize
                 let total = checked_add_usize(output.samples.len() / channels, frames, offset)?
-                validate_audio_samples(output.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, offset)?
+                let _ = validate_audio_samples(output.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, offset)?
                 let _ = validate_audio_samples(output.khz.to_u32() * 1000u32, (self.count + self.coupled).to_u32(),
                                                frames.to_u64(), limits, offset)?
             } else if micros != duration { return Err(media_err(.InvalidData, offset, 1055u32)) }
@@ -447,7 +584,12 @@ impl Streams {
             let mut start = layout.start
             for i in 0usize..info.frame_count {
                 let end = start + layout.sizes[i]
-                self.states[stream].decode(packet[start..end], info, width)?
+                if lost {
+                    self.states[stream].conceal_with(info.config, info.bandwidth_khz,
+                                                     info.frame_duration_us, info.stereo, width, false)?
+                } else {
+                    self.states[stream].decode(packet[start..end], info, width)?
+                }
                 start = end
             }
             if self.states[stream].samples.len() != frames * width {
@@ -461,7 +603,14 @@ impl Streams {
     }
 }
 
-fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, mut decoder: Decoder) -> Result<(), MediaError> {
+fn is_lost(lost_packets: [usize], index: usize) -> bool {
+    for i in 0usize..lost_packets.len() {
+        if lost_packets[i] == index { return true }
+    }
+    false
+}
+
+fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usize, lost: bool, mut decoder: Decoder) -> Result<(), MediaError> {
     let mut layout = Layout { used: 0usize, start: 0usize, sizes: [0usize; 48] }
     let info = packet_layout(packet, offset, false, mut layout)?
     if head.mapping_family != 0u8 {
@@ -474,7 +623,12 @@ fn decode_packet(packet: [u8], head: OpusHead, limits: MediaLimits, offset: usiz
     let mut pos = layout.start
     for i in 0usize..info.frame_count {
         let end = pos + layout.sizes[i]
-        decoder.decode(packet[pos..end], info, head.channels.to_usize())?
+        if lost {
+            decoder.conceal_with(info.config, info.bandwidth_khz, info.frame_duration_us,
+                                 info.stereo, head.channels.to_usize(), false)?
+        } else {
+            decoder.decode(packet[pos..end], info, head.channels.to_usize())?
+        }
         pos = end
     }
     Ok(())
@@ -661,7 +815,8 @@ fn probe_ogg(data: [u8], limits: MediaLimits, mut cursor: OggCursor) -> Result<O
     })
 }
 
-fn decode_ogg_link(data: [u8], limits: MediaLimits, khz: usize, target_serial: Option<u32>, mut cursor: OggCursor) -> Result<(AudioPcm, usize), MediaError> {
+fn decode_ogg_link(data: [u8], limits: MediaLimits, khz: usize, target_serial: Option<u32>,
+                   lost_packets: [usize], mut cursor: OggCursor) -> Result<(AudioPcm, usize), MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 1020u32))
     }
@@ -752,9 +907,11 @@ fn decode_ogg_link(data: [u8], limits: MediaLimits, khz: usize, target_serial: O
                     }
                     saw_tags = true
                 } else if streams.count != 0usize {
-                    streams.packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
+                    let lost = is_lost(lost_packets, packets - 3usize)
+                    streams.packet(pending_pkt.as_slice(), head, limits, bp, lost, mut decoder)?
                 } else {
-                    decode_packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
+                    let lost = is_lost(lost_packets, packets - 3usize)
+                    decode_packet(pending_pkt.as_slice(), head, limits, bp, lost, mut decoder)?
                 }
                 pending_pkt = Vec.new()
             }
@@ -793,7 +950,8 @@ pub fn decode_opus_chain(data: [u8], limits: MediaLimits) -> Result<Vec<AudioPcm
         // The first pass determines the output clock for mixed modes.
         // The second pass never consumes pages from the following link.
         let mut read = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: cursor.khz, target_serial: None }
-        let (pcm, coded) = decode_ogg_link(data[start..end], cap, cursor.khz, None, mut read)?
+        let no_loss: [usize; 0] = []
+        let (pcm, coded) = decode_ogg_link(data[start..end], cap, cursor.khz, None, no_loss, mut read)?
         cap.max_samples -= coded.to_u64()
         cap.max_output_bytes -= coded * 4usize
         links.push(take pcm)
@@ -826,7 +984,20 @@ pub fn decode_opus_ogg_serial(data: [u8], serial: u32, limits: MediaLimits) -> R
     let mut probe_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: 0usize, target_serial: Some(serial) }
     let _ = probe_ogg(data, limits, mut probe_cur)?
     let mut decode_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: probe_cur.khz, target_serial: Some(serial) }
-    let (pcm, _coded) = decode_ogg_link(data, limits, probe_cur.khz, Some(serial), mut decode_cur)?
+    let no_loss: [usize; 0] = []
+    let (pcm, _coded) = decode_ogg_link(data, limits, probe_cur.khz, Some(serial), no_loss, mut decode_cur)?
+    Ok(pcm)
+}
+
+/// Decodes an Ogg/Opus stream while applying packet-loss concealment to the
+/// 0-indexed audio packets listed in `lost_packets`. Container framing, CRC-32,
+/// and resource limits are still strictly enforced.
+pub fn decode_opus_ogg_with_plc(data: [u8], lost_packets: [usize], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    if data.is_empty() { return Err(media_err(.Empty, 0usize, 1020u32)) }
+    let mut probe_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: 0usize, target_serial: None }
+    let _ = probe_ogg(data, limits, mut probe_cur)?
+    let mut decode_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: probe_cur.khz, target_serial: None }
+    let (pcm, _coded) = decode_ogg_link(data, limits, probe_cur.khz, None, lost_packets, mut decode_cur)?
     Ok(pcm)
 }
 
@@ -836,18 +1007,16 @@ pub struct OpusPacket {
     pub end: usize,
 }
 
-/// Decode packet spans from a WebM track on its 48 kHz clock. Pre-skip
-/// and CodecDelay represent the same leading delay. DiscardPadding may
-/// trim only the last block, which can contain several laced packets.
-pub fn decode_opus_packets(data: [u8], private: [u8], packets: [OpusPacket],
-                           channels: u64, delay: Option<u64>, discard: u64,
-                           last_block: usize, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+fn decode_packets_impl(data: [u8], private: [u8], packets: [OpusPacket], lost: [bool], use_lost: bool,
+                       channels: u64, delay: Option<u64>, discard: u64,
+                       last_block: usize, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
     if data.len() > limits.max_input_bytes || private.len() > limits.max_input_bytes ||
        packets.len() > limits.max_frames || packets.len() > limits.max_chunks {
         return Err(media_err(.LimitExceeded, 0usize, 1058u32))
     }
     let mut head = parse_opus_head(private, 0usize)?
-    if channels != head.channels.to_u64() || last_block >= packets.len() {
+    if channels != head.channels.to_u64() || last_block >= packets.len() ||
+       (use_lost && lost.len() != packets.len()) {
         return Err(media_err(.InvalidHeader, 0usize, 1059u32))
     }
     if let Some(ticks) = delay {
@@ -862,17 +1031,30 @@ pub fn decode_opus_packets(data: [u8], private: [u8], packets: [OpusPacket],
     streams.configure(private, head, limits, true, decoder.khz, 0usize)?
     let mut previous = 0usize
     let mut before_last = 0usize
+    let ch = head.channels.to_usize()
     for i in 0usize..packets.len() {
         let span = packets[i]
-        if span.start < previous || span.end <= span.start || span.end > data.len() {
+        if span.start < previous || span.end < span.start || span.end > data.len() {
             return Err(media_err(.InvalidData, span.start, 1061u32))
         }
         if i == last_block { before_last = decoder.samples.len() }
-        let packet = data[span.start..span.end]
-        if streams.count != 0usize {
-            streams.packet(packet, head, limits, span.start, mut decoder)?
+        let is_missing = span.end == span.start || (use_lost && lost[i])
+        if is_missing {
+            if streams.count != 0usize {
+                streams.conceal(head, limits, span.start, mut decoder)?
+            } else {
+                let frames = decoder.last_duration_us.to_usize() * decoder.khz / 1000usize
+                let total = checked_add_usize(decoder.samples.len() / ch, frames, span.start)?
+                let _ = validate_audio_samples(decoder.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, span.start)?
+                decoder.conceal(ch, false)?
+            }
         } else {
-            decode_packet(packet, head, limits, span.start, mut decoder)?
+            let packet = data[span.start..span.end]
+            if streams.count != 0usize {
+                streams.packet(packet, head, limits, span.start, false, mut decoder)?
+            } else {
+                decode_packet(packet, head, limits, span.start, false, mut decoder)?
+            }
         }
         previous = span.end
     }
@@ -881,6 +1063,24 @@ pub fn decode_opus_packets(data: [u8], private: [u8], packets: [OpusPacket],
     }
     let end = decoder.samples.len().to_u64() / channels - discard
     finish(take decoder, head, end)
+}
+
+/// Decode packet spans from a WebM track on its 48 kHz clock. An empty span
+/// (`start == end`) triggers packet-loss concealment. Pre-skip and CodecDelay
+/// represent the same leading delay. DiscardPadding may trim only the last
+/// block, which can contain several laced packets.
+pub fn decode_opus_packets(data: [u8], private: [u8], packets: [OpusPacket],
+                           channels: u64, delay: Option<u64>, discard: u64,
+                           last_block: usize, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let no_lost: [bool; 0] = []
+    decode_packets_impl(data, private, packets, no_lost, false, channels, delay, discard, last_block, limits)
+}
+
+/// Decode packet spans with explicit per-packet loss flags triggering PLC.
+pub fn decode_opus_packets_plc(data: [u8], private: [u8], packets: [OpusPacket], lost: [bool],
+                               channels: u64, delay: Option<u64>, discard: u64,
+                               last_block: usize, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    decode_packets_impl(data, private, packets, lost, true, channels, delay, discard, last_block, limits)
 }
 
 fn finish(take source: Decoder, head: OpusHead, granule: u64) -> Result<AudioPcm, MediaError> {
@@ -910,4 +1110,160 @@ fn finish(take source: Decoder, head: OpusHead, granule: u64) -> Result<AudioPcm
         sample_rate: rate.to_u32() * 1000u32, channels: channels.to_u32(), bits_per_sample: 16u32,
         frames: (end - start).to_u64(), samples: decoder.samples,
     })
+}
+
+fn check_bounded_rms(samples: [f32], start: usize, end: usize) -> f64 {
+    let mut sum = 0.0f64
+    for i in start..end {
+        let v = samples[i]
+        assert v >= -1.0f32 && v <= 1.0f32
+        let d = v.to_f64()
+        sum += d * d
+    }
+    let n = end - start
+    if n == 0usize { 0.0f64 } else { sqrt(sum / n.to_f64()) }
+}
+
+test "Opus PLC decays smoothly across SILK, CELT, and Hybrid and handles DTX" {
+    let limits = MediaLimits.strict_default()
+    // Real 20 ms 8 kHz SILK pink-noise packet (from lib.slime vector), plus 1-byte DTX TOC-only (0x08).
+    let silk_pkt: [u8; 26] = [
+        8u8, 132u8, 158u8, 193u8, 188u8, 117u8, 169u8, 212u8, 84u8, 193u8, 165u8, 4u8, 100u8,
+        250u8, 159u8, 247u8, 103u8, 212u8, 3u8, 218u8, 237u8, 213u8, 152u8, 129u8, 138u8, 95u8,
+    ]
+    let head8: [u8; 19] = [
+        79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 0u8, 0u8, 64u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let mut dec_silk = Decoder.new()
+    dec_silk.khz = 8usize
+    decode_packet(silk_pkt, parse_opus_head(head8, 0usize)?, limits, 0usize, false, mut dec_silk)?
+    assert dec_silk.samples.len() == 160usize
+    let r0 = check_bounded_rms(dec_silk.samples.as_slice(), 0usize, 160usize)
+    assert r0 > 0.01f64
+    // Multi-frame PLC must stay bounded, non-zero initially, and decay across sustained loss.
+    for _ in 0usize..20usize {
+        dec_silk.conceal(1usize, false)?
+    }
+    assert dec_silk.samples.len() == 3360usize
+    let r_early = check_bounded_rms(dec_silk.samples.as_slice(), 160usize, 320usize)
+    let r_late = check_bounded_rms(dec_silk.samples.as_slice(), 3200usize, 3360usize)
+    assert r_early > 0.0f64 && r_late < r_early
+    // 1-byte TOC-only SILK DTX frame after coded frame.
+    let dtx_silk: [u8; 1] = [8u8]
+    let mut dec_dtx = Decoder.new()
+    dec_dtx.khz = 8usize
+    decode_packet(silk_pkt, parse_opus_head(head8, 0usize)?, limits, 0usize, false, mut dec_dtx)?
+    decode_packet(dtx_silk, parse_opus_head(head8, 0usize)?, limits, 0usize, false, mut dec_dtx)?
+    assert dec_dtx.samples.len() == 320usize
+    let _ = check_bounded_rms(dec_dtx.samples.as_slice(), 160usize, 320usize)
+    // CELT PLC + overlap continuity + DTX + recovery (2.5 ms FB mono packet from lib.slime).
+    let celt_pkt: [u8; 45] = [
+        224u8, 115u8, 24u8, 121u8, 65u8, 163u8, 198u8, 245u8, 212u8, 105u8, 221u8, 186u8, 156u8,
+        104u8, 157u8, 168u8, 9u8, 172u8, 30u8, 155u8, 10u8, 193u8, 244u8, 172u8, 252u8,
+        255u8, 194u8, 186u8, 205u8, 228u8, 89u8, 81u8, 151u8, 40u8, 138u8, 185u8, 204u8,
+        55u8, 152u8, 10u8, 230u8, 7u8, 119u8, 254u8, 246u8,
+    ]
+    let celt_pkt2: [u8; 38] = [
+        224u8, 180u8, 209u8, 162u8, 109u8, 104u8, 243u8, 233u8, 55u8, 15u8, 254u8, 223u8,
+        218u8, 226u8, 141u8, 150u8, 209u8, 123u8, 74u8, 164u8, 18u8, 135u8, 239u8, 128u8,
+        18u8, 209u8, 84u8, 230u8, 182u8, 5u8, 132u8, 123u8, 58u8, 222u8, 126u8, 9u8,
+        151u8, 213u8,
+    ]
+    let head48: [u8; 19] = [
+        79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 0u8, 0u8, 128u8, 187u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let parsed_head48 = parse_opus_head(head48, 0usize)?
+    let mut dec_celt = Decoder.new()
+    dec_celt.khz = 48usize
+    decode_packet(celt_pkt, parsed_head48, limits, 0usize, false, mut dec_celt)?
+    for _ in 0usize..35usize {
+        dec_celt.conceal(1usize, false)?
+    }
+    let c_early = check_bounded_rms(dec_celt.samples.as_slice(), 120usize, 240usize)
+    let c_late = check_bounded_rms(dec_celt.samples.as_slice(), 4200usize, 4320usize)
+    assert c_early > 0.0f64 && c_late < c_early
+    // Recovery after loss succeeds and produces bounded finite PCM.
+    decode_packet(celt_pkt2, parsed_head48, limits, 0usize, false, mut dec_celt)?
+    let _ = check_bounded_rms(dec_celt.samples.as_slice(), 4320usize, 4440usize)
+    // 1-byte CELT TOC-only DTX packet (0xf8 = config 31, 20 ms FB mono, code 0).
+    let dtx_celt: [u8; 1] = [0xf8u8]
+    decode_packet(dtx_celt, parsed_head48, limits, 0usize, false, mut dec_celt)?
+    assert dec_celt.samples.len() == 5400usize
+    let _ = check_bounded_rms(dec_celt.samples.as_slice(), 4440usize, 5400usize)
+    // Hybrid PLC path (config 15 = 20 ms FB hybrid mono).
+    let mut dec_hyb = Decoder.new()
+    dec_hyb.khz = 48usize
+    dec_hyb.conceal_with(15u8, 20u8, 20000u32, false, 1usize, false)?
+    assert dec_hyb.samples.len() == 960usize
+    let _ = check_bounded_rms(dec_hyb.samples.as_slice(), 0usize, 960usize)
+    // Public decode_opus_packets empty-span PLC + decode_opus_packets_plc (ignoring corrupt lost span) + limit enforcement.
+    let mut buf: Vec<u8> = Vec.new()
+    for i in 0usize..45usize { buf.push(celt_pkt[i]) }
+    for i in 0usize..38usize { buf.push(celt_pkt2[i]) }
+    let spans = [
+        OpusPacket { start: 0usize, end: 45usize },
+        OpusPacket { start: 45usize, end: 45usize },
+        OpusPacket { start: 45usize, end: 83usize },
+    ]
+    let pcm_plc = decode_opus_packets(buf.as_slice(), head48, spans, 1u64, Some(0u64), 0u64, 2usize, limits)?
+    assert pcm_plc.frames == 360u64 && pcm_plc.samples.len() == 360usize
+    let _ = check_bounded_rms(pcm_plc.samples.as_slice(), 120usize, 240usize)
+    let mut buf_garb: Vec<u8> = Vec.new()
+    for i in 0usize..45usize { buf_garb.push(celt_pkt[i]) }
+    buf_garb.push(0xffu8)
+    buf_garb.push(0x00u8)
+    buf_garb.push(0xaau8)
+    for i in 0usize..38usize { buf_garb.push(celt_pkt2[i]) }
+    let spans_garb = [
+        OpusPacket { start: 0usize, end: 45usize },
+        OpusPacket { start: 45usize, end: 48usize },
+        OpusPacket { start: 48usize, end: 86usize },
+    ]
+    let flags = [false, true, false]
+    let pcm_plc2 = decode_opus_packets_plc(buf_garb.as_slice(), head48, spans_garb, flags, 1u64, Some(0u64), 0u64, 2usize, limits)?
+    assert pcm_plc2.frames == 360u64 && pcm_plc2.samples.len() == 360usize
+    for i in 0usize..360usize {
+        assert pcm_plc2.samples[i] == pcm_plc.samples[i]
+    }
+    let mut tight = limits
+    tight.max_samples = 239u64
+    assert decode_opus_packets(buf.as_slice(), head48, spans, 1u64, Some(0u64), 0u64, 2usize, tight).is_err()
+    tight.max_samples = 360u64
+    tight.max_output_bytes = 959usize
+    assert decode_opus_packets(buf.as_slice(), head48, spans, 1u64, Some(0u64), 0u64, 2usize, tight).is_err()
+    // Inverted span (end < start) still fails validation; mismatched lost[] length fails.
+    let bad_spans = [OpusPacket { start: 10usize, end: 5usize }]
+    assert decode_opus_packets(buf.as_slice(), head48, bad_spans, 1u64, Some(0u64), 0u64, 0usize, limits).is_err()
+    assert decode_opus_packets_plc(buf.as_slice(), head48, spans, [false, true], 1u64, Some(0u64), 0u64, 2usize, limits).is_err()
+    // Ogg/Opus decode_opus_ogg_with_plc conceals selected packet and preserves length and bounds.
+    let ogg_input = [
+        79u8, 103u8, 103u8, 83u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 27u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 132u8, 43u8,
+        65u8, 103u8, 1u8, 19u8, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 120u8, 0u8, 128u8, 187u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8,
+        103u8, 103u8, 83u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 27u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 141u8, 130u8, 75u8,
+        72u8, 1u8, 16u8, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8, 103u8, 103u8, 83u8, 0u8,
+        0u8, 120u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8, 0u8,
+        0u8, 2u8, 0u8, 0u8, 0u8, 6u8, 124u8, 162u8, 72u8, 1u8, 45u8, 224u8,
+        115u8, 24u8, 121u8, 65u8, 163u8, 198u8, 245u8, 212u8, 105u8, 221u8, 186u8, 156u8,
+        104u8, 157u8, 168u8, 9u8, 172u8, 30u8, 155u8, 10u8, 193u8, 244u8, 172u8, 252u8,
+        255u8, 194u8, 186u8, 205u8, 228u8, 89u8, 81u8, 151u8, 40u8, 138u8, 185u8, 204u8,
+        55u8, 152u8, 10u8, 230u8, 7u8, 119u8, 254u8, 246u8, 79u8, 103u8, 103u8, 83u8,
+        0u8, 4u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8,
+        0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 101u8, 199u8, 103u8, 227u8, 1u8, 38u8,
+        224u8, 180u8, 209u8, 162u8, 109u8, 104u8, 243u8, 233u8, 55u8, 15u8, 254u8, 223u8,
+        218u8, 226u8, 141u8, 150u8, 209u8, 123u8, 74u8, 164u8, 18u8, 135u8, 239u8, 128u8,
+        18u8, 209u8, 84u8, 230u8, 182u8, 5u8, 132u8, 123u8, 58u8, 222u8, 126u8, 9u8,
+        151u8, 213u8,
+    ]
+    let ogg_plc = decode_opus_ogg_with_plc(ogg_input, [1usize], limits)?
+    assert ogg_plc.sample_rate == 48000u32 && ogg_plc.frames == 120u64 && ogg_plc.samples.len() == 120usize
+    let _ = check_bounded_rms(ogg_plc.samples.as_slice(), 0usize, 120usize)
+    let mut ogg_tight = limits
+    ogg_tight.max_samples = 239u64
+    assert decode_opus_ogg_with_plc(ogg_input, [1usize], ogg_tight).is_err()
 }

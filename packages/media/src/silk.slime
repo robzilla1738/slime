@@ -680,6 +680,11 @@ struct Channel {
     khz: usize,
     output: [f64; 320],
     coded: bool,
+    last_voiced: bool,
+    loss_count: u32,
+    dtx_count: u32,
+    rng: u32,
+    plc_fade: f64,
     previous_gain: i32,
     previous_lsf: [i32; 16],
     previous_lag: i32,
@@ -691,11 +696,115 @@ fn saturate(x: f64) -> f64 {
     if x < -1.0f64 { -1.0f64 } else if x > 1.0f64 { 1.0f64 } else { x }
 }
 
+fn finite_clamp(x: f64, limit: f64) -> f64 {
+    if x >= -limit && x <= limit { x }
+    else if x > limit { limit }
+    else if x < -limit { -limit }
+    else { 0.0f64 }
+}
+
 impl Channel {
     fn new(rate: usize) -> Channel {
-        Channel { khz: rate, output: [0.0f64; 320], coded: false, previous_gain: 0i32,
-                      previous_lsf: [0i32; 16], previous_lag: 0i32,
-                      history: [0.0f64; 640], residue: [0.0f64; 640] }
+        Channel { khz: rate, output: [0.0f64; 320], coded: false, last_voiced: false,
+                  loss_count: 0u32, dtx_count: 0u32, rng: 0x9e3779b9u32, plc_fade: 1.0f64,
+                  previous_gain: 0i32, previous_lsf: [0i32; 16], previous_lag: 0i32,
+                  history: [0.0f64; 640], residue: [0.0f64; 640] }
+    }
+
+    fn next_noise(mut self) -> f64 {
+        self.rng = self.rng.wrapping_mul(196314165u32).wrapping_add(907633515u32)
+        ((self.rng >> 8u32).to_f64() / 8388608.0f64) - 1.0f64
+    }
+
+    fn conceal(mut self, subframes: usize, dtx: bool) {
+        let size = self.khz * 5usize * subframes
+        if !self.coded || self.khz == 0usize {
+            for i in 0usize..size { self.output[i] = 0.0f64 }
+            return
+        }
+        let order = if self.khz == 16usize { 16usize } else { 10usize }
+        if dtx { self.dtx_count = self.dtx_count.saturating_add(1u32) }
+        else { self.loss_count = self.loss_count.saturating_add(1u32) }
+        let prev_fade = self.plc_fade
+        let frac = subframes.to_f64() / 4.0f64
+        let g = gain(self.previous_gain)
+        let safe_g = if g > 0.000000001f64 { g } else { 0.000000001f64 }
+        let mut next_fade = prev_fade
+        if dtx {
+            let target = if safe_g > 0.0005f64 { 0.0005f64 / safe_g } else { 1.0f64 }
+            if prev_fade > target {
+                let f = prev_fade * pow(0.60f64, frac)
+                next_fade = if f < target { target } else { f }
+            }
+        } else {
+            let step = if self.loss_count <= 5u32 { 0.90f64 } else { 0.80f64 }
+            next_fade = if self.loss_count > 30u32 { 0.0f64 } else { prev_fade * pow(step, frac) }
+            if next_fade < 0.00001f64 { next_fade = 0.0f64 }
+        }
+        if !dtx && prev_fade == 0.0f64 && next_fade == 0.0f64 {
+            for i in 0usize..size { self.output[i] = 0.0f64 }
+            for i in 0usize..320usize { self.history[i] = 0.0f64 }
+            self.plc_fade = 0.0f64
+            return
+        }
+        let mut coeff = [0.0f64; 16]
+        lpc(self.previous_lsf, order, mut coeff)
+        let bw = if dtx { 0.98f64 } else { 0.99f64 }
+        let mut scale = bw
+        for k in 0usize..order {
+            coeff[k] *= scale
+            scale *= bw
+        }
+        if !stable(coeff, order) {
+            for k in 0usize..order { coeff[k] = 0.0f64 }
+        }
+        let voiced = !dtx && self.last_voiced && self.previous_lag > 0i32
+        let lag = if voiced {
+            clamp(self.previous_lag, 2i32 * self.khz.to_i32(), 18i32 * self.khz.to_i32()).to_usize()
+        } else { 0usize }
+        let span = if voiced { lag + 2usize } else if size < 160usize { size } else { 160usize }
+        let lookback = if span > 300usize { 300usize } else { span }
+        let mut res_energy = 0.0f64
+        for i in (320usize - lookback)..320usize {
+            let mut diff = saturate(self.history[i])
+            for k in 0usize..order {
+                diff -= coeff[k] * saturate(self.history[i - 1usize - k])
+            }
+            let r = saturate(diff) / safe_g
+            self.residue[i] = r
+            res_energy += r * r
+        }
+        let raw_rms = if lookback > 0usize { sqrt(res_energy / lookback.to_f64()) } else { 0.0f64 }
+        let res_rms = finite_clamp(raw_rms, 0.5f64)
+        let dtx_rms = if res_rms > 0.0f64 && res_rms < 0.05f64 { res_rms } else { 0.02f64 }
+        let loss_f = if self.loss_count > 10u32 { 10.0f64 } else { self.loss_count.to_f64() }
+        let noise_mix = 0.03f64 + 0.02f64 * loss_f
+        for i in 320usize..(320usize + size) {
+            let t = (i - 320usize + 1usize).to_f64() / size.to_f64()
+            let fade = prev_fade + (next_fade - prev_fade) * t
+            let noise = self.next_noise() * 1.7320508075688772f64
+            let mut residual = 0.0f64
+            if voiced {
+                let p0 = self.residue[i - lag - 1usize]
+                let p1 = self.residue[i - lag]
+                let p2 = self.residue[i - lag + 1usize]
+                let periodic = 0.15f64 * p0 + 0.70f64 * p1 + 0.15f64 * p2
+                residual = ((1.0f64 - noise_mix) * periodic + noise_mix * noise * res_rms) * fade
+            } else if dtx {
+                residual = noise * dtx_rms * fade
+            } else {
+                residual = noise * res_rms * fade
+            }
+            residual = finite_clamp(residual, 4.0f64)
+            self.residue[i] = residual
+            let mut sample = residual * safe_g
+            for k in 0usize..order { sample += self.history[i - 1usize - k] * coeff[k] }
+            sample = finite_clamp(sample, 16.0f64)
+            self.history[i] = sample
+            self.output[i - 320usize] = saturate(sample)
+        }
+        for i in 0usize..320usize { self.history[i] = self.history[i + size] }
+        self.plc_fade = next_fade
     }
 
     fn synthesize(mut self, coeff: [f64; 16], order: usize, ltp: Pitch,
@@ -773,6 +882,11 @@ impl Channel {
         }
         self.previous_lsf = current
         self.coded = true
+        self.last_voiced = voiced
+        self.loss_count = 0u32
+        self.dtx_count = 0u32
+        self.plc_fade = 1.0f64
+        self.rng = self.rng.wrapping_add(self.previous_gain.to_u32() ^ (self.previous_lag.to_u32() << 6u32)) | 1u32
         lpc(first, order, mut coeff)
         for part in 0usize..subframes {
             if interpolate && part == 2usize { lpc(current, order, mut coeff) }
@@ -917,6 +1031,37 @@ impl SilkDecoder {
         }
         Ok(())
     }
+
+    /// Generates packet-loss concealment (`dtx = false`) or comfort noise
+    /// (`dtx = true`) at the native SILK sample rate.
+    pub fn conceal(mut self, rate: usize, duration_ms: usize, stereo: bool, channels: usize, dtx: bool, mut pcm: Vec<f32>) -> Result<(), MediaError> {
+        if (rate != 8usize && rate != 12usize && rate != 16usize) ||
+           (duration_ms != 10usize && duration_ms != 20usize && duration_ms != 40usize && duration_ms != 60usize) {
+            return Err(media_err(.UnsupportedFeature, 0usize, 1051u32))
+        }
+        if self.khz == 0usize {
+            let count = duration_ms * rate * channels
+            for _ in 0usize..count { pcm.push(0.0f32) }
+            return Ok(())
+        }
+        if self.khz != rate {
+            return Err(media_err(.UnsupportedFeature, 0usize, 1051u32))
+        }
+        let frames = if duration_ms == 10usize { 1usize } else { duration_ms / 20usize }
+        let subframes = if duration_ms == 10usize { 2usize } else { 4usize }
+        let size = subframes * rate * 5usize
+        for _ in 0usize..frames {
+            self.mid.conceal(subframes, dtx)
+            if stereo && self.side.coded {
+                self.side.conceal(subframes, dtx)
+            } else {
+                for j in 0usize..size { self.side.output[j] = 0.0f64 }
+            }
+            let prev_weights = self.previous
+            self.unmix(prev_weights, stereo, channels, size, mut pcm)
+        }
+        Ok(())
+    }
 }
 
 // Native SILK to the common 48 kHz timeline. Each channel has its own
@@ -981,5 +1126,64 @@ impl Wideband {
             }
             if delay != 0usize { self.cursor = (self.cursor + 1usize) % delay }
         }
+    }
+}
+
+test "SILK voiced and unvoiced PLC decay smoothly and handle DTX" {
+    let mut s = SilkDecoder.new()
+    s.khz = 16usize
+    s.mid.khz = 16usize
+    s.mid.coded = true
+    s.mid.last_voiced = true
+    s.mid.previous_lag = 80i32
+    s.mid.previous_gain = 40i32
+    for i in 0usize..16usize {
+        s.mid.previous_lsf[i] = ((i + 1usize) * 1900usize).to_i32()
+    }
+    for i in 0usize..320usize {
+        s.mid.history[i] = sin(i.to_f64() * 6.283185307179586f64 / 80.0f64) * 0.25f64
+    }
+    let mut pcm: Vec<f32> = Vec.new()
+    for _ in 0usize..25usize {
+        s.conceal(16usize, 20usize, false, 1usize, false, mut pcm)?
+    }
+    assert pcm.len() == 8000usize
+    let mut early = 0.0f64
+    let mut late = 0.0f64
+    for i in 0usize..8000usize {
+        let v = pcm[i]
+        assert v >= -1.0f32 && v <= 1.0f32
+        let d = v.to_f64()
+        if i < 320usize { early += d * d }
+        if i >= 7680usize { late += d * d }
+    }
+    assert early > 0.01f64 && late < early
+    // Unvoiced DTX decays toward a quiet comfort-noise floor without exploding.
+    s.mid.last_voiced = false
+    let mut dtx_pcm: Vec<f32> = Vec.new()
+    for _ in 0usize..20usize {
+        s.conceal(16usize, 20usize, false, 1usize, true, mut dtx_pcm)?
+    }
+    assert dtx_pcm.len() == 6400usize
+    let mut dtx_early = 0.0f64
+    let mut dtx_late = 0.0f64
+    for i in 0usize..6400usize {
+        let v = dtx_pcm[i]
+        assert v >= -1.0f32 && v <= 1.0f32
+        let d = v.to_f64()
+        if i < 320usize { dtx_early += d * d }
+        if i >= 6080usize { dtx_late += d * d }
+    }
+    assert dtx_late <= dtx_early && dtx_late < 0.001f64
+    // Sustained PLC (>30 frames) decays cleanly to silence.
+    s.mid.last_voiced = true
+    s.mid.plc_fade = 1.0f64
+    s.mid.loss_count = 0u32
+    let mut long_pcm: Vec<f32> = Vec.new()
+    for _ in 0usize..35usize {
+        s.conceal(16usize, 20usize, false, 1usize, false, mut long_pcm)?
+    }
+    for i in 10880usize..11200usize {
+        assert long_pcm[i] == 0.0f32
     }
 }
