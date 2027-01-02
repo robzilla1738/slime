@@ -123,25 +123,51 @@ impl Packages {
                 )
             })
             .collect();
+        let mut pkg_sigs = BTreeMap::new();
+        for (dir, group) in &self.groups {
+            let suffix = dir.to_string_lossy().replace('\\', "/");
+            let key = match module {
+                Some(m) if !suffix.is_empty() => format!("{m}/{suffix}"),
+                Some(m) => m.to_owned(),
+                None => String::new(),
+            };
+            if !key.is_empty() {
+                let raw_strings = group
+                    .file
+                    .imports
+                    .iter()
+                    .any(|(_, path, _)| path == "unicode/utf8");
+                pkg_sigs.insert(key, emit::collect_sigs(&group.file, raw_strings));
+            }
+        }
         self.groups
             .into_iter()
             .map(|(dir, group)| {
                 let mut imports = group.imports;
+                let mut imported_sigs = BTreeMap::new();
                 for (alias, path, line) in &group.file.imports {
                     if let Some((pkg, target)) = paths.get(path) {
                         let local = alias.as_ref().unwrap_or(pkg);
                         if let Some((_, scope)) = imports.range_mut(..=*line).next_back() {
                             scope.insert(local.clone(), target.clone());
                         }
+                        if let Some(sigs) = pkg_sigs.get(path) {
+                            imported_sigs.insert((*line, local.clone()), sigs.clone());
+                        }
+                    } else if let Some(sigs) = pkg_sigs.get(path) {
+                        let leaf = path.rsplit('/').next().unwrap_or(path).to_owned();
+                        let local = alias.as_ref().unwrap_or(&leaf);
+                        imported_sigs.insert((*line, local.clone()), sigs.clone());
                     }
                 }
-                let module = emit::emit_linked(
+                let module = emit::emit_linked_with_sigs(
                     &group.file,
                     group.comments,
                     group.bytes,
                     &dir.to_string_lossy(),
                     false,
                     imports,
+                    imported_sigs,
                 );
                 (dir, module)
             })

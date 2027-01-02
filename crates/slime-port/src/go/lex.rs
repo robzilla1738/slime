@@ -11,8 +11,10 @@ pub enum TokKind {
     Int(String),
     /// Floating-point literal.
     Float(String),
-    /// String literal (interpreted or raw, unescaped).
+    /// String literal (interpreted or raw, unescaped UTF-8).
     Str(String),
+    /// Interpreted string literal containing non-UTF-8 raw bytes (e.g. `"\xff"`).
+    ByteStr(Vec<u8>),
     /// Rune literal (raw contents).
     Rune(String),
     /// Operator or delimiter (including inserted `;`).
@@ -161,10 +163,12 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
             if !closed {
                 return Err((start_line, "unterminated string literal".to_owned()));
             }
-            let val = String::from_utf8(val).map_err(|_| (start_line,
-                "Go string contains non-UTF-8 bytes; use a raw byte representation".to_owned()))?;
+            let tok = match String::from_utf8(val) {
+                Ok(s) => TokKind::Str(s),
+                Err(e) => TokKind::ByteStr(e.into_bytes()),
+            };
             tokens.push(Token {
-                kind: TokKind::Str(val),
+                kind: tok,
                 line: start_line,
             });
             insert_semi = true;
@@ -211,9 +215,27 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
             let start_line = line;
             let mut is_float = b == b'.';
             if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                let is_hex = matches!(bytes[i + 1], b'x' | b'X');
                 i += 2;
                 while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
                     i += 1;
+                }
+                if is_hex && i < bytes.len() && bytes[i] == b'.' && !(i + 1 < bytes.len() && bytes[i + 1] == b'.') {
+                    is_float = true;
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if is_hex && i < bytes.len() && matches!(bytes[i], b'p' | b'P') {
+                    is_float = true;
+                    i += 1;
+                    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
                 }
             } else {
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {

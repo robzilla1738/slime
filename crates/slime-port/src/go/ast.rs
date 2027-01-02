@@ -150,6 +150,8 @@ pub enum Stmt {
     ShortVar(Vec<String>, Vec<Expr>, usize),
     /// One or more local var specs in their enclosing scope.
     Var(Vec<VarSpec>),
+    /// Local type declaration(s) inside a function body.
+    Type(Vec<TypeDecl>),
     /// Assignment `lhs op= rhs`.
     Assign {
         /// Left-hand targets.
@@ -204,9 +206,13 @@ pub enum Stmt {
     },
     /// `switch [init;] [expr] { cases }`.
     Switch {
+        /// Optional init statement before `;`.
+        init: Option<Box<Stmt>>,
         /// Optional scrutinee (`None` for tagless switch).
         tag: Option<Expr>,
-        /// True for `switch x := v.(type)`.
+        /// Bound variable in `switch x := v.(type)`.
+        type_bind: Option<String>,
+        /// True for `switch x := v.(type)` or `switch v.(type)`.
         is_type_switch: bool,
         /// Case clauses.
         cases: Vec<SwitchCase>,
@@ -244,6 +250,8 @@ pub enum Expr {
     Float(String, usize),
     /// String literal.
     Str(String, usize),
+    /// Raw byte string literal (non-UTF-8 Go `"..."`).
+    ByteStr(Vec<u8>, usize),
     /// Rune literal.
     Rune(String, usize),
     /// Identifier.
@@ -293,6 +301,7 @@ impl Expr {
             Self::Int(_, l)
             | Self::Float(_, l)
             | Self::Str(_, l)
+            | Self::ByteStr(_, l)
             | Self::Rune(_, l)
             | Self::Ident(_, l)
             | Self::Selector(_, _, l)

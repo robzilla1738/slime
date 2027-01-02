@@ -22,6 +22,59 @@ impl GoCtx {
                 Some("String".into())
             }
             Expr::Selector(base, n, line)
+                if self.imported(base, *line, "bytes")
+                    && matches!(n.as_str(), "TrimSpace" | "TrimPrefix" | "TrimSuffix") =>
+            {
+                Some("[u8]".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "bytes")
+                    && matches!(n.as_str(), "HasPrefix" | "HasSuffix" | "Contains" | "Equal") =>
+            {
+                Some("bool".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "bytes") && n == "Index" =>
+            {
+                Some("i64".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "Itoa" =>
+            {
+                Some("String".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "ParseBool" =>
+            {
+                Some("Result<bool, str>".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "ParseInt" =>
+            {
+                Some("Result<i64, str>".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "ParseUint" =>
+            {
+                Some("Result<u64, str>".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "ParseFloat" =>
+            {
+                Some("Result<f64, str>".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "Unquote" =>
+            {
+                Some("Result<String, str>".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "math/bits")
+                    && matches!(n.as_str(), "Len" | "Len64" | "Len32" | "OnesCount" | "OnesCount64" | "OnesCount32") =>
+            {
+                Some("i64".into())
+            }
+            Expr::Selector(base, n, line)
                 if self.imported(base, *line, "strings")
                     && matches!(n.as_str(), "TrimSpace" | "TrimPrefix" | "TrimSuffix") =>
             {
@@ -98,6 +151,24 @@ impl GoCtx {
         }
         if self.imported(base, *line, "strings") {
             return match (name.as_str(), args) {
+                ("Cut", [s, sep]) => {
+                    self.helpers.insert(STR_CUT);
+                    Some(format!(
+                        "_go_str_cut({}, {})",
+                        self.render_expr(s, Some("str")),
+                        self.render_expr(sep, Some("str"))
+                    ))
+                }
+                ("CutPrefix", [s, p]) => Some(format!(
+                    "{{ let _go_s = {}; let _go_p = {}; if _go_s.starts_with(_go_p) {{ (_go_s[_go_p.len().._go_s.len()], true) }} else {{ (_go_s, false) }} }}",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(p, Some("str"))
+                )),
+                ("CutSuffix", [s, p]) => Some(format!(
+                    "{{ let _go_s = {}; let _go_p = {}; if _go_s.ends_with(_go_p) {{ (_go_s[0usize..(_go_s.len() - _go_p.len())], true) }} else {{ (_go_s, false) }} }}",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(p, Some("str"))
+                )),
                 ("Repeat", [s, n]) => Some(format!(
                     "({}).repeat({})",
                     self.render_expr(s, Some("str")),
@@ -186,6 +257,43 @@ impl GoCtx {
                 _ => None,
             };
         }
+        if self.imported(base, *line, "bytes") {
+            return match (name.as_str(), args) {
+                ("Equal", [a, b]) => {
+                    self.helpers.insert(super::byte_strings::EQUAL);
+                    Some(format!(
+                        "_go_equal({}, {})",
+                        self.arg_bytes(a),
+                        self.arg_bytes(b)
+                    ))
+                }
+                ("Cut", [s, sep]) => {
+                    self.helpers.insert(BYTES_CUT);
+                    Some(format!(
+                        "_go_bytes_cut({}, {})",
+                        self.arg_bytes(s),
+                        self.arg_bytes(sep)
+                    ))
+                }
+                ("CutPrefix", [s, p]) => {
+                    self.helpers.insert(BYTES_PREFIX);
+                    Some(format!(
+                        "_go_bytes_cut_prefix({}, {})",
+                        self.arg_bytes(s),
+                        self.arg_bytes(p)
+                    ))
+                }
+                ("CutSuffix", [s, p]) => {
+                    self.helpers.insert(BYTES_SUFFIX);
+                    Some(format!(
+                        "_go_bytes_cut_suffix({}, {})",
+                        self.arg_bytes(s),
+                        self.arg_bytes(p)
+                    ))
+                }
+                _ => None,
+            };
+        }
         if self.imported(base, *line, "strconv") {
             return match (name.as_str(), args) {
                 ("Itoa", [x]) => Some(format!(
@@ -195,6 +303,97 @@ impl GoCtx {
                 ("Atoi", [s]) => {
                     self.helpers.insert(ATOI);
                     Some(format!("_go_atoi({})", self.render_expr(s, Some("str"))))
+                }
+                ("ParseBool", [s]) => {
+                    self.helpers.insert(PARSE_BOOL);
+                    Some(format!("_go_parse_bool({})", self.render_expr(s, Some("str"))))
+                }
+                ("ParseInt", [s, b, bits]) => {
+                    self.helpers.insert(PARSE_INT);
+                    Some(format!(
+                        "_go_parse_int({}, {}, {})",
+                        self.render_expr(s, Some("str")),
+                        self.render_expr(b, Some("i64")),
+                        self.render_expr(bits, Some("i64"))
+                    ))
+                }
+                ("ParseUint", [s, b, bits]) => {
+                    self.helpers.insert(PARSE_UINT);
+                    Some(format!(
+                        "_go_parse_uint({}, {}, {})",
+                        self.render_expr(s, Some("str")),
+                        self.render_expr(b, Some("i64")),
+                        self.render_expr(bits, Some("i64"))
+                    ))
+                }
+                ("ParseFloat", [s, bits]) => {
+                    self.helpers.insert(PARSE_FLOAT);
+                    Some(format!(
+                        "_go_parse_float({}, {})",
+                        self.render_expr(s, Some("str")),
+                        self.render_expr(bits, Some("i64"))
+                    ))
+                }
+                ("Unquote", [s]) => {
+                    self.helpers.insert(UNQUOTE);
+                    Some(format!("_go_unquote({})", self.render_expr(s, Some("str"))))
+                }
+                _ => None,
+            };
+        }
+        if self.imported(base, *line, "math/bits") {
+            return match (name.as_str(), args) {
+                ("Add32", [x, y, c]) => {
+                    self.helpers.insert(BITS_MATH);
+                    Some(format!(
+                        "_go_bits_add32({}, {}, {})",
+                        self.render_expr(x, Some("u32")),
+                        self.render_expr(y, Some("u32")),
+                        self.render_expr(c, Some("u32"))
+                    ))
+                }
+                ("Add64" | "Add", [x, y, c]) => {
+                    self.helpers.insert(BITS_MATH);
+                    Some(format!(
+                        "_go_bits_add64({}, {}, {})",
+                        self.render_expr(x, Some("u64")),
+                        self.render_expr(y, Some("u64")),
+                        self.render_expr(c, Some("u64"))
+                    ))
+                }
+                ("Sub32", [x, y, b]) => {
+                    self.helpers.insert(BITS_MATH);
+                    Some(format!(
+                        "_go_bits_sub32({}, {}, {})",
+                        self.render_expr(x, Some("u32")),
+                        self.render_expr(y, Some("u32")),
+                        self.render_expr(b, Some("u32"))
+                    ))
+                }
+                ("Sub64" | "Sub", [x, y, b]) => {
+                    self.helpers.insert(BITS_MATH);
+                    Some(format!(
+                        "_go_bits_sub64({}, {}, {})",
+                        self.render_expr(x, Some("u64")),
+                        self.render_expr(y, Some("u64")),
+                        self.render_expr(b, Some("u64"))
+                    ))
+                }
+                ("Mul32", [x, y]) => {
+                    self.helpers.insert(BITS_MATH);
+                    Some(format!(
+                        "_go_bits_mul32({}, {})",
+                        self.render_expr(x, Some("u32")),
+                        self.render_expr(y, Some("u32"))
+                    ))
+                }
+                ("Mul64" | "Mul", [x, y]) => {
+                    self.helpers.insert(BITS_MATH);
+                    Some(format!(
+                        "_go_bits_mul64({}, {})",
+                        self.render_expr(x, Some("u64")),
+                        self.render_expr(y, Some("u64"))
+                    ))
                 }
                 _ => None,
             };
@@ -379,5 +578,275 @@ fn _go_atoi(s: str) -> Result<i64, str> {
         i += 1usize
     }
     Ok(acc)
+}
+";
+
+const STR_CUT: &str = "
+fn _go_str_cut(s: str, sep: str) -> (str, str, bool) from s {
+    match s.find(sep) {
+        Some(i) => (s[0usize..i], s[(i + sep.len())..s.len()], true),
+        None => (s, \"\", false),
+    }
+}
+";
+
+const BYTES_CUT: &str = "
+fn _go_bytes_cut(s: [u8], sep: [u8]) -> ([u8], [u8], bool) from s {
+    if sep.len() == 0usize { return (s[0usize..0usize], s, true) }
+    if sep.len() > s.len() { return (s, s[s.len()..s.len()], false) }
+    let limit = s.len() - sep.len() + 1usize
+    for i in 0usize..limit {
+        let mut ok = true
+        for j in 0usize..sep.len() {
+            if s[i + j] != sep[j] { ok = false; break }
+        }
+        if ok { return (s[0usize..i], s[(i + sep.len())..s.len()], true) }
+    }
+    (s, s[s.len()..s.len()], false)
+}
+";
+
+const BYTES_PREFIX: &str = "
+fn _go_bytes_cut_prefix(s: [u8], prefix: [u8]) -> ([u8], bool) from s {
+    if prefix.len() > s.len() { return (s, false) }
+    for i in 0usize..prefix.len() {
+        if s[i] != prefix[i] { return (s, false) }
+    }
+    (s[prefix.len()..s.len()], true)
+}
+";
+
+const BYTES_SUFFIX: &str = "
+fn _go_bytes_cut_suffix(s: [u8], suffix: [u8]) -> ([u8], bool) from s {
+    if suffix.len() > s.len() { return (s, false) }
+    let off = s.len() - suffix.len()
+    for i in 0usize..suffix.len() {
+        if s[off + i] != suffix[i] { return (s, false) }
+    }
+    (s[0usize..off], true)
+}
+";
+
+const PARSE_BOOL: &str = "
+fn _go_parse_bool(s: str) -> Result<bool, str> {
+    match s {
+        \"1\" | \"t\" | \"T\" | \"true\" | \"TRUE\" | \"True\" => Ok(true),
+        \"0\" | \"f\" | \"F\" | \"false\" | \"FALSE\" | \"False\" => Ok(false),
+        _ => Err(\"strconv.ParseBool: invalid syntax\"),
+    }
+}
+";
+
+const PARSE_INT: &str = "
+fn _go_parse_int(s: str, base_in: i64, bit_size: i64) -> Result<i64, str> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return Err(\"strconv.ParseInt: invalid syntax\") }
+    let mut i = 0usize
+    let neg = b[0usize] == 45u8
+    if neg || b[0usize] == 43u8 { i = 1usize }
+    if i >= b.len() { return Err(\"strconv.ParseInt: invalid syntax\") }
+    let mut base = base_in
+    if base == 0i64 {
+        base = 10i64
+        if b[i] == 48u8 && i + 1usize < b.len() {
+            let nxt = b[i + 1usize]
+            if nxt == 120u8 || nxt == 88u8 { base = 16i64; i += 2usize }
+            else if nxt == 111u8 || nxt == 79u8 { base = 8i64; i += 2usize }
+            else if nxt == 98u8 || nxt == 66u8 { base = 2i64; i += 2usize }
+            else { base = 8i64 }
+        }
+    }
+    if base < 2i64 || base > 36i64 || i >= b.len() { return Err(\"strconv.ParseInt: invalid syntax\") }
+    let bits = if bit_size == 0i64 { 64i64 } else { bit_size }
+    if bits < 1i64 || bits > 64i64 { return Err(\"strconv.ParseInt: invalid bit size\") }
+    let max_u: u64 = if bits == 64i64 { 9223372036854775807u64 } else { (1u64.wrapping_shl((bits - 1i64).to_u32())).wrapping_sub(1u64) }
+    let limit: u64 = if neg { max_u.wrapping_add(1u64) } else { max_u }
+    let bu = base.to_u64()
+    let mut acc: u64 = 0u64
+    let mut ovf = false
+    while i < b.len() {
+        let ch = b[i]
+        let dv: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+            else if ch >= 97u8 && ch <= 122u8 { (ch - 87u8).to_u64() }
+            else if ch >= 65u8 && ch <= 90u8 { (ch - 55u8).to_u64() }
+            else { return Err(\"strconv.ParseInt: invalid syntax\") }
+        if dv >= bu { return Err(\"strconv.ParseInt: invalid syntax\") }
+        if dv > limit || acc > (limit.wrapping_sub(dv)) / bu { ovf = true }
+        else { acc = acc.wrapping_mul(bu).wrapping_add(dv) }
+        i += 1usize
+    }
+    if ovf { return Err(\"strconv.ParseInt: value out of range\") }
+    if neg {
+        if bits == 64i64 && acc == 9223372036854775808u64 { return Ok(-9223372036854775807i64 - 1i64) }
+        return Ok(0i64.wrapping_sub(acc.wrapping_to_i64()))
+    }
+    Ok(acc.wrapping_to_i64())
+}
+";
+
+const PARSE_UINT: &str = "
+fn _go_parse_uint(s: str, base_in: i64, bit_size: i64) -> Result<u64, str> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return Err(\"strconv.ParseUint: invalid syntax\") }
+    let mut i = 0usize
+    let mut base = base_in
+    if base == 0i64 {
+        base = 10i64
+        if b[0usize] == 48u8 && b.len() > 1usize {
+            let nxt = b[1usize]
+            if nxt == 120u8 || nxt == 88u8 { base = 16i64; i = 2usize }
+            else if nxt == 111u8 || nxt == 79u8 { base = 8i64; i = 2usize }
+            else if nxt == 98u8 || nxt == 66u8 { base = 2i64; i = 2usize }
+            else { base = 8i64 }
+        }
+    }
+    if base < 2i64 || base > 36i64 || i >= b.len() { return Err(\"strconv.ParseUint: invalid syntax\") }
+    let bits = if bit_size == 0i64 { 64i64 } else { bit_size }
+    if bits < 1i64 || bits > 64i64 { return Err(\"strconv.ParseUint: invalid bit size\") }
+    let limit: u64 = if bits == 64i64 { 18446744073709551615u64 } else { (1u64.wrapping_shl(bits.to_u32())).wrapping_sub(1u64) }
+    let bu = base.to_u64()
+    let mut acc: u64 = 0u64
+    let mut ovf = false
+    while i < b.len() {
+        let ch = b[i]
+        let dv: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+            else if ch >= 97u8 && ch <= 122u8 { (ch - 87u8).to_u64() }
+            else if ch >= 65u8 && ch <= 90u8 { (ch - 55u8).to_u64() }
+            else { return Err(\"strconv.ParseUint: invalid syntax\") }
+        if dv >= bu { return Err(\"strconv.ParseUint: invalid syntax\") }
+        if dv > limit || acc > (limit.wrapping_sub(dv)) / bu { ovf = true }
+        else { acc = acc.wrapping_mul(bu).wrapping_add(dv) }
+        i += 1usize
+    }
+    if ovf { return Err(\"strconv.ParseUint: value out of range\") }
+    Ok(acc)
+}
+";
+
+const PARSE_FLOAT: &str = "
+fn _go_parse_float(s: str, bit_size: i64) -> Result<f64, str> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return Err(\"strconv.ParseFloat: invalid syntax\") }
+    if s == \"NaN\" || s == \"nan\" || s == \"NAN\" { return Ok(0.0f64 / 0.0f64) }
+    if s == \"Inf\" || s == \"+Inf\" || s == \"inf\" || s == \"+inf\" || s == \"Infinity\" || s == \"+Infinity\" { return Ok(1.0f64 / 0.0f64) }
+    if s == \"-Inf\" || s == \"-inf\" || s == \"-Infinity\" { return Ok(-1.0f64 / 0.0f64) }
+    let mut i = 0usize
+    let neg = b[0usize] == 45u8
+    if neg || b[0usize] == 43u8 { i = 1usize }
+    if i >= b.len() { return Err(\"strconv.ParseFloat: invalid syntax\") }
+    let mut mant: f64 = 0.0f64
+    let mut seen_digit = false
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        seen_digit = true
+        mant = mant * 10.0f64 + (b[i] - 48u8).to_f64()
+        i += 1usize
+    }
+    let mut frac_exp = 0i64
+    if i < b.len() && b[i] == 46u8 {
+        i += 1usize
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            seen_digit = true
+            mant = mant * 10.0f64 + (b[i] - 48u8).to_f64()
+            frac_exp -= 1i64
+            i += 1usize
+        }
+    }
+    if !seen_digit { return Err(\"strconv.ParseFloat: invalid syntax\") }
+    let mut exp = 0i64
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1usize
+        let mut eneg = false
+        if i < b.len() && (b[i] == 45u8 || b[i] == 43u8) { eneg = b[i] == 45u8; i += 1usize }
+        let mut ed = false
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            ed = true
+            if exp < 10000i64 { exp = exp * 10i64 + (b[i] - 48u8).to_i64() }
+            i += 1usize
+        }
+        if !ed { return Err(\"strconv.ParseFloat: invalid syntax\") }
+        if eneg { exp = -exp }
+    }
+    if i != b.len() { return Err(\"strconv.ParseFloat: invalid syntax\") }
+    let total_exp = exp + frac_exp
+    let mut val = mant * (10.0f64).pow(total_exp.to_f64())
+    if neg { val = -val }
+    let _ = bit_size
+    Ok(val)
+}
+";
+
+const UNQUOTE: &str = "
+fn _go_unquote(s: str) -> Result<String, str> {
+    let b = s.as_bytes()
+    if b.len() < 2usize { return Err(\"strconv.Unquote: invalid syntax\") }
+    let q = b[0usize]
+    if b[b.len() - 1usize] != q { return Err(\"strconv.Unquote: invalid syntax\") }
+    if q == 96u8 { return Ok(String.from(s[1usize..(b.len() - 1usize)])) }
+    if q != 34u8 { return Err(\"strconv.Unquote: invalid syntax\") }
+    let mut out = String.with_capacity(b.len())
+    let mut i = 1usize
+    let mut start = 1usize
+    let end = b.len() - 1usize
+    while i < end {
+        let ch = b[i]
+        if ch == 92u8 {
+            out.push_str(s[start..i])
+            if i + 1usize >= end { return Err(\"strconv.Unquote: invalid syntax\") }
+            let esc = b[i + 1usize]
+            if esc == 110u8 { let _ = out.push_scalar(10u32); i += 2usize }
+            else if esc == 114u8 { let _ = out.push_scalar(13u32); i += 2usize }
+            else if esc == 116u8 { let _ = out.push_scalar(9u32); i += 2usize }
+            else if esc == 97u8 { let _ = out.push_scalar(7u32); i += 2usize }
+            else if esc == 98u8 { let _ = out.push_scalar(8u32); i += 2usize }
+            else if esc == 102u8 { let _ = out.push_scalar(12u32); i += 2usize }
+            else if esc == 118u8 { let _ = out.push_scalar(11u32); i += 2usize }
+            else if esc == 92u8 { let _ = out.push_scalar(92u32); i += 2usize }
+            else if esc == 34u8 { let _ = out.push_scalar(34u32); i += 2usize }
+            else { return Err(\"strconv.Unquote: invalid syntax\") }
+            start = i
+        } else {
+            i += 1usize
+        }
+    }
+    out.push_str(s[start..end])
+    Ok(out)
+}
+";
+
+const BITS_MATH: &str = "
+fn _go_bits_add32(x: u32, y: u32, carry: u32) -> (u32, u32) {
+    let sum = x.wrapping_to_u64().wrapping_add(y.wrapping_to_u64()).wrapping_add(carry.wrapping_to_u64())
+    (sum.wrapping_to_u32(), sum.wrapping_shr(32u32).wrapping_to_u32())
+}
+fn _go_bits_add64(x: u64, y: u64, carry: u64) -> (u64, u64) {
+    let sum = x.wrapping_add(y).wrapping_add(carry)
+    let c = if sum < x || (carry != 0u64 && sum == x) { 1u64 } else { 0u64 }
+    (sum, c)
+}
+fn _go_bits_sub32(x: u32, y: u32, borrow: u32) -> (u32, u32) {
+    let diff = x.wrapping_to_u64().wrapping_sub(y.wrapping_to_u64()).wrapping_sub(borrow.wrapping_to_u64())
+    (diff.wrapping_to_u32(), diff.wrapping_shr(32u32).wrapping_to_u32() & 1u32)
+}
+fn _go_bits_sub64(x: u64, y: u64, borrow: u64) -> (u64, u64) {
+    let diff = x.wrapping_sub(y).wrapping_sub(borrow)
+    let b = if x < y || (borrow != 0u64 && x == y) { 1u64 } else { 0u64 }
+    (diff, b)
+}
+fn _go_bits_mul32(x: u32, y: u32) -> (u32, u32) {
+    let prod = x.wrapping_to_u64().wrapping_mul(y.wrapping_to_u64())
+    (prod.wrapping_shr(32u32).wrapping_to_u32(), prod.wrapping_to_u32())
+}
+fn _go_bits_mul64(x: u64, y: u64) -> (u64, u64) {
+    let xl = x & 4294967295u64
+    let xh = x.wrapping_shr(32u32)
+    let yl = y & 4294967295u64
+    let yh = y.wrapping_shr(32u32)
+    let p0 = xl.wrapping_mul(yl)
+    let p1 = xh.wrapping_mul(yl)
+    let p2 = xl.wrapping_mul(yh)
+    let p3 = xh.wrapping_mul(yh)
+    let mid = p0.wrapping_shr(32u32).wrapping_add(p1 & 4294967295u64).wrapping_add(p2 & 4294967295u64)
+    let hi = p3.wrapping_add(p1.wrapping_shr(32u32)).wrapping_add(p2.wrapping_shr(32u32)).wrapping_add(mid.wrapping_shr(32u32))
+    (hi, x.wrapping_mul(y))
 }
 ";
