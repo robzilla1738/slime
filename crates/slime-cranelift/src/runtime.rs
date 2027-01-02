@@ -915,6 +915,7 @@ impl JitHostState {
             ("slime_rt_coro_poll_scope", crate::conc::rt_coro_poll_scope as *const u8),
             ("slime_rt_coro_poll_lock", crate::conc::coro::rt_coro_poll_lock as *const u8),
             ("slime_rt_coro_poll_select_wait", crate::conc::coro::rt_coro_poll_select_wait as *const u8),
+            ("slime_rt_coro_poll_net_wait", crate::conc::rt_coro_poll_net_wait as *const u8),
             ("slime_rt_coro_poll_recv_wait", crate::conc::coro::rt_coro_poll_recv_wait as *const u8),
             ("slime_rt_coro_poll_send_wait", crate::conc::coro::rt_coro_poll_send_wait as *const u8),
             ("slime_rt_coro_call_child", crate::conc::coro::rt_coro_call_child as *const u8),

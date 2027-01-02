@@ -105,6 +105,16 @@ impl WaitHandle {
         }
     }
 
+    /// Take a completed outcome from this wait registration, if finished.
+    pub(crate) fn take_result(&self) -> Option<WaitOutcome> {
+        self.reg.take_result()
+    }
+
+    /// Remove this waiter from the poller without waking it as externally completed.
+    pub(crate) fn unregister(&self) {
+        unregister_waiter(&self.shared, self.id);
+    }
+
     pub(crate) fn wait(&self) -> WaitOutcome {
         let mut slot = self.reg.result.lock().unwrap_or_else(|e| e.into_inner());
         while slot.is_none() {
@@ -199,6 +209,19 @@ impl NetPoller {
         WaitOutcome::Woken
     }
 
+    /// Register a non-blocking waiter that wakes `task` through the pool callback
+    /// when a descriptor is ready or `deadline_ns` expires.
+    pub(crate) fn start_task(
+        &self,
+        fds: Vec<(u64, i32, u8)>,
+        deadline_ns: u64,
+        task: TaskId,
+    ) -> WaitHandle {
+        let (id, reg) = self.insert_waiter(fds, deadline_ns, Some(task));
+        self.shared.signal();
+        WaitHandle { shared: Arc::clone(&self.shared), id, reg }
+    }
+
     /// Register a blocking (non-fiber) waiter. The caller may attach the
     /// returned handle to an external notification source before waiting.
     pub(crate) fn start_blocking(
@@ -222,13 +245,17 @@ impl NetPoller {
     }
 
     fn unregister(&self, id: u64) {
-        let removed = {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.waiters.remove(&id).is_some()
-        };
-        if removed {
-            self.shared.signal();
-        }
+        unregister_waiter(&self.shared, id);
+    }
+}
+
+fn unregister_waiter(shared: &PollerShared, id: u64) {
+    let removed = {
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiters.remove(&id).is_some()
+    };
+    if removed {
+        shared.signal();
     }
 }
 
