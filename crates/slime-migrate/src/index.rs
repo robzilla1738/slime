@@ -31,6 +31,8 @@ pub struct CrateIndex {
     /// Mutable parameter positions, including any explicit receiver. An
     /// empty owner indexes bare calls. Conflicting signatures resolve to None.
     pub(crate) call_modes: BTreeMap<(String, String), Option<Vec<bool>>>,
+    /// Parameter positions expecting `mut f: FnMut(...)` (for call-site `mut ` insertion).
+    pub(crate) fn_mut_params: BTreeMap<(String, String), Option<Vec<bool>>>,
     /// Free function name -> simplified Slime return type (only when unambiguous).
     pub fn_rets: BTreeMap<String, Option<String>>,
     /// Free function name -> unambiguous safe Rust `&`/`&mut` return depth.
@@ -53,6 +55,8 @@ pub struct CrateIndex {
     pub tuple_struct_fields: BTreeMap<String, Option<Vec<String>>>,
     /// Tuple struct name -> unambiguous ordered field safe-ref depths.
     pub tuple_struct_ref_depths: BTreeMap<String, Option<Vec<usize>>>,
+    /// Enum name -> unambiguous ordered variant names (for `use EnumName::*;` expansion).
+    pub(crate) enum_variant_lists: BTreeMap<String, Option<Vec<String>>>,
     /// `(EnumName, VariantName)` -> unambiguous integer discriminant for C-like unit enums.
     pub(crate) unit_enum_discs: BTreeMap<(String, String), Option<i128>>,
     /// `(EnumName, VariantName)` -> unambiguous tuple-variant payload Slime types.
@@ -87,8 +91,18 @@ impl CrateIndex {
             syn::FnArg::Receiver(r) => r.reference.is_some() && r.mutability.is_some(),
             syn::FnArg::Typed(p) => matches!(&*p.ty, syn::Type::Reference(r) if r.mutability.is_some()),
         }).collect();
+        let fn_mut_modes: Vec<bool> = sig.inputs.iter().map(|arg| match arg {
+            syn::FnArg::Receiver(_) => false,
+            syn::FnArg::Typed(p) => {
+                let is_mut_pat = matches!(p.pat.as_ref(), syn::Pat::Ident(pi) if pi.mutability.is_some());
+                is_impl_fn_mut_ty(&p.ty, is_mut_pat)
+            }
+        }).collect();
         let key = (owner.to_owned(), escape_ident(&sig.ident.to_string()));
-        insert_unambiguous_val(&mut self.call_modes, key, modes);
+        insert_unambiguous_val(&mut self.call_modes, key.clone(), modes);
+        if fn_mut_modes.iter().any(|&b| b) {
+            insert_unambiguous_val(&mut self.fn_mut_params, key, fn_mut_modes);
+        }
     }
 
     /// Builds an index from a single parsed Rust file.
@@ -288,6 +302,12 @@ impl CrateIndex {
                 }
                 Item::Enum(ie) => {
                     let ename = escape_ident(&ie.ident.to_string());
+                    let all_variants: Vec<String> = ie
+                        .variants
+                        .iter()
+                        .map(|v| escape_ident(&v.ident.to_string()))
+                        .collect();
+                    insert_unambiguous_val(&mut self.enum_variant_lists, ename.clone(), all_variants);
                     let is_view = crate::lifetimes::has_lifetime_params(&ie.generics)
                         || ie
                             .variants
@@ -1229,6 +1249,7 @@ impl CrateIndex {
                 .extend(methods.iter().cloned());
         }
         merge_opt_map(&mut self.call_modes, &other.call_modes);
+        merge_opt_map(&mut self.fn_mut_params, &other.fn_mut_params);
         merge_opt_map(&mut self.fn_rets, &other.fn_rets);
         merge_opt_map(&mut self.fn_ret_ref_depths, &other.fn_ret_ref_depths);
         merge_opt_map(&mut self.method_rets, &other.method_rets);
@@ -1242,6 +1263,7 @@ impl CrateIndex {
         merge_opt_map(&mut self.tuple_struct_ref_depths, &other.tuple_struct_ref_depths);
         merge_opt_map(&mut self.enum_variant_fields, &other.enum_variant_fields);
         merge_opt_map(&mut self.unit_enum_discs, &other.unit_enum_discs);
+        merge_opt_map(&mut self.enum_variant_lists, &other.enum_variant_lists);
         merge_opt_map(&mut self.enum_variant_ref_depths, &other.enum_variant_ref_depths);
         merge_opt_map(&mut self.enum_struct_fields, &other.enum_struct_fields);
         merge_opt_map(&mut self.enum_struct_ref_depths, &other.enum_struct_ref_depths);
@@ -1431,4 +1453,54 @@ fn return_safe_ref_depth(output: &ReturnType) -> usize {
         ReturnType::Default => 0,
         ReturnType::Type(_, ty) => crate::emit_expr::safe_ref_depth_of_type(ty),
     }
+}
+
+fn is_impl_fn_mut_ty(ty: &syn::Type, is_mut_pat: bool) -> bool {
+    let mut inner = ty;
+    loop {
+        match inner {
+            syn::Type::Paren(p) => inner = &p.elem,
+            syn::Type::Group(g) => inner = &g.elem,
+            _ => break,
+        }
+    }
+    let (is_mut_ref, it) = match inner {
+        syn::Type::Reference(tr) if tr.mutability.is_some() => {
+            let mut target = tr.elem.as_ref();
+            loop {
+                match target {
+                    syn::Type::Paren(p) => target = &p.elem,
+                    syn::Type::Group(g) => target = &g.elem,
+                    _ => break,
+                }
+            }
+            let syn::Type::ImplTrait(it) = target else {
+                return false;
+            };
+            (true, it)
+        }
+        syn::Type::ImplTrait(it) if is_mut_pat => (false, it),
+        _ => return false,
+    };
+    let _ = is_mut_ref;
+    if it.bounds.len() != 1 {
+        return false;
+    }
+    let Some(syn::TypeParamBound::Trait(tb)) = it.bounds.first() else {
+        return false;
+    };
+    if tb.lifetimes.is_some() || !matches!(tb.modifier, syn::TraitBoundModifier::None) {
+        return false;
+    }
+    let joined = tb
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    matches!(
+        joined.as_str(),
+        "FnMut" | "std::ops::FnMut" | "core::ops::FnMut"
+    )
 }

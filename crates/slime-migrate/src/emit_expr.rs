@@ -37,6 +37,17 @@ impl Emitter {
     /// Renders a block `{ ... }`, emitting any prelude bindings (by-value `mut` or destructured params).
     pub fn emit_block_with_prelude(&mut self, block: &Block, prelude_stmts: &[String]) {
         self.push_type_scope();
+        let saved_once_inits = self.once_lock_inits.clone();
+        let saved_once_rewrites = self.once_rewrites.clone();
+        let saved_lazy_derefs = self.lazy_deref_names.clone();
+        let block_once = crate::emit_item::once_static::collect_once_lock_inits_in_stmts(
+            &block.stmts,
+            &self.file_local_names,
+            &self.index,
+        );
+        for (k, v) in block_once {
+            self.once_lock_inits.insert(k, v.clone());
+        }
         self.out.push_str("{\n");
         self.indent += 1;
         for stmt_line in prelude_stmts {
@@ -55,6 +66,9 @@ impl Emitter {
         self.indent = self.indent.saturating_sub(1);
         self.write_indent();
         self.out.push('}');
+        self.once_lock_inits = saved_once_inits;
+        self.once_rewrites = saved_once_rewrites;
+        self.lazy_deref_names = saved_lazy_derefs;
         self.pop_type_scope();
     }
 
@@ -437,6 +451,22 @@ impl Emitter {
                             "Option::None" | "std::option::Option::None" | "core::option::Option::None"
                         ) {
                             return Some("Option<unknown>".to_owned());
+                        }
+                        if matches!(
+                            joined.as_str(),
+                            "std::env::consts::OS"
+                                | "std::env::consts::ARCH"
+                                | "std::env::consts::FAMILY"
+                                | "std::env::consts::EXE_EXTENSION"
+                                | "std::env::consts::EXE_SUFFIX"
+                                | "std::env::consts::DLL_PREFIX"
+                                | "std::env::consts::DLL_SUFFIX"
+                                | "std::env::consts::DLL_EXTENSION"
+                                | "env::consts::OS"
+                                | "env::consts::ARCH"
+                                | "env::consts::FAMILY"
+                        ) {
+                            return Some("str".to_owned());
                         }
                     }
                     if ep.path.segments.len() == 2 {
@@ -933,10 +963,12 @@ impl Emitter {
                 } else if m == "unwrap_or" && mc.args.len() == 1 {
                     self.infer_simple_expr_type(&mc.receiver)
                         .and_then(|t| extract_option_or_result_ok(&t).map(str::to_owned))
+                        .filter(|t| t != "unknown")
                         .or_else(|| self.infer_simple_expr_type(&mc.args[0]))
                 } else if m == "unwrap_or_else" && mc.args.len() == 1 {
                     self.infer_simple_expr_type(&mc.receiver)
                         .and_then(|t| extract_option_or_result_ok(&t).map(str::to_owned))
+                        .filter(|t| t != "unknown")
                         .or_else(|| {
                             if let Expr::Closure(cl) = &mc.args[0] {
                                 self.infer_simple_expr_type(&cl.body)
@@ -1095,6 +1127,11 @@ impl Emitter {
                 if let Some((code, msg)) = note {
                     self.flag(code, line, msg);
                 }
+                if ep.path.segments.len() == 1 && self.lookup_local_info(&rendered).is_none() {
+                    if let Some(qualified) = self.enum_glob_variants.get(&rendered) {
+                        return qualified.clone();
+                    }
+                }
                 rendered
             }
             Expr::Binary(eb) => {
@@ -1152,6 +1189,17 @@ impl Emitter {
                     }
                     UnOp::Neg(_) => format!("-{}", self.render_expr(&eu.expr)),
                     UnOp::Deref(_) => {
+                        if let Expr::Path(ep) = unwrap_parens(&eu.expr) {
+                            if ep.qself.is_none() && ep.path.segments.len() == 1 {
+                                let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                                if !self.in_unsafe
+                                    && self.lazy_deref_names.contains(&name)
+                                    && self.lookup_local_info(&name).is_none()
+                                {
+                                    return name;
+                                }
+                            }
+                        }
                         // Drop `*` cleanly only on proven safe non-raw Rust `&`/`&mut` bindings outside `unsafe`.
                         let is_safe_ref_deref = !self.in_unsafe && self.is_proven_safe_deref(expr);
                         let inner = self.render_expr(&eu.expr);
@@ -2314,15 +2362,40 @@ impl Emitter {
         raw: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
         args: &mut [String],
     ) {
-        let Some(Some(modes)) = self.index.call_modes.get(&key) else { return };
         let skip = usize::from(receiver);
-        if modes.len() != raw.len() + skip { return; }
-        for ((expr, arg), needs_mut) in raw.iter().zip(args).zip(&modes[skip..]) {
-            if !needs_mut { continue; }
-            let Expr::Path(path) = unwrap_parens(expr) else { continue };
-            let Some(id) = path.path.get_ident() else { continue };
-            if self.lookup_local_info(&escape_ident(&id.to_string())).is_some_and(|local| local.mut_reference) {
-                arg.insert_str(0, "mut ");
+        if let Some(Some(modes)) = self.index.call_modes.get(&key) {
+            if modes.len() == raw.len() + skip {
+                for ((expr, arg), needs_mut) in raw.iter().zip(args.iter_mut()).zip(&modes[skip..]) {
+                    if !needs_mut || arg.starts_with("mut ") {
+                        continue;
+                    }
+                    let Expr::Path(path) = unwrap_parens(expr) else { continue };
+                    let Some(id) = path.path.get_ident() else { continue };
+                    if self
+                        .lookup_local_info(&escape_ident(&id.to_string()))
+                        .is_some_and(|local| local.mut_reference)
+                    {
+                        arg.insert_str(0, "mut ");
+                    }
+                }
+            }
+        }
+        if let Some(Some(fn_muts)) = self.index.fn_mut_params.get(&key) {
+            if fn_muts.len() == raw.len() + skip {
+                for ((expr, arg), needs_fn_mut) in raw.iter().zip(args.iter_mut()).zip(&fn_muts[skip..]) {
+                    if !needs_fn_mut || arg.starts_with("mut ") {
+                        continue;
+                    }
+                    if matches!(unwrap_parens(expr), Expr::Closure(_)) {
+                        arg.insert_str(0, "mut ");
+                        continue;
+                    }
+                    if let Expr::Path(path) = unwrap_parens(expr) {
+                        if path.path.get_ident().is_some() {
+                            arg.insert_str(0, "mut ");
+                        }
+                    }
+                }
             }
         }
     }
@@ -2545,6 +2618,17 @@ impl Emitter {
     }
 
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        if emc.method == "get_or_init" && emc.args.len() == 1 {
+            if let Expr::Path(ep) = unwrap_parens(&emc.receiver) {
+                if ep.qself.is_none() && ep.path.segments.len() == 1 {
+                    let name = escape_ident(&ep.path.segments[0].ident.to_string());
+                    if self.once_rewrites.contains(&name) && self.lookup_local_info(&name).is_none()
+                    {
+                        return name;
+                    }
+                }
+            }
+        }
         if let Some(first) = self.first_text_item(emc) {
             return first;
         }
@@ -3106,6 +3190,11 @@ impl Emitter {
             Pat::Ident(pi) => {
                 let mut_kw = if pi.mutability.is_some() { "mut " } else { "" };
                 let name = escape_ident(&pi.ident.to_string());
+                if pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none() {
+                    if let Some(qualified) = self.enum_glob_variants.get(&name) {
+                        return qualified.clone();
+                    }
+                }
                 if let Some((_, sub)) = &pi.subpat {
                     format!("{mut_kw}{name} @ {}", self.render_pat(sub))
                 } else {
@@ -3113,7 +3202,15 @@ impl Emitter {
                 }
             }
             Pat::Lit(pl) => self.render_lit(&pl.lit),
-            Pat::Path(pp) => translate_expr_path(&pp.path, self.self_ty_name.as_deref()).0,
+            Pat::Path(pp) => {
+                let p = translate_expr_path(&pp.path, self.self_ty_name.as_deref()).0;
+                if pp.path.segments.len() == 1 {
+                    if let Some(qualified) = self.enum_glob_variants.get(&p) {
+                        return qualified.clone();
+                    }
+                }
+                p
+            }
             Pat::Tuple(pt) => {
                 let mut has_rest = false;
                 let elems: Vec<String> = pt
@@ -3135,7 +3232,12 @@ impl Emitter {
                 format!("({})", elems.join(", "))
             }
             Pat::TupleStruct(pts) => {
-                let path = translate_expr_path(&pts.path, self.self_ty_name.as_deref()).0;
+                let mut path = translate_expr_path(&pts.path, self.self_ty_name.as_deref()).0;
+                if pts.path.segments.len() == 1 {
+                    if let Some(qualified) = self.enum_glob_variants.get(&path) {
+                        path = qualified.clone();
+                    }
+                }
                 let elems: Vec<String> = pts
                     .elems
                     .iter()
@@ -4044,6 +4146,23 @@ impl Emitter {
     }
 }
 
+fn wrap_fixed_int_const(val: i128, dst: &str) -> Option<String> {
+    let lit = match dst {
+        "i8" => format!("{}i8", val as i8),
+        "i16" => format!("{}i16", val as i16),
+        "i32" => format!("{}i32", val as i32),
+        "i64" => format!("{}i64", val as i64),
+        "i128" => format!("{val}i128"),
+        "u8" => format!("{}u8", val as u8),
+        "u16" => format!("{}u16", val as u16),
+        "u32" => format!("{}u32", val as u32),
+        "u64" => format!("{}u64", val as u64),
+        "u128" => format!("{}u128", val as u128),
+        _ => return None,
+    };
+    Some(lit)
+}
+
 fn int_val_fits_target(val: i128, dst: &str) -> bool {
     match dst {
         "i8" => (i8::MIN as i128..=i8::MAX as i128).contains(&val),
@@ -4568,6 +4687,18 @@ impl Emitter {
     fn try_fold_exact_cast(&self, expr: &Expr, ty: &syn::Type) -> Option<String> {
         let target = translate_type(ty, self.self_ty_name.as_deref()).text;
         let unwrapped = unwrap_parens(expr);
+        if self.in_const_expr
+            && matches!(
+                target.as_str(),
+                "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128"
+            )
+        {
+            if let Some(val) = self.eval_exact_int_const(unwrapped) {
+                if let Some(lit) = wrap_fixed_int_const(val, &target) {
+                    return Some(lit);
+                }
+            }
+        }
         if is_concrete_int_ty(&target) {
             if let Expr::Path(ep) = unwrapped {
                 if ep.qself.is_none() && ep.path.segments.len() == 2 {

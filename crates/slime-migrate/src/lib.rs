@@ -1674,7 +1674,7 @@ fn collect_local_dep_indices(
     seen: &mut BTreeSet<PathBuf>,
     symbols: &mut block_imports::Symbols,
 ) {
-    if depth >= 3 {
+    if depth >= 8 {
         return;
     }
     for (dep_name, dep_dir) in parse_local_path_deps(manifest, crate_dir) {
@@ -2956,6 +2956,36 @@ fn plan_sibling_cycle_breaks(
             for nm in &extracted_needed {
                 rw.insert(format!("{tgt_mod}.{nm}"), format!("crate.{shared_dot}.{nm}"));
             }
+            // Rewrite every other crate module when `shared_dot` lives at the crate root
+            // (`src/_<mod>_shared` — e.g. `base64::engine -> decode -> _decode_shared`) so
+            // sibling/facade cycles don't linger through `tgt_mod`'s re-export.
+            if !pub_names.is_empty() && parent_dir == "src" {
+                for (frel, _, pf_opt, _) in files.iter() {
+                    if pf_opt.is_none()
+                        || !frel.starts_with("src/")
+                        || frel == tgt_rel
+                        || frel == &shared_rel
+                        || frel == imp_rel
+                    {
+                        continue;
+                    }
+                    let frw = res.rewrites_by_rel.entry(frel.clone()).or_default();
+                    for nm in &pub_names {
+                        frw.entry(format!("{tgt_mod}.{nm}"))
+                            .or_insert_with(|| format!("crate.{shared_dot}.{nm}"));
+                    }
+                }
+                for (ex_rel, ex_root) in res.extracted_files.iter_mut() {
+                    if ex_rel.starts_with("src/") && ex_rel != &shared_rel {
+                        ex_root.slime_source = rewrite_extracted_use_imports(
+                            &ex_root.slime_source,
+                            tgt_mod,
+                            &pub_names,
+                            &shared_dot,
+                        );
+                    }
+                }
+            }
             res.extracted_files.push((
                 shared_rel,
                 ExtractedRoot {
@@ -2976,6 +3006,86 @@ fn plan_sibling_cycle_breaks(
     }
 
     res
+}
+
+fn rewrite_extracted_use_imports(
+    src: &str,
+    tgt_mod: &str,
+    pub_names: &[String],
+    shared_dot: &str,
+) -> String {
+    let mod_pfx = format!("crate.{tgt_mod}.");
+    let new_pfx = format!("crate.{shared_dot}.");
+    let name_set: BTreeSet<&str> = pub_names.iter().map(String::as_str).collect();
+    let mut out = String::with_capacity(src.len());
+    for chunk in src.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        let (vis_pfx, rest) = if let Some(r) = line.strip_prefix("pub use ") {
+            ("pub use ", r)
+        } else if let Some(r) = line.strip_prefix("use ") {
+            ("use ", r)
+        } else {
+            out.push_str(chunk);
+            continue;
+        };
+        let Some(tail) = rest.strip_prefix(&mod_pfx) else {
+            out.push_str(chunk);
+            continue;
+        };
+        if let Some(inner) = tail.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+            let mut kept = Vec::new();
+            let mut moved = Vec::new();
+            for raw in inner.split(',') {
+                let item = raw.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let path = item.split_once(" as ").map_or(item, |(p, _)| p.trim());
+                let first = path.split('.').next().unwrap_or(path);
+                if name_set.contains(first) {
+                    moved.push(item);
+                } else {
+                    kept.push(item);
+                }
+            }
+            if moved.is_empty() {
+                out.push_str(chunk);
+                continue;
+            }
+            if !kept.is_empty() {
+                let joined = if kept.len() == 1 {
+                    kept[0].to_owned()
+                } else {
+                    format!("{{{}}}", kept.join(", "))
+                };
+                out.push_str(vis_pfx);
+                out.push_str(&mod_pfx);
+                out.push_str(&joined);
+                out.push('\n');
+            }
+            for (idx, item) in moved.iter().enumerate() {
+                out.push_str(vis_pfx);
+                out.push_str(&new_pfx);
+                out.push_str(item);
+                out.push_str(if idx + 1 < moved.len() { "\n" } else { nl });
+            }
+        } else {
+            let path = tail.split_once(" as ").map_or(tail.trim(), |(p, _)| p.trim());
+            let first = path.split('.').next().unwrap_or(path);
+            if name_set.contains(first) {
+                out.push_str(vis_pfx);
+                out.push_str(&new_pfx);
+                out.push_str(tail);
+                out.push_str(nl);
+            } else {
+                out.push_str(chunk);
+            }
+        }
+    }
+    out
 }
 
 fn extract_reexported_inline_mods(
