@@ -2901,12 +2901,45 @@ impl<'a> ContractRenderCtx<'a> {
             }
             VExprKind::FieldSet { base, name, value } => {
                 if name.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(());
+                    let (Ok(idx), Ty::Tuple(elems)) = (name.parse::<usize>(), &base.ty) else {
+                        return Err(());
+                    };
+                    if elems.len() < 2 || idx >= elems.len() {
+                        return Err(());
+                    }
+                    let b = self.render_expr(base, in_old)?;
+                    let v = self.render_expr(value, in_old)?;
+                    let src_tmp = self.fresh("__ft");
+                    let dst_tmp = self.fresh("__fs");
+                    let parts: Vec<String> = (0..elems.len())
+                        .map(|k| {
+                            if k == idx {
+                                v.clone()
+                            } else {
+                                format!("{src_tmp}.{k}")
+                            }
+                        })
+                        .collect();
+                    let stmts = if in_old {
+                        &mut *self.pre_stmts
+                    } else {
+                        &mut *self.post_stmts
+                    };
+                    stmts.push_str(&format!(
+                        "    let {src_tmp} = {b}\n    let {dst_tmp} = ({})\n",
+                        parts.join(", ")
+                    ));
+                    return Ok(dst_tmp);
                 }
                 let b = self.render_expr(base, in_old)?;
                 let v = self.render_expr(value, in_old)?;
                 let tmp = self.fresh("__fs");
-                self.post_stmts.push_str(&format!("    let mut {tmp} = {b}\n    {tmp}.{name} = {v}\n"));
+                let stmts = if in_old {
+                    &mut *self.pre_stmts
+                } else {
+                    &mut *self.post_stmts
+                };
+                stmts.push_str(&format!("    let mut {tmp} = {b}\n    {tmp}.{name} = {v}\n"));
                 Ok(tmp)
             }
             VExprKind::IndexSet { base, index, value } => {
@@ -3010,12 +3043,16 @@ impl<'a> ContractRenderCtx<'a> {
             }
             VStmt::While { cond, body, .. } => {
                 let (cs, c) = self.render_guarded(cond, in_old)?;
-                if !cs.is_empty() {
-                    return Err(());
-                }
                 let mut b_s = String::new();
                 self.render_nested_stmts(body, in_old, &mut b_s)?;
-                self.post_stmts.push_str(&format!("    while {c} {{\n{b_s}    }}\n"));
+                if cs.is_empty() {
+                    self.post_stmts
+                        .push_str(&format!("    while {c} {{\n{b_s}    }}\n"));
+                } else {
+                    self.post_stmts.push_str(&format!(
+                        "    while true {{\n{cs}    if !({c}) {{ break }}\n{b_s}    }}\n"
+                    ));
+                }
                 Ok(())
             }
             VStmt::ForRange { var, start, end, inclusive, body, .. } => {
