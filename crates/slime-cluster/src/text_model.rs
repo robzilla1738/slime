@@ -640,7 +640,7 @@ pub fn run_cluster_training_with_auth(
     cfg: &TrainClusterConfig,
 ) -> Result<TrainClusterResult, String> {
     use crate::auth::{
-        fresh_session_challenge, peer_auth_proof, read_frame_v2_expected_dir,
+        peer_auth_proof, read_frame_v2_expected_dir, try_fresh_session_challenge,
         verify_peer_auth_proof, write_frame_v2_dir, SessionKey, DIR_C2W, DIR_W2C,
     };
     if cfg.steps == 0
@@ -699,7 +699,7 @@ pub fn run_cluster_training_with_auth(
 
     // Mutual peer authentication challenge handshake (SLMCLST2) with per-session derived keys.
     for (r, st) in pool.streams.iter_mut().enumerate() {
-        let challenge = fresh_session_challenge(r as u32, cfg.seed);
+        let challenge = try_fresh_session_challenge(r as u32, cfg.seed)?;
         let proof = peer_auth_proof(&master_key, &format!("coord->rank-{r}"), &challenge);
         let mut payload = Vec::with_capacity(48);
         payload.extend_from_slice(&challenge);

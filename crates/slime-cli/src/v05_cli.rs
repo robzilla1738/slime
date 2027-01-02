@@ -1297,25 +1297,25 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
 }
 
 #[derive(Clone, Debug)]
-struct CrashMeta {
-    clock: bool,
-    coverage: String,
-    site_file: Option<String>,
-    site_func: Option<String>,
-    events: Option<Vec<JsonValue>>,
-    file: String,
-    func: String,
-    code: String,
-    is_trap: bool,
-    trap_kind: TrapKind,
-    message: String,
-    line: u32,
-    col: u32,
-    step: u64,
-    task_id: u32,
-    args: Vec<String>,
-    stdout: String,
-    caps: Vec<crate::cap_providers::RecordedCapCall>,
+pub(crate) struct CrashMeta {
+    pub clock: bool,
+    pub coverage: String,
+    pub site_file: Option<String>,
+    pub site_func: Option<String>,
+    pub events: Option<Vec<JsonValue>>,
+    pub file: String,
+    pub func: String,
+    pub code: String,
+    pub is_trap: bool,
+    pub trap_kind: TrapKind,
+    pub message: String,
+    pub line: u32,
+    pub col: u32,
+    pub step: u64,
+    pub task_id: u32,
+    pub args: Vec<String>,
+    pub stdout: String,
+    pub caps: Vec<crate::cap_providers::RecordedCapCall>,
 }
 
 fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, Option<CrashMeta>), String> {
@@ -1323,7 +1323,7 @@ fn load_slimerun_session(path: &str) -> Result<(SlimerunArchive, SessionTrace, O
     decode_session(path, &bytes)
 }
 
-fn decode_session(path: &str, bytes: &[u8]) -> Result<(SlimerunArchive, SessionTrace, Option<CrashMeta>), String> {
+pub(crate) fn decode_session(path: &str, bytes: &[u8]) -> Result<(SlimerunArchive, SessionTrace, Option<CrashMeta>), String> {
     let archive = decode_slimerun_bin(bytes).map_err(|e| format!("invalid `.slimerun` `{path}`: {e}"))?;
 
     let crash_meta = archive.payloads.first().and_then(|p| {

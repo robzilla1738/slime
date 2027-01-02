@@ -154,65 +154,146 @@ impl ClusterGraph {
     }
 
     /// Places every stage on a legal `(node, device)` respecting pins, memory capacity,
-    /// and GPU preference (keeping effects/checkpoints pinned to CPU when unspecified).
+    /// GPU preference (keeping effects/checkpoints pinned to CPU when unspecified),
+    /// locality for sole sequential consumers, and multi-GPU / multi-node load balancing
+    /// for independent roots and parallel fanout branches.
     pub fn place_stages(&self) -> Result<(Vec<DevicePlacement>, Vec<LinkBytes>), String> {
         let topo = self.validate()?;
         let mut used_mem: BTreeMap<NodeId, u64> = BTreeMap::new();
+        let mut dev_load: BTreeMap<(NodeId, DeviceKind), usize> = BTreeMap::new();
         let mut placed: BTreeMap<StageId, DevicePlacement> = BTreeMap::new();
-        let node_by_id: BTreeMap<NodeId, &ClusterNode> =
-            self.nodes.iter().map(|n| (n.id, n)).collect();
+        let mut pred_edges: BTreeMap<StageId, Vec<(StageId, u64)>> = BTreeMap::new();
+        let mut consumer_count: BTreeMap<StageId, usize> = BTreeMap::new();
+        for e in &self.edges {
+            let bytes = e.byte_len()?;
+            pred_edges.entry(e.dst).or_default().push((e.src, bytes));
+            *consumer_count.entry(e.src).or_insert(0) += 1;
+        }
+        let mut children_on_dev: BTreeMap<(StageId, NodeId, DeviceKind), usize> = BTreeMap::new();
+
+        let node_by_id: BTreeMap<NodeId, (usize, &ClusterNode)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| (n.id, (idx, n)))
+            .collect();
         let stage_by_id: BTreeMap<StageId, &StageSpec> =
             self.stages.iter().map(|s| (s.id, s)).collect();
 
         for sid in topo {
             let st = stage_by_id[&sid];
-            let mut chosen: Option<DevicePlacement> = None;
-            let candidates: Vec<&ClusterNode> = match st.pinned_node {
+            let preds = pred_edges.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
+            let must_cpu = matches!(st.op, StageOp::Checkpoint | StageOp::EffectCommit);
+            let is_root = preds.is_empty();
+            let is_fanout_sibling = preds.iter().any(|(src, _)| {
+                let p = &placed[src];
+                consumer_count.get(src).copied().unwrap_or(0) > 1
+                    && children_on_dev
+                        .get(&(*src, p.node, p.device))
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            });
+
+            let candidates: Vec<(usize, &ClusterNode)> = match st.pinned_node {
                 Some(nid) => vec![node_by_id[&nid]],
-                None => self.nodes.iter().collect(),
+                None => self.nodes.iter().enumerate().collect(),
             };
-            for node in candidates {
+
+            #[derive(PartialEq, Eq, PartialOrd, Ord)]
+            struct PlacementScore {
+                tier: u8,
+                comm_cost: u64,
+                load: usize,
+                already_mem: u64,
+                node_idx: usize,
+                dev_idx: usize,
+            }
+            let mut best: Option<(PlacementScore, NodeId, DeviceKind)> = None;
+            for (node_idx, node) in candidates {
                 let already = used_mem.get(&node.id).copied().unwrap_or(0);
                 if already.saturating_add(st.mem_required_bytes) > node.mem_bytes {
                     continue;
                 }
-                let dev = if let Some(pd) = st.pinned_device {
-                    if !node.devices.contains(&pd) {
-                        continue;
-                    }
-                    pd
-                } else if st.prefers_gpu
-                    && !matches!(st.op, StageOp::Checkpoint | StageOp::EffectCommit)
-                {
-                    node.devices
-                        .iter()
-                        .copied()
-                        .find(|d| matches!(d, DeviceKind::Gpu(_)))
-                        .unwrap_or(node.devices[0])
-                } else {
-                    match node.devices.iter().copied().find(|d| matches!(d, DeviceKind::Cpu)) {
-                        Some(cpu) => cpu,
-                        None if matches!(st.op, StageOp::Checkpoint | StageOp::EffectCommit) => {
+                for (dev_idx, &dev) in node.devices.iter().enumerate() {
+                    let is_gpu = matches!(dev, DeviceKind::Gpu(_));
+                    let is_cpu = matches!(dev, DeviceKind::Cpu);
+                    let tier = if let Some(pd) = st.pinned_device {
+                        if dev != pd {
                             continue;
                         }
-                        None => node.devices[0],
+                        0u8
+                    } else if must_cpu {
+                        if is_cpu {
+                            0u8
+                        } else {
+                            continue;
+                        }
+                    } else if st.prefers_gpu {
+                        if is_gpu { 0u8 } else { 1u8 }
+                    } else if is_cpu {
+                        0u8
+                    } else {
+                        1u8
+                    };
+
+                    // Independent roots and parallel fanout siblings shard across
+                    // distinct (node, device) slots; sole sequential consumers stay
+                    // colocated when capacity allows to minimize transfer bytes.
+                    let comm_cost = if is_root || (is_fanout_sibling && st.prefers_gpu && !must_cpu) {
+                        0u64
+                    } else if must_cpu {
+                        preds.iter().fold(0u64, |acc, (src, bytes)| {
+                            let p = &placed[src];
+                            let step = if p.node == node.id { 0 } else { *bytes };
+                            acc.saturating_add(step)
+                        })
+                    } else {
+                        preds.iter().fold(0u64, |acc, (src, bytes)| {
+                            let p = &placed[src];
+                            let step = if p.node == node.id && p.device == dev {
+                                0
+                            } else if p.node == node.id {
+                                *bytes
+                            } else {
+                                bytes.saturating_mul(2)
+                            };
+                            acc.saturating_add(step)
+                        })
+                    };
+                    let load = dev_load.get(&(node.id, dev)).copied().unwrap_or(0);
+                    let score = PlacementScore {
+                        tier,
+                        comm_cost,
+                        load,
+                        already_mem: already,
+                        node_idx,
+                        dev_idx,
+                    };
+                    if best.as_ref().is_none_or(|(b_score, _, _)| score < *b_score) {
+                        best = Some((score, node.id, dev));
                     }
-                };
-                *used_mem.entry(node.id).or_insert(0) += st.mem_required_bytes;
-                chosen = Some(DevicePlacement {
-                    stage: sid,
-                    node: node.id,
-                    device: dev,
-                });
-                break;
+                }
             }
-            let pl = chosen.ok_or_else(|| {
+            let (_, node_id, dev) = best.ok_or_else(|| {
                 format!(
                     "E_PLACEMENT_CAPACITY: no node/device fits stage {}",
                     st.name
                 )
             })?;
-            placed.insert(sid, pl);
+            *used_mem.entry(node_id).or_insert(0) += st.mem_required_bytes;
+            *dev_load.entry((node_id, dev)).or_insert(0) += 1;
+            for (src, _) in preds {
+                *children_on_dev.entry((*src, node_id, dev)).or_insert(0) += 1;
+            }
+            placed.insert(
+                sid,
+                DevicePlacement {
+                    stage: sid,
+                    node: node_id,
+                    device: dev,
+                },
+            );
         }
 
         let mut links: BTreeMap<(NodeId, DeviceKind, NodeId, DeviceKind), u64> = BTreeMap::new();

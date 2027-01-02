@@ -276,11 +276,18 @@ pub fn place_mir_compute_graph(
         .nodes
         .iter()
         .any(|n| n.devices.iter().any(|d| matches!(d, DeviceKind::Cpu)));
-    let first_gpu = cluster
+    let gpu_slots: Vec<(crate::graph::NodeId, DeviceKind)> = cluster
         .nodes
         .iter()
-        .flat_map(|n| n.devices.iter().copied())
-        .find(|d| matches!(d, DeviceKind::Gpu(_)));
+        .flat_map(|n| {
+            n.devices
+                .iter()
+                .copied()
+                .filter(|d| matches!(d, DeviceKind::Gpu(_)))
+                .map(move |d| (n.id, d))
+        })
+        .collect();
+    let mut gpu_rr = 0usize;
 
     let mut mir_to_stage: BTreeMap<MirNodeId, StageId> = BTreeMap::new();
     let mut stages = Vec::with_capacity(graph.nodes.len());
@@ -308,24 +315,33 @@ pub fn place_mir_compute_graph(
         let (op_kind, base_op, prefers_gpu_op) = op_kind_and_stage(&node.op);
         let needs_gpu = matches!(node.op, GraphOp::RenderConsumer { .. })
             || matches!(node.purity, PurityContract::GpuDraw);
-        let (op, prefers_gpu, pinned_device, purity, idempotent, replay_safe) = match &node.purity {
+        let (op, prefers_gpu, pinned_node, pinned_device, purity, idempotent, replay_safe) = match &node.purity {
             PurityContract::Pure => {
-                let pin_gpu = if needs_gpu {
-                    Some(first_gpu.ok_or_else(|| ClusterError::NoCompatibleDevice {
-                        node: node.name.clone(),
-                        reason: "render node requires a GPU device".to_owned(),
-                    })?)
+                let (pin_n, pin_d) = if needs_gpu {
+                    if gpu_slots.is_empty() {
+                        return Err(ClusterError::NoCompatibleDevice {
+                            node: node.name.clone(),
+                            reason: "render node requires a GPU device".to_owned(),
+                        });
+                    }
+                    let (nid, gdev) = gpu_slots[gpu_rr % gpu_slots.len()];
+                    gpu_rr += 1;
+                    (Some(nid), Some(gdev))
                 } else {
-                    None
+                    (None, None)
                 };
-                (base_op, prefers_gpu_op, pin_gpu, MirPurityTag::Pure, true, true)
+                (base_op, prefers_gpu_op, pin_n, pin_d, MirPurityTag::Pure, true, true)
             }
             PurityContract::GpuDraw => {
-                let gpu = first_gpu.ok_or_else(|| ClusterError::NoCompatibleDevice {
-                    node: node.name.clone(),
-                    reason: "GpuDraw node requires a GPU device".to_owned(),
-                })?;
-                (base_op, true, Some(gpu), MirPurityTag::GpuDraw, false, false)
+                if gpu_slots.is_empty() {
+                    return Err(ClusterError::NoCompatibleDevice {
+                        node: node.name.clone(),
+                        reason: "GpuDraw node requires a GPU device".to_owned(),
+                    });
+                }
+                let (nid, gdev) = gpu_slots[gpu_rr % gpu_slots.len()];
+                gpu_rr += 1;
+                (base_op, true, Some(nid), Some(gdev), MirPurityTag::GpuDraw, false, false)
             }
             PurityContract::ImpureEffect { capability, .. } => {
                 if needs_gpu {
@@ -347,6 +363,7 @@ pub fn place_mir_compute_graph(
                 (
                     StageOp::EffectCommit,
                     false,
+                    None,
                     Some(DeviceKind::Cpu),
                     MirPurityTag::ImpureEffect {
                         capability: capability.clone(),
@@ -363,7 +380,7 @@ pub fn place_mir_compute_graph(
             op,
             mem_required_bytes: mem_bytes,
             prefers_gpu,
-            pinned_node: None,
+            pinned_node,
             pinned_device,
         });
         annotations.push(MirStageAnnotation {
@@ -497,6 +514,250 @@ pub fn place_mir_compute_graph(
         }
     }
 
+    Ok(MirClusterPlacement {
+        cluster_graph,
+        placements,
+        links,
+        transfers,
+        annotations,
+    })
+}
+
+/// Data-parallel multi-GPU / multi-node sharding over a validated MIR [`ComputeGraph`].
+///
+/// Validates `graph` with [`place_mir_compute_graph`], then partitions splittable pure
+/// `Map`/`Zip` stages across all available GPU devices (or CPU devices if the topology
+/// has no GPUs), inserting explicit shard-to-gather `GradAllReduce` edges with exact
+/// per-link byte accounting across machines and devices.
+pub fn shard_mir_compute_graph(
+    graph: &ComputeGraph,
+    cluster: &ClusterTopology,
+) -> Result<MirClusterPlacement, ClusterError> {
+    let base = place_mir_compute_graph(graph, cluster)?;
+    let gpu_slots: Vec<(crate::graph::NodeId, DeviceKind)> = cluster
+        .nodes
+        .iter()
+        .flat_map(|n| {
+            n.devices
+                .iter()
+                .copied()
+                .filter(|d| matches!(d, DeviceKind::Gpu(_)))
+                .map(move |d| (n.id, d))
+        })
+        .collect();
+    let slots = if !gpu_slots.is_empty() {
+        gpu_slots
+    } else {
+        cluster
+            .nodes
+            .iter()
+            .flat_map(|n| n.devices.iter().copied().map(move |d| (n.id, d)))
+            .collect()
+    };
+    if slots.len() <= 1 {
+        return Ok(base);
+    }
+    let shard_count = slots.len();
+    let mut stages = Vec::new();
+    let mut edges = Vec::new();
+    let mut annotations = Vec::new();
+    let mut edge_meta: Vec<(StageId, StageId, BufferHandle, String, u64)> = Vec::new();
+    let mut node_out_stage: BTreeMap<MirNodeId, StageId> = BTreeMap::new();
+    let mut producers: BTreeMap<BufferHandle, MirNodeId> = BTreeMap::new();
+    for node in &graph.nodes {
+        for out in &node.outputs {
+            producers.insert(out.buffer, node.id);
+        }
+    }
+    let mut base_ann_by_node: BTreeMap<MirNodeId, &MirStageAnnotation> = BTreeMap::new();
+    for ann in &base.annotations {
+        base_ann_by_node.insert(ann.mir_node, ann);
+    }
+    let mut next_stage_id = 0u32;
+    let mut node_first_stages: BTreeMap<MirNodeId, Vec<StageId>> = BTreeMap::new();
+
+    for node in &graph.nodes {
+        let base_ann = base_ann_by_node[&node.id];
+        let splittable_buf = if matches!(node.purity, PurityContract::Pure)
+            && matches!(node.op, GraphOp::Map { .. } | GraphOp::Zip { .. })
+            && node.outputs.len() == 1
+        {
+            let h = node.outputs[0].buffer;
+            let decl = graph.buffer(h.id).ok_or(ClusterError::MissingBuffer(h.id))?;
+            let count = shape_element_count(&decl.shape, &decl.name)?;
+            let elem = elem_byte_size(&decl.elem_ty, &decl.name)?;
+            (count >= shard_count as u64 && (elem == 4 || elem == 8))
+                .then_some((h, decl.name.clone(), count, elem))
+        } else {
+            None
+        };
+
+        if let Some((out_h, out_name, total_count, elem_bytes)) = splittable_buf {
+            let base_elems = total_count / shard_count as u64;
+            let rem = total_count % shard_count as u64;
+            let mut shard_ids = Vec::with_capacity(shard_count);
+            for (sidx, &(nid, dev)) in slots.iter().enumerate() {
+                let s_elems = base_elems + u64::from((sidx as u64) < rem);
+                let s_bytes = s_elems
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| ClusterError::Overflow("shard bytes overflow".to_owned()))?;
+                let sid = StageId(next_stage_id);
+                next_stage_id += 1;
+                stages.push(StageSpec {
+                    id: sid,
+                    name: format!("{}_shard_{sidx}", node.name),
+                    op: StageOp::MatMul,
+                    mem_required_bytes: s_bytes.max(base_ann.mem_bytes / shard_count as u64),
+                    prefers_gpu: matches!(dev, DeviceKind::Gpu(_)),
+                    pinned_node: Some(nid),
+                    pinned_device: Some(dev),
+                });
+                annotations.push(MirStageAnnotation {
+                    mir_node: node.id,
+                    stage: sid,
+                    name: format!("{}_shard_{sidx}", node.name),
+                    op_kind: base_ann.op_kind,
+                    purity: base_ann.purity.clone(),
+                    idempotent: base_ann.idempotent,
+                    replay_safe: base_ann.replay_safe,
+                    mem_bytes: s_bytes,
+                });
+                shard_ids.push((sid, s_elems, s_bytes));
+            }
+            let gather_id = StageId(next_stage_id);
+            next_stage_id += 1;
+            let (gnid, gdev) = slots
+                .iter()
+                .enumerate()
+                .max_by_key(|(idx, (nid, _))| {
+                    let mem = cluster
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == *nid)
+                        .map_or(0, |n| n.mem_bytes);
+                    // Prefer the largest-capacity node; break ties in favor of the earliest slot.
+                    (mem, usize::MAX - *idx)
+                })
+                .map_or(slots[0], |(_, &slot)| slot);
+            let total_bytes = total_count
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| ClusterError::Overflow("gather bytes overflow".to_owned()))?;
+            stages.push(StageSpec {
+                id: gather_id,
+                name: format!("{}_gather", node.name),
+                op: StageOp::GradAllReduce,
+                mem_required_bytes: total_bytes,
+                prefers_gpu: matches!(gdev, DeviceKind::Gpu(_)),
+                pinned_node: Some(gnid),
+                pinned_device: Some(gdev),
+            });
+            annotations.push(MirStageAnnotation {
+                mir_node: node.id,
+                stage: gather_id,
+                name: format!("{}_gather", node.name),
+                op_kind: "reduce",
+                purity: MirPurityTag::Pure,
+                idempotent: true,
+                replay_safe: true,
+                mem_bytes: total_bytes,
+            });
+            for (sid, s_elems, s_bytes) in &shard_ids {
+                let (numel, eb) = if s_bytes % 8 == 0 {
+                    (s_bytes / 8, 8)
+                } else {
+                    (*s_elems, elem_bytes)
+                };
+                edges.push(TensorEdge {
+                    src: *sid,
+                    dst: gather_id,
+                    tensor_name: format!("{out_name}_shard"),
+                    numel,
+                    elem_bytes: eb,
+                });
+                edge_meta.push((*sid, gather_id, out_h, out_name.clone(), *s_bytes));
+            }
+            node_first_stages.insert(node.id, shard_ids.into_iter().map(|(s, _, _)| s).collect());
+            node_out_stage.insert(node.id, gather_id);
+        } else {
+            let sid = StageId(next_stage_id);
+            next_stage_id += 1;
+            let orig_spec = &base.cluster_graph.stages[base_ann.stage.0 as usize];
+            stages.push(StageSpec {
+                id: sid,
+                ..orig_spec.clone()
+            });
+            annotations.push(MirStageAnnotation {
+                stage: sid,
+                ..base_ann.clone()
+            });
+            node_first_stages.insert(node.id, vec![sid]);
+            node_out_stage.insert(node.id, sid);
+        }
+    }
+
+    for node in &graph.nodes {
+        let dsts = &node_first_stages[&node.id];
+        for input in &node.inputs {
+            let Some(&src_mir) = producers.get(&input.buffer) else {
+                continue;
+            };
+            let src_stage = node_out_stage[&src_mir];
+            let decl = graph.buffer(input.buffer.id).ok_or(ClusterError::MissingBuffer(input.buffer.id))?;
+            let bytes = buffer_byte_len(graph, input.buffer.id)?;
+            let per_dst = dsts.len() as u64;
+            for (idx, &dst_stage) in dsts.iter().enumerate() {
+                let part = bytes / per_dst + u64::from((idx as u64) < (bytes % per_dst));
+                let part_aligned = if part == 0 {
+                    4
+                } else if !part.is_multiple_of(4) {
+                    part + (4 - part % 4)
+                } else {
+                    part
+                };
+                let (numel, eb) = if part_aligned % 8 == 0 {
+                    (part_aligned / 8, 8)
+                } else {
+                    (part_aligned / 4, 4)
+                };
+                edges.push(TensorEdge {
+                    src: src_stage,
+                    dst: dst_stage,
+                    tensor_name: decl.name.clone(),
+                    numel,
+                    elem_bytes: eb,
+                });
+                edge_meta.push((src_stage, dst_stage, input.buffer, decl.name.clone(), part_aligned));
+            }
+        }
+    }
+
+    let cluster_graph = ClusterGraph {
+        nodes: cluster.nodes.clone(),
+        stages,
+        edges,
+    };
+    let (placements, links) = cluster_graph
+        .place_stages()
+        .map_err(ClusterError::PlacementFailed)?;
+    let place_by_stage: BTreeMap<StageId, &DevicePlacement> =
+        placements.iter().map(|p| (p.stage, p)).collect();
+    let mut transfers = Vec::new();
+    for (src, dst, buf, name, bytes) in edge_meta {
+        let psrc = place_by_stage[&src];
+        let pdst = place_by_stage[&dst];
+        if psrc.node != pdst.node || psrc.device != pdst.device {
+            transfers.push(MirLinkTransfer {
+                from_stage: src,
+                to_stage: dst,
+                buffer_id: buf.id,
+                buffer_version: buf.version.0,
+                buffer_name: name,
+                bytes,
+                inter_machine: psrc.node != pdst.node,
+                cross_device: psrc.node == pdst.node && psrc.device != pdst.device,
+            });
+        }
+    }
     Ok(MirClusterPlacement {
         cluster_graph,
         placements,
