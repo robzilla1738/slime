@@ -62,7 +62,20 @@ impl<'m> Vm<'m> {
         mut index: usize,
         span: Span,
     ) -> Result<RefTarget, VmError> {
-        if let (Some(storage), start, len) = self.slice_window(&target, span)? {
+        // Vectors and matrices support `RefStep::Index` in `step_read`/`step_replace`,
+        // while `slice_window` stays strict (arrays/slices only) for iteration callers.
+        let slice_opt = self.inspect_target(&target, span, |root, path| {
+            match step_ref(root, path, span)? {
+                Value::Slice { target, start, len } => Ok(Some((target.clone(), *start, *len))),
+                Value::Array(_)
+                | Value::Vec2(_)
+                | Value::Vec3(_)
+                | Value::Vec4(_)
+                | Value::Mat4(_) => Ok(None),
+                _ => Err(VmError::Runtime("expected array or slice".into())),
+            }
+        })?;
+        if let Some((storage, start, len)) = slice_opt {
             if index >= len {
                 return Err(trap(
                     TrapCode::OutOfBounds,
