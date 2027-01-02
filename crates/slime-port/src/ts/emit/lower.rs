@@ -130,39 +130,34 @@ impl TsCtx {
         for (i, p) in pctor.params.iter().enumerate() {
             if let Some(a) = args.get(i) {
                 let pname = safe_ident(&p.name);
-                let val = self.render_expr(a, p.ty.as_deref().map(map_ts_type).as_deref());
-                arg_binds.push((pname, val));
+                let pty = p.ty.as_deref().map(map_ts_type);
+                let val = self.render_expr(a, pty.as_deref());
+                arg_binds.push((pname, pty, val));
             }
         }
         let mut sub_scope = BTreeMap::new();
-        for (pname, val) in arg_binds {
+        let mut sup_types = BTreeMap::new();
+        for (pname, pty, val) in arg_binds {
             let tmp = self.next_tmp("sup");
             self.em.writeln(&format!("let {tmp} = {val}"));
+            if let Some(t) = pty {
+                sup_types.insert(tmp.clone(), t);
+            }
             sub_scope.insert(pname, tmp);
         }
+        self.local_types.push(sup_types);
         for st in &pctor.body {
-            if let Stmt::Expr(Expr::Binary("=", lhs, rhs, _), _) = st {
+            let rewritten = subst_ts_stmt(st, &sub_scope);
+            if let Stmt::Expr(Expr::Binary("=", lhs, rhs, _), _) = &rewritten {
                 let ls = self.render_expr(lhs, None);
                 let l_ty = self.infer_type(lhs);
-                let rs = match rhs.as_ref() {
-                    Expr::Ident(n, _) => {
-                        let mapped = sub_scope
-                            .get(&safe_ident(n))
-                            .cloned()
-                            .unwrap_or_else(|| self.render_expr(rhs, l_ty.as_deref()));
-                        if l_ty.as_deref() == Some("String") && !mapped.starts_with("String.from(") {
-                            format!("String.from({mapped})")
-                        } else {
-                            mapped
-                        }
-                    }
-                    other => self.render_expr(other, l_ty.as_deref()),
-                };
+                let rs = self.render_expr(rhs, l_ty.as_deref());
                 self.em.writeln(&format!("{ls} = {rs}"));
             } else {
-                self.emit_stmt(st);
+                self.emit_stmt(&rewritten);
             }
         }
+        self.local_types.pop();
     }
 
     pub(super) fn try_emit_union_switch(&mut self, expr: &Expr, cases: &[crate::ts::ast::SwitchCase], line: usize) -> bool {
@@ -540,5 +535,155 @@ pub(super) fn ts_default_value(ty: &str) -> String {
         t if t.starts_with("Map<") => "Map.new()".to_owned(),
         t if t.starts_with("Set<") => "Set.new()".to_owned(),
         _ => "0.0".to_owned(),
+    }
+}
+
+fn subst_ts_stmt(stmt: &Stmt, map: &BTreeMap<String, String>) -> Stmt {
+    match stmt {
+        Stmt::ObjectBinding(fields, src, line) => Stmt::ObjectBinding(
+            fields.iter().map(|(k, d)| (k.clone(), d.as_ref().map(|e| subst_ts_expr(e, map)))).collect(),
+            subst_ts_expr(src, map),
+            *line,
+        ),
+        Stmt::ArrayBinding(names, src, line) => {
+            Stmt::ArrayBinding(names.clone(), subst_ts_expr(src, map), *line)
+        }
+        Stmt::Decls(ss) => Stmt::Decls(ss.iter().map(|s| subst_ts_stmt(s, map)).collect()),
+        Stmt::Var { is_const, name, ty, init, line } => Stmt::Var {
+            is_const: *is_const,
+            name: name.clone(),
+            ty: ty.clone(),
+            init: init.as_ref().map(|e| subst_ts_expr(e, map)),
+            line: *line,
+        },
+        Stmt::Block(ss, line) => {
+            Stmt::Block(ss.iter().map(|s| subst_ts_stmt(s, map)).collect(), *line)
+        }
+        Stmt::If { cond, then_s, else_s, line } => Stmt::If {
+            cond: subst_ts_expr(cond, map),
+            then_s: Box::new(subst_ts_stmt(then_s, map)),
+            else_s: else_s.as_deref().map(|e| Box::new(subst_ts_stmt(e, map))),
+            line: *line,
+        },
+        Stmt::While { cond, body, line } => Stmt::While {
+            cond: subst_ts_expr(cond, map),
+            body: Box::new(subst_ts_stmt(body, map)),
+            line: *line,
+        },
+        Stmt::DoWhile { body, cond, line } => Stmt::DoWhile {
+            body: Box::new(subst_ts_stmt(body, map)),
+            cond: subst_ts_expr(cond, map),
+            line: *line,
+        },
+        Stmt::For { init, cond, step, body, line } => Stmt::For {
+            init: init.as_deref().map(|s| Box::new(subst_ts_stmt(s, map))),
+            cond: cond.as_ref().map(|e| subst_ts_expr(e, map)),
+            step: step.as_ref().map(|e| subst_ts_expr(e, map)),
+            body: Box::new(subst_ts_stmt(body, map)),
+            line: *line,
+        },
+        Stmt::ForEach { is_in, var, iter, body, line } => Stmt::ForEach {
+            is_in: *is_in,
+            var: var.clone(),
+            iter: subst_ts_expr(iter, map),
+            body: Box::new(subst_ts_stmt(body, map)),
+            line: *line,
+        },
+        Stmt::Switch { expr, cases, line } => Stmt::Switch {
+            expr: subst_ts_expr(expr, map),
+            cases: cases
+                .iter()
+                .map(|c| crate::ts::ast::SwitchCase {
+                    expr: c.expr.as_ref().map(|e| subst_ts_expr(e, map)),
+                    body: c.body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
+                })
+                .collect(),
+            line: *line,
+        },
+        Stmt::Try { try_body, catch_var, catch_body, finally_body, line } => Stmt::Try {
+            try_body: try_body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
+            catch_var: catch_var.clone(),
+            catch_body: catch_body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
+            finally_body: finally_body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
+            line: *line,
+        },
+        Stmt::Throw(e, line) => Stmt::Throw(subst_ts_expr(e, map), *line),
+        Stmt::Return(e, line) => Stmt::Return(e.as_ref().map(|x| subst_ts_expr(x, map)), *line),
+        Stmt::Break(line) => Stmt::Break(*line),
+        Stmt::Continue(line) => Stmt::Continue(*line),
+        Stmt::Expr(e, line) => Stmt::Expr(subst_ts_expr(e, map), *line),
+    }
+}
+
+fn subst_ts_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
+    match expr {
+        Expr::Ident(n, line) => {
+            if let Some(repl) = map.get(&safe_ident(n)) {
+                Expr::Ident(repl.clone(), *line)
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::Array(es, line) => {
+            Expr::Array(es.iter().map(|e| subst_ts_expr(e, map)).collect(), *line)
+        }
+        Expr::Object(ps, line) => {
+            Expr::Object(ps.iter().map(|(k, v)| (k.clone(), subst_ts_expr(v, map))).collect(), *line)
+        }
+        Expr::Arrow { is_async, params, ret_ty, body, line } => {
+            let mut inner = map.clone();
+            for p in params {
+                inner.remove(&safe_ident(&p.name));
+            }
+            Expr::Arrow {
+                is_async: *is_async,
+                params: params.clone(),
+                ret_ty: ret_ty.clone(),
+                body: body.iter().map(|s| subst_ts_stmt(s, &inner)).collect(),
+                line: *line,
+            }
+        }
+        Expr::Unary(op, inner, line) => {
+            Expr::Unary(op, Box::new(subst_ts_expr(inner, map)), *line)
+        }
+        Expr::Postfix(op, inner, line) => {
+            Expr::Postfix(op, Box::new(subst_ts_expr(inner, map)), *line)
+        }
+        Expr::Binary(op, l, r, line) => Expr::Binary(
+            op,
+            Box::new(subst_ts_expr(l, map)),
+            Box::new(subst_ts_expr(r, map)),
+            *line,
+        ),
+        Expr::Ternary(c, t, f, line) => Expr::Ternary(
+            Box::new(subst_ts_expr(c, map)),
+            Box::new(subst_ts_expr(t, map)),
+            Box::new(subst_ts_expr(f, map)),
+            *line,
+        ),
+        Expr::As(e, ty, line) => Expr::As(Box::new(subst_ts_expr(e, map)), ty.clone(), *line),
+        Expr::Call(c, args, line) => Expr::Call(
+            Box::new(subst_ts_expr(c, map)),
+            args.iter().map(|a| subst_ts_expr(a, map)).collect(),
+            *line,
+        ),
+        Expr::New(c, targs, args, line) => Expr::New(
+            Box::new(subst_ts_expr(c, map)),
+            targs.clone(),
+            args.iter().map(|a| subst_ts_expr(a, map)).collect(),
+            *line,
+        ),
+        Expr::Index(b, i, line) => Expr::Index(
+            Box::new(subst_ts_expr(b, map)),
+            Box::new(subst_ts_expr(i, map)),
+            *line,
+        ),
+        Expr::Member { base, field, optional, line } => Expr::Member {
+            base: Box::new(subst_ts_expr(base, map)),
+            field: field.clone(),
+            optional: *optional,
+            line: *line,
+        },
+        other => other.clone(),
     }
 }

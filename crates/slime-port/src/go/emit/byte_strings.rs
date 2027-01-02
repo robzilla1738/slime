@@ -233,7 +233,7 @@ pub(super) fn prefix_results(f: &FuncDecl, results: &[String]) -> bool {
                 if !is_name(n) {
                     return true;
                 }
-                let Some(Expr::Slice(base, None, _, _)) = rhs.get(i) else {
+                let Some(Expr::Slice(base, None, _, _, _)) = rhs.get(i) else {
                     return false;
                 };
                 matches!(base.as_ref(), Expr::Ident(v, _) if v==n)

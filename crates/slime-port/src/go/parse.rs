@@ -1092,11 +1092,14 @@ impl<'a> Parser<'a> {
                     } else {
                         Some(Box::new(self.parse_expr(true)?))
                     };
-                    if self.eat_sym(":") {
-                        let _ = self.parse_expr(true)?;
-                    }
+                    let cap_eq_hi = if self.eat_sym(":") {
+                        let cap = self.parse_expr(true)?;
+                        hi.as_deref().is_some_and(|h| same_simple_expr(h, &cap))
+                    } else {
+                        false
+                    };
                     self.expect_sym("]")?;
-                    expr = Expr::Slice(Box::new(expr), None, hi, line);
+                    expr = Expr::Slice(Box::new(expr), None, hi, cap_eq_hi, line);
                 } else {
                     let lo = self.parse_expr(true)?;
                     if self.eat_sym(":") {
@@ -1105,11 +1108,14 @@ impl<'a> Parser<'a> {
                         } else {
                             Some(Box::new(self.parse_expr(true)?))
                         };
-                        if self.eat_sym(":") {
-                            let _ = self.parse_expr(true)?;
-                        }
+                        let cap_eq_hi = if self.eat_sym(":") {
+                            let cap = self.parse_expr(true)?;
+                            hi.as_deref().is_some_and(|h| same_simple_expr(h, &cap))
+                        } else {
+                            false
+                        };
                         self.expect_sym("]")?;
-                        expr = Expr::Slice(Box::new(expr), Some(Box::new(lo)), hi, line);
+                        expr = Expr::Slice(Box::new(expr), Some(Box::new(lo)), hi, cap_eq_hi, line);
                     } else {
                         self.expect_sym("]")?;
                         expr = Expr::Index(Box::new(expr), Box::new(lo), line);
@@ -1283,6 +1289,14 @@ impl<'a> Parser<'a> {
             }
             other => Err((line, format!("expected Go expression, got {other:?}"))),
         }
+    }
+}
+
+fn same_simple_expr(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Ident(x, _), Expr::Ident(y, _)) => x == y,
+        (Expr::Int(x, _), Expr::Int(y, _)) => x == y,
+        _ => false,
     }
 }
 

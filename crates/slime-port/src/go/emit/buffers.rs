@@ -77,7 +77,7 @@ impl GoCtx {
         let same = |expr: &Expr| matches!(expr,Expr::Ident(name,_) if name==dest);
         let d = safe_ident(dest);
         let len = match base {
-            Expr::Slice(b, None, Some(hi), _) if same(b) => Some(self.index_bound(hi)),
+            Expr::Slice(b, None, Some(hi), _, _) if same(b) => Some(self.index_bound(hi)),
             e if same(e) => None,
             _ => return false,
         };
@@ -104,7 +104,7 @@ impl GoCtx {
                 spread = true;
                 self.helpers.insert(COPY);
                 let array = match src.as_ref() {
-                    Expr::Slice(base, None, None, _)
+                    Expr::Slice(base, None, None, _, _)
                         if matches!(base.as_ref(), Expr::Ident(..)) =>
                     {
                         super::go_root_ident(base).map(|name| safe_ident(&name))

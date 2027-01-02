@@ -252,8 +252,8 @@ pub enum Expr {
     Selector(Box<Expr>, String, usize),
     /// Index `base[idx]`.
     Index(Box<Expr>, Box<Expr>, usize),
-    /// Slice `base[lo:hi]`.
-    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, usize),
+    /// Slice `base[lo:hi]` (last bool = true when 3-index cap equals `hi`, forcing detached copy on `append`).
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, bool, usize),
     /// Call `callee(args)`.
     Call(Box<Expr>, Vec<Expr>, usize),
     /// Composite literal `Type{ elems }` (keyed or positional).
@@ -297,7 +297,7 @@ impl Expr {
             | Self::Ident(_, l)
             | Self::Selector(_, _, l)
             | Self::Index(_, _, l)
-            | Self::Slice(_, _, _, l)
+            | Self::Slice(_, _, _, _, l)
             | Self::Call(_, _, l)
             | Self::CompositeLit { line: l, .. }
             | Self::FuncLit { line: l, .. }

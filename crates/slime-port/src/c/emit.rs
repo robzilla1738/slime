@@ -1193,28 +1193,52 @@ impl CCtx {
                 if matches!(*op, "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") =>
             {
                 let lt = self.infer_expr_type(lhs);
-                let l = self.render_expr(lhs, None);
                 let r_exp = if matches!(*op, "<<=" | ">>=") {
                     Some("u32")
                 } else {
                     lt.as_deref()
                 };
+                // Stabilize side-effecting LHS array index (e.g. `arr[i++] &= 3`) once before RMW.
+                let (prefix, l) = if let Expr::Index(base, idx, _) = lhs.as_ref() {
+                    let b = self.render_expr(base, None);
+                    let idx_ty = self.infer_expr_type(idx);
+                    let idx_s = self.render_expr(idx, Some("usize"));
+                    let idx_expr = if idx_ty.as_deref() == Some("usize") {
+                        idx_s
+                    } else {
+                        format!("({idx_s}).to_usize()")
+                    };
+                    let itmp = format!("_c_idx_{}", self.tmp_id);
+                    self.tmp_id += 1;
+                    let pre = format!("let {itmp}: usize = {idx_expr}\n");
+                    (Some(pre), format!("{b}[{itmp}]"))
+                } else {
+                    (None, self.render_expr(lhs, None))
+                };
                 let r = self.render_expr(rhs, r_exp);
-                if lt.as_deref().is_some_and(is_unsigned_type) {
+                let body = if lt.as_deref().is_some_and(is_unsigned_type) {
                     match *op {
-                        "+=" => return format!("{l} = {l}.wrapping_add({r})"),
-                        "-=" => return format!("{l} = {l}.wrapping_sub({r})"),
-                        "*=" => return format!("{l} = {l}.wrapping_mul({r})"),
-                        "<<=" => return format!("{l} = {l}.wrapping_shl({r})"),
-                        ">>=" => return format!("{l} = {l}.wrapping_shr({r})"),
-                        _ => {}
+                        "+=" => format!("{l} = {l}.wrapping_add({r})"),
+                        "-=" => format!("{l} = {l}.wrapping_sub({r})"),
+                        "*=" => format!("{l} = {l}.wrapping_mul({r})"),
+                        "<<=" => format!("{l} = {l}.wrapping_shl({r})"),
+                        ">>=" => format!("{l} = {l}.wrapping_shr({r})"),
+                        _ if matches!(*op, "&=" | "|=" | "^=" | "/=" | "%=") => {
+                            let bin = &op[..1];
+                            format!("{l} = {l} {bin} ({r})")
+                        }
+                        _ => format!("{l} {op} {r}"),
                     }
-                }
-                if matches!(*op, "&=" | "|=" | "^=" | "/=" | "%=") {
+                } else if matches!(*op, "&=" | "|=" | "^=" | "/=" | "%=") {
                     let bin = &op[..1];
-                    return format!("{l} = {l} {bin} ({r})");
+                    format!("{l} = {l} {bin} ({r})")
+                } else {
+                    format!("{l} {op} {r}")
+                };
+                match prefix {
+                    Some(pre) => format!("{pre}{body}"),
+                    None => body,
                 }
-                format!("{l} {op} {r}")
             }
             Expr::Call(callee, args, line) => {
                 if let Expr::Ident(name, _) = callee.as_ref() {
@@ -1429,8 +1453,12 @@ impl CCtx {
                     format!("({s}).wrapping_to_{dst}()")
                 } else if dst == "i32" && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
                     format!("({s}).trunc_i32()")
+                } else if dst == "i64" && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
+                    format!("({s}).trunc_i64()")
+                } else if dst == "u64" && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
+                    format!("({s}).to_u64()")
                 } else if is_int_type(&dst) && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
-                    format!("({s}).trunc_i32().wrapping_to_{dst}()")
+                    format!("({s}).trunc_i64().wrapping_to_{dst}()")
                 } else if is_int_type(&dst) || matches!(dst.as_str(), "f32" | "f64") {
                     format!("({s}).to_{dst}()")
                 } else {

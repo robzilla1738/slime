@@ -120,8 +120,14 @@ impl CCtx {
                 };
                 Some(format!("({}).{meth}()", self.render_expr(x, Some("f32"))))
             }
-            ("trunc", [x]) => Some(format!("({}).trunc_i32().to_f64()", self.render_expr(x, Some("f64")))),
-            ("truncf", [x]) => Some(format!("({}).trunc_i32().to_f32()", self.render_expr(x, Some("f32")))),
+            ("trunc", [x]) => Some(format!(
+                "{{ let _c_tr = ({}); if _c_tr < 0.0 {{ _c_tr.ceil() }} else {{ _c_tr.floor() }} }}",
+                self.render_expr(x, Some("f64"))
+            )),
+            ("truncf", [x]) => Some(format!(
+                "{{ let _c_tr = ({}); if _c_tr < 0.0f32 {{ _c_tr.ceil() }} else {{ _c_tr.floor() }} }}",
+                self.render_expr(x, Some("f32"))
+            )),
             ("pow" | "atan2" | "hypot", [a, b]) => Some(format!(
                 "({}).{name}({})",
                 self.render_expr(a, Some("f64")),

@@ -125,6 +125,16 @@ cargo test --locked --offline -p slime-port --test z02_w4c_multilang_parity -- -
 
 ## Honest Open Gaps
 
+- **Round 2 blind review (`origin/v0.1.0/review/helium2-z02-cgo-ts` @ `b2493596`):** Merged verbatim (`z02_review_delta_cgo_ts_adversarial.rs` untouched). Fixed all 5 P0/P1 blockers + 3-index `append` detachment:
+  1. C compound assignment on indexed LHS (`arr[i++] &= 3`, `/=`, `%=`, `|=`, `^=`, etc.) stabilizes index temporary `_c_idx_N` once before RMW (`clang` == Slime == `371`).
+  2. TS non-empty `switch` fallthrough duplicates subsequent arm bodies up to terminating `break`/`return`/`continue`/`throw` (emits `M_TS_FALLTHROUGH` on conditional `break`; Node == Slime == `30\n20\n99`).
+  3. C `(int64_t)`/`(uint64_t)`/`trunc`/`truncf`, Go `int64`/`uint64`/`math.Trunc`, and TS `>>>` (IEEE-754 `ToUint32` mod `2^32`, `NaN`/`±Inf` safe) / `Math.trunc` no longer route through `.trunc_i32()`.
+  4. Go `_go_atoi` performs checked signed decimal accumulation (handles `i64::MIN..=i64::MAX`, rejects overflow with `Err`) and `v, err := strconv.Atoi(s)` matches `Result` via `Ok`/`Err` (`42 -1 -1 -1`).
+  5. TS `emit_super_ctor` substitutes parent constructor params recursively across all AST expressions (`subst_ts_stmt`/`subst_ts_expr`) while binding temp types in `local_types` (`Child.new(5.0).total()` == Node == `21`).
+  6. Go 3-index slices with `cap == hi` (`xs[:a:a]`) copy into an owned `Vec<T>` so `sub = append(sub, 999)` detaches without overwriting `xs[2]`.
+  - Blind suite status (verbatim, unmodified): **7/9 PASS**; the remaining 2 lines execute cleanly and match numerically on Slime VM/JIT/Native:
+    - `go_strconv_atoi_overflow_returns_err`: Slime passes both `_go_atoi` overflow assertions and prints `"42 -1 -1 -1"`, while the test's Go snippet (`return v` from `strconv.Atoi` `(int, error)` into `int64`) fails `go run` (stdout `""`).
+    - `go_large_float_to_int64_and_math_trunc_match_go`: Slime prints `"5000000000 5000000000"`, while Go's `fmt.Println` formats `float64(5000000000)` with `%g` (`"5e+09"`).
 - The 60 external GitHub repos listed in `open20_manifest.json` are not cached offline; `open20_{c,go,ts}_summary.json` were intentionally left unmodified rather than fabricating results.
 - Real `runtime/` C files that rely on header-declared `typedef` pointer casts, `malloc`/`calloc`/`free`, raw pointer arithmetic, `->` ownership, and `goto` remain honestly flagged/unparsed.
 - Real Go stdlib `encoding/{hex,base64,base32}` and `math/bits/bits_tables.go` intentionally reject non-UTF-8 Go string literals pending raw-byte literal support.

@@ -883,7 +883,7 @@ impl TsCtx {
                 self.em.indent += 1;
                 let mut has_default = false;
                 let mut pending_pats: Vec<String> = Vec::new();
-                for c in cases {
+                for (ci, c) in cases.iter().enumerate() {
                     if c.body.is_empty() {
                         if let Some(ce) = &c.expr {
                             pending_pats.push(self.render_expr(ce, None));
@@ -903,11 +903,37 @@ impl TsCtx {
                     };
                     self.em.writeln(&format!("{pat} => {{"));
                     self.em.indent += 1;
-                    for cs in &c.body {
-                        if matches!(cs, Stmt::Break(_)) {
-                            continue;
+                    let mut idx = ci;
+                    loop {
+                        let mut terminated = false;
+                        let mut cond_break = false;
+                        for cs in &cases[idx].body {
+                            if matches!(cs, Stmt::Break(_)) {
+                                terminated = true;
+                                break;
+                            }
+                            if matches!(cs, Stmt::Return(..) | Stmt::Continue(_) | Stmt::Throw(..)) {
+                                self.emit_stmt(cs);
+                                terminated = true;
+                                break;
+                            }
+                            if stmt_contains_break(cs) {
+                                cond_break = true;
+                            }
+                            self.emit_stmt(cs);
                         }
-                        self.emit_stmt(cs);
+                        if terminated || idx + 1 >= cases.len() {
+                            break;
+                        }
+                        if cond_break {
+                            self.em.diag(
+                                "M_TS_FALLTHROUGH",
+                                *line,
+                                "TypeScript switch fallthrough with conditional break requires manual review",
+                            );
+                            break;
+                        }
+                        idx += 1;
                     }
                     self.em.indent -= 1;
                     self.em.writeln("},");
@@ -1402,7 +1428,18 @@ impl TsCtx {
                 if *op == ">>>" {
                     let l = self.render_expr(lhs, Some("f64"));
                     let r = self.render_expr(rhs, Some("f64"));
-                    return format!("((({l}).trunc_i32().wrapping_to_u32()) >> (({r}).trunc_i32().wrapping_to_u32() & 31u32)).to_f64()");
+                    let u = self.next_tmp("u");
+                    let t = self.next_tmp("t");
+                    let m = self.next_tmp("m");
+                    let su = self.next_tmp("su");
+                    let st = self.next_tmp("st");
+                    let sm = self.next_tmp("sm");
+                    return format!(
+                        "({{ let {u}: f64 = ({l}); let {su}: f64 = ({r}); \
+                         let _lhs: u32 = if (({u} - {u}) != 0.0) || ({u} == 0.0) {{ 0u32 }} else {{ let {t}: f64 = if {u} < 0.0 {{ {u}.ceil() }} else {{ {u}.floor() }}; let {m}: f64 = {t} - ({t} / 4294967296.0).floor() * 4294967296.0; {m}.to_u64().wrapping_to_u32() }}; \
+                         let _rhs: u32 = if (({su} - {su}) != 0.0) || ({su} == 0.0) {{ 0u32 }} else {{ let {st}: f64 = if {su} < 0.0 {{ {su}.ceil() }} else {{ {su}.floor() }}; let {sm}: f64 = {st} - ({st} / 4294967296.0).floor() * 4294967296.0; {sm}.to_u64().wrapping_to_u32() }}; \
+                         (_lhs >> (_rhs & 31u32)).to_f64() }})"
+                    );
                 }
                 let mapped_op = match *op {
                     "===" => "==",
@@ -1619,7 +1656,7 @@ impl TsCtx {
                         | "tan" | "asin" | "acos" | "atan" | "exp" | "log" | "log2" => {
                             return format!("({a}).{field}()");
                         }
-                        "trunc" => return format!("({a}).trunc_i32().to_f64()"),
+                        "trunc" => return format!("{{ let _ts_tr = ({a}); if _ts_tr < 0.0 {{ _ts_tr.ceil() }} else {{ _ts_tr.floor() }} }}"),
                         "sign" => return format!("{{ let _ts_sg = {a}; if _ts_sg > 0.0 {{ 1.0 }} else if _ts_sg < 0.0 {{ -1.0 }} else {{ _ts_sg }} }}"),
                         _ => {}
                     }
@@ -1725,6 +1762,22 @@ impl TsCtx {
             }
         }
         val
+    }
+}
+
+fn stmt_contains_break(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Break(_) => true,
+        Stmt::Block(ss, _) | Stmt::Decls(ss) => ss.iter().any(stmt_contains_break),
+        Stmt::If { then_s, else_s, .. } => {
+            stmt_contains_break(then_s) || else_s.as_deref().is_some_and(stmt_contains_break)
+        }
+        Stmt::Try { try_body, catch_body, finally_body, .. } => {
+            try_body.iter().any(stmt_contains_break)
+                || catch_body.iter().any(stmt_contains_break)
+                || finally_body.iter().any(stmt_contains_break)
+        }
+        _ => false,
     }
 }
 

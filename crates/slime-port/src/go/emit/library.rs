@@ -171,7 +171,10 @@ impl GoCtx {
                     let meth = name.to_ascii_lowercase();
                     Some(format!("({}).{meth}()", self.render_expr(x, Some("f64"))))
                 }
-                ("Trunc", [x]) => Some(format!("({}).trunc_i32().to_f64()", self.render_expr(x, Some("f64")))),
+                ("Trunc", [x]) => Some(format!(
+                    "{{ let _go_tr = ({}); if _go_tr < 0.0 {{ _go_tr.ceil() }} else {{ _go_tr.floor() }} }}",
+                    self.render_expr(x, Some("f64"))
+                )),
                 ("Pow" | "Min" | "Max" | "Hypot", [a, b]) => {
                     let meth = name.to_ascii_lowercase();
                     Some(format!(
@@ -361,10 +364,20 @@ fn _go_atoi(s: str) -> Result<i64, str> {
     while i < b.len() {
         let d = b[i]
         if d < 48u8 || d > 57u8 { return Err(\"strconv.Atoi: invalid syntax\") }
-        acc = acc.wrapping_mul(10i64).wrapping_add((d - 48u8).to_i64())
+        let dv = (d - 48u8).to_i64()
+        if neg {
+            if acc < -922337203685477580i64 || (acc == -922337203685477580i64 && dv > 8i64) {
+                return Err(\"strconv.Atoi: value out of range\")
+            }
+            acc = acc.wrapping_mul(10i64).wrapping_sub(dv)
+        } else {
+            if acc > 922337203685477580i64 || (acc == 922337203685477580i64 && dv > 7i64) {
+                return Err(\"strconv.Atoi: value out of range\")
+            }
+            acc = acc.wrapping_mul(10i64).wrapping_add(dv)
+        }
         i += 1usize
     }
-    if neg { acc = 0i64.wrapping_sub(acc) }
     Ok(acc)
 }
 ";

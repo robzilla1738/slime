@@ -809,37 +809,46 @@ impl GoCtx {
                         types.extend([Some("i32".to_owned()), Some("i64".to_owned())]);
                     }
                 }
+                let result_sig = match callee.as_ref() {
+                    Expr::Ident(name, _) => self.result_fns.get(&safe_ident(name)).cloned(),
+                    Expr::Selector(base, meth, ln)
+                        if self.imported(base, *ln, "strconv") && meth == "Atoi" =>
+                    {
+                        Some(("i64".to_owned(), "str".to_owned()))
+                    }
+                    _ => None,
+                };
+                if let Some((ok_ty, err_ty)) = result_sig {
+                    if names.len() == 2 {
+                        let res_tmp = self.next_tmp("res");
+                        let value = self.render_expr(call, None);
+                        let zero = go_default_value(&ok_ty);
+                        let (err_wrap, err_opt) = if err_ty == "str" {
+                            ("Some(String.from(_go_err))", "Option<String>".to_owned())
+                        } else {
+                            ("Some(_go_err)", format!("Option<{err_ty}>"))
+                        };
+                        self.em.writeln(&format!("let {res_tmp} = {value}"));
+                        self.em.writeln(&format!(
+                            "let ({}, {}) = match {res_tmp} {{ Ok(_go_ok) => (_go_ok, None), Err(_go_err) => ({zero}, {err_wrap}) }}",
+                            temps[0], temps[1]
+                        ));
+                        for (i, (nm, ty)) in [(names[0].as_str(), ok_ty.as_str()), (names[1].as_str(), err_opt.as_str())].into_iter().enumerate() {
+                            if nm == "_" {
+                                continue;
+                            }
+                            if declared[i] {
+                                self.bind_local(nm, ty.to_owned());
+                                self.em.writeln(&format!("let mut {nm}: {ty} = {}", temps[i]));
+                            } else {
+                                self.em.writeln(&format!("{nm} = {}", temps[i]));
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     let key = safe_ident(name);
-                    if let Some((ok_ty, err_ty)) = self.result_fns.get(&key).cloned() {
-                        if names.len() == 2 {
-                            let res_tmp = self.next_tmp("res");
-                            let value = self.render_expr(call, None);
-                            let zero = go_default_value(&ok_ty);
-                            let (err_wrap, err_opt) = if err_ty == "str" {
-                                ("Some(String.from(_go_err))", "Option<String>".to_owned())
-                            } else {
-                                ("Some(_go_err)", format!("Option<{err_ty}>"))
-                            };
-                            self.em.writeln(&format!("let {res_tmp} = {value}"));
-                            self.em.writeln(&format!(
-                                "let ({}, {}) = match {res_tmp} {{ Ok(_go_ok) => (_go_ok, None), Err(_go_err) => ({zero}, {err_wrap}) }}",
-                                temps[0], temps[1]
-                            ));
-                            for (i, (nm, ty)) in [(names[0].as_str(), ok_ty.as_str()), (names[1].as_str(), err_opt.as_str())].into_iter().enumerate() {
-                                if nm == "_" {
-                                    continue;
-                                }
-                                if declared[i] {
-                                    self.bind_local(nm, ty.to_owned());
-                                    self.em.writeln(&format!("let mut {nm}: {ty} = {}", temps[i]));
-                                } else {
-                                    self.em.writeln(&format!("{nm} = {}", temps[i]));
-                                }
-                            }
-                            return;
-                        }
-                    }
                     if let Some(results) = self.fn_ret_types.get(&key) {
                         if results.len() == names.len() {
                             types.extend(results.iter().cloned().map(Some));
@@ -1554,14 +1563,19 @@ impl GoCtx {
                     other => Some(other.strip_prefix("Vec<")?.strip_suffix('>')?.to_owned()),
                 }
             }
-            Expr::Slice(base, ..) => self.infer_expr_type(base).map(|ty| match ty.as_str() {
-                "Vec<u8>" | "_GoString" => "[u8]".to_owned(),
-                "String" => "str".to_owned(),
-                other => other
-                    .strip_prefix("Vec<")
-                    .and_then(|s| s.strip_suffix('>'))
-                    .map(|inner| format!("[{inner}]"))
-                    .unwrap_or_else(|| other.to_owned()),
+            Expr::Slice(base, _, _, cap_eq_hi, _) => self.infer_expr_type(base).map(|ty| {
+                if *cap_eq_hi && ty.starts_with("Vec<") {
+                    return ty;
+                }
+                match ty.as_str() {
+                    "Vec<u8>" | "_GoString" => "[u8]".to_owned(),
+                    "String" => "str".to_owned(),
+                    other => other
+                        .strip_prefix("Vec<")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .map(|inner| format!("[{inner}]"))
+                        .unwrap_or_else(|| other.to_owned()),
+                }
             }),
             Expr::Selector(base, field, line) => {
                 if self.imported(base, *line, "unicode/utf8")
@@ -1752,10 +1766,10 @@ impl GoCtx {
                 };
                 format!("{b}[{i}]")
             }
-            Expr::Slice(base, lo, hi, _) => {
+            Expr::Slice(base, lo, hi, cap_eq_hi, _) => {
+                let bty = self.infer_expr_type(base);
                 let mut b = self.render_expr(base, None);
-                if self
-                    .infer_expr_type(base)
+                if bty
                     .as_deref()
                     .is_some_and(|t| t == "_GoString" || t.starts_with("Vec<"))
                 {
@@ -1769,7 +1783,15 @@ impl GoCtx {
                     .as_ref()
                     .map(|e| self.index_bound(e))
                     .unwrap_or_else(|| format!("{b}.len()"));
-                format!("{b}[{l}..{h}]")
+                let view = format!("{b}[{l}..{h}]");
+                if *cap_eq_hi && bty.as_deref().is_some_and(|t| t.starts_with("Vec<")) {
+                    let vt = self.next_tmp("sc");
+                    let it = self.next_tmp("sx");
+                    let ty = bty.unwrap_or_default();
+                    format!("{{ let mut {vt}: {ty} = Vec.new(); for {it} in {view} {{ {vt}.push({it}) }}; {vt} }}")
+                } else {
+                    view
+                }
             }
             Expr::Call(callee, args, line) => self.render_call(callee, args, *line),
             Expr::CompositeLit { ty, elems, line } => {
@@ -2083,10 +2105,11 @@ impl GoCtx {
                     let arg_ty = self.infer_expr_type(&args[0]);
                     let s = self.render_expr(&args[0], None);
                     if matches!(arg_ty.as_deref(), Some("f32" | "f64")) {
-                        return if target == "i32" {
-                            format!("({s}).trunc_i32()")
-                        } else {
-                            format!("({s}).trunc_i32().wrapping_to_{target}()")
+                        return match target {
+                            "i32" => format!("({s}).trunc_i32()"),
+                            "i64" => format!("({s}).trunc_i64()"),
+                            "u64" => format!("({s}).to_u64()"),
+                            _ => format!("({s}).trunc_i64().wrapping_to_{target}()"),
                         };
                     }
                     return format!("({s}).wrapping_to_{target}()");
