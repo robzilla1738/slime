@@ -1079,50 +1079,65 @@ impl Wideband {
     }
 
     pub fn mix(mut self, input: [f32], channels: usize, rate: usize, mut output: Vec<f32>, start: usize) {
-        let poles = [1746i32,14986i32,39083i32,6854i32,25769i32,55542i32]
+        let poles = [
+            1746.0f64 / 65536.0f64, 14986.0f64 / 65536.0f64, 39083.0f64 / 65536.0f64,
+            6854.0f64 / 65536.0f64, 25769.0f64 / 65536.0f64, 55542.0f64 / 65536.0f64,
+        ]
         let ratio = 48usize / rate
         let delay = if rate == 16usize { 7usize } else if rate == 12usize { 4usize } else { 0usize }
-        let coefficients = [189i32,-600i32,617i32,30567i32,117i32,-159i32,-1070i32,29704i32,
-                            52i32,221i32,-2392i32,28276i32,-4i32,529i32,-3350i32,26341i32,
-                            -48i32,758i32,-3956i32,23973i32,-80i32,905i32,-4235i32,21254i32,
-                            -99i32,972i32,-4222i32,18278i32,-107i32,967i32,-3957i32,15143i32,
-                            -103i32,896i32,-3487i32,11950i32,-91i32,773i32,-2865i32,8798i32,
-                            -71i32,611i32,-2143i32,5784i32,-46i32,425i32,-1375i32,2996i32]
+        let coefficients = [
+            189.0f64 / 32768.0f64, -600.0f64 / 32768.0f64, 617.0f64 / 32768.0f64, 30567.0f64 / 32768.0f64,
+            117.0f64 / 32768.0f64, -159.0f64 / 32768.0f64, -1070.0f64 / 32768.0f64, 29704.0f64 / 32768.0f64,
+            52.0f64 / 32768.0f64, 221.0f64 / 32768.0f64, -2392.0f64 / 32768.0f64, 28276.0f64 / 32768.0f64,
+            -4.0f64 / 32768.0f64, 529.0f64 / 32768.0f64, -3350.0f64 / 32768.0f64, 26341.0f64 / 32768.0f64,
+            -48.0f64 / 32768.0f64, 758.0f64 / 32768.0f64, -3956.0f64 / 32768.0f64, 23973.0f64 / 32768.0f64,
+            -80.0f64 / 32768.0f64, 905.0f64 / 32768.0f64, -4235.0f64 / 32768.0f64, 21254.0f64 / 32768.0f64,
+            -99.0f64 / 32768.0f64, 972.0f64 / 32768.0f64, -4222.0f64 / 32768.0f64, 18278.0f64 / 32768.0f64,
+            -107.0f64 / 32768.0f64, 967.0f64 / 32768.0f64, -3957.0f64 / 32768.0f64, 15143.0f64 / 32768.0f64,
+            -103.0f64 / 32768.0f64, 896.0f64 / 32768.0f64, -3487.0f64 / 32768.0f64, 11950.0f64 / 32768.0f64,
+            -91.0f64 / 32768.0f64, 773.0f64 / 32768.0f64, -2865.0f64 / 32768.0f64, 8798.0f64 / 32768.0f64,
+            -71.0f64 / 32768.0f64, 611.0f64 / 32768.0f64, -2143.0f64 / 32768.0f64, 5784.0f64 / 32768.0f64,
+            -46.0f64 / 32768.0f64, 425.0f64 / 32768.0f64, -1375.0f64 / 32768.0f64, 2996.0f64 / 32768.0f64,
+        ]
         for i in 0usize..(input.len() / channels) {
             for c in 0usize..channels {
                 let index = c * 7usize + self.cursor
-                let sample = if delay == 0usize { input[channels * i + c].to_f64() } else { self.delay[index] }
-                self.delay[index] = input[channels * i + c].to_f64()
+                let in_s = input[channels * i + c].to_f64()
+                let sample = if delay == 0usize { in_s } else { self.delay[index] }
+                self.delay[index] = in_s
                 let base = c * 8usize
-                let mut pair = [0.0f64; 2]
-                for phase in 0usize..2usize {
-                    let branch = phase * 3usize
-                    let mut x = sample
-                    for k in branch..(branch + 3usize) {
-                        let j = c * 6usize + k
-                        let diff = (x - self.state[j]) * poles[k].to_f64() / 65536.0f64
-                        let y = self.state[j] + diff
-                        self.state[j] = x + diff
-                        x = y
-                    }
-                    pair[phase] = saturate(x)
-                }
+                let sbase = c * 6usize
+                let mut x0 = sample
+                let d0 = (x0 - self.state[sbase]) * poles[0usize]; let y0 = self.state[sbase] + d0; self.state[sbase] = x0 + d0; x0 = y0
+                let d1 = (x0 - self.state[sbase + 1usize]) * poles[1usize]; let y1 = self.state[sbase + 1usize] + d1; self.state[sbase + 1usize] = x0 + d1; x0 = y1
+                let d2 = (x0 - self.state[sbase + 2usize]) * poles[2usize]; let y2 = self.state[sbase + 2usize] + d2; self.state[sbase + 2usize] = x0 + d2; x0 = y2
+                let p0 = saturate(x0)
+                let mut x1 = sample
+                let d3 = (x1 - self.state[sbase + 3usize]) * poles[3usize]; let y3 = self.state[sbase + 3usize] + d3; self.state[sbase + 3usize] = x1 + d3; x1 = y3
+                let d4 = (x1 - self.state[sbase + 4usize]) * poles[4usize]; let y4 = self.state[sbase + 4usize] + d4; self.state[sbase + 4usize] = x1 + d4; x1 = y4
+                let d5 = (x1 - self.state[sbase + 5usize]) * poles[5usize]; let y5 = self.state[sbase + 5usize] + d5; self.state[sbase + 5usize] = x1 + d5; x1 = y5
+                let p1 = saturate(x1)
                 for phase in 0usize..ratio {
                     let index12 = 24usize * phase / ratio
                     let row = index12 % 12usize
-                    let mut value = 0.0f64
-                    for k in 0usize..8usize {
-                        let off = k + index12 / 12usize
-                        let tap = if off < 8usize { self.taps[base + off] } else { pair[0usize] }
-                        let coeff = if k < 4usize { 4usize * row + k } else { (11usize - row) * 4usize + 7usize - k }
-                        value += tap * coefficients[coeff].to_f64()
-                    }
+                    let off0 = index12 / 12usize
+                    let r0 = 4usize * row
+                    let r1 = (11usize - row) * 4usize
+                    let mut value = self.taps[base + off0] * coefficients[r0]
+                    value += self.taps[base + off0 + 1usize] * coefficients[r0 + 1usize]
+                    value += self.taps[base + off0 + 2usize] * coefficients[r0 + 2usize]
+                    value += self.taps[base + off0 + 3usize] * coefficients[r0 + 3usize]
+                    value += self.taps[base + off0 + 4usize] * coefficients[r1 + 3usize]
+                    value += self.taps[base + off0 + 5usize] * coefficients[r1 + 2usize]
+                    value += self.taps[base + off0 + 6usize] * coefficients[r1 + 1usize]
+                    let t7 = if off0 == 0usize { self.taps[base + 7usize] } else { p0 }
+                    value += t7 * coefficients[r1]
                     let dst = start + (i * ratio + phase) * channels + c
-                    output[dst] += saturate(value / 32768.0f64).to_f32()
+                    output[dst] += saturate(value).to_f32()
                 }
                 for j in 0usize..6usize { self.taps[base + j] = self.taps[base + 2usize + j] }
-                self.taps[base + 6usize] = pair[0usize]
-                self.taps[base + 7usize] = pair[1usize]
+                self.taps[base + 6usize] = p0
+                self.taps[base + 7usize] = p1
             }
             if delay != 0usize { self.cursor = (self.cursor + 1usize) % delay }
         }

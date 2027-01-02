@@ -212,6 +212,9 @@ fn parse_flac_metadata(data: [u8], limits: MediaLimits) -> Result<(FlacStreamInf
             }
             let min_fs = read_u24_be(data, body_off + 4usize)?
             let max_fs = read_u24_be(data, body_off + 7usize)?
+            if max_fs != 0u32 && min_fs > max_fs {
+                return Err(media_err(.InvalidHeader, body_off + 4usize, 431u32))
+            }
             let packed = ((data[body_off + 10usize].to_u64() << 56u32) |
                 (data[body_off + 11usize].to_u64() << 48u32) |
                 (data[body_off + 12usize].to_u64() << 40u32) |
@@ -397,6 +400,9 @@ fn decode_subframe(mut br: FlacBits, block_size: usize, bps: u32) -> Result<Vec<
         }
         let qlp_prec = qlp_prec_raw + 1u32
         let qlp_shift = br.read_i64(5u32)?
+        if qlp_shift < 0i64 {
+            return Err(media_err(.InvalidData, br.byte_pos, 456u32))
+        }
         let mut coeffs: Vec<i64> = Vec.with_capacity(order)
         i = 0usize
         while i < order {
@@ -414,11 +420,7 @@ fn decode_subframe(mut br: FlacBits, block_size: usize, bps: u32) -> Result<Vec<
                 sum = sum.wrapping_add(coeffs[j].wrapping_mul(samples[n - 1usize - j]))
                 j += 1usize
             }
-            let pred = if qlp_shift >= 0i64 {
-                sum >> qlp_shift.to_u32()
-            } else {
-                sum << (0i64.wrapping_sub(qlp_shift)).to_u32()
-            }
+            let pred = sum >> qlp_shift.to_u32()
             samples.push(pred.wrapping_add(res[r]))
             r += 1usize
         }
@@ -435,13 +437,171 @@ fn decode_subframe(mut br: FlacBits, block_size: usize, bps: u32) -> Result<Vec<
     Ok(samples)
 }
 
+fn md5_rotl(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+fn md5_k(i: usize) -> u32 {
+    let tbl = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+        0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+        0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+        0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+        0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+        0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+        0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+        0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+        0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    tbl[i]
+}
+
+fn md5_shift(i: usize) -> u32 {
+    let s = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    s[i]
+}
+
+struct Md5State {
+    h0: u32,
+    h1: u32,
+    h2: u32,
+    h3: u32,
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Md5State {
+    fn new() -> Md5State {
+        Md5State {
+            h0: 0x67452301u32,
+            h1: 0xefcdab89u32,
+            h2: 0x98badcfeu32,
+            h3: 0x10325476u32,
+            buf: [0u8; 64],
+            buf_len: 0usize,
+            total_bytes: 0u64,
+        }
+    }
+
+    fn compress(mut self) {
+        let mut m = [0u32; 16]
+        for i in 0usize..16usize {
+            let o = i * 4usize
+            m[i] = self.buf[o].to_u32() |
+                (self.buf[o + 1usize].to_u32() << 8u32) |
+                (self.buf[o + 2usize].to_u32() << 16u32) |
+                (self.buf[o + 3usize].to_u32() << 24u32)
+        }
+        let mut a = self.h0
+        let mut b = self.h1
+        let mut c = self.h2
+        let mut d = self.h3
+        for i in 0usize..64usize {
+            let mut f = 0u32
+            let mut g = 0usize
+            if i < 16usize {
+                f = (b & c) | ((b ^ 0xffffffffu32) & d)
+                g = i
+            } else if i < 32usize {
+                f = (d & b) | ((d ^ 0xffffffffu32) & c)
+                g = (5usize * i + 1usize) & 15usize
+            } else if i < 48usize {
+                f = b ^ c ^ d
+                g = (3usize * i + 5usize) & 15usize
+            } else {
+                f = c ^ (b | (d ^ 0xffffffffu32))
+                g = (7usize * i) & 15usize
+            }
+            let tmp = d
+            d = c
+            c = b
+            let sum = a.wrapping_add(f).wrapping_add(md5_k(i)).wrapping_add(m[g])
+            b = b.wrapping_add(md5_rotl(sum, md5_shift(i)))
+            a = tmp
+        }
+        self.h0 = self.h0.wrapping_add(a)
+        self.h1 = self.h1.wrapping_add(b)
+        self.h2 = self.h2.wrapping_add(c)
+        self.h3 = self.h3.wrapping_add(d)
+    }
+
+    fn push_byte(mut self, byte: u8) {
+        self.buf[self.buf_len] = byte
+        self.buf_len += 1usize
+        self.total_bytes += 1u64
+        if self.buf_len == 64usize {
+            self.compress()
+            self.buf_len = 0usize
+        }
+    }
+
+    fn push_sample_le(mut self, sample: i64, sample_bytes: usize) {
+        // Two's-complement conversion without trapping on negative i64 values.
+        let mut u = if sample >= 0i64 {
+            sample.to_u64()
+        } else {
+            sample.wrapping_add(9223372036854775807i64).wrapping_add(1i64).to_u64() | 0x8000000000000000u64
+        }
+        for _ in 0usize..sample_bytes {
+            self.push_byte((u & 0xffu64).to_u8())
+            u = u >> 8u32
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 16] {
+        let bit_len = self.total_bytes * 8u64
+        self.push_byte(0x80u8)
+        while self.buf_len != 56usize {
+            self.push_byte(0u8)
+        }
+        for i in 0usize..8usize {
+            self.buf[56usize + i] = ((bit_len >> (i * 8usize).to_u32()) & 0xffu64).to_u8()
+        }
+        self.compress()
+        let mut out = [0u8; 16]
+        let ws = [self.h0, self.h1, self.h2, self.h3]
+        for wi in 0usize..4usize {
+            for bi in 0usize..4usize {
+                out[wi * 4usize + bi] = ((ws[wi] >> (bi * 8usize).to_u32()) & 0xffu32).to_u8()
+            }
+        }
+        out
+    }
+}
+
+fn md5_is_nonzero(digest: [u8; 16]) -> bool {
+    for i in 0usize..16usize {
+        if digest[i] != 0u8 { return true }
+    }
+    false
+}
+
 /// Decodes a FLAC file into interleaved normalized `f32` PCM samples.
-/// Strictly verifies frame header CRC-8 and frame footer CRC-16 on every frame.
+/// Strictly verifies frame header CRC-8, frame footer CRC-16, and non-zero STREAMINFO MD5.
 pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
     let (info, start_off) = parse_flac_metadata(data, limits)?
     if info.total_samples > 0u64 {
         validate_audio_samples(info.sample_rate, info.channels, info.total_samples, limits, 4usize)?
     }
+    let check_md5 = md5_is_nonzero(info.md5)
+    let mut md5 = Md5State.new()
     let mut out: Vec<f32> = Vec.new()
     let mut pos = start_off
     let mut frames_decoded = 0usize
@@ -548,6 +708,9 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
             else if bps_code == 6u32 { 24u32 }
             else if bps_code == 7u32 { 32u32 }
             else { return Err(media_err(.InvalidData, pos + 3usize, 473u32)) }
+        if block_size > info.max_block_size.to_usize() {
+            return Err(media_err(.InvalidData, pos + 2usize, 478u32))
+        }
         let next_frames = total_frames_out + block_size.to_u64()
         validate_audio_samples(info.sample_rate, info.channels, next_frames, limits, pos)?
         br.byte_pos = hpos
@@ -576,7 +739,8 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
         if got_crc16 != want_crc16 {
             return Err(media_err(.InvalidChecksum, footer_off, 475u32))
         }
-        // Stereo decorrelation & normalized f32 interleave.
+        // Stereo decorrelation, RFC 9639 MD5 feed, and normalized f32 interleave.
+        let sample_bytes = ((bps + 7u32) / 8u32).to_usize()
         let scale = pow(2.0f64, (bps - 1u32).to_f64())
         let mut i = 0usize
         if ch_code == 8u32 {
@@ -585,6 +749,7 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
                 let l = chans[0usize][i]
                 let s = chans[1usize][i]
                 let r = l.wrapping_sub(s)
+                if check_md5 { md5.push_sample_le(l, sample_bytes); md5.push_sample_le(r, sample_bytes) }
                 out.push((l.to_f64() / scale).to_f32())
                 out.push((r.to_f64() / scale).to_f32())
                 i += 1usize
@@ -595,6 +760,7 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
                 let s = chans[0usize][i]
                 let r = chans[1usize][i]
                 let l = r.wrapping_add(s)
+                if check_md5 { md5.push_sample_le(l, sample_bytes); md5.push_sample_le(r, sample_bytes) }
                 out.push((l.to_f64() / scale).to_f32())
                 out.push((r.to_f64() / scale).to_f32())
                 i += 1usize
@@ -607,6 +773,7 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
                 let mid = (m << 1u32).wrapping_add(s & 1i64)
                 let l = (mid.wrapping_add(s)) >> 1u32
                 let r = (mid.wrapping_sub(s)) >> 1u32
+                if check_md5 { md5.push_sample_le(l, sample_bytes); md5.push_sample_le(r, sample_bytes) }
                 out.push((l.to_f64() / scale).to_f32())
                 out.push((r.to_f64() / scale).to_f32())
                 i += 1usize
@@ -615,7 +782,9 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
             while i < block_size {
                 let mut ch = 0usize
                 while ch < channels {
-                    out.push((chans[ch][i].to_f64() / scale).to_f32())
+                    let v = chans[ch][i]
+                    if check_md5 { md5.push_sample_le(v, sample_bytes) }
+                    out.push((v.to_f64() / scale).to_f32())
                     ch += 1usize
                 }
                 i += 1usize
@@ -627,6 +796,14 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
     if info.total_samples > 0u64 && total_frames_out != info.total_samples {
         return Err(media_err(.Truncated, pos, 477u32))
     }
+    if check_md5 {
+        let got_md5 = md5.finalize()
+        for k in 0usize..16usize {
+            if got_md5[k] != info.md5[k] {
+                return Err(media_err(.InvalidChecksum, 22usize + k, 479u32))
+            }
+        }
+    }
     Ok(AudioPcm {
         sample_rate: info.sample_rate,
         channels: info.channels,
@@ -634,4 +811,15 @@ pub fn decode_flac(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErr
         frames: total_frames_out,
         samples: out,
     })
+}
+
+test "md5 matches RFC 1321 abc vector" {
+    let mut s = Md5State.new()
+    s.push_byte(97u8); s.push_byte(98u8); s.push_byte(99u8)
+    let d = s.finalize()
+    let want = [
+        0x90u8, 0x01u8, 0x50u8, 0x98u8, 0x3cu8, 0xd2u8, 0x4fu8, 0xb0u8,
+        0xd6u8, 0x96u8, 0x3fu8, 0x7du8, 0x28u8, 0xe1u8, 0x7fu8, 0x72u8,
+    ]
+    for i in 0usize..16usize { assert d[i] == want[i] }
 }

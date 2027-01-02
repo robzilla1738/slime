@@ -40,6 +40,22 @@ fn is_float_guid(guid: [u8]) -> bool {
         guid[12usize] == 0x00u8 && guid[13usize] == 0x38u8 && guid[14usize] == 0x9bu8 && guid[15usize] == 0x71u8
 }
 
+fn is_alaw_guid(guid: [u8]) -> bool {
+    guid.len() == 16usize &&
+        guid[0usize] == 0x06u8 && guid[1usize] == 0x00u8 && guid[2usize] == 0x00u8 && guid[3usize] == 0x00u8 &&
+        guid[4usize] == 0x00u8 && guid[5usize] == 0x00u8 && guid[6usize] == 0x10u8 && guid[7usize] == 0x00u8 &&
+        guid[8usize] == 0x80u8 && guid[9usize] == 0x00u8 && guid[10usize] == 0x00u8 && guid[11usize] == 0xaau8 &&
+        guid[12usize] == 0x00u8 && guid[13usize] == 0x38u8 && guid[14usize] == 0x9bu8 && guid[15usize] == 0x71u8
+}
+
+fn is_mulaw_guid(guid: [u8]) -> bool {
+    guid.len() == 16usize &&
+        guid[0usize] == 0x07u8 && guid[1usize] == 0x00u8 && guid[2usize] == 0x00u8 && guid[3usize] == 0x00u8 &&
+        guid[4usize] == 0x00u8 && guid[5usize] == 0x00u8 && guid[6usize] == 0x10u8 && guid[7usize] == 0x00u8 &&
+        guid[8usize] == 0x80u8 && guid[9usize] == 0x00u8 && guid[10usize] == 0x00u8 && guid[11usize] == 0xaau8 &&
+        guid[12usize] == 0x00u8 && guid[13usize] == 0x38u8 && guid[14usize] == 0x9bu8 && guid[15usize] == 0x71u8
+}
+
 fn f32_from_bits(bits: u32) -> f32 {
     let sign = if (bits & 0x80000000u32) != 0u32 { -1.0f32 } else { 1.0f32 }
     let exp = ((bits >> 23u32) & 0xffu32).to_i32()
@@ -92,15 +108,16 @@ fn clamp_sample(s: f32) -> f32 {
     }
 }
 
-/// Parses and validates RIFF/WAVE headers without allocating sample buffers.
+/// Parses and validates RIFF/WAVE and RF64/WAVE headers without allocating sample buffers.
 pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError> {
-    let (info, _) = parse(data, limits)?
+    let (info, _, _) = parse(data, limits)?
     Ok(info)
 }
 
-fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError> {
+fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo, usize, u16), MediaError> {
     let mut format = 0usize
     let mut fact: Option<u64> = None
+    let mut valid_bits_out = 0u16
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 300u32))
     }
@@ -110,16 +127,32 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
     if data.len() < 12usize {
         return Err(media_err(.Truncated, 0usize, 302u32))
     }
-    if !match_fourcc(data, 0usize, 82u8, 73u8, 70u8, 70u8) ||
+    let is_rf64 = match_fourcc(data, 0usize, 82u8, 70u8, 54u8, 52u8)
+    let is_riff = match_fourcc(data, 0usize, 82u8, 73u8, 70u8, 70u8)
+    if (!is_riff && !is_rf64) ||
         !match_fourcc(data, 8usize, 87u8, 65u8, 86u8, 69u8)
     {
         return Err(media_err(.InvalidMagic, 0usize, 303u32))
     }
-    let riff_size = read_u32_le(data, 4usize)?.to_usize()
-    if riff_size < 4usize || data.len().saturating_sub(8usize) < riff_size {
-        return Err(media_err(.Truncated, 4usize, 303u32))
+    let riff_size_raw = read_u32_le(data, 4usize)?
+    let mut file_end = data.len()
+    let mut ds64_data_size = 0u64
+    let mut saw_ds64 = false
+    if is_rf64 {
+        if riff_size_raw != 0xffffffffu32 {
+            let riff_size = riff_size_raw.to_usize()
+            if riff_size < 4usize || data.len().saturating_sub(8usize) < riff_size {
+                return Err(media_err(.Truncated, 4usize, 303u32))
+            }
+            file_end = checked_add_usize(riff_size, 8usize, 4usize)?
+        }
+    } else {
+        let riff_size = riff_size_raw.to_usize()
+        if riff_size < 4usize || data.len().saturating_sub(8usize) < riff_size {
+            return Err(media_err(.Truncated, 4usize, 303u32))
+        }
+        file_end = checked_add_usize(riff_size, 8usize, 4usize)?
     }
-    let file_end = checked_add_usize(riff_size, 8usize, 4usize)?
     let mut pos = 12usize
     let mut chunks = 0usize
     let mut saw_fmt = false
@@ -143,12 +176,42 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
         if file_end.saturating_sub(pos) < 8usize {
             break
         }
-        let csize = read_u32_le(data, pos + 4usize)?.to_usize()
+        let csize_raw = read_u32_le(data, pos + 4usize)?
         let body_off = pos + 8usize
+        let is_ds64_chunk = is_rf64 && match_fourcc(data, pos, 100u8, 115u8, 54u8, 52u8)
+        let is_data_chunk = match_fourcc(data, pos, 100u8, 97u8, 116u8, 97u8)
+        let mut csize = csize_raw.to_usize()
+        if is_data_chunk && is_rf64 && csize_raw == 0xffffffffu32 {
+            if !saw_ds64 {
+                return Err(media_err(.InvalidHeader, pos, 323u32))
+            }
+            if ds64_data_size > limits.max_input_bytes.to_u64() {
+                return Err(media_err(.LimitExceeded, body_off, 324u32))
+            }
+            csize = ds64_data_size.to_usize()
+        }
         if file_end.saturating_sub(body_off) < csize {
             return Err(media_err(.Truncated, body_off, 305u32))
         }
-        if match_fourcc(data, pos, 102u8, 109u8, 116u8, 32u8) {
+        if is_ds64_chunk {
+            if saw_ds64 || csize < 28usize {
+                return Err(media_err(.InvalidHeader, body_off, 325u32))
+            }
+            let r64 = read_u64_le(data, body_off)?
+            let d64 = read_u64_le(data, body_off + 8usize)?
+            if r64 < 4u64 {
+                return Err(media_err(.InvalidHeader, body_off, 326u32))
+            }
+            if r64 > limits.max_input_bytes.to_u64() || d64 > limits.max_input_bytes.to_u64() {
+                return Err(media_err(.LimitExceeded, body_off, 327u32))
+            }
+            if data.len().saturating_sub(8usize).to_u64() < r64 {
+                return Err(media_err(.Truncated, body_off, 328u32))
+            }
+            file_end = checked_add_usize(r64.to_usize(), 8usize, body_off)?
+            ds64_data_size = d64
+            saw_ds64 = true
+        } else if match_fourcc(data, pos, 102u8, 109u8, 116u8, 32u8) {
             if csize < 16usize {
                 return Err(media_err(.InvalidHeader, body_off, 306u32))
             }
@@ -159,6 +222,7 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
             let bits = read_u16_le(data, body_off + 14usize)?
             let mut eff_fmt = fmt_tag
             let mut mask = 0u32
+            let mut eff_valid_bits = bits
             if fmt_tag == 0xfffeu16 {
                 if csize < 40usize {
                     return Err(media_err(.InvalidHeader, body_off, 307u32))
@@ -171,12 +235,19 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
                 if valid_bits_ext > bits {
                     return Err(media_err(.InvalidHeader, body_off + 18usize, 308u32))
                 }
+                if valid_bits_ext > 0u16 {
+                    eff_valid_bits = valid_bits_ext
+                }
                 mask = read_u32_le(data, body_off + 20usize)?
                 let guid = data[(body_off + 24usize)..(body_off + 40usize)]
                 if is_pcm_guid(guid) {
                     eff_fmt = 1u16
                 } else if is_float_guid(guid) {
                     eff_fmt = 3u16
+                } else if is_alaw_guid(guid) {
+                    eff_fmt = 6u16
+                } else if is_mulaw_guid(guid) {
+                    eff_fmt = 7u16
                 } else {
                     return Err(media_err(.UnsupportedCodec, body_off + 24usize, 309u32))
                 }
@@ -215,11 +286,12 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
             info.bits_per_sample = bits
             info.block_align = block_align
             info.channel_mask = mask
+            valid_bits_out = eff_valid_bits
             saw_fmt = true
         } else if match_fourcc(data, pos, 102u8, 97u8, 99u8, 116u8) {
             if csize < 4usize || fact.is_some() { return Err(media_err(.InvalidHeader, pos, 317u32)) }
             fact = Some(read_u32_le(data, body_off)?.to_u64())
-        } else if match_fourcc(data, pos, 100u8, 97u8, 116u8, 97u8) {
+        } else if is_data_chunk {
             if !saw_data {
                 info.data_offset = body_off
                 info.data_bytes = csize
@@ -228,6 +300,9 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
         }
         let pad = csize & 1usize
         pos = checked_add_usize(body_off, checked_add_usize(csize, pad, pos)?, pos)?
+    }
+    if is_rf64 && !saw_ds64 {
+        return Err(media_err(.InvalidHeader, 12usize, 329u32))
     }
     if !saw_fmt || !saw_data {
         return Err(media_err(.InvalidHeader, pos, 315u32))
@@ -256,16 +331,21 @@ fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError>
     }
     validate_audio_samples(info.sample_rate, info.channels.to_u32(), frames, limits, info.data_offset)?
     info.frames = frames
-    Ok((info,format))
+    Ok((info, format, valid_bits_out))
 }
 
-/// Decodes a RIFF/WAVE file into interleaved `f32` samples clamped to `[-1.0, 1.0]`.
+/// Decodes a RIFF/WAVE or RF64/WAVE file into interleaved `f32` samples clamped to `[-1.0, 1.0]`.
 pub fn decode_wav(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
-    let (info,format) = parse(data, limits)?
+    let (info, format, valid_bits) = parse(data, limits)?
     let total_samples = (info.frames * info.channels.to_u64()).to_usize()
     let mut out: Vec<f32> = Vec.with_capacity(total_samples)
     let mut off = info.data_offset
     let bits = info.bits_per_sample
+    let pad_shift = if info.audio_format == 1u16 && valid_bits > 0u16 && valid_bits < bits {
+        (bits - valid_bits).to_u32()
+    } else {
+        0u32
+    }
     let mut i = 0usize
     if info.audio_format == 2u16 || info.audio_format == 17u16 {
         let channels = info.channels.to_usize()
@@ -287,32 +367,33 @@ pub fn decode_wav(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErro
             out.push(compand_sample(data[off + j], info.audio_format == 6u16))
         }
     } else if info.audio_format == 1u16 {
+        let pad_mask = if pad_shift > 0u32 { 0i32.wrapping_sub(1i32 << pad_shift) } else { -1i32 }
         if bits == 8u16 {
             while i < total_samples {
-                let s = (data[off].to_i32() - 128i32).to_f32() / 128.0f32
-                out.push(clamp_sample(s))
+                let raw = (data[off].to_i32() - 128i32) & pad_mask
+                out.push(clamp_sample(raw.to_f32() / 128.0f32))
                 off += 1usize
                 i += 1usize
             }
         } else if bits == 16u16 {
             while i < total_samples {
-                let s = read_i16_le(data, off)?.to_f32() / 32768.0f32
-                out.push(clamp_sample(s))
+                let raw = read_i16_le(data, off)?.to_i32() & pad_mask
+                out.push(clamp_sample(raw.to_f32() / 32768.0f32))
                 off += 2usize
                 i += 1usize
             }
         } else if bits == 24u16 {
             while i < total_samples {
                 let u = read_u24_le(data, off)?
-                let s = if u >= 8388608u32 { u.to_i32() - 16777216i32 } else { u.to_i32() }
+                let s = (if u >= 8388608u32 { u.to_i32() - 16777216i32 } else { u.to_i32() }) & pad_mask
                 out.push(clamp_sample(s.to_f32() / 8388608.0f32))
                 off += 3usize
                 i += 1usize
             }
         } else {
             while i < total_samples {
-                let s = read_i32_le(data, off)?.to_f64() / 2147483648.0f64
-                out.push(clamp_sample(s.to_f32()))
+                let s = read_i32_le(data, off)? & pad_mask
+                out.push(clamp_sample((s.to_f64() / 2147483648.0f64).to_f32()))
                 off += 4usize
                 i += 1usize
             }

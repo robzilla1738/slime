@@ -1,9 +1,134 @@
-//! Pointwise `@cpu_gpu` media kernels for color conversion and alpha compositing.
+//! Pointwise and explicit `@gpu(compute)` media kernels for color conversion,
+//! image/frame resizing, separable 2D blur, and alpha compositing.
 //! Compiles to CPU code and Naga shaders (WGSL, SPIR-V, MSL, HLSL).
+
+use super.common.{MediaError, MediaLimits, media_err, checked_mul_u64, validate_image_rgba_bytes}
+
+/// Uniform parameters for `yuv_to_rgba_planar` (32 bytes, 8x u32).
+/// `matrix`: 0 = BT.601, 1 = BT.709, 2 = BT.2020 NCL.
+/// `subsampling`: 0 = 4:4:4, 1 = 4:2:2, 2 = 4:2:0.
+@copy
+pub struct YuvParams {
+    pub width: u32,
+    pub height: u32,
+    pub matrix: u32,
+    pub bit_depth: u32,
+    pub subsampling: u32,
+    pub full_range: u32,
+    pub y_stride: u32,
+    pub uv_stride: u32,
+}
+
+/// Uniform parameters for `resize_rgba` (32 bytes, 8x u32).
+/// `method`: 0 = bilinear, 1 = bicubic (Catmull-Rom).
+@copy
+pub struct ResizeParams {
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+    pub method: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+/// Uniform parameters for `blur_rgba_pass` (32 bytes).
+/// `axis`: 0 = horizontal, 1 = vertical. `mode`: 0 = box, 1 = Gaussian.
+@copy
+pub struct BlurParams {
+    pub width: u32,
+    pub height: u32,
+    pub axis: u32,
+    pub mode: u32,
+    pub radius: u32,
+    pub sigma: f32,
+    pub premult: u32,
+    pub pad0: u32,
+}
 
 @no_alloc
 fn clamp01(x: f32) -> f32 {
     clamp(x, 0.0f32, 1.0f32)
+}
+
+@no_alloc
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@no_alloc
+fn pack_rgba8(c: vec4) -> u32 {
+    let r = clamp(c.x * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u32()
+    let g = clamp(c.y * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u32()
+    let b = clamp(c.z * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u32()
+    let a = clamp(c.w * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u32()
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+@no_alloc
+fn yuv_sample_to_rgba(
+    y_raw: u32,
+    u_raw: u32,
+    v_raw: u32,
+    matrix: u32,
+    bit_depth: u32,
+    full_range: u32,
+    alpha: f32,
+) -> vec4 {
+    let shift_f = if bit_depth == 10u32 { 4.0f32 } else if bit_depth == 12u32 { 16.0f32 } else { 1.0f32 }
+    let max_v = if bit_depth == 10u32 { 1023.0f32 } else if bit_depth == 12u32 { 4095.0f32 } else { 255.0f32 }
+    let yf = y_raw.to_f32()
+    let uf = u_raw.to_f32()
+    let vf = v_raw.to_f32()
+    let yn = if full_range != 0u32 {
+        yf / max_v
+    } else {
+        (yf - 16.0f32 * shift_f) / (219.0f32 * shift_f)
+    }
+    let cb = if full_range != 0u32 {
+        (uf - 128.0f32 * shift_f) / max_v
+    } else {
+        (uf - 128.0f32 * shift_f) / (224.0f32 * shift_f)
+    }
+    let cr = if full_range != 0u32 {
+        (vf - 128.0f32 * shift_f) / max_v
+    } else {
+        (vf - 128.0f32 * shift_f) / (224.0f32 * shift_f)
+    }
+    let mut r_cr = 1.402f32
+    let mut g_cb = -0.344136286f32
+    let mut g_cr = -0.714136286f32
+    let mut b_cb = 1.772f32
+    if matrix == 1u32 {
+        r_cr = 1.5748f32
+        g_cb = -0.187324273f32
+        g_cr = -0.468124273f32
+        b_cb = 1.8556f32
+    } else if matrix == 2u32 {
+        r_cr = 1.4746f32
+        g_cb = -0.164553127f32
+        g_cr = -0.571353127f32
+        b_cb = 1.8814f32
+    }
+    vec4(
+        clamp01(yn + r_cr * cr),
+        clamp01(yn + g_cb * cb + g_cr * cr),
+        clamp01(yn + b_cb * cb),
+        clamp01(alpha),
+    )
+}
+
+@no_alloc
+fn cubic_catmull_rom(t: f32) -> f32 {
+    let x = abs(t)
+    if x <= 1.0f32 {
+        (1.5f32 * x - 2.5f32) * x * x + 1.0f32
+    } else if x < 2.0f32 {
+        ((-0.5f32 * x + 2.5f32) * x - 4.0f32) * x + 2.0f32
+    } else {
+        0.0f32
+    }
 }
 
 @no_alloc
@@ -142,4 +267,369 @@ pub fn composite_over_u8(
     let b = clamp(out.z * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
     let a = clamp(out.w * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
     (r, g, b, a)
+}
+
+/// Converts one YUV sample (8/10/12-bit, BT.601/709/2020, limited/full range) to RGBA (`[0, 1]`).
+@cpu_gpu
+pub fn yuv_to_rgba_pointwise(
+    yuv: vec3,
+    @uniform matrix: u32,
+    @uniform bit_depth: u32,
+    @uniform full_range: u32,
+) -> vec4 {
+    let max_v = if bit_depth == 10u32 { 1023.0f32 } else if bit_depth == 12u32 { 4095.0f32 } else { 255.0f32 }
+    yuv_sample_to_rgba(
+        clamp(yuv.x * max_v + 0.5f32, 0.0f32, max_v).trunc_i32().to_u32(),
+        clamp(yuv.y * max_v + 0.5f32, 0.0f32, max_v).trunc_i32().to_u32(),
+        clamp(yuv.z * max_v + 0.5f32, 0.0f32, max_v).trunc_i32().to_u32(),
+        matrix, bit_depth, full_range, 1.0f32,
+    )
+}
+
+/// Planar YUV (8/10/12-bit, 4:4:4/4:2:2/4:2:0, limited/full, BT.601/709/2020) -> packed RGBA8.
+@gpu(compute)
+@workgroup_size(64)
+pub fn yuv_to_rgba_planar(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) y_plane: gpu_buf<u32>,
+    @storage(read) u_plane: gpu_buf<u32>,
+    @storage(read) v_plane: gpu_buf<u32>,
+    @storage(read_write) rgba: gpu_buf<u32>,
+    @uniform yuv_params: YuvParams,
+) {
+    let idx = gid.x
+    let total = yuv_params.width * yuv_params.height
+    if idx >= total {
+        return
+    }
+    let x = idx % yuv_params.width
+    let y = idx / yuv_params.width
+    let ux = if yuv_params.subsampling == 0u32 { x } else { x / 2u32 }
+    let uy = if yuv_params.subsampling == 2u32 { y / 2u32 } else { y }
+    let y_raw = y_plane[y * yuv_params.y_stride + x]
+    let uv_idx = uy * yuv_params.uv_stride + ux
+    let u_raw = u_plane[uv_idx]
+    let v_raw = v_plane[uv_idx]
+    rgba[idx] = pack_rgba8(yuv_sample_to_rgba(
+        y_raw, u_raw, v_raw,
+        yuv_params.matrix, yuv_params.bit_depth, yuv_params.full_range, 1.0f32,
+    ))
+}
+
+/// Bilinear (`method = 0`) and bicubic Catmull-Rom (`method = 1`) RGBA resizer.
+@gpu(compute)
+@workgroup_size(64)
+pub fn resize_rgba(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<vec4>,
+    @storage(read_write) dst: gpu_buf<vec4>,
+    @uniform resize_params: ResizeParams,
+) {
+    let idx = gid.x
+    let total = resize_params.dst_w * resize_params.dst_h
+    if idx >= total {
+        return
+    }
+    let x = idx % resize_params.dst_w
+    let y = idx / resize_params.dst_w
+    let sw_i = resize_params.src_w.to_i32()
+    let sh_i = resize_params.src_h.to_i32()
+    let sx = (x.to_f32() + 0.5f32) * (resize_params.src_w.to_f32() / resize_params.dst_w.to_f32()) - 0.5f32
+    let sy = (y.to_f32() + 0.5f32) * (resize_params.src_h.to_f32() / resize_params.dst_h.to_f32()) - 0.5f32
+    let x0 = floor(sx).trunc_i32()
+    let y0 = floor(sy).trunc_i32()
+    if resize_params.method == 0u32 {
+        let fx = sx - x0.to_f32()
+        let fy = sy - y0.to_f32()
+        let xa = clamp_i32(x0, 0i32, sw_i - 1i32).to_u32()
+        let xb = clamp_i32(x0 + 1i32, 0i32, sw_i - 1i32).to_u32()
+        let ya = clamp_i32(y0, 0i32, sh_i - 1i32).to_u32()
+        let yb = clamp_i32(y0 + 1i32, 0i32, sh_i - 1i32).to_u32()
+        let p00 = src[ya * resize_params.src_w + xa]
+        let p10 = src[ya * resize_params.src_w + xb]
+        let p01 = src[yb * resize_params.src_w + xa]
+        let p11 = src[yb * resize_params.src_w + xb]
+        let top = p00 * (1.0f32 - fx) + p10 * fx
+        let bot = p01 * (1.0f32 - fx) + p11 * fx
+        let res = top * (1.0f32 - fy) + bot * fy
+        dst[idx] = vec4(clamp01(res.x), clamp01(res.y), clamp01(res.z), clamp01(res.w))
+    } else {
+        let mut acc = vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let mut wsum = 0.0f32
+        let mut ky = -1i32
+        while ky <= 2i32 {
+            let cy = clamp_i32(y0 + ky, 0i32, sh_i - 1i32).to_u32()
+            let wy = cubic_catmull_rom(sy - (y0 + ky).to_f32())
+            let mut kx = -1i32
+            while kx <= 2i32 {
+                let cx = clamp_i32(x0 + kx, 0i32, sw_i - 1i32).to_u32()
+                let wx = cubic_catmull_rom(sx - (x0 + kx).to_f32())
+                let wt = wx * wy
+                acc = acc + src[cy * resize_params.src_w + cx] * wt
+                wsum += wt
+                kx += 1i32
+            }
+            ky += 1i32
+        }
+        let inv = if abs(wsum) > 0.0000001f32 { 1.0f32 / wsum } else { 1.0f32 }
+        let res = acc * inv
+        dst[idx] = vec4(clamp01(res.x), clamp01(res.y), clamp01(res.z), clamp01(res.w))
+    }
+}
+
+/// One separable 1D pass of a 2D box (`mode = 0`) or Gaussian (`mode = 1`) RGBA blur.
+@gpu(compute)
+@workgroup_size(64)
+pub fn blur_rgba_pass(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<vec4>,
+    @storage(read_write) dst: gpu_buf<vec4>,
+    @uniform blur_params: BlurParams,
+) {
+    let idx = gid.x
+    let total = blur_params.width * blur_params.height
+    if idx >= total {
+        return
+    }
+    let x = (idx % blur_params.width).to_i32()
+    let y = (idx / blur_params.width).to_i32()
+    let w_i = blur_params.width.to_i32()
+    let h_i = blur_params.height.to_i32()
+    let rad = blur_params.radius.to_i32()
+    let sig = if blur_params.sigma > 0.001f32 { blur_params.sigma } else { 0.001f32 }
+    let two_s2 = 2.0f32 * sig * sig
+    let mut sr = 0.0f32
+    let mut sg = 0.0f32
+    let mut sb = 0.0f32
+    let mut sa = 0.0f32
+    let mut ws = 0.0f32
+    let mut k = 0i32 - rad
+    while k <= rad {
+        let kf = k.to_f32()
+        let wt = if blur_params.mode == 0u32 { 1.0f32 } else { exp((0.0f32 - kf * kf) / two_s2) }
+        let sx = if blur_params.axis == 0u32 { clamp_i32(x + k, 0i32, w_i - 1i32).to_u32() } else { x.to_u32() }
+        let sy = if blur_params.axis == 1u32 { clamp_i32(y + k, 0i32, h_i - 1i32).to_u32() } else { y.to_u32() }
+        let p = src[sy * blur_params.width + sx]
+        if blur_params.premult != 0u32 {
+            sr += p.x * p.w * wt
+            sg += p.y * p.w * wt
+            sb += p.z * p.w * wt
+            sa += p.w * wt
+        } else {
+            sr += p.x * wt
+            sg += p.y * wt
+            sb += p.z * wt
+            sa += p.w * wt
+        }
+        ws += wt
+        k += 1i32
+    }
+    let inv = if ws > 0.0000001f32 { 1.0f32 / ws } else { 1.0f32 }
+    if blur_params.premult != 0u32 {
+        let a = sa * inv
+        if a <= 0.00001f32 {
+            dst[idx] = vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        } else {
+            dst[idx] = vec4(
+                clamp01((sr * inv) / a),
+                clamp01((sg * inv) / a),
+                clamp01((sb * inv) / a),
+                clamp01(a),
+            )
+        }
+    } else {
+        dst[idx] = vec4(clamp01(sr * inv), clamp01(sg * inv), clamp01(sb * inv), clamp01(sa * inv))
+    }
+}
+
+/// CPU reference matching `yuv_to_rgba_planar`, enforcing `MediaLimits`.
+pub fn yuv_to_rgba_cpu(
+    y_plane: [u32],
+    u_plane: [u32],
+    v_plane: [u32],
+    params: YuvParams,
+    limits: MediaLimits,
+) -> Result<Vec<u32>, MediaError> {
+    if params.width == 0u32 || params.height == 0u32 {
+        return Err(media_err(.InvalidDimensions, 0usize, 1400u32))
+    }
+    if params.matrix > 2u32 || params.subsampling > 2u32 ||
+       (params.bit_depth != 8u32 && params.bit_depth != 10u32 && params.bit_depth != 12u32)
+    {
+        return Err(media_err(.InvalidHeader, 0usize, 1401u32))
+    }
+    let _out_bytes = validate_image_rgba_bytes(params.width, params.height, limits, 0usize)?
+    let w = params.width.to_usize()
+    let h = params.height.to_usize()
+    let ys = params.y_stride.to_usize()
+    let uvs = params.uv_stride.to_usize()
+    let cw = if params.subsampling == 0u32 { w } else { (w + 1usize) / 2usize }
+    let ch = if params.subsampling == 2u32 { (h + 1usize) / 2usize } else { h }
+    if ys < w || uvs < cw {
+        return Err(media_err(.InvalidHeader, 0usize, 1402u32))
+    }
+    let min_y_u64 = checked_mul_u64((h - 1usize).to_u64(), ys.to_u64(), 0usize)? + w.to_u64()
+    let min_uv_u64 = checked_mul_u64((ch - 1usize).to_u64(), uvs.to_u64(), 0usize)? + cw.to_u64()
+    if y_plane.len().to_u64() < min_y_u64 || u_plane.len().to_u64() < min_uv_u64 || v_plane.len().to_u64() < min_uv_u64 {
+        return Err(media_err(.Truncated, 0usize, 1403u32))
+    }
+    let mut out: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0usize..h {
+        let uy = if params.subsampling == 2u32 { y / 2usize } else { y }
+        for x in 0usize..w {
+            let ux = if params.subsampling == 0u32 { x } else { x / 2usize }
+            let uv_i = uy * uvs + ux
+            out.push(pack_rgba8(yuv_sample_to_rgba(
+                y_plane[y * ys + x], u_plane[uv_i], v_plane[uv_i],
+                params.matrix, params.bit_depth, params.full_range, 1.0f32,
+            )))
+        }
+    }
+    Ok(out)
+}
+
+/// CPU reference matching `resize_rgba`, enforcing `MediaLimits`.
+pub fn resize_rgba_cpu(
+    src: [vec4],
+    params: ResizeParams,
+    limits: MediaLimits,
+) -> Result<Vec<vec4>, MediaError> {
+    if params.src_w == 0u32 || params.src_h == 0u32 || params.dst_w == 0u32 || params.dst_h == 0u32 || params.method > 1u32 {
+        return Err(media_err(.InvalidDimensions, 0usize, 1410u32))
+    }
+    let _src_bytes = validate_image_rgba_bytes(params.src_w, params.src_h, limits, 0usize)?
+    let _dst_bytes = validate_image_rgba_bytes(params.dst_w, params.dst_h, limits, 0usize)?
+    let sw = params.src_w.to_usize()
+    let sh = params.src_h.to_usize()
+    let dw = params.dst_w.to_usize()
+    let dh = params.dst_h.to_usize()
+    if src.len().to_u64() < checked_mul_u64(sw.to_u64(), sh.to_u64(), 0usize)? {
+        return Err(media_err(.Truncated, 0usize, 1411u32))
+    }
+    let sw_i = params.src_w.to_i32()
+    let sh_i = params.src_h.to_i32()
+    let mut out: Vec<vec4> = Vec.with_capacity(dw * dh)
+    for y in 0usize..dh {
+        let sy = (y.to_f32() + 0.5f32) * (sh.to_f32() / dh.to_f32()) - 0.5f32
+        let y0 = floor(sy).trunc_i32()
+        for x in 0usize..dw {
+            let sx = (x.to_f32() + 0.5f32) * (sw.to_f32() / dw.to_f32()) - 0.5f32
+            let x0 = floor(sx).trunc_i32()
+            if params.method == 0u32 {
+                let fx = sx - x0.to_f32()
+                let fy = sy - y0.to_f32()
+                let xa = clamp_i32(x0, 0i32, sw_i - 1i32).to_usize()
+                let xb = clamp_i32(x0 + 1i32, 0i32, sw_i - 1i32).to_usize()
+                let ya = clamp_i32(y0, 0i32, sh_i - 1i32).to_usize()
+                let yb = clamp_i32(y0 + 1i32, 0i32, sh_i - 1i32).to_usize()
+                let top = src[ya * sw + xa] * (1.0f32 - fx) + src[ya * sw + xb] * fx
+                let bot = src[yb * sw + xa] * (1.0f32 - fx) + src[yb * sw + xb] * fx
+                let res = top * (1.0f32 - fy) + bot * fy
+                out.push(vec4(clamp01(res.x), clamp01(res.y), clamp01(res.z), clamp01(res.w)))
+            } else {
+                let mut acc = vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                let mut wsum = 0.0f32
+                let mut ky = -1i32
+                while ky <= 2i32 {
+                    let cy = clamp_i32(y0 + ky, 0i32, sh_i - 1i32).to_usize()
+                    let wy = cubic_catmull_rom(sy - (y0 + ky).to_f32())
+                    let mut kx = -1i32
+                    while kx <= 2i32 {
+                        let cx = clamp_i32(x0 + kx, 0i32, sw_i - 1i32).to_usize()
+                        let wt = cubic_catmull_rom(sx - (x0 + kx).to_f32()) * wy
+                        acc = acc + src[cy * sw + cx] * wt
+                        wsum += wt
+                        kx += 1i32
+                    }
+                    ky += 1i32
+                }
+                let inv = if abs(wsum) > 0.0000001f32 { 1.0f32 / wsum } else { 1.0f32 }
+                let res = acc * inv
+                out.push(vec4(clamp01(res.x), clamp01(res.y), clamp01(res.z), clamp01(res.w)))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// CPU reference matching two separable passes of `blur_rgba_pass`, enforcing `MediaLimits`.
+pub fn blur_rgba_cpu(
+    src: [vec4],
+    params: BlurParams,
+    limits: MediaLimits,
+) -> Result<Vec<vec4>, MediaError> {
+    if params.width == 0u32 || params.height == 0u32 || params.axis > 1u32 || params.mode > 1u32 || params.radius > 64u32 {
+        return Err(media_err(.InvalidHeader, 0usize, 1420u32))
+    }
+    let _bytes = validate_image_rgba_bytes(params.width, params.height, limits, 0usize)?
+    let w = params.width.to_usize()
+    let h = params.height.to_usize()
+    if src.len().to_u64() < checked_mul_u64(w.to_u64(), h.to_u64(), 0usize)? {
+        return Err(media_err(.Truncated, 0usize, 1421u32))
+    }
+    let w_i = params.width.to_i32()
+    let h_i = params.height.to_i32()
+    let rad = params.radius.to_i32()
+    let sig = if params.sigma > 0.001f32 { params.sigma } else { 0.001f32 }
+    let two_s2 = 2.0f32 * sig * sig
+    let mut out: Vec<vec4> = Vec.with_capacity(w * h)
+    for y in 0usize..h {
+        for x in 0usize..w {
+            let mut sr = 0.0f32; let mut sg = 0.0f32; let mut sb = 0.0f32; let mut sa = 0.0f32; let mut ws = 0.0f32
+            let mut k = 0i32 - rad
+            while k <= rad {
+                let kf = k.to_f32()
+                let wt = if params.mode == 0u32 { 1.0f32 } else { exp((0.0f32 - kf * kf) / two_s2) }
+                let sx = if params.axis == 0u32 { clamp_i32(x.to_i32() + k, 0i32, w_i - 1i32).to_usize() } else { x }
+                let sy = if params.axis == 1u32 { clamp_i32(y.to_i32() + k, 0i32, h_i - 1i32).to_usize() } else { y }
+                let p = src[sy * w + sx]
+                if params.premult != 0u32 {
+                    sr += p.x * p.w * wt; sg += p.y * p.w * wt; sb += p.z * p.w * wt; sa += p.w * wt
+                } else {
+                    sr += p.x * wt; sg += p.y * wt; sb += p.z * wt; sa += p.w * wt
+                }
+                ws += wt
+                k += 1i32
+            }
+            let inv = if ws > 0.0000001f32 { 1.0f32 / ws } else { 1.0f32 }
+            if params.premult != 0u32 {
+                let a = sa * inv
+                if a <= 0.00001f32 { out.push(vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32)) }
+                else { out.push(vec4(clamp01((sr * inv) / a), clamp01((sg * inv) / a), clamp01((sb * inv) / a), clamp01(a))) }
+            } else {
+                out.push(vec4(clamp01(sr * inv), clamp01(sg * inv), clamp01(sb * inv), clamp01(sa * inv)))
+            }
+        }
+    }
+    Ok(out)
+}
+
+test "gpu cpu kernels match neutral gray across matrices, depths, and ranges" {
+    let lim = MediaLimits.strict_default()
+    for matrix in 0u32..3u32 {
+        for depth in [8u32, 10u32, 12u32] {
+            let shift = 1u32 << (depth - 8u32)
+            let y_mid = 126u32 * shift
+            let uv_mid = 128u32 * shift
+            let ybuf = [y_mid, y_mid, y_mid, y_mid]
+            let uvbuf = [uv_mid, uv_mid, uv_mid, uv_mid]
+            for sub in 0u32..3u32 {
+                let uvs = if sub == 0u32 { 2u32 } else { 1u32 }
+                for fr in 0u32..2u32 {
+                    let p = YuvParams { width: 2u32, height: 2u32, matrix, bit_depth: depth, subsampling: sub, full_range: fr, y_stride: 2u32, uv_stride: uvs }
+                    let rgba = yuv_to_rgba_cpu(ybuf, uvbuf, uvbuf, p, lim).expect("yuv ok")
+                    let r = rgba[0usize] & 0xffu32
+                    let g = (rgba[0usize] >> 8u32) & 0xffu32
+                    let b = (rgba[0usize] >> 16u32) & 0xffu32
+                    let a = (rgba[0usize] >> 24u32) & 0xffu32
+                    assert r == g && g == b && a == 255u32
+                }
+            }
+        }
+    }
+    let src = [vec4(1.0f32, 0.0f32, 0.0f32, 1.0f32), vec4(0.0f32, 0.0f32, 1.0f32, 1.0f32)]
+    let rsz = resize_rgba_cpu(src, ResizeParams { src_w: 2u32, src_h: 1u32, dst_w: 4u32, dst_h: 1u32, method: 0u32, pad0: 0u32, pad1: 0u32, pad2: 0u32 }, lim).expect("resize ok")
+    assert rsz[0usize].x > 0.99f32 && rsz[3usize].z > 0.99f32
+    let blr = blur_rgba_cpu(src, BlurParams { width: 2u32, height: 1u32, axis: 0u32, mode: 1u32, radius: 1u32, sigma: 1.0f32, premult: 0u32, pad0: 0u32 }, lim).expect("blur ok")
+    assert blr[0usize].x > 0.5f32 && blr[0usize].z > 0.1f32
 }
