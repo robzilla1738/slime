@@ -441,9 +441,10 @@ impl MirLowerCtx<'_> {
             },
             writes: Some(writes),
         };
+        let fns_before_par = self.module.functions.len();
         self.emit_par_for_reduce(bc, spec, span);
         if gpu_eligible_sig {
-            let par_pair = self.module.functions.iter().rev().find_map(|f| match &f.intrinsic {
+            let par_pair = self.module.functions[fns_before_par..].iter().rev().find_map(|f| match &f.intrinsic {
                 Some(MirIntrinsic::ParForReduce { map_leaf, merge, .. }) => Some((*map_leaf, *merge)),
                 _ => None,
             });
@@ -550,40 +551,411 @@ impl MirLowerCtx<'_> {
             self.module.functions.truncate(prev_fns);
             return;
         };
-        if let Some((map_leaf, merge, env_struct, world_field, out_view_field)) = par_meta {
-            let world_bytes = gpu_abi_exact_bytes(&self.module, &world_ty);
-            let out_bytes = gpu_abi_exact_bytes(&self.module, &ret_ty);
-            let cap_bytes: Option<Vec<u32>> = captures
+        let Some((map_leaf, merge, env_struct, world_field, out_view_field)) = par_meta else {
+            return;
+        };
+        let (Some(wb), Some(ob), Some(cbs)) = (
+            gpu_abi_exact_bytes(&self.module, &world_ty),
+            gpu_abi_exact_bytes(&self.module, &ret_ty),
+            captures
                 .iter()
                 .map(|(_, ty, _)| gpu_abi_exact_bytes(&self.module, ty))
-                .collect();
-            if let (Some(wb), Some(ob), Some(cbs)) = (world_bytes, out_bytes, cap_bytes) {
-                if let Ok(bundle) = slime_gpu::compile_gpu_module(
-                    &lowered.gpu_module,
-                    &slime_gpu::BackendLimits::default(),
-                    &slime_gpu::CompileOptions::default(),
-                ) {
-                    if let Some(entry) = bundle.manifest.entry_points.first() {
-                        self.module.fork_gpu_kernels.push(slime_mir::ForkGpuKernel {
-                            map_leaf,
-                            merge,
-                            kernel_fn: Some(gfid),
-                            env_struct,
-                            world_field,
-                            out_view_field,
-                            capture_fields: (0..captures.len() as u32).collect(),
-                            msl_source: format!("#pragma clang fp contract(off)\n{}", bundle.shaders.msl),
-                            msl_entry: entry.msl_name.clone(),
-                            workgroup_x: 64,
-                            world_bytes: wb,
-                            capture_bytes: cbs,
-                            out_bytes: ob,
-                        });
+                .collect::<Option<Vec<u32>>>(),
+        ) else {
+            return;
+        };
+        let Ok(bundle) = slime_gpu::compile_gpu_module(
+            &lowered.gpu_module,
+            &slime_gpu::BackendLimits::default(),
+            &slime_gpu::CompileOptions::default(),
+        ) else {
+            return;
+        };
+        let Some(entry) = bundle.manifest.entry_points.first() else {
+            return;
+        };
+        // Only attach automatic runtime GPU dispatch metadata when the body and
+        // all reachable callees are statically proven trap-free (so auto-dispatch
+        // can never silently swallow CPU DivideByZero / IntegerOverflow / cast traps).
+        if !fork_gpu_fn_is_trap_free(
+            &self.module,
+            gfid,
+            Some(p_ord),
+            &mut std::collections::BTreeSet::new(),
+        ) {
+            return;
+        }
+        self.module.fork_gpu_kernels.push(slime_mir::ForkGpuKernel {
+            map_leaf,
+            merge,
+            kernel_fn: Some(gfid),
+            env_struct,
+            world_field,
+            out_view_field,
+            capture_fields: (0..captures.len() as u32).collect(),
+            msl_source: format!("#pragma clang fp contract(off)\n{}", bundle.shaders.msl),
+            msl_entry: entry.msl_name.clone(),
+            workgroup_x: 64,
+            world_bytes: wb,
+            capture_bytes: cbs,
+            out_bytes: ob,
+        });
+    }
+}
+
+/// Fail-closed static proof that a `forks(...)` GPU candidate function and all
+/// reachable callees cannot trap on any input (with `ord_param < len <= u32::MAX`
+/// guaranteed by `try_dispatch_fork_gpu` at dispatch time).
+fn fork_gpu_fn_is_trap_free(
+    module: &slime_mir::Module,
+    fid: FuncId,
+    ord_param: Option<LocalId>,
+    visiting: &mut std::collections::BTreeSet<FuncId>,
+) -> bool {
+    use std::collections::{BTreeMap, BTreeSet};
+    if !visiting.insert(fid) {
+        return false;
+    }
+    let Some(func) = module.functions.get(fid.index()) else {
+        visiting.remove(&fid);
+        return false;
+    };
+    if func.intrinsic.is_some() || func.blocks.is_empty() {
+        visiting.remove(&fid);
+        return false;
+    }
+
+    let is_unsigned_int = |ty: &Type| matches!(ty, Type::U32 | Type::U64);
+    let operand_ty = |op: &Operand| -> Option<Type> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => {
+                slime_mir::place_type(module, func, p).ok().map(|(t, _)| t)
+            }
+            Operand::Const(c) => match c {
+                ConstValue::U32(_) => Some(Type::U32),
+                ConstValue::I32(_) => Some(Type::I32),
+                ConstValue::U64(_) => Some(Type::U64),
+                ConstValue::I64(_) => Some(Type::I64),
+                ConstValue::F32(_) => Some(Type::F32),
+                ConstValue::F64(_) => Some(Type::F64),
+                ConstValue::Bool(_) => Some(Type::Bool),
+                ConstValue::Unit => Some(Type::Unit),
+                _ => None,
+            },
+            Operand::FuncRef(_) => None,
+        }
+    };
+    let place_is_safe = |p: &Place| {
+        p.projections
+            .iter()
+            .all(|pr| matches!(pr, slime_mir::Projection::Field(_) | slime_mir::Projection::Deref))
+    };
+
+    // Track locals strictly holding `ord_param` (never overwritten with another value).
+    let mut ord_locals = BTreeSet::new();
+    if let Some(op) = ord_param {
+        ord_locals.insert(op);
+    }
+    loop {
+        let mut changed = false;
+        let mut reassigned_non_ord = BTreeSet::new();
+        for blk in &func.blocks {
+            for st in &blk.stmts {
+                if let Statement::Assign { place, rvalue, .. } = st {
+                    if place.projections.is_empty() {
+                        let from_ord = matches!(
+                            rvalue,
+                            Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                                if src.projections.is_empty() && ord_locals.contains(&src.local)
+                        );
+                        if !from_ord {
+                            reassigned_non_ord.insert(place.local);
+                        }
                     }
                 }
             }
         }
+        ord_locals.retain(|l| !reassigned_non_ord.contains(l));
+        for blk in &func.blocks {
+            for st in &blk.stmts {
+                if let Statement::Assign { place, rvalue, .. } = st {
+                    if place.projections.is_empty() && !reassigned_non_ord.contains(&place.local) {
+                        let from_ord = matches!(
+                            rvalue,
+                            Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                                if src.projections.is_empty() && ord_locals.contains(&src.local)
+                        );
+                        if from_ord && ord_locals.insert(place.local) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
+
+    // Forward must-dataflow: locals proven strictly `< MAX` for their unsigned type (U32/U64).
+    let mut in_facts: BTreeMap<slime_mir::BlockId, BTreeSet<LocalId>> = BTreeMap::new();
+    in_facts.insert(func.entry_block, BTreeSet::new());
+    let mut work = vec![func.entry_block];
+    let step_facts = |blk: &slime_mir::BasicBlock, start: &BTreeSet<LocalId>| {
+        let mut cur = start.clone();
+        let mut lt_defs: BTreeMap<LocalId, LocalId> = BTreeMap::new();
+        for st in &blk.stmts {
+            if let Statement::Assign { place, rvalue, .. } = st {
+                if place.projections.is_empty() {
+                    cur.remove(&place.local);
+                    lt_defs.remove(&place.local);
+                    lt_defs.retain(|_, &mut tracked| tracked != place.local);
+                    if let Rvalue::BinaryOp { op, lhs, rhs } = rvalue {
+                        let maybe_k = match op {
+                            BinOp::Lt => match (lhs, operand_ty(rhs)) {
+                                (Operand::Copy(p) | Operand::Move(p), Some(rty))
+                                    if p.projections.is_empty()
+                                        && is_unsigned_int(&rty)
+                                        && func.locals.get(p.local.index()).is_some_and(|l| l.ty == rty) =>
+                                {
+                                    Some(p.local)
+                                }
+                                _ => None,
+                            },
+                            BinOp::Gt => match (rhs, operand_ty(lhs)) {
+                                (Operand::Copy(p) | Operand::Move(p), Some(lty))
+                                    if p.projections.is_empty()
+                                        && is_unsigned_int(&lty)
+                                        && func.locals.get(p.local.index()).is_some_and(|l| l.ty == lty) =>
+                                {
+                                    Some(p.local)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(k) = maybe_k {
+                            lt_defs.insert(place.local, k);
+                        }
+                    }
+                }
+            }
+        }
+        let mut then_facts = cur.clone();
+        if let Terminator::Branch { cond: Operand::Copy(cp) | Operand::Move(cp), .. } = &blk.terminator {
+            if cp.projections.is_empty() {
+                if let Some(&k) = lt_defs.get(&cp.local) {
+                    then_facts.insert(k);
+                }
+            }
+        }
+        (cur, then_facts)
+    };
+    while let Some(bid) = work.pop() {
+        let Some(blk) = func.blocks.get(bid.index()) else { continue };
+        let Some(entry_f) = in_facts.get(&bid).cloned() else { continue };
+        let (fall_f, then_f) = step_facts(blk, &entry_f);
+        let edges: Vec<(slime_mir::BlockId, &BTreeSet<LocalId>)> = match &blk.terminator {
+            Terminator::Branch { then_block, else_block, .. } => {
+                vec![(*then_block, &then_f), (*else_block, &fall_f)]
+            }
+            other => other.successors().into_iter().map(|s| (s, &fall_f)).collect(),
+        };
+        for (succ, ef) in edges {
+            let update = match in_facts.get_mut(&succ) {
+                None => {
+                    in_facts.insert(succ, ef.clone());
+                    true
+                }
+                Some(prev) => {
+                    let old_len = prev.len();
+                    prev.retain(|l| ef.contains(l));
+                    prev.len() != old_len
+                }
+            };
+            if update {
+                work.push(succ);
+            }
+        }
+    }
+
+    let const_is_one = |op: &Operand| {
+        matches!(op, Operand::Const(ConstValue::U32(1) | ConstValue::U64(1)))
+    };
+    let binop_is_safe = |op: BinOp, lhs: &Operand, rhs: &Operand, lt_bounded: &BTreeSet<LocalId>| -> bool {
+        if slime_mir::ops::binop_spec(op).traps.is_empty() {
+            return true;
+        }
+        match op {
+            BinOp::CheckedAdd => {
+                let bounded_inc = match (lhs, rhs) {
+                    (Operand::Copy(p) | Operand::Move(p), r)
+                        if p.projections.is_empty() && lt_bounded.contains(&p.local) && const_is_one(r) =>
+                    {
+                        true
+                    }
+                    (l, Operand::Copy(p) | Operand::Move(p))
+                        if p.projections.is_empty() && lt_bounded.contains(&p.local) && const_is_one(l) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if bounded_inc {
+                    return true;
+                }
+                match (lhs, rhs) {
+                    (Operand::Const(ConstValue::U32(a)), Operand::Const(ConstValue::U32(b))) => a.checked_add(*b).is_some(),
+                    (Operand::Const(ConstValue::I32(a)), Operand::Const(ConstValue::I32(b))) => a.checked_add(*b).is_some(),
+                    (Operand::Const(ConstValue::U64(a)), Operand::Const(ConstValue::U64(b))) => a.checked_add(*b).is_some(),
+                    (Operand::Const(ConstValue::I64(a)), Operand::Const(ConstValue::I64(b))) => a.checked_add(*b).is_some(),
+                    _ => false,
+                }
+            }
+            BinOp::CheckedSub => match (lhs, rhs) {
+                (Operand::Const(ConstValue::U32(a)), Operand::Const(ConstValue::U32(b))) => a.checked_sub(*b).is_some(),
+                (Operand::Const(ConstValue::I32(a)), Operand::Const(ConstValue::I32(b))) => a.checked_sub(*b).is_some(),
+                (Operand::Const(ConstValue::U64(a)), Operand::Const(ConstValue::U64(b))) => a.checked_sub(*b).is_some(),
+                (Operand::Const(ConstValue::I64(a)), Operand::Const(ConstValue::I64(b))) => a.checked_sub(*b).is_some(),
+                _ => false,
+            },
+            BinOp::CheckedMul => match (lhs, rhs) {
+                (Operand::Const(ConstValue::U32(a)), Operand::Const(ConstValue::U32(b))) => a.checked_mul(*b).is_some(),
+                (Operand::Const(ConstValue::I32(a)), Operand::Const(ConstValue::I32(b))) => a.checked_mul(*b).is_some(),
+                (Operand::Const(ConstValue::U64(a)), Operand::Const(ConstValue::U64(b))) => a.checked_mul(*b).is_some(),
+                (Operand::Const(ConstValue::I64(a)), Operand::Const(ConstValue::I64(b))) => a.checked_mul(*b).is_some(),
+                _ => false,
+            },
+            BinOp::CheckedDiv | BinOp::CheckedRem => match (operand_ty(lhs), rhs) {
+                (Some(Type::U32), Operand::Const(ConstValue::U32(b))) => *b != 0,
+                (Some(Type::U64), Operand::Const(ConstValue::U64(b))) => *b != 0,
+                (Some(Type::I32), Operand::Const(ConstValue::I32(b))) => {
+                    *b != 0 && (*b != -1 || matches!(lhs, Operand::Const(ConstValue::I32(a)) if *a != i32::MIN))
+                }
+                (Some(Type::I64), Operand::Const(ConstValue::I64(b))) => {
+                    *b != 0 && (*b != -1 || matches!(lhs, Operand::Const(ConstValue::I64(a)) if *a != i64::MIN))
+                }
+                _ => false,
+            },
+            BinOp::Shl | BinOp::Shr => {
+                let width = match operand_ty(lhs) {
+                    Some(Type::U32 | Type::I32) => 32u32,
+                    Some(Type::U64 | Type::I64) => 64u32,
+                    _ => return false,
+                };
+                matches!(rhs, Operand::Const(ConstValue::U32(s)) if *s < width)
+            }
+            _ => false,
+        }
+    };
+    let cast_is_safe = |kind: slime_mir::CastKind, operand: &Operand| -> bool {
+        if slime_mir::ops::cast_spec(kind).traps.is_empty() {
+            return true;
+        }
+        match (kind, operand) {
+            (slime_mir::CastKind::U64ToU32Checked, Operand::Copy(p) | Operand::Move(p))
+                if p.projections.is_empty() && ord_locals.contains(&p.local) =>
+            {
+                true
+            }
+            (slime_mir::CastKind::U64ToU32Checked, Operand::Const(ConstValue::U64(v))) => {
+                u32::try_from(*v).is_ok()
+            }
+            (slime_mir::CastKind::I64ToI32Checked, Operand::Const(ConstValue::I64(v))) => {
+                i32::try_from(*v).is_ok()
+            }
+            (slime_mir::CastKind::I64ToU64Checked, Operand::Const(ConstValue::I64(v))) => *v >= 0,
+            (slime_mir::CastKind::U64ToI64Checked, Operand::Const(ConstValue::U64(v))) => {
+                i64::try_from(*v).is_ok()
+            }
+            (slime_mir::CastKind::I32ToU32Checked, Operand::Const(ConstValue::I32(v))) => *v >= 0,
+            (slime_mir::CastKind::U32ToI32Checked, Operand::Const(ConstValue::U32(v))) => {
+                i32::try_from(*v).is_ok()
+            }
+            _ => false,
+        }
+    };
+    let operand_places_safe = |op: &Operand| match op {
+        Operand::Copy(p) | Operand::Move(p) => place_is_safe(p),
+        Operand::Const(_) | Operand::FuncRef(_) => true,
+    };
+
+    let mut ok = true;
+    for (bid, entry_f) in &in_facts {
+        let Some(blk) = func.blocks.get(bid.index()) else {
+            ok = false;
+            break;
+        };
+        let mut cur = entry_f.clone();
+        for st in &blk.stmts {
+            match st {
+                Statement::Assign { place, rvalue, .. } => {
+                    if !place_is_safe(place) {
+                        ok = false;
+                        break;
+                    }
+                    let rv_ok = match rvalue {
+                        Rvalue::Use(op) => operand_places_safe(op),
+                        Rvalue::Borrow { place: rp, .. } => place_is_safe(rp),
+                        Rvalue::Aggregate { operands, .. } => operands.iter().all(operand_places_safe),
+                        Rvalue::BinaryOp { op, lhs, rhs } => {
+                            operand_places_safe(lhs)
+                                && operand_places_safe(rhs)
+                                && binop_is_safe(*op, lhs, rhs, &cur)
+                        }
+                        Rvalue::UnaryOp { op, operand } => {
+                            operand_places_safe(operand)
+                                && (slime_mir::ops::unop_spec(*op).traps.is_empty()
+                                    || matches!(
+                                        (op, operand),
+                                        (slime_mir::UnOp::CheckedNeg, Operand::Const(ConstValue::I32(v))) if *v != i32::MIN
+                                    )
+                                    || matches!(
+                                        (op, operand),
+                                        (slime_mir::UnOp::CheckedNeg, Operand::Const(ConstValue::I64(v))) if *v != i64::MIN
+                                    ))
+                        }
+                        Rvalue::Cast { kind, operand } => {
+                            operand_places_safe(operand) && cast_is_safe(*kind, operand)
+                        }
+                        _ => false,
+                    };
+                    if !rv_ok {
+                        ok = false;
+                        break;
+                    }
+                    if place.projections.is_empty() {
+                        cur.remove(&place.local);
+                    }
+                }
+                Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+        ok = match &blk.terminator {
+            Terminator::Goto(_) => true,
+            Terminator::Branch { cond, .. } => operand_places_safe(cond),
+            Terminator::SwitchInt { discr, .. } => operand_places_safe(discr),
+            Terminator::Return { value, .. } => operand_places_safe(value),
+            Terminator::Call { callee, args, dst, .. } => {
+                args.iter().all(operand_places_safe)
+                    && dst.as_ref().map_or(true, place_is_safe)
+                    && matches!(callee, Operand::FuncRef(cfid) if fork_gpu_fn_is_trap_free(module, *cfid, None, visiting))
+            }
+            Terminator::Trap { .. } | Terminator::Unreachable { .. } => false,
+        };
+        if !ok {
+            break;
+        }
+    }
+    visiting.remove(&fid);
+    ok
 }
 
 fn gpu_abi_exact_bytes(module: &slime_mir::Module, ty: &Type) -> Option<u32> {

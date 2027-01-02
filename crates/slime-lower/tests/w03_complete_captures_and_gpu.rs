@@ -411,6 +411,44 @@ pub fn run_ineligible_vec() -> i32 {
             "native LLVM must fail closed when SLIME_FORKS_GPU=1 and SLIME_GPU_METAL is missing, status={:?} stderr={n_err}",
             n_fail.status
         );
+        // S_ISREG + SO_NOSIGPIPE / MSG_NOSIGNAL controls on a genuinely GPU-eligible kernel.
+        let true_bin = if PathBuf::from("/usr/bin/true").is_file() { "/usr/bin/true" } else { "/bin/true" };
+        let auto_true = Command::new(&bin)
+            .env("SLIME_FORKS_GPU", "auto")
+            .env("SLIME_GPU_METAL", true_bin)
+            .env("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .output()
+            .expect("run native auto /usr/bin/true");
+        assert!(
+            auto_true.status.success() && String::from_utf8_lossy(&auto_true.stdout).trim() == format!("{expected} 2047"),
+            "native auto /usr/bin/true must fall back cleanly to CPU without SIGPIPE: {auto_true:?}"
+        );
+        let auto_dir = Command::new(&bin)
+            .env("SLIME_FORKS_GPU", "auto")
+            .env("SLIME_GPU_METAL", "/tmp")
+            .env("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .output()
+            .expect("run native auto /tmp");
+        assert!(
+            auto_dir.status.success() && String::from_utf8_lossy(&auto_dir.stdout).trim() == format!("{expected} 2047"),
+            "native auto /tmp must reject directory via S_ISREG and fall back to CPU: {auto_dir:?}"
+        );
+        let force_true = Command::new(&bin)
+            .env("SLIME_FORKS_GPU", "1")
+            .env("SLIME_GPU_METAL", true_bin)
+            .env("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .output()
+            .expect("run native force /usr/bin/true");
+        let f_err = String::from_utf8_lossy(&force_true.stderr);
+        assert!(
+            force_true.status.code().is_some()
+                && force_true.status.code() != Some(0)
+                && f_err.contains("[slime-forks-gpu] error:"),
+            "native force /usr/bin/true must exit cleanly non-zero without SIGPIPE: {force_true:?}"
+        );
     }
 
     // 4. Live Metal GPU parity across VM, Cranelift JIT, and native LLVM.

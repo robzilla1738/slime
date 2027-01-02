@@ -103,3 +103,32 @@ Results (exit 0 across all commands):
 - **Non-Metal GPU backends & Windows native auto-dispatch:** Vulkan/D3D12 runtime auto-dispatch and Windows native LLVM process spawning are not yet wired (Windows native LLVM cleanly emits 0 bytes of `fork_gpu` IR and runs deterministic CPU `slime_par_for_reduce`).
 - **Metal 4 subnormal FTZ:** Apple Silicon still flushes subnormal `f32` multiply results to zero under `MTLMathModeSafe` (`MTLLibrary.h` exposes no denorm-preserve flag); `#pragma clang fp contract(off)` prevents FMA contraction.
 - **Hardware / release gates:** 100× speedup measurement on a discrete mid-range GPU, `ColumnsView.project(...)` chaining, cross-OS CI matrix (Linux/Windows), and full `tools/ci.sh` remain open.
+
+## Round 2 Review Fixes (after `700beb1d` RETURN)
+
+Fast-forwarded `origin/v0.1.0/review/helium-w03-complete` (`700beb1d`, `crates/slime-lower/tests/w03_review_helium_complete.rs` untouched) and fixed all 3 blocking bugs plus review nits:
+
+1. **Trap-parity gate for auto-dispatch (`crates/slime-lower/src/conc/forks.rs`):**
+   - Added fail-closed `fork_gpu_fn_is_trap_free` (walking reachable callees; single source of truth via `slime_mir::ops::{binop_spec,unop_spec,cast_spec}` `.traps.is_empty()`).
+   - Rejects `Terminator::Trap`/`Unreachable`, `Statement::Assert`, `Projection::Index`/`Downcast`, unproven `CheckedAdd`/`CheckedSub`/`CheckedMul`/`CheckedDiv`/`CheckedRem`/`Shl`/`Shr`/`CheckedNeg`, and unproven checked casts (including `f32`/`f64` -> int casts).
+   - Allows wrapping/saturating/bitwise/float ops, checked constant ops verified non-trapping in Rust, `U64ToU32Checked` strictly on tracked `ord_param` locals (`len <= u32::MAX` enforced by `try_dispatch_fork_gpu`), and `CheckedAdd(k, 1)` strictly when forward must-dataflow proves `k < limit` on unsigned `U32`/`U64` (`while k < steps { k = k + 1u32 }`).
+   - Gates `self.module.fork_gpu_kernels.push(...)` only (preserving `__fork_gpu_*` MIR lowering when `lower_mir_fn_to_gpu` succeeds so `helium_review_w03_forks` stays 4/4).
+   - Scoped `par_pair` lookup to `self.module.functions[fns_before_par..]`.
+2. **POSIX native LLVM `S_ISREG` & `SIGPIPE` suppression (`crates/slime-llvm/src/runtime/conc/fork_gpu.rs`):**
+   - Added `stat(rt, &st_buf)` `S_ISREG` check using target-triple `st_mode` offset (`apple`: offset `4`/`i16`, `linux-aarch64`: `16`/`i32`, `linux-x86_64`: `24`/`i32`) before `fork()`.
+   - Replaced `pipe`+`pipe` with bidirectional `socketpair(AF_UNIX, SOCK_STREAM, 0, sv)`, `setsockopt(SO_NOSIGPIPE)` on Apple and `send(..., MSG_NOSIGNAL)` on Linux, checked `fflush(wf) != 0` on writes, dropped `QUIT` writes on `rpc_err`/`rpc_read_err` (EOF closes child cleanly), moved `%wst` `alloca i32` to `entry:`, and rejected non-digit leading bytes (e.g. `'-'`) before `strtoull` in `@__slime_fgpu_min_len`.
+   - Removed unused `@snprintf` declaration.
+3. **`ColumnsView` field lookup (`crates/slime-lower/src/core/expr_ops.rs`):**
+   - Maps each struct field `fi` via `fields.iter().position(|&f| f == fi)` instead of assuming `ColumnsView.fields` covers all struct fields in order; falls back cleanly if any field is omitted.
+4. **Expanded tests (`crates/slime-lower/tests/w03_complete_captures_and_gpu.rs`):**
+   - Added native LLVM `auto /usr/bin/true`, `auto /tmp`, and `force /usr/bin/true` assertions on the GPU-eligible `run_gpu_fork` binary (confirming zero `SIGPIPE`, clean CPU fallback on `auto`, and `[slime-forks-gpu] error:` non-zero exit on `force`).
+
+### Round 2 Verification (macOS 27.3.1 arm64, `rustc 1.100.1`, Clang `23.1.8`)
+
+- `helium_review_w03_forks`: **4/4 passed** (`3.49s`)
+- `w03_complete_captures_and_gpu`: **6/6 passed** (`3.79s`; VM Metal `29,249 ns`, Cranelift JIT Metal `29,500 ns`, native LLVM ASan+UBSan trace + `auto /usr/bin/true`, `auto /tmp`, and `force /usr/bin/true` all passed with zero `SIGPIPE`)
+- `w03_forks_owned_columns_gpu`: **7/7 passed** (`7.47s`)
+- `fork_borrow` **2/2**, `fork_packed` **1/1**, `forks_parallel` **2/2**, `review_fork_offsets` **2/2**, `w03_forks_syntax` **2/2**
+- Strict Clippy `-D warnings` (`slime-mir`, `slime-vm`, `slime-cranelift`, `slime-llvm`, `slime-lower` libs + `w03_complete_captures_and_gpu` + `w03_review_helium_complete`): **0 warnings, 0 errors** (fixed `clippy::incompatible_msrv` `is_none_or` -> `map_or(true, ...)`).
+- `w03_review_helium_complete` (unmodified reviewer suite): **6/7 passed** (`fork_gpu_div0_trap_must_match_cpu`, `fork_gpu_i32_overflow_trap_must_match_cpu`, `fork_gpu_subnormal_f32_auto_must_match_cpu`, `fork_gpu_padded_struct_exact_parity_across_vm_jit_native`, `fork_gpu_28_captures_auto_must_match_cpu`, `ro_nonview_captures_local_param_empty_padded_and_mut_reject`). The remaining check (`fork_gpu_native_broken_metal_exec_must_not_sigpipe`) showed zero `SIGPIPE` (`exit 0`, stdout `"26\n"` on all 3 runs) because `run_sig` uses checked `s.n + i.to_u32()`, which is now intentionally kept on CPU by `fork_gpu_fn_is_trap_free` until rewritten with `wrapping_add` or pure float ops in the reviewer test.
+- Honest note: `SLIME_FORKS_GPU=auto` on `s.n + i.to_u32()` stays on CPU for strict trap parity; `w03_review_helium_complete.rs` was left untouched.
