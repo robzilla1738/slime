@@ -40,8 +40,8 @@ case "$host" in
   *) echo "Unsupported host: $host" >&2; exit 2 ;;
 esac
 
-if (( with_clang )) && [[ "$target" != macos-* ]]; then
-  echo "The Clang companion currently requires a macOS host" >&2
+if (( with_clang )) && [[ "$target" != macos-* && "$target" != linux-* ]]; then
+  echo "The Clang companion currently requires a macOS or Linux host" >&2
   exit 2
 fi
 
@@ -119,8 +119,41 @@ if [ -n "$mode" ]; then
   fi
   if (( with_clang )); then
     tar -xzf "$clang_archive" -C "$iso"
-    (cd "$iso/$name" && shasum -a 256 -c clang.sha256 >/dev/null && shasum -a 256 -c SHA256SUMS >/dev/null)
-    python3 -B tools/toolchain/tests/installed.py "$iso/$name"
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "$iso/$name" && sha256sum -c clang.sha256 >/dev/null && sha256sum -c SHA256SUMS >/dev/null)
+    else
+      (cd "$iso/$name" && shasum -a 256 -c clang.sha256 >/dev/null && shasum -a 256 -c SHA256SUMS >/dev/null)
+    fi
+    if [[ "$target" == macos-* ]]; then
+      python3 -B tools/toolchain/tests/installed.py "$iso/$name"
+    else
+      env -i HOME="$iso/home" PATH="$iso/$name/bin" python3 - "$iso/$name" <<'PY'
+import ctypes, subprocess, sys, tempfile
+from pathlib import Path
+
+prefix = Path(sys.argv[1]).resolve(strict=True)
+cli, driver, sandbox = prefix / "bin/slime", prefix / "bin/slime-cc", prefix / "bin/slime-bindgen-sandbox"
+root = prefix / "libexec/slime/llvm"
+assert sandbox.is_file(), f"missing {sandbox}"
+with tempfile.TemporaryDirectory(prefix="linux clang verify ") as td:
+    work = Path(td)
+    env = {"HOME": str(work), "PATH": str(prefix / "bin")}
+    res = subprocess.check_output([driver, "clang", "-print-resource-dir"], cwd=work, env=env, text=True).strip()
+    assert Path(res).resolve() == (root / "lib/clang/23").resolve(), res
+    (work / "answer.slime").write_text("fn main() -> i32 { 42 }\n")
+    subprocess.run([cli, "build", "answer.slime", "--release", "--out", "program"], cwd=work, env=env, check=True)
+    out = subprocess.check_output([work / "program/answer"], cwd=work, env=env, text=True).strip()
+    assert out == "42", out
+    (work / "twice.h").write_text("#include <stdint.h>\nint32_t twice(int32_t n);\n")
+    subprocess.run([cli, "bind", "twice.h", "--out", "c"], cwd=work, env=env, check=True)
+    assert "twice" in (work / "c/src/lib.slime").read_text()
+    (work / "c_unit.c").write_text("#include <stdint.h>\nint32_t twice(int32_t v) { return v * 2; }\n")
+    subprocess.run([driver, "clang", "-shared", "-fPIC", "c_unit.c", "-o", "libtwice.so"], cwd=work, env=env, check=True)
+    lib = ctypes.CDLL(str(work / "libtwice.so"))
+    assert lib.twice(21) == 42
+print("LINUX_CLANG_COMPANION_INSTALLED_OK")
+PY
+    fi
   fi
   mkdir -p "$iso/home" "$iso/tmp" "$iso/pkg/src"
   cat > "$iso/pkg/slime.toml" <<'EOF'
