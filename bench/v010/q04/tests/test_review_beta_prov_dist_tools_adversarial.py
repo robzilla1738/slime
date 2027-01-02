@@ -81,7 +81,7 @@ class TestProvDistToolsAdversarial(unittest.TestCase):
             self.assertIsNotNone(m, "could not locate static server handler in gui_walk.py")
             handler_body = m.group(1)
             probe = f"""
-import {{ existsSync, readFileSync, statSync }} from "node:fs";
+import {{ existsSync, readFileSync, realpathSync, statSync }} from "node:fs";
 import {{ createServer }} from "node:http";
 import {{ extname, resolve, sep }} from "node:path";
 const serveDir = resolve({json.dumps(str(root))});
@@ -111,7 +111,7 @@ try {{
             data = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertEqual(data["escapeStatus"], 404, f"symlink escape served: {data}")
             self.assertFalse(data["leaked"], f"host file leaked through symlink: {data}")
-            self.assertIsInstance(data["badUrlStatus"], int, f"malformed URL crashed server: {data}")
+            self.assertEqual(data["badUrlStatus"], 400, f"malformed URL did not return 400: {data}")
 
     def test_gui_walk_orbit_controls_must_not_use_silent_optional_chaining(self) -> None:
         src = (Q04_DIR / "gui_walk.py").read_text(encoding="utf-8")
