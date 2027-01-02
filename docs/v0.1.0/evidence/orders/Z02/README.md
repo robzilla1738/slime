@@ -1892,3 +1892,15 @@ text ownership, ordinary handler identifiers, generic layouts and callback
 error propagation. Keep strict surrogate rejection separate from replacement
 in plain key decoding. JSON-RPC, JWT, KV, log and math remain open. No
 qualification or performance comparison was run for this checkpoint.
+
+## Review fixes, `jsonrpc` 40/40, `math` 74/74, and remaining Blood packages (`helium-z02-blood`)
+
+See [helium-blood20.md](helium-blood20.md) for the full evidence log on
+`v0.1.0/fix/helium-z02-blood` (base `63495054`, merged `jan-port25`
+`3dd7559d`, reviewer adversarial suite `f7f29df3` unchanged vs `c8522768`):
+
+- All 3 `#26` review bugs fixed (`35a6ba10`): `z02_review_helium_port25_adversarial` **6/6**, `z02_blood_parity` **1/1**, `z02_linked_packages -- blood_` **131/131**, strict Clippy **0 warnings**.
+- Pre-existing `#77` failure fixed (`1a82f0d0`): `z02_w4c_multilang_parity` **4/4** (updated stale `"while true"` check to `"loop {"`).
+- `jsonrpc` (`005fef30`, re-verified at `8e99af0e`): `parse_errors=0`, `prod_fns=235/235 (100.0%)`, `test_fns=40/40`, `comments=464/464`, `slime check` 0 errors, JIT **`40 passed; 0 failed`** (`32136.90 ms`), matching Blood v0.0.27 (`40/40`).
+- `math` (`8e99af0e`): `parse_errors=0`, `prod_fns=879/879 (100.0%)`, `test_fns=233/234`, `comments=1045/1045`, `dmat.slime` `slime check` 0 errors, JIT **`74 passed; 0 failed`** (`12468.30 ms`), matching Blood v0.0.27 (`74/74`); sub-package `tex/layout/constructs.slime` retains `130` check errors and `5` `M_BLOOD_LAYOUT` diagnostics.
+- `jwt`, `kv`, and `log` all reach `parse_errors=0` and are refused by Blood v0.0.27 itself in this standalone workspace (`crypto` dep, `verify` dep, and `std.log.OwnedField` respectively). `jwt/encode.slime` has `0` `E0108` errors; `kv/backing.slime` checks to `verify.Spec.try_linearizable` at line `17487`; `log` fails closed at `file.blood:598` (`worker requires an active Tasks provider or a declared Tasks effect`).
