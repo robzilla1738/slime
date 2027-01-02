@@ -516,6 +516,32 @@ class Z03CoreParity(unittest.TestCase):
         )
         self.compare_vm_native_rust(misc_src, "0\n9\n1\n1\n2.5\n1\n")
 
+    def test_closure_explicit_return_type(self):
+        src = (
+            "pub fn main() {\n"
+            "    let mask: u32 = 0x5Au32\n"
+            "    let read_bits = |bp: usize, nbits: u32| -> u32 {\n"
+            "        (mask >> bp.to_u32()) & ((1u32 << nbits) - 1u32)\n"
+            "    }\n"
+            "    let zero_arg = || -> i32 { 7 }\n"
+            "    println(read_bits(1usize, 4u32))\n"
+            "    println(zero_arg())\n"
+            "}\n"
+        )
+        self.compare_vm_native_rust(src, "13\n7\n")
+        bad = (
+            "pub fn main() {\n"
+            "    let f = |x: i32| -> u32 { \"nope\" }\n"
+            "    println(f(1))\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="z03cret_") as td:
+            sp = Path(td) / "bad.slime"
+            sp.write_text(bad)
+            r_sc = subprocess.run([slimec(), "check", str(sp)], capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(r_sc.returncode, 0, r_sc.stdout + r_sc.stderr)
+            self.assertIn("E_TYPE_MISMATCH", r_sc.stdout + r_sc.stderr)
+
     def test_previously_failing_corpus_native(self):
         targets = [
             "examples/03_audio_synth.slime",
