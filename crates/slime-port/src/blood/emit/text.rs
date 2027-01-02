@@ -330,6 +330,37 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
             match (class,method,args) {
                 ("std.text","from_utf8_slice",[src]) => return Some(format!("_blood_decode({})",self.render_expr(&src.2,Some("[u8]")))),
                 ("std.text","with_capacity",[n])=> return Some(format!("_BloodText.with_capacity({})",self.render_as_usize(&n.2))),
+                ("std.text","push",[s,v]) => return Some(format!("{}.push_str({})",self.render_expr(&s.2,None),self.render_expr(&v.2,Some("str")))),
+                ("std.text","push_byte",[s,b]) => return Some(format!("{}.push_byte({})",self.render_expr(&s.2,None),self.render_expr(&b.2,Some("u8")))),
+                ("std.text","push_scalar",[s,cp]) => {
+                    self.declare("text_push_scalar", "fn _blood_text_push_scalar(mut dst: _BloodText, cp: u32) {
+    if cp < 0x80u32 { dst.push_byte(cp.to_u8()) }
+    else if cp < 0x800u32 {
+        dst.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        dst.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        dst.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        dst.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        dst.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        dst.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}");
+                    return Some(format!("_blood_text_push_scalar(mut {}, {})",self.render_expr(&s.2,None),self.render_expr(&cp.2,Some("u32"))));
+                }
+                ("std.text","push_utf8",[s,src]) => {
+                    self.declare_malformed_utf8();
+                    self.declare("text_push_utf8", "fn _blood_text_push_utf8(mut dst: _BloodText, bytes: [u8]) -> Result<(), Malformed> {
+    match str.view_utf8(bytes) {
+        Some(t) => { dst.push_str(t); Ok(()) },
+        None => Err(_blood_malformed(bytes, 0usize)),
+    }
+}");
+                    return Some(format!("_blood_text_push_utf8(mut {}, {})",self.render_expr(&s.2,None),self.render_expr(&src.2,Some("[u8]"))));
+                }
                 ("std.text","push_u64",[s,n]) => return Some(format!("{}.push_u64({})",self.render_expr(&s.2,None),self.render_expr(&n.2,Some("u64")))),
                 ("std.text","reserve",[s,n]) => return Some(format!("{}.reserve({})",self.render_expr(&s.2,None),self.render_as_usize(&n.2))),
                 ("std.text","decimal_len",[n]) => return Some(format!("_blood_decimal_len({})",self.render_expr(&n.2,Some("u64")))),
@@ -355,6 +386,70 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 _ => {}
             }
         }
+        if !self.compact_text && class == "std.text" {
+            match (method, args) {
+                ("push", [s, v]) => {
+                    return Some(format!(
+                        "{}.push_str({})",
+                        self.render_expr(&s.2, None),
+                        self.render_expr(&v.2, Some("str"))
+                    ))
+                }
+                ("push_byte", [s, b]) => {
+                    self.declare("push_ascii","fn _blood_push_ascii(mut text: String, b: u8) { assert b <= 127u8; text.push(b.to_char()) }");
+                    return Some(format!(
+                        "_blood_push_ascii(mut {}, {})",
+                        self.render_expr(&s.2, None),
+                        self.render_expr(&b.2, Some("u8"))
+                    ));
+                }
+                ("push_scalar", [s, cp]) => {
+                    self.declare("str_push_scalar", "fn _blood_str_push_scalar(mut dst: String, cp: u32) {
+    let mut b = [0u8; 4]
+    let n = if cp < 0x80u32 {
+        b[0usize] = cp.to_u8()
+        1usize
+    } else if cp < 0x800u32 {
+        b[0usize] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        b[1usize] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        2usize
+    } else if cp < 0x10000u32 {
+        b[0usize] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        b[1usize] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        b[2usize] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        3usize
+    } else {
+        b[0usize] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        b[1usize] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        b[2usize] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        b[3usize] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        4usize
+    }
+    dst.push_str(str.view_utf8(b[0usize..n]).unwrap())
+}");
+                    return Some(format!(
+                        "_blood_str_push_scalar(mut {}, {})",
+                        self.render_expr(&s.2, None),
+                        self.render_expr(&cp.2, Some("u32"))
+                    ));
+                }
+                ("push_utf8", [s, src]) => {
+                    self.declare_malformed_utf8();
+                    self.declare("str_push_utf8", "fn _blood_str_push_utf8(mut dst: String, bytes: [u8]) -> Result<(), Malformed> {
+    match str.view_utf8(bytes) {
+        Some(t) => { dst.push_str(t); Ok(()) },
+        None => Err(_blood_malformed(bytes, 0usize)),
+    }
+}");
+                    return Some(format!(
+                        "_blood_str_push_utf8(mut {}, {})",
+                        self.render_expr(&s.2, None),
+                        self.render_expr(&src.2, Some("[u8]"))
+                    ));
+                }
+                _ => {}
+            }
+        }
         if class == "std.text" {
             match (method, args) {
                 ("from_utf8_slice", [src]) => {
@@ -362,6 +457,21 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                     return Some(format!(
                         "_blood_decode({})",
                         self.render_expr(&src.2, Some("[u8]"))
+                    ));
+                }
+                ("eq_ignore_ascii_case", [a, b]) => {
+                    self.declare("ascii_eq", EQ);
+                    return Some(format!(
+                        "_blood_ascii_eq({}, {})",
+                        self.render_expr(&a.2, Some("[u8]")),
+                        self.render_expr(&b.2, Some("[u8]"))
+                    ));
+                }
+                ("into_bytes", [s]) => {
+                    self.declare_log_support();
+                    return Some(format!(
+                        "_blood_text_into_bytes({})",
+                        self.render_expr(&s.2, Some("str"))
                     ));
                 }
                 ("repeat", [text, count]) => {

@@ -113,15 +113,25 @@ fn _blood_json_str_encoded_len(text: str) -> u64 {
     for b in text.as_bytes() { n += _blood_json_encoded(b, mut tmp).to_u64() }
     n
 }
-fn _blood_json_push_str(mut out: Vec<u8>, text: str) {
-    out.reserve(_blood_json_str_encoded_len(text).to_usize())
+fn _blood_json_push_escape_byte_with(mut out: Vec<u8>, b: u8, _lower: bool) {
     let mut tmp = [0u8; 6]
+    let n = _blood_json_encoded(b, mut tmp)
+    for i in 0usize..n { out.push(tmp[i]) }
+}
+fn _blood_json_push_str_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    let mut tmp = [0u8; 6]
+    let mut total = 2usize
+    for i in 0usize..bytes.len() { total += _blood_json_encoded(bytes[i], mut tmp) }
+    out.reserve(total)
     out.push(34u8)
-    for b in text.as_bytes() {
-        let n = _blood_json_encoded(b, mut tmp)
-        for i in 0usize..n { out.push(tmp[i]) }
+    for i in 0usize..bytes.len() {
+        let n = _blood_json_encoded(bytes[i], mut tmp)
+        for j in 0usize..n { out.push(tmp[j]) }
     }
     out.push(34u8)
+}
+fn _blood_json_push_str(mut out: Vec<u8>, text: str) {
+    _blood_json_push_str_bytes(mut out, text.as_bytes())
 }
 fn _blood_json_raw(mut out: [u8], mut at: u64, text: str) {
     for b in text.as_bytes() { _blood_json_put(mut out, mut at, b) }

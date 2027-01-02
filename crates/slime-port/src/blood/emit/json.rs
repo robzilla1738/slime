@@ -18,6 +18,9 @@ impl BloodCtx<'_> {
 
     pub(super) fn declare_pull(&mut self) {
         self.declare_json();
+        self.required
+            .insert("std.io.parse_ieee_f64_slice".into(), "_blood_parse_f64_tok".into());
+        self.declare("decimal_digits", include_str!("decimal_digits.slime"));
         let text = if self.compact_text {
             "_BloodText"
         } else {
@@ -39,6 +42,48 @@ impl BloodCtx<'_> {
                     },
                 )
                 .replace("_PullText", text),
+        );
+        if self.compact_text {
+            self.declare(
+                "opt_text_json",
+                "impl _BloodOptionalText {
+    fn to_json(self, mut out: [u8], mut at: u64) {
+        if self.present { _blood_json_string(mut out, mut at, self.text.as_str()) }
+        else { _blood_json_raw(mut out, mut at, \"null\") }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Result<_BloodOptionalText, _BloodJsonBad> {
+        let ws = _blood_json_skip_ws(bytes, at)
+        if ws < bytes.len().to_u64() && bytes[ws.to_usize()] == 110u8 {
+            let tok = _blood_json_lex(bytes, mut at)
+            if tok != .Null { return Err(_blood_bad(ws, tok)) }
+            return Ok(_BloodOptionalText.none())
+        }
+        let s = _blood_json_get_str(bytes, mut at)?
+        Ok(_BloodOptionalText.some(take _BloodText.from_str(s.as_str())))
+    }
+}",
+            );
+        }
+        self.declare(
+            "vec_u64_json",
+            "impl Json for Vec<u64> {
+    fn json_size(self) -> u64 {
+        let mut n = 2u64
+        for i in 0usize..self.len() {
+            if i > 0usize { n += 1u64 }
+            n += _blood_decimal_len(self[i])
+        }
+        n
+    }
+    fn to_json(self, mut out: [u8], mut at: u64) {
+        _blood_json_put(mut out, mut at, 91u8)
+        for i in 0usize..self.len() {
+            if i > 0usize { _blood_json_put(mut out, mut at, 44u8) }
+            _blood_json_put_u64(mut out, mut at, self[i])
+        }
+        _blood_json_put(mut out, mut at, 93u8)
+    }
+}",
         );
     }
 
@@ -98,10 +143,30 @@ impl BloodCtx<'_> {
                         "i64" | "i32" | "u64" | "bool" => Some(format!(
                             "_blood_json_from_{target}({bytes_s}, mut {at_s})"
                         )),
-                        owner => Some(format!(
-                            "{owner}.from_json_at({bytes_s}, mut {at_s}, {})",
-                            self.render_expr(&depth.2, Some("u64"))
-                        )),
+                        owner => Some({
+                            if let Some(elem) = owner.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+                                if matches!(elem, "_BloodText" | "String") {
+                                    let wrap = if elem == "_BloodText" {
+                                        format!("_BloodText.from_str(_blood_json_get_str({bytes_s}, mut {at_s})?.as_str())")
+                                    } else {
+                                        format!("_blood_json_get_str({bytes_s}, mut {at_s})?")
+                                    };
+                                    format!(
+                                        "{{ if _blood_json_lex({bytes_s}, mut {at_s}) != .OpenList {{ return Err(_blood_bad({at_s}, .Other)) }}\n    let mut _arr: {owner} = Vec.with_capacity(0usize)\n    {at_s} = _blood_json_skip_ws({bytes_s}, {at_s})\n    if {at_s} < {bytes_s}.len().to_u64() && {bytes_s}[{at_s}.to_usize()] == 93u8 {{ {at_s} += 1u64 }} else {{ loop {{ _arr.push({wrap})\n        let _nx = _blood_json_lex({bytes_s}, mut {at_s})\n        if _nx == .CloseList {{ break }}\n        if _nx != .Comma {{ return Err(_blood_bad({at_s}, _nx)) }} }} }}\n    Ok(_arr) }}"
+                                    )
+                                } else {
+                                    format!(
+                                        "{owner}.from_json_at({bytes_s}, mut {at_s}, {})",
+                                        self.render_expr(&depth.2, Some("u64"))
+                                    )
+                                }
+                            } else {
+                                format!(
+                                    "{owner}.from_json_at({bytes_s}, mut {at_s}, {})",
+                                    self.render_expr(&depth.2, Some("u64"))
+                                )
+                            }
+                        }),
                     }
                 }
                 _ => None,
@@ -123,6 +188,9 @@ impl BloodCtx<'_> {
             "Pull.with_surrogates" | "Writer.from_bytes" | "put_raw_or_null" | "decode_bytes"
         ) {
             self.declare_pull();
+        }
+        if matches!(method, "push_str_bytes" | "push_escape_byte_with") {
+            self.declare_json();
         }
         match (method, types, args) {
             ("Pull.with_surrogates", [], [bytes, policy]) => Some(format!(
@@ -148,6 +216,17 @@ impl BloodCtx<'_> {
                 "_blood_json_push_str(mut {}, {})",
                 self.render_expr(&out.2, None),
                 self.render_expr(&s.2, Some("str"))
+            )),
+            ("push_str_bytes", [], [out, bytes]) => Some(format!(
+                "_blood_json_push_str_bytes(mut {}, {})",
+                self.render_expr(&out.2, None),
+                self.render_expr(&bytes.2, Some("[u8]"))
+            )),
+            ("push_escape_byte_with", [], [out, b, lower]) => Some(format!(
+                "_blood_json_push_escape_byte_with(mut {}, {}, {})",
+                self.render_expr(&out.2, None),
+                self.render_expr(&b.2, Some("u8")),
+                self.render_expr(&lower.2, Some("bool"))
             )),
             ("put_str" | "put", [], [out, at, s]) => {
                 let op = if method == "put_str" { "string" } else { "raw" };

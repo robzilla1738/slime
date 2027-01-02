@@ -239,7 +239,10 @@ impl BloodCtx<'_> {
                 .then(|| self.mutable_range(&idx.to_string(), arg_expr))
                 .flatten();
             let row = if expected == Some("[str]")
-                && self.infer_expr_type(arg_expr).as_deref() == Some("Vec<String>")
+                && matches!(
+                    self.infer_expr_type(arg_expr).as_deref(),
+                    Some("Vec<String>" | "Vec<_BloodText>")
+                )
             {
                 self.view_row(idx, arg_expr)
             } else if let (Some("[str]"), Expr::Call { callee, args, .. }) = (expected, arg_expr) {
@@ -247,7 +250,10 @@ impl BloodCtx<'_> {
                     Expr::Field(owner, method, _)
                         if method == "view_of"
                             && args.is_empty()
-                            && self.infer_expr_type(owner).as_deref() == Some("Vec<String>") =>
+                            && matches!(
+                                self.infer_expr_type(owner).as_deref(),
+                                Some("Vec<String>" | "Vec<_BloodText>")
+                            ) =>
                     {
                         self.view_row(idx, owner)
                     }
@@ -594,7 +600,7 @@ impl BloodCtx<'_> {
         let ty = self.buffer_type(callee, type_args, args, None)?;
         let (source, lo, hi) = match args.as_slice() {
             [lo, hi] => (self.render_expr(base, None), lo, hi),
-            [owner, lo, hi] if path(base).as_deref() == Some("std.buf") => {
+            [owner, lo, hi] if matches!(path(base).as_deref(), Some("std.buf" | "Vec" | "std.Vec")) => {
                 (self.render_expr(&owner.2, None), lo, hi)
             }
             _ => return None,

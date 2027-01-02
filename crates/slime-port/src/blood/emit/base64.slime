@@ -1,0 +1,202 @@
+// Strict RFC 4648 Base64 / Base64URL codecs matching Blood's `std.enc`.
+// Rejects `len % 4 == 1`, invalid alphabet bytes, bad padding, and non-zero
+// trailing pad bits (§3.5 canonical encoding).
+@copy
+pub enum _BloodBase64Variant {
+    Std,
+    StdNoPad,
+    Url,
+    UrlNoPad,
+}
+
+fn _blood_b64_is_url(v: _BloodBase64Variant) -> bool {
+    match v { .Url | .UrlNoPad => true, _ => false }
+}
+
+fn _blood_b64_is_padded(v: _BloodBase64Variant) -> bool {
+    match v { .Std | .Url => true, _ => false }
+}
+
+fn _blood_b64_alpha(idx: u8, url: bool) -> u8 {
+    if idx < 26u8 { 65u8 + idx }
+    else if idx < 52u8 { 97u8 + (idx - 26u8) }
+    else if idx < 62u8 { 48u8 + (idx - 52u8) }
+    else if idx == 62u8 { if url { 45u8 } else { 43u8 } }
+    else { if url { 95u8 } else { 47u8 } }
+}
+
+fn _blood_b64_val(b: u8, url: bool) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b - 65u8 }
+    else if b >= 97u8 && b <= 122u8 { (b - 97u8) + 26u8 }
+    else if b >= 48u8 && b <= 57u8 { (b - 48u8) + 52u8 }
+    else if url && b == 45u8 { 62u8 }
+    else if url && b == 95u8 { 63u8 }
+    else if !url && b == 43u8 { 62u8 }
+    else if !url && b == 47u8 { 63u8 }
+    else { 255u8 }
+}
+
+fn _blood_b64_encoded_len(len: u64, v: _BloodBase64Variant) -> u64 {
+    let full = len / 3u64
+    let rem = len % 3u64
+    if _blood_b64_is_padded(v) {
+        if rem == 0u64 { full * 4u64 } else { (full + 1u64) * 4u64 }
+    } else {
+        if rem == 0u64 { full * 4u64 } else { full * 4u64 + rem + 1u64 }
+    }
+}
+
+fn _blood_b64_encode_into(src: [u8], v: _BloodBase64Variant, mut dst: [u8]) -> Result<u64, Malformed> {
+    let url = _blood_b64_is_url(v)
+    let pad = _blood_b64_is_padded(v)
+    let need = _blood_b64_encoded_len(src.len().to_u64(), v)
+    if dst.len().to_u64() < need { return Err(Malformed { at: dst.len().to_u64() }) }
+    let mut i = 0usize
+    let mut o = 0usize
+    while i + 3usize <= src.len() {
+        let b0 = src[i].to_u32()
+        let b1 = src[i + 1usize].to_u32()
+        let b2 = src[i + 2usize].to_u32()
+        let n = (b0 << 16u32) | (b1 << 8u32) | b2
+        dst[o] = _blood_b64_alpha(((n >> 18u32) & 63u32).to_u8(), url)
+        dst[o + 1usize] = _blood_b64_alpha(((n >> 12u32) & 63u32).to_u8(), url)
+        dst[o + 2usize] = _blood_b64_alpha(((n >> 6u32) & 63u32).to_u8(), url)
+        dst[o + 3usize] = _blood_b64_alpha((n & 63u32).to_u8(), url)
+        i += 3usize
+        o += 4usize
+    }
+    let rem = src.len() - i
+    if rem == 1usize {
+        let b0 = src[i].to_u32()
+        dst[o] = _blood_b64_alpha((b0 >> 2u32).to_u8(), url)
+        dst[o + 1usize] = _blood_b64_alpha(((b0 << 4u32) & 63u32).to_u8(), url)
+        o += 2usize
+        if pad {
+            dst[o] = 61u8
+            dst[o + 1usize] = 61u8
+            o += 2usize
+        }
+    } else if rem == 2usize {
+        let b0 = src[i].to_u32()
+        let b1 = src[i + 1usize].to_u32()
+        let n = (b0 << 8u32) | b1
+        dst[o] = _blood_b64_alpha(((n >> 10u32) & 63u32).to_u8(), url)
+        dst[o + 1usize] = _blood_b64_alpha(((n >> 4u32) & 63u32).to_u8(), url)
+        dst[o + 2usize] = _blood_b64_alpha(((n << 2u32) & 63u32).to_u8(), url)
+        o += 3usize
+        if pad {
+            dst[o] = 61u8
+            o += 1usize
+        }
+    }
+    Ok(o.to_u64())
+}
+
+fn _blood_b64_push(mut out: Vec<u8>, src: [u8], len: u64, v: _BloodBase64Variant) {
+    let take_n = len.to_usize()
+    let slice = src[0usize..take_n]
+    let need = _blood_b64_encoded_len(len, v).to_usize()
+    let start = out.len()
+    out.reserve(need)
+    for _ in 0usize..need { out.push(0u8) }
+    let mut tmp = out.as_mut_slice()
+    let _ = _blood_b64_encode_into(slice, v, mut tmp[start..start + need]).unwrap()
+}
+
+fn _blood_b64_str_owned(src: [u8], v: _BloodBase64Variant) -> String {
+    let need = _blood_b64_encoded_len(src.len().to_u64(), v).to_usize()
+    let mut buf: Vec<u8> = Vec.with_capacity(need)
+    for _ in 0usize..need { buf.push(0u8) }
+    let _ = _blood_b64_encode_into(src, v, mut buf.as_mut_slice()).unwrap()
+    String.from(str.view_utf8(buf.as_slice()).unwrap())
+}
+
+fn _blood_b64_decode_into(src: [u8], v: _BloodBase64Variant, mut dst: [u8]) -> Result<u64, Malformed> {
+    let url = _blood_b64_is_url(v)
+    let pad = _blood_b64_is_padded(v)
+    let mut end = src.len()
+    let mut eq_count = 0usize
+    if pad {
+        if (end & 3usize) != 0usize { return Err(Malformed { at: end.to_u64() }) }
+        while eq_count < 2usize && end > 0usize && src[end - 1usize] == 61u8 {
+            end -= 1usize
+            eq_count += 1usize
+        }
+        if (end & 3usize) == 1usize { return Err(Malformed { at: end.to_u64() }) }
+        if eq_count == 1usize && (end & 3usize) != 3usize { return Err(Malformed { at: end.to_u64() }) }
+        if eq_count == 2usize && (end & 3usize) != 2usize { return Err(Malformed { at: end.to_u64() }) }
+    } else if (end & 3usize) == 1usize {
+        return Err(Malformed { at: end.to_u64() })
+    }
+    let full = end >> 2u32
+    let rem = end & 3usize
+    let out_len = full * 3usize + (if rem == 0usize { 0usize } else { rem - 1usize })
+    if dst.len() < out_len { return Err(Malformed { at: dst.len().to_u64() }) }
+    let mut i = 0usize
+    let mut o = 0usize
+    while i + 4usize <= end {
+        let a = _blood_b64_val(src[i], url)
+        if a == 255u8 { return Err(Malformed { at: i.to_u64() }) }
+        let b = _blood_b64_val(src[i + 1usize], url)
+        if b == 255u8 { return Err(Malformed { at: (i + 1usize).to_u64() }) }
+        let c = _blood_b64_val(src[i + 2usize], url)
+        if c == 255u8 { return Err(Malformed { at: (i + 2usize).to_u64() }) }
+        let d = _blood_b64_val(src[i + 3usize], url)
+        if d == 255u8 { return Err(Malformed { at: (i + 3usize).to_u64() }) }
+        let n = (a.to_u32() << 18u32) | (b.to_u32() << 12u32) | (c.to_u32() << 6u32) | d.to_u32()
+        dst[o] = ((n >> 16u32) & 255u32).to_u8()
+        dst[o + 1usize] = ((n >> 8u32) & 255u32).to_u8()
+        dst[o + 2usize] = (n & 255u32).to_u8()
+        i += 4usize
+        o += 3usize
+    }
+    if rem == 2usize {
+        let a = _blood_b64_val(src[i], url)
+        if a == 255u8 { return Err(Malformed { at: i.to_u64() }) }
+        let b = _blood_b64_val(src[i + 1usize], url)
+        if b == 255u8 { return Err(Malformed { at: (i + 1usize).to_u64() }) }
+        if (b & 15u8) != 0u8 { return Err(Malformed { at: (i + 1usize).to_u64() }) }
+        dst[o] = (a << 2u8) | (b >> 4u8)
+        o += 1usize
+    } else if rem == 3usize {
+        let a = _blood_b64_val(src[i], url)
+        if a == 255u8 { return Err(Malformed { at: i.to_u64() }) }
+        let b = _blood_b64_val(src[i + 1usize], url)
+        if b == 255u8 { return Err(Malformed { at: (i + 1usize).to_u64() }) }
+        let c = _blood_b64_val(src[i + 2usize], url)
+        if c == 255u8 { return Err(Malformed { at: (i + 2usize).to_u64() }) }
+        if (c & 3u8) != 0u8 { return Err(Malformed { at: (i + 2usize).to_u64() }) }
+        let n = (a.to_u32() << 12u32) | (b.to_u32() << 6u32) | c.to_u32()
+        dst[o] = ((n >> 10u32) & 255u32).to_u8()
+        dst[o + 1usize] = ((n >> 2u32) & 255u32).to_u8()
+        o += 2usize
+    }
+    Ok(o.to_u64())
+}
+
+fn _blood_b64_decode(src: [u8], v: _BloodBase64Variant, mut out: Vec<u8>) -> Result<u64, Malformed> {
+    let url = _blood_b64_is_url(v)
+    let pad = _blood_b64_is_padded(v)
+    let mut end = src.len()
+    if pad {
+        if (end & 3usize) != 0usize { return Err(Malformed { at: end.to_u64() }) }
+        let mut eq = 0usize
+        while eq < 2usize && end > 0usize && src[end - 1usize] == 61u8 { end -= 1usize; eq += 1usize }
+    }
+    if (end & 3usize) == 1usize { return Err(Malformed { at: end.to_u64() }) }
+    let full = end >> 2u32
+    let rem = end & 3usize
+    let need = full * 3usize + (if rem == 0usize { 0usize } else { rem - 1usize })
+    let _ = (url)
+    let start = out.len()
+    out.reserve(need)
+    for _ in 0usize..need { out.push(0u8) }
+    let mut dst = out.as_mut_slice()
+    match _blood_b64_decode_into(src, v, mut dst[start..start + need]) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            out.truncate(start)
+            Err(e)
+        }
+    }
+}

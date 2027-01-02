@@ -106,6 +106,14 @@ struct _BloodOptionalText { present: bool, text: _BloodText }
 impl _BloodOptionalText {
     fn none() -> _BloodOptionalText { _BloodOptionalText { present: false, text: _BloodText.new() } }
     fn some(take value: _BloodText) -> _BloodOptionalText { _BloodOptionalText { present: true, text: value } }
+    fn is_none(self) -> bool { !self.present }
+    fn is_some(self) -> bool { self.present }
+    fn eq_opt_str(self, wanted: str) -> bool { self.present && self.text.as_str() == wanted }
+    fn eq_opt(self, rhs: _BloodOptionalText) -> bool {
+        if self.present != rhs.present { return false }
+        if !self.present { return true }
+        self.text.as_str() == rhs.text.as_str()
+    }
     fn view(self) -> Option<str> from self {
         if self.present { Some(self.text.as_str()) } else { None }
     }

@@ -61,6 +61,23 @@ impl BloodCtx<'_> {
             self.declare("below", BELOW);
             self.declare("tape", include_str!("tape.slime"));
         }
+        if name.contains("_BloodLog")
+            || name.contains("_BloodSpan")
+            || name.contains("_BloodTraceId")
+            || name.contains("_BloodOwnedField")
+            || name.contains("_BloodIo")
+            || name.contains("_BloodFileKind")
+            || name.contains("_BloodOpenHow")
+            || name.contains("_BloodStat")
+            || name.contains("_BloodFd")
+            || name.contains("_BloodTimestamp")
+            || name.contains("_BloodCase")
+        {
+            self.declare_log_support();
+        }
+        if name.contains("_BloodXxh64") {
+            self.declare("xxh64", include_str!("xxh64.slime"));
+        }
         if name.contains("_BloodBitSet") {
             self.declare("bitset", include_str!("bitset.slime"));
         }
@@ -96,6 +113,12 @@ impl BloodCtx<'_> {
         match (class, method.as_str()) {
             ("std.crypto.Sha256", "new") => Some("_BloodSha256".into()),
             ("std.hash.Blake3", "new") => Some("_BloodBlake3".into()),
+            ("std.hash.Xxh64", "new") => Some("_BloodXxh64".into()),
+            ("std.hash", "xxh64") => Some("u64".into()),
+            ("std.time", "format_rfc3339") => Some("String".into()),
+            ("std.time", "nanos" | "seconds") => Some("i64".into()),
+            ("std.text", "into_bytes") => Some("Vec<u8>".into()),
+            ("std.text", "eq_ignore_ascii_case") => Some("bool".into()),
             ("std.hash", "blake3_chunk_cv" | "blake3_subtree_cv" | "blake3_parent_cv") => {
                 Some("[u32; 8]".into())
             }
@@ -103,6 +126,19 @@ impl BloodCtx<'_> {
                 Some("[u8; 32]".into())
             }
             ("std.crypto", "ct_eq_fixed") => Some("bool".into()),
+            ("std.crypto", "hmac_sha256") => Some("[u8; 32]".into()),
+            ("std.crypto", "hmac_sha384") => Some("[u8; 48]".into()),
+            ("std.crypto", "hmac_sha512") => Some("[u8; 64]".into()),
+            ("crypto.Crypto", "hmac_sha256") => Some("Result<[u8; 32], _BloodCryptoError>".into()),
+            ("crypto.Crypto", "hmac_sha384") => Some("Result<[u8; 48], _BloodCryptoError>".into()),
+            ("crypto.Crypto", "hmac_sha512") => Some("Result<[u8; 64], _BloodCryptoError>".into()),
+            ("crypto.Crypto", "ed25519_public_key") => Some("Result<[u8; 32], _BloodCryptoError>".into()),
+            ("crypto.Crypto", "ed25519_sign") => Some("Result<[u8; 64], _BloodCryptoError>".into()),
+            ("crypto.Crypto", "ed25519_verify") => Some("bool".into()),
+            ("std.sys", "io" | "io_of") => Some("_BloodIoError".into()),
+            ("std.enc", "base64_encoded_len") => Some("u64".into()),
+            ("std.enc", "base64_str") => Some(if self.compact_text { "_BloodText" } else { "String" }.into()),
+            ("std.enc", "base64_encode_into" | "base64_decode_into" | "base64_decode") => Some("Result<u64, Malformed>".into()),
             (_, "finish")
                 if matches!(
                     self.infer_expr_type(owner).as_deref(),
@@ -175,7 +211,11 @@ impl BloodCtx<'_> {
                 Some("Result<f32, _BloodNumError>".into())
             }
             ("std.num", "parse_u64") => Some("Result<u64, _BloodNumError>".into()),
+            ("std.text", "get_view") => Some("Option<str>".into()),
+            ("std.text", "scalar_len") => Some("u64".into()),
             ("std.text", "next_grapheme_bytes" | "grapheme_width") => Some("u64".into()),
+            ("std.bytes", "trim_ascii") => Some("[u8]".into()),
+            ("color", "parse_hex" | "parse_rgb" | "lookup_named") => Some("Option<u32>".into()),
             ("std.text", "cmp") => Some("Ordering".into()),
             ("std.text", "with_capacity") if self.compact_text => Some("_BloodText".into()),
             ("std.text", "with_capacity") => Some("String".into()),
@@ -273,6 +313,7 @@ impl BloodCtx<'_> {
                     .into(),
                 )
             }
+            ("std.json.Pull", "with_surrogates") => Some("_BloodJsonPull".into()),
             ("std.json", "key_eq") => Some("bool".into()),
             ("std.json", "key_str") => Some(format!(
                 "Result<{}, _BloodJsonBad>",
@@ -282,6 +323,15 @@ impl BloodCtx<'_> {
                     "String"
                 }
             )),
+            (_, "next_field_key") if self.infer_expr_type(owner).as_deref() == Some("_BloodJsonPull") => {
+                Some("Result<Option<[u8]>, _BloodJsonBad>".into())
+            }
+            (_, "read_str_bytes") if self.infer_expr_type(owner).as_deref() == Some("_BloodJsonPull") => {
+                Some("Result<[u8], _BloodJsonBad>".into())
+            }
+            ("crypto.hmac", "sha256") => Some("Result<[u8; 32], _BloodCryptoError>".into()),
+            ("crypto.hmac", "sha384") => Some("Result<[u8; 48], _BloodCryptoError>".into()),
+            ("crypto.hmac", "sha512") => Some("Result<[u8; 64], _BloodCryptoError>".into()),
             (_, "read_str") if self.infer_expr_type(owner).as_deref() == Some("_BloodJsonPull") => {
                 Some(format!(
                     "Result<{}, _BloodJsonBad>",
@@ -484,6 +534,61 @@ impl BloodCtx<'_> {
         let class = path(owner);
         let class = class.as_deref().unwrap_or_default();
         let method = method.as_str();
+        if class == "std.enc" && matches!(method, "base64_encoded_len" | "push_base64" | "base64_str" | "base64_encode_into" | "base64_decode_into" | "base64_decode") {
+            self.declare_base64_support();
+            return match (method, args) {
+                ("base64_encoded_len", [len, var]) => Some(format!(
+                    "_blood_b64_encoded_len({}, {})",
+                    self.render_expr(&len.2, Some("u64")),
+                    self.render_expr(&var.2, Some("_BloodBase64Variant"))
+                )),
+                ("push_base64", [out, src, len, var]) => {
+                    let helper = match self.infer_expr_type(&out.2).as_deref() {
+                        Some("_BloodText") => "_blood_b64_push_text",
+                        Some("String") => "_blood_b64_push_str",
+                        _ => "_blood_b64_push",
+                    };
+                    Some(format!(
+                        "{helper}(mut {}, {}, {}, {})",
+                        self.render_expr(&out.2, None),
+                        self.render_expr(&src.2, Some("[u8]")),
+                        self.render_expr(&len.2, Some("u64")),
+                        self.render_expr(&var.2, Some("_BloodBase64Variant"))
+                    ))
+                }
+                ("base64_str", [src, var]) => {
+                    let s = format!(
+                        "_blood_b64_str_owned({}, {})",
+                        self.render_expr(&src.2, Some("[u8]")),
+                        self.render_expr(&var.2, Some("_BloodBase64Variant"))
+                    );
+                    Some(if self.compact_text {
+                        format!("_BloodText.from_str({s}.as_str())")
+                    } else {
+                        s
+                    })
+                }
+                ("base64_encode_into", [src, var, dst]) => Some(format!(
+                    "_blood_b64_encode_into({}, {}, mut {})",
+                    self.render_expr(&src.2, Some("[u8]")),
+                    self.render_expr(&var.2, Some("_BloodBase64Variant")),
+                    self.render_expr(&dst.2, None)
+                )),
+                ("base64_decode_into", [src, var, dst]) => Some(format!(
+                    "_blood_b64_decode_into({}, {}, mut {})",
+                    self.render_expr(&src.2, Some("[u8]")),
+                    self.render_expr(&var.2, Some("_BloodBase64Variant")),
+                    self.render_expr(&dst.2, None)
+                )),
+                ("base64_decode", [src, var, out]) => Some(format!(
+                    "_blood_b64_decode({}, {}, mut {})",
+                    self.render_expr(&src.2, Some("[u8]")),
+                    self.render_expr(&var.2, Some("_BloodBase64Variant")),
+                    self.render_expr(&out.2, None)
+                )),
+                _ => None,
+            };
+        }
         if class == "std.enc" && matches!(method, "push_hex" | "hex_decode" | "hex_32" | "hex_str")
         {
             self.standard_error("std.Malformed");
@@ -545,6 +650,221 @@ impl BloodCtx<'_> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Some(format!("{local}({inputs}){suffix}"));
+            }
+            ("std.crypto", "hmac_sha256" | "hmac_sha384" | "hmac_sha512", [key, data]) => {
+                self.declare_crypto_support();
+                return Some(format!(
+                    "_blood_{method}({}, {})",
+                    self.render_expr(&key.2, Some("[u8]")),
+                    self.render_expr(&data.2, Some("[u8]"))
+                ));
+            }
+            ("std.log", "own_fields", [fields]) => {
+                self.declare_log_support();
+                return Some(format!(
+                    "_blood_log_own_fields({})",
+                    self.render_expr(&fields.2, None)
+                ));
+            }
+            ("std.sys", "io", [kind, msg]) => {
+                self.declare_log_support();
+                return Some(format!(
+                    "_blood_sys_io({}, {})",
+                    self.render_expr(&kind.2, Some("_BloodIoKind")),
+                    self.render_expr(&msg.2, Some("str"))
+                ));
+            }
+            ("std.sys", "io_of", [code, msg]) => {
+                self.declare_log_support();
+                return Some(format!(
+                    "_blood_sys_io_of({}, {})",
+                    self.render_expr(&code.2, Some("i32")),
+                    self.render_expr(&msg.2, Some("str"))
+                ));
+            }
+            ("std.time", "format_rfc3339", [ts]) => {
+                self.declare_log_support();
+                return Some(format!(
+                    "_blood_format_rfc3339({})",
+                    self.render_expr(&ts.2, Some("_BloodTimestamp"))
+                ));
+            }
+            ("std.time", "nanos", [n]) => {
+                return Some(self.render_expr(&n.2, Some("i64")));
+            }
+            ("std.time", "seconds", [n]) => {
+                return Some(format!(
+                    "({} * 1_000_000_000i64)",
+                    self.render_expr(&n.2, Some("i64"))
+                ));
+            }
+            ("std.hash", "xxh64", [data, seed]) => {
+                self.declare("xxh64", include_str!("xxh64.slime"));
+                return Some(format!(
+                    "_blood_xxh64({}, {})",
+                    self.render_expr(&data.2, Some("[u8]")),
+                    self.render_expr(&seed.2, Some("u64"))
+                ));
+            }
+            ("std.hash.Xxh64", "new", [seed]) => {
+                self.declare("xxh64", include_str!("xxh64.slime"));
+                return Some(format!(
+                    "_BloodXxh64.new({})",
+                    self.render_expr(&seed.2, Some("u64"))
+                ));
+            }
+            ("crypto.Crypto", "hmac_sha256" | "hmac_sha384" | "hmac_sha512", [key, data]) => {
+                self.uses_crypto_provider = true;
+                self.declare_crypto_support();
+                let prov = self
+                    .active_crypto_provider
+                    .clone()
+                    .unwrap_or_else(|| "_BloodCryptoProvider.Unaudited".into());
+                return Some(format!(
+                    "{prov}.{method}({}, {})",
+                    self.render_expr(&key.2, Some("[u8]")),
+                    self.render_expr(&data.2, Some("[u8]"))
+                ));
+            }
+            ("crypto.hmac", "sha256" | "sha384" | "sha512", [key, data]) => {
+                self.uses_crypto_provider = true;
+                self.declare_crypto_support();
+                let prov = self
+                    .active_crypto_provider
+                    .clone()
+                    .unwrap_or_else(|| "_BloodCryptoProvider.Unaudited".into());
+                return Some(format!(
+                    "{prov}.hmac_{method}({}, {})",
+                    self.render_expr(&key.2, Some("[u8]")),
+                    self.render_expr(&data.2, Some("[u8]"))
+                ));
+            }
+            ("crypto.Crypto", "ed25519_public_key", [seed]) => {
+                self.uses_crypto_provider = true;
+                self.declare_crypto_support();
+                let prov = self
+                    .active_crypto_provider
+                    .clone()
+                    .unwrap_or_else(|| "_BloodCryptoProvider.Unaudited".into());
+                return Some(format!(
+                    "{prov}.ed25519_public_key({})",
+                    self.render_expr(&seed.2, Some("[u8]"))
+                ));
+            }
+            ("crypto.Crypto", "ed25519_sign", [seed, msg]) => {
+                self.uses_crypto_provider = true;
+                self.declare_crypto_support();
+                let prov = self
+                    .active_crypto_provider
+                    .clone()
+                    .unwrap_or_else(|| "_BloodCryptoProvider.Unaudited".into());
+                return Some(format!(
+                    "{prov}.ed25519_sign({}, {})",
+                    self.render_expr(&seed.2, Some("[u8]")),
+                    self.render_expr(&msg.2, Some("[u8]"))
+                ));
+            }
+            ("crypto.Crypto", "ed25519_verify", [pk, msg, sig]) => {
+                self.uses_crypto_provider = true;
+                self.declare_crypto_support();
+                let prov = self
+                    .active_crypto_provider
+                    .clone()
+                    .unwrap_or_else(|| "_BloodCryptoProvider.Unaudited".into());
+                return Some(format!(
+                    "{prov}.ed25519_verify({}, {}, {})",
+                    self.render_expr(&pk.2, Some("[u8; 32]")),
+                    self.render_expr(&msg.2, Some("[u8]")),
+                    self.render_expr(&sig.2, Some("[u8; 64]"))
+                ));
+            }
+            ("std.mem", "volatile_zero", [target]) => {
+                self.declare_crypto_support();
+                let ty = self.infer_expr_type(&target.2).unwrap_or_default();
+                let dst = self.render_expr(&target.2, None);
+                if ty == "Vec<u8>" {
+                    return Some(format!("_blood_volatile_zero_vec(mut {dst})"));
+                }
+                if ty.starts_with("[u8;") {
+                    return Some(format!("_blood_volatile_zero_slice(mut {dst}[..])"));
+                }
+                return Some(format!("_blood_volatile_zero_slice(mut {dst})"));
+            }
+            ("std.crypto.Wipe", "wipe_in_place", [target]) => {
+                self.declare_crypto_support();
+                let ty = self.infer_expr_type(&target.2).unwrap_or_default();
+                let dst = self.render_expr(&target.2, None);
+                if ty == "Vec<u8>" {
+                    return Some(format!("_blood_volatile_zero_vec(mut {dst})"));
+                }
+                if ty.starts_with("[u8;") {
+                    return Some(format!("_blood_volatile_zero_slice(mut {dst}[..])"));
+                }
+                if ty == "[u8]" {
+                    return Some(format!("_blood_volatile_zero_slice(mut {dst})"));
+                }
+                return Some(format!("{dst}.wipe_in_place()"));
+            }
+            ("std.crypto.Wipe", "wipe_transfer", [src, dst]) => {
+                self.declare_crypto_support();
+                let ty = self.infer_expr_type(&src.2).unwrap_or_default();
+                let s = self.render_expr(&src.2, None);
+                let d = self.render_expr(&dst.2, None);
+                if ty == "Vec<u8>" {
+                    return Some(format!("_blood_wipe_transfer_vec(mut {s}, mut {d})"));
+                }
+                if ty == "[u8; 32]" {
+                    return Some(format!("_blood_wipe_transfer_32(mut {s}, mut {d})"));
+                }
+                return Some(format!("{ty}.wipe_transfer(mut {s}, mut {d})"));
+            }
+            ("std.crypto.Secret", "from_mut", [target]) => {
+                self.declare_crypto_support();
+                let ty = self.infer_expr_type(&target.2).unwrap_or_default();
+                let dst = self.render_expr(&target.2, None);
+                if ty == "Vec<u8>" {
+                    return Some(format!(
+                        "{{ let mut _blood_sec: Vec<u8> = Vec.with_capacity(0usize)\n_blood_wipe_transfer_vec(mut {dst}, mut _blood_sec)\n_blood_sec }}"
+                    ));
+                }
+                if ty == "[u8; 32]" {
+                    return Some(format!(
+                        "{{ let mut _blood_sec: [u8; 32] = [0u8; 32]\n_blood_wipe_transfer_32(mut {dst}, mut _blood_sec)\n_blood_sec }}"
+                    ));
+                }
+                if !ty.is_empty() {
+                    return Some(format!(
+                        "{{ let mut _blood_sec: {ty} = {ty}.wipe_blank()\n{ty}.wipe_transfer(mut {dst}, mut _blood_sec)\n_blood_sec }}"
+                    ));
+                }
+                return Some(dst);
+            }
+            ("std.crypto.Secret", "wipe_with", [secret, callback]) => {
+                self.declare_crypto_support();
+                let ty = self.infer_expr_type(&secret.2).unwrap_or_default();
+                let Expr::Closure { params, body, .. } = &callback.2 else {
+                    return None;
+                };
+                let [super::Pattern::Ident(pname)] = params.as_slice() else {
+                    return None;
+                };
+                let pid = super::safe_ident(pname);
+                let s = self.render_expr(&secret.2, None);
+                let mut scope = std::collections::BTreeMap::new();
+                if !ty.is_empty() {
+                    scope.insert(pid.clone(), ty.clone());
+                }
+                self.local_types.push(scope);
+                let inner = self.render_inline_block(body);
+                self.local_types.pop();
+                let wipe = if ty == "Vec<u8>" {
+                    format!("_blood_volatile_zero_vec(mut {pid})")
+                } else if ty.starts_with("[u8;") {
+                    format!("_blood_volatile_zero_slice(mut {pid}[..])")
+                } else {
+                    format!("{pid}.wipe_in_place()")
+                };
+                return Some(format!("{{ let mut {pid} = {s}\nlet _blood_sec_res = {{ {inner} }}\n{wipe}\n_blood_sec_res }}"));
             }
             ("std.crypto", "ct_eq_fixed", [left, right]) => {
                 self.required
@@ -1540,6 +1860,65 @@ pub enum Ordering { Less, Equal, Greater }",
                     self.render_expr(&limit.2, Some("u64"))
                 ));
             }
+            ("std.bytes", "trim_ascii", [input]) => {
+                self.declare(
+                    "bytes_trim_ascii",
+                    "fn _blood_bytes_trim_ascii(bytes: [u8]) -> [u8] from bytes {
+    let mut lo = 0usize
+    let mut hi = bytes.len()
+    while lo < hi && (bytes[lo] == 32u8 || bytes[lo] == 9u8 || bytes[lo] == 10u8 || bytes[lo] == 11u8 || bytes[lo] == 12u8 || bytes[lo] == 13u8) { lo += 1usize }
+    while hi > lo && (bytes[hi - 1usize] == 32u8 || bytes[hi - 1usize] == 9u8 || bytes[hi - 1usize] == 10u8 || bytes[hi - 1usize] == 11u8 || bytes[hi - 1usize] == 12u8 || bytes[hi - 1usize] == 13u8) { hi -= 1usize }
+    bytes[lo..hi]
+}",
+                );
+                return Some(format!(
+                    "_blood_bytes_trim_ascii({})",
+                    self.render_expr(&input.2, Some("[u8]"))
+                ));
+            }
+            ("std.text", "scalar_len", [byte]) => {
+                self.declare(
+                    "text_scalar_len",
+                    "fn _blood_scalar_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1u64 }
+    else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+    else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+    else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+    else { 1u64 }
+}",
+                );
+                return Some(format!(
+                    "_blood_scalar_len({})",
+                    self.render_expr(&byte.2, Some("u8"))
+                ));
+            }
+            ("color", "parse_hex", [bytes]) => {
+                self.required
+                    .insert("std.io.parse_ieee_f64_slice".into(), "_blood_parse_f64_tok".into());
+                self.declare("color_parser", include_str!("color.slime"));
+                return Some(format!(
+                    "_blood_color_parse_hex({})",
+                    self.render_expr(&bytes.2, Some("[u8]"))
+                ));
+            }
+            ("color", "parse_rgb", [bytes]) => {
+                self.required
+                    .insert("std.io.parse_ieee_f64_slice".into(), "_blood_parse_f64_tok".into());
+                self.declare("color_parser", include_str!("color.slime"));
+                return Some(format!(
+                    "_blood_color_parse_rgb({})",
+                    self.render_expr(&bytes.2, Some("[u8]"))
+                ));
+            }
+            ("color", "lookup_named", [bytes]) => {
+                self.required
+                    .insert("std.io.parse_ieee_f64_slice".into(), "_blood_parse_f64_tok".into());
+                self.declare("color_parser", include_str!("color.slime"));
+                return Some(format!(
+                    "_blood_color_lookup_named({})",
+                    self.render_expr(&bytes.2, Some("[u8]"))
+                ));
+            }
             ("std.text", "from_utf8_lossy", [bytes]) => {
                 self.declare(method, LOSSY);
                 let value = format!(
@@ -1783,6 +2162,59 @@ pub enum Ordering { Less, Equal, Greater }",
             (ty, "copy_within", _) if ty.starts_with("Vec<") => {
                 self.bytes_method(owner, method, args)
             }
+            (ty, "append_move", [other]) if ty.starts_with("Vec<") => {
+                let elem = ty.strip_prefix("Vec<")?.strip_suffix('>')?;
+                let helper = format!("_blood_append_move_{}", super::safe_ident(elem));
+                self.declare(
+                    &helper,
+                    &format!(
+                        "fn {helper}(mut dst: Vec<{elem}>, take src: Vec<{elem}>) {{
+    let mut rev = src
+    let n = rev.len()
+    dst.reserve(n)
+    rev.reverse()
+    for _ in 0usize..n {{ dst.push(rev.pop().unwrap()) }}
+}}"
+                    ),
+                );
+                Some(format!(
+                    "{helper}(mut {}, take {})",
+                    self.render_expr(owner, None),
+                    self.render_expr(&other.2, Some(ty))
+                ))
+            }
+            ("[u8]", "eq", [other]) => {
+                self.declare_bytes_eq();
+                Some(format!(
+                    "_blood_bytes_eq({}, {})",
+                    self.render_expr(owner, Some("[u8]")),
+                    self.render_expr(&other.2, Some("[u8]"))
+                ))
+            }
+            (ty, "find_byte_opt", [needle]) if ty == "[u8]" || ty == "Vec<u8>" => {
+                self.declare(
+                    "find_byte_opt",
+                    "fn _blood_find_byte_opt(bytes: [u8], needle: u8) -> Option<u64> {
+    for i in 0usize..bytes.len() {
+        if bytes[i] == needle { return Some(i.to_u64()) }
+    }
+    None
+}",
+                );
+                let recv = self.render_expr(owner, Some("[u8]"));
+                Some(format!(
+                    "_blood_find_byte_opt({recv}, {})",
+                    self.render_expr(&needle.2, Some("u8"))
+                ))
+            }
+            ("Option<str>", "cloned", []) => {
+                let s = self.render_expr(owner, None);
+                if self.compact_text {
+                    Some(format!("(match {s} {{ Some(_s) => Some(_BloodText.from_str(_s)), None => None }})"))
+                } else {
+                    Some(s)
+                }
+            }
             ("Vec<u8>", "into_str_lossy", []) => {
                 self.declare("from_utf8_lossy", LOSSY);
                 if self.compact_text {
@@ -1858,12 +2290,19 @@ pub enum Ordering { Less, Equal, Greater }",
                 | "resize"
                 | "push_u16_le"
                 | "push_u32_le"
+                | "put_u16_le"
+                | "put_u32_le"
                 | "put_u64_le"
                 | "push_u64_le"
+                | "put_u16_be"
+                | "put_u32_be"
+                | "put_u64_be"
                 | "push_u16_be"
                 | "push_u24_be"
                 | "push_u32_be"
                 | "push_u64_be"
+                | "push_hex"
+                | "append_move"
                 | "push_hex_decoded"
                 | "consume"
                 | "into_str"
@@ -1885,6 +2324,84 @@ pub enum Ordering { Less, Equal, Greater }",
                     self.render_expr(&src.2, Some("[u8]")),
                     self.render_as_usize(&start.2),
                     self.render_as_usize(&n.2)
+                ))
+            }
+            ("put_u16_be", [idx, value]) => {
+                self.declare(
+                    method,
+                    "fn _blood_put_u16_be(mut out: Vec<u8>, start: usize, value: u16) {
+    assert start <= out.len() && 2usize <= out.len() - start
+    out[start] = ((value >> 8u16) & 255u16).to_u8()
+    out[start + 1usize] = (value & 255u16).to_u8()
+}",
+                );
+                Some(format!(
+                    "_blood_put_u16_be(mut {recv}, {}, {})",
+                    self.render_as_usize(&idx.2),
+                    self.render_expr(&value.2, Some("u16"))
+                ))
+            }
+            ("put_u32_be", [idx, value]) => {
+                self.declare(
+                    method,
+                    "fn _blood_put_u32_be(mut out: Vec<u8>, start: usize, value: u32) {
+    assert start <= out.len() && 4usize <= out.len() - start
+    out[start] = ((value >> 24u32) & 255u32).to_u8()
+    out[start + 1usize] = ((value >> 16u32) & 255u32).to_u8()
+    out[start + 2usize] = ((value >> 8u32) & 255u32).to_u8()
+    out[start + 3usize] = (value & 255u32).to_u8()
+}",
+                );
+                Some(format!(
+                    "_blood_put_u32_be(mut {recv}, {}, {})",
+                    self.render_as_usize(&idx.2),
+                    self.render_expr(&value.2, Some("u32"))
+                ))
+            }
+            ("put_u64_be", [idx, value]) => {
+                self.declare(
+                    method,
+                    "fn _blood_put_u64_be(mut out: Vec<u8>, start: usize, value: u64) {
+    assert start <= out.len() && 8usize <= out.len() - start
+    for i in 0usize..8usize { out[start + i] = ((value >> ((7usize - i).to_u32() * 8u32)) & 255u64).to_u8() }
+}",
+                );
+                Some(format!(
+                    "_blood_put_u64_be(mut {recv}, {}, {})",
+                    self.render_as_usize(&idx.2),
+                    self.render_expr(&value.2, Some("u64"))
+                ))
+            }
+            ("put_u16_le", [idx, value]) => {
+                self.declare(
+                    method,
+                    "fn _blood_put_u16_le(mut out: Vec<u8>, start: usize, value: u16) {
+    assert start <= out.len() && 2usize <= out.len() - start
+    out[start] = (value & 255u16).to_u8()
+    out[start + 1usize] = ((value >> 8u16) & 255u16).to_u8()
+}",
+                );
+                Some(format!(
+                    "_blood_put_u16_le(mut {recv}, {}, {})",
+                    self.render_as_usize(&idx.2),
+                    self.render_expr(&value.2, Some("u16"))
+                ))
+            }
+            ("put_u32_le", [idx, value]) => {
+                self.declare(
+                    method,
+                    "fn _blood_put_u32_le(mut out: Vec<u8>, start: usize, value: u32) {
+    assert start <= out.len() && 4usize <= out.len() - start
+    out[start] = (value & 255u32).to_u8()
+    out[start + 1usize] = ((value >> 8u32) & 255u32).to_u8()
+    out[start + 2usize] = ((value >> 16u32) & 255u32).to_u8()
+    out[start + 3usize] = ((value >> 24u32) & 255u32).to_u8()
+}",
+                );
+                Some(format!(
+                    "_blood_put_u32_le(mut {recv}, {}, {})",
+                    self.render_as_usize(&idx.2),
+                    self.render_expr(&value.2, Some("u32"))
                 ))
             }
             ("put_u64_le", [idx, value]) => {
@@ -1999,6 +2516,15 @@ pub enum Ordering { Less, Equal, Greater }",
                 Some(format!(
                     "_blood_push_hex(mut {recv}, {})",
                     self.render_expr(&v.2, Some("str"))
+                ))
+            }
+            ("push_hex", [val, width, case]) => {
+                self.declare_log_support();
+                Some(format!(
+                    "_blood_push_hex_u64(mut {recv}, {}, {}, {})",
+                    self.render_expr(&val.2, Some("u64")),
+                    self.render_expr(&width.2, Some("u64")),
+                    self.render_expr(&case.2, Some("_BloodCase"))
                 ))
             }
             (
