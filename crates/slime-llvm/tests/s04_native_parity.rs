@@ -1219,7 +1219,7 @@ fn native_net_wait_control_stays_on_fiber() {
         &CodegenOptions { target: Target::Native, opt_level: OptLevel::O0, ..CodegenOptions::default() },
     )
     .expect("emit net fallback IR");
-    assert!(!emitted.llvm_ir.contains("@__slime_ncoro_"), "NetWait remains fiber-only pending slime-rt-io poll API");
+    assert!(!emitted.llvm_ir.contains("@__slime_ncoro_"), "non-7-arg NetWait falls back to fiber");
     assert!(emitted.llvm_ir.contains("call i64 @slime_task_scope_spawn_fiber_guarded("));
 }
 
@@ -1369,11 +1369,11 @@ extern uint64_t spawn_dl_child(uint64_t s, uint64_t ctx);
 extern uint64_t spawn_dl_parent(uint64_t s, uint64_t inner);
 extern int32_t get_rc(void);
 int main(void) {{
-    // 1. Deadline expires -> watcher cancels child -> compact parent resumes with rc=3 (timed out)
+    // 1. Deadline expires -> timer cancels child -> compact parent resumes with rc=3 (timed out), zero fibers
     {{
         uint64_t outer = mk_scope();
         uint64_t inner = mk_scope();
-        slime_task_scope_t *raw_outer = *(slime_task_scope_t **)(uintptr_t)outer;
+        slime_task_scope_t *raw_outer = (slime_task_scope_t *)(uintptr_t)outer;
         // Borrow the pool owned by __slime_default_pool() via raw_outer.
         slime_task_pool_t *pool = *(slime_task_pool_t **)((char *)raw_outer + 16);
         slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "dl1");
@@ -1383,16 +1383,18 @@ int main(void) {{
         assert(spawn_dl_parent(outer, inner) != 0);
         assert(slime_task_scope_join_all(raw_outer, NULL, NULL, NULL) == SLIME_SCOPE_OK);
         assert(get_rc() == 3);
+        slime_task_pool_stats_t st = {{0}};
+        slime_task_pool_get_stats(pool, &st);
+        assert(st.reserved_bytes == st.approx_bytes && st.fiber_cache_count == 0);
         slime_task_scope_destroy(raw_outer);
-        free((void *)(uintptr_t)outer);
         slime_chan_destroy(ch);
     }}
-    // 2. Normal completion before deadline -> watcher closed and joined compactly, rc=0
+    // 2. Normal completion before deadline -> joined compactly with zero fibers, rc=0
     {{
         uint64_t outer = mk_scope();
         uint64_t inner = mk_scope();
-        slime_task_scope_t *raw_outer = *(slime_task_scope_t **)(uintptr_t)outer;
-        slime_task_scope_t *raw_inner = *(slime_task_scope_t **)(uintptr_t)inner;
+        slime_task_scope_t *raw_outer = (slime_task_scope_t *)(uintptr_t)outer;
+        slime_task_scope_t *raw_inner = (slime_task_scope_t *)(uintptr_t)inner;
         slime_task_pool_t *pool = *(slime_task_pool_t **)((char *)raw_outer + 16);
         slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "dl2");
         set_ch((uint64_t)(uintptr_t)ch);
@@ -1404,8 +1406,10 @@ int main(void) {{
         assert(slime_chan_try_send(ch, &v) == 1);
         assert(slime_task_scope_join_all(raw_outer, NULL, NULL, NULL) == SLIME_SCOPE_OK);
         assert(get_rc() == 0);
+        slime_task_pool_stats_t st = {{0}};
+        slime_task_pool_get_stats(pool, &st);
+        assert(st.reserved_bytes == st.approx_bytes && st.fiber_cache_count == 0);
         slime_task_scope_destroy(raw_outer);
-        free((void *)(uintptr_t)outer);
         slime_chan_destroy(ch);
     }}
     puts("DL_JOIN_PARITY_OK");
@@ -1414,7 +1418,9 @@ int main(void) {{
 "#
     );
     let (ir, stdout) = compile_and_run_native(&m, &harness);
-    assert!(ir.contains("@__slime_njoin_dl_oc"), "must emit deadline join cleanup helper:\n{ir}");
-    assert!(ir.contains("@slime_task_scope_poll_join("), "must poll both inner and watcher compactly:\n{ir}");
+    assert!(!ir.contains("@__slime_scope_dl_watch"), "deadline must not spawn a watcher fiber:\n{ir}");
+    assert!(!ir.contains("call i64 @slime_task_scope_spawn_fiber"), "deadline join must stay compact:\n{ir}");
+    assert!(ir.contains("@slime_task_scope_arm_deadline("), "must arm timer-backed deadline:\n{ir}");
+    assert!(ir.contains("@slime_task_scope_poll_join("), "must poll inner scope compactly:\n{ir}");
     assert!(stdout.contains("DL_JOIN_PARITY_OK"), "stdout: {stdout}");
 }
