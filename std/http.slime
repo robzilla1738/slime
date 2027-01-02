@@ -3026,6 +3026,12 @@ impl H3Server {
         Ok(H3Exchange { id })
     }
 
+    /// Receive the next request with an explicit per-stream deadline in milliseconds.
+    pub fn receive_with_deadline(self, timeout_ms: u64) -> Result<H3Exchange, IoError> uses { Net } {
+        let id = Net.h3_receive_deadline(self.id, timeout_ms)?
+        Ok(H3Exchange { id })
+    }
+
     pub fn close(take self) -> Result<(), IoError> uses { Net } {
         Net.h3_close(self.id)
     }
@@ -3040,6 +3046,12 @@ impl H3Client {
 
     pub fn open(self, method: str, path: str, fields: H3Fields) -> Result<H3Exchange, IoError> uses { Net } {
         let id = Net.h3_open(self.id, method, path, fields.wire.as_slice())?
+        Ok(H3Exchange { id })
+    }
+
+    /// Open a request with an explicit per-stream deadline in milliseconds.
+    pub fn open_with_deadline(self, method: str, path: str, fields: H3Fields, timeout_ms: u64) -> Result<H3Exchange, IoError> uses { Net } {
+        let id = Net.h3_open_deadline(self.id, method, path, fields.wire.as_slice(), timeout_ms)?
         Ok(H3Exchange { id })
     }
 

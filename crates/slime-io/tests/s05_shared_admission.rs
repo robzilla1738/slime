@@ -48,7 +48,20 @@ fn os_net_shares_admission_budget_across_listeners_streams_and_legacy_sockets() 
 
     // Releasing the external UDP lease frees slot 3 for OsNet accept.
     drop(udp_lease);
-    let (accepted, _) = net.accept_tcp(listener).expect("accept uses slot 3");
+    let mut accepted = None;
+    for _ in 0..100 {
+        match net.accept_tcp(listener) {
+            Ok(pair) => {
+                accepted = Some(pair.0);
+                break;
+            }
+            Err(e) if e.kind == IoErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept uses slot 3: {e:?}"),
+        }
+    }
+    let accepted = accepted.expect("accepted connection arrived");
     assert_eq!(budget.snapshot().connections, 3);
     assert_eq!(budget.snapshot().tcp, 3);
     assert_eq!(budget.snapshot().udp, 0);
@@ -85,11 +98,15 @@ fn os_net_budget_cannot_widen_narrow_grant_and_tracks_dns_workers() {
     // While the single worker lease is held, timed DNS resolution must fail closed.
     let worker_lease = big_budget.try_reserve_worker().expect("hold sole worker");
     assert_eq!(big_budget.snapshot().workers, 1);
-    let mut clock = FixedClock::new(1_000_000);
+    let mut dns_net = OsNet::with_grant_and_budget(
+        NetGrant::parse("connect:example.test:80", 2).expect("dns grant"),
+        big_budget.clone(),
+    );
+    let mut clock = FixedClock::new(1_000_000, 0);
     let dl = Deadline::after(&mut clock, 500_000_000);
     let (res, _) =
-        net.connect_tcp_host_with_resolver_timed("example.test", 80, dl, &mut clock, |_h, _p| {
-            Ok(vec![IpAddr::from([127, 0, 0, 1])])
+        dns_net.connect_tcp_host_with_resolver_timed("example.test", 80, dl, &mut clock, |_h, _p| {
+            Ok(vec![IpAddr::from([93, 184, 216, 34])])
         });
     assert_eq!(res.expect_err("worker exhaustion").kind, IoErrorKind::LimitExceeded);
     drop(worker_lease);
@@ -99,8 +116,11 @@ fn os_net_budget_cannot_widen_narrow_grant_and_tracks_dns_workers() {
     let (release_tx, release_rx) = mpsc::channel();
     let budget_bg = big_budget.clone();
     let handle = std::thread::spawn(move || {
-        let mut net_bg = OsNet::with_grant_and_budget(NetGrant::loopback_with_dns(2), budget_bg);
-        let mut clk = FixedClock::new(1_000_000);
+        let mut net_bg = OsNet::with_grant_and_budget(
+            NetGrant::parse("connect:example.test:80", 2).expect("dns grant"),
+            budget_bg,
+        );
+        let mut clk = FixedClock::new(1_000_000, 0);
         let dl = Deadline::after(&mut clk, 50_000_000);
         net_bg.connect_tcp_host_with_resolver_timed("example.test", 80, dl, &mut clk, move |_, _| {
             let _ = started_tx.send(());

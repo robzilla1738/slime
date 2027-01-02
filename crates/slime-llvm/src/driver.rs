@@ -873,6 +873,13 @@ fn compile_native_inner(
             for lib in ["ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"] {
                 cap_link_args.push(format!("-l{lib}"));
             }
+        } else if uses_h3 {
+            // `libslime_net_h3_ffi.a` embeds tokio/aws-lc-rs after `-lm` on the link line.
+            cap_link_args.push("-lm".to_owned());
+            if !is_apple {
+                cap_link_args.push("-lpthread".to_owned());
+                cap_link_args.push("-ldl".to_owned());
+            }
         }
     }
     let rt_rec_c_path = tmp.join("slime_runtime_record.c");

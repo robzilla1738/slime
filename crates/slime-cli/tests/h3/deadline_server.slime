@@ -35,6 +35,8 @@ fn serve() -> Result<i32, IoError> uses { Fs, Net } {
     let trailers = req.trailers()?
     req.finish(trailers)?
     req.close()?
+    // Wait for the client to finish reading and close the session (matches typed_server.slime).
+    let _ = session.receive()
     session.close()?
     listener.close()?
     Ok(0i32)
