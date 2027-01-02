@@ -8,6 +8,7 @@
 //! identical binary chunk-tree reduction order.
 
 use std::fmt::Write as _;
+mod fork_gpu;
 mod scope;
 
 
@@ -258,6 +259,7 @@ pub(crate) fn emit_conc_helpers(
 ) {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
+    fork_gpu::emit_helpers(out, m, options);
     if !is_wasm && module_uses_task_deadlines(m) {
         out.push_str(
             r#"define internal i32 @__slime_scope_dl_watch(ptr %frame, ptr %ctx_p) nounwind #0 {

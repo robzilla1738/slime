@@ -903,6 +903,31 @@ pub(super) fn rebuild_module(
         .iter()
         .filter_map(|r| func_map.get(r).copied())
         .collect();
+    out.fork_gpu_kernels = module
+        .fork_gpu_kernels
+        .iter()
+        .filter_map(|k| {
+            let map_leaf = *func_map.get(&k.map_leaf)?;
+            let merge = *func_map.get(&k.merge)?;
+            let env_struct = *struct_map.get(&k.env_struct)?;
+            let kernel_fn = k.kernel_fn.and_then(|id| func_map.get(&id).copied());
+            Some(crate::ForkGpuKernel {
+                map_leaf,
+                merge,
+                kernel_fn,
+                env_struct,
+                world_field: k.world_field,
+                out_view_field: k.out_view_field,
+                capture_fields: k.capture_fields.clone(),
+                msl_source: k.msl_source.clone(),
+                msl_entry: k.msl_entry.clone(),
+                workgroup_x: k.workgroup_x,
+                world_bytes: k.world_bytes,
+                capture_bytes: k.capture_bytes.clone(),
+                out_bytes: k.out_bytes,
+            })
+        })
+        .collect();
 
     let stats = ShakeStats {
         funcs_before: module.functions.len(),

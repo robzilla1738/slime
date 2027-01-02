@@ -422,6 +422,9 @@ impl MirLowerCtx<'_> {
             Vec::new()
         };
         let snapshot_ty = bc.func.locals[map.snapshot.index()].ty.clone();
+        let env_sid = env.env_sid;
+        let world_field = plain_captures.len() as u32;
+        let out_view_field = write_field;
         let spec = ParReduceSpec {
             len_u64: Operand::copy_local(count),
             ctx_op: env.ctx_u64.clone(),
@@ -440,6 +443,10 @@ impl MirLowerCtx<'_> {
         };
         self.emit_par_for_reduce(bc, spec, span);
         if gpu_eligible_sig {
+            let par_pair = self.module.functions.iter().rev().find_map(|f| match &f.intrinsic {
+                Some(MirIntrinsic::ParForReduce { map_leaf, merge, .. }) => Some((*map_leaf, *merge)),
+                _ => None,
+            });
             self.try_emit_fork_gpu_kernel(
                 map.body,
                 map.world,
@@ -448,6 +455,7 @@ impl MirLowerCtx<'_> {
                 snapshot_ty,
                 map.output_ty,
                 &capture_meta,
+                par_pair.map(|(ml, rg)| (ml, rg, env_sid, world_field, out_view_field)),
                 span,
             );
         }
@@ -467,6 +475,7 @@ impl MirLowerCtx<'_> {
         world_ty: Type,
         output_ty: Type,
         captures: &[(HirLocal, Type, Option<slime_mir::NarrowShape>)],
+        par_meta: Option<(FuncId, FuncId, StructId, u32, u32)>,
         span: MirSpan,
     ) {
         if hir_block_has_nested_concurrency(body) {
@@ -493,7 +502,7 @@ impl MirLowerCtx<'_> {
         let entry = gf.add_block();
         gf.entry_block = entry;
         let mut gbc = BodyCtx::empty(gf, entry);
-        let w_local = gbc.func.add_local("__fork_world", world_ty, true, span);
+        let w_local = gbc.func.add_local("__fork_world", world_ty.clone(), true, span);
         gbc.emit(Statement::Assign {
             place: Place::local(w_local),
             rvalue: Rvalue::Use(Operand::copy_local(p_world)),
@@ -529,18 +538,80 @@ impl MirLowerCtx<'_> {
                 .set_term(Terminator::Return { value, span });
         }
         let gfid = self.module.add_function(gbc.func);
-        let ok = crate::gpu_from_mir::lower_mir_fn_to_gpu(
+        let lowered = crate::gpu_from_mir::lower_mir_fn_to_gpu(
             &name,
             &self.module,
             gfid,
             None,
             slime_mir::passes::gpu::GpuTargetProfile::portable_emulated_64(),
             64,
-        )
-        .is_ok();
-        if !ok {
+        );
+        let Ok(lowered) = lowered else {
             self.module.functions.truncate(prev_fns);
+            return;
+        };
+        if let Some((map_leaf, merge, env_struct, world_field, out_view_field)) = par_meta {
+            let world_bytes = gpu_abi_exact_bytes(&self.module, &world_ty);
+            let out_bytes = gpu_abi_exact_bytes(&self.module, &ret_ty);
+            let cap_bytes: Option<Vec<u32>> = captures
+                .iter()
+                .map(|(_, ty, _)| gpu_abi_exact_bytes(&self.module, ty))
+                .collect();
+            if let (Some(wb), Some(ob), Some(cbs)) = (world_bytes, out_bytes, cap_bytes) {
+                if let Ok(bundle) = slime_gpu::compile_gpu_module(
+                    &lowered.gpu_module,
+                    &slime_gpu::BackendLimits::default(),
+                    &slime_gpu::CompileOptions::default(),
+                ) {
+                    if let Some(entry) = bundle.manifest.entry_points.first() {
+                        self.module.fork_gpu_kernels.push(slime_mir::ForkGpuKernel {
+                            map_leaf,
+                            merge,
+                            kernel_fn: Some(gfid),
+                            env_struct,
+                            world_field,
+                            out_view_field,
+                            capture_fields: (0..captures.len() as u32).collect(),
+                            msl_source: format!("#pragma clang fp contract(off)\n{}", bundle.shaders.msl),
+                            msl_entry: entry.msl_name.clone(),
+                            workgroup_x: 64,
+                            world_bytes: wb,
+                            capture_bytes: cbs,
+                            out_bytes: ob,
+                        });
+                    }
+                }
+            }
         }
+    }
+}
+
+fn gpu_abi_exact_bytes(module: &slime_mir::Module, ty: &Type) -> Option<u32> {
+    match ty {
+        Type::U32 | Type::I32 | Type::F32 => Some(4),
+        Type::U64 | Type::I64 | Type::F64 => Some(8),
+        Type::Struct(sid) => {
+            if module.view_structs.contains(sid)
+                || module.fat_ptr_structs.contains_key(sid)
+                || module.shared_structs.contains_key(sid)
+            {
+                return None;
+            }
+            let sdef = module.structs.get(sid.index())?;
+            if sdef.fields.iter().any(|f| gpu_abi_exact_bytes(module, &f.ty).is_none()) {
+                return None;
+            }
+            let abi = slime_mir::compute_struct_layout(module, *sid, slime_mir::LayoutRule::Abi)?;
+            let gpu = slime_mir::compute_struct_layout(module, *sid, slime_mir::LayoutRule::Std430)?;
+            if abi.size != gpu.size
+                || abi.fields.len() != gpu.fields.len()
+                || abi.fields.iter().zip(&gpu.fields).any(|(a, g)| a.offset != g.offset || a.size != g.size)
+            {
+                return None;
+            }
+            Some(abi.size)
+        }
+        _ => None,
     }
 }
 
