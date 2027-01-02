@@ -62,13 +62,40 @@ pub fn bundled_root() -> Result<Option<PathBuf>, String> {
     let inventory = std::fs::read_to_string(canonical.join(marker)).map_err(|_| invalid(marker))?;
     let libraries = inventory.lines().filter_map(|line| {
         let (_, name) = line.split_once("  ")?;
-        (name.ends_with(".dylib") || name.starts_with("licenses/")).then(|| PathBuf::from(name))
+        let is_lib = if cfg!(target_os = "macos") {
+            name.ends_with(".dylib")
+        } else {
+            name.starts_with("lib/") && (name.ends_with(".so") || name.contains(".so."))
+        };
+        (is_lib || name.starts_with("licenses/")).then(|| PathBuf::from(name))
     });
     if !libraries.clone().any(|p| {
         p.starts_with("lib")
             && p.file_name()
                 .is_some_and(|v| v.to_string_lossy().starts_with("libLLVM."))
     }) {
+        return Err(invalid(marker));
+    }
+    let platform_files: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "lib/clang/23/lib/darwin/libclang_rt.osx.a",
+            "include/c++/v1/vector",
+            "lib/libLTO.dylib",
+        ]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &["lib/clang/23/lib/linux/libclang_rt.builtins-x86_64.a"]
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        &["lib/clang/23/lib/linux/libclang_rt.builtins-aarch64.a"]
+    } else {
+        &[]
+    };
+    if cfg!(target_os = "linux")
+        && !libraries.clone().any(|p| {
+            p.starts_with("lib")
+                && p.file_name()
+                    .is_some_and(|v| v.to_string_lossy().starts_with("libLTO."))
+        })
+    {
         return Err(invalid(marker));
     }
     for entry in TOOLS
@@ -78,16 +105,15 @@ pub fn bundled_root() -> Result<Option<PathBuf>, String> {
             [
                 "slime-clang-v1",
                 "lib/clang/23/include/stddef.h",
-                "lib/clang/23/lib/darwin/libclang_rt.osx.a",
-                "include/c++/v1/vector",
                 "licenses/llvm.txt",
                 "licenses/lld.txt",
                 "licenses/llvm-support.txt",
                 "licenses/CHANGES.txt",
-                "lib/libLTO.dylib",
                 "slime-abi/slime_abi_v1.c",
                 "slime-abi/slime_abi_v1.h",
             ]
+            .into_iter()
+            .chain(platform_files.iter().copied())
             .map(PathBuf::from),
         )
         .chain(libraries)
@@ -130,6 +156,20 @@ pub fn bundled_command(root: &Path, tool: &str) -> Result<Command, String> {
     let mut command = Command::new(bin.join(tool));
     if matches!(tool, "clang" | "clang++") {
         command.arg("--no-default-config").arg("-B").arg(bin);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lib = root.join("lib");
+        let value = match env::var_os("LD_LIBRARY_PATH") {
+            Some(existing) if !existing.is_empty() => {
+                let mut joined = lib.into_os_string();
+                joined.push(":");
+                joined.push(existing);
+                joined
+            }
+            _ => lib.into_os_string(),
+        };
+        command.env("LD_LIBRARY_PATH", value);
     }
     Ok(command)
 }

@@ -126,7 +126,7 @@ class LinuxToolchainTests(unittest.TestCase):
             self.assertIn("sample", out_i.read_text())
 
             # Denied: write outside --rw, read outside --ro/--rw, TCP bind, TCP connect.
-            probe = work / "probe.py"
+            probe = ro_dir / "probe.py"
             probe.write_text(
                 "import errno, socket, sys\n"
                 "secret, out = sys.argv[1], sys.argv[2]\n"

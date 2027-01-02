@@ -1,4 +1,4 @@
-"""Prepare a separate macOS Clang 23 companion for an installed Slime prefix."""
+"""Prepare a separate macOS or Linux Clang 23 companion for an installed Slime prefix."""
 import argparse
 import hashlib
 import os
@@ -9,6 +9,12 @@ import shutil
 import subprocess
 
 SYSTEM = ("/usr/lib/", "/System/Library/")
+LINUX_SYSTEM_SONAMES = (
+    "libc.so.", "libm.so.", "libgcc_s.so.", "libstdc++.so.", "libdl.so.",
+    "libpthread.so.", "librt.so.", "ld-linux-", "libffi.so.", "libedit.so.",
+    "libz.so.", "libxml2.so.", "libtinfo.so.", "libbsd.so.", "libicuuc.so.",
+    "libicudata.so.", "liblzma.so.", "libmd.so.",
+)
 DRIVERS = ("clang", "clang++", "llvm-ar", "llvm-lib", "opt")
 LINKERS = ("ld64.lld", "wasm-ld", "ld.lld", "lld-link")
 RESOURCES = "lib/clang/23"
@@ -98,9 +104,146 @@ def relocate(root, llvm, lld):
     ld.chmod(0o755)
 
 
+def linux_notice(candidates, dest):
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.is_file() and path.read_text(errors="replace").strip():
+            shutil.copyfile(path, dest)
+            return
+    raise ValueError(f"missing license notice: {candidates[0]}")
+
+
+def linux_linked_libraries(binary):
+    out = output("ldd", str(binary))
+    for line in out.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("linux-vdso.") or "=>" not in entry:
+            continue
+        soname, rest = entry.split("=>", 1)
+        soname = soname.strip()
+        target = rest.strip().split(" ", 1)[0]
+        if target in ("not", ""):
+            raise ValueError(f"unresolved library dependency {soname} in {binary}")
+        if soname.startswith(LINUX_SYSTEM_SONAMES):
+            continue
+        yield soname, Path(target).resolve(strict=True)
+
+
+def linux_bundle_libs(root, llvm, lld, notices):
+    sources = {Path("bin") / tool: prefix / "bin" / tool
+               for prefix, names in [(llvm, DRIVERS), (lld, LINKERS)] for tool in names}
+    lto = next(iter(sorted((llvm / "lib").glob("libLTO.so*"))), None)
+    if lto is None:
+        raise ValueError(f"missing libLTO.so in {llvm / 'lib'}")
+    sources[Path("lib") / lto.name] = lto.resolve(strict=True)
+    pending = list(sources)
+    while pending:
+        relative = pending.pop()
+        source, dest = sources[relative], root / relative
+        shutil.copyfile(source, dest)
+        dest.chmod(0o755)
+        for soname, location in linux_linked_libraries(source):
+            if soname.startswith("libz3."):
+                linux_notice([location.parent.parent / "LICENSE.txt",
+                              "/usr/share/doc/libz3-4/copyright"], notices / "z3.txt")
+            elif soname.startswith("libzstd."):
+                linux_notice([location.parent.parent / "LICENSE",
+                              "/usr/share/doc/libzstd1/copyright"], notices / "zstd.txt")
+            elif not soname.startswith(("libLLVM.", "libclang-cpp.", "libLTO.")):
+                raise ValueError(f"unrecognized compiler dependency {soname} ({location})")
+            lib_rel = Path("lib") / soname
+            if lib_rel not in sources:
+                sources[lib_rel] = location
+                pending.append(lib_rel)
+            elif sources[lib_rel] != location:
+                raise ValueError(f"conflicting sources for {lib_rel}")
+    # LLD selects its target by argv[0]. Generic 'ld' must select ELF.
+    ld = root / "bin/ld"
+    ld.write_text('#!/bin/sh\nexec "${0%/*}/ld.lld" "$@"\n')
+    ld.chmod(0o755)
+
+
+def write_inventory(root):
+    # Write the final inventory last so an interrupted copy cannot be selected.
+    inventory = []
+    for file in sorted(root.rglob("*")):
+        if file.is_file():
+            with file.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            inventory.append(f"{digest}  {file.relative_to(root)}\n")
+    (root / "slime-clang-v1").write_text("".join(inventory))
+    print(f"Staged {len(inventory)} files in {root}")
+
+
+def stage_linux(prefix, llvm, lld):
+    llvm, lld = llvm.resolve(), lld.resolve()
+    clang = output(llvm / "bin/clang", "--version").splitlines()[0]
+    linker = output(lld / "bin/ld.lld", "--version")
+    versions = [re.search(r"\b23\.\d+\.\d+\b", name) for name in (clang, linker)]
+    if not all(versions) or versions[0].group() != versions[1].group():
+        raise ValueError(f"expected matching Clang and LLD 23, got {clang}, {linker}")
+    driver = prefix / "bin/slime-cc"
+    sandbox = prefix / "bin/slime-bindgen-sandbox"
+    for existing in (driver, sandbox):
+        if existing.exists() or existing.is_symlink():
+            raise ValueError(f"refusing to replace {existing}")
+    root = prefix / "libexec/slime/llvm"
+    root.mkdir(parents=True, exist_ok=False)
+    for directory in ("licenses", "lib", "bin"):
+        (root / directory).mkdir()
+    linux_notice([llvm / "LICENSE.TXT", "/usr/share/doc/llvm-23/copyright",
+                  "/usr/share/doc/clang-23/copyright"], root / "licenses/llvm.txt")
+    linux_notice([lld / "LICENSE.TXT", "/usr/share/doc/lld-23/copyright"],
+                 root / "licenses/lld.txt")
+    linux_notice([llvm / "include/llvm/Support/LICENSE.TXT",
+                  "/usr/share/doc/llvm-23/copyright"], root / "licenses/llvm-support.txt")
+    linux_bundle_libs(root, llvm, lld, root / "licenses")
+    repo = Path(__file__).resolve().parents[2]
+    notice(repo / "LICENSE", root / "licenses/slime.txt")
+    (root / "slime-abi").mkdir()
+    for file in ("slime_abi_v1.h", "slime_abi_v1.c"):
+        shutil.copyfile(repo / "runtime/slime-rt-abi" / file, root / "slime-abi" / file)
+    (prefix / "bin").mkdir(exist_ok=True)
+    subprocess.run(["rustc", "--edition=2021", "-Copt-level=s", "-Cstrip=symbols",
+                    "--remap-path-prefix", f"{repo}=/src/slime",
+                    repo / "tools/toolchain/driver.rs", "-o", driver], check=True)
+    home = str(Path.home())
+    subprocess.run([llvm / "bin/clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-ffile-prefix-map={repo}=/src/slime",
+                    f"-ffile-prefix-map={home}=/home/build",
+                    repo / "tools/toolchain/slime_bindgen_sandbox.c", "-o", sandbox],
+                   check=True)
+    sandbox.chmod(0o755)
+    shutil.copytree(llvm / f"{RESOURCES}/include", root / f"{RESOURCES}/include",
+                    copy_function=shutil.copyfile)
+    libcxx = llvm / "include/c++/v1"
+    if libcxx.is_dir():
+        shutil.copytree(libcxx, root / "include/c++/v1", copy_function=shutil.copyfile)
+    arch = platform.machine()
+    runtime = Path(RESOURCES) / "lib/linux"
+    (root / runtime).mkdir(parents=True)
+    for name in (f"libclang_rt.builtins-{arch}.a", f"clang_rt.crtbegin-{arch}.o",
+                 f"clang_rt.crtend-{arch}.o", f"libclang_rt.profile-{arch}.a"):
+        src = llvm / runtime / name
+        if src.is_file():
+            shutil.copyfile(src, root / runtime / name)
+    cpp_note = ("Bundled libc++ headers included." if libcxx.is_dir()
+                else "Uses host system C++ standard library headers and runtime.")
+    (root / "licenses/CHANGES.txt").write_text(
+        f"{clang}\n{linker}\nSlime companion for Linux {arch}.\n"
+        "ELF binaries copied unmodified; slime-cc prepends bundled lib/ to LD_LIBRARY_PATH.\n"
+        f"{cpp_note}\n"
+        "No Linux kernel headers, glibc, or system development libraries included.\n")
+    write_inventory(root)
+
+
 def stage(prefix, llvm, lld):
-    if platform.system() != "Darwin":
-        raise ValueError("this companion requires a macOS LLVM 23 and LLD 23 installation")
+    system = platform.system()
+    if system == "Linux":
+        stage_linux(prefix, llvm, lld)
+        return
+    if system != "Darwin":
+        raise ValueError("this companion requires a macOS or Linux LLVM 23 and LLD 23 installation")
     llvm, lld = llvm.resolve(), lld.resolve()
     clang = output(llvm / "bin/clang", "--version").splitlines()[0]
     linker = output(lld / "bin/ld64.lld", "--version")
@@ -137,15 +280,7 @@ def stage(prefix, llvm, lld):
         f"{clang}\n{linker}\nSlime companion for Darwin {platform.machine()}.\n"
         "Mach-O load paths and ad hoc signatures changed for relocation.\n"
         "No Apple SDK, operating system libraries or development tools included.\n")
-    # Write the final inventory last so an interrupted copy cannot be selected.
-    inventory = []
-    for file in sorted(root.rglob("*")):
-        if file.is_file():
-            with file.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            inventory.append(f"{digest}  {file.relative_to(root)}\n")
-    (root / "slime-clang-v1").write_text("".join(inventory))
-    print(f"Staged {len(inventory)} files in {root}")
+    write_inventory(root)
 
 
 if __name__ == "__main__":
@@ -155,7 +290,8 @@ if __name__ == "__main__":
     parser.add_argument("--lld", type=Path)
     args = parser.parse_args()
     try:
-        stage(args.prefix, args.llvm or installed("clang"), args.lld or installed("ld64.lld"))
+        linker_name = "ld.lld" if platform.system() == "Linux" else "ld64.lld"
+        stage(args.prefix, args.llvm or installed("clang"), args.lld or installed(linker_name))
     except subprocess.CalledProcessError as error:
         detail = error.stderr.decode(errors="replace") if error.stderr else ""
         raise SystemExit(f"cannot stage compiler bundle: {error} {detail}") from error
