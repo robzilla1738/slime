@@ -6,7 +6,7 @@
    - 32 kHz joint-stereo 128 kbps sweep + impulse train (short/mixed blocks & bit reservoir)
    - 44.1 kHz stereo VBR (`-q:a 2`) with ID3v2 + Xing header
    - Silence PCM and truncated frames at MPEG-2 (22050 Hz) and
-     MPEG-2.5 (11025 Hz). Negative controls include bad ID3v2, Layer II and limit errors.
+     MPEG-2.5 (11025 Hz). Negative controls include bad ID3v2, reserved layer, layer switch and limit errors.
 2. OpenType shaping parity & bounds:
    - `cmap` Format 12 non-BMP emoji `U+1F600` (lookup via `font-shape`, truncated & OOB gid)
    - `GPOS` LookupType 2 Format 1 (pair value array `-40` / `0` + truncated)
@@ -214,11 +214,17 @@ def test_mp3_decoder(cli: str, tmp: Path) -> None:
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav11), "-c:a", "libmp3lame", "-b:a", "32k", str(tmp / "m25.mp3")], check=True)
     check_lsf_silence(cli, tmp, "m25", 11025)
 
-    # Layer II (MP2) -> UnsupportedFeature
+    # Layer II (MP2) now decodes cleanly (implemented in helium2-d09-audio).
     wav48 = tmp / "l2.wav"
     write_wav_s16(wav48, 48000, 1, [0] * 4096)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav48), "-c:a", "mp2", "-b:a", "128k", str(tmp / "l2.mp2")], check=True)
-    expect_err(cli, tmp, ["mp3-decode", "l2.mp2", "x.pcm"], "UnsupportedFeature", "mp3-layer2")
+    r_l2 = run_cli(cli, tmp, ["mp3-decode", "l2.mp2", "l2.pcm"])
+    assert r_l2.returncode == 0, (r_l2.returncode, r_l2.stderr)
+    l2_pcm = read_f32le_as_s16(tmp / "l2.pcm")
+    assert len(l2_pcm) > 0 and max(abs(x) for x in l2_pcm) < 1.0, max(abs(x) for x in l2_pcm)
+    # Reserved layer bits (00) must still fail closed.
+    (tmp / "bad_layer.mp3").write_bytes(bytes([0xFF, 0xF9, 0x90, 0xC0]) + b"\x00" * 413)
+    expect_err(cli, tmp, ["mp3-decode", "bad_layer.mp3", "x.pcm"], "InvalidHeader", "mp3-reserved-layer")
 
     # Mid-stream channel / sample-rate switches -> UnsupportedFeature
     def raw_mp3_frame(sr: int, ch: int, br_idx: int) -> bytes:
@@ -236,7 +242,7 @@ def test_mp3_decoder(cli: str, tmp: Path) -> None:
     expect_err(cli, tmp, ["mp3-decode", "switch_ch.mp3", "x.pcm"], "UnsupportedFeature", "mp3-switch-ch")
     (tmp / "switch_sr.mp3").write_bytes(f_s44 + f_s48)
     expect_err(cli, tmp, ["mp3-decode", "switch_sr.mp3", "x.pcm"], "UnsupportedFeature", "mp3-switch-sr")
-    print("PASS mp3-decoder: 4/4 real MP3s match ffmpeg & CoreAudio afconvert + 2/2 LSF silence + 9/9 neg controls")
+    print("PASS mp3-decoder: 4/4 real MP3s match ffmpeg & CoreAudio afconvert + 2/2 LSF silence + Layer II silence + 9/9 neg controls")
 
 
 def make_ttf(tables: list[tuple[bytes, bytes]]) -> bytes:
