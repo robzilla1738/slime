@@ -250,8 +250,257 @@ def build_slmdevr1_envelope(raw: dict, man: dict, build_id: str) -> dict:
     }
 
 
+def run_slime_native_cnn_probe(
+    slime_bin: Path,
+    man: dict,
+    out_dir: Path,
+    cnn_ref: np.ndarray,
+    labels: list[int],
+    fix_dir: Path = FIX_DIR,
+) -> dict[str, object]:
+    """Compile and run a standalone native Slime batch=32 CNN reading pinned fixtures."""
+    import time as _time
+
+    im = man["image_inference"]
+    mean = im["norm_mean"]
+    std = im["norm_std"]
+    native_cnn_dir = out_dir / "slime_b32_cnn_native"
+    (native_cnn_dir / "src").mkdir(parents=True, exist_ok=True)
+    (native_cnn_dir / "slime.toml").write_text(
+        '[package]\nname = "x09_native_cnn_b32"\nversion = "0.1.0"\nedition = "2026"\n\n'
+        '[[bin]]\nname = "x09_native_cnn_b32"\npath = "src/main.slime"\n',
+        encoding="utf-8",
+    )
+    img_bytes = int(im["bytes"])
+    wt_bytes = int(im["weights_bytes"])
+    img_file = str(im["file"])
+    wt_file = str(im["weights_file"])
+    (native_cnn_dir / "src" / "main.slime").write_text(
+        'fn read_exact_u8(path: str, count: usize) -> Vec<u8> uses { Fs } {\n'
+        '    let mut buf = Vec.with_capacity(count)\n'
+        '    let mut i = 0usize\n'
+        '    while i < count { buf.push(0u8); i += 1usize }\n'
+        '    match Fs.open(path, 1u32) {\n'
+        '        Ok(f) => {\n'
+        '            let mut off = 0usize\n'
+        '            while off < count {\n'
+        '                match f.read(mut buf[off..count]) {\n'
+        '                    Ok(n) => {\n'
+        '                        if n == 0usize { break }\n'
+        '                        off += n\n'
+        '                    }\n'
+        '                    Err(_) => break,\n'
+        '                }\n'
+        '            }\n'
+        '            let _ = f.close()\n'
+        '            assert off == count\n'
+        '        }\n'
+        '        Err(_) => { assert false },\n'
+        '    }\n'
+        '    buf\n'
+        '}\n'
+        '\n'
+        'fn main() uses { Fs } {\n'
+        f'    let img_u8 = read_exact_u8("{img_file}", {img_bytes}usize)\n'
+        f'    let wt_u8 = read_exact_u8("{wt_file}", {wt_bytes}usize)\n'
+        '    let mut w = Vec.with_capacity(1460usize)\n'
+        '    let mut wi = 0usize\n'
+        '    while wi < 1460usize {\n'
+        '        let o = wi * 4usize\n'
+        '        let b0 = wt_u8[o].to_u32()\n'
+        '        let b1 = wt_u8[o + 1usize].to_u32() << 8u32\n'
+        '        let b2 = wt_u8[o + 2usize].to_u32() << 16u32\n'
+        '        let b3 = wt_u8[o + 3usize].to_u32() << 24u32\n'
+        '        let bits = b0 | b1 | b2 | b3\n'
+        '        w.push(f32.from_bits(bits))\n'
+        '        wi += 1usize\n'
+        '    }\n'
+        f'    let mean = [{mean[0]}f32, {mean[1]}f32, {mean[2]}f32]\n'
+        f'    let std = [{std[0]}f32, {std[1]}f32, {std[2]}f32]\n'
+        '    let batch = 32usize\n'
+        '    let h = 32usize\n'
+        '    let width = 32usize\n'
+        '    let hw = h * width\n'
+        '    let ph = 16usize\n'
+        '    let pw = 16usize\n'
+        '    let phw = ph * pw\n'
+        '    let c1_w = 0usize\n'
+        '    let c1_b = 216usize\n'
+        '    let c2_w = 224usize\n'
+        '    let c2_b = 1376usize\n'
+        '    let fc_w = 1392usize\n'
+        '    let fc_b = 1456usize\n'
+        '    let mut x = Vec.with_capacity(3usize * hw)\n'
+        '    let mut h1 = Vec.with_capacity(8usize * hw)\n'
+        '    let mut p1 = Vec.with_capacity(8usize * phw)\n'
+        '    let mut ii = 0usize\n'
+        '    while ii < 3usize * hw { x.push(0.0f32); ii += 1usize }\n'
+        '    ii = 0usize\n'
+        '    while ii < 8usize * hw { h1.push(0.0f32); ii += 1usize }\n'
+        '    ii = 0usize\n'
+        '    while ii < 8usize * phw { p1.push(0.0f32); ii += 1usize }\n'
+        '    let mut gap = [0.0f32; 16]\n'
+        '    let mut b = 0usize\n'
+        '    while b < batch {\n'
+        '        let mut y = 0usize\n'
+        '        while y < h {\n'
+        '            let mut ox = 0usize\n'
+        '            while ox < width {\n'
+        '                let px = (b * hw + y * width + ox) * 3usize\n'
+        '                let mut c = 0usize\n'
+        '                while c < 3usize {\n'
+        '                    x[c * hw + y * width + ox] = (img_u8[px + c].to_f32() / 255.0f32 - mean[c]) / std[c]\n'
+        '                    c += 1usize\n'
+        '                }\n'
+        '                ox += 1usize\n'
+        '            }\n'
+        '            y += 1usize\n'
+        '        }\n'
+        '        let mut co = 0usize\n'
+        '        while co < 8usize {\n'
+        '            let mut yy = 0usize\n'
+        '            while yy < h {\n'
+        '                let mut xx = 0usize\n'
+        '                while xx < width {\n'
+        '                    let mut sum = w[c1_b + co]\n'
+        '                    let mut ci = 0usize\n'
+        '                    while ci < 3usize {\n'
+        '                        let mut ky = 0usize\n'
+        '                        while ky < 3usize {\n'
+        '                            let sy = yy.to_i64() + ky.to_i64() - 1i64\n'
+        '                            if sy >= 0i64 && sy < h.to_i64() {\n'
+        '                                let mut kx = 0usize\n'
+        '                                while kx < 3usize {\n'
+        '                                    let sx = xx.to_i64() + kx.to_i64() - 1i64\n'
+        '                                    if sx >= 0i64 && sx < width.to_i64() {\n'
+        '                                        let xv = x[ci * hw + sy.to_usize() * width + sx.to_usize()]\n'
+        '                                        let wv = w[c1_w + (co * 3usize + ci) * 9usize + ky * 3usize + kx]\n'
+        '                                        sum = sum + xv * wv\n'
+        '                                    }\n'
+        '                                    kx += 1usize\n'
+        '                                }\n'
+        '                            }\n'
+        '                            ky += 1usize\n'
+        '                        }\n'
+        '                        ci += 1usize\n'
+        '                    }\n'
+        '                    h1[co * hw + yy * width + xx] = if sum > 0.0f32 { sum } else { 0.0f32 }\n'
+        '                    xx += 1usize\n'
+        '                }\n'
+        '                yy += 1usize\n'
+        '            }\n'
+        '            let mut oy = 0usize\n'
+        '            while oy < ph {\n'
+        '                let mut ox = 0usize\n'
+        '                while ox < pw {\n'
+        '                    let base = co * hw\n'
+        '                    let a0 = h1[base + (oy * 2usize) * width + (ox * 2usize)]\n'
+        '                    let a1 = h1[base + (oy * 2usize) * width + (ox * 2usize + 1usize)]\n'
+        '                    let a2 = h1[base + (oy * 2usize + 1usize) * width + (ox * 2usize)]\n'
+        '                    let a3 = h1[base + (oy * 2usize + 1usize) * width + (ox * 2usize + 1usize)]\n'
+        '                    let m0 = if a0 > a1 { a0 } else { a1 }\n'
+        '                    let m1 = if a2 > a3 { a2 } else { a3 }\n'
+        '                    p1[co * phw + oy * pw + ox] = if m0 > m1 { m0 } else { m1 }\n'
+        '                    ox += 1usize\n'
+        '                }\n'
+        '                oy += 1usize\n'
+        '            }\n'
+        '            co += 1usize\n'
+        '        }\n'
+        '        co = 0usize\n'
+        '        while co < 16usize {\n'
+        '            let mut gsum = 0.0f32\n'
+        '            let mut yy = 0usize\n'
+        '            while yy < ph {\n'
+        '                let mut xx = 0usize\n'
+        '                while xx < pw {\n'
+        '                    let mut sum = w[c2_b + co]\n'
+        '                    let mut ci = 0usize\n'
+        '                    while ci < 8usize {\n'
+        '                        let mut ky = 0usize\n'
+        '                        while ky < 3usize {\n'
+        '                            let sy = yy.to_i64() + ky.to_i64() - 1i64\n'
+        '                            if sy >= 0i64 && sy < ph.to_i64() {\n'
+        '                                let mut kx = 0usize\n'
+        '                                while kx < 3usize {\n'
+        '                                    let sx = xx.to_i64() + kx.to_i64() - 1i64\n'
+        '                                    if sx >= 0i64 && sx < pw.to_i64() {\n'
+        '                                        let xv = p1[ci * phw + sy.to_usize() * pw + sx.to_usize()]\n'
+        '                                        let wv = w[c2_w + (co * 8usize + ci) * 9usize + ky * 3usize + kx]\n'
+        '                                        sum = sum + xv * wv\n'
+        '                                    }\n'
+        '                                    kx += 1usize\n'
+        '                                }\n'
+        '                            }\n'
+        '                            ky += 1usize\n'
+        '                        }\n'
+        '                        ci += 1usize\n'
+        '                    }\n'
+        '                    if sum > 0.0f32 { gsum = gsum + sum }\n'
+        '                    xx += 1usize\n'
+        '                }\n'
+        '                yy += 1usize\n'
+        '            }\n'
+        '            gap[co] = gsum / 256.0f32\n'
+        '            co += 1usize\n'
+        '        }\n'
+        '        let mut cls = 0usize\n'
+        '        while cls < 4usize {\n'
+        '            let mut acc = w[fc_b + cls]\n'
+        '            let mut j = 0usize\n'
+        '            while j < 16usize {\n'
+        '                acc = acc + gap[j] * w[fc_w + cls * 16usize + j]\n'
+        '                j += 1usize\n'
+        '            }\n'
+        '            println(acc.to_bits())\n'
+        '            cls += 1usize\n'
+        '        }\n'
+        '        b += 1usize\n'
+        '    }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    slime_cnn_bin = out_dir / "x09_native_cnn_b32"
+    subprocess.run(
+        [
+            str(slime_bin), "build", str(native_cnn_dir / "src" / "main.slime"),
+            "--target", "native", "--release", "-o", str(slime_cnn_bin),
+        ],
+        check=True,
+    )
+    run_env = os.environ.copy()
+    run_env["SLIME_GRANT_FS_ROOT"] = str(fix_dir.resolve())
+    run_env["SLIME_GRANT_FS_RO"] = "1"
+    t0 = _time.perf_counter()
+    raw_lines = subprocess.check_output(
+        [str(slime_cnn_bin / "main")],
+        cwd=fix_dir,
+        env=run_env,
+        text=True,
+    ).strip().splitlines()
+    wall_ms = (_time.perf_counter() - t0) * 1000.0
+    assert len(raw_lines) == 128, f"expected 128 CNN logit bits, got {len(raw_lines)}"
+    bits = np.array([int(line.strip()) for line in raw_lines], dtype=np.uint32)
+    logits = bits.view(np.float32).reshape(32, 4)
+    preds = logits.argmax(axis=1).tolist()
+    acc = sum(p == lbl for p, lbl in zip(preds, labels))
+    assert acc == 32, f"native Slime batch=32 CNN accuracy dropped to {acc}/32"
+    dist = error_dist(logits, cnn_ref)
+    assert float(dist["max_abs"]) < 1.0e-4, f"native Slime batch=32 CNN mismatch: {dist}"
+    dist["accuracy"] = f"{acc}/32"
+    return {
+        "batch": 32,
+        "binary_bytes": (slime_cnn_bin / "main").stat().st_size,
+        "wall_ms": round(wall_ms, 3),
+        "throughput_img_per_s": round(32000.0 / max(wall_ms, 1e-6), 2),
+        "output_sha256": sha256_hex(logits.tobytes()),
+        "error_vs_numpy_f64": dist,
+    }
+
+
 def main() -> int:
-    slime_bin = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO_ROOT / "target" / "release" / "slime"
+    default_bin = os.environ.get("SLIME_BIN") or str(REPO_ROOT / "target" / "release" / "slime")
+    slime_bin = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(default_bin)
     assert slime_bin.exists(), f"missing slime binary: {slime_bin}"
 
     # 1. Fixture verification + tamper negative control
@@ -474,6 +723,14 @@ def main() -> int:
             "abs_err_center": sn_err,
         }
 
+        # 7. Compiled native Slime batch=32 CNN benchmark & oracle parity probe
+        slime_native_cnn = run_slime_native_cnn_probe(slime_bin, man, out_dir, cnn_ref, labels, FIX_DIR)
+        c_cnn_f32_path = dump_dir / "cnn_scalar_f32_b32.f32"
+        if c_cnn_f32_path.exists():
+            slime_native_cnn["matches_c_scalar_f32_sha256"] = (
+                slime_native_cnn["output_sha256"] == sha256_hex(c_cnn_f32_path.read_bytes())
+            )
+
         summary = {
             "schema": "slime.x09.results.v1",
             "git_commit": rev,
@@ -515,6 +772,7 @@ def main() -> int:
             "web_artifacts": web_artifacts,
             "reclaim": reclaim,
             "slime_native_b32_stencil": slime_native_probe,
+            "slime_native_b32_cnn": slime_native_cnn,
             "runs": bench_data["runs"],
         }
         res_path = SCRIPT_DIR / "results_macos_arm64.json"
@@ -522,6 +780,7 @@ def main() -> int:
         print(f"X09 verify OK: {len(bench_data['runs'])} runs, {parity_checks} strided/contig pairs, "
               f"f64_cnn={f64_cnn_diff:.3e}, f64_stencil={f64_st_diff:.3e}, "
               f"slime_b32_ms={slime_native_probe['wall_ms']:.2f}ms slime_b32_err={slime_native_probe['abs_err_center']:.3e}, "
+              f"slime_cnn_ms={slime_native_cnn['wall_ms']:.2f}ms slime_cnn_acc={slime_native_cnn['error_vs_numpy_f64']['accuracy']}, "
               f"mismatch_lane={raw_mm['first_divergent_lane']}, "
               f"reclaim_metal={reclaim['metal_delta_bytes']}B, reclaim_mps={reclaim['mps_delta_bytes']}B")
         return 0
