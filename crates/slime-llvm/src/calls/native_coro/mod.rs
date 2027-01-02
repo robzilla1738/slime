@@ -112,6 +112,11 @@ pub(crate) fn emit_native_coro(
             let _ = writeln!(em.out, "  %l{} = alloca {lty}, align {}", l.id.0, al.max(1));
         }
     }
+    for (&lid, &off) in &layout.alloc_sz_offsets {
+        let slot = format!("%alloc_sz_{}", lid.index());
+        let _ = writeln!(em.out, "  {slot} = getelementptr i8, ptr %__slime_frame, i32 {off}");
+        em.alloc_bytes[lid.index()] = Some(slot);
+    }
 
     let mut allocs = String::new();
     std::mem::swap(&mut em.out, &mut allocs);
@@ -168,6 +173,13 @@ pub(crate) fn emit_native_coro(
             if let Some(&off) = layout.local_offsets.get(&l.id) {
                 let _ = writeln!(drop_allocs, "  %l{} = getelementptr i8, ptr %__slime_frame, i32 {off}", l.id.0);
             }
+        }
+        // Reset non-frame alloc_bytes so drop_def never references poll-body stack allocas.
+        em.alloc_bytes.fill(None);
+        for (&lid, &off) in &layout.alloc_sz_offsets {
+            let slot = format!("%alloc_sz_{}", lid.index());
+            let _ = writeln!(drop_allocs, "  {slot} = getelementptr i8, ptr %__slime_frame, i32 {off}");
+            em.alloc_bytes[lid.index()] = Some(slot);
         }
         let mut drop_body = String::new();
         for (sid, bid, locals) in &drop_arms {

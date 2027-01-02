@@ -265,6 +265,11 @@ pub(super) fn emit_suspend_call(
                     em.out,
                     "  call void @llvm.memset.p0.p0.i64(ptr {cfr}, i8 0, i64 {NATIVE_FRAME_HDR_BYTES}, i1 false)"
                 );
+                for &off in cb_layout.alloc_sz_offsets.values() {
+                    let szp = em.next_tmp();
+                    let _ = writeln!(em.out, "  {szp} = getelementptr i8, ptr {cfr}, i32 {off}");
+                    let _ = writeln!(em.out, "  store i64 0, ptr {szp}, align 8");
+                }
                 if let Some(p0) = cb_fn.param_locals().first() {
                     if let Some(&off) = cb_layout.local_offsets.get(&p0.id) {
                         let p0p = em.next_tmp();
@@ -356,6 +361,11 @@ pub(super) fn emit_suspend_call(
                 em.out,
                 "  call void @llvm.memset.p0.p0.i64(ptr {cfr}, i8 0, i64 {NATIVE_FRAME_HDR_BYTES}, i1 false)"
             );
+            for &off in clayout.alloc_sz_offsets.values() {
+                let szp = em.next_tmp();
+                let _ = writeln!(em.out, "  {szp} = getelementptr i8, ptr {cfr}, i32 {off}");
+                let _ = writeln!(em.out, "  store i64 0, ptr {szp}, align 8");
+            }
             for (a, p) in args.iter().zip(cf.param_locals().iter()) {
                 if matches!(p.ty, Type::Unit) {
                     continue;
