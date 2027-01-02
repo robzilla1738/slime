@@ -1,0 +1,2209 @@
+//! Pure-Slime Stdio JSON-RPC LSP 3.17 Server (`slimec lsp`).
+//! Backed directly by `compiler/src/db.slime` and the self-hosted frontend
+//! (`lexer`, `parser`, `resolve`, `check`, `specialize`, `borrow`).
+//! Supports:
+//!   - Strict Content-Length framing (16 MiB bound, clean EOF handling)
+//!   - initialize / initialized / shutdown / exit / $/cancelRequest
+//!   - textDocument/didOpen, didChange (full + UTF-16 ranged), didClose -> publishDiagnostics
+//!   - textDocument/hover (exact resolved types and signatures)
+//!   - textDocument/definition (cross-module jump-to-definition)
+//!   - textDocument/completion (locals, items, fields, variants, methods, builtins, keywords)
+//!   - textDocument/rename (scope-aware locals + cross-module workspace edits)
+//!   - slime/stats (live incremental cache counters)
+
+use crate.token.{Diag, Edition, Token, TokenKind, lookup_keyword, push_json_str}
+use crate.ast.{Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind}
+use crate.check.{base_type_head, ty_to_str}
+use crate.resolve.{
+    ResolvedProgram, SymKind, resolve_constant, resolve_function, resolve_trait, resolve_type,
+    split_use_leaf, expand_use_paths,
+}
+use crate.db.{
+    CompilerDb, DbModule, FileDiag, build_line_starts, byte_to_pos, db_close_overlay, db_new,
+    db_resolved_for_doc, db_set_overlay, find_mod_idx_pub, format_inc_stats_json,
+    is_ident_byte, normalize_path, path_to_uri, pos_to_byte, uri_to_path,
+}
+
+const MAX_LSP_MESSAGE: usize = 16777216usize
+const MAX_STDIO_CHUNK: usize = 1048576usize
+const MAX_JSON_DEPTH: u32 = 64u32
+
+// ---------- Buffered Stdio Content-Length Transport ----------
+
+struct LspReader {
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+fn lsp_reader_new() -> LspReader {
+    LspReader { buf: Vec.new(), pos: 0usize, eof: false }
+}
+
+fn lsp_fill(mut r: LspReader) -> bool uses { Stdio } {
+    if r.pos < r.buf.len() { return true }
+    if r.eof { return false }
+    match Stdio.read_bytes(65536usize) {
+        Ok(chunk) => {
+            if chunk.len() == 0usize {
+                r.eof = true
+                return false
+            }
+            r.buf = chunk
+            r.pos = 0usize
+            true
+        }
+        Err(_) => {
+            r.eof = true
+            false
+        }
+    }
+}
+
+fn lsp_read_line(mut r: LspReader) -> (i32, String) uses { Stdio } {
+    // status: 0 = ok, 1 = clean eof (no bytes read), -1 = io/limit error
+    let mut bytes: Vec<u8> = Vec.new()
+    loop {
+        if !lsp_fill(mut r) {
+            if bytes.len() == 0usize { return (1, String.new()) }
+            break
+        }
+        let b = r.buf[r.pos]
+        r.pos += 1usize
+        if b == 10u8 { break }
+        if bytes.len() >= 16384usize { return (-1, String.new()) }
+        bytes.push(b)
+    }
+    while bytes.len() > 0usize && bytes[bytes.len() - 1usize] == 13u8 {
+        let _ = bytes.pop()
+    }
+    match str.view_utf8(bytes.as_slice()) {
+        Some(s) => (0, String.from(s)),
+        None => (-1, String.new()),
+    }
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn parse_content_length_header(line: str) -> (bool, bool, usize) {
+    // returns (is_content_length, valid, value)
+    let b = line.as_bytes()
+    let mut colon = b.len()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 58u8 { colon = i; break }
+        i += 1usize
+    }
+    if colon == b.len() { return (false, true, 0usize) }
+    let key = "content-length"
+    let kb = key.as_bytes()
+    let mut ks = 0usize
+    let mut ke = colon
+    while ks < ke && (b[ks] == 32u8 || b[ks] == 9u8) { ks += 1usize }
+    while ke > ks && (b[ke - 1usize] == 32u8 || b[ke - 1usize] == 9u8) { ke -= 1usize }
+    if ke - ks != kb.len() { return (false, true, 0usize) }
+    i = 0usize
+    while i < kb.len() {
+        if ascii_lower_byte(b[ks + i]) != kb[i] { return (false, true, 0usize) }
+        i += 1usize
+    }
+    let mut vs = colon + 1usize
+    let mut ve = b.len()
+    while vs < ve && (b[vs] == 32u8 || b[vs] == 9u8) { vs += 1usize }
+    while ve > vs && (b[ve - 1usize] == 32u8 || b[ve - 1usize] == 9u8) { ve -= 1usize }
+    if vs == ve { return (true, false, 0usize) }
+    let mut val = 0usize
+    i = vs
+    while i < ve {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return (true, false, 0usize) }
+        val = val * 10usize + (c - 48u8).to_usize()
+        if val > MAX_LSP_MESSAGE { return (true, false, 0usize) }
+        i += 1usize
+    }
+    (true, true, val)
+}
+
+fn lsp_read_message(mut r: LspReader) -> (i32, String) uses { Stdio } {
+    // status: 0 = ok, 1 = clean eof, -1 = transport error
+    let mut has_len = false
+    let mut content_len = 0usize
+    let mut saw_header = false
+    loop {
+        let (st, line) = lsp_read_line(mut r)
+        if st == 1 {
+            if !saw_header { return (1, String.new()) }
+            return (-1, String.from("truncated LSP header"))
+        }
+        if st != 0 { return (-1, String.from("invalid LSP header")) }
+        saw_header = true
+        if line.len() == 0usize { break }
+        let (is_cl, valid, v) = parse_content_length_header(line.as_str())
+        if is_cl {
+            if !valid { return (-1, String.from("invalid Content-Length header")) }
+            has_len = true
+            content_len = v
+        }
+    }
+    if !has_len { return (-1, String.from("missing Content-Length header")) }
+    let mut body: Vec<u8> = Vec.with_capacity(content_len)
+    while body.len() < content_len {
+        let rem = content_len - body.len()
+        if r.pos < r.buf.len() {
+            let avail = r.buf.len() - r.pos
+            let take_n = if avail < rem { avail } else { rem }
+            let mut k = 0usize
+            while k < take_n {
+                body.push(r.buf[r.pos + k])
+                k += 1usize
+            }
+            r.pos += take_n
+        } else {
+            let want = if rem > MAX_STDIO_CHUNK { MAX_STDIO_CHUNK } else { rem }
+            match Stdio.read_bytes(want) {
+                Ok(chunk) => {
+                    if chunk.len() == 0usize {
+                        r.eof = true
+                        return (-1, String.from("truncated LSP body"))
+                    }
+                    let take_n = if chunk.len() < rem { chunk.len() } else { rem }
+                    let mut k = 0usize
+                    while k < take_n { body.push(chunk[k]); k += 1usize }
+                    if chunk.len() > take_n {
+                        r.buf = chunk
+                        r.pos = take_n
+                    } else {
+                        r.buf = Vec.new()
+                        r.pos = 0usize
+                    }
+                }
+                Err(_) => return (-1, String.from("stdin read failed")),
+            }
+        }
+    }
+    match str.view_utf8(body.as_slice()) {
+        Some(s) => (0, String.from(s)),
+        None => (-1, String.from("LSP message is not valid UTF-8")),
+    }
+}
+
+fn lsp_write_message(payload: str) -> bool uses { Stdio } {
+    let mut hdr = String.from("Content-Length: ")
+    hdr.push_u64_dec(payload.as_bytes().len().to_u64())
+    hdr.push_str("\r\n\r\n")
+    match Stdio.write_bytes(hdr.as_bytes()) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    match Stdio.write_bytes(payload.as_bytes()) {
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    match Stdio.flush() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+// ---------- Arena JSON Parser (RFC 8259) ----------
+
+@copy
+enum JKind {
+    Null,
+    Bool,
+    Int,
+    Num,
+    Str,
+    Arr,
+    Obj,
+}
+
+struct JNode {
+    kind: JKind,
+    bval: bool,
+    ival: i64,
+    sval: String,
+    start: u32,
+    len: u32,
+}
+
+struct JPair {
+    key: String,
+    val: u32,
+}
+
+struct JDoc {
+    nodes: Vec<JNode>,
+    arr_items: Vec<u32>,
+    obj_pairs: Vec<JPair>,
+}
+
+struct JParser {
+    pos: usize,
+    depth: u32,
+    doc: JDoc,
+}
+
+fn jdoc_new() -> JDoc {
+    JDoc { nodes: Vec.new(), arr_items: Vec.new(), obj_pairs: Vec.new() }
+}
+
+fn jskip_ws(b: [u8], mut p: JParser) {
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.pos += 1usize } else { break }
+    }
+}
+
+fn jhex4(b: [u8], pos: usize) -> Option<u32> {
+    if pos + 4usize > b.len() { return None }
+    let mut v = 0u32
+    let mut i = 0usize
+    while i < 4usize {
+        let c = b[pos + i]
+        let d = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+                else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+                else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+                else { return None }
+        v = (v << 4u32) | d
+        i += 1usize
+    }
+    Some(v)
+}
+
+fn jparse_str_raw(src: str, b: [u8], mut p: JParser) -> (bool, String) {
+    if p.pos >= b.len() || b[p.pos] != 34u8 { return (false, String.new()) }
+    p.pos += 1usize
+    let mut out = String.new()
+    while p.pos < b.len() {
+        let c = b[p.pos]
+        if c == 34u8 {
+            p.pos += 1usize
+            return (true, out)
+        }
+        if c == 92u8 {
+            p.pos += 1usize
+            if p.pos >= b.len() { return (false, String.new()) }
+            let e = b[p.pos]
+            p.pos += 1usize
+            if e == 34u8 { out.push_str("\"") }
+            else if e == 92u8 { out.push_str("\\") }
+            else if e == 47u8 { out.push_str("/") }
+            else if e == 98u8 { let _ = out.push_scalar(8u32) }
+            else if e == 102u8 { let _ = out.push_scalar(12u32) }
+            else if e == 110u8 { out.push_str("\n") }
+            else if e == 114u8 { out.push_str("\r") }
+            else if e == 116u8 { out.push_str("\t") }
+            else if e == 117u8 {
+                let u1 = match jhex4(b, p.pos) { Some(v) => v, None => return (false, String.new()) }
+                p.pos += 4usize
+                if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+                    if p.pos + 2usize > b.len() || b[p.pos] != 92u8 || b[p.pos + 1usize] != 117u8 {
+                        return (false, String.new())
+                    }
+                    p.pos += 2usize
+                    let u2 = match jhex4(b, p.pos) { Some(v) => v, None => return (false, String.new()) }
+                    p.pos += 4usize
+                    if u2 < 0xdc00u32 || u2 > 0xdfffu32 { return (false, String.new()) }
+                    let cp = 0x10000u32 + (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32))
+                    let _ = out.push_scalar(cp)
+                } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+                    return (false, String.new())
+                } else {
+                    let _ = out.push_scalar(u1)
+                }
+            } else {
+                return (false, String.new())
+            }
+        } else if c < 32u8 {
+            return (false, String.new())
+        } else if c < 128u8 {
+            let _ = out.push_scalar(c.to_u32())
+            p.pos += 1usize
+        } else {
+            let s0 = p.pos
+            p.pos += 1usize
+            while p.pos < b.len() && (b[p.pos] & 0xc0u8) == 0x80u8 { p.pos += 1usize }
+            out.push_str(src[s0..p.pos])
+        }
+    }
+    (false, String.new())
+}
+
+fn jmatch_lit(b: [u8], pos: usize, lit: str) -> bool {
+    let lb = lit.as_bytes()
+    if pos + lb.len() > b.len() { return false }
+    let mut i = 0usize
+    while i < lb.len() {
+        if b[pos + i] != lb[i] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn jparse_val(src: str, b: [u8], mut p: JParser) -> (bool, u32) {
+    if p.depth > MAX_JSON_DEPTH { return (false, 0u32) }
+    jskip_ws(b, mut p)
+    if p.pos >= b.len() { return (false, 0u32) }
+    let c = b[p.pos]
+    if c == 110u8 {
+        if !jmatch_lit(b, p.pos, "null") { return (false, 0u32) }
+        p.pos += 4usize
+        let id = p.doc.nodes.len().to_u32()
+        p.doc.nodes.push(JNode { kind: .Null, bval: false, ival: 0i64, sval: String.new(), start: 0u32, len: 0u32 })
+        return (true, id)
+    }
+    if c == 116u8 {
+        if !jmatch_lit(b, p.pos, "true") { return (false, 0u32) }
+        p.pos += 4usize
+        let id = p.doc.nodes.len().to_u32()
+        p.doc.nodes.push(JNode { kind: .Bool, bval: true, ival: 0i64, sval: String.new(), start: 0u32, len: 0u32 })
+        return (true, id)
+    }
+    if c == 102u8 {
+        if !jmatch_lit(b, p.pos, "false") { return (false, 0u32) }
+        p.pos += 5usize
+        let id = p.doc.nodes.len().to_u32()
+        p.doc.nodes.push(JNode { kind: .Bool, bval: false, ival: 0i64, sval: String.new(), start: 0u32, len: 0u32 })
+        return (true, id)
+    }
+    if c == 34u8 {
+        let (ok, s) = jparse_str_raw(src, b, mut p)
+        if !ok { return (false, 0u32) }
+        let id = p.doc.nodes.len().to_u32()
+        p.doc.nodes.push(JNode { kind: .Str, bval: false, ival: 0i64, sval: s, start: 0u32, len: 0u32 })
+        return (true, id)
+    }
+    if c == 91u8 {
+        p.pos += 1usize
+        p.depth += 1u32
+        let mut items: Vec<u32> = Vec.new()
+        jskip_ws(b, mut p)
+        if p.pos < b.len() && b[p.pos] == 93u8 {
+            p.pos += 1usize
+        } else {
+            loop {
+                let (ok, vid) = jparse_val(src, b, mut p)
+                if !ok { return (false, 0u32) }
+                items.push(vid)
+                jskip_ws(b, mut p)
+                if p.pos >= b.len() { return (false, 0u32) }
+                if b[p.pos] == 44u8 { p.pos += 1usize }
+                else if b[p.pos] == 93u8 { p.pos += 1usize; break }
+                else { return (false, 0u32) }
+            }
+        }
+        p.depth -= 1u32
+        let st = p.doc.arr_items.len().to_u32()
+        let mut i = 0usize
+        while i < items.len() { p.doc.arr_items.push(items[i]); i += 1usize }
+        let id = p.doc.nodes.len().to_u32()
+        p.doc.nodes.push(JNode { kind: .Arr, bval: false, ival: 0i64, sval: String.new(), start: st, len: items.len().to_u32() })
+        return (true, id)
+    }
+    if c == 123u8 {
+        p.pos += 1usize
+        p.depth += 1u32
+        let mut pairs: Vec<JPair> = Vec.new()
+        jskip_ws(b, mut p)
+        if p.pos < b.len() && b[p.pos] == 125u8 {
+            p.pos += 1usize
+        } else {
+            loop {
+                jskip_ws(b, mut p)
+                let (kok, key) = jparse_str_raw(src, b, mut p)
+                if !kok { return (false, 0u32) }
+                jskip_ws(b, mut p)
+                if p.pos >= b.len() || b[p.pos] != 58u8 { return (false, 0u32) }
+                p.pos += 1usize
+                let (vok, vid) = jparse_val(src, b, mut p)
+                if !vok { return (false, 0u32) }
+                pairs.push(JPair { key: key, val: vid })
+                jskip_ws(b, mut p)
+                if p.pos >= b.len() { return (false, 0u32) }
+                if b[p.pos] == 44u8 { p.pos += 1usize }
+                else if b[p.pos] == 125u8 { p.pos += 1usize; break }
+                else { return (false, 0u32) }
+            }
+        }
+        p.depth -= 1u32
+        let st = p.doc.obj_pairs.len().to_u32()
+        let mut i = 0usize
+        while i < pairs.len() {
+            p.doc.obj_pairs.push(JPair { key: pairs[i].key.clone(), val: pairs[i].val })
+            i += 1usize
+        }
+        let id = p.doc.nodes.len().to_u32()
+        p.doc.nodes.push(JNode { kind: .Obj, bval: false, ival: 0i64, sval: String.new(), start: st, len: pairs.len().to_u32() })
+        return (true, id)
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let s0 = p.pos
+        let mut neg = false
+        if b[p.pos] == 45u8 { neg = true; p.pos += 1usize }
+        if p.pos >= b.len() || b[p.pos] < 48u8 || b[p.pos] > 57u8 { return (false, 0u32) }
+        let mut uval = 0u64
+        let mut overflow = false
+        while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 {
+            let d = (b[p.pos] - 48u8).to_u64()
+            if uval > 922337203685477580u64 || (uval == 922337203685477580u64 && d > 7u64) {
+                overflow = true
+            } else {
+                uval = uval * 10u64 + d
+            }
+            p.pos += 1usize
+        }
+        let mut is_float = false
+        if p.pos < b.len() && b[p.pos] == 46u8 {
+            is_float = true
+            p.pos += 1usize
+            while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos += 1usize }
+        }
+        if p.pos < b.len() && (b[p.pos] == 101u8 || b[p.pos] == 69u8) {
+            is_float = true
+            p.pos += 1usize
+            if p.pos < b.len() && (b[p.pos] == 43u8 || b[p.pos] == 45u8) { p.pos += 1usize }
+            while p.pos < b.len() && b[p.pos] >= 48u8 && b[p.pos] <= 57u8 { p.pos += 1usize }
+        }
+        let id = p.doc.nodes.len().to_u32()
+        if is_float || overflow {
+            p.doc.nodes.push(JNode { kind: .Num, bval: false, ival: 0i64, sval: String.from(src[s0..p.pos]), start: 0u32, len: 0u32 })
+        } else {
+            let iv = if neg { -(uval.to_i64()) } else { uval.to_i64() }
+            p.doc.nodes.push(JNode { kind: .Int, bval: false, ival: iv, sval: String.from(src[s0..p.pos]), start: 0u32, len: 0u32 })
+        }
+        return (true, id)
+    }
+    (false, 0u32)
+}
+
+fn jparse(src: str) -> (bool, JDoc, u32) {
+    let b = src.as_bytes()
+    let mut p = JParser { pos: 0usize, depth: 0u32, doc: jdoc_new() }
+    let (ok, root) = jparse_val(src, b, mut p)
+    if !ok { return (false, p.doc, 0u32) }
+    jskip_ws(b, mut p)
+    if p.pos != b.len() { return (false, p.doc, 0u32) }
+    (true, p.doc, root)
+}
+
+fn jget(doc: JDoc, oid: u32, key: str) -> Option<u32> {
+    let ou = oid.to_usize()
+    if ou >= doc.nodes.len() { return None }
+    if !match doc.nodes[ou].kind { .Obj => true, _ => false } { return None }
+    let mut i = doc.nodes[ou].start.to_usize()
+    let end = i + doc.nodes[ou].len.to_usize()
+    while i < end {
+        if doc.obj_pairs[i].key.as_str() == key { return Some(doc.obj_pairs[i].val) }
+        i += 1usize
+    }
+    None
+}
+
+fn jstr(doc: JDoc, id: u32) -> Option<String> {
+    let u = id.to_usize()
+    if u >= doc.nodes.len() { return None }
+    match doc.nodes[u].kind {
+        .Str => Some(doc.nodes[u].sval.clone()),
+        _ => None,
+    }
+}
+
+fn ju32(doc: JDoc, id: u32) -> Option<u32> {
+    let u = id.to_usize()
+    if u >= doc.nodes.len() { return None }
+    match doc.nodes[u].kind {
+        .Int => {
+            if doc.nodes[u].ival >= 0i64 && doc.nodes[u].ival <= 4294967295i64 {
+                Some(doc.nodes[u].ival.to_u32())
+            } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn jid_json(doc: JDoc, id: u32) -> String {
+    let u = id.to_usize()
+    if u >= doc.nodes.len() { return String.from("null") }
+    match doc.nodes[u].kind {
+        .Null => String.from("null"),
+        .Int => doc.nodes[u].sval.clone(),
+        .Num => doc.nodes[u].sval.clone(),
+        .Str => {
+            let mut out = String.new()
+            push_json_str(mut out, doc.nodes[u].sval.as_str())
+            out
+        }
+        _ => String.from("null"),
+    }
+}
+
+fn jid_key(doc: JDoc, id: u32) -> String {
+    let u = id.to_usize()
+    if u >= doc.nodes.len() { return String.new() }
+    match doc.nodes[u].kind {
+        .Int => { let mut s = String.from("i:"); s.push_str(doc.nodes[u].sval.as_str()); s }
+        .Str => { let mut s = String.from("s:"); s.push_str(doc.nodes[u].sval.as_str()); s }
+        _ => String.new(),
+    }
+}
+
+// ---------- JSON-RPC & LSP Range Formatting ----------
+
+fn rpc_result(id_json: str, result_json: str) -> String {
+    let mut out = String.from("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}")
+    out
+}
+
+fn rpc_error(id_json: str, code: i32, msg: str) -> String {
+    let mut out = String.from("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":")
+    if code < 0 {
+        out.push_str("-")
+        out.push_u64_dec((-code).to_u64())
+    } else {
+        out.push_u64_dec(code.to_u64())
+    }
+    out.push_str(",\"message\":")
+    push_json_str(mut out, msg)
+    out.push_str("}}")
+    out
+}
+
+fn push_range_json(mut out: String, src: [u8], starts: [u32], s_off: u32, e_off: u32) {
+    let (sl, sc) = byte_to_pos(src, starts, s_off)
+    let e_clamped = if e_off < s_off { s_off } else { e_off }
+    let (el, ec) = byte_to_pos(src, starts, e_clamped)
+    out.push_str("{\"start\":{\"line\":")
+    out.push_u64_dec(sl.to_u64())
+    out.push_str(",\"character\":")
+    out.push_u64_dec(sc.to_u64())
+    out.push_str("},\"end\":{\"line\":")
+    out.push_u64_dec(el.to_u64())
+    out.push_str(",\"character\":")
+    out.push_u64_dec(ec.to_u64())
+    out.push_str("}}")
+}
+
+fn publish_diags_json(uri: str, src: [u8], starts: [u32], diags: [Diag]) -> String {
+    let mut out = String.from("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    push_json_str(mut out, uri)
+    out.push_str(",\"diagnostics\":[")
+    let mut i = 0usize
+    while i < diags.len() {
+        if i > 0usize { out.push_str(",") }
+        out.push_str("{\"range\":")
+        push_range_json(mut out, src, starts, diags[i].start, diags[i].end)
+        out.push_str(",\"severity\":1,\"source\":\"slimec\",\"code\":")
+        push_json_str(mut out, diags[i].code.as_str())
+        out.push_str(",\"message\":")
+        push_json_str(mut out, diags[i].message.as_str())
+        out.push_str("}")
+        i += 1usize
+    }
+    out.push_str("]}}")
+    out
+}
+
+// ---------- Symbol Resolution Helpers (Hover, Definition, Completion, Rename) ----------
+
+fn token_at_byte(toks: [Token], off: u32) -> Option<usize> {
+    let mut i = 0usize
+    while i < toks.len() {
+        if match toks[i].kind { .Eof => true, _ => false } { break }
+        if toks[i].start <= off && off < toks[i].end { return Some(i) }
+        if toks[i].start <= off && off == toks[i].end &&
+           match toks[i].kind { .Ident => true, .SelfLower => true, .SelfUpper => true, _ => false } {
+            return Some(i)
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn prev_non_eof(toks: [Token], idx: usize) -> Option<usize> {
+    if idx == 0usize { return None }
+    Some(idx - 1usize)
+}
+
+fn format_fn_sig(ast: Ast, iu: usize) -> String {
+    let mut out = String.new()
+    if ast.items[iu].is_pub { out.push_str("pub ") }
+    out.push_str(match ast.items[iu].kind { .ExternFn => "extern fn ", _ => "fn " })
+    out.push_str(ast.items[iu].name.as_str())
+    if ast.items[iu].ty_params_len > 0u32 {
+        out.push_str("<")
+        let ts = ast.items[iu].ty_params_start.to_usize()
+        let mut i = 0usize
+        while i < ast.items[iu].ty_params_len.to_usize() {
+            if i > 0usize { out.push_str(", ") }
+            out.push_str(ast.strs[ts + i].as_str())
+            i += 1usize
+        }
+        out.push_str(">")
+    }
+    out.push_str("(")
+    let ps = ast.items[iu].params_start.to_usize()
+    let mut pi = 0usize
+    while pi < ast.items[iu].params_len.to_usize() {
+        if pi > 0usize { out.push_str(", ") }
+        let p = ps + pi
+        match ast.params[p].mode {
+            .Mut => out.push_str("mut "),
+            .Take => out.push_str("take "),
+            .Read => {}
+        }
+        out.push_str(ast.params[p].name.as_str())
+        if !ast.params[p].is_self || ast.params[p].ty != NO_NODE {
+            out.push_str(": ")
+            out.push_str(ty_to_str(ast, ast.params[p].ty).as_str())
+        }
+        pi += 1usize
+    }
+    out.push_str(")")
+    if ast.items[iu].ret_ty != NO_NODE {
+        let rt = ty_to_str(ast, ast.items[iu].ret_ty)
+        if rt != "()" {
+            out.push_str(" -> ")
+            out.push_str(rt.as_str())
+        }
+    }
+    if ast.items[iu].uses_len > 0u32 {
+        out.push_str(" uses { ")
+        let us = ast.items[iu].uses_start.to_usize()
+        let mut ui = 0usize
+        while ui < ast.items[iu].uses_len.to_usize() {
+            if ui > 0usize { out.push_str(", ") }
+            out.push_str(ast.strs[us + ui].as_str())
+            ui += 1usize
+        }
+        out.push_str(" }")
+    }
+    out
+}
+
+fn find_enclosing_item(ast: Ast, off: u32) -> Option<(usize, String)> {
+    // returns (item_idx, impl_self_ty)
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        match ast.items[iu].kind {
+            .Fn => {
+                if ast.items[iu].start <= off && off <= ast.items[iu].end {
+                    return Some((iu, String.new()))
+                }
+            }
+            .Test => {
+                if ast.items[iu].start <= off && off <= ast.items[iu].end {
+                    return Some((iu, String.new()))
+                }
+            }
+            .Impl => {
+                if ast.items[iu].start <= off && off <= ast.items[iu].end {
+                    let owner = ty_to_str(ast, ast.items[iu].impl_ty)
+                    let mut ii = ast.items[iu].items_start.to_usize()
+                    let ie = ii + ast.items[iu].items_len.to_usize()
+                    while ii < ie {
+                        let mu = ast.item_ids[ii].to_usize()
+                        if ast.items[mu].start <= off && off <= ast.items[mu].end {
+                            return Some((mu, owner))
+                        }
+                        ii += 1usize
+                    }
+                }
+            }
+            _ => {}
+        }
+        ti += 1usize
+    }
+    None
+}
+
+struct LocalInfo {
+    name: String,
+    ty: String,
+    is_mut: bool,
+    decl_start: u32,
+    decl_end: u32,
+    scope_start: u32,
+    scope_end: u32,
+}
+
+fn collect_locals_pat(ast: Ast, pid: u32, ty: str, is_mut: bool, scope_s: u32, scope_e: u32, mut out: Vec<LocalInfo>) {
+    if pid == NO_NODE || pid.to_usize() >= ast.pats.len() { return }
+    let pu = pid.to_usize()
+    match ast.pats[pu].kind {
+        .Ident => {
+            if ast.pats[pu].name != "_" && ast.pats[pu].name.len() > 0usize {
+                out.push(LocalInfo {
+                    name: ast.pats[pu].name.clone(),
+                    ty: String.from(ty),
+                    is_mut: is_mut || ast.pats[pu].is_mut,
+                    decl_start: ast.pats[pu].start,
+                    decl_end: ast.pats[pu].end,
+                    scope_start: scope_s,
+                    scope_end: scope_e,
+                })
+            }
+        }
+        .Tuple => {
+            let mut i = ast.pats[pu].kids_start.to_usize()
+            let end = i + ast.pats[pu].kids_len.to_usize()
+            while i < end {
+                collect_locals_pat(ast, ast.pat_ids[i], "unknown", is_mut, scope_s, scope_e, mut out)
+                i += 1usize
+            }
+        }
+        .Variant => {
+            let mut i = ast.pats[pu].kids_start.to_usize()
+            let end = i + ast.pats[pu].kids_len.to_usize()
+            while i < end {
+                collect_locals_pat(ast, ast.pat_ids[i], "unknown", is_mut, scope_s, scope_e, mut out)
+                i += 1usize
+            }
+        }
+        .StructPat => {
+            let mut i = ast.pats[pu].kids_start.to_usize()
+            let end = i + ast.pats[pu].kids_len.to_usize()
+            while i < end {
+                collect_locals_pat(ast, ast.pat_ids[i], "unknown", is_mut, scope_s, scope_e, mut out)
+                i += 1usize
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_type_at(expr_types: [String], eid: u32) -> String {
+    if eid == NO_NODE { return String.from("unknown") }
+    let eu = eid.to_usize()
+    if eu < expr_types.len() { return expr_types[eu].clone() }
+    String.from("unknown")
+}
+
+fn collect_locals_expr(ast: Ast, expr_types: [String], eid: u32, cursor: u32, mut out: Vec<LocalInfo>) {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
+    let eu = eid.to_usize()
+    if cursor < ast.exprs[eu].start || cursor > ast.exprs[eu].end { return }
+    match ast.exprs[eu].kind {
+        .Block => collect_locals_block(ast, expr_types, ast.exprs[eu].a, cursor, mut out),
+        .If => {
+            if ast.exprs[eu].bool_val && ast.exprs[eu].b != NO_NODE {
+                let bt = ast.exprs[eu].b.to_usize()
+                if bt < ast.blocks.len() && cursor >= ast.blocks[bt].start && cursor <= ast.blocks[bt].end {
+                    collect_locals_pat(ast, ast.exprs[eu].u32_val, expr_type_at(expr_types, ast.exprs[eu].a).as_str(),
+                        false, ast.blocks[bt].start, ast.blocks[bt].end, mut out)
+                }
+            }
+            collect_locals_expr(ast, expr_types, ast.exprs[eu].a, cursor, mut out)
+            collect_locals_expr(ast, expr_types, ast.exprs[eu].b, cursor, mut out)
+            collect_locals_expr(ast, expr_types, ast.exprs[eu].c, cursor, mut out)
+        }
+        .Match => {
+            let mut ai = ast.exprs[eu].list_start.to_usize()
+            let ae = ai + ast.exprs[eu].list_len.to_usize()
+            while ai < ae {
+                let arm = ast.match_arms[ai].body
+                if arm != NO_NODE && arm.to_usize() < ast.exprs.len() &&
+                   cursor >= ast.match_arms[ai].start && cursor <= ast.match_arms[ai].end {
+                    collect_locals_pat(ast, ast.match_arms[ai].pat, expr_type_at(expr_types, ast.exprs[eu].a).as_str(),
+                        false, ast.match_arms[ai].start, ast.match_arms[ai].end, mut out)
+                    collect_locals_expr(ast, expr_types, ast.match_arms[ai].guard, cursor, mut out)
+                    collect_locals_expr(ast, expr_types, arm, cursor, mut out)
+                }
+                ai += 1usize
+            }
+        }
+        .While => {
+            collect_locals_expr(ast, expr_types, ast.exprs[eu].b, cursor, mut out)
+        }
+        .For => {
+            if ast.exprs[eu].b != NO_NODE {
+                collect_locals_pat(ast, ast.exprs[eu].u32_val, "unknown", false, ast.exprs[eu].start, ast.exprs[eu].end, mut out)
+                collect_locals_expr(ast, expr_types, ast.exprs[eu].b, cursor, mut out)
+            }
+        }
+        .Loop => {
+            collect_locals_expr(ast, expr_types, ast.exprs[eu].a, cursor, mut out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_locals_block(ast: Ast, expr_types: [String], bid: u32, cursor: u32, mut out: Vec<LocalInfo>) {
+    if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return }
+    let bu = bid.to_usize()
+    let bstart = ast.blocks[bu].start
+    let bend = ast.blocks[bu].end
+    let mut si = ast.blocks[bu].stmts_start.to_usize()
+    let se = si + ast.blocks[bu].stmts_len.to_usize()
+    while si < se {
+        let su = ast.stmt_ids[si].to_usize()
+        match ast.stmts[su].kind {
+            .Let => {
+                if ast.stmts[su].start <= cursor {
+                    let ty_s = if ast.stmts[su].ty != NO_NODE {
+                        ty_to_str(ast, ast.stmts[su].ty)
+                    } else {
+                        expr_type_at(expr_types, ast.stmts[su].expr)
+                    }
+                    collect_locals_pat(ast, ast.stmts[su].pat, ty_s.as_str(), ast.stmts[su].is_mut, bstart, bend, mut out)
+                }
+                collect_locals_expr(ast, expr_types, ast.stmts[su].expr, cursor, mut out)
+            }
+            .Expr => collect_locals_expr(ast, expr_types, ast.stmts[su].expr, cursor, mut out),
+            .Assign => {
+                collect_locals_expr(ast, expr_types, ast.stmts[su].expr, cursor, mut out)
+                collect_locals_expr(ast, expr_types, ast.stmts[su].value, cursor, mut out)
+            }
+            _ => {}
+        }
+        si += 1usize
+    }
+    collect_locals_expr(ast, expr_types, ast.blocks[bu].tail, cursor, mut out)
+}
+
+fn locals_in_scope(ast: Ast, expr_types: [String], cursor: u32) -> Vec<LocalInfo> {
+    let mut out: Vec<LocalInfo> = Vec.new()
+    match find_enclosing_item(ast, cursor) {
+        Some((iu, owner)) => {
+            let mut pi = ast.items[iu].params_start.to_usize()
+            let pe = pi + ast.items[iu].params_len.to_usize()
+            while pi < pe {
+                let pty = if ast.params[pi].is_self && ast.params[pi].ty == NO_NODE {
+                    owner.clone()
+                } else {
+                    ty_to_str(ast, ast.params[pi].ty)
+                }
+                out.push(LocalInfo {
+                    name: ast.params[pi].name.clone(),
+                    ty: pty,
+                    is_mut: match ast.params[pi].mode { .Mut => true, _ => false },
+                    decl_start: ast.params[pi].start,
+                    decl_end: ast.params[pi].end,
+                    scope_start: ast.items[iu].start,
+                    scope_end: ast.items[iu].end,
+                })
+                pi += 1usize
+            }
+            collect_locals_block(ast, expr_types, ast.items[iu].body, cursor, mut out)
+        }
+        None => {}
+    }
+    out
+}
+
+fn find_local_by_name(locals: [LocalInfo], name: str) -> Option<usize> {
+    let mut i = locals.len()
+    while i > 0usize {
+        i -= 1usize
+        if locals[i].name.as_str() == name { return Some(i) }
+    }
+    None
+}
+
+fn find_expr_at(ast: Ast, off: u32) -> Option<usize> {
+    let mut best: Option<usize> = None
+    let mut best_span = 0xffffffffu32
+    let mut i = 0usize
+    while i < ast.exprs.len() {
+        let s = ast.exprs[i].start
+        let e = ast.exprs[i].end
+        if s <= off && off <= e {
+            let sp = e - s
+            if sp < best_span {
+                best_span = sp
+                best = Some(i)
+            }
+        }
+        i += 1usize
+    }
+    best
+}
+
+fn find_field_def(prog: ResolvedProgram, mi: usize, type_name: str, field_name: str) -> Option<(usize, usize, usize)> {
+    let head = base_type_head(type_name)
+    match resolve_type(prog, mi, head) {
+        Some((tm, ti)) => {
+            if match prog.mods[tm].ast.items[ti].kind { .Struct => true, _ => false } {
+                let mut fi = prog.mods[tm].ast.items[ti].fields_start.to_usize()
+                let fe = fi + prog.mods[tm].ast.items[ti].fields_len.to_usize()
+                while fi < fe {
+                    if prog.mods[tm].ast.fields[fi].name.as_str() == field_name {
+                        return Some((tm, ti, fi))
+                    }
+                    fi += 1usize
+                }
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+fn find_method_def(prog: ResolvedProgram, mi: usize, type_name: str, method_name: str) -> Option<(usize, usize)> {
+    let head = base_type_head(type_name)
+    let mut k = 0usize
+    while k < prog.mods.len() {
+        let mut ti = 0usize
+        while ti < prog.mods[k].ast.top_items.len() {
+            let iu = prog.mods[k].ast.top_items[ti].to_usize()
+            if match prog.mods[k].ast.items[iu].kind { .Impl => true, _ => false } {
+                let owner = base_type_head(ty_to_str(prog.mods[k].ast, prog.mods[k].ast.items[iu].impl_ty).as_str())
+                if owner == head {
+                    let mut ii = prog.mods[k].ast.items[iu].items_start.to_usize()
+                    let ie = ii + prog.mods[k].ast.items[iu].items_len.to_usize()
+                    while ii < ie {
+                        let mu = prog.mods[k].ast.item_ids[ii].to_usize()
+                        if prog.mods[k].ast.items[mu].name.as_str() == method_name {
+                            return Some((k, mu))
+                        }
+                        ii += 1usize
+                    }
+                }
+            }
+            ti += 1usize
+        }
+        k += 1usize
+    }
+    let _ = mi
+    None
+}
+
+fn find_variant_def(prog: ResolvedProgram, mi: usize, enum_name: str, var_name: str) -> Option<(usize, usize, usize)> {
+    let head = base_type_head(enum_name)
+    match resolve_type(prog, mi, head) {
+        Some((em, ei)) => {
+            if match prog.mods[em].ast.items[ei].kind { .Enum => true, _ => false } {
+                let mut vi = prog.mods[em].ast.items[ei].fields_start.to_usize()
+                let ve = vi + prog.mods[em].ast.items[ei].fields_len.to_usize()
+                while vi < ve {
+                    if prog.mods[em].ast.variants[vi].name.as_str() == var_name {
+                        return Some((em, ei, vi))
+                    }
+                    vi += 1usize
+                }
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+fn find_mod_by_name(prog: ResolvedProgram, name: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < prog.mods.len() {
+        if prog.mods[i].name.as_str() == name { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn qualified_prefix_at(toks: [Token], idx: usize) -> Option<String> {
+    if idx >= 2usize &&
+       match toks[idx - 1usize].kind { .Dot => true, _ => false } &&
+       match toks[idx - 2usize].kind { .Ident => true, .SelfUpper => true, .SelfLower => true, _ => false } {
+        return Some(toks[idx - 2usize].text.clone())
+    }
+    None
+}
+
+fn format_type_hover(ast: Ast, iu: usize) -> String {
+    let mut out = String.new()
+    if ast.items[iu].is_pub { out.push_str("pub ") }
+    match ast.items[iu].kind {
+        .Struct => {
+            out.push_str("struct ")
+            out.push_str(ast.items[iu].name.as_str())
+            out.push_str(" { ")
+            let mut fi = ast.items[iu].fields_start.to_usize()
+            let fe = fi + ast.items[iu].fields_len.to_usize()
+            let mut first = true
+            while fi < fe {
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_str(ast.fields[fi].name.as_str())
+                out.push_str(": ")
+                out.push_str(ty_to_str(ast, ast.fields[fi].ty).as_str())
+                fi += 1usize
+            }
+            out.push_str(" }")
+        }
+        .Enum => {
+            out.push_str("enum ")
+            out.push_str(ast.items[iu].name.as_str())
+            out.push_str(" { ")
+            let mut vi = ast.items[iu].fields_start.to_usize()
+            let ve = vi + ast.items[iu].fields_len.to_usize()
+            let mut first = true
+            while vi < ve {
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_str(ast.variants[vi].name.as_str())
+                vi += 1usize
+            }
+            out.push_str(" }")
+        }
+        .Const => {
+            out.push_str("const ")
+            out.push_str(ast.items[iu].name.as_str())
+            out.push_str(": ")
+            out.push_str(ty_to_str(ast, ast.items[iu].ret_ty).as_str())
+        }
+        .Trait => {
+            out.push_str("trait ")
+            out.push_str(ast.items[iu].name.as_str())
+        }
+        .TypeAlias => {
+            out.push_str("type ")
+            out.push_str(ast.items[iu].name.as_str())
+            out.push_str(" = ")
+            out.push_str(ty_to_str(ast, ast.items[iu].ret_ty).as_str())
+        }
+        _ => out.push_str(ast.items[iu].name.as_str()),
+    }
+    out
+}
+
+fn handle_hover(db: CompilerDb, path: str, line: u32, col: u32) -> String {
+    let di = match find_mod_idx_pub(db, path) { Some(i) => i, None => return String.from("null") }
+    let off = pos_to_byte(db.mods[di].content.as_slice(), db.mods[di].line_starts.as_slice(), line, col)
+    let ti = match token_at_byte(db.mods[di].tokens.as_slice(), off) { Some(i) => i, None => return String.from("null") }
+    let word = db.mods[di].tokens[ti].text.clone()
+    let tok_s = db.mods[di].tokens[ti].start
+    let tok_e = db.mods[di].tokens[ti].end
+    let (prog, cur_opt) = db_resolved_for_doc(db, path)
+    let cur = match cur_opt { Some(c) => c, None => return String.from("null") }
+    let locals = locals_in_scope(db.mods[di].ast, db.mods[di].expr_types.as_slice(), tok_s)
+    let mut text = String.new()
+
+    // Check dot-qualified member (`recv.member`).
+    match qualified_prefix_at(db.mods[di].tokens.as_slice(), ti) {
+        Some(prefix) => {
+            let mut recv_ty = String.new()
+            match find_local_by_name(locals.as_slice(), prefix.as_str()) {
+                Some(li) => { recv_ty = locals[li].ty.clone() }
+                None => {}
+            }
+            if recv_ty.len() == 0usize {
+                match find_mod_by_name(prog, prefix.as_str()) {
+                    Some(mm) => {
+                        let mut q = prog.mods[mm].name.clone()
+                        q.push_str(".")
+                        q.push_str(word.as_str())
+                        match resolve_function(prog, cur, q.as_str()) {
+                            Some((fm, fi)) => { text = format_fn_sig(prog.mods[fm].ast, fi) }
+                            None => match resolve_type(prog, cur, q.as_str()) {
+                                Some((tm, ti2)) => { text = format_type_hover(prog.mods[tm].ast, ti2) }
+                                None => match resolve_constant(prog, cur, q.as_str()) {
+                                    Some((cm, ci)) => { text = format_type_hover(prog.mods[cm].ast, ci) }
+                                    None => {}
+                                },
+                            },
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if text.len() == 0usize {
+                let lookup_ty = if recv_ty.len() > 0usize { recv_ty } else { prefix.clone() }
+                match find_field_def(prog, cur, lookup_ty.as_str(), word.as_str()) {
+                    Some((fm, _ti2, fi)) => {
+                        text = String.from(word.as_str())
+                        text.push_str(": ")
+                        text.push_str(ty_to_str(prog.mods[fm].ast, prog.mods[fm].ast.fields[fi].ty).as_str())
+                    }
+                    None => match find_method_def(prog, cur, lookup_ty.as_str(), word.as_str()) {
+                        Some((mm, mu)) => { text = format_fn_sig(prog.mods[mm].ast, mu) }
+                        None => match find_variant_def(prog, cur, lookup_ty.as_str(), word.as_str()) {
+                            Some((_em, _ei, _vi)) => {
+                                text = String.from(lookup_ty.as_str())
+                                text.push_str(".")
+                                text.push_str(word.as_str())
+                            }
+                            None => {}
+                        },
+                    },
+                }
+            }
+        }
+        None => {}
+    }
+
+    // Check local binding or parameter (unless cursor is on a declaration item name).
+    if text.len() == 0usize {
+        match find_local_by_name(locals.as_slice(), word.as_str()) {
+            Some(li) => {
+                text = String.from(if locals[li].is_mut { "let mut " } else { "let " })
+                text.push_str(locals[li].name.as_str())
+                text.push_str(": ")
+                text.push_str(locals[li].ty.as_str())
+            }
+            None => {}
+        }
+    }
+    if text.len() == 0usize {
+        match resolve_function(prog, cur, word.as_str()) {
+            Some((fm, fi)) => { text = format_fn_sig(prog.mods[fm].ast, fi) }
+            None => match resolve_type(prog, cur, word.as_str()) {
+                Some((tm, ti2)) => { text = format_type_hover(prog.mods[tm].ast, ti2) }
+                None => match resolve_constant(prog, cur, word.as_str()) {
+                    Some((cm, ci)) => { text = format_type_hover(prog.mods[cm].ast, ci) }
+                    None => match resolve_trait(prog, cur, word.as_str()) {
+                        Some((trm, tri)) => { text = format_type_hover(prog.mods[trm].ast, tri) }
+                        None => {}
+                    },
+                },
+            },
+        }
+    }
+    if text.len() == 0usize {
+        match find_expr_at(db.mods[di].ast, tok_s) {
+            Some(ei) => {
+                let et = expr_type_at(db.mods[di].expr_types.as_slice(), ei.to_u32())
+                if et != "unknown" { text = et }
+            }
+            None => {}
+        }
+    }
+    if text.len() == 0usize { return String.from("null") }
+
+    let mut md = String.from("```slime\n")
+    md.push_str(text.as_str())
+    md.push_str("\n```")
+    let mut out = String.from("{\"contents\":{\"kind\":\"markdown\",\"value\":")
+    push_json_str(mut out, md.as_str())
+    out.push_str("},\"range\":")
+    push_range_json(mut out, db.mods[di].content.as_slice(), db.mods[di].line_starts.as_slice(), tok_s, tok_e)
+    out.push_str("}")
+    out
+}
+
+fn loc_json(db: CompilerDb, target_path: str, s_off: u32, e_off: u32) -> String {
+    let di = match find_mod_idx_pub(db, target_path) { Some(i) => i, None => return String.from("null") }
+    let mut out = String.from("{\"uri\":")
+    push_json_str(mut out, path_to_uri(target_path).as_str())
+    out.push_str(",\"range\":")
+    push_range_json(mut out, db.mods[di].content.as_slice(), db.mods[di].line_starts.as_slice(), s_off, e_off)
+    out.push_str("}")
+    out
+}
+
+fn handle_definition(db: CompilerDb, path: str, line: u32, col: u32) -> String {
+    let di = match find_mod_idx_pub(db, path) { Some(i) => i, None => return String.from("null") }
+    let off = pos_to_byte(db.mods[di].content.as_slice(), db.mods[di].line_starts.as_slice(), line, col)
+    let ti = match token_at_byte(db.mods[di].tokens.as_slice(), off) { Some(i) => i, None => return String.from("null") }
+    let word = db.mods[di].tokens[ti].text.clone()
+    let tok_s = db.mods[di].tokens[ti].start
+    let (prog, cur_opt) = db_resolved_for_doc(db, path)
+    let cur = match cur_opt { Some(c) => c, None => return String.from("null") }
+    let locals = locals_in_scope(db.mods[di].ast, db.mods[di].expr_types.as_slice(), tok_s)
+
+    match qualified_prefix_at(db.mods[di].tokens.as_slice(), ti) {
+        Some(prefix) => {
+            let mut recv_ty = String.new()
+            match find_local_by_name(locals.as_slice(), prefix.as_str()) {
+                Some(li) => { recv_ty = locals[li].ty.clone() }
+                None => {}
+            }
+            if recv_ty.len() == 0usize {
+                match find_mod_by_name(prog, prefix.as_str()) {
+                    Some(mm) => {
+                        let mut q = prog.mods[mm].name.clone()
+                        q.push_str(".")
+                        q.push_str(word.as_str())
+                        match resolve_function(prog, cur, q.as_str()) {
+                            Some((fm, fi)) => return loc_json(db, prog.mods[fm].path.as_str(), prog.mods[fm].ast.items[fi].start, prog.mods[fm].ast.items[fi].end),
+                            None => match resolve_type(prog, cur, q.as_str()) {
+                                Some((tm, ti2)) => return loc_json(db, prog.mods[tm].path.as_str(), prog.mods[tm].ast.items[ti2].start, prog.mods[tm].ast.items[ti2].end),
+                                None => match resolve_constant(prog, cur, q.as_str()) {
+                                    Some((cm, ci)) => return loc_json(db, prog.mods[cm].path.as_str(), prog.mods[cm].ast.items[ci].start, prog.mods[cm].ast.items[ci].end),
+                                    None => {}
+                                },
+                            },
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let lookup_ty = if recv_ty.len() > 0usize { recv_ty } else { prefix.clone() }
+            match find_field_def(prog, cur, lookup_ty.as_str(), word.as_str()) {
+                Some((fm, _ti2, fi)) => return loc_json(db, prog.mods[fm].path.as_str(), prog.mods[fm].ast.fields[fi].start, prog.mods[fm].ast.fields[fi].end),
+                None => match find_method_def(prog, cur, lookup_ty.as_str(), word.as_str()) {
+                    Some((mm, mu)) => return loc_json(db, prog.mods[mm].path.as_str(), prog.mods[mm].ast.items[mu].start, prog.mods[mm].ast.items[mu].end),
+                    None => match find_variant_def(prog, cur, lookup_ty.as_str(), word.as_str()) {
+                        Some((em, _ei, vi)) => return loc_json(db, prog.mods[em].path.as_str(), prog.mods[em].ast.variants[vi].start, prog.mods[em].ast.variants[vi].end),
+                        None => {}
+                    },
+                },
+            }
+        }
+        None => {}
+    }
+
+    match find_local_by_name(locals.as_slice(), word.as_str()) {
+        Some(li) => return loc_json(db, path, locals[li].decl_start, locals[li].decl_end),
+        None => {}
+    }
+    match resolve_function(prog, cur, word.as_str()) {
+        Some((fm, fi)) => return loc_json(db, prog.mods[fm].path.as_str(), prog.mods[fm].ast.items[fi].start, prog.mods[fm].ast.items[fi].end),
+        None => match resolve_type(prog, cur, word.as_str()) {
+            Some((tm, ti2)) => return loc_json(db, prog.mods[tm].path.as_str(), prog.mods[tm].ast.items[ti2].start, prog.mods[tm].ast.items[ti2].end),
+            None => match resolve_constant(prog, cur, word.as_str()) {
+                Some((cm, ci)) => return loc_json(db, prog.mods[cm].path.as_str(), prog.mods[cm].ast.items[ci].start, prog.mods[cm].ast.items[ci].end),
+                None => match resolve_trait(prog, cur, word.as_str()) {
+                    Some((trm, tri)) => return loc_json(db, prog.mods[trm].path.as_str(), prog.mods[trm].ast.items[tri].start, prog.mods[trm].ast.items[tri].end),
+                    None => {}
+                },
+            },
+        },
+    }
+    match find_mod_by_name(prog, word.as_str()) {
+        Some(mm) => return loc_json(db, prog.mods[mm].path.as_str(), 0u32, 0u32),
+        None => {}
+    }
+    String.from("null")
+}
+
+// ---------- Context-Aware Completion ----------
+
+fn push_comp_item(mut out: String, count: usize, mut seen: Vec<String>, label: str, kind: u32, detail: str) -> usize {
+    let mut k = 0usize
+    while k < seen.len() {
+        if seen[k].as_str() == label { return count }
+        k += 1usize
+    }
+    seen.push(String.from(label))
+    if count > 0usize { out.push_str(",") }
+    out.push_str("{\"label\":")
+    push_json_str(mut out, label)
+    out.push_str(",\"kind\":")
+    out.push_u64_dec(kind.to_u64())
+    if detail.len() > 0usize {
+        out.push_str(",\"detail\":")
+        push_json_str(mut out, detail)
+    }
+    out.push_str("}")
+    count + 1usize
+}
+
+fn push_m(mut out: String, count: usize, mut seen: Vec<String>, prefix: str, label: str, head: str) -> usize {
+    if prefix.len() == 0usize || label.starts_with(prefix) {
+        return push_comp_item(mut out, count, mut seen, label, 2u32, head)
+    }
+    count
+}
+
+fn push_builtin_methods(ty: str, mut out: String, mut count: usize, mut seen: Vec<String>, prefix: str) -> usize {
+    let head = base_type_head(ty)
+    if head == "String" {
+        count = push_m(mut out, count, mut seen, prefix, "len", head)
+        count = push_m(mut out, count, mut seen, prefix, "is_empty", head)
+        count = push_m(mut out, count, mut seen, prefix, "as_str", head)
+        count = push_m(mut out, count, mut seen, prefix, "as_bytes", head)
+        count = push_m(mut out, count, mut seen, prefix, "push_str", head)
+        count = push_m(mut out, count, mut seen, prefix, "push_scalar", head)
+        count = push_m(mut out, count, mut seen, prefix, "push_u64_dec", head)
+        count = push_m(mut out, count, mut seen, prefix, "clear", head)
+        count = push_m(mut out, count, mut seen, prefix, "clone", head)
+        count = push_m(mut out, count, mut seen, prefix, "contains", head)
+        count = push_m(mut out, count, mut seen, prefix, "starts_with", head)
+        count = push_m(mut out, count, mut seen, prefix, "ends_with", head)
+    } else if head == "str" {
+        count = push_m(mut out, count, mut seen, prefix, "len", head)
+        count = push_m(mut out, count, mut seen, prefix, "is_empty", head)
+        count = push_m(mut out, count, mut seen, prefix, "as_bytes", head)
+        count = push_m(mut out, count, mut seen, prefix, "contains", head)
+        count = push_m(mut out, count, mut seen, prefix, "starts_with", head)
+        count = push_m(mut out, count, mut seen, prefix, "ends_with", head)
+        count = push_m(mut out, count, mut seen, prefix, "split_once", head)
+    } else if head == "Vec" {
+        count = push_m(mut out, count, mut seen, prefix, "len", head)
+        count = push_m(mut out, count, mut seen, prefix, "is_empty", head)
+        count = push_m(mut out, count, mut seen, prefix, "push", head)
+        count = push_m(mut out, count, mut seen, prefix, "pop", head)
+        count = push_m(mut out, count, mut seen, prefix, "clear", head)
+        count = push_m(mut out, count, mut seen, prefix, "reserve", head)
+        count = push_m(mut out, count, mut seen, prefix, "as_slice", head)
+        count = push_m(mut out, count, mut seen, prefix, "as_mut_slice", head)
+        count = push_m(mut out, count, mut seen, prefix, "get", head)
+        count = push_m(mut out, count, mut seen, prefix, "remove", head)
+        count = push_m(mut out, count, mut seen, prefix, "swap_remove", head)
+    } else if head == "Option" {
+        count = push_m(mut out, count, mut seen, prefix, "is_some", head)
+        count = push_m(mut out, count, mut seen, prefix, "is_none", head)
+        count = push_m(mut out, count, mut seen, prefix, "unwrap", head)
+    } else if head == "Result" {
+        count = push_m(mut out, count, mut seen, prefix, "is_ok", head)
+        count = push_m(mut out, count, mut seen, prefix, "is_err", head)
+        count = push_m(mut out, count, mut seen, prefix, "unwrap", head)
+    } else if head == "Map" || head == "Set" {
+        count = push_m(mut out, count, mut seen, prefix, "len", head)
+        count = push_m(mut out, count, mut seen, prefix, "is_empty", head)
+        count = push_m(mut out, count, mut seen, prefix, "insert", head)
+        count = push_m(mut out, count, mut seen, prefix, "remove", head)
+        count = push_m(mut out, count, mut seen, prefix, "contains", head)
+        count = push_m(mut out, count, mut seen, prefix, "clear", head)
+    }
+    count
+}
+
+fn handle_completion(db: CompilerDb, path: str, line: u32, col: u32) -> String {
+    let di = match find_mod_idx_pub(db, path) { Some(i) => i, None => return String.from("{\"isIncomplete\":false,\"items\":[]}") }
+    let off = pos_to_byte(db.mods[di].content.as_slice(), db.mods[di].line_starts.as_slice(), line, col)
+    let (prog, cur_opt) = db_resolved_for_doc(db, path)
+    let cur = match cur_opt { Some(c) => c, None => return String.from("{\"isIncomplete\":false,\"items\":[]}") }
+
+    // Extract identifier prefix immediately left of cursor and check for preceding `.`.
+    let mut p_start = off.to_usize()
+    while p_start > 0usize && is_ident_byte(db.mods[di].content[p_start - 1usize]) { p_start -= 1usize }
+    let prefix = match str.view_utf8(db.mods[di].content.as_slice()[p_start..off.to_usize()]) {
+        Some(s) => String.from(s),
+        None => String.new(),
+    }
+    let mut dot_pos = p_start
+    while dot_pos > 0usize && (db.mods[di].content[dot_pos - 1usize] == 32u8 || db.mods[di].content[dot_pos - 1usize] == 9u8) { dot_pos -= 1usize }
+    let after_dot = dot_pos > 0usize && db.mods[di].content[dot_pos - 1usize] == 46u8
+    let locals = locals_in_scope(db.mods[di].ast, db.mods[di].expr_types.as_slice(), off)
+
+    let mut out = String.from("{\"isIncomplete\":false,\"items\":[")
+    let mut count = 0usize
+    let mut seen: Vec<String> = Vec.new()
+
+    if after_dot {
+        let mut r_end = dot_pos - 1usize
+        while r_end > 0usize && (db.mods[di].content[r_end - 1usize] == 32u8 || db.mods[di].content[r_end - 1usize] == 9u8) { r_end -= 1usize }
+        let mut r_start = r_end
+        while r_start > 0usize && is_ident_byte(db.mods[di].content[r_start - 1usize]) { r_start -= 1usize }
+        let recv_name = match str.view_utf8(db.mods[di].content.as_slice()[r_start..r_end]) {
+            Some(s) => String.from(s),
+            None => String.new(),
+        }
+        // Check module namespace (`mod.`).
+        match find_mod_by_name(prog, recv_name.as_str()) {
+            Some(mm) => {
+                let is_self_mod = mm == cur
+                let mut si = 0usize
+                while si < prog.syms.len() {
+                    if prog.syms[si].mod_name.as_str() == prog.mods[mm].name.as_str() &&
+                       prog.syms[si].owner.len() == 0usize &&
+                       (is_self_mod || prog.syms[si].is_pub) {
+                        let nm = prog.syms[si].name.clone()
+                        if prefix.len() == 0usize || nm.as_str().starts_with(prefix.as_str()) {
+                            let ck = match prog.syms[si].kind {
+                                .Fn => 3u32, .Struct => 22u32, .Enum => 13u32, .Trait => 8u32,
+                                .Const => 21u32, .Mod => 9u32, _ => 6u32,
+                            }
+                            count = push_comp_item(mut out, count, mut seen, nm.as_str(), ck, prog.mods[mm].name.as_str())
+                        }
+                    }
+                    si += 1usize
+                }
+            }
+            None => {}
+        }
+        // Resolve receiver type (from local variable or type/enum name).
+        let mut recv_ty = String.new()
+        match find_local_by_name(locals.as_slice(), recv_name.as_str()) {
+            Some(li) => { recv_ty = locals[li].ty.clone() }
+            None => {
+                match resolve_type(prog, cur, recv_name.as_str()) {
+                    Some(_) => { recv_ty = recv_name.clone() }
+                    None => {}
+                }
+            }
+        }
+        if recv_ty.len() > 0usize {
+            let head = base_type_head(recv_ty.as_str())
+            match resolve_type(prog, cur, head) {
+                Some((tm, ti2)) => {
+                    match prog.mods[tm].ast.items[ti2].kind {
+                        .Struct => {
+                            let mut fi = prog.mods[tm].ast.items[ti2].fields_start.to_usize()
+                            let fe = fi + prog.mods[tm].ast.items[ti2].fields_len.to_usize()
+                            while fi < fe {
+                                let fnm = prog.mods[tm].ast.fields[fi].name.clone()
+                                if prefix.len() == 0usize || fnm.as_str().starts_with(prefix.as_str()) {
+                                    let fty = ty_to_str(prog.mods[tm].ast, prog.mods[tm].ast.fields[fi].ty)
+                                    count = push_comp_item(mut out, count, mut seen, fnm.as_str(), 5u32, fty.as_str())
+                                }
+                                fi += 1usize
+                            }
+                        }
+                        .Enum => {
+                            let mut vi = prog.mods[tm].ast.items[ti2].fields_start.to_usize()
+                            let ve = vi + prog.mods[tm].ast.items[ti2].fields_len.to_usize()
+                            while vi < ve {
+                                let vnm = prog.mods[tm].ast.variants[vi].name.clone()
+                                if prefix.len() == 0usize || vnm.as_str().starts_with(prefix.as_str()) {
+                                    count = push_comp_item(mut out, count, mut seen, vnm.as_str(), 20u32, head)
+                                }
+                                vi += 1usize
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            // Add impl methods on `head`.
+            let mut mk = 0usize
+            while mk < prog.mods.len() {
+                let mut ti = 0usize
+                while ti < prog.mods[mk].ast.top_items.len() {
+                    let iu = prog.mods[mk].ast.top_items[ti].to_usize()
+                    if match prog.mods[mk].ast.items[iu].kind { .Impl => true, _ => false } {
+                        let owner = base_type_head(ty_to_str(prog.mods[mk].ast, prog.mods[mk].ast.items[iu].impl_ty).as_str())
+                        if owner == head {
+                            let mut ii = prog.mods[mk].ast.items[iu].items_start.to_usize()
+                            let ie = ii + prog.mods[mk].ast.items[iu].items_len.to_usize()
+                            while ii < ie {
+                                let mu = prog.mods[mk].ast.item_ids[ii].to_usize()
+                                let mn = prog.mods[mk].ast.items[mu].name.clone()
+                                if prefix.len() == 0usize || mn.as_str().starts_with(prefix.as_str()) {
+                                    let sig = format_fn_sig(prog.mods[mk].ast, mu)
+                                    count = push_comp_item(mut out, count, mut seen, mn.as_str(), 2u32, sig.as_str())
+                                }
+                                ii += 1usize
+                            }
+                        }
+                    }
+                    ti += 1usize
+                }
+                mk += 1usize
+            }
+            count = push_builtin_methods(recv_ty.as_str(), mut out, mut count, mut seen, prefix.as_str())
+        }
+    } else {
+        // In-scope locals & params
+        let mut li = locals.len()
+        while li > 0usize {
+            li -= 1usize
+            let nm = locals[li].name.clone()
+            if prefix.len() == 0usize || nm.as_str().starts_with(prefix.as_str()) {
+                count = push_comp_item(mut out, count, mut seen, nm.as_str(), 6u32, locals[li].ty.as_str())
+            }
+        }
+        // Current module & visible imported symbols
+        let mut si = 0usize
+        while si < prog.syms.len() {
+            if prog.syms[si].owner.len() == 0usize &&
+               (prog.syms[si].mod_name.as_str() == prog.mods[cur].name.as_str() || prog.syms[si].is_pub) {
+                let nm = prog.syms[si].name.clone()
+                if prefix.len() == 0usize || nm.as_str().starts_with(prefix.as_str()) {
+                    let ck = match prog.syms[si].kind {
+                        .Fn => 3u32, .ExternFn => 3u32, .Struct => 22u32, .Enum => 13u32,
+                        .Trait => 8u32, .Const => 21u32, .Mod => 9u32, _ => 6u32,
+                    }
+                    let mut det = prog.syms[si].mod_name.clone()
+                    match prog.syms[si].kind {
+                        .Fn => {
+                            match find_mod_by_name(prog, prog.syms[si].mod_name.as_str()) {
+                                Some(mm) => { det = format_fn_sig(prog.mods[mm].ast, prog.syms[si].item_id.to_usize()) }
+                                None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    count = push_comp_item(mut out, count, mut seen, nm.as_str(), ck, det.as_str())
+                }
+            }
+            si += 1usize
+        }
+        // Core keywords matching prefix
+        let kws = [
+            "fn", "let", "mut", "take", "pub", "struct", "enum", "trait", "impl",
+            "mod", "use", "uses", "with", "const", "type", "if", "else", "match",
+            "for", "in", "while", "loop", "break", "continue", "return", "defer",
+            "errdefer", "assert", "test", "true", "false", "self", "Self",
+        ]
+        let mut ki = 0usize
+        while ki < kws.len() {
+            if prefix.len() > 0usize && kws[ki].starts_with(prefix.as_str()) {
+                count = push_comp_item(mut out, count, mut seen, kws[ki], 14u32, "keyword")
+            }
+            ki += 1usize
+        }
+    }
+    out.push_str("]}")
+    out
+}
+
+// ---------- Scope-Aware & Cross-Module Rename ----------
+
+fn is_valid_ident_name(s: str) -> bool {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return false }
+    let first = b[0usize]
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8) {
+        return false
+    }
+    let mut i = 1usize
+    while i < b.len() {
+        if !is_ident_byte(b[i]) { return false }
+        i += 1usize
+    }
+    match lookup_keyword(s) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+struct TextEdit {
+    path: String,
+    start: u32,
+    end: u32,
+    new_text: String,
+}
+
+fn push_edit(mut edits: Vec<TextEdit>, path: str, start: u32, end: u32, new_text: str) {
+    let mut i = 0usize
+    while i < edits.len() {
+        if edits[i].path.as_str() == path && edits[i].start == start && edits[i].end == end { return }
+        i += 1usize
+    }
+    edits.push(TextEdit {
+        path: String.from(path),
+        start: start,
+        end: end,
+        new_text: String.from(new_text),
+    })
+}
+
+fn handle_rename(db: CompilerDb, path: str, line: u32, col: u32, new_name: str) -> (bool, String) {
+    if !is_valid_ident_name(new_name) {
+        return (false, String.from("invalid identifier name for rename"))
+    }
+    let di = match find_mod_idx_pub(db, path) { Some(i) => i, None => return (true, String.from("null")) }
+    let off = pos_to_byte(db.mods[di].content.as_slice(), db.mods[di].line_starts.as_slice(), line, col)
+    let ti = match token_at_byte(db.mods[di].tokens.as_slice(), off) { Some(i) => i, None => return (true, String.from("null")) }
+    if !match db.mods[di].tokens[ti].kind { .Ident => true, _ => false } {
+        return (true, String.from("null"))
+    }
+    let old_name = db.mods[di].tokens[ti].text.clone()
+    let tok_s = db.mods[di].tokens[ti].start
+    let (prog, cur_opt) = db_resolved_for_doc(db, path)
+    let cur = match cur_opt { Some(c) => c, None => return (true, String.from("null")) }
+    let locals = locals_in_scope(db.mods[di].ast, db.mods[di].expr_types.as_slice(), tok_s)
+    let mut edits: Vec<TextEdit> = Vec.new()
+
+    // Case 1: dot-qualified field / method / variant rename across all loaded modules.
+    let dot_prefix = qualified_prefix_at(db.mods[di].tokens.as_slice(), ti)
+    match dot_prefix {
+        Some(prefix) => {
+            let mut recv_ty = String.new()
+            match find_local_by_name(locals.as_slice(), prefix.as_str()) {
+                Some(li) => { recv_ty = locals[li].ty.clone() }
+                None => {}
+            }
+            let lookup_ty = if recv_ty.len() > 0usize { recv_ty } else { prefix.clone() }
+            let is_field = match find_field_def(prog, cur, lookup_ty.as_str(), old_name.as_str()) {
+                Some((fm, _ti2, fi)) => {
+                    match find_mod_idx_pub(db, prog.mods[fm].path.as_str()) {
+                        Some(fd) => {
+                            let fstart = prog.mods[fm].ast.fields[fi].start
+                            let fend = prog.mods[fm].ast.fields[fi].end
+                            let mut k = 0usize
+                            while k < db.mods[fd].tokens.len() {
+                                if db.mods[fd].tokens[k].start >= fstart &&
+                                   db.mods[fd].tokens[k].end <= fend &&
+                                   match db.mods[fd].tokens[k].kind { .Ident => true, _ => false } &&
+                                   db.mods[fd].tokens[k].text.as_str() == old_name.as_str() {
+                                    push_edit(mut edits, prog.mods[fm].path.as_str(), db.mods[fd].tokens[k].start, db.mods[fd].tokens[k].end, new_name)
+                                    break
+                                }
+                                k += 1usize
+                            }
+                        }
+                        None => {}
+                    }
+                    true
+                }
+                None => false,
+            }
+            let is_method = if !is_field {
+                match find_method_def(prog, cur, lookup_ty.as_str(), old_name.as_str()) {
+                    Some((mm, mu)) => {
+                        // Find method name token inside `mm` starting at `items[mu].start`.
+                        match find_mod_idx_pub(db, prog.mods[mm].path.as_str()) {
+                            Some(md) => {
+                                let mut k = 0usize
+                                while k < db.mods[md].tokens.len() {
+                                    if db.mods[md].tokens[k].start >= prog.mods[mm].ast.items[mu].start &&
+                                       db.mods[md].tokens[k].end <= prog.mods[mm].ast.items[mu].end &&
+                                       match db.mods[md].tokens[k].kind { .Ident => true, _ => false } &&
+                                       db.mods[md].tokens[k].text.as_str() == old_name.as_str() {
+                                        push_edit(mut edits, prog.mods[mm].path.as_str(), db.mods[md].tokens[k].start, db.mods[md].tokens[k].end, new_name)
+                                        break
+                                    }
+                                    k += 1usize
+                                }
+                            }
+                            None => {}
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            } else { false }
+            if is_field || is_method {
+                let target_head = base_type_head(lookup_ty.as_str())
+                let mut mi = 0usize
+                while mi < db.mods.len() {
+                    if db.mods[mi].has_ast {
+                        let mut k = 1usize
+                        while k < db.mods[mi].tokens.len() {
+                            if match db.mods[mi].tokens[k].kind { .Ident => true, _ => false } &&
+                               db.mods[mi].tokens[k].text.as_str() == old_name.as_str() &&
+                               match db.mods[mi].tokens[k - 1usize].kind { .Dot => true, _ => false } {
+                                let mut matches_owner = false
+                                if k >= 2usize && match db.mods[mi].tokens[k - 2usize].kind { .Ident => true, .SelfLower => true, .SelfUpper => true, _ => false } {
+                                    let recv_nm = db.mods[mi].tokens[k - 2usize].text.clone()
+                                    let r_locals = locals_in_scope(db.mods[mi].ast, db.mods[mi].expr_types.as_slice(), db.mods[mi].tokens[k - 2usize].start)
+                                    match find_local_by_name(r_locals.as_slice(), recv_nm.as_str()) {
+                                        Some(rli) => {
+                                            if base_type_head(r_locals[rli].ty.as_str()) == target_head {
+                                                matches_owner = true
+                                            }
+                                        }
+                                        None => {
+                                            if base_type_head(recv_nm.as_str()) == target_head {
+                                                matches_owner = true
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Chained expression receiver (e.g. `get_pt().x`): verify via expr type when known.
+                                    match find_expr_at(db.mods[mi].ast, db.mods[mi].tokens[k - 1usize].start) {
+                                        Some(ei) => {
+                                            let base_e = db.mods[mi].ast.exprs[ei].a
+                                            let bt = expr_type_at(db.mods[mi].expr_types.as_slice(), base_e)
+                                            if bt != "unknown" && base_type_head(bt.as_str()) == target_head {
+                                                matches_owner = true
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if matches_owner {
+                                    push_edit(mut edits, db.mods[mi].path.as_str(), db.mods[mi].tokens[k].start, db.mods[mi].tokens[k].end, new_name)
+                                }
+                            }
+                            k += 1usize
+                        }
+                    }
+                    mi += 1usize
+                }
+            }
+        }
+        None => {}
+    }
+
+    // Case 2: local variable or parameter rename (strictly within declaring scope, respecting shadowing).
+    if edits.len() == 0usize {
+        match find_local_by_name(locals.as_slice(), old_name.as_str()) {
+            Some(li) => {
+                let sc_s = locals[li].scope_start
+                let sc_e = locals[li].scope_end
+                let decl_s = locals[li].decl_start
+                let decl_e = locals[li].decl_end
+                let mut depth = 0i32
+                let mut shadowed_depth = -1i32
+                let mut k = 0usize
+                while k < db.mods[di].tokens.len() {
+                    let tk = db.mods[di].tokens[k].kind
+                    if db.mods[di].tokens[k].start >= sc_s && db.mods[di].tokens[k].end <= sc_e {
+                        if match tk { .LBrace => true, _ => false } { depth += 1 }
+                        else if match tk { .RBrace => true, _ => false } {
+                            if shadowed_depth == depth { shadowed_depth = -1 }
+                            depth -= 1
+                        }
+                        if shadowed_depth < 0 &&
+                           k > 0usize &&
+                           match db.mods[di].tokens[k - 1usize].kind { .Let => true, _ => false } &&
+                           match tk { .Ident => true, _ => false } &&
+                           db.mods[di].tokens[k].text.as_str() == old_name.as_str() &&
+                           db.mods[di].tokens[k].start != decl_s {
+                            shadowed_depth = depth
+                        }
+                        if shadowed_depth < 0 &&
+                           k > 1usize &&
+                           match db.mods[di].tokens[k - 2usize].kind { .Let => true, _ => false } &&
+                           match db.mods[di].tokens[k - 1usize].kind { .Mut => true, _ => false } &&
+                           match tk { .Ident => true, _ => false } &&
+                           db.mods[di].tokens[k].text.as_str() == old_name.as_str() &&
+                           db.mods[di].tokens[k].start != decl_s {
+                            shadowed_depth = depth
+                        }
+                        if shadowed_depth < 0 &&
+                           match tk { .Ident => true, _ => false } &&
+                           db.mods[di].tokens[k].text.as_str() == old_name.as_str() {
+                            let is_dot_member = k > 0usize && match db.mods[di].tokens[k - 1usize].kind { .Dot => true, _ => false }
+                            let is_field_label = db.mods[di].tokens[k].start > decl_e &&
+                                k > 0usize && (match db.mods[di].tokens[k - 1usize].kind { .LBrace => true, .Comma => true, _ => false }) &&
+                                k + 1usize < db.mods[di].tokens.len() && match db.mods[di].tokens[k + 1usize].kind { .Colon => true, _ => false }
+                            if !is_dot_member && !is_field_label {
+                                push_edit(mut edits, path, db.mods[di].tokens[k].start, db.mods[di].tokens[k].end, new_name)
+                            }
+                        }
+                    }
+                    k += 1usize
+                }
+                push_edit(mut edits, path, decl_s, decl_e, new_name)
+            }
+            None => {}
+        }
+    }
+
+    // Case 3: top-level item rename across ALL loaded modules in `db`.
+    if edits.len() == 0usize {
+        let mut is_top = false
+        match resolve_function(prog, cur, old_name.as_str()) { Some(_) => { is_top = true }, None => {} }
+        if !is_top { match resolve_type(prog, cur, old_name.as_str()) { Some(_) => { is_top = true }, None => {} } }
+        if !is_top { match resolve_constant(prog, cur, old_name.as_str()) { Some(_) => { is_top = true }, None => {} } }
+        if !is_top { match resolve_trait(prog, cur, old_name.as_str()) { Some(_) => { is_top = true }, None => {} } }
+        if is_top {
+            let mut mi = 0usize
+            while mi < db.mods.len() {
+                if db.mods[mi].has_ast {
+                    let mut k = 0usize
+                    while k < db.mods[mi].tokens.len() {
+                        if match db.mods[mi].tokens[k].kind { .Ident => true, _ => false } &&
+                           db.mods[mi].tokens[k].text.as_str() == old_name.as_str() {
+                            let is_field_sel = k > 0usize && match db.mods[mi].tokens[k - 1usize].kind { .Dot => true, _ => false } &&
+                                !(k >= 2usize && match find_mod_by_name(prog, db.mods[mi].tokens[k - 2usize].text.as_str()) { Some(_) => true, None => false })
+                            if !is_field_sel {
+                                push_edit(mut edits, db.mods[mi].path.as_str(), db.mods[mi].tokens[k].start, db.mods[mi].tokens[k].end, new_name)
+                            }
+                        }
+                        k += 1usize
+                    }
+                }
+                mi += 1usize
+            }
+        }
+    }
+
+    if edits.len() == 0usize { return (true, String.from("null")) }
+
+    // Group edits by file URI into LSP WorkspaceEdit `{ "changes": { uri: [...] } }`.
+    let mut file_paths: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < edits.len() {
+        let mut found = false
+        let mut j = 0usize
+        while j < file_paths.len() {
+            if file_paths[j].as_str() == edits[i].path.as_str() { found = true; break }
+            j += 1usize
+        }
+        if !found { file_paths.push(edits[i].path.clone()) }
+        i += 1usize
+    }
+
+    let mut out = String.from("{\"changes\":{")
+    let mut fi = 0usize
+    while fi < file_paths.len() {
+        if fi > 0usize { out.push_str(",") }
+        let fp = file_paths[fi].clone()
+        push_json_str(mut out, path_to_uri(fp.as_str()).as_str())
+        out.push_str(":[")
+        match find_mod_idx_pub(db, fp.as_str()) {
+            Some(mdi) => {
+                let mut first = true
+                let mut ei = 0usize
+                while ei < edits.len() {
+                    if edits[ei].path.as_str() == fp.as_str() {
+                        if !first { out.push_str(",") }
+                        first = false
+                        out.push_str("{\"range\":")
+                        push_range_json(mut out, db.mods[mdi].content.as_slice(), db.mods[mdi].line_starts.as_slice(),
+                            edits[ei].start, edits[ei].end)
+                        out.push_str(",\"newText\":")
+                        push_json_str(mut out, edits[ei].new_text.as_str())
+                        out.push_str("}")
+                    }
+                    ei += 1usize
+                }
+            }
+            None => {}
+        }
+        out.push_str("]")
+        fi += 1usize
+    }
+    out.push_str("}}")
+    (true, out)
+}
+
+// ---------- Incremental Document Content Application ----------
+
+fn apply_content_change(content: [u8], line_starts: [u32], has_range: bool, sl: u32, sc: u32, el: u32, ec: u32, text: str) -> Vec<u8> {
+    if !has_range {
+        let tb = text.as_bytes()
+        let mut out: Vec<u8> = Vec.with_capacity(tb.len())
+        let mut i = 0usize
+        while i < tb.len() { out.push(tb[i]); i += 1usize }
+        return out
+    }
+    let s_off = pos_to_byte(content, line_starts, sl, sc).to_usize()
+    let e_off = pos_to_byte(content, line_starts, el, ec).to_usize()
+    let s_clamped = if s_off > content.len() { content.len() } else { s_off }
+    let e_clamped = if e_off < s_clamped { s_clamped } else if e_off > content.len() { content.len() } else { e_off }
+    let tb = text.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(s_clamped + tb.len() + (content.len() - e_clamped))
+    let mut i = 0usize
+    while i < s_clamped { out.push(content[i]); i += 1usize }
+    i = 0usize
+    while i < tb.len() { out.push(tb[i]); i += 1usize }
+    i = e_clamped
+    while i < content.len() { out.push(content[i]); i += 1usize }
+    out
+}
+
+fn publish_dirty(db: CompilerDb, fallback_path: str) uses { Stdio } {
+    let mut published: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < db.dirty_publish.len() {
+        let p = db.dirty_publish[i].clone()
+        let mut seen = false
+        let mut j = 0usize
+        while j < published.len() {
+            if published[j].as_str() == p.as_str() { seen = true; break }
+            j += 1usize
+        }
+        if !seen {
+            published.push(p.clone())
+            match find_mod_idx_pub(db, p.as_str()) {
+                Some(mi) => {
+                    let msg = publish_diags_json(
+                        path_to_uri(p.as_str()).as_str(),
+                        db.mods[mi].content.as_slice(),
+                        db.mods[mi].line_starts.as_slice(),
+                        db.mods[mi].mod_diags.as_slice(),
+                    )
+                    let _ = lsp_write_message(msg.as_str())
+                }
+                None => {}
+            }
+        }
+        i += 1usize
+    }
+    // Always publish for the edited/opened document even if cache hit.
+    let mut saw_fb = false
+    let mut j = 0usize
+    while j < published.len() {
+        if published[j].as_str() == fallback_path { saw_fb = true; break }
+        j += 1usize
+    }
+    if !saw_fb {
+        match find_mod_idx_pub(db, fallback_path) {
+            Some(mi) => {
+                let msg = publish_diags_json(
+                    path_to_uri(fallback_path).as_str(),
+                    db.mods[mi].content.as_slice(),
+                    db.mods[mi].line_starts.as_slice(),
+                    db.mods[mi].mod_diags.as_slice(),
+                )
+                let _ = lsp_write_message(msg.as_str())
+            }
+            None => {}
+        }
+    }
+}
+
+// ---------- Main LSP Server Loop ----------
+
+pub fn lsp_serve(edition: Edition) -> i32 uses { Stdio, Fs, Console } {
+    let mut db = db_new(edition)
+    let mut reader = lsp_reader_new()
+    let mut initialized = false
+    let mut shutdown_requested = false
+    let mut cancelled: Vec<String> = Vec.new()
+
+    loop {
+        let (st, raw) = lsp_read_message(mut reader)
+        if st == 1 {
+            return if shutdown_requested { 0 } else { 1 }
+        }
+        if st != 0 {
+            let err = rpc_error("null", -32700, raw.as_str())
+            let _ = lsp_write_message(err.as_str())
+            return 1
+        }
+        let (ok, doc, root) = jparse(raw.as_str())
+        if !ok {
+            let err = rpc_error("null", -32700, "Parse error")
+            let _ = lsp_write_message(err.as_str())
+            continue
+        }
+        let method = match jget(doc, root, "method") {
+            Some(mid) => match jstr(doc, mid) { Some(s) => s, None => String.new() },
+            None => String.new(),
+        }
+        let id_opt = jget(doc, root, "id")
+        let has_id = match id_opt { Some(_) => true, None => false }
+        let id_js = match id_opt { Some(iid) => jid_json(doc, iid), None => String.from("null") }
+        let id_k = match id_opt { Some(iid) => jid_key(doc, iid), None => String.new() }
+        let params_opt = jget(doc, root, "params")
+
+        if method.len() == 0usize {
+            let _ = lsp_write_message(rpc_error(id_js.as_str(), -32600, "Invalid Request: missing method").as_str())
+            continue
+        }
+        let ms = method.as_str()
+        if ms == "exit" {
+            return if shutdown_requested { 0 } else { 1 }
+        }
+        if ms == "$/cancelRequest" {
+            match params_opt {
+                Some(po) => match jget(doc, po, "id") {
+                    Some(cid) => {
+                        let ck = jid_key(doc, cid)
+                        if ck.len() > 0usize {
+                            cancelled.push(ck)
+                            if cancelled.len() > 1024usize {
+                                let _ = cancelled.remove(0usize)
+                            }
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            continue
+        }
+        if has_id && id_k.len() > 0usize {
+            let mut found_c = false
+            let mut ci = 0usize
+            while ci < cancelled.len() {
+                if cancelled[ci].as_str() == id_k.as_str() {
+                    let _ = cancelled.remove(ci)
+                    found_c = true
+                    break
+                }
+                ci += 1usize
+            }
+            if found_c {
+                let _ = lsp_write_message(rpc_error(id_js.as_str(), -32800, "Request cancelled").as_str())
+                continue
+            }
+        }
+        if !initialized && ms != "initialize" {
+            if has_id {
+                let _ = lsp_write_message(rpc_error(id_js.as_str(), -32002, "Server not initialized").as_str())
+            }
+            continue
+        }
+        if ms == "initialize" {
+            initialized = true
+            match params_opt {
+                Some(po) => {
+                    match jget(doc, po, "rootUri") {
+                        Some(ru) => match jstr(doc, ru) {
+                            Some(s) => { db.root_dir = uri_to_path(s.as_str()) }
+                            None => {}
+                        },
+                        None => match jget(doc, po, "rootPath") {
+                            Some(rp) => match jstr(doc, rp) {
+                                Some(s) => { db.root_dir = normalize_path(s.as_str()) }
+                                None => {}
+                            },
+                            None => {}
+                        },
+                    }
+                }
+                None => {}
+            }
+            let caps = "{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"renameProvider\":true},\"serverInfo\":{\"name\":\"slimec-lsp\",\"version\":\"0.1.0\"}}"
+            let _ = lsp_write_message(rpc_result(id_js.as_str(), caps).as_str())
+            continue
+        }
+        if ms == "initialized" { continue }
+        if ms == "shutdown" {
+            shutdown_requested = true
+            let _ = lsp_write_message(rpc_result(id_js.as_str(), "null").as_str())
+            continue
+        }
+        if ms == "slime/stats" {
+            let _ = lsp_write_message(rpc_result(id_js.as_str(), format_inc_stats_json(db.stats).as_str()).as_str())
+            continue
+        }
+        if ms == "textDocument/didOpen" {
+            match params_opt {
+                Some(po) => match jget(doc, po, "textDocument") {
+                    Some(td) => {
+                        let uri = match jget(doc, td, "uri") {
+                            Some(u) => match jstr(doc, u) { Some(s) => s, None => String.new() },
+                            None => String.new(),
+                        }
+                        let text = match jget(doc, td, "text") {
+                            Some(t) => match jstr(doc, t) { Some(s) => s, None => String.new() },
+                            None => String.new(),
+                        }
+                        if uri.len() > 0usize {
+                            let path = uri_to_path(uri.as_str())
+                            let _ = db_set_overlay(mut db, path.as_str(), text.as_bytes())
+                            publish_dirty(db, path.as_str())
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            continue
+        }
+        if ms == "textDocument/didChange" {
+            match params_opt {
+                Some(po) => match jget(doc, po, "textDocument") {
+                    Some(td) => {
+                        let uri = match jget(doc, td, "uri") {
+                            Some(u) => match jstr(doc, u) { Some(s) => s, None => String.new() },
+                            None => String.new(),
+                        }
+                        if uri.len() > 0usize {
+                            let path = uri_to_path(uri.as_str())
+                            let mut cur_bytes: Vec<u8> = match find_mod_idx_pub(db, path.as_str()) {
+                                Some(mi) => {
+                                    let mut c: Vec<u8> = Vec.with_capacity(db.mods[mi].content.len())
+                                    let mut k = 0usize
+                                    while k < db.mods[mi].content.len() { c.push(db.mods[mi].content[k]); k += 1usize }
+                                    c
+                                }
+                                None => Vec.new(),
+                            }
+                            match jget(doc, po, "contentChanges") {
+                                Some(cc) => {
+                                    let ccu = cc.to_usize()
+                                    if ccu < doc.nodes.len() && match doc.nodes[ccu].kind { .Arr => true, _ => false } {
+                                        let mut i = doc.nodes[ccu].start.to_usize()
+                                        let end = i + doc.nodes[ccu].len.to_usize()
+                                        while i < end {
+                                            let item = doc.arr_items[i]
+                                            let text = match jget(doc, item, "text") {
+                                                Some(tv) => match jstr(doc, tv) { Some(s) => s, None => String.new() },
+                                                None => String.new(),
+                                            }
+                                            let mut has_r = false
+                                            let mut sl = 0u32
+                                            let mut sc = 0u32
+                                            let mut el = 0u32
+                                            let mut ec = 0u32
+                                            match jget(doc, item, "range") {
+                                                Some(rv) => {
+                                                    has_r = true
+                                                    match jget(doc, rv, "start") {
+                                                        Some(sv) => {
+                                                            sl = match jget(doc, sv, "line") { Some(v) => match ju32(doc, v) { Some(n) => n, None => 0u32 }, None => 0u32 }
+                                                            sc = match jget(doc, sv, "character") { Some(v) => match ju32(doc, v) { Some(n) => n, None => 0u32 }, None => 0u32 }
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    match jget(doc, rv, "end") {
+                                                        Some(ev) => {
+                                                            el = match jget(doc, ev, "line") { Some(v) => match ju32(doc, v) { Some(n) => n, None => 0u32 }, None => 0u32 }
+                                                            ec = match jget(doc, ev, "character") { Some(v) => match ju32(doc, v) { Some(n) => n, None => 0u32 }, None => 0u32 }
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                            let ls = build_line_starts(cur_bytes.as_slice())
+                                            cur_bytes = apply_content_change(cur_bytes.as_slice(), ls.as_slice(), has_r, sl, sc, el, ec, text.as_str())
+                                            i += 1usize
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                            let _ = db_set_overlay(mut db, path.as_str(), cur_bytes.as_slice())
+                            publish_dirty(db, path.as_str())
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            continue
+        }
+        if ms == "textDocument/didClose" {
+            match params_opt {
+                Some(po) => match jget(doc, po, "textDocument") {
+                    Some(td) => {
+                        let uri = match jget(doc, td, "uri") {
+                            Some(u) => match jstr(doc, u) { Some(s) => s, None => String.new() },
+                            None => String.new(),
+                        }
+                        if uri.len() > 0usize {
+                            let path = uri_to_path(uri.as_str())
+                            db_close_overlay(mut db, path.as_str())
+                            let empty: Vec<Diag> = Vec.new()
+                            let eb: Vec<u8> = Vec.new()
+                            let es: Vec<u32> = Vec.new()
+                            let _ = lsp_write_message(publish_diags_json(uri.as_str(), eb.as_slice(), es.as_slice(), empty.as_slice()).as_str())
+                        }
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+            continue
+        }
+        if ms == "textDocument/hover" || ms == "textDocument/definition" ||
+           ms == "textDocument/completion" || ms == "textDocument/rename" {
+            let mut uri = String.new()
+            let mut line = 0u32
+            let mut col = 0u32
+            let mut new_name = String.new()
+            match params_opt {
+                Some(po) => {
+                    match jget(doc, po, "textDocument") {
+                        Some(td) => {
+                            uri = match jget(doc, td, "uri") { Some(u) => match jstr(doc, u) { Some(s) => s, None => String.new() }, None => String.new() }
+                        }
+                        None => {}
+                    }
+                    match jget(doc, po, "position") {
+                        Some(pv) => {
+                            line = match jget(doc, pv, "line") { Some(v) => match ju32(doc, v) { Some(n) => n, None => 0u32 }, None => 0u32 }
+                            col = match jget(doc, pv, "character") { Some(v) => match ju32(doc, v) { Some(n) => n, None => 0u32 }, None => 0u32 }
+                        }
+                        None => {}
+                    }
+                    if ms == "textDocument/rename" {
+                        new_name = match jget(doc, po, "newName") { Some(v) => match jstr(doc, v) { Some(s) => s, None => String.new() }, None => String.new() }
+                    }
+                }
+                None => {}
+            }
+            let path = uri_to_path(uri.as_str())
+            if ms == "textDocument/hover" {
+                let res = handle_hover(db, path.as_str(), line, col)
+                let _ = lsp_write_message(rpc_result(id_js.as_str(), res.as_str()).as_str())
+            } else if ms == "textDocument/definition" {
+                let res = handle_definition(db, path.as_str(), line, col)
+                let _ = lsp_write_message(rpc_result(id_js.as_str(), res.as_str()).as_str())
+            } else if ms == "textDocument/completion" {
+                let res = handle_completion(db, path.as_str(), line, col)
+                let _ = lsp_write_message(rpc_result(id_js.as_str(), res.as_str()).as_str())
+            } else {
+                let (rok, res) = handle_rename(db, path.as_str(), line, col, new_name.as_str())
+                if rok {
+                    let _ = lsp_write_message(rpc_result(id_js.as_str(), res.as_str()).as_str())
+                } else {
+                    let _ = lsp_write_message(rpc_error(id_js.as_str(), -32602, res.as_str()).as_str())
+                }
+            }
+            continue
+        }
+        if has_id {
+            let _ = lsp_write_message(rpc_error(id_js.as_str(), -32601, "Method not found").as_str())
+        }
+    }
+}
