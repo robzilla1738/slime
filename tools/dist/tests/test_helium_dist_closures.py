@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import gzip
 import io
+import lzma
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -17,24 +19,48 @@ sys.path.insert(0, str(DIST_DIR))
 import desktop_installers as di  # noqa: E402
 
 
-def _build_ar_deb(path: Path, control_text: str, data_entries: list[tuple[str, bytes, int]]) -> None:
-    def _tar_gz(entries: list[tuple[str, bytes, int]]) -> bytes:
-        raw = io.BytesIO()
-        with tarfile.open(fileobj=raw, mode="w:") as tf:
-            for name, payload, mode in entries:
-                info = tarfile.TarInfo(name=name)
-                info.size = len(payload)
-                info.mode = mode
-                info.mtime = 0
-                info.uid = 0
-                info.gid = 0
-                tf.addfile(info, io.BytesIO(payload))
-        return gzip.compress(raw.getvalue(), mtime=0)
+def _compress_tar(entries: list[tuple[str, bytes, int]], codec: str) -> bytes:
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:") as tf:
+        for name, payload, mode in entries:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            info.mode = mode
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            tf.addfile(info, io.BytesIO(payload))
+    data = raw.getvalue()
+    if codec == "gz":
+        return gzip.compress(data, mtime=0)
+    if codec == "xz":
+        return lzma.compress(data)
+    if codec == "zst":
+        try:
+            from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            _stdlib_zstd = None
+        if _stdlib_zstd is not None:
+            return _stdlib_zstd.compress(data)
+        if shutil.which("zstd"):
+            return subprocess.run(["zstd", "-q", "-c"], input=data, capture_output=True, check=True).stdout
+        raise unittest.SkipTest("zstd compressor unavailable")
+    if codec == "bz2":
+        import bz2
+        return bz2.compress(data)
+    raise ValueError(f"unknown codec: {codec}")
 
+
+def _build_ar_deb(
+    path: Path,
+    control_text: str,
+    data_entries: list[tuple[str, bytes, int]],
+    codec: str = "gz",
+) -> None:
     members = [
         (b"debian-binary", b"2.0\n"),
-        (b"control.tar.gz", _tar_gz([("./control", control_text.encode("utf-8"), 0o644)])),
-        (b"data.tar.gz", _tar_gz(data_entries)),
+        (f"control.tar.{codec}".encode("ascii"), _compress_tar([("./control", control_text.encode("utf-8"), 0o644)], codec)),
+        (f"data.tar.{codec}".encode("ascii"), _compress_tar(data_entries, codec)),
     ]
     out = io.BytesIO()
     out.write(b"!<arch>\n")
@@ -149,6 +175,42 @@ class TestHeliumDistClosures(unittest.TestCase):
             a2 = d / "a2.tar.gz"
             di._write_deterministic_tar_gz(s, a2)
             self.assertEqual(a1.read_bytes(), a2.read_bytes())
+
+    def test_verify_and_rehearse_deb_accept_xz_and_zst_and_reject_bz2(self) -> None:
+        ctrl = (
+            "Package: notes\nVersion: 0.1.0\nArchitecture: amd64\n"
+            "X-Slime-App-Id: dev.slime.notes\n"
+        )
+        desktop = (
+            "[Desktop Entry]\nName=Notes\n"
+            "Exec=env SLIME_DESKTOP_PROMPT=1 SLIME_DESKTOP_APP_ID=dev-slime-notes /usr/bin/notes\n"
+        ).encode("utf-8")
+        script = (
+            b"#!/bin/sh\n"
+            b"if [ \"$SLIME_GRANT_DESKTOP\" = \"0\" ]; then echo permission denied >&2; exit 1; fi\n"
+            b"exit 0\n"
+        )
+        entries = [
+            ("./usr/bin/notes", script, 0o755),
+            ("./usr/share/applications/dev.slime.notes.desktop", desktop, 0o644),
+            ("./usr/share/doc/notes/copyright", b"MIT OR Apache-2.0\n", 0o644),
+            ("./usr/share/icons/hicolor/256x256/apps/notes.png", b"\x89PNG\r\n\x1a\n", 0o644),
+        ]
+        with tempfile.TemporaryDirectory(prefix="slime_x03_codec_") as td:
+            root = Path(td)
+            for codec in ("xz", "zst"):
+                deb = root / f"notes_0.1.0_{codec}.deb"
+                _build_ar_deb(deb, ctrl, entries, codec=codec)
+                res = di.verify_deb(deb, "dev.slime.notes", "notes", "0.1.0")
+                self.assertTrue(res["ok"], f"{codec} verify_deb failed: {res}")
+                reh = di._rehearse_linux_deb(di.APPS["notes"], deb, root / f"reh_{codec}")
+                self.assertTrue(reh["offline_restart_ok"], reh)
+                self.assertTrue(reh["permission_revocation_ok"], reh)
+            bad = root / "notes_0.1.0_bz2.deb"
+            _build_ar_deb(bad, ctrl, entries, codec="bz2")
+            bad_res = di.verify_deb(bad, "dev.slime.notes", "notes", "0.1.0")
+            self.assertFalse(bad_res["ok"], f"bz2 deb unexpectedly accepted: {bad_res}")
+            self.assertTrue(any("unexpected ar members" in e for e in bad_res["errors"]), bad_res)
 
 
 if __name__ == "__main__":
