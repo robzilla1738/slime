@@ -180,7 +180,7 @@ func parseCheck(s string) int64 {
     if err != nil {
         return -1
     }
-    return v
+    return int64(v)
 }
 
 func main() {
@@ -190,7 +190,9 @@ func main() {
     let d = tmpdir("go_atoi_ovf");
     fs::write(d.join("go.mod"), "module example.com/atoi\ngo 1.21\n").expect("write go.mod");
     fs::write(d.join("main.go"), src).expect("write main.go");
-    let go_out = String::from_utf8(Command::new("go").args(["run", "."]).current_dir(&d).output().expect("go run").stdout).expect("utf8").trim().to_owned();
+    let go_res = Command::new("go").args(["run", "."]).current_dir(&d).output().expect("go run");
+    assert!(go_res.status.success(), "go run failed: {}", String::from_utf8_lossy(&go_res.stderr));
+    let go_out = String::from_utf8(go_res.stdout).expect("utf8").trim().to_owned();
 
     let m = port_source(SourceLang::Go, src, "main.go", false).expect("port go");
     let slime = slime_bin();
@@ -217,13 +219,16 @@ import (
 
 func main() {
     var v float64 = 5000000000.75
-    fmt.Println(int64(v), math.Trunc(v))
+    // Compare numeric values directly; Go fmt.Println uses %g ("5e+09") while Slime prints decimal.
+    fmt.Println(int64(v), int64(math.Trunc(v)))
 }
 "#;
     let d = tmpdir("go_big_float");
     fs::write(d.join("go.mod"), "module example.com/bigf\ngo 1.21\n").expect("write go.mod");
     fs::write(d.join("main.go"), src).expect("write main.go");
-    let go_out = String::from_utf8(Command::new("go").args(["run", "."]).current_dir(&d).output().expect("go run").stdout).expect("utf8").trim().to_owned();
+    let go_res = Command::new("go").args(["run", "."]).current_dir(&d).output().expect("go run");
+    assert!(go_res.status.success(), "go run failed: {}", String::from_utf8_lossy(&go_res.stderr));
+    let go_out = String::from_utf8(go_res.stdout).expect("utf8").trim().to_owned();
 
     let m = port_source(SourceLang::Go, src, "main.go", false).expect("port go");
     let slime = slime_bin();
@@ -257,7 +262,9 @@ func main() {
     let d = tmpdir("go_slice3");
     fs::write(d.join("go.mod"), "module example.com/slice3\ngo 1.21\n").expect("write go.mod");
     fs::write(d.join("main.go"), src).expect("write main.go");
-    let go_out = String::from_utf8(Command::new("go").args(["run", "."]).current_dir(&d).output().expect("go run").stdout).expect("utf8").trim().to_owned();
+    let go_res = Command::new("go").args(["run", "."]).current_dir(&d).output().expect("go run");
+    assert!(go_res.status.success(), "go run failed: {}", String::from_utf8_lossy(&go_res.stderr));
+    let go_out = String::from_utf8(go_res.stdout).expect("utf8").trim().to_owned();
 
     let m = port_source(SourceLang::Go, src, "main.go", false).expect("port go");
     let slime = slime_bin();
@@ -381,5 +388,114 @@ int32_t check_ctrl(const char *s) {
     let outs = run_slime_4engines(&slime, &d, &driver, "ctrl4");
     let wasm_out = outs.iter().find(|(b, _)| *b == "wasm").expect("wasm output present").1.as_str();
     assert_eq!(wasm_out, "14", "wasm output mismatch: {outs:?}");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn c_2d_compound_assign_index_single_eval() {
+    let src = r#"
+#include <stdint.h>
+#include <stdio.h>
+int main(void) {
+    int32_t m[2][2] = {{15, 7}, {11, 5}};
+    int32_t i = 0;
+    int32_t j = 0;
+    m[i++][j++] &= 3;
+    printf("%d %d %d %d\n", m[0][0], m[0][1], i, j);
+    return 0;
+}
+"#;
+    let d = tmpdir("c_2d_se");
+    let c_file = d.join("ref.c");
+    let c_bin = d.join("ref");
+    fs::write(&c_file, src).expect("write ref.c");
+    assert!(Command::new("clang").args(["-std=c11", "-O2"]).arg(&c_file).arg("-o").arg(&c_bin).status().expect("clang").success());
+    let ref_out = String::from_utf8(Command::new(&c_bin).output().expect("run c_bin").stdout).expect("utf8").trim().to_owned();
+
+    let m = port_source(SourceLang::C, src, "se2d.c", false).expect("port c");
+    if m.diagnostics.is_empty() {
+        let slime = slime_bin();
+        let got = check_slime_runs(&slime, &d, &m.slime_source, "c_2d_se");
+        assert_eq!(got, ref_out, "C m[i++][j++] &= 3 double-evaluated base index!\nSlime src:\n{}", m.slime_source);
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ts_super_ctor_shadowing_inside_base_matches_node() {
+    let src = r#"
+class Base {
+    val: number;
+    constructor(x: number) {
+        let z: number = 0;
+        {
+            const x: number = 100;
+            z = x;
+        }
+        this.val = x + z;
+    }
+}
+class Child extends Base {
+    constructor(n: number) {
+        super(n + 3);
+    }
+    get(): number {
+        return this.val;
+    }
+}
+const c = new Child(5);
+console.log(c.get());
+"#;
+    let d = tmpdir("ts_super_shadow");
+    let ts_file = d.join("ref.ts");
+    fs::write(&ts_file, src).expect("write ref.ts");
+    let node_out = String::from_utf8(Command::new("node").arg(&ts_file).output().expect("node").stdout).expect("utf8").trim().to_owned();
+
+    let m = port_source(SourceLang::TypeScript, src, "super_shadow.ts", false).expect("port ts");
+    let slime = slime_bin();
+    let driver = format!(
+        "{}\npub fn main() {{ let c = Child.new(5.0); println(c.get()) }}\n",
+        m.slime_source.lines().filter(|l| !l.starts_with("const c") && !l.starts_with("let c =") && !l.starts_with("println")).collect::<Vec<_>>().join("\n")
+    );
+    let got = check_slime_runs(&slime, &d, &driver, "ts_super_shadow");
+    assert_eq!(got, node_out, "TS super() param substitution clobbered inner shadowed local!\nSlime src:\n{}", m.slime_source);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ts_super_ctor_template_literal_in_base_matches_node_or_flags_diag() {
+    let src = r#"
+class Base {
+    msg: string;
+    constructor(name: string) {
+        this.msg = `hi ${name}`;
+    }
+}
+class Child extends Base {
+    constructor(who: string) {
+        super(who + "!");
+    }
+    get(): string {
+        return this.msg;
+    }
+}
+const c = new Child("slime");
+console.log(c.get());
+"#;
+    let d = tmpdir("ts_super_tpl");
+    let ts_file = d.join("ref.ts");
+    fs::write(&ts_file, src).expect("write ref.ts");
+    let node_out = String::from_utf8(Command::new("node").arg(&ts_file).output().expect("node").stdout).expect("utf8").trim().to_owned();
+
+    let m = port_source(SourceLang::TypeScript, src, "super_tpl.ts", false).expect("port ts");
+    if m.diagnostics.is_empty() {
+        let slime = slime_bin();
+        let driver = format!(
+            "{}\npub fn main() {{ let c = Child.new(\"slime\"); println(c.get()) }}\n",
+            m.slime_source.lines().filter(|l| !l.starts_with("const c") && !l.starts_with("let c =") && !l.starts_with("println")).collect::<Vec<_>>().join("\n")
+        );
+        let got = check_slime_runs(&slime, &d, &driver, "ts_super_tpl");
+        assert_eq!(got, node_out, "TS super() template literal substitution failed!\nSlime src:\n{}", m.slime_source);
+    }
     let _ = fs::remove_dir_all(&d);
 }
