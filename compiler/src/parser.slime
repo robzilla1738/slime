@@ -1792,9 +1792,11 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
                 p.ast.closure_modes.push(modes[i])
                 i += 1usize
             }
+            let ret_ty = if eat(toks, mut p, .Arrow) { parse_type(toks, mut p) } else { NO_NODE }
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
+            node.c = ret_ty
             node.list_start = ps0
             node.list_len = plen
             node.ty_start = ts0
@@ -1804,9 +1806,11 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
         }
         .PipePipe => {
             let _ = bump_idx(toks, mut p)
+            let ret_ty = if eat(toks, mut p, .Arrow) { parse_type(toks, mut p) } else { NO_NODE }
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
+            node.c = ret_ty
             push_expr(mut p, node)
         }
         _ => parse_primary_expr(toks, mut p, allow_struct_lit),

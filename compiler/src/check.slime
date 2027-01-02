@@ -3853,7 +3853,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             if fields.len() > 0usize && fields.len() != ell.to_usize() + 1usize {
                 ctx.diags.push(diag_new("E0301", "closure parameter count does not match", est, een))
             }
-            let ret = if fields.len() > 0usize { fields[0usize].clone() } else { String.from("unknown") }
+            let expected_ret = if fields.len() > 0usize { fields[0usize].clone() } else { String.from("unknown") }
+            let ann_ret = if ec != NO_NODE { ty_to_str(ast, ec) } else { String.from("unknown") }
+            if expected_ret != "unknown" && ann_ret != "unknown" && !tys_compatible(prog, expected_ret.as_str(), ann_ret.as_str()) {
+                ctx.diags.push(diag_new("E_TYPE_MISMATCH", "closure return annotation does not match expected type", est, een))
+            }
+            let ret = if ann_ret != "unknown" { ann_ret } else { expected_ret }
             let old = ctx.cur_ret_ty.clone()
             ctx.cur_ret_ty = ret.clone()
             push_scope(mut ctx)
