@@ -191,6 +191,7 @@ impl Emitter {
                 Lit::Bool(_) => Some("bool".to_owned()),
                 Lit::Char(_) => Some("char".to_owned()),
                 Lit::Str(_) => Some("str".to_owned()),
+                Lit::ByteStr(_) => Some("[u8]".to_owned()),
                 Lit::Byte(_) => Some("u8".to_owned()),
                 Lit::Int(li) => {
                     let suf = li.suffix();
@@ -1575,8 +1576,31 @@ impl Emitter {
                 }
                 false
             }
-            _ => false,
+            _ => self.safe_ref_depth_of_expr(expr) > 0,
         }
+    }
+
+    fn bind_match_pat_safe_refs(
+        &mut self,
+        pat: &Pat,
+        scrut: &Expr,
+        scrut_ty: Option<&str>,
+    ) {
+        if let (Pat::Tuple(pt), Expr::Tuple(et)) = (pat, unwrap_parens(scrut)) {
+            if pt.elems.len() == et.elems.len() {
+                let elem_tys: Option<Vec<String>> = scrut_ty
+                    .map(|t| self.index.resolve_type_alias(t))
+                    .and_then(split_tuple_types)
+                    .map(|v| v.into_iter().map(str::to_owned).collect());
+                for (i, (pe, ee)) in pt.elems.iter().zip(et.elems.iter()).enumerate() {
+                    let ety = elem_tys.as_ref().and_then(|v| v.get(i).map(String::as_str));
+                    self.bind_match_pat_safe_refs(pe, ee, ety);
+                }
+                return;
+            }
+        }
+        let scrut_safe_ref = !self.in_unsafe && self.is_proven_safe_ref_scrutinee(scrut);
+        self.bind_pat_safe_refs_typed(pat, scrut_safe_ref, scrut_ty);
     }
 
     fn payload_closure_hint(&self, expr: &Expr) -> Option<ForIterInfo> {
@@ -1850,7 +1874,6 @@ impl Emitter {
             return rendered;
         }
         let scrut_ty = self.infer_simple_expr_type(&em.expr);
-        let scrut_safe_ref = !self.in_unsafe && self.is_proven_safe_ref_scrutinee(&em.expr);
         let scrut = self.render_no_struct_cond(&em.expr);
         let mut s = format!("match {scrut} {{\n");
         self.indent += 1;
@@ -1863,7 +1886,7 @@ impl Emitter {
             s.push_str(&self.indent_str());
             s.push_str(&self.render_pat(&arm.pat));
             self.push_type_scope();
-            self.bind_pat_safe_refs_typed(&arm.pat, scrut_safe_ref, scrut_ty.as_deref());
+            self.bind_match_pat_safe_refs(&arm.pat, &em.expr, scrut_ty.as_deref());
             let saved_pending = std::mem::take(&mut self.pending_obligations);
             if let Some((_, guard)) = &arm.guard {
                 s.push_str(" if ");
@@ -2321,6 +2344,9 @@ impl Emitter {
                     self.flag("M_CLONED_COPIED", line, "`.copied()` requires verifying iterator/Option ownership semantics");
                 }
                 "cloned" => {
+                    if self.is_safe_noop_cloned_receiver(&emc.receiver) {
+                        return recv;
+                    }
                     self.flag("M_CLONED_COPIED", line, "`.cloned()` requires verifying iterator/Option ownership semantics");
                 }
                 "into_boxed_str" => return format!("{recv}.to_string()"),
@@ -3868,6 +3894,7 @@ impl Emitter {
         match expr {
             Expr::Paren(ep) => self.safe_ref_depth_of_expr(&ep.expr),
             Expr::Group(eg) => self.safe_ref_depth_of_expr(&eg.expr),
+            Expr::Lit(el) if matches!(el.lit, Lit::ByteStr(_)) => 1,
             Expr::Reference(er) => {
                 // Only prove a reference safe when its referent is positively known non-raw.
                 let inner_ty = self.infer_simple_expr_type(&er.expr);
@@ -4035,6 +4062,17 @@ impl Emitter {
             self.infer_for_iter_info(expr),
             ForIterInfo::Scalar { ty: Some(t), .. } if self.is_safe_copy_type(&t)
         )
+    }
+
+    fn is_safe_noop_cloned_receiver(&self, expr: &Expr) -> bool {
+        // Primitives cannot override `Clone`, so `.cloned()` on a scalar iterator is a no-op.
+        // Restrict to known iterators so `Option<&T>.cloned()` stays flagged.
+        self.is_known_iterator_expr(expr)
+            && matches!(
+                self.infer_for_iter_info(expr),
+                ForIterInfo::Scalar { ty: Some(t), .. }
+                    if is_copy_scalar(self.index.resolve_type_alias(&t))
+            )
     }
 
     fn for_iter_info_from_ty(&self, ty: &str, safe_ref: bool) -> ForIterInfo {

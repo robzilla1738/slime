@@ -842,7 +842,19 @@ fn translate_crate_with_active(
         }
     }
     for (path, source) in shared_sources {
-        fs::write(path, source)?;
+        let mut seen_uses = BTreeSet::new();
+        let mut deduped = String::with_capacity(source.len());
+        for line in source.lines() {
+            let trimmed = line.trim();
+            let is_top_use = line == trimmed
+                && (trimmed.starts_with("use ") || trimmed.starts_with("pub use "));
+            if is_top_use && !seen_uses.insert(trimmed.to_owned()) {
+                continue;
+            }
+            deduped.push_str(line);
+            deduped.push('\n');
+        }
+        fs::write(path, deduped)?;
     }
 
     if let Some(root_mod) = cycle_plan.extracted_module {
@@ -1947,7 +1959,7 @@ fn compute_super_glob_lines(
     child_file: &syn::File,
     files: &[(String, String, Option<syn::File>, usize)],
     submod_by_rel: &BTreeMap<String, (&str, &CyclePlan)>,
-    known_modules: &BTreeSet<String>,
+    _known_modules: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
     if rel == "src/lib.rs" || rel == "src/main.rs" || rel.ends_with("/mod.rs") {
         return None;
@@ -1960,7 +1972,12 @@ fn compute_super_glob_lines(
         return None;
     }
     let child_mod = crate::keywords::escape_path_seg(file_name.strip_suffix(".rs")?);
-    let parent_rel = format!("{parent_dir}/mod.rs");
+    let mod_rs = format!("{parent_dir}/mod.rs");
+    let parent_rel = if files.iter().any(|(r, _, p, _)| r == &mod_rs && p.is_some()) {
+        mod_rs
+    } else {
+        format!("{parent_dir}.rs")
+    };
     let (_, _, Some(parent_file), _) = files.iter().find(|(r, _, _, _)| r == &parent_rel)? else {
         return None;
     };
@@ -1980,9 +1997,31 @@ fn compute_super_glob_lines(
     if has_local_dep {
         return None;
     }
+    let escaped_tokens: BTreeSet<String> = child_tokens
+        .iter()
+        .map(|t| crate::keywords::escape_ident(t))
+        .collect();
+    let child_has_pub_glob = child_file.items.iter().any(|it| match it {
+        syn::Item::Use(iu) if !matches!(iu.vis, syn::Visibility::Inherited) => {
+            let mut leaves = Vec::new();
+            collect_use_leaves(&iu.tree, Vec::new(), &mut leaves);
+            leaves.iter().any(|l| l == "super.*")
+        }
+        _ => false,
+    });
+    let mut child_own_uses = BTreeSet::new();
+    for it in &child_file.items {
+        if let syn::Item::Use(iu) = it {
+            if matches!(iu.vis, syn::Visibility::Inherited) {
+                let mut leaves = Vec::new();
+                collect_use_leaves(&iu.tree, Vec::new(), &mut leaves);
+                child_own_uses.extend(leaves);
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    if parent_plan.is_some_and(|(_, p)| p.extracted_module.is_some() && p.extra_root_mod_pub) {
+    if parent_plan.is_some_and(|(_, p)| p.extracted_module.is_some()) {
         let line = format!("crate.{parent_prefix}._crate_root.*");
         if seen.insert(line.clone()) {
             out.push(line);
@@ -1993,15 +2032,11 @@ fn compute_super_glob_lines(
             continue;
         };
         let mut raw_lines = Vec::new();
-        crate::emit_item::flatten_use_tree_with_mods(
-            &iu.tree,
-            Vec::new(),
-            &mut raw_lines,
-            false,
-            known_modules,
-        );
+        collect_use_leaves(&iu.tree, Vec::new(), &mut raw_lines);
         for line in raw_lines {
-            if line.ends_with(" as _")
+            let line = line.strip_prefix("self.").unwrap_or(&line).to_owned();
+            if line == "self"
+                || line.ends_with(" as _")
                 || line == "_"
                 || crate::emit_item::is_omitted_rust_std_import(&line)
             {
@@ -2009,6 +2044,21 @@ fn compute_super_glob_lines(
             }
             if line == format!("{child_mod}.*") || line.starts_with(&format!("{child_mod}.")) {
                 continue;
+            }
+            if !child_has_pub_glob && !line.ends_with(".*") {
+                let (raw_path, local_name) = line.split_once(" as ").map_or_else(
+                    || (line.as_str(), line.rsplit('.').next().unwrap_or(line.as_str())),
+                    |(p, a)| (p.trim(), a.trim()),
+                );
+                if child_own_uses.contains(&line) {
+                    continue;
+                }
+                if !child_tokens.contains(local_name)
+                    && !escaped_tokens.contains(local_name)
+                    && is_known_non_trait_sibling_item(raw_path, parent_dir, files)
+                {
+                    continue;
+                }
             }
             let mapped = if let Some(sib) = line.strip_suffix(".*") {
                 let sib_rs = format!("{parent_dir}/{sib}.rs");
@@ -2055,6 +2105,38 @@ fn compute_super_glob_lines(
         }
     }
     Some(out)
+}
+
+fn is_known_non_trait_sibling_item(
+    path: &str,
+    parent_dir: &str,
+    files: &[(String, String, Option<syn::File>, usize)],
+) -> bool {
+    let Some((sib, item_name)) = path.split_once('.') else {
+        return false;
+    };
+    if item_name.contains('.') || matches!(sib, "crate" | "super" | "self" | "std" | "core" | "alloc") {
+        return false;
+    }
+    let sib_rs = format!("{parent_dir}/{sib}.rs");
+    let sib_mod = format!("{parent_dir}/{sib}/mod.rs");
+    let Some((_, _, Some(sib_file), _)) =
+        files.iter().find(|(r, _, _, _)| r == &sib_rs || r == &sib_mod)
+    else {
+        return false;
+    };
+    sib_file.items.iter().any(|it| {
+        matches!(
+            it,
+            syn::Item::Fn(_)
+                | syn::Item::Struct(_)
+                | syn::Item::Enum(_)
+                | syn::Item::Type(_)
+                | syn::Item::Const(_)
+                | syn::Item::Static(_)
+        ) && item_decl_raw_name(it)
+            .is_some_and(|raw| crate::keywords::escape_ident(&raw) == item_name)
+    })
 }
 
 fn use_tree_has_glob(tree: &syn::UseTree) -> bool {
@@ -2244,7 +2326,8 @@ fn plan_sibling_cycle_breaks(
 
     forward::plan(files, &mut res);
     parent_imports::plan(files, &mut res);
-    for _round in 0..16 {
+    let mut blocked_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+    for _round in 0..64 {
         // Build current module import graph after applying active rewrites.
         let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut imports_by_mod: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
@@ -2287,7 +2370,7 @@ fn plan_sibling_cycle_breaks(
             imports_by_mod.insert(mod_dot.clone(), mod_imps);
         }
 
-        let Some(cycle) = find_shortest_mod_cycle(&edges) else {
+        let Some(cycle) = find_shortest_mod_cycle(&edges, &blocked_cycles) else {
             break;
         };
         let cycle_set: BTreeSet<String> = cycle.iter().cloned().collect();
@@ -2352,10 +2435,18 @@ fn plan_sibling_cycle_breaks(
                 continue;
             };
             let mut reexports = BTreeMap::new();
+            let mut pub_globs = Vec::new();
             for item in &tgt_file.items {
                 if let syn::Item::Use(iu) = item {
                     if matches!(iu.vis, syn::Visibility::Public(_)) {
                         collect_reexport_targets(&iu.tree, Vec::new(), &mut reexports);
+                        let mut leaves = Vec::new();
+                        collect_use_leaves(&iu.tree, Vec::new(), &mut leaves);
+                        for l in leaves {
+                            if let Some(base) = l.strip_suffix(".*") {
+                                pub_globs.push(base.to_owned());
+                            }
+                        }
                     }
                 }
             }
@@ -2371,18 +2462,32 @@ fn plan_sibling_cycle_breaks(
             }
             let mut forward_pairs = Vec::new();
             for it in &from_tgt {
-                let Some(dest) = reexports.get(it) else {
+                let dest = if let Some(dest) = reexports.get(it) {
+                    format!("crate.{dest}")
+                } else if let Some(owner) = resolve_glob_reexport_owner(
+                    it,
+                    tgt_mod,
+                    imp_mod,
+                    &pub_globs,
+                    &file_by_mod,
+                    files,
+                    known_modules,
+                    4,
+                ) {
+                    owner
+                } else {
                     forward_pairs.clear();
                     break;
                 };
+                let dest_path = dest.strip_prefix("crate.").unwrap_or(&dest);
                 if let Some((dest_mod, _)) = resolve_use_target_mod(
-                    &format!("crate.{dest}"),
+                    &format!("crate.{dest_path}"),
                     tgt_mod,
                     known_modules,
                     &BTreeMap::new(),
                 ) {
                     if !cycle_set.contains(&dest_mod) && !dest_mod.contains("_crate_root") {
-                        forward_pairs.push((it.clone(), format!("crate.{dest}")));
+                        forward_pairs.push((it.clone(), dest));
                     } else {
                         forward_pairs.clear();
                         break;
@@ -2449,12 +2554,19 @@ fn plan_sibling_cycle_breaks(
             if !files.iter().any(|(r, _, p, _)| r == &parent_rel && p.is_some()) {
                 continue;
             }
-            let already_skip = res.extra_skip_items.get(tgt_rel);
+            let mut already_skip: BTreeSet<usize> = res
+                .extra_skip_items
+                .get(tgt_rel)
+                .cloned()
+                .unwrap_or_default();
+            if let Some((_, _, sp)) = submod_plans.iter().find(|(r, _, _)| r == tgt_rel) {
+                already_skip.extend(sp.skip_lib_items.iter().copied());
+            }
             let decls: Vec<(usize, String, String, bool)> = tgt_file
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| !already_skip.is_some_and(|s| s.contains(idx)))
+                .filter(|(idx, _)| !already_skip.contains(idx))
                 .filter_map(|(idx, item)| {
                     if matches!(item, syn::Item::Mod(_)) {
                         return None;
@@ -2488,7 +2600,7 @@ fn plan_sibling_cycle_breaks(
                 while changed {
                     changed = false;
                     for (idx, item) in tgt_file.items.iter().enumerate() {
-                        if already_skip.is_some_and(|s| s.contains(&idx)) {
+                        if already_skip.contains(&idx) {
                             continue;
                         }
                         let is_sel = selected.contains(&idx)
@@ -2541,7 +2653,7 @@ fn plan_sibling_cycle_breaks(
                     }
                 }
                 for (item_idx, item) in tgt_file.items.iter().enumerate() {
-                    if already_skip.is_some_and(|s| s.contains(&item_idx)) {
+                    if already_skip.contains(&item_idx) {
                         continue;
                     }
                     if let syn::Item::Use(iu) = item {
@@ -2717,11 +2829,86 @@ fn plan_sibling_cycle_breaks(
             break;
         }
         if !progressed {
-            break;
+            blocked_cycles.insert(cycle);
         }
     }
 
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_glob_reexport_owner(
+    item_name: &str,
+    cur_mod: &str,
+    imp_mod: &str,
+    pub_globs: &[String],
+    file_by_mod: &BTreeMap<String, usize>,
+    files: &[(String, String, Option<syn::File>, usize)],
+    known_modules: &BTreeSet<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    let imp_parent = imp_mod.rsplit_once('.').map(|(p, _)| p);
+    let mut found: Option<String> = None;
+    for glob_base in pub_globs {
+        let Some((next_mod, _)) =
+            resolve_use_target_mod(&format!("{glob_base}.*"), cur_mod, known_modules, &BTreeMap::new())
+        else {
+            continue;
+        };
+        if next_mod == cur_mod {
+            continue;
+        }
+        let Some(&fidx) = file_by_mod.get(&next_mod) else {
+            continue;
+        };
+        let Some(nf) = files[fidx].2.as_ref() else {
+            continue;
+        };
+        let defines = nf.items.iter().any(|it| {
+            item_is_public(it)
+                && item_decl_raw_name(it)
+                    .is_some_and(|raw| crate::keywords::escape_ident(&raw) == item_name)
+        });
+        let next_parent = next_mod.rsplit_once('.').map(|(p, _)| p);
+        let cand = if defines && (imp_parent == next_parent || next_parent.is_none()) {
+            Some(format!("crate.{next_mod}.{item_name}"))
+        } else {
+            let mut next_globs = Vec::new();
+            for it in &nf.items {
+                if let syn::Item::Use(iu) = it {
+                    if matches!(iu.vis, syn::Visibility::Public(_)) {
+                        let mut leaves = Vec::new();
+                        collect_use_leaves(&iu.tree, Vec::new(), &mut leaves);
+                        for l in leaves {
+                            if let Some(base) = l.strip_suffix(".*") {
+                                next_globs.push(base.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            resolve_glob_reexport_owner(
+                item_name,
+                &next_mod,
+                imp_mod,
+                &next_globs,
+                file_by_mod,
+                files,
+                known_modules,
+                depth - 1,
+            )
+        };
+        if let Some(c) = cand {
+            if found.as_ref().is_some_and(|prev| prev != &c) {
+                return None;
+            }
+            found = Some(c);
+        }
+    }
+    found
 }
 
 fn collect_use_leaves(tree: &syn::UseTree, mut prefix: Vec<String>, out: &mut Vec<String>) {
@@ -2955,7 +3142,10 @@ fn resolve_use_target_mod(
     Some((String::new(), segs[0].to_owned()))
 }
 
-fn find_shortest_mod_cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> Option<Vec<String>> {
+fn find_shortest_mod_cycle(
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    blocked: &BTreeSet<Vec<String>>,
+) -> Option<Vec<String>> {
     use std::collections::VecDeque;
     let mut best: Option<Vec<String>> = None;
     for start in edges.keys() {
@@ -2964,7 +3154,11 @@ fn find_shortest_mod_cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> Option
         if let Some(nbrs) = edges.get(start) {
             for n in nbrs {
                 if n == start {
-                    return Some(vec![start.clone()]);
+                    let path = vec![start.clone()];
+                    if !blocked.contains(&path) {
+                        return Some(path);
+                    }
+                    continue;
                 }
                 if !parent.contains_key(n.as_str()) {
                     parent.insert(n.as_str(), start.as_str());
@@ -2989,6 +3183,9 @@ fn find_shortest_mod_cycle(edges: &BTreeMap<String, BTreeSet<String>>) -> Option
                     }
                     path.push(start.clone());
                     path.reverse();
+                    if blocked.contains(&path) {
+                        continue;
+                    }
                     if !best.as_ref().is_some_and(|b| path.len() >= b.len()) {
                         best = Some(path);
                     }

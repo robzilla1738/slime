@@ -1,6 +1,15 @@
+//! Rust oracle confirming Display match arms ignore enum declaration order.
 use std::fmt;
 
-pub enum Direction { Left, Right, Center }
+/// Three-way direction used to test Display arm ordering.
+pub enum Direction {
+    /// Left variant.
+    Left,
+    /// Right variant.
+    Right,
+    /// Center variant.
+    Center,
+}
 
 impl fmt::Display for Direction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
