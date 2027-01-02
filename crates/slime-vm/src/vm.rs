@@ -447,6 +447,8 @@ pub struct Vm<'m> {
     pub(crate) next_shared_id: u64,
     pub(crate) once_cells: HashMap<u32, u64>,
     pub(crate) once_initializing: std::collections::HashSet<u32>,
+    pub(crate) dyn_once_locks: HashMap<u64, crate::calls::once_lock::DynOnceCell>,
+    pub(crate) lock_refcounts: HashMap<u64, u64>,
     pub(crate) borrowed_fat_refs: HashMap<u64, RefTarget>,
     pub(crate) next_fat_ref_id: u64,
     pub(crate) fat_cell_vtables: HashMap<u64, VtableId>,
@@ -512,6 +514,8 @@ impl<'m> Vm<'m> {
             next_shared_id: 1,
             once_cells: HashMap::new(),
             once_initializing: std::collections::HashSet::new(),
+            dyn_once_locks: HashMap::new(),
+            lock_refcounts: HashMap::new(),
             borrowed_fat_refs: HashMap::new(),
             next_fat_ref_id: 1,
             fat_cell_vtables: HashMap::new(),
@@ -649,7 +653,8 @@ impl<'m> Vm<'m> {
             MirIntrinsic::HeapBytes => Ok(Ok(Value::U64(self.alloc_bytes))),
             MirIntrinsic::HeapAllocs => Ok(Ok(Value::U64(self.alloc_count))),
             intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::OnceGet { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),
-            intr @ (MirIntrinsic::HandleSlot { .. } | MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
+            intr @ (MirIntrinsic::FatPtrClone { .. } | MirIntrinsic::OnceLockNew { .. } | MirIntrinsic::OnceLockClone { .. } | MirIntrinsic::OnceLockDrop { .. } | MirIntrinsic::OnceLockIsInit { .. } | MirIntrinsic::OnceLockBegin { .. } | MirIntrinsic::OnceLockCommit { .. } | MirIntrinsic::OnceLockAbort { .. } | MirIntrinsic::OnceLockRead { .. }) => self.exec_once_lock_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),
+            intr @ (MirIntrinsic::HandleSlot { .. } | MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockClone | MirIntrinsic::LockDrop { .. } | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRefCount | MirIntrinsic::LockRelease | MirIntrinsic::LockSet { .. } | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::SecretMarkBuf) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer).map(Ok),
         }
     }

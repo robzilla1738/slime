@@ -27,11 +27,13 @@ impl<'m> Vm<'m> {
             _ => Err(VmError::Runtime("expected fat-pointer struct (data, vtable)".into())),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn drop_fat_object(
         &mut self,
         data_id: u64,
         vt_id: u64,
         owned: bool,
+        run_drop_fn: bool,
         span: Span,
         caps: &mut dyn CapabilityProvider,
         tracer: &mut Option<&mut dyn WriteTraceHook>,
@@ -63,7 +65,8 @@ impl<'m> Vm<'m> {
             .fat_cell_vtables
             .remove(&data_id)
             .unwrap_or(VtableId(vt_id as u32));
-        if let Some(drop_fn) = self.module.vtables.get(vt.index()).and_then(|v| v.drop_fn) {
+        if run_drop_fn {
+            if let Some(drop_fn) = self.module.vtables.get(vt.index()).and_then(|v| v.drop_fn) {
             if matches!(
                 self.module.functions[drop_fn.index()].locals.first().map(|l| &l.ty),
                 Some(Type::Ref { .. })
@@ -83,6 +86,7 @@ impl<'m> Vm<'m> {
             } else {
                 let _ = self.run_nested_call(drop_fn, vec![val], span, caps, tracer)?;
             }
+        }
         }
         self.free_count += 1;
         self.drop_count += 1;

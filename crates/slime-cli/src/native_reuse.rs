@@ -259,10 +259,12 @@ impl Key {
             world_type,
             budget_binary_kb,
             shared_structs,
+            once_lock_structs,
             cpu_gpu_fns,
             fork_gpu_kernels,
             fat_ptr_structs,
             vtables,
+            copy_env_vtables,
             extern_fns,
             user_drops
         );

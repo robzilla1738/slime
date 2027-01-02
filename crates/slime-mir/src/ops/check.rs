@@ -66,6 +66,9 @@ pub fn collect_reachable_functions(module: &Module) -> HashSet<FuncId> {
         if let Some(intr) = &f.intrinsic {
             match intr {
                 MirIntrinsic::SharedDrop { drop_fn: Some(cb), .. }
+                | MirIntrinsic::LockSet { drop_fn: Some(cb), .. }
+                | MirIntrinsic::LockDrop { drop_fn: Some(cb), .. }
+                | MirIntrinsic::OnceLockDrop { drop_fn: Some(cb), .. }
                 | MirIntrinsic::LockWith { callback: cb, .. } => enqueue(*cb, &mut visited, &mut queue),
                 MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
                     enqueue(*init_fn, &mut visited, &mut queue);

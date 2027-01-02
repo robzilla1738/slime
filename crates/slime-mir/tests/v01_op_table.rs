@@ -70,14 +70,26 @@ fn all_mir_ops_have_unique_complete_metadata() {
     assert_eq!(RVALUE_TABLE.get(36).map(|op| op.id), Some("rvalue.table_metric"));
     assert_eq!(STATEMENT_TABLE.len(), 28);
     assert_eq!(TERMINATOR_TABLE.len(), 7);
-    assert_eq!(INTRINSIC_TABLE.len(), 65);
+    assert_eq!(INTRINSIC_TABLE.len(), 77);
     assert_eq!(INTRINSIC_TABLE[59].id, "intrinsic.heap_allocs");
     assert_eq!(INTRINSIC_TABLE[60].id, "intrinsic.heap_bytes");
     assert_eq!(INTRINSIC_TABLE[61].id, "intrinsic.vm_steps");
     assert_eq!(INTRINSIC_TABLE[62].id, "intrinsic.buffer_copies");
     assert_eq!(INTRINSIC_TABLE[63].id, "intrinsic.handle_slot");
     assert_eq!(INTRINSIC_TABLE[64].id, "intrinsic.once_get");
-    assert_eq!(count, 235);
+    assert_eq!(INTRINSIC_TABLE[65].id, "intrinsic.fat_ptr_clone");
+    assert_eq!(INTRINSIC_TABLE[66].id, "intrinsic.lock_clone");
+    assert_eq!(INTRINSIC_TABLE[67].id, "intrinsic.lock_refcount");
+    assert_eq!(INTRINSIC_TABLE[68].id, "intrinsic.lock_set");
+    assert_eq!(INTRINSIC_TABLE[69].id, "intrinsic.once_lock_new");
+    assert_eq!(INTRINSIC_TABLE[70].id, "intrinsic.once_lock_clone");
+    assert_eq!(INTRINSIC_TABLE[71].id, "intrinsic.once_lock_drop");
+    assert_eq!(INTRINSIC_TABLE[72].id, "intrinsic.once_lock_is_init");
+    assert_eq!(INTRINSIC_TABLE[73].id, "intrinsic.once_lock_begin");
+    assert_eq!(INTRINSIC_TABLE[74].id, "intrinsic.once_lock_commit");
+    assert_eq!(INTRINSIC_TABLE[75].id, "intrinsic.once_lock_abort");
+    assert_eq!(INTRINSIC_TABLE[76].id, "intrinsic.once_lock_read");
+    assert_eq!(count, 247);
     assert_eq!(simple_count, 73, "24 BinOp + 19 UnOp + 30 CastKind generated as simple ops");
 }
 

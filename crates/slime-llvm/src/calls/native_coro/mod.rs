@@ -39,7 +39,7 @@ pub(super) const TFRAME_OFF_CANCELLED: u32 = 12;
 pub(super) const TFRAME_OFF_BYTES: u32 = 16;
 pub(super) const FRAME_OFF_CHILD_STEP: u32 = 8;
 pub(super) const FRAME_OFF_STATE: u32 = 16;
-pub(super) const LOCK_HDR_BYTES_NATIVE: u32 = 32;
+pub(super) const LOCK_HDR_BYTES_NATIVE: u32 = 48;
 pub(super) const CANCEL_SLOT_FREE_CHILDREN: i32 = -65536;
 
 #[allow(clippy::too_many_arguments)]

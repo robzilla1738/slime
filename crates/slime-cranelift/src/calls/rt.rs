@@ -374,8 +374,8 @@ pub(crate) extern "C" fn rt_shared_get(
             .unwrap_or_else(|e| e.into_inner())
             .get(&handle)
             .cloned();
-        if let Some(layer) = layer {
-            register_once_view(host, crate::conc::ONCE_HANDLE_BIT | handle, reg_outer, Some(layer));
+        if reg_outer.is_some() || layer.is_some() {
+            register_once_view(host, crate::conc::ONCE_HANDLE_BIT | handle, reg_outer, layer);
         }
         status
     })
@@ -815,7 +815,7 @@ fn register_once_layer_buffers(
     }
 }
 
-fn register_once_view(
+pub(crate) fn register_once_view(
     host: &mut crate::runtime::JitHostState,
     view_key: u64,
     reg_outer: Option<(usize, usize)>,

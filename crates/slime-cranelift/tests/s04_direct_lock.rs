@@ -70,7 +70,7 @@ fn workers(n: usize) -> LiveSession {
         "dispose",
         vec![("lock", Type::U64)],
         Type::Unit,
-        MirIntrinsic::LockDrop,
+        MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None },
     );
     let scope = add_intr(
         &mut m,

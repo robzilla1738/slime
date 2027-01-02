@@ -98,6 +98,8 @@ pub(super) fn emit_lock_scope_par(
             let _ = writeln!(out, "  store i64 0, ptr %pp, align 8");
             let _ = writeln!(out, "  %pm = getelementptr i8, ptr %blk, i64 24");
             let _ = writeln!(out, "  store i64 0, ptr %pm, align 8");
+            let _ = writeln!(out, "  %rc = getelementptr i8, ptr %blk, i64 40");
+            let _ = writeln!(out, "  store i64 1, ptr %rc, align 8");
             if uses_wasm_sched {
                 let _ = writeln!(out, "  %wh = getelementptr i8, ptr %blk, i64 32");
                 let _ = writeln!(out, "  store ptr null, ptr %wh, align 4");
@@ -202,13 +204,92 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  ret {ret_hdr} %rv");
             }
         }
-        MirIntrinsic::LockDrop => {
+        MirIntrinsic::LockClone => {
             let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %rcp = getelementptr i8, ptr %blk, i64 40");
+            if is_wasm {
+                let _ = writeln!(out, "  %old = load i64, ptr %rcp, align 8");
+                let _ = writeln!(out, "  %new = add i64 %old, 1");
+                let _ = writeln!(out, "  store i64 %new, ptr %rcp, align 8");
+            } else {
+                let _ = writeln!(out, "  %old = atomicrmw add ptr %rcp, i64 1 monotonic, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %p0");
+        }
+        MirIntrinsic::LockRefCount => {
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %rcp = getelementptr i8, ptr %blk, i64 40");
+            if is_wasm {
+                let _ = writeln!(out, "  %rc = load i64, ptr %rcp, align 8");
+            } else {
+                let _ = writeln!(out, "  %rc = load atomic i64, ptr %rcp acquire, align 8");
+            }
+            let _ = writeln!(out, "  ret i64 %rc");
+        }
+        MirIntrinsic::LockSet { elem_ty, drop_fn } => {
+            let (sz, raw_al) = llvm_type_size_align(m, elem_ty, target);
+            let al = raw_al.max(1);
+            let pay_off = slime_mir::align_up(lock_hdr, al);
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            if is_wasm {
+                emit_wasm_lock_acquire(out);
+            } else {
+                emit_lock_acquire(out, ret_hdr, &workers);
+            }
+            let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+            if let Some(df) = drop_fn {
+                let _ = writeln!(out, "  call void @{}(ptr %pay)", m.functions[df.index()].name);
+            }
+            if sz > 0 {
+                let lty = llvm_type(m, elem_ty);
+                if abi::indirect(m, elem_ty, options).is_some() {
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %p1, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, al);
+                    let _ = writeln!(out, "  %cs = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} %p1, ptr %cs, align {cal}");
+                    let _ = writeln!(out, "  %val = load {lty}, ptr %cs, align {al}");
+                    let _ = writeln!(out, "  store {lty} %val, ptr %pay, align {al}");
+                } else {
+                    let _ = writeln!(out, "  store {lty} %p1, ptr %pay, align {al}");
+                }
+            }
+            if uses_wasm_sched {
+                let _ = writeln!(out, "  call void @__slime_ws_lock_release(ptr %blk)");
+            } else if is_wasm {
+                let _ = writeln!(out, "  store i64 0, ptr %tp, align 8");
+            } else {
+                let _ = writeln!(out, "  call i1 @slime_lock_release(ptr %lk, i64 %tid)");
+            }
+            let _ = writeln!(out, "  ret void");
+        }
+        MirIntrinsic::LockDrop { elem_ty, drop_fn } => {
+            let _ = writeln!(out, "  %blk = inttoptr i64 %p0 to ptr");
+            let _ = writeln!(out, "  %rcp = getelementptr i8, ptr %blk, i64 40");
+            if is_wasm {
+                let _ = writeln!(out, "  %old = load i64, ptr %rcp, align 8");
+                let _ = writeln!(out, "  %new = sub i64 %old, 1");
+                let _ = writeln!(out, "  store i64 %new, ptr %rcp, align 8");
+            } else {
+                let _ = writeln!(out, "  %old = atomicrmw sub ptr %rcp, i64 1 acq_rel, align 8");
+            }
+            let _ = writeln!(out, "  %last = icmp eq i64 %old, 1");
+            let _ = writeln!(out, "  br i1 %last, label %free_lock, label %done");
+            let _ = writeln!(out, "free_lock:");
+            if let Some(df) = drop_fn {
+                let (_, al) = llvm_type_size_align(m, elem_ty, target);
+                let pay_off = slime_mir::align_up(lock_hdr, al.max(1));
+                let _ = writeln!(out, "  %pay = getelementptr i8, ptr %blk, i64 {pay_off}");
+                let _ = writeln!(out, "  call void @{}(ptr %pay)", m.functions[df.index()].name);
+            }
             if !is_wasm {
                 let _ = writeln!(out, "  %lk = load ptr, ptr %blk, align 8");
                 let _ = writeln!(out, "  call void @slime_lock_destroy(ptr %lk)");
             }
             let _ = writeln!(out, "  call void @__slime_free(ptr %blk)");
+            let _ = writeln!(out, "  br label %done");
+            let _ = writeln!(out, "done:");
             let _ = writeln!(out, "  ret void");
         }
         MirIntrinsic::TaskScopeNew => {

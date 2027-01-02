@@ -197,7 +197,17 @@ fn is_coro_safe_intrinsic(intr: &MirIntrinsic) -> bool {
             | MirIntrinsic::HandleSlot { .. }
             | MirIntrinsic::LockNew { .. }
             | MirIntrinsic::LockRelease
-            | MirIntrinsic::LockDrop
+            | MirIntrinsic::LockClone
+            | MirIntrinsic::LockRefCount
+            | MirIntrinsic::LockDrop { .. }
+            | MirIntrinsic::FatPtrClone { .. }
+            | MirIntrinsic::OnceLockNew { .. }
+            | MirIntrinsic::OnceLockClone { .. }
+            | MirIntrinsic::OnceLockDrop { .. }
+            | MirIntrinsic::OnceLockIsInit { .. }
+            | MirIntrinsic::OnceLockCommit { .. }
+            | MirIntrinsic::OnceLockAbort { .. }
+            | MirIntrinsic::OnceLockRead { .. }
             | MirIntrinsic::SharedNew { .. }
             | MirIntrinsic::SharedClone { .. }
             | MirIntrinsic::SharedGet { .. }

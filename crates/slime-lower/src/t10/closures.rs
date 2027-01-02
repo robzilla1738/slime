@@ -64,21 +64,61 @@ impl<'a> MirLowerCtx<'a> {
         if let Ty::Named(did, ref sargs) = base_chk {
             let has_method = self.resolve_method_def_id(did, method, call_hir_id).is_some();
             if !has_method {
-                if let Some((fi, Ty::Closure { kind, params, ret, .. })) = self
-                    .hir
-                    .structs
-                    .get(&did)
-                    .and_then(|s| {
-                        s.fields.iter().enumerate().find(|(_, f)| f.name == method).map(|(i, f)| {
-                            (i as u32, slime_check::ty::subst_ty(&slime_check::resolve_hir_type(self.hir, &f.ty), sargs))
-                        })
+                let found_field = self.hir.structs.get(&did).and_then(|s| {
+                    s.fields.iter().enumerate().find(|(_, f)| f.name == method).and_then(|(i, f)| {
+                        let fty = slime_check::ty::subst_ty(&slime_check::resolve_hir_type(self.hir, &f.ty), sargs);
+                        match fty {
+                            Ty::Closure { kind, params, ret, .. } => Some((i as u32, false, kind, params, ret)),
+                            Ty::Box(inner) => match *inner {
+                                Ty::Closure { kind, params, ret, .. } => Some((i as u32, true, kind, params, ret)),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
                     })
-                {
-                    let base_place = self.materialize_place(bc, base, kind == ClosureKind::FnMut, span);
+                });
+                if let Some((fi, is_boxed, kind, params, ret)) = found_field {
+                    let consumes = kind == ClosureKind::FnOnce;
+                    let mutable = kind == ClosureKind::FnMut || (is_boxed && consumes);
+                    let base_place = self.materialize_place(bc, base, mutable, span);
+                    let field_place = base_place.field(fi);
+                    let recv_src = if is_boxed {
+                        if consumes {
+                            let box_ty = self.place_ty(&bc.func, &field_place);
+                            let Type::Table(etid) = box_ty else {
+                                return Some(self.unsupported_value(span, "expected boxed FnOnce storage"));
+                            };
+                            let inner_ty = self.module.table_types[etid.index()].elem_ty.clone();
+                            let (_, tid) = self.buffer_for_elem(inner_ty.clone());
+                            let handle = bc.value(
+                                Type::Handle(tid),
+                                Rvalue::TableHandleAt {
+                                    table: field_place.clone(),
+                                    dense_index: Operand::Const(ConstValue::U32(0)),
+                                },
+                                span,
+                            );
+                            let out = bc.new_temp(inner_ty, span);
+                            bc.emit(Statement::TableTake {
+                                table: field_place,
+                                handle,
+                                swap: true,
+                                dst: Place::local(out),
+                                span,
+                            });
+                            Err(Operand::Move(Place::local(out)))
+                        } else {
+                            let view = self.buffer_view(bc, field_place, mutable, span);
+                            let idx0 = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
+                            Ok(Place::local(view).index(idx0))
+                        }
+                    } else {
+                        Ok(field_place)
+                    };
                     return Some(self.emit_closure_call(
                         bc,
                         ClosureSig { kind, params: &params, ret: &ret },
-                        Ok(base_place.field(fi)),
+                        recv_src,
                         args,
                         span,
                     ));
@@ -87,12 +127,32 @@ impl<'a> MirLowerCtx<'a> {
         }
         let base_chk = match base_chk {
             Ty::View(inner) | Ty::MutView(inner)
-                if matches!(inner.as_ref(), Ty::Box(_) | Ty::Shared(_) | Ty::Weak(_)) =>
+                if matches!(inner.as_ref(), Ty::Box(_) | Ty::Shared(_) | Ty::Weak(_) | Ty::OnceLock(_)) =>
             {
                 *inner
             }
             other => other,
         };
+        if let Some(op) = self.lower_once_lock_method(bc, base, &base_chk, method, args, call_hir_id, span) {
+            return Some(op);
+        }
+        if let (Ty::Closure { kind: ClosureKind::Fn | ClosureKind::FnMut, params: p_chk, ret: r_chk, .. }, "clone") = (&base_chk, method) {
+            if args.is_empty() {
+                let slot_params: Vec<Type> = p_chk
+                    .iter()
+                    .map(|(m, t)| {
+                        let inner = self.lower_checked_ty(t);
+                        abi_param_ty(&self.module, *m, inner)
+                    })
+                    .collect();
+                let slot_ret = self.lower_checked_ty(r_chk);
+                let fat_sid = self.ensure_closure_struct(slot_params, slot_ret);
+                let stub = self.ensure_fat_clone_stub(fat_sid);
+                let recv_place = self.materialize_place(bc, base, false, span);
+                let recv = self.copy_carrier(bc, &recv_place, fat_sid, span);
+                return Some(self.emit_direct_call(bc, stub, vec![recv], span));
+            }
+        }
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "new") if matches!(inner.as_ref(), Ty::Shared(_)) && args.len() == 1 => {
                 let val_op = self.lower_expr(bc, &args[0].value);
@@ -527,19 +587,26 @@ impl<'a> MirLowerCtx<'a> {
         });
 
         let env_is_mut = kind == ClosureKind::FnMut || !mut_free_hls.is_empty();
+        let consume_env_by_val = kind == ClosureKind::FnOnce && !borrow_caps && !env_is_empty && !env_has_ref;
         let wrap_name = format!("__closure_call_{}", self.synth_counter);
         self.synth_counter += 1;
         let mut wfn = Function::new(wrap_name, slot_ret.clone(), span);
         let env_param = wfn.add_param(
             "env",
-            Type::Ref { mutable: env_is_mut, inner: Box::new(env_ty.clone()) },
-            true,
+            if consume_env_by_val {
+                env_ty.clone()
+            } else {
+                Type::Ref { mutable: env_is_mut, inner: Box::new(env_ty.clone()) }
+            },
+            !consume_env_by_val,
             span,
         );
         let entry = wfn.add_block();
         wfn.entry_block = entry;
         let mut wbc = BodyCtx::empty(wfn, entry);
-        wbc.is_ref_param.insert(env_param, true);
+        if !consume_env_by_val {
+            wbc.is_ref_param.insert(env_param, true);
+        }
         wbc.owned_scopes.push(Vec::new());
         for (i, pty) in slot_params.iter().enumerate() {
             let is_ref = matches!(pty, Type::Ref { .. });
@@ -560,8 +627,21 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
         }
-        // Alias captured HIR locals to fields of `*env` (reading Copy/non-Copy or mutating in place!).
+        // Alias captured HIR locals to fields of `*env` (or unpack owned locals when `FnOnce` consumes env by value).
         for (fi, (hl, cty, is_borrowed_ref, is_mut_cap)) in cap_entries.iter().enumerate() {
+            if consume_env_by_val {
+                let fp = Place::local(env_param).field(fi as u32);
+                let val_op = self.read_place_op(&wbc.func, fp);
+                let cml = wbc.func.add_local(format!("_cap_{fi}"), cty.clone(), *is_mut_cap, span);
+                wbc.emit(Statement::Assign {
+                    place: Place::local(cml),
+                    rvalue: Rvalue::Use(val_op),
+                    span,
+                });
+                track_owned_local(&self.module, &mut wbc, cml);
+                wbc.locals.insert(*hl, cml);
+                continue;
+            }
             let mut_cap = env_is_mut && *is_mut_cap;
             let field_place = Place::local(env_param).deref().field(fi as u32);
             let ref_ty = Type::Ref { mutable: mut_cap, inner: Box::new(cty.clone()) };
@@ -648,6 +728,9 @@ impl<'a> MirLowerCtx<'a> {
             drop_fn,
             methods,
         });
+        if !env_has_ref && self.is_copy_env_type(&env_ty) {
+            self.module.copy_env_vtables.insert(vt_id);
+        }
         let dst = bc.new_temp(Type::Struct(fat_sid), span);
         // Always route through FatPtrMake so shake keeps/remaps `vt_id`;
         // backends emit data word `0` with zero allocation for empty no-drop envs.
@@ -806,6 +889,9 @@ impl<'a> MirLowerCtx<'a> {
             drop_fn: None,
             methods,
         });
+        if !env_has_ref && self.is_copy_env_type(&env_ty) {
+            self.module.copy_env_vtables.insert(vt_id);
+        }
         let dst = bc.new_temp(Type::Struct(fat_sid), span);
         let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
         let next_bb = bc.func.add_block();
@@ -900,6 +986,7 @@ impl<'a> MirLowerCtx<'a> {
             drop_fn: None,
             methods,
         });
+        self.module.copy_env_vtables.insert(vt_id);
         let dst_fat = bc.new_temp(Type::Struct(fat_sid), span);
         let make_fid = self.ensure_fat_make_stub(fat_sid, vt_id, &env_ty, true);
         let next_fat = bc.func.add_block();

@@ -439,7 +439,7 @@ impl Checker<'_> {
                     subst_ty(&raw_exp, g_vars)
                 };
                 let got_ty = self.check_expr(fexpr, Some(&exp_ty));
-                if !self.tctx.unify_coerce(&got_ty, &exp_ty) {
+                if !self.can_coerce_t10(&got_ty, &exp_ty) && !self.tctx.unify_coerce(&got_ty, &exp_ty) {
                     self.type_mismatch(fexpr.span, &exp_ty, &got_ty);
                 }
                 if !matches!(self.tctx.resolve(&exp_ty), Ty::Slice(_) | Ty::Str) {

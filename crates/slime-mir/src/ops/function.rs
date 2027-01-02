@@ -125,12 +125,18 @@ pub enum MirIntrinsic {
     /// T12b: Allocate an atomic `u64` cell (`(init: u64) -> u64`).
     AtomicU64New,
     /// Thread-safe lazy once-initialized module storage (`@once const`).
-    OnceGet {
-        id: u32,
-        init_fn: FuncId,
-        elem_ty: Type,
-        drop_fn: Option<FuncId>,
-    },
+    OnceGet { id: u32, init_fn: FuncId, elem_ty: Type, drop_fn: Option<FuncId> },
+    /// Clone an owned fat-pointer closure when its captured env is `is_copy_env`.
+    FatPtrClone { fat_struct: StructId },
+    /// Dynamic `OnceLock<T>` heap cell intrinsics (monotonic 0=empty -> 1=init -> 2=ready).
+    OnceLockNew { elem_ty: Type, once_struct: StructId },
+    OnceLockClone { once_struct: StructId },
+    OnceLockDrop { elem_ty: Type, once_struct: StructId, drop_fn: Option<FuncId> },
+    OnceLockIsInit { once_struct: StructId },
+    OnceLockBegin { once_struct: StructId },
+    OnceLockCommit { elem_ty: Type, once_struct: StructId },
+    OnceLockAbort { once_struct: StructId },
+    OnceLockRead { elem_ty: Type, once_struct: StructId },
     /// T12b: Sequentially-consistent load (`(h: u64) -> u64`).
     AtomicU64Load,
     /// T12b: Sequentially-consistent store (`(h: u64, val: u64) -> ()`).
@@ -185,10 +191,16 @@ pub enum MirIntrinsic {
     LockAcquire,
     /// T12b: Release fair FIFO ticket lock (`(lock: u64) -> ()`).
     LockRelease,
-    /// T12b: Scoped lock execution calling `callback(data: &mut T, extra: u64) -> i64`.
+    /// T12b: Scoped lock execution calling `callback(data: &mut T, extra: u64) -> R`.
     LockWith { elem_ty: Type, callback: FuncId },
-    /// T12b: Destroy lock (`(lock: u64) -> ()`).
-    LockDrop,
+    /// Atomic refcount increment on `Lock<T>` returning the same handle.
+    LockClone,
+    /// Acquire load of `Lock<T>` strong refcount (`u64`).
+    LockRefCount,
+    /// Acquire lock, drop old `T` if needed, store new `T`, release lock.
+    LockSet { elem_ty: Type, drop_fn: Option<FuncId> },
+    /// Decrement `Lock<T>` refcount; drop `T` (via optional `drop_fn`) & free at 0.
+    LockDrop { elem_ty: Type, drop_fn: Option<FuncId> },
     /// T12b: Run structured child tasks concurrently, unwinding `on_cancel` LIFO on trap (`(ctx: u64) -> i32`).
     TaskScopeRun {
         tasks: Vec<FuncId>,
@@ -292,7 +304,10 @@ impl ExternArgMode {
 /// Exhaustively visits every [`FuncId`] stored inside `MirIntrinsic` (no wildcard arm).
 fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId)) {
     match intr {
-        MirIntrinsic::SharedDrop { drop_fn, .. } => {
+        MirIntrinsic::SharedDrop { drop_fn, .. }
+        | MirIntrinsic::LockSet { drop_fn, .. }
+        | MirIntrinsic::LockDrop { drop_fn, .. }
+        | MirIntrinsic::OnceLockDrop { drop_fn, .. } => {
             if let Some(fid) = drop_fn {
                 visit(*fid);
             }
@@ -334,7 +349,15 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::WeakDrop { .. }
         | MirIntrinsic::FatPtrMake { .. }
         | MirIntrinsic::FatPtrCall { .. }
+        | MirIntrinsic::FatPtrClone { .. }
         | MirIntrinsic::FatPtrDrop { .. }
+        | MirIntrinsic::OnceLockNew { .. }
+        | MirIntrinsic::OnceLockClone { .. }
+        | MirIntrinsic::OnceLockIsInit { .. }
+        | MirIntrinsic::OnceLockBegin { .. }
+        | MirIntrinsic::OnceLockCommit { .. }
+        | MirIntrinsic::OnceLockAbort { .. }
+        | MirIntrinsic::OnceLockRead { .. }
         | MirIntrinsic::AtomicU64New
         | MirIntrinsic::AtomicU64Load
         | MirIntrinsic::AtomicU64Store
@@ -363,7 +386,8 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
-        | MirIntrinsic::LockDrop
+        | MirIntrinsic::LockClone
+        | MirIntrinsic::LockRefCount
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline
@@ -387,7 +411,10 @@ fn visit_intrinsic_func_ids_mut(
     map: &mut impl FnMut(&FuncId) -> Option<FuncId>,
 ) -> Option<()> {
     match intr {
-        MirIntrinsic::SharedDrop { drop_fn, .. } => {
+        MirIntrinsic::SharedDrop { drop_fn, .. }
+        | MirIntrinsic::LockSet { drop_fn, .. }
+        | MirIntrinsic::LockDrop { drop_fn, .. }
+        | MirIntrinsic::OnceLockDrop { drop_fn, .. } => {
             if let Some(fid) = drop_fn {
                 *fid = map(fid)?;
             }
@@ -431,7 +458,15 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::WeakDrop { .. }
         | MirIntrinsic::FatPtrMake { .. }
         | MirIntrinsic::FatPtrCall { .. }
+        | MirIntrinsic::FatPtrClone { .. }
         | MirIntrinsic::FatPtrDrop { .. }
+        | MirIntrinsic::OnceLockNew { .. }
+        | MirIntrinsic::OnceLockClone { .. }
+        | MirIntrinsic::OnceLockIsInit { .. }
+        | MirIntrinsic::OnceLockBegin { .. }
+        | MirIntrinsic::OnceLockCommit { .. }
+        | MirIntrinsic::OnceLockAbort { .. }
+        | MirIntrinsic::OnceLockRead { .. }
         | MirIntrinsic::AtomicU64New
         | MirIntrinsic::AtomicU64Load
         | MirIntrinsic::AtomicU64Store
@@ -460,7 +495,8 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
-        | MirIntrinsic::LockDrop
+        | MirIntrinsic::LockClone
+        | MirIntrinsic::LockRefCount
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline

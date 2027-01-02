@@ -260,6 +260,7 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                         }
                     }
                     MirIntrinsic::FatPtrCall { fat_struct, .. }
+                    | MirIntrinsic::FatPtrClone { fat_struct }
                     | MirIntrinsic::FatPtrDrop { fat_struct } => {
                         mark_struct(module, *fat_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
                         pending_fat_calls.push(*fat_struct);
@@ -276,6 +277,32 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                     | MirIntrinsic::NetWait { elem_ty }
                     | MirIntrinsic::LockNew { elem_ty } => {
                         mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                    }
+                    MirIntrinsic::OnceLockNew { elem_ty, once_struct }
+                    | MirIntrinsic::OnceLockCommit { elem_ty, once_struct }
+                    | MirIntrinsic::OnceLockRead { elem_ty, once_struct } => {
+                        mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        mark_struct(module, *once_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                    }
+                    MirIntrinsic::OnceLockDrop { elem_ty, once_struct, drop_fn } => {
+                        mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        mark_struct(module, *once_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        if let Some(df) = drop_fn {
+                            visit_op(&Operand::FuncRef(*df));
+                        }
+                    }
+                    MirIntrinsic::OnceLockClone { once_struct }
+                    | MirIntrinsic::OnceLockIsInit { once_struct }
+                    | MirIntrinsic::OnceLockBegin { once_struct }
+                    | MirIntrinsic::OnceLockAbort { once_struct } => {
+                        mark_struct(module, *once_struct, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                    }
+                    MirIntrinsic::LockSet { elem_ty, drop_fn }
+                    | MirIntrinsic::LockDrop { elem_ty, drop_fn } => {
+                        mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
+                        if let Some(df) = drop_fn {
+                            visit_op(&Operand::FuncRef(*df));
+                        }
                     }
                     MirIntrinsic::LockWith { elem_ty, callback } => {
                         mark_type(module, elem_ty, &mut live_structs, &mut live_enums, &mut live_table_types, &mut live_tables, &mut live_sigs, &mut live_slice_elems);
@@ -336,8 +363,9 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                     | MirIntrinsic::ChanDrop
                     | MirIntrinsic::LockAcquire
                     | MirIntrinsic::LockRelease
+                    | MirIntrinsic::LockClone
+                    | MirIntrinsic::LockRefCount
                     | MirIntrinsic::HandleSlot { .. }
-                    | MirIntrinsic::LockDrop
                     | MirIntrinsic::TaskScopeNew
                     | MirIntrinsic::TaskScopeSetLimit
                     | MirIntrinsic::TaskScopeSetDeadline

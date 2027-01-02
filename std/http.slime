@@ -1113,6 +1113,7 @@ fn scan_head_meta(raw: [u8], head_end: usize) -> HeadMeta {
 fn chunked_ready(raw: [u8], body_start: usize) -> bool {
     let n = raw.len()
     let mut pos = body_start
+    if pos > n { return true }
     loop {
         let mut cr = pos
         while cr < n && raw[cr] != 10u8 { cr = cr + 1usize }
@@ -1138,17 +1139,18 @@ fn chunked_ready(raw: [u8], body_start: usize) -> bool {
             k = k + 1usize
         }
         pos = cr + 1usize
+        let rem = n - pos
         if sz == 0usize {
-            if pos + 2usize > n { return false }
+            if rem < 2usize { return false }
             if raw[pos] == 13u8 && raw[pos + 1usize] == 10u8 { return true }
             let mut t = pos
-            while t + 3usize < n {
+            while n - t > 3usize {
                 if raw[t] == 13u8 && raw[t + 1usize] == 10u8 && raw[t + 2usize] == 13u8 && raw[t + 3usize] == 10u8 { return true }
                 t = t + 1usize
             }
             return false
         }
-        if sz > n || pos + sz + 2usize > n { return false }
+        if rem < 2usize || sz > rem - 2usize { return false }
         if raw[pos + sz] != 13u8 || raw[pos + sz + 1usize] != 10u8 { return true }
         pos = pos + sz + 2usize
     }

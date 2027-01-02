@@ -64,6 +64,10 @@ fn transfer_error_inner(
         Ty::Chan(payload) | Ty::Lock(payload) => {
             transfer_error_inner(hir, payload, Boundary::Transfer, visited, require)
         }
+        Ty::OnceLock(payload) => {
+            transfer_error_inner(hir, payload, Boundary::Transfer, visited, require)
+                .or_else(|| transfer_error_inner(hir, payload, Boundary::Scoped, visited, require))
+        }
         Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
             transfer_error_inner(hir, t, boundary, visited, require)
         }
@@ -380,6 +384,31 @@ impl Checker<'_> {
                 self.mark_moved_if_non_copy(&args[0].value, &resolved_v);
                 Some(Ty::Lock(Box::new(resolved_v)))
             }
+            (Ty::OnceLock(elem), "new") if args.is_empty() => {
+                let el = if self.tctx.resolve(elem) == Ty::Error {
+                    match expected.map(|e| self.tctx.resolve(e)) {
+                        Some(Ty::OnceLock(ee)) => *ee,
+                        _ => self.tctx.fresh(InferKind::General),
+                    }
+                } else {
+                    (**elem).clone()
+                };
+                let resolved_el = self.tctx.zonk(&el, true);
+                if let Some(why) = self.check_boundary(&resolved_el, Boundary::Transfer, call_span) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`OnceLock<T>` payload is not Send ({why})"))
+                            .with_code("E0425")
+                            .with_primary(call_span, "OnceLock payload must be safe to transfer across threads"),
+                    );
+                } else if let Some(why) = self.check_boundary(&resolved_el, Boundary::Scoped, call_span) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`OnceLock<T>` payload is not Sync ({why})"))
+                            .with_code("E0422")
+                            .with_primary(call_span, "OnceLock payload must be safe to share across threads"),
+                    );
+                }
+                Some(Ty::OnceLock(Box::new(resolved_el)))
+            }
             _ => None,
         }
     }
@@ -392,12 +421,21 @@ impl Checker<'_> {
         args: &[HirCallArg],
         call_span: Span,
     ) -> Option<Ty> {
+        let recv = match recv {
+            Ty::View(inner) | Ty::MutView(inner)
+                if matches!(inner.as_ref(), Ty::Lock(_) | Ty::OnceLock(_)) =>
+            {
+                inner.as_ref()
+            }
+            other => other,
+        };
         // Parameters may have been constructed outside this function.
         if let (
             Ty::Chan(payload),
             "send" | "recv" | "try_recv" | "recv_state" | "try_send_owned" | "recv_wait" | "send_wait",
         )
-        | (Ty::Lock(payload), "with") = (recv, method)
+        | (Ty::Lock(payload), "with" | "get" | "set")
+        | (Ty::OnceLock(payload), "get" | "set" | "get_or_init") = (recv, method)
         {
             if let Some(why) = self.check_boundary(&self.tctx.zonk(payload, true), Boundary::Transfer, call_span) {
                 self.diagnostics.push(
@@ -405,6 +443,14 @@ impl Checker<'_> {
                         .with_code("E0425")
                         .with_primary(call_span, "payload can outlive the borrowed storage"),
                 );
+            } else if matches!(recv, Ty::OnceLock(_)) {
+                if let Some(why) = self.check_boundary(&self.tctx.zonk(payload, true), Boundary::Scoped, call_span) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`OnceLock<T>` payload is not Sync ({why})"))
+                            .with_code("E0422")
+                            .with_primary(call_span, "OnceLock payload must be safe to share across threads"),
+                    );
+                }
             }
         }
         match (recv, method) {
@@ -498,9 +544,10 @@ impl Checker<'_> {
             }
             (Ty::Chan(_), "is_closed") if args.is_empty() => Some(Ty::Bool),
             (Ty::Lock(elem), "with") if args.len() == 1 => {
+                let ret_ty = self.tctx.fresh(InferKind::General);
                 let cb_ty = Ty::Fn {
                     params: vec![(ParamMode::Mut, (**elem).clone())],
-                    ret: Box::new(Ty::Int(IntTy::I64)),
+                    ret: Box::new(ret_ty.clone()),
                     needs: Vec::new(),
                 };
                 if !matches!(args[0].value.kind, HirExprKind::Closure { .. }) {
@@ -514,7 +561,82 @@ impl Checker<'_> {
                 if !self.tctx.unify(&got, &cb_ty) {
                     self.type_mismatch(args[0].span, &cb_ty, &got);
                 }
-                Some(Ty::Int(IntTy::I64))
+                Some(self.tctx.zonk(&ret_ty, true))
+            }
+            (Ty::Lock(elem), "clone") if args.is_empty() => Some(Ty::Lock(elem.clone())),
+            (Ty::Lock(_), "ref_count") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
+            (Ty::Lock(elem), "get") if args.is_empty() => {
+                let resolved = self.tctx.zonk(elem, true);
+                if !resolved.is_copy(self.hir) && !matches!(resolved, Ty::Error | Ty::Infer(_)) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`Lock.get()` requires a `@copy` payload, found `{}`",
+                            resolved.display(self.hir)
+                        ))
+                        .with_code("E0301")
+                        .with_primary(call_span, "use `lock.with(|mut v| ...)` for non-Copy payloads"),
+                    );
+                }
+                Some(resolved)
+            }
+            (Ty::Lock(elem), "set") if args.len() == 1 => {
+                let got = self.check_expr(&args[0].value, Some(elem));
+                if !self.tctx.unify_coerce(&got, elem) {
+                    self.type_mismatch(args[0].span, elem, &got);
+                }
+                self.mark_moved_if_non_copy(&args[0].value, &self.tctx.zonk(elem, true));
+                Some(Ty::Unit)
+            }
+            (Ty::OnceLock(elem), "clone") if args.is_empty() => Some(Ty::OnceLock(elem.clone())),
+            (Ty::OnceLock(elem), "get") if args.is_empty() => {
+                let resolved = self.tctx.zonk(elem, true);
+                let out_elem = if resolved.is_copy(self.hir) {
+                    resolved
+                } else {
+                    Ty::View(Box::new(resolved))
+                };
+                Some(Ty::Option(Box::new(out_elem)))
+            }
+            (Ty::OnceLock(elem), "set") if args.len() == 1 => {
+                let got = self.check_expr(&args[0].value, Some(elem));
+                if !self.tctx.unify_coerce(&got, elem) {
+                    self.type_mismatch(args[0].span, elem, &got);
+                }
+                let resolved = self.tctx.zonk(elem, true);
+                self.mark_moved_if_non_copy(&args[0].value, &resolved);
+                Some(Ty::Result(Box::new(Ty::Unit), Box::new(resolved)))
+            }
+            (Ty::OnceLock(elem), "get_or_init") if args.len() == 1 => {
+                let init_hint = Ty::Closure {
+                    kind: crate::ty::ClosureKind::FnOnce,
+                    params: Vec::new(),
+                    ret: elem.clone(),
+                    needs: Vec::new(),
+                };
+                let is_inline = matches!(args[0].value.kind, HirExprKind::Closure { .. });
+                if is_inline {
+                    self.borrowed_place_exprs.insert(args[0].value.id);
+                    let got = self.check_expr(&args[0].value, Some(&Ty::Fn {
+                        params: Vec::new(),
+                        ret: elem.clone(),
+                        needs: Vec::new(),
+                    }));
+                    if !self.can_coerce_t10(&got, &init_hint) && !self.tctx.unify_coerce(&got, &init_hint) {
+                        self.type_mismatch(args[0].span, &init_hint, &got);
+                    }
+                } else {
+                    let got = self.check_expr(&args[0].value, Some(&init_hint));
+                    if !self.can_coerce_t10(&got, &init_hint) && !self.tctx.unify_coerce(&got, &init_hint) {
+                        self.type_mismatch(args[0].span, &init_hint, &got);
+                    }
+                    self.mark_moved_if_non_copy(&args[0].value, &self.tctx.zonk(&got, true));
+                }
+                let resolved = self.tctx.zonk(elem, true);
+                if resolved.is_copy(self.hir) {
+                    Some(resolved)
+                } else {
+                    Some(Ty::View(Box::new(resolved)))
+                }
             }
             _ => None,
         }

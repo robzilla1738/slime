@@ -191,6 +191,23 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        if let Ty::Closure { kind, .. } = smart_inner {
+            if method == "clone" && args.is_empty() {
+                if *kind == crate::ty::ClosureKind::FnOnce {
+                    self.diagnostics.push(
+                        Diagnostic::error("`FnOnce` closure cannot be cloned")
+                            .with_code("E0301")
+                            .with_primary(call_span, "only `Fn` and `FnMut` closures with `Copy` captures support `.clone()`"),
+                    );
+                }
+                let out = smart_inner.clone();
+                self.reject_t10_in_restricted_fn(&out, call_span);
+                return out;
+            }
+        }
+        if matches!(smart_inner, Ty::Fn { .. }) && method == "clone" && args.is_empty() {
+            return smart_inner.clone();
+        }
         if let Ty::Weak(ref inner) = smart_inner {
             match method {
                 "clone" if args.is_empty() => {
@@ -598,7 +615,11 @@ impl Checker<'_> {
                     return Ty::Columns(elem);
                 }
                 (Ty::Shared(_), "new") if args.len() == 1 => {
-                    let val_ty = self.check_expr(&args[0].value, None);
+                    let inner_hint = match expected.map(|e| self.tctx.resolve(e)) {
+                        Some(Ty::Shared(exp_inner)) => Some(*exp_inner),
+                        _ => None,
+                    };
+                    let val_ty = self.check_expr(&args[0].value, inner_hint.as_ref());
                     let resolved_v = self.tctx.zonk(&val_ty, true);
                     if let Some(bad) = t10::contains_interior_mutability(self.hir, &resolved_v) {
                         self.diagnostics.push(
@@ -1338,7 +1359,15 @@ impl Checker<'_> {
                 .get(&sid)
                 .and_then(|s| s.fields.iter().find(|f| f.name == method))
                 .map(|f| subst_ty(&resolve_hir_type(self.hir, &f.ty), sargs));
-            if let Some(Ty::Closure { kind, params, ret, needs }) = field_ty {
+            let closure_field = match field_ty {
+                Some(Ty::Closure { kind, params, ret, needs }) => Some((kind, params, ret, needs)),
+                Some(Ty::Box(inner)) => match *inner {
+                    Ty::Closure { kind, params, ret, needs } => Some((kind, params, ret, needs)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((kind, params, ret, needs)) = closure_field {
                 self.require_capabilities(&needs, call_span);
                 if kind == crate::ty::ClosureKind::FnMut {
                     let mutable_recv = self

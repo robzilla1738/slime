@@ -70,7 +70,7 @@ fn run(n: usize, status: i32, with_discard: bool, static_scope: bool) -> LiveSes
         "dispose",
         vec![("lock", Type::U64)],
         Type::Unit,
-        MirIntrinsic::LockDrop,
+        MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None },
     );
     let scope = add_intr(
         &mut m,

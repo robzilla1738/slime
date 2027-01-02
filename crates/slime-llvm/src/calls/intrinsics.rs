@@ -55,7 +55,9 @@ pub(crate) fn emit_intrinsic_function(
     use slime_mir::MirIntrinsic;
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
-    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, workers) {
+    if conc::emit_conc_intrinsic(out, m, f, options, intr, ret_hdr, workers)
+        || crate::runtime::once_lock::emit_once_lock_or_fat_clone(out, m, f, options, intr, ret_hdr)
+    {
         let _ = writeln!(out, "}}\n");
         return;
     }
@@ -513,22 +515,24 @@ pub(crate) fn emit_intrinsic_function(
                     let _ = writeln!(out, "  %nn_{} = icmp ne i64 %dw, 0", vt.id.0);
                     let _ = writeln!(out, "  br i1 %nn_{}, label %free_{}, label %done", vt.id.0, vt.id.0);
                     let _ = writeln!(out, "free_{}:", vt.id.0);
-                    if let Some(df) = vt.drop_fn {
-                        let df_fn = &m.functions[df.index()];
-                        let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
-                        if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
-                            let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
-                        } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
-                            let cal = abi::coerced_align(cty, c_al);
-                            let _ = writeln!(out, "  %ddcs_{} = alloca {cty}, align {cal}", vt.id.0);
-                            let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %ddcs_{}, align {cal}", vt.id.0);
-                            let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
-                            let _ = writeln!(out, "  store {c_lty} %dd_{}, ptr %ddcs_{}, align {c_al}", vt.id.0, vt.id.0);
-                            let _ = writeln!(out, "  %ddc_{} = load {cty}, ptr %ddcs_{}, align {cal}", vt.id.0, vt.id.0);
-                            let _ = writeln!(out, "  call void @{}({cty} %ddc_{})", df_fn.name, vt.id.0);
-                        } else {
-                            let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
-                            let _ = writeln!(out, "  call void @{}({c_lty} %dd_{})", df_fn.name, vt.id.0);
+                    if wants_ref {
+                        if let Some(df) = vt.drop_fn {
+                            let df_fn = &m.functions[df.index()];
+                            let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                            if df_ref || abi::indirect(m, &vt.concrete_ty, options).is_some() {
+                                let _ = writeln!(out, "  call void @{}(ptr %dptr)", df_fn.name);
+                            } else if let Some(cty) = abi::coerced_param(m, &vt.concrete_ty, options) {
+                                let cal = abi::coerced_align(cty, c_al);
+                                let _ = writeln!(out, "  %ddcs_{} = alloca {cty}, align {cal}", vt.id.0);
+                                let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %ddcs_{}, align {cal}", vt.id.0);
+                                let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                                let _ = writeln!(out, "  store {c_lty} %dd_{}, ptr %ddcs_{}, align {c_al}", vt.id.0, vt.id.0);
+                                let _ = writeln!(out, "  %ddc_{} = load {cty}, ptr %ddcs_{}, align {cal}", vt.id.0, vt.id.0);
+                                let _ = writeln!(out, "  call void @{}({cty} %ddc_{})", df_fn.name, vt.id.0);
+                            } else {
+                                let _ = writeln!(out, "  %dd_{} = load {c_lty}, ptr %dptr, align {c_al}", vt.id.0);
+                                let _ = writeln!(out, "  call void @{}({c_lty} %dd_{})", df_fn.name, vt.id.0);
+                            }
                         }
                     }
                     let _ = writeln!(out, "  call void @__slime_free(ptr %dptr)");

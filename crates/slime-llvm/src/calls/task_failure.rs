@@ -299,7 +299,10 @@ fn compute_normal_live(
                     mark(&mut live, &mut work, cf);
                 }
             }
-            Some(MirIntrinsic::SharedDrop { drop_fn: Some(df), .. }) => {
+            Some(MirIntrinsic::SharedDrop { drop_fn: Some(df), .. })
+            | Some(MirIntrinsic::LockSet { drop_fn: Some(df), .. })
+            | Some(MirIntrinsic::LockDrop { drop_fn: Some(df), .. })
+            | Some(MirIntrinsic::OnceLockDrop { drop_fn: Some(df), .. }) => {
                 mark(&mut live, &mut work, *df);
             }
             Some(MirIntrinsic::OnceGet { init_fn, drop_fn, .. }) => {
@@ -334,7 +337,10 @@ fn compute_normal_live(
                 MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeRun { .. }
                 | MirIntrinsic::ParForReduce { .. }
-                | MirIntrinsic::SharedDrop { .. },
+                | MirIntrinsic::SharedDrop { .. }
+                | MirIntrinsic::LockSet { .. }
+                | MirIntrinsic::LockDrop { .. }
+                | MirIntrinsic::OnceLockDrop { .. },
             ) => {}
             _ => {
                 for block in &f.blocks {

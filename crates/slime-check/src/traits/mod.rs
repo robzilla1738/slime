@@ -78,6 +78,7 @@ pub(crate) fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) ->
         Ty::Saturating(v) => Ty::Saturating(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Chan(v) => Ty::Chan(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Lock(v) => Ty::Lock(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
+        Ty::OnceLock(v) => Ty::OnceLock(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Iter(v) => Ty::Iter(Box::new(subst_trait_self_ty(v, trait_id, replacement))),
         Ty::Closure { kind, params, ret, needs } => Ty::Closure {
             kind: *kind,

@@ -44,6 +44,7 @@ pub(super) fn pending_input(ty: &Ty) -> bool {
         | Ty::SendWaitResult(t)
         | Ty::WaitEvent(t)
         | Ty::Lock(t)
+        | Ty::OnceLock(t)
         | Ty::Iter(t)
         | Ty::Slice(t)
         | Ty::View(t)

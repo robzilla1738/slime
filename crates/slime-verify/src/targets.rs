@@ -700,8 +700,8 @@ fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
     // ------------------------------------------------------------------
     // 6. HTTP Chunked, HTTP/3 Framing & QPACK Parsers (C05/S05 trap-freedom)
     // ------------------------------------------------------------------
-    // Real `std/http.slime:1113` `chunked_ready` failing control: without upper length bound,
-    // `pos + 2usize` / `pos + sz + 2usize` / `t + 3usize` can overflow `usize`.
+    // Preserved pre-fix `std/http.slime:1113` `chunked_ready` failing control: without subtraction
+    // bounds checks, `pos + 2usize` / `pos + sz + 2usize` / `t + 3usize` can overflow `usize`.
     let mut chunked_ov = ContractOverride {
         requires: vec!["body_start <= raw.len()".to_owned()],
         ensures_binder: Some("out".to_owned()),
@@ -718,12 +718,71 @@ fn all_target_specs() -> Vec<(TargetSpec, ContractOverride)> {
     out.push((
         TargetSpec {
             id: "control_fail.http_chunked_ready_overflow",
-            file: "std/http.slime",
+            file: "inline:http_chunked_ready_overflow",
             function: "chunked_ready",
             expect_failure: true,
+            inline_source: Some(
+                "fn chunked_ready(raw: [u8], body_start: usize) -> bool {\n\
+                     let n = raw.len()\n\
+                     let mut pos = body_start\n\
+                     loop {\n\
+                         let mut cr = pos\n\
+                         while cr < n && raw[cr] != 10u8 { cr = cr + 1usize }\n\
+                         if cr == n { return false }\n\
+                         if cr == pos || raw[cr - 1usize] != 13u8 { return true }\n\
+                         let le = cr - 1usize\n\
+                         let mut se = pos\n\
+                         while se < le && raw[se] != 59u8 { se = se + 1usize }\n\
+                         if se < le {\n\
+                             while se > pos && (raw[se - 1usize] == 32u8 || raw[se - 1usize] == 9u8) { se = se - 1usize }\n\
+                         }\n\
+                         if se == pos { return true }\n\
+                         let mut sz = 0usize\n\
+                         let mut k = pos\n\
+                         while k < se {\n\
+                             let b = raw[k]\n\
+                             let d = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_usize() }\n\
+                                 else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_usize() }\n\
+                                 else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_usize() }\n\
+                                 else { return true }\n\
+                             if sz > (0usize.wrapping_sub(1usize) / 16usize) { return true }\n\
+                             sz = sz * 16usize + d\n\
+                             k = k + 1usize\n\
+                         }\n\
+                         pos = cr + 1usize\n\
+                         if sz == 0usize {\n\
+                             if pos + 2usize > n { return false }\n\
+                             if raw[pos] == 13u8 && raw[pos + 1usize] == 10u8 { return true }\n\
+                             let mut t = pos\n\
+                             while t + 3usize < n {\n\
+                                 if raw[t] == 13u8 && raw[t + 1usize] == 10u8 && raw[t + 2usize] == 13u8 && raw[t + 3usize] == 10u8 { return true }\n\
+                                 t = t + 1usize\n\
+                             }\n\
+                             return false\n\
+                         }\n\
+                         if sz > n || pos + sz + 2usize > n { return false }\n\
+                         if raw[pos + sz] != 13u8 || raw[pos + sz + 1usize] != 10u8 { return true }\n\
+                         pos = pos + sz + 2usize\n\
+                     }\n\
+                 }\n",
+            ),
+        },
+        chunked_ov.clone(),
+    ));
+
+    // Live guarded `std/http.slime:1113` `chunked_ready` positive proof (trap- & overflow-free).
+    let mut chunked_ok_ov = chunked_ov;
+    chunked_ok_ov.requires = vec!["true".to_owned()];
+    chunked_ok_ov.loops.insert(0, LoopSpec { invariants: vec!["pos <= raw.len()".to_owned()], decreases: Some("raw.len() - pos".to_owned()) });
+    out.push((
+        TargetSpec {
+            id: "parser.http_chunked_ready_guarded",
+            file: "std/http.slime",
+            function: "chunked_ready",
+            expect_failure: false,
             inline_source: None,
         },
-        chunked_ov,
+        chunked_ok_ov,
     ));
 
     // Overflow-safe HTTP chunked header/frame bounds step (mirrors `std/http.slime:1140-1154`).

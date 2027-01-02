@@ -1557,7 +1557,7 @@ fn mixed_coro_and_fiber_fallbacks_plus_verify_memory() {
             m.add_function(f)
         };
         let lk_with = add_intr(&mut m, "lk_with", vec![("h", Type::U64), ("d", Type::U64)], Type::U64, MirIntrinsic::LockWith { elem_ty: Type::U64, callback: lk_cb });
-        let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+        let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
         let au_new = add_intr(&mut m, "au_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::AtomicU64New);
         let au_add = add_intr(&mut m, "au_add", vec![("h", Type::U64), ("d", Type::U64)], Type::U64, MirIntrinsic::AtomicU64FetchAdd);
         let au_load = add_intr(&mut m, "au_load", vec![("h", Type::U64)], Type::U64, MirIntrinsic::AtomicU64Load);

@@ -111,6 +111,7 @@ pub fn run_isolated_tasks(
         }
 
         if let Some(mut err) = primary {
+            vm.abort_once_locks_for_task(vm.task_id);
             err.cleanup_ran = cleanup_ran;
             err.cleanup_trap = first_cleanup_trap;
             for &lid in spec.lock_ids.iter().rev() {

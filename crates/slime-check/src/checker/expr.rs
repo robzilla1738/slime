@@ -305,7 +305,7 @@ impl Checker<'_> {
                 let shared_handle = self.expr_types.get(&base.id).is_some_and(|ty| {
                     matches!(
                         self.tctx.resolve(ty),
-                        Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) | Ty::Shared(_)
+                        Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) | Ty::OnceLock(_) | Ty::Shared(_)
                     )
                 });
                 if (self.fork_scope.is_some() || !self.task_captures.is_empty())
@@ -604,7 +604,7 @@ impl Checker<'_> {
                 if let Some(v) = val {
                     let vt = self.check_expr(v, ret_exp.as_ref());
                     if let Some(ref re) = ret_exp {
-                        if !self.tctx.unify_coerce(&vt, re) {
+                        if !self.can_coerce_t10(&vt, re) && !self.tctx.unify_coerce(&vt, re) {
                             self.type_mismatch(v.span, re, &vt);
                         }
                     }

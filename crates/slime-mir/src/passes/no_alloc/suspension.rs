@@ -116,7 +116,14 @@ fn classify_intrinsic(func: &Function) -> Option<(ExecutionClass, &'static str)>
         MirIntrinsic::LockRelease => Some((ExecutionClass::WorkerBlocking, "LockRelease")),
         MirIntrinsic::LockWith { .. } => Some((ExecutionClass::WorkerBlocking, "LockWith")),
         MirIntrinsic::HandleSlot { .. } => Some((ExecutionClass::WorkerBlocking, "HandleSlot")),
-        MirIntrinsic::LockDrop => Some((ExecutionClass::WorkerBlocking, "LockDrop")),
+        MirIntrinsic::LockDrop { .. } => Some((ExecutionClass::WorkerBlocking, "LockDrop")),
+        MirIntrinsic::LockClone | MirIntrinsic::LockRefCount => None,
+        MirIntrinsic::LockSet { .. } => Some((ExecutionClass::WorkerBlocking, "LockSet")),
+        MirIntrinsic::OnceLockBegin { .. } => Some((ExecutionClass::WorkerBlocking, "OnceLockBegin")),
+        MirIntrinsic::OnceLockNew { .. } | MirIntrinsic::OnceLockClone { .. } | MirIntrinsic::OnceLockDrop { .. }
+        | MirIntrinsic::OnceLockIsInit { .. } | MirIntrinsic::OnceLockCommit { .. }
+        | MirIntrinsic::OnceLockAbort { .. } | MirIntrinsic::OnceLockRead { .. }
+        | MirIntrinsic::FatPtrClone { .. } => None,
         MirIntrinsic::ChanClose => Some((ExecutionClass::WorkerBlocking, "ChanClose")),
         MirIntrinsic::ChanStat => Some((ExecutionClass::WorkerBlocking, "ChanStat")),
         MirIntrinsic::ChanDrop => Some((ExecutionClass::WorkerBlocking, "ChanDrop")),

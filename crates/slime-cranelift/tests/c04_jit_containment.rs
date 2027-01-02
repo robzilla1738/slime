@@ -193,7 +193,7 @@ fn jit_lock_with_trap_poisons_lock_and_next_waiter_fails_typed() {
         MirIntrinsic::LockWith { elem_ty: Type::U64, callback: cb_trap },
     );
     let lk_acq_i = add_intr(&mut m, "lk_acq_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
-    let lk_drop_i = add_intr(&mut m, "lk_drop_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+    let lk_drop_i = add_intr(&mut m, "lk_drop_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
 
     let lk_new = wrap_call(&mut m, "lk_new", lk_new_i, &[("v", Type::U64)], Type::U64);
     let lk_with = wrap_call(&mut m, "lk_with", lk_with_i, &[("h", Type::U64), ("x", Type::U64)], Type::U64);
@@ -223,7 +223,7 @@ fn jit_lock_acquire_trap_poisons_lock_and_next_waiter_fails_typed() {
     let mut m = Module::new("c04_jit_lock_acq");
     let lk_new_i = add_intr(&mut m, "lk_new_i", &[("v", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
     let lk_acq_i = add_intr(&mut m, "lk_acq_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
-    let lk_drop_i = add_intr(&mut m, "lk_drop_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+    let lk_drop_i = add_intr(&mut m, "lk_drop_i", &[("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
 
     let lk_new = wrap_call(&mut m, "lk_new", lk_new_i, &[("v", Type::U64)], Type::U64);
     let lk_acq = wrap_call(&mut m, "lk_acq", lk_acq_i, &[("h", Type::U64)], Type::Unit);

@@ -265,7 +265,7 @@ fn rejects_lock_release_chan_close_sync_drops_and_may_park_attr() {
         ("atomic_u64_drop", MirIntrinsic::AtomicU64Drop, "E_ALLOC_IN_REAL_TIME"),
         ("atomic_bool_drop", MirIntrinsic::AtomicBoolDrop, "E_ALLOC_IN_REAL_TIME"),
         ("chan_drop", MirIntrinsic::ChanDrop, "E_BLOCKING_IN_REAL_TIME"),
-        ("lock_drop", MirIntrinsic::LockDrop, "E_BLOCKING_IN_REAL_TIME"),
+        ("lock_drop", MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None }, "E_BLOCKING_IN_REAL_TIME"),
     ];
     for &(name, ref intr, want_code) in cases {
         let mut m = Module::new(name);
@@ -305,7 +305,7 @@ fn rejects_all_25_planted_blocking_parking_foreign_and_alloc_calls() {
         ("lock_release", leaf_intr("lock_release", MirIntrinsic::LockRelease)),
         ("lock_with", leaf_intr("lock_with", MirIntrinsic::LockWith { elem_ty: Type::I32, callback: slime_mir::FuncId(0) })),
         ("lock_new", leaf_intr("lock_new", MirIntrinsic::LockNew { elem_ty: Type::I32 })),
-        ("lock_drop", leaf_intr("lock_drop", MirIntrinsic::LockDrop)),
+        ("lock_drop", leaf_intr("lock_drop", MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None })),
         ("chan_send", leaf_intr("chan_send", MirIntrinsic::ChanSend { elem_ty: Type::I32 })),
         ("chan_recv", leaf_intr("chan_recv", MirIntrinsic::ChanRecv { elem_ty: Type::I32 })),
         ("chan_recv_wait", leaf_intr("chan_recv_wait", MirIntrinsic::ChanRecvWait { elem_ty: Type::I32 })),

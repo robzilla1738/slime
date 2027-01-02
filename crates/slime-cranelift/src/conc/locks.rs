@@ -64,16 +64,53 @@ pub(crate) extern "C" fn rt_lock_with(
     0
 }
 
-pub(crate) extern "C" fn rt_lock_drop(ctx: *mut JitContext, handle: u64) -> u32 {
-    with_host_mut(ctx, |host| {
-        if !host.sync.lock_drop(handle) {
-            return TrapCode::StaleHandle as u32;
-        }
+pub(crate) extern "C" fn rt_lock_drop(
+    ctx: *mut JitContext,
+    handle: u64,
+    drop_fid: u32,
+) -> u32 {
+    let removed = with_host_mut(ctx, |host| {
+        let entry = match host.sync.lock_drop(handle) {
+            Err(code) => return Err(code as u32),
+            Ok(None) => return Ok(None),
+            Ok(Some(e)) => e,
+        };
         host.free_count += 1;
         host.drop_count += 1;
-        0
-    })
-    .unwrap_or(TrapCode::Panic as u32)
+        Ok(Some(entry))
+    });
+    let (lock, _) = match removed {
+        Some(Ok(Some(e))) => e,
+        Some(Ok(None)) => return 0,
+        Some(Err(code)) => return code,
+        None => return TrapCode::Panic as u32,
+    };
+    if drop_fid != u32::MAX {
+        let mut data = with_host_mut(ctx, |host| {
+            let task = host.task_id();
+            if lock.poll_acquire(task) {
+                lock.with_owner(task, std::mem::take).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default();
+        if !data.is_empty() {
+            let ptr = data.as_mut_ptr() as usize;
+            let region = with_host_mut(ctx, |host| {
+                host.shadow.register_heap(None, ptr, data.len(), RegionKind::HostBuffer, true, true).0
+            });
+            let mut dummy = [0u8; 8];
+            let st = call_dispatch(ctx, drop_fid, &[ptr as u64], &mut dummy);
+            if let Some(reg) = region {
+                let _ = with_host_mut(ctx, |host| host.shadow.retire_heap(reg, RetireReason::ScopeExit));
+            }
+            if st != 0 {
+                return st;
+            }
+        }
+    }
+    0
 }
 
 /// The lock ticket protects this data, never a Rust mutex held across a callback.

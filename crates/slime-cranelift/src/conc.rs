@@ -440,6 +440,8 @@ pub(crate) struct JitSyncState {
     pub(crate) shared_once_layers: Mutex<HashMap<u64, Arc<OnceReadLayer>>>,
     pub(crate) once_cells: Mutex<HashMap<u32, OnceEntry>>,
     pub(crate) once_cv: Condvar,
+    pub(crate) dyn_once: crate::calls::once_lock::DynOnceRegistry,
+    pub(crate) lock_refcounts: Mutex<HashMap<u64, u64>>,
     pub(crate) idle_hosts: Mutex<Vec<JitHostState>>,
     pub(crate) coro_spawned: AtomicU64,
     pub(crate) coro_live_frame_bytes: Arc<AtomicU64>,
@@ -772,15 +774,13 @@ impl JitSyncState {
             shared_once_layers: Mutex::new(HashMap::new()),
             once_cells: Mutex::new(HashMap::new()),
             once_cv: Condvar::new(),
+            dyn_once: crate::calls::once_lock::DynOnceRegistry::default(),
+            lock_refcounts: Mutex::new(HashMap::new()),
             idle_hosts: Mutex::new(Vec::new()),
             coro_spawned: AtomicU64::new(0),
             coro_live_frame_bytes: Arc::new(AtomicU64::new(0)),
             fiber_spawned: AtomicU64::new(0),
         }
-    }
-
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn poison_lock(&self, handle: u64, info: slime_tasks::LockPoisonInfo) -> bool {
@@ -807,13 +807,28 @@ impl JitSyncState {
         })
     }
 
-    fn lock_entry(&self, handle: u64) -> Result<LockEntry, TrapCode> {
+    pub(crate) fn lock_entry(&self, handle: u64) -> Result<LockEntry, TrapCode> {
         self.locks.lock().unwrap_or_else(|e| e.into_inner())
             .get(&handle).cloned().ok_or(TrapCode::StaleHandle)
     }
 
-    fn lock_drop(&self, handle: u64) -> bool {
-        self.locks.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle).is_some()
+    pub(crate) fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn lock_drop(&self, handle: u64) -> Result<Option<LockEntry>, TrapCode> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if !locks.contains_key(&handle) {
+            return Err(TrapCode::StaleHandle);
+        }
+        let mut rcs = self.lock_refcounts.lock().unwrap_or_else(|e| e.into_inner());
+        let rc = rcs.entry(handle).or_insert(1);
+        if *rc > 1 {
+            *rc -= 1;
+            return Ok(None);
+        }
+        rcs.remove(&handle);
+        Ok(locks.remove(&handle))
     }
 
     #[cfg(unix)]
@@ -899,7 +914,7 @@ impl JitHostState {
         }
     }
 
-    fn lock_acquire(&mut self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
+    pub(crate) fn lock_acquire(&mut self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
         let (lock, notify) = self.sync.lock_entry(handle)?;
         let task = self.task_id();
         let on_fiber = self.parking_fiber().is_some();
@@ -917,7 +932,7 @@ impl JitHostState {
         }
     }
 
-    fn pop_held_lock(&mut self, handle: u64) {
+    pub(crate) fn pop_held_lock(&mut self, handle: u64) {
         if let Some(pos) = self.held_locks.iter().rposition(|&(h, _)| h == handle) {
             let _ = self.held_locks.remove(pos);
         }
@@ -930,6 +945,18 @@ impl JitHostState {
         detail: &str,
     ) {
         let held = std::mem::take(&mut self.held_locks);
+        let inits = std::mem::take(&mut self.initializing_once_locks);
+        if !inits.is_empty() {
+            let mut map = self.sync.dyn_once.map.lock().unwrap_or_else(|e| e.into_inner());
+            for h in inits {
+                if let Some(entry) = map.get_mut(&h) {
+                    if matches!(entry.state, crate::calls::once_lock::DynOnceState::Initializing(_)) {
+                        entry.state = crate::calls::once_lock::DynOnceState::Empty;
+                    }
+                }
+            }
+            self.sync.dyn_once.cv.notify_all();
+        }
         for (handle, task) in held.into_iter().rev() {
             if let Ok((lock, _)) = self.sync.lock_entry(handle) {
                 self.sync
@@ -970,6 +997,7 @@ impl JitHostState {
             && self.extern_scratch.is_empty()
             && self.pending_row_borrows.is_empty()
             && self.held_locks.is_empty()
+            && self.initializing_once_locks.is_empty()
             && self.stdout.is_empty()
             && !self.shadow_enabled()
             && self.collection_trace.is_none()

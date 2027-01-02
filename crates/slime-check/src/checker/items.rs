@@ -182,6 +182,18 @@ impl Checker<'_> {
             Ty::TypeParam(..) | Ty::Infer(_) | Ty::ComptimeProj | Ty::TypeRef(_) => {
                 Some("a non-concrete type")
             }
+            Ty::OnceLock(t) => {
+                if let Some(r) = Self::once_storage_rejection(hir, t, visited, next) {
+                    return Some(r);
+                }
+                let mut tv = HashSet::new();
+                if t12::transfer_error(hir, t, t12::Boundary::Transfer, &mut tv, &mut |_, _| {}).is_some()
+                    || t12::transfer_error(hir, t, t12::Boundary::Scoped, &mut tv, &mut |_, _| {}).is_some()
+                {
+                    return Some("a non-Send/Sync `OnceLock` payload");
+                }
+                None
+            }
             Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) => {
                 Some("a concurrency primitive")
             }
@@ -577,7 +589,11 @@ impl Checker<'_> {
                     .with_primary(f.span, "remove generic parameters from `yield` generator"),
             );
         }
-        if ret_ty != Ty::Unit && !is_gen_unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
+        if ret_ty != Ty::Unit
+            && !is_gen_unit
+            && !self.can_coerce_t10(&body_ty, &ret_ty)
+            && !self.tctx.unify_coerce(&body_ty, &ret_ty)
+        {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
             self.type_mismatch(tail_span, &ret_ty, &body_ty);
         }

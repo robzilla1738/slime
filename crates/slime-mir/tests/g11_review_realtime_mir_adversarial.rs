@@ -183,7 +183,7 @@ fn blind_transitive_planted_blocking_alloc_foreign_and_drop_catalog() {
         ("LockNew", MirIntrinsic::LockNew { elem_ty: Type::U64 }),
         ("LockAcquire", MirIntrinsic::LockAcquire),
         ("LockRelease", MirIntrinsic::LockRelease),
-        ("LockDrop", MirIntrinsic::LockDrop),
+        ("LockDrop", MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None }),
         ("ChanNew", MirIntrinsic::ChanNew { elem_ty: Type::U64 }),
         ("ChanNewRendezvous", MirIntrinsic::ChanNewRendezvous { elem_ty: Type::U64 }),
         ("ChanSend", MirIntrinsic::ChanSend { elem_ty: Type::U64 }),
@@ -298,7 +298,7 @@ fn blind_transitive_planted_blocking_alloc_foreign_and_drop_catalog() {
     let pure_fn = mcl.add_function(Function::new("pure_callee", Type::Unit, sp(2)));
     finish_ret(&mut mcl, pure_fn);
     let mut drop_fn = Function::new("lock_drop_cleanup", Type::Unit, sp(3));
-    drop_fn.intrinsic = Some(MirIntrinsic::LockDrop);
+    drop_fn.intrinsic = Some(MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
     let drop_id = mcl.add_function(drop_fn);
     let bb0 = mcl.functions[rtc.index()].add_block();
     let bb1 = mcl.functions[rtc.index()].add_block();

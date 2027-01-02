@@ -508,7 +508,7 @@ fn native_coro_semantics_send_deadline_lock_nested_trap_asan() {
     );
     let lock_acq = add_intr(&mut m, "__lock_acq", vec![("lk", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
     let lock_rel = add_intr(&mut m, "__lock_rel", vec![("lk", Type::U64)], Type::Unit, MirIntrinsic::LockRelease);
-    let lock_drop = add_intr(&mut m, "__lock_drop", vec![("lk", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+    let lock_drop = add_intr(&mut m, "__lock_drop", vec![("lk", Type::U64)], Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
     let atomic_add = add_intr(
         &mut m,
         "__aadd",

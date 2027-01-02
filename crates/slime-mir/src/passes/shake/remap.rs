@@ -134,6 +134,11 @@ pub(super) fn rebuild_module(
             out.shared_structs.insert(new, remap_ty(inner_ty));
         }
     }
+    for (&sid, inner_ty) in &module.once_lock_structs {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.once_lock_structs.insert(new, remap_ty(inner_ty));
+        }
+    }
     for (&sid, def) in &module.fat_ptr_structs {
         if let Some(&new) = struct_map.get(&sid) {
             out.fat_ptr_structs.insert(new, def.clone());
@@ -141,8 +146,12 @@ pub(super) fn rebuild_module(
     }
     for &old in &live_vtables {
         let vt = &module.vtables[old.index()];
+        let new_vid = vtable_map[&old];
+        if module.copy_env_vtables.contains(&old) {
+            out.copy_env_vtables.insert(new_vid);
+        }
         out.vtables.push(VtableDef {
-            id: vtable_map[&old],
+            id: new_vid,
             concrete_ty: remap_ty(&vt.concrete_ty),
             drop_fn: vt.drop_fn.and_then(|df| func_map.get(&df).copied()),
             methods: vt.methods.iter().map(|m| func_map[m]).collect(),
@@ -368,8 +377,40 @@ pub(super) fn rebuild_module(
                     method_index: *method_index,
                     consumes: *consumes,
                 },
+                MirIntrinsic::FatPtrClone { fat_struct } => MirIntrinsic::FatPtrClone {
+                    fat_struct: struct_map[fat_struct],
+                },
                 MirIntrinsic::FatPtrDrop { fat_struct } => MirIntrinsic::FatPtrDrop {
                     fat_struct: struct_map[fat_struct],
+                },
+                MirIntrinsic::OnceLockNew { elem_ty, once_struct } => MirIntrinsic::OnceLockNew {
+                    elem_ty: remap_ty(elem_ty),
+                    once_struct: struct_map[once_struct],
+                },
+                MirIntrinsic::OnceLockClone { once_struct } => MirIntrinsic::OnceLockClone {
+                    once_struct: struct_map[once_struct],
+                },
+                MirIntrinsic::OnceLockDrop { elem_ty, once_struct, drop_fn } => MirIntrinsic::OnceLockDrop {
+                    elem_ty: remap_ty(elem_ty),
+                    once_struct: struct_map[once_struct],
+                    drop_fn: drop_fn.map(|df| func_map[&df]),
+                },
+                MirIntrinsic::OnceLockIsInit { once_struct } => MirIntrinsic::OnceLockIsInit {
+                    once_struct: struct_map[once_struct],
+                },
+                MirIntrinsic::OnceLockBegin { once_struct } => MirIntrinsic::OnceLockBegin {
+                    once_struct: struct_map[once_struct],
+                },
+                MirIntrinsic::OnceLockCommit { elem_ty, once_struct } => MirIntrinsic::OnceLockCommit {
+                    elem_ty: remap_ty(elem_ty),
+                    once_struct: struct_map[once_struct],
+                },
+                MirIntrinsic::OnceLockAbort { once_struct } => MirIntrinsic::OnceLockAbort {
+                    once_struct: struct_map[once_struct],
+                },
+                MirIntrinsic::OnceLockRead { elem_ty, once_struct } => MirIntrinsic::OnceLockRead {
+                    elem_ty: remap_ty(elem_ty),
+                    once_struct: struct_map[once_struct],
                 },
                 MirIntrinsic::ChanNew { elem_ty } => MirIntrinsic::ChanNew { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::ChanNewRendezvous { elem_ty } => MirIntrinsic::ChanNewRendezvous { elem_ty: remap_ty(elem_ty) },
@@ -382,6 +423,14 @@ pub(super) fn rebuild_module(
                 MirIntrinsic::ChanSendWait { elem_ty } => MirIntrinsic::ChanSendWait { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::NetWait { elem_ty } => MirIntrinsic::NetWait { elem_ty: remap_ty(elem_ty) },
                 MirIntrinsic::LockNew { elem_ty } => MirIntrinsic::LockNew { elem_ty: remap_ty(elem_ty) },
+                MirIntrinsic::LockSet { elem_ty, drop_fn } => MirIntrinsic::LockSet {
+                    elem_ty: remap_ty(elem_ty),
+                    drop_fn: drop_fn.map(|df| func_map[&df]),
+                },
+                MirIntrinsic::LockDrop { elem_ty, drop_fn } => MirIntrinsic::LockDrop {
+                    elem_ty: remap_ty(elem_ty),
+                    drop_fn: drop_fn.map(|df| func_map[&df]),
+                },
                 MirIntrinsic::LockWith { elem_ty, callback } => MirIntrinsic::LockWith {
                     elem_ty: remap_ty(elem_ty),
                     callback: func_map[callback],

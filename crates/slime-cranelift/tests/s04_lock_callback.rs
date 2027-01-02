@@ -74,7 +74,7 @@ fn run_callback_workers(n: usize, expect: i32, nested: bool) -> LiveSession {
         "dispose",
         vec![("lock", Type::U64)],
         Type::Unit,
-        MirIntrinsic::LockDrop,
+        MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None },
     );
     let scope = add_intr(
         &mut m,

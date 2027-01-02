@@ -705,7 +705,10 @@ fn visit_intrinsic_func_ids_mut(
     mut visit: impl FnMut(&mut FuncId),
 ) {
     match intr {
-        MirIntrinsic::SharedDrop { drop_fn, .. } => {
+        MirIntrinsic::SharedDrop { drop_fn, .. }
+        | MirIntrinsic::LockSet { drop_fn, .. }
+        | MirIntrinsic::LockDrop { drop_fn, .. }
+        | MirIntrinsic::OnceLockDrop { drop_fn, .. } => {
             if let Some(fid) = drop_fn {
                 visit(fid);
             }
@@ -747,7 +750,15 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::WeakDrop { .. }
         | MirIntrinsic::FatPtrMake { .. }
         | MirIntrinsic::FatPtrCall { .. }
+        | MirIntrinsic::FatPtrClone { .. }
         | MirIntrinsic::FatPtrDrop { .. }
+        | MirIntrinsic::OnceLockNew { .. }
+        | MirIntrinsic::OnceLockClone { .. }
+        | MirIntrinsic::OnceLockIsInit { .. }
+        | MirIntrinsic::OnceLockBegin { .. }
+        | MirIntrinsic::OnceLockCommit { .. }
+        | MirIntrinsic::OnceLockAbort { .. }
+        | MirIntrinsic::OnceLockRead { .. }
         | MirIntrinsic::AtomicU64New
         | MirIntrinsic::AtomicU64Load
         | MirIntrinsic::AtomicU64Store
@@ -776,7 +787,8 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
-        | MirIntrinsic::LockDrop
+        | MirIntrinsic::LockClone
+        | MirIntrinsic::LockRefCount
         | MirIntrinsic::TaskScopeNew
         | MirIntrinsic::TaskScopeSetLimit
         | MirIntrinsic::TaskScopeSetDeadline

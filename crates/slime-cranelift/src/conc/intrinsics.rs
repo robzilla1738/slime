@@ -292,9 +292,40 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
-        MirIntrinsic::LockDrop => {
+        MirIntrinsic::LockClone => {
             let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
-            let st = self.call_helper(Helper::LockDrop, &[self.ctx_ptr, h])?;
+            let st = self.call_helper(Helper::LockClone, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::LockRefCount => {
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let st = self.call_helper(Helper::LockRefCount, &[self.ctx_ptr, h, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::LockSet { elem_ty, drop_fn } => {
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let sz = type_size_abi(self.mir_module, elem_ty)?;
+            let src_ptr = if is_direct_arg_type(elem_ty) {
+                let ss = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                let raw = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+                let sp = self.fb.ins().stack_addr(self.ptr_ty, ss, 0);
+                self.fb.ins().store(MemFlagsData::new(), raw, sp, 0);
+                sp
+            } else {
+                self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 8)
+            };
+            let sz_v = self.fb.ins().iconst(types::I32, i64::from(sz));
+            let df_v = self.fb.ins().iconst(types::I32, i64::from(drop_fn.map_or(u32::MAX, |f| f.0)));
+            let st = self.call_helper(Helper::LockSet, &[self.ctx_ptr, h, src_ptr, sz_v, df_v])?;
+            emit_stub_check_status(self.fb, st);
+        }
+
+        MirIntrinsic::LockDrop { drop_fn, .. } => {
+            let h = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let df_v = self.fb.ins().iconst(types::I32, i64::from(drop_fn.map_or(u32::MAX, |f| f.0)));
+            let st = self.call_helper(Helper::LockDrop, &[self.ctx_ptr, h, df_v])?;
             emit_stub_check_status(self.fb, st);
         }
 

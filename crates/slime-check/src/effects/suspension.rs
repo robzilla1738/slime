@@ -1003,11 +1003,14 @@ impl<'h> WalkCtx<'_, 'h> {
                             }
                             _ => {}
                         }
-                    } else if let Ty::Lock(_) = resolved {
-                        if matches!(method.as_str(), "with" | "lock" | "acquire") {
+                    } else if let Ty::Lock(_) | Ty::OnceLock(_) = resolved {
+                        let is_once = matches!(resolved, Ty::OnceLock(_));
+                        if (!is_once && matches!(method.as_str(), "with" | "lock" | "acquire" | "set"))
+                            || (is_once && matches!(method.as_str(), "get_or_init" | "set"))
+                        {
                             row.note_suspend(
                                 ExecutionClass::WorkerBlocking,
-                                &format!("Lock.{method}"),
+                                &format!("{}.{method}", if is_once { "OnceLock" } else { "Lock" }),
                                 self.chain.clone(),
                                 expr.span,
                             );

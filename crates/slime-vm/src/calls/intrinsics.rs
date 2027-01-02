@@ -465,7 +465,7 @@ impl<'m> Vm<'m> {
                 call_args.extend(args);
                 let ret = self.run_nested_call(target_fid, call_args, span, caps, tracer)?;
                 if consumes {
-                    self.drop_fat_object(data_id, vt_id, owned, span, caps, tracer)?;
+                    self.drop_fat_object(data_id, vt_id, owned, wants_ref, span, caps, tracer)?;
                 }
                 Ok(ret)
             }
@@ -480,7 +480,7 @@ impl<'m> Vm<'m> {
                     .fat_ptr_structs
                     .get(&fat_struct)
                     .is_some_and(|d| d.owned);
-                self.drop_fat_object(data_id, vt_id, owned, span, caps, tracer)?;
+                self.drop_fat_object(data_id, vt_id, owned, true, span, caps, tracer)?;
                 Ok(Value::Unit)
             }
 

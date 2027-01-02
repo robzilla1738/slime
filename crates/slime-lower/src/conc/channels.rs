@@ -263,6 +263,14 @@ impl<'a> MirLowerCtx<'a> {
             .expr_types
             .get(&base.id)
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args))?;
+        let base_chk = match base_chk {
+            Ty::View(inner) | Ty::MutView(inner)
+                if matches!(inner.as_ref(), Ty::Lock(_)) =>
+            {
+                *inner
+            }
+            other => other,
+        };
         match (&base_chk, method) {
             (Ty::TypeRef(inner), "publish" | "lease" | "restore" | "retire")
                 if matches!(inner.as_ref(), Ty::BoxDyn(_)) =>
@@ -769,9 +777,11 @@ impl<'a> MirLowerCtx<'a> {
             }
             (Ty::Lock(elem_chk), "with") if args.len() == 1 => {
                 let HirExprKind::Closure { params, body, .. } = &args[0].value.kind else {
-                    return Some(Operand::Const(ConstValue::I64(0)));
+                    return Some(Operand::Const(ConstValue::Unit));
                 };
                 let elem_ty = self.lower_checked_ty(elem_chk);
+                let ret_chk = self.check.expr_types.get(&call_hir_id).cloned().unwrap_or(Ty::Unit);
+                let ret_ty = self.lower_checked_ty(&ret_chk);
                 let ref_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
                 let mut bound = Vec::new();
                 if let Some((_, pat, _)) = params.first() {
@@ -786,14 +796,14 @@ impl<'a> MirLowerCtx<'a> {
                     (None, Operand::Const(ConstValue::U64(0)))
                 } else {
                     let Some(env) = self.pack_locals_env(bc, &cap_hls, Vec::new(), false, span) else {
-                        return Some(Operand::Const(ConstValue::I64(0)));
+                        return Some(Operand::Const(ConstValue::Unit));
                     };
                     let op = env.ctx_u64.clone();
                     (Some(env), op)
                 };
                 let cb_name = format!("__lock_cb_{}", self.synth_counter);
                 self.synth_counter += 1;
-                let mut cb = Function::new(cb_name, Type::I64, span);
+                let mut cb = Function::new(cb_name, ret_ty.clone(), span);
                 cb.needs = bc.func.needs.clone();
                 let p_ml = cb.add_param("val", ref_ty, true, span);
                 let extra_ml = cb.add_param("extra", Type::U64, false, span);
@@ -809,7 +819,12 @@ impl<'a> MirLowerCtx<'a> {
                         cbc.locals.insert(*local, p_ml);
                     }
                 }
-                let ret_v = self.lower_expr_coerced(&mut cbc, body, &Type::I64, span);
+                let ret_v = if ret_ty == Type::Unit {
+                    let _ = self.lower_expr(&mut cbc, body);
+                    Operand::Const(ConstValue::Unit)
+                } else {
+                    self.lower_expr_coerced(&mut cbc, body, &ret_ty, span)
+                };
                 if !cbc.terminated {
                     cbc.func.block_mut(cbc.cur_block).set_term(Terminator::Return { value: ret_v, span });
                 }
@@ -821,16 +836,81 @@ impl<'a> MirLowerCtx<'a> {
                 let fid = self.get_or_add_conc_stub(
                     key,
                     vec![("h", Type::U64, false), ("extra", Type::U64, false)],
-                    Type::I64,
+                    ret_ty.clone(),
                     MirIntrinsic::LockWith { elem_ty, callback: cb_fid },
                     span,
                 );
                 self.module.functions[fid.index()].needs = cb_needs;
-                let out = self.call_stub(bc, fid, vec![h, extra_op], Type::I64, span);
+                let out = self.call_stub(bc, fid, vec![h, extra_op], ret_ty, span);
                 if let Some(e) = env {
                     self.drop_env(bc, &e, span);
                 }
                 Some(out)
+            }
+            (Ty::Lock(_), "clone") if args.is_empty() => {
+                let h = self.lower_expr(bc, base);
+                let fid = self.get_or_add_conc_stub(
+                    "__conc_lock_clone".to_owned(),
+                    vec![("h", Type::U64, false)],
+                    Type::U64,
+                    MirIntrinsic::LockClone,
+                    span,
+                );
+                Some(self.call_stub(bc, fid, vec![h], Type::U64, span))
+            }
+            (Ty::Lock(_), "ref_count") if args.is_empty() => {
+                let h = self.lower_expr(bc, base);
+                let fid = self.get_or_add_conc_stub(
+                    "__conc_lock_rc".to_owned(),
+                    vec![("h", Type::U64, false)],
+                    Type::U64,
+                    MirIntrinsic::LockRefCount,
+                    span,
+                );
+                Some(self.call_stub(bc, fid, vec![h], Type::U64, span))
+            }
+            (Ty::Lock(elem_chk), "get") if args.is_empty() => {
+                let elem_ty = self.lower_checked_ty(elem_chk);
+                let ref_ty = Type::Ref { mutable: true, inner: Box::new(elem_ty.clone()) };
+                let cb_name = format!("__lock_get_cb_{}", self.synth_counter);
+                self.synth_counter += 1;
+                let mut cb = Function::new(cb_name, elem_ty.clone(), span);
+                let p_ml = cb.add_param("val", ref_ty, true, span);
+                let _ = cb.add_param("extra", Type::U64, false, span);
+                let entry = cb.add_block();
+                cb.entry_block = entry;
+                let mut cbc = BodyCtx::empty(cb, entry);
+                cbc.func.block_mut(entry).set_term(Terminator::Return {
+                    value: Operand::Copy(Place::local(p_ml).deref()),
+                    span,
+                });
+                let cb_fid = self.module.add_function(cbc.func);
+                let h = self.lower_expr(bc, base);
+                let key = format!("__conc_lock_get_{}", Self::chan_stub_suffix(&elem_ty));
+                let fid = self.get_or_add_conc_stub(
+                    key,
+                    vec![("h", Type::U64, false), ("extra", Type::U64, false)],
+                    elem_ty.clone(),
+                    MirIntrinsic::LockWith { elem_ty: elem_ty.clone(), callback: cb_fid },
+                    span,
+                );
+                Some(self.call_stub(bc, fid, vec![h, Operand::Const(ConstValue::U64(0))], elem_ty, span))
+            }
+            (Ty::Lock(elem_chk), "set") if args.len() == 1 => {
+                let elem_ty = self.lower_checked_ty(elem_chk);
+                let h = self.lower_expr(bc, base);
+                let v = self.lower_expr_coerced(bc, &args[0].value, &elem_ty, span);
+                crate::mir_lower::t10::mark_moved_expr(bc, &args[0].value);
+                let drop_fn = self.ensure_value_drop_fn(&elem_ty);
+                let key = format!("__conc_lock_set_{}", Self::chan_stub_suffix(&elem_ty));
+                let fid = self.get_or_add_conc_stub(
+                    key,
+                    vec![("h", Type::U64, false), ("v", elem_ty.clone(), false)],
+                    Type::Unit,
+                    MirIntrinsic::LockSet { elem_ty, drop_fn },
+                    span,
+                );
+                Some(self.call_stub(bc, fid, vec![h, v], Type::Unit, span))
             }
             _ => None,
         }

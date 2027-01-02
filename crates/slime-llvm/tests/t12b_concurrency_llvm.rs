@@ -76,7 +76,7 @@ fn build_t12b_module() -> Module {
     let lk_new = add_intr(&mut m, "lk_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
     let lk_acq = add_intr(&mut m, "lk_acq", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockAcquire);
     let lk_rel = add_intr(&mut m, "lk_rel", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockRelease);
-    let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+    let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
 
     let lock_cb = {
         let mut f = Function::new("lock_add_cb", Type::U64, sp());
@@ -580,7 +580,7 @@ fn t12b_chan_no_ghost_send_waiters_zero_pool_destroy_and_lock_with_unit() {
     let ch_close = add_intr(&mut m, "ch_close", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::ChanClose);
     let ch_drop = add_intr(&mut m, "ch_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::ChanDrop);
     let lk_new = add_intr(&mut m, "lk_new", vec![("init", Type::U64)], Type::U64, MirIntrinsic::LockNew { elem_ty: Type::U64 });
-    let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop);
+    let lk_drop = add_intr(&mut m, "lk_drop", vec![("h", Type::U64)], Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
 
     let cb_unit = {
         let mut f = Function::new("cb_unit", Type::Unit, sp());

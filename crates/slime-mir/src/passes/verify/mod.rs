@@ -247,6 +247,16 @@ pub fn verify_module_reusing(
             )),
         }
     }
+    for (&sid, inner_ty) in &module.once_lock_structs {
+        match module.structs.get(sid.index()) {
+            Some(s) if s.fields.len() == 1 && s.fields[0].ty == Type::U64 && !s.is_copy => {}
+            _ => diags.push(MirDiagnostic::error(
+                "E_BAD_INTRINSIC",
+                format!("OnceLock<T> struct {:?} (inner {:?}) must be non-copy with single `u64` carrier field", sid, inner_ty),
+                crate::span::Span::synthetic(),
+            )),
+        }
+    }
     for &sid in module.fat_ptr_structs.keys() {
         match module.structs.get(sid.index()) {
             Some(s)

@@ -57,7 +57,7 @@ fn two_level_ticket_tree() {
     );
     let scope = intrinsic(&mut m, "scope", 0, Type::U64, MirIntrinsic::TaskScopeNew);
     let join = intrinsic(&mut m, "join", 1, Type::I32, MirIntrinsic::TaskScopeJoin);
-    let dispose = intrinsic(&mut m, "dispose", 1, Type::Unit, MirIntrinsic::LockDrop);
+    let dispose = intrinsic(&mut m, "dispose", 1, Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
     let mut leaf = Function::new("add", Type::U64, span);
     let handle = leaf.add_param(
         "guard",

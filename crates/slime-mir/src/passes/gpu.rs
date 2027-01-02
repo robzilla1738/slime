@@ -168,7 +168,7 @@ fn is_gpu_legal_type_for(
             Ok(("", String::new()))
         }
         Type::Struct(sid) => {
-            if module.shared_structs.contains_key(sid) {
+            if module.shared_structs.contains_key(sid) || module.once_lock_structs.contains_key(sid) {
                 return Err((
                     "shared_heap_pointer",
                     format!("Shared<T> struct {:?} is not legal inside @gpu code (missing feature: heap_allocation)", sid),

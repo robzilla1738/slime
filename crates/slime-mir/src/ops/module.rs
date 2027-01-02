@@ -204,6 +204,10 @@ pub struct Module {
     pub budget_frame_ms: Option<f32>,
     /// Atomic refcounted deeply-immutable `Shared<T>` carrier structs (`struct -> inner T`).
     pub shared_structs: std::collections::BTreeMap<StructId, Type>,
+    /// Atomic refcounted write-once `OnceLock<T>` carrier structs (`struct -> inner T`).
+    pub once_lock_structs: std::collections::BTreeMap<StructId, Type>,
+    /// Closure vtables whose captured env contains only non-ref `Copy` values (supports `FatPtrClone`).
+    pub copy_env_vtables: std::collections::BTreeSet<VtableId>,
     /// Dual-target `@cpu_gpu` functions checked against the target GPU profile by `check_gpu_for_target`.
     pub cpu_gpu_fns: std::collections::BTreeSet<FuncId>,
     /// Pre-compiled GPU dispatch metadata for pure GPU-eligible `forks(...)` calls (empty = zero cost).
@@ -282,6 +286,8 @@ impl Module {
             budget_binary_kb: None,
             budget_frame_ms: None,
             shared_structs: Default::default(),
+            once_lock_structs: Default::default(),
+            copy_env_vtables: Default::default(),
             cpu_gpu_fns: Default::default(),
             fork_gpu_kernels: Vec::new(),
             lanes_metadata: Default::default(),
@@ -313,6 +319,7 @@ impl Module {
     /// True if any fat-pointer descriptor or `Shared<T>` struct requires heap allocation.
     pub fn has_runtime_objects(&self) -> bool {
         !self.shared_structs.is_empty()
+            || !self.once_lock_structs.is_empty()
             || !self.fat_ptr_structs.is_empty()
             || !self.vtables.is_empty()
     }
@@ -547,6 +554,7 @@ impl Module {
             Type::Array(elem, _) => self.type_needs_drop_inner(elem, visiting),
             Type::Struct(sid) => {
                 if self.shared_structs.contains_key(sid)
+                    || self.once_lock_structs.contains_key(sid)
                     || self.fat_ptr_structs.get(sid).is_some_and(|d| d.owned)
                     || self.user_drops.struct_drops.contains_key(sid)
                 {

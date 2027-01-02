@@ -52,10 +52,10 @@ fn lock_enforces_owner_and_clears_on_drop() {
     assert_eq!(host.lock_release(id), Err(TrapCode::Panic));
 
     assert!(host.lock_acquire(id).is_ok());
-    assert!(host.sync.lock_drop(id));
+    assert!(matches!(host.sync.lock_drop(id), Ok(Some(_))));
     assert!(matches!(host.lock_acquire(id), Err(TrapCode::StaleHandle)));
     assert_eq!(host.lock_release(id), Err(TrapCode::StaleHandle));
-    assert!(!host.sync.lock_drop(id));
+    assert!(matches!(host.sync.lock_drop(id), Err(TrapCode::StaleHandle)));
 }
 
 #[test]

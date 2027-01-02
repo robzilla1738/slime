@@ -94,6 +94,7 @@ impl Ty {
             Self::SockAddr => "SockAddr".to_owned(),
             Self::BuiltinHandle(h) => h.name().to_owned(),
             Self::Lock(t) => format!("Lock<{}>", t.display(hir)),
+            Self::OnceLock(t) => format!("OnceLock<{}>", t.display(hir)),
             Self::AtomicU64 => "AtomicU64".to_owned(),
             Self::AtomicBool => "AtomicBool".to_owned(),
             Self::Tape(i) => format!("Tape<{}>", i.display(hir)),

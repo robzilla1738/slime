@@ -86,12 +86,8 @@ pub(crate) fn module_uses_wasm_parked_waits(m: &Module) -> bool {
     })
 }
 
-pub(crate) fn lock_hdr_bytes(m: &Module, target: Target) -> u32 {
-    if target == Target::Wasm32 && module_uses_wasm_parked_waits(m) {
-        LOCK_HDR_BYTES
-    } else {
-        32
-    }
+pub(crate) fn lock_hdr_bytes(_m: &Module, _target: Target) -> u32 {
+    LOCK_HDR_BYTES
 }
 
 pub(crate) fn emit_scheduler_ir(out: &mut String, m: &Module, target: Target) {

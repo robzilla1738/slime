@@ -865,6 +865,7 @@ pub(crate) fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> 
         Ty::SendWaitResult(inner) => Ty::SendWaitResult(map(inner)?),
         Ty::WaitEvent(inner) => Ty::WaitEvent(map(inner)?),
         Ty::Lock(inner) => Ty::Lock(map(inner)?),
+        Ty::OnceLock(inner) => Ty::OnceLock(map(inner)?),
         Ty::AtomicU64 => Ty::AtomicU64,
         Ty::AtomicBool => Ty::AtomicBool,
         Ty::Iter(inner) => Ty::Iter(map(inner)?),

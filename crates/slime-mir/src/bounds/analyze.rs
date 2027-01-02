@@ -275,7 +275,19 @@ pub(super) fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Ve
                 | MirIntrinsic::LockAcquire
                 | MirIntrinsic::LockRelease
                 | MirIntrinsic::LockWith { .. }
-                | MirIntrinsic::LockDrop
+                | MirIntrinsic::LockClone
+                | MirIntrinsic::LockRefCount
+                | MirIntrinsic::LockSet { .. }
+                | MirIntrinsic::LockDrop { .. }
+                | MirIntrinsic::OnceLockNew { .. }
+                | MirIntrinsic::OnceLockClone { .. }
+                | MirIntrinsic::OnceLockDrop { .. }
+                | MirIntrinsic::OnceLockIsInit { .. }
+                | MirIntrinsic::OnceLockBegin { .. }
+                | MirIntrinsic::OnceLockCommit { .. }
+                | MirIntrinsic::OnceLockAbort { .. }
+                | MirIntrinsic::OnceLockRead { .. }
+                | MirIntrinsic::FatPtrClone { .. }
                 | MirIntrinsic::ChanNew { .. }
                 | MirIntrinsic::ChanNewRendezvous { .. }
                 | MirIntrinsic::ChanSend { .. }

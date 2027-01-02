@@ -942,6 +942,7 @@ impl<'m> Vm<'m> {
             }
         }
         if let Some((code, span, ref msg)) = poison {
+            self.abort_once_locks_for_task(tid);
             let extra_ids: Vec<u64> = self
                 .locks
                 .iter()

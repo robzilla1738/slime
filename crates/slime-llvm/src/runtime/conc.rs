@@ -39,7 +39,10 @@ pub(crate) fn module_uses_tasks(m: &Module) -> bool {
                     | MirIntrinsic::LockAcquire
                     | MirIntrinsic::LockRelease
                     | MirIntrinsic::LockWith { .. }
-                    | MirIntrinsic::LockDrop
+                    | MirIntrinsic::LockClone
+                    | MirIntrinsic::LockRefCount
+                    | MirIntrinsic::LockSet { .. }
+                    | MirIntrinsic::LockDrop { .. }
                     | MirIntrinsic::TaskScopeRun { .. }
                     | MirIntrinsic::TaskScopeNew
                     | MirIntrinsic::TaskScopeSetLimit
@@ -70,6 +73,8 @@ pub(crate) fn module_uses_conc_alloc(m: &Module) -> bool {
                     | MirIntrinsic::ChanNew { .. }
                     | MirIntrinsic::ChanNewRendezvous { .. }
                     | MirIntrinsic::LockNew { .. }
+                    | MirIntrinsic::OnceLockNew { .. }
+                    | MirIntrinsic::FatPtrClone { .. }
                     | MirIntrinsic::TaskScopeNew
                     | MirIntrinsic::TaskScopeRun { .. }
                     | MirIntrinsic::ParForReduce { .. }

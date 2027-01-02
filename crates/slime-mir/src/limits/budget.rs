@@ -418,7 +418,10 @@ pub fn analyze_call_depth(module: &Module, extra_roots: &[FuncId], max_depth: u3
     for (i, func) in module.functions.iter().enumerate() {
         if let Some(intr) = &func.intrinsic {
             match intr {
-                MirIntrinsic::SharedDrop { drop_fn: Some(cb), .. } => {
+                MirIntrinsic::SharedDrop { drop_fn: Some(cb), .. }
+                | MirIntrinsic::LockSet { drop_fn: Some(cb), .. }
+                | MirIntrinsic::LockDrop { drop_fn: Some(cb), .. }
+                | MirIntrinsic::OnceLockDrop { drop_fn: Some(cb), .. } => {
                     callees[i].push(cb.index());
                 }
                 MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {

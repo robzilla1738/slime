@@ -383,25 +383,27 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
                 let cst = emit_stub_dispatch_fid(self.fb, self.ptr_ty, sig_ref, self.ctx_ptr, mf, ca_ptr, self.ret_ptr);
                 emit_stub_check_status(self.fb, cst);
                 if *consumes && owned {
-                    // Re-resolve `data_id` in case `mf` freed it re-entrantly.
-                    let rst = self.call_helper(Helper::FatResolve,
-                        &[self.ctx_ptr, data_id, owned_v, res_ptr],
-                    )?;
-                    emit_stub_check_status(self.fb, rst);
-                    let live_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), res_ptr, 0);
-                    if let Some(df) = vt.drop_fn {
-                        let df_ref = matches!(
-                            self.mir_module.functions[df.index()].locals.first().map(|l| &l.ty),
-                            Some(Type::Ref { .. })
-                        );
-                        let darg = if df_ref || !is_direct_arg_type(&vt.concrete_ty) {
-                            live_ptr
-                        } else {
-                            load_direct_word(self.fb, live_ptr, &vt.concrete_ty)
-                        };
-                        self.fb.ins().store(MemFlagsData::new(), darg, ca_ptr, 0);
-                        let dst = emit_stub_dispatch_fid(self.fb, self.ptr_ty, sig_ref, self.ctx_ptr, df, ca_ptr, dret_ptr);
-                        emit_stub_check_status(self.fb, dst);
+                    if wants_ref {
+                        // Re-resolve `data_id` in case `mf` freed it re-entrantly.
+                        let rst = self.call_helper(Helper::FatResolve,
+                            &[self.ctx_ptr, data_id, owned_v, res_ptr],
+                        )?;
+                        emit_stub_check_status(self.fb, rst);
+                        let live_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), res_ptr, 0);
+                        if let Some(df) = vt.drop_fn {
+                            let df_ref = matches!(
+                                self.mir_module.functions[df.index()].locals.first().map(|l| &l.ty),
+                                Some(Type::Ref { .. })
+                            );
+                            let darg = if df_ref || !is_direct_arg_type(&vt.concrete_ty) {
+                                live_ptr
+                            } else {
+                                load_direct_word(self.fb, live_ptr, &vt.concrete_ty)
+                            };
+                            self.fb.ins().store(MemFlagsData::new(), darg, ca_ptr, 0);
+                            let dst = emit_stub_dispatch_fid(self.fb, self.ptr_ty, sig_ref, self.ctx_ptr, df, ca_ptr, dret_ptr);
+                            emit_stub_check_status(self.fb, dst);
+                        }
                     }
                     let fst = self.call_helper(Helper::FatFree, &[self.ctx_ptr, data_id, owned_v])?;
                     emit_stub_check_status(self.fb, fst);
@@ -627,6 +629,77 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             }
         }
 
+            MirIntrinsic::FatPtrClone { .. } => {
+                let fat_ptr = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let data_id = self.fb.ins().load(types::I64, MemFlagsData::new(), fat_ptr, 0);
+                let vt_id = self.fb.ins().load(types::I64, MemFlagsData::new(), fat_ptr, 8);
+                let st = self.call_helper(Helper::FatClone, &[self.ctx_ptr, data_id, vt_id, self.ret_ptr])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockNew { .. } => {
+                let fid_v = self.fb.ins().iconst(types::I32, i64::from(self.mir_func.id.0));
+                let st = self.call_helper(Helper::OnceLockNew, &[self.ctx_ptr, fid_v, self.ret_ptr])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockClone { .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let st = self.call_helper(Helper::OnceLockClone, &[self.ctx_ptr, h, self.ret_ptr])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockDrop { drop_fn, .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let df_v = self.fb.ins().iconst(types::I32, i64::from(drop_fn.map_or(u32::MAX, |f| f.0)));
+                let st = self.call_helper(Helper::OnceLockDrop, &[self.ctx_ptr, h, df_v])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockIsInit { .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let st = self.call_helper(Helper::OnceLockIsInit, &[self.ctx_ptr, h, self.ret_ptr])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockBegin { .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let st = self.call_helper(Helper::OnceLockBegin, &[self.ctx_ptr, h, self.ret_ptr])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockCommit { elem_ty, .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let sz = type_size_abi(self.mir_module, elem_ty)?;
+                let src_ptr = if is_direct_arg_type(elem_ty) {
+                    let ss = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+                    let raw = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 8);
+                    let sp = self.fb.ins().stack_addr(self.ptr_ty, ss, 0);
+                    self.fb.ins().store(MemFlagsData::new(), raw, sp, 0);
+                    sp
+                } else {
+                    self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 8)
+                };
+                let sz_v = self.fb.ins().iconst(types::I32, i64::from(sz));
+                let st = self.call_helper(Helper::OnceLockCommit, &[self.ctx_ptr, h, src_ptr, sz_v])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockAbort { .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let st = self.call_helper(Helper::OnceLockAbort, &[self.ctx_ptr, h])?;
+                emit_stub_check_status(self.fb, st);
+            }
+            MirIntrinsic::OnceLockRead { elem_ty, .. } => {
+                let cp = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 0);
+                let h = self.fb.ins().load(types::I64, MemFlagsData::new(), cp, 0);
+                let ret_is_ref = matches!(self.mir_func.ret_ty, Type::Ref { .. });
+                let sz_v = self.fb.ins().iconst(
+                    types::I32,
+                    if ret_is_ref { i64::from(u32::MAX) } else { i64::from(type_size_abi(self.mir_module, elem_ty)?) },
+                );
+                let st = self.call_helper(Helper::OnceLockRead, &[self.ctx_ptr, h, self.ret_ptr, sz_v])?;
+                emit_stub_check_status(self.fb, st);
+            }
             _ => unreachable!("intrinsic routed to wrong operation group"),
         }
         Ok(())

@@ -780,6 +780,7 @@ impl<'a> MirLowerCtx<'a> {
                     | BuiltinSym::Stored
                     | BuiltinSym::Chan
                     | BuiltinSym::Lock
+                    | BuiltinSym::OnceLock
                     | BuiltinSym::AtomicU64
                     | BuiltinSym::AtomicBool => {
                         let resolved = slime_check::resolve_hir_type(self.hir, hty);
@@ -1111,6 +1112,10 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Shared(inner) => {
                 let it = self.lower_checked_ty(inner);
                 Type::Struct(self.ensure_shared_struct(it))
+            }
+            Ty::OnceLock(inner) => {
+                let it = self.lower_checked_ty(inner);
+                Type::Struct(self.ensure_once_lock_struct(it))
             }
             Ty::Weak(inner) => {
                 let it = self.lower_checked_ty(inner);

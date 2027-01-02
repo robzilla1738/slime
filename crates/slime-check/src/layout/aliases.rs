@@ -8,7 +8,7 @@ pub(crate) fn contains_view(hir: &HirModule, ty: &Ty) -> bool {
 pub(crate) fn contains_view_inner(hir: &HirModule, ty: &Ty, visiting: &mut HashSet<DefId>) -> bool {
     match ty {
         Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) | Ty::DynTrait(_) => true,
-        Ty::Owned(_) | Ty::Shared(_) | Ty::Weak(_) | Ty::Box(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Wrapping(_) | Ty::Saturating(_) | Ty::Decimal | Ty::BigInt | Ty::Chan(_) | Ty::Lock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
+        Ty::Owned(_) | Ty::Shared(_) | Ty::Weak(_) | Ty::Box(_) | Ty::BoxDyn(_) | Ty::Closure { .. } | Ty::Iter(_) | Ty::Ptr(_) | Ty::MutPtr(_) | Ty::Secret(_) | Ty::Wrapping(_) | Ty::Saturating(_) | Ty::Decimal | Ty::BigInt | Ty::Chan(_) | Ty::Lock(_) | Ty::OnceLock(_) | Ty::AtomicU64 | Ty::AtomicBool | Ty::StrSpan | Ty::ByteSpan | Ty::StrSpan64 => false,
         Ty::Tuple(fields) => fields.iter().any(|f| contains_view_inner(hir, f, visiting)),
         Ty::Named(id, fields) => {
             if let Some(s) = hir.structs.get(id) {
@@ -799,7 +799,9 @@ impl Checker<'_> {
         } else if ty_may_contain_fn(&self.tctx.zonk(ret_ty, false)) {
             let mut caps = Vec::new();
             self.collect_escaping_closure_caps(expr, &mut caps);
-            if matches!(self.tctx.zonk(ret_ty, false), Ty::Closure { .. }) {
+            let is_stored_closure = matches!(&fn_ret_ty, Ty::Closure { .. })
+                || matches!(&fn_ret_ty, Ty::Box(inner) if matches!(inner.as_ref(), Ty::Closure { .. }));
+            if is_stored_closure {
                 caps.retain(|(lid, _)| {
                     self.local_types.get(lid).is_some_and(|t| {
                         let z = self.tctx.zonk(t, true);

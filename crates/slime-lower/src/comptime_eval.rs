@@ -267,6 +267,15 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::FAcosF64 => None,
                 MirIntrinsic::SecretMarkBuf => Some("secret buffer mark"),
                 MirIntrinsic::OnceGet { .. } => Some("lazy `@once` initialization"),
+                MirIntrinsic::OnceLockNew { .. }
+                | MirIntrinsic::OnceLockClone { .. }
+                | MirIntrinsic::OnceLockDrop { .. }
+                | MirIntrinsic::OnceLockIsInit { .. }
+                | MirIntrinsic::OnceLockBegin { .. }
+                | MirIntrinsic::OnceLockCommit { .. }
+                | MirIntrinsic::OnceLockAbort { .. }
+                | MirIntrinsic::OnceLockRead { .. } => Some("OnceLock operation"),
+                MirIntrinsic::FatPtrClone { .. } => None,
                 MirIntrinsic::ExternCall { .. } => Some("extern FFI call"),
                 MirIntrinsic::NetWait { .. } => Some("network wait"),
                 MirIntrinsic::TaskScopeRun { .. }
@@ -307,7 +316,10 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::LockAcquire
                 | MirIntrinsic::LockRelease
                 | MirIntrinsic::LockWith { .. }
-                | MirIntrinsic::LockDrop => Some("lock operation"),
+                | MirIntrinsic::LockClone
+                | MirIntrinsic::LockRefCount
+                | MirIntrinsic::LockSet { .. }
+                | MirIntrinsic::LockDrop { .. } => Some("lock operation"),
             };
             if let Some(kind) = forbidden {
                 return Err(Box::new(comptime_error(

@@ -199,6 +199,8 @@ pub struct JitHostState {
     /// Locks currently acquired via `LockAcquire` / `LockWith` on this host,
     /// unwound in LIFO poisoned order if execution traps.
     pub(crate) held_locks: Vec<(u64, slime_tasks::TaskId)>,
+    /// Dynamic `OnceLock` handles currently in `Initializing` state on this host.
+    pub(crate) initializing_once_locks: Vec<u64>,
     /// Instance-owned nested scope memory budget and N-th-allocation fault hook (`C03`).
     pub(crate) memory_budget: crate::limits::MemoryBudget,
 }
@@ -267,6 +269,7 @@ impl JitHostState {
             pending_trap_ops: None,
             last_trap: None,
             held_locks: Vec::new(),
+            initializing_once_locks: Vec::new(),
             memory_budget: crate::limits::MemoryBudget::unlimited(),
         })
     }
@@ -903,7 +906,19 @@ impl JitHostState {
             ("slime_rt_lock_acquire", crate::conc::rt_lock_acquire as *const u8),
             ("slime_rt_lock_release", crate::conc::rt_lock_release as *const u8),
             ("slime_rt_lock_with", crate::conc::rt_lock_with as *const u8),
+            ("slime_rt_lock_clone", crate::calls::once_lock::rt_lock_clone as *const u8),
+            ("slime_rt_lock_refcount", crate::calls::once_lock::rt_lock_refcount as *const u8),
+            ("slime_rt_lock_set", crate::calls::once_lock::rt_lock_set as *const u8),
             ("slime_rt_lock_drop", crate::conc::rt_lock_drop as *const u8),
+            ("slime_rt_fat_clone", crate::calls::once_lock::rt_fat_clone as *const u8),
+            ("slime_rt_once_lock_new", crate::calls::once_lock::rt_once_lock_new as *const u8),
+            ("slime_rt_once_lock_clone", crate::calls::once_lock::rt_once_lock_clone as *const u8),
+            ("slime_rt_once_lock_drop", crate::calls::once_lock::rt_once_lock_drop as *const u8),
+            ("slime_rt_once_lock_is_init", crate::calls::once_lock::rt_once_lock_is_init as *const u8),
+            ("slime_rt_once_lock_begin", crate::calls::once_lock::rt_once_lock_begin as *const u8),
+            ("slime_rt_once_lock_commit", crate::calls::once_lock::rt_once_lock_commit as *const u8),
+            ("slime_rt_once_lock_abort", crate::calls::once_lock::rt_once_lock_abort as *const u8),
+            ("slime_rt_once_lock_read", crate::calls::once_lock::rt_once_lock_read as *const u8),
             ("slime_rt_task_scope_new", crate::conc::rt_task_scope_new as *const u8),
             ("slime_rt_task_scope_set_limit", crate::conc::rt_task_scope_set_limit as *const u8),
             ("slime_rt_task_scope_set_deadline", crate::conc::rt_task_scope_set_deadline as *const u8),

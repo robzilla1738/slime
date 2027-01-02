@@ -400,6 +400,22 @@ fn hash_intrinsic(
                 hash_fid(*fid, self_id, remap, h);
             }
         }
+        Some(MirIntrinsic::LockSet { elem_ty, drop_fn })
+        | Some(MirIntrinsic::LockDrop { elem_ty, drop_fn }) => {
+            10u8.hash(h);
+            elem_ty.hash(h);
+            if let Some(fid) = drop_fn {
+                hash_fid(*fid, self_id, remap, h);
+            }
+        }
+        Some(MirIntrinsic::OnceLockDrop { elem_ty, once_struct, drop_fn }) => {
+            11u8.hash(h);
+            elem_ty.hash(h);
+            once_struct.hash(h);
+            if let Some(fid) = drop_fn {
+                hash_fid(*fid, self_id, remap, h);
+            }
+        }
         Some(MirIntrinsic::OnceGet { id, init_fn, elem_ty, drop_fn }) => {
             9u8.hash(h);
             id.hash(h);
@@ -678,6 +694,12 @@ fn remap_intrinsic_structs(intr: &mut MirIntrinsic, map: &HashMap<StructId, Stru
         | MirIntrinsic::ChanRecvState { elem_ty: inner_ty }
         | MirIntrinsic::NetWait { elem_ty: inner_ty }
         | MirIntrinsic::LockNew { elem_ty: inner_ty }
+        | MirIntrinsic::LockSet { elem_ty: inner_ty, .. }
+        | MirIntrinsic::LockDrop { elem_ty: inner_ty, .. }
+        | MirIntrinsic::OnceLockNew { elem_ty: inner_ty, .. }
+        | MirIntrinsic::OnceLockDrop { elem_ty: inner_ty, .. }
+        | MirIntrinsic::OnceLockCommit { elem_ty: inner_ty, .. }
+        | MirIntrinsic::OnceLockRead { elem_ty: inner_ty, .. }
         | MirIntrinsic::LockWith { elem_ty: inner_ty, .. }
         | MirIntrinsic::ParForReduce { elem_ty: inner_ty, .. } => {
             remap_type_structs(inner_ty, map);
@@ -785,7 +807,10 @@ fn remap_func_ids_in_module(module: &mut Module, map: &HashMap<FuncId, FuncId>) 
         }
         if let Some(intr) = &mut func.intrinsic {
             match intr {
-                MirIntrinsic::SharedDrop { drop_fn: Some(fid), .. } => remap(fid),
+                MirIntrinsic::SharedDrop { drop_fn: Some(fid), .. }
+                | MirIntrinsic::LockSet { drop_fn: Some(fid), .. }
+                | MirIntrinsic::LockDrop { drop_fn: Some(fid), .. }
+                | MirIntrinsic::OnceLockDrop { drop_fn: Some(fid), .. } => remap(fid),
                 MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
                     remap(init_fn);
                     if let Some(fid) = drop_fn {

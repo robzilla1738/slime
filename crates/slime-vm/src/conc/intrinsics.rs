@@ -507,12 +507,81 @@ impl<'m> Vm<'m> {
                 }))
             }
 
-            MirIntrinsic::LockDrop => {
+            MirIntrinsic::LockClone => {
+                let h = arg_u64(&args, 0, "LockClone")?;
+                if !self.locks.contains_key(&h) {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                }
+                let rc = self.lock_refcounts.entry(h).or_insert(1);
+                *rc = rc.saturating_add(1);
+                Ok(Ok(Value::U64(h)))
+            }
+
+            MirIntrinsic::LockRefCount => {
+                let h = arg_u64(&args, 0, "LockRefCount")?;
+                if !self.locks.contains_key(&h) {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                }
+                Ok(Ok(Value::U64(self.lock_refcounts.get(&h).copied().unwrap_or(1))))
+            }
+
+            MirIntrinsic::LockSet { drop_fn, .. } => {
+                let h = arg_u64(&args, 0, "LockSet")?;
+                let new_val = args.into_iter().nth(1).ok_or_else(|| VmError::Runtime("LockSet expects value".into()))?;
+                if !self.locks.contains_key(&h) {
+                    return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock dropped", span));
+                }
+                if let Some(poison) = self.poisoned_locks.get(&h).cloned() {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, &poison.to_string(), span));
+                }
+                if self.locks[&h].locked && self.locks[&h].owner == Some(self.task_id) {
+                    return Err(self.record_trap(TrapCode::Panic, TrapOperandKind::None, h, 0, "re-entrant lock deadlock in VM", span));
+                }
+                let old_val = self.locks.get_mut(&h).map(|lk| std::mem::replace(&mut lk.value, new_val));
+                if let (Some(df), Some(old)) = (drop_fn, old_val) {
+                    let hid = self.next_heap_id;
+                    self.next_heap_id += 1;
+                    self.heap_cells.insert(hid, old);
+                    let res = self.run_nested_call(
+                        df,
+                        vec![Value::Ref(RefTarget::Heap { alloc_id: hid, steps: Vec::new() })],
+                        span,
+                        caps,
+                        tracer,
+                    );
+                    let _ = self.heap_cells.remove(&hid);
+                    let _ = res?;
+                }
+                Ok(Ok(Value::Unit))
+            }
+
+            MirIntrinsic::LockDrop { drop_fn, .. } => {
                 let h = arg_u64(&args, 0, "LockDrop")?;
-                if self.locks.remove(&h).is_none() {
+                if !self.locks.contains_key(&h) {
                     return Err(self.record_trap(TrapCode::StaleHandle, TrapOperandKind::None, h, 0, "Lock double-drop", span));
                 }
+                let rc = self.lock_refcounts.entry(h).or_insert(1);
+                if *rc > 1 {
+                    *rc -= 1;
+                    return Ok(Ok(Value::Unit));
+                }
+                self.lock_refcounts.remove(&h);
+                let removed = self.locks.remove(&h);
                 self.poisoned_locks.remove(&h);
+                if let (Some(df), Some(lk)) = (drop_fn, removed) {
+                    let hid = self.next_heap_id;
+                    self.next_heap_id += 1;
+                    self.heap_cells.insert(hid, lk.value);
+                    let res = self.run_nested_call(
+                        df,
+                        vec![Value::Ref(RefTarget::Heap { alloc_id: hid, steps: Vec::new() })],
+                        span,
+                        caps,
+                        tracer,
+                    );
+                    let _ = self.heap_cells.remove(&hid);
+                    let _ = res?;
+                }
                 self.free_count += 1;
                 self.drop_count += 1;
                 Ok(Ok(Value::Unit))

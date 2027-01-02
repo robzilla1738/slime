@@ -2,6 +2,7 @@
 
 mod ffi;
 mod intrinsics;
+pub(crate) mod once_lock;
 mod invoke;
 mod shared;
 mod statements;

@@ -23,6 +23,7 @@ fn interior_mut_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) ->
         Ty::MutView(_) => Some("mutable view `mut ...`".to_owned()),
         Ty::MutPtr(_) => Some("raw mutable pointer `MutPtr<T>`".to_owned()),
         Ty::Lock(_) => Some("interior lock `Lock<T>`".to_owned()),
+        Ty::OnceLock(inner) => once_lock_cycle_rejection(hir, inner, visited),
         Ty::Chan(_) => Some("mutable channel `Chan<T>`".to_owned()),
         Ty::BuiltinHandle(h) => Some(format!("`@linear` handle `{}`", h.name())),
         Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t) | Ty::SendWaitResult(t) => {
@@ -100,6 +101,63 @@ fn is_mutable_interior_name(name: &str) -> bool {
         || name.starts_with("Atomic")
 }
 
+/// A `OnceLock<T>` inside `Shared<T>` cannot form reference cycles as long as `T` itself
+/// contains no shared/weak/once/interior-mutability/erased-callable indirection.
+fn once_lock_cycle_rejection(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -> Option<String> {
+    match ty {
+        Ty::Shared(_) | Ty::Weak(_) => {
+            Some("`OnceLock<T>` inside `Shared` cannot hold `Shared`/`Weak` (cycle risk)".to_owned())
+        }
+        Ty::OnceLock(_) => {
+            Some("nested `OnceLock<T>` inside `Shared<OnceLock<...>>`".to_owned())
+        }
+        Ty::Closure { .. } | Ty::Fn { .. } => {
+            Some("closure inside `Shared<OnceLock<...>>`".to_owned())
+        }
+        Ty::Infer(_) => {
+            Some("unannotated `OnceLock<T>` inside `Shared` (specify `Shared<OnceLock<T>>`)".to_owned())
+        }
+        Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t)
+        | Ty::Array(t, _) | Ty::Slice(t) | Ty::View(t) | Ty::Owned(t) | Ty::Box(t) => {
+            once_lock_cycle_rejection(hir, t, visited)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => {
+            once_lock_cycle_rejection(hir, a, visited)
+                .or_else(|| once_lock_cycle_rejection(hir, b, visited))
+        }
+        Ty::Tuple(ts) => ts.iter().find_map(|t| once_lock_cycle_rejection(hir, t, visited)),
+        Ty::Named(did, args) => {
+            if let Some(why) = interior_mut_inner(hir, ty, visited) {
+                return Some(why);
+            }
+            if !visited.insert(*did) {
+                return None;
+            }
+            let found = hir.structs.get(did).and_then(|s| {
+                s.fields.iter().find_map(|f| {
+                    let fty = subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                    once_lock_cycle_rejection(hir, &fty, visited)
+                })
+            }).or_else(|| {
+                hir.enums.get(did).and_then(|e| {
+                    e.variants.iter().find_map(|v| match &v.kind {
+                        slime_hir::HirVariantKind::Unit => None,
+                        slime_hir::HirVariantKind::Tuple(ts) => ts.iter().find_map(|t| {
+                            once_lock_cycle_rejection(hir, &subst_ty(&resolve_hir_type(hir, t), args), visited)
+                        }),
+                        slime_hir::HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                            once_lock_cycle_rejection(hir, &subst_ty(&resolve_hir_type(hir, &f.ty), args), visited)
+                        }),
+                    })
+                })
+            });
+            visited.remove(did);
+            found.or_else(|| args.iter().find_map(|a| once_lock_cycle_rejection(hir, a, visited)))
+        }
+        _ => interior_mut_inner(hir, ty, visited),
+    }
+}
+
 /// Returns `true` if `ty` directly or transitively stores a borrowed `dyn Trait` fat pointer.
 pub(super) fn contains_dyn_trait(hir: &HirModule, ty: &Ty) -> bool {
     let mut visited = HashSet::new();
@@ -157,6 +215,7 @@ fn heap_feature_inner(
     match ty {
         Ty::Shared(_) => Some("Shared<T>"),
         Ty::Weak(_) => Some("Weak<T>"),
+        Ty::OnceLock(_) => Some("OnceLock<T>"),
         Ty::Box(_) => Some("Box<T>"),
         Ty::BoxDyn(_) => Some("Box<dyn Trait>"),
         Ty::Closure { .. } => Some("stored closure (Fn/FnMut/FnOnce)"),

@@ -441,6 +441,8 @@ pub enum Ty {
     BuiltinHandle(HandleKind),
     /// Fair FIFO ticket lock protecting `T` (`Lock<T>`).
     Lock(Box<Ty>),
+    /// Atomic refcounted thread-safe lazy once-initialized cell (`OnceLock<T>`).
+    OnceLock(Box<Ty>),
     /// Sequentially-consistent atomic `u64` cell.
     AtomicU64,
     /// Sequentially-consistent atomic `bool` cell.
@@ -671,6 +673,7 @@ impl Ty {
             BuiltinSym::DesktopWindow => Self::BuiltinHandle(HandleKind::DesktopWindow),
             BuiltinSym::PickedFile => Self::BuiltinHandle(HandleKind::PickedFile),
             BuiltinSym::Lock => Self::Lock(Box::new(arg0(Self::Error))),
+            BuiltinSym::OnceLock => Self::OnceLock(Box::new(arg0(Self::Error))),
             BuiltinSym::AtomicU64 => Self::AtomicU64,
             BuiltinSym::AtomicBool => Self::AtomicBool,
             BuiltinSym::Box => match arg0(Self::Error) {
@@ -716,7 +719,7 @@ impl Ty {
     /// This includes named non-Copy enums even when all payloads are scalars.
     /// The checker and the calling convention must agree on these loans.
     pub fn read_by_reference(&self, hir: &HirModule) -> bool {
-        matches!(self, Self::VecList(_) | Self::Map(..) | Self::Set(_) | Self::String)
+        matches!(self, Self::VecList(_) | Self::Map(..) | Self::Set(_) | Self::String | Self::Box(_))
             || matches!(self, Self::Named(id, _) if
                 (hir.structs.contains_key(id) || hir.enums.contains_key(id)) && !self.is_copy(hir))
     }
@@ -803,6 +806,7 @@ impl Ty {
             | Self::BuiltinHandle(_)
             | Self::WaitEvent(_)
             | Self::Lock(_)
+            | Self::OnceLock(_)
             | Self::AtomicU64
             | Self::AtomicBool
             | Self::BoxDyn(_)
@@ -1069,6 +1073,7 @@ impl TypeCtx {
             | Ty::SendWaitResult(t)
             | Ty::WaitEvent(t)
             | Ty::Lock(t)
+            | Ty::OnceLock(t)
             | Ty::Iter(t)
             | Ty::Tape(t)
             | Ty::DiffWitness(t)
@@ -1179,6 +1184,7 @@ impl TypeCtx {
             (Ty::SendWaitResult(a), Ty::SendWaitResult(b)) => self.unify(a, b),
             (Ty::WaitEvent(a), Ty::WaitEvent(b)) => self.unify(a, b),
             (Ty::Lock(a), Ty::Lock(b)) => self.unify(a, b),
+            (Ty::OnceLock(a), Ty::OnceLock(b)) => self.unify(a, b),
             (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::BoxDyn(a), Ty::BoxDyn(b)) => a == b,
             (Ty::Iter(a), Ty::Iter(b)) => self.unify(a, b),
@@ -1348,7 +1354,7 @@ impl TypeCtx {
             | Ty::DiffWitness(t) | Ty::Owned(t) | Ty::Shared(t) | Ty::Weak(t) | Ty::Box(t) | Ty::Ptr(t)
             | Ty::MutPtr(t) | Ty::Secret(t) | Ty::Wrapping(t) | Ty::Saturating(t) | Ty::Chan(t)
             | Ty::RecvState(t) | Ty::SendOwnedResult(t) | Ty::RecvWaitResult(t)
-            | Ty::SendWaitResult(t) | Ty::WaitEvent(t) | Ty::Lock(t) | Ty::Iter(t)
+            | Ty::SendWaitResult(t) | Ty::WaitEvent(t) | Ty::Lock(t) | Ty::OnceLock(t) | Ty::Iter(t)
             | Ty::Slice(t) | Ty::View(t) | Ty::MutView(t) | Ty::Range(t) => self.occurs(var_id, t),
             Ty::Array(t, len) => {
                 matches!(len, Some(ConstLen::Infer(v)) if self.occurs(var_id, &Ty::Infer(*v))) || self.occurs(var_id, t)

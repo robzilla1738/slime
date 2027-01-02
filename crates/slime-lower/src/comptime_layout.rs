@@ -639,6 +639,7 @@ fn hash_pure_intrinsic(h: &mut Sha256, module: &Module, intr: Option<&MirIntrins
             if let Some(vt) = module.vtables.get(vtable.index()) {
                 hash_type_key(h, module, &vt.concrete_ty);
                 hash_opt_fn_name(h, module, vt.drop_fn);
+                h.update_u64(u64::from(module.copy_env_vtables.contains(vtable)));
                 h.update_u64(vt.methods.len() as u64);
                 for &m in &vt.methods {
                     hash_fn_name(h, module, m);

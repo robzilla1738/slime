@@ -530,11 +530,38 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
                 }
             }
             crate::ir::MirIntrinsic::FatPtrCall { fat_struct, .. }
+            | crate::ir::MirIntrinsic::FatPtrClone { fat_struct }
             | crate::ir::MirIntrinsic::FatPtrDrop { fat_struct } => {
                 if !module.fat_ptr_structs.contains_key(fat_struct) {
                     diags.push(err(
                         "E_BAD_FAT_PTR",
                         format!("intrinsic in `{}` references unregistered fat struct {:?}", func.name, fat_struct),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::OnceLockNew { once_struct, .. }
+            | crate::ir::MirIntrinsic::OnceLockClone { once_struct }
+            | crate::ir::MirIntrinsic::OnceLockDrop { once_struct, .. }
+            | crate::ir::MirIntrinsic::OnceLockIsInit { once_struct }
+            | crate::ir::MirIntrinsic::OnceLockBegin { once_struct }
+            | crate::ir::MirIntrinsic::OnceLockCommit { once_struct, .. }
+            | crate::ir::MirIntrinsic::OnceLockAbort { once_struct }
+            | crate::ir::MirIntrinsic::OnceLockRead { once_struct, .. } => {
+                if !module.once_lock_structs.contains_key(once_struct) {
+                    diags.push(err(
+                        "E_BAD_INTRINSIC",
+                        format!("intrinsic in `{}` references unregistered OnceLock struct {:?}", func.name, once_struct),
+                        func.span,
+                    ));
+                }
+            }
+            crate::ir::MirIntrinsic::LockSet { drop_fn, .. }
+            | crate::ir::MirIntrinsic::LockDrop { drop_fn, .. } => {
+                if drop_fn.is_some_and(|df| module.functions.get(df.index()).is_none()) {
+                    diags.push(err(
+                        "E_BAD_FUNC_ID",
+                        format!("Lock drop_fn {:?} does not exist", drop_fn),
                         func.span,
                     ));
                 }
@@ -606,9 +633,10 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
             | crate::ir::MirIntrinsic::ChanStat
             | crate::ir::MirIntrinsic::ChanDrop
             | crate::ir::MirIntrinsic::LockNew { .. }
+            | crate::ir::MirIntrinsic::LockClone
+            | crate::ir::MirIntrinsic::LockRefCount
             | crate::ir::MirIntrinsic::LockAcquire
             | crate::ir::MirIntrinsic::LockRelease
-            | crate::ir::MirIntrinsic::LockDrop
             | crate::ir::MirIntrinsic::TaskScopeNew
             | crate::ir::MirIntrinsic::TaskScopeSetLimit
             | crate::ir::MirIntrinsic::TaskScopeSetDeadline
@@ -712,7 +740,7 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
                 let Some(param) = glue.locals.first() else { return false };
                 use crate::ir::MirIntrinsic::*;
                 match glue.intrinsic {
-                    Some(AtomicU64Drop | AtomicBoolDrop | LockDrop | ChanDrop) =>
+                    Some(AtomicU64Drop | AtomicBoolDrop | LockDrop { .. } | ChanDrop) =>
                         handle.ty == Type::U64 && param.ty == Type::U64,
                     None => glue.extern_c.is_none() && module.type_needs_drop(&handle.ty)
                         && matches!(&param.ty, Type::Ref { inner, .. } if **inner == handle.ty),

@@ -314,6 +314,7 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::SendWaitResult(t) => Ty::SendWaitResult(Box::new(subst_ty(t, args))),
         Ty::WaitEvent(t) => Ty::WaitEvent(Box::new(subst_ty(t, args))),
         Ty::Lock(t) => Ty::Lock(Box::new(subst_ty(t, args))),
+        Ty::OnceLock(t) => Ty::OnceLock(Box::new(subst_ty(t, args))),
         Ty::Iter(e) => Ty::Iter(Box::new(subst_ty(e, args))),
         Ty::Closure { kind, params, ret, needs } => Ty::Closure {
             kind: *kind,

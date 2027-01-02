@@ -27,6 +27,7 @@ fn contains_unknown_ty(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefId>) -
         | Ty::Saturating(t)
         | Ty::Chan(t)
         | Ty::Lock(t)
+        | Ty::OnceLock(t)
         | Ty::Ptr(t)
         | Ty::MutPtr(t)
         | Ty::RecvState(t)

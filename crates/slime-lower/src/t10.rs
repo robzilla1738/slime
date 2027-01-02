@@ -58,6 +58,10 @@ pub(super) struct T10State {
     pub(super) generators: HashMap<DefId, (StructId, FuncId, Type, Option<FuncId>)>,
     pub(super) once_getters: HashMap<DefId, FuncId>,
     once_counter: u32,
+    pub(super) once_lock_structs: HashMap<Type, StructId>,
+    once_lock_stubs: HashMap<(StructId, once_lock::OnceLockOp), FuncId>,
+    pub(super) fat_clone_stubs: HashMap<StructId, FuncId>,
+    pub(super) value_drop_fns: HashMap<Type, FuncId>,
 }
 
 /// Returns `true` if `ty` is or transitively contains a `T10` owned heap handle
@@ -77,6 +81,7 @@ fn owned_contains_inner(
     match ty {
         Type::Struct(sid) => {
             if module.shared_structs.contains_key(sid)
+                || module.once_lock_structs.contains_key(sid)
                 || module.fat_ptr_structs.get(sid).is_some_and(|d| d.owned)
             {
                 return true;
@@ -674,6 +679,20 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 bc.cur_block = next_bb;
             }
+            Type::Struct(sid) if self.module.once_lock_structs.contains_key(sid) => {
+                let inner_ty = self.module.once_lock_structs[sid].clone();
+                let stub = self.ensure_once_lock_stub(&inner_ty, once_lock::OnceLockOp::Drop);
+                let carrier = self.copy_carrier(bc, &place, *sid, span);
+                let next_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                    callee: Operand::FuncRef(stub),
+                    args: vec![carrier],
+                    dst: None,
+                    next: next_bb,
+                    span,
+                });
+                bc.cur_block = next_bb;
+            }
             Type::Struct(sid) if self.module.fat_ptr_structs.get(sid).is_some_and(|d| d.owned) => {
                 let stub = self.ensure_fat_drop_stub(*sid);
                 let carrier = self.copy_carrier(bc, &place, *sid, span);
@@ -1105,4 +1124,6 @@ impl<'a> MirLowerCtx<'a> {
 
 #[path = "t10/closures.rs"]
 mod closures;
+#[path = "t10/once_lock.rs"]
+mod once_lock;
 pub(super) use closures::ClosureSig;

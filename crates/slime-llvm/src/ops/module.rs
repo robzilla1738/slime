@@ -559,13 +559,26 @@ pub(crate) fn emit_module_inner(
             once_cells.entry(*id).or_insert((elem_ty, *drop_fn));
         }
     }
-    if !once_cells.is_empty() {
-        if options.target == Target::Native {
-            let _ = writeln!(out, "@__slime_once_tid = internal thread_local global i8 0, align 4");
-            if !options.native_triple.contains("windows") {
-                let _ = writeln!(out, "declare i32 @sched_yield()");
-            }
+    let needs_dyn_once_tls = m
+        .functions
+        .iter()
+        .any(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::OnceLockBegin { .. })));
+    if (!once_cells.is_empty() || needs_dyn_once_tls) && options.target == Target::Native {
+        let _ = writeln!(out, "@__slime_once_tid = internal thread_local global i8 0, align 4");
+        if !options.native_triple.contains("windows") {
+            let _ = writeln!(out, "declare i32 @sched_yield()");
         }
+    }
+    if needs_dyn_once_tls && options.target == Target::Native {
+        let _ = writeln!(out, "define weak void @__slime_task_push_cleanup(ptr %fn, ptr %ctx) nounwind #0 {{ ret void }}");
+        let _ = writeln!(out, "define weak void @__slime_task_pop_cleanup() nounwind #0 {{ ret void }}");
+        let _ = writeln!(out, "define internal void @__slime_once_abort_cb(ptr %blk) nounwind #0 {{");
+        let _ = writeln!(out, "entry:");
+        let _ = writeln!(out, "  store atomic i64 0, ptr %blk release, align 8");
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}");
+    }
+    if !once_cells.is_empty() {
         let mut once_drops: Vec<(u32, &Type, slime_mir::FuncId)> = Vec::new();
         for (&id, &(elem_ty, drop_fn)) in &once_cells {
             let lty = llvm_type(m, elem_ty);

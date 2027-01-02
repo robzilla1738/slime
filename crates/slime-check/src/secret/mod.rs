@@ -182,6 +182,7 @@ fn ty_contains_secret_inner(hir: &HirModule, ty: &Ty, visited: &mut HashSet<DefI
         | Ty::Box(t)
         | Ty::Chan(t)
         | Ty::Lock(t)
+        | Ty::OnceLock(t)
         | Ty::RecvState(t)
         | Ty::SendOwnedResult(t)
         | Ty::RecvWaitResult(t)

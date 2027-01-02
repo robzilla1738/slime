@@ -414,6 +414,50 @@ impl<'a> MirLowerCtx<'a> {
                             }
                             return;
                         }
+                    } else if let HirExprKind::MethodCall {
+                        base,
+                        method,
+                        args,
+                        ..
+                    } = &init.kind
+                    {
+                        if method == "clone" && args.is_empty() {
+                            if let HirExprKind::Path { segments, res: Resolution::Local(src) } = &base.kind {
+                                if segments.len() == 1 {
+                                    if let Some((fid, caps)) = bc.callbacks.get(src).cloned() {
+                                        let all_copy = caps.iter().all(|op| {
+                                            let cty = self.operand_ty(&bc.func, op);
+                                            !matches!(cty, Type::Ref { .. }) && self.is_copy_env_type(&cty)
+                                        });
+                                        if !all_copy {
+                                            let _ = self.unsupported_value(span, "cannot clone closure with non-Copy or borrowed captures");
+                                            return;
+                                        }
+                                        let cloned_caps: Vec<Operand> = caps
+                                            .into_iter()
+                                            .map(|op| {
+                                                let cty = self.operand_ty(&bc.func, &op);
+                                                let snap = bc.value_local(op, cty, span);
+                                                Operand::Copy(Place::local(snap))
+                                            })
+                                            .collect();
+                                        let is_non_capturing = cloned_caps.is_empty();
+                                        bc.callbacks.insert(*local, (fid, cloned_caps));
+                                        if is_non_capturing {
+                                            let ty = self.function_value_type(fid);
+                                            let ml = bc.func.add_local(name.clone(), ty, *is_mut, span);
+                                            bc.locals.insert(*local, ml);
+                                            bc.emit(Statement::Assign {
+                                                place: Place::local(ml),
+                                                rvalue: Rvalue::Use(Operand::FuncRef(fid)),
+                                                span,
+                                            });
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                     } else if let HirExprKind::Path {
                         segments,
                         res: Resolution::Local(src),

@@ -232,6 +232,8 @@ pub enum BuiltinSym {
     PickedFile,
     /// `Lock<T>` fair FIFO ticket lock handle.
     Lock,
+    /// `OnceLock<T>` thread-safe lazy once-initialized cell handle.
+    OnceLock,
     /// `AtomicU64` sequentially-consistent atomic counter.
     AtomicU64,
     /// `AtomicBool` sequentially-consistent atomic flag.
@@ -528,6 +530,7 @@ impl BuiltinSym {
             "DesktopWindow" => Self::DesktopWindow,
             "PickedFile" => Self::PickedFile,
             "Lock" => Self::Lock,
+            "OnceLock" => Self::OnceLock,
             "AtomicU64" => Self::AtomicU64,
             "AtomicBool" => Self::AtomicBool,
             "TaskScope" => Self::TaskScope,

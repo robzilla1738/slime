@@ -17,12 +17,12 @@ use crate::mir_lower::{
     collect_free_locals_expr, BodyCtx, MirLowerCtx,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ConcKind {
     AtomicU64,
     AtomicBool,
     Chan,
-    Lock,
+    Lock(Type),
 }
 
 #[derive(Default)]
@@ -88,7 +88,7 @@ impl<'a> MirLowerCtx<'a> {
             Some(Ty::AtomicU64) => ConcKind::AtomicU64,
             Some(Ty::AtomicBool) => ConcKind::AtomicBool,
             Some(Ty::Chan(_)) => ConcKind::Chan,
-            Some(Ty::Lock(_)) => ConcKind::Lock,
+            Some(Ty::Lock(elem)) => ConcKind::Lock(self.lower_checked_ty(elem)),
             _ => return,
         };
         bc.conc_locals.insert(ml, kind);
@@ -98,22 +98,26 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     pub(super) fn emit_conc_drop_local(&mut self, bc: &mut BodyCtx, ml: LocalId, span: MirSpan) -> bool {
-        let Some(&kind) = bc.conc_locals.get(&ml) else {
+        let Some(kind) = bc.conc_locals.get(&ml).cloned() else {
             return false;
         };
-        let fid = self.conc_drop_fn(kind, span);
+        let fid = self.conc_drop_fn(&kind, span);
         let _ = self.call_stub(bc, fid, vec![Operand::copy_local(ml)], Type::Unit, span);
         true
     }
 
-    fn conc_drop_fn(&mut self, kind: ConcKind, span: MirSpan) -> FuncId {
+    fn conc_drop_fn(&mut self, kind: &ConcKind, span: MirSpan) -> FuncId {
         let (name, intr) = match kind {
-            ConcKind::AtomicU64 => ("__conc_au64_drop", MirIntrinsic::AtomicU64Drop),
-            ConcKind::AtomicBool => ("__conc_abool_drop", MirIntrinsic::AtomicBoolDrop),
-            ConcKind::Chan => ("__conc_chan_drop", MirIntrinsic::ChanDrop),
-            ConcKind::Lock => ("__conc_lock_drop", MirIntrinsic::LockDrop),
+            ConcKind::AtomicU64 => ("__conc_au64_drop".to_owned(), MirIntrinsic::AtomicU64Drop),
+            ConcKind::AtomicBool => ("__conc_abool_drop".to_owned(), MirIntrinsic::AtomicBoolDrop),
+            ConcKind::Chan => ("__conc_chan_drop".to_owned(), MirIntrinsic::ChanDrop),
+            ConcKind::Lock(elem_ty) => {
+                let drop_fn = self.ensure_value_drop_fn(elem_ty);
+                let name = format!("__conc_lock_drop_{}", Self::chan_stub_suffix(elem_ty));
+                (name, MirIntrinsic::LockDrop { elem_ty: elem_ty.clone(), drop_fn })
+            }
         };
-        self.get_or_add_conc_stub(name.to_owned(), vec![("h", Type::U64, false)], Type::Unit, intr, span)
+        self.get_or_add_conc_stub(name, vec![("h", Type::U64, false)], Type::Unit, intr, span)
     }
 
     // Scope ownership is erased for handles in MIR. Retain the same order and
@@ -123,8 +127,8 @@ impl<'a> MirLowerCtx<'a> {
             if bc.moved_owned.contains(&local) {
                 continue;
             }
-            let drop_fn = if let Some(&kind) = bc.conc_locals.get(&local) {
-                self.conc_drop_fn(kind, span)
+            let drop_fn = if let Some(kind) = bc.conc_locals.get(&local).cloned() {
+                self.conc_drop_fn(&kind, span)
             } else {
                 let ty = &bc.func.locals[local.index()].ty;
                 let Some(drop_fn) = self.ensure_t10_drop_fn(ty) else { continue };

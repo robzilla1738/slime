@@ -56,7 +56,7 @@ fn multiple_tickets_in_each_task_and_parent_reacquire() {
     );
     let take = intrinsic(&mut m, "take", 1, Type::Unit, MirIntrinsic::LockAcquire);
     let release = intrinsic(&mut m, "release", 1, Type::Unit, MirIntrinsic::LockRelease);
-    let drop_lock = intrinsic(&mut m, "drop_lock", 1, Type::Unit, MirIntrinsic::LockDrop);
+    let drop_lock = intrinsic(&mut m, "drop_lock", 1, Type::Unit, MirIntrinsic::LockDrop { elem_ty: Type::U64, drop_fn: None });
     let scope = intrinsic(&mut m, "scope", 0, Type::U64, MirIntrinsic::TaskScopeNew);
     let join = intrinsic(&mut m, "join", 1, Type::I32, MirIntrinsic::TaskScopeJoin);
     let copy = |id| Operand::Copy(Place::local(id));
