@@ -49,12 +49,21 @@ pub(super) fn compute_entry_intervals(f: &Function) -> Vec<Option<Vec<Option<Int
         Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => env[p.local.index()],
         _ => None,
     };
-    let reset = |li: usize, env: &mut [Option<Interval>], preds: &mut [Option<(LocalId, BinOp, Operand)>]| {
+    let reset = |li: usize,
+                 env: &mut [Option<Interval>],
+                 preds: &mut [Option<(LocalId, BinOp, Operand)>],
+                 copy_of: &mut [Option<LocalId>]| {
         env[li] = bounds[li];
         preds[li] = None;
         let lid = LocalId(li as u32);
         for slot in preds.iter_mut() {
             if matches!(slot, Some((xl, _, rhs)) if *xl == lid || plain(rhs) == Some(lid)) {
+                *slot = None;
+            }
+        }
+        copy_of[li] = None;
+        for slot in copy_of.iter_mut() {
+            if *slot == Some(lid) {
                 *slot = None;
             }
         }
@@ -66,16 +75,31 @@ pub(super) fn compute_entry_intervals(f: &Function) -> Vec<Option<Vec<Option<Int
         };
         visits[bid.index()] += 1;
         let mut preds: Vec<Option<(LocalId, BinOp, Operand)>> = vec![None; nlocals];
+        let mut copy_of: Vec<Option<LocalId>> = vec![None; nlocals];
         let bb = &f.blocks[bid.index()];
         for s in &bb.stmts {
             match s {
                 Statement::Assign { place, rvalue, .. } => {
                     let li = place.local.index();
                     if !place.is_plain_local() || borrowed.contains(&place.local) {
-                        reset(li, &mut env, &mut preds);
+                        reset(li, &mut env, &mut preds, &mut copy_of);
                         continue;
                     }
                     if let Some(b) = bounds[li] {
+                        let next_copy = match rvalue {
+                            Rvalue::Use(op) => plain(op).and_then(|src| {
+                                if !borrowed.contains(&src)
+                                    && bounds[src.index()].is_some()
+                                    && f.locals[src.index()].ty == f.locals[li].ty
+                                {
+                                    let root = copy_of[src.index()].unwrap_or(src);
+                                    (root != place.local).then_some(root)
+                                } else {
+                                    None
+                                }
+                            }),
+                            _ => None,
+                        };
                         let next = match rvalue {
                             Rvalue::Use(op) => op_iv(&env, op).and_then(|r| r.intersect(b)).unwrap_or(b),
                             Rvalue::BinaryOp { op, lhs, rhs } => match (op_iv(&env, lhs), op_iv(&env, rhs)) {
@@ -129,97 +153,106 @@ pub(super) fn compute_entry_intervals(f: &Function) -> Vec<Option<Vec<Option<Int
                             },
                             _ => b,
                         };
-                        reset(li, &mut env, &mut preds);
+                        reset(li, &mut env, &mut preds, &mut copy_of);
                         env[li] = Some(next);
+                        copy_of[li] = next_copy;
                     } else {
                         let saved = match rvalue {
                             Rvalue::BinaryOp { op, lhs, rhs }
                                 if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) =>
                             {
                                 plain(lhs)
+                                    .map(|xl| copy_of[xl.index()].unwrap_or(xl))
                                     .filter(|xl| {
                                         xl.index() != li
                                             && !borrowed.contains(xl)
                                             && plain(rhs).is_none_or(|rl| {
+                                                let rl = copy_of[rl.index()].unwrap_or(rl);
                                                 rl.index() != li && !borrowed.contains(&rl)
                                             })
                                     })
-                                    .map(|xl| (xl, *op, rhs.clone()))
+                                    .map(|xl| {
+                                        let r = match plain(rhs).and_then(|rl| copy_of[rl.index()]) {
+                                            Some(root) => Operand::copy_local(root),
+                                            None => rhs.clone(),
+                                        };
+                                        (xl, *op, r)
+                                    })
                             }
                             _ => None,
                         };
-                        reset(li, &mut env, &mut preds);
+                        reset(li, &mut env, &mut preds, &mut copy_of);
                         preds[li] = saved;
                     }
                 }
                 Statement::Swap { a, b, .. } => {
-                    reset(a.local.index(), &mut env, &mut preds);
-                    reset(b.local.index(), &mut env, &mut preds);
+                    reset(a.local.index(), &mut env, &mut preds, &mut copy_of);
+                    reset(b.local.index(), &mut env, &mut preds, &mut copy_of);
                 }
-                Statement::Drop { place, .. } => reset(place.local.index(), &mut env, &mut preds),
+                Statement::Drop { place, .. } => reset(place.local.index(), &mut env, &mut preds, &mut copy_of),
                 Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
-                    reset(local.index(), &mut env, &mut preds);
+                    reset(local.index(), &mut env, &mut preds, &mut copy_of);
                 }
                 Statement::CapabilityCall { dst, .. } => {
                     if let Some(d) = dst {
-                        reset(d.local.index(), &mut env, &mut preds);
+                        reset(d.local.index(), &mut env, &mut preds, &mut copy_of);
                     }
                     for &bl in &borrowed {
-                        reset(bl.index(), &mut env, &mut preds);
+                        reset(bl.index(), &mut env, &mut preds, &mut copy_of);
                     }
                 }
                 Statement::TableRetainMut { table, .. }
                 | Statement::TablePairMut { table, .. }
                 | Statement::TableForEachPairMut { table, .. } => {
-                    reset(table.local.index(), &mut env, &mut preds);
+                    reset(table.local.index(), &mut env, &mut preds, &mut copy_of);
                     for &bl in &borrowed {
-                        reset(bl.index(), &mut env, &mut preds);
+                        reset(bl.index(), &mut env, &mut preds, &mut copy_of);
                     }
                 }
                 Statement::ColumnsRetainMut { columns, .. } => {
-                    reset(columns.local.index(), &mut env, &mut preds);
+                    reset(columns.local.index(), &mut env, &mut preds, &mut copy_of);
                     for &bl in &borrowed {
-                        reset(bl.index(), &mut env, &mut preds);
+                        reset(bl.index(), &mut env, &mut preds, &mut copy_of);
                     }
                 }
                 Statement::ColumnsWithAt { columns, dst, .. } => {
-                    reset(columns.local.index(), &mut env, &mut preds);
+                    reset(columns.local.index(), &mut env, &mut preds, &mut copy_of);
                     if let Some(d) = dst {
-                        reset(d.local.index(), &mut env, &mut preds);
+                        reset(d.local.index(), &mut env, &mut preds, &mut copy_of);
                     }
                     for &bl in &borrowed {
-                        reset(bl.index(), &mut env, &mut preds);
+                        reset(bl.index(), &mut env, &mut preds, &mut copy_of);
                     }
                 }
                 Statement::TableRemove { table, dst, .. }
                 | Statement::TableSwapRemove { table, dst, .. } => {
-                    reset(table.local.index(), &mut env, &mut preds);
+                    reset(table.local.index(), &mut env, &mut preds, &mut copy_of);
                     if let Some(d) = dst {
-                        reset(d.local.index(), &mut env, &mut preds);
+                        reset(d.local.index(), &mut env, &mut preds, &mut copy_of);
                     }
                 }
                 Statement::TableTake { table, dst, .. } => {
-                    reset(table.local.index(), &mut env, &mut preds);
-                    reset(dst.local.index(), &mut env, &mut preds);
+                    reset(table.local.index(), &mut env, &mut preds, &mut copy_of);
+                    reset(dst.local.index(), &mut env, &mut preds, &mut copy_of);
                 }
                 Statement::ColumnsPop { columns, dst, .. }
                 | Statement::ColumnsRemove { columns, dst, .. }
                 | Statement::ColumnsSwapRemove { columns, dst, .. } => {
-                    reset(columns.local.index(), &mut env, &mut preds);
+                    reset(columns.local.index(), &mut env, &mut preds, &mut copy_of);
                     if let Some(d) = dst {
-                        reset(d.local.index(), &mut env, &mut preds);
+                        reset(d.local.index(), &mut env, &mut preds, &mut copy_of);
                     }
                 }
                 Statement::TableReserve { table, .. }
                 | Statement::TableSet { table, .. }
                 | Statement::TableSetAt { table, .. } => {
-                    reset(table.local.index(), &mut env, &mut preds);
+                    reset(table.local.index(), &mut env, &mut preds, &mut copy_of);
                 }
                 Statement::ColumnsReserve { columns, .. }
                 | Statement::ColumnsClear { columns, .. }
                 | Statement::ColumnsPush { columns, .. }
                 | Statement::ColumnsSetAt { columns, .. } => {
-                    reset(columns.local.index(), &mut env, &mut preds);
+                    reset(columns.local.index(), &mut env, &mut preds, &mut copy_of);
                 }
                 Statement::WriteGlobal { .. }
                 | Statement::Print { .. }
@@ -296,9 +329,29 @@ pub(super) fn compute_entry_intervals(f: &Function) -> Vec<Option<Vec<Option<Int
                             };
                             if let Some(iv) = tr.intersect(xb) {
                                 te[xl.index()] = Some(iv);
+                                for (ci, root) in copy_of.iter().enumerate() {
+                                    if *root == Some(xl) {
+                                        if let Some(cb) = bounds[ci] {
+                                            let cur = te[ci].unwrap_or(cb);
+                                            if let Some(civ) = cur.intersect(iv) {
+                                                te[ci] = Some(civ);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if let Some(iv) = er.intersect(xb) {
                                 ee[xl.index()] = Some(iv);
+                                for (ci, root) in copy_of.iter().enumerate() {
+                                    if *root == Some(xl) {
+                                        if let Some(cb) = bounds[ci] {
+                                            let cur = ee[ci].unwrap_or(cb);
+                                            if let Some(civ) = cur.intersect(iv) {
+                                                ee[ci] = Some(civ);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -359,11 +412,20 @@ pub(super) fn compute_entry_lt_facts(f: &Function) -> Vec<Option<BTreeSet<(Local
         Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => Some(p.local),
         _ => None,
     };
-    let kill = |lid: LocalId, lt: &mut BTreeSet<(LocalId, LocalId)>, preds: &mut [Option<(LocalId, LocalId)>]| {
+    let kill = |lid: LocalId,
+                lt: &mut BTreeSet<(LocalId, LocalId)>,
+                preds: &mut [Option<(LocalId, LocalId)>],
+                copy_of: &mut [Option<LocalId>]| {
         lt.retain(|&(a, b)| a != lid && b != lid);
         preds[lid.index()] = None;
         for slot in preds.iter_mut() {
             if matches!(slot, Some((a, b)) if *a == lid || *b == lid) {
+                *slot = None;
+            }
+        }
+        copy_of[lid.index()] = None;
+        for slot in copy_of.iter_mut() {
+            if *slot == Some(lid) {
                 *slot = None;
             }
         }
@@ -384,34 +446,69 @@ pub(super) fn compute_entry_lt_facts(f: &Function) -> Vec<Option<BTreeSet<(Local
             continue;
         }
         let mut preds: Vec<Option<(LocalId, LocalId)>> = vec![None; nlocals];
+        let mut copy_of: Vec<Option<LocalId>> = vec![None; nlocals];
         let bb = &f.blocks[bid.index()];
         for s in &bb.stmts {
             match s {
                 Statement::Assign { place, rvalue, .. } => {
                     let li = place.local.index();
-                    kill(place.local, &mut lt, &mut preds);
-                    if place.is_plain_local() && !borrowed.contains(&place.local) {
-                        if let Rvalue::BinaryOp { op: BinOp::Lt, lhs, rhs } = rvalue {
-                            if let (Some(xl), Some(rl)) = (plain(lhs), plain(rhs)) {
-                                if xl != rl
-                                    && !borrowed.contains(&xl)
-                                    && !borrowed.contains(&rl)
-                                    && is_int(xl)
-                                    && f.locals[xl.index()].ty == f.locals[rl.index()].ty
+                    let next_copy = if place.is_plain_local()
+                        && !borrowed.contains(&place.local)
+                        && is_int(place.local)
+                    {
+                        match rvalue {
+                            Rvalue::Use(op) => plain(op).and_then(|src| {
+                                if !borrowed.contains(&src)
+                                    && is_int(src)
+                                    && f.locals[src.index()].ty == f.locals[li].ty
                                 {
-                                    preds[li] = Some((xl, rl));
+                                    let root = copy_of[src.index()].unwrap_or(src);
+                                    (root != place.local).then_some(root)
+                                } else {
+                                    None
                                 }
-                            }
+                            }),
+                            _ => None,
                         }
-                    }
+                    } else {
+                        None
+                    };
+                    let next_pred = if place.is_plain_local() && !borrowed.contains(&place.local) {
+                        match rvalue {
+                            Rvalue::BinaryOp { op: BinOp::Lt, lhs, rhs } => {
+                                plain(lhs).zip(plain(rhs)).and_then(|(xl, rl)| {
+                                    let xl = copy_of[xl.index()].unwrap_or(xl);
+                                    let rl = copy_of[rl.index()].unwrap_or(rl);
+                                    if xl != rl
+                                        && !borrowed.contains(&xl)
+                                        && !borrowed.contains(&rl)
+                                        && is_int(xl)
+                                        && f.locals[xl.index()].ty == f.locals[rl.index()].ty
+                                    {
+                                        Some((xl, rl))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    kill(place.local, &mut lt, &mut preds, &mut copy_of);
+                    copy_of[li] = next_copy;
+                    preds[li] = next_pred;
                 }
                 Statement::Swap { a, b, .. } => {
-                    kill(a.local, &mut lt, &mut preds);
-                    kill(b.local, &mut lt, &mut preds);
+                    kill(a.local, &mut lt, &mut preds, &mut copy_of);
+                    kill(b.local, &mut lt, &mut preds, &mut copy_of);
                 }
-                Statement::Drop { place, .. } => kill(place.local, &mut lt, &mut preds),
+                Statement::Drop { place, .. } => {
+                    kill(place.local, &mut lt, &mut preds, &mut copy_of);
+                }
                 Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
-                    kill(*local, &mut lt, &mut preds);
+                    kill(*local, &mut lt, &mut preds, &mut copy_of);
                 }
                 Statement::Nop { .. }
                 | Statement::Print { .. }
@@ -420,6 +517,7 @@ pub(super) fn compute_entry_lt_facts(f: &Function) -> Vec<Option<BTreeSet<(Local
                 _ => {
                     lt.clear();
                     preds.fill(None);
+                    copy_of.fill(None);
                 }
             }
         }
@@ -447,8 +545,23 @@ pub(super) fn compute_entry_lt_facts(f: &Function) -> Vec<Option<BTreeSet<(Local
             Terminator::Branch { cond, then_block, else_block, .. } => {
                 let mut t_lt = lt.clone();
                 if let Some(cid) = plain(cond) {
-                    if let Some(pair) = preds[cid.index()] {
-                        t_lt.insert(pair);
+                    if let Some((xl, rl)) = preds[cid.index()] {
+                        let mut lhs_group = vec![xl];
+                        let mut rhs_group = vec![rl];
+                        for (ci, root) in copy_of.iter().enumerate() {
+                            if *root == Some(xl) {
+                                lhs_group.push(LocalId(ci as u32));
+                            } else if *root == Some(rl) {
+                                rhs_group.push(LocalId(ci as u32));
+                            }
+                        }
+                        for &a in &lhs_group {
+                            for &b in &rhs_group {
+                                if a != b {
+                                    t_lt.insert((a, b));
+                                }
+                            }
+                        }
                     }
                 }
                 push(*then_block, t_lt);
@@ -462,10 +575,10 @@ pub(super) fn compute_entry_lt_facts(f: &Function) -> Vec<Option<BTreeSet<(Local
             }
             Terminator::Call { dst, next, .. } => {
                 if let Some(d) = dst {
-                    kill(d.local, &mut lt, &mut preds);
+                    kill(d.local, &mut lt, &mut preds, &mut copy_of);
                 }
                 for &bl in &borrowed {
-                    kill(bl, &mut lt, &mut preds);
+                    kill(bl, &mut lt, &mut preds, &mut copy_of);
                 }
                 push(*next, lt);
             }

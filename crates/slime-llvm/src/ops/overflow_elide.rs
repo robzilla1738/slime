@@ -782,6 +782,8 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
         let mut sym_bound: HashMap<LocalId, (DeltaBound, Vec<usize>)> = HashMap::new();
         let mut acc_plus_base: HashMap<LocalId, (i128, Vec<usize>)> = HashMap::new();
         let mut acc_delta_by_local: HashMap<LocalId, (DeltaBound, Vec<usize>)> = HashMap::new();
+        let mut acc_aliases: BTreeSet<LocalId> = BTreeSet::from([acc_var]);
+        let mut idx_aliases: BTreeSet<LocalId> = BTreeSet::from([idx_var]);
         let mut acc_delta: Option<(DeltaBound, Vec<usize>)> = None;
         let mut idx_inc_stmt: Option<usize> = None;
         let mut acc_updates = 0usize;
@@ -794,11 +796,16 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
             let Statement::Assign { place, rvalue, .. } = stmt else {
                 continue;
             };
+            if !place.is_plain_local() {
+                safe_to_rewrite = false;
+                break;
+            }
             let dst = place.local;
             match rvalue {
                 Rvalue::Use(op) => {
                     if dst == idx_var {
                         idx_updates += 1;
+                        idx_aliases.remove(&dst);
                         if let Some(src) = is_plain_copy_or_move(op) {
                             if idx_inc_ok && src.index() < f.locals.len() && f.locals[src.index()].is_temporary {
                                 continue;
@@ -809,6 +816,7 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                     }
                     if dst == acc_var {
                         acc_updates += 1;
+                        acc_aliases.remove(&dst);
                         if let Some(src) = is_plain_copy_or_move(op) {
                             if let Some(entry) = acc_delta_by_local.get(&src) {
                                 acc_delta = Some(match &entry.0 {
@@ -824,7 +832,18 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                         safe_to_rewrite = false;
                         break;
                     }
-                    if let Some(src) = is_plain_copy_or_move(op) {
+                    let copy_src = is_plain_copy_or_move(op);
+                    let src_is_acc = copy_src.is_some_and(|s| acc_aliases.contains(&s));
+                    let src_is_idx = copy_src.is_some_and(|s| idx_aliases.contains(&s));
+                    acc_aliases.remove(&dst);
+                    idx_aliases.remove(&dst);
+                    if let Some(src) = copy_src {
+                        if src_is_acc {
+                            acc_aliases.insert(dst);
+                        }
+                        if src_is_idx {
+                            idx_aliases.insert(dst);
+                        }
                         if let Some(base) = acc_plus_base.get(&src) {
                             acc_plus_base.insert(dst, base.clone());
                         }
@@ -849,7 +868,10 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                     }
                 }
                 Rvalue::BinaryOp { op: BinOp::BitAnd, lhs, rhs } => {
-                    if is_plain_copy_or_move(lhs) == Some(idx_var) {
+                    let lhs_is_idx = is_plain_copy_or_move(lhs).is_some_and(|l| idx_aliases.contains(&l));
+                    acc_aliases.remove(&dst);
+                    idx_aliases.remove(&dst);
+                    if lhs_is_idx {
                         if let Operand::Const(c) = rhs {
                             if let Some((m, _)) = const_i128(c) {
                                 if m >= 0 {
@@ -863,7 +885,10 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                     break;
                 }
                 Rvalue::BinaryOp { op: BinOp::CheckedRem, lhs, rhs } => {
-                    if is_plain_copy_or_move(lhs) == Some(idx_var) {
+                    let lhs_is_idx = is_plain_copy_or_move(lhs).is_some_and(|l| idx_aliases.contains(&l));
+                    acc_aliases.remove(&dst);
+                    idx_aliases.remove(&dst);
+                    if lhs_is_idx {
                         if let Operand::Const(c) = rhs {
                             if let Some((d, _)) = const_i128(c) {
                                 if d > 0 {
@@ -880,7 +905,11 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                     let is_checked = *op == BinOp::CheckedAdd;
                     let ll = is_plain_copy_or_move(lhs);
                     let rl = is_plain_copy_or_move(rhs);
-                    if ll == Some(idx_var) && is_const_val(rhs, 1) {
+                    let ll_is_idx = ll.is_some_and(|l| idx_aliases.contains(&l));
+                    let ll_is_acc = ll.is_some_and(|l| acc_aliases.contains(&l));
+                    acc_aliases.remove(&dst);
+                    idx_aliases.remove(&dst);
+                    if ll_is_idx && is_const_val(rhs, 1) {
                         idx_inc_ok = true;
                         if dst == idx_var {
                             idx_updates += 1;
@@ -890,7 +919,7 @@ fn try_guard_counting_loop(f: &mut Function) -> bool {
                         }
                         continue;
                     }
-                    if ll == Some(acc_var) {
+                    if ll_is_acc {
                         if let Some(src) = rl {
                             if let Some((b, bstmts)) = sym_bound.get(&src) {
                                 let mut chain = bstmts.clone();
