@@ -8,17 +8,17 @@
 
 ## Changes
 
-All edits stay strictly inside `packages/media/src/{mp3.slime, mp3_tables.slime, opus.slime, celt.slime, silk.slime, mp4.slime}` plus new test files `packages/media/tests/test_helium2_{mp12,opus,mp4}.py` (`919` lines total). `opus_range.slime`, `lib.slime`, `video.slime`, and `tests/cli/src/main.slime` are untouched. `packages/media/tests/cli/slime.lock` was restored to base so parallel D09 branches do not conflict (integrator refreshes once after merging).
+All edits stay strictly inside `packages/media/src/{mp3.slime, mp3_tables.slime, opus.slime, celt.slime, silk.slime, mp4.slime}` plus new test files `packages/media/tests/test_helium2_{mp12,opus,mp4}.py` (`960` lines total). `opus_range.slime`, `lib.slime`, `video.slime`, and `tests/cli/src/main.slime` are untouched. `packages/media/tests/cli/slime.lock` was restored to base so parallel D09 branches do not conflict (integrator refreshes once after merging).
 
 | File | Diff | Summary |
 | --- | --- | --- |
 | `packages/media/src/mp3_tables.slime` | `+40/-4` | Added `SCF_L12: [f32; 64]` (ISO/IEC 11172-3 Table B.1 scale factors pre-multiplied by `0.5` to cancel `SYNTH_WIN`'s exact `2.0x` gain), `L2_Q_LEVELS`, `L2_Q_BITS`, `L2_Q_GROUP`, and quantizer maps `L2_Q_A0..A3`, `L2_Q_C0`, `L2_Q_C1`, `L2_Q_LSF0`, `L2_Q_LSF2`. |
-| `packages/media/src/mp3.slime` | `+400/-25` | Implemented ISO/IEC 11172-3 / 13818-3 Layer I (MP1) and Layer II (MP2) decoding (`decode_layer1_frame`, `decode_layer2_frame`, `l2_table_select`, `l2_nbal`, `l2_qid`, `read_l2_triplet`, `Mp3Bs.get_bits_checked`), reusing existing `synth_granule(..., n_slots)` (`12` for L1, `18` for L2/L3) with joint-stereo intensity coding (`bound = min((mext + 1) * 4, sblimit)`), strict forbidden `alloc == 15` (`InvalidData 1160`), truncated bitstream (`Truncated 1161`), grouped codeword bound `cw >= lv^3` (`InvalidData 1162`), and layer-switch rejection (`UnsupportedFeature 1145`). Guarded `xing_offset` on `hdr.layer == 3` in `probe_mp3`; checked CRC bytes for all layers. |
+| `packages/media/src/mp3.slime` | `+454/-25` | Implemented ISO/IEC 11172-3 / 13818-3 Layer I (MP1) and Layer II (MP2) decoding (`decode_layer1_frame`, `decode_layer2_frame`, `l2_table_select`, `l2_nbal`, `l2_qid`, `read_l2_triplet`, `Mp3Bs.get_bits_checked`), reusing existing `synth_granule(..., n_slots)` (`12` for L1, `18` for L2/L3) with joint-stereo intensity coding (`bound = min((mext + 1) * 4, sblimit)`), strict forbidden `alloc == 15` (`InvalidData 1160`), truncated bitstream (`Truncated 1161`), grouped codeword bound `cw >= lv^3` (`InvalidData 1162`), layer-switch rejection (`UnsupportedFeature 1145`), and real ISO/IEC 11172-3 §2.4.3.1 CRC-16 (`0x8005`, init `0xFFFF`) verification (`verify_mp3_crc`, `InvalidChecksum 1163`) across Layers I (alloc), II (alloc + `scfsi`), and III (side info). Guarded `xing_offset` on `hdr.layer == 3` in `probe_mp3`. |
 | `packages/media/src/celt.slime` | `+499/-19` | Added static `WINDOW[120]` (`pub fn window`) and `Q_COS[481]`; replaced O(N^2) `inverse()` IMDCT with exact radix-2 DIF + Good-Thomas 3x5 FFT DCT-IV IMDCT for `n in {120, 240, 480, 960}` (zero runtime sin/cos, zero extra allocations). Added `CeltDecoder.conceal(...)` pitch/envelope PLC + DTX concealment. |
 | `packages/media/src/silk.slime` | `+207/-3` | Added `Channel.{last_voiced, loss_count, dtx_count, rng, plc_fade}` and `Channel.conceal(subframes, dtx)` (voiced 3-tap pitch-periodic residual + bandwidth-expanded stabilized LPC + gradual noise mix; unvoiced/DTX PRNG comfort noise decaying toward `0.0005` floor or silence after 30 PLC frames, preserving `previous_gain`/`previous_lsf`/`previous_lag`). Added `SilkDecoder.conceal(...)`. |
 | `packages/media/src/opus.slime` | `+381/-25` | Removed `data.len() < 2` rejection (`1046`); routed `data.len() == 0` to DTX/CNG continuation (1-byte TOC-only and code-3 0-length frames); enabled 1-byte RFC 6716 §3.2.1 frame payloads. Added `Decoder.{conceal_with, conceal, clamp_appended}`, `Streams.conceal`, empty-span (`start == end`) PLC in `decode_opus_packets` (still rejecting `end < start`), `pub fn decode_opus_ogg_with_plc`, and `pub fn decode_opus_packets_plc`. |
-| `packages/media/src/mp4.slime` | `+1366/-107` | Added standalone fragmented MP4 probing & decoding types (`Mp4SegmentRef`, `Mp4SegmentIndex`, `Mp4SampleMeta`, `Mp4TfraEntry`, `Mp4TrackRandomAccess`, `Mp4SegmentFragment`, `Mp4SegmentInfo`, `Mp4SegmentState`) and functions (`probe_mp4_segment`, `init_track`, `parse_init_edits`, `segment_track`, `segment_track_next`, `timed_segment_track`, `timed_segment_track_next`, `mp4_segment_clock`). Added `Track.{default_sample_flags, sample_flags, is_sample_sync}` populated from `trex`/`tfhd`/`trun.first_sample_flags`/per-sample flags. Validated `styp`, `sidx`, and `mfra` in `Reader.movie`, checked non-selected `trak`s (`video` and `soun`), rejected `encv`, `enca`, `sinf`, `schm`, `schi`, `tenc`, `frma`, `pssh`, `senc`, `saiz`, `saio`, and external-ref `dref` with `UnsupportedFeature`. Also rejected `pssh` in `avif_tracks`. |
-| `packages/media/tests/test_helium2_mp12.py` | new (`301` lines) | 16 real `ffmpeg` MP2 (B.2a/b/c/d/LSF) + 4 MP2 JS + 1 MP2 JS CRC + 6 MP1 (mono/stereo/JS/CRC) + 5 negative controls + 2 probes. |
+| `packages/media/src/mp4.slime` | `+1375/-107` | Added standalone fragmented MP4 probing & decoding types (`Mp4SegmentRef`, `Mp4SegmentIndex`, `Mp4SampleMeta`, `Mp4TfraEntry`, `Mp4TrackRandomAccess`, `Mp4SegmentFragment`, `Mp4SegmentInfo`, `Mp4SegmentState`) and functions (`probe_mp4_segment`, `init_track`, `parse_init_edits`, `segment_track`, `segment_track_next`, `timed_segment_track`, `timed_segment_track_next`, `mp4_segment_clock`). Added `Track.{default_sample_flags, sample_flags, is_sample_sync}` populated from `trex`/`tfhd`/`trun.first_sample_flags`/per-sample flags. Validated `styp`, `sidx`, and `mfra` in `Reader.movie`, checked non-selected `trak`s (`video` and `soun`), rejected `encv`, `enca`, `sinf`, `schm`, `schi`, `tenc`, `frma`, `pssh` (including misplaced `pssh`/protection boxes inside `trak`/`mdia`/`minf`/`stbl` with `1982`), `senc`, `saiz`, `saio`, and external-ref `dref` with `UnsupportedFeature`. Also rejected `pssh` in `avif_tracks`. |
+| `packages/media/tests/test_helium2_mp12.py` | new (`342` lines) | 16 real `ffmpeg` MP2 (B.2a/b/c/d/LSF) + 4 MP2 JS + 1 MP2 JS real CRC-16 + 6 MP1 (mono/stereo/JS/real CRC-16) + 7 negative controls (incl. MP1/MP2 CRC-16 bitflips -> `InvalidChecksum`) + 2 probes. |
 | `packages/media/tests/test_helium2_opus.py` | new (`206` lines) | Real `libopus` `OPUS_SET_DTX=1` SILK/CELT/Hybrid + special 1B/0B frames + 6 negative controls. |
 | `packages/media/tests/test_helium2_mp4.py` | new (`412` lines) | Real `ffmpeg` DASH concat, `sidx` v0/v1, `mfra`/`tfra` v0/v1, `elst`, HEVC/AV1, and encryption/`dref` fail-closed rejections. |
 
@@ -48,23 +48,24 @@ python3 packages/media/tests/test_helium2_mp12.py .slime-local/targets/helium2-d
 ```
 
 - Check: `ok: package media (2 package(s) checked, 0 errors)`.
-- VM tests: **`passed: 32, failed: 0`** (`5,917.747 ms`).
-- JIT tests: **`passed: 32, failed: 0`** (`compile_ms: 9,449.209`, `run_ms: 141.163`).
+- VM tests: **`passed: 32, failed: 0`** (`5,338.337 ms`).
+- JIT tests: **`passed: 32, failed: 0`** (`compile_ms: 9,354.486`, `run_ms: 157.758`).
 
 ### Reference Parity & Regression Suites
 
-All run against `.slime-local/targets/helium2-d09-audio-rel/media_cli`:
+All re-run against `.slime-local/targets/helium2-d09-audio-rel2/media_cli` (Opus/AVIF/fuzz unchanged from `rel`):
 
 ```sh
-python3 packages/media/tests/test_helium2_mp12.py .slime-local/targets/helium2-d09-audio-rel/media_cli
-python3 packages/media/tests/test_helium2_opus.py .slime-local/targets/helium2-d09-audio-rel/media_cli
-python3 packages/media/tests/test_helium2_mp4.py .slime-local/targets/helium2-d09-audio-rel/media_cli
+python3 packages/media/tests/test_helium2_mp12.py .slime-local/targets/helium2-d09-audio-rel2/media_cli
+python3 packages/media/tests/test_helium2_opus.py .slime-local/targets/helium2-d09-audio-rel2/media_cli
+python3 packages/media/tests/test_helium2_mp4.py .slime-local/targets/helium2-d09-audio-rel2/media_cli
 python3 packages/media/tests/test_decoder_fuzz.py .slime-local/targets/helium2-d09-audio-rel/media_cli
 .slime-local/targets/helium2-d09-audio-rel/media_cli fuzz 100000 1337
 .slime-local/targets/helium2-d09-audio-rel/media_cli fuzz 100000 2027
 ```
 
-- `test_helium2_mp12.py`: **PASS** — `27/27` MP1/MP2 fixtures hit `corr=1.00000000` and `max_err <= 6.66e-07` vs `ffmpeg` (plus 5 negative controls and 2 probes).
+- `test_helium2_mp12.py`: **PASS** — `27/27` MP1/MP2 fixtures hit `corr=1.00000000` and `max_err <= 6.66e-07` vs `ffmpeg` (plus 7 negative controls incl. MP1/MP2 CRC-16 bitflips -> `InvalidChecksum`, and 2 probes).
+- `test_review_gamma_d09_audio.py` (`origin/v0.1.0/review/helium2-d09-audio` @ `de85df1b`): **`46 passed, 0 failed`** (MP1/MP2 CRC-16 bitflips -> `InvalidChecksum 1163`; misplaced `pssh` inside `trak`/`mdia`/`minf`/`stbl` -> `UnsupportedFeature 1982`).
 - `test_helium2_opus.py`: **PASS** — `silk_dtx` (`1B=34`, `50.12 dB`, `dtx_rms=0.000000`), `celt_dtx` (`1B=34`, `62.80 dB`, `dtx_rms=0.000000`), `special_frames` (`6720` bounded samples), `hybrid_dtx` (`configs=[15]`, `53.89 dB`), and 6 negative controls.
 - `test_helium2_mp4.py`: **PASS**.
 - Existing MP3 suites (all **PASS**): `test_mp3_lsf.py` (`nrmse ~4.0e-7`), `test_mp3_gapless.py` (`nrmse ~5.0e-7`), `review_mp3_gapless_short.py`, `review_mp3_lsf_noise.py` (`nrmse ~4.9e-7`).
@@ -93,10 +94,9 @@ Paired interleaved benchmark (`7` repetitions, same machine):
 
 | Metric | `base` (`64783de0`) | `new` | Delta |
 | --- | ---: | ---: | ---: |
-| Raw file | `5,507,656 B` | `5,692,920 B` | `+185,264 B` (`+3.36%`) |
-| `__TEXT` segment | `4,210,688 B` | `4,358,144 B` | `+147,456 B` (`+3.50%`) |
-| `Section __text` | `3,350,380 B` | `3,495,636 B` | `+145,256 B` (`+4.34%`) |
-| `__DATA` segment | `212,992 B` | `212,992 B` | `+0 B` (`0.00%`) |
+| Raw file | `5,507,656 B` | `5,710,824 B` | `+203,168 B` (`+3.69%`) |
+| Code size (`__text` + `__stubs`) | `3,351,364 B` | `3,499,736 B` | `+148,372 B` (`+4.43%`) |
+| `Section __text` | `3,350,380 B` | `3,498,752 B` | `+148,372 B` (`+4.43%`) |
 
 Compiler, runtime, and stdlib deltas are `+0 B`.
 
@@ -108,4 +108,4 @@ Compiler, runtime, and stdlib deltas are `+0 B`.
    - `packages/media/tests/test_review_helium_d09.py:469` (`frag_switch`): same stale `tfra.moof_offset` mutation in `patch_frag_desc`; strict `parse_mfra` returns `ERR InvalidData offset=2653 code=2094`.
 2. **`packages/media/tests/cli/slime.lock`:** restored to base (`64783de0`) to avoid merge conflicts with parallel D09 branches; integrator refreshes it once after merging.
 3. **Opus vs `ffmpeg` ratio:** `1.83x` (`65.81 ms` vs `36.03 ms`) remains above the `1.2x` stretch goal on the paired interleaved run.
-4. **Broader validation:** `media_cli` growth (`+3.36%` raw / `+4.34%` `__text`) reflects the new MP1/MP2, Opus PLC/DTX/FFT, and standalone fragmented MP4 logic in the test driver (not guarded compiler binaries). Official conformance vectors, 1B-iteration fuzzing, and Linux/Windows CI runs remain open.
+4. **Broader validation:** `media_cli` growth (`+3.69%` raw / `+4.43%` code) reflects the new MP1/MP2 + CRC-16, Opus PLC/DTX/FFT, and standalone fragmented MP4 logic in the test driver (not guarded compiler binaries). Official conformance vectors, 1B-iteration fuzzing, and Linux/Windows CI runs remain open.

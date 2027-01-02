@@ -672,6 +672,7 @@ impl Reader {
         let mut container: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 3usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == MINF { container = once(container, item)? }
             rest.start = item.end
         }
@@ -681,6 +682,7 @@ impl Reader {
         let mut table: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 4usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == DINF { reference = once(reference, item)? }
             if kind == STBL { table = once(table, item)? }
             rest.start = item.end
@@ -691,6 +693,7 @@ impl Reader {
         let mut description: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 5usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == STSD { description = once(description, item)? }
             rest.start = item.end
         }
@@ -703,6 +706,7 @@ impl Reader {
         let mut media: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 2usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == MDIA { media = once(media, item)? }
             rest.start = item.end
         }
@@ -711,6 +715,7 @@ impl Reader {
         let mut handler: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 3usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == HDLR { handler = once(handler, item)? }
             rest.start = item.end
         }
@@ -974,6 +979,7 @@ impl Reader {
         let mut header: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 2usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == MDIA { media = once(media, item)? }
             if kind == TKHD { header = once(header, item)? }
             if picture && kind == TREF { reference_to = once(reference_to, item)? }
@@ -986,6 +992,7 @@ impl Reader {
         let mut container: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 3usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == HDLR { handler = once(handler, item)? }
             if (picture || times.active) && kind == MDHD { clock = once(clock, item)? }
             if kind == MINF { container = once(container, item)? }
@@ -1004,6 +1011,7 @@ impl Reader {
         let mut table: Option<Span> = None
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 4usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == DINF { reference = once(reference, item)? }
             if kind == STBL { table = once(table, item)? }
             rest.start = item.end
@@ -1017,6 +1025,7 @@ impl Reader {
         let mut wide = false
         while rest.start < rest.end {
             let (kind, item) = self.next(data, rest, 5usize)?
+            if is_protection_box(kind) || kind == PSSH { return Err(media_err(.UnsupportedFeature, item.start, 1982u32)) }
             if kind == STSD { description = once(description, item)? }
             if (picture || times.active) && kind == STTS { deltas = once(deltas, item)? }
             if times.active && kind == CTTS { shifts = once(shifts, item)? }

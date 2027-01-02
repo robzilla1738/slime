@@ -26,6 +26,22 @@ def correlation(actual: tuple[float, ...], ref: tuple[float, ...]) -> float:
     return num / math.sqrt(da * db) if da > 0.0 and db > 0.0 else 0.0
 
 
+def crc16_mpeg(hdr_word: int, protected_bits: list[int]) -> int:
+    crc = 0xFFFF
+    for shift in range(15, -1, -1):
+        bit = (hdr_word >> shift) & 1
+        msb = (crc >> 15) & 1
+        crc = (crc << 1) & 0xFFFF
+        if msb ^ bit:
+            crc ^= 0x8005
+    for bit in protected_bits:
+        msb = (crc >> 15) & 1
+        crc = (crc << 1) & 0xFFFF
+        if msb ^ bit:
+            crc ^= 0x8005
+    return crc
+
+
 def build_mp1_stream(
     cmode: int,
     mext: int,
@@ -71,6 +87,10 @@ def build_mp1_stream(
                 put(alloc_val if sb < active_indep else 0, 4)
         for sb in range(bound, 32):
             put(alloc_val if sb < active_js else 0, 4)
+        if has_crc:
+            crc = crc16_mpeg(hdr, bits[16:])
+            for shift in range(16):
+                bits[shift] = (crc >> (15 - shift)) & 1
         for sb in range(32):
             for c in range(channels):
                 active = sb < active_indep if sb < bound else sb < active_js
@@ -132,6 +152,10 @@ def build_mp2_joint_stereo_stream(mext: int, has_crc: bool = False, frames: int 
                     put(0, 2)  # 3 distinct scalefactors
         # scalefactors (different L vs R on intensity bands to prove joint-stereo panning!)
         # Keep amplitudes within [-1.0, 1.0] so unclipped mp2float matches clamped f32 PCM.
+        if has_crc:
+            crc = crc16_mpeg(hdr, bits[16:])
+            for shift in range(16):
+                bits[shift] = (crc >> (15 - shift)) & 1
         for sb in range(27):
             for c in range(2):
                 if sb < 2 or sb in (js_sb0, js_sb1):
@@ -284,6 +308,23 @@ def exercise(cli: Path, root: Path) -> None:
     crc_mp2 = root / "crc_mp2.mp2"
     crc_mp2.write_bytes(build_mp2_joint_stereo_stream(0, has_crc=True))
     check_decode_matches(cli, crc_mp2, out, "mp2float", 48000, 2, "mp2-js-bound-4-crc")
+
+    # Corrupted CRC-16 in MP1 and MP2 must fail closed with InvalidChecksum
+    bad_crc_mp1 = bytearray((root / "mp1-48k-stereo-crc.mp1").read_bytes())
+    bad_crc_mp1[4] ^= 0x01
+    bad_crc_mp1_p = root / "bad_crc.mp1"
+    bad_crc_mp1_p.write_bytes(bytes(bad_crc_mp1))
+    r = decode(cli, bad_crc_mp1_p, prior, "mp3-decode")
+    assert r.returncode == 1 and b"InvalidChecksum" in r.stderr, r
+    assert prior.read_bytes() == b"untouched"
+
+    bad_crc_mp2 = bytearray(crc_mp2.read_bytes())
+    bad_crc_mp2[5] ^= 0x80
+    bad_crc_mp2_p = root / "bad_crc.mp2"
+    bad_crc_mp2_p.write_bytes(bytes(bad_crc_mp2))
+    r = decode(cli, bad_crc_mp2_p, prior, "mp3-decode")
+    assert r.returncode == 1 and b"InvalidChecksum" in r.stderr, r
+    assert prior.read_bytes() == b"untouched"
 
     # Layer II probe returns l=2, Layer I probe returns l=1
     import os
