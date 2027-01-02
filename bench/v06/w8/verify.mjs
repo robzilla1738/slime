@@ -10,8 +10,9 @@ const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const prior = "055b99cd12067c7306999b0c153e669794203db79786b303aa920295bc69835c";
 const archived = "daea50d412db57ee6e139c6a5c095f6dc24a017339166cde5942d5a390bc7362";
 const v008 = "f77305c8f5a8d3aa23d2a907923997bc25be92d2fee65eb9e3cd97ddad4742b0";
-const current = "d005998af0771aae41124e5a249a3264ec1c9f7c2a6e248bd2fa669a70e89246";
+const current = "792465b717cb3b06fc3b483267504f426b0894ef757d41b6118fca908aa9603f";
 const runtime = "runtime/slime-rt-web/slime_host.mjs";
+const manifest = "packages/lens_core/slime.toml";
 const lock = "packages/lens_core/slime.lock";
 const fixture = "bench/v03/w8/";
 
@@ -31,12 +32,21 @@ for (const [path, expected] of Object.entries(live)) assert.equal(hash(read(path
 assert.deepEqual(Object.keys(old), Object.keys(release));
 assert.deepEqual(Object.keys(release), Object.keys(previous));
 assert.deepEqual(Object.keys(previous), Object.keys(live));
-assert.deepEqual(Object.keys(live).filter(path => previous[path] !== live[path]), [lock]);
-assert.deepEqual(Object.keys(live).filter(path => release[path] !== live[path]), [lock]);
-assert.deepEqual(Object.keys(live).filter(path => old[path] !== live[path]), [runtime, lock]);
-// Reconstruct each archived lock from the exact changes to its toolchain and targets.
-const previousLock = read(lock).toString().replace('toolchain = "slime-0.0.10"', 'toolchain = "slime-0.0.8"');
+assert.deepEqual(Object.keys(live).filter(path => previous[path] !== live[path]).sort(), [manifest, lock, runtime].sort());
+assert.deepEqual(Object.keys(live).filter(path => release[path] !== live[path]).sort(), [manifest, lock, runtime].sort());
+assert.deepEqual(Object.keys(live).filter(path => old[path] !== live[path]).sort(), [manifest, lock, runtime].sort());
+// Reconstruct each archived manifest/lock from the exact metadata and toolchain changes.
+const previousManifest = read(manifest).toString().replace('license = "MIT OR Apache-2.0"\nslime = ">=0.0.10"\n', "");
+assert.equal(hash(previousManifest), previous[manifest]);
+const previousLock = read(lock).toString()
+  .replace('toolchain = "slime-0.0.10"', 'toolchain = "slime-0.0.8"')
+  .replace("interface_version = 1\ntype_projection_version = 1\n", "")
+  .replace('source = "sha256:b2f923a4e83aa248d2f447f69680e43d753a05ae271f381ee73e4d8ce277e577"', 'source = "path:lens_core"')
+  .replace('sha256 = "b2f923a4e83aa248d2f447f69680e43d753a05ae271f381ee73e4d8ce277e577"', 'sha256 = "e077f2839d9bb8c4b7b8efa39edad8285d892a4b464d7849ae4c921e6e22078c"')
+  .replace('origin = "path"\nslime = ">=0.0.10"\nlicense = "MIT OR Apache-2.0"\n', "");
 assert.equal(hash(previousLock), previous[lock]);
+assert.equal(previous[runtime], release[runtime]);
+assert.notEqual(live[runtime], previous[runtime]);
 const legacy = previousLock.replace(
   'toolchain = "slime-0.0.8"\ntargets = ["native", "web"]',
   'toolchain = "slime-0.0.6"\ntarget = "native"',
@@ -71,7 +81,7 @@ function check(name, checksum) {
   assert.deepEqual(shared, {
     "lens_core.h":16036, "lib.mjs":28314, "lib.d.mts":7225,
     "CONTRACT.md":read("packages/lens_core/CONTRACT.md").length, LICENSE:read("LICENSE").length,
-    [host]:historical ? 27561 : read(runtime).length,
+    [host]:historical ? 27561 : 40720,
   });
   assert.deepEqual(report.passed.map(c => c.client), clients);
   for (const [i, client] of report.passed.entries()) {

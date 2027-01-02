@@ -66,23 +66,31 @@ impl ProfileSummary {
     }
 }
 
-/// Returns `true` iff `profile_triple` and `target_triple` denote the same `(arch, os, env)`.
-fn is_wildcard_triple(s: &str) -> bool {
+/// Returns `true` iff `s` is missing or a placeholder wildcard rather than a concrete target triple.
+fn is_missing_or_wildcard_triple(s: &str) -> bool {
     matches!(s.trim(), "" | "local")
 }
 
+/// Returns `true` iff `profile_triple` and `target_triple` are both concrete and denote the same `(arch, os, env)`.
 fn triples_compatible(profile_triple: &str, target_triple: &str) -> bool {
     let p = profile_triple.trim();
     let t = target_triple.trim();
-    if is_wildcard_triple(p) || is_wildcard_triple(t) || p == t {
+    if is_missing_or_wildcard_triple(p) || is_missing_or_wildcard_triple(t) {
+        return false;
+    }
+    if p == t {
         return true;
     }
     let pa = canonical_arch_os_env(p);
     let ta = canonical_arch_os_env(t);
-    pa.0 == ta.0 && pa.1 == ta.1 && (pa.2 == ta.2 || pa.2.is_empty() || ta.2.is_empty())
+    pa.0 != "unknown"
+        && !pa.1.is_empty()
+        && pa.0 == ta.0
+        && pa.1 == ta.1
+        && (pa.2 == ta.2 || pa.2.is_empty() || ta.2.is_empty())
 }
 
-/// Validates schema version, canonical integrity, and target-triple compatibility.
+/// Validates schema version, canonical integrity, and concrete target-triple compatibility.
 pub fn validate_profile_for_target(
     profile: &ProfileData,
     target_triple: &str,
@@ -95,6 +103,17 @@ pub fn validate_profile_for_target(
     }
     let roundtrip = profile.encode_text();
     ProfileData::decode_text(&roundtrip)?;
+    if is_missing_or_wildcard_triple(&profile.target_triple) {
+        return Err(format!(
+            "profile is missing a concrete target_triple (got `{}`)",
+            profile.target_triple
+        ));
+    }
+    if is_missing_or_wildcard_triple(target_triple) {
+        return Err(format!(
+            "build target is missing a concrete target_triple (got `{target_triple}`)"
+        ));
+    }
     if !triples_compatible(&profile.target_triple, target_triple) {
         return Err(format!(
             "profile target `{}` is incompatible with build target `{target_triple}`",
@@ -106,15 +125,19 @@ pub fn validate_profile_for_target(
 
 /// Merges multiple compatible profiles deterministically via saturating addition.
 ///
-/// Tracks the first concrete (non-`"local"`, non-empty) target triple across all
-/// inputs so `"local"` can never act as a transitive wildcard bridging incompatible
-/// targets such as `arm64-apple-darwin` and `x86_64-pc-linux-gnu`.
+/// Rejects empty or `"local"` placeholder target triples outright so missing
+/// metadata can never silently match or bridge incompatible targets.
 pub fn merge_profiles(profiles: &[ProfileData]) -> Result<ProfileData, String> {
     let Some(first) = profiles.first() else {
         return Err("cannot merge an empty list of profiles".to_owned());
     };
-    let mut concrete_triple: Option<&str> = (!is_wildcard_triple(&first.target_triple))
-        .then_some(first.target_triple.as_str());
+    if is_missing_or_wildcard_triple(&first.target_triple) {
+        return Err(format!(
+            "cannot merge profile missing a concrete target_triple (got `{}`)",
+            first.target_triple
+        ));
+    }
+    let concrete_triple = first.target_triple.as_str();
     for p in profiles {
         if p.schema_version != PROFILE_SCHEMA_VERSION {
             return Err(format!(
@@ -122,21 +145,20 @@ pub fn merge_profiles(profiles: &[ProfileData]) -> Result<ProfileData, String> {
                 p.schema_version
             ));
         }
-        if !is_wildcard_triple(&p.target_triple) {
-            if let Some(existing) = concrete_triple {
-                if !triples_compatible(existing, &p.target_triple) {
-                    return Err(format!(
-                        "cannot merge incompatible profile targets `{existing}` and `{}`",
-                        p.target_triple
-                    ));
-                }
-            } else {
-                concrete_triple = Some(p.target_triple.as_str());
-            }
+        if is_missing_or_wildcard_triple(&p.target_triple) {
+            return Err(format!(
+                "cannot merge profile missing a concrete target_triple (got `{}`)",
+                p.target_triple
+            ));
+        }
+        if !triples_compatible(concrete_triple, &p.target_triple) {
+            return Err(format!(
+                "cannot merge incompatible profile targets `{concrete_triple}` and `{}`",
+                p.target_triple
+            ));
         }
     }
-    let resolved_triple = concrete_triple.unwrap_or(first.target_triple.as_str());
-    let mut merged = ProfileData::new(resolved_triple, &first.compiler_version);
+    let mut merged = ProfileData::new(concrete_triple, &first.compiler_version);
     for p in profiles {
         for (name, &hits) in &p.func_hits {
             merged.record_func(name, hits);

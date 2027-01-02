@@ -6,6 +6,7 @@
 //! Every response is read from the tables, so the original registry directory
 //! can be removed after import and the server keeps installing offline.
 
+use std.crypto.{sha256, ed25519_verify, PublicKey32, Signature64}
 use std.http.{read_request_buffered, write_response_to_stream, HttpServerOptions, HttpServerResp}
 
 struct Config {
@@ -578,8 +579,16 @@ fn query_log(conn: DbConn, dl: u64) -> Vec<u8> uses { Db } {
 fn reply_error(status: u32) -> Reply {
     let msg = if status == 400u32 {
         "{\"error\":\"bad request\"}"
+    } else if status == 401u32 {
+        "{\"error\":\"unauthorized\"}"
+    } else if status == 403u32 {
+        "{\"error\":\"forbidden\"}"
     } else if status == 405u32 {
         "{\"error\":\"method not allowed\"}"
+    } else if status == 409u32 {
+        "{\"error\":\"conflict\"}"
+    } else if status == 500u32 {
+        "{\"error\":\"internal error\"}"
     } else {
         "{\"error\":\"not found\"}"
     }
@@ -588,6 +597,15 @@ fn reply_error(status: u32) -> Reply {
         content_type: String.from("application/json"),
         extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
         body: str_to_bytes(msg),
+    }
+}
+
+fn reply_json(status: u32, take body: Vec<u8>) -> Reply {
+    Reply {
+        status,
+        content_type: String.from("application/json"),
+        extra_headers: String.from("X-Content-Type-Options: nosniff\r\nCache-Control: no-store"),
+        body,
     }
 }
 
@@ -834,13 +852,919 @@ fn query_catalog_one(conn: DbConn, name: str, dl: u64) -> Option<Vec<u8>> uses {
     }
 }
 
-fn route(conn: DbConn, method: str, raw_path: str, dl: u64) -> Reply uses { Db } {
-    if method != "GET" {
-        return reply_error(405u32)
+fn bytes_to_hex(data: [u8]) -> String {
+    let mut out: Vec<u8> = Vec.with_capacity(data.len() * 2usize)
+    let mut i = 0usize
+    while i < data.len() {
+        let b = data[i]
+        push_hex_digit(mut out, b / 16u8)
+        push_hex_digit(mut out, b % 16u8)
+        i = i + 1usize
     }
+    match str.from_utf8(out.as_slice()) {
+        Ok(s) => s,
+        Err(_) => String.new(),
+    }
+}
+
+fn sha256_hex(data: [u8]) -> String {
+    let d = sha256(data)
+    bytes_to_hex(d.bytes.as_slice())
+}
+
+fn is_lower_hex_exact(s: str, want_len: usize) -> bool {
+    let b = s.as_bytes()
+    if b.len() != want_len { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 102u8)
+        if !ok { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn hex_decode_32(s: str) -> Option<PublicKey32> {
+    let b = s.as_bytes()
+    if b.len() != 64usize { return None }
+    let mut out: [u8; 32] = [0u8; 32]
+    let mut i = 0usize
+    while i < 32usize {
+        let hi = hex_val(b[i * 2usize])
+        let lo = hex_val(b[i * 2usize + 1usize])
+        if hi < 0i32 || lo < 0i32 { return None }
+        out[i] = (hi * 16i32 + lo).to_u8()
+        i = i + 1usize
+    }
+    Some(PublicKey32 { bytes: out })
+}
+
+fn hex_decode_64(s: str) -> Option<Signature64> {
+    let b = s.as_bytes()
+    if b.len() != 128usize { return None }
+    let mut out: [u8; 64] = [0u8; 64]
+    let mut i = 0usize
+    while i < 64usize {
+        let hi = hex_val(b[i * 2usize])
+        let lo = hex_val(b[i * 2usize + 1usize])
+        if hi < 0i32 || lo < 0i32 { return None }
+        out[i] = (hi * 16i32 + lo).to_u8()
+        i = i + 1usize
+    }
+    Some(Signature64 { bytes: out })
+}
+
+fn to_ascii_lower(s: str) -> String {
+    let b = s.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        if ch >= 65u8 && ch <= 90u8 { out.push(ch + 32u8) } else { out.push(ch) }
+        i = i + 1usize
+    }
+    match str.from_utf8(out.as_slice()) {
+        Ok(r) => r,
+        Err(_) => String.new(),
+    }
+}
+
+fn has_control_bytes(s: str) -> bool {
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] < 32u8 || b[i] == 127u8 { return true }
+        i = i + 1usize
+    }
+    false
+}
+
+fn is_canonical_pkg_name(name: str) -> bool {
+    let b = name.as_bytes()
+    if b.len() == 0usize || b.len() > 64usize { return false }
+    if b[0usize] < 97u8 || b[0usize] > 122u8 { return false }
+    if b[b.len() - 1usize] == 95u8 { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8
+        if !ok { return false }
+        if ch == 95u8 && i + 1usize < b.len() && b[i + 1usize] == 95u8 { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn is_safe_version(ver: str) -> bool {
+    let b = ver.as_bytes()
+    if b.len() == 0usize || b.len() > 64usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        let ch = b[i]
+        let ok = (ch >= 97u8 && ch <= 122u8) || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 48u8 && ch <= 57u8) || ch == 46u8 || ch == 43u8 || ch == 45u8 || ch == 95u8
+        if !ok { return false }
+        if ch == 46u8 && i + 1usize < b.len() && b[i + 1usize] == 46u8 { return false }
+        i = i + 1usize
+    }
+    true
+}
+
+fn is_safe_rel_blob_path(p: str) -> bool {
+    let b = p.as_bytes()
+    if b.len() == 0usize || b[0usize] == 47u8 { return false }
+    if b.len() >= 2usize && b[1usize] == 58u8 { return false }
+    let mut seg_start = 0usize
+    let mut i = 0usize
+    while i <= b.len() {
+        if i < b.len() && (b[i] < 32u8 || b[i] == 127u8 || b[i] == 92u8) { return false }
+        if i == b.len() || b[i] == 47u8 {
+            let sl = i - seg_start
+            if sl == 0usize { return false }
+            if sl == 1usize && b[seg_start] == 46u8 { return false }
+            if sl == 2usize && b[seg_start] == 46u8 && b[seg_start + 1usize] == 46u8 { return false }
+            seg_start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn json_extract_u64(text: str, key: str) -> Option<u64> {
+    let mut pat = String.new()
+    pat.push_str("\"")
+    pat.push_str(key)
+    pat.push_str("\"")
+    let pb = pat.as_bytes()
+    let tb = text.as_bytes()
+    if tb.len() < pb.len() + 2usize { return None }
+    let mut i = 0usize
+    while i + pb.len() <= tb.len() {
+        let mut matched = i == 0usize || is_json_key_boundary(tb[i - 1usize])
+        let mut k = 0usize
+        while matched && k < pb.len() {
+            if tb[i + k] != pb[k] { matched = false } else { k = k + 1usize }
+        }
+        if matched {
+            let mut j = i + pb.len()
+            while j < tb.len() && is_json_ws(tb[j]) { j = j + 1usize }
+            if j < tb.len() && tb[j] == 58u8 {
+                j = j + 1usize
+                while j < tb.len() && is_json_ws(tb[j]) { j = j + 1usize }
+                let start = j
+                let mut acc = 0u64
+                while j < tb.len() && tb[j] >= 48u8 && tb[j] <= 57u8 {
+                    let d = (tb[j] - 48u8).to_u64()
+                    if acc > (18446744073709551615u64 - d) / 10u64 { return None }
+                    acc = acc * 10u64 + d
+                    j = j + 1usize
+                }
+                if j > start { return Some(acc) }
+                return None
+            }
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+fn push_u64_dec(mut out: Vec<u8>, v: u64) {
+    let s = v.to_string()
+    push_str_bytes(mut out, s.as_str())
+}
+
+struct OwnerEntry { name: String, pubkey: String }
+struct RevokedEntry { name: String, pubkey: String }
+struct ReleaseEntry {
+    name: String,
+    version: String,
+    path: String,
+    sha256: String,
+    pubkey: String,
+    sig: String,
+    native_sha: String,
+    yanked: bool,
+}
+
+struct RegistryState {
+    ok: bool,
+    seq: u64,
+    head_hash: String,
+    log_pubkey: String,
+    owners: Vec<OwnerEntry>,
+    revoked: Vec<RevokedEntry>,
+    releases: Vec<ReleaseEntry>,
+}
+
+fn zero_hash64() -> String {
+    String.from("0000000000000000000000000000000000000000000000000000000000000000")
+}
+
+fn find_owner(owners: [OwnerEntry], name: str) -> Option<String> {
+    let mut i = 0usize
+    while i < owners.len() {
+        if owners[i].name.as_str() == name {
+            return Some(String.from(owners[i].pubkey.as_str()))
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+fn set_owner(mut owners: Vec<OwnerEntry>, name: str, pubkey: str) {
+    let mut i = 0usize
+    while i < owners.len() {
+        if owners[i].name.as_str() == name {
+            owners[i].pubkey = String.from(pubkey)
+            return
+        }
+        i = i + 1usize
+    }
+    owners.push(OwnerEntry { name: String.from(name), pubkey: String.from(pubkey) })
+}
+
+fn is_key_revoked(revoked: [RevokedEntry], name: str, pubkey: str) -> bool {
+    let mut i = 0usize
+    while i < revoked.len() {
+        if revoked[i].name.as_str() == name && revoked[i].pubkey.as_str() == pubkey {
+            return true
+        }
+        i = i + 1usize
+    }
+    false
+}
+
+fn find_release(releases: [ReleaseEntry], name: str, ver: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < releases.len() {
+        if releases[i].name.as_str() == name && releases[i].version.as_str() == ver {
+            return Some(i)
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+fn load_registry_state(conn: DbConn, dl: u64) -> RegistryState uses { Db } {
+    let mut st = RegistryState {
+        ok: false,
+        seq: 0u64,
+        head_hash: zero_hash64(),
+        log_pubkey: String.new(),
+        owners: Vec.new(),
+        revoked: Vec.new(),
+        releases: Vec.new(),
+    }
+    let marker_bytes = match query_file(conn, "registry_files", "registry.json", dl) {
+        Some(b) => b,
+        None => { return st },
+    }
+    let marker_txt = match str.from_utf8(marker_bytes.as_slice()) {
+        Ok(s) => s,
+        Err(_) => { return st },
+    }
+    if json_extract_str(marker_txt.as_str(), "format").as_str() != "slime-registry-v1" {
+        return st
+    }
+    st.log_pubkey = to_ascii_lower(json_extract_str(marker_txt.as_str(), "log_pubkey").as_str())
+    let stmt = match conn.prepare("SELECT seq, line FROM log_entries ORDER BY seq") {
+        Ok(s) => s,
+        Err(_) => { return st },
+    }
+    let rows = match stmt.query(dl) {
+        Ok(r) => r,
+        Err(_) => { let _ = stmt.finalize(); return st },
+    }
+    let count = rows.row_count()
+    let mut r = 0u32
+    let mut valid = true
+    while valid && r < count {
+        let row_seq_i = match rows.cell_i64(r, 0u32) { Ok(v) => v, Err(_) => { valid = false; 0i64 } }
+        let line_b = match rows.cell_bytes(r, 1u32) { Ok(v) => v, Err(_) => { valid = false; Vec.new() } }
+        if !valid || row_seq_i <= 0i64 { valid = false; break }
+        let line = match str.from_utf8(line_b.as_slice()) { Ok(s) => s, Err(_) => { valid = false; String.new() } }
+        if !valid { break }
+        let expected_seq = r.to_u64() + 1u64
+        if row_seq_i.to_u64() != expected_seq { valid = false; break }
+        let prev = json_extract_str(line.as_str(), "prev")
+        if prev.as_str() != st.head_hash.as_str() { valid = false; break }
+        let kind = json_extract_str(line.as_str(), "kind")
+        let name = json_extract_str(line.as_str(), "name")
+        let pk = to_ascii_lower(json_extract_str(line.as_str(), "ed25519_pubkey").as_str())
+        if kind.as_str() == "owner" || kind.as_str() == "owner_change" {
+            set_owner(mut st.owners, name.as_str(), pk.as_str())
+        } else if kind.as_str() == "revoke_key" {
+            st.revoked.push(RevokedEntry { name, pubkey: pk })
+        } else if kind.as_str() == "release" {
+            let ver = json_extract_str(line.as_str(), "version")
+            let path = json_extract_str(line.as_str(), "path")
+            let sha = to_ascii_lower(json_extract_str(line.as_str(), "sha256").as_str())
+            let sig = to_ascii_lower(json_extract_str(line.as_str(), "ed25519_sig").as_str())
+            let nat = to_ascii_lower(json_extract_str(line.as_str(), "native_inputs_sha256").as_str())
+            st.releases.push(ReleaseEntry { name, version: ver, path, sha256: sha, pubkey: pk, sig, native_sha: nat, yanked: false })
+        } else if kind.as_str() == "yank" {
+            let ver = json_extract_str(line.as_str(), "version")
+            match find_release(st.releases.as_slice(), name.as_str(), ver.as_str()) {
+                Some(idx) => { st.releases[idx].yanked = true },
+                None => {},
+            }
+        }
+        st.head_hash = sha256_hex(line.as_bytes())
+        st.seq = expected_seq
+        r = r + 1u32
+    }
+    let _ = rows.free()
+    let _ = stmt.finalize()
+    st.ok = valid
+    st
+}
+
+fn render_marker_json(seq: u64, head_hash: str, log_pubkey: str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec.new()
+    out.push(123u8)
+    push_str_bytes(mut out, "\"format\":\"slime-registry-v1\",\"seq\":")
+    push_u64_dec(mut out, seq)
+    push_str_bytes(mut out, ",\"head_hash\":\"")
+    push_json_escaped_bytes(mut out, head_hash)
+    push_str_bytes(mut out, "\",\"log_pubkey\":\"")
+    push_json_escaped_bytes(mut out, log_pubkey)
+    out.push(34u8)
+    out.push(125u8)
+    out
+}
+
+fn render_index_json(name: str, releases: [ReleaseEntry]) -> (Vec<u8>, String, bool) {
+    let mut out: Vec<u8> = Vec.new()
+    out.push(123u8)
+    push_str_bytes(mut out, "\"name\":\"")
+    push_json_escaped_bytes(mut out, name)
+    push_str_bytes(mut out, "\",\"versions\":[")
+    let mut first = true
+    let mut latest_ver = String.new()
+    let mut latest_yanked = false
+    let mut i = 0usize
+    while i < releases.len() {
+        if releases[i].name.as_str() == name {
+            if !first { out.push(44u8) }
+            first = false
+            out.push(123u8)
+            push_str_bytes(mut out, "\"version\":\"")
+            push_json_escaped_bytes(mut out, releases[i].version.as_str())
+            push_str_bytes(mut out, "\",\"path\":\"")
+            push_json_escaped_bytes(mut out, releases[i].path.as_str())
+            push_str_bytes(mut out, "\",\"sha256\":\"")
+            push_json_escaped_bytes(mut out, releases[i].sha256.as_str())
+            push_str_bytes(mut out, "\",\"ed25519_pubkey\":\"")
+            push_json_escaped_bytes(mut out, releases[i].pubkey.as_str())
+            push_str_bytes(mut out, "\",\"ed25519_sig\":\"")
+            push_json_escaped_bytes(mut out, releases[i].sig.as_str())
+            out.push(34u8)
+            if releases[i].native_sha.len() > 0usize {
+                push_str_bytes(mut out, ",\"native_inputs_sha256\":\"")
+                push_json_escaped_bytes(mut out, releases[i].native_sha.as_str())
+                out.push(34u8)
+            }
+            if releases[i].yanked {
+                push_str_bytes(mut out, ",\"yanked\":true")
+            }
+            out.push(125u8)
+            latest_ver = String.from(releases[i].version.as_str())
+            latest_yanked = releases[i].yanked
+        }
+        i = i + 1usize
+    }
+    out.push(93u8)
+    out.push(125u8)
+    (out, latest_ver, latest_yanked)
+}
+
+fn verify_ed25519_msg(pk_hex: str, msg: [u8], sig_hex: str) -> bool {
+    let pk = match hex_decode_32(pk_hex) { Some(k) => k, None => { return false } }
+    let sig = match hex_decode_64(sig_hex) { Some(s) => s, None => { return false } }
+    ed25519_verify(pk, msg, sig)
+}
+
+fn append_and_sync_log(conn: DbConn, seq: u64, line: str, head_hash: str, log_pubkey: str, dl: u64) -> bool uses { Db } {
+    if !insert_log_line(conn, seq, line, dl) { return false }
+    let all_log = query_log(conn, dl)
+    if !insert_file(conn, "log/entries.jsonl", all_log.as_slice(), dl) { return false }
+    let marker = render_marker_json(seq, head_hash, log_pubkey)
+    insert_file(conn, "registry.json", marker.as_slice(), dl)
+}
+
+fn update_index_and_catalog(conn: DbConn, name: str, summary: str, releases: [ReleaseEntry], dl: u64) -> bool uses { Db } {
+    let (idx_bytes, _latest_ver, _latest_yanked) = render_index_json(name, releases)
+    let mut rel = String.from("index/")
+    rel.push_str(name)
+    rel.push_str(".json")
+    if !insert_file(conn, rel.as_str(), idx_bytes.as_slice(), dl) { return false }
+    if summary.len() > 0usize {
+        // Carry caller-supplied summary into catalog_packages alongside rendered index JSON.
+        let mut idx_txt = match str.from_utf8(idx_bytes.as_slice()) { Ok(s) => s, Err(_) => { return false } }
+        let mut latest_ver = String.new()
+        let mut latest_yanked = 0i64
+        let mut i = 0usize
+        while i < releases.len() {
+            if releases[i].name.as_str() == name {
+                latest_ver = String.from(releases[i].version.as_str())
+                latest_yanked = if releases[i].yanked { 1i64 } else { 0i64 }
+            }
+            i = i + 1usize
+        }
+        return match conn.prepare("INSERT OR REPLACE INTO catalog_packages (name, version, summary, yanked, index_json) VALUES (?, ?, ?, ?, ?)") {
+            Ok(stmt) => {
+                let mut ok = match stmt.bind_text(1i32, name) { Ok(_) => true, Err(_) => false }
+                if ok { ok = match stmt.bind_text(2i32, latest_ver.as_str()) { Ok(_) => true, Err(_) => false } }
+                if ok { ok = match stmt.bind_text(3i32, summary) { Ok(_) => true, Err(_) => false } }
+                if ok { ok = match stmt.bind_i64(4i32, latest_yanked) { Ok(_) => true, Err(_) => false } }
+                if ok { ok = match stmt.bind_text(5i32, idx_txt.as_str()) { Ok(_) => true, Err(_) => false } }
+                if ok { ok = match stmt.exec(dl) { Ok(_) => true, Err(_) => false } }
+                let _ = stmt.finalize()
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+    insert_catalog_pkg(conn, rel.as_str(), idx_bytes.as_slice(), dl)
+}
+
+fn maybe_update_checkpoint(conn: DbConn, body: str, seq: u64, head_hash: str, log_pubkey: str, dl: u64) -> Result<bool, u32> uses { Db } {
+    let cp_sig = to_ascii_lower(json_extract_str(body, "checkpoint_sig").as_str())
+    if cp_sig.len() == 0usize { return Ok(true) }
+    let mut msg: Vec<u8> = Vec.new()
+    push_str_bytes(mut msg, "slime-registry-log-v1\n")
+    push_u64_dec(mut msg, seq)
+    push_str_bytes(mut msg, "\n")
+    push_str_bytes(mut msg, head_hash)
+    push_str_bytes(mut msg, "\n")
+    push_str_bytes(mut msg, log_pubkey)
+    if !verify_ed25519_msg(log_pubkey, msg.as_slice(), cp_sig.as_str()) { return Err(401u32) }
+    let mut cp: Vec<u8> = Vec.new()
+    cp.push(123u8)
+    push_str_bytes(mut cp, "\"seq\":")
+    push_u64_dec(mut cp, seq)
+    push_str_bytes(mut cp, ",\"head_hash\":\"")
+    push_json_escaped_bytes(mut cp, head_hash)
+    push_str_bytes(mut cp, "\",\"log_pubkey\":\"")
+    push_json_escaped_bytes(mut cp, log_pubkey)
+    push_str_bytes(mut cp, "\",\"ed25519_sig\":\"")
+    push_json_escaped_bytes(mut cp, cp_sig.as_str())
+    cp.push(34u8)
+    cp.push(125u8)
+    Ok(insert_file(conn, "log/checkpoint.json", cp.as_slice(), dl))
+}
+
+fn handle_publish(conn: DbConn, body_bytes: [u8], dl: u64) -> Reply uses { Db } {
+    let body = match str.from_utf8(body_bytes) { Ok(s) => s, Err(_) => { return reply_error(400u32) } }
+    let name = json_extract_str(body.as_str(), "name")
+    let version = json_extract_str(body.as_str(), "version")
+    let sha = to_ascii_lower(json_extract_str(body.as_str(), "sha256").as_str())
+    let nat_sha = to_ascii_lower(json_extract_str(body.as_str(), "native_inputs_sha256").as_str())
+    let pk = to_ascii_lower(json_extract_str(body.as_str(), "ed25519_pubkey").as_str())
+    let sig = to_ascii_lower(json_extract_str(body.as_str(), "ed25519_sig").as_str())
+    let summary = json_extract_str(body.as_str(), "summary")
+    let blob_path = json_extract_str(body.as_str(), "blob_path")
+    let blob_body = json_extract_str(body.as_str(), "blob_body")
+    if !is_canonical_pkg_name(name.as_str()) || !is_safe_version(version.as_str())
+        || !is_lower_hex_exact(sha.as_str(), 64usize)
+        || !is_lower_hex_exact(pk.as_str(), 64usize)
+        || !is_lower_hex_exact(sig.as_str(), 128usize)
+        || has_control_bytes(name.as_str()) || has_control_bytes(version.as_str())
+    {
+        return reply_error(400u32)
+    }
+    if nat_sha.len() > 0usize && !is_lower_hex_exact(nat_sha.as_str(), 64usize) {
+        return reply_error(400u32)
+    }
+    if blob_path.len() > 0usize && !is_safe_rel_blob_path(blob_path.as_str()) {
+        return reply_error(400u32)
+    }
+    let mut msg: Vec<u8> = Vec.new()
+    if nat_sha.len() > 0usize {
+        push_str_bytes(mut msg, "slime-pkg-native-v1\n")
+    } else {
+        push_str_bytes(mut msg, "slime-pkg-sig-v1\n")
+    }
+    push_str_bytes(mut msg, name.as_str())
+    push_str_bytes(mut msg, "\n")
+    push_str_bytes(mut msg, version.as_str())
+    push_str_bytes(mut msg, "\n")
+    push_str_bytes(mut msg, sha.as_str())
+    if nat_sha.len() > 0usize {
+        push_str_bytes(mut msg, "\n")
+        push_str_bytes(mut msg, nat_sha.as_str())
+    }
+    if !verify_ed25519_msg(pk.as_str(), msg.as_slice(), sig.as_str()) {
+        return reply_error(401u32)
+    }
+    let mut st = load_registry_state(conn, dl)
+    if !st.ok { return reply_error(500u32) }
+    if is_key_revoked(st.revoked.as_slice(), name.as_str(), pk.as_str()) {
+        return reply_error(403u32)
+    }
+    let mut need_owner = false
+    match find_owner(st.owners.as_slice(), name.as_str()) {
+        Some(owner_pk) => {
+            if owner_pk.as_str() != pk.as_str() { return reply_error(403u32) }
+        }
+        None => { need_owner = true }
+    }
+    if find_release(st.releases.as_slice(), name.as_str(), version.as_str()) != None {
+        return reply_error(409u32)
+    }
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return reply_error(500u32) } }
+    let mut ok = true
+    if need_owner {
+        let oseq = st.seq + 1u64
+        let mut oline: Vec<u8> = Vec.new()
+        oline.push(123u8)
+        push_str_bytes(mut oline, "\"seq\":")
+        push_u64_dec(mut oline, oseq)
+        push_str_bytes(mut oline, ",\"prev\":\"")
+        push_str_bytes(mut oline, st.head_hash.as_str())
+        push_str_bytes(mut oline, "\",\"kind\":\"owner\",\"name\":\"")
+        push_json_escaped_bytes(mut oline, name.as_str())
+        push_str_bytes(mut oline, "\",\"ed25519_pubkey\":\"")
+        push_str_bytes(mut oline, pk.as_str())
+        oline.push(34u8)
+        oline.push(125u8)
+        let oline_s = match str.from_utf8(oline.as_slice()) { Ok(s) => s, Err(_) => { let _ = tx.rollback(); return reply_error(500u32) } }
+        let ohash = sha256_hex(oline_s.as_bytes())
+        ok = insert_log_line(conn, oseq, oline_s.as_str(), dl)
+        st.seq = oseq
+        st.head_hash = ohash
+        set_owner(mut st.owners, name.as_str(), pk.as_str())
+    }
+    let mut content_path = String.from("content/sha256/")
+    content_path.push_str(sha.as_str())
+    if ok && blob_path.len() > 0usize {
+        let mut full_blob = String.from(content_path.as_str())
+        full_blob.push_str("/")
+        full_blob.push_str(blob_path.as_str())
+        ok = insert_content(conn, full_blob.as_str(), blob_body.as_bytes(), dl)
+    }
+    let rseq = st.seq + 1u64
+    let mut rline: Vec<u8> = Vec.new()
+    rline.push(123u8)
+    push_str_bytes(mut rline, "\"seq\":")
+    push_u64_dec(mut rline, rseq)
+    push_str_bytes(mut rline, ",\"prev\":\"")
+    push_str_bytes(mut rline, st.head_hash.as_str())
+    push_str_bytes(mut rline, "\",\"kind\":\"release\",\"name\":\"")
+    push_json_escaped_bytes(mut rline, name.as_str())
+    push_str_bytes(mut rline, "\",\"version\":\"")
+    push_json_escaped_bytes(mut rline, version.as_str())
+    push_str_bytes(mut rline, "\",\"sha256\":\"")
+    push_str_bytes(mut rline, sha.as_str())
+    if nat_sha.len() > 0usize {
+        push_str_bytes(mut rline, "\",\"native_inputs_sha256\":\"")
+        push_str_bytes(mut rline, nat_sha.as_str())
+    }
+    push_str_bytes(mut rline, "\",\"path\":\"")
+    push_json_escaped_bytes(mut rline, content_path.as_str())
+    push_str_bytes(mut rline, "\",\"ed25519_pubkey\":\"")
+    push_str_bytes(mut rline, pk.as_str())
+    push_str_bytes(mut rline, "\",\"ed25519_sig\":\"")
+    push_str_bytes(mut rline, sig.as_str())
+    rline.push(34u8)
+    rline.push(125u8)
+    let rline_s = match str.from_utf8(rline.as_slice()) { Ok(s) => s, Err(_) => { let _ = tx.rollback(); return reply_error(500u32) } }
+    let rhash = sha256_hex(rline_s.as_bytes())
+    if ok { ok = append_and_sync_log(conn, rseq, rline_s.as_str(), rhash.as_str(), st.log_pubkey.as_str(), dl) }
+    if ok {
+        match maybe_update_checkpoint(conn, body.as_str(), rseq, rhash.as_str(), st.log_pubkey.as_str(), dl) {
+            Ok(cp_ok) => { ok = cp_ok },
+            Err(code) => { let _ = tx.rollback(); return reply_error(code) },
+        }
+    }
+    st.releases.push(ReleaseEntry {
+        name: String.from(name.as_str()), version: String.from(version.as_str()), path: content_path,
+        sha256: sha, pubkey: pk, sig, native_sha: nat_sha, yanked: false,
+    })
+    if ok { ok = update_index_and_catalog(conn, name.as_str(), summary.as_str(), st.releases.as_slice(), dl) }
+    if !ok { let _ = tx.rollback(); return reply_error(500u32) }
+    match tx.commit() { Ok(_) => {}, Err(_) => { return reply_error(500u32) } }
+    let mut resp: Vec<u8> = Vec.new()
+    resp.push(123u8)
+    push_str_bytes(mut resp, "\"ok\":true,\"seq\":")
+    push_u64_dec(mut resp, rseq)
+    push_str_bytes(mut resp, ",\"head_hash\":\"")
+    push_str_bytes(mut resp, rhash.as_str())
+    resp.push(34u8)
+    resp.push(125u8)
+    reply_json(201u32, resp)
+}
+
+fn handle_yank(conn: DbConn, name: str, ver: str, body_bytes: [u8], dl: u64) -> Reply uses { Db } {
+    if !is_canonical_pkg_name(name) || !is_safe_version(ver) { return reply_error(400u32) }
+    let body = match str.from_utf8(body_bytes) { Ok(s) => s, Err(_) => { return reply_error(400u32) } }
+    let pk = to_ascii_lower(json_extract_str(body.as_str(), "ed25519_pubkey").as_str())
+    let sig = to_ascii_lower(json_extract_str(body.as_str(), "ed25519_sig").as_str())
+    let req_seq = match json_extract_u64(body.as_str(), "seq") { Some(v) => v, None => { return reply_error(400u32) } }
+    if !is_lower_hex_exact(pk.as_str(), 64usize) || !is_lower_hex_exact(sig.as_str(), 128usize) {
+        return reply_error(400u32)
+    }
+    let mut st = load_registry_state(conn, dl)
+    if !st.ok { return reply_error(500u32) }
+    if req_seq != st.seq + 1u64 { return reply_error(409u32) }
+    let rel_idx = match find_release(st.releases.as_slice(), name, ver) { Some(i) => i, None => { return reply_error(404u32) } }
+    let is_log_key = pk.as_str() == st.log_pubkey.as_str()
+    let is_owner = match find_owner(st.owners.as_slice(), name) {
+        Some(opk) => opk.as_str() == pk.as_str() && !is_key_revoked(st.revoked.as_slice(), name, pk.as_str()),
+        None => false,
+    }
+    if !is_log_key && !is_owner { return reply_error(403u32) }
+    let mut msg: Vec<u8> = Vec.new()
+    push_str_bytes(mut msg, "slime-registry-yank-v1\n")
+    push_str_bytes(mut msg, name)
+    push_str_bytes(mut msg, "\n")
+    push_str_bytes(mut msg, ver)
+    push_str_bytes(mut msg, "\n")
+    push_u64_dec(mut msg, req_seq)
+    if !verify_ed25519_msg(pk.as_str(), msg.as_slice(), sig.as_str()) { return reply_error(401u32) }
+    let mut line: Vec<u8> = Vec.new()
+    line.push(123u8)
+    push_str_bytes(mut line, "\"seq\":")
+    push_u64_dec(mut line, req_seq)
+    push_str_bytes(mut line, ",\"prev\":\"")
+    push_str_bytes(mut line, st.head_hash.as_str())
+    push_str_bytes(mut line, "\",\"kind\":\"yank\",\"name\":\"")
+    push_json_escaped_bytes(mut line, name)
+    push_str_bytes(mut line, "\",\"version\":\"")
+    push_json_escaped_bytes(mut line, ver)
+    push_str_bytes(mut line, "\",\"ed25519_pubkey\":\"")
+    push_str_bytes(mut line, pk.as_str())
+    push_str_bytes(mut line, "\",\"ed25519_sig\":\"")
+    push_str_bytes(mut line, sig.as_str())
+    line.push(34u8)
+    line.push(125u8)
+    let line_s = match str.from_utf8(line.as_slice()) { Ok(s) => s, Err(_) => { return reply_error(500u32) } }
+    let head = sha256_hex(line_s.as_bytes())
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return reply_error(500u32) } }
+    let mut ok = append_and_sync_log(conn, req_seq, line_s.as_str(), head.as_str(), st.log_pubkey.as_str(), dl)
+    if ok {
+        match maybe_update_checkpoint(conn, body.as_str(), req_seq, head.as_str(), st.log_pubkey.as_str(), dl) {
+            Ok(cp_ok) => { ok = cp_ok },
+            Err(code) => { let _ = tx.rollback(); return reply_error(code) },
+        }
+    }
+    st.releases[rel_idx].yanked = true
+    if ok { ok = update_index_and_catalog(conn, name, "", st.releases.as_slice(), dl) }
+    if !ok { let _ = tx.rollback(); return reply_error(500u32) }
+    match tx.commit() { Ok(_) => {}, Err(_) => { return reply_error(500u32) } }
+    let mut resp: Vec<u8> = Vec.new()
+    resp.push(123u8)
+    push_str_bytes(mut resp, "\"ok\":true,\"yanked\":true,\"seq\":")
+    push_u64_dec(mut resp, req_seq)
+    push_str_bytes(mut resp, ",\"head_hash\":\"")
+    push_str_bytes(mut resp, head.as_str())
+    resp.push(34u8)
+    resp.push(125u8)
+    reply_json(200u32, resp)
+}
+
+fn handle_revoke_key(conn: DbConn, body_bytes: [u8], dl: u64) -> Reply uses { Db } {
+    let body = match str.from_utf8(body_bytes) { Ok(s) => s, Err(_) => { return reply_error(400u32) } }
+    let name = json_extract_str(body.as_str(), "name")
+    let rev_pk = to_ascii_lower(json_extract_str(body.as_str(), "revoked_pubkey").as_str())
+    let signer_pk = to_ascii_lower(json_extract_str(body.as_str(), "ed25519_pubkey").as_str())
+    let sig = to_ascii_lower(json_extract_str(body.as_str(), "ed25519_sig").as_str())
+    let req_seq = match json_extract_u64(body.as_str(), "seq") { Some(v) => v, None => { return reply_error(400u32) } }
+    if !is_canonical_pkg_name(name.as_str())
+        || !is_lower_hex_exact(rev_pk.as_str(), 64usize)
+        || !is_lower_hex_exact(signer_pk.as_str(), 64usize)
+        || !is_lower_hex_exact(sig.as_str(), 128usize)
+    {
+        return reply_error(400u32)
+    }
+    let st = load_registry_state(conn, dl)
+    if !st.ok { return reply_error(500u32) }
+    if req_seq != st.seq + 1u64 { return reply_error(409u32) }
+    let is_log_key = signer_pk.as_str() == st.log_pubkey.as_str()
+    let is_owner = match find_owner(st.owners.as_slice(), name.as_str()) {
+        Some(opk) => opk.as_str() == signer_pk.as_str() && !is_key_revoked(st.revoked.as_slice(), name.as_str(), signer_pk.as_str()),
+        None => false,
+    }
+    if !is_log_key && !is_owner { return reply_error(403u32) }
+    let mut msg: Vec<u8> = Vec.new()
+    push_str_bytes(mut msg, "slime-registry-revoke-v1\n")
+    push_str_bytes(mut msg, name.as_str())
+    push_str_bytes(mut msg, "\n")
+    push_str_bytes(mut msg, rev_pk.as_str())
+    push_str_bytes(mut msg, "\n")
+    push_u64_dec(mut msg, req_seq)
+    if !verify_ed25519_msg(signer_pk.as_str(), msg.as_slice(), sig.as_str()) { return reply_error(401u32) }
+    let mut line: Vec<u8> = Vec.new()
+    line.push(123u8)
+    push_str_bytes(mut line, "\"seq\":")
+    push_u64_dec(mut line, req_seq)
+    push_str_bytes(mut line, ",\"prev\":\"")
+    push_str_bytes(mut line, st.head_hash.as_str())
+    push_str_bytes(mut line, "\",\"kind\":\"revoke_key\",\"name\":\"")
+    push_json_escaped_bytes(mut line, name.as_str())
+    push_str_bytes(mut line, "\",\"ed25519_pubkey\":\"")
+    push_str_bytes(mut line, rev_pk.as_str())
+    line.push(34u8)
+    line.push(125u8)
+    let line_s = match str.from_utf8(line.as_slice()) { Ok(s) => s, Err(_) => { return reply_error(500u32) } }
+    let head = sha256_hex(line_s.as_bytes())
+    let tx = match conn.begin_tx(dl) { Ok(t) => t, Err(_) => { return reply_error(500u32) } }
+    let mut ok = append_and_sync_log(conn, req_seq, line_s.as_str(), head.as_str(), st.log_pubkey.as_str(), dl)
+    if ok {
+        match maybe_update_checkpoint(conn, body.as_str(), req_seq, head.as_str(), st.log_pubkey.as_str(), dl) {
+            Ok(cp_ok) => { ok = cp_ok },
+            Err(code) => { let _ = tx.rollback(); return reply_error(code) },
+        }
+    }
+    if !ok { let _ = tx.rollback(); return reply_error(500u32) }
+    match tx.commit() { Ok(_) => {}, Err(_) => { return reply_error(500u32) } }
+    let mut resp: Vec<u8> = Vec.new()
+    resp.push(123u8)
+    push_str_bytes(mut resp, "\"ok\":true,\"revoked\":\"")
+    push_str_bytes(mut resp, rev_pk.as_str())
+    push_str_bytes(mut resp, "\",\"seq\":")
+    push_u64_dec(mut resp, req_seq)
+    push_str_bytes(mut resp, ",\"head_hash\":\"")
+    push_str_bytes(mut resp, head.as_str())
+    resp.push(34u8)
+    resp.push(125u8)
+    reply_json(200u32, resp)
+}
+
+fn handle_mirror_sync(conn: DbConn, query: str, dl: u64) -> Reply uses { Db } {
+    let (since_s, ok_q) = decode_query_param(query, "since")
+    if !ok_q { return reply_error(400u32) }
+    let mut since = 0u64
+    if since_s.len() > 0usize {
+        match parse_u32_str(since_s.as_str()) {
+            Some(v) => { since = v.to_u64() },
+            None => { return reply_error(400u32) },
+        }
+    }
+    let st = load_registry_state(conn, dl)
+    if !st.ok { return reply_error(500u32) }
+    let mut out: Vec<u8> = Vec.new()
+    out.push(123u8)
+    push_str_bytes(mut out, "\"format\":\"slime-registry-v1\",\"seq\":")
+    push_u64_dec(mut out, st.seq)
+    push_str_bytes(mut out, ",\"since\":")
+    push_u64_dec(mut out, since)
+    push_str_bytes(mut out, ",\"head_hash\":\"")
+    push_str_bytes(mut out, st.head_hash.as_str())
+    push_str_bytes(mut out, "\",\"log_pubkey\":\"")
+    push_str_bytes(mut out, st.log_pubkey.as_str())
+    push_str_bytes(mut out, "\",\"checkpoint\":")
+    match query_file(conn, "registry_files", "log/checkpoint.json", dl) {
+        Some(cp) => {
+            let mut k = 0usize
+            while k < cp.len() { out.push(cp[k]); k = k + 1usize }
+        }
+        None => { push_str_bytes(mut out, "null") }
+    }
+    push_str_bytes(mut out, ",\"entries\":[")
+    match conn.prepare("SELECT line FROM log_entries WHERE seq > ? ORDER BY seq") {
+        Ok(stmt) => {
+            let bound = match stmt.bind_i64(1i32, since.to_i64()) { Ok(_) => true, Err(_) => false }
+            if bound {
+                match stmt.query(dl) {
+                    Ok(rows) => {
+                        let cnt = rows.row_count()
+                        let mut r = 0u32
+                        while r < cnt {
+                            if r > 0u32 { out.push(44u8) }
+                            match rows.cell_bytes(r, 0u32) {
+                                Ok(lb) => {
+                                    let mut k = 0usize
+                                    while k < lb.len() { out.push(lb[k]); k = k + 1usize }
+                                }
+                                Err(_) => {}
+                            }
+                            r = r + 1u32
+                        }
+                        let _ = rows.free()
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = stmt.finalize()
+        }
+        Err(_) => {}
+    }
+    push_str_bytes(mut out, "],\"indexes\":[")
+    match conn.prepare("SELECT path, body FROM registry_files WHERE path LIKE 'index/%' ORDER BY path") {
+        Ok(stmt) => {
+            match stmt.query(dl) {
+                Ok(rows) => {
+                    let cnt = rows.row_count()
+                    let mut r = 0u32
+                    while r < cnt {
+                        if r > 0u32 { out.push(44u8) }
+                        let pb = match rows.cell_bytes(r, 0u32) { Ok(b) => b, Err(_) => Vec.new() }
+                        let bb = match rows.cell_bytes(r, 1u32) { Ok(b) => b, Err(_) => Vec.new() }
+                        let ps = match str.from_utf8(pb.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+                        out.push(123u8)
+                        push_str_bytes(mut out, "\"path\":\"")
+                        push_json_escaped_bytes(mut out, ps.as_str())
+                        push_str_bytes(mut out, "\",\"index\":")
+                        let mut k = 0usize
+                        while k < bb.len() { out.push(bb[k]); k = k + 1usize }
+                        out.push(125u8)
+                        r = r + 1u32
+                    }
+                    let _ = rows.free()
+                }
+                Err(_) => {}
+            }
+            let _ = stmt.finalize()
+        }
+        Err(_) => {}
+    }
+    push_str_bytes(mut out, "],\"content_paths\":[")
+    match conn.prepare("SELECT path FROM content_blobs ORDER BY path") {
+        Ok(stmt) => {
+            match stmt.query(dl) {
+                Ok(rows) => {
+                    let cnt = rows.row_count()
+                    let mut r = 0u32
+                    while r < cnt {
+                        if r > 0u32 { out.push(44u8) }
+                        match rows.cell_bytes(r, 0u32) {
+                            Ok(pb) => {
+                                let ps = match str.from_utf8(pb.as_slice()) { Ok(s) => s, Err(_) => String.new() }
+                                out.push(34u8)
+                                push_json_escaped_bytes(mut out, ps.as_str())
+                                out.push(34u8)
+                            }
+                            Err(_) => {}
+                        }
+                        r = r + 1u32
+                    }
+                    let _ = rows.free()
+                }
+                Err(_) => {}
+            }
+            let _ = stmt.finalize()
+        }
+        Err(_) => {}
+    }
+    out.push(93u8)
+    out.push(125u8)
+    reply_json(200u32, out)
+}
+
+fn route(conn: DbConn, method: str, raw_path: str, req_body: [u8], dl: u64) -> Reply uses { Db } {
     let (clean_path, query, has_query) = split_path_query(raw_path)
     if !is_valid_request_path(clean_path.as_str()) {
         return reply_error(400u32)
+    }
+    if method == "POST" {
+        if clean_path.as_str() == "/v1/packages/publish" {
+            return handle_publish(conn, req_body, dl)
+        }
+        if clean_path.as_str() == "/v1/keys/revoke" {
+            return handle_revoke_key(conn, req_body, dl)
+        }
+        match clean_path.as_str().strip_prefix("/v1/packages/") {
+            Some(rest) => {
+                match rest.strip_suffix("/yank") {
+                    Some(nv) => {
+                        let nb = nv.as_bytes()
+                        let mut slash = nb.len()
+                        let mut i = 0usize
+                        while i < nb.len() {
+                            if nb[i] == 47u8 {
+                                if slash != nb.len() { return reply_error(400u32) }
+                                slash = i
+                            }
+                            i = i + 1usize
+                        }
+                        if slash == 0usize || slash + 1usize >= nb.len() { return reply_error(404u32) }
+                        let pname = match str.from_utf8(nb[0usize..slash]) { Ok(s) => s, Err(_) => { return reply_error(400u32) } }
+                        let pver = match str.from_utf8(nb[(slash + 1usize)..nb.len()]) { Ok(s) => s, Err(_) => { return reply_error(400u32) } }
+                        return handle_yank(conn, pname.as_str(), pver.as_str(), req_body, dl)
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        return reply_error(405u32)
+    }
+    if method != "GET" {
+        return reply_error(405u32)
+    }
+    if clean_path.as_str() == "/v1/mirror/sync" {
+        return handle_mirror_sync(conn, query.as_str(), dl)
+    }
+    if clean_path.as_str() == "/v1/packages/publish" || clean_path.as_str() == "/v1/keys/revoke" {
+        return reply_error(405u32)
+    }
+    match clean_path.as_str().strip_prefix("/v1/packages/") {
+        Some(rest) => {
+            if rest.strip_suffix("/yank") != None { return reply_error(405u32) }
+        }
+        None => {}
     }
     let (q_term, q_ok) = decode_query_param(query.as_str(), "q")
     if !q_ok {
@@ -944,7 +1868,7 @@ fn handle_connection(conn: DbConn, take s: TcpStream, cfg: Config, dl: u64) uses
             let (maybe_req, _rem) = pair
             match maybe_req {
                 Some(req) => {
-                    let reply = route(conn, req.method.as_str(), req.path.as_str(), dl)
+                    let reply = route(conn, req.method.as_str(), req.path.as_str(), req.body.as_slice(), dl)
                     let resp = HttpServerResp {
                         status: reply.status,
                         content_type: reply.content_type,

@@ -6,7 +6,7 @@ impl BloodCtx<'_> {
     pub(super) fn standard_impl(&mut self, decl: &ImplDecl) -> bool {
         if !matches!(
             decl.trait_name.as_deref(),
-            Some("std.Json" | "std.Eq" | "std.Hash" | "std.Show" | "std.Default" | "std.Ord")
+            Some("std.Json" | "std.Eq" | "std.Hash" | "std.Show" | "std.Default" | "std.Ord" | "std.crypto.Wipe")
         ) {
             return false;
         }
@@ -95,6 +95,13 @@ impl BloodCtx<'_> {
                     *ty = decl.target.clone();
                 }
             }
+            if decl.trait_name.as_deref() == Some("std.Show") && method.name == "show" {
+                if let Some(p) = f.params.get_mut(1) {
+                    if p.is_mut && matches!(&p.ty, Some(TypeExpr::Path { segments, .. }) if segments.len() == 1 && segments[0] == "str") {
+                        p.ty = Some(TypeExpr::Path { segments: vec!["String".into()], args: vec![] });
+                    }
+                }
+            }
             self.index_item(&crate::blood::ast::Item::Fn(f.clone()), None);
             self.emit_fn(&f, None);
         }
@@ -181,7 +188,7 @@ impl BloodCtx<'_> {
             }
             ("std.mem.size_of", []) if types.len() == 1 => {
                 let ty = self.fmt_type(&types[0]);
-                let width = scalar_width(&ty).or_else(|| self.packed_sizes.get(&ty).copied());
+                let width = self.type_layout(&types[0]).map(|(w, _)| w);
                 if width.is_none() && self.json_params.contains(&ty) {
                     if let Some(var) = self.local_types.iter().rev().find_map(|scope| {
                         scope.iter().find_map(|(k, v)| (v == &ty).then(|| k.clone()))
@@ -383,7 +390,7 @@ impl BloodCtx<'_> {
                     .tuple_fields
                     .iter()
                     .zip(&vars)
-                    .map(|(t, a)| self.clone_value(&self.fmt_type(t), a))
+                    .map(|(t, a)| self.clone_value(&self.owned_type(t), a))
                     .collect::<Vec<_>>();
                 arms.push(format!(
                     ".{tag}({}) => .{tag}({})",
@@ -478,8 +485,32 @@ impl BloodCtx<'_> {
         self.pending_layouts.push((st.clone(), alias.map(str::to_owned)));
     }
 
+    pub(super) fn index_enum_layout(&mut self, en: &EnumDecl, alias: Option<&str>) {
+        if en.variants.is_empty()
+            || en.attrs.iter().any(|a| {
+                matches!(a.name.as_str(), "packed" | "align") || a.name == "repr" && a.args != ["C"]
+            })
+        {
+            return;
+        }
+        self.pending_enum_layouts.push((en.clone(), alias.map(str::to_owned)));
+    }
+
     pub(super) fn resolve_layouts(&mut self) {
         let pending = std::mem::take(&mut self.pending_layouts);
+        let pending_enums = std::mem::take(&mut self.pending_enum_layouts);
+        let aggregate_layout = |mut fields: Vec<(u64, u64)>, repr_c: bool| -> (u64, u64) {
+            if !repr_c {
+                fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
+            }
+            let mut size = 0u64;
+            let mut alignment = 1u64;
+            for (width, align) in fields {
+                size = size.next_multiple_of(align) + width;
+                alignment = alignment.max(align);
+            }
+            (size.next_multiple_of(alignment), alignment)
+        };
         loop {
             let before = self.packed_layouts.len();
             for (st, alias) in &pending {
@@ -499,17 +530,65 @@ impl BloodCtx<'_> {
                 if !resolved {
                     continue;
                 }
-                if !st.attrs.iter().any(|a| a.name == "repr") {
-                    fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
-                }
-                let mut size = 0u64;
-                let mut alignment = 1u64;
-                for (width, align) in fields {
-                    size = size.next_multiple_of(align) + width;
-                    alignment = alignment.max(align);
-                }
-                let total = size.next_multiple_of(alignment);
+                let repr_c = st.attrs.iter().any(|a| a.name == "repr");
+                let (total, alignment) = aggregate_layout(fields, repr_c);
                 self.packed_layouts.insert(key.clone(), (total, alignment));
+                self.packed_sizes.insert(key, total);
+            }
+            // Verified against Blood v0.0.27: unit enums use smallest 1/2/4-byte tag;
+            // tagged enums place the tag before the max-aligned variant payload.
+            for (en, alias) in &pending_enums {
+                let key = safe_ident(alias.as_deref().unwrap_or(&en.name));
+                if self.packed_layouts.contains_key(&key) {
+                    continue;
+                }
+                let tag: u64 = if en.variants.len() <= 256 {
+                    1
+                } else if en.variants.len() <= 65536 {
+                    2
+                } else {
+                    4
+                };
+                if en
+                    .variants
+                    .iter()
+                    .all(|v| v.tuple_fields.is_empty() && v.struct_fields.is_empty())
+                {
+                    self.packed_layouts.insert(key.clone(), (tag, tag));
+                    self.packed_sizes.insert(key, tag);
+                    continue;
+                }
+                let repr_c = en.attrs.iter().any(|a| a.name == "repr");
+                let mut max_payload = 0u64;
+                let mut max_align = tag;
+                let mut resolved = true;
+                for variant in &en.variants {
+                    let mut fields = Vec::new();
+                    for ty in variant
+                        .tuple_fields
+                        .iter()
+                        .chain(variant.struct_fields.iter().map(|f| &f.ty))
+                    {
+                        let Some(layout) = self.type_layout(ty) else {
+                            resolved = false;
+                            break;
+                        };
+                        fields.push(layout);
+                    }
+                    if !resolved {
+                        break;
+                    }
+                    if !fields.is_empty() {
+                        let (w, a) = aggregate_layout(fields, repr_c);
+                        max_payload = max_payload.max(w);
+                        max_align = max_align.max(a);
+                    }
+                }
+                if !resolved {
+                    continue;
+                }
+                let total = (tag.next_multiple_of(max_align) + max_payload).next_multiple_of(max_align);
+                self.packed_layouts.insert(key.clone(), (total, max_align));
                 self.packed_sizes.insert(key, total);
             }
             if self.packed_layouts.len() == before {
@@ -526,8 +605,30 @@ impl BloodCtx<'_> {
                 let n = len.parse::<u64>().ok()?;
                 Some((w.next_multiple_of(a) * n, a))
             }
+            TypeExpr::Path { segments, args }
+                if segments.len() == 1 && segments[0] == "Option" && args.len() == 1 =>
+            {
+                let inner = self.fmt_type(&args[0]);
+                // Verified against Blood v0.0.27: Option<bool> niche-packs into 1 byte,
+                // Option<std.log.SpanId> niche-packs into 8 bytes (Meta = 56).
+                if inner == "bool" {
+                    return Some((1, 1));
+                }
+                if inner == "std.log.SpanId" || inner == "_BloodSpanId" {
+                    return Some((8, 8));
+                }
+                let (w, a) = self.type_layout(&args[0])?;
+                let align = a.max(1);
+                Some(((1u64.next_multiple_of(align) + w).next_multiple_of(align), align))
+            }
             _ => {
                 let name = self.fmt_type(ty);
+                match name.as_str() {
+                    "_BloodTraceId" | "std.log.TraceId" => return Some((16, 8)),
+                    "_BloodSpanId" | "std.log.SpanId" => return Some((8, 8)),
+                    "_BloodSpanContext" | "std.log.SpanContext" => return Some((32, 8)),
+                    _ => {}
+                }
                 if let Some(w) = scalar_width(&name) {
                     Some((w, w))
                 } else {

@@ -304,10 +304,55 @@ struct ScopeRuntime {
     types: Arc<Vec<slime_mir::Type>>,
 }
 
+pub(crate) const ONCE_HANDLE_BIT: u64 = 1u64 << 62;
+
+#[derive(Default)]
+pub(crate) struct OnceReadLayer {
+    pub(crate) buffers: HashMap<u64, crate::iter::buffer::Buffer>,
+    pub(crate) tables: HashMap<u64, crate::runtime::HostTable>,
+    pub(crate) columns: HashMap<u64, crate::iter::columns::HostColumns>,
+    pub(crate) shared_layers: Vec<Arc<OnceReadLayer>>,
+}
+
+impl OnceReadLayer {
+    fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+            && self.tables.is_empty()
+            && self.columns.is_empty()
+            && self.shared_layers.is_empty()
+    }
+
+    fn get_buffer(&self, id: u64) -> Option<&crate::iter::buffer::Buffer> {
+        self.buffers
+            .get(&id)
+            .or_else(|| self.shared_layers.iter().find_map(|s| s.get_buffer(id)))
+    }
+
+    fn get_table(&self, id: u64) -> Option<&crate::runtime::HostTable> {
+        self.tables
+            .get(&id)
+            .or_else(|| self.shared_layers.iter().find_map(|s| s.get_table(id)))
+    }
+
+    fn get_columns(&self, id: u64) -> Option<&crate::iter::columns::HostColumns> {
+        self.columns
+            .get(&id)
+            .or_else(|| self.shared_layers.iter().find_map(|s| s.get_columns(id)))
+    }
+}
+
 impl JitHostState {
     pub(crate) fn read_buffer(&self, id: u64) -> Option<&crate::iter::buffer::Buffer> {
         if let Some(buf) = self.buffers.get(&id) {
             return Some(buf);
+        }
+        if id & ONCE_HANDLE_BIT != 0 {
+            for layer in self.once_views.values() {
+                if let Some(buf) = layer.get_buffer(id) {
+                    return Some(buf);
+                }
+            }
+            return None;
         }
         let mut scope = self.parent_inputs.as_deref();
         while let Some(layer) = scope {
@@ -315,6 +360,34 @@ impl JitHostState {
                 return Some(buf);
             }
             scope = layer.parent.as_deref();
+        }
+        None
+    }
+
+    pub(crate) fn read_table(&self, id: u64) -> Option<&crate::runtime::HostTable> {
+        if let Some(tbl) = self.tables.get(&id) {
+            return Some(tbl);
+        }
+        if id & ONCE_HANDLE_BIT != 0 {
+            for layer in self.once_views.values() {
+                if let Some(tbl) = layer.get_table(id) {
+                    return Some(tbl);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn read_columns(&self, id: u64) -> Option<&crate::iter::columns::HostColumns> {
+        if let Some(cols) = self.columns.get(&id) {
+            return Some(cols);
+        }
+        if id & ONCE_HANDLE_BIT != 0 {
+            for layer in self.once_views.values() {
+                if let Some(cols) = layer.get_columns(id) {
+                    return Some(cols);
+                }
+            }
         }
         None
     }
@@ -364,10 +437,292 @@ pub(crate) struct JitSyncState {
     pub(crate) poisoned_lock_spans: Mutex<HashMap<u64, slime_mir::Span>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, SharedCell>>,
+    pub(crate) shared_once_layers: Mutex<HashMap<u64, Arc<OnceReadLayer>>>,
+    pub(crate) once_cells: Mutex<HashMap<u32, OnceEntry>>,
+    pub(crate) once_cv: Condvar,
     pub(crate) idle_hosts: Mutex<Vec<JitHostState>>,
     pub(crate) coro_spawned: AtomicU64,
     pub(crate) coro_live_frame_bytes: Arc<AtomicU64>,
     pub(crate) fiber_spawned: AtomicU64,
+}
+
+pub(crate) enum OnceEntry {
+    Initializing(std::thread::ThreadId),
+    Ready(crate::trampoline::AlignedBuf, Option<Arc<OnceReadLayer>>),
+}
+
+enum SharedSlot {
+    Shared(u32, slime_mir::Type),
+    Variant(u32, Vec<Vec<SharedSlot>>),
+}
+
+impl SharedSlot {
+    fn collect(&self, row: &[u8], out: &mut Vec<(u64, slime_mir::Type)>) -> Result<(), u32> {
+        match self {
+            Self::Shared(offset, inner_ty) => {
+                let off = *offset as usize;
+                let end = off.checked_add(8).ok_or(TrapCode::Panic as u32)?;
+                let b = row.get(off..end).ok_or(TrapCode::Panic as u32)?;
+                let h = u64::from_ne_bytes(b.try_into().map_err(|_| TrapCode::Panic as u32)?);
+                if h != 0 {
+                    out.push((h, inner_ty.clone()));
+                }
+            }
+            Self::Variant(offset, variants) => {
+                let off = *offset as usize;
+                let end = off.checked_add(4).ok_or(TrapCode::Panic as u32)?;
+                let b = row.get(off..end).ok_or(TrapCode::Panic as u32)?;
+                let tag = u32::from_ne_bytes(b.try_into().map_err(|_| TrapCode::Panic as u32)?);
+                for slot in variants.get(tag as usize).ok_or(TrapCode::InvalidEnumTag as u32)? {
+                    slot.collect(row, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn collect_shared_slots(module: &Module, ty: &slime_mir::Type, base: u32, out: &mut Vec<SharedSlot>) {
+    use crate::layout::{array_elem_stride, compute_enum_layout, type_size_align_abi};
+    use slime_mir::{align_up, compute_struct_layout, LayoutRule, Type};
+    if module.shared_structs.is_empty() {
+        return;
+    }
+    match ty {
+        Type::Struct(sid) => {
+            if let Some(inner_ty) = module.shared_structs.get(sid) {
+                out.push(SharedSlot::Shared(base, inner_ty.clone()));
+            } else if let (Some(def), Some(layout)) = (
+                module.structs.get(sid.index()),
+                compute_struct_layout(module, *sid, LayoutRule::Abi),
+            ) {
+                for (f, fl) in def.fields.iter().zip(layout.fields.iter()) {
+                    collect_shared_slots(module, &f.ty, base + fl.offset, out);
+                }
+            }
+        }
+        Type::Enum(eid) => {
+            if let (Some(def), Some(layout)) = (
+                module.enums.get(eid.index()),
+                compute_enum_layout(module, *eid),
+            ) {
+                let mut variants = Vec::with_capacity(def.variants.len());
+                let mut any = false;
+                for (variant, offsets) in def.variants.iter().zip(layout.variants) {
+                    let mut slots = Vec::new();
+                    for (field, off) in variant.payload.iter().zip(offsets.field_offsets) {
+                        collect_shared_slots(module, field, base + off, &mut slots);
+                    }
+                    any |= !slots.is_empty();
+                    variants.push(slots);
+                }
+                if any {
+                    out.push(SharedSlot::Variant(base, variants));
+                }
+            }
+        }
+        Type::Tuple(elems) => {
+            let mut off = 0u32;
+            for elem in elems {
+                if let Some((s, a)) = type_size_align_abi(module, elem) {
+                    off = align_up(off, a);
+                    collect_shared_slots(module, elem, base + off, out);
+                    off = off.saturating_add(s);
+                }
+            }
+        }
+        Type::Array(elem, len) => {
+            if let Some(stride) = array_elem_stride(module, elem) {
+                for i in 0..*len {
+                    collect_shared_slots(module, elem, base + i * stride, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn snapshot_shared_handles(
+    host: &mut JitHostState,
+    handles: Vec<(u64, slime_mir::Type)>,
+    layer: &mut OnceReadLayer,
+    seen_shared: &mut std::collections::HashSet<u64>,
+) -> Result<(), u32> {
+    for (h, inner_ty) in handles {
+        if !seen_shared.insert(h) {
+            continue;
+        }
+        let inner_bytes = {
+            let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+            cells.get(&h).and_then(|(_, _, b)| b.as_ref().map(|buf| buf.as_bytes().to_vec()))
+        };
+        let Some(inner_bytes) = inner_bytes else {
+            continue;
+        };
+        let mut sub_layer = OnceReadLayer::default();
+        let new_bytes = snapshot_once_into(host, inner_ty, inner_bytes, &mut sub_layer, seen_shared)?;
+        if !sub_layer.is_empty() {
+            let mut new_buf = AlignedBuf::new_zeroed(new_bytes.len());
+            if !new_bytes.is_empty() {
+                new_buf.as_bytes_mut()[..new_bytes.len()].copy_from_slice(&new_bytes);
+            }
+            {
+                let mut cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, _, slot)) = cells.get_mut(&h) {
+                    *slot = Some(new_buf);
+                }
+            }
+            let sub_arc = Arc::new(sub_layer);
+            host.sync
+                .shared_once_layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(h, Arc::clone(&sub_arc));
+            layer.shared_layers.push(sub_arc);
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_once_into(
+    host: &mut JitHostState,
+    elem_ty: slime_mir::Type,
+    bytes: Vec<u8>,
+    layer: &mut OnceReadLayer,
+    seen_shared: &mut std::collections::HashSet<u64>,
+) -> Result<Vec<u8>, u32> {
+    use crate::layout::{collection_slots, encode_row, type_contains_table, type_size_abi};
+    use crate::runtime::RowHandles;
+    let has_table = type_contains_table(&host.module, &elem_ty);
+    let mut final_bytes = bytes;
+    let mut new_buf_ids = Vec::new();
+    let mut new_tbl_ids = Vec::new();
+    let mut new_col_ids = Vec::new();
+    if has_table {
+        let mut item = channels::detach_owned_item(host, elem_ty.clone(), final_bytes, false)?;
+        if let Some(tr) = item.transfer.take() {
+            let mut remap = HashMap::with_capacity(tr.entries.len());
+            for &key in tr.entries.keys() {
+                let new_id = ONCE_HANDLE_BIT | host.sync.next_id.fetch_add(1, Ordering::Relaxed);
+                remap.insert(key, new_id);
+            }
+            let mut root_slots = Vec::new();
+            collection_slots(&host.module, &tr.elem_ty, 0, &mut root_slots);
+            for slot in &root_slots {
+                slot.rewrite(&mut item.bytes, &remap).map_err(|c| c as u32)?;
+            }
+            for (old_key, entry) in tr.entries {
+                let new_id = remap[&old_key];
+                match entry {
+                    DetachedCollection::Buffer(mut buf) => {
+                        if buf.len > 0 && type_contains_table(&host.module, &buf.elem) {
+                            let mut slots = Vec::new();
+                            collection_slots(&host.module, &buf.elem, 0, &mut slots);
+                            let stride = buf.stride;
+                            let count = buf.len as usize;
+                            let data = buf.data.as_bytes_mut();
+                            for i in 0..count {
+                                let row = &mut data[i * stride..(i + 1) * stride];
+                                for slot in &slots {
+                                    slot.rewrite(row, &remap).map_err(|c| c as u32)?;
+                                }
+                            }
+                        }
+                        layer.buffers.insert(new_id, buf);
+                        new_buf_ids.push(new_id);
+                    }
+                    DetachedCollection::Table(mut tbl) => {
+                        tbl.remap_handles(&host.module, &remap).map_err(|c| c as u32)?;
+                        layer.tables.insert(new_id, tbl);
+                        new_tbl_ids.push(new_id);
+                    }
+                    DetachedCollection::Columns(mut cols) => {
+                        cols.flush_dirty(&host.module).map_err(|c| c as u32)?;
+                        cols.remap_handles(&host.module, &remap).map_err(|c| c as u32)?;
+                        layer.columns.insert(new_id, cols);
+                        new_col_ids.push(new_id);
+                    }
+                }
+            }
+        }
+        final_bytes = item.bytes;
+    }
+    if !host.module.shared_structs.is_empty() {
+        let mut shared_handles = Vec::new();
+        let mut root_shared = Vec::new();
+        collect_shared_slots(&host.module, &elem_ty, 0, &mut root_shared);
+        for slot in &root_shared {
+            slot.collect(&final_bytes, &mut shared_handles)?;
+        }
+        for id in new_buf_ids {
+            if let Some(buf) = layer.buffers.get(&id) {
+                let mut slots = Vec::new();
+                collect_shared_slots(&host.module, &buf.elem, 0, &mut slots);
+                if !slots.is_empty() {
+                    let data = buf.data.as_bytes();
+                    for i in 0..(buf.len as usize) {
+                        let row = &data[i * buf.stride..(i + 1) * buf.stride];
+                        for slot in &slots {
+                            slot.collect(row, &mut shared_handles)?;
+                        }
+                    }
+                }
+            }
+        }
+        for id in new_tbl_ids {
+            if let Some(tbl) = layer.tables.get(&id) {
+                let mut slots = Vec::new();
+                collect_shared_slots(&host.module, &tbl.elem_ty, 0, &mut slots);
+                if !slots.is_empty() {
+                    let sz = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic as u32)? as usize;
+                    let mut row_bytes = vec![0u8; sz];
+                    for i in 0..tbl.row_count() {
+                        encode_row(&host.module, &tbl.elem_ty, &tbl.row(i).map_err(|c| c as u32)?, &mut row_bytes)
+                            .map_err(|c| c as u32)?;
+                        for slot in &slots {
+                            slot.collect(&row_bytes, &mut shared_handles)?;
+                        }
+                    }
+                }
+            }
+        }
+        for id in new_col_ids {
+            if let Some(cols) = layer.columns.get(&id) {
+                let mut slots = Vec::new();
+                collect_shared_slots(&host.module, &cols.elem_ty, 0, &mut slots);
+                if !slots.is_empty() {
+                    let sz = type_size_abi(&host.module, &cols.elem_ty).map_err(|_| TrapCode::Panic as u32)? as usize;
+                    let mut row_bytes = vec![0u8; sz];
+                    for i in 0..cols.row_count() {
+                        encode_row(&host.module, &cols.elem_ty, &cols.row(i).map_err(|c| c as u32)?, &mut row_bytes)
+                            .map_err(|c| c as u32)?;
+                        for slot in &slots {
+                            slot.collect(&row_bytes, &mut shared_handles)?;
+                        }
+                    }
+                }
+            }
+        }
+        if !shared_handles.is_empty() {
+            snapshot_shared_handles(host, shared_handles, layer, seen_shared)?;
+        }
+    }
+    Ok(final_bytes)
+}
+
+pub(crate) fn snapshot_once_value(
+    host: &mut JitHostState,
+    elem_ty: slime_mir::Type,
+    bytes: Vec<u8>,
+) -> Result<(Vec<u8>, Option<Arc<OnceReadLayer>>), u32> {
+    let mut layer = OnceReadLayer::default();
+    let mut seen_shared = std::collections::HashSet::new();
+    let out = snapshot_once_into(host, elem_ty, bytes, &mut layer, &mut seen_shared)?;
+    if layer.is_empty() {
+        Ok((out, None))
+    } else {
+        Ok((out, Some(Arc::new(layer))))
+    }
 }
 
 impl JitSyncState {
@@ -414,6 +769,9 @@ impl JitSyncState {
             poisoned_lock_spans: Mutex::new(HashMap::new()),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
+            shared_once_layers: Mutex::new(HashMap::new()),
+            once_cells: Mutex::new(HashMap::new()),
+            once_cv: Condvar::new(),
             idle_hosts: Mutex::new(Vec::new()),
             coro_spawned: AtomicU64::new(0),
             coro_live_frame_bytes: Arc::new(AtomicU64::new(0)),
@@ -620,6 +978,7 @@ impl JitHostState {
 
     pub(crate) fn reset_for_coro_recycle(&mut self) {
         self.parent_inputs = None;
+        self.once_views.clear();
         self.scope_failure = None;
         self.current_scope_id = 0;
         self.fiber = None;

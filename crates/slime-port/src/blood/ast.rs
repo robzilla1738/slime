@@ -70,6 +70,10 @@ pub enum Item {
     },
     /// `impl` block.
     Impl(ImplDecl),
+    /// `layer` capability provider/wrapper declaration.
+    Layer(LayerDecl),
+    /// `service` / `shareable service` capability interface declaration.
+    Service(ServiceDecl),
     /// `extern` / `handler` / `type` / unrecognized declaration preserved for honest diagnostics.
     Unsupported {
         /// Keyword introducing the item.
@@ -83,6 +87,48 @@ pub enum Item {
         /// True when it crosses an unsafe/foreign trust boundary.
         is_trusted: bool,
     },
+}
+
+/// `layer` declaration implementing one or more capabilities/services.
+#[derive(Clone, Debug)]
+pub struct LayerDecl {
+    /// Leading attributes.
+    pub attrs: Vec<Attr>,
+    /// True if `pub`.
+    pub is_pub: bool,
+    /// Dotted layer name (e.g. `FailingCrypto`, `Filter.By`).
+    pub name: String,
+    /// Constructor parameters (empty when unit layer).
+    pub params: Vec<Param>,
+    /// Capabilities provided by this layer (after `:`).
+    pub provides: Vec<String>,
+    /// Capabilities required by this layer (after `needs`).
+    pub needs: Vec<String>,
+    /// Error types declared by this layer (after `fails`).
+    pub fails: Vec<String>,
+    /// Leading setup statements (`let`/`defer`) before capability methods.
+    pub setup: Vec<Stmt>,
+    /// Implemented capability methods.
+    pub methods: Vec<FnDecl>,
+    /// True when the body ends with `..` forwarding remaining operations.
+    pub has_rest: bool,
+    /// 1-based line number.
+    pub line: usize,
+}
+
+/// `service` / `shareable service` declaration.
+#[derive(Clone, Debug)]
+pub struct ServiceDecl {
+    /// True if `pub`.
+    pub is_pub: bool,
+    /// True if marked `shareable`.
+    pub is_shareable: bool,
+    /// Service name.
+    pub name: String,
+    /// Declared method signatures.
+    pub methods: Vec<FnDecl>,
+    /// 1-based line number.
+    pub line: usize,
 }
 
 /// Struct field declaration.
@@ -496,6 +542,15 @@ pub enum Expr {
         /// Line number.
         line: usize,
     },
+    /// `provide { P1(args), ... } { body }` capability binding block.
+    Provide {
+        /// Ordered `(provider_path, constructor_args)` list.
+        providers: Vec<(String, Vec<Expr>)>,
+        /// Scoped body statements.
+        body: Vec<Stmt>,
+        /// Line number.
+        line: usize,
+    },
     /// `handler` / `resume` / `unsafe` / `comptime` block preserved with diagnostic.
     SpecialBlock {
         /// Keyword (`handler`, `resume`, `unsafe`, `comptime`).
@@ -540,6 +595,7 @@ impl Expr {
             | Self::Paren(_, l)
             | Self::Block(_, l)
             | Self::Closure { line: l, .. }
+            | Self::Provide { line: l, .. }
             | Self::SpecialBlock { line: l, .. } => *l,
         }
     }

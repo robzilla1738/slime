@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
-use slime_lower::{compile_source, lower_mir_fn_to_gpu, lower_to_mir};
+use slime_hir::{std_module_edition, PointerWidth};
+use slime_lower::{compile_std_source_for_target_with_edition, lower_mir_fn_to_gpu, lower_to_mir};
 use slime_mir::passes::gpu::{check_gpu_roots_for_target, GpuTargetProfile};
 use slime_mir::GpuStage;
 
@@ -64,7 +65,13 @@ fn sweep_all_56_std_modules_gpu_compatibility() {
             ..Default::default()
         };
 
-        let (hir, check) = match compile_source(&src) {
+        let edition = std_module_edition(&stem).unwrap_or(slime_hir::Edition::V05);
+        let (hir, check) = match compile_std_source_for_target_with_edition(
+            &stem,
+            &src,
+            PointerWidth::W64,
+            edition,
+        ) {
             Ok(pair) => pair,
             Err(diags) => {
                 total_frontend_errs += 1;

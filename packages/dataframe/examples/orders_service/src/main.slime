@@ -33,3 +33,15 @@ pub fn main() uses { Process, Console, Fs } {
         }
     }
 }
+
+test "orders_service pipeline aggregates paid orders and renders SVG" {
+    let csv = "order_id,customer_id,region,status,amount_cents,qty,discount_bps,ts_ms\n1,10,south,paid,2500,1,0,100\n2,11,south,open,800,1,0,200\n3,12,north,paid,400,2,0,300\n"
+    let orders = parse_orders_csv(csv.as_bytes())?
+    let grouped = revenue_by_region(orders)?
+    assert grouped.rows == 2usize
+    assert grouped.cols[0usize].str_vals[0usize].as_str() == "north"
+    assert grouped.cols[1usize].i64_vals[0usize] == 400i64
+    assert grouped.cols[0usize].str_vals[1usize].as_str() == "south"
+    assert grouped.cols[1usize].i64_vals[1usize] == 2500i64
+    assert revenue_bar_svg(grouped).len() > 20usize
+}

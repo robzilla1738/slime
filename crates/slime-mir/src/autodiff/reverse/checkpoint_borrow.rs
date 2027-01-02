@@ -414,8 +414,7 @@ pub(super) fn emit_rev_block(
         if let Some(fl) = mctx.borrow.imm_flushes.get(&(b, si)) {
             emit_accum_into(
                 mctx.module,
-                ctx.func,
-                ctx.cur_bb,
+                ctx,
                 fl.dst.clone(),
                 &fl.ty,
                 Operand::copy_local(fl.aid),

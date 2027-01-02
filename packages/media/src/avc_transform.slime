@@ -162,3 +162,34 @@ pub fn add8(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, qp: i32,
     }
     Ok(())
 }
+
+// H.264 §8.5.13 transform bypass for 8x8 luma blocks.
+// dpcm_mode: 0 vertical accumulation, 1 horizontal accumulation, 2 direct add.
+// Intra_8x8 modes 0 and 1 start from the filtered reference already placed at
+// row y (or column x) by predict_small (§8.3.2.2.1).
+pub fn add8_bypass(mut plane: Vec<u8>, stride: usize, x: usize, y: usize,
+                   block: [i64; 64], dpcm_mode: usize) {
+    if dpcm_mode == 0usize {
+        for col in 0usize..8usize {
+            let mut acc = plane[y * stride + x + col].to_i64()
+            for row in 0usize..8usize {
+                acc += block[row * 8usize + col]
+                plane[(y + row) * stride + x + col] = if acc < 0i64 { 0u8 } else if acc > 255i64 { 255u8 } else { acc.to_u8() }
+            }
+        }
+    } else if dpcm_mode == 1usize {
+        for row in 0usize..8usize {
+            let mut acc = plane[(y + row) * stride + x].to_i64()
+            for col in 0usize..8usize {
+                acc += block[row * 8usize + col]
+                plane[(y + row) * stride + x + col] = if acc < 0i64 { 0u8 } else if acc > 255i64 { 255u8 } else { acc.to_u8() }
+            }
+        }
+    } else {
+        for i in 0usize..64usize {
+            let pos = (y + i / 8usize) * stride + x + i % 8usize
+            let value = plane[pos].to_i64() + block[i]
+            plane[pos] = if value < 0i64 { 0u8 } else if value > 255i64 { 255u8 } else { value.to_u8() }
+        }
+    }
+}

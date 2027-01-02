@@ -45,6 +45,20 @@ pub struct Emitter {
     pub(crate) cast_prefix: String,
     pub(crate) text_prefix: String,
     pub(crate) text_helpers: crate::emit_expr::utf8::TextHelpers,
+    pub(crate) debug_fmt: crate::emit_expr::debug_fmt::DebugFmt,
+    /// Active `OnceLock<T>` names lowered to `@once const` in the current scope.
+    pub(crate) once_lock_inits: BTreeMap<String, syn::Expr>,
+    /// Names of `OnceLock<T>` / `LazyLock<T>` bindings lowered to `@once const` in scope.
+    pub(crate) once_rewrites: BTreeSet<String>,
+    /// Names of `LazyLock<T>` bindings lowered to `@once const` (deref `*NAME` -> `NAME`).
+    pub(crate) lazy_deref_names: BTreeSet<String>,
+    /// True while emitting a `const` / `static` initializer so fixed-width integer
+    /// literal casts can fold to compile-time Slime integer literals.
+    pub(crate) in_const_expr: bool,
+    /// Variants brought into scope by `use EnumName::*;` (`Variant -> EnumName.Variant`).
+    pub(crate) enum_glob_variants: BTreeMap<String, String>,
+    /// Names explicitly bound by non-glob `use` items so later globs never override them.
+    pub(crate) enum_explicit_variants: BTreeSet<String>,
     /// Output Slime buffer.
     pub out: String,
     /// Current nesting depth (4 spaces per level).
@@ -99,6 +113,14 @@ pub struct Emitter {
     pub extra_root_mod_path: String,
     /// Additional extracted sibling shared module declarations `(is_pub, mod_name)`.
     pub extra_sibling_mods: Vec<(bool, String)>,
+    /// Private child `mod name;` declarations promoted to `pub mod name` to break facade cycles.
+    pub extra_pub_mods: BTreeSet<String>,
+    /// Private top-level declarations in a private module promoted to `pub` for its inline child `mod`s.
+    pub(crate) promote_for_child: BTreeSet<String>,
+    /// Local module re-export shims (`alias -> crate-relative target mod dot-path`).
+    pub(crate) local_mod_aliases: BTreeMap<String, String>,
+    /// Parent module's private imports forwarded into an inline child `mod` (`name -> source path`).
+    pub(crate) parent_private_imports: BTreeMap<String, String>,
     /// Additional `use <path>` lines emitted right after module declarations (for sibling cycle breaks).
     pub extra_header_uses: Vec<String>,
     /// Expanded parent `use` lines replacing `use super.*` in direct children to break `parent <-> child` cycles.
@@ -149,6 +171,13 @@ impl Emitter {
             cast_prefix: fresh_prefix("__migrate_trunc"),
             text_prefix: fresh_prefix("__migrate_utf8"),
             text_helpers: Default::default(),
+            debug_fmt: Default::default(),
+            once_lock_inits: BTreeMap::new(),
+            once_rewrites: BTreeSet::new(),
+            lazy_deref_names: BTreeSet::new(),
+            in_const_expr: false,
+            enum_glob_variants: BTreeMap::new(),
+            enum_explicit_variants: BTreeSet::new(),
             out: String::with_capacity(src.len()),
             indent: 0,
             comments: CommentCursor::scan(src),
@@ -176,6 +205,10 @@ impl Emitter {
             extra_root_mod_pub: false,
             extra_root_mod_path: "crate._crate_root".to_owned(),
             extra_sibling_mods: Vec::new(),
+            extra_pub_mods: BTreeSet::new(),
+            promote_for_child: BTreeSet::new(),
+            local_mod_aliases: BTreeMap::new(),
+            parent_private_imports: BTreeMap::new(),
             extra_header_uses: Vec::new(),
             super_glob_lines: None,
             inline_scope: Default::default(),
@@ -188,6 +221,14 @@ impl Emitter {
             file_local_names: BTreeSet::new(),
             dispatch: SequenceDispatch::default(),
             implicit_dep_mods: Vec::new(),
+        }
+    }
+
+    /// Returns the crate-relative dotted module path for the currently emitting module.
+    pub(crate) fn file_mod_dot(&self) -> String {
+        match self.module_path.split_once("::") {
+            Some((_, rest)) => rest.replace("::", "."),
+            None => String::new(),
         }
     }
 
@@ -389,9 +430,16 @@ impl Emitter {
 pub(crate) struct SequenceDispatch {
     unresolved: bool,
     methods: BTreeSet<String>,
+    module_dot: String,
+    index: Option<CrateIndex>,
 }
 
 impl SequenceDispatch {
+    pub(crate) fn configure(&mut self, module_dot: String, index: CrateIndex) {
+        self.module_dot = module_dot;
+        self.index = Some(index);
+    }
+
     pub(crate) fn known(&self, method: &syn::Ident) -> bool {
         !self.unresolved && !self.methods.contains(&method.to_string())
     }
@@ -407,8 +455,8 @@ pub(crate) fn is_collection_import(tree: &syn::UseTree) -> bool {
             syn::UseTree::Name(name) => matches!(
                 (prefix, name.ident.to_string().as_str()),
                 ("std::vec::" | "alloc::vec::", "Vec")
-                    | ("std::collections::", "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
-                    | ("alloc::collections::", "BTreeMap" | "BTreeSet")
+                    | ("std::collections::", "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
+                    | ("alloc::collections::", "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap")
             ),
             syn::UseTree::Glob(_) | syn::UseTree::Rename(_) => false,
         }
@@ -416,9 +464,284 @@ pub(crate) fn is_collection_import(tree: &syn::UseTree) -> bool {
     recognized(tree, "")
 }
 
+fn is_safe_std_trait_leaf(path: &str) -> bool {
+    matches!(
+        path,
+        "std.fmt.Write"
+            | "core.fmt.Write"
+            | "std.fmt.Debug"
+            | "core.fmt.Debug"
+            | "std.fmt.Display"
+            | "core.fmt.Display"
+            | "std.io.Read"
+            | "std.io.Write"
+            | "std.io.BufRead"
+            | "std.io.Seek"
+            | "std.hash.Hash"
+            | "std.hash.Hasher"
+            | "core.hash.Hash"
+            | "core.hash.Hasher"
+            | "std.str.FromStr"
+            | "core.str.FromStr"
+            | "std.convert.From"
+            | "std.convert.Into"
+            | "std.convert.TryFrom"
+            | "std.convert.AsRef"
+            | "core.convert.From"
+            | "core.convert.Into"
+            | "core.convert.TryFrom"
+            | "core.convert.AsRef"
+            | "std.error.Error"
+            | "core.error.Error"
+            | "std.any.Any"
+            | "core.any.Any"
+    )
+}
+
+fn is_safe_std_dispatch_leaf(path: &str, alias: Option<&str>) -> bool {
+    if let Some(a) = alias {
+        if matches!(
+            a,
+            "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
+        ) {
+            return false;
+        }
+        if a == "_" {
+            return is_safe_std_trait_leaf(path);
+        }
+    }
+    if is_safe_std_trait_leaf(path) {
+        return true;
+    }
+    matches!(
+        path,
+        "std.vec.Vec"
+            | "alloc.vec.Vec"
+            | "std.string.String"
+            | "alloc.string.String"
+            | "std.collections"
+            | "std.collections.self"
+            | "std.collections.HashMap"
+            | "std.collections.HashSet"
+            | "std.collections.BTreeMap"
+            | "std.collections.BTreeSet"
+            | "std.collections.VecDeque"
+            | "std.collections.BinaryHeap"
+            | "alloc.collections.BTreeMap"
+            | "alloc.collections.BTreeSet"
+            | "alloc.collections.VecDeque"
+            | "alloc.collections.BinaryHeap"
+            | "std.collections.btree_map"
+            | "std.collections.btree_set"
+            | "std.collections.hash_map"
+            | "std.collections.hash_set"
+            | "std.collections.vec_deque"
+            | "std.collections.binary_heap"
+            | "std.collections.btree_map.Entry"
+            | "std.collections.hash_map.Entry"
+            | "std.collections.btree_set.Entry"
+            | "std.collections.hash_set.Entry"
+            | "std.fmt"
+            | "std.fmt.self"
+            | "std.fmt.Arguments"
+            | "std.fmt.Formatter"
+            | "std.fmt.Result"
+            | "core.fmt"
+            | "core.fmt.self"
+            | "core.fmt.Arguments"
+            | "core.fmt.Formatter"
+            | "core.fmt.Result"
+            | "std.io"
+            | "std.io.self"
+            | "std.io.BufReader"
+            | "std.io.BufWriter"
+            | "std.io.SeekFrom"
+            | "std.io.Cursor"
+            | "std.io.Stdin"
+            | "std.io.Stdout"
+            | "std.io.Stderr"
+            | "std.io.Result"
+            | "std.io.Error"
+            | "std.io.ErrorKind"
+            | "std.fs"
+            | "std.fs.self"
+            | "std.fs.File"
+            | "std.fs.OpenOptions"
+            | "std.fs.Metadata"
+            | "std.fs.ReadDir"
+            | "std.env"
+            | "std.env.self"
+            | "std.mem"
+            | "std.mem.self"
+            | "core.mem"
+            | "core.mem.self"
+            | "std.str"
+            | "std.str.self"
+            | "core.str"
+            | "core.str.self"
+            | "std.char"
+            | "core.char"
+            | "std.slice"
+            | "core.slice"
+            | "std.ptr"
+            | "core.ptr"
+            | "std.cmp"
+            | "std.cmp.self"
+            | "std.cmp.Ordering"
+            | "std.cmp.Reverse"
+            | "core.cmp"
+            | "core.cmp.self"
+            | "core.cmp.Ordering"
+            | "core.cmp.Reverse"
+            | "std.marker"
+            | "std.marker.PhantomData"
+            | "core.marker"
+            | "core.marker.PhantomData"
+            | "std.num"
+            | "std.num.NonZeroU8"
+            | "std.num.NonZeroU16"
+            | "std.num.NonZeroU32"
+            | "std.num.NonZeroU64"
+            | "std.num.NonZeroUsize"
+            | "std.num.Wrapping"
+            | "core.num"
+            | "core.num.NonZeroU8"
+            | "core.num.NonZeroU16"
+            | "core.num.NonZeroU32"
+            | "core.num.NonZeroU64"
+            | "core.num.NonZeroUsize"
+            | "core.num.Wrapping"
+            | "std.path"
+            | "std.path.self"
+            | "std.path.Path"
+            | "std.path.PathBuf"
+            | "std.path.Component"
+            | "std.time"
+            | "std.time.self"
+            | "std.time.Duration"
+            | "std.time.Instant"
+            | "std.time.SystemTime"
+            | "std.time.UNIX_EPOCH"
+            | "std.sync"
+            | "std.sync.self"
+            | "std.sync.Arc"
+            | "std.sync.Mutex"
+            | "std.sync.RwLock"
+            | "std.sync.OnceLock"
+            | "std.sync.Once"
+            | "std.sync.atomic"
+            | "std.sync.atomic.AtomicBool"
+            | "std.sync.atomic.AtomicI8"
+            | "std.sync.atomic.AtomicI16"
+            | "std.sync.atomic.AtomicI32"
+            | "std.sync.atomic.AtomicI64"
+            | "std.sync.atomic.AtomicIsize"
+            | "std.sync.atomic.AtomicU8"
+            | "std.sync.atomic.AtomicU16"
+            | "std.sync.atomic.AtomicU32"
+            | "std.sync.atomic.AtomicU64"
+            | "std.sync.atomic.AtomicUsize"
+            | "std.sync.atomic.Ordering"
+            | "std.rc"
+            | "std.rc.self"
+            | "std.rc.Rc"
+            | "std.rc.Weak"
+            | "alloc.rc.Rc"
+            | "std.cell"
+            | "std.cell.self"
+            | "std.cell.Cell"
+            | "std.cell.RefCell"
+            | "std.cell.OnceCell"
+            | "core.cell.Cell"
+            | "core.cell.RefCell"
+            | "core.cell.OnceCell"
+            | "std.borrow"
+            | "std.borrow.Cow"
+            | "alloc.borrow.Cow"
+            | "std.hash"
+            | "std.hash.self"
+            | "core.hash"
+            | "core.hash.self"
+            | "std.process"
+            | "std.process.self"
+            | "std.process.Command"
+            | "std.process.ExitCode"
+            | "std.process.Stdio"
+            | "std.process.Output"
+            | "std.process.Child"
+            | "std.ops"
+            | "std.ops.Range"
+            | "std.ops.RangeFrom"
+            | "std.ops.RangeTo"
+            | "std.ops.RangeFull"
+            | "std.ops.RangeInclusive"
+            | "std.ops.RangeToInclusive"
+            | "std.ops.Bound"
+            | "std.ops.ControlFlow"
+            | "core.ops.Range"
+            | "core.ops.RangeFrom"
+            | "core.ops.RangeTo"
+            | "core.ops.RangeFull"
+            | "core.ops.RangeInclusive"
+            | "core.ops.RangeToInclusive"
+            | "core.ops.Bound"
+            | "core.ops.ControlFlow"
+            | "std.ffi.OsStr"
+            | "std.ffi.OsString"
+            | "std.ffi.CString"
+            | "std.ffi.CStr"
+            | "std.net"
+            | "std.net.self"
+            | "std.net.SocketAddr"
+            | "std.net.IpAddr"
+            | "std.net.Ipv4Addr"
+            | "std.net.Ipv6Addr"
+            | "std.net.TcpStream"
+            | "std.net.TcpListener"
+            | "std.net.UdpSocket"
+            | "std.thread"
+            | "std.thread.self"
+            | "std.thread.JoinHandle"
+    )
+}
+
 impl<'ast> syn::visit::Visit<'ast> for SequenceDispatch {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        self.unresolved |= !is_collection_import(&item.tree);
+        if is_collection_import(&item.tree) {
+            return;
+        }
+        let mut leaves = Vec::new();
+        crate::collect_use_leaves(&item.tree, Vec::new(), &mut leaves);
+        for leaf in leaves {
+            let (path, alias) = leaf
+                .split_once(" as ")
+                .map_or((leaf.as_str(), None), |(p, a)| (p.trim(), Some(a.trim())));
+            if is_safe_std_dispatch_leaf(path, alias) {
+                continue;
+            }
+            if alias.is_some_and(|a| {
+                matches!(a, "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+            }) {
+                self.unresolved = true;
+                return;
+            }
+            if let Some(ref idx) = self.index {
+                match idx.classify_crate_import(path, &self.module_dot) {
+                    crate::index::CrateImportClass::NonTrait if alias != Some("_") => continue,
+                    crate::index::CrateImportClass::NonTrait => {
+                        self.unresolved = true;
+                        return;
+                    }
+                    crate::index::CrateImportClass::KnownTraits(ms) => {
+                        self.methods.extend(ms);
+                        continue;
+                    }
+                    crate::index::CrateImportClass::Unknown => {}
+                }
+            }
+            self.unresolved = true;
+            return;
+        }
     }
 
     fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {

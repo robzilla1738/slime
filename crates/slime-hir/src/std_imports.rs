@@ -23,6 +23,11 @@ fn std_module(name: &str) -> Option<(usize, &'static StdModule)> {
         .find(|(_, module)| module.name == name)
 }
 
+/// Returns the declared [`slime_syntax::Edition`] of an embedded `std/` module, if present.
+pub fn std_module_edition(name: &str) -> Option<slime_syntax::Edition> {
+    std_module(name).map(|(_, module)| module.edition)
+}
+
 /// Stable [`FileId`] for an embedded standard-library module.
 fn std_file_id(index: usize) -> Option<FileId> {
     let offset = u32::try_from(index).ok()?;

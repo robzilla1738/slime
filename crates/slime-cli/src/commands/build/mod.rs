@@ -12,7 +12,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
                    [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
                    [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE] [--link static|dynamic]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
-                   [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--host-allocator (web)] [--record-runtime|--record=on|off|auto|flight|--no-record] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--pgo-generate|--pgo-use PATH (native)]
                    [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
@@ -43,8 +43,9 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--simd128"##], value: None, help: r##"Enable Web SIMD128"## },
         OptionSpec { flags: &[r##"--no-simd128"##], value: None, help: r##"Disable Web SIMD128"## },
         OptionSpec { flags: &[r##"--host-allocator"##], value: None, help: r##"Expose Web host allocator ABI"## },
-        OptionSpec { flags: &[r##"--record-runtime"##], value: None, help: r##"Link flight recording runtime"## },
-        OptionSpec { flags: &[r##"--record"##], value: None, help: r##"Alias for --record-runtime"## },
+        OptionSpec { flags: &[r##"--record-runtime"##], value: None, help: r##"Link flight recording runtime (default on for native)"## },
+        OptionSpec { flags: &[r##"--record"##], value: None, help: r##"Alias for --record-runtime (also supports --record=on|off|auto|flight)"## },
+        OptionSpec { flags: &[r##"--no-record"##], value: None, help: r##"Disable native flight and MCR recording runtime"## },
         OptionSpec { flags: &[r##"--fault-inject"##], value: None, help: r##"Link fault injection barriers"## },
         OptionSpec { flags: &[r##"--pgo-generate"##], value: None, help: r##"Instrument native build to write $SLIME_PGO_OUT"## },
         OptionSpec { flags: &[r##"--pgo-use"##], value: Some(r##"PATH"##), help: r##"Tune release with a .pgo, .slimerun, or .slimering file"## },
@@ -410,7 +411,13 @@ fn build(mut req: BuildRequest<'_>, mode: BuildMode) -> Result<(i32, PathBuf), C
         }
     } else if matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet) {
         for f in &mir.functions {
-            if f.gpu_stage.is_none() && f.needs.is_empty() && !f.name.starts_with("__test_") {
+            if f.gpu_stage.is_none()
+                && f.needs.is_empty()
+                && f.intrinsic.is_none()
+                && f.extern_c.is_none()
+                && !f.name.starts_with("__test_")
+                && (f.is_pub || !f.name.starts_with("__"))
+            {
                 wasm_exports.push(f.name.clone());
             }
         }

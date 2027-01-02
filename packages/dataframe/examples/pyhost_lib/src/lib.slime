@@ -72,3 +72,17 @@ pub fn slime_df_net_discount_sum(
     }
     order_weighted_discount_cols(cols.project(amount_cents, discount_bps))
 }
+
+test "df_pyhost exports compute exact revenue, paid sum, and discounted net" {
+    let amounts: [i64; 3] = [1000i64, 500i64, 2000i64]
+    let qtys: [i64; 3] = [2i64, 3i64, 1i64]
+    assert slime_df_order_revenue_sum(amounts, qtys) == 5500i64
+
+    let statuses: [u32; 3] = [1u32, 0u32, 1u32]
+    assert slime_df_paid_status_sum(statuses, amounts, 1u32) == 3000i64
+    assert slime_df_paid_status_sum(statuses, amounts, 0u32) == 500i64
+
+    let discounts: [i64; 3] = [1000i64, 0i64, 500i64]
+    // 1000 * 9000/10000 + 500 * 10000/10000 + 2000 * 9500/10000 = 900 + 500 + 1900 = 3300
+    assert slime_df_net_discount_sum(amounts, discounts) == 3300i64
+}

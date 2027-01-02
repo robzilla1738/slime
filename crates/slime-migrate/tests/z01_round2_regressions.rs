@@ -118,6 +118,7 @@ pub fn fmt_cases(v: u32) -> String {
     let a = format!("{:08x}", v);
     let b = format!("{0}-{0}", next_id());
     let _c = format!("{:?}", v);
+    let _d = format!("{:e}", v);
     format!("{a}{b}")
 }
 
@@ -174,7 +175,20 @@ pub struct Sandbox {
     assert!(m.slime_source.contains("'\\x07'") && m.slime_source.contains("'\\x1b'"), "control chars must be escaped:\n{}", m.slime_source);
     assert!(m.slime_source.contains("{v:08x}"), "08x padding must be preserved:\n{}", m.slime_source);
     assert!(m.diagnostics.iter().any(|d| d.code == "M_FORMAT_DUP_ARG"));
-    assert!(m.diagnostics.iter().any(|d| d.code == "M_FORMAT_SPEC"));
+    assert!(
+        m.diagnostics
+            .iter()
+            .any(|d| d.code == "M_FORMAT_SPEC" && d.message.contains(":e")),
+        "unsupported `:e` format specifier must stay flagged M_FORMAT_SPEC:\n{:?}",
+        m.diagnostics
+    );
+    assert!(
+        !m.diagnostics
+            .iter()
+            .any(|d| d.code == "M_FORMAT_SPEC" && d.message.contains(":?")),
+        "`{{:?}}` on u32 lowers identically to rustc across VM/JIT/Native:\n{:?}",
+        m.diagnostics
+    );
     assert!(m.diagnostics.iter().any(|d| d.code == "M_TEST_RESULT"));
     assert!(m.diagnostics.iter().any(|d| d.code == "M_CFG_ATTR"));
     assert!(m.slime_source.contains("from a"), "tuple-destructured lifetime must not silently drop from:\n{}", m.slime_source);

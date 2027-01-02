@@ -45,7 +45,14 @@ pub fn parse_status_code(line: [u8]) -> Option<u32> {
             break
         }
     }
-    if s1 + 4usize > end { return None }
+    if s1 < 6usize || s1 + 4usize > end { return None }
+    if line[0] != 72u8 || line[1] != 84u8 || line[2] != 84u8 || line[3] != 80u8 || line[4] != 47u8 {
+        return None
+    }
+    for i in 5usize..s1 {
+        let vb = line[i]
+        if (vb < 48u8 || vb > 57u8) && vb != 46u8 { return None }
+    }
     if s1 + 4usize < end && line[s1 + 4usize] != 32u8 { return None }
     let d0 = line[s1 + 1usize]
     let d1 = line[s1 + 2usize]
@@ -108,4 +115,18 @@ test "http_head parses request, status, header, and strict content length" {
         None => { assert true },
         Some(_) => { assert false },
     }
+    match parse_status_code(" 200 OK".as_bytes()) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    match parse_status_code("FOO/1.1 200 OK".as_bytes()) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    match parse_status_code("HTTP/ 200 OK".as_bytes()) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    let Some(code2) = parse_status_code("HTTP/2 404".as_bytes()) else { assert false; return }
+    assert code2 == 404u32
 }

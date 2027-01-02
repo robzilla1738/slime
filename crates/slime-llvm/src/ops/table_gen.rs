@@ -233,6 +233,7 @@ macro_rules! llvm_simple_cast {
                     $(
                         CastKind::$iv => {
                             let _ = writeln!(self.out, "  {out} = {} {v} to {}", $illf, $illt);
+                            self.canonical_float_regs.insert(out.clone());
                             out
                         }
                     )*

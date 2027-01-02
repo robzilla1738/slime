@@ -236,14 +236,19 @@ pub(super) fn plan(
 /// for those items and carry named private imports by their source path.
 #[derive(Default)]
 pub(crate) struct InlineScope {
-    private: BTreeMap<String, String>,
+    pub(crate) private: BTreeMap<String, String>,
     has_exports: bool,
 }
 
 impl InlineScope {
     pub(crate) fn new(items: &[Item]) -> Self {
+        Self::new_in_mod(items, "")
+    }
+
+    pub(crate) fn new_in_mod(items: &[Item], mod_dot: &str) -> Self {
         let mut private = BTreeMap::new();
         let mut has_exports = false;
+        let declared = super::collect_file_local_names(items);
         for item in items {
             let vis = match item {
                 Item::Use(u) => {
@@ -252,8 +257,37 @@ impl InlineScope {
                         collect_use_leaves(&u.tree, Vec::new(), &mut imports);
                         for line in imports {
                             let (path, name) = binding(&line);
-                            if path.starts_with("crate.") && !matches!(name, "*" | "_") {
+                            if matches!(name, "*" | "_") || declared.contains(name) {
+                                continue;
+                            }
+                            if path.starts_with("crate.") {
                                 private.insert(name.to_owned(), line);
+                            } else if let Some(mut rem) = path.strip_prefix("super.") {
+                                if !mod_dot.is_empty() {
+                                    let mut parent = mod_dot.rsplit_once('.').map_or("", |(p, _)| p);
+                                    let mut ok = true;
+                                    while let Some(next) = rem.strip_prefix("super.") {
+                                        if parent.is_empty() {
+                                            ok = false;
+                                            break;
+                                        }
+                                        parent = parent.rsplit_once('.').map_or("", |(p, _)| p);
+                                        rem = next;
+                                    }
+                                    if ok {
+                                        let abs = if parent.is_empty() {
+                                            format!("crate.{rem}")
+                                        } else {
+                                            format!("crate.{parent}.{rem}")
+                                        };
+                                        let resolved = if abs.rsplit('.').next() == Some(name) {
+                                            abs
+                                        } else {
+                                            format!("{abs} as {name}")
+                                        };
+                                        private.insert(name.to_owned(), resolved);
+                                    }
+                                }
                             }
                         }
                     }

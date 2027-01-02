@@ -37,13 +37,30 @@ pub fn intra() -> Motion {
     Motion { reference: 0usize, second: 0usize, filter: 3usize, mode: 0usize, vectors: [[zero(); 4]; 2] }
 }
 
+fn round2(n: i32) -> i32 { if n < 0i32 { (n - 1i32) / 2i32 } else { (n + 1i32) / 2i32 } }
 fn round4(n: i32) -> i32 { if n < 0i32 { (n - 2i32) / 4i32 } else { (n + 2i32) / 4i32 } }
 
 impl Motion {
     fn has(self, reference: usize) -> bool { self.reference == reference || self.second == reference }
 
-    pub fn vector(self, list: usize, index: usize, chroma: bool) -> MV {
-        if !chroma { return self.vectors[list][index] }
+    pub fn vector(self, list: usize, index: usize, sub_x: usize, sub_y: usize) -> MV {
+        if sub_x == 0usize && sub_y == 0usize { return self.vectors[list][index] }
+        if sub_x == 1usize && sub_y == 0usize {
+            // VP9 v0.7 §8.5.1 / libvpx average_split_mvs uses blockIdx = 0, 1 (so
+            // sub-block 1 averages bmi[1] and bmi[2], not bmi[2] and bmi[3]).
+            let row = index / 2usize
+            return MV {
+                x: round2(self.vectors[list][row].x + self.vectors[list][row + 1usize].x),
+                y: round2(self.vectors[list][row].y + self.vectors[list][row + 1usize].y),
+            }
+        }
+        if sub_x == 0usize && sub_y == 1usize {
+            let col = index % 2usize
+            return MV {
+                x: round2(self.vectors[list][col].x + self.vectors[list][col + 2usize].x),
+                y: round2(self.vectors[list][col].y + self.vectors[list][col + 2usize].y),
+            }
+        }
         let mut x = 0i32
         let mut y = 0i32
         for i in 0usize..4usize {
@@ -409,11 +426,12 @@ fn new_mv(data: [u8], mut r: Range, model: Model, base: MV, allow_hp: bool) -> M
 // References are previously returned cropped planes. Clamp every tap to
 // that visible plane, including when a padded block reaches past the edge.
 pub fn predict(mut pixels: Vec<u8>, stride: usize, x: usize, y: usize, n: usize,
-               reference: [u8], width: usize, height: usize, mv: MV, chroma: bool,
+               reference: [u8], width: usize, height: usize, mv: MV, sub_x: usize, sub_y: usize,
                filter: usize, residual: [i32], average: bool, final_pass: bool, extra: u32) {
-    let scale = if chroma { 1i32 } else { 2i32 }
-    let dx = mv.x * scale
-    let dy = mv.y * scale
+    let scale_x = 2i32 - sub_x.to_i32()
+    let scale_y = 2i32 - sub_y.to_i32()
+    let dx = mv.x * scale_x
+    let dy = mv.y * scale_y
     let horizontal = filter * 128usize + (dx & 15i32).to_usize() * 8usize
     let vertical = filter * 128usize + (dy & 15i32).to_usize() * 8usize
     let ox = x.to_i32() + (dx >> 4u32)
@@ -437,6 +455,75 @@ pub fn predict(mut pixels: Vec<u8>, stride: usize, x: usize, y: usize, n: usize,
             let mut sum = 0i32
             for k in 0usize..8usize {
                 sum += SUBPEL[vertical + k] * temp[(j + k) * n + i]
+            }
+            let at = (y + j) * stride + x + i
+            let mut pred = pixel_clip((sum + 64i32) >> 7u32, extra)
+            if average { pred = (pred + read_sample(pixels.as_slice(), at, extra) + 1i32) / 2i32 }
+            if final_pass { pred += residual[j * n + i] }
+            store_sample(mut pixels, at, pred, extra)
+        }
+    }
+}
+
+// VP9 §8.5.1.1-2 / §8.5.2.4 inter-frame scaled prediction using REF_SCALE_SHIFT = 14.
+// An 8-row ring cache keeps memory bounded to 256 samples even at 16x downscale.
+pub fn predict_scaled(mut pixels: Vec<u8>, stride: usize, x: usize, y: usize, n: usize,
+                      bx_luma: usize, by_luma: usize,
+                      reference: [u8], ref_pw: usize, ref_ph: usize,
+                      ref_frame_w: usize, ref_frame_h: usize, cur_frame_w: usize, cur_frame_h: usize,
+                      mv: MV, sub_x: usize, sub_y: usize, filter: usize,
+                      residual: [i32], average: bool, final_pass: bool, extra: u32) {
+    let x_scale_fp = (ref_frame_w.to_i64() << 14u32) / cur_frame_w.to_i64()
+    let y_scale_fp = (ref_frame_h.to_i64() << 14u32) / cur_frame_h.to_i64()
+    let x_step_q4 = ((16i64 * x_scale_fp) >> 14u32).to_i32()
+    let y_step_q4 = ((16i64 * y_scale_fp) >> 14u32).to_i32()
+    let pos_x_luma = ((bx_luma.to_i64() << 4u32) * x_scale_fp) >> 14u32
+    let pos_y_luma = ((by_luma.to_i64() << 4u32) * y_scale_fp) >> 14u32
+    // VP9 / libvpx dec_build_inter_predictors: prediction origin is scaled once at
+    // the block origin in luma coords; chroma keeps the luma Q4 subpel phase bits.
+    let base_x = (((pos_x_luma >> (4u32 + sub_x.to_u32())) << 4u32) + (pos_x_luma & 15i64)).to_i32()
+    let base_y = (((pos_y_luma >> (4u32 + sub_y.to_u32())) << 4u32) + (pos_y_luma & 15i64)).to_i32()
+    let dx_q4 = (mv.x * (2i32 - sub_x.to_i32())).to_i64()
+    let dy_q4 = (mv.y * (2i32 - sub_y.to_i32())).to_i64()
+    let rel_x = (x - (bx_luma >> sub_x.to_u32())).to_i32()
+    let rel_y = (y - (by_luma >> sub_y.to_u32())).to_i32()
+    let start_x = base_x + ((dx_q4 * x_scale_fp) >> 14u32).to_i32() + rel_x * x_step_q4
+    let start_y = base_y + ((dy_q4 * y_scale_fp) >> 14u32).to_i32() + rel_y * y_step_q4
+    let w = min(n, stride - x)
+    let h = min(n, pixels.len() / sample_size(extra) / stride - y)
+    let mut cache = [0i32; 256]
+    let mut cache_y = [0i32; 8]
+    let mut cache_valid = [false; 8]
+    for j in 0usize..h {
+        let py = start_y + j.to_i32() * y_step_q4
+        let oy = py >> 4u32
+        let vertical = filter * 128usize + (py & 15i32).to_usize() * 8usize
+        for ky in 0usize..8usize {
+            let ry = oy + ky.to_i32() - 3i32
+            let slot = (ry & 7i32).to_usize()
+            if !cache_valid[slot] || cache_y[slot] != ry {
+                let row = clamp(ry, 0i32, ref_ph.to_i32() - 1i32).to_usize() * ref_pw
+                for i in 0usize..w {
+                    let px = start_x + i.to_i32() * x_step_q4
+                    let ox = px >> 4u32
+                    let horizontal = filter * 128usize + (px & 15i32).to_usize() * 8usize
+                    let mut sum = 0i32
+                    for kx in 0usize..8usize {
+                        let col = clamp(ox + kx.to_i32() - 3i32, 0i32, ref_pw.to_i32() - 1i32).to_usize()
+                        sum += SUBPEL[horizontal + kx] * read_sample(reference, row + col, extra)
+                    }
+                    cache[slot * 32usize + i] = pixel_clip((sum + 64i32) >> 7u32, extra)
+                }
+                cache_y[slot] = ry
+                cache_valid[slot] = true
+            }
+        }
+        for i in 0usize..w {
+            let mut sum = 0i32
+            for ky in 0usize..8usize {
+                let ry = oy + ky.to_i32() - 3i32
+                let slot = (ry & 7i32).to_usize()
+                sum += SUBPEL[vertical + ky] * cache[slot * 32usize + i]
             }
             let at = (y + j) * stride + x + i
             let mut pred = pixel_clip((sum + 64i32) >> 7u32, extra)

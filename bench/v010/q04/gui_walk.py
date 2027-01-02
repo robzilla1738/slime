@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Scripted offline GUI-walk runner for Q04 qualification.
 
-Supports two real modes (zero mocks, zero personal paths):
-1. `--mode web`: launches headless Chrome/Chromium via Node CDP pipe, intercepts
-   and aborts non-loopback requests via `Fetch.failRequest` before sending,
-   runs a type -> paste -> save -> close -> reopen round-trip (or custom
-   `--html`), asserts zero JS runtime exceptions and zero external network
-   requests, and optionally saves a PNG screenshot.
+Supports real Slime web apps and desktop apps (zero mocks, zero fake paste, zero personal paths):
+1. `--mode web`:
+   - default (no `--html`/`--app-dir`/`--real-app`): compiles a real Slime Wasm
+     document-checksum module via `SLIME_BIN`, serves it with its generated
+     `.mjs` host over loopback HTTP (blocking non-loopback requests via
+     `Fetch.failRequest`), drives real `Input.insertText` -> real clipboard
+     paste (`commands: ["paste"]`, asserting a real `paste` event fired) ->
+     Slime-Wasm-verified save -> close -> reopen round-trip.
+   - `--real-app orbit`: builds `apps/orbit/build.mjs --mini` with `SLIME_BIN`,
+     loads `mini.html`, clicks `Pause` and `Reset`, and checks canvas/errors.
+   - `--app-dir <dir>` or `--html <file>`: serves a real directory/page with
+     strict path containment and proper MIME types (`.html`, `.mjs`, `.wasm`, ...).
 2. `--mode app --app-binary <exe>`: launches a desktop/CLI binary with a clean
    environment, verifies launch stability or clean exit code, terminates cleanly
    when `--hold-ms > 0`, and rejects crash signals or missing binaries.
@@ -32,27 +38,67 @@ sys.path.insert(0, str(HERE))
 
 import inventory as inv_mod  # noqa: E402
 
-DEFAULT_WALK_HTML = """<!doctype html>
+SLIME_DOC_SOURCE = """@export
+pub fn doc_hash_byte(hash: u32, b: u32) -> u32 {
+    (hash ^ (b & 255u32)).wrapping_mul(16777619u32)
+}
+
+@export
+pub fn doc_accept_len(n: u32) -> u32 {
+    if n <= 1048576u32 { 1u32 } else { 0u32 }
+}
+"""
+
+SLIME_DOC_HTML = """<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>Slime Q04 GUI Walk</title>
+<title>Slime Q04 Wasm Document Walk</title>
 <body>
   <textarea id="editor" aria-label="Editor"></textarea>
   <button id="save" type="button">Save</button>
-  <div id="status">ready</div>
-  <script>
-    const key = "slime_q04_walk_doc";
+  <div id="status">loading</div>
+  <div id="checksum"></div>
+  <script type="module">
+    import { loadQ04Doc } from "./q04_doc.mjs";
+    const key = "slime_q04_wasm_doc";
+    const chkKey = "slime_q04_wasm_chk";
     const ed = document.getElementById("editor");
     const st = document.getElementById("status");
+    const chkEl = document.getElementById("checksum");
+    const encoder = new TextEncoder();
+    const bytes = await fetch("./q04_doc.wasm").then((r) => {
+      if (!r.ok) throw new Error(`wasm fetch failed: ${r.status}`);
+      return r.arrayBuffer();
+    });
+    const lib = await loadQ04Doc(new Uint8Array(bytes));
+    function slimeHash(text) {
+      const data = encoder.encode(text);
+      if (lib.doc_accept_len(data.length) !== 1) throw new Error("document exceeds Slime Wasm limit");
+      let h = 2166136261 >>> 0;
+      for (const b of data) h = lib.doc_hash_byte(h >>> 0, b) >>> 0;
+      return h >>> 0;
+    }
+    window.__slimePasteCount = 0;
+    ed.addEventListener("paste", () => { window.__slimePasteCount++; });
     const saved = localStorage.getItem(key);
+    const savedChk = localStorage.getItem(chkKey);
     if (saved !== null) {
+      const got = String(slimeHash(saved));
+      if (savedChk !== got) throw new Error(`checksum mismatch on restore: ${savedChk} vs ${got}`);
       ed.value = saved;
+      chkEl.textContent = got;
       st.textContent = "restored";
+    } else {
+      st.textContent = "ready";
     }
     document.getElementById("save").addEventListener("click", () => {
+      const h = String(slimeHash(ed.value));
       localStorage.setItem(key, ed.value);
+      localStorage.setItem(chkKey, h);
+      chkEl.textContent = h;
       st.textContent = "saved";
     });
+    window.__slimeReady = true;
   </script>
 </body>
 </html>
@@ -60,23 +106,69 @@ DEFAULT_WALK_HTML = """<!doctype html>
 
 WEB_WALK_MJS = r"""
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 
-const [chrome, htmlPath, shotPath, mode] = process.argv.slice(2);
-const html = readFileSync(htmlPath, "utf8");
+const [chrome, serveDirRaw, entryFile, shotPath, mode] = process.argv.slice(2);
+const serveDir = resolve(serveDirRaw);
 const userDir = mkdtempSync(join(tmpdir(), "slime-q04-gui-"));
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
 const server = createServer((req, res) => {
-  res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-  res.end(html);
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  } catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("bad request");
+    return;
+  }
+  const rel = urlPath === "/" ? entryFile : urlPath.replace(/^\/+/, "");
+  const full = resolve(serveDir, rel);
+  let realRoot, realFull;
+  try {
+    realRoot = realpathSync(serveDir);
+    realFull = realpathSync(full);
+  } catch (err) {
+    if (["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "ERR_INVALID_ARG_VALUE"].includes(err?.code)) {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("not found");
+      return;
+    }
+    throw err;
+  }
+  const inLexicalRoot = full === serveDir || full.startsWith(serveDir + sep);
+  const inRealRoot = realFull === realRoot || realFull.startsWith(realRoot + sep);
+  if (!inLexicalRoot || !inRealRoot || !statSync(realFull).isFile()) {
+    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+    res.end("not found");
+    return;
+  }
+  res.writeHead(200, { "content-type": MIME[extname(realFull)] || "application/octet-stream" });
+  res.end(readFileSync(realFull));
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address();
 const baseUrl = `http://127.0.0.1:${port}/`;
 
-const flags = ["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-gpu-sandbox", "--remote-debugging-pipe", `--user-data-dir=${userDir}`];
+const flags = [
+  "--headless=new",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-gpu-sandbox",
+  "--remote-debugging-pipe",
+  `--user-data-dir=${userDir}`,
+];
 if (process.platform === "linux") flags.push("--no-sandbox");
 const browser = spawn(chrome, flags, { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
 
@@ -114,12 +206,12 @@ browser.stdio[4].setEncoding("utf8").on("data", chunk => {
     else job.resolve(msg.result);
   }
 });
-function send(method, params = {}) {
+function send(method, params = {}, sid = sessionId) {
   const id = ++seq;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timeout ${method}`)), 20000);
     pending.set(id, { resolve, reject, timer });
-    browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
+    browser.stdio[3].write(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }) + "\0");
   });
 }
 async function evalJs(expression) {
@@ -127,63 +219,123 @@ async function evalJs(expression) {
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || expression);
   return r.result.value;
 }
-
-try {
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }));
+async function enablePage() {
   await send("Runtime.enable");
   await send("Page.enable");
   await send("Network.enable");
   await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
-  const waitLoaded = () => evalJs(`new Promise((resolve, reject) => {
-    const start = Date.now();
-    (function poll() {
-      if (document.readyState === "complete") return resolve(true);
-      if (Date.now() - start > 15000) return reject(new Error("page load timed out"));
-      setTimeout(poll, 20);
-    })();
-  })`);
+}
+async function waitLoaded(readyExpr = "document.readyState === 'complete'") {
+  const start = Date.now();
+  while (Date.now() - start <= 15000) {
+    if (errors.length) throw new Error(`page exception during load: ${errors.join("; ")}`);
+    const ok = await evalJs(`Boolean(${readyExpr})`);
+    if (ok) return true;
+    await new Promise(r => setTimeout(r, 20));
+  }
+  throw new Error(`page load timed out waiting for: ${readyExpr}`);
+}
+
+try {
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" }, undefined);
+  ({ sessionId } = await send("Target.attachToTarget", { targetId, flatten: true }, undefined));
+  await enablePage();
   await send("Page.navigate", { url: baseUrl });
-  await waitLoaded();
+  await waitLoaded(mode === "slime-doc" ? "window.__slimeReady === true" : "document.readyState === 'complete'");
 
   const steps = [];
-  if (mode === "builtin") {
+  if (mode === "slime-doc") {
+    await send("Browser.grantPermissions", {
+      origin: baseUrl.slice(0, -1),
+      permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    }, undefined);
     const typed = "hello-q04 ";
     const pasted = "pasted-doc";
     await evalJs("document.getElementById('editor').focus()");
     await send("Input.insertText", { text: typed });
     steps.push("type");
-    await evalJs(`(() => {
-      const ed = document.getElementById('editor');
-      ed.value += ${JSON.stringify(pasted)};
-      ed.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
+
+    // Real clipboard write + real CDP paste keystroke (never mutating ed.value directly).
+    await evalJs(`navigator.clipboard.writeText(${JSON.stringify(pasted)})`);
+    const mod = process.platform === "darwin" ? 4 : 2;
+    await send("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      modifiers: mod,
+      key: "v",
+      code: "KeyV",
+      windowsVirtualKeyCode: 86,
+      commands: ["paste"],
+    });
+    await send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      modifiers: mod,
+      key: "v",
+      code: "KeyV",
+      windowsVirtualKeyCode: 86,
+    });
+    const afterPaste = await evalJs("({ value: document.getElementById('editor').value, pastes: window.__slimePasteCount })");
+    if (afterPaste.pastes < 1 || afterPaste.value !== typed + pasted) {
+      throw new Error(`real clipboard paste failed: ${JSON.stringify(afterPaste)}`);
+    }
     steps.push("paste");
+
     await evalJs("document.getElementById('save').click()");
-    const status1 = await evalJs("document.getElementById('status').textContent");
-    if (status1 !== "saved") throw new Error(`expected status saved, got ${status1}`);
+    const savedState = await evalJs("({ status: document.getElementById('status').textContent, chk: document.getElementById('checksum').textContent })");
+    if (savedState.status !== "saved" || !/^\d+$/.test(savedState.chk)) {
+      throw new Error(`expected Slime Wasm saved state, got ${JSON.stringify(savedState)}`);
+    }
     steps.push("save");
 
-    // Close target and reopen fresh tab against same origin to verify persistence.
-    const oldSession = sessionId;
     sessionId = undefined;
-    await send("Target.closeTarget", { targetId });
+    await send("Target.closeTarget", { targetId }, undefined);
     steps.push("close");
-    const reopened = await send("Target.createTarget", { url: "about:blank" });
-    ({ sessionId } = await send("Target.attachToTarget", { targetId: reopened.targetId, flatten: true }));
-    void oldSession;
-    await send("Runtime.enable");
-    await send("Page.enable");
-    await send("Network.enable");
-    await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    const reopened = await send("Target.createTarget", { url: "about:blank" }, undefined);
+    ({ sessionId } = await send("Target.attachToTarget", { targetId: reopened.targetId, flatten: true }, undefined));
+    await enablePage();
     await send("Page.navigate", { url: baseUrl });
-    await waitLoaded();
-    const restored = await evalJs("document.getElementById('editor').value");
-    const status2 = await evalJs("document.getElementById('status').textContent");
-    if (restored !== typed + pasted || status2 !== "restored") {
-      throw new Error(`reopen mismatch: status=${status2} value=${JSON.stringify(restored)}`);
+    await waitLoaded("window.__slimeReady === true");
+    const restored = await evalJs("({ value: document.getElementById('editor').value, status: document.getElementById('status').textContent, chk: document.getElementById('checksum').textContent })");
+    if (restored.value !== typed + pasted || restored.status !== "restored" || restored.chk !== savedState.chk) {
+      throw new Error(`reopen mismatch: ${JSON.stringify(restored)} vs ${JSON.stringify(savedState)}`);
     }
     steps.push("reopen");
+  } else if (mode === "orbit") {
+    await waitLoaded("Boolean(document.querySelector('canvas')) && document.getElementById('s')?.textContent !== 'Loading…' && Boolean(globalThis.orbitMini)");
+    steps.push("loaded:orbit");
+    const toggled = await evalJs(`(() => {
+      const btn = document.getElementById("p");
+      if (!btn) throw new Error("missing #p pause button");
+      const before = globalThis.orbitMini.state().paused;
+      btn.click();
+      const after = globalThis.orbitMini.state().paused;
+      const expectedLabel = after ? "Play" : "Pause";
+      if (after === before || btn.textContent !== expectedLabel) {
+        throw new Error(\`#p toggle failed: before=\${before} after=\${after} label=\${btn.textContent}\`);
+      }
+      if (!after) {
+        btn.click();
+        if (!globalThis.orbitMini.state().paused || btn.textContent !== "Play") {
+          throw new Error("second #p click did not pause orbit");
+        }
+      }
+      return { before, after };
+    })()`);
+    if (typeof toggled.after !== "boolean") throw new Error("invalid orbit pause toggle result");
+    steps.push("pause");
+    const resetCheck = await evalJs(`(() => {
+      const btn = document.getElementById("r");
+      if (!btn) throw new Error("missing #r reset button");
+      if (globalThis.orbitMini.state().steps === 0) globalThis.orbitMini.stepOnce();
+      const beforeSteps = globalThis.orbitMini.state().steps;
+      btn.click();
+      const afterSteps = globalThis.orbitMini.state().steps;
+      if (beforeSteps < 1 || afterSteps !== 0) {
+        throw new Error(\`#r reset failed: before=\${beforeSteps} after=\${afterSteps}\`);
+      }
+      return { beforeSteps, afterSteps };
+    })()`);
+    if (resetCheck.afterSteps !== 0) throw new Error("orbit reset did not zero steps");
+    steps.push("reset");
   } else {
     const title = await evalJs("document.title");
     steps.push(`loaded:${title || "untitled"}`);
@@ -217,7 +369,7 @@ try {
 
 
 def find_chrome() -> str | None:
-    env_chrome = os.environ.get("CHROME")
+    env_chrome = os.environ.get("CHROME") or os.environ.get("SLIME_TEST_CHROME")
     if env_chrome and Path(env_chrome).is_file():
         return env_chrome
     for cand in (
@@ -231,7 +383,28 @@ def find_chrome() -> str | None:
     return None
 
 
-def run_web_walk(*, html_path: Path | None = None, screenshot: Path | None = None) -> dict[str, Any]:
+def find_slime_bin(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit if explicit.is_file() else None
+    env_bin = os.environ.get("SLIME_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        return p if p.is_file() else None
+    for rel in ("target/release/slime", "target/debug/slime"):
+        cand = REPO / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def run_web_walk(
+    *,
+    html_path: Path | None = None,
+    app_dir: Path | None = None,
+    real_app: str | None = None,
+    slime_bin: Path | None = None,
+    screenshot: Path | None = None,
+) -> dict[str, Any]:
     chrome = find_chrome()
     if not chrome:
         return {"ok": False, "mode": "web", "error": "Chrome/Chromium not found (set CHROME)"}
@@ -242,18 +415,57 @@ def run_web_walk(*, html_path: Path | None = None, screenshot: Path | None = Non
         td = Path(tmp)
         script = td / "walk.mjs"
         script.write_text(WEB_WALK_MJS, encoding="utf-8")
-        if html_path is None:
-            page = td / "walk.html"
-            page.write_text(DEFAULT_WALK_HTML, encoding="utf-8")
-            walk_mode = "builtin"
-        else:
+        if html_path is not None:
             page = html_path.resolve()
             if not page.is_file():
                 return {"ok": False, "mode": "web", "error": f"HTML file missing: {page.name}"}
-            walk_mode = "custom"
+            serve_dir, entry_file, walk_mode = page.parent, page.name, "custom"
+        elif app_dir is not None:
+            d = app_dir.resolve()
+            entry = d / "index.html"
+            if not entry.is_file():
+                return {"ok": False, "mode": "web", "error": "app_dir missing index.html"}
+            serve_dir, entry_file, walk_mode = d, "index.html", "custom"
+        elif real_app == "orbit":
+            slime = find_slime_bin(slime_bin)
+            if not slime:
+                return {"ok": False, "mode": "web", "error": "SLIME_BIN not found to build apps/orbit"}
+            out_dir = td / "orbit"
+            build = subprocess.run(
+                [node, str(REPO / "apps/orbit/build.mjs"), str(out_dir), "--mini"],
+                env={**os.environ, "SLIME_BIN": str(slime)},
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if build.returncode != 0 or not (out_dir / "mini.html").is_file():
+                return {"ok": False, "mode": "web", "error": inv_mod.redact_text((build.stderr or build.stdout)[:400], REPO)}
+            serve_dir, entry_file, walk_mode = out_dir, "mini.html", "orbit"
+        elif real_app is not None:
+            return {"ok": False, "mode": "web", "error": f"unknown real_app: {real_app}"}
+        else:
+            slime = find_slime_bin(slime_bin)
+            if not slime:
+                return {"ok": False, "mode": "web", "error": "SLIME_BIN not found to build Slime Wasm document walk"}
+            doc_src = td / "q04_doc.slime"
+            doc_src.write_text(SLIME_DOC_SOURCE, encoding="utf-8")
+            out_dir = td / "doc_web"
+            build = subprocess.run(
+                [str(slime), "build", str(doc_src), "--lib", "--target", "web", "--release", "--out", str(out_dir)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if build.returncode != 0 or not (out_dir / "q04_doc.wasm").is_file():
+                return {"ok": False, "mode": "web", "error": inv_mod.redact_text((build.stderr or build.stdout)[:400], REPO)}
+            (out_dir / "index.html").write_text(SLIME_DOC_HTML, encoding="utf-8")
+            serve_dir, entry_file, walk_mode = out_dir, "index.html", "slime-doc"
+
         shot_arg = str(screenshot.resolve()) if screenshot else ""
         proc = subprocess.run(
-            [node, str(script), chrome, str(page), shot_arg, walk_mode],
+            [node, str(script), chrome, str(serve_dir), entry_file, shot_arg, walk_mode],
             capture_output=True,
             text=True,
             timeout=60,
@@ -264,6 +476,7 @@ def run_web_walk(*, html_path: Path | None = None, screenshot: Path | None = Non
             return {"ok": False, "mode": "web", "rc": proc.returncode, "error": inv_mod.redact_text(err, REPO)}
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
         payload["mode"] = "web"
+        payload["walk_kind"] = walk_mode
         payload["os"] = platform.system()
         payload["arch"] = platform.machine()
         return payload
@@ -314,9 +527,12 @@ def run_app_walk(binary: Path, *, args: list[str] | None = None, hold_ms: int = 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Q04 scripted GUI walk (headless Chrome or desktop app launch/quit).")
+    ap = argparse.ArgumentParser(description="Run Q04 scripted GUI walk (real Slime Wasm web app or desktop app launch/quit).")
     ap.add_argument("--mode", choices=("web", "app"), default="web")
     ap.add_argument("--html", type=Path, default=None)
+    ap.add_argument("--app-dir", type=Path, default=None)
+    ap.add_argument("--real-app", choices=("orbit",), default=None)
+    ap.add_argument("--slime", type=Path, default=None)
     ap.add_argument("--screenshot", type=Path, default=None)
     ap.add_argument("--app-binary", type=Path, default=None)
     ap.add_argument("--hold-ms", type=int, default=250)
@@ -325,7 +541,13 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.mode == "web":
-        report = run_web_walk(html_path=args.html, screenshot=args.screenshot)
+        report = run_web_walk(
+            html_path=args.html,
+            app_dir=args.app_dir,
+            real_app=args.real_app,
+            slime_bin=args.slime,
+            screenshot=args.screenshot,
+        )
     else:
         if args.app_binary is None:
             ap.error("--app-binary is required for --mode app")
@@ -336,7 +558,7 @@ def main() -> int:
         report["ok"] = False
         report["leaks"] = leaks
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    if args.out:
+    if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text, encoding="utf-8")
     print(text, end="")

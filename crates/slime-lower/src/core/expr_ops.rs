@@ -1039,7 +1039,20 @@ impl<'a> MirLowerCtx<'a> {
             return Operand::Copy(Place::local(out));
         }
         if matches!(bty_chk, Ty::ColumnsView { .. }) {
-            if let Some(place) = self.lower_place(bc, base) {
+            let place = self.lower_place(bc, base).or_else(|| {
+                let op = self.lower_expr(bc, base);
+                let ty = self.operand_ty(&bc.func, &op);
+                matches!(ty, Type::ColumnsView { .. }).then(|| {
+                    let tmp = bc.new_temp(ty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Use(op),
+                        span,
+                    });
+                    Place::local(tmp)
+                })
+            });
+            if let Some(place) = place {
                 if let Type::ColumnsView { mutable, elem_type, fields } = self.place_ty(&bc.func, &place) {
                     let elem = self.module.table_types[elem_type.index()].elem_ty.clone();
                     let cols = self.module.soa_columns_for(&elem);

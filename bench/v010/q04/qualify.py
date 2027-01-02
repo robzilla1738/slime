@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -190,7 +191,58 @@ def _check_failed_install_and_repair(slime_bin: Path) -> dict[str, Any]:
     if ver_res.returncode != 0:
         return {"ok": False, "error": "slime --version failed"}
     version = ver_res.stdout.strip().removeprefix("slime ").strip()
-    host_short = _host_target_id().removesuffix("-gnu")
+    host_short = _host_target_id().removesuffix("-gnu").removesuffix("-msvc")
+    if platform.system() == "Windows":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            return {"ok": False, "error": "PowerShell (pwsh/powershell) not found for install.ps1"}
+        install_ps1 = REPO / "tools/dist/install.ps1"
+        archive_name = f"slime-{version}-{host_short}.zip"
+        with tempfile.TemporaryDirectory(prefix="q04-inst-") as tmp:
+            td_path = Path(tmp)
+            mirror = td_path / "mirror"
+            mirror.mkdir()
+            good_zip = mirror / archive_name
+            with zipfile.ZipFile(good_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(slime_bin, arcname="bin/slime.exe")
+                zf.writestr("README.md", "Q04 staged archive\n")
+            good_sha = inv_mod.sha256_file(good_zip)
+            (mirror / f"{archive_name}.sha256").write_text(f"{good_sha}  {archive_name}\n", encoding="utf-8")
+
+            bad_mirror = td_path / "bad_mirror"
+            bad_mirror.mkdir()
+            bad_bytes = bytearray(good_zip.read_bytes())
+            bad_bytes[-1] ^= 0x01
+            (bad_mirror / archive_name).write_bytes(bytes(bad_bytes))
+            (bad_mirror / f"{archive_name}.sha256").write_text(f"{good_sha}  {archive_name}\n", encoding="utf-8")
+
+            base_args = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1), "-Version", version, "-NoPath"]
+            r_bad = _run([*base_args, "-BaseUrl", bad_mirror.as_uri(), "-InstallDir", str(td_path / "install_bad")], timeout=60)
+            tamper_rejected = r_bad.returncode != 0 and not (td_path / "install_bad").exists()
+
+            bad_name_mirror = td_path / "bad_name_mirror"
+            bad_name_mirror.mkdir()
+            shutil.copy2(good_zip, bad_name_mirror / archive_name)
+            (bad_name_mirror / f"{archive_name}.sha256").write_text(f"{good_sha}  slime-0.0.0-bogus.zip\n", encoding="utf-8")
+            r_name = _run([*base_args, "-BaseUrl", bad_name_mirror.as_uri(), "-InstallDir", str(td_path / "install_name")], timeout=60)
+            # Note: install.ps1 checks the hash field; wrong sidecar name must still be rejected.
+            bad_name_rejected = r_name.returncode != 0 and not (td_path / "install_name").exists()
+
+            install_ok_dir = td_path / "install_ok"
+            r_ok = _run([*base_args, "-BaseUrl", mirror.as_uri(), "-InstallDir", str(install_ok_dir)], timeout=60)
+            r_test = _run([str(install_ok_dir / "bin/slime.exe"), "test", str(REPO / "examples/01_hello_math.slime")], timeout=60)
+            r_overwrite = _run([*base_args, "-BaseUrl", mirror.as_uri(), "-InstallDir", str(install_ok_dir)], timeout=60)
+            return {
+                "ok": tamper_rejected and bad_name_rejected and r_ok.returncode == 0 and r_test.returncode == 0 and r_overwrite.returncode != 0,
+                "version": version,
+                "archive_sha256": good_sha,
+                "tamper_rejected": tamper_rejected,
+                "tamper_rc": r_bad.returncode,
+                "bad_checksum_name_rejected": bad_name_rejected,
+                "repair_install_rc": r_ok.returncode,
+                "repaired_slime_test_rc": r_test.returncode,
+                "overwrite_refused": r_overwrite.returncode != 0,
+            }
     archive_name = f"slime-{version}-{host_short}.tar.gz"
     install_sh = REPO / "tools/dist/install.sh"
 
@@ -296,7 +348,9 @@ def _check_disconnected_launch(slime_bin: Path) -> dict[str, Any]:
         clean_run = _run([str(standalone)], cwd=isolated, env={}, timeout=30)
         libs: list[str] = []
         non_system_libs: list[str] = []
+        dep_inspector: str | None = None
         if platform.system() == "Darwin" and shutil.which("otool"):
+            dep_inspector = "otool"
             ot = _run(["otool", "-L", str(standalone)], timeout=15)
             for line in ot.stdout.splitlines()[1:]:
                 dep = line.strip().split(" (", 1)[0]
@@ -306,19 +360,25 @@ def _check_disconnected_launch(slime_bin: Path) -> dict[str, Any]:
                 if not (dep.startswith("/usr/lib/") or dep.startswith("/System/Library/")):
                     non_system_libs.append(dep)
         elif platform.system() == "Linux" and shutil.which("ldd"):
+            dep_inspector = "ldd"
             ld = _run(["ldd", str(standalone)], timeout=15)
             libs, non_system_libs = parse_ldd_non_system(ld.stdout)
         elif platform.system() == "Windows":
             if shutil.which("dumpbin"):
+                dep_inspector = "dumpbin"
                 db = _run(["dumpbin", "/dependents", str(standalone)], timeout=15)
                 libs, non_system_libs = parse_windows_non_system_dlls(db.stdout)
             elif shutil.which("objdump"):
+                dep_inspector = "objdump"
                 od = _run(["objdump", "-p", str(standalone)], timeout=15)
                 libs, non_system_libs = parse_windows_non_system_dlls(od.stdout)
+        dep_tool_ok = dep_inspector is not None
         return {
-            "ok": clean_run.returncode == 0 and not non_system_libs,
+            "ok": clean_run.returncode == 0 and dep_tool_ok and not non_system_libs,
             "binary_bytes": standalone.stat().st_size,
             "exit_code": clean_run.returncode,
+            "dep_inspector": dep_inspector,
+            "dep_tool_ok": dep_tool_ok,
             "linked_libs": libs,
             "non_system_libs": non_system_libs,
         }
@@ -475,7 +535,16 @@ def run_qualification(out_dir: Path, slime_bin: Path, *, skip_slow: bool = False
     (out_dir / "checks.json").write_text(json.dumps(checks, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     host_id = _host_target_id()
-    host_all_ok = all(bool(checks[k]["ok"]) for k in checks if k != "clang_freestanding_probes")
+    required_checks = (
+        "dist_unit_suite",
+        "failed_install_and_repair",
+        "disconnected_launch_hidden_libs",
+        "missing_devices_blocked",
+        "wasm_and_docker",
+        "browser_offline_apps",
+        "plugin_and_audio",
+    )
+    host_all_ok = (not skip_slow) and all(bool(checks.get(k, {}).get("ok")) for k in required_checks)
     receipt_hashes: dict[str, str] = {}
 
     for t in targets:
@@ -490,7 +559,7 @@ def run_qualification(out_dir: Path, slime_bin: Path, *, skip_slow: bool = False
             cmds = meta["cmds"]
             summary = meta["summary"]
         elif tid == "wasm32-browser" and checks["wasm_and_docker"]["wasm_magic_ok"]:
-            status = "passed_on_hardware" if (skip_slow or checks.get("browser_offline_apps", {}).get("ok")) else "cross_compiled_only"
+            status = "passed_on_hardware" if (not skip_slow and checks.get("browser_offline_apps", {}).get("ok")) else "cross_compiled_only"
             selected_path = "wasm32-unknown-unknown + Chrome headless WebGPU/CPU + Orbit Mini (<3KB gz)"
             fallback_sem = "WebGPU absent -> Wasm CPU; streaming unavailable on file:// -> buffered compile"
             cmds = ["node apps/orbit/build.mjs <out> --mini", "node apps/orbit/verify_x06.mjs <out>"]

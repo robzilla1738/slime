@@ -67,6 +67,12 @@ pub fn collect_reachable_functions(module: &Module) -> HashSet<FuncId> {
             match intr {
                 MirIntrinsic::SharedDrop { drop_fn: Some(cb), .. }
                 | MirIntrinsic::LockWith { callback: cb, .. } => enqueue(*cb, &mut visited, &mut queue),
+                MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
+                    enqueue(*init_fn, &mut visited, &mut queue);
+                    if let Some(d) = drop_fn {
+                        enqueue(*d, &mut visited, &mut queue);
+                    }
+                }
                 MirIntrinsic::FatPtrMake { vtable, .. } => {
                     if let Some(vt) = module.vtables.get(vtable.0 as usize) {
                         if let Some(d) = vt.drop_fn {

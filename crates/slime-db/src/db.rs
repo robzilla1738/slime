@@ -3895,7 +3895,9 @@ fn can_shift_mir_spans_from(
         let Some(next) = shift(f.span) else {
             return false;
         };
-        if next != f.span && !f.can_relocate_source_spans(f.span, next) {
+        if (!f.span.is_synthetic() && !f.all_spans_within(f.span))
+            || (next != f.span && !f.can_relocate_source_spans(f.span, next))
+        {
             return false;
         }
     }

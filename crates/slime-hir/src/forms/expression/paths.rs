@@ -8,10 +8,8 @@ impl<'a> LowerCtx<'a> {
             return Resolution::Error;
         }
         let first = &segments[0];
-        if let Some(name) = self.names.qualified(span, segments) {
-            if let Some(&id) = self.symbols.get(&name) {
-                return Resolution::Def(self.constructor_def(id));
-            }
+        if let Some(id) = self.qualified_value_def(span, segments) {
+            return Resolution::Def(self.constructor_def(id));
         }
         if segments.len() == 2 && segments[0] == "FmtError" && segments[1] == "BufferTooSmall" {
             return Resolution::Builtin(BuiltinSym::FmtError);

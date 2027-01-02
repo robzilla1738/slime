@@ -31,8 +31,8 @@ Commands:
                                                  Apply safe, verified compiler quick-fixes
   repair <file|pkg> [--dry-run] [--edition 0.4|0.5] [--recording PATH] [--max-steps N] [--json]
                                                  Check, plan/apply safe fixes, verify, and report step costs
-  cluster <plan|worker|run|verify> [options] [--json]
-                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault recovery
+  cluster <plan|worker|run|verify|run-ml|verify-ml> [options] [--json]
+                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault/ML recovery
   context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--target native|web] [--json]
                                                  Emit token-budgeted semantic context slice
   guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)
@@ -97,7 +97,7 @@ Commands:
                    [--release|--dev] [--debug] [--no-strip] [--opt size|speed] [--codegen-units auto|N]
                    [--target-cpu generic|x86-64-v3|apple-m1|native] [--target-triple TRIPLE] [--link static|dynamic]
                    [--simd128|--no-simd128 (web|web-worklet)] [--simd128 (native|c|windows-x86_64-msvc with --emit-compute)]
-                   [--host-allocator (web)] [--record-runtime] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
+                   [--host-allocator (web)] [--record-runtime|--record=on|off|auto|flight|--no-record] [--fault-inject] [--locked] [--offline] [--emit-iface] [--reuse] [--out DIR]
                    [--pgo-generate|--pgo-use PATH (native)]
                    [--emit-llvm] [--emit-shaders [--emit-glsl-es]] [--emit-compute] [--bundle-html] [--budget-bytes N]
                    [--spirv-y-up|--spirv-y-down] [--spirv-combined-samplers]
@@ -126,7 +126,7 @@ Commands:
   query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
   inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
   query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
-  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
+  dev <file|pkg> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--record-gpu PATH] [--json]
                                                  Live Cranelift hot-swap + Naga shader reload
   refactor <kind> <file|pkg> [--offset N] [--end N] [--name NEW] [--to DEST] [--type T] [--spec JSON] [--expect-sha256 HEX] [--apply] [--json]
   replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]

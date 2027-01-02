@@ -67,3 +67,30 @@ pub fn paid_cents_checked(cols: columns<OrderRow>) -> i64 {
     let paid = order_status_filtered_sum_cols(cols.project(status, amount_cents), 1u32)
     if rev >= 0i64 { paid } else { 0i64 }
 }
+
+test "orders_pkg parses CSV/NDJSON, aggregates paid revenue, and checks columns" {
+    let csv = "order_id,customer_id,region,status,amount_cents,qty,discount_bps,ts_ms\n1,10,east,paid,1500,2,0,1000\n2,11,west,refunded,900,1,0,2000\n3,12,east,paid,500,1,0,3000\n4,13,west,paid,1200,1,0,4000\n"
+    let df = parse_orders_csv(csv.as_bytes())?
+    assert df.rows == 4usize
+    let grouped = revenue_by_region(df)?
+    assert grouped.rows == 2usize
+    assert grouped.cols[0usize].str_vals[0usize].as_str() == "east"
+    assert grouped.cols[1usize].i64_vals[0usize] == 2000i64
+    assert grouped.cols[2usize].i64_vals[0usize] == 2i64
+    assert grouped.cols[0usize].str_vals[1usize].as_str() == "west"
+    assert grouped.cols[1usize].i64_vals[1usize] == 1200i64
+    let svg = revenue_bar_svg(grouped)
+    assert svg.len() > 20usize
+
+    let ndjson = "{\"order_id\":1,\"customer_id\":10,\"region\":\"north\",\"status\":\"paid\",\"amount_cents\":700,\"qty\":1,\"discount_bps\":0,\"ts_ms\":10}\n"
+    let nd = parse_orders_ndjson(ndjson.as_bytes())?
+    assert nd.rows == 1usize
+
+    let cust = parse_customers_csv("customer_id,tier,country\n10,gold,US\n".as_bytes())?
+    assert cust.rows == 1usize
+
+    let mut cols = columns.<OrderRow>.with_capacity(2u32)
+    cols.push(OrderRow { id: 1i64, customer_id: 10i64, region: 0u32, status: 1u32, amount_cents: 1500i64, qty: 2i64, discount_bps: 0i64, ts_ms: 1000i64 })
+    cols.push(OrderRow { id: 2i64, customer_id: 11i64, region: 1u32, status: 0u32, amount_cents: 900i64, qty: 1i64, discount_bps: 0i64, ts_ms: 2000i64 })
+    assert paid_cents_checked(cols) == 1500i64
+}

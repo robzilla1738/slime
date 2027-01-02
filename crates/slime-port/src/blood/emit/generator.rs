@@ -128,6 +128,16 @@ impl BloodCtx<'_> {
         let Expr::Field(owner, method, _) = callee else {
             return None;
         };
+        if method == "try_linearizable" {
+            if let [calls, (_, _, Expr::StructLit { path, fields, base: None, .. })] = args {
+                if path.is_empty() && fields.len() == 1 && fields[0].0 == "name" {
+                    let recv = self.render_expr(owner, None);
+                    let calls_s = self.render_expr(&calls.2, None);
+                    let name_s = self.render_expr(&fields[0].1, Some("str"));
+                    return Some(format!("{recv}.try_linearizable(take {calls_s}, {name_s})"));
+                }
+            }
+        }
         if !matches!(owner.as_ref(), Expr::Ident(n,_) if n=="verify") {
             return None;
         }

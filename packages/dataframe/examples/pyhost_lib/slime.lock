@@ -28,8 +28,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "dataframe"
 version = "0.1.0"
-source = "sha256:6db7bd4b65536598c59a01f87d0892168d656f7a7c824e227962ab17fa043864"
-sha256 = "6db7bd4b65536598c59a01f87d0892168d656f7a7c824e227962ab17fa043864"
+source = "sha256:bc9fff20d9db14fa1a0a0d52726d275e2d11904defe153d615361ba926c91e47"
+sha256 = "bc9fff20d9db14fa1a0a0d52726d275e2d11904defe153d615361ba926c91e47"
 dependencies = ["csv_table", "ring_stats"]
 origin = "path"
 slime = ">=0.0.10"
@@ -38,8 +38,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "df_pyhost"
 version = "0.1.0"
-source = "sha256:25955c01607fdc2adbdc9f0d33b68f9856c999916c27f2b742a53a0787113eea"
-sha256 = "25955c01607fdc2adbdc9f0d33b68f9856c999916c27f2b742a53a0787113eea"
+source = "sha256:3a4846104ad24f02b0f393fb33e570cac5f6d8ace3e6c0d7b6820e58cd4939d6"
+sha256 = "3a4846104ad24f02b0f393fb33e570cac5f6d8ace3e6c0d7b6820e58cd4939d6"
 dependencies = ["dataframe"]
 origin = "path"
 slime = ">=0.0.10"

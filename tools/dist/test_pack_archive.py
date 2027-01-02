@@ -26,7 +26,7 @@ class Pack(unittest.TestCase):
                     archive = root.with_suffix(".tar.xz")
                     subprocess.run([sys.executable, pack, "sdk", root, "42", archive], check=True)
                     raw = archive.with_suffix("").read_bytes()
-                    plain = lzma.compress(raw, preset=9)
+                    plain = lzma.compress(raw, preset=9 | lzma.PRESET_EXTREME)
                     if platform == "linux-x86_64":
                         self.assertLess(archive.stat().st_size, len(plain))
                     else:

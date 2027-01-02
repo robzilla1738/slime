@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::auth::{
-    fence_frame_v2, fresh_session_challenge, peer_auth_proof, read_frame_v2_expected_dir,
+    fence_frame_v2, peer_auth_proof, read_frame_v2_expected_dir, try_fresh_session_challenge,
     verify_peer_auth_proof, write_frame_v2_dir, SessionKey, DIR_C2W, DIR_W2C,
 };
 use crate::collectives::{all_reduce_exact_sum_i128, fixed_to_f64};
@@ -22,13 +22,134 @@ use crate::text_model::{
 };
 use crate::wire::{Frame, FrameType, LinkAccounting};
 
+/// Encodes an authenticated `AssignMlBatch` request executing a real Slime `packages/ml`
+/// kernel (`kernel_name`, `uniforms`, `samples`) on a worker process.
+pub fn encode_ml_batch_request(
+    kernel_name: &str,
+    step: u64,
+    uniforms: &[f32],
+    samples: &[f32],
+) -> Result<Vec<u8>, String> {
+    let kb = kernel_name.as_bytes();
+    if kb.is_empty() || kb.len() > 255 {
+        return Err("E_BAD_ML_REQ: kernel name must be 1..=255 bytes".to_owned());
+    }
+    let mut buf = Vec::with_capacity(4 + kb.len() + 8 + 4 + uniforms.len() * 4 + 4 + samples.len() * 4);
+    buf.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+    buf.extend_from_slice(kb);
+    buf.extend_from_slice(&step.to_le_bytes());
+    buf.extend_from_slice(&(uniforms.len() as u32).to_le_bytes());
+    for &u in uniforms {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    for &s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(buf)
+}
+
+/// Decodes an `AssignMlBatch` payload into `(kernel_name, step, uniforms, samples)`.
+pub fn decode_ml_batch_request(raw: &[u8]) -> Result<(String, u64, Vec<f32>, Vec<f32>), String> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+        let end = pos.checked_add(n).ok_or_else(|| "E_BAD_ML_REQ: overflow".to_owned())?;
+        let slice = raw.get(*pos..end).ok_or_else(|| "E_BAD_ML_REQ: truncated".to_owned())?;
+        *pos = end;
+        Ok(slice)
+    };
+    let klen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4")) as usize;
+    if klen == 0 || klen > 255 {
+        return Err("E_BAD_ML_REQ: invalid kernel name length".to_owned());
+    }
+    let kernel = std::str::from_utf8(take(&mut pos, klen)?)
+        .map_err(|_| "E_BAD_ML_REQ: kernel name not UTF-8".to_owned())?
+        .to_owned();
+    let step = u64::from_le_bytes(take(&mut pos, 8)?.try_into().expect("8"));
+    let ulen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4")) as usize;
+    if ulen > 1_048_576 {
+        return Err("E_BAD_ML_REQ: too many uniforms".to_owned());
+    }
+    let mut uniforms = Vec::with_capacity(ulen.min(raw.len().saturating_sub(pos) / 4));
+    for _ in 0..ulen {
+        let v = f32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4"));
+        uniforms.push(v);
+    }
+    let slen = u32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4")) as usize;
+    if slen > 16 * 1024 * 1024 {
+        return Err("E_BAD_ML_REQ: too many samples".to_owned());
+    }
+    let mut samples = Vec::with_capacity(slen.min(raw.len().saturating_sub(pos) / 4));
+    for _ in 0..slen {
+        let v = f32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4"));
+        samples.push(v);
+    }
+    if pos != raw.len() {
+        return Err("E_BAD_ML_REQ: trailing bytes".to_owned());
+    }
+    Ok((kernel, step, uniforms, samples))
+}
+
+/// Encodes an `MlBatchResult` payload carrying worker output values and exact `i128` sum.
+pub fn encode_ml_batch_result(outputs: &[f32], sum_i128: i128) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16 + 4 + outputs.len() * 4);
+    buf.extend_from_slice(&sum_i128.to_le_bytes());
+    buf.extend_from_slice(&(outputs.len() as u32).to_le_bytes());
+    for &v in outputs {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf
+}
+
+/// Decodes an `MlBatchResult` payload into `(outputs, sum_i128)`.
+pub fn decode_ml_batch_result(raw: &[u8]) -> Result<(Vec<f32>, i128), String> {
+    if raw.len() < 20 {
+        return Err("E_BAD_ML_RESP: truncated".to_owned());
+    }
+    let sum_i128 = i128::from_le_bytes(raw[0..16].try_into().expect("16"));
+    let count = u32::from_le_bytes(raw[16..20].try_into().expect("4")) as usize;
+    let rem = raw.len() - 20;
+    if count != rem / 4 || !rem.is_multiple_of(4) {
+        return Err("E_BAD_ML_RESP: length mismatch".to_owned());
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = 20 + i * 4;
+        out.push(f32::from_le_bytes(raw[o..o + 4].try_into().expect("4")));
+    }
+    Ok((out, sum_i128))
+}
+
+/// Result of running a real sharded Slime `packages/ml` batch across live `SLMCLST2` workers.
+#[derive(Debug, Clone)]
+pub struct MlClusterResult {
+    /// Stitched output values ordered identically to the input batch.
+    pub outputs: Vec<f32>,
+    /// Order-invariant exact `i128` fixed-point sum across all worker shards.
+    pub exact_sum_i128: i128,
+    /// SHA-256 hex digest over little-endian `f32` outputs.
+    pub outputs_sha256: String,
+    /// Total wire bytes sent from coordinator to workers.
+    pub bytes_tx: u64,
+    /// Total wire bytes received by coordinator from workers.
+    pub bytes_rx: u64,
+    /// Wall-clock batch execution latency in milliseconds.
+    pub elapsed_ms: f64,
+}
+
 /// Serves one coordinator TCP stream for `rank` using mandatory `SLMCLST2` framing.
-pub fn serve_worker_stream(
+/// Optional `ml_exec` handles real `AssignMlBatch` dispatches (e.g. compiled `packages/ml`
+/// Slime VM or GPU-oracle execution).
+pub fn serve_worker_stream_with_ml<F>(
     mut stream: TcpStream,
     rank: u32,
     world_size: u32,
     master_key: &SessionKey,
-) -> Result<(), String> {
+    mut ml_exec: Option<F>,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, &[f32], &[f32]) -> Result<(Vec<f32>, i128), String>,
+{
     if world_size == 0 || rank >= world_size {
         return Err(format!("E_RANK_OOB: rank {rank} out of bounds for world_size {world_size}"));
     }
@@ -91,9 +212,141 @@ pub fn serve_worker_stream(
                     return Ok(());
                 }
             }
+            FrameType::AssignMlBatch => {
+                let (kernel, step, uniforms, samples) = decode_ml_batch_request(&frame.payload)?;
+                let Some(exec_fn) = ml_exec.as_mut() else {
+                    return Err("E_ML_BACKEND_DISABLED: worker was not started with --ml-backend".to_owned());
+                };
+                let (outputs, sum_i128) = exec_fn(&kernel, step, &uniforms, &samples)?;
+                let resp = Frame {
+                    frame_type: FrameType::MlBatchResult,
+                    epoch: frame.epoch,
+                    rank,
+                    seq: frame.seq,
+                    payload: encode_ml_batch_result(&outputs, sum_i128),
+                };
+                if write_frame_v2_dir(&mut stream, &resp, &session_key, DIR_W2C).is_err() {
+                    return Ok(());
+                }
+            }
             other => return Err(format!("unexpected frame type: {other:?}")),
         }
     }
+}
+
+/// Callback type for executing a real compiled ML kernel batch on a worker.
+pub type MlExecFn = fn(&str, u64, &[f32], &[f32]) -> Result<(Vec<f32>, i128), String>;
+
+/// Serves one coordinator TCP stream for `rank` using mandatory `SLMCLST2` framing.
+pub fn serve_worker_stream(
+    stream: TcpStream,
+    rank: u32,
+    world_size: u32,
+    master_key: &SessionKey,
+) -> Result<(), String> {
+    let none_fn: Option<MlExecFn> = None;
+    serve_worker_stream_with_ml(stream, rank, world_size, master_key, none_fn)
+}
+
+/// Binds `bind_addr`, prints `READY <local_addr>` to stdout, accepts one coordinator,
+/// and serves both training shards and optional real Slime ML kernel batches.
+pub fn run_worker_listen_with_ml<F>(
+    bind_addr: &str,
+    rank: u32,
+    world_size: u32,
+    master_key: &SessionKey,
+    ml_exec: Option<F>,
+) -> Result<(), String>
+where
+    F: FnMut(&str, u64, &[f32], &[f32]) -> Result<(Vec<f32>, i128), String>,
+{
+    if world_size == 0 || rank >= world_size {
+        return Err(format!("E_RANK_OOB: rank {rank} out of bounds for world_size {world_size}"));
+    }
+    let listener = TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
+    let local = listener.local_addr().map_err(|e| e.to_string())?;
+    println!("READY {local}");
+    let _ = std::io::stdout().flush();
+    let (stream, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+    serve_worker_stream_with_ml(stream, rank, world_size, master_key, ml_exec)
+}
+
+/// Dispatches a sharded `packages/ml` kernel batch across live authenticated `SLMCLST2`
+/// workers, reduces `i128` fixed-point sums order-invariantly, and hashes the stitched output.
+pub fn run_ml_batch_on_live_workers(
+    peers: &[String],
+    auth_key_hex: &str,
+    kernel_name: &str,
+    uniforms: &[f32],
+    samples: &[f32],
+) -> Result<MlClusterResult, String> {
+    if peers.is_empty() {
+        return Err("E_PEER_COUNT: at least one worker address required".to_owned());
+    }
+    if samples.len() < peers.len() {
+        return Err("E_INVALID_SHARD: ML input batch smaller than worker count".to_owned());
+    }
+    let master_key = SessionKey::from_hex(auth_key_hex)?;
+    let mut accounting = LinkAccounting::default();
+    let epoch = 1u64;
+    let world_size = peers.len();
+    let (mut streams, session_keys) =
+        handshake_peers(peers, &master_key, epoch, 0x4d4c, &mut accounting)?;
+    let t0 = Instant::now();
+    let base = samples.len() / world_size;
+    let rem = samples.len() % world_size;
+    let mut offset = 0usize;
+    let mut ranges = Vec::with_capacity(world_size);
+    for (r, st) in streams.iter_mut().enumerate() {
+        let len = base + usize::from(r < rem);
+        let end = offset + len;
+        ranges.push((offset, end));
+        let req = Frame {
+            frame_type: FrameType::AssignMlBatch,
+            epoch,
+            rank: r as u32,
+            seq: 1,
+            payload: encode_ml_batch_request(kernel_name, 0, uniforms, &samples[offset..end])?,
+        };
+        let n = write_frame_v2_dir(st, &req, &session_keys[r], DIR_C2W).map_err(|e| e.to_string())?;
+        accounting.record_tx("coord", &format!("rank-{r}"), n);
+        offset = end;
+    }
+    let mut outputs = Vec::with_capacity(samples.len());
+    let mut rank_sums = Vec::with_capacity(world_size);
+    for (r, st) in streams.iter_mut().enumerate() {
+        let (resp, nr) = read_frame_v2_expected_dir(st, &session_keys[r], Some(DIR_W2C))
+            .map_err(|e| e.to_string())?;
+        accounting
+            .fence_frame(&resp, epoch, world_size as u32)
+            .map_err(|e| e.to_string())?;
+        if resp.frame_type != FrameType::MlBatchResult || resp.rank != r as u32 || resp.seq != 1 {
+            return Err("E_PROTOCOL_MISMATCH: worker ML response mismatch".to_owned());
+        }
+        accounting.record_rx(&format!("rank-{r}"), "coord", nr);
+        let (shard_out, shard_sum) = decode_ml_batch_result(&resp.payload)?;
+        let expected_len = ranges[r].1 - ranges[r].0;
+        if shard_out.len() != expected_len {
+            return Err(format!(
+                "E_BAD_ML_RESP: rank {r} returned {} outputs, expected {expected_len}",
+                shard_out.len()
+            ));
+        }
+        outputs.extend_from_slice(&shard_out);
+        rank_sums.push(vec![shard_sum]);
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    shutdown_v2(&mut streams, &session_keys, epoch);
+    let exact_sum_i128 = all_reduce_exact_sum_i128(&rank_sums)?[0];
+    let outputs_sha256 = sha256_hex(&sha256_f32_le(&outputs));
+    Ok(MlClusterResult {
+        outputs,
+        exact_sum_i128,
+        outputs_sha256,
+        bytes_tx: accounting.bytes_tx,
+        bytes_rx: accounting.bytes_rx,
+        elapsed_ms,
+    })
 }
 
 /// Binds `bind_addr`, prints `READY <local_addr>` to stdout, accepts one coordinator, and serves it.
@@ -144,7 +397,7 @@ fn handshake_peers(
         st.set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|e| e.to_string())?;
         st.set_nodelay(true).map_err(|e| e.to_string())?;
-        let challenge = fresh_session_challenge(r as u32, salt.wrapping_add(epoch));
+        let challenge = try_fresh_session_challenge(r as u32, salt.wrapping_add(epoch))?;
         let proof = peer_auth_proof(master_key, &format!("coord->rank-{r}"), &challenge);
         let mut payload = Vec::with_capacity(48);
         payload.extend_from_slice(&challenge);

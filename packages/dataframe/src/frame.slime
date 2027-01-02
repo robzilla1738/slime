@@ -218,7 +218,11 @@ impl Column {
 pub fn push_i64_dec(mut out: String, v: i64) {
     if v < 0i64 {
         out.push_str("-")
-        let mag = 0u64.wrapping_sub(v.to_u64())
+        let mag = if v == (-9223372036854775807i64 - 1i64) {
+            9223372036854775808u64
+        } else {
+            (0i64 - v).to_u64()
+        }
         out.push_u64_dec(mag)
     } else {
         out.push_u64_dec(v.to_u64())

@@ -329,6 +329,12 @@ fn is_digits(s: str) -> bool {
 /// Index of a named field in the aggregate `agg_name` (struct declared order),
 /// tuple position (`0`, `1`, ...), or enum payload position (`__payloadN`).
 fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
+    if agg_name == "DiffWitness" {
+        if fname == "tick" { return Some(0usize) }
+        if fname == "left" { return Some(1usize) }
+        if fname == "right" { return Some(2usize) }
+        return None
+    }
     if agg_name == "TableStats" {
         if fname == "len" { return Some(0usize) }
         if fname == "capacity" { return Some(1usize) }
@@ -1709,11 +1715,168 @@ fn sync_environments(depth: u32, mut locals: Vec<Val>, mut env: Vec<Environment>
 
 // Arena identities belong to a whole run, including nested calls. Row
 // memory is owned by the table value and is dropped with the value.
+struct ReplayTape {
+    inputs: Vec<Val>,
+}
+
+struct ReplaySeg {
+    start_tick: u32,
+    step_fi: usize,
+    has_params: bool,
+    params: Val,
+}
+
+struct ReplayCkpt {
+    tick: u32,
+    state: Val,
+}
+
+struct ReplayRun {
+    tape_id: usize,
+    ticks: u32,
+    segs: Vec<ReplaySeg>,
+    ckpts: Vec<ReplayCkpt>,
+}
+
+struct ReplayBranch {
+    tape_id: usize,
+    after: u32,
+    origin: Val,
+    state: Val,
+    step_fi: usize,
+    has_params: bool,
+    params: Val,
+    prefix_segs: Vec<ReplaySeg>,
+}
+
+fn clone_replay_segs(segs: [ReplaySeg]) -> Vec<ReplaySeg> {
+    let mut out: Vec<ReplaySeg> = Vec.with_capacity(segs.len())
+    for i in 0usize..segs.len() {
+        out.push(ReplaySeg {
+            start_tick: segs[i].start_tick, step_fi: segs[i].step_fi,
+            has_params: segs[i].has_params, params: clone_val(segs[i].params),
+        })
+    }
+    out
+}
+
+fn clone_replay_ckpts(ckpts: [ReplayCkpt]) -> Vec<ReplayCkpt> {
+    let mut out: Vec<ReplayCkpt> = Vec.with_capacity(ckpts.len())
+    for i in 0usize..ckpts.len() {
+        out.push(ReplayCkpt { tick: ckpts[i].tick, state: clone_val(ckpts[i].state) })
+    }
+    out
+}
+
+fn clone_replay_run(r: ReplayRun) -> ReplayRun {
+    ReplayRun { tape_id: r.tape_id, ticks: r.ticks, segs: clone_replay_segs(r.segs.as_slice()), ckpts: clone_replay_ckpts(r.ckpts.as_slice()) }
+}
+
+fn clone_replay_branch(b: ReplayBranch) -> ReplayBranch {
+    ReplayBranch {
+        tape_id: b.tape_id, after: b.after,
+        origin: clone_val(b.origin), state: clone_val(b.state),
+        step_fi: b.step_fi, has_params: b.has_params, params: clone_val(b.params),
+        prefix_segs: clone_replay_segs(b.prefix_segs.as_slice()),
+    }
+}
+
+fn replay_find_step(m: MirModule) -> Option<usize> {
+    for i in 0usize..m.funcs.len() {
+        if m.funcs[i].is_step { return Some(i) }
+    }
+    None
+}
+
+fn replay_seg_for(segs: [ReplaySeg], tick: u32) -> usize {
+    let mut best = 0usize
+    for i in 1usize..segs.len() {
+        if segs[i].start_tick <= tick { best = i } else { break }
+    }
+    best
+}
+
+fn replay_ok(v: Val) -> Val {
+    let mut out = val_agg("Ok")
+    out.kids.push(clone_val(v))
+    out
+}
+
+fn replay_history_err() -> Val {
+    let mut out = val_agg("Err")
+    out.kids.push(val_agg("HistoryError"))
+    out
+}
+
+fn replay_step_once(m: MirModule, step_fi: usize, world: Val, input: Val, has_params: bool, params: Val,
+                    mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
+    let mut sargs: Vec<Val> = Vec.new()
+    sargs.push(clone_val(world))
+    sargs.push(clone_val(input))
+    if has_params && m.funcs[step_fi].param_count >= 3u32 { sargs.push(clone_val(params)) }
+    let first_mut = m.funcs[step_fi].locals.len() > 0usize &&
+        (m.funcs[step_fi].locals[0usize].is_mut || match m.funcs[step_fi].locals[0usize].mode { .Mut => true, _ => false })
+    let (ok, rv, err) = invoke(m, step_fi, 0u32, mut sargs, mut stdout, depth, mut runtime)
+    if !ok { return (false, val_unit(), err) }
+    if first_mut { return (true, clone_val(sargs[0usize]), String.new()) }
+    (true, rv, String.new())
+}
+
+fn replay_run_at(m: MirModule, run: ReplayRun, tick: u32, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, bool, String) {
+    if tick > run.ticks || run.ckpts.len() == 0usize { return (true, val_unit(), false, String.new()) }
+    let mut best = 0usize
+    for i in 0usize..run.ckpts.len() {
+        if run.ckpts[i].tick == tick { return (true, clone_val(run.ckpts[i].state), true, String.new()) }
+        if run.ckpts[i].tick < tick && run.ckpts[i].tick >= run.ckpts[best].tick { best = i }
+    }
+    let mut cur = clone_val(run.ckpts[best].state)
+    let mut t = run.ckpts[best].tick
+    while t < tick {
+        let si = replay_seg_for(run.segs.as_slice(), t)
+        let inp = clone_val(runtime.tapes[run.tape_id].inputs[t.to_usize()])
+        let prm = if run.segs[si].has_params { clone_val(run.segs[si].params) } else { val_unit() }
+        let (ok, next, err) = replay_step_once(m, run.segs[si].step_fi, cur, inp, run.segs[si].has_params, prm, mut stdout, depth, mut runtime)
+        if !ok { return (false, val_unit(), false, err) }
+        cur = next
+        t += 1u32
+    }
+    (true, cur, true, String.new())
+}
+
+fn replay_simulate(m: MirModule, init: Val, tape_id: usize, ticks: u32, has_params: bool, params: Val,
+                   step_fi: usize, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, usize, String) {
+    if tape_id >= runtime.tapes.len() || ticks.to_usize() > runtime.tapes[tape_id].inputs.len() {
+        return (false, 0usize, String.from("simulate tick count exceeds tape length"))
+    }
+    let mut ckpts: Vec<ReplayCkpt> = Vec.new()
+    ckpts.push(ReplayCkpt { tick: 0u32, state: clone_val(init) })
+    let mut cur = clone_val(init)
+    let mut t = 0u32
+    while t < ticks {
+        let inp = clone_val(runtime.tapes[tape_id].inputs[t.to_usize()])
+        let prm = if has_params { clone_val(params) } else { val_unit() }
+        let (ok, next, err) = replay_step_once(m, step_fi, cur, inp, has_params, prm, mut stdout, depth, mut runtime)
+        if !ok { return (false, 0usize, err) }
+        cur = next
+        let nt = t + 1u32
+        if nt % 8u32 == 0u32 || nt == ticks { ckpts.push(ReplayCkpt { tick: nt, state: clone_val(cur) }) }
+        t = nt
+    }
+    let mut segs: Vec<ReplaySeg> = Vec.new()
+    segs.push(ReplaySeg { start_tick: 0u32, step_fi: step_fi, has_params: has_params, params: clone_val(params) })
+    let id = runtime.runs.len()
+    runtime.runs.push(ReplayRun { tape_id: tape_id, ticks: ticks, segs: segs, ckpts: ckpts })
+    (true, id, String.new())
+}
+
 struct Runtime {
     diagnostics: Vec<String>,
     env: Vec<Environment>,
     last_arena: u32,
     atomics: Vec<u64>,
+    tapes: Vec<ReplayTape>,
+    runs: Vec<ReplayRun>,
+    branches: Vec<ReplayBranch>,
 }
 
 fn unwind(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
@@ -2670,7 +2833,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             let mut rt_ok = true
                             let mut rt_rv = val_unit()
                             let mut rt_err = String.new()
-                            if ol > 0u32 && (method == "new" || method == "draw_instanced" || method == "dispatch" || method == "load" || method == "store" || method == "fetch_add" || method == "swap" || method == "compare_exchange") {
+                            if ol > 0u32 && (method == "new" || method == "draw_instanced" || method == "dispatch" || method == "load" || method == "store" || method == "fetch_add" || method == "swap" || method == "compare_exchange" || method == "at" || method == "final_state" || method == "first" || method == "contains" || method == "branch" || method == "replay" || method == "diff" || method == "set_params" || method == "run" || method == "len" || method == "get") {
                                 let recv_kind_ok = match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false }
                                 let recv_name = if recv_kind_ok { locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].s.clone() } else { String.new() }
                                 let recv_id = if recv_kind_ok { locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].i.to_usize() } else { 0usize }
@@ -2705,12 +2868,204 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                         let prev = runtime.atomics[recv_id] != 0u64
                                         runtime.atomics[recv_id] = if eval_op(m, fi, os + 1u32, locals.as_slice()).b { 1u64 } else { 0u64 }
                                         rt_rv = val_bool(prev); handled_rt = true
-                                    } else if method == "compare_exchange" && ol == 3u32 {
-                                        let exp = if eval_op(m, fi, os + 1u32, locals.as_slice()).b { 1u64 } else { 0u64 }
-                                        let des = if eval_op(m, fi, os + 2u32, locals.as_slice()).b { 1u64 } else { 0u64 }
-                                        let prev = runtime.atomics[recv_id]
-                                        if prev == exp { runtime.atomics[recv_id] = des }
-                                        rt_rv = val_bool(prev != 0u64); handled_rt = true
+                                    }
+                                } else if recv_name == "Tape" && recv_id < runtime.tapes.len() {
+                                    if method == "len" && ol == 1u32 { rt_rv = val_uint(runtime.tapes[recv_id].inputs.len().to_u64()); handled_rt = true }
+                                    else if method == "get" && ol == 2u32 {
+                                        let ti = eval_op(m, fi, os + 1u32, locals.as_slice()).i
+                                        if ti >= 0i64 && ti.to_usize() < runtime.tapes[recv_id].inputs.len() {
+                                            let mut s = val_agg("Some"); s.kids.push(clone_val(runtime.tapes[recv_id].inputs[ti.to_usize()])); rt_rv = s
+                                        } else { rt_rv = val_agg("None") }
+                                        handled_rt = true
+                                    }
+                                } else if recv_name == "Run" && recv_id < runtime.runs.len() {
+                                    if method == "at" && ol == 2u32 {
+                                        let ti = eval_op(m, fi, os + 1u32, locals.as_slice()).i
+                                        let rcopy = clone_replay_run(runtime.runs[recv_id])
+                                        if ti < 0i64 { rt_rv = replay_history_err(); handled_rt = true }
+                                        else {
+                                            let (ok, st, found, err) = replay_run_at(m, rcopy, ti.to_u32(), mut stdout, depth, mut runtime)
+                                            if !ok { rt_ok = false; rt_err = err }
+                                            else { rt_rv = if found { replay_ok(st) } else { replay_history_err() } }
+                                            handled_rt = true
+                                        }
+                                    } else if method == "final_state" && ol == 1u32 {
+                                        let rcopy = clone_replay_run(runtime.runs[recv_id])
+                                        let ticks = rcopy.ticks
+                                        let (ok, st, _, err) = replay_run_at(m, rcopy, ticks, mut stdout, depth, mut runtime)
+                                        if !ok { rt_ok = false; rt_err = err } else { rt_rv = st }
+                                        handled_rt = true
+                                    } else if (method == "first" || method == "contains") && ol == 2u32 {
+                                        let cb = eval_op(m, fi, os + 1u32, locals.as_slice())
+                                        match find_func(m, cb.s.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                            None => { rt_ok = false; rt_err = String.from("replay predicate not found"); handled_rt = true }
+                                            Some(pfi) => {
+                                                let rcopy = clone_replay_run(runtime.runs[recv_id])
+                                                let (ok0, mut cur, _, err0) = replay_run_at(m, clone_replay_run(rcopy), 0u32, mut stdout, depth, mut runtime)
+                                                if !ok0 { rt_ok = false; rt_err = err0 }
+                                                else {
+                                                    let mut found = false
+                                                    let mut found_t = 0u32
+                                                    let mut t = 0u32
+                                                    loop {
+                                                        let mut pargs: Vec<Val> = Vec.new(); pargs.push(clone_val(cur))
+                                                        let (okp, pval, errp) = invoke(m, pfi, cb.c, mut pargs, mut stdout, depth, mut runtime)
+                                                        if !okp { rt_ok = false; rt_err = errp; break }
+                                                        if pval.b { found = true; found_t = t; break }
+                                                        if t >= rcopy.ticks { break }
+                                                        let si = replay_seg_for(rcopy.segs.as_slice(), t)
+                                                        let inp = clone_val(runtime.tapes[rcopy.tape_id].inputs[t.to_usize()])
+                                                        let prm = if rcopy.segs[si].has_params { clone_val(rcopy.segs[si].params) } else { val_unit() }
+                                                        let (oks, next, errs) = replay_step_once(m, rcopy.segs[si].step_fi, cur, inp, rcopy.segs[si].has_params, prm, mut stdout, depth, mut runtime)
+                                                        if !oks { rt_ok = false; rt_err = errs; break }
+                                                        cur = next; t += 1u32
+                                                    }
+                                                    if method == "contains" { rt_rv = val_bool(found) }
+                                                    else if found {
+                                                        let mut pair = val_agg(""); pair.kids.push(val_uint(found_t.to_u64())); pair.kids.push(cur)
+                                                        let mut some = val_agg("Some"); some.kids.push(pair); rt_rv = some
+                                                    } else { rt_rv = val_agg("None") }
+                                                }
+                                                handled_rt = true
+                                            }
+                                        }
+                                    } else if method == "branch" && ol == 2u32 {
+                                        let aft = eval_op(m, fi, os + 1u32, locals.as_slice()).i
+                                        let rcopy = clone_replay_run(runtime.runs[recv_id])
+                                        if aft < 0i64 || aft.to_u32() > rcopy.ticks { rt_rv = replay_history_err(); handled_rt = true }
+                                        else {
+                                            let after = aft.to_u32()
+                                            let (ok, st, found, err) = replay_run_at(m, clone_replay_run(rcopy), after, mut stdout, depth, mut runtime)
+                                            if !ok { rt_ok = false; rt_err = err }
+                                            else if !found { rt_rv = replay_history_err() }
+                                            else {
+                                                let asi = replay_seg_for(rcopy.segs.as_slice(), after)
+                                                let mut psegs: Vec<ReplaySeg> = Vec.new()
+                                                for k in 0usize..rcopy.segs.len() {
+                                                    if rcopy.segs[k].start_tick < after || rcopy.segs[k].start_tick == 0u32 {
+                                                        psegs.push(ReplaySeg {
+                                                            start_tick: rcopy.segs[k].start_tick, step_fi: rcopy.segs[k].step_fi,
+                                                            has_params: rcopy.segs[k].has_params, params: clone_val(rcopy.segs[k].params),
+                                                        })
+                                                    }
+                                                }
+                                                if psegs.len() == 0usize {
+                                                    psegs.push(ReplaySeg {
+                                                        start_tick: rcopy.segs[asi].start_tick, step_fi: rcopy.segs[asi].step_fi,
+                                                        has_params: rcopy.segs[asi].has_params, params: clone_val(rcopy.segs[asi].params),
+                                                    })
+                                                }
+                                                let bid = runtime.branches.len()
+                                                runtime.branches.push(ReplayBranch {
+                                                    tape_id: rcopy.tape_id, after: after,
+                                                    origin: clone_val(rcopy.ckpts[0usize].state), state: st,
+                                                    step_fi: rcopy.segs[asi].step_fi, has_params: rcopy.segs[asi].has_params,
+                                                    params: clone_val(rcopy.segs[asi].params), prefix_segs: psegs,
+                                                })
+                                                let mut v = val_agg("Branch"); v.i = bid.to_i64()
+                                                rt_rv = replay_ok(v)
+                                            }
+                                            handled_rt = true
+                                        }
+                                    } else if method == "replay" && ol >= 1u32 {
+                                        let rcopy = clone_replay_run(runtime.runs[recv_id])
+                                        let has_p = if ol >= 2u32 { true } else { rcopy.segs[0usize].has_params }
+                                        let prm = if ol >= 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { clone_val(rcopy.segs[0usize].params) }
+                                        let (ok, new_id, err) = replay_simulate(m, clone_val(rcopy.ckpts[0usize].state), rcopy.tape_id, rcopy.ticks, has_p, prm, rcopy.segs[0usize].step_fi, mut stdout, depth, mut runtime)
+                                        if !ok { rt_ok = false; rt_err = err }
+                                        else { let mut v = val_agg("Run"); v.i = new_id.to_i64(); rt_rv = replay_ok(v) }
+                                        handled_rt = true
+                                    } else if method == "diff" && ol == 3u32 {
+                                        let other = eval_op(m, fi, os + 1u32, locals.as_slice())
+                                        let cb = eval_op(m, fi, os + 2u32, locals.as_slice())
+                                        let oid = other.i.to_usize()
+                                        match find_func(m, cb.s.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                            None => { rt_ok = false; rt_err = String.from("replay observer not found"); handled_rt = true }
+                                            Some(ofi) => {
+                                                if oid >= runtime.runs.len() { rt_rv = replay_history_err(); handled_rt = true }
+                                                else {
+                                                    let ra = clone_replay_run(runtime.runs[recv_id])
+                                                    let rb = clone_replay_run(runtime.runs[oid])
+                                                    let common = if ra.ticks < rb.ticks { ra.ticks } else { rb.ticks }
+                                                    let mut ca = clone_val(ra.ckpts[0usize].state)
+                                                    let mut cbv = clone_val(rb.ckpts[0usize].state)
+                                                    let mut found = false
+                                                    let mut dt = 0u32
+                                                    let mut lo = val_unit()
+                                                    let mut ro = val_unit()
+                                                    let mut t = 0u32
+                                                    loop {
+                                                        let mut oa_args: Vec<Val> = Vec.new(); oa_args.push(clone_val(ca))
+                                                        let (ok1, va, err1) = invoke(m, ofi, cb.c, mut oa_args, mut stdout, depth, mut runtime)
+                                                        if !ok1 { rt_ok = false; rt_err = err1; break }
+                                                        let mut ob_args: Vec<Val> = Vec.new(); ob_args.push(clone_val(cbv))
+                                                        let (ok2, vb, err2) = invoke(m, ofi, cb.c, mut ob_args, mut stdout, depth, mut runtime)
+                                                        if !ok2 { rt_ok = false; rt_err = err2; break }
+                                                        if !equal_value(va, vb) { found = true; dt = t; lo = va; ro = vb; break }
+                                                        if t >= common { break }
+                                                        let sa = replay_seg_for(ra.segs.as_slice(), t)
+                                                        let sb = replay_seg_for(rb.segs.as_slice(), t)
+                                                        let ia = clone_val(runtime.tapes[ra.tape_id].inputs[t.to_usize()])
+                                                        let ib = clone_val(runtime.tapes[rb.tape_id].inputs[t.to_usize()])
+                                                        let pa = if ra.segs[sa].has_params { clone_val(ra.segs[sa].params) } else { val_unit() }
+                                                        let pb = if rb.segs[sb].has_params { clone_val(rb.segs[sb].params) } else { val_unit() }
+                                                        let (ok3, na, err3) = replay_step_once(m, ra.segs[sa].step_fi, ca, ia, ra.segs[sa].has_params, pa, mut stdout, depth, mut runtime)
+                                                        if !ok3 { rt_ok = false; rt_err = err3; break }
+                                                        let (ok4, nb, err4) = replay_step_once(m, rb.segs[sb].step_fi, cbv, ib, rb.segs[sb].has_params, pb, mut stdout, depth, mut runtime)
+                                                        if !ok4 { rt_ok = false; rt_err = err4; break }
+                                                        ca = na; cbv = nb; t += 1u32
+                                                    }
+                                                    if found {
+                                                        let mut dw = val_agg("DiffWitness")
+                                                        dw.kids.push(val_uint(dt.to_u64())); dw.kids.push(lo); dw.kids.push(ro)
+                                                        let mut some = val_agg("Some"); some.kids.push(dw); rt_rv = replay_ok(some)
+                                                    } else { rt_rv = replay_ok(val_agg("None")) }
+                                                }
+                                                handled_rt = true
+                                            }
+                                        }
+                                    }
+                                } else if recv_name == "Branch" && recv_id < runtime.branches.len() {
+                                    if method == "set_params" && ol == 2u32 {
+                                        runtime.branches[recv_id].has_params = true
+                                        runtime.branches[recv_id].params = eval_op(m, fi, os + 1u32, locals.as_slice())
+                                        rt_rv = replay_ok(val_unit()); handled_rt = true
+                                    } else if method == "run" && ol == 2u32 {
+                                        let add = eval_op(m, fi, os + 1u32, locals.as_slice()).i
+                                        let bcopy = clone_replay_branch(runtime.branches[recv_id])
+                                        if add < 0i64 || add.to_u64() > 4294967295u64 - bcopy.after.to_u64() {
+                                            rt_rv = replay_history_err(); handled_rt = true
+                                        } else {
+                                            let end_t = bcopy.after + add.to_u32()
+                                            if end_t.to_usize() > runtime.tapes[bcopy.tape_id].inputs.len() {
+                                                rt_rv = replay_history_err(); handled_rt = true
+                                            } else {
+                                                let mut ckpts: Vec<ReplayCkpt> = Vec.new()
+                                                ckpts.push(ReplayCkpt { tick: 0u32, state: clone_val(bcopy.origin) })
+                                                if bcopy.after > 0u32 { ckpts.push(ReplayCkpt { tick: bcopy.after, state: clone_val(bcopy.state) }) }
+                                                let mut cur = clone_val(bcopy.state)
+                                                let mut t = bcopy.after
+                                                while t < end_t {
+                                                    let inp = clone_val(runtime.tapes[bcopy.tape_id].inputs[t.to_usize()])
+                                                    let prm = if bcopy.has_params { clone_val(bcopy.params) } else { val_unit() }
+                                                    let (ok, next, err) = replay_step_once(m, bcopy.step_fi, cur, inp, bcopy.has_params, prm, mut stdout, depth, mut runtime)
+                                                    if !ok { rt_ok = false; rt_err = err; break }
+                                                    cur = next
+                                                    let nt = t + 1u32
+                                                    if nt % 8u32 == 0u32 || nt == end_t { ckpts.push(ReplayCkpt { tick: nt, state: clone_val(cur) }) }
+                                                    t = nt
+                                                }
+                                                let mut segs: Vec<ReplaySeg> = clone_replay_segs(bcopy.prefix_segs.as_slice())
+                                                segs.push(ReplaySeg {
+                                                    start_tick: bcopy.after, step_fi: bcopy.step_fi,
+                                                    has_params: bcopy.has_params, params: clone_val(bcopy.params),
+                                                })
+                                                let new_id = runtime.runs.len()
+                                                runtime.runs.push(ReplayRun { tape_id: bcopy.tape_id, ticks: end_t, segs: segs, ckpts: ckpts })
+                                                let mut v = val_agg("Run"); v.i = new_id.to_i64()
+                                                rt_rv = replay_ok(v); handled_rt = true
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2741,7 +3096,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 cname == "String.with_capacity" || cname == "table.new" || cname == "table.with_capacity" ||
                                 cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" ||
                                 cname == "Set.with_capacity" || cname == "Vec.new" || cname == "Vec.with_capacity" ||
-                                cname == "AtomicU64.new" || cname == "AtomicBool.new"
+                                cname == "AtomicU64.new" || cname == "AtomicBool.new" ||
+                                cname == "Tape.generate" || cname == "simulate"
                             let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
                             let target_fn = if builtin_call { None } else { find_func(m, cname, m.funcs[fi].mod_name.as_str()) }
                             let mut moved_args: Vec<bool> = Vec.new()
@@ -2834,6 +3190,42 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 let mut v = val_agg("AtomicBool")
                                 v.i = id.to_i64()
                                 out_v = v
+                            } else if cname == "Tape.generate" && cargs.len() == 2usize {
+                                let len = cargs[0usize].i
+                                if len < 0i64 || len > 4294967295i64 { return (false, val_unit(), String.from("invalid tape length")) }
+                                let cb = clone_val(cargs[1usize])
+                                match find_func(m, cb.s.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                    None => return (false, val_unit(), String.from("tape generator callback not found")),
+                                    Some(gfi) => {
+                                        let mut inputs: Vec<Val> = Vec.with_capacity(len.to_usize())
+                                        let mut t = 0u32
+                                        while t < len.to_u32() {
+                                            let mut gargs: Vec<Val> = Vec.new(); gargs.push(val_uint(t.to_u64()))
+                                            let (ok, iv, err) = invoke(m, gfi, cb.c, mut gargs, mut stdout, depth, mut runtime)
+                                            if !ok { return (false, val_unit(), err) }
+                                            inputs.push(iv)
+                                            t += 1u32
+                                        }
+                                        let tid = runtime.tapes.len()
+                                        runtime.tapes.push(ReplayTape { inputs: inputs })
+                                        let mut v = val_agg("Tape"); v.i = tid.to_i64()
+                                        out_v = v
+                                    }
+                                }
+                            } else if cname == "simulate" && cargs.len() >= 3usize {
+                                match replay_find_step(m) {
+                                    None => return (false, val_unit(), String.from("missing @step function for simulate")),
+                                    Some(sfi) => {
+                                        let has_p = cargs.len() >= 4usize
+                                        let prm = if has_p { clone_val(cargs[3usize]) } else { val_unit() }
+                                        let ticks = cargs[2usize].i
+                                        if ticks < 0i64 || ticks > 4294967295i64 { return (false, val_unit(), String.from("invalid simulate tick count")) }
+                                        let (ok, rid, err) = replay_simulate(m, clone_val(cargs[0usize]), cargs[1usize].i.to_usize(), ticks.to_u32(), has_p, prm, sfi, mut stdout, depth, mut runtime)
+                                        if !ok { return (false, val_unit(), err) }
+                                        let mut v = val_agg("Run"); v.i = rid.to_i64()
+                                        out_v = v
+                                    }
+                                }
                             } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
                                 out_v = val_agg("")
                             } else {
@@ -2976,7 +3368,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
 
 pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
     let mut stdout = String.new()
-    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new() }
+    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new(), tapes: Vec.new(), runs: Vec.new(), branches: Vec.new() }
     let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32, mut runtime)
     VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
 }
@@ -2986,7 +3378,7 @@ pub fn run_mir_main(m: MirModule) -> VmResult uses { Console } {
         Some(fi) => {
             let mut stdout = String.new()
             let mut empty: Vec<Val> = Vec.new()
-            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new() }
+            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new(), tapes: Vec.new(), runs: Vec.new(), branches: Vec.new() }
             let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32, mut runtime)
             for i in 0usize..runtime.diagnostics.len() {
                 Console.eprintln(runtime.diagnostics[i].as_str())

@@ -231,10 +231,26 @@ fn read_all_bytes(take f: PickedFile) -> Result<Vec<u8>, u32> uses { Desktop } {
     Ok(all)
 }
 
+fn write_all_bytes(mut f: PickedFile, data: [u8]) -> bool uses { Desktop } {
+    let mut written = 0usize
+    while written < data.len() {
+        match f.write(data[written..data.len()]) {
+            Ok(n) if n > 0usize && n <= data.len() - written => {
+                written = written + n
+            },
+            _ => { return false },
+        }
+    }
+    true
+}
+
 fn open_picked_note(mut win: DesktopWindow, mut app: NotesApp, filter: str) uses { Desktop } {
     match win.open_file_dialog(app.filename.as_str(), filter) {
         Ok(f) => {
-            let picked = win.event_text()
+            let picked = match f.display_name() {
+                Ok(s) => s,
+                Err(_) => String.new(),
+            }
             let fname = if picked.len() > 0usize { picked } else { String.from("Untitled.txt") }
             match read_all_bytes(f) {
                 Ok(all) => match bytes_to_utf8_string(all.as_slice()) {
@@ -297,10 +313,7 @@ fn refresh_grants(mut win: DesktopWindow, mut app: NotesApp) uses { Desktop } {
 
 fn revoke_grants(mut win: DesktopWindow, spec: str) -> bool uses { Desktop } {
     let Ok(mut f) = win.save_file_dialog("", "slime:grant-revoke") else { return false }
-    let ok = match f.write(spec.as_bytes()) {
-        Ok(n) => n == spec.len(),
-        Err(_) => false,
-    }
+    let ok = write_all_bytes(mut f, spec.as_bytes())
     match f.close() {
         Ok(_) => ok,
         Err(_) => false,
@@ -377,7 +390,10 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
         app.pending_save = false
         match win.save_file_dialog(app.filename.as_str(), "*.txt") {
             Ok(mut f) => {
-                let picked = win.event_text()
+                let picked = match f.display_name() {
+                    Ok(s) => s,
+                    Err(_) => String.new(),
+                }
                 let fname = if picked.len() > 0usize {
                     picked
                 } else {
@@ -385,19 +401,16 @@ fn handle_dialogs(mut win: DesktopWindow, mut app: NotesApp, mut frame: UiFrame)
                 }
                 let raw = app.editor.text.clone()
                 let mut saved_ok = false
-                match f.write(raw.as_bytes()) {
-                    Ok(n) if n == raw.len() => {
-                        match f.close() {
-                            Ok(_) => { saved_ok = true },
-                            Err(_) => {
-                                app.note_save_failed("Could not finish saving file. The original is unchanged.")
-                            },
-                        }
-                    },
-                    _ => {
-                        let _ = f.close()
-                        app.note_save_failed("Could not write file. The original is unchanged.")
-                    },
+                if write_all_bytes(mut f, raw.as_bytes()) {
+                    match f.close() {
+                        Ok(_) => { saved_ok = true },
+                        Err(_) => {
+                            app.note_save_failed("Could not finish saving file. The original is unchanged.")
+                        },
+                    }
+                } else {
+                    let _ = f.close()
+                    app.note_save_failed("Could not write file. The original is unchanged.")
                 }
                 if saved_ok {
                     app.note_saved(fname.as_str())

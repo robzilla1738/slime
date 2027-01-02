@@ -109,14 +109,27 @@ pub fn deblock(mut plane: Plane, e: Boundary, qp: i32, beta_qp: i32, color: bool
     }
 }
 
-// The lower slice signals whether filtering is allowed across its
-// upper boundary. Internal CTU rows always permit their upper edge.
+// Per-CTB ownership and filter parameters for slice/tile boundary checks.
+// In H.265 8.7.2/8.7.3.2, filtering across a slice boundary follows the
+// slice that appears later in tile scan order.
 @copy
-pub struct FilterRow {
-    pub above: bool,
+pub struct FilterCell {
+    pub slice_id: usize,
+    pub slice_ts: usize,
+    pub tile_id: usize,
+    pub across: bool,
     pub deblock: bool,
     pub tc: i32,
     pub beta: i32,
+}
+
+pub fn can_filter(a: FilterCell, b: FilterCell, tile_across: bool) -> bool {
+    if a.tile_id != b.tile_id && !tile_across { return false }
+    if a.slice_id != b.slice_id {
+        let later = if a.slice_ts > b.slice_ts { a } else { b }
+        if !later.across { return false }
+    }
+    true
 }
 
 @copy
@@ -133,7 +146,12 @@ pub struct Offsets {
     v: Offset,
 }
 
-fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>, limit: i32) -> Offset {
+pub fn zero_offsets() -> Offsets {
+    let empty = Offset { kind: 0usize, start: 0usize, values: [0i32; 4] }
+    Offsets { y: empty, u: empty, v: empty }
+}
+
+fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>, limit: i32, shift: u32) -> Offset {
     let mut out = Offset { kind: 0usize, start: 0usize, values: [0i32; 4] }
     if !enabled { return out }
     if let Some(other) = shared {
@@ -146,7 +164,7 @@ fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>, limit: i32) -> Of
     for i in 0usize..4usize {
         let mut value = 0i32
         while value < limit && r.bypass() { value += 1i32 }
-        out.values[i] = value
+        out.values[i] = value << shift
     }
     if out.kind == 1usize {
         for i in 0usize..4usize {
@@ -161,21 +179,31 @@ fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>, limit: i32) -> Of
     out
 }
 
-pub fn read_offsets(mut r: Cabac, previous: [Offsets], cols: usize, luma: bool, color: bool, extra: u32) -> Offsets {
-    let i = previous.len()
-    if (luma || color) && i % cols != 0usize && r.bin(SAO_MERGE) { return previous[i - 1usize] }
-    if (luma || color) && i >= cols && r.bin(SAO_MERGE) { return previous[i - cols] }
-    let limit = (8i32 << extra) - 1i32
-    let y = offset(mut r, luma, None, limit)
-    let u = offset(mut r, color, None, limit)
-    let v = offset(mut r, color, Some(u), limit)
+pub fn read_offsets(mut r: Cabac, offsets: [Offsets], rs: usize, cols: usize,
+                    can_left: bool, can_up: bool, luma: bool, color: bool, extra: u32) -> Offsets {
+    if (luma || color) && can_left && r.bin(SAO_MERGE) { return offsets[rs - 1usize] }
+    if (luma || color) && can_up && r.bin(SAO_MERGE) { return offsets[rs - cols] }
+    // H.265 7.4.9.3: sao_offset_abs max is (1 << (Min(bitDepth, 10) - 5)) - 1;
+    // Main12 retains unit sample precision (no extra left shift).
+    let bits = if extra > 2u32 { 2u32 } else { extra }
+    let limit = (8i32 << bits) - 1i32
+    let y = offset(mut r, luma, None, limit, 0u32)
+    let u = offset(mut r, color, None, limit, 0u32)
+    let v = offset(mut r, color, Some(u), limit, 0u32)
     Offsets { y: y, u: u, v: v }
 }
 
 fn sign(v: i32) -> i32 { if v > 0i32 { 1i32 } else if v < 0i32 { -1i32 } else { 0i32 } }
 
-fn adjust(plane: Plane, saved: [i32], x: usize, y: usize, a: Offset, vertical: bool) -> i32 {
+fn sample_ok(cells: [FilterCell], tile_across: bool, cur: FilterCell, cols: usize, n: usize, nx: usize, ny: usize) -> bool {
+    let other = cells[(ny / n) * cols + nx / n]
+    can_filter(cur, other, tile_across)
+}
+
+fn adjust(plane: Plane, saved: [i32], cells: [FilterCell], tile_across: bool, cols: usize, n: usize,
+          x: usize, y: usize, a: Offset) -> i32 {
     let w = plane.width
+    let h = plane.height
     let row = (y % 2usize) * w
     let value = saved[row + x]
     let mut index = 0usize
@@ -184,15 +212,20 @@ fn adjust(plane: Plane, saved: [i32], x: usize, y: usize, a: Offset, vertical: b
         if index >= 4usize { return value }
     } else if a.kind == 2usize {
         if a.start != 1usize && (x == 0usize || x + 1usize == w) { return value }
-        if a.start != 0usize && !vertical { return value }
+        if a.start != 0usize && (y == 0usize || y + 1usize == h) { return value }
+        let cur = cells[(y / n) * cols + x / n]
         let mut p = 0i32
         let mut q = 0i32
         if a.start == 0usize {
+            if !sample_ok(cells, tile_across, cur, cols, n, x - 1usize, y) ||
+               !sample_ok(cells, tile_across, cur, cols, n, x + 1usize, y) { return value }
             p = saved[row + x - 1usize]
             q = saved[row + x + 1usize]
         } else {
             let left = if a.start == 1usize { x } else if a.start == 2usize { x - 1usize } else { x + 1usize }
             let right = x * 2usize - left
+            if !sample_ok(cells, tile_across, cur, cols, n, left, y - 1usize) ||
+               !sample_ok(cells, tile_across, cur, cols, n, right, y + 1usize) { return value }
             p = saved[w - row + left]
             q = plane.read((y + 1usize) * w + right)
         }
@@ -205,14 +238,13 @@ fn adjust(plane: Plane, saved: [i32], x: usize, y: usize, a: Offset, vertical: b
 
 // Keep only two rows of pre-offset samples. The row below has not yet
 // been modified. Classifying against filtered neighbors causes visible drift.
-pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], rows: [FilterRow], n: usize, component: usize) {
+pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], cells: [FilterCell],
+                     tile_across: bool, n: usize, component: usize) {
     let mut saved: Vec<i32> = Vec.new()
     for i in 0usize..(plane.width * 2usize) { saved.push(0i32) }
     let cols = (plane.width + n - 1usize) / n
     let step = if component == 0usize { 4usize } else { 2usize }
     for y in 0usize..plane.height {
-        let above = y > 0usize && (y % n != 0usize || rows[y / n].above)
-        let below = y + 1usize < plane.height && ((y + 1usize) % n != 0usize || rows[(y + 1usize) / n].above)
         let pos = y * plane.width
         let row = (y % 2usize) * plane.width
         for x in 0usize..plane.width { saved[row + x] = plane.read(pos + x) }
@@ -220,7 +252,7 @@ pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], rows: [
             if grid[y / step * (plane.width / step) + x / step].bypass { continue }
             let set = offsets[y / n * cols + x / n]
             let item = if component == 0usize { set.y } else if component == 1usize { set.u } else { set.v }
-            let value = adjust(plane, saved.as_slice(), x, y, item, above && below)
+            let value = adjust(plane, saved.as_slice(), cells, tile_across, cols, n, x, y, item)
             plane.write(pos + x, value)
         }
     }

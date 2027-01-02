@@ -28,6 +28,7 @@ Every code example in this book is verified by the Slime compiler in CI (`bash t
 
 ## Generated references & offline help
 
+- [Browser playground (interactive editor, rewind, and shaders)](../../site/index.html) ([source module](../../site/playground.mjs))
 - [Searchable offline help (single-file HTML, mobile-ready)](offline-help.html)
 - [Generated API, CLI, diagnostics, and target catalogs](../spec/generated/stdlib-and-packages.md)
 - [Agent guide (`skills/slime/SKILL.md`)](../../skills/slime/SKILL.md)

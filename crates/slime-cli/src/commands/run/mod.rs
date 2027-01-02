@@ -105,7 +105,7 @@ pub fn cmd_run(
         slime_lower::UserCapIoMode::Direct
     };
     let mut sources = SourceMap::new();
-    let (lockfile, mir, _loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (lockfile, mir, pkg_gpu, _loaded_libs, native_links, source_bytes) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let pkg = slime_lower::with_user_cap_io_mode(user_cap_mode, || {
             compile_package_with_sources(
                 &pkg_dir,
@@ -129,16 +129,21 @@ pub fn cmd_run(
         #[cfg(not(any(unix, windows)))]
         let libs = crate::ffi_links::preload_trusted_links(&pkg.graph)?;
         let bytes = pkg.lockfile.to_toml().into_bytes();
-        (Some(pkg.lockfile), pkg.mir, libs, links, bytes)
+        (Some(pkg.lockfile), pkg.mir, pkg.gpu, libs, links, bytes)
     } else {
         let source = read_source(file)?;
         let mir = slime_lower::with_user_cap_io_mode(user_cap_mode, || {
             compile_verified_mir(file, &source)
         })?;
+        let gpu_mod = if record_gpu_opt.is_some() {
+            Some(compile_gpu_source(file, &source, json)?)
+        } else {
+            None
+        };
         let bytes = source.as_bytes().to_vec();
         sources.add_file(file, source);
         slime_hir::register_std_sources(&mut sources);
-        (None, mir, Vec::new(), Vec::new(), bytes)
+        (None, mir, gpu_mod, Vec::new(), Vec::new(), bytes)
     };
     let has_service_handler = mir
         .func_by_name("handle_request")
@@ -157,15 +162,20 @@ pub fn cmd_run(
     let default_main_record = record_mode_opt.is_none() && !has_service_handler;
     let show_record_fields = record_mode_opt.is_some();
     if let Some(gpu_out) = record_gpu_opt {
-        let src_text = read_source(file)?;
-        let bundle = try_compile_shaders(file, &src_text, &slime_gpu::CompileOptions::default(), json)
-            .map_err(CompileError::into_message)?
+        let gpu_mod = pkg_gpu
+            .as_ref()
+            .filter(|m| m.functions.iter().any(|f| f.stage.is_some()))
             .ok_or_else(|| format!("`--record-gpu` requires `@gpu` or `@cpu_gpu` compute/render kernels in `{file}`"))?;
-        let _ = write_gpu_replay_envelope(gpu_out, file, &source_bytes, &mir, &bundle)?;
+        let bundle = compile_gpu_module(gpu_mod, &BackendLimits::default(), &slime_gpu::CompileOptions::default())
+            .map_err(|e| format!("shader compile failed: {e}"))?;
+        let _ = write_gpu_replay_envelope(gpu_out, file, &source_bytes, &mir, gpu_mod, &bundle)?;
     }
+    let default_vm_record = default_main_record
+        && explicit_record_mode == Some(slime_replay::policy::RecordMode::Failed);
     let legacy_trace_enabled = !no_record
         && explicit_record_mode != Some(slime_replay::policy::RecordMode::Off)
         && (save_run.is_some() || record_clock);
+    let vm_trace_enabled = legacy_trace_enabled || default_vm_record;
     let target_name = match func_opt {
         Some(n) => n.to_owned(),
         None => {
@@ -293,6 +303,8 @@ pub fn cmd_run(
         #[cfg(not(any(unix, windows)))]
         module
     };
+    let mut captured_vm: Option<crate::v05_cli::VmRecording<'_>> = None;
+    let mut captured_caps: Vec<crate::cap_providers::RecordedCapCall> = Vec::new();
     let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
@@ -305,8 +317,11 @@ pub fn cmd_run(
             let mut observed = crate::v05_cli::VmRecording::new(&mir, &sources, 0);
             observed.lockfile = lockfile.as_ref();
             observed.record_clock = record_clock;
-            let hook = observed.trace.hook(legacy_trace_enabled);
-            match vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, hook) {
+            let call_res = {
+                let hook = observed.trace.hook(vm_trace_enabled);
+                vm.call_by_name_with_caps(&target_name, vals, &mut host_caps, hook)
+            };
+            match call_res {
                 Ok(v) => {
                     finish_run(&host_caps, &v)?;
                     let stdout = vm.take_stdout();
@@ -336,6 +351,10 @@ pub fn cmd_run(
                                 }
                             }
                         }
+                    }
+                    if default_vm_record {
+                        captured_vm = Some(observed);
+                        captured_caps = host_caps.recorded_calls().to_vec();
                     }
                     ("vm", format_value(&v), value_to_json(&v), stdout)
                 }
@@ -375,10 +394,11 @@ pub fn cmd_run(
                         }
                     } else if let Some(mode) = explicit_record_mode {
                         let rec_res = if default_main_record {
+                            observed.trap(&vm, span, &target_name);
                             let trap_kind = recorded_trap_kind(code);
                             let code_s = format!("{code:?}");
                             crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
-                                observed: None,
+                                observed: Some(&observed),
                                 save_path: record_out_opt,
                                 file,
                                 func: &target_name,
@@ -455,6 +475,9 @@ pub fn cmd_run(
                     if let Some(code) = handle_main_result(session.module(), &v, &stdout)? {
                         return Ok(code);
                     }
+                    if default_main_record {
+                        captured_caps = host_caps.recorded_calls().to_vec();
+                    }
                     ("tiered", format_value(&v), value_to_json(&v), stdout)
                 }
                 Err(e) => {
@@ -483,6 +506,9 @@ pub fn cmd_run(
                     let stdout = session.take_stdout();
                     if let Some(code) = handle_main_result(session.module(), &v, &stdout)? {
                         return Ok(code);
+                    }
+                    if default_main_record {
+                        captured_caps = host_caps.recorded_calls().to_vec();
                     }
                     ("jit", format_value(&v), value_to_json(&v), stdout)
                 }
@@ -674,7 +700,7 @@ pub fn cmd_run(
             if is_failed {
                 let msg = format!("main exited with {val_str}");
                 let p = crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
-                    observed: None,
+                    observed: captured_vm.as_ref(),
                     save_path: record_out_opt,
                     file,
                     func: &target_name,
@@ -686,7 +712,7 @@ pub fn cmd_run(
                     line: 1,
                     col: 1,
                     stdout: &printed,
-                    cap_trace: &[],
+                    cap_trace: &captured_caps,
                 })?;
                 Some(p.display().to_string())
             } else {

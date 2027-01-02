@@ -365,7 +365,8 @@ fn payload_view(prog: ResolvedProgram, ast: Ast, checked: CheckResult, off: usiz
             if op != "get" && op != "first" && op != "last" && op != "get_mut" { return String.new() }
             // Table reads produce independent snapshots. Map and vector
             // lookups retain a view into the original collection.
-            if checked.expr_types[off + base.to_usize()].starts_with("table<") { return String.new() }
+            let recv_ty = checked.expr_types[off + base.to_usize()].clone()
+            if recv_ty.starts_with("table<") || recv_ty.starts_with("Run<") || recv_ty.starts_with("Tape<") { return String.new() }
             if checked.module_calls[off + eu] || receiver_call(checked, off + eu).is_some() { return String.new() }
             let ty = checked.expr_types[off + eu].clone()
             if ty.starts_with("Option<") && !is_copy_type_name(prog, ctx, generic_inner(ty.as_str())) {

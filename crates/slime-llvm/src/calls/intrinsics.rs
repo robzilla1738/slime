@@ -549,6 +549,101 @@ pub(crate) fn emit_intrinsic_function(
                 let _ = writeln!(out, "  ret {ret_hdr} %out");
             }
         }
+        MirIntrinsic::OnceGet { id, init_fn, elem_ty, .. } => {
+            let init_name = &m.functions[init_fn.index()].name;
+            let lty = llvm_type(m, elem_ty);
+            let (_, raw_al) = llvm_type_size_align(m, elem_ty, target);
+            let al = raw_al.max(1);
+            let ret_is_ref = matches!(f.ret_ty, Type::Ref { .. });
+            let init_abi = abi::return_abi(m, elem_ty, options);
+            let init_hdr = abi::return_header(&init_abi, &lty);
+            let is_wasm = target == Target::Wasm32;
+            if is_wasm {
+                let _ = writeln!(out, "  %s = load i64, ptr @__slime_once_state_{id}, align 8");
+                let _ = writeln!(out, "  %is_ready = icmp eq i64 %s, 2");
+                let _ = writeln!(out, "  br i1 %is_ready, label %ready, label %check_reent");
+                let _ = writeln!(out, "check_reent:");
+                let _ = writeln!(out, "  %is_init = icmp eq i64 %s, 1");
+                let _ = writeln!(out, "  br i1 %is_init, label %reent, label %do_init");
+                let _ = writeln!(out, "reent:");
+                let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "do_init:");
+                let _ = writeln!(out, "  store i64 1, ptr @__slime_once_state_{id}, align 8");
+            } else {
+                let _ = writeln!(out, "  %s0 = load atomic i64, ptr @__slime_once_state_{id} acquire, align 8");
+                let _ = writeln!(out, "  %r0 = icmp eq i64 %s0, 2");
+                let _ = writeln!(out, "  br i1 %r0, label %ready, label %slow");
+                let _ = writeln!(out, "slow:");
+                let _ = writeln!(out, "  %tid_p = ptrtoint ptr @__slime_once_tid to i64");
+                let _ = writeln!(out, "  %me = or i64 %tid_p, 1");
+                let _ = writeln!(out, "  br label %retry");
+                let _ = writeln!(out, "retry:");
+                let _ = writeln!(out, "  %cx = cmpxchg ptr @__slime_once_state_{id}, i64 0, i64 %me acq_rel acquire, align 8");
+                let _ = writeln!(out, "  %won = extractvalue {{ i64, i1 }} %cx, 1");
+                let _ = writeln!(out, "  br i1 %won, label %do_init, label %lost");
+                let _ = writeln!(out, "lost:");
+                let _ = writeln!(out, "  %old = extractvalue {{ i64, i1 }} %cx, 0");
+                let _ = writeln!(out, "  %lr = icmp eq i64 %old, 2");
+                let _ = writeln!(out, "  br i1 %lr, label %ready, label %check_reent");
+                let _ = writeln!(out, "check_reent:");
+                let _ = writeln!(out, "  %is_me = icmp eq i64 %old, %me");
+                let _ = writeln!(out, "  br i1 %is_me, label %reent, label %spin");
+                let _ = writeln!(out, "reent:");
+                let _ = writeln!(out, "  call void @__slime_trap(i32 5)");
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "spin:");
+                if !options.native_triple.contains("windows") {
+                    let _ = writeln!(out, "  %yk = call i32 @sched_yield()");
+                } else {
+                    let _ = writeln!(out, "  fence seq_cst");
+                }
+                let _ = writeln!(out, "  %ws = load atomic i64, ptr @__slime_once_state_{id} acquire, align 8");
+                let _ = writeln!(out, "  %wr = icmp eq i64 %ws, 2");
+                let _ = writeln!(out, "  br i1 %wr, label %ready, label %retry");
+                let _ = writeln!(out, "do_init:");
+            }
+            if lty == "{}" {
+                let _ = writeln!(out, "  call void @{init_name}()");
+            } else if let abi::ReturnAbi::Sret { lty: slty, align: sal } = init_abi {
+                let _ = writeln!(out, "  call void @{init_name}(ptr sret({slty}) align {sal} @__slime_once_val_{id})");
+            } else if init_hdr != lty {
+                let _ = writeln!(out, "  %iv = call {init_hdr} @{init_name}()");
+                let _ = writeln!(out, "  %ic = alloca {init_hdr}, align {al}");
+                let _ = writeln!(out, "  store {init_hdr} %iv, ptr %ic, align {al}");
+                let _ = writeln!(out, "  %il = load {lty}, ptr %ic, align {al}");
+                let _ = writeln!(out, "  store {lty} %il, ptr @__slime_once_val_{id}, align {al}");
+            } else {
+                let _ = writeln!(out, "  %iv = call {init_hdr} @{init_name}()");
+                let _ = writeln!(out, "  store {init_hdr} %iv, ptr @__slime_once_val_{id}, align {al}");
+            }
+            if is_wasm {
+                let _ = writeln!(out, "  store i64 2, ptr @__slime_once_state_{id}, align 8");
+            } else {
+                let _ = writeln!(out, "  store atomic i64 2, ptr @__slime_once_state_{id} release, align 8");
+            }
+            let _ = writeln!(out, "  br label %ready");
+            let _ = writeln!(out, "ready:");
+            if ret_is_ref {
+                let _ = writeln!(out, "  ret ptr @__slime_once_val_{id}");
+            } else if ret_hdr == "void" {
+                let _ = writeln!(out, "  ret void");
+            } else if let abi::ReturnAbi::Sret { align: sal, .. } = abi::return_abi(m, &f.ret_ty, options) {
+                let _ = writeln!(out, "  %ov = load {lty}, ptr @__slime_once_val_{id}, align {al}");
+                let _ = writeln!(out, "  store {lty} %ov, ptr %__sret, align {sal}");
+                let _ = writeln!(out, "  ret void");
+            } else if ret_hdr != lty {
+                let _ = writeln!(out, "  %ov = load {lty}, ptr @__slime_once_val_{id}, align {al}");
+                let _ = writeln!(out, "  %oc = alloca {ret_hdr}, align {al}");
+                let _ = writeln!(out, "  store {ret_hdr} zeroinitializer, ptr %oc, align {al}");
+                let _ = writeln!(out, "  store {lty} %ov, ptr %oc, align {al}");
+                let _ = writeln!(out, "  %or = load {ret_hdr}, ptr %oc, align {al}");
+                let _ = writeln!(out, "  ret {ret_hdr} %or");
+            } else {
+                let _ = writeln!(out, "  %ov = load {ret_hdr}, ptr @__slime_once_val_{id}, align {al}");
+                let _ = writeln!(out, "  ret {ret_hdr} %ov");
+            }
+        }
         MirIntrinsic::FatPtrDrop { fat_struct } => {
             let owned = m.fat_ptr_structs.get(fat_struct).is_some_and(|d| d.owned);
             if !owned {

@@ -1,6 +1,6 @@
 obj-m += slime_k03.o
 slime_k03-y := slime_kmod.o kernel_core.o
-ccflags-y := -std=gnu11 -Wall -Wextra -Werror
+ccflags-y := -std=gnu11 -Wall -Wextra -Werror -ffreestanding
 
 SLIME ?= slime
 KERNEL_CORE_PKG ?= $(src)/../core
@@ -10,7 +10,10 @@ ifeq ($(ARCH),arm64)
 KERNEL_CORE_TARGET := aarch64-unknown-linux-gnu
 else ifeq ($(ARCH),riscv)
 KERNEL_CORE_TARGET := riscv64-unknown-linux-gnu
+else ifneq ($(filter i386 x86,$(ARCH)),)
+KERNEL_CORE_TARGET := i686-unknown-linux-gnu
 else
+ccflags-y += -mno-red-zone -mcmodel=kernel
 KERNEL_CORE_TARGET := x86_64-unknown-linux-gnu
 endif
 

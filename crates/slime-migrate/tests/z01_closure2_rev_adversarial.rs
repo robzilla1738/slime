@@ -281,7 +281,8 @@ pub fn lossy_int_to_char() -> char { 1000 as char }
 pub fn lossy_u32_to_char(x: u32) -> char { x as char }
 pub fn lossy_f64_to_i32(f: f64) -> i32 { f as i32 }
 pub fn lossy_i64_to_f32(x: i64) -> f32 { x as f32 }
-pub fn lossy_lit_to_f32() -> f32 { 42 as f32 }
+pub fn lossy_lit_to_f32() -> f32 { 16_777_217 as f32 }
+pub fn lossless_lit_to_f32() -> f32 { 42 as f32 }
 pub fn lossy_narrow_var(x: i64) -> i32 { x as i32 }
 
 pub fn lossless_max_u8() -> u8 { 255 as u8 }
@@ -346,6 +347,7 @@ pub fn fmt_valid_bounds(v: i32, f: f64) -> String { format!("{:1024} {:.12} {:+0
         "lossless_char_u32",
         "lossless_char_i32",
         "lossless_lit_usize",
+        "lossless_lit_to_f32",
     ] {
         assert!(by_name[name].clean, "expected `{name}` clean, got {:?}", by_name[name]);
     }

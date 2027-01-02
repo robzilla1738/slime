@@ -67,7 +67,15 @@ pub(crate) fn emit_convert(
     }
 }
 
-pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, shape: Option<&NarrowShape>) {
+pub(crate) fn emit(
+    out: &mut String,
+    m: &Module,
+    id: u32,
+    target: Target,
+    shape: Option<&NarrowShape>,
+    tbaa: &crate::tbaa::Tbaa,
+) {
+    let cold_true = tbaa.cold_trap_true();
     let ty = &m.table_types[id as usize].elem_ty;
     let shape = shape.filter(|_| target == Target::Native);
     let row = llvm_type(m, ty);
@@ -162,14 +170,40 @@ define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounw
   ret %slime.Handle %h2
 }}
 
-define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
+define internal %slime.Handle @__slime_tbl{id}_insert_slow(ptr %t, {row} %val) cold noinline nounwind #0 {{
+entry:
   call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
   %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
-  %next = add i32 %len, 1
+  %next = add nuw i32 %len, 1
   store i32 %next, ptr %lp
-  %h = call %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %len)
+  %h = tail call %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %len)
   ret %slime.Handle %h
+}}
+
+define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
+entry:
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  %next = add i32 %len, 1
+  %ov = icmp ult i32 %next, %len
+  br i1 %ov, label %grow, label %chk_cap{cold_true}
+chk_cap:
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
+  %cap = load i32, ptr %cp
+  %full = icmp ugt i32 %next, %cap
+  br i1 %full, label %grow, label %fast{cold_true}
+grow:
+  %sh = tail call %slime.Handle @__slime_tbl{id}_insert_slow(ptr %t, {row} %val)
+  ret %slime.Handle %sh
+fast:
+  store i32 %next, ptr %lp
+  %tp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 3
+  %tid = load i32, ptr %tp
+  %h0 = insertvalue %slime.Handle undef, i32 %tid, 0
+  %h1 = insertvalue %slime.Handle %h0, i32 %len, 1
+  %h2 = insertvalue %slime.Handle %h1, i32 1, 2
+  ret %slime.Handle %h2
 }}
 
 define internal i1 @__slime_tbl{id}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
@@ -218,6 +252,68 @@ pop:
         )
     } else {
         String::new()
+    };
+    let insert_ir = if size <= 16 {
+        let pack_line = if pack.is_empty() {
+            String::new()
+        } else {
+            format!("  {pack}\n")
+        };
+        format!(
+            r#"define internal %slime.Handle @__slime_tbl{id}_insert_slow(ptr %t, {row} %val) cold noinline nounwind #0 {{
+entry:
+  call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  call void @__slime_tbl{id}_write_at(ptr %t, i32 %len, {row} %val)
+  %next = add nuw i32 %len, 1
+  store i32 %next, ptr %lp
+  %h = tail call %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %len)
+  ret %slime.Handle %h
+}}
+
+define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
+entry:
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  %next = add i32 %len, 1
+  %ov = icmp ult i32 %next, %len
+  br i1 %ov, label %grow, label %chk_cap{cold_true}
+chk_cap:
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
+  %cap = load i32, ptr %cp
+  %full = icmp ugt i32 %next, %cap
+  br i1 %full, label %grow, label %fast{cold_true}
+grow:
+  %sh = tail call %slime.Handle @__slime_tbl{id}_insert_slow(ptr %t, {row} %val)
+  ret %slime.Handle %sh
+fast:
+  %data = load ptr, ptr %t
+  %i = zext i32 %len to i64
+  %p = getelementptr inbounds {stored}, ptr %data, i64 %i
+{pack_line}  store {stored} {value}, ptr %p
+  store i32 %next, ptr %lp
+  %tp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 3
+  %tid = load i32, ptr %tp
+  %h0 = insertvalue %slime.Handle undef, i32 %tid, 0
+  %h1 = insertvalue %slime.Handle %h0, i32 %len, 1
+  %h2 = insertvalue %slime.Handle %h1, i32 1, 2
+  ret %slime.Handle %h2
+}}"#
+        )
+    } else {
+        format!(
+            r#"define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
+  call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  call void @__slime_tbl{id}_write_at(ptr %t, i32 %len, {row} %val)
+  %next = add i32 %len, 1
+  store i32 %next, ptr %lp
+  %h = call %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %len)
+  ret %slime.Handle %h
+}}"#
+        )
     };
     let _ = writeln!(
         out,
@@ -352,16 +448,7 @@ define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounw
   ret %slime.Handle %h2
 }}
 
-define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
-  call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
-  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
-  %len = load i32, ptr %lp
-  call void @__slime_tbl{id}_write_at(ptr %t, i32 %len, {row} %val)
-  %next = add i32 %len, 1
-  store i32 %next, ptr %lp
-  %h = call %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %len)
-  ret %slime.Handle %h
-}}
+{insert_ir}
 
 define internal i1 @__slime_tbl{id}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1

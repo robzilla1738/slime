@@ -1,2 +1,2 @@
-slime cluster <plan|worker|run|verify> [options] [--json]
-                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault recovery
+slime cluster <plan|worker|run|verify|run-ml|verify-ml> [options] [--json]
+                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault/ML recovery

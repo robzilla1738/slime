@@ -107,11 +107,24 @@ fn extract_slmrun02(
             ));
         }
     }
-    // `SLMRUN02` `RequestHeader` includes optional `target_triple`; older
-    // recordings omit it and fall back to `default_target_triple`.
-    let target = extract_json_str_field(hdr_trimmed, "target_triple")
-        .filter(|s| !s.is_empty() && s != "local")
-        .unwrap_or_else(|| default_target_triple.to_owned());
+    // Explicit empty or placeholder `"local"` target_triple in SLMRUN02 must fail closed;
+    // legacy recordings that omit the field fall back only to a concrete default triple.
+    let target = match extract_json_str_field(hdr_trimmed, "target_triple") {
+        Some(s) if matches!(s.trim(), "" | "local") => {
+            return Err(format!(
+                "SLMRUN02 recording has non-concrete target_triple `{s}`"
+            ));
+        }
+        Some(s) => s,
+        None => {
+            if matches!(default_target_triple.trim(), "" | "local") {
+                return Err(format!(
+                    "SLMRUN02 recording omits target_triple and default target `{default_target_triple}` is not concrete"
+                ));
+            }
+            default_target_triple.to_owned()
+        }
+    };
     let mut profile = ProfileData::new(target, compiler_version);
     pos += hdr_len;
 
@@ -201,7 +214,7 @@ fn slmrun01_event_kind_name(raw: u16) -> Option<&'static str> {
 
 fn extract_slmrun01(
     bytes: &[u8],
-    default_target_triple: &str,
+    _default_target_triple: &str,
     compiler_version: &str,
 ) -> Result<ProfileData, String> {
     if bytes.len() > MAX_SLMRUN02_BYTES {
@@ -237,8 +250,10 @@ fn extract_slmrun01(
         .ok_or_else(|| "truncated SLMRUN01 target_triple".to_owned())?;
     let raw_triple = std::str::from_utf8(&body[pos..triple_end])
         .map_err(|_| "invalid UTF-8 in SLMRUN01 target_triple".to_owned())?;
-    let target = if raw_triple.is_empty() || raw_triple == "local" {
-        default_target_triple.to_owned()
+    let target = if matches!(raw_triple.trim(), "" | "local") {
+        return Err(format!(
+            "SLMRUN01 recording has non-concrete target_triple `{raw_triple}`"
+        ));
     } else {
         raw_triple.to_owned()
     };

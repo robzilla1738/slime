@@ -62,10 +62,50 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Ty::Box(boxed) => {
                     if let Ty::Closure { kind, params: p_chk, ret: r_chk, .. } = *boxed {
-                        let mutable = kind == slime_check::ClosureKind::FnMut;
+                        let consumes = kind == slime_check::ClosureKind::FnOnce;
+                        let mutable = kind == slime_check::ClosureKind::FnMut || consumes;
                         let mut box_place = self.materialize_place(bc, callee, mutable, span);
                         if matches!(self.place_ty(&bc.func, &box_place), Type::Ref { .. }) {
                             box_place = box_place.deref();
+                        }
+                        if consumes {
+                            // Pop the FnOnce fat pointer out of the Box buffer in place without
+                            // calling `mark_moved_expr` so `emit_t10_drop_place` stays active on
+                            // scope exit: called paths see `len == 0` (freeing only the empty
+                            // shell), while uncalled branch paths still see `len == 1` and drop
+                            // the inner closure env once.
+                            let box_ty = self.place_ty(&bc.func, &box_place);
+                            let Type::Table(etid) = box_ty else {
+                                return self.unsupported_value(span, "expected boxed FnOnce storage");
+                            };
+                            if !matches!(bc.func.locals[box_place.local.index()].ty, Type::Ref { .. }) {
+                                bc.func.locals[box_place.local.index()].mutable = true;
+                            }
+                            let inner_ty = self.module.table_types[etid.index()].elem_ty.clone();
+                            let (_, tid) = self.buffer_for_elem(inner_ty.clone());
+                            let handle = bc.value(
+                                Type::Handle(tid),
+                                Rvalue::TableHandleAt {
+                                    table: box_place.clone(),
+                                    dense_index: Operand::Const(ConstValue::U32(0)),
+                                },
+                                span,
+                            );
+                            let out = bc.new_temp(inner_ty, span);
+                            bc.emit(Statement::TableTake {
+                                table: box_place,
+                                handle,
+                                swap: true,
+                                dst: Place::local(out),
+                                span,
+                            });
+                            return self.emit_closure_call(
+                                bc,
+                                t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                                Err(Operand::Move(Place::local(out))),
+                                args,
+                                span,
+                            );
                         }
                         let view = self.buffer_view(bc, box_place, mutable, span);
                         let idx0 = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);
@@ -481,7 +521,15 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             let (_, op, _) = self.lower_call_operand(
-                bc, &a.value, mode, expected, None, &mut window_views, Some(&mut pending_borrows), span,
+                bc,
+                &a.value,
+                mode,
+                expected,
+                None,
+                &mut window_views,
+                Some(&mut pending_borrows),
+                None,
+                span,
             );
             values.push(op);
         }
@@ -583,10 +631,11 @@ impl<'a> MirLowerCtx<'a> {
         hir_ty: Option<&HirType>,
         window_views: &mut HashMap<Place, (bool, Option<LocalId>)>,
         pending_borrows: Option<&mut Vec<Statement>>,
+        temp_closure_drops: Option<&mut Vec<(LocalId, StructId)>>,
         span: MirSpan,
     ) -> (Type, Operand, bool) {
         if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
-            if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+            if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_) | Ty::ColumnsView { .. })) {
                 let mutable = param_mode == ParamMode::Mut;
                 let op = self.lower_columns_project(bc, base, args, mutable, span);
                 let ty = self.operand_ty(&bc.func, &op);
@@ -595,6 +644,112 @@ impl<'a> MirLowerCtx<'a> {
         }
         if let Some(Type::Ref { mutable, inner }) = expected_pty {
             if let Type::Struct(sid) = inner.as_ref() {
+                if let Some((slot_params, slot_ret)) = self.closure_sig_for_struct(*sid) {
+                    let expr_chk = self
+                        .check
+                        .expr_types
+                        .get(&expr.id)
+                        .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                    let is_stored_closure = !matches!(expr.kind, HirExprKind::Closure { .. })
+                        && matches!(expr_chk, Some(Ty::Closure { .. } | Ty::View(_) | Ty::MutView(_)));
+                    if !is_stored_closure {
+                        let fat_opt = match &expr.kind {
+                            HirExprKind::Closure { params, body, .. } => {
+                                let (kind, p_chk, r_chk) = match expr_chk {
+                                    Some(Ty::Closure { kind, params, ret, .. }) => (kind, params, *ret),
+                                    Some(Ty::Fn { params, ret, .. }) => {
+                                        let kind = if *mutable {
+                                            slime_check::ClosureKind::FnMut
+                                        } else {
+                                            slime_check::ClosureKind::Fn
+                                        };
+                                        (kind, params, *ret)
+                                    }
+                                    _ => return (
+                                        Type::Ref { mutable: *mutable, inner: Box::new(Type::Struct(*sid)) },
+                                        self.unsupported_value(span, "expected a closure expression"),
+                                        false,
+                                    ),
+                                };
+                                Some(self.lower_closure_value_inner(
+                                    bc,
+                                    params,
+                                    body,
+                                    t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                                    true,
+                                    span,
+                                ))
+                            }
+                            HirExprKind::Path { res: Resolution::Local(hl), .. } => {
+                                if let Some((cb_fid, extra_args)) = bc.callbacks.get(hl).cloned() {
+                                    Some(self.wrap_callback_as_closure(
+                                        bc,
+                                        cb_fid,
+                                        extra_args,
+                                        slot_params,
+                                        slot_ret,
+                                        *mutable,
+                                        true,
+                                        span,
+                                    ))
+                                } else if let Some(&ml) = bc.locals.get(hl) {
+                                    if matches!(self.place_ty(&bc.func, &Place::local(ml)), Type::Func(_)) {
+                                        let fn_op = self.read_place_op(&bc.func, Place::local(ml));
+                                        Some(self.wrap_func_value_as_closure(
+                                            bc, fn_op, slot_params, slot_ret, span,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            HirExprKind::Path { res: Resolution::Def(did), .. }
+                                if matches!(expr_chk, Some(Ty::Fn { .. })) =>
+                            {
+                                self.named_function_value(expr, *did).map(|cb_fid| {
+                                    self.wrap_callback_as_closure(
+                                        bc, cb_fid, Vec::new(), slot_params, slot_ret, false, true, span,
+                                    )
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(fat_op) = fat_opt {
+                            let tmp = bc.new_temp(Type::Struct(*sid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Use(fat_op),
+                                span,
+                            });
+                            if let Some(drops) = temp_closure_drops {
+                                drops.push((tmp, *sid));
+                            } else {
+                                t10::track_owned_local(&self.module, bc, tmp);
+                            }
+                            let ref_ty = Type::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(Type::Struct(*sid)),
+                            };
+                            let ref_op = bc.new_temp(ref_ty.clone(), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(ref_op),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: *mutable,
+                                    place: Place::local(tmp),
+                                },
+                                span,
+                            });
+                            let op = if *mutable {
+                                Operand::Move(Place::local(ref_op))
+                            } else {
+                                Operand::Copy(Place::local(ref_op))
+                            };
+                            return (ref_ty, op, false);
+                        }
+                    }
+                }
                 if let Some(def) = self.module.fat_ptr_structs.get(sid).cloned() {
                     let expr_mir_ty = self
                         .check
@@ -962,6 +1117,7 @@ impl<'a> MirLowerCtx<'a> {
         );
         let mut evaluated: Vec<Option<(Type, Vec<Operand>)>> = vec![None; hfn.params.len()];
         let mut pending_borrows = Vec::new();
+        let mut temp_closure_drops = Vec::new();
         let mut secret_temps = Vec::new();
         // Evaluate explicit arguments in source order. Parameter order only
         // determines where the already evaluated values are passed.
@@ -1081,6 +1237,7 @@ impl<'a> MirLowerCtx<'a> {
                 p.ty.as_ref(),
                 &mut window_views,
                 Some(&mut pending_borrows),
+                Some(&mut temp_closure_drops),
                 span,
             );
             self.note_secret_arg_temp(bc, &arg_op, a.value.id, &mut secret_temps);
@@ -1129,6 +1286,7 @@ impl<'a> MirLowerCtx<'a> {
                     p.ty.as_ref(),
                     &mut def_windows,
                     None,
+                    Some(&mut temp_closure_drops),
                     span,
                 );
                 self.active_defaults.pop();
@@ -1224,6 +1382,9 @@ impl<'a> MirLowerCtx<'a> {
             self.dynamic_clock = true;
         }
         let out = self.emit_direct_call(bc, target_fid, call_args, span);
+        for (tmp, sid) in temp_closure_drops.into_iter().rev() {
+            self.emit_t10_drop_place(bc, Place::local(tmp), &Type::Struct(sid), span);
+        }
         Self::emit_secret_temp_dead(bc, secret_temps, span);
         out
     }
@@ -1242,189 +1403,5 @@ impl<'a> MirLowerCtx<'a> {
         } else {
             Operand::Move(Place::local(temp))
         }
-    }
-
-    fn lower_forks_call(
-        &mut self,
-        bc: &mut BodyCtx,
-        call_hir_id: HirId,
-        args: &[HirCallArg],
-        span: MirSpan,
-    ) -> Operand {
-        let (Some(start_arg), Some(count_arg), Some(body_arg)) =
-            (args.first(), args.get(1), args.get(2))
-        else {
-            return self.unsupported_value(span, "`forks` expects (start, count) |mut world, i| { ... }");
-        };
-        let HirExprKind::Closure { params, body, .. } = &body_arg.value.kind else {
-            return self.unsupported_value(span, "`forks` expects step closure");
-        };
-        if params.len() != 2 {
-            return self.unsupported_value(span, "`forks` expects two closure parameters");
-        }
-        let elem_chk = match self.check.expr_types.get(&call_hir_id).cloned() {
-            Some(Ty::VecList(inner)) => slime_check::ty::subst_ty(&inner, &self.type_args),
-            _ => return self.unsupported_value(span, "`forks` missing Vec return type"),
-        };
-        let start_op = self.lower_expr(bc, &start_arg.value);
-        let world_ty = self.operand_ty(&bc.func, &start_op);
-        let start_local = bc.new_temp(world_ty.clone(), span);
-        bc.emit(Statement::Assign {
-            place: Place::local(start_local),
-            rvalue: Rvalue::Use(start_op),
-            span,
-        });
-
-        let count_raw = self.lower_expr(bc, &count_arg.value);
-        let count_ty = self.operand_ty(&bc.func, &count_raw);
-        let count_u64 = match count_ty {
-            Type::U64 => count_raw,
-            Type::U32 => emit_cast(bc, CastKind::U32ToU64, count_raw, Type::U64, span),
-            Type::I64 => emit_cast(bc, CastKind::I64ToU64Checked, count_raw, Type::U64, span),
-            Type::I32 => {
-                let wide = emit_cast(bc, CastKind::I32ToI64, count_raw, Type::I64, span);
-                emit_cast(bc, CastKind::I64ToU64Checked, wide, Type::U64, span)
-            }
-            _ => return self.unsupported_value(span, "`forks` count must be an integer"),
-        };
-        let count_local = bc.new_temp(Type::U64, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(count_local),
-            rvalue: Rvalue::Use(count_u64),
-            span,
-        });
-        let cap_u32 = emit_cast(
-            bc,
-            CastKind::U64ToU32Checked,
-            Operand::Copy(Place::local(count_local)),
-            Type::U32,
-            span,
-        );
-        let (etid, tid) = self.buffer_type(&Ty::VecList(Box::new(elem_chk.clone())));
-        let out_local = bc.new_temp(Type::Table(etid), span);
-        bc.emit(Statement::Assign {
-            place: Place::local(out_local),
-            rvalue: Rvalue::TableNew {
-                table_id: tid,
-                capacity: cap_u32,
-            },
-            span,
-        });
-
-        // Workers receive a frozen-length output slice. Owned or borrowed
-        // results still require ordered insertion with full owner tracking.
-        if let Some(map) = self.prepare_fork_map(bc, &body_arg.value, start_local, &elem_chk, span) {
-            self.emit_fork_map(bc, map, out_local, count_local, tid, span);
-            return Operand::Move(Place::local(out_local));
-        }
-
-        let idx_local = bc.func.add_local("__fork_idx", Type::U64, true, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(idx_local),
-            rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))),
-            span,
-        });
-
-        let hdr_bb = bc.func.add_block();
-        let body_bb = bc.func.add_block();
-        let done_bb = bc.func.add_block();
-        bc.func
-            .block_mut(bc.cur_block)
-            .set_term(Terminator::Goto(hdr_bb));
-
-        bc.cur_block = hdr_bb;
-        let cond = bc.value(
-            Type::Bool,
-            Rvalue::BinaryOp {
-                op: BinOp::Lt,
-                lhs: Operand::Copy(Place::local(idx_local)),
-                rhs: Operand::Copy(Place::local(count_local)),
-            },
-            span,
-        );
-        bc.func.block_mut(hdr_bb).set_term(Terminator::Branch {
-            cond,
-            then_block: body_bb,
-            else_block: done_bb,
-            span,
-        });
-
-        bc.cur_block = body_bb;
-        let world_local = bc.func.add_local("__fork_world", world_ty, true, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(world_local),
-            rvalue: Rvalue::Use(Operand::Copy(Place::local(start_local))),
-            span,
-        });
-        let iter_idx_local = bc.func.add_local("__fork_i", Type::U64, false, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(iter_idx_local),
-            rvalue: Rvalue::Use(Operand::Copy(Place::local(idx_local))),
-            span,
-        });
-        let saved_p0 = if let slime_hir::HirPatternKind::Binding { local, .. } = &params[0].1.kind {
-            bc.locals.insert(*local, world_local)
-        } else {
-            None
-        };
-        let saved_p1 = if let slime_hir::HirPatternKind::Binding { local, .. } = &params[1].1.kind {
-            bc.locals.insert(*local, iter_idx_local)
-        } else {
-            None
-        };
-        let body_res = self.lower_expr(bc, body);
-        if let slime_hir::HirPatternKind::Binding { local, .. } = &params[0].1.kind {
-            if let Some(prev) = saved_p0 {
-                bc.locals.insert(*local, prev);
-            } else {
-                bc.locals.remove(local);
-            }
-        }
-        if let slime_hir::HirPatternKind::Binding { local, .. } = &params[1].1.kind {
-            if let Some(prev) = saved_p1 {
-                bc.locals.insert(*local, prev);
-            } else {
-                bc.locals.remove(local);
-            }
-        }
-        let body_is_unit = matches!(
-            self.check.expr_types.get(&body.id),
-            Some(Ty::Unit) | None
-        );
-        let elem_val = if body_is_unit {
-            Operand::Copy(Place::local(world_local))
-        } else {
-            body_res
-        };
-        let _ = bc.value(
-            Type::Handle(tid),
-            Rvalue::TableInsert {
-                table: Place::local(out_local),
-                value: elem_val,
-            },
-            span,
-        );
-        let next_idx = bc.value(
-            Type::U64,
-            Rvalue::BinaryOp {
-                op: BinOp::CheckedAdd,
-                lhs: Operand::Copy(Place::local(idx_local)),
-                rhs: Operand::Const(ConstValue::U64(1)),
-            },
-            span,
-        );
-        bc.emit(Statement::Assign {
-            place: Place::local(idx_local),
-            rvalue: Rvalue::Use(next_idx),
-            span,
-        });
-        if !bc.terminated {
-            bc.func
-                .block_mut(bc.cur_block)
-                .set_term(Terminator::Goto(hdr_bb));
-        }
-        bc.terminated = false;
-        bc.cur_block = done_bb;
-        Operand::Move(Place::local(out_local))
     }
 }

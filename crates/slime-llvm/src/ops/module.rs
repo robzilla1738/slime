@@ -551,6 +551,90 @@ pub(crate) fn emit_module_inner(
         let _ = writeln!(out);
     }
 
+    // Emit `@once const` storage cells and optional exit-time teardown.
+    let mut once_cells: std::collections::BTreeMap<u32, (&Type, Option<slime_mir::FuncId>)> =
+        std::collections::BTreeMap::new();
+    for f in &m.functions {
+        if let Some(slime_mir::MirIntrinsic::OnceGet { id, elem_ty, drop_fn, .. }) = &f.intrinsic {
+            once_cells.entry(*id).or_insert((elem_ty, *drop_fn));
+        }
+    }
+    if !once_cells.is_empty() {
+        if options.target == Target::Native {
+            let _ = writeln!(out, "@__slime_once_tid = internal thread_local global i8 0, align 4");
+            if !options.native_triple.contains("windows") {
+                let _ = writeln!(out, "declare i32 @sched_yield()");
+            }
+        }
+        let mut once_drops: Vec<(u32, &Type, slime_mir::FuncId)> = Vec::new();
+        for (&id, &(elem_ty, drop_fn)) in &once_cells {
+            let lty = llvm_type(m, elem_ty);
+            let (_, al) = llvm_type_size_align(m, elem_ty, options.target);
+            let _ = writeln!(out, "@__slime_once_state_{id} = internal global i64 0, align 8");
+            if lty != "{}" {
+                let _ = writeln!(
+                    out,
+                    "@__slime_once_val_{id} = internal global {lty} zeroinitializer, align {}",
+                    al.max(1)
+                );
+            }
+            if options.target == Target::Native {
+                if let Some(df) = drop_fn {
+                    once_drops.push((id, elem_ty, df));
+                }
+            }
+        }
+        if !once_drops.is_empty() {
+            if !conc::module_uses_tasks(m) {
+                let _ = writeln!(
+                    out,
+                    "@llvm.global_dtors = appending global [1 x {{ i32, ptr, ptr }}] [ {{ i32, ptr, ptr }} {{ i32 65535, ptr @__slime_once_destroy, ptr null }} ]"
+                );
+            }
+            let _ = writeln!(out, "define internal void @__slime_once_destroy() nounwind #0 {{");
+            let _ = writeln!(out, "entry:");
+            let _ = writeln!(out, "  br label %once_drop_0");
+            for (idx, &(id, elem_ty, df)) in once_drops.iter().enumerate() {
+                let next_lbl = if idx + 1 < once_drops.len() {
+                    format!("once_drop_{}", idx + 1)
+                } else {
+                    "once_drop_done".to_owned()
+                };
+                let _ = writeln!(out, "once_drop_{idx}:");
+                let _ = writeln!(
+                    out,
+                    "  %os_{idx} = atomicrmw xchg ptr @__slime_once_state_{id}, i64 0 acq_rel, align 8"
+                );
+                let _ = writeln!(out, "  %or_{idx} = icmp eq i64 %os_{idx}, 2");
+                let _ = writeln!(out, "  br i1 %or_{idx}, label %once_run_{idx}, label %{next_lbl}");
+                let _ = writeln!(out, "once_run_{idx}:");
+                let df_fn = &m.functions[df.index()];
+                let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                let c_lty = llvm_type(m, elem_ty);
+                let (_, c_al) = llvm_type_size_align(m, elem_ty, options.target);
+                if df_ref || abi::indirect(m, elem_ty, options).is_some() {
+                    let _ = writeln!(out, "  call void @{}(ptr @__slime_once_val_{id})", df_fn.name);
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, c_al);
+                    let _ = writeln!(out, "  %odcs_{idx} = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %odcs_{idx}, align {cal}");
+                    let _ = writeln!(out, "  %odv_{idx} = load {c_lty}, ptr @__slime_once_val_{id}, align {}", c_al.max(1));
+                    let _ = writeln!(out, "  store {c_lty} %odv_{idx}, ptr %odcs_{idx}, align {}", c_al.max(1));
+                    let _ = writeln!(out, "  %odc_{idx} = load {cty}, ptr %odcs_{idx}, align {cal}");
+                    let _ = writeln!(out, "  call void @{}({cty} %odc_{idx})", df_fn.name);
+                } else {
+                    let _ = writeln!(out, "  %odv_{idx} = load {c_lty}, ptr @__slime_once_val_{id}, align {}", c_al.max(1));
+                    let _ = writeln!(out, "  call void @{}({c_lty} %odv_{idx})", df_fn.name);
+                }
+                let _ = writeln!(out, "  br label %{next_lbl}");
+            }
+            let _ = writeln!(out, "once_drop_done:");
+            let _ = writeln!(out, "  ret void");
+            let _ = writeln!(out, "}}");
+        }
+        let _ = writeln!(out);
+    }
+
     // Emit SoA table runtime helpers ONLY if used.
     let mut table_conv_types = Vec::new();
     let mut layouts = SoaLayouts::default();
@@ -1154,6 +1238,103 @@ entry:
             }
         }
     }
+
+    let mut attr_group_ir = attr_group_ir;
+    if !m.lanes_metadata.is_empty() {
+        let mut next_mv_attr = attr_group_ir
+            .lines()
+            .filter(|l| l.starts_with("attributes #"))
+            .count()
+            .max(1);
+        let tiers = crate::simd::multiversion::default_tiers_for_triple(triple, options.simd128);
+        let mut mv_decls = std::collections::BTreeSet::new();
+        let mut mv_init_fns = Vec::new();
+        let scalar_loop_md = tbaa.scalar_loop(debug.as_mut());
+        let cold_true_md = Some(tbaa.cold_true);
+        for (&fid, meta) in &m.lanes_metadata {
+            let func = m.functions.get(fid.index()).ok_or_else(|| {
+                CodegenError::new(format!(
+                    "`@lanes` metadata references missing function id {}",
+                    fid.0
+                ))
+            })?;
+            let lanes_opts = crate::simd::lanes_ifconv::LanesOptions {
+                strict_nan: !func.is_fast_math,
+                explicit_lanes: meta.lanes,
+                scalar_loop_md,
+                cold_true_md,
+            };
+            let bundle = crate::simd::multiversion::emit_multiversion_lanes_with_ctor(
+                func,
+                &func.name,
+                triple,
+                &tiers,
+                lanes_opts,
+                next_mv_attr,
+                false,
+            )
+            .map_err(|e| CodegenError::new(format!("@lanes multiversion `{}`: {e}", func.name)))?;
+            next_mv_attr += 1 + tiers.len();
+            out.push_str(&bundle.ir);
+            out.push('\n');
+            mv_decls.extend(bundle.decls);
+            for grp in bundle.attr_groups {
+                let _ = writeln!(attr_group_ir, "{grp}");
+            }
+            if let Some(init_fn) = bundle.init_fn {
+                mv_init_fns.push(init_fn);
+            }
+            for suffix in ["_dispatch", "_resolve", "_select_with_mask", "_selected_tier"] {
+                let sym = format!("{}{suffix}", func.name);
+                if !exported.contains(&sym) {
+                    exported.push(sym);
+                }
+            }
+        }
+        for decl in mv_decls {
+            if !out.contains(&decl) {
+                let _ = writeln!(out, "{decl}");
+            }
+        }
+        if !mv_init_fns.is_empty() && !out.contains("@llvm.global_ctors =") {
+            let refs: Vec<&str> = mv_init_fns.iter().map(String::as_str).collect();
+            out.push_str(&crate::simd::multiversion::emit_combined_global_ctors(&refs));
+        }
+    }
+
+    finish_emitted_module(
+        out,
+        debug,
+        tbaa,
+        trap_msgs,
+        attr_group_ir,
+        options,
+        triple,
+        resolved_cpu,
+        specializations,
+        exported,
+        uses_alloc,
+        uses_tables,
+        trap_table,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_emitted_module(
+    mut out: String,
+    debug: Option<DebugInfo<'_>>,
+    tbaa: crate::tbaa::Tbaa,
+    trap_msgs: TrapMsgs,
+    attr_group_ir: String,
+    options: &CodegenOptions,
+    triple: &str,
+    resolved_cpu: crate::ResolvedCpu,
+    specializations: std::collections::BTreeMap<String, EmissionCost>,
+    exported: Vec<String>,
+    uses_alloc: bool,
+    uses_tables: bool,
+    trap_table: TrapTable,
+) -> Result<EmittedModule, CodegenError> {
     if let Some(debug) = debug {
         debug.finish(&mut out);
     } else {

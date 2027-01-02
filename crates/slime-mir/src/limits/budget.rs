@@ -421,6 +421,12 @@ pub fn analyze_call_depth(module: &Module, extra_roots: &[FuncId], max_depth: u3
                 MirIntrinsic::SharedDrop { drop_fn: Some(cb), .. } => {
                     callees[i].push(cb.index());
                 }
+                MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
+                    callees[i].push(init_fn.index());
+                    if let Some(d) = drop_fn {
+                        callees[i].push(d.index());
+                    }
+                }
                 MirIntrinsic::LockWith { callback, .. } => callees[i].push(callback.index()),
                 MirIntrinsic::FatPtrMake { vtable, .. } => {
                     if let Some(vt) = module.vtables.get(vtable.0 as usize) {
