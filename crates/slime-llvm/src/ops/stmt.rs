@@ -363,7 +363,10 @@ impl<'a> FnEmitter<'a> {
                         return Ok(());
                     }
                 }
-                if let Rvalue::Borrow { place: source, .. } = rvalue {
+                if let Rvalue::Borrow { place: source, mutable } = rvalue {
+                    if *mutable && source.is_plain_local() {
+                        self.canonical_float_locals.remove(&source.local);
+                    }
                     if self.opts.target == Target::Native && place.is_plain_local() {
                         self.borrow_shapes.insert(place.local, self.place_narrow_shape(source));
                     }
@@ -382,6 +385,13 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 self.store_place(place, &lhs_ptr, &actual_ty, &val);
+                if place.is_plain_local() {
+                    if self.is_canonical_float_value(&val, &actual_ty) {
+                        self.canonical_float_locals.insert(place.local);
+                    } else {
+                        self.canonical_float_locals.remove(&place.local);
+                    }
+                }
                 self.finish_writes(false);
             }
             Statement::WriteGlobal { global, value, .. } => {

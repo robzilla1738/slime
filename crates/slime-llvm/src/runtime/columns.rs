@@ -418,27 +418,89 @@ pub(crate) fn emit_helpers_for_type(
     }
     let _ = writeln!(out, "}}");
 
-    // 5. push(ptr %c, row_ty %val)
-    let _ = writeln!(
-        out,
-        "define internal void @__slime_col{etid}_push(ptr %c, {row_ty} %val) nounwind #0 {{"
-    );
-    let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
-    let _ = writeln!(out, "  %cap_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 2");
-    let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
-    let _ = writeln!(out, "  %cap = load i32, ptr %cap_p{hdr_tbaa}");
-    let _ = writeln!(out, "  %full = icmp uge i32 %len, %cap");
-    let _ = writeln!(out, "  br i1 %full, label %grow, label %ins");
-    let _ = writeln!(out, "grow:");
-    let _ = writeln!(out, "  call void @__slime_col{etid}_reserve(ptr %c, i32 1)");
-    let _ = writeln!(out, "  br label %ins");
-    let _ = writeln!(out, "ins:");
-    let _ = writeln!(out, "  call void @__slime_col{etid}_write_at(ptr %c, i32 %len, {row_ty} %val)");
-    let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
-    let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
-    let _ = writeln!(out, "  ret void");
-    let _ = writeln!(out, "}}");
+    // 5. push(ptr %c, row_ty %val) — frameless fast path for <= 4 non-zero columns (avoids ldp STLF stall);
+    // wider structs keep the compact reserve + write_at body to prevent code-size bloat.
+    let cold_true = tbaa.cold_trap_true();
+    let nonzero_cols = col_meta.iter().filter(|(_, _, sz)| *sz != 0).count();
+    if nonzero_cols <= 4 {
+        let _ = writeln!(
+            out,
+            "define internal void @__slime_col{etid}_push_slow(ptr %c, {row_ty} %val) cold noinline nounwind #0 {{"
+        );
+        let _ = writeln!(out, "entry:");
+        let _ = writeln!(out, "  call void @__slime_col{etid}_reserve(ptr %c, i32 1)");
+        let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
+        let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
+        let _ = writeln!(out, "  call void @__slime_col{etid}_write_at(ptr %c, i32 %len, {row_ty} %val)");
+        let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
+        let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(
+            out,
+            "define internal void @__slime_col{etid}_push(ptr %c, {row_ty} %val) nounwind #0 {{"
+        );
+        let _ = writeln!(out, "entry:");
+        let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
+        let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %nlen = add i32 %len, 1");
+        let _ = writeln!(out, "  %ov = icmp ult i32 %nlen, %len");
+        let _ = writeln!(out, "  br i1 %ov, label %grow, label %chk_cap{cold_true}");
+        let _ = writeln!(out, "chk_cap:");
+        let _ = writeln!(out, "  %cap_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 2");
+        let _ = writeln!(out, "  %cap = load i32, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %full = icmp ugt i32 %nlen, %cap");
+        let _ = writeln!(out, "  br i1 %full, label %grow, label %ins{cold_true}");
+        let _ = writeln!(out, "grow:");
+        let _ = writeln!(out, "  tail call void @__slime_col{etid}_push_slow(ptr %c, {row_ty} %val)");
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "ins:");
+        if has_nonzero_col {
+            let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+            let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+            let _ = writeln!(out, "  %idx64 = zext i32 %len to i64");
+            for (ci, (cty, orig_ty, sz)) in col_meta.iter().enumerate() {
+                if *sz == 0 {
+                    continue;
+                }
+                let ctbaa = tbaa.col_suffix(ci, orig_ty);
+                let _ = writeln!(out, "  %cp{ci} = getelementptr inbounds ptr, ptr %cols, i32 {ci}");
+                let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+                let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
+                let fv = if is_struct {
+                    let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {}", field_path(&layout[ci]));
+                    format!("%f{ci}")
+                } else {
+                    "%val".to_owned()
+                };
+                let _ = writeln!(out, "  store {cty} {fv}, ptr %ep{ci}{ctbaa}");
+            }
+        }
+        let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}");
+    } else {
+        let _ = writeln!(
+            out,
+            "define internal void @__slime_col{etid}_push(ptr %c, {row_ty} %val) nounwind #0 {{"
+        );
+        let _ = writeln!(out, "entry:");
+        let _ = writeln!(out, "  %len_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 1");
+        let _ = writeln!(out, "  %cap_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 2");
+        let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %cap = load i32, ptr %cap_p{hdr_tbaa}");
+        let _ = writeln!(out, "  %full = icmp uge i32 %len, %cap");
+        let _ = writeln!(out, "  br i1 %full, label %grow, label %ins");
+        let _ = writeln!(out, "grow:");
+        let _ = writeln!(out, "  call void @__slime_col{etid}_reserve(ptr %c, i32 1)");
+        let _ = writeln!(out, "  br label %ins");
+        let _ = writeln!(out, "ins:");
+        let _ = writeln!(out, "  call void @__slime_col{etid}_write_at(ptr %c, i32 %len, {row_ty} %val)");
+        let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
+        let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}");
+    }
 
     // 6. try_push(ptr %c, row_ty %val) -> i1 (@no_alloc safe)
     let _ = writeln!(

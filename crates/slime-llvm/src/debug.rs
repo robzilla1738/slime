@@ -54,6 +54,8 @@ fn bits(bytes: u32) -> u64 {
 
 /// Extracts `(ty, val, local_id)` from `store <ty> <val>, ptr %l<id>[, align N]`
 /// so `-O2`/`-O3` builds anchor `@llvm.dbg.value` before `mem2reg` eliminates allocas.
+/// Supports scalars, pointers, vectors, arrays, structs, tuples, and enums when the
+/// stored value is a representable SSA register, scalar literal, or `zeroinitializer`.
 fn parse_local_store(line: &str) -> Option<(&str, &str, u32)> {
     let rest = line.strip_prefix("store ")?;
     let (lhs, rhs) = rest.split_once(", ptr %l")?;
@@ -65,17 +67,59 @@ fn parse_local_store(line: &str) -> Option<(&str, &str, u32)> {
     if !(after.is_empty() || after.starts_with(',')) {
         return None;
     }
-    let (ty, val) = lhs.rsplit_once(' ')?;
-    if matches!(ty, "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr") {
+    let (ty, val) = split_ty_val(lhs)?;
+    if matches!(val, "undef" | "poison") || val.starts_with('{') || val.starts_with('[') {
+        return None;
+    }
+    let supported_scalar = matches!(
+        ty,
+        "i1" | "i8" | "i16" | "i32" | "i64" | "float" | "double" | "ptr"
+    );
+    let supported_agg = ty.starts_with("%struct.")
+        || ty.starts_with("%enum.")
+        || ty.starts_with("%slime.")
+        || ty.starts_with('{')
+        || ty.starts_with('[');
+    if supported_scalar || supported_agg {
         Some((ty, val, id_str.parse().ok()?))
     } else {
         None
     }
 }
 
+fn split_ty_val(lhs: &str) -> Option<(&str, &str)> {
+    let s = lhs.trim();
+    let mut depth = 0i32;
+    let mut split_at = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' | '[' | '<' | '(' => depth += 1,
+            '}' | ']' | '>' | ')' => depth -= 1,
+            ' ' if depth == 0 => split_at = Some(i),
+            _ => {}
+        }
+    }
+    let idx = split_at?;
+    let ty = s[..idx].trim();
+    let val = s[idx + 1..].trim();
+    (!ty.is_empty() && !val.is_empty()).then_some((ty, val))
+}
+
+fn is_slot_buffer_ty(m: &Module, ty: &Type) -> bool {
+    let Type::Table(etid) = ty else {
+        return false;
+    };
+    let Some(tt) = m.table_types.get(etid.index()) else {
+        return false;
+    };
+    tt.buffer.is_some()
+        && matches!(&tt.elem_ty, Type::Tuple(fs) if fs.len() == 3 && fs.iter().all(|t| *t == Type::U32))
+}
+
 pub(crate) struct DebugInfo<'a> {
     sources: &'a SourceMap,
     files: HashMap<FileId, usize>,
+    default_file: FileId,
     nodes: Vec<String>,
     types: HashMap<TypeKey, usize>,
     slot_ty: Option<usize>,
@@ -95,6 +139,7 @@ impl<'a> DebugInfo<'a> {
         let mut info = Self {
             sources,
             files: HashMap::new(),
+            default_file: FileId(0),
             nodes: Vec::new(),
             types: HashMap::new(),
             slot_ty: None,
@@ -125,7 +170,10 @@ impl<'a> DebugInfo<'a> {
             let id = info.node(format!(
                 "!DIFile(filename: \"{name}\", directory: \"{dir}\")"
             ));
-            first.get_or_insert(id);
+            if first.is_none() {
+                first = Some(id);
+                info.default_file = file.id();
+            }
             info.files.insert(file.id(), id);
         }
         let first = first.ok_or_else(|| CodegenError::new("debug build needs source files"))?;
@@ -256,6 +304,39 @@ impl<'a> DebugInfo<'a> {
         (id, self.ptr_bytes())
     }
 
+    fn di_map_type(
+        &mut self,
+        m: &Module,
+        id: usize,
+        name: &str,
+        file_line: &str,
+        fields: &[(String, Type, Option<NarrowShape>)],
+    ) {
+        self.struct_type(m, id, name, file_line, fields);
+    }
+
+    fn di_set_type(
+        &mut self,
+        m: &Module,
+        id: usize,
+        name: &str,
+        file_line: &str,
+        fields: &[(String, Type, Option<NarrowShape>)],
+    ) {
+        self.struct_type(m, id, name, file_line, fields);
+    }
+
+    fn di_task_type(
+        &mut self,
+        m: &Module,
+        id: usize,
+        name: &str,
+        file_line: &str,
+        fields: &[(String, Type, Option<NarrowShape>)],
+    ) {
+        self.struct_type(m, id, name, file_line, fields);
+    }
+
     fn struct_type(
         &mut self,
         m: &Module,
@@ -359,6 +440,26 @@ impl<'a> DebugInfo<'a> {
                 }
                 let id = self.reserve_node();
                 self.types.insert(key, id);
+                let is_map_3 = elems.len() == 3
+                    && matches!(elems[0], Type::Table(_))
+                    && is_slot_buffer_ty(m, &elems[1])
+                    && matches!(elems[2], Type::Table(_));
+                let is_map_2 = elems.len() == 2
+                    && is_slot_buffer_ty(m, &elems[1])
+                    && matches!(&elems[0], Type::Table(etid) if m.table_types.get(etid.index()).is_some_and(|tt| tt.buffer.is_some() && matches!(&tt.elem_ty, Type::Tuple(kv) if kv.len() == 2)));
+                let is_set_2 = elems.len() == 2
+                    && !is_map_2
+                    && is_slot_buffer_ty(m, &elems[1])
+                    && matches!(elems[0], Type::Table(_));
+                let field_names: Vec<String> = if is_map_3 {
+                    vec!["values".into(), "slots".into(), "keys".into()]
+                } else if is_map_2 {
+                    vec!["entries".into(), "slots".into()]
+                } else if is_set_2 {
+                    vec!["keys".into(), "slots".into()]
+                } else {
+                    (0..elems.len()).map(|i| i.to_string()).collect()
+                };
                 let fields: Vec<(String, Type, Option<NarrowShape>)> = elems
                     .iter()
                     .enumerate()
@@ -367,11 +468,17 @@ impl<'a> DebugInfo<'a> {
                             Some(NarrowShape::Tuple(fs)) => fs.get(i).and_then(Clone::clone),
                             _ => None,
                         };
-                        (i.to_string(), e.clone(), fs)
+                        (field_names[i].clone(), e.clone(), fs)
                     })
                     .collect();
-                let label = format!("tuple{}", elems.len());
-                self.struct_type(m, id, &label, "", &fields);
+                if is_map_2 || is_map_3 {
+                    self.di_map_type(m, id, "Map", "", &fields);
+                } else if is_set_2 {
+                    self.di_set_type(m, id, "Set", "", &fields);
+                } else {
+                    let label = format!("tuple{}", elems.len());
+                    self.struct_type(m, id, &label, "", &fields);
+                }
                 return Some(id);
             }
             Type::Struct(sid) => {
@@ -397,7 +504,15 @@ impl<'a> DebugInfo<'a> {
                         )
                     })
                     .collect();
-                self.struct_type(m, id, &def.name, &fl, &fields);
+                if def.name == "Map" || def.name.ends_with("Map") {
+                    self.di_map_type(m, id, &def.name, &fl, &fields);
+                } else if def.name == "Set" || def.name.ends_with("Set") {
+                    self.di_set_type(m, id, &def.name, &fl, &fields);
+                } else if def.name == "Task" || def.name.starts_with("Task<") {
+                    self.di_task_type(m, id, &def.name, &fl, &fields);
+                } else {
+                    self.struct_type(m, id, &def.name, &fl, &fields);
+                }
                 return Some(id);
             }
             Type::Enum(eid) => {
@@ -699,16 +814,35 @@ impl<'a> DebugInfo<'a> {
         self.scopes.clear();
         self.locations.clear();
         self.local_vars.clear();
-        self.function = f.span;
-        let source = self
-            .sources
-            .get(FileId(f.span.file))
-            .ok_or_else(|| CodegenError::new(format!("missing debug source for {}", f.name)))?;
-        let file = *self
-            .files
-            .get(&FileId(f.span.file))
-            .ok_or_else(|| CodegenError::new(format!("missing debug file for {}", f.name)))?;
-        let line = source.line_col(f.span.start).line;
+        let (file_id, file, source, line) = match (
+            self.files.get(&FileId(f.span.file)),
+            self.sources.get(FileId(f.span.file)),
+        ) {
+            (Some(&file), Some(source)) => {
+                let line = if f.span.is_synthetic() {
+                    0
+                } else {
+                    source.line_col(f.span.start).line
+                };
+                (FileId(f.span.file), file, source, line)
+            }
+            _ => {
+                let fallback_source = self
+                    .sources
+                    .get(self.default_file)
+                    .ok_or_else(|| CodegenError::new(format!("missing debug source for {}", f.name)))?;
+                let fallback_file = *self
+                    .files
+                    .get(&self.default_file)
+                    .ok_or_else(|| CodegenError::new(format!("missing debug file for {}", f.name)))?;
+                (self.default_file, fallback_file, fallback_source, 0)
+            }
+        };
+        self.function = if file_id.0 == f.span.file && !f.span.is_synthetic() {
+            f.span
+        } else {
+            Span::new(file_id.0, 0, 0)
+        };
         let signature = std::iter::once(&f.ret_ty)
             .chain(f.param_locals().iter().map(|p| &p.ty))
             .map(|ty| {
@@ -733,10 +867,10 @@ impl<'a> DebugInfo<'a> {
             "distinct !DISubprogram(name: \"{name}\", linkageName: \"{symbol}\", scope: !{file}, file: !{file}, line: {line}, type: !{ty}, scopeLine: {line}, spFlags: {flags}, unit: !{})",
             self.unit
         ));
-        self.scopes.push((f.span, subprogram));
+        self.scopes.push((self.function, subprogram));
         // HIR lowering records outer blocks before entering nested scopes.
         for &span in &f.lexical_scopes {
-            if span.file != f.span.file {
+            if span.file != self.function.file {
                 continue;
             }
             let parent = self.scope(span);
@@ -799,10 +933,10 @@ impl<'a> DebugInfo<'a> {
         if !self.native {
             return;
         }
-        let file = self.files[&FileId(f.span.file)];
+        let file = self.files[&FileId(self.function.file)];
         let source = self
             .sources
-            .get(FileId(f.span.file))
+            .get(FileId(self.function.file))
             .expect("validated function source");
         for (index, local) in f.locals.iter().enumerate() {
             if local.is_temporary || llvm_type(m, &local.ty) == "{}" {
@@ -826,7 +960,7 @@ impl<'a> DebugInfo<'a> {
                 _ => (file, source),
             };
             let vspan = if local.span.is_synthetic() || self.sources.get(FileId(local.span.file)).is_none() {
-                f.span
+                self.function
             } else {
                 local.span
             };

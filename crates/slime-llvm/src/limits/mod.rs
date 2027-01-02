@@ -3,7 +3,41 @@
 use std::fmt::Write as _;
 
 use slime_mir::limits::{CallDepthPlan, DEFAULT_MAX_CALL_DEPTH, DEFAULT_MAX_STACK_BYTES};
-use slime_mir::{Function, Module, TrapCode, Type};
+use slime_mir::{Function, Module, Statement, Terminator, TrapCode, Type};
+
+/// Returns `true` iff `f` makes zero outgoing calls, cleanups, drops, or intrinsic callbacks.
+/// Such leaf functions still check the caller's depth against `DEFAULT_MAX_CALL_DEPTH`,
+/// but never need to bump or restore TLS `@__slime_depth` / `%__slime_task_depth`.
+pub(crate) fn is_call_free_leaf(f: &Function) -> bool {
+    if f.intrinsic.is_some() || !f.call_cleanup.is_empty() {
+        return false;
+    }
+    f.blocks.iter().all(|bb| {
+        !matches!(bb.terminator, Terminator::Call { .. })
+            && bb.stmts.iter().all(|stmt| {
+                matches!(
+                    stmt,
+                    Statement::Assign { .. }
+                        | Statement::WriteGlobal { .. }
+                        | Statement::StorageLive { .. }
+                        | Statement::StorageDead { .. }
+                        | Statement::Nop { .. }
+                        | Statement::Assert { .. }
+                        | Statement::Swap { .. }
+                        | Statement::TableReserve { .. }
+                        | Statement::TableRemove { .. }
+                        | Statement::TableSwapRemove { .. }
+                        | Statement::ColumnsReserve { .. }
+                        | Statement::ColumnsClear { .. }
+                        | Statement::ColumnsPush { .. }
+                        | Statement::ColumnsSetAt { .. }
+                        | Statement::ColumnsPop { .. }
+                        | Statement::ColumnsRemove { .. }
+                        | Statement::ColumnsSwapRemove { .. }
+                )
+            })
+    })
+}
 
 use crate::emit::{llvm_type_size_align, CodegenOptions, Target, TrapMode};
 
@@ -78,12 +112,15 @@ pub(crate) fn emit_depth_globals(
 }
 
 /// Emit prologue check for `TrapMode::TrapCode` / `Unreachable` call depth and/or stack bytes.
+/// When `is_leaf` is true, checks the limit identically without mutating or restoring TLS depth.
 /// Returns `(saved_depth_reg, stack_bytes_added)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_entry_guards(
     out: &mut String,
     options: &CodegenOptions,
     worker: bool,
     need_depth: bool,
+    is_leaf: bool,
     frame_bytes: u64,
     track_stack: bool,
     cold_trap_false: &str,
@@ -108,9 +145,11 @@ pub(crate) fn emit_entry_guards(
         let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
         let _ = writeln!(out, "  unreachable");
         let _ = writeln!(out, "__slime_depth_ok_bb:");
-        let _ = writeln!(out, "  %__slime_next_depth = add i32 %__slime_saved_depth, 1");
-        let _ = writeln!(out, "  store i32 %__slime_next_depth, ptr {depth_slot}, align 4");
-        saved_depth = Some("%__slime_saved_depth".to_owned());
+        if !is_leaf {
+            let _ = writeln!(out, "  %__slime_next_depth = add i32 %__slime_saved_depth, 1");
+            let _ = writeln!(out, "  store i32 %__slime_next_depth, ptr {depth_slot}, align 4");
+            saved_depth = Some("%__slime_saved_depth".to_owned());
+        }
     }
     let tracked = if track_stack {
         if worker {

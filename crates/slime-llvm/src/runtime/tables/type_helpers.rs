@@ -107,7 +107,14 @@ pub(crate) fn emit_table_helpers_for_type(
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     if tt.buffer.is_some() {
-        buffer::emit(out, m, etid, target, m.buffer_narrow_shape(slime_mir::ElemTypeId(etid)).as_ref());
+        buffer::emit(
+            out,
+            m,
+            etid,
+            target,
+            m.buffer_narrow_shape(slime_mir::ElemTypeId(etid)).as_ref(),
+            tbaa,
+        );
         return Ok(());
     }
     if !out.contains("@__slime_next_table_id") {
