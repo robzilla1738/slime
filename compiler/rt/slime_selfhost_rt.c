@@ -10,6 +10,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <stdatomic.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -1953,4 +1954,47 @@ static bool slime_order_get(slime_order *m, void *key, void *out, slime_lookup m
     if (out) memcpy(out, slime_order_value(m, row), m->value_size);
     if (mode == SL_ERASE || mode == SL_SWAP) slime_order_erase(m, bucket, mode == SL_SWAP);
     return true;
+}
+
+typedef struct { _Atomic uint64_t *cell; } slime_atomic_u64;
+typedef struct { _Atomic bool *cell; } slime_atomic_bool;
+
+static inline slime_atomic_u64 slime_atomic_u64_new(uint64_t v) {
+    _Atomic uint64_t *p = (_Atomic uint64_t *)calloc(1u, sizeof(_Atomic uint64_t));
+    if (!p) slime_trap("out of memory");
+    atomic_init(p, v);
+    return (slime_atomic_u64){ p };
+}
+static inline uint64_t slime_atomic_u64_load(slime_atomic_u64 a) {
+    return atomic_load_explicit(a.cell, memory_order_seq_cst);
+}
+static inline void slime_atomic_u64_store(slime_atomic_u64 a, uint64_t v) {
+    atomic_store_explicit(a.cell, v, memory_order_seq_cst);
+}
+static inline uint64_t slime_atomic_u64_fetch_add(slime_atomic_u64 a, uint64_t d) {
+    return atomic_fetch_add_explicit(a.cell, d, memory_order_seq_cst);
+}
+static inline uint64_t slime_atomic_u64_cas(slime_atomic_u64 a, uint64_t exp, uint64_t des) {
+    atomic_compare_exchange_strong_explicit(a.cell, &exp, des, memory_order_seq_cst, memory_order_seq_cst);
+    return exp;
+}
+
+static inline slime_atomic_bool slime_atomic_bool_new(bool v) {
+    _Atomic bool *p = (_Atomic bool *)calloc(1u, sizeof(_Atomic bool));
+    if (!p) slime_trap("out of memory");
+    atomic_init(p, v);
+    return (slime_atomic_bool){ p };
+}
+static inline bool slime_atomic_bool_load(slime_atomic_bool a) {
+    return atomic_load_explicit(a.cell, memory_order_seq_cst);
+}
+static inline void slime_atomic_bool_store(slime_atomic_bool a, bool v) {
+    atomic_store_explicit(a.cell, v, memory_order_seq_cst);
+}
+static inline bool slime_atomic_bool_swap(slime_atomic_bool a, bool v) {
+    return atomic_exchange_explicit(a.cell, v, memory_order_seq_cst);
+}
+static inline bool slime_atomic_bool_cas(slime_atomic_bool a, bool exp, bool des) {
+    atomic_compare_exchange_strong_explicit(a.cell, &exp, des, memory_order_seq_cst, memory_order_seq_cst);
+    return exp;
 }

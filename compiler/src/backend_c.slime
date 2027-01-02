@@ -218,6 +218,8 @@ fn c_ty(t: str) -> String {
     if t.starts_with("Range<") { return String.from("slime_range") }
     if is_ordered(t) { return String.from("slime_order") }
     if t == "TableStats" { return String.from("slime_table_stats") }
+    if t == "AtomicU64" { return String.from("slime_atomic_u64") }
+    if t == "AtomicBool" { return String.from("slime_atomic_bool") }
     if t.starts_with("table<") { return String.from("slime_table") }
     if t.starts_with("Id<") { return String.from("slime_table_id") }
     if t == "CapacityError" { return String.from("uint8_t") }
@@ -565,6 +567,19 @@ fn c_float_lit(text: str, single: bool) -> String {
 fn emit_constant(literal: LiteralConstant, ty: str) -> String {
     let text = literal.text.as_str()
     match literal.kind {
+        .StructLit => {
+            let mut out = String.from("((")
+            out.push_str(c_ty(ty).as_str()); out.push_str("){ ")
+            for i in 0usize..literal.elements.len() {
+                if i > 0usize { out.push_str(", ") }
+                out.push_str(".f_")
+                out.push_str(mangle_ty(literal.names[i].as_str()).as_str())
+                out.push_str(" = ")
+                out.push_str(emit_constant(literal.elements[i], literal.field_tys[i].as_str()).as_str())
+            }
+            out.push_str(" })")
+            out
+        }
         .Array => {
             let (elem, _) = split_array_ty(ty)
             if literal.flag {
@@ -1235,7 +1250,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     None => match constant_at(cg.checked, cg.mod_off + eu) {
                         Some(_) => cg.checked.expr_types[cg.mod_off + eu].clone(),
                         None => {
-                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || nm == "FmtError" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
+                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "IoError" || nm == "FmtError" || nm == "AtomicU64" || nm == "AtomicBool" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
                                 type_key(ast, nm)
                             } else {
                                 String.from(expected)
@@ -1338,6 +1353,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     let ns = ns_s.as_str()
                     let m_s = ast.exprs[ce].text.clone()
                     let m = m_s.as_str()
+                    if ns == "AtomicU64" && m == "new" { return String.from("AtomicU64") }
+                    if ns == "AtomicBool" && m == "new" { return String.from("AtomicBool") }
                     if ns == "String" { return String.from("String") }
                     if ns == "Vec" { return String.from(expected) }
                     if ns == "Fs" {
@@ -1394,6 +1411,16 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             let m_s = ast.exprs[eu].text.clone()
             let m = m_s.as_str()
             if bt == "String" && m == "from_utf8" { return String.from("Result<String,str>") }
+            if bt == "AtomicU64" {
+                if m == "new" { return String.from("AtomicU64") }
+                if m == "load" || m == "fetch_add" || m == "compare_exchange" { return String.from("u64") }
+                if m == "store" { return String.from("()") }
+            }
+            if bt == "AtomicBool" {
+                if m == "new" { return String.from("AtomicBool") }
+                if m == "load" || m == "swap" || m == "compare_exchange" { return String.from("bool") }
+                if m == "store" { return String.from("()") }
+            }
             if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") { return String.from("String") }
             if bt == "Vec" && (m == "new" || m == "with_capacity") {
                 if checked.starts_with("Vec<") && !checked.contains("unknown") {
@@ -4299,6 +4326,14 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
             let ns = ns_s.as_str()
             let m_s = ast.exprs[ce].text.clone()
             let m = m_s.as_str()
+            if ns == "AtomicU64" && m == "new" && ell == 1u32 {
+                let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u64")
+                let mut o = String.from("slime_atomic_u64_new("); o.push_str(av.as_str()); o.push_str(")"); return o
+            }
+            if ns == "AtomicBool" && m == "new" && ell == 1u32 {
+                let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
+                let mut o = String.from("slime_atomic_bool_new("); o.push_str(av.as_str()); o.push_str(")"); return o
+            }
             if ns == "String" {
                 if m == "new" { return String.from("slime_string_new()") }
                 if m == "with_capacity" {
@@ -5137,6 +5172,54 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
     // parse as `MethodCall` on a `Path` receiver in Slime.
     if bt == "String" && m == "from_utf8" && ell == 1u32 {
         return emit_owned_text(prog, ast, mut cg, ast.call_args[els.to_usize()].value)
+    }
+    if bt == "AtomicU64" {
+        if m == "new" && ell == 1u32 {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u64")
+            let mut o = String.from("slime_atomic_u64_new("); o.push_str(av.as_str()); o.push_str(")"); return o
+        }
+        let recv = emit_expr(prog, ast, mut cg, ea, "AtomicU64")
+        if m == "load" && ell == 0u32 {
+            let mut o = String.from("slime_atomic_u64_load("); o.push_str(recv.as_str()); o.push_str(")"); return o
+        }
+        if m == "store" && ell == 1u32 {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u64")
+            let mut line = String.from("  slime_atomic_u64_store("); line.push_str(recv.as_str()); line.push_str(", "); line.push_str(av.as_str()); line.push_str(");\n")
+            emit_stmt(mut cg, line.as_str()); return String.from("0")
+        }
+        if m == "fetch_add" && ell == 1u32 {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u64")
+            let mut o = String.from("slime_atomic_u64_fetch_add("); o.push_str(recv.as_str()); o.push_str(", "); o.push_str(av.as_str()); o.push_str(")"); return o
+        }
+        if m == "compare_exchange" && ell == 2u32 {
+            let a0 = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u64")
+            let a1 = emit_expr(prog, ast, mut cg, ast.call_args[(els + 1u32).to_usize()].value, "u64")
+            let mut o = String.from("slime_atomic_u64_cas("); o.push_str(recv.as_str()); o.push_str(", "); o.push_str(a0.as_str()); o.push_str(", "); o.push_str(a1.as_str()); o.push_str(")"); return o
+        }
+    }
+    if bt == "AtomicBool" {
+        if m == "new" && ell == 1u32 {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
+            let mut o = String.from("slime_atomic_bool_new("); o.push_str(av.as_str()); o.push_str(")"); return o
+        }
+        let recv = emit_expr(prog, ast, mut cg, ea, "AtomicBool")
+        if m == "load" && ell == 0u32 {
+            let mut o = String.from("slime_atomic_bool_load("); o.push_str(recv.as_str()); o.push_str(")"); return o
+        }
+        if m == "store" && ell == 1u32 {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
+            let mut line = String.from("  slime_atomic_bool_store("); line.push_str(recv.as_str()); line.push_str(", "); line.push_str(av.as_str()); line.push_str(");\n")
+            emit_stmt(mut cg, line.as_str()); return String.from("0")
+        }
+        if m == "swap" && ell == 1u32 {
+            let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
+            let mut o = String.from("slime_atomic_bool_swap("); o.push_str(recv.as_str()); o.push_str(", "); o.push_str(av.as_str()); o.push_str(")"); return o
+        }
+        if m == "compare_exchange" && ell == 2u32 {
+            let a0 = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
+            let a1 = emit_expr(prog, ast, mut cg, ast.call_args[(els + 1u32).to_usize()].value, "bool")
+            let mut o = String.from("slime_atomic_bool_cas("); o.push_str(recv.as_str()); o.push_str(", "); o.push_str(a0.as_str()); o.push_str(", "); o.push_str(a1.as_str()); o.push_str(")"); return o
+        }
     }
     if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") {
         if m == "new" { return String.from("slime_string_new()") }
