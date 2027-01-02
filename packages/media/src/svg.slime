@@ -129,8 +129,10 @@ struct StyleState {
     transform: Affine2d,
     color: RgbaColor,
     fill: RgbaColor,
+    fill_current: bool,
     fill_grad: i32,
     stroke: RgbaColor,
+    stroke_current: bool,
     stroke_width: f32,
     opacity: f32,
     fill_opacity: f32,
@@ -147,8 +149,10 @@ fn default_style() -> StyleState {
         transform: affine_identity(),
         color: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false },
         fill: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false },
+        fill_current: false,
         fill_grad: -1i32,
         stroke: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: true },
+        stroke_current: false,
         stroke_width: 1.0f32,
         opacity: 1.0f32,
         fill_opacity: 1.0f32,
@@ -709,9 +713,13 @@ fn find_attr_ci(attrs: [(String, String)], key_lower: str) -> Option<String> {
     None
 }
 
-fn parse_color_or_current(val: str, current: RgbaColor) -> Result<RgbaColor, MediaError> {
+fn is_current_color(val: str) -> bool {
     let low = normalize_tag_local_lower(trim_ascii_ws(val))
-    if low.as_str() == "currentcolor" {
+    low.as_str() == "currentcolor"
+}
+
+fn parse_color_or_current(val: str, current: RgbaColor) -> Result<RgbaColor, MediaError> {
+    if is_current_color(val) {
         return Ok(current)
     }
     parse_svg_color(val)
@@ -722,10 +730,20 @@ fn apply_style_decl(key: str, val: str, base: StyleState) -> Result<StyleState, 
     if key == "color" {
         st.color = parse_color_or_current(val, st.color)?
     } else if key == "fill" {
-        st.fill = parse_color_or_current(val, st.color)?
+        if is_current_color(val) {
+            st.fill_current = true
+        } else {
+            st.fill = parse_svg_color(val)?
+            st.fill_current = false
+        }
         st.fill_grad = -1i32
     } else if key == "stroke" {
-        st.stroke = parse_color_or_current(val, st.color)?
+        if is_current_color(val) {
+            st.stroke_current = true
+        } else {
+            st.stroke = parse_svg_color(val)?
+            st.stroke_current = false
+        }
     } else if key == "stroke-width" {
         let w = parse_length(val)?
         if w >= 0.0f32 { st.stroke_width = w }
@@ -1318,8 +1336,11 @@ fn apply_style_attrs(
     tag: str,
 ) -> Result<StyleState, MediaError> {
     let mut st = base
+    // Inherited fill/stroke carry the parent's computed color, not `currentColor`.
+    st.fill_current = false
+    st.stroke_current = false
     let mut style_attrs: Vec<String> = Vec.new()
-    // Apply `color` first so presentation `fill`/`stroke="currentColor"` sees it.
+    // Apply `color` first; `currentColor` references resolve after all cascade passes.
     if let Some(cv) = find_attr_ci(attrs, "color") {
         st.color = parse_color_or_current(cv.as_str(), st.color)?
     }
@@ -1345,18 +1366,28 @@ fn apply_style_attrs(
             if let Some(gid) = parse_local_url_id(v)? {
                 let gidx = find_gradient_idx(grads, gid.as_str())
                 st.fill_grad = gidx
+                st.fill_current = false
                 if gidx < 0i32 {
                     st.fill = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
                 }
             } else {
-                st.fill = parse_color_or_current(v, st.color)?
+                if is_current_color(v) {
+                    st.fill_current = true
+                } else {
+                    st.fill = parse_svg_color(v)?
+                    st.fill_current = false
+                }
                 st.fill_grad = -1i32
             }
         } else if k == "stroke" {
             if let Some(_gid) = parse_local_url_id(v)? {
                 st.stroke = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
+                st.stroke_current = false
+            } else if is_current_color(v) {
+                st.stroke_current = true
             } else {
-                st.stroke = parse_color_or_current(v, st.color)?
+                st.stroke = parse_svg_color(v)?
+                st.stroke_current = false
             }
         } else if k == "clip-path" {
             if v == "none" {
@@ -1400,6 +1431,14 @@ fn apply_style_attrs(
     while si < style_attrs.len() {
         st = parse_decl_pass(style_attrs[si].as_str(), st, true)?
         si += 1usize
+    }
+    if st.fill_current {
+        st.fill = st.color
+        st.fill_current = false
+    }
+    if st.stroke_current {
+        st.stroke = st.color
+        st.stroke_current = false
     }
     Ok(st)
 }
@@ -2269,6 +2308,9 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         })
                         stack.push(st)
                         tag_stack.push(1u8)
+                        let aid = match find_attr_ci(attrs.as_slice(), "id") { Some(v) => v, None => String.new() }
+                        let acls = match find_attr_ci(attrs.as_slice(), "class") { Some(v) => v, None => String.new() }
+                        ancestors.push(AncestorNode { tag: String.from(tag), id: aid, classes: acls })
                         i = target
                         continue
                     }

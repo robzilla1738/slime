@@ -1868,6 +1868,7 @@ fn decode_frames_multi(data: [u8], limits: MediaLimits, single: bool, mut stream
     let mut pps = params
     let mut active_config = config
     let mut cur_desc = 0usize
+    let mut switched_layout = false
     let indexed = stream.length_bytes != 0usize
     let frame_bytes = seq.width * seq.height * 3usize / 2usize
     let mut pixels: Vec<u8> = Vec.new()
@@ -1883,14 +1884,17 @@ fn decode_frames_multi(data: [u8], limits: MediaLimits, single: bool, mut stream
                 if want >= entries.len() { return Err(media_err(.InvalidData, samples[count].start, 1938u32)) }
                 if count == 0usize || want != cur_desc {
                     let e = entries[want]
-                    if count != 0usize && !same_layout(seq, e.seq) {
+                    if count != 0usize && (e.seq.width != seq.width || e.seq.height != seq.height) {
                         return Err(media_err(.UnsupportedFeature, samples[count].start, 1447u32))
                     }
+                    switched_layout = count != 0usize && !same_layout(seq, e.seq)
                     seq = e.seq
                     pps = e.pps
                     active_config = Some(e.config)
                     stream.length_bytes = e.length_bytes
                     cur_desc = want
+                } else {
+                    switched_layout = false
                 }
             }
             stream.pos = samples[count].start
@@ -1919,6 +1923,9 @@ fn decode_frames_multi(data: [u8], limits: MediaLimits, single: bool, mut stream
         let kind = stream.kind & 31u8
         let retained = stream.kind & 96u8 != 0u8
         let idr = kind == 5u8
+        if switched_layout && !idr {
+            return Err(media_err(.UnsupportedFeature, stream.pos, 1447u32))
+        }
         if !idr && (kind != 1u8 || count == 0usize || single) {
             return Err(media_err(.UnsupportedFeature, stream.pos, 1448u32))
         }

@@ -689,6 +689,13 @@ fn checked_coord_i32(v: f64, offset: usize) -> Result<i32, MediaError> {
     Ok(v.round().trunc_i32())
 }
 
+fn checked_coord_i16(v: f64, offset: usize) -> Result<i16, MediaError> {
+    if v < -32768.0f64 || v > 32767.0f64 {
+        return Err(media_err(.IntegerOverflow, offset, 983u32))
+    }
+    Ok(v.round().trunc_i32().to_i16())
+}
+
 fn glyph_span(data: [u8], loca: SfntTable, glyf: SfntTable, loc_fmt: i16,
               num_glyphs: u16, gid: u16) -> Result<(usize, usize), MediaError> {
     if gid >= num_glyphs {
@@ -1025,10 +1032,10 @@ pub fn read_glyph_outline(data: [u8], gid: u16, limits: MediaLimits) -> Result<G
             pts.push(GlyphPoint { x: res.xs[i], y: res.ys[i], on_curve: res.on_curves[i] })
         }
         return Ok(GlyphOutline {
-            x_min: checked_coord_i32(res.x_min, cff.offset)?.to_i16(),
-            y_min: checked_coord_i32(res.y_min, cff.offset)?.to_i16(),
-            x_max: checked_coord_i32(res.x_max, cff.offset)?.to_i16(),
-            y_max: checked_coord_i32(res.y_max, cff.offset)?.to_i16(),
+            x_min: checked_coord_i16(res.x_min, cff.offset)?,
+            y_min: checked_coord_i16(res.y_min, cff.offset)?,
+            x_max: checked_coord_i16(res.x_max, cff.offset)?,
+            y_max: checked_coord_i16(res.y_max, cff.offset)?,
             contour_ends: res.contour_ends,
             points: pts,
         })
@@ -2009,7 +2016,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                 let mut matched_ctx = false
                 for j in 0usize..n {
                     let (op, sub) = layout_subtable(data, lookup, end, kind, j, 7u16)?
-                    if op == 5u16 || op == 6u16 {
+                    if only == 0u16 && (op == 5u16 || op == 6u16) {
                         if let Some((rec_off, input_len)) = gsub_context_fmt3(data, sub, end, gids.as_slice(), pos, op == 6u16, limits)? {
                             let rec_count = if op == 5u16 {
                                 layout_count(data, sub + 4usize, end, 4usize, limits)?
@@ -2020,7 +2027,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                             if end.saturating_sub(rec_base) < rec_count * 4usize {
                                 return Err(media_err(.Truncated, rec_base, 1056u32))
                             }
-                            let mut shift = 0usize
+                            let mut shift: i64 = 0i64
                             for rk in 0usize..rec_count {
                                 let rec = rec_base + rk * 4usize
                                 let seq_idx = read_u16_be(data, rec)?.to_usize()
@@ -2028,15 +2035,25 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                                 if seq_idx >= input_len || lk_idx >= count {
                                     return Err(media_err(.InvalidData, rec, 1056u32))
                                 }
-                                let target = pos + seq_idx + shift
+                                let target_i = pos.to_i64() + seq_idx.to_i64() + shift
+                                if target_i < 0i64 { continue }
+                                let target = target_i.to_usize()
                                 if target >= gids.len() { continue }
                                 let child_lk = relative(data, list, list + 2usize + lk_idx * 2usize, end, 6usize)?
                                 let child_kind = read_u16_be(data, child_lk)?
+                                let child_n = layout_count(data, child_lk + 4usize, end, 2usize, limits)?
                                 if child_kind == 5u16 || child_kind == 6u16 {
                                     return Err(media_err(.UnsupportedFeature, child_lk, 1057u32))
                                 }
-                                let child_n = layout_count(data, child_lk + 4usize, end, 2usize, limits)?
-                                let (hit, cons, repl) = match_leaf_gsub(data, child_lk, end, child_kind, child_n, gids.as_slice(), target, masks.as_slice(), ignore_marks, 0u16, limits)?
+                                if child_kind == 7u16 {
+                                    for ck in 0usize..child_n {
+                                        let (ck_op, ck_sub) = layout_subtable(data, child_lk, end, child_kind, ck, 7u16)?
+                                        if ck_op == 5u16 || ck_op == 6u16 {
+                                            return Err(media_err(.UnsupportedFeature, ck_sub, 1057u32))
+                                        }
+                                    }
+                                }
+                                let (hit, cons, repl) = match_leaf_gsub(data, child_lk, end, child_kind, child_n, gids.as_slice(), target, masks.as_slice(), ignore_marks, only, limits)?
                                 if hit {
                                     for rv in 0usize..repl.len() {
                                         if only == 0u16 && repl[rv] >= glyph_count {
@@ -2044,10 +2061,11 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                                         }
                                     }
                                     splice_gsub(mut gids, mut clusters, mut masks, mut components, mut classes, target, cons, repl.as_slice(), only, capacity)?
-                                    shift = (shift + repl.len()).saturating_sub(cons)
+                                    shift = shift + repl.len().to_i64() - cons.to_i64()
                                 }
                             }
-                            pos += input_len + shift
+                            let next_pos = pos.to_i64() + input_len.to_i64() + shift
+                            pos = if next_pos > pos.to_i64() { next_pos.to_usize() } else { pos + 1usize }
                             matched_ctx = true
                             break
                         }

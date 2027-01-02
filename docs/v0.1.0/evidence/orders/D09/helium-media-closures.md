@@ -104,3 +104,25 @@ Note: compiler/runtime/stdlib binary delta is **`+0 B`**.
 - Full `media_cli` dev native driver grew `+2.22%` (`> 1%` guarded binary rule on this test driver); release/guarded binary size qualification and throughput optimization toward `1.2×` of leading C decoders remain open.
 - Remaining codec profiles: AV1 12-bit / super-resolution / film grain, HEVC tiles / dependent slices / long-term references, AVC long-term references / transform bypass, VP9 profiles 1 and 3 / scaled display sizes, standalone fragmented MP4 segments without init movie, encrypted/external-reference MP4 tracks, full Unicode bidirectional paragraph itemization, remaining GSUB/GPOS contextual formats 1 and 2 + mark filtering sets, full CSS3 combinators/selectors/inheritance beyond descendant/compound/`!important`/`currentColor`.
 - External qualification: 1 billion fuzz runs per format, official conformance corpora, physical GPU shader dispatch, Linux/Windows CI reruns.
+
+## Review rework (from `origin/v0.1.0/review/helium-d09-media` @ `2f5949af`)
+
+Fast-forwarded `2f5949af` (`packages/media/tests/test_review_helium_d09.py`, untouched) and fixed all 5 root causes reported by `helium-rev-d09`:
+
+1. **CFF v1 bbox `i16` overflow (`packages/media/src/opentype.slime`):** added `checked_coord_i16` (`[-32768, 32767]`, returning `Err(.IntegerOverflow, offset, 983)`) instead of `checked_coord_i32(...)?.to_i16()`.
+2. **SVG `<use>` `ancestors` stack balance (`packages/media/src/svg.slime`):** pushed the expanded `<use>` `AncestorNode` alongside `stack.push(st)` and `tag_stack.push(1u8)` so both self-closing (`done.self_closing`) and paired `EndElem` pops leave parent `<g>` / `<svg>` ancestors intact.
+3. **SVG `currentColor` cascade order (`packages/media/src/svg.slime`):** added `fill_current`/`stroke_current` flags on `StyleState` (reset at entry so children inherit computed colors, never keyword `currentColor`), updated presentation and CSS decl handling via `is_current_color`, and resolved both after all 4 cascade passes (normal sheet, normal inline, `!important` sheet, `!important` inline).
+4. **OpenType GSUB Extension 7 & contextual `shift` (`packages/media/src/opentype.slime`):** gated contextual ops `5`/`6` on `only == 0u16`, passed `only` into child `match_leaf_gsub`, unwrapped Extension 7 when rejecting nested `5`/`6` children, and changed `shift` from saturating `usize` to signed `i64` (advancing `pos` safely when `pos + input_len + shift > pos`, else `pos + 1`).
+5. **MP4 multi-`stsd` inter-descriptor switching (`packages/media/src/h264.slime`, `packages/media/src/av1.slime`):**
+   - `h264.slime`: in `decode_frames_multi`, allowed multi-`stsd` descriptor switches with matching dimensions at IDR frames (`switched_layout && !idr` still returns `Err(.UnsupportedFeature, ..., 1447)`).
+   - `av1.slime`: added `parse_av1c_seq` and `packet_depth_multi` so `track_depth` decodes the whole track in a single `decode_obus` call (preserving all 8 reference slots across `desc 1 -> 2`), validating each switched descriptor's `av1C` bytes `1..=2` and sequence header against initial `av1C` `base_seq` (without being broken by packet 0's in-band `intra_bit`/`loop_bit` replacement of `first`).
+
+### Rework verification
+
+- `slime check packages/media --offline`: `ok: package media (2 package(s) checked, 0 errors)`
+- `slime check --locked packages/media/tests/cli/src/main.slime`: `ok: package media_cli (3 package(s) checked, 0 errors)` (updated `packages/media/tests/cli/slime.lock` hash to `13c907e8aeb6b9558195b32e0881a69c941cdb5c4dcf266bcdc952c5e3ddc677`)
+- `python3 -B packages/media/tests/test_review_helium_d09.py <media_cli>`: **81/81 PASS (`SUMMARY: 0 failure(s)`)**
+- `python3 -B packages/media/tests/test_helium_d09.py <media_cli>`: **5/5 PASS (`ALL HELIUM D09 TESTS PASSED`)**
+- `slime test packages/media --offline --no-record --json`: **27/27 PASS** (`19,850.256 ms`)
+- Existing regression suites: **10/10 PASS (`ALL_10_REGRESSIONS_OK`)** (`test_svg_use`, `test_mp4_fragments`, `test_mp4_video`, `test_h264_video`, `test_av1_containers`, `test_font_shaping`, `test_opus_chains`, `closure_d09_tests`, `test_d09_codecs_gpu`, `test_w1f_d09`)
+- Native `media_cli` dev size after rework: `4,724,600 B` -> **`4,724,872 B`** (`+272 B`, `+0.006%` vs `fff852ee`; code `3,699,440 B` -> `3,704,944 B`).
