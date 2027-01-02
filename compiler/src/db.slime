@@ -561,6 +561,7 @@ fn clone_items(src: [ItemNode]) -> Vec<ItemNode> {
             is_copy: src[i].is_copy,
             is_no_alloc: src[i].is_no_alloc,
             is_trusted: src[i].is_trusted,
+            is_step: src[i].is_step,
             name: src[i].name.clone(),
             extra: src[i].extra.clone(),
             impl_trait: src[i].impl_trait,
@@ -1157,6 +1158,7 @@ fn hash_item_fn_sig(ast: Ast, src: [u8], iu: usize, mut out: String) {
     out.push_str(if ast.items[iu].is_copy { "C" } else { "_" })
     out.push_str(if ast.items[iu].is_no_alloc { "N" } else { "_" })
     out.push_str(if ast.items[iu].is_trusted { "T" } else { "_" })
+    out.push_str(if ast.items[iu].is_step { "S" } else { "_" })
     push_len_str(mut out, ast.items[iu].name.as_str())
     push_len_str(mut out, ast.items[iu].extra.as_str())
     push_len_str(mut out, ast.items[iu].from_hint.as_str())
