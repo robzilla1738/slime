@@ -129,6 +129,7 @@ impl BloodCtx<'_> {
                                 | "sort_unstable"
                                 | "shuffle"
                                 | "range_u64"
+                                | "range_i64"
                                 | "update"
                                 | "pick"
                                 | "show"

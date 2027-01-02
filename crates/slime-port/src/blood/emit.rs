@@ -50,6 +50,8 @@ struct BloodCtx<'a> {
     failures: BTreeMap<String, String>,
     multi_errors: BTreeMap<String, Vec<String>>,
     packed_sizes: BTreeMap<String, u64>,
+    packed_layouts: BTreeMap<String, (u64, u64)>,
+    pending_layouts: Vec<(StructDecl, Option<String>)>,
     /// True when the active function carries `@overflow(wrap)`.
     wrapping_ops: bool,
     uses_workers: bool,
@@ -152,6 +154,8 @@ pub(super) fn emit_linked(
         failures: BTreeMap::new(),
         multi_errors: BTreeMap::new(),
         packed_sizes: BTreeMap::new(),
+        packed_layouts: BTreeMap::new(),
+        pending_layouts: Vec::new(),
         wrapping_ops: false,
         uses_workers: file.uses_workers,
         needs_pool: BTreeSet::new(),
@@ -247,6 +251,7 @@ pub(super) fn emit_linked(
             ctx.index_item(item, None);
         }
     }
+    ctx.resolve_layouts();
 
     for projection in ctx
         .projections
@@ -494,8 +499,12 @@ impl BloodCtx<'_> {
                 let id = safe_ident(alias.unwrap_or(&c.name));
                 let ty = self.fmt_type(&c.ty);
                 self.local_types[0].insert(id.clone(), ty);
-                if c.name.contains('.') || !c.is_pub && (matches!(&c.value, Expr::Call { .. }) || matches!(&c.value, Expr::Array(items, _)
-                    if items.iter().any(|item| matches!(item, Expr::DotVariant { .. })))) {
+                if matches!(&c.value, Expr::StructLit { .. })
+                    || !c.is_pub
+                        && (matches!(&c.value, Expr::Call { .. })
+                            || matches!(&c.value, Expr::Array(items, _)
+                                if items.iter().any(|item| matches!(item, Expr::DotVariant { .. }))))
+                {
                     self.enum_tables.insert(id);
                 }
             }
@@ -1172,8 +1181,17 @@ impl BloodCtx<'_> {
             let sname = safe_ident(name);
             if self.reused_matches.contains(&sname) {
                 if let Some(ty) = self.lookup_type(&sname) {
+                    let non_copy_opt = ty
+                        .strip_prefix("Option<")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .is_some_and(|inner| {
+                            !is_int_type_name(inner)
+                                && !is_float_type_name(inner)
+                                && !matches!(inner, "bool" | "char" | "str")
+                                && !self.copy_records.contains(inner)
+                        });
                     if !self.copy_records.contains(&ty)
-                        && (ty.starts_with("Option<")
+                        && (non_copy_opt
                             || self.aggregates.get(&ty).is_some_and(|e| !derives_copy(&e.attrs)))
                     {
                         return self.clone_value(&ty, &sname);
@@ -1708,6 +1726,17 @@ impl BloodCtx<'_> {
                 }
                 if let Some(other) = fallback {
                     let mut pattern = self.render_pattern(pat);
+                    let mut effective_pat = pat.clone();
+                    if matches!(pat, Pattern::Variant { name, .. } if name == "Ok")
+                        && self
+                            .infer_expr_type(init)
+                            .is_some_and(|t| t.starts_with("Option<"))
+                    {
+                        pattern = render_option_pat(&pattern);
+                        if let Pattern::Variant { name, .. } = &mut effective_pat {
+                            *name = "Some".to_owned();
+                        }
+                    }
                     if let Expr::Unary("try", e, _) = init {
                         if matches!(e.as_ref(), Expr::Call{callee,..} if matches!(callee.as_ref(),Expr::Field(_,name,_) if name=="pop")) {
                             pattern = render_option_pat(&pattern);
@@ -1726,8 +1755,8 @@ impl BloodCtx<'_> {
                     self.em.writeln(&format!("let {pattern} = {value} else {{ {body} }}"));
                     let ty = self.infer_expr_type(init);
                     let mut bindings=BTreeMap::new();
-                    bind_match_pat_type(pat,ty.as_deref(),&mut bindings);
-                    self.bind_record_fields(pat,ty.as_deref(),&mut bindings);
+                    bind_match_pat_type(&effective_pat,ty.as_deref(),&mut bindings);
+                    self.bind_record_fields(&effective_pat,ty.as_deref(),&mut bindings);
                     if let Some(scope) = self.local_types.last_mut() {
                         scope.extend(bindings);
                     }
@@ -1963,7 +1992,8 @@ impl BloodCtx<'_> {
                 }
                 if let Some((id,errors))=&self.error_union {
                     if let Some(ty)=self.infer_expr_type(expr).filter(|t|errors.contains(t)) {
-                        s=format!("{id}.From_{ty}({s})");
+                        let enum_base = id.split('<').next().unwrap_or(id);
+                        s=format!("{enum_base}.From_{ty}({s})");
                     } else {
                         self.em.diag("M_BLOOD_MULTI_FAILS",*line,"cannot determine error union variant");
                     }
@@ -2691,6 +2721,7 @@ impl BloodCtx<'_> {
                         "to_usize" => return Some("usize".to_owned()),
                         "to_f32" => return Some("f32".to_owned()),
                         "to_f64" => return Some("f64".to_owned()),
+                        "abs" if args.is_empty() && owner.as_deref().is_some_and(|t| is_float_type_name(t) || is_int_type_name(t)) => return owner,
                         "to_bits" => return Some(if owner.as_deref() == Some("f64") { "u64" } else { "u32" }.into()),
                         "next_word" => return Some("(u64, u64)".to_owned()),
                         "byte" => return Some("u8".to_owned()),
@@ -4316,10 +4347,17 @@ impl BloodCtx<'_> {
             }
         }
         if let Some(s) = self.render_lanes(op, lhs, rhs, lt.as_deref(), rt.as_deref()) { return s; }
-        let shared = expected_ty
-            .filter(|t| is_int_type_name(t) || is_float_type_name(t))
-            .or_else(|| lt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)))
-            .or_else(|| rt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)));
+        let shared = if matches!(op, "&" | "|" | "^") {
+            lt.as_deref()
+                .filter(|t| is_int_type_name(t))
+                .or_else(|| rt.as_deref().filter(|t| is_int_type_name(t)))
+                .or_else(|| expected_ty.filter(|t| is_int_type_name(t)))
+        } else {
+            expected_ty
+                .filter(|t| is_int_type_name(t) || is_float_type_name(t))
+                .or_else(|| lt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)))
+                .or_else(|| rt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)))
+        };
 
         let l = self.render_expr(lhs, shared);
         let shift = matches!(op, "<<" | ">>");
@@ -4448,6 +4486,9 @@ fn blood_std_const(ty: &str, name: &str) -> Option<&'static str> {
         ("bigint", "MAX_LIMBS") => Some("8388608u64"),
         ("f64", "INF") => Some("0x7ff0000000000000u64"),
         ("f64", "SIGN") => Some("0x8000000000000000u64"),
+        ("f32", "SIGN") => Some("0x80000000u32"),
+        ("f32", "PI") => Some("3.141592653589793f32"),
+        ("f32", "TAU") => Some("6.283185307179586f32"),
         ("f32", "EPSILON") => Some("1.1920928955078125e-7f32"),
         ("f64", "EPSILON") => Some("2.220446049250313e-16f64"),
         ("f32", "MIN") => Some("f32.from_bits(0xff7fffffu32)"),

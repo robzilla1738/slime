@@ -245,6 +245,24 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 ));
             }
         }
+        if class == "std.text" && method == "get_view" {
+            if let [text, start, end] = args {
+                self.declare(
+                    "text_get_view",
+                    "fn _blood_text_get_view(text: str, start: u64, end: u64) -> Option<str> from text {
+    let bytes = text.as_bytes()
+    if start > end || end > bytes.len().to_u64() { return None }
+    str.view_utf8(bytes[start.to_usize()..end.to_usize()])
+}",
+                );
+                return Some(format!(
+                    "_blood_text_get_view({}, {}, {})",
+                    self.render_expr(&text.2, Some("str")),
+                    self.render_expr(&start.2, Some("u64")),
+                    self.render_expr(&end.2, Some("u64"))
+                ));
+            }
+        }
         if !self.compact_text && class == "std.text" {
             match (method, args) {
                 ("with_capacity", [n]) => {

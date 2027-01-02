@@ -145,7 +145,15 @@ impl BloodCtx<'_> {
                 "std.f32" | "std.f64",
                 "pow" | "ln" | "exp" | "exp2" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt"
                 | "cbrt" | "min" | "max" | "clamp" | "copysign" | "from_bits" | "fma"
-                | "rem_euclid",
+                | "rem_euclid"
+                | "ceil"
+                | "floor"
+                | "fract"
+                | "black_box"
+                | "acos"
+                | "atan2"
+                | "hypot"
+                | "lerp",
             ) => Some(class[4..].into()),
             (
                 "std.BitSet",
@@ -924,6 +932,37 @@ pub enum Ordering { Less, Equal, Greater }",
             let name = format!("_blood_{elem}_{method}{n}");
             let slice = format!("[{elem}]");
             return match (method, args) {
+                ("min", [a, b]) => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(a: {ty}, b: {ty}) -> {ty} {{
+    let mut out = a
+    for i in 0usize..{n}usize {{ if b[i] < out[i] {{ out[i] = b[i] }} }}
+    out
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {})",
+                        self.render_expr(&a.2, Some(&ty)),
+                        self.render_expr(&b.2, Some(&ty))
+                    ))
+                }
+                ("reduce_min" | "reduce_max", [v]) => {
+                    let cmp = if method == "reduce_min" { "<" } else { ">" };
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v: {ty}) -> {elem} {{
+    let mut acc = v[0]
+    for i in 1usize..{n}usize {{ if v[i] {cmp} acc {{ acc = v[i] }} }}
+    acc
+}}"
+                        ),
+                    );
+                    Some(format!("{name}({})", self.render_expr(&v.2, Some(&ty))))
+                }
                 ("reduce_add", [v]) if elem.starts_with('f') => {
                     self.declare(
                         &name,
@@ -2129,9 +2168,19 @@ impl BloodCtx<'_> {
             ("rem_euclid", 2) => "let r = x % y\n    if r < 0.0 { r + y.abs() } else { r }".into(),
             ("ln", 1) => "x.log()".into(),
             ("exp2", 1) => "exp2(x)".into(),
-            ("exp" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt", 1) => {
+            ("exp" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt" | "ceil" | "floor", 1) => {
                 format!("x.{method}()")
             }
+            ("fract", 1) => format!("if x >= 0.0{ty} {{ x - x.floor() }} else {{ x - x.ceil() }}"),
+            ("black_box", 1) => "x".into(),
+            ("acos", 1) => "acos(x)".into(),
+            ("atan2", 2) => "atan2(x, y)".into(),
+            ("hypot", 2) => format!(
+                "let ax = x.abs()\n    let ay = y.abs()\n    let m = ax.max(ay)\n    if m == 0.0{ty} || (m - m) != 0.0{ty} {{ ax + ay }} else {{ let sx = ax / m\n        let sy = ay / m\n        m * (sx * sx + sy * sy).sqrt() }}"
+            ),
+            ("lerp", 3) => format!(
+                "if x != x || y != y || z != z {{ return x + y + z }}\n    if (x <= 0.0{ty} && y >= 0.0{ty}) || (x >= 0.0{ty} && y <= 0.0{ty}) {{ return z * y + (1.0{ty} - z) * x }}\n    if z == 1.0{ty} {{ return y }}\n    let r = x + z * (y - x)\n    if r != r {{ return r }}\n    if (z > 1.0{ty}) == (y > x) {{ r.max(y) }} else {{ r.min(y) }}"
+            ),
             ("pow" | "min" | "max", 2) => format!("x.{method}(y)"),
             ("clamp", 3) => "x.clamp(y, z)".into(),
             _ => return None,

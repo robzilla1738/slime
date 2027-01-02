@@ -183,8 +183,8 @@ impl BloodCtx<'_> {
     ) -> String {
         let ret_ty = expected
             .and_then(|ty| ty.rsplit_once(") -> Result<"))
-            .and_then(|(_, rest)| rest.split_once(", "))
-            .map(|(ok, _)| ok)
+            .and_then(|(_, rest)| rest.strip_suffix('>'))
+            .and_then(|inner| super::type_components(inner).next())
             .unwrap_or("()");
         let forwarded = self.current_failure.as_ref().filter(|error| {
             expected.is_some_and(|ty| ty.ends_with(&format!(", {error}>")))

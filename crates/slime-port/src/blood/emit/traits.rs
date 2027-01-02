@@ -475,31 +475,65 @@ impl BloodCtx<'_> {
         {
             return;
         }
-        let mut fields = Vec::with_capacity(st.fields.len());
-        for field in &st.fields {
-            let layout = match &field.ty {
-                TypeExpr::Slice(_) => (16, 8),
-                _ => {
-                    let Some(n) = scalar_width(&self.fmt_type(&field.ty)) else {
-                        return;
-                    };
-                    (n, n)
+        self.pending_layouts.push((st.clone(), alias.map(str::to_owned)));
+    }
+
+    pub(super) fn resolve_layouts(&mut self) {
+        let pending = std::mem::take(&mut self.pending_layouts);
+        loop {
+            let before = self.packed_layouts.len();
+            for (st, alias) in &pending {
+                let key = safe_ident(alias.as_deref().unwrap_or(&st.name));
+                if self.packed_layouts.contains_key(&key) {
+                    continue;
                 }
-            };
-            fields.push(layout);
+                let mut fields = Vec::with_capacity(st.fields.len());
+                let mut resolved = true;
+                for field in &st.fields {
+                    let Some(layout) = self.type_layout(&field.ty) else {
+                        resolved = false;
+                        break;
+                    };
+                    fields.push(layout);
+                }
+                if !resolved {
+                    continue;
+                }
+                if !st.attrs.iter().any(|a| a.name == "repr") {
+                    fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
+                }
+                let mut size = 0u64;
+                let mut alignment = 1u64;
+                for (width, align) in fields {
+                    size = size.next_multiple_of(align) + width;
+                    alignment = alignment.max(align);
+                }
+                let total = size.next_multiple_of(alignment);
+                self.packed_layouts.insert(key.clone(), (total, alignment));
+                self.packed_sizes.insert(key, total);
+            }
+            if self.packed_layouts.len() == before {
+                break;
+            }
         }
-        if !st.attrs.iter().any(|a| a.name == "repr") {
-            fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
+    }
+
+    fn type_layout(&self, ty: &TypeExpr) -> Option<(u64, u64)> {
+        match ty {
+            TypeExpr::Slice(_) => Some((16, 8)),
+            TypeExpr::Array(elem, len) => {
+                let (w, a) = self.type_layout(elem)?;
+                let n = len.parse::<u64>().ok()?;
+                Some((w.next_multiple_of(a) * n, a))
+            }
+            _ => {
+                let name = self.fmt_type(ty);
+                if let Some(w) = scalar_width(&name) {
+                    Some((w, w))
+                } else {
+                    self.packed_layouts.get(&safe_ident(&name)).copied()
+                }
+            }
         }
-        let mut size = 0u64;
-        let mut alignment = 1;
-        for (width, align) in fields {
-            size = size.next_multiple_of(align) + width;
-            alignment = alignment.max(align);
-        }
-        self.packed_sizes.insert(
-            safe_ident(alias.unwrap_or(&st.name)),
-            size.next_multiple_of(alignment),
-        );
     }
 }
