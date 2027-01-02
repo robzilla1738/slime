@@ -426,7 +426,7 @@ fn skip_template_expr(src: &str, i: &mut usize, line: &mut usize) {
             while *i < bytes.len() && bytes[*i] != b'\n' {
                 *i += 1;
             }
-        } else if b == b'/' && bytes.get(*i + 1) == Some(&b'*') {
+                } else if b == b'/' && bytes.get(*i + 1) == Some(&b'*') {
             *i += 2;
             while *i + 1 < bytes.len() {
                 if bytes[*i] == b'\n' {
@@ -437,6 +437,36 @@ fn skip_template_expr(src: &str, i: &mut usize, line: &mut usize) {
                     break;
                 }
                 *i += 1;
+            }
+        } else if b == b'/' && bytes.get(*i + 1).is_some_and(|c| *c != b'\n') && {
+            let mut k = *i;
+            while k > 0 && matches!(bytes[k - 1], b' ' | b'\t') {
+                k -= 1;
+            }
+            k == 0 || matches!(bytes[k - 1], b'(' | b',' | b'=' | b':' | b'[' | b'{' | b'!' | b'?' | b'&' | b'|' | b';')
+        } {
+            let start_re = *i;
+            *i += 1;
+            let mut in_cls = false;
+            let mut closed = false;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                if bytes[*i] == b'\\' {
+                    *i = (*i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[*i] == b'[' {
+                    in_cls = true;
+                } else if bytes[*i] == b']' {
+                    in_cls = false;
+                } else if bytes[*i] == b'/' && !in_cls {
+                    *i += 1;
+                    closed = true;
+                    break;
+                }
+                *i += 1;
+            }
+            if !closed {
+                *i = start_re + 1;
             }
         } else if b == b'{' {
             depth += 1;

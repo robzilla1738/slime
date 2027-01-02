@@ -147,8 +147,8 @@ pub struct SwitchCase {
 pub enum Stmt {
     /// Object binding, with fields, optional defaults, source, and line.
     ObjectBinding(Vec<(String, Option<Expr>)>, Expr, usize),
-    /// Array destructuring binding `const [a, , b] = expr`.
-    ArrayBinding(Vec<Option<String>>, Expr, usize),
+    /// Array destructuring binding `const [a, , ...rest] = expr`.
+    ArrayBinding(Vec<(Option<String>, bool)>, Expr, usize),
     /// Multiple comma-separated variable declarators in one statement.
     Decls(Vec<Stmt>),
     /// `const`/`let`/`var` declaration.
@@ -301,12 +301,12 @@ pub enum Expr {
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>, usize),
     /// Type assertion `expr as T`.
     As(Box<Expr>, String, usize),
-    /// Function call.
-    Call(Box<Expr>, Vec<Expr>, usize),
+    /// Function call (with optional-chaining flag for `fn?.(args)`).
+    Call(Box<Expr>, Vec<Expr>, bool, usize),
     /// `new Ctor<T...>(args)`.
     New(Box<Expr>, Vec<String>, Vec<Expr>, usize),
-    /// Index access `base[idx]`.
-    Index(Box<Expr>, Box<Expr>, usize),
+    /// Index access `base[idx]` (with optional-chaining flag for `base?.[idx]`).
+    Index(Box<Expr>, Box<Expr>, bool, usize),
     /// Member access `base.field` (or `base?.field`).
     Member {
         /// Base expression.
@@ -340,9 +340,9 @@ impl Expr {
             | Self::Binary(_, _, _, l)
             | Self::Ternary(_, _, _, l)
             | Self::As(_, _, l)
-            | Self::Call(_, _, l)
+            | Self::Call(_, _, _, l)
             | Self::New(_, _, _, l)
-            | Self::Index(_, _, l)
+            | Self::Index(_, _, _, l)
             | Self::Member { line: l, .. } => *l,
         }
     }

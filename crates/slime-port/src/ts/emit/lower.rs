@@ -79,9 +79,15 @@ impl TsCtx {
                 .ty
                 .as_deref()
                 .map(map_ts_type)
+                .or_else(|| p.default.as_ref().and_then(|d| self.infer_type(d)))
                 .unwrap_or_else(|| "f64".to_owned());
-            scope.insert(pname.clone(), mapped.clone());
-            params_out.push(format!("{pname}: {mapped}"));
+            let final_ty = if p.optional && !mapped.starts_with("Option<") {
+                format!("Option<{mapped}>")
+            } else {
+                mapped
+            };
+            scope.insert(pname.clone(), final_ty.clone());
+            params_out.push(format!("{pname}: {final_ty}"));
         }
         self.em.writeln(&format!(
             "pub fn new({}) -> {sname} {{",
@@ -99,7 +105,7 @@ impl TsCtx {
         ));
         let prev_ctor = std::mem::replace(&mut self.in_ctor, true);
         for st in &ctor.body {
-            if let Stmt::Expr(Expr::Call(callee, args, _), _) = st {
+            if let Stmt::Expr(Expr::Call(callee, args, false, _), _) = st {
                 if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "super") {
                     if let Some(parent_name) = extends {
                         self.emit_super_ctor(parent_name, args);
@@ -307,6 +313,102 @@ impl TsCtx {
         expected_ty: Option<&str>,
     ) -> Option<String> {
         let bty = self.infer_type(base);
+        if matches!(base, Expr::Ident(n, _) if n == "Object") {
+            match (field, args) {
+                ("keys", [obj]) => {
+                    let raw = self.infer_type(obj)?;
+                    let oty = self.type_alias_map.get(base_type_name(&raw)).cloned().unwrap_or(raw);
+                    if oty.starts_with("Map<") {
+                        let o = self.render_expr(obj, None);
+                        let ks = self.next_tmp("keys");
+                        let k = self.next_tmp("k");
+                        return Some(format!("{{ let mut {ks} = Vec.new(); for ({k}, _) in {o} {{ {ks}.push({k}) }}; {ks} }}"));
+                    }
+                    if let Some(shape) = self.struct_shapes.get(&oty) {
+                        let names: Vec<String> = shape
+                            .iter()
+                            .map(|(fk, _)| escape_slime_string(fk))
+                            .collect();
+                        return Some(format!("[{}]", names.join(", ")));
+                    }
+                }
+                ("values", [obj]) => {
+                    let raw = self.infer_type(obj)?;
+                    let oty = self.type_alias_map.get(base_type_name(&raw)).cloned().unwrap_or(raw);
+                    if oty.starts_with("Map<") {
+                        let o = self.render_expr(obj, None);
+                        let vs = self.next_tmp("vals");
+                        let v = self.next_tmp("v");
+                        return Some(format!("{{ let mut {vs} = Vec.new(); for (_, {v}) in {o} {{ {vs}.push({v}) }}; {vs} }}"));
+                    }
+                }
+                ("entries", [obj]) => {
+                    let raw = self.infer_type(obj)?;
+                    let oty = self.type_alias_map.get(base_type_name(&raw)).cloned().unwrap_or(raw);
+                    if oty.starts_with("Map<") {
+                        let o = self.render_expr(obj, None);
+                        let es = self.next_tmp("ents");
+                        let k = self.next_tmp("k");
+                        let v = self.next_tmp("v");
+                        return Some(format!("{{ let mut {es} = Vec.new(); for ({k}, {v}) in {o} {{ {es}.push(({k}, {v})) }}; {es} }}"));
+                    }
+                }
+                ("is", [a, b]) => {
+                    let ta = self.infer_type(a);
+                    let ra = self.render_expr(a, None);
+                    let rb = self.render_expr(b, None);
+                    if matches!(ta.as_deref(), Some("f64")) {
+                        let x = self.next_tmp("oa");
+                        let y = self.next_tmp("ob");
+                        return Some(format!(
+                            "{{ let {x} = {ra}; let {y} = {rb}; if !({x} == {x}) {{ !({y} == {y}) }} else if {x} == 0.0 && {y} == 0.0 {{ (1.0 / {x}) == (1.0 / {y}) }} else {{ {x} == {y} }} }}"
+                        ));
+                    }
+                    return Some(format!("({ra}) == ({rb})"));
+                }
+                _ => {}
+            }
+        }
+        if matches!(base, Expr::Ident(n, _) if n == "Array") && field == "isArray" {
+            if let [arg] = args {
+                if let Some(aty) = self.infer_type(arg) {
+                    if aty.starts_with("Vec<") {
+                        return Some("true".to_owned());
+                    }
+                    if matches!(aty.as_str(), "f64" | "i64" | "i32" | "u32" | "u64" | "f32" | "bool" | "str" | "String" | "()")
+                        || aty.starts_with("Map<")
+                        || aty.starts_with("Set<")
+                        || aty.starts_with("fn(")
+                        || self.struct_shapes.contains_key(&aty)
+                        || self.union_defs.contains_key(&aty)
+                    {
+                        return Some("false".to_owned());
+                    }
+                }
+            }
+        }
+        if matches!(base, Expr::Ident(n, _) if n == "Number") {
+            if let [arg] = args {
+                match field {
+                    "isNaN" => {
+                        let a = self.render_expr(arg, Some("f64"));
+                        let t = self.next_tmp("nan");
+                        return Some(format!("{{ let {t} = {a}; !({t} == {t}) }}"));
+                    }
+                    "isFinite" => {
+                        let a = self.render_expr(arg, Some("f64"));
+                        let t = self.next_tmp("fin");
+                        return Some(format!("{{ let {t} = {a}; ({t} - {t}) == 0.0 }}"));
+                    }
+                    "isInteger" => {
+                        let a = self.render_expr(arg, Some("f64"));
+                        let t = self.next_tmp("int");
+                        return Some(format!("{{ let {t} = {a}; ({t} - {t}) == 0.0 && {t}.floor() == {t} }}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let is_map = bty.as_deref().is_some_and(|t| t.starts_with("Map<"));
         let is_set = bty.as_deref().is_some_and(|t| t.starts_with("Set<"));
         let is_vec = bty.as_deref().is_some_and(|t| t.starts_with("Vec<"));
@@ -354,8 +456,53 @@ impl TsCtx {
                         self.render_expr(sub, Some("str"))
                     ));
                 }
-                ("repeat", [n]) => return Some(format!("({}).repeat(({}).to_usize())", self.render_expr(base, None), self.render_expr(n, Some("f64")))),
+                ("repeat", [n]) => return Some(format!("({}).repeat(({}).trunc_i32().to_usize())", self.render_expr(base, None), self.render_expr(n, Some("f64")))),
                 ("split", [sep]) if is_str => return Some(format!("({}).split({})", self.render_expr(base, None), self.render_expr(sep, Some("str")))),
+                ("slice", [start]) if is_str => {
+                    let s = self.next_tmp("sl");
+                    let a = self.render_expr(base, None);
+                    let st = self.render_expr(start, Some("f64"));
+                    let n = self.next_tmp("sln");
+                    let i = self.next_tmp("sli");
+                    return Some(format!(
+                        "{{ let {s} = {a}; let {n} = {s}.len().to_f64(); let {i} = ({st}).trunc_i32().to_f64(); let _ts_lo = if {i} < 0.0 {{ let _x = {n} + {i}; if _x < 0.0 {{ 0usize }} else {{ _x.trunc_i32().to_usize() }} }} else if {i} > {n} {{ {s}.len() }} else {{ {i}.trunc_i32().to_usize() }}; {s}[_ts_lo..{s}.len()] }}"
+                    ));
+                }
+                ("slice", [start, end]) if is_str => {
+                    let s = self.next_tmp("sl");
+                    let a = self.render_expr(base, None);
+                    let st = self.render_expr(start, Some("f64"));
+                    let en = self.render_expr(end, Some("f64"));
+                    let n = self.next_tmp("sln");
+                    return Some(format!(
+                        "{{ let {s} = {a}; let {n} = {s}.len().to_f64(); let _a = {st}; let _b = {en}; let _ts_lo = if _a < 0.0 {{ let _x = {n} + _a; if _x < 0.0 {{ 0usize }} else {{ _x.trunc_i32().to_usize() }} }} else if _a > {n} {{ {s}.len() }} else {{ _a.trunc_i32().to_usize() }}; let _ts_hi = if _b < 0.0 {{ let _x = {n} + _b; if _x < 0.0 {{ 0usize }} else {{ _x.trunc_i32().to_usize() }} }} else if _b > {n} {{ {s}.len() }} else {{ _b.trunc_i32().to_usize() }}; if _ts_hi <= _ts_lo {{ \"\" }} else {{ {s}[_ts_lo.._ts_hi] }} }}"
+                    ));
+                }
+                ("charCodeAt", [idx]) if is_str => {
+                    let a = self.render_expr(base, None);
+                    let i = self.render_expr(idx, Some("f64"));
+                    let s = self.next_tmp("cc");
+                    let k = self.next_tmp("ci");
+                    return Some(format!(
+                        "{{ let {s} = ({a}).as_bytes(); let {k} = ({i}).trunc_i32().to_usize(); if {k} < {s}.len() {{ {s}[{k}].to_f64() }} else {{ 0.0 / 0.0 }} }}"
+                    ));
+                }
+                ("replaceAll", [from, to]) if is_str => {
+                    return Some(format!(
+                        "({}).replace({}, {})",
+                        self.render_expr(base, None),
+                        self.render_expr(from, Some("str")),
+                        self.render_expr(to, Some("str"))
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if is_vec {
+            let b = self.render_expr(base, None);
+            match (field, args) {
+                ("push", [v]) => return Some(format!("{b}.push({})", self.render_expr(v, None))),
+                ("pop", []) => return Some(format!("{b}.pop()")),
                 _ => {}
             }
         }
@@ -363,6 +510,72 @@ impl TsCtx {
             return self.try_render_array_chain(base, field, args, expected_ty);
         }
         None
+    }
+
+    pub(super) fn try_render_optional_method_call(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        args: &[Expr],
+    ) -> Option<String> {
+        let bty = self.infer_type(base)?;
+        let is_opt = bty.starts_with("Option<") && bty.ends_with('>');
+        let inner = if is_opt {
+            bty.strip_prefix("Option<")?.strip_suffix('>')?.to_owned()
+        } else if bty != "Any" {
+            bty
+        } else {
+            return None;
+        };
+        let tmp = self.next_tmp("opt");
+        let tmp_expr = if is_opt {
+            Expr::Ident(tmp.clone(), base.line())
+        } else {
+            base.clone()
+        };
+        let mut scope = BTreeMap::new();
+        if is_opt {
+            scope.insert(tmp.clone(), inner.clone());
+        }
+        self.local_types.push(scope);
+        let call_opt = self.try_render_method_call(&tmp_expr, field, args, None).or_else(|| {
+            if self.method_ret_types.contains_key(&(base_type_name(&inner).to_owned(), safe_ident(field))) {
+                let recv = if is_opt { tmp.clone() } else { self.render_expr(base, None) };
+                let rendered: Vec<String> = args.iter().map(|a| self.render_expr(a, None)).collect();
+                Some(format!("{recv}.{}({})", safe_ident(field), rendered.join(", ")))
+            } else {
+                None
+            }
+        });
+        let ret_ty = call_opt.as_ref().and_then(|_| {
+            self.infer_type(&Expr::Call(
+                Box::new(Expr::Member {
+                    base: Box::new(tmp_expr),
+                    field: field.to_owned(),
+                    optional: false,
+                    line: base.line(),
+                }),
+                args.to_vec(),
+                false,
+                base.line(),
+            ))
+        });
+        self.local_types.pop();
+        let call_s = call_opt?;
+        if !is_opt {
+            return if ret_ty.as_deref().is_some_and(|t| t.starts_with("Option<")) {
+                Some(call_s)
+            } else {
+                Some(format!("Some({call_s})"))
+            };
+        }
+        let b = self.render_expr(base, None);
+        let body = if ret_ty.as_deref().is_some_and(|t| t.starts_with("Option<")) {
+            call_s
+        } else {
+            format!("Some({call_s})")
+        };
+        Some(format!("match {b} {{ Some({tmp}) => {body}, None => None }}"))
     }
 
     fn try_render_array_chain(
@@ -557,8 +770,10 @@ fn subst_ts_stmt(stmt: &Stmt, map: &mut BTreeMap<String, String>) -> Stmt {
         }
         Stmt::ArrayBinding(names, src, line) => {
             let new_src = subst_ts_expr(src, map);
-            for n in names.iter().flatten() {
-                map.remove(&safe_ident(n));
+            for (n, _) in names {
+                if let Some(name) = n {
+                    map.remove(&safe_ident(name));
+                }
             }
             Stmt::ArrayBinding(names.clone(), new_src, *line)
         }
@@ -779,9 +994,10 @@ fn subst_ts_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
             *line,
         ),
         Expr::As(e, ty, line) => Expr::As(Box::new(subst_ts_expr(e, map)), ty.clone(), *line),
-        Expr::Call(c, args, line) => Expr::Call(
+        Expr::Call(c, args, opt, line) => Expr::Call(
             Box::new(subst_ts_expr(c, map)),
             args.iter().map(|a| subst_ts_expr(a, map)).collect(),
+            *opt,
             *line,
         ),
         Expr::New(c, targs, args, line) => Expr::New(
@@ -790,9 +1006,10 @@ fn subst_ts_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
             args.iter().map(|a| subst_ts_expr(a, map)).collect(),
             *line,
         ),
-        Expr::Index(b, i, line) => Expr::Index(
+        Expr::Index(b, i, opt, line) => Expr::Index(
             Box::new(subst_ts_expr(b, map)),
             Box::new(subst_ts_expr(i, map)),
+            *opt,
             *line,
         ),
         Expr::Member { base, field, optional, line } => Expr::Member {

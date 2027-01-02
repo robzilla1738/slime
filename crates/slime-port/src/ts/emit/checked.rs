@@ -212,6 +212,7 @@ impl TsCtx {
                 }
                 self.em.writeln(&format!("return Ok({val})"));
             }
+            Stmt::Decls(ss) if ss.is_empty() => {}
             Stmt::Expr(Expr::Ident(..), _) => {}
             _ => {
                 self.em
@@ -318,7 +319,7 @@ impl TsCtx {
                 out.push_str("TsValue.Text(text) }");
                 out
             }
-            Expr::Call(f, args, line) => self.checked_call(f, args, *line),
+            Expr::Call(f, args, _, line) => self.checked_call(f, args, *line),
             _ => self.unsupported(e.line(), "expression"),
         }
     }
@@ -375,7 +376,7 @@ impl TsCtx {
     }
 
     fn checked_match(&mut self, name: &str, expr: &Expr) -> Option<String> {
-        let Expr::Call(callee, args, _) = expr else {
+        let Expr::Call(callee, args, _, _) = expr else {
             return None;
         };
         let Expr::Member { base, field, .. } = callee.as_ref() else {
@@ -397,7 +398,7 @@ impl TsCtx {
     }
 
     pub(super) fn checked_assertion(&mut self, s: &Stmt) -> bool {
-        let Stmt::Expr(Expr::Call(f, args, _), line) = s else {
+        let Stmt::Expr(Expr::Call(f, args, _, _), line) = s else {
             return false;
         };
         let Expr::Member { base, field, .. } = f.as_ref() else {
@@ -419,7 +420,7 @@ impl TsCtx {
             base.as_ref()
         };
         let (actual, expected) = match target {
-            Expr::Call(c, params, _)
+            Expr::Call(c, params, _, _)
                 if matches!(c.as_ref(),Expr::Ident(n,_) if n=="expect") && params.len() == 1 =>
             {
                 (&params[0], args.first())

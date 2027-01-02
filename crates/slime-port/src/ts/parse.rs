@@ -108,80 +108,373 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn closing_angles(kind: &TokKind) -> usize {
+        match kind {
+            TokKind::Sym(">") => 1,
+            TokKind::Sym(">>") => 2,
+            TokKind::Sym(">>>") => 3,
+            _ => 0,
+        }
+    }
+
+    fn skip_angle_type_args(&mut self) {
+        if !self.eat_sym("<") {
+            return;
+        }
+        let mut angle = 1usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        while !self.is_eof() && angle > 0 {
+            let close = Self::closing_angles(&self.cur().kind);
+            if close > 0 && paren == 0 && bracket == 0 && brace == 0 {
+                angle = angle.saturating_sub(close);
+                self.pos += 1;
+                continue;
+            }
+            if close > 0 {
+                angle = angle.saturating_sub(close);
+                self.pos += 1;
+                continue;
+            }
+            match &self.cur().kind {
+                TokKind::Sym("<") => angle += 1,
+                TokKind::Sym("(") => paren += 1,
+                TokKind::Sym(")") => paren = paren.saturating_sub(1),
+                TokKind::Sym("[") => bracket += 1,
+                TokKind::Sym("]") => bracket = bracket.saturating_sub(1),
+                TokKind::Sym("{") => brace += 1,
+                TokKind::Sym("}") => brace = brace.saturating_sub(1),
+                _ => {}
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn is_object_type_before_body(&self) -> bool {
+        let mut i = self.pos;
+        // Skip type predicate prefix like `g is { ... }` or `asserts x is { ... }`.
+        while i < self.toks.len() && matches!(self.toks[i].kind, TokKind::Ident(_)) {
+            if matches!(self.toks[i].kind, TokKind::Ident(ref k) if k == "is" || k == "asserts") {
+                i += 1;
+                continue;
+            }
+            if matches!(self.toks.get(i + 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "is") {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if !matches!(self.toks.get(i).map(|t| &t.kind), Some(TokKind::Sym("{"))) {
+            return false;
+        }
+        let mut depth = 0usize;
+        while i < self.toks.len() {
+            match &self.toks[i].kind {
+                TokKind::Sym("{") => depth += 1,
+                TokKind::Sym("}") => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let mut j = i + 1;
+                        while matches!(self.toks.get(j).map(|t| &t.kind), Some(TokKind::Sym("[")))
+                            && matches!(self.toks.get(j + 1).map(|t| &t.kind), Some(TokKind::Sym("]")))
+                        {
+                            j += 2;
+                        }
+                        return matches!(
+                            self.toks.get(j).map(|t| &t.kind),
+                            Some(TokKind::Sym("{" | "|" | "&" | ";"))
+                        );
+                    }
+                }
+                TokKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn collect_type_text(&mut self) -> String {
-        self.collect_type_text_mode(false)
+        self.collect_type_text_for(false, false)
     }
 
     fn collect_type_text_mode(&mut self, allow_top_brace: bool) -> String {
+        self.collect_type_text_for(allow_top_brace, false)
+    }
+
+    fn collect_type_text_for(&mut self, allow_top_brace: bool, in_expr_as: bool) -> String {
+        self.collect_type_text_opts(allow_top_brace, in_expr_as, false)
+    }
+
+    fn collect_type_text_opts(
+        &mut self,
+        allow_top_brace: bool,
+        in_expr_as: bool,
+        for_arrow_ret: bool,
+    ) -> String {
         let mut out = String::new();
         let mut angle = 0usize;
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut brace = 0usize;
+        let mut prev_line = self.line();
+        let mut prev_continues = true;
+        let mut saw_extends = false;
+        let starts_fn_type = if self.check_sym("(") {
+            let mut i = self.pos;
+            let mut d = 0usize;
+            let mut matched = false;
+            while i < self.toks.len() {
+                match &self.toks[i].kind {
+                    TokKind::Sym("(") => d += 1,
+                    TokKind::Sym(")") => {
+                        d = d.saturating_sub(1);
+                        if d == 0 {
+                            matched = matches!(self.toks.get(i + 1).map(|t| &t.kind), Some(TokKind::Sym("=>")));
+                            break;
+                        }
+                    }
+                    TokKind::Eof => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            matched
+        } else if self.check_sym("<") {
+            let mut i = self.pos + 1;
+            let mut angle = 1usize;
+            while i < self.toks.len() && angle > 0 {
+                let close = Self::closing_angles(&self.toks[i].kind);
+                if close > 0 {
+                    angle = angle.saturating_sub(close);
+                    i += 1;
+                    continue;
+                }
+                if matches!(self.toks[i].kind, TokKind::Sym("<")) {
+                    angle += 1;
+                } else if matches!(self.toks[i].kind, TokKind::Eof) {
+                    break;
+                }
+                i += 1;
+            }
+            if angle == 0 && matches!(self.toks.get(i).map(|t| &t.kind), Some(TokKind::Sym("("))) {
+                let mut d = 0usize;
+                let mut matched = false;
+                while i < self.toks.len() {
+                    match &self.toks[i].kind {
+                        TokKind::Sym("(") => d += 1,
+                        TokKind::Sym(")") => {
+                            d = d.saturating_sub(1);
+                            if d == 0 {
+                                matched = matches!(self.toks.get(i + 1).map(|t| &t.kind), Some(TokKind::Sym("=>")));
+                                break;
+                            }
+                        }
+                        TokKind::Eof => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                matched
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         while !self.is_eof() {
             let at_top = angle == 0 && paren == 0 && bracket == 0 && brace == 0;
-            if at_top
-                && (self.check_sym("=")
+            let cur_line = self.line();
+            let cur_is_arrow_type = !for_arrow_ret
+                && {
+                    let s = out.trim_start();
+                    s.starts_with('(')
+                        || s.starts_with('<')
+                        || s.starts_with("new(")
+                        || s.starts_with("new ")
+                        || s.starts_with("abstract ")
+                        || out.ends_with(')')
+                }
+                || (for_arrow_ret && starts_fn_type && !out.contains("=>"));
+            if at_top {
+                let cur_continues = match &self.cur().kind {
+                    TokKind::Sym("|" | "&" | "<" | "[" | "." | "=>") => true,
+                    TokKind::Sym("?" | ":") => !in_expr_as || saw_extends,
+                    TokKind::Ident(id) => matches!(id.as_str(), "extends" | "is"),
+                    _ => false,
+                };
+                if !out.is_empty() && cur_line > prev_line && !prev_continues && !cur_continues {
+                    break;
+                }
+                if !out.is_empty()
+                    && cur_line > prev_line
+                    && !in_expr_as
+                    && self.check_sym("[")
+                    && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+                    && matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Sym(":")))
+                {
+                    break;
+                }
+                if self.check_sym("=")
                     || self.check_sym(",")
                     || self.check_sym(")")
                     || self.check_sym("}")
                     || self.check_sym(";")
+                    || (in_expr_as
+                        && (self.check_sym("]")
+                            || (!saw_extends && (self.check_sym(":") || self.check_sym("?")))
+                            || matches!(
+                                self.cur().kind,
+                                TokKind::Sym(
+                                    "&&" | "||"
+                                        | "??"
+                                        | "==="
+                                        | "!=="
+                                        | "=="
+                                        | "!="
+                                        | "<="
+                                        | ">="
+                                        | "+"
+                                        | "-"
+                                        | "*"
+                                        | "/"
+                                        | "%"
+                                        | "^"
+                                        | "<<"
+                                        | "**"
+                                        | "+="
+                                        | "-="
+                                        | "*="
+                                        | "/="
+                                        | "%="
+                                        | "&="
+                                        | "|="
+                                        | "^="
+                                        | "<<="
+                                        | ">>="
+                                        | ">>>="
+                                        | "??="
+                                        | "&&="
+                                        | "||="
+                                        | "**="
+                                )
+                            )
+                            || self.check_kw("in")
+                            || self.check_kw("instanceof")
+                            || self.check_kw("as")
+                            || self.check_kw("satisfies")))
                     || (!allow_top_brace && self.check_sym("{"))
-                    || (self.check_sym("=>") && !out.trim_start().starts_with('(')))
-            {
-                break;
+                    || (allow_top_brace && !prev_continues && !out.is_empty() && self.check_sym("{"))
+                    || (self.check_sym("=>") && !cur_is_arrow_type)
+                {
+                    break;
+                }
+            }
+            if in_expr_as && at_top && self.check_kw("extends") {
+                saw_extends = true;
+            }
+            let close = Self::closing_angles(&self.cur().kind);
+            if close > 0 {
+                if angle == 0 {
+                    break;
+                }
+                if close > angle {
+                    break;
+                }
+                angle -= close;
+                for _ in 0..close {
+                    out.push('>');
+                }
+                prev_continues = false;
+                prev_line = cur_line;
+                self.pos += 1;
+                continue;
             }
             match &self.cur().kind {
                 TokKind::Sym("<") => {
                     angle += 1;
                     out.push('<');
-                }
-                TokKind::Sym(">") => {
-                    if angle == 0 {
-                        break;
-                    }
-                    angle -= 1;
-                    out.push('>');
+                    prev_continues = true;
                 }
                 TokKind::Sym("(") => {
                     paren += 1;
                     out.push('(');
+                    prev_continues = true;
                 }
                 TokKind::Sym(")") => {
                     paren = paren.saturating_sub(1);
                     out.push(')');
+                    prev_continues = false;
                 }
                 TokKind::Sym("[") => {
                     bracket += 1;
                     out.push('[');
+                    prev_continues = true;
                 }
                 TokKind::Sym("]") => {
                     bracket = bracket.saturating_sub(1);
                     out.push(']');
+                    prev_continues = false;
                 }
                 TokKind::Sym("{") => {
                     brace += 1;
                     out.push('{');
+                    prev_continues = true;
                 }
                 TokKind::Sym("}") => {
                     brace = brace.saturating_sub(1);
                     out.push('}');
+                    prev_continues = false;
                 }
-                TokKind::Sym(s) => out.push_str(s),
-                TokKind::Ident(s) | TokKind::Num(s) => {
+                TokKind::Sym(s) => {
+                    prev_continues = matches!(
+                        *s,
+                        "|" | "&" | "," | "." | ":" | "?" | "=>" | "..." | "-"
+                    );
+                    out.push_str(s);
+                }
+                TokKind::Ident(s) => {
                     if out.ends_with(|c: char| c.is_ascii_alphanumeric()) {
                         out.push(' ');
                     }
+                    prev_continues = matches!(
+                        s.as_str(),
+                        "extends"
+                            | "keyof"
+                            | "typeof"
+                            | "readonly"
+                            | "infer"
+                            | "is"
+                            | "asserts"
+                            | "unique"
+                            | "new"
+                            | "in"
+                            | "out"
+                            | "abstract"
+                    );
                     out.push_str(s);
                 }
-                TokKind::Template(_) => out.push_str("string"),
+                TokKind::Num(s) => {
+                    if out.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                        out.push(' ');
+                    }
+                    prev_continues = false;
+                    out.push_str(s);
+                }
+                TokKind::Template(_) => {
+                    out.push_str("string");
+                    prev_continues = false;
+                }
                 TokKind::Str(s) => {
                     out.push('"');
                     out.push_str(s);
                     out.push('"');
+                    prev_continues = false;
                 }
-                _ => {}
+                _ => prev_continues = false,
             }
+            prev_line = cur_line;
             self.pos += 1;
         }
         out.trim().to_owned()
@@ -282,19 +575,55 @@ impl<'a> Parser<'a> {
 
         let is_export = self.eat_kw("export");
         let is_default = is_export && self.eat_kw("default");
-        if is_export {
-            if self.check_kw("type") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("{"))) {
+        if is_export && !is_default {
+            if self.check_kw("type")
+                && matches!(
+                    self.peek(1).map(|t| &t.kind),
+                    Some(TokKind::Sym("{" | "*"))
+                )
+            {
                 self.pos += 1;
-                return self.parse_named_import(true, line);
+                if self.check_sym("{") {
+                    return self.parse_named_import(true, line);
+                }
             }
             if self.check_sym("{") {
                 return self.parse_named_import(true, line);
             }
+            if self.eat_sym("=") {
+                let _ = self.parse_assign_expr()?;
+                self.eat_sym(";");
+                return Ok(Item::Import("export =".to_owned(), line));
+            }
             if self.eat_sym("*") {
+                let mut summary = String::from("export *");
+                let mut prev_line = line;
                 while !self.is_eof() && !self.eat_sym(";") {
+                    if self.line() > prev_line
+                        && !self.check_kw("from")
+                        && !self.check_kw("as")
+                        && !self.check_kw("with")
+                        && !self.check_kw("assert")
+                        && !matches!(self.cur().kind, TokKind::Str(_))
+                    {
+                        break;
+                    }
+                    match &self.cur().kind {
+                        TokKind::Ident(s) => {
+                            summary.push(' ');
+                            summary.push_str(s);
+                        }
+                        TokKind::Str(s) => {
+                            summary.push_str(" \"");
+                            summary.push_str(s);
+                            summary.push('"');
+                        }
+                        _ => {}
+                    }
+                    prev_line = self.line();
                     self.pos += 1;
                 }
-                return Ok(Item::Import("export".to_owned(), line));
+                return Ok(Item::Import(summary, line));
             }
         }
         let is_declare = self.eat_kw("declare");
@@ -344,6 +673,11 @@ impl<'a> Parser<'a> {
         if is_export && (self.check_kw("const") || self.check_kw("let") || self.check_kw("var")) {
             return Ok(Item::ExportBinding(self.parse_stmt()?));
         }
+        if is_default {
+            let expr = self.parse_assign_expr()?;
+            self.eat_sym(";");
+            return Ok(Item::Stmt(Stmt::Expr(expr, line)));
+        }
         Ok(Item::Stmt(self.parse_stmt()?))
     }
 
@@ -352,23 +686,62 @@ impl<'a> Parser<'a> {
         if !self.eat_sym("<") {
             return names;
         }
-        let mut depth = 1usize;
+        let mut angle = 1usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
         let mut expecting_name = true;
-        while !self.is_eof() && depth > 0 {
-            if self.eat_sym("<") || self.eat_sym("(") || self.eat_sym("[") || self.eat_sym("{") {
-                depth += 1;
-            } else if self.eat_sym(">") || self.eat_sym(")") || self.eat_sym("]") || self.eat_sym("}") {
-                depth -= 1;
-            } else if depth == 1 && self.eat_sym(",") {
-                expecting_name = true;
-            } else if depth == 1 && expecting_name {
-                if let TokKind::Ident(n) = &self.cur().kind {
-                    names.push(n.clone());
-                    expecting_name = false;
+        while !self.is_eof() && angle > 0 {
+            let close = Self::closing_angles(&self.cur().kind);
+            if close > 0 {
+                angle = angle.saturating_sub(close);
+                self.pos += 1;
+                continue;
+            }
+            let at_top = angle == 1 && paren == 0 && bracket == 0 && brace == 0;
+            match &self.cur().kind {
+                TokKind::Sym("<") => {
+                    angle += 1;
+                    self.pos += 1;
                 }
-                self.pos += 1;
-            } else {
-                self.pos += 1;
+                TokKind::Sym("(") => {
+                    paren += 1;
+                    self.pos += 1;
+                }
+                TokKind::Sym(")") => {
+                    paren = paren.saturating_sub(1);
+                    self.pos += 1;
+                }
+                TokKind::Sym("[") => {
+                    bracket += 1;
+                    self.pos += 1;
+                }
+                TokKind::Sym("]") => {
+                    bracket = bracket.saturating_sub(1);
+                    self.pos += 1;
+                }
+                TokKind::Sym("{") => {
+                    brace += 1;
+                    self.pos += 1;
+                }
+                TokKind::Sym("}") => {
+                    brace = brace.saturating_sub(1);
+                    self.pos += 1;
+                }
+                TokKind::Sym(",") if at_top => {
+                    expecting_name = true;
+                    self.pos += 1;
+                }
+                TokKind::Ident(n) if at_top && expecting_name => {
+                    if !matches!(n.as_str(), "const" | "in" | "out") {
+                        names.push(n.clone());
+                        expecting_name = false;
+                    }
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos += 1;
+                }
             }
         }
         names
@@ -379,27 +752,59 @@ impl<'a> Parser<'a> {
         if !self.eat_sym("<") {
             return args;
         }
-        let mut depth = 1usize;
+        let mut angle = 1usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
         let mut cur = String::new();
-        while !self.is_eof() && depth > 0 {
-            match &self.cur().kind {
-                TokKind::Sym("<") => {
-                    depth += 1;
-                    cur.push('<');
-                }
-                TokKind::Sym(">") => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let t = cur.trim();
-                        if !t.is_empty() {
-                            args.push(t.to_owned());
-                        }
-                        self.pos += 1;
-                        break;
+        while !self.is_eof() && angle > 0 {
+            let close = Self::closing_angles(&self.cur().kind);
+            if close > 0 {
+                if close >= angle && paren == 0 && bracket == 0 && brace == 0 {
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        args.push(t.to_owned());
                     }
+                    self.pos += 1;
+                    break;
+                }
+                angle = angle.saturating_sub(close);
+                for _ in 0..close {
                     cur.push('>');
                 }
-                TokKind::Sym(",") if depth == 1 => {
+                self.pos += 1;
+                continue;
+            }
+            match &self.cur().kind {
+                TokKind::Sym("<") => {
+                    angle += 1;
+                    cur.push('<');
+                }
+                TokKind::Sym("(") => {
+                    paren += 1;
+                    cur.push('(');
+                }
+                TokKind::Sym(")") => {
+                    paren = paren.saturating_sub(1);
+                    cur.push(')');
+                }
+                TokKind::Sym("[") => {
+                    bracket += 1;
+                    cur.push('[');
+                }
+                TokKind::Sym("]") => {
+                    bracket = bracket.saturating_sub(1);
+                    cur.push(']');
+                }
+                TokKind::Sym("{") => {
+                    brace += 1;
+                    cur.push('{');
+                }
+                TokKind::Sym("}") => {
+                    brace = brace.saturating_sub(1);
+                    cur.push('}');
+                }
+                TokKind::Sym(",") if angle == 1 && paren == 0 && bracket == 0 && brace == 0 => {
                     let t = cur.trim();
                     if !t.is_empty() {
                         args.push(t.to_owned());
@@ -429,7 +834,11 @@ impl<'a> Parser<'a> {
         };
         if self.eat_kw("extends") {
             while !self.is_eof() && !self.check_sym("{") {
-                self.pos += 1;
+                if self.check_sym("<") {
+                    self.skip_angle_type_args();
+                } else {
+                    self.pos += 1;
+                }
             }
         }
         self.expect_sym("{")?;
@@ -439,18 +848,44 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.check_sym("[") {
-                // Index signature `[key: string]: T`.
+                // Index signature `[key: string]: T` or mapped type `[K in ...]: T`.
                 self.skip_balanced("[", "]");
+                self.eat_sym("?");
                 if self.eat_sym(":") {
-                    let _ = self.collect_type_text();
+                    let _ = self.collect_type_text_mode(true);
                 }
                 self.eat_sym(";");
                 self.eat_sym(",");
                 continue;
             }
-            self.eat_kw("readonly");
+            if self.check_sym("(")
+                || self.check_sym("<")
+                || (self.check_kw("new") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("(" | "<"))))
+            {
+                self.eat_kw("new");
+                if self.check_sym("<") {
+                    self.skip_angle_type_args();
+                }
+                if self.check_sym("(") {
+                    self.skip_balanced("(", ")");
+                }
+                if self.eat_sym(":") {
+                    let _ = self.collect_type_text_mode(true);
+                }
+                self.eat_sym(";");
+                self.eat_sym(",");
+                continue;
+            }
+            if self.check_kw("readonly")
+                && !matches!(
+                    self.peek(1).map(|t| &t.kind),
+                    Some(TokKind::Sym(":" | "?" | "(" | "<" | ";" | "," | "}"))
+                )
+            {
+                self.pos += 1;
+            }
             let fname = match &self.cur().kind {
-                TokKind::Ident(s) | TokKind::Str(s) => {
+                TokKind::Ident(s) | TokKind::Str(s) | TokKind::Num(s) => {
                     let s = s.clone();
                     self.pos += 1;
                     s
@@ -462,23 +897,21 @@ impl<'a> Parser<'a> {
             };
             let optional = self.eat_sym("?");
             if !self.eat_sym(":") {
-                // Method signature in interface — skip balanced parens/angles and return type to `;`/`,`.
-                let mut depth = 0usize;
-                while !self.is_eof() {
-                    if depth == 0 && (self.check_sym(";") || self.check_sym(",") || self.check_sym("}")) {
-                        break;
-                    }
-                    if self.eat_sym("(") || self.eat_sym("{") || self.eat_sym("[") || self.eat_sym("<") {
-                        depth += 1;
-                    } else if self.eat_sym(")") || self.eat_sym("}") || self.eat_sym("]") || self.eat_sym(">") {
-                        depth = depth.saturating_sub(1);
-                    } else {
-                        self.pos += 1;
-                    }
+                // Method signature in interface — skip balanced params/angles and return type.
+                if self.check_sym("<") {
+                    self.skip_angle_type_args();
                 }
+                if self.check_sym("(") {
+                    self.skip_balanced("(", ")");
+                }
+                if self.eat_sym(":") {
+                    let _ = self.collect_type_text_mode(true);
+                }
+                self.eat_sym(";");
+                self.eat_sym(",");
                 continue;
             }
-            let fty = self.collect_type_text();
+            let fty = self.collect_type_text_mode(true);
             fields.push((fname, optional, fty));
             self.eat_sym(";");
             self.eat_sym(",");
@@ -520,7 +953,14 @@ impl<'a> Parser<'a> {
         self.expect_sym("{")?;
         let mut members = Vec::new();
         while !self.is_eof() && !self.check_sym("}") {
-            let mname = self.expect_ident()?;
+            let mname = match &self.cur().kind {
+                TokKind::Ident(s) | TokKind::Str(s) | TokKind::Num(s) => {
+                    let s = s.clone();
+                    self.pos += 1;
+                    s
+                }
+                other => return Err((self.line(), format!("expected identifier, got {other:?}"))),
+            };
             let val = if self.eat_sym("=") {
                 Some(self.parse_assign_expr()?)
             } else {
@@ -562,11 +1002,15 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if self.check_sym("<") {
-                self.skip_balanced("<", ">");
+                self.skip_angle_type_args();
             }
         }
         while !self.is_eof() && !self.check_sym("{") {
-            self.pos += 1;
+            if self.check_sym("<") {
+                self.skip_angle_type_args();
+            } else {
+                self.pos += 1;
+            }
         }
         self.expect_sym("{")?;
         let mut fields = Vec::new();
@@ -579,12 +1023,19 @@ impl<'a> Parser<'a> {
             let mut is_static = false;
             let mut is_async = false;
             let mut is_getter = false;
+            if self.check_kw("static") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("{"))) {
+                self.pos += 1;
+                self.skip_balanced("{", "}");
+                continue;
+            }
             while self.eat_kw("public")
                 || self.eat_kw("private")
                 || self.eat_kw("protected")
                 || self.eat_kw("readonly")
                 || self.eat_kw("override")
                 || self.eat_kw("abstract")
+                || self.eat_kw("declare")
+                || self.eat_kw("accessor")
                 || self.eat_kw("static")
                 || self.eat_kw("async")
                 || self.eat_kw("get")
@@ -599,24 +1050,63 @@ impl<'a> Parser<'a> {
                 if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "get") {
                     is_getter = true;
                 }
-                // Handle a field/method literally named `get` or `set`.
-                if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "get" || k == "set")
-                    && (self.check_sym("(") || self.check_sym(":") || self.check_sym("=") || self.check_sym(";"))
+                // Handle a field/method literally named after a modifier keyword.
+                if self.check_sym("(")
+                    || self.check_sym("<")
+                    || self.check_sym(":")
+                    || self.check_sym("=")
+                    || self.check_sym(";")
+                    || self.check_sym("?")
+                    || self.check_sym("!")
                 {
-                    is_getter = false;
+                    if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "static") {
+                        is_static = false;
+                    }
+                    if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "async") {
+                        is_async = false;
+                    }
+                    if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "get") {
+                        is_getter = false;
+                    }
                     self.pos -= 1;
                     break;
                 }
             }
             if self.check_sym("[") {
                 self.skip_balanced("[", "]");
+                if self.check_sym("(") || self.check_sym("<") {
+                    if self.check_sym("<") {
+                        self.skip_angle_type_args();
+                    }
+                    if self.check_sym("(") {
+                        self.skip_balanced("(", ")");
+                    }
+                    if self.eat_sym(":") {
+                        let _ = self.collect_type_text_mode(self.is_object_type_before_body());
+                    }
+                    if self.check_sym("{") {
+                        self.skip_balanced("{", "}");
+                    }
+                    self.eat_sym(";");
+                    continue;
+                }
                 if self.eat_sym(":") {
-                    let _ = self.collect_type_text();
+                    let _ = self.collect_type_text_mode(true);
+                }
+                if self.eat_sym("=") {
+                    let _ = self.parse_assign_expr();
                 }
                 self.eat_sym(";");
                 continue;
             }
-            let mname = self.expect_ident()?;
+            let mname = match &self.cur().kind {
+                TokKind::Ident(s) | TokKind::Str(s) | TokKind::Num(s) => {
+                    let s = s.clone();
+                    self.pos += 1;
+                    s
+                }
+                other => return Err((self.line(), format!("expected class member name, got {other:?}"))),
+            };
             let _ = self.eat_sym("?") || self.eat_sym("!");
             if self.check_sym("(") || self.check_sym("<") {
                 let mut m = self.parse_fn_decl(false, is_async, is_static, Some(mname), mline)?;
@@ -624,7 +1114,13 @@ impl<'a> Parser<'a> {
                 methods.push(m);
             } else {
                 let fty = if self.eat_sym(":") {
-                    self.collect_type_text()
+                    self.collect_type_text_mode(true)
+                } else if self.check_sym("=") {
+                    let saved = self.pos;
+                    self.pos += 1;
+                    let inferred = self.parse_assign_expr().ok().and_then(|e| infer_ts_init_type(&e));
+                    self.pos = saved;
+                    inferred.unwrap_or_else(|| "any".to_owned())
                 } else {
                     "any".to_owned()
                 };
@@ -666,7 +1162,7 @@ impl<'a> Parser<'a> {
         };
         let params = self.parse_params()?;
         let ret_ty = if self.eat_sym(":") {
-            Some(self.collect_type_text())
+            Some(self.collect_type_text_mode(self.is_object_type_before_body()))
         } else {
             None
         };
@@ -717,7 +1213,7 @@ impl<'a> Parser<'a> {
             };
             let optional = self.eat_sym("?");
             let ty = if self.eat_sym(":") {
-                Some(self.collect_type_text())
+                Some(self.collect_type_text_mode(true))
             } else {
                 None
             };
@@ -756,6 +1252,93 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Result<Stmt, (usize, String)> {
         let line = self.line();
+        if self.check_kw("type")
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            && matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Sym("=" | "<")))
+        {
+            self.pos += 1;
+            let _ = self.parse_type_alias(false, line)?;
+            return Ok(Stmt::Decls(Vec::new()));
+        }
+        if self.check_kw("interface")
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            && (matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Sym("{" | "<")))
+                || matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "extends"))
+        {
+            self.pos += 1;
+            let _ = self.parse_interface(false, line)?;
+            return Ok(Stmt::Decls(Vec::new()));
+        }
+        if self.check_kw("enum")
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            && matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Sym("{")))
+        {
+            self.pos += 1;
+            let _ = self.parse_enum(false, line)?;
+            return Ok(Stmt::Decls(Vec::new()));
+        }
+        if self.check_kw("const")
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "enum")
+            && matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            && matches!(self.peek(3).map(|t| &t.kind), Some(TokKind::Sym("{")))
+        {
+            self.pos += 2;
+            let _ = self.parse_enum(false, line)?;
+            return Ok(Stmt::Decls(Vec::new()));
+        }
+        if (self.check_kw("class")
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_))))
+            || (self.check_kw("abstract")
+                && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "class"))
+        {
+            self.eat_kw("abstract");
+            self.eat_kw("class");
+            let _ = self.parse_class(false, None, line)?;
+            return Ok(Stmt::Decls(Vec::new()));
+        }
+        if (self.check_kw("function")
+            && (matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+                || matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("*")))))
+            || (self.check_kw("async")
+                && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "function")
+                && (matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Ident(_)))
+                    || matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Sym("*")))))
+        {
+            let is_async = self.eat_kw("async");
+            self.eat_kw("function");
+            self.eat_sym("*");
+            let f = self.parse_fn_decl(false, is_async, false, None, line)?;
+            return Ok(Stmt::Var {
+                is_const: true,
+                name: f.name,
+                ty: None,
+                init: Some(Expr::Arrow {
+                    is_async: f.is_async,
+                    params: f.params,
+                    ret_ty: f.ret_ty,
+                    body: f.body,
+                    line: f.line,
+                }),
+                line,
+            });
+        }
+        if matches!(self.cur().kind, TokKind::Ident(_))
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym(":")))
+            && matches!(
+                self.peek(2).map(|t| &t.kind),
+                Some(TokKind::Ident(k)) if matches!(k.as_str(), "for" | "while" | "do" | "switch")
+            )
+        {
+            self.pos += 2;
+            return self.parse_stmt();
+        }
+        if matches!(self.cur().kind, TokKind::Ident(_))
+            && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym(":")))
+            && matches!(self.peek(2).map(|t| &t.kind), Some(TokKind::Sym("{")))
+        {
+            self.pos += 2;
+            return self.parse_stmt();
+        }
         if self.check_sym("{") {
             return Ok(Stmt::Block(self.parse_block()?, line));
         }
@@ -765,9 +1348,29 @@ impl<'a> Parser<'a> {
                 let mut fields = Vec::new();
                 while !self.is_eof() && !self.check_sym("}") {
                     let is_rest = self.eat_sym("...");
-                    let key = self.expect_ident()?;
+                    let key = if self.check_sym("[") {
+                        self.skip_balanced("[", "]");
+                        "_computed".to_owned()
+                    } else {
+                        match &self.cur().kind {
+                            TokKind::Ident(s) | TokKind::Str(s) | TokKind::Num(s) => {
+                                let s = s.clone();
+                                self.pos += 1;
+                                s
+                            }
+                            _ => self.expect_ident()?,
+                        }
+                    };
                     let binding = if !is_rest && self.eat_sym(":") {
-                        self.expect_ident()?
+                        if self.check_sym("{") {
+                            self.skip_balanced("{", "}");
+                            key
+                        } else if self.check_sym("[") {
+                            self.skip_balanced("[", "]");
+                            key
+                        } else {
+                            self.expect_ident()?
+                        }
                     } else {
                         key
                     };
@@ -783,7 +1386,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_sym("}")?;
                 if self.eat_sym(":") {
-                    let _ = self.collect_type_text();
+                    let _ = self.collect_type_text_mode(true);
                 }
                 self.expect_sym("=")?;
                 let source = self.parse_assign_expr()?;
@@ -794,11 +1397,20 @@ impl<'a> Parser<'a> {
                 let mut names = Vec::new();
                 while !self.is_eof() && !self.check_sym("]") {
                     if self.eat_sym(",") {
-                        names.push(None);
+                        names.push((None, false));
                         continue;
                     }
-                    self.eat_sym("...");
-                    names.push(Some(self.expect_ident()?));
+                    let is_rest = self.eat_sym("...");
+                    let nm = if self.check_sym("[") {
+                        self.skip_balanced("[", "]");
+                        "_nested".to_owned()
+                    } else if self.check_sym("{") {
+                        self.skip_balanced("{", "}");
+                        "_nested".to_owned()
+                    } else {
+                        self.expect_ident()?
+                    };
+                    names.push((Some(nm), is_rest));
                     if self.eat_sym("=") {
                         let _ = self.parse_assign_expr()?;
                     }
@@ -808,7 +1420,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_sym("]")?;
                 if self.eat_sym(":") {
-                    let _ = self.collect_type_text();
+                    let _ = self.collect_type_text_mode(true);
                 }
                 self.expect_sym("=")?;
                 let source = self.parse_assign_expr()?;
@@ -822,8 +1434,9 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err((line, "expected a binding name or object pattern".into()));
                 };
+                let _ = self.eat_sym("!");
                 let ty = if self.eat_sym(":") {
-                    Some(self.collect_type_text())
+                    Some(self.collect_type_text_mode(true))
                 } else {
                     None
                 };
@@ -932,10 +1545,16 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Return(e, line));
         }
         if self.eat_kw("break") {
+            if self.cur().line == line && matches!(self.cur().kind, TokKind::Ident(_)) {
+                self.pos += 1;
+            }
             self.eat_sym(";");
             return Ok(Stmt::Break(line));
         }
         if self.eat_kw("continue") {
+            if self.cur().line == line && matches!(self.cur().kind, TokKind::Ident(_)) {
+                self.pos += 1;
+            }
             self.eat_sym(";");
             return Ok(Stmt::Continue(line));
         }
@@ -990,6 +1609,9 @@ impl<'a> Parser<'a> {
             Some(Box::new(self.parse_stmt()?))
         } else {
             let e = self.parse_expr()?;
+            while self.eat_sym(",") {
+                let _ = self.parse_expr()?;
+            }
             self.expect_sym(";")?;
             Some(Box::new(Stmt::Expr(e, line)))
         };
@@ -1003,7 +1625,11 @@ impl<'a> Parser<'a> {
         let step = if self.check_sym(")") {
             None
         } else {
-            Some(self.parse_expr()?)
+            let first = self.parse_expr()?;
+            while self.eat_sym(",") {
+                let _ = self.parse_expr()?;
+            }
+            Some(first)
         };
         self.expect_sym(")")?;
         let body = Box::new(self.parse_stmt()?);
@@ -1067,7 +1693,7 @@ impl<'a> Parser<'a> {
         if let TokKind::Sym(op) = self.cur().kind {
             if matches!(
                 op,
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=" | "??="
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=" | "??=" | "||=" | "&&=" | "**="
             ) {
                 let line = self.line();
                 self.pos += 1;
@@ -1085,17 +1711,43 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.toks.get(i).map(|t| &t.kind), Some(TokKind::Sym("<"))) {
             let mut angle = 0usize;
+            let mut brace = 0usize;
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
             while i < self.toks.len() {
+                let close = Self::closing_angles(&self.toks[i].kind);
+                if close > 0 && brace == 0 && paren == 0 && bracket == 0 {
+                    if angle == 0 || close > angle {
+                        return false;
+                    }
+                    angle -= close;
+                    if angle == 0 {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if close > 0 {
+                    angle = angle.saturating_sub(close);
+                    i += 1;
+                    continue;
+                }
                 match &self.toks[i].kind {
                     TokKind::Sym("<") => angle += 1,
-                    TokKind::Sym(">") => {
-                        angle = angle.saturating_sub(1);
-                        if angle == 0 {
-                            i += 1;
-                            break;
+                    TokKind::Sym("(") => paren += 1,
+                    TokKind::Sym(")") => paren = paren.saturating_sub(1),
+                    TokKind::Sym("[") => bracket += 1,
+                    TokKind::Sym("]") => bracket = bracket.saturating_sub(1),
+                    TokKind::Sym("{") => brace += 1,
+                    TokKind::Sym("}") => {
+                        if brace == 0 {
+                            return false;
                         }
+                        brace -= 1;
                     }
-                    TokKind::Sym(";" | "{" | "}") | TokKind::Eof => return false,
+                    TokKind::Sym(";") if brace == 0 => return false,
+                    TokKind::Eof => return false,
                     _ => {}
                 }
                 i += 1;
@@ -1125,11 +1777,18 @@ impl<'a> Parser<'a> {
                             let mut j = i + 2;
                             let mut nested = 0usize;
                             while j < self.toks.len() {
+                                let close = Self::closing_angles(&self.toks[j].kind);
+                                if close > 0 && nested > 0 {
+                                    nested = nested.saturating_sub(close);
+                                    j += 1;
+                                    continue;
+                                }
                                 match &self.toks[j].kind {
                                     TokKind::Sym("{" | "(" | "[" | "<") => nested += 1,
-                                    TokKind::Sym("}" | ")" | "]" | ">") => nested = nested.saturating_sub(1),
+                                    TokKind::Sym("}" | ")" | "]") if nested == 0 => return false,
+                                    TokKind::Sym("}" | ")" | "]") => nested = nested.saturating_sub(1),
                                     TokKind::Sym("=>") if nested == 0 => return true,
-                                    TokKind::Sym(";") | TokKind::Eof if nested == 0 => return false,
+                                    TokKind::Sym(";" | "," | "=" | "?") | TokKind::Eof if nested == 0 => return false,
                                     TokKind::Eof => return false,
                                     _ => {}
                                 }
@@ -1151,7 +1810,7 @@ impl<'a> Parser<'a> {
         let line = self.line();
         let is_async = self.eat_kw("async");
         if self.check_sym("<") {
-            self.skip_balanced("<", ">");
+            self.skip_angle_type_args();
         }
         let params = if self.check_sym("(") {
             self.parse_params()?
@@ -1166,7 +1825,7 @@ impl<'a> Parser<'a> {
             }]
         };
         let ret_ty = if self.eat_sym(":") {
-            Some(self.collect_type_text_mode(true))
+            Some(self.collect_type_text_opts(true, false, true))
         } else {
             None
         };
@@ -1201,12 +1860,12 @@ impl<'a> Parser<'a> {
         let mut lhs = self.parse_unary()?;
         loop {
             if self.eat_kw("satisfies") {
-                self.collect_type_text_mode(true);
+                self.collect_type_text_for(true, true);
                 continue;
             }
             if self.eat_kw("as") {
                 let line = self.line();
-                let ty = self.collect_type_text_mode(true);
+                let ty = self.collect_type_text_for(true, true);
                 lhs = Expr::As(Box::new(lhs), ty, line);
                 continue;
             }
@@ -1256,6 +1915,10 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Expr, (usize, String)> {
         let line = self.line();
         if self.eat_kw("new") {
+            if self.eat_sym(".") {
+                let meta = self.expect_ident()?;
+                return self.parse_postfix_from(Expr::Ident(format!("new_{meta}"), line));
+            }
             let callee = self.parse_primary()?;
             let type_args = if self.check_sym("<") {
                 self.parse_type_args()
@@ -1297,21 +1960,58 @@ impl<'a> Parser<'a> {
     }
 
     fn looks_like_generic_call(&self) -> bool {
-        let mut depth = 0usize;
+        let mut angle = 0usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
         let mut i = self.pos;
         while i < self.toks.len() {
+            let close = Self::closing_angles(&self.toks[i].kind);
+            if close > 0 && paren == 0 && bracket == 0 && brace == 0 {
+                if angle == 0 || close > angle {
+                    return false;
+                }
+                angle -= close;
+                if angle == 0 {
+                    return matches!(self.toks.get(i + 1).map(|t| &t.kind), Some(TokKind::Sym("(")));
+                }
+                i += 1;
+                continue;
+            }
+            if close > 0 {
+                angle = angle.saturating_sub(close);
+                i += 1;
+                continue;
+            }
             match &self.toks[i].kind {
-                TokKind::Sym("<") => depth += 1,
-                TokKind::Sym(">") => {
-                    if depth == 0 {
+                TokKind::Sym("<") => angle += 1,
+                TokKind::Sym("(") => paren += 1,
+                TokKind::Sym(")") => {
+                    if paren == 0 {
                         return false;
                     }
-                    depth -= 1;
-                    if depth == 0 {
-                        return matches!(self.toks.get(i + 1).map(|t| &t.kind), Some(TokKind::Sym("(")));
-                    }
+                    paren -= 1;
                 }
-                TokKind::Sym(";" | "{" | "}") | TokKind::Eof => return false,
+                TokKind::Sym("[") => bracket += 1,
+                TokKind::Sym("]") => {
+                    if bracket == 0 {
+                        return false;
+                    }
+                    bracket -= 1;
+                }
+                TokKind::Sym("{") => brace += 1,
+                TokKind::Sym("}") => {
+                    if brace == 0 {
+                        return false;
+                    }
+                    brace -= 1;
+                }
+                TokKind::Sym(";") if brace == 0 => return false,
+                TokKind::Sym(
+                    "&&" | "||" | "===" | "!==" | "==" | "!=" | "<=" | ">=" | "+=" | "-=" | "*="
+                    | "/=",
+                ) if brace == 0 && paren == 0 && bracket == 0 => return false,
+                TokKind::Eof => return false,
                 _ => {}
             }
             i += 1;
@@ -1342,35 +2042,35 @@ impl<'a> Parser<'a> {
         loop {
             let line = self.line();
             if self.check_sym("<") && self.looks_like_generic_call() {
-                self.skip_balanced("<", ">");
+                self.skip_angle_type_args();
                 if self.check_sym("(") {
                     let args = self.parse_call_args()?;
-                    expr = Expr::Call(Box::new(expr), args, line);
+                    expr = Expr::Call(Box::new(expr), args, false, line);
                     continue;
                 }
             }
             if self.eat_sym("(") {
                 self.pos -= 1;
                 let args = self.parse_call_args()?;
-                expr = Expr::Call(Box::new(expr), args, line);
+                expr = Expr::Call(Box::new(expr), args, false, line);
                 continue;
             }
             if self.eat_sym("[") {
                 let idx = self.parse_expr()?;
                 self.expect_sym("]")?;
-                expr = Expr::Index(Box::new(expr), Box::new(idx), line);
+                expr = Expr::Index(Box::new(expr), Box::new(idx), false, line);
                 continue;
             }
             if self.eat_sym("?.") {
                 if self.check_sym("(") {
                     let args = self.parse_call_args()?;
-                    expr = Expr::Call(Box::new(expr), args, line);
+                    expr = Expr::Call(Box::new(expr), args, true, line);
                     continue;
                 }
                 if self.eat_sym("[") {
                     let idx = self.parse_expr()?;
                     self.expect_sym("]")?;
-                    expr = Expr::Index(Box::new(expr), Box::new(idx), line);
+                    expr = Expr::Index(Box::new(expr), Box::new(idx), true, line);
                     continue;
                 }
                 let field = self.expect_ident()?;
@@ -1390,6 +2090,11 @@ impl<'a> Parser<'a> {
                     optional: false,
                     line,
                 };
+                continue;
+            }
+            if let TokKind::Template(parts) = self.cur().kind.clone() {
+                self.pos += 1;
+                expr = Expr::Call(Box::new(expr), vec![Expr::Template(parts, line)], false, line);
                 continue;
             }
             if self.eat_sym("++") {
@@ -1412,13 +2117,21 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr, (usize, String)> {
         let line = self.line();
         if self.eat_sym("(") {
-            let e = self.parse_expr()?;
+            let mut e = self.parse_expr()?;
+            while self.eat_sym(",") {
+                let rhs = self.parse_expr()?;
+                e = Expr::Binary(",", Box::new(e), Box::new(rhs), line);
+            }
             self.expect_sym(")")?;
             return Ok(e);
         }
         if self.eat_sym("[") {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("]") {
+                if self.eat_sym(",") {
+                    elems.push(Expr::Undefined(line));
+                    continue;
+                }
                 self.eat_sym("...");
                 elems.push(self.parse_assign_expr()?);
                 if !self.eat_sym(",") {
@@ -1428,17 +2141,26 @@ impl<'a> Parser<'a> {
             self.expect_sym("]")?;
             return Ok(Expr::Array(elems, line));
         }
+        if self.eat_kw("class") {
+            let preset = if matches!(self.cur().kind, TokKind::Ident(_)) {
+                None
+            } else {
+                Some("_AnonClass".to_owned())
+            };
+            let _ = self.parse_class(false, preset, line)?;
+            return Ok(Expr::Ident("_AnonClass".to_owned(), line));
+        }
         if self.eat_kw("function") {
             self.eat_sym("*");
             if matches!(self.cur().kind, TokKind::Ident(_)) {
                 self.pos += 1;
             }
             if self.check_sym("<") {
-                self.skip_balanced("<", ">");
+                self.skip_angle_type_args();
             }
             let params = self.parse_params()?;
             let ret_ty = if self.eat_sym(":") {
-                Some(self.collect_type_text())
+                Some(self.collect_type_text_mode(self.is_object_type_before_body()))
             } else {
                 None
             };
@@ -1460,11 +2182,11 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if self.check_sym("<") {
-                self.skip_balanced("<", ">");
+                self.skip_angle_type_args();
             }
             let params = self.parse_params()?;
             let ret_ty = if self.eat_sym(":") {
-                Some(self.collect_type_text())
+                Some(self.collect_type_text_mode(self.is_object_type_before_body()))
             } else {
                 None
             };
@@ -1480,10 +2202,20 @@ impl<'a> Parser<'a> {
         if self.eat_sym("{") {
             let mut props = Vec::new();
             while !self.is_eof() && !self.check_sym("}") {
-                self.eat_sym("...");
+                if self.eat_sym("...") {
+                    let spread = self.parse_assign_expr()?;
+                    props.push(("...".to_owned(), spread));
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                    continue;
+                }
                 let is_async_m = self.check_kw("async")
-                    && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_) | TokKind::Str(_) | TokKind::Sym("[")));
-                if is_async_m {
+                    && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_) | TokKind::Str(_) | TokKind::Num(_) | TokKind::Sym("[")));
+                let is_acc_m = !is_async_m
+                    && (self.check_kw("get") || self.check_kw("set"))
+                    && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Ident(_) | TokKind::Str(_) | TokKind::Num(_) | TokKind::Sym("[")));
+                if is_async_m || is_acc_m {
                     self.pos += 1;
                 }
                 let key = if self.eat_sym("[") {
@@ -1502,10 +2234,13 @@ impl<'a> Parser<'a> {
                 };
                 let val = if self.eat_sym(":") {
                     self.parse_assign_expr()?
-                } else if self.check_sym("(") {
+                } else if self.check_sym("(") || self.check_sym("<") {
+                    if self.check_sym("<") {
+                        self.skip_angle_type_args();
+                    }
                     let params = self.parse_params()?;
                     let ret_ty = if self.eat_sym(":") {
-                        Some(self.collect_type_text())
+                        Some(self.collect_type_text_mode(self.is_object_type_before_body()))
                     } else {
                         None
                     };
@@ -1607,6 +2342,26 @@ fn parse_discriminated_union(rhs: &str) -> (Option<String>, Vec<UnionVariant>) {
         variants.push((t, fields));
     }
     (tag_field, variants)
+}
+
+fn infer_ts_init_type(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Num(s, _) => Some(if s.ends_with('n') { "bigint" } else { "number" }.to_owned()),
+        Expr::Str(..) | Expr::Template(..) => Some("string".to_owned()),
+        Expr::Bool(..) => Some("boolean".to_owned()),
+        Expr::New(callee, targs, _, _) => {
+            let Expr::Ident(name, _) = callee.as_ref() else {
+                return None;
+            };
+            if targs.is_empty() {
+                Some(name.clone())
+            } else {
+                Some(format!("{name}<{}>", targs.join(", ")))
+            }
+        }
+        Expr::As(_, ty, _) => Some(ty.clone()),
+        _ => None,
+    }
 }
 
 /// Parse an interpolation with the same precedence as a normal TS expression.
