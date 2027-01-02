@@ -20,12 +20,92 @@ struct FirstTextItem<'a> {
     owned: bool,
 }
 
+fn needs_as_str_parens(expr: &syn::Expr) -> bool {
+    matches!(
+        super::unwrap_parens(expr),
+        syn::Expr::Block(_)
+            | syn::Expr::Unsafe(_)
+            | syn::Expr::If(_)
+            | syn::Expr::Match(_)
+            | syn::Expr::Binary(_)
+            | syn::Expr::Unary(_)
+            | syn::Expr::Cast(_)
+            | syn::Expr::Range(_)
+            | syn::Expr::Assign(_)
+            | syn::Expr::Closure(_)
+    )
+}
+
+fn wrap_as_str(expr: &syn::Expr, rendered: &str) -> String {
+    if needs_as_str_parens(expr) {
+        format!("({rendered}).as_str()")
+    } else {
+        format!("{rendered}.as_str()")
+    }
+}
+
+fn all_borrowed_string_leaves(expr: &syn::Expr) -> bool {
+    match super::unwrap_parens(expr) {
+        syn::Expr::Path(_) | syn::Expr::Field(_) | syn::Expr::Index(_) | syn::Expr::Reference(_) => {
+            true
+        }
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => true,
+        syn::Expr::Block(b) => matches!(
+            b.block.stmts.last(),
+            Some(syn::Stmt::Expr(tail, None)) if all_borrowed_string_leaves(tail)
+        ),
+        syn::Expr::If(ei) => {
+            let Some((_, else_expr)) = ei.else_branch.as_ref() else {
+                return false;
+            };
+            matches!(
+                ei.then_branch.stmts.last(),
+                Some(syn::Stmt::Expr(tail, None)) if all_borrowed_string_leaves(tail)
+            ) && all_borrowed_string_leaves(else_expr)
+        }
+        syn::Expr::Match(em) => {
+            !em.arms.is_empty() && em.arms.iter().all(|a| all_borrowed_string_leaves(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn push_as_str_into_branches(expr: &syn::Expr) -> syn::Expr {
+    match super::unwrap_parens(expr) {
+        syn::Expr::Block(b) => {
+            let mut b = b.clone();
+            if let Some(syn::Stmt::Expr(tail, None)) = b.block.stmts.last_mut() {
+                *tail = push_as_str_into_branches(tail);
+            }
+            syn::Expr::Block(b)
+        }
+        syn::Expr::If(ei) => {
+            let mut ei = ei.clone();
+            if let Some(syn::Stmt::Expr(tail, None)) = ei.then_branch.stmts.last_mut() {
+                *tail = push_as_str_into_branches(tail);
+            }
+            if let Some((_, else_expr)) = ei.else_branch.as_mut() {
+                **else_expr = push_as_str_into_branches(else_expr);
+            }
+            syn::Expr::If(ei)
+        }
+        syn::Expr::Match(em) => {
+            let mut em = em.clone();
+            for arm in &mut em.arms {
+                *arm.body = push_as_str_into_branches(&arm.body);
+            }
+            syn::Expr::Match(em)
+        }
+        leaf => syn::parse_quote!((#leaf).as_str()),
+    }
+}
+
 impl Emitter {
     fn text_view(&self, call: &syn::ExprMethodCall, receiver: &str) -> Option<String> {
         let ty = self.infer_simple_expr_type(&call.receiver)?;
         match self.index.resolve_type_alias(&ty) {
             "str" => Some(receiver.to_owned()),
-            "String" if !self.custom_string() => Some(format!("{receiver}.as_str()")),
+            "String" if !self.custom_string() => Some(wrap_as_str(&call.receiver, receiver)),
             _ => None,
         }
     }
@@ -101,21 +181,32 @@ impl Emitter {
             return None;
         }
         let receiver = self.text_view(call, receiver)?;
-        let prefix = &self.text_prefix;
         if method == "is_char_boundary" {
             self.text_helpers.boundary = true;
-            return Some(format!("{prefix}_boundary({receiver}, {argument})"));
+            return Some(format!("{}_boundary({receiver}, {argument})", self.text_prefix));
         }
 
-        let pattern = self.infer_simple_expr_type(call.args.first()?)?;
+        let arg = call.args.first()?;
+        let pattern = self.infer_simple_expr_type(arg)?;
         let needle = match self.index.resolve_type_alias(&pattern) {
             "str" => argument.to_owned(),
-            "String" if !self.custom_string() => format!("{argument}.as_str()"),
+            "String" if !self.custom_string() => {
+                if matches!(
+                    super::unwrap_parens(arg),
+                    syn::Expr::If(_) | syn::Expr::Match(_) | syn::Expr::Block(_)
+                ) && all_borrowed_string_leaves(arg)
+                {
+                    let borrowed = push_as_str_into_branches(arg);
+                    self.render_expr(&borrowed)
+                } else {
+                    wrap_as_str(arg, argument)
+                }
+            }
             "char" => self.text_pattern("rfind", call, argument)?,
             _ => return None,
         };
         self.text_helpers.rfind = true;
-        Some(format!("{prefix}_rfind({receiver}, {needle})"))
+        Some(format!("{}_rfind({receiver}, {needle})", self.text_prefix))
     }
 
     pub(crate) fn emit_text_helpers(&mut self) {

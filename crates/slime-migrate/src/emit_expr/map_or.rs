@@ -5,7 +5,10 @@ use quote::quote;
 use syn::{parse_quote, visit::Visit, Expr, ExprMethodCall, Pat};
 
 #[derive(Default)]
-struct NeedsClosure(bool);
+struct NeedsClosure {
+    has_return: bool,
+    unsupported: bool,
+}
 
 impl<'ast> Visit<'ast> for NeedsClosure {
     // Returns inside local items and const type expressions have their own scope.
@@ -14,12 +17,13 @@ impl<'ast> Visit<'ast> for NeedsClosure {
     fn visit_pat(&mut self, _: &'ast Pat) {}
 
     fn visit_macro(&mut self, _: &'ast syn::Macro) {
-        self.0 = true;
+        self.unsupported = true;
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
-            Expr::Return(_) | Expr::Try(_) | Expr::Yield(_) => self.0 = true,
+            Expr::Return(_) => self.has_return = true,
+            Expr::Try(_) | Expr::Yield(_) => self.unsupported = true,
             Expr::Closure(_) => {}
             _ => syn::visit::visit_expr(self, expr),
         }
@@ -36,7 +40,7 @@ pub(super) fn inline_callback(c: &syn::ExprClosure) -> Option<(&Pat, &Expr)> {
     }
     let mut control = NeedsClosure::default();
     control.visit_expr(&c.body);
-    if control.0 {
+    if control.has_return || control.unsupported {
         return None;
     }
     let pat = match &c.inputs[0] {
@@ -44,6 +48,15 @@ pub(super) fn inline_callback(c: &syn::ExprClosure) -> Option<(&Pat, &Expr)> {
         pat => pat,
     };
     Some((pat, &c.body))
+}
+
+fn return_closure_body(c: &syn::ExprClosure) -> bool {
+    if c.inputs.len() != 1 || c.capture.is_some() || c.asyncness.is_some() {
+        return false;
+    }
+    let mut control = NeedsClosure::default();
+    control.visit_expr(&c.body);
+    control.has_return && !control.unsupported
 }
 
 impl Emitter {
@@ -60,8 +73,20 @@ impl Emitter {
         let default = &call.args[0];
         let (pat, body): (Pat, Expr) = match unwrap_parens(&call.args[1]) {
             Expr::Closure(c) => {
-                let (pat, body) = inline_callback(c)?;
-                (pat.clone(), body.clone())
+                if let Some((pat, body)) = inline_callback(c) {
+                    (pat.clone(), body.clone())
+                } else if return_closure_body(c) {
+                    let arg_tmp = self.fresh_slice_tmp("__mapped", &[]);
+                    let fn_tmp = self.fresh_slice_tmp("__map_fn", &[]);
+                    let closure_expr = self.render_expr(&call.args[1]);
+                    let recv_rendered = self.render_expr(receiver);
+                    let default_rendered = self.render_expr(default);
+                    return Some(format!(
+                        "(match ({recv_rendered}, {default_rendered}) {{\n    (Some({arg_tmp}), _) => {{\n        let {fn_tmp} = {closure_expr}\n        {fn_tmp}({arg_tmp})\n    }},\n    (None, fallback) => fallback,\n}})"
+                    ));
+                } else {
+                    return None;
+                }
             }
             Expr::Path(path) if path.qself.is_none() => {
                 let root = path.path.segments.first()?.ident.to_string();

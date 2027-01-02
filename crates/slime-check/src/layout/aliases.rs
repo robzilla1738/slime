@@ -325,7 +325,28 @@ impl Checker<'_> {
                 HirExprKind::Path { res: Resolution::Def(did), .. } => self
                     .fn_sigs
                     .get(did)
-                    .is_some_and(|sig| sig.return_loans.is_empty() && matches!(sig.ret, Ty::Str)),
+                    .is_some_and(|sig| {
+                        if sig.return_loans.is_empty() {
+                            return matches!(sig.ret, Ty::Str);
+                        }
+                        if sig.return_loans.mut_mask != 0
+                            || !views::contains_return_view_in(self.hir, &sig.ret)
+                        {
+                            return false;
+                        }
+                        let mut covered = 0u64;
+                        for (ai, pi) in views::call_arg_param_indices(sig, false, args) {
+                            if sig.return_loans.borrows_param(pi) {
+                                if !self.is_static_view_expr(&args[ai].value) {
+                                    return false;
+                                }
+                                if pi < 64 {
+                                    covered |= 1u64 << pi;
+                                }
+                            }
+                        }
+                        covered == sig.return_loans.param_mask()
+                    }),
                 _ => false,
             },
             HirExprKind::MethodCall { base, method, args, .. } => {
