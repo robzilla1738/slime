@@ -1,0 +1,3345 @@
+//! Standalone deterministic LLVM 23 IR backend for the self-hosted Slime compiler.
+//! Lowers verified `MirModule` directly to textual LLVM IR (opaque `ptr`, zero Rust
+//! runtime dependency) and validates/compiles via `opt -passes=verify` and `clang`.
+//!
+//! Runtime invariants match `SLIME_TRAP` in `runtime/slime-rt-web/slime_host.mjs`:
+//!   1 = overflow (checked sadd/uadd/ssub/usub/smul/umul, neg MIN, div/rem MIN/-1, shift)
+//!   2 = division or remainder by zero
+//!   3 = index or slice out of bounds
+//!   5 = panic / unreachable trap
+//!   6 = assertion failure
+//!   7 = out of memory / allocation capacity overflow
+//!
+//! Unsupported MIR constructs fail closed with an explicit error (no silent fallbacks).
+
+use crate.ast.{NO_NODE, ParamMode}
+use crate.check.{base_type_head, generic_inner, is_float_ty, is_float_vector, matrix_width, vector_width}
+use crate.integer.{bits}
+use crate.mir.{MStmtKind, MirEnum, MirFunc, MirModule, MirStruct, OpKind, RvalKind, TermKind}
+use crate.reflection.{split_array_ty}
+use crate.token.{IntBase, strip_underscores, unsigned_magnitude, wide_magnitude}
+
+const TRAP_OVERFLOW: i32 = 1i32
+const TRAP_DIV_ZERO: i32 = 2i32
+const TRAP_BOUNDS: i32 = 3i32
+const TRAP_PANIC: i32 = 5i32
+const TRAP_ASSERT: i32 = 6i32
+const TRAP_OOM: i32 = 7i32
+
+struct StrConst {
+    text: String,
+    sym: String,
+    len: usize,
+}
+
+struct LlvmCtx {
+    globals: Vec<StrConst>,
+    decl_buf: String,
+    body_buf: String,
+    tmp: u32,
+    lbl: u32,
+    used_libm: Vec<String>,
+    used_ov: Vec<String>,
+    used_intrin: Vec<String>,
+    cur_fn_name: String,
+    cur_mod: String,
+    cur_ret_ty: String,
+    resolved_tys: Vec<String>,
+    has_cleanup: bool,
+    cur_bb: u32,
+}
+
+fn has_str(list: [String], s: str) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i].as_str() == s { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn push_uniq(mut list: Vec<String>, s: str) {
+    if !has_str(list.as_slice(), s) {
+        list.push(String.from(s))
+    }
+}
+
+fn last_seg(s: str) -> str {
+    let b = s.as_bytes()
+    let mut start = 0usize
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 46u8 { start = i + 1usize }
+        i += 1usize
+    }
+    s[start..b.len()]
+}
+
+fn split_top_comma(s: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    let b = s.as_bytes()
+    let mut depth = 0u32
+    let mut start = 0usize
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 || c == 40u8 || c == 91u8 { depth += 1u32 }
+        else if c == 62u8 || c == 41u8 || c == 93u8 { if depth > 0u32 { depth -= 1u32 } }
+        else if c == 44u8 && depth == 0u32 {
+            let part = trim_ws(s[start..i])
+            if part.len() > 0usize { out.push(String.from(part)) }
+            start = i + 1usize
+        }
+        i += 1usize
+    }
+    let last = trim_ws(s[start..b.len()])
+    if last.len() > 0usize { out.push(String.from(last)) }
+    out
+}
+
+fn trim_ws(s: str) -> str {
+    let b = s.as_bytes()
+    let mut lo = 0usize
+    let mut hi = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) { lo += 1usize }
+    while hi > lo && (b[hi - 1usize] == 32u8 || b[hi - 1usize] == 9u8 || b[hi - 1usize] == 10u8 || b[hi - 1usize] == 13u8) { hi -= 1usize }
+    s[lo..hi]
+}
+
+fn mangle_ident(s: str) -> String {
+    let mut out = String.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+            let _ = out.push_scalar(c.to_u32())
+        } else {
+            out.push_str("_")
+            out.push_u64_dec(c.to_u64())
+            out.push_str("_")
+        }
+        i += 1usize
+    }
+    out
+}
+
+fn push_hex_byte(mut out: String, v: u8) {
+    let hex = "0123456789abcdef"
+    let hb = hex.as_bytes()
+    let hi = ((v >> 4u32) & 0x0fu8).to_usize()
+    let lo = (v & 0x0fu8).to_usize()
+    let _ = out.push_scalar(hb[hi].to_u32())
+    let _ = out.push_scalar(hb[lo].to_u32())
+}
+
+fn push_hex64(mut out: String, v: u64) {
+    out.push_str("0x")
+    let mut sh = 60u32
+    loop {
+        let nibble = ((v >> sh) & 0x0fu64).to_u8()
+        let hex = "0123456789abcdef"
+        let _ = out.push_scalar(hex.as_bytes()[nibble.to_usize()].to_u32())
+        if sh == 0u32 { break }
+        sh -= 4u32
+    }
+}
+
+fn push_i64(mut out: String, v: i64) {
+    let i64_min = -9223372036854775807i64 - 1i64
+    if v == i64_min { out.push_str("-9223372036854775808"); return }
+    if v < 0i64 {
+        out.push_str("-")
+        out.push_u64_dec((0i64 - v).to_u64())
+    } else {
+        out.push_u64_dec(v.to_u64())
+    }
+}
+
+fn push_u128(mut out: String, x: u128) {
+    let mut digits = [0u64; 39]
+    let mut n = x
+    let mut count = 0usize
+    loop {
+        digits[count] = (n % 10u128).to_u64()
+        count += 1usize
+        n = n / 10u128
+        if n == 0u128 { break }
+    }
+    while count > 0usize {
+        count -= 1usize
+        out.push_u64_dec(digits[count])
+    }
+}
+
+fn push_llvm_cstr(mut out: String, s: str) {
+    let b = s.as_bytes()
+    out.push_str("c\"")
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c >= 32u8 && c <= 126u8 && c != 34u8 && c != 92u8 {
+            let _ = out.push_scalar(c.to_u32())
+        } else {
+            out.push_str("\\")
+            push_hex_byte(mut out, c)
+        }
+        i += 1usize
+    }
+    out.push_str("\"")
+}
+
+fn intern_str(mut ctx: LlvmCtx, s: str) -> (String, usize) {
+    let mut i = 0usize
+    while i < ctx.globals.len() {
+        if ctx.globals[i].text.as_str() == s {
+            return (ctx.globals[i].sym.clone(), ctx.globals[i].len)
+        }
+        i += 1usize
+    }
+    let mut sym = String.from("@.str.")
+    sym.push_u64_dec(ctx.globals.len().to_u64())
+    let len = s.as_bytes().len()
+    ctx.globals.push(StrConst { text: String.from(s), sym: sym.clone(), len: len })
+    (sym, len)
+}
+
+fn fresh(mut ctx: LlvmCtx) -> String {
+    let mut s = String.from("%v")
+    s.push_u64_dec(ctx.tmp.to_u64())
+    ctx.tmp += 1u32
+    s
+}
+
+fn fresh_lbl(mut ctx: LlvmCtx, prefix: str) -> String {
+    let mut s = String.from(prefix)
+    s.push_str(".")
+    s.push_u64_dec(ctx.lbl.to_u64())
+    ctx.lbl += 1u32
+    s
+}
+
+fn is_unsigned(ty: str) -> bool {
+    ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" || ty == "u128" || ty == "char"
+}
+
+fn is_signed(ty: str) -> bool {
+    ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" || ty == "int"
+}
+
+fn is_int(ty: str) -> bool {
+    is_unsigned(ty) || is_signed(ty)
+}
+
+fn is_float(ty: str) -> bool {
+    ty == "f32" || ty == "f64" || ty == "float"
+}
+
+fn is_str_ty(ty: str) -> bool {
+    ty == "str" || ty == "String"
+}
+
+fn is_vec_ty(ty: str) -> bool {
+    ty.starts_with("Vec<") && ty.ends_with(">")
+}
+
+fn is_slice_ty(ty: str) -> bool {
+    if !ty.starts_with("[") || !ty.ends_with("]") { return false }
+    let (_, n) = split_array_ty(ty)
+    n.len() == 0usize
+}
+
+fn is_array_ty(ty: str) -> bool {
+    if !ty.starts_with("[") || !ty.ends_with("]") { return false }
+    let (_, n) = split_array_ty(ty)
+    n.len() > 0usize
+}
+
+fn is_tuple_ty(ty: str) -> bool {
+    ty.starts_with("(") && ty.ends_with(")") && ty != "()"
+}
+
+fn is_opt_ty(ty: str) -> bool {
+    ty.starts_with("Option<") && ty.ends_with(">")
+}
+
+fn is_res_ty(ty: str) -> bool {
+    ty.starts_with("Result<") && ty.ends_with(">")
+}
+
+fn is_range_ty(ty: str) -> bool {
+    ty.starts_with("Range<") && ty.ends_with(">")
+}
+
+fn find_struct(m: MirModule, name: str) -> Option<usize> {
+    let head = base_type_head(name)
+    let leaf = last_seg(head)
+    let mut i = 0usize
+    while i < m.structs.len() {
+        if m.structs[i].name.as_str() == head { return Some(i) }
+        i += 1usize
+    }
+    i = 0usize
+    while i < m.structs.len() {
+        if last_seg(m.structs[i].name.as_str()) == leaf { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn find_enum(m: MirModule, name: str) -> Option<usize> {
+    let head = base_type_head(name)
+    let leaf = last_seg(head)
+    let mut i = 0usize
+    while i < m.enums.len() {
+        if m.enums[i].name.as_str() == head { return Some(i) }
+        i += 1usize
+    }
+    i = 0usize
+    while i < m.enums.len() {
+        if last_seg(m.enums[i].name.as_str()) == leaf { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn parse_u64_str(s: str) -> u64 {
+    let clean = strip_underscores(s)
+    let cs = clean.as_str()
+    let base = if cs.starts_with("0x") || cs.starts_with("0X") { IntBase.Hex }
+        else if cs.starts_with("0b") || cs.starts_with("0B") { IntBase.Binary }
+        else if cs.starts_with("0o") || cs.starts_with("0O") { IntBase.Octal }
+        else { IntBase.Decimal }
+    let digits = cs[base.prefix().len()..cs.len()]
+    match unsigned_magnitude(base, digits) {
+        Some(v) => v,
+        None => 0u64,
+    }
+}
+
+fn parse_u128_str(s: str) -> u128 {
+    let clean = strip_underscores(s)
+    let cs = clean.as_str()
+    let base = if cs.starts_with("0x") || cs.starts_with("0X") { IntBase.Hex }
+        else if cs.starts_with("0b") || cs.starts_with("0B") { IntBase.Binary }
+        else if cs.starts_with("0o") || cs.starts_with("0O") { IntBase.Octal }
+        else { IntBase.Decimal }
+    let digits = cs[base.prefix().len()..cs.len()]
+    match wide_magnitude(base, digits) {
+        Some(v) => v,
+        None => 0u128,
+    }
+}
+
+fn round_up(val: usize, align: usize) -> usize {
+    if align <= 1usize { return val }
+    ((val + align - 1usize) / align) * align
+}
+
+fn max_usize(a: usize, b: usize) -> usize {
+    if a >= b { a } else { b }
+}
+
+fn result_parts(ty: str) -> (String, String) {
+    let inner = generic_inner(ty)
+    let parts = split_top_comma(inner)
+    if parts.len() == 2usize {
+        return (parts[0usize].clone(), parts[1usize].clone())
+    }
+    (String.from("()"), String.from("()"))
+}
+
+fn vec_elem_ty(ty: str) -> String {
+    String.from(generic_inner(ty))
+}
+
+fn is_vec_math_ty(ty: str) -> bool {
+    ty == "vec2" || ty == "vec3" || ty == "vec4" ||
+    ty == "vec2i" || ty == "vec3i" || ty == "vec4i" ||
+    ty == "vec2u" || ty == "vec3u" || ty == "vec4u"
+}
+
+fn vec_math_dim(ty: str) -> usize {
+    if ty.starts_with("vec2") { return 2usize }
+    if ty.starts_with("vec3") { return 3usize }
+    if ty.starts_with("vec4") { return 4usize }
+    0usize
+}
+
+fn vec_math_elem(ty: str) -> str {
+    if ty.ends_with("i") { return "i32" }
+    if ty.ends_with("u") { return "u32" }
+    "f32"
+}
+
+fn is_mat_ty(ty: str) -> bool {
+    ty == "mat2" || ty == "mat3" || ty == "mat4"
+}
+
+fn mat_dim(ty: str) -> usize {
+    if ty == "mat2" { return 2usize }
+    if ty == "mat3" { return 3usize }
+    if ty == "mat4" { return 4usize }
+    0usize
+}
+
+fn ty_size_align(m: MirModule, ty: str, depth: usize) -> (usize, usize) {
+    if depth > 32usize { return (8usize, 8usize) }
+    if ty == "()" || ty == "never" || ty == "unknown" || ty.len() == 0usize { return (1usize, 1usize) }
+    if ty == "bool" || ty == "i8" || ty == "u8" { return (1usize, 1usize) }
+    if ty == "i16" || ty == "u16" { return (2usize, 2usize) }
+    if ty == "i32" || ty == "u32" || ty == "char" || ty == "f32" { return (4usize, 4usize) }
+    if ty == "i64" || ty == "u64" || ty == "usize" || ty == "isize" || ty == "int" || ty == "f64" || ty == "float" { return (8usize, 8usize) }
+    if ty == "u128" { return (16usize, 8usize) }
+    if ty == "str" || is_slice_ty(ty) { return (16usize, 8usize) }
+    if ty == "String" || is_vec_ty(ty) { return (24usize, 8usize) }
+    if is_range_ty(ty) { return (24usize, 8usize) }
+    if is_vec_math_ty(ty) {
+        let d = vec_math_dim(ty)
+        return (d * 4usize, 4usize)
+    }
+    if is_mat_ty(ty) {
+        let d = mat_dim(ty)
+        return (d * d * 4usize, 4usize)
+    }
+    if is_array_ty(ty) {
+        let (et, len_s) = split_array_ty(ty)
+        let (es, ea) = ty_size_align(m, et.as_str(), depth + 1usize)
+        let n = parse_u64_str(len_s.as_str()).to_usize()
+        return (round_up(es, ea) * n, ea)
+    }
+    if is_tuple_ty(ty) {
+        let parts = split_top_comma(ty[1usize..ty.len() - 1usize])
+        let mut off = 0usize
+        let mut ma = 1usize
+        let mut i = 0usize
+        while i < parts.len() {
+            let (fs, fa) = ty_size_align(m, parts[i].as_str(), depth + 1usize)
+            off = round_up(off, fa) + fs
+            ma = max_usize(ma, fa)
+            i += 1usize
+        }
+        return (round_up(off, ma), ma)
+    }
+    if is_opt_ty(ty) {
+        let inner = generic_inner(ty)
+        let (ps, _) = ty_size_align(m, inner, depth + 1usize)
+        let words = max_usize(1usize, (ps + 7usize) / 8usize)
+        return (8usize + words * 8usize, 8usize)
+    }
+    if is_res_ty(ty) {
+        let (ok_t, err_t) = result_parts(ty)
+        let (s1, _) = ty_size_align(m, ok_t.as_str(), depth + 1usize)
+        let (s2, _) = ty_size_align(m, err_t.as_str(), depth + 1usize)
+        let words = max_usize(1usize, (max_usize(s1, s2) + 7usize) / 8usize)
+        return (8usize + words * 8usize, 8usize)
+    }
+    match find_struct(m, ty) {
+        Some(si) => {
+            let mut off = 0usize
+            let mut ma = 1usize
+            let mut fi = 0usize
+            while fi < m.structs[si].field_tys.len() {
+                let (fs, fa) = ty_size_align(m, m.structs[si].field_tys[fi].as_str(), depth + 1usize)
+                off = round_up(off, fa) + fs
+                ma = max_usize(ma, fa)
+                fi += 1usize
+            }
+            if off == 0usize { return (1usize, 1usize) }
+            return (round_up(off, ma), ma)
+        }
+        None => {}
+    }
+    match find_enum(m, ty) {
+        Some(ei) => {
+            let words = enum_payload_words(m, ei, depth + 1usize)
+            return (8usize + words * 8usize, 8usize)
+        }
+        None => {}
+    }
+    (8usize, 8usize)
+}
+
+fn enum_payload_words(m: MirModule, ei: usize, depth: usize) -> usize {
+    let mut max_bytes = 0usize
+    let mut vi = 0usize
+    while vi < m.enums[ei].variant_names.len() {
+        let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+        let fl = m.enums[ei].variant_field_lens[vi].to_usize()
+        let mut off = 0usize
+        let mut ma = 1usize
+        let mut j = 0usize
+        while j < fl {
+            let (sz, al) = ty_size_align(m, m.enums[ei].field_tys[fs + j].as_str(), depth + 1usize)
+            off = round_up(off, al) + sz
+            ma = max_usize(ma, al)
+            j += 1usize
+        }
+        let vsz = round_up(off, ma)
+        if vsz > max_bytes { max_bytes = vsz }
+        vi += 1usize
+    }
+    max_usize(1usize, (max_bytes + 7usize) / 8usize)
+}
+
+fn enum_variant_field_offset(m: MirModule, ei: usize, vi: usize, field_idx: usize) -> usize {
+    let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+    let mut off = 0usize
+    let mut j = 0usize
+    while j < field_idx {
+        let (sz, al) = ty_size_align(m, m.enums[ei].field_tys[fs + j].as_str(), 0usize)
+        off = round_up(off, al) + sz
+        j += 1usize
+    }
+    let (_, fal) = ty_size_align(m, m.enums[ei].field_tys[fs + field_idx].as_str(), 0usize)
+    round_up(off, fal)
+}
+
+fn llvm_ty(m: MirModule, ty: str) -> String {
+    if ty == "()" || ty == "never" || ty == "unknown" || ty.len() == 0usize { return String.from("i8") }
+    if ty == "bool" { return String.from("i1") }
+    if ty == "i8" || ty == "u8" { return String.from("i8") }
+    if ty == "i16" || ty == "u16" { return String.from("i16") }
+    if ty == "i32" || ty == "u32" || ty == "char" { return String.from("i32") }
+    if ty == "i64" || ty == "u64" || ty == "usize" || ty == "isize" || ty == "int" { return String.from("i64") }
+    if ty == "u128" { return String.from("i128") }
+    if ty == "f32" { return String.from("float") }
+    if ty == "f64" || ty == "float" { return String.from("double") }
+    if ty == "str" || is_slice_ty(ty) { return String.from("{ ptr, i64 }") }
+    if ty == "String" || is_vec_ty(ty) { return String.from("{ ptr, i64, i64 }") }
+    if is_range_ty(ty) { return String.from("{ i64, i64, i8, i8 }") }
+    if is_vec_math_ty(ty) {
+        let d = vec_math_dim(ty)
+        let el = if vec_math_elem(ty) == "f32" { "float" } else { "i32" }
+        let mut o = String.from("{ ")
+        let mut i = 0usize
+        while i < d {
+            if i > 0usize { o.push_str(", ") }
+            o.push_str(el)
+            i += 1usize
+        }
+        o.push_str(" }")
+        return o
+    }
+    if is_mat_ty(ty) {
+        let d = mat_dim(ty)
+        let mut o = String.from("[")
+        o.push_u64_dec((d * d).to_u64())
+        o.push_str(" x float]")
+        return o
+    }
+    if is_array_ty(ty) {
+        let (et, len_s) = split_array_ty(ty)
+        let mut o = String.from("[")
+        o.push_u64_dec(parse_u64_str(len_s.as_str()))
+        o.push_str(" x ")
+        o.push_str(llvm_mem_ty(m, et.as_str()).as_str())
+        o.push_str("]")
+        return o
+    }
+    if is_tuple_ty(ty) {
+        let parts = split_top_comma(ty[1usize..ty.len() - 1usize])
+        let mut o = String.from("{ ")
+        let mut i = 0usize
+        while i < parts.len() {
+            if i > 0usize { o.push_str(", ") }
+            o.push_str(llvm_mem_ty(m, parts[i].as_str()).as_str())
+            i += 1usize
+        }
+        o.push_str(" }")
+        return o
+    }
+    if is_opt_ty(ty) {
+        let inner = generic_inner(ty)
+        let (ps, _) = ty_size_align(m, inner, 0usize)
+        let words = max_usize(1usize, (ps + 7usize) / 8usize)
+        let mut o = String.from("{ i64, [")
+        o.push_u64_dec(words.to_u64())
+        o.push_str(" x i64] }")
+        return o
+    }
+    if is_res_ty(ty) {
+        let (ok_t, err_t) = result_parts(ty)
+        let (s1, _) = ty_size_align(m, ok_t.as_str(), 0usize)
+        let (s2, _) = ty_size_align(m, err_t.as_str(), 0usize)
+        let words = max_usize(1usize, (max_usize(s1, s2) + 7usize) / 8usize)
+        let mut o = String.from("{ i64, [")
+        o.push_u64_dec(words.to_u64())
+        o.push_str(" x i64] }")
+        return o
+    }
+    match find_struct(m, ty) {
+        Some(si) => {
+            let mut o = String.from("%sl.s.")
+            o.push_str(mangle_ident(m.structs[si].name.as_str()).as_str())
+            return o
+        }
+        None => {}
+    }
+    match find_enum(m, ty) {
+        Some(ei) => {
+            let mut o = String.from("%sl.e.")
+            o.push_str(mangle_ident(m.enums[ei].name.as_str()).as_str())
+            return o
+        }
+        None => {}
+    }
+    String.from("UNSUPPORTED")
+}
+
+// In memory (structs, arrays, tuples, Vec elements), `bool` uses `i8` to avoid
+// packed 1-bit layout ambiguities across ABI and element stride calculations.
+fn llvm_mem_ty(m: MirModule, ty: str) -> String {
+    if ty == "bool" { return String.from("i8") }
+    llvm_ty(m, ty)
+}
+
+fn is_supported_ty(m: MirModule, ty: str) -> bool {
+    llvm_ty(m, ty) != "UNSUPPORTED"
+}
+
+fn is_agg_ty(m: MirModule, ty: str) -> bool {
+    ty == "str" || ty == "String" || is_vec_ty(ty) || is_slice_ty(ty) || is_array_ty(ty) ||
+    is_tuple_ty(ty) || is_opt_ty(ty) || is_res_ty(ty) || is_range_ty(ty) ||
+    is_vec_math_ty(ty) || is_mat_ty(ty) ||
+    match find_struct(m, ty) { Some(_) => true, None => false } ||
+    match find_enum(m, ty) { Some(_) => true, None => false }
+}
+
+fn llvm_fn_sym(f: MirFunc) -> String {
+    if f.name.as_str() == "main" && f.mod_name.as_str() == "crate" {
+        return String.from("@__slime_user_main")
+    }
+    let mut o = String.from("@sl_fn_")
+    o.push_str(mangle_ident(f.mod_name.as_str()).as_str())
+    o.push_str("__")
+    o.push_str(mangle_ident(f.name.as_str()).as_str())
+    o
+}
+
+fn find_mir_fn(m: MirModule, name: str, current: str) -> Option<usize> {
+    let leaf = last_seg(name)
+    let qualified = leaf.len() < name.len()
+    let mod_name = if qualified { name[0usize..name.len() - leaf.len() - 1usize] } else { current }
+    let mut i = 0usize
+    while i < m.funcs.len() {
+        if m.funcs[i].name.as_str() == leaf && m.funcs[i].mod_name.as_str() == mod_name {
+            return Some(i)
+        }
+        i += 1usize
+    }
+    // Fallback for unambiguous free/method function in same module or crate.
+    i = 0usize
+    while i < m.funcs.len() {
+        if m.funcs[i].name.as_str() == name { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn find_method_fn(m: MirModule, owner_ty: str, method: str, current: str) -> Option<usize> {
+    let head = base_type_head(owner_ty)
+    let leaf = last_seg(head)
+    let mut mangled = String.from(leaf)
+    mangled.push_str("__")
+    mangled.push_str(method)
+    let mut i = 0usize
+    while i < m.funcs.len() {
+        if m.funcs[i].name.as_str() == mangled.as_str() && (m.funcs[i].mod_name.as_str() == current || current.len() == 0usize) {
+            return Some(i)
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < m.funcs.len() {
+        if m.funcs[i].orig_name.as_str() == method && last_seg(m.funcs[i].owner.as_str()) == leaf {
+            return Some(i)
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < m.funcs.len() {
+        if m.funcs[i].name.as_str() == mangled.as_str() { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn find_struct_field(s: MirStruct, fname: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < s.field_names.len() {
+        if s.field_names[i].as_str() == fname { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn find_enum_variant(e: MirEnum, vname: str) -> Option<usize> {
+    let leaf = last_seg(vname)
+    let mut i = 0usize
+    while i < e.variant_names.len() {
+        if e.variant_names[i].as_str() == leaf { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+fn resolve_enum_field_idx(e: MirEnum, fname: str) -> Option<(usize, usize)> {
+    // Search for `fname` or `__payloadN` across variants.
+    if fname.starts_with("__payload") {
+        let idx = parse_u64_str(fname[9usize..fname.len()]).to_usize()
+        let mut vi = 0usize
+        while vi < e.variant_names.len() {
+            if idx < e.variant_field_lens[vi].to_usize() {
+                return Some((vi, idx))
+            }
+            vi += 1usize
+        }
+        return None
+    }
+    let mut vi = 0usize
+    while vi < e.variant_names.len() {
+        let fs = e.variant_field_starts[vi].to_usize()
+        let fl = e.variant_field_lens[vi].to_usize()
+        let mut j = 0usize
+        while j < fl {
+            if e.field_names[fs + j].as_str() == fname { return Some((vi, j)) }
+            j += 1usize
+        }
+        vi += 1usize
+    }
+    None
+}
+
+fn is_unknown_ty(t: str) -> bool {
+    t.len() == 0usize || t == "unknown" || t == "infer"
+}
+
+fn op_inferred_ty(f: MirFunc, tys: [String], oid: u32) -> String {
+    let oi = oid.to_usize()
+    if oi >= f.ops.len() { return String.from("unknown") }
+    match f.ops[oi].kind {
+        .Local => {
+            let li = f.ops[oi].u32_val.to_usize()
+            if li < tys.len() { tys[li].clone() } else { String.from("unknown") }
+        }
+        .IntLit => if f.ops[oi].suffix.len() > 0usize { f.ops[oi].suffix.clone() } else { String.from("i32") },
+        .FloatLit => if f.ops[oi].suffix.len() > 0usize { f.ops[oi].suffix.clone() } else { String.from("f64") },
+        .BoolLit => String.from("bool"),
+        .CharLit => String.from("char"),
+        .StrLit => String.from("str"),
+        .Unit => String.from("()"),
+        _ => String.from("unknown"),
+    }
+}
+
+fn infer_local_tys(m: MirModule, f: MirFunc) -> Vec<String> {
+    let mut tys: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < f.locals.len() {
+        tys.push(f.locals[i].ty.clone())
+        i += 1usize
+    }
+    let mut pass = 0usize
+    while pass < 6usize {
+        let mut changed = false
+        let mut si = 0usize
+        while si < f.stmts.len() {
+            match f.stmts[si].kind {
+                .Assign => {
+                    let dst = f.stmts[si].dst.to_usize()
+                    if dst < tys.len() && is_unknown_ty(tys[dst].as_str()) {
+                        let rvi = f.stmts[si].rval.to_usize()
+                        let os = f.rvals[rvi].ops_start
+                        let mut inferred = String.from("unknown")
+                        match f.rvals[rvi].kind {
+                            .Use => inferred = op_inferred_ty(f, tys.as_slice(), os),
+                            .Binary => {
+                                let oc = f.rvals[rvi].op_code
+                                if oc <= 7u32 { inferred = String.from("bool") }
+                                else { inferred = op_inferred_ty(f, tys.as_slice(), os) }
+                            }
+                            .Unary => inferred = op_inferred_ty(f, tys.as_slice(), os),
+                            .Field => {
+                                let bt = op_inferred_ty(f, tys.as_slice(), os)
+                                let fname_s = f.rvals[rvi].name.clone()
+                                let fname = fname_s.as_str()
+                                if is_vec_math_ty(bt.as_str()) {
+                                    inferred = String.from(vec_math_elem(bt.as_str()))
+                                } else if is_opt_ty(bt.as_str()) && fname == "__payload0" {
+                                    inferred = String.from(generic_inner(bt.as_str()))
+                                } else if is_res_ty(bt.as_str()) && fname == "__payload0" {
+                                    let (ok_t, _) = result_parts(bt.as_str())
+                                    inferred = ok_t
+                                } else if is_tuple_ty(bt.as_str()) {
+                                    let parts = split_top_comma(bt[1usize..bt.len() - 1usize])
+                                    let tidx = parse_u64_str(fname).to_usize()
+                                    if tidx < parts.len() { inferred = parts[tidx].clone() }
+                                } else {
+                                    match find_struct(m, bt.as_str()) {
+                                        Some(sti) => {
+                                            match find_struct_field(m.structs[sti], fname) {
+                                                Some(fi) => inferred = m.structs[sti].field_tys[fi].clone(),
+                                                None => {}
+                                            }
+                                        }
+                                        None => {
+                                            match find_enum(m, bt.as_str()) {
+                                                Some(ei) => {
+                                                    match resolve_enum_field_idx(m.enums[ei], fname) {
+                                                        Some((vi, fj)) => {
+                                                            let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+                                                            inferred = m.enums[ei].field_tys[fs + fj].clone()
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .Index => {
+                                let bt0 = op_inferred_ty(f, tys.as_slice(), os)
+                                let bt = if f.rvals[rvi].name.len() > 0usize {
+                                    match find_struct(m, bt0.as_str()) {
+                                        Some(sti) => match find_struct_field(m.structs[sti], f.rvals[rvi].name.as_str()) {
+                                            Some(fi) => m.structs[sti].field_tys[fi].clone(),
+                                            None => bt0,
+                                        },
+                                        None => bt0,
+                                    }
+                                } else { bt0 }
+                                if is_vec_ty(bt.as_str()) { inferred = vec_elem_ty(bt.as_str()) }
+                                else if is_array_ty(bt.as_str()) { let (et, _) = split_array_ty(bt.as_str()); inferred = et }
+                                else if is_slice_ty(bt.as_str()) { let (et, _) = split_array_ty(bt.as_str()); inferred = et }
+                                else if is_str_ty(bt.as_str()) { inferred = String.from("u8") }
+                            }
+                            .Call => {
+                                let cn_s = f.rvals[rvi].name.clone()
+                                let cn = cn_s.as_str()
+                                match find_mir_fn(m, cn, f.mod_name.as_str()) {
+                                    Some(tfi) => inferred = m.funcs[tfi].ret_ty.clone(),
+                                    None => {}
+                                }
+                            }
+                            .MethodCall => {
+                                let bt = op_inferred_ty(f, tys.as_slice(), os)
+                                let mn_s = f.rvals[rvi].name.clone()
+                                let mn = mn_s.as_str()
+                                if mn == "__tag_is" || mn == "#range_more" || mn == "is_empty" || mn == "is_some" || mn == "is_none" || mn == "is_ok" || mn == "is_err" {
+                                    inferred = String.from("bool")
+                                } else if mn == "len" || mn == "capacity" {
+                                    inferred = String.from("usize")
+                                } else if mn == "as_str" {
+                                    inferred = String.from("str")
+                                } else if mn == "unwrap" && is_opt_ty(bt.as_str()) {
+                                    inferred = String.from(generic_inner(bt.as_str()))
+                                } else if mn == "unwrap" && is_res_ty(bt.as_str()) {
+                                    let (ok_t, _) = result_parts(bt.as_str())
+                                    inferred = ok_t
+                                } else {
+                                    match find_method_fn(m, bt.as_str(), mn, f.mod_name.as_str()) {
+                                        Some(tfi) => inferred = m.funcs[tfi].ret_ty.clone(),
+                                        None => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if !is_unknown_ty(inferred.as_str()) {
+                            tys[dst] = inferred
+                            changed = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+            si += 1usize
+        }
+        if !changed { break }
+        pass += 1usize
+    }
+    tys
+}
+
+fn ensure_ov_intrin(mut ctx: LlvmCtx, op: str, bits_n: u32) -> String {
+    let mut name = String.from("llvm.")
+    name.push_str(op)
+    name.push_str(".with.overflow.i")
+    name.push_u64_dec(bits_n.to_u64())
+    push_uniq(mut ctx.used_ov, name.as_str())
+    name
+}
+
+fn ensure_fp_intrin(mut ctx: LlvmCtx, op: str, is_f32: bool) -> String {
+    let mut name = String.from("llvm.")
+    name.push_str(op)
+    name.push_str(if is_f32 { ".f32" } else { ".f64" })
+    push_uniq(mut ctx.used_intrin, name.as_str())
+    name
+}
+
+fn ensure_libm(mut ctx: LlvmCtx, name: str, arity: u32, is_f32: bool) -> String {
+    let mut sym = String.from(name)
+    if is_f32 { sym.push_str("f") }
+    let mut key = String.from(sym.as_str())
+    key.push_str(":")
+    key.push_u64_dec(arity.to_u64())
+    key.push_str(if is_f32 { ":f" } else { ":d" })
+    push_uniq(mut ctx.used_libm, key.as_str())
+    sym
+}
+
+fn emit_line(mut ctx: LlvmCtx, s: str) {
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(s)
+    ctx.body_buf.push_str("\n")
+}
+
+fn emit_trap_call(mut ctx: LlvmCtx, code: i32, msg: str) {
+    let (sym, mlen) = intern_str(mut ctx, msg)
+    ctx.body_buf.push_str("  call void @__slime_trap(i32 ")
+    push_i64(mut ctx.body_buf, code.to_i64())
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(sym.as_str())
+    ctx.body_buf.push_str(", i64 ")
+    ctx.body_buf.push_u64_dec(mlen.to_u64())
+    ctx.body_buf.push_str(")\n  unreachable\n")
+}
+
+fn emit_cond_trap(mut ctx: LlvmCtx, cond_reg: str, code: i32, msg: str) {
+    let tl = fresh_lbl(mut ctx, "trap")
+    let ok = fresh_lbl(mut ctx, "cont")
+    ctx.body_buf.push_str("  br i1 ")
+    ctx.body_buf.push_str(cond_reg)
+    ctx.body_buf.push_str(", label %")
+    ctx.body_buf.push_str(tl.as_str())
+    ctx.body_buf.push_str(", label %")
+    ctx.body_buf.push_str(ok.as_str())
+    ctx.body_buf.push_str("\n")
+    ctx.body_buf.push_str(tl.as_str())
+    ctx.body_buf.push_str(":\n")
+    emit_trap_call(mut ctx, code, msg)
+    ctx.body_buf.push_str(ok.as_str())
+    ctx.body_buf.push_str(":\n")
+}
+
+fn float_lit_llvm(text: str, is_f32: bool) -> String {
+    let clean = strip_underscores(text)
+    if is_f32 {
+        let v = match clean.as_str().parse.<f32>() {
+            Ok(x) => x,
+            Err(_) => 1.0f32 / 0.0f32,
+        }
+        let mut out = String.new()
+        push_hex64(mut out, v.to_f64().to_bits())
+        return out
+    }
+    let v = match clean.as_str().parse.<f64>() {
+        Ok(x) => x,
+        Err(_) => 1.0f64 / 0.0f64,
+    }
+    let mut out = String.new()
+    push_hex64(mut out, v.to_bits())
+    out
+}
+
+fn emit_load_local(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, lid: usize, ty: str) -> String {
+    let lty = llvm_ty(m, ty)
+    let is_mut_param = lid < f.param_count.to_usize() && match f.locals[lid].mode { .Mut => true, _ => false }
+    let mut slot = String.from("%loc.")
+    slot.push_u64_dec(lid.to_u64())
+    if is_mut_param {
+        let ptr_r = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(ptr_r.as_str())
+        ctx.body_buf.push_str(" = load ptr, ptr ")
+        ctx.body_buf.push_str(slot.as_str())
+        ctx.body_buf.push_str("\n")
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = load ")
+        ctx.body_buf.push_str(lty.as_str())
+        ctx.body_buf.push_str(", ptr ")
+        ctx.body_buf.push_str(ptr_r.as_str())
+        ctx.body_buf.push_str("\n")
+        return r
+    }
+    let r = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(r.as_str())
+    ctx.body_buf.push_str(" = load ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(slot.as_str())
+    ctx.body_buf.push_str("\n")
+    r
+}
+
+fn emit_local_ptr(mut ctx: LlvmCtx, f: MirFunc, lid: usize) -> String {
+    let is_mut_param = lid < f.param_count.to_usize() && match f.locals[lid].mode { .Mut => true, _ => false }
+    let mut slot = String.from("%loc.")
+    slot.push_u64_dec(lid.to_u64())
+    if is_mut_param {
+        let p = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(p.as_str())
+        ctx.body_buf.push_str(" = load ptr, ptr ")
+        ctx.body_buf.push_str(slot.as_str())
+        ctx.body_buf.push_str("\n")
+        return p
+    }
+    slot
+}
+
+fn emit_store_local(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, lid: usize, ty: str, val: str) {
+    let lty = llvm_ty(m, ty)
+    let ptr = emit_local_ptr(mut ctx, f, lid)
+    ctx.body_buf.push_str("  store ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(val)
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(ptr.as_str())
+    ctx.body_buf.push_str("\n")
+}
+
+fn emit_store_mem(m: MirModule, mut ctx: LlvmCtx, ty: str, val: str, ptr: str) {
+    if ty == "bool" {
+        let z = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(z.as_str())
+        ctx.body_buf.push_str(" = zext i1 ")
+        ctx.body_buf.push_str(val)
+        ctx.body_buf.push_str(" to i8\n  store i8 ")
+        ctx.body_buf.push_str(z.as_str())
+        ctx.body_buf.push_str(", ptr ")
+        ctx.body_buf.push_str(ptr)
+        ctx.body_buf.push_str("\n")
+        return
+    }
+    let lty = llvm_ty(m, ty)
+    ctx.body_buf.push_str("  store ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(val)
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(ptr)
+    ctx.body_buf.push_str("\n")
+}
+
+fn emit_load_mem(m: MirModule, mut ctx: LlvmCtx, ty: str, ptr: str) -> String {
+    if ty == "bool" {
+        let b = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(b.as_str())
+        ctx.body_buf.push_str(" = load i8, ptr ")
+        ctx.body_buf.push_str(ptr)
+        ctx.body_buf.push_str("\n")
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = icmp ne i8 ")
+        ctx.body_buf.push_str(b.as_str())
+        ctx.body_buf.push_str(", 0\n")
+        return r
+    }
+    let lty = llvm_ty(m, ty)
+    let r = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(r.as_str())
+    ctx.body_buf.push_str(" = load ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(ptr)
+    ctx.body_buf.push_str("\n")
+    r
+}
+
+fn emit_int_coerce(mut ctx: LlvmCtx, val: str, src_ty: str, dst_ty: str) -> String {
+    if src_ty == dst_ty { return String.from(val) }
+    let sb = if src_ty == "u128" { 128u32 } else if src_ty == "char" { 32u32 } else { bits(src_ty) }
+    let db = if dst_ty == "u128" { 128u32 } else if dst_ty == "char" { 32u32 } else { bits(dst_ty) }
+    if sb == 0u32 || db == 0u32 || sb == db { return String.from(val) }
+    let r = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(r.as_str())
+    if db < sb {
+        ctx.body_buf.push_str(" = trunc i")
+        ctx.body_buf.push_u64_dec(sb.to_u64())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(val)
+        ctx.body_buf.push_str(" to i")
+        ctx.body_buf.push_u64_dec(db.to_u64())
+        ctx.body_buf.push_str("\n")
+    } else {
+        ctx.body_buf.push_str(if is_unsigned(src_ty) { " = zext i" } else { " = sext i" })
+        ctx.body_buf.push_u64_dec(sb.to_u64())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(val)
+        ctx.body_buf.push_str(" to i")
+        ctx.body_buf.push_u64_dec(db.to_u64())
+        ctx.body_buf.push_str("\n")
+    }
+    r
+}
+
+fn emit_op_val(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, oid: u32, want_ty: str) -> Result<(String, String), String> {
+    let oi = oid.to_usize()
+    if oi >= f.ops.len() { return Err(String.from("llvm backend: invalid MIR operand id")) }
+    let k = f.ops[oi].kind
+    match k {
+        .IntLit => {
+            let eff_ty = if want_ty.len() > 0usize && !is_unknown_ty(want_ty) && is_int(want_ty) {
+                want_ty
+            } else if f.ops[oi].suffix.len() > 0usize {
+                f.ops[oi].suffix.as_str()
+            } else {
+                "i32"
+            }
+            if eff_ty == "u128" {
+                let v = parse_u128_str(f.ops[oi].text.as_str())
+                let mut o = String.new()
+                push_u128(mut o, v)
+                return Ok((o, String.from("u128")))
+            }
+            let mag = parse_u64_str(f.ops[oi].text.as_str())
+            let mut o = String.new()
+            let wb = bits(eff_ty)
+            if wb == 8u32 { o.push_u64_dec(mag & 0xffu64) }
+            else if wb == 16u32 { o.push_u64_dec(mag & 0xffffu64) }
+            else if wb == 32u32 { o.push_u64_dec(mag & 0xffffffffu64) }
+            else { o.push_u64_dec(mag) }
+            Ok((o, String.from(eff_ty)))
+        }
+        .FloatLit => {
+            let eff_ty = if want_ty == "f32" || f.ops[oi].suffix.as_str() == "f32" { "f32" } else { "f64" }
+            let lit = float_lit_llvm(f.ops[oi].text.as_str(), eff_ty == "f32")
+            Ok((lit, String.from(eff_ty)))
+        }
+        .BoolLit => Ok((if f.ops[oi].bool_val { String.from("true") } else { String.from("false") }, String.from("bool"))),
+        .CharLit => {
+            let mut o = String.new()
+            o.push_u64_dec(f.ops[oi].u32_val.to_u64())
+            Ok((o, String.from("char")))
+        }
+        .StrLit => {
+            let (sym, slen) = intern_str(mut ctx, f.ops[oi].text.as_str())
+            let r1 = fresh(mut ctx)
+            let r2 = fresh(mut ctx)
+            ctx.body_buf.push_str("  ")
+            ctx.body_buf.push_str(r1.as_str())
+            ctx.body_buf.push_str(" = insertvalue { ptr, i64 } poison, ptr ")
+            ctx.body_buf.push_str(sym.as_str())
+            ctx.body_buf.push_str(", 0\n  ")
+            ctx.body_buf.push_str(r2.as_str())
+            ctx.body_buf.push_str(" = insertvalue { ptr, i64 } ")
+            ctx.body_buf.push_str(r1.as_str())
+            ctx.body_buf.push_str(", i64 ")
+            ctx.body_buf.push_u64_dec(slen.to_u64())
+            ctx.body_buf.push_str(", 1\n")
+            Ok((r2, String.from("str")))
+        }
+        .Local => {
+            let lid = f.ops[oi].u32_val.to_usize()
+            let actual = if lid < ctx.resolved_tys.len() { ctx.resolved_tys[lid].clone() } else { f.locals[lid].ty.clone() }
+            let v = emit_load_local(m, mut ctx, f, lid, actual.as_str())
+            if want_ty.len() > 0usize && !is_unknown_ty(want_ty) && is_int(actual.as_str()) && is_int(want_ty) && actual.as_str() != want_ty {
+                return Ok((emit_int_coerce(mut ctx, v.as_str(), actual.as_str(), want_ty), String.from(want_ty)))
+            }
+            if actual == "String" && want_ty == "str" {
+                let sv = emit_string_to_str(mut ctx, v.as_str())
+                return Ok((sv, String.from("str")))
+            }
+            Ok((v, actual))
+        }
+        .Unit => Ok((String.from("0"), String.from("()"))),
+        _ => Err(String.from("llvm backend does not support this MIR operand kind")),
+    }
+}
+
+fn emit_string_to_str(mut ctx: LlvmCtx, sval: str) -> String {
+    let p = fresh(mut ctx)
+    let l = fresh(mut ctx)
+    let r1 = fresh(mut ctx)
+    let r2 = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(p.as_str())
+    ctx.body_buf.push_str(" = extractvalue { ptr, i64, i64 } ")
+    ctx.body_buf.push_str(sval)
+    ctx.body_buf.push_str(", 0\n  ")
+    ctx.body_buf.push_str(l.as_str())
+    ctx.body_buf.push_str(" = extractvalue { ptr, i64, i64 } ")
+    ctx.body_buf.push_str(sval)
+    ctx.body_buf.push_str(", 1\n  ")
+    ctx.body_buf.push_str(r1.as_str())
+    ctx.body_buf.push_str(" = insertvalue { ptr, i64 } poison, ptr ")
+    ctx.body_buf.push_str(p.as_str())
+    ctx.body_buf.push_str(", 0\n  ")
+    ctx.body_buf.push_str(r2.as_str())
+    ctx.body_buf.push_str(" = insertvalue { ptr, i64 } ")
+    ctx.body_buf.push_str(r1.as_str())
+    ctx.body_buf.push_str(", i64 ")
+    ctx.body_buf.push_str(l.as_str())
+    ctx.body_buf.push_str(", 1\n")
+    r2
+}
+
+fn emit_str_to_string(mut ctx: LlvmCtx, sv: str) -> String {
+    let p = fresh(mut ctx)
+    let l = fresh(mut ctx)
+    let dst = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(p.as_str())
+    ctx.body_buf.push_str(" = extractvalue { ptr, i64 } ")
+    ctx.body_buf.push_str(sv)
+    ctx.body_buf.push_str(", 0\n  ")
+    ctx.body_buf.push_str(l.as_str())
+    ctx.body_buf.push_str(" = extractvalue { ptr, i64 } ")
+    ctx.body_buf.push_str(sv)
+    ctx.body_buf.push_str(", 1\n  ")
+    ctx.body_buf.push_str(dst.as_str())
+    ctx.body_buf.push_str(" = call { ptr, i64, i64 } @__slime_string_from(ptr ")
+    ctx.body_buf.push_str(p.as_str())
+    ctx.body_buf.push_str(", i64 ")
+    ctx.body_buf.push_str(l.as_str())
+    ctx.body_buf.push_str(")\n")
+    dst
+}
+
+fn emit_checked_int_bin(mut ctx: LlvmCtx, oc: u32, lhs: str, rhs: str, ty: str) -> Result<String, String> {
+    let uns = is_unsigned(ty)
+    let wb = if ty == "u128" { 128u32 } else if ty == "char" { 32u32 } else { bits(ty) }
+    if wb == 0u32 { return Err(String.from("llvm backend: non-integer width")) }
+    let mut it = String.from("i")
+    it.push_u64_dec(wb.to_u64())
+    let r = fresh(mut ctx)
+    if oc == 13u32 || oc == 14u32 || oc == 15u32 {
+        let intrin_op = if oc == 13u32 { if uns { "uadd" } else { "sadd" } }
+            else if oc == 14u32 { if uns { "usub" } else { "ssub" } }
+            else { if uns { "umul" } else { "smul" } }
+        let sym = ensure_ov_intrin(mut ctx, intrin_op, wb)
+        let pair = fresh(mut ctx)
+        let ov = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(pair.as_str())
+        ctx.body_buf.push_str(" = call { ")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(", i1 } @")
+        ctx.body_buf.push_str(sym.as_str())
+        ctx.body_buf.push_str("(")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(lhs)
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(rhs)
+        ctx.body_buf.push_str(")\n  ")
+        ctx.body_buf.push_str(ov.as_str())
+        ctx.body_buf.push_str(" = extractvalue { ")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(", i1 } ")
+        ctx.body_buf.push_str(pair.as_str())
+        ctx.body_buf.push_str(", 1\n")
+        let mut msg = String.from(ty)
+        msg.push_str(if oc == 13u32 { " add overflow" } else if oc == 14u32 { " sub overflow" } else { " mul overflow" })
+        emit_cond_trap(mut ctx, ov.as_str(), TRAP_OVERFLOW, msg.as_str())
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = extractvalue { ")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(", i1 } ")
+        ctx.body_buf.push_str(pair.as_str())
+        ctx.body_buf.push_str(", 0\n")
+        return Ok(r)
+    }
+    if oc == 16u32 || oc == 17u32 {
+        let is_z = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(is_z.as_str())
+        ctx.body_buf.push_str(" = icmp eq ")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(rhs)
+        ctx.body_buf.push_str(", 0\n")
+        emit_cond_trap(mut ctx, is_z.as_str(), TRAP_DIV_ZERO, if oc == 16u32 { "divide by zero" } else { "remainder by zero" })
+        if !uns {
+            let min_s = if wb == 8u32 { "-128" }
+                else if wb == 16u32 { "-32768" }
+                else if wb == 32u32 { "-2147483648" }
+                else { "-9223372036854775808" }
+            let is_min = fresh(mut ctx)
+            let is_neg1 = fresh(mut ctx)
+            let is_ov = fresh(mut ctx)
+            ctx.body_buf.push_str("  ")
+            ctx.body_buf.push_str(is_min.as_str())
+            ctx.body_buf.push_str(" = icmp eq ")
+            ctx.body_buf.push_str(it.as_str())
+            ctx.body_buf.push_str(" ")
+            ctx.body_buf.push_str(lhs)
+            ctx.body_buf.push_str(", ")
+            ctx.body_buf.push_str(min_s)
+            ctx.body_buf.push_str("\n  ")
+            ctx.body_buf.push_str(is_neg1.as_str())
+            ctx.body_buf.push_str(" = icmp eq ")
+            ctx.body_buf.push_str(it.as_str())
+            ctx.body_buf.push_str(" ")
+            ctx.body_buf.push_str(rhs)
+            ctx.body_buf.push_str(", -1\n  ")
+            ctx.body_buf.push_str(is_ov.as_str())
+            ctx.body_buf.push_str(" = and i1 ")
+            ctx.body_buf.push_str(is_min.as_str())
+            ctx.body_buf.push_str(", ")
+            ctx.body_buf.push_str(is_neg1.as_str())
+            ctx.body_buf.push_str("\n")
+            emit_cond_trap(mut ctx, is_ov.as_str(), TRAP_OVERFLOW, if oc == 16u32 { "signed div overflow" } else { "signed rem overflow" })
+        }
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(if oc == 16u32 { if uns { " = udiv " } else { " = sdiv " } } else { if uns { " = urem " } else { " = srem " } })
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(lhs)
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(rhs)
+        ctx.body_buf.push_str("\n")
+        return Ok(r)
+    }
+    let op_s = match oc {
+        0u32 => "or",
+        1u32 => "and",
+        8u32 => "or",
+        9u32 => "xor",
+        10u32 => "and",
+        _ => "",
+    }
+    if op_s.len() > 0usize {
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = ")
+        ctx.body_buf.push_str(op_s)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(it.as_str())
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(lhs)
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(rhs)
+        ctx.body_buf.push_str("\n")
+        return Ok(r)
+    }
+    let pred = match oc {
+        2u32 => "eq",
+        3u32 => "ne",
+        4u32 => if uns { "ult" } else { "slt" },
+        5u32 => if uns { "ule" } else { "sle" },
+        6u32 => if uns { "ugt" } else { "sgt" },
+        7u32 => if uns { "uge" } else { "sge" },
+        _ => return Err(String.from("llvm backend: unsupported binary op")),
+    }
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(r.as_str())
+    ctx.body_buf.push_str(" = icmp ")
+    ctx.body_buf.push_str(pred)
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(it.as_str())
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(lhs)
+    ctx.body_buf.push_str(", ")
+    ctx.body_buf.push_str(rhs)
+    ctx.body_buf.push_str("\n")
+    Ok(r)
+}
+
+fn emit_float_bin(mut ctx: LlvmCtx, oc: u32, lhs: str, rhs: str, is_f32: bool) -> Result<String, String> {
+    let ft = if is_f32 { "float" } else { "double" }
+    let r = fresh(mut ctx)
+    if oc >= 2u32 && oc <= 7u32 {
+        let pred = match oc {
+            2u32 => "oeq",
+            3u32 => "une",
+            4u32 => "olt",
+            5u32 => "ole",
+            6u32 => "ogt",
+            _ => "oge",
+        }
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = fcmp ")
+        ctx.body_buf.push_str(pred)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(lhs)
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(rhs)
+        ctx.body_buf.push_str("\n")
+        return Ok(r)
+    }
+    let op = match oc {
+        13u32 => "fadd",
+        14u32 => "fsub",
+        15u32 => "fmul",
+        16u32 => "fdiv",
+        17u32 => "frem",
+        _ => return Err(String.from("llvm backend: unsupported float binary op")),
+    }
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(r.as_str())
+    ctx.body_buf.push_str(" = ")
+    ctx.body_buf.push_str(op)
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(ft)
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(lhs)
+    ctx.body_buf.push_str(", ")
+    ctx.body_buf.push_str(rhs)
+    ctx.body_buf.push_str("\n")
+    Ok(r)
+}
+
+fn emit_bounds_check(mut ctx: LlvmCtx, idx_i64: str, len_i64: str, msg: str) {
+    let oob = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(oob.as_str())
+    ctx.body_buf.push_str(" = icmp uge i64 ")
+    ctx.body_buf.push_str(idx_i64)
+    ctx.body_buf.push_str(", ")
+    ctx.body_buf.push_str(len_i64)
+    ctx.body_buf.push_str("\n")
+    emit_cond_trap(mut ctx, oob.as_str(), TRAP_BOUNDS, msg)
+}
+
+fn emit_print_val(mut ctx: LlvmCtx, val: str, ty: str, newline: bool, is_err: bool) -> Result<(), String> {
+    let fd = if is_err { "2" } else { "1" }
+    if ty == "str" || ty == "String" {
+        let sv = if ty == "String" { emit_string_to_str(mut ctx, val) } else { String.from(val) }
+        let p = fresh(mut ctx)
+        let l = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(p.as_str())
+        ctx.body_buf.push_str(" = extractvalue { ptr, i64 } ")
+        ctx.body_buf.push_str(sv.as_str())
+        ctx.body_buf.push_str(", 0\n  ")
+        ctx.body_buf.push_str(l.as_str())
+        ctx.body_buf.push_str(" = extractvalue { ptr, i64 } ")
+        ctx.body_buf.push_str(sv.as_str())
+        ctx.body_buf.push_str(", 1\n  call void @__slime_write_all(i32 ")
+        ctx.body_buf.push_str(fd)
+        ctx.body_buf.push_str(", ptr ")
+        ctx.body_buf.push_str(p.as_str())
+        ctx.body_buf.push_str(", i64 ")
+        ctx.body_buf.push_str(l.as_str())
+        ctx.body_buf.push_str(")\n")
+    } else if ty == "bool" {
+        ctx.body_buf.push_str("  call void @__slime_print_bool(i32 ")
+        ctx.body_buf.push_str(fd)
+        ctx.body_buf.push_str(", i1 ")
+        ctx.body_buf.push_str(val)
+        ctx.body_buf.push_str(")\n")
+    } else if is_float(ty) {
+        let dv = if ty == "f32" {
+            let ext = fresh(mut ctx)
+            ctx.body_buf.push_str("  ")
+            ctx.body_buf.push_str(ext.as_str())
+            ctx.body_buf.push_str(" = fpext float ")
+            ctx.body_buf.push_str(val)
+            ctx.body_buf.push_str(" to double\n")
+            ext
+        } else { String.from(val) }
+        ctx.body_buf.push_str("  call void @__slime_print_float(i32 ")
+        ctx.body_buf.push_str(fd)
+        ctx.body_buf.push_str(", double ")
+        ctx.body_buf.push_str(dv.as_str())
+        ctx.body_buf.push_str(if ty == "f32" { ", i1 true)\n" } else { ", i1 false)\n" })
+    } else if ty == "u128" {
+        ctx.body_buf.push_str("  call void @__slime_print_u128(i32 ")
+        ctx.body_buf.push_str(fd)
+        ctx.body_buf.push_str(", i128 ")
+        ctx.body_buf.push_str(val)
+        ctx.body_buf.push_str(")\n")
+    } else if is_int(ty) {
+        let v64 = emit_int_coerce(mut ctx, val, ty, "i64")
+        ctx.body_buf.push_str(if is_unsigned(ty) { "  call void @__slime_print_u64(i32 " } else { "  call void @__slime_print_i64(i32 " })
+        ctx.body_buf.push_str(fd)
+        ctx.body_buf.push_str(", i64 ")
+        ctx.body_buf.push_str(v64.as_str())
+        ctx.body_buf.push_str(")\n")
+    } else {
+        let mut msg = String.from("llvm backend cannot print type `")
+        msg.push_str(ty)
+        msg.push_str("`")
+        return Err(msg)
+    }
+    if newline {
+        let (nl, _) = intern_str(mut ctx, "\n")
+        ctx.body_buf.push_str("  call void @__slime_write_all(i32 ")
+        ctx.body_buf.push_str(fd)
+        ctx.body_buf.push_str(", ptr ")
+        ctx.body_buf.push_str(nl.as_str())
+        ctx.body_buf.push_str(", i64 1)\n")
+    }
+    Ok(())
+}
+
+fn emit_enum_build(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, enum_ty: str, tag: u64, os: u32, ol: u32, field_tys: [String], field_offs: [usize]) -> Result<String, String> {
+    let lty = llvm_ty(m, enum_ty)
+    let tmp = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str(" = alloca ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str("\n")
+    let (esz, _) = ty_size_align(m, enum_ty, 0usize)
+    ctx.body_buf.push_str("  call void @llvm.memset.p0.i64(ptr ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str(", i8 0, i64 ")
+    ctx.body_buf.push_u64_dec(esz.to_u64())
+    ctx.body_buf.push_str(", i1 false)\n")
+    push_uniq(mut ctx.used_intrin, "llvm.memset.p0.i64")
+    ctx.body_buf.push_str("  store i64 ")
+    ctx.body_buf.push_u64_dec(tag)
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str("\n")
+    let pay_base = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(pay_base.as_str())
+    ctx.body_buf.push_str(" = getelementptr i8, ptr ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str(", i64 8\n")
+    let mut i = 0usize
+    while i < ol.to_usize() && i < field_tys.len() {
+        let (av, _) = emit_op_val(m, mut ctx, f, os + i.to_u32(), field_tys[i].as_str())?
+        let fp = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(fp.as_str())
+        ctx.body_buf.push_str(" = getelementptr i8, ptr ")
+        ctx.body_buf.push_str(pay_base.as_str())
+        ctx.body_buf.push_str(", i64 ")
+        ctx.body_buf.push_u64_dec(field_offs[i].to_u64())
+        ctx.body_buf.push_str("\n")
+        emit_store_mem(m, mut ctx, field_tys[i].as_str(), av.as_str(), fp.as_str())
+        i += 1usize
+    }
+    let res = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(res.as_str())
+    ctx.body_buf.push_str(" = load ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str("\n")
+    Ok(res)
+}
+
+fn emit_enum_tag_of(m: MirModule, mut ctx: LlvmCtx, enum_val: str, enum_ty: str) -> String {
+    let lty = llvm_ty(m, enum_ty)
+    let r = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(r.as_str())
+    ctx.body_buf.push_str(" = extractvalue ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(enum_val)
+    ctx.body_buf.push_str(", 0\n")
+    r
+}
+
+fn emit_enum_payload_load(m: MirModule, mut ctx: LlvmCtx, enum_val: str, enum_ty: str, off: usize, field_ty: str) -> String {
+    let lty = llvm_ty(m, enum_ty)
+    let tmp = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str(" = alloca ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str("\n  store ")
+    ctx.body_buf.push_str(lty.as_str())
+    ctx.body_buf.push_str(" ")
+    ctx.body_buf.push_str(enum_val)
+    ctx.body_buf.push_str(", ptr ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str("\n")
+    let fp = fresh(mut ctx)
+    ctx.body_buf.push_str("  ")
+    ctx.body_buf.push_str(fp.as_str())
+    ctx.body_buf.push_str(" = getelementptr i8, ptr ")
+    ctx.body_buf.push_str(tmp.as_str())
+    ctx.body_buf.push_str(", i64 ")
+    ctx.body_buf.push_u64_dec((8usize + off).to_u64())
+    ctx.body_buf.push_str("\n")
+    emit_load_mem(m, mut ctx, field_ty, fp.as_str())
+}
+
+fn emit_math_call(mut ctx: LlvmCtx, name: str, args: [String], arg_tys: [String], ret_ty: str) -> Result<Option<String>, String> {
+    let is_f32 = ret_ty == "f32" || (arg_tys.len() > 0usize && arg_tys[0usize] == "f32")
+    let ft = if is_f32 { "float" } else { "double" }
+    if name == "sqrt" || name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "fabs" || name == "abs" {
+        if args.len() != 1usize { return Ok(None) }
+        if !is_float(arg_tys[0usize].as_str()) { return Ok(None) }
+        let op = if name == "abs" { "fabs" } else { name }
+        let sym = ensure_fp_intrin(mut ctx, op, is_f32)
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = call ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" @")
+        ctx.body_buf.push_str(sym.as_str())
+        ctx.body_buf.push_str("(")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[0usize].as_str())
+        ctx.body_buf.push_str(")\n")
+        return Ok(Some(r))
+    }
+    if name == "min" || name == "max" {
+        if args.len() != 2usize { return Ok(None) }
+        if is_float(arg_tys[0usize].as_str()) {
+            let sym = ensure_fp_intrin(mut ctx, if name == "min" { "minnum" } else { "maxnum" }, is_f32)
+            let r = fresh(mut ctx)
+            ctx.body_buf.push_str("  ")
+            ctx.body_buf.push_str(r.as_str())
+            ctx.body_buf.push_str(" = call ")
+            ctx.body_buf.push_str(ft)
+            ctx.body_buf.push_str(" @")
+            ctx.body_buf.push_str(sym.as_str())
+            ctx.body_buf.push_str("(")
+            ctx.body_buf.push_str(ft)
+            ctx.body_buf.push_str(" ")
+            ctx.body_buf.push_str(args[0usize].as_str())
+            ctx.body_buf.push_str(", ")
+            ctx.body_buf.push_str(ft)
+            ctx.body_buf.push_str(" ")
+            ctx.body_buf.push_str(args[1usize].as_str())
+            ctx.body_buf.push_str(")\n")
+            return Ok(Some(r))
+        }
+        return Ok(None)
+    }
+    if name == "sin" || name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "exp" || name == "exp2" || name == "log" || name == "log2" || name == "sinh" || name == "cosh" || name == "tanh" {
+        if args.len() != 1usize { return Ok(None) }
+        let sym = ensure_libm(mut ctx, name, 1u32, is_f32)
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = call ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" @")
+        ctx.body_buf.push_str(sym.as_str())
+        ctx.body_buf.push_str("(")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[0usize].as_str())
+        ctx.body_buf.push_str(")\n")
+        return Ok(Some(r))
+    }
+    if name == "atan2" || name == "pow" || name == "hypot" {
+        if args.len() != 2usize { return Ok(None) }
+        let sym = ensure_libm(mut ctx, name, 2u32, is_f32)
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(" = call ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" @")
+        ctx.body_buf.push_str(sym.as_str())
+        ctx.body_buf.push_str("(")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[0usize].as_str())
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[1usize].as_str())
+        ctx.body_buf.push_str(")\n")
+        return Ok(Some(r))
+    }
+    if name == "clamp" && args.len() == 3usize && is_float(arg_tys[0usize].as_str()) {
+        let smin = ensure_fp_intrin(mut ctx, "minnum", is_f32)
+        let smax = ensure_fp_intrin(mut ctx, "maxnum", is_f32)
+        let r1 = fresh(mut ctx)
+        let r2 = fresh(mut ctx)
+        ctx.body_buf.push_str("  ")
+        ctx.body_buf.push_str(r1.as_str())
+        ctx.body_buf.push_str(" = call ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" @")
+        ctx.body_buf.push_str(smax.as_str())
+        ctx.body_buf.push_str("(")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[0usize].as_str())
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[1usize].as_str())
+        ctx.body_buf.push_str(")\n  ")
+        ctx.body_buf.push_str(r2.as_str())
+        ctx.body_buf.push_str(" = call ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" @")
+        ctx.body_buf.push_str(smin.as_str())
+        ctx.body_buf.push_str("(")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(r1.as_str())
+        ctx.body_buf.push_str(", ")
+        ctx.body_buf.push_str(ft)
+        ctx.body_buf.push_str(" ")
+        ctx.body_buf.push_str(args[2usize].as_str())
+        ctx.body_buf.push_str(")\n")
+        return Ok(Some(r2))
+    }
+    Ok(None)
+}
+
+fn emit_func(m: MirModule, mut ctx: LlvmCtx, fi: usize) -> Result<String, String> {
+    emit_func_ref(m, m.funcs[fi], mut ctx)
+}
+fn emit_func_ref(m: MirModule, f: MirFunc, mut ctx: LlvmCtx) -> Result<String, String> {
+    ctx.tmp = 0u32
+    ctx.lbl = 0u32
+    ctx.body_buf = String.new()
+    ctx.cur_fn_name = f.name.clone()
+    ctx.cur_mod = f.mod_name.clone()
+    ctx.cur_ret_ty = f.ret_ty.clone()
+    ctx.resolved_tys = infer_local_tys(m, f)
+    ctx.has_cleanup = false
+
+    let mut bi = 0usize
+    while bi < f.blocks.len() {
+        if match f.blocks[bi].term.kind { .Schedule => true, _ => false } {
+            ctx.has_cleanup = true
+        }
+        bi += 1usize
+    }
+
+    let pcount = f.param_count.to_usize()
+    let lcount = f.locals.len()
+    let mut i = 0usize
+    while i < lcount {
+        if !is_supported_ty(m, ctx.resolved_tys[i].as_str()) {
+            let mut msg = String.from("llvm backend does not support type `")
+            msg.push_str(ctx.resolved_tys[i].as_str())
+            msg.push_str("` in function `")
+            msg.push_str(f.name.as_str())
+            msg.push_str("`")
+            return Err(msg)
+        }
+        i += 1usize
+    }
+    if !is_supported_ty(m, f.ret_ty.as_str()) {
+        let mut msg = String.from("llvm backend does not support return type `")
+        msg.push_str(f.ret_ty.as_str())
+        msg.push_str("`")
+        return Err(msg)
+    }
+
+    // Header
+    let mut hdr = String.from("define ")
+    let ret_llvm = if f.ret_ty == "()" { String.from("void") } else { llvm_ty(m, f.ret_ty.as_str()) }
+    hdr.push_str(ret_llvm.as_str())
+    hdr.push_str(" ")
+    hdr.push_str(llvm_fn_sym(f).as_str())
+    hdr.push_str("(")
+    i = 0usize
+    while i < pcount {
+        if i > 0usize { hdr.push_str(", ") }
+        let is_mut_p = match f.locals[i].mode { .Mut => true, _ => false }
+        if is_mut_p { hdr.push_str("ptr") } else { hdr.push_str(llvm_ty(m, ctx.resolved_tys[i].as_str()).as_str()) }
+        hdr.push_str(" %arg.")
+        hdr.push_u64_dec(i.to_u64())
+        i += 1usize
+    }
+    hdr.push_str(") {\nentry:\n")
+
+    // Allocate slots for every local + optional cleanup stack.
+    i = 0usize
+    while i < lcount {
+        let is_mut_p = i < pcount && match f.locals[i].mode { .Mut => true, _ => false }
+        let slot_ty = if is_mut_p { String.from("ptr") } else { llvm_ty(m, ctx.resolved_tys[i].as_str()) }
+        hdr.push_str("  %loc.")
+        hdr.push_u64_dec(i.to_u64())
+        hdr.push_str(" = alloca ")
+        hdr.push_str(slot_ty.as_str())
+        hdr.push_str("\n")
+        if !is_mut_p {
+            hdr.push_str("  store ")
+            hdr.push_str(slot_ty.as_str())
+            hdr.push_str(" zeroinitializer, ptr %loc.")
+            hdr.push_u64_dec(i.to_u64())
+            hdr.push_str("\n")
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < pcount {
+        let is_mut_p = match f.locals[i].mode { .Mut => true, _ => false }
+        let slot_ty = if is_mut_p { String.from("ptr") } else { llvm_ty(m, ctx.resolved_tys[i].as_str()) }
+        hdr.push_str("  store ")
+        hdr.push_str(slot_ty.as_str())
+        hdr.push_str(" %arg.")
+        hdr.push_u64_dec(i.to_u64())
+        hdr.push_str(", ptr %loc.")
+        hdr.push_u64_dec(i.to_u64())
+        hdr.push_str("\n")
+        i += 1usize
+    }
+    if ctx.has_cleanup {
+        hdr.push_str("  %cleanup.stack = alloca [64 x i32]\n")
+        hdr.push_str("  %cleanup.depth = alloca i32\n")
+        hdr.push_str("  store i32 0, ptr %cleanup.depth\n")
+    }
+    hdr.push_str("  br label %bb0\n")
+
+    bi = 0usize
+    while bi < f.blocks.len() {
+        ctx.cur_bb = bi.to_u32()
+        ctx.body_buf.push_str("bb")
+        ctx.body_buf.push_u64_dec(bi.to_u64())
+        ctx.body_buf.push_str(":\n")
+        let s0 = f.blocks[bi].stmts_start.to_usize()
+        let sl = f.blocks[bi].stmts_len.to_usize()
+        let mut si = 0usize
+        while si < sl {
+            let sti = s0 + si
+            emit_stmt(m, mut ctx, f, sti)?
+            si += 1usize
+        }
+        emit_term(m, mut ctx, f, bi)?
+        bi += 1usize
+    }
+
+    hdr.push_str(ctx.body_buf.as_str())
+    hdr.push_str("}\n\n")
+    Ok(hdr)
+}
+
+fn emit_stmt(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, sti: usize) -> Result<(), String> {
+    emit_stmt_ref(m, mut ctx, f, f.stmts[sti].kind, f.stmts[sti].dst, f.stmts[sti].idx_op, f.stmts[sti].field.as_str(), f.stmts[sti].rval)
+}
+fn emit_stmt_ref(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, st_kind: MStmtKind, st_dst: u32, st_idx_op: u32, st_field: str, st_rval: u32) -> Result<(), String> {
+    match st_kind {
+        .Assign => {
+            let dst = st_dst.to_usize()
+            let dst_ty_s = ctx.resolved_tys[dst].clone()
+            let dst_ty = dst_ty_s.as_str()
+            let rvi = st_rval.to_usize()
+            let os = f.rvals[rvi].ops_start
+            let ol = f.rvals[rvi].ops_len
+            let oc = f.rvals[rvi].op_code
+            let rv_name_s = f.rvals[rvi].name.clone()
+            let rv_names_start = f.rvals[rvi].names_start
+            let rv_modes_start = f.rvals[rvi].modes_start
+            match f.rvals[rvi].kind {
+                .Use => {
+                    let (v, _) = emit_op_val(m, mut ctx, f, os, dst_ty)?
+                    if dst_ty != "()" { emit_store_local(m, mut ctx, f, dst, dst_ty, v.as_str()) }
+                }
+                .Unary => {
+                    let (v, vt) = emit_op_val(m, mut ctx, f, os, dst_ty)?
+                    if oc == 0u32 {
+                        if is_float(vt.as_str()) {
+                            let r = fresh(mut ctx)
+                            ctx.body_buf.push_str("  ")
+                            ctx.body_buf.push_str(r.as_str())
+                            ctx.body_buf.push_str(if vt == "f32" { " = fneg float " } else { " = fneg double " })
+                            ctx.body_buf.push_str(v.as_str())
+                            ctx.body_buf.push_str("\n")
+                            emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                        } else if is_signed(vt.as_str()) {
+                            let wb = bits(vt.as_str())
+                            let r = emit_checked_int_bin(mut ctx, 14u32, "0", v.as_str(), vt.as_str())?
+                            let _ = wb
+                            emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                        } else {
+                            return Err(String.from("llvm backend: invalid unary negation operand"))
+                        }
+                    } else if oc == 1u32 {
+                        let r = fresh(mut ctx)
+                        ctx.body_buf.push_str("  ")
+                        ctx.body_buf.push_str(r.as_str())
+                        ctx.body_buf.push_str(" = xor i1 ")
+                        ctx.body_buf.push_str(v.as_str())
+                        ctx.body_buf.push_str(", true\n")
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                    } else {
+                        let wb = if vt == "u128" { 128u32 } else { bits(vt.as_str()) }
+                        let r = fresh(mut ctx)
+                        ctx.body_buf.push_str("  ")
+                        ctx.body_buf.push_str(r.as_str())
+                        ctx.body_buf.push_str(" = xor i")
+                        ctx.body_buf.push_u64_dec(wb.to_u64())
+                        ctx.body_buf.push_str(" ")
+                        ctx.body_buf.push_str(v.as_str())
+                        ctx.body_buf.push_str(", -1\n")
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                    }
+                }
+                .Binary => {
+                    let lt_raw = op_inferred_ty(f, ctx.resolved_tys.as_slice(), os)
+                    let rt_raw = op_inferred_ty(f, ctx.resolved_tys.as_slice(), os + 1u32)
+                    let is_str = is_str_ty(lt_raw.as_str()) || is_str_ty(rt_raw.as_str())
+                    if is_str {
+                        let (lv, _) = emit_op_val(m, mut ctx, f, os, "str")?
+                        let (rv_v, _) = emit_op_val(m, mut ctx, f, os + 1u32, "str")?
+                        let lp = fresh(mut ctx); let ll = fresh(mut ctx)
+                        let rp = fresh(mut ctx); let rl = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(lp.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(lv.as_str()); ctx.body_buf.push_str(", 0\n")
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ll.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(lv.as_str()); ctx.body_buf.push_str(", 1\n")
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(rp.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(rv_v.as_str()); ctx.body_buf.push_str(", 0\n")
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(rl.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(rv_v.as_str()); ctx.body_buf.push_str(", 1\n")
+                        if oc == 2u32 || oc == 3u32 {
+                            let eq = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(eq.as_str())
+                            ctx.body_buf.push_str(" = call i1 @__slime_str_eq(ptr "); ctx.body_buf.push_str(lp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(ll.as_str())
+                            ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(rp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(rl.as_str()); ctx.body_buf.push_str(")\n")
+                            if oc == 3u32 {
+                                let ne = fresh(mut ctx)
+                                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ne.as_str()); ctx.body_buf.push_str(" = xor i1 "); ctx.body_buf.push_str(eq.as_str()); ctx.body_buf.push_str(", true\n")
+                                emit_store_local(m, mut ctx, f, dst, "bool", ne.as_str())
+                            } else { emit_store_local(m, mut ctx, f, dst, "bool", eq.as_str()) }
+                        } else if oc >= 4u32 && oc <= 7u32 {
+                            let cmp = fresh(mut ctx)
+                            let res = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(cmp.as_str())
+                            ctx.body_buf.push_str(" = call i32 @__slime_str_cmp(ptr "); ctx.body_buf.push_str(lp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(ll.as_str())
+                            ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(rp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(rl.as_str()); ctx.body_buf.push_str(")\n")
+                            let pred = if oc == 4u32 { "slt" } else if oc == 5u32 { "sle" } else if oc == 6u32 { "sgt" } else { "sge" }
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(res.as_str()); ctx.body_buf.push_str(" = icmp "); ctx.body_buf.push_str(pred); ctx.body_buf.push_str(" i32 "); ctx.body_buf.push_str(cmp.as_str()); ctx.body_buf.push_str(", 0\n")
+                            emit_store_local(m, mut ctx, f, dst, "bool", res.as_str())
+                        } else {
+                            return Err(String.from("llvm backend: unsupported string binary op"))
+                        }
+                    } else if lt_raw == "bool" || rt_raw == "bool" {
+                        let (lv, _) = emit_op_val(m, mut ctx, f, os, "bool")?
+                        let (rv_v, _) = emit_op_val(m, mut ctx, f, os + 1u32, "bool")?
+                        let op = match oc { 0u32 => "or", 1u32 => "and", 2u32 => "icmp eq", 3u32 => "icmp ne", _ => return Err(String.from("llvm backend: unsupported bool op")) }
+                        let r = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(" = "); ctx.body_buf.push_str(op)
+                        ctx.body_buf.push_str(" i1 "); ctx.body_buf.push_str(lv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(rv_v.as_str()); ctx.body_buf.push_str("\n")
+                        emit_store_local(m, mut ctx, f, dst, "bool", r.as_str())
+                    } else if is_float(lt_raw.as_str()) || is_float(rt_raw.as_str()) {
+                        let op_ty = if lt_raw == "f32" || rt_raw == "f32" { "f32" } else { "f64" }
+                        let (lv, _) = emit_op_val(m, mut ctx, f, os, op_ty)?
+                        let (rv_v, _) = emit_op_val(m, mut ctx, f, os + 1u32, op_ty)?
+                        let r = emit_float_bin(mut ctx, oc, lv.as_str(), rv_v.as_str(), op_ty == "f32")?
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                    } else if is_vec_math_ty(lt_raw.as_str()) || is_vec_math_ty(rt_raw.as_str()) {
+                        let vty = if is_vec_math_ty(lt_raw.as_str()) { lt_raw.as_str() } else { rt_raw.as_str() }
+                        let d = vec_math_dim(vty)
+                        let el = vec_math_elem(vty)
+                        let lv_ty = llvm_ty(m, vty)
+                        let (lv, l_actual) = emit_op_val(m, mut ctx, f, os, "")?
+                        let (rv_v, r_actual) = emit_op_val(m, mut ctx, f, os + 1u32, "")?
+                        let mut acc = String.from("poison")
+                        let mut k = 0usize
+                        while k < d {
+                            let lc = if is_vec_math_ty(l_actual.as_str()) {
+                                let t = fresh(mut ctx)
+                                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(t.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(lv_ty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(lv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                                t
+                            } else { lv.clone() }
+                            let rc = if is_vec_math_ty(r_actual.as_str()) {
+                                let t = fresh(mut ctx)
+                                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(t.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(lv_ty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(rv_v.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                                t
+                            } else { rv_v.clone() }
+                            let cr = if el == "f32" { emit_float_bin(mut ctx, oc, lc.as_str(), rc.as_str(), true)? }
+                                else { emit_checked_int_bin(mut ctx, oc, lc.as_str(), rc.as_str(), el)? }
+                            let na = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(na.as_str()); ctx.body_buf.push_str(" = insertvalue "); ctx.body_buf.push_str(lv_ty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(acc.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(llvm_ty(m, el).as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(cr.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                            acc = na
+                            k += 1usize
+                        }
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, acc.as_str())
+                    } else if oc == 11u32 || oc == 12u32 {
+                        let op_ty = if !is_unknown_ty(dst_ty) && is_int(dst_ty) { dst_ty } else { lt_raw.as_str() }
+                        let wb = if op_ty == "u128" { 128u32 } else { bits(op_ty) }
+                        let (lv, _) = emit_op_val(m, mut ctx, f, os, op_ty)?
+                        let (rv_v, r_act) = emit_op_val(m, mut ctx, f, os + 1u32, rt_raw.as_str())?
+                        let r64 = emit_int_coerce(mut ctx, rv_v.as_str(), r_act.as_str(), "i64")
+                        let bad = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(bad.as_str()); ctx.body_buf.push_str(" = icmp uge i64 "); ctx.body_buf.push_str(r64.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(wb.to_u64()); ctx.body_buf.push_str("\n")
+                        emit_cond_trap(mut ctx, bad.as_str(), TRAP_OVERFLOW, "shift overflow")
+                        let sh = emit_int_coerce(mut ctx, r64.as_str(), "i64", op_ty)
+                        let r = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str())
+                        ctx.body_buf.push_str(if oc == 11u32 { " = shl i" } else if is_unsigned(op_ty) { " = lshr i" } else { " = ashr i" })
+                        ctx.body_buf.push_u64_dec(wb.to_u64()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(lv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(sh.as_str()); ctx.body_buf.push_str("\n")
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                    } else {
+                        let cmp_op = oc >= 2u32 && oc <= 7u32
+                        let op_ty = if cmp_op {
+                            if is_int(lt_raw.as_str()) { lt_raw.as_str() } else if is_int(rt_raw.as_str()) { rt_raw.as_str() } else { "i32" }
+                        } else if !is_unknown_ty(dst_ty) && is_int(dst_ty) { dst_ty } else { lt_raw.as_str() }
+                        let (lv, _) = emit_op_val(m, mut ctx, f, os, op_ty)?
+                        let (rv_v, _) = emit_op_val(m, mut ctx, f, os + 1u32, op_ty)?
+                        let r = emit_checked_int_bin(mut ctx, oc, lv.as_str(), rv_v.as_str(), op_ty)?
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                    }
+                }
+                .Range => {
+                    let ety = op_inferred_ty(f, ctx.resolved_tys.as_slice(), os)
+                    let (lo_v, _) = emit_op_val(m, mut ctx, f, os, ety.as_str())?
+                    let (hi_v, _) = emit_op_val(m, mut ctx, f, os + 1u32, ety.as_str())?
+                    let lo64 = emit_int_coerce(mut ctx, lo_v.as_str(), ety.as_str(), "i64")
+                    let hi64 = emit_int_coerce(mut ctx, hi_v.as_str(), ety.as_str(), "i64")
+                    let uns = is_unsigned(ety.as_str())
+                    let incl = oc == 1u32
+                    let act = fresh(mut ctx)
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(act.as_str()); ctx.body_buf.push_str(" = icmp ")
+                    ctx.body_buf.push_str(if incl { if uns { "ule" } else { "sle" } } else { if uns { "ult" } else { "slt" } })
+                    ctx.body_buf.push_str(" i64 "); ctx.body_buf.push_str(lo64.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(hi64.as_str()); ctx.body_buf.push_str("\n")
+                    let act8 = fresh(mut ctx)
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(act8.as_str()); ctx.body_buf.push_str(" = zext i1 "); ctx.body_buf.push_str(act.as_str()); ctx.body_buf.push_str(" to i8\n")
+                    let r1 = fresh(mut ctx); let r2 = fresh(mut ctx); let r3 = fresh(mut ctx); let r4 = fresh(mut ctx)
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(" = insertvalue { i64, i64, i8, i8 } poison, i64 "); ctx.body_buf.push_str(lo64.as_str()); ctx.body_buf.push_str(", 0\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r2.as_str()); ctx.body_buf.push_str(" = insertvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(hi64.as_str()); ctx.body_buf.push_str(", 1\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r3.as_str()); ctx.body_buf.push_str(" = insertvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(r2.as_str()); ctx.body_buf.push_str(", i8 "); ctx.body_buf.push_str(if incl { "1" } else { "0" }); ctx.body_buf.push_str(", 2\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r4.as_str()); ctx.body_buf.push_str(" = insertvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(r3.as_str()); ctx.body_buf.push_str(", i8 "); ctx.body_buf.push_str(act8.as_str()); ctx.body_buf.push_str(", 3\n")
+                    emit_store_local(m, mut ctx, f, dst, dst_ty, r4.as_str())
+                }
+                .StructLit => {
+                    let sname = rv_name_s.as_str()
+                    if is_vec_math_ty(dst_ty) || is_vec_math_ty(sname) {
+                        let vty = if is_vec_math_ty(dst_ty) { dst_ty } else { sname }
+                        let d = vec_math_dim(vty)
+                        let el = vec_math_elem(vty)
+                        let lv_ty = llvm_ty(m, vty)
+                        let mut acc = String.from("poison")
+                        let mut k = 0usize
+                        while k < ol.to_usize() && k < d {
+                            let (av, _) = emit_op_val(m, mut ctx, f, os + k.to_u32(), el)?
+                            let na = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(na.as_str()); ctx.body_buf.push_str(" = insertvalue "); ctx.body_buf.push_str(lv_ty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(acc.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(llvm_ty(m, el).as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(av.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                            acc = na
+                            k += 1usize
+                        }
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, acc.as_str())
+                    } else {
+                        match find_struct(m, sname) {
+                            Some(si_idx) => {
+                                let st_name_s = m.structs[si_idx].name.clone()
+                                let st_fl = m.structs[si_idx].field_tys.len()
+                                let lty = llvm_ty(m, st_name_s.as_str())
+                                let mut acc = String.from("zeroinitializer")
+                                let ns = rv_names_start.to_usize()
+                                let mut k = 0usize
+                                while k < ol.to_usize() {
+                                    let fnm_s = f.strs[ns + k].clone()
+                                    let fnm = fnm_s.as_str()
+                                    match find_struct_field(m.structs[si_idx], fnm) {
+                                        Some(fld_i) => {
+                                            let fty_s = m.structs[si_idx].field_tys[fld_i].clone()
+                                            let fty = fty_s.as_str()
+                                            let (fv, _) = emit_op_val(m, mut ctx, f, os + k.to_u32(), fty)?
+                                            let mv = if fty == "bool" {
+                                                let z = fresh(mut ctx)
+                                                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = zext i1 "); ctx.body_buf.push_str(fv.as_str()); ctx.body_buf.push_str(" to i8\n")
+                                                z
+                                            } else { fv }
+                                            let na = fresh(mut ctx)
+                                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(na.as_str()); ctx.body_buf.push_str(" = insertvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(acc.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(llvm_mem_ty(m, fty).as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(mv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(fld_i.to_u64()); ctx.body_buf.push_str("\n")
+                                            acc = na
+                                        }
+                                        None => return Err(String.from("llvm backend: unknown struct literal field")),
+                                    }
+                                    k += 1usize
+                                }
+                                emit_store_local(m, mut ctx, f, dst, dst_ty, acc.as_str())
+                            }
+                            None => {
+                                match find_enum(m, dst_ty) {
+                                    Some(ei) => match find_enum_variant(m.enums[ei], last_seg(sname)) {
+                                        Some(vi) => {
+                                            let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+                                            let fl = m.enums[ei].variant_field_lens[vi].to_usize()
+                                            let lty = llvm_ty(m, dst_ty)
+                                            let tmp = fresh(mut ctx)
+                                            let (esz, _) = ty_size_align(m, dst_ty, 0usize)
+                                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str(" = alloca "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str("\n")
+                                            ctx.body_buf.push_str("  call void @llvm.memset.p0.i64(ptr "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str(", i8 0, i64 "); ctx.body_buf.push_u64_dec(esz.to_u64()); ctx.body_buf.push_str(", i1 false)\n")
+                                            push_uniq(mut ctx.used_intrin, "llvm.memset.p0.i64")
+                                            ctx.body_buf.push_str("  store i64 "); ctx.body_buf.push_u64_dec(vi.to_u64()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str("\n")
+                                            let mut k = 0usize
+                                            while k < ol.to_usize() {
+                                                let fnm_s = f.strs[rv_names_start.to_usize() + k].clone()
+                                                let mut matched_j = 0usize
+                                                let mut found_f = false
+                                                let mut j = 0usize
+                                                while j < fl {
+                                                    if m.enums[ei].field_names[fs + j].as_str() == fnm_s.as_str() {
+                                                        matched_j = j
+                                                        found_f = true
+                                                        break
+                                                    }
+                                                    j += 1usize
+                                                }
+                                                if !found_f { return Err(String.from("llvm backend: unknown enum variant field")) }
+                                                let fty_s = m.enums[ei].field_tys[fs + matched_j].clone()
+                                                let off = enum_variant_field_offset(m, ei, vi, matched_j)
+                                                let (fv, _) = emit_op_val(m, mut ctx, f, os + k.to_u32(), fty_s.as_str())?
+                                                let fp = fresh(mut ctx)
+                                                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(fp.as_str()); ctx.body_buf.push_str(" = getelementptr i8, ptr "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_u64_dec((8usize + off).to_u64()); ctx.body_buf.push_str("\n")
+                                                emit_store_mem(m, mut ctx, fty_s.as_str(), fv.as_str(), fp.as_str())
+                                                k += 1usize
+                                            }
+                                            let ev = fresh(mut ctx)
+                                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ev.as_str()); ctx.body_buf.push_str(" = load "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str("\n")
+                                            emit_store_local(m, mut ctx, f, dst, dst_ty, ev.as_str())
+                                        }
+                                        None => return Err(String.from("llvm backend: unknown enum struct variant")),
+                                    },
+                                    None => return Err(String.from("llvm backend: unknown struct type")),
+                                }
+                            }
+                        }
+                    }
+                }
+                .TupleLit => {
+                    let lty = llvm_ty(m, dst_ty)
+                    let parts = split_top_comma(dst_ty[1usize..dst_ty.len() - 1usize])
+                    let mut acc = String.from("zeroinitializer")
+                    let mut k = 0usize
+                    while k < ol.to_usize() && k < parts.len() {
+                        let pty_s = parts[k].clone()
+                        let pty = pty_s.as_str()
+                        let (ev, _) = emit_op_val(m, mut ctx, f, os + k.to_u32(), pty)?
+                        let mv = if pty == "bool" {
+                            let z = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = zext i1 "); ctx.body_buf.push_str(ev.as_str()); ctx.body_buf.push_str(" to i8\n")
+                            z
+                        } else { ev }
+                        let na = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(na.as_str()); ctx.body_buf.push_str(" = insertvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(acc.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(llvm_mem_ty(m, pty).as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(mv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                        acc = na
+                        k += 1usize
+                    }
+                    emit_store_local(m, mut ctx, f, dst, dst_ty, acc.as_str())
+                }
+                .ArrayLit => {
+                    let (et, len_s) = split_array_ty(dst_ty)
+                    let n = parse_u64_str(len_s.as_str()).to_usize()
+                    let lty = llvm_ty(m, dst_ty)
+                    let mty = llvm_mem_ty(m, et.as_str())
+                    let mut acc = String.from("zeroinitializer")
+                    if oc == 1u32 && ol >= 1u32 {
+                        let (ev, _) = emit_op_val(m, mut ctx, f, os, et.as_str())?
+                        let mv = if et == "bool" {
+                            let z = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = zext i1 "); ctx.body_buf.push_str(ev.as_str()); ctx.body_buf.push_str(" to i8\n")
+                            z
+                        } else { ev }
+                        let mut k = 0usize
+                        while k < n {
+                            let na = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(na.as_str()); ctx.body_buf.push_str(" = insertvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(acc.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(mv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                            acc = na
+                            k += 1usize
+                        }
+                    } else {
+                        let mut k = 0usize
+                        while k < ol.to_usize() && k < n {
+                            let (ev, _) = emit_op_val(m, mut ctx, f, os + k.to_u32(), et.as_str())?
+                            let mv = if et == "bool" {
+                                let z = fresh(mut ctx)
+                                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = zext i1 "); ctx.body_buf.push_str(ev.as_str()); ctx.body_buf.push_str(" to i8\n")
+                                z
+                            } else { ev }
+                            let na = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(na.as_str()); ctx.body_buf.push_str(" = insertvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(acc.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(mv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(k.to_u64()); ctx.body_buf.push_str("\n")
+                            acc = na
+                            k += 1usize
+                        }
+                    }
+                    emit_store_local(m, mut ctx, f, dst, dst_ty, acc.as_str())
+                }
+                .EnumLit => {
+                    let ename = rv_name_s.as_str()
+                    let leaf = last_seg(ename)
+                    if is_opt_ty(dst_ty) {
+                        let inner = String.from(generic_inner(dst_ty))
+                        let tag = if leaf == "Some" { 1u64 } else { 0u64 }
+                        let mut fts: Vec<String> = Vec.new()
+                        let mut fos: Vec<usize> = Vec.new()
+                        if leaf == "Some" { fts.push(inner); fos.push(0usize) }
+                        let val = emit_enum_build(m, mut ctx, f, dst_ty, tag, os, ol, fts.as_slice(), fos.as_slice())?
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+                    } else if is_res_ty(dst_ty) {
+                        let (ok_t, err_t) = result_parts(dst_ty)
+                        let tag = if leaf == "Ok" { 0u64 } else { 1u64 }
+                        let mut fts: Vec<String> = Vec.new()
+                        let mut fos: Vec<usize> = Vec.new()
+                        fts.push(if leaf == "Ok" { ok_t } else { err_t })
+                        fos.push(0usize)
+                        let val = emit_enum_build(m, mut ctx, f, dst_ty, tag, os, ol, fts.as_slice(), fos.as_slice())?
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+                    } else {
+                        match find_enum(m, dst_ty) {
+                            Some(ei) => {
+                                match find_enum_variant(m.enums[ei], leaf) {
+                                    Some(vi) => {
+                                        let fs = m.enums[ei].variant_field_starts[vi].to_usize()
+                                        let fl = m.enums[ei].variant_field_lens[vi].to_usize()
+                                        let mut fts: Vec<String> = Vec.new()
+                                        let mut fos: Vec<usize> = Vec.new()
+                                        let mut j = 0usize
+                                        while j < fl {
+                                            fts.push(m.enums[ei].field_tys[fs + j].clone())
+                                            fos.push(enum_variant_field_offset(m, ei, vi, j))
+                                            j += 1usize
+                                        }
+                                        let val = emit_enum_build(m, mut ctx, f, dst_ty, vi.to_u64(), os, ol, fts.as_slice(), fos.as_slice())?
+                                        emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+                                    }
+                                    None => return Err(String.from("llvm backend: unknown enum variant")),
+                                }
+                            }
+                            None => return Err(String.from("llvm backend: unknown enum type")),
+                        }
+                    }
+                }
+                .Field => {
+                    let (bv, bt) = emit_op_val(m, mut ctx, f, os, "")?
+                    let fname = rv_name_s.as_str()
+                    if is_vec_math_ty(bt.as_str()) {
+                        let idx = if fname == "x" || fname == "r" || fname == "0" { 0usize }
+                            else if fname == "y" || fname == "g" || fname == "1" { 1usize }
+                            else if fname == "z" || fname == "b" || fname == "2" { 2usize }
+                            else { 3usize }
+                        let lv_ty = llvm_ty(m, bt.as_str())
+                        let r = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(lv_ty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(idx.to_u64()); ctx.body_buf.push_str("\n")
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+                    } else if is_tuple_ty(bt.as_str()) {
+                        let idx = parse_u64_str(fname).to_usize()
+                        let lty = llvm_ty(m, bt.as_str())
+                        let parts = split_top_comma(bt[1usize..bt.len() - 1usize])
+                        let r = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(idx.to_u64()); ctx.body_buf.push_str("\n")
+                        let final_v = if idx < parts.len() && parts[idx] == "bool" {
+                            let b = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(b.as_str()); ctx.body_buf.push_str(" = icmp ne i8 "); ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(", 0\n")
+                            b
+                        } else { r }
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, final_v.as_str())
+                    } else if is_opt_ty(bt.as_str()) || is_res_ty(bt.as_str()) {
+                        let val = emit_enum_payload_load(m, mut ctx, bv.as_str(), bt.as_str(), 0usize, dst_ty)
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+                    } else {
+                        match find_struct(m, bt.as_str()) {
+                            Some(si_idx) => {
+                                match find_struct_field(m.structs[si_idx], fname) {
+                                    Some(fld_i) => {
+                                        let lty = llvm_ty(m, m.structs[si_idx].name.as_str())
+                                        let fty_s = m.structs[si_idx].field_tys[fld_i].clone()
+                                        let fty = fty_s.as_str()
+                                        let r = fresh(mut ctx)
+                                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(fld_i.to_u64()); ctx.body_buf.push_str("\n")
+                                        let fv = if fty == "bool" {
+                                            let b = fresh(mut ctx)
+                                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(b.as_str()); ctx.body_buf.push_str(" = icmp ne i8 "); ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(", 0\n")
+                                            b
+                                        } else { r }
+                                        emit_store_local(m, mut ctx, f, dst, dst_ty, fv.as_str())
+                                    }
+                                    None => return Err(String.from("llvm backend: unknown field access")),
+                                }
+                            }
+                            None => {
+                                match find_enum(m, bt.as_str()) {
+                                    Some(ei) => {
+                                        match resolve_enum_field_idx(m.enums[ei], fname) {
+                                            Some((vi, fj)) => {
+                                                let off = enum_variant_field_offset(m, ei, vi, fj)
+                                                let val = emit_enum_payload_load(m, mut ctx, bv.as_str(), bt.as_str(), off, dst_ty)
+                                                emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+                                            }
+                                            None => return Err(String.from("llvm backend: unknown enum payload field")),
+                                        }
+                                    }
+                                    None => return Err(String.from("llvm backend: field access on unsupported type")),
+                                }
+                            }
+                        }
+                    }
+                }
+                .Index => {
+                    let (bv_raw, bt_raw) = emit_op_val(m, mut ctx, f, os, "")?
+                    let mut bv = bv_raw
+                    let mut bt = bt_raw
+                    if rv_name_s.len() > 0usize {
+                        match find_struct(m, bt.as_str()) {
+                            Some(si_idx) => match find_struct_field(m.structs[si_idx], rv_name_s.as_str()) {
+                                Some(fld_i) => {
+                                    let lty = llvm_ty(m, m.structs[si_idx].name.as_str())
+                                    let nr = fresh(mut ctx)
+                                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(nr.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(fld_i.to_u64()); ctx.body_buf.push_str("\n")
+                                    bv = nr
+                                    bt = m.structs[si_idx].field_tys[fld_i].clone()
+                                }
+                                None => return Err(String.from("llvm backend: unknown container field for index")),
+                            },
+                            None => return Err(String.from("llvm backend: container field index on non-struct")),
+                        }
+                    }
+                    let (iv, it) = emit_op_val(m, mut ctx, f, os + 1u32, "")?
+                    let idx64 = emit_int_coerce(mut ctx, iv.as_str(), it.as_str(), "i64")
+                    if is_signed(it.as_str()) {
+                        let neg = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(neg.as_str()); ctx.body_buf.push_str(" = icmp slt i64 "); ctx.body_buf.push_str(idx64.as_str()); ctx.body_buf.push_str(", 0\n")
+                        emit_cond_trap(mut ctx, neg.as_str(), TRAP_BOUNDS, "negative index out of bounds")
+                    }
+                    if is_vec_ty(bt.as_str()) || is_slice_ty(bt.as_str()) || is_str_ty(bt.as_str()) {
+                        let cty = llvm_ty(m, bt.as_str())
+                        let dp = fresh(mut ctx)
+                        let ln = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", 0\n")
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ln.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", 1\n")
+                        emit_bounds_check(mut ctx, idx64.as_str(), ln.as_str(), "index out of bounds")
+                        let ety = if is_str_ty(bt.as_str()) { String.from("u8") } else {
+                            if is_vec_ty(bt.as_str()) { vec_elem_ty(bt.as_str()) } else { let (e, _) = split_array_ty(bt.as_str()); e }
+                        }
+                        let mty = llvm_mem_ty(m, ety.as_str())
+                        let ep = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ep.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(idx64.as_str()); ctx.body_buf.push_str("\n")
+                        let ev = emit_load_mem(m, mut ctx, ety.as_str(), ep.as_str())
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, ev.as_str())
+                    } else if is_array_ty(bt.as_str()) {
+                        let (et, len_s) = split_array_ty(bt.as_str())
+                        let n = parse_u64_str(len_s.as_str())
+                        let mut ns = String.new(); ns.push_u64_dec(n)
+                        emit_bounds_check(mut ctx, idx64.as_str(), ns.as_str(), "array index out of bounds")
+                        let lty = llvm_ty(m, bt.as_str())
+                        let mty = llvm_mem_ty(m, et.as_str())
+                        let tmp = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str(" = alloca "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str("\n  store "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str("\n")
+                        let ep = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ep.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(tmp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(idx64.as_str()); ctx.body_buf.push_str("\n")
+                        let ev = emit_load_mem(m, mut ctx, et.as_str(), ep.as_str())
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, ev.as_str())
+                    } else {
+                        return Err(String.from("llvm backend: index on unsupported container"))
+                    }
+                }
+                .Slice => {
+                    let (bv, bt) = emit_op_val(m, mut ctx, f, os, "")?
+                    let cty = llvm_ty(m, bt.as_str())
+                    let dp = fresh(mut ctx)
+                    let ln = fresh(mut ctx)
+                    if is_vec_ty(bt.as_str()) || is_slice_ty(bt.as_str()) || is_str_ty(bt.as_str()) {
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", 0\n")
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ln.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(bv.as_str()); ctx.body_buf.push_str(", 1\n")
+                    } else {
+                        return Err(String.from("llvm backend: slice on unsupported container"))
+                    }
+                    let lo_is_unit = match f.ops[(os + 1u32).to_usize()].kind { .Unit => true, _ => false }
+                    let hi_is_unit = match f.ops[(os + 2u32).to_usize()].kind { .Unit => true, _ => false }
+                    let lo64 = if lo_is_unit { String.from("0") } else {
+                        let (lv, lt) = emit_op_val(m, mut ctx, f, os + 1u32, "")?
+                        emit_int_coerce(mut ctx, lv.as_str(), lt.as_str(), "i64")
+                    }
+                    let hi64 = if hi_is_unit { ln.clone() } else {
+                        let (hv, ht) = emit_op_val(m, mut ctx, f, os + 2u32, "")?
+                        let h0 = emit_int_coerce(mut ctx, hv.as_str(), ht.as_str(), "i64")
+                        if oc == 1u32 {
+                            let h1 = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(h1.as_str()); ctx.body_buf.push_str(" = add i64 "); ctx.body_buf.push_str(h0.as_str()); ctx.body_buf.push_str(", 1\n")
+                            h1
+                        } else { h0 }
+                    }
+                    let bad_lo = fresh(mut ctx); let bad_hi = fresh(mut ctx); let bad = fresh(mut ctx)
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(bad_lo.as_str()); ctx.body_buf.push_str(" = icmp ugt i64 "); ctx.body_buf.push_str(lo64.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(hi64.as_str()); ctx.body_buf.push_str("\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(bad_hi.as_str()); ctx.body_buf.push_str(" = icmp ugt i64 "); ctx.body_buf.push_str(hi64.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(ln.as_str()); ctx.body_buf.push_str("\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(bad.as_str()); ctx.body_buf.push_str(" = or i1 "); ctx.body_buf.push_str(bad_lo.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(bad_hi.as_str()); ctx.body_buf.push_str("\n")
+                    emit_cond_trap(mut ctx, bad.as_str(), TRAP_BOUNDS, "slice range out of bounds")
+                    let ety = if is_str_ty(bt.as_str()) { String.from("u8") } else if is_vec_ty(bt.as_str()) { vec_elem_ty(bt.as_str()) } else { let (e, _) = split_array_ty(bt.as_str()); e }
+                    let mty = llvm_mem_ty(m, ety.as_str())
+                    let np = fresh(mut ctx); let nlen = fresh(mut ctx)
+                    let r1 = fresh(mut ctx); let r2 = fresh(mut ctx)
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(np.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(lo64.as_str()); ctx.body_buf.push_str("\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(nlen.as_str()); ctx.body_buf.push_str(" = sub i64 "); ctx.body_buf.push_str(hi64.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(lo64.as_str()); ctx.body_buf.push_str("\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(" = insertvalue { ptr, i64 } poison, ptr "); ctx.body_buf.push_str(np.as_str()); ctx.body_buf.push_str(", 0\n")
+                    ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r2.as_str()); ctx.body_buf.push_str(" = insertvalue { ptr, i64 } "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(nlen.as_str()); ctx.body_buf.push_str(", 1\n")
+                    emit_store_local(m, mut ctx, f, dst, dst_ty, r2.as_str())
+                }
+                .MethodCall => {
+                    emit_method_call(m, mut ctx, f, dst, dst_ty, rv_name_s.as_str(), os, ol, rv_modes_start)?
+                }
+                .Call => {
+                    emit_call(m, mut ctx, f, dst, dst_ty, rv_name_s.as_str(), os, ol, rv_modes_start)?
+                }
+                _ => return Err(String.from("llvm backend does not support this MIR rvalue yet")),
+            }
+        }
+        .StoreField => {
+            let dst = st_dst.to_usize()
+            let bt = ctx.resolved_tys[dst].clone()
+            let base_ptr = emit_local_ptr(mut ctx, f, dst)
+            let rvi = st_rval.to_usize()
+            let rv_os = f.rvals[rvi].ops_start
+            match find_struct(m, bt.as_str()) {
+                Some(si_idx) => match find_struct_field(m.structs[si_idx], st_field) {
+                    Some(fld_i) => {
+                        let fty_s = m.structs[si_idx].field_tys[fld_i].clone()
+                                        let fty = fty_s.as_str()
+                        let lty = llvm_ty(m, m.structs[si_idx].name.as_str())
+                        let (nv, _) = emit_op_val(m, mut ctx, f, rv_os, fty)?
+                        let fp = fresh(mut ctx)
+                        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(fp.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(base_ptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 "); ctx.body_buf.push_u64_dec(fld_i.to_u64()); ctx.body_buf.push_str("\n")
+                        emit_store_mem(m, mut ctx, fty, nv.as_str(), fp.as_str())
+                    }
+                    None => return Err(String.from("llvm backend: unknown field in StoreField")),
+                },
+                None => return Err(String.from("llvm backend: StoreField on non-struct")),
+            }
+        }
+        .StoreIndex => {
+            let dst = st_dst.to_usize()
+            let mut bt = ctx.resolved_tys[dst].clone()
+            let mut cptr = emit_local_ptr(mut ctx, f, dst)
+            if st_field.len() > 0usize {
+                match find_struct(m, bt.as_str()) {
+                    Some(si_idx) => match find_struct_field(m.structs[si_idx], st_field) {
+                        Some(fld_i) => {
+                            let lty = llvm_ty(m, m.structs[si_idx].name.as_str())
+                            let fp = fresh(mut ctx)
+                            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(fp.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(lty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(cptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 "); ctx.body_buf.push_u64_dec(fld_i.to_u64()); ctx.body_buf.push_str("\n")
+                            cptr = fp
+                            bt = m.structs[si_idx].field_tys[fld_i].clone()
+                        }
+                        None => return Err(String.from("llvm backend: unknown field in StoreIndex")),
+                    },
+                    None => return Err(String.from("llvm backend: StoreIndex field on non-struct")),
+                }
+            }
+            let (iv, it) = emit_op_val(m, mut ctx, f, st_idx_op, "")?
+            let idx64 = emit_int_coerce(mut ctx, iv.as_str(), it.as_str(), "i64")
+            if is_signed(it.as_str()) {
+                let neg = fresh(mut ctx)
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(neg.as_str()); ctx.body_buf.push_str(" = icmp slt i64 "); ctx.body_buf.push_str(idx64.as_str()); ctx.body_buf.push_str(", 0\n")
+                emit_cond_trap(mut ctx, neg.as_str(), TRAP_BOUNDS, "negative index out of bounds")
+            }
+            let rvi = st_rval.to_usize()
+            let rv_os2 = f.rvals[rvi].ops_start
+            if is_vec_ty(bt.as_str()) || is_slice_ty(bt.as_str()) {
+                let ety = if is_vec_ty(bt.as_str()) { vec_elem_ty(bt.as_str()) } else { let (e, _) = split_array_ty(bt.as_str()); e }
+                let (nv, _) = emit_op_val(m, mut ctx, f, rv_os2, ety.as_str())?
+                let cty = llvm_ty(m, bt.as_str())
+                let cval = fresh(mut ctx)
+                let dp = fresh(mut ctx)
+                let ln = fresh(mut ctx)
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(cval.as_str()); ctx.body_buf.push_str(" = load "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(cptr.as_str()); ctx.body_buf.push_str("\n")
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(cval.as_str()); ctx.body_buf.push_str(", 0\n")
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ln.as_str()); ctx.body_buf.push_str(" = extractvalue "); ctx.body_buf.push_str(cty.as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(cval.as_str()); ctx.body_buf.push_str(", 1\n")
+                emit_bounds_check(mut ctx, idx64.as_str(), ln.as_str(), "index out of bounds")
+                let mty = llvm_mem_ty(m, ety.as_str())
+                let ep = fresh(mut ctx)
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ep.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(idx64.as_str()); ctx.body_buf.push_str("\n")
+                emit_store_mem(m, mut ctx, ety.as_str(), nv.as_str(), ep.as_str())
+            } else if is_array_ty(bt.as_str()) {
+                let (et, len_s) = split_array_ty(bt.as_str())
+                let n = parse_u64_str(len_s.as_str())
+                let mut ns = String.new(); ns.push_u64_dec(n)
+                emit_bounds_check(mut ctx, idx64.as_str(), ns.as_str(), "array index out of bounds")
+                let (nv, _) = emit_op_val(m, mut ctx, f, rv_os2, et.as_str())?
+                let mty = llvm_mem_ty(m, et.as_str())
+                let ep = fresh(mut ctx)
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ep.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(cptr.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(idx64.as_str()); ctx.body_buf.push_str("\n")
+                emit_store_mem(m, mut ctx, et.as_str(), nv.as_str(), ep.as_str())
+            } else {
+                return Err(String.from("llvm backend: StoreIndex on unsupported container"))
+            }
+        }
+        .Assert => {
+            let (cv, _) = emit_op_val(m, mut ctx, f, st_dst, "bool")?
+            let not_c = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(not_c.as_str()); ctx.body_buf.push_str(" = xor i1 "); ctx.body_buf.push_str(cv.as_str()); ctx.body_buf.push_str(", true\n")
+            emit_cond_trap(mut ctx, not_c.as_str(), TRAP_ASSERT, "assertion failed")
+        }
+        .Unwind => {}
+        .Drop => {}
+        _ => return Err(String.from("llvm backend does not support this MIR statement yet")),
+    }
+    Ok(())
+}
+
+fn emit_call(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, dst: usize, dst_ty: str, cname: str, os: u32, ol: u32, modes_start: u32) -> Result<(), String> {
+    if cname == "println" || cname == "print" || cname == "eprintln" || cname == "eprint" {
+        let is_err = cname == "eprintln" || cname == "eprint"
+        let nl = cname == "println" || cname == "eprintln"
+        if ol > 0u32 {
+            let (av, at) = emit_op_val(m, mut ctx, f, os, "")?
+            emit_print_val(mut ctx, av.as_str(), at.as_str(), nl, is_err)?
+        } else if nl {
+            let (nl_s, _) = intern_str(mut ctx, "\n")
+            ctx.body_buf.push_str("  call void @__slime_write_all(i32 ")
+            ctx.body_buf.push_str(if is_err { "2" } else { "1" })
+            ctx.body_buf.push_str(", ptr ")
+            ctx.body_buf.push_str(nl_s.as_str())
+            ctx.body_buf.push_str(", i64 1)\n")
+        }
+        return Ok(())
+    }
+    if cname == "panic" {
+        if ol > 0u32 {
+            let (sv, _) = emit_op_val(m, mut ctx, f, os, "str")?
+            let p = fresh(mut ctx); let l = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(sv.as_str()); ctx.body_buf.push_str(", 0\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(l.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(sv.as_str()); ctx.body_buf.push_str(", 1\n")
+            ctx.body_buf.push_str("  call void @__slime_trap(i32 5, ptr "); ctx.body_buf.push_str(p.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(l.as_str()); ctx.body_buf.push_str(")\n  unreachable\n")
+        } else {
+            emit_trap_call(mut ctx, TRAP_PANIC, "panic")
+        }
+        return Ok(())
+    }
+    if cname == "Vec.new" || cname == "Vec.with_capacity" || cname == "String.new" || cname == "String.with_capacity" {
+        emit_store_local(m, mut ctx, f, dst, dst_ty, "zeroinitializer")
+        return Ok(())
+    }
+    if cname == "String.from" && ol == 1u32 {
+        let (sv, _) = emit_op_val(m, mut ctx, f, os, "str")?
+        let out_s = emit_str_to_string(mut ctx, sv.as_str())
+        emit_store_local(m, mut ctx, f, dst, dst_ty, out_s.as_str())
+        return Ok(())
+    }
+    // Check free math functions.
+    if cname == "sqrt" || cname == "abs" || cname == "fabs" || cname == "floor" || cname == "ceil" ||
+       cname == "trunc" || cname == "round" || cname == "min" || cname == "max" || cname == "clamp" ||
+       cname == "sin" || cname == "cos" || cname == "tan" || cname == "asin" || cname == "acos" ||
+       cname == "atan" || cname == "atan2" || cname == "exp" || cname == "exp2" || cname == "log" ||
+       cname == "log2" || cname == "pow" || cname == "hypot" || cname == "sinh" || cname == "cosh" || cname == "tanh" {
+        let mut avs: Vec<String> = Vec.new()
+        let mut ats: Vec<String> = Vec.new()
+        let mut k = 0u32
+        while k < ol {
+            let (av, at) = emit_op_val(m, mut ctx, f, os + k, dst_ty)?
+            avs.push(av); ats.push(at)
+            k += 1u32
+        }
+        match emit_math_call(mut ctx, cname, avs.as_slice(), ats.as_slice(), dst_ty)? {
+            Some(r) => { emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str()); return Ok(()) }
+            None => {}
+        }
+    }
+    match find_mir_fn(m, cname, f.mod_name.as_str()) {
+        Some(tfi) => {
+            let mut arg_strs: Vec<String> = Vec.new()
+            let mut arg_tys: Vec<String> = Vec.new()
+            let mut ai = 0u32
+            while ai < ol {
+                let pty_s = m.funcs[tfi].locals[ai.to_usize()].ty.clone()
+                let pty = pty_s.as_str()
+                let is_mut_p = ai < m.funcs[tfi].param_count && match m.funcs[tfi].locals[ai.to_usize()].mode { .Mut => true, _ => false }
+                let call_mut = match f.arg_modes[modes_start.to_usize() + ai.to_usize()] { .Mut => true, _ => false }
+                if is_mut_p || call_mut {
+                    let lid = f.ops[(os + ai).to_usize()].u32_val.to_usize()
+                    let ptr = emit_local_ptr(mut ctx, f, lid)
+                    arg_strs.push(ptr)
+                    arg_tys.push(String.from("ptr"))
+                } else {
+                    let (av, _) = emit_op_val(m, mut ctx, f, os + ai, pty)?
+                    arg_strs.push(av)
+                    arg_tys.push(llvm_ty(m, pty))
+                }
+                ai += 1u32
+            }
+            let rty = if m.funcs[tfi].ret_ty == "()" { String.from("void") } else { llvm_ty(m, m.funcs[tfi].ret_ty.as_str()) }
+            let r = fresh(mut ctx)
+            ctx.body_buf.push_str("  ")
+            if m.funcs[tfi].ret_ty != "()" { ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(" = ") }
+            ctx.body_buf.push_str("call ")
+            ctx.body_buf.push_str(rty.as_str())
+            ctx.body_buf.push_str(" ")
+            ctx.body_buf.push_str(llvm_fn_sym(m.funcs[tfi]).as_str())
+            ctx.body_buf.push_str("(")
+            ai = 0u32
+            while ai < arg_strs.len().to_u32() {
+                if ai > 0u32 { ctx.body_buf.push_str(", ") }
+                ctx.body_buf.push_str(arg_tys[ai.to_usize()].as_str())
+                ctx.body_buf.push_str(" ")
+                ctx.body_buf.push_str(arg_strs[ai.to_usize()].as_str())
+                ai += 1u32
+            }
+            ctx.body_buf.push_str(")\n")
+            if m.funcs[tfi].ret_ty != "()" && dst_ty != "()" {
+                emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+            }
+            Ok(())
+        }
+        None => {
+            let mut msg = String.from("llvm backend does not support call `")
+            msg.push_str(cname)
+            msg.push_str("`")
+            Err(msg)
+        }
+    }
+}
+
+fn emit_method_call(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, dst: usize, dst_ty: str, mname: str, os: u32, ol: u32, modes_start: u32) -> Result<(), String> {
+    if ol == 0u32 { return Err(String.from("llvm backend: empty MethodCall")) }
+    let recv_is_local = match f.ops[os.to_usize()].kind { .Local => true, _ => false }
+    let recv_lid = f.ops[os.to_usize()].u32_val.to_usize()
+    let recv_ty = op_inferred_ty(f, ctx.resolved_tys.as_slice(), os)
+
+    if mname == "#range_more" {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let a8 = fresh(mut ctx)
+        let ab = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(a8.as_str()); ctx.body_buf.push_str(" = extractvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 3\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ab.as_str()); ctx.body_buf.push_str(" = icmp ne i8 "); ctx.body_buf.push_str(a8.as_str()); ctx.body_buf.push_str(", 0\n")
+        emit_store_local(m, mut ctx, f, dst, "bool", ab.as_str())
+        return Ok(())
+    }
+    if mname == "#range_take" {
+        let rptr = emit_local_ptr(mut ctx, f, recv_lid)
+        let rv = emit_load_local(m, mut ctx, f, recv_lid, recv_ty.as_str())
+        let inner = generic_inner(recv_ty.as_str())
+        let uns = is_unsigned(inner)
+        let cur = fresh(mut ctx); let end = fresh(mut ctx); let incl8 = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(cur.as_str()); ctx.body_buf.push_str(" = extractvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 0\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(end.as_str()); ctx.body_buf.push_str(" = extractvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 1\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(incl8.as_str()); ctx.body_buf.push_str(" = extractvalue { i64, i64, i8, i8 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 2\n")
+        let out_v = emit_int_coerce(mut ctx, cur.as_str(), "i64", dst_ty)
+        emit_store_local(m, mut ctx, f, dst, dst_ty, out_v.as_str())
+        let at_end = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(at_end.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(cur.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(end.as_str()); ctx.body_buf.push_str("\n")
+        let nxt = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(nxt.as_str()); ctx.body_buf.push_str(" = add i64 "); ctx.body_buf.push_str(cur.as_str()); ctx.body_buf.push_str(", 1\n")
+        let is_incl = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(is_incl.as_str()); ctx.body_buf.push_str(" = icmp ne i8 "); ctx.body_buf.push_str(incl8.as_str()); ctx.body_buf.push_str(", 0\n")
+        let m_incl = fresh(mut ctx); let m_excl = fresh(mut ctx); let m_next = fresh(mut ctx); let m_act = fresh(mut ctx); let m_act8 = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(m_incl.as_str()); ctx.body_buf.push_str(" = icmp "); ctx.body_buf.push_str(if uns { "ule" } else { "sle" }); ctx.body_buf.push_str(" i64 "); ctx.body_buf.push_str(nxt.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(end.as_str()); ctx.body_buf.push_str("\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(m_excl.as_str()); ctx.body_buf.push_str(" = icmp "); ctx.body_buf.push_str(if uns { "ult" } else { "slt" }); ctx.body_buf.push_str(" i64 "); ctx.body_buf.push_str(nxt.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(end.as_str()); ctx.body_buf.push_str("\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(m_next.as_str()); ctx.body_buf.push_str(" = select i1 "); ctx.body_buf.push_str(is_incl.as_str()); ctx.body_buf.push_str(", i1 "); ctx.body_buf.push_str(m_incl.as_str()); ctx.body_buf.push_str(", i1 "); ctx.body_buf.push_str(m_excl.as_str()); ctx.body_buf.push_str("\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(m_act.as_str()); ctx.body_buf.push_str(" = select i1 "); ctx.body_buf.push_str(at_end.as_str()); ctx.body_buf.push_str(", i1 false, i1 "); ctx.body_buf.push_str(m_next.as_str()); ctx.body_buf.push_str("\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(m_act8.as_str()); ctx.body_buf.push_str(" = zext i1 "); ctx.body_buf.push_str(m_act.as_str()); ctx.body_buf.push_str(" to i8\n")
+        let p_cur = fresh(mut ctx); let p_act = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p_cur.as_str()); ctx.body_buf.push_str(" = getelementptr { i64, i64, i8, i8 }, ptr "); ctx.body_buf.push_str(rptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 0\n")
+        ctx.body_buf.push_str("  store i64 "); ctx.body_buf.push_str(nxt.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(p_cur.as_str()); ctx.body_buf.push_str("\n")
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p_act.as_str()); ctx.body_buf.push_str(" = getelementptr { i64, i64, i8, i8 }, ptr "); ctx.body_buf.push_str(rptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 3\n")
+        ctx.body_buf.push_str("  store i8 "); ctx.body_buf.push_str(m_act8.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(p_act.as_str()); ctx.body_buf.push_str("\n")
+        return Ok(())
+    }
+    if mname == "__tag_is" {
+        let (rv, rt) = emit_op_val(m, mut ctx, f, os, "")?
+        let pat_own = f.ops[(os + 1u32).to_usize()].text.clone()
+        let pat_s = pat_own.as_str()
+        let leaf = last_seg(pat_s)
+        let want_tag = if is_opt_ty(rt.as_str()) {
+            if leaf == "Some" { 1u64 } else { 0u64 }
+        } else if is_res_ty(rt.as_str()) {
+            if leaf == "Ok" { 0u64 } else { 1u64 }
+        } else {
+            match find_enum(m, rt.as_str()) {
+                Some(ei) => match find_enum_variant(m.enums[ei], leaf) {
+                    Some(vi) => vi.to_u64(),
+                    None => return Err(String.from("llvm backend: unknown variant in __tag_is")),
+                },
+                None => return Err(String.from("llvm backend: __tag_is on non-enum")),
+            }
+        }
+        let tag_r = emit_enum_tag_of(m, mut ctx, rv.as_str(), rt.as_str())
+        let eq = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(eq.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(tag_r.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_u64_dec(want_tag); ctx.body_buf.push_str("\n")
+        emit_store_local(m, mut ctx, f, dst, "bool", eq.as_str())
+        return Ok(())
+    }
+    // Vec<T> built-in methods
+    if is_vec_ty(recv_ty.as_str()) {
+        let ety = vec_elem_ty(recv_ty.as_str())
+        let (esz, _) = ty_size_align(m, ety.as_str(), 0usize)
+        if mname == "len" || mname == "capacity" || mname == "is_empty" {
+            let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+            let fld = if mname == "capacity" { "2" } else { "1" }
+            let n = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(n.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64, i64 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(fld); ctx.body_buf.push_str("\n")
+            if mname == "is_empty" {
+                let z = fresh(mut ctx)
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(n.as_str()); ctx.body_buf.push_str(", 0\n")
+                emit_store_local(m, mut ctx, f, dst, "bool", z.as_str())
+            } else {
+                emit_store_local(m, mut ctx, f, dst, dst_ty, n.as_str())
+            }
+            return Ok(())
+        }
+        if mname == "push" && ol == 2u32 && recv_is_local {
+            let vptr = emit_local_ptr(mut ctx, f, recv_lid)
+            let (ev, _) = emit_op_val(m, mut ctx, f, os + 1u32, ety.as_str())?
+            let p_ptr = fresh(mut ctx); let p_len = fresh(mut ctx); let p_cap = fresh(mut ctx)
+            let old_p = fresh(mut ctx); let old_len = fresh(mut ctx); let old_cap = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p_ptr.as_str()); ctx.body_buf.push_str(" = getelementptr { ptr, i64, i64 }, ptr "); ctx.body_buf.push_str(vptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 0\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p_len.as_str()); ctx.body_buf.push_str(" = getelementptr { ptr, i64, i64 }, ptr "); ctx.body_buf.push_str(vptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 1\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p_cap.as_str()); ctx.body_buf.push_str(" = getelementptr { ptr, i64, i64 }, ptr "); ctx.body_buf.push_str(vptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 2\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(old_p.as_str()); ctx.body_buf.push_str(" = load ptr, ptr "); ctx.body_buf.push_str(p_ptr.as_str()); ctx.body_buf.push_str("\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(old_len.as_str()); ctx.body_buf.push_str(" = load i64, ptr "); ctx.body_buf.push_str(p_len.as_str()); ctx.body_buf.push_str("\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(old_cap.as_str()); ctx.body_buf.push_str(" = load i64, ptr "); ctx.body_buf.push_str(p_cap.as_str()); ctx.body_buf.push_str("\n")
+            let need_grow = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(need_grow.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(old_len.as_str()); ctx.body_buf.push_str(", "); ctx.body_buf.push_str(old_cap.as_str()); ctx.body_buf.push_str("\n")
+            let gl = fresh_lbl(mut ctx, "vgrow")
+            let cl = fresh_lbl(mut ctx, "vpush")
+            ctx.body_buf.push_str("  br i1 "); ctx.body_buf.push_str(need_grow.as_str()); ctx.body_buf.push_str(", label %"); ctx.body_buf.push_str(gl.as_str()); ctx.body_buf.push_str(", label %"); ctx.body_buf.push_str(cl.as_str()); ctx.body_buf.push_str("\n")
+            ctx.body_buf.push_str(gl.as_str()); ctx.body_buf.push_str(":\n")
+            let gp = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(gp.as_str()); ctx.body_buf.push_str(" = call ptr @__slime_vec_grow(ptr "); ctx.body_buf.push_str(old_p.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(old_len.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(p_cap.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_u64_dec(esz.to_u64()); ctx.body_buf.push_str(")\n")
+            ctx.body_buf.push_str("  store ptr "); ctx.body_buf.push_str(gp.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(p_ptr.as_str()); ctx.body_buf.push_str("\n  br label %"); ctx.body_buf.push_str(cl.as_str()); ctx.body_buf.push_str("\n")
+            ctx.body_buf.push_str(cl.as_str()); ctx.body_buf.push_str(":\n")
+            let dp = fresh(mut ctx)
+            let mty = llvm_mem_ty(m, ety.as_str())
+            let ep = fresh(mut ctx)
+            let nl = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(" = load ptr, ptr "); ctx.body_buf.push_str(p_ptr.as_str()); ctx.body_buf.push_str("\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ep.as_str()); ctx.body_buf.push_str(" = getelementptr "); ctx.body_buf.push_str(mty.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(dp.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(old_len.as_str()); ctx.body_buf.push_str("\n")
+            emit_store_mem(m, mut ctx, ety.as_str(), ev.as_str(), ep.as_str())
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(nl.as_str()); ctx.body_buf.push_str(" = add i64 "); ctx.body_buf.push_str(old_len.as_str()); ctx.body_buf.push_str(", 1\n")
+            ctx.body_buf.push_str("  store i64 "); ctx.body_buf.push_str(nl.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(p_len.as_str()); ctx.body_buf.push_str("\n")
+            return Ok(())
+        }
+        if mname == "as_slice" && ol == 1u32 {
+            let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+            let p = fresh(mut ctx); let l = fresh(mut ctx); let r1 = fresh(mut ctx); let r2 = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64, i64 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 0\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(l.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64, i64 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 1\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(" = insertvalue { ptr, i64 } poison, ptr "); ctx.body_buf.push_str(p.as_str()); ctx.body_buf.push_str(", 0\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r2.as_str()); ctx.body_buf.push_str(" = insertvalue { ptr, i64 } "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(l.as_str()); ctx.body_buf.push_str(", 1\n")
+            emit_store_local(m, mut ctx, f, dst, dst_ty, r2.as_str())
+            return Ok(())
+        }
+        if mname == "clear" && ol == 1u32 && recv_is_local {
+            let vptr = emit_local_ptr(mut ctx, f, recv_lid)
+            let p_len = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(p_len.as_str()); ctx.body_buf.push_str(" = getelementptr { ptr, i64, i64 }, ptr "); ctx.body_buf.push_str(vptr.as_str()); ctx.body_buf.push_str(", i32 0, i32 1\n")
+            ctx.body_buf.push_str("  store i64 0, ptr "); ctx.body_buf.push_str(p_len.as_str()); ctx.body_buf.push_str("\n")
+            return Ok(())
+        }
+    }
+    // Slice methods
+    if is_slice_ty(recv_ty.as_str()) && (mname == "len" || mname == "is_empty") {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let n = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(n.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 1\n")
+        if mname == "is_empty" {
+            let z = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(n.as_str()); ctx.body_buf.push_str(", 0\n")
+            emit_store_local(m, mut ctx, f, dst, "bool", z.as_str())
+        } else { emit_store_local(m, mut ctx, f, dst, dst_ty, n.as_str()) }
+        return Ok(())
+    }
+    // String / str methods
+    if is_str_ty(recv_ty.as_str()) {
+        if mname == "len" || mname == "is_empty" {
+            let (rv, _) = emit_op_val(m, mut ctx, f, os, "str")?
+            let n = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(n.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(rv.as_str()); ctx.body_buf.push_str(", 1\n")
+            if mname == "is_empty" {
+                let z = fresh(mut ctx)
+                ctx.body_buf.push_str("  "); ctx.body_buf.push_str(z.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(n.as_str()); ctx.body_buf.push_str(", 0\n")
+                emit_store_local(m, mut ctx, f, dst, "bool", z.as_str())
+            } else { emit_store_local(m, mut ctx, f, dst, dst_ty, n.as_str()) }
+            return Ok(())
+        }
+        if mname == "as_str" || mname == "as_bytes" {
+            let (rv, _) = emit_op_val(m, mut ctx, f, os, "str")?
+            emit_store_local(m, mut ctx, f, dst, dst_ty, rv.as_str())
+            return Ok(())
+        }
+        if mname == "clone" {
+            let (rv, _) = emit_op_val(m, mut ctx, f, os, "str")?
+            let out_s = emit_str_to_string(mut ctx, rv.as_str())
+            emit_store_local(m, mut ctx, f, dst, dst_ty, out_s.as_str())
+            return Ok(())
+        }
+        if mname == "push_str" && ol == 2u32 && recv_is_local {
+            let sptr = emit_local_ptr(mut ctx, f, recv_lid)
+            let (av, _) = emit_op_val(m, mut ctx, f, os + 1u32, "str")?
+            let ap = fresh(mut ctx); let al = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(ap.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(av.as_str()); ctx.body_buf.push_str(", 0\n")
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(al.as_str()); ctx.body_buf.push_str(" = extractvalue { ptr, i64 } "); ctx.body_buf.push_str(av.as_str()); ctx.body_buf.push_str(", 1\n")
+            ctx.body_buf.push_str("  call void @__slime_string_push_bytes(ptr "); ctx.body_buf.push_str(sptr.as_str()); ctx.body_buf.push_str(", ptr "); ctx.body_buf.push_str(ap.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(al.as_str()); ctx.body_buf.push_str(")\n")
+            return Ok(())
+        }
+        if mname == "push_u64_dec" && ol == 2u32 && recv_is_local {
+            let sptr = emit_local_ptr(mut ctx, f, recv_lid)
+            let (av, at) = emit_op_val(m, mut ctx, f, os + 1u32, "u64")?
+            let v64 = emit_int_coerce(mut ctx, av.as_str(), at.as_str(), "u64")
+            ctx.body_buf.push_str("  call void @__slime_string_push_u64_dec(ptr "); ctx.body_buf.push_str(sptr.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(v64.as_str()); ctx.body_buf.push_str(")\n")
+            return Ok(())
+        }
+    }
+    // Option / Result methods
+    if is_opt_ty(recv_ty.as_str()) {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let tag = emit_enum_tag_of(m, mut ctx, rv.as_str(), recv_ty.as_str())
+        if mname == "is_some" || mname == "is_none" {
+            let cmp = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(cmp.as_str()); ctx.body_buf.push_str(if mname == "is_some" { " = icmp eq i64 " } else { " = icmp eq i64 " }); ctx.body_buf.push_str(tag.as_str()); ctx.body_buf.push_str(if mname == "is_some" { ", 1\n" } else { ", 0\n" })
+            emit_store_local(m, mut ctx, f, dst, "bool", cmp.as_str())
+            return Ok(())
+        }
+        if mname == "unwrap" {
+            let is_none = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(is_none.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(tag.as_str()); ctx.body_buf.push_str(", 0\n")
+            emit_cond_trap(mut ctx, is_none.as_str(), TRAP_PANIC, "called unwrap on None")
+            let val = emit_enum_payload_load(m, mut ctx, rv.as_str(), recv_ty.as_str(), 0usize, generic_inner(recv_ty.as_str()))
+            emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+            return Ok(())
+        }
+    }
+    if is_res_ty(recv_ty.as_str()) {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let tag = emit_enum_tag_of(m, mut ctx, rv.as_str(), recv_ty.as_str())
+        if mname == "is_ok" || mname == "is_err" {
+            let cmp = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(cmp.as_str()); ctx.body_buf.push_str(" = icmp eq i64 "); ctx.body_buf.push_str(tag.as_str()); ctx.body_buf.push_str(if mname == "is_ok" { ", 0\n" } else { ", 1\n" })
+            emit_store_local(m, mut ctx, f, dst, "bool", cmp.as_str())
+            return Ok(())
+        }
+        if mname == "unwrap" {
+            let is_err = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(is_err.as_str()); ctx.body_buf.push_str(" = icmp ne i64 "); ctx.body_buf.push_str(tag.as_str()); ctx.body_buf.push_str(", 0\n")
+            emit_cond_trap(mut ctx, is_err.as_str(), TRAP_PANIC, "called unwrap on Err")
+            let (ok_t, _) = result_parts(recv_ty.as_str())
+            let val = emit_enum_payload_load(m, mut ctx, rv.as_str(), recv_ty.as_str(), 0usize, ok_t.as_str())
+            emit_store_local(m, mut ctx, f, dst, dst_ty, val.as_str())
+            return Ok(())
+        }
+    }
+    // Scalar conversions & float math methods
+    if ol == 1u32 && is_int(recv_ty.as_str()) && (mname == "to_i8" || mname == "to_u8" || mname == "to_i16" || mname == "to_u16" || mname == "to_i32" || mname == "to_u32" || mname == "to_i64" || mname == "to_u64" || mname == "to_usize" || mname == "to_isize" || mname == "to_u128") {
+        let tgt = mname[3usize..mname.len()]
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let cv = emit_int_coerce(mut ctx, rv.as_str(), recv_ty.as_str(), tgt)
+        emit_store_local(m, mut ctx, f, dst, dst_ty, cv.as_str())
+        return Ok(())
+    }
+    if ol == 1u32 && is_int(recv_ty.as_str()) && (mname == "to_f32" || mname == "to_f64") {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(if is_unsigned(recv_ty.as_str()) { " = uitofp " } else { " = sitofp " })
+        ctx.body_buf.push_str(llvm_ty(m, recv_ty.as_str()).as_str()); ctx.body_buf.push_str(" "); ctx.body_buf.push_str(rv.as_str())
+        ctx.body_buf.push_str(if mname == "to_f32" { " to float\n" } else { " to double\n" })
+        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+        return Ok(())
+    }
+    if ol == 1u32 && is_float(recv_ty.as_str()) && mname == "to_bits" {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        let r = fresh(mut ctx)
+        ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str())
+        ctx.body_buf.push_str(if recv_ty == "f32" { " = bitcast float " } else { " = bitcast double " })
+        ctx.body_buf.push_str(rv.as_str())
+        ctx.body_buf.push_str(if recv_ty == "f32" { " to i32\n" } else { " to i64\n" })
+        emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+        return Ok(())
+    }
+    if ol == 1u32 && is_float(recv_ty.as_str()) && (mname == "to_f32" || mname == "to_f64") {
+        let (rv, _) = emit_op_val(m, mut ctx, f, os, recv_ty.as_str())?
+        if (recv_ty == "f32" && mname == "to_f32") || (recv_ty != "f32" && mname == "to_f64") {
+            emit_store_local(m, mut ctx, f, dst, dst_ty, rv.as_str())
+        } else {
+            let r = fresh(mut ctx)
+            ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r.as_str())
+            ctx.body_buf.push_str(if mname == "to_f32" { " = fptrunc double " } else { " = fpext float " })
+            ctx.body_buf.push_str(rv.as_str())
+            ctx.body_buf.push_str(if mname == "to_f32" { " to float\n" } else { " to double\n" })
+            emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str())
+        }
+        return Ok(())
+    }
+    if is_float(recv_ty.as_str()) {
+        let mut avs: Vec<String> = Vec.new()
+        let mut ats: Vec<String> = Vec.new()
+        let mut k = 0u32
+        while k < ol {
+            let (av, at) = emit_op_val(m, mut ctx, f, os + k, recv_ty.as_str())?
+            avs.push(av); ats.push(at)
+            k += 1u32
+        }
+        match emit_math_call(mut ctx, mname, avs.as_slice(), ats.as_slice(), recv_ty.as_str())? {
+            Some(r) => { emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str()); return Ok(()) }
+            None => {}
+        }
+    }
+    // User struct / enum method call
+    match find_method_fn(m, recv_ty.as_str(), mname, f.mod_name.as_str()) {
+        Some(tfi) => {
+            let mut arg_strs: Vec<String> = Vec.new()
+            let mut arg_tys: Vec<String> = Vec.new()
+            let mut ai = 0u32
+            while ai < ol {
+                let pty_s = m.funcs[tfi].locals[ai.to_usize()].ty.clone()
+                let pty = pty_s.as_str()
+                let is_mut_p = ai < m.funcs[tfi].param_count && match m.funcs[tfi].locals[ai.to_usize()].mode { .Mut => true, _ => false }
+                let call_mut = match f.arg_modes[modes_start.to_usize() + ai.to_usize()] { .Mut => true, _ => false }
+                if is_mut_p || call_mut {
+                    let lid = f.ops[(os + ai).to_usize()].u32_val.to_usize()
+                    let ptr = emit_local_ptr(mut ctx, f, lid)
+                    arg_strs.push(ptr)
+                    arg_tys.push(String.from("ptr"))
+                } else {
+                    let (av, _) = emit_op_val(m, mut ctx, f, os + ai, pty)?
+                    arg_strs.push(av)
+                    arg_tys.push(llvm_ty(m, pty))
+                }
+                ai += 1u32
+            }
+            let rty = if m.funcs[tfi].ret_ty == "()" { String.from("void") } else { llvm_ty(m, m.funcs[tfi].ret_ty.as_str()) }
+            let r = fresh(mut ctx)
+            ctx.body_buf.push_str("  ")
+            if m.funcs[tfi].ret_ty != "()" { ctx.body_buf.push_str(r.as_str()); ctx.body_buf.push_str(" = ") }
+            ctx.body_buf.push_str("call ")
+            ctx.body_buf.push_str(rty.as_str())
+            ctx.body_buf.push_str(" ")
+            ctx.body_buf.push_str(llvm_fn_sym(m.funcs[tfi]).as_str())
+            ctx.body_buf.push_str("(")
+            ai = 0u32
+            while ai < arg_strs.len().to_u32() {
+                if ai > 0u32 { ctx.body_buf.push_str(", ") }
+                ctx.body_buf.push_str(arg_tys[ai.to_usize()].as_str())
+                ctx.body_buf.push_str(" ")
+                ctx.body_buf.push_str(arg_strs[ai.to_usize()].as_str())
+                ai += 1u32
+            }
+            ctx.body_buf.push_str(")\n")
+            if m.funcs[tfi].ret_ty != "()" && dst_ty != "()" { emit_store_local(m, mut ctx, f, dst, dst_ty, r.as_str()) }
+            return Ok(())
+        }
+        None => {}
+    }
+    let mut msg = String.from("llvm backend does not support method `")
+    msg.push_str(mname)
+    msg.push_str("` on `")
+    msg.push_str(recv_ty.as_str())
+    msg.push_str("`")
+    Err(msg)
+}
+
+fn emit_term(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, bi: usize) -> Result<(), String> {
+    match f.blocks[bi].term.kind {
+        .Goto => {
+            ctx.body_buf.push_str("  br label %bb")
+            ctx.body_buf.push_u64_dec(f.blocks[bi].term.target_a.to_u64())
+            ctx.body_buf.push_str("\n")
+        }
+        .Branch => {
+            let (cv, _) = emit_op_val(m, mut ctx, f, f.blocks[bi].term.cond_op, "bool")?
+            ctx.body_buf.push_str("  br i1 ")
+            ctx.body_buf.push_str(cv.as_str())
+            ctx.body_buf.push_str(", label %bb")
+            ctx.body_buf.push_u64_dec(f.blocks[bi].term.target_a.to_u64())
+            ctx.body_buf.push_str(", label %bb")
+            ctx.body_buf.push_u64_dec(f.blocks[bi].term.target_b.to_u64())
+            ctx.body_buf.push_str("\n")
+        }
+        .Return => {
+            if f.ret_ty == "()" {
+                ctx.body_buf.push_str("  ret void\n")
+            } else {
+                let (rv, _) = emit_op_val(m, mut ctx, f, f.blocks[bi].term.cond_op, f.ret_ty.as_str())?
+                ctx.body_buf.push_str("  ret ")
+                ctx.body_buf.push_str(llvm_ty(m, f.ret_ty.as_str()).as_str())
+                ctx.body_buf.push_str(" ")
+                ctx.body_buf.push_str(rv.as_str())
+                ctx.body_buf.push_str("\n")
+            }
+        }
+        .Trap => emit_trap_call(mut ctx, TRAP_PANIC, f.blocks[bi].term.msg.as_str()),
+        .Schedule => return Err(String.from("llvm backend does not support defer/errdefer yet")),
+        .NoneTerm => return Err(String.from("llvm backend: unterminated MIR basic block")),
+    }
+    Ok(())
+}
+
+fn emit_type_defs(mut out: String, m: MirModule) {
+    let mut i = 0usize
+    while i < m.structs.len() {
+        out.push_str("%sl.s.")
+        out.push_str(mangle_ident(m.structs[i].name.as_str()).as_str())
+        out.push_str(" = type { ")
+        if m.structs[i].field_tys.len() == 0usize {
+            out.push_str("i8")
+        } else {
+            let mut j = 0usize
+            while j < m.structs[i].field_tys.len() {
+                if j > 0usize { out.push_str(", ") }
+                out.push_str(llvm_mem_ty(m, m.structs[i].field_tys[j].as_str()).as_str())
+                j += 1usize
+            }
+        }
+        out.push_str(" }\n")
+        i += 1usize
+    }
+    i = 0usize
+    while i < m.enums.len() {
+        let words = enum_payload_words(m, i, 0usize)
+        out.push_str("%sl.e.")
+        out.push_str(mangle_ident(m.enums[i].name.as_str()).as_str())
+        out.push_str(" = type { i64, [")
+        out.push_u64_dec(words.to_u64())
+        out.push_str(" x i64] }\n")
+        i += 1usize
+    }
+    if m.structs.len() > 0usize || m.enums.len() > 0usize { out.push_str("\n") }
+}
+
+fn emit_runtime_preamble(mut out: String) {
+    out.push_str("declare i64 @write(i32, ptr, i64)\n")
+    out.push_str("declare ptr @malloc(i64)\n")
+    out.push_str("declare ptr @realloc(ptr, i64)\n")
+    out.push_str("declare void @free(ptr)\n")
+    out.push_str("declare ptr @memcpy(ptr, ptr, i64)\n")
+    out.push_str("declare i32 @memcmp(ptr, ptr, i64)\n")
+    out.push_str("declare void @exit(i32) noreturn\n")
+    out.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n")
+    out.push_str("declare double @strtod(ptr, ptr)\n")
+    out.push_str("declare float @strtof(ptr, ptr)\n")
+    out.push_str("declare i64 @strtoll(ptr, ptr, i32)\n")
+    out.push_str("declare i64 @strtoull(ptr, ptr, i32)\n")
+    out.push_str("declare i64 @strlen(ptr)\n")
+    out.push_str("\n")
+    out.push_str("@.rt.trap_pre = private unnamed_addr constant [12 x i8] c\"slime trap [\"\n")
+    out.push_str("@.rt.trap_mid = private unnamed_addr constant [3 x i8] c\"]: \"\n")
+    out.push_str("@.rt.nl = private unnamed_addr constant [1 x i8] c\"\\0A\"\n")
+    out.push_str("@.rt.minus = private unnamed_addr constant [1 x i8] c\"-\"\n")
+    out.push_str("@.rt.true = private unnamed_addr constant [4 x i8] c\"true\"\n")
+    out.push_str("@.rt.false = private unnamed_addr constant [5 x i8] c\"false\"\n")
+    out.push_str("@.rt.nan = private unnamed_addr constant [3 x i8] c\"NaN\"\n")
+    out.push_str("@.rt.inf = private unnamed_addr constant [3 x i8] c\"Inf\"\n")
+    out.push_str("@.rt.ninf = private unnamed_addr constant [4 x i8] c\"-Inf\"\n")
+    out.push_str("@.rt.fmt_g = private unnamed_addr constant [5 x i8] c\"%.*g\\00\"\n")
+    out.push_str("@.rt.oom = private unnamed_addr constant [13 x i8] c\"out of memory\"\n")
+    out.push_str("@.rt.cap = private unnamed_addr constant [24 x i8] c\"vector capacity overflow\"\n")
+    out.push_str("\n")
+    // @__slime_write_all(i32 fd, ptr buf, i64 len)
+    out.push_str("define void @__slime_write_all(i32 %fd, ptr %buf, i64 %len) {\n")
+    out.push_str("entry:\n  %off = alloca i64\n  store i64 0, ptr %off\n  br label %loop\n")
+    out.push_str("loop:\n  %cur = load i64, ptr %off\n  %done = icmp uge i64 %cur, %len\n  br i1 %done, label %exit, label %step\n")
+    out.push_str("step:\n  %rem = sub i64 %len, %cur\n  %p = getelementptr i8, ptr %buf, i64 %cur\n")
+    out.push_str("  %n = call i64 @write(i32 %fd, ptr %p, i64 %rem)\n  %bad = icmp sle i64 %n, 0\n  br i1 %bad, label %exit, label %adv\n")
+    out.push_str("adv:\n  %next = add i64 %cur, %n\n  store i64 %next, ptr %off\n  br label %loop\n")
+    out.push_str("exit:\n  ret void\n}\n\n")
+    // @__slime_print_u64(i32 fd, i64 val)
+    out.push_str("define void @__slime_print_u64(i32 %fd, i64 %val) {\n")
+    out.push_str("entry:\n  %buf = alloca [32 x i8]\n  %pos = alloca i64\n  %cur = alloca i64\n")
+    out.push_str("  store i64 32, ptr %pos\n  store i64 %val, ptr %cur\n  br label %loop\n")
+    out.push_str("loop:\n  %p0 = load i64, ptr %pos\n  %p1 = sub i64 %p0, 1\n  store i64 %p1, ptr %pos\n")
+    out.push_str("  %v0 = load i64, ptr %cur\n  %d = urem i64 %v0, 10\n  %db = trunc i64 %d to i8\n  %ch = add i8 %db, 48\n")
+    out.push_str("  %slot = getelementptr i8, ptr %buf, i64 %p1\n  store i8 %ch, ptr %slot\n")
+    out.push_str("  %v1 = udiv i64 %v0, 10\n  store i64 %v1, ptr %cur\n  %more = icmp ne i64 %v1, 0\n")
+    out.push_str("  br i1 %more, label %loop, label %out\n")
+    out.push_str("out:\n  %pf = load i64, ptr %pos\n  %ptr = getelementptr i8, ptr %buf, i64 %pf\n")
+    out.push_str("  %len = sub i64 32, %pf\n  call void @__slime_write_all(i32 %fd, ptr %ptr, i64 %len)\n  ret void\n}\n\n")
+    // @__slime_print_i64(i32 fd, i64 val)
+    out.push_str("define void @__slime_print_i64(i32 %fd, i64 %val) {\n")
+    out.push_str("entry:\n  %neg = icmp slt i64 %val, 0\n  br i1 %neg, label %is_neg, label %is_pos\n")
+    out.push_str("is_neg:\n  call void @__slime_write_all(i32 %fd, ptr @.rt.minus, i64 1)\n")
+    out.push_str("  %mag = sub i64 0, %val\n  call void @__slime_print_u64(i32 %fd, i64 %mag)\n  ret void\n")
+    out.push_str("is_pos:\n  call void @__slime_print_u64(i32 %fd, i64 %val)\n  ret void\n}\n\n")
+    // @__slime_print_u128(i32 fd, i128 val)
+    out.push_str("define void @__slime_print_u128(i32 %fd, i128 %val) {\n")
+    out.push_str("entry:\n  %buf = alloca [48 x i8]\n  %pos = alloca i64\n  %cur = alloca i128\n")
+    out.push_str("  store i64 48, ptr %pos\n  store i128 %val, ptr %cur\n  br label %loop\n")
+    out.push_str("loop:\n  %p0 = load i64, ptr %pos\n  %p1 = sub i64 %p0, 1\n  store i64 %p1, ptr %pos\n")
+    out.push_str("  %v0 = load i128, ptr %cur\n  %d = urem i128 %v0, 10\n  %db = trunc i128 %d to i8\n  %ch = add i8 %db, 48\n")
+    out.push_str("  %slot = getelementptr i8, ptr %buf, i64 %p1\n  store i8 %ch, ptr %slot\n")
+    out.push_str("  %v1 = udiv i128 %v0, 10\n  store i128 %v1, ptr %cur\n  %more = icmp ne i128 %v1, 0\n")
+    out.push_str("  br i1 %more, label %loop, label %out\n")
+    out.push_str("out:\n  %pf = load i64, ptr %pos\n  %ptr = getelementptr i8, ptr %buf, i64 %pf\n")
+    out.push_str("  %len = sub i64 48, %pf\n  call void @__slime_write_all(i32 %fd, ptr %ptr, i64 %len)\n  ret void\n}\n\n")
+    // @__slime_print_bool(i32 fd, i1 b)
+    out.push_str("define void @__slime_print_bool(i32 %fd, i1 %b) {\n")
+    out.push_str("entry:\n  br i1 %b, label %t, label %f\n")
+    out.push_str("t:\n  call void @__slime_write_all(i32 %fd, ptr @.rt.true, i64 4)\n  ret void\n")
+    out.push_str("f:\n  call void @__slime_write_all(i32 %fd, ptr @.rt.false, i64 5)\n  ret void\n}\n\n")
+    // @__slime_print_float(i32 fd, double val, i1 single)
+    out.push_str("define void @__slime_print_float(i32 %fd, double %val, i1 %single) {\n")
+    out.push_str("entry:\n  %is_nan = fcmp uno double %val, %val\n  br i1 %is_nan, label %l_nan, label %chk_inf\n")
+    out.push_str("l_nan:\n  call void @__slime_write_all(i32 %fd, ptr @.rt.nan, i64 3)\n  ret void\n")
+    out.push_str("chk_inf:\n  %pos_inf = fcmp oeq double %val, 0x7FF0000000000000\n  br i1 %pos_inf, label %l_inf, label %chk_ninf\n")
+    out.push_str("l_inf:\n  call void @__slime_write_all(i32 %fd, ptr @.rt.inf, i64 3)\n  ret void\n")
+    out.push_str("chk_ninf:\n  %neg_inf = fcmp oeq double %val, 0xFFF0000000000000\n  br i1 %neg_inf, label %l_ninf, label %fmt\n")
+    out.push_str("l_ninf:\n  call void @__slime_write_all(i32 %fd, ptr @.rt.ninf, i64 4)\n  ret void\n")
+    out.push_str("fmt:\n  %dig = alloca [64 x i8]\n  %prec = alloca i32\n  %lim = select i1 %single, i32 9, i32 17\n")
+    out.push_str("  store i32 1, ptr %prec\n  br label %ploop\n")
+    out.push_str("ploop:\n  %pr = load i32, ptr %prec\n")
+    out.push_str("  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %dig, i64 64, ptr @.rt.fmt_g, i32 %pr, double %val)\n")
+    out.push_str("  br i1 %single, label %chk_f32, label %chk_f64\n")
+    out.push_str("chk_f32:\n  %pf = call float @strtof(ptr %dig, ptr null)\n  %pfd = fpext float %pf to double\n  %okf = fcmp oeq double %pfd, %val\n  br label %pchk\n")
+    out.push_str("chk_f64:\n  %pd = call double @strtod(ptr %dig, ptr null)\n  %okd = fcmp oeq double %pd, %val\n  br label %pchk\n")
+    out.push_str("pchk:\n  %ok = phi i1 [ %okf, %chk_f32 ], [ %okd, %chk_f64 ]\n")
+    out.push_str("  %at_lim = icmp sge i32 %pr, %lim\n  %stop = or i1 %ok, %at_lim\n")
+    out.push_str("  br i1 %stop, label %emit, label %pnext\n")
+    out.push_str("pnext:\n  %pr1 = add i32 %pr, 1\n  store i32 %pr1, ptr %prec\n  br label %ploop\n")
+    out.push_str("emit:\n  %len = call i64 @strlen(ptr %dig)\n  call void @__slime_write_all(i32 %fd, ptr %dig, i64 %len)\n  ret void\n}\n\n")
+    // @__slime_trap(i32 code, ptr msg, i64 len) noreturn
+    out.push_str("define void @__slime_trap(i32 %code, ptr %msg, i64 %len) noreturn {\n")
+    out.push_str("entry:\n  call void @__slime_write_all(i32 2, ptr @.rt.trap_pre, i64 12)\n")
+    out.push_str("  %c64 = zext i32 %code to i64\n  call void @__slime_print_u64(i32 2, i64 %c64)\n")
+    out.push_str("  call void @__slime_write_all(i32 2, ptr @.rt.trap_mid, i64 3)\n")
+    out.push_str("  call void @__slime_write_all(i32 2, ptr %msg, i64 %len)\n")
+    out.push_str("  call void @__slime_write_all(i32 2, ptr @.rt.nl, i64 1)\n")
+    out.push_str("  call void @exit(i32 %code)\n  unreachable\n}\n\n")
+    // @__slime_str_eq / @__slime_str_cmp
+    out.push_str("define i1 @__slime_str_eq(ptr %a, i64 %al, ptr %b, i64 %bl) {\n")
+    out.push_str("entry:\n  %same_len = icmp eq i64 %al, %bl\n  br i1 %same_len, label %chk, label %no\n")
+    out.push_str("chk:\n  %zero = icmp eq i64 %al, 0\n  br i1 %zero, label %yes, label %cmp\n")
+    out.push_str("cmp:\n  %c = call i32 @memcmp(ptr %a, ptr %b, i64 %al)\n  %eq = icmp eq i32 %c, 0\n  ret i1 %eq\n")
+    out.push_str("yes:\n  ret i1 true\nno:\n  ret i1 false\n}\n\n")
+    out.push_str("define i32 @__slime_str_cmp(ptr %a, i64 %al, ptr %b, i64 %bl) {\n")
+    out.push_str("entry:\n  %lt = icmp ult i64 %al, %bl\n  %min = select i1 %lt, i64 %al, i64 %bl\n")
+    out.push_str("  %z = icmp eq i64 %min, 0\n  br i1 %z, label %by_len, label %cmp\n")
+    out.push_str("cmp:\n  %c = call i32 @memcmp(ptr %a, ptr %b, i64 %min)\n  %nz = icmp ne i32 %c, 0\n  br i1 %nz, label %ret_c, label %by_len\n")
+    out.push_str("ret_c:\n  ret i32 %c\n")
+    out.push_str("by_len:\n  %l1 = icmp ult i64 %al, %bl\n  br i1 %l1, label %r_neg, label %chk_gt\n")
+    out.push_str("chk_gt:\n  %g1 = icmp ugt i64 %al, %bl\n  %r = select i1 %g1, i32 1, i32 0\n  ret i32 %r\n")
+    out.push_str("r_neg:\n  ret i32 -1\n}\n\n")
+    // @__slime_vec_grow(ptr old_p, i64 len, ptr cap_ptr, i64 elem_sz) -> ptr
+    out.push_str("define ptr @__slime_vec_grow(ptr %old_p, i64 %len, ptr %cap_ptr, i64 %elem_sz) {\n")
+    out.push_str("entry:\n  %cap = load i64, ptr %cap_ptr\n  %is0 = icmp eq i64 %cap, 0\n")
+    out.push_str("  %doubled = mul i64 %cap, 2\n  %nc0 = select i1 %is0, i64 8, i64 %doubled\n")
+    out.push_str("  %ov_c = icmp ult i64 %nc0, %cap\n  br i1 %ov_c, label %trap_cap, label %calc\n")
+    out.push_str("trap_cap:\n  call void @__slime_trap(i32 7, ptr @.rt.cap, i64 24)\n  unreachable\n")
+    out.push_str("calc:\n  %es = select i1 %is0, i64 %elem_sz, i64 %elem_sz\n")
+    out.push_str("  %sz_z = icmp eq i64 %es, 0\n  %bytes = select i1 %sz_z, i64 1, i64 0\n  br i1 %sz_z, label %alloc, label %mul_chk\n")
+    out.push_str("mul_chk:\n  %bprod = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %nc0, i64 %es)\n")
+    out.push_str("  %bov = extractvalue { i64, i1 } %bprod, 1\n  br i1 %bov, label %trap_cap, label %mul_ok\n")
+    out.push_str("mul_ok:\n  %bm = extractvalue { i64, i1 } %bprod, 0\n  br label %alloc\n")
+    out.push_str("alloc:\n  %need = phi i64 [ %bytes, %calc ], [ %bm, %mul_ok ]\n")
+    out.push_str("  %np = call ptr @realloc(ptr %old_p, i64 %need)\n  %isnull = icmp eq ptr %np, null\n")
+    out.push_str("  br i1 %isnull, label %trap_oom, label %ok\n")
+    out.push_str("trap_oom:\n  call void @__slime_trap(i32 7, ptr @.rt.oom, i64 13)\n  unreachable\n")
+    out.push_str("ok:\n  store i64 %nc0, ptr %cap_ptr\n  ret ptr %np\n}\n\n")
+    // @__slime_string_from(ptr src, i64 len) -> { ptr, i64, i64 }
+    out.push_str("define { ptr, i64, i64 } @__slime_string_from(ptr %src, i64 %len) {\n")
+    out.push_str("entry:\n  %z = icmp eq i64 %len, 0\n  br i1 %z, label %empty, label %alloc\n")
+    out.push_str("empty:\n  ret { ptr, i64, i64 } zeroinitializer\n")
+    out.push_str("alloc:\n  %p = call ptr @malloc(i64 %len)\n  %isnull = icmp eq ptr %p, null\n")
+    out.push_str("  br i1 %isnull, label %oom, label %copy\n")
+    out.push_str("oom:\n  call void @__slime_trap(i32 7, ptr @.rt.oom, i64 13)\n  unreachable\n")
+    out.push_str("copy:\n  call ptr @memcpy(ptr %p, ptr %src, i64 %len)\n")
+    out.push_str("  %r0 = insertvalue { ptr, i64, i64 } poison, ptr %p, 0\n")
+    out.push_str("  %r1 = insertvalue { ptr, i64, i64 } %r0, i64 %len, 1\n")
+    out.push_str("  %r2 = insertvalue { ptr, i64, i64 } %r1, i64 %len, 2\n  ret { ptr, i64, i64 } %r2\n}\n\n")
+    // @__slime_string_push_bytes(ptr s_ptr, ptr data, i64 add_len)
+    out.push_str("define void @__slime_string_push_bytes(ptr %s, ptr %data, i64 %add) {\n")
+    out.push_str("entry:\n  %z = icmp eq i64 %add, 0\n  br i1 %z, label %done, label %run\n")
+    out.push_str("run:\n  %pp = getelementptr { ptr, i64, i64 }, ptr %s, i32 0, i32 0\n")
+    out.push_str("  %pl = getelementptr { ptr, i64, i64 }, ptr %s, i32 0, i32 1\n")
+    out.push_str("  %pc = getelementptr { ptr, i64, i64 }, ptr %s, i32 0, i32 2\n")
+    out.push_str("  %old_p = load ptr, ptr %pp\n  %len = load i64, ptr %pl\n  %cap = load i64, ptr %pc\n")
+    out.push_str("  %sum = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %len, i64 %add)\n")
+    out.push_str("  %sov = extractvalue { i64, i1 } %sum, 1\n  br i1 %sov, label %trap_cap, label %chk\n")
+    out.push_str("trap_cap:\n  call void @__slime_trap(i32 7, ptr @.rt.cap, i64 24)\n  unreachable\n")
+    out.push_str("chk:\n  %need = extractvalue { i64, i1 } %sum, 0\n  %fit = icmp ule i64 %need, %cap\n  br i1 %fit, label %copy, label %grow\n")
+    out.push_str("grow:\n  %dcap = mul i64 %cap, 2\n  %nc0 = select i1 %fit, i64 %cap, i64 %dcap\n")
+    out.push_str("  %lt = icmp ult i64 %nc0, %need\n  %nc = select i1 %lt, i64 %need, i64 %nc0\n")
+    out.push_str("  %np = call ptr @realloc(ptr %old_p, i64 %nc)\n  %isnull = icmp eq ptr %np, null\n")
+    out.push_str("  br i1 %isnull, label %oom, label %gok\n")
+    out.push_str("oom:\n  call void @__slime_trap(i32 7, ptr @.rt.oom, i64 13)\n  unreachable\n")
+    out.push_str("gok:\n  store ptr %np, ptr %pp\n  store i64 %nc, ptr %pc\n  br label %copy\n")
+    out.push_str("copy:\n  %dp = load ptr, ptr %pp\n  %dst = getelementptr i8, ptr %dp, i64 %len\n")
+    out.push_str("  call ptr @memcpy(ptr %dst, ptr %data, i64 %add)\n  store i64 %need, ptr %pl\n  br label %done\n")
+    out.push_str("done:\n  ret void\n}\n\n")
+    // @__slime_string_push_u64_dec(ptr s, i64 val)
+    out.push_str("define void @__slime_string_push_u64_dec(ptr %s, i64 %val) {\n")
+    out.push_str("entry:\n  %buf = alloca [32 x i8]\n  %pos = alloca i64\n  %cur = alloca i64\n")
+    out.push_str("  store i64 32, ptr %pos\n  store i64 %val, ptr %cur\n  br label %loop\n")
+    out.push_str("loop:\n  %p0 = load i64, ptr %pos\n  %p1 = sub i64 %p0, 1\n  store i64 %p1, ptr %pos\n")
+    out.push_str("  %v0 = load i64, ptr %cur\n  %d = urem i64 %v0, 10\n  %db = trunc i64 %d to i8\n  %ch = add i8 %db, 48\n")
+    out.push_str("  %slot = getelementptr i8, ptr %buf, i64 %p1\n  store i8 %ch, ptr %slot\n")
+    out.push_str("  %v1 = udiv i64 %v0, 10\n  store i64 %v1, ptr %cur\n  %more = icmp ne i64 %v1, 0\n")
+    out.push_str("  br i1 %more, label %loop, label %out\n")
+    out.push_str("out:\n  %pf = load i64, ptr %pos\n  %ptr = getelementptr i8, ptr %buf, i64 %pf\n")
+    out.push_str("  %len = sub i64 32, %pf\n  call void @__slime_string_push_bytes(ptr %s, ptr %ptr, i64 %len)\n  ret void\n}\n\n")
+}
+
+fn emit_test_main(mut out: String, m: MirModule) {
+    out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
+    out.push_str("  %has_ord = icmp sgt i32 %argc, 1\n  br i1 %has_ord, label %parse, label %bad\n")
+    out.push_str("bad:\n  ret i32 2\n")
+    out.push_str("parse:\n  %a1p = getelementptr ptr, ptr %argv, i64 1\n  %a1 = load ptr, ptr %a1p\n")
+    out.push_str("  %ord = call i64 @strtoll(ptr %a1, ptr null, i32 10)\n")
+    out.push_str("  switch i64 %ord, label %bad [\n")
+    let mut i = 0usize
+    while i < m.tests.len() {
+        out.push_str("    i64 ")
+        out.push_u64_dec(i.to_u64())
+        out.push_str(", label %t.")
+        out.push_u64_dec(i.to_u64())
+        out.push_str("\n")
+        i += 1usize
+    }
+    out.push_str("  ]\n")
+    i = 0usize
+    while i < m.tests.len() {
+        let tfi = m.tests[i].function
+        out.push_str("t.")
+        out.push_u64_dec(i.to_u64())
+        out.push_str(":\n")
+        let pc = m.funcs[tfi].param_count.to_usize()
+        let mut arg_list = String.new()
+        let mut k = 0usize
+        while k < pc {
+            let pty_s = m.funcs[tfi].locals[k].ty.clone()
+            let pty = pty_s.as_str()
+            let idx_str = (k + 2usize)
+            out.push_str("  %ap.")
+            out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+            out.push_str(" = getelementptr ptr, ptr %argv, i64 ")
+            out.push_u64_dec(idx_str.to_u64())
+            out.push_str("\n  %as.")
+            out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+            out.push_str(" = load ptr, ptr %ap.")
+            out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+            out.push_str("\n")
+            if k > 0usize { arg_list.push_str(", ") }
+            if pty == "bool" {
+                out.push_str("  %b0.")
+                out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                out.push_str(" = load i8, ptr %as.")
+                out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                out.push_str("\n  %av.")
+                out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                out.push_str(" = icmp eq i8 %b0.")
+                out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                out.push_str(", 116\n")
+                arg_list.push_str("i1 %av.")
+                arg_list.push_u64_dec(i.to_u64()); arg_list.push_str("."); arg_list.push_u64_dec(k.to_u64())
+            } else {
+                let uns = is_unsigned(pty)
+                let wb = bits(pty)
+                out.push_str("  %p64.")
+                out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                out.push_str(if uns { " = call i64 @strtoull(ptr %as." } else { " = call i64 @strtoll(ptr %as." })
+                out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                out.push_str(", ptr null, i32 10)\n")
+                if wb < 64u32 {
+                    out.push_str("  %av.")
+                    out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                    out.push_str(" = trunc i64 %p64.")
+                    out.push_u64_dec(i.to_u64()); out.push_str("."); out.push_u64_dec(k.to_u64())
+                    out.push_str(" to i")
+                    out.push_u64_dec(wb.to_u64())
+                    out.push_str("\n")
+                    arg_list.push_str("i"); arg_list.push_u64_dec(wb.to_u64()); arg_list.push_str(" %av.")
+                } else {
+                    arg_list.push_str("i64 %p64.")
+                }
+                arg_list.push_u64_dec(i.to_u64()); arg_list.push_str("."); arg_list.push_u64_dec(k.to_u64())
+            }
+            k += 1usize
+        }
+        out.push_str("  call void ")
+        out.push_str(llvm_fn_sym(m.funcs[tfi]).as_str())
+        out.push_str("(")
+        out.push_str(arg_list.as_str())
+        out.push_str(")\n  ret i32 0\n")
+        i += 1usize
+    }
+    out.push_str("}\n")
+}
+
+pub fn emit_llvm_module(m: MirModule, test_mode: bool) -> Result<String, String> {
+    if !test_mode {
+        match find_mir_fn(m, "crate.main", "crate") {
+            Some(_) => {}
+            None => return Err(String.from("no `main` function found")),
+        }
+    }
+    let mut ctx = LlvmCtx {
+        globals: Vec.new(),
+        decl_buf: String.new(),
+        body_buf: String.new(),
+        tmp: 0u32,
+        lbl: 0u32,
+        used_libm: Vec.new(),
+        used_ov: Vec.new(),
+        used_intrin: Vec.new(),
+        cur_fn_name: String.new(),
+        cur_mod: String.new(),
+        cur_ret_ty: String.new(),
+        resolved_tys: Vec.new(),
+        has_cleanup: false,
+        cur_bb: 0u32,
+    }
+    // Always include umul/uadd i64 overflow intrinsics used by runtime helpers.
+    push_uniq(mut ctx.used_ov, "llvm.umul.with.overflow.i64")
+    push_uniq(mut ctx.used_ov, "llvm.uadd.with.overflow.i64")
+
+    let mut fn_ir = String.new()
+    let mut fi = 0usize
+    while fi < m.funcs.len() {
+        let ir = emit_func(m, mut ctx, fi)?
+        fn_ir.push_str(ir.as_str())
+        fi += 1usize
+    }
+
+    let mut out = String.from("; Generated by Slime self-hosted LLVM 23 IR backend (backend_llvm.slime)\n\n")
+    emit_type_defs(mut out, m)
+    // Emit interned string constants.
+    let mut gi = 0usize
+    while gi < ctx.globals.len() {
+        out.push_str(ctx.globals[gi].sym.as_str())
+        out.push_str(" = private unnamed_addr constant [")
+        out.push_u64_dec(ctx.globals[gi].len.to_u64())
+        out.push_str(" x i8] ")
+        if ctx.globals[gi].len == 0usize { out.push_str("zeroinitializer") } else { push_llvm_cstr(mut out, ctx.globals[gi].text.as_str()) }
+        out.push_str("\n")
+        gi += 1usize
+    }
+    if ctx.globals.len() > 0usize { out.push_str("\n") }
+    // Declare used overflow intrinsics.
+    let mut oi = 0usize
+    while oi < ctx.used_ov.len() {
+        let nm_s = ctx.used_ov[oi].clone()
+        let nm = nm_s.as_str()
+        let it = if nm.ends_with(".i8") { "i8" } else if nm.ends_with(".i16") { "i16" } else if nm.ends_with(".i32") { "i32" } else { "i64" }
+        out.push_str("declare { ")
+        out.push_str(it); out.push_str(", i1 } @"); out.push_str(nm); out.push_str("("); out.push_str(it); out.push_str(", "); out.push_str(it); out.push_str(")\n")
+        oi += 1usize
+    }
+    let mut ii = 0usize
+    while ii < ctx.used_intrin.len() {
+        let nm_s = ctx.used_intrin[ii].clone()
+        let nm = nm_s.as_str()
+        if nm == "llvm.memset.p0.i64" {
+            out.push_str("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)\n")
+        } else if nm.contains("minnum") || nm.contains("maxnum") {
+            let ft = if nm.ends_with(".f32") { "float" } else { "double" }
+            out.push_str("declare "); out.push_str(ft); out.push_str(" @"); out.push_str(nm); out.push_str("("); out.push_str(ft); out.push_str(", "); out.push_str(ft); out.push_str(")\n")
+        } else {
+            let ft = if nm.ends_with(".f32") { "float" } else { "double" }
+            out.push_str("declare "); out.push_str(ft); out.push_str(" @"); out.push_str(nm); out.push_str("("); out.push_str(ft); out.push_str(")\n")
+        }
+        ii += 1usize
+    }
+    let mut li = 0usize
+    while li < ctx.used_libm.len() {
+        let spec_s = ctx.used_libm[li].clone()
+        let spec = spec_s.as_str()
+        let sb = spec.as_bytes()
+        let mut c1 = 0usize
+        while c1 < sb.len() && sb[c1] != 58u8 { c1 += 1usize }
+        let sym = spec[0usize..c1]
+        let arity = if sb[c1 + 1usize] == 50u8 { 2usize } else { 1usize }
+        let ft = if sb[sb.len() - 1usize] == 102u8 { "float" } else { "double" }
+        out.push_str("declare "); out.push_str(ft); out.push_str(" @"); out.push_str(sym); out.push_str("("); out.push_str(ft)
+        if arity == 2usize { out.push_str(", "); out.push_str(ft) }
+        out.push_str(")\n")
+        li += 1usize
+    }
+    out.push_str("\n")
+    emit_runtime_preamble(mut out)
+    out.push_str(fn_ir.as_str())
+    if test_mode {
+        emit_test_main(mut out, m)
+    } else {
+        out.push_str("define i32 @main() {\nentry:\n  call void @__slime_user_main()\n  ret i32 0\n}\n")
+    }
+    Ok(out)
+}

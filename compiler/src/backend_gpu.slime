@@ -1,0 +1,1837 @@
+//! Standalone pure-Slime GPU shader emitter (`--emit-shaders`).
+//! Scans `@cpu_gpu` functions across the resolved program using exact lexer
+//! tokens (never matching comments or strings), validates purity & GPU-legal
+//! host-shareable types (fail-closed, zero silent fallbacks), computes exact
+//! `std430`/`std140` layouts, and emits:
+//!   - `<prefix>.wgsl`         (WebGPU Shading Language compute module)
+//!   - `<prefix>.msl`          (Apple Metal Shading Language with safe FP pragma)
+//!   - `<prefix>.shaders.json` (deterministic binding/layout reflection manifest)
+
+use crate.ast.{
+    AssignOp, Ast, BinaryOp, ExprKind, ItemKind, NO_NODE, ParamMode, StmtKind, TyKind, UnaryOp,
+}
+use crate.check.{base_type_head, ty_to_str}
+use crate.lexer.{lex_bytes}
+use crate.reflection.{split_array_ty}
+use crate.resolve.{ResolvedProgram}
+use crate.token.{Edition, IntBase, Token, TokenKind, push_json_str, strip_underscores, unsigned_magnitude}
+
+pub struct GpuBundle {
+    pub wgsl: String,
+    pub msl: String,
+    pub manifest: String,
+    pub entry_count: usize,
+}
+
+struct GpuParam {
+    name: String,
+    ty: String,
+    is_uniform: bool,
+}
+
+struct GpuKernel {
+    mod_idx: usize,
+    item_idx: usize,
+    name: String,
+    ret_ty: String,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+    params: Vec<GpuParam>,
+}
+
+struct GpuHelper {
+    mod_idx: usize,
+    item_idx: usize,
+    name: String,
+}
+
+struct GpuStructRef {
+    mod_idx: usize,
+    item_idx: usize,
+    name: String,
+}
+
+struct GpuCtx {
+    edition: Edition,
+    kernels: Vec<GpuKernel>,
+    helpers: Vec<GpuHelper>,
+    structs: Vec<GpuStructRef>,
+    helper_order: Vec<usize>,
+    visiting_fn: Vec<usize>,
+    visited_fn: Vec<usize>,
+    need_round: bool,
+    need_div_rn: bool,
+    need_norm2: bool,
+    need_norm3: bool,
+    need_norm4: bool,
+    wgsl_mode: bool,
+    cur_mod: usize,
+    expr_is_bool: bool,
+    local_names: Vec<String>,
+    local_tys: Vec<String>,
+}
+
+fn has_str(list: [String], s: str) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i].as_str() == s { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn has_usize(list: [usize], v: usize) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i] == v { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn round_up(v: usize, align: usize) -> usize {
+    if align <= 1usize { return v }
+    ((v + align - 1usize) / align) * align
+}
+
+fn max_usize(a: usize, b: usize) -> usize {
+    if a >= b { a } else { b }
+}
+
+fn parse_u32_lit(s: str) -> u32 {
+    let clean = strip_underscores(s)
+    let cs = clean.as_str()
+    let base = if cs.starts_with("0x") || cs.starts_with("0X") { IntBase.Hex }
+        else if cs.starts_with("0b") || cs.starts_with("0B") { IntBase.Binary }
+        else if cs.starts_with("0o") || cs.starts_with("0O") { IntBase.Octal }
+        else { IntBase.Decimal }
+    let digits = cs[base.prefix().len()..cs.len()]
+    match unsigned_magnitude(base, digits) {
+        Some(v) => v.to_u32(),
+        None => 0u32,
+    }
+}
+
+fn is_scalar_gpu_ty(ty: str) -> bool {
+    ty == "f32" || ty == "i32" || ty == "u32" || ty == "bool"
+}
+
+fn is_host_shareable_scalar(ty: str) -> bool {
+    ty == "f32" || ty == "i32" || ty == "u32"
+}
+
+fn is_vec_ty(ty: str) -> bool {
+    ty == "vec2" || ty == "vec3" || ty == "vec4" ||
+    ty == "vec2i" || ty == "vec3i" || ty == "vec4i" ||
+    ty == "vec2u" || ty == "vec3u" || ty == "vec4u"
+}
+
+fn is_mat_ty(ty: str) -> bool {
+    ty == "mat2" || ty == "mat3" || ty == "mat4"
+}
+
+fn is_array_ty(ty: str) -> bool {
+    if !ty.starts_with("[") || !ty.ends_with("]") { return false }
+    let (_, n) = split_array_ty(ty)
+    n.len() > 0usize
+}
+
+fn find_struct_def(prog: ResolvedProgram, name: str) -> Option<(usize, usize)> {
+    let head = base_type_head(name)
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
+            if match prog.mods[mi].ast.items[iid].kind { .Struct => true, _ => false } {
+                if prog.mods[mi].ast.items[iid].name.as_str() == head { return Some((mi, iid)) }
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+    None
+}
+
+fn find_fn_def(prog: ResolvedProgram, preferred_mod: usize, name: str) -> Option<(usize, usize)> {
+    let mut ti = 0usize
+    while ti < prog.mods[preferred_mod].ast.top_items.len() {
+        let iid = prog.mods[preferred_mod].ast.top_items[ti].to_usize()
+        if match prog.mods[preferred_mod].ast.items[iid].kind { .Fn => true, _ => false } {
+            if prog.mods[preferred_mod].ast.items[iid].name.as_str() == name { return Some((preferred_mod, iid)) }
+        }
+        ti += 1usize
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iid = prog.mods[mi].ast.top_items[ti].to_usize()
+            if match prog.mods[mi].ast.items[iid].kind { .Fn => true, _ => false } {
+                if prog.mods[mi].ast.items[iid].name.as_str() == name { return Some((mi, iid)) }
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+    None
+}
+
+fn layout_of(prog: ResolvedProgram, ty: str, std140: bool, depth: usize) -> Result<(usize, usize), String> {
+    if depth > 24usize { return Err(String.from("gpu backend: recursive struct layout")) }
+    if is_host_shareable_scalar(ty) { return Ok((4usize, 4usize)) }
+    if ty == "vec2" || ty == "vec2i" || ty == "vec2u" { return Ok((8usize, 8usize)) }
+    if ty == "vec3" || ty == "vec3i" || ty == "vec3u" { return Ok((12usize, 16usize)) }
+    if ty == "vec4" || ty == "vec4i" || ty == "vec4u" { return Ok((16usize, 16usize)) }
+    if ty == "mat2" {
+        if std140 { return Ok((32usize, 16usize)) }
+        return Ok((16usize, 8usize))
+    }
+    if ty == "mat3" { return Ok((48usize, 16usize)) }
+    if ty == "mat4" { return Ok((64usize, 16usize)) }
+    if is_array_ty(ty) {
+        let (et, ls) = split_array_ty(ty)
+        let n = parse_u32_lit(ls.as_str()).to_usize()
+        let (es, ea) = layout_of(prog, et.as_str(), std140, depth + 1usize)?
+        let stride_align = if std140 { max_usize(ea, 16usize) } else { ea }
+        let stride = round_up(es, stride_align)
+        return Ok((stride * n, stride_align))
+    }
+    match find_struct_def(prog, ty) {
+        Some((mi, iid)) => {
+            if !prog.mods[mi].ast.items[iid].is_copy {
+                let mut msg = String.from("gpu backend: struct `")
+                msg.push_str(ty)
+                msg.push_str("` must be `@copy`")
+                return Err(msg)
+            }
+            let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+            let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+            if fl == 0usize {
+                return Err(String.from("gpu backend: empty struct not host-shareable"))
+            }
+            let mut off = 0usize
+            let mut ma = 1usize
+            let mut fi = 0usize
+            while fi < fl {
+                let fty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fs + fi].ty)
+                let (fsz, fal) = layout_of(prog, fty.as_str(), std140, depth + 1usize)?
+                off = round_up(off, fal) + fsz
+                ma = max_usize(ma, fal)
+                fi += 1usize
+            }
+            let align = if std140 { round_up(ma, 16usize) } else { ma }
+            Ok((round_up(off, align), align))
+        }
+        None => {
+            let mut msg = String.from("gpu backend: non-host-shareable type `")
+            msg.push_str(ty)
+            msg.push_str("`")
+            Err(msg)
+        }
+    }
+}
+
+fn validate_local_ty(prog: ResolvedProgram, ty: str) -> Result<(), String> {
+    if ty.len() == 0usize || ty == "unknown" || ty == "infer" || ty == "()" { return Ok(()) }
+    if is_scalar_gpu_ty(ty) || is_vec_ty(ty) || is_mat_ty(ty) { return Ok(()) }
+    if is_array_ty(ty) {
+        let (et, _) = split_array_ty(ty)
+        return validate_local_ty(prog, et.as_str())
+    }
+    let _ = layout_of(prog, ty, false, 0usize)?
+    Ok(())
+}
+
+fn wgsl_ty(ty: str) -> String {
+    if ty == "f32" || ty == "i32" || ty == "u32" || ty == "bool" { return String.from(ty) }
+    if ty == "vec2" { return String.from("vec2<f32>") }
+    if ty == "vec3" { return String.from("vec3<f32>") }
+    if ty == "vec4" { return String.from("vec4<f32>") }
+    if ty == "vec2i" { return String.from("vec2<i32>") }
+    if ty == "vec3i" { return String.from("vec3<i32>") }
+    if ty == "vec4i" { return String.from("vec4<i32>") }
+    if ty == "vec2u" { return String.from("vec2<u32>") }
+    if ty == "vec3u" { return String.from("vec3<u32>") }
+    if ty == "vec4u" { return String.from("vec4<u32>") }
+    if ty == "mat2" { return String.from("mat2x2<f32>") }
+    if ty == "mat3" { return String.from("mat3x3<f32>") }
+    if ty == "mat4" { return String.from("mat4x4<f32>") }
+    if is_array_ty(ty) {
+        let (et, ls) = split_array_ty(ty)
+        let mut o = String.from("array<")
+        o.push_str(wgsl_ty(et.as_str()).as_str())
+        o.push_str(", ")
+        o.push_str(ls.as_str())
+        o.push_str(">")
+        return o
+    }
+    String.from(base_type_head(ty))
+}
+
+fn msl_ty(ty: str, in_struct: bool) -> String {
+    if ty == "f32" { return String.from("float") }
+    if ty == "i32" { return String.from("int") }
+    if ty == "u32" { return String.from("uint") }
+    if ty == "bool" { return String.from("bool") }
+    if ty == "vec2" { return String.from("float2") }
+    if ty == "vec3" { return String.from(if in_struct { "packed_float3" } else { "float3" }) }
+    if ty == "vec4" { return String.from("float4") }
+    if ty == "vec2i" { return String.from("int2") }
+    if ty == "vec3i" { return String.from(if in_struct { "packed_int3" } else { "int3" }) }
+    if ty == "vec4i" { return String.from("int4") }
+    if ty == "vec2u" { return String.from("uint2") }
+    if ty == "vec3u" { return String.from(if in_struct { "packed_uint3" } else { "uint3" }) }
+    if ty == "vec4u" { return String.from("uint4") }
+    if ty == "mat2" { return String.from("float2x2") }
+    if ty == "mat3" { return String.from("float3x3") }
+    if ty == "mat4" { return String.from("float4x4") }
+    if is_array_ty(ty) {
+        let (et, ls) = split_array_ty(ty)
+        let mut o = String.from("array<")
+        o.push_str(msl_ty(et.as_str(), in_struct).as_str())
+        o.push_str(", ")
+        o.push_str(ls.as_str())
+        o.push_str(">")
+        return o
+    }
+    String.from(base_type_head(ty))
+}
+
+fn register_struct_type(prog: ResolvedProgram, mut ctx: GpuCtx, ty: str) -> Result<(), String> {
+    if is_scalar_gpu_ty(ty) || is_vec_ty(ty) || is_mat_ty(ty) || ty == "()" { return Ok(()) }
+    if is_array_ty(ty) {
+        let (et, _) = split_array_ty(ty)
+        return register_struct_type(prog, mut ctx, et.as_str())
+    }
+    let head = base_type_head(ty)
+    let mut i = 0usize
+    while i < ctx.structs.len() {
+        if ctx.structs[i].name.as_str() == head { return Ok(()) }
+        i += 1usize
+    }
+    match find_struct_def(prog, head) {
+        Some((mi, iid)) => {
+            // Register nested field structs first for topological emission order.
+            let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+            let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+            let mut fi = 0usize
+            while fi < fl {
+                let fty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.fields[fs + fi].ty)
+                register_struct_type(prog, mut ctx, fty.as_str())?
+                fi += 1usize
+            }
+            ctx.structs.push(GpuStructRef { mod_idx: mi, item_idx: iid, name: String.from(head) })
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+fn token_is(t: Token, k: TokenKind) -> bool {
+    let a = match t.kind {
+        .At => 1u8, .Fn => 2u8, .Ident => 3u8, .LParen => 4u8, .RParen => 5u8,
+        .Comma => 6u8, .Int => 7u8, .LBrace => 8u8, .Pub => 9u8, .RBrace => 10u8,
+        _ => 0u8,
+    }
+    let b = match k {
+        .At => 1u8, .Fn => 2u8, .Ident => 3u8, .LParen => 4u8, .RParen => 5u8,
+        .Comma => 6u8, .Int => 7u8, .LBrace => 8u8, .Pub => 9u8, .RBrace => 10u8,
+        _ => 99u8,
+    }
+    a == b
+}
+
+fn scan_module_kernels(prog: ResolvedProgram, mut ctx: GpuCtx, mi: usize, src_bytes: [u8]) -> Result<(), String> {
+    let lex = lex_bytes(src_bytes, ctx.edition, false)
+    let toks = lex.tokens
+    let mut i = 0usize
+    while i < toks.len() {
+        if !token_is(toks[i], .At) {
+            i += 1usize
+            continue
+        }
+        // Parse consecutive @attrs before a `pub? fn`.
+        let attr_start = toks[i].start
+        let mut is_cpu_gpu = false
+        let mut wg_x = 64u32
+        let mut wg_y = 1u32
+        let mut wg_z = 1u32
+        let mut k = i
+        while k < toks.len() && token_is(toks[k], .At) {
+            k += 1usize
+            if k >= toks.len() || !token_is(toks[k], .Ident) { break }
+            let aname_s = toks[k].text.clone()
+            let aname = aname_s.as_str()
+            k += 1usize
+            if aname == "cpu_gpu" {
+                is_cpu_gpu = true
+            }
+            if k < toks.len() && token_is(toks[k], .LParen) {
+                k += 1usize
+                let mut dims: Vec<u32> = Vec.new()
+                while k < toks.len() && !token_is(toks[k], .RParen) {
+                    if token_is(toks[k], .Int) && aname == "workgroup_size" {
+                        dims.push(parse_u32_lit(toks[k].text.as_str()))
+                    }
+                    k += 1usize
+                }
+                if k < toks.len() { k += 1usize }
+                if aname == "workgroup_size" {
+                    if dims.len() == 0usize || dims[0usize] == 0u32 {
+                        return Err(String.from("gpu backend: @workgroup_size must be positive"))
+                    }
+                    wg_x = dims[0usize]
+                    if dims.len() >= 2usize {
+                        if dims[1usize] == 0u32 { return Err(String.from("gpu backend: @workgroup_size Y must be positive")) }
+                        wg_y = dims[1usize]
+                    }
+                    if dims.len() >= 3usize {
+                        if dims[2usize] == 0u32 { return Err(String.from("gpu backend: @workgroup_size Z must be positive")) }
+                        wg_z = dims[2usize]
+                    }
+                }
+            }
+        }
+        if is_cpu_gpu {
+            if k < toks.len() && token_is(toks[k], .Pub) { k += 1usize }
+            if k < toks.len() && token_is(toks[k], .Fn) {
+                let fn_kw_start = toks[k].start
+                k += 1usize
+                if k >= toks.len() || !token_is(toks[k], .Ident) {
+                    return Err(String.from("gpu backend: malformed @cpu_gpu function"))
+                }
+                let fname = toks[k].text.clone()
+                k += 1usize
+                // Scan parameter `@uniform` markers inside matching parens.
+                let mut uniform_flags: Vec<bool> = Vec.new()
+                if k < toks.len() && token_is(toks[k], .LParen) {
+                    k += 1usize
+                    let mut depth = 1u32
+                    let mut cur_uni = false
+                    let mut saw_param = false
+                    while k < toks.len() && depth > 0u32 {
+                        if token_is(toks[k], .LParen) { depth += 1u32 }
+                        else if token_is(toks[k], .RParen) {
+                            depth -= 1u32
+                            if depth == 0u32 {
+                                if saw_param { uniform_flags.push(cur_uni) }
+                                break
+                            }
+                        } else if token_is(toks[k], .Comma) && depth == 1u32 {
+                            if saw_param { uniform_flags.push(cur_uni) }
+                            cur_uni = false
+                            saw_param = false
+                        } else if depth == 1u32 && token_is(toks[k], .At) {
+                            saw_param = true
+                            if k + 1usize < toks.len() && token_is(toks[k + 1usize], .Ident) && toks[k + 1usize].text.as_str() == "uniform" {
+                                cur_uni = true
+                            }
+                        } else if depth == 1u32 {
+                            saw_param = true
+                        }
+                        k += 1usize
+                    }
+                }
+                // Match against AST item by name and start offset proximity.
+                let mut matched = NO_NODE
+                let mut ti = 0usize
+                while ti < prog.mods[mi].ast.top_items.len() {
+                    let iid = prog.mods[mi].ast.top_items[ti].to_usize()
+                    if match prog.mods[mi].ast.items[iid].kind { .Fn => true, _ => false } {
+                        if prog.mods[mi].ast.items[iid].name.as_str() == fname.as_str() &&
+                           prog.mods[mi].ast.items[iid].start <= fn_kw_start &&
+                           fn_kw_start - prog.mods[mi].ast.items[iid].start <= 256u32 {
+                            matched = iid.to_u32()
+                            break
+                        }
+                        if prog.mods[mi].ast.items[iid].name.as_str() == fname.as_str() && prog.mods[mi].ast.items[iid].start == attr_start {
+                            matched = iid.to_u32()
+                            break
+                        }
+                    }
+                    ti += 1usize
+                }
+                if matched == NO_NODE {
+                    let mut ti2 = 0usize
+                    while ti2 < prog.mods[mi].ast.top_items.len() {
+                        let iid = prog.mods[mi].ast.top_items[ti2].to_usize()
+                        if match prog.mods[mi].ast.items[iid].kind { .Fn => true, _ => false } && prog.mods[mi].ast.items[iid].name.as_str() == fname.as_str() {
+                            matched = iid.to_u32()
+                            break
+                        }
+                        ti2 += 1usize
+                    }
+                }
+                if matched == NO_NODE {
+                    let mut msg = String.from("gpu backend: could not match @cpu_gpu function `")
+                    msg.push_str(fname.as_str())
+                    msg.push_str("` in AST")
+                    return Err(msg)
+                }
+                let iid = matched.to_usize()
+                                if prog.mods[mi].ast.items[iid].uses_len > 0u32 {
+                    let mut msg = String.from("E_GPU_EFFECT: @cpu_gpu function `")
+                    msg.push_str(fname.as_str())
+                    msg.push_str("` cannot declare capabilities")
+                    return Err(msg)
+                }
+                if prog.mods[mi].ast.items[iid].ty_params_len > 0u32 {
+                    let mut msg = String.from("gpu backend: @cpu_gpu function `")
+                    msg.push_str(fname.as_str())
+                    msg.push_str("` must be concrete (non-generic)")
+                    return Err(msg)
+                }
+                if prog.mods[mi].ast.items[iid].params_len == 0u32 {
+                    let mut msg = String.from("gpu backend: @cpu_gpu function `")
+                    msg.push_str(fname.as_str())
+                    msg.push_str("` requires at least one parameter")
+                    return Err(msg)
+                }
+                let ret_ty = if prog.mods[mi].ast.items[iid].ret_ty == NO_NODE { String.from("()") } else { ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iid].ret_ty) }
+                let _ = layout_of(prog, ret_ty.as_str(), false, 0usize)?
+                register_struct_type(prog, mut ctx, ret_ty.as_str())?
+                let mut params: Vec<GpuParam> = Vec.new()
+                let ps = prog.mods[mi].ast.items[iid].params_start.to_usize()
+                let pl = prog.mods[mi].ast.items[iid].params_len.to_usize()
+                let mut pi = 0usize
+                while pi < pl {
+                                        if match prog.mods[mi].ast.params[ps + pi].mode { .Read => false, _ => true } {
+                        let mut msg = String.from("gpu backend: @cpu_gpu parameter `")
+                        msg.push_str(prog.mods[mi].ast.params[ps + pi].name.as_str())
+                        msg.push_str("` must be read-only")
+                        return Err(msg)
+                    }
+                    let pty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[ps + pi].ty)
+                    let is_uni = if pi < uniform_flags.len() { uniform_flags[pi] } else { false }
+                    let _ = layout_of(prog, pty.as_str(), is_uni, 0usize)?
+                    register_struct_type(prog, mut ctx, pty.as_str())?
+                    params.push(GpuParam { name: prog.mods[mi].ast.params[ps + pi].name.clone(), ty: pty, is_uniform: is_uni })
+                    pi += 1usize
+                }
+                ctx.kernels.push(GpuKernel {
+                    mod_idx: mi,
+                    item_idx: iid,
+                    name: fname,
+                    ret_ty: ret_ty,
+                    wg_x: wg_x,
+                    wg_y: wg_y,
+                    wg_z: wg_z,
+                    params: params,
+                })
+            }
+        }
+        i = if k > i { k } else { i + 1usize }
+    }
+    Ok(())
+}
+
+fn is_builtin_gpu_fn(name: str) -> bool {
+    name == "vec2" || name == "vec3" || name == "vec4" ||
+    name == "vec2i" || name == "vec3i" || name == "vec4i" ||
+    name == "vec2u" || name == "vec3u" || name == "vec4u" ||
+    name == "mat2" || name == "mat3" || name == "mat4" ||
+    name == "sqrt" || name == "abs" || name == "min" || name == "max" || name == "clamp" ||
+    name == "floor" || name == "ceil" || name == "trunc" || name == "round" || name == "fract" ||
+    name == "sign" || name == "sin" || name == "cos" || name == "tan" ||
+    name == "asin" || name == "acos" || name == "atan" || name == "atan2" ||
+    name == "exp" || name == "exp2" || name == "log" || name == "log2" || name == "pow" ||
+    name == "mix" || name == "lerp" || name == "step" || name == "smoothstep" ||
+    name == "dot" || name == "cross" || name == "length" || name == "normalize" ||
+    name == "reflect" || name == "refract" || name == "fma" || name == "div_rn" ||
+    name == "f32" || name == "i32" || name == "u32"
+}
+
+fn fn_key(mi: usize, iid: usize) -> usize {
+    mi * 100000usize + iid
+}
+
+fn is_kernel_fn(ctx: GpuCtx, mi: usize, iid: usize) -> bool {
+    let mut i = 0usize
+    while i < ctx.kernels.len() {
+        if ctx.kernels[i].mod_idx == mi && ctx.kernels[i].item_idx == iid { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn find_or_add_helper(mut ctx: GpuCtx, mi: usize, iid: usize, name: str) -> usize {
+    let mut i = 0usize
+    while i < ctx.helpers.len() {
+        if ctx.helpers[i].mod_idx == mi && ctx.helpers[i].item_idx == iid { return i }
+        i += 1usize
+    }
+    let idx = ctx.helpers.len()
+    ctx.helpers.push(GpuHelper { mod_idx: mi, item_idx: iid, name: String.from(name) })
+    idx
+}
+
+fn scan_expr_deps(prog: ResolvedProgram, mut ctx: GpuCtx, mi: usize, eid: u32) -> Result<(), String> {
+    if eid == NO_NODE { return Ok(()) }
+    let eu = eid.to_usize()
+    if eu >= prog.mods[mi].ast.exprs.len() { return Ok(()) }
+    match prog.mods[mi].ast.exprs[eu].kind {
+        .Call => {
+            if prog.mods[mi].ast.exprs[eu].a != NO_NODE && match prog.mods[mi].ast.exprs[prog.mods[mi].ast.exprs[eu].a.to_usize()].kind { .Path => true, _ => false } {
+                let cname_s = prog.mods[mi].ast.exprs[prog.mods[mi].ast.exprs[eu].a.to_usize()].text.clone()
+                let cname = cname_s.as_str()
+                if cname == "println" || cname == "print" || cname == "eprintln" || cname == "eprint" || cname == "panic" || cname == "assert" {
+                    let mut msg = String.from("E_GPU_EFFECT: forbidden host call `")
+                    msg.push_str(cname)
+                    msg.push_str("` in @cpu_gpu kernel")
+                    return Err(msg)
+                }
+                if cname == "round" { ctx.need_round = true }
+                else if cname == "div_rn" { ctx.need_div_rn = true; ctx.need_round = true }
+                else if cname == "normalize" { ctx.need_norm2 = true; ctx.need_norm3 = true; ctx.need_norm4 = true }
+                if !is_builtin_gpu_fn(cname) {
+                    match find_fn_def(prog, mi, cname) {
+                        Some((hmi, hiid)) => {
+                            if prog.mods[hmi].ast.items[hiid].uses_len > 0u32 {
+                                let mut msg = String.from("E_GPU_EFFECT: helper `")
+                                msg.push_str(cname)
+                                msg.push_str("` declares capabilities")
+                                return Err(msg)
+                            }
+                            visit_fn_deps(prog, mut ctx, hmi, hiid, cname)?
+                        }
+                        None => {}
+                    }
+                }
+            } else {
+                scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?
+            }
+            let ls = prog.mods[mi].ast.exprs[eu].list_start.to_usize()
+            let ll = prog.mods[mi].ast.exprs[eu].list_len.to_usize()
+            let mut j = 0usize
+            while j < ll {
+                scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.call_args[ls + j].value)?
+                j += 1usize
+            }
+        }
+        .MethodCall => {
+            if prog.mods[mi].ast.exprs[eu].text.as_str() == "round" { ctx.need_round = true }
+            else if prog.mods[mi].ast.exprs[eu].text.as_str() == "normalize" { ctx.need_norm2 = true; ctx.need_norm3 = true; ctx.need_norm4 = true }
+            scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?
+            let ls = prog.mods[mi].ast.exprs[eu].list_start.to_usize()
+            let ll = prog.mods[mi].ast.exprs[eu].list_len.to_usize()
+            let mut j = 0usize
+            while j < ll {
+                scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.call_args[ls + j].value)?
+                j += 1usize
+            }
+        }
+        .StructLit => {
+            register_struct_type(prog, mut ctx, prog.mods[mi].ast.exprs[eu].text.as_str())?
+            let ls = prog.mods[mi].ast.exprs[eu].list_start.to_usize()
+            let ll = prog.mods[mi].ast.exprs[eu].list_len.to_usize()
+            let mut j = 0usize
+            while j < ll {
+                scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.field_inits[ls + j].value)?
+                j += 1usize
+            }
+        }
+        .Unary => scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?,
+        .Binary => { scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?; scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].b)? },
+        .Field => scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?,
+        .Index => { scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?; scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].b)? },
+        .If => {
+            scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?
+            scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].b)?
+            scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].c)?
+        }
+        .Block => scan_block_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?,
+        .While => { scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?; scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].b)? },
+        .For => { scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?; scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].b)? },
+        .Loop => scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?,
+        .Range => { scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?; scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].b)? },
+        .Return => scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.exprs[eu].a)?,
+        .Array => {
+            let ls = prog.mods[mi].ast.exprs[eu].list_start.to_usize()
+            let ll = prog.mods[mi].ast.exprs[eu].list_len.to_usize()
+            let mut j = 0usize
+            while j < ll {
+                scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.expr_ids[ls + j])?
+                j += 1usize
+            }
+        }
+        .Assert => {
+            return Err(String.from("E_GPU_EFFECT: assert is not supported in @cpu_gpu shaders"))
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn scan_block_deps(prog: ResolvedProgram, mut ctx: GpuCtx, mi: usize, bid: u32) -> Result<(), String> {
+    if bid == NO_NODE { return Ok(()) }
+    let bu = bid.to_usize()
+    if bu >= prog.mods[mi].ast.blocks.len() { return Ok(()) }
+    let ss = prog.mods[mi].ast.blocks[bu].stmts_start.to_usize()
+    let sl = prog.mods[mi].ast.blocks[bu].stmts_len.to_usize()
+    let mut i = 0usize
+    while i < sl {
+        let sid = prog.mods[mi].ast.stmt_ids[ss + i].to_usize()
+        match prog.mods[mi].ast.stmts[sid].kind {
+            .Let => {
+                if prog.mods[mi].ast.stmts[sid].ty != NO_NODE {
+                    let lty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.stmts[sid].ty)
+                    validate_local_ty(prog, lty.as_str())?
+                    register_struct_type(prog, mut ctx, lty.as_str())?
+                }
+                scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.stmts[sid].expr)?
+            }
+            .Assign => { scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.stmts[sid].expr)?; scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.stmts[sid].value)? },
+            .Expr => scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.stmts[sid].expr)?,
+            _ => {}
+        }
+        i += 1usize
+    }
+    scan_expr_deps(prog, mut ctx, mi, prog.mods[mi].ast.blocks[bu].tail)
+}
+
+fn visit_fn_deps(prog: ResolvedProgram, mut ctx: GpuCtx, mi: usize, iid: usize, name: str) -> Result<(), String> {
+    let key = fn_key(mi, iid)
+    if has_usize(ctx.visiting_fn.as_slice(), key) {
+        let mut msg = String.from("E_GPU_RECURSION: recursion detected in @cpu_gpu call graph at `")
+        msg.push_str(name)
+        msg.push_str("`")
+        return Err(msg)
+    }
+    if has_usize(ctx.visited_fn.as_slice(), key) { return Ok(()) }
+    ctx.visiting_fn.push(key)
+    let ps = prog.mods[mi].ast.items[iid].params_start.to_usize()
+    let pl = prog.mods[mi].ast.items[iid].params_len.to_usize()
+    let mut pi = 0usize
+    while pi < pl {
+        let pty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[ps + pi].ty)
+        validate_local_ty(prog, pty.as_str())?
+        register_struct_type(prog, mut ctx, pty.as_str())?
+        pi += 1usize
+    }
+    if prog.mods[mi].ast.items[iid].ret_ty != NO_NODE {
+        let rty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iid].ret_ty)
+        validate_local_ty(prog, rty.as_str())?
+        register_struct_type(prog, mut ctx, rty.as_str())?
+    }
+    scan_block_deps(prog, mut ctx, mi, prog.mods[mi].ast.items[iid].body)?
+    let _ = ctx.visiting_fn.pop()
+    ctx.visited_fn.push(key)
+    if !is_kernel_fn(ctx, mi, iid) {
+        let hi = find_or_add_helper(mut ctx, mi, iid, name)
+        ctx.helper_order.push(hi)
+    }
+    Ok(())
+}
+
+fn emit_float_lit(s: str, suffix: str) -> String {
+    let clean = strip_underscores(s)
+    let mut o = clean
+    if !o.contains(".") && !o.contains("e") && !o.contains("E") { o.push_str(".0") }
+    if suffix == "f32" || suffix.len() == 0usize { o.push_str("f") }
+    o
+}
+
+fn emit_int_lit(text: str, base: IntBase, suffix: str) -> String {
+    let clean = strip_underscores(text)
+    let mut o = String.from(base.prefix())
+    o.push_str(clean.as_str())
+    if suffix == "u32" || suffix == "usize" { o.push_str("u") }
+    o
+}
+
+fn emit_vec_ctor_name(wgsl: bool, name: str) -> str {
+    if wgsl {
+        if name == "vec2" { return "vec2<f32>" }
+        if name == "vec3" { return "vec3<f32>" }
+        if name == "vec4" { return "vec4<f32>" }
+        if name == "vec2i" { return "vec2<i32>" }
+        if name == "vec3i" { return "vec3<i32>" }
+        if name == "vec4i" { return "vec4<i32>" }
+        if name == "vec2u" { return "vec2<u32>" }
+        if name == "vec3u" { return "vec3<u32>" }
+        if name == "vec4u" { return "vec4<u32>" }
+        if name == "mat2" { return "mat2x2<f32>" }
+        if name == "mat3" { return "mat3x3<f32>" }
+        if name == "mat4" { return "mat4x4<f32>" }
+    } else {
+        if name == "vec2" { return "float2" }
+        if name == "vec3" { return "float3" }
+        if name == "vec4" { return "float4" }
+        if name == "vec2i" { return "int2" }
+        if name == "vec3i" { return "int3" }
+        if name == "vec4i" { return "int4" }
+        if name == "vec2u" { return "uint2" }
+        if name == "vec3u" { return "uint3" }
+        if name == "vec4u" { return "uint4" }
+        if name == "mat2" { return "float2x2" }
+        if name == "mat3" { return "float3x3" }
+        if name == "mat4" { return "float4x4" }
+    }
+    name
+}
+
+fn map_shader_builtin(wgsl: bool, name: str) -> str {
+    if name == "round" { return "slime_round_f32" }
+    if name == "div_rn" { return "slime_div_rn" }
+    if !wgsl && name == "normalize" { return "slime_normalize" }
+    if name == "lerp" { return "mix" }
+    if name == "vec2" || name == "vec3" || name == "vec4" ||
+       name == "vec2i" || name == "vec3i" || name == "vec4i" ||
+       name == "vec2u" || name == "vec3u" || name == "vec4u" ||
+       name == "mat2" || name == "mat3" || name == "mat4" {
+        return emit_vec_ctor_name(wgsl, name)
+    }
+    if wgsl {
+        if name == "f32" { return "f32" }
+        if name == "i32" { return "i32" }
+        if name == "u32" { return "u32" }
+    } else {
+        if name == "f32" { return "float" }
+        if name == "i32" { return "int" }
+        if name == "u32" { return "uint" }
+        if name == "fract" { return "fract" }
+        if name == "mix" { return "mix" }
+        if name == "inversesqrt" { return "rsqrt" }
+    }
+    name
+}
+
+fn bin_op_str(op: u32) -> str {
+    match op {
+        0u32 => "||",
+        1u32 => "&&",
+        2u32 => "==",
+        3u32 => "!=",
+        4u32 => "<",
+        5u32 => "<=",
+        6u32 => ">",
+        7u32 => ">=",
+        8u32 => "|",
+        9u32 => "^",
+        10u32 => "&",
+        11u32 => "<<",
+        12u32 => ">>",
+        13u32 => "+",
+        14u32 => "-",
+        15u32 => "*",
+        16u32 => "/",
+        _ => "%",
+    }
+}
+
+fn assign_op_str(op: AssignOp) -> str {
+    match op {
+        .Assign => "=",
+        .AddAssign => "+=",
+        .SubAssign => "-=",
+        .MulAssign => "*=",
+        .DivAssign => "/=",
+        .RemAssign => "%=",
+        .BitAndAssign => "&=",
+        .BitOrAssign => "|=",
+        .BitXorAssign => "^=",
+        .ShlAssign => "<<=",
+        .ShrAssign => ">>=",
+    }
+}
+
+fn is_simple_expr_if(ast: Ast, eid: u32) -> Option<(u32, u32, u32)> {
+    if eid == NO_NODE { return None }
+    if !match ast.exprs[eid.to_usize()].kind { .If => true, _ => false } { return None }
+    if ast.exprs[eid.to_usize()].c == NO_NODE { return None }
+    let bt = if match ast.exprs[ast.exprs[eid.to_usize()].b.to_usize()].kind { .Block => true, _ => false } {
+        if ast.blocks[ast.exprs[ast.exprs[eid.to_usize()].b.to_usize()].a.to_usize()].stmts_len == 0u32 && ast.blocks[ast.exprs[ast.exprs[eid.to_usize()].b.to_usize()].a.to_usize()].tail != NO_NODE { ast.blocks[ast.exprs[ast.exprs[eid.to_usize()].b.to_usize()].a.to_usize()].tail } else { return None }
+    } else { ast.exprs[eid.to_usize()].b }
+    let ct = if match ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].kind { .Block => true, _ => false } {
+        if ast.blocks[ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].a.to_usize()].stmts_len == 0u32 && ast.blocks[ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].a.to_usize()].tail != NO_NODE { ast.blocks[ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].a.to_usize()].tail } else { return None }
+    } else { ast.exprs[eid.to_usize()].c }
+    Some((ast.exprs[eid.to_usize()].a, bt, ct))
+}
+
+fn emit_expr(prog: ResolvedProgram, mut ctx: GpuCtx, ast: Ast, eid: u32, mut out: String) -> Result<(), String> {
+    if eid == NO_NODE { return Ok(()) }
+    match ast.exprs[eid.to_usize()].kind {
+        .Int => out.push_str(emit_int_lit(ast.exprs[eid.to_usize()].text.as_str(), ast.exprs[eid.to_usize()].base, ast.exprs[eid.to_usize()].suffix.as_str()).as_str()),
+        .Float => out.push_str(emit_float_lit(ast.exprs[eid.to_usize()].text.as_str(), ast.exprs[eid.to_usize()].suffix.as_str()).as_str()),
+        .Bool => out.push_str(if ast.exprs[eid.to_usize()].bool_val { "true" } else { "false" }),
+        .Path => out.push_str(ast.exprs[eid.to_usize()].text.as_str()),
+        .Unary => {
+            let op_s = if ast.exprs[eid.to_usize()].u32_val == 0u32 { "-" } else if ast.exprs[eid.to_usize()].u32_val == 1u32 { "!" } else { "~" }
+            out.push_str("("); out.push_str(op_s)
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+            out.push_str(")")
+        }
+        .Binary => {
+            out.push_str("(")
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+            out.push_str(" ")
+            out.push_str(bin_op_str(ast.exprs[eid.to_usize()].u32_val))
+            out.push_str(" ")
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].b, mut out)?
+            out.push_str(")")
+        }
+        .Field => {
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+            out.push_str(".")
+            out.push_str(ast.exprs[eid.to_usize()].text.as_str())
+        }
+        .Index => {
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+            out.push_str("[")
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].b, mut out)?
+            out.push_str("]")
+        }
+        .StructLit => {
+            let sname = base_type_head(ast.exprs[eid.to_usize()].text.as_str())
+            if ctx.wgsl_mode {
+                out.push_str(sname)
+                out.push_str("(")
+                let ls = ast.exprs[eid.to_usize()].list_start.to_usize()
+                let ll = ast.exprs[eid.to_usize()].list_len.to_usize()
+                // Emit fields in struct declaration order!
+                match find_struct_def(prog, sname) {
+                    Some((smi, siid)) => {
+                                                let fs = prog.mods[smi].ast.items[siid].fields_start.to_usize()
+                        let fl = prog.mods[smi].ast.items[siid].fields_len.to_usize()
+                        let mut fi = 0usize
+                        while fi < fl {
+                            if fi > 0usize { out.push_str(", ") }
+                            let want_s = prog.mods[smi].ast.fields[fs + fi].name.clone()
+                            let want = want_s.as_str()
+                            let mut j = 0usize
+                            let mut found = NO_NODE
+                            while j < ll {
+                                if ast.field_inits[ls + j].name.as_str() == want {
+                                    found = ast.field_inits[ls + j].value
+                                    break
+                                }
+                                j += 1usize
+                            }
+                            if found == NO_NODE {
+                                return Err(String.from("gpu backend: missing field in struct literal"))
+                            }
+                            emit_expr(prog, mut ctx, ast, found, mut out)?
+                            fi += 1usize
+                        }
+                    }
+                    None => return Err(String.from("gpu backend: unknown struct literal")),
+                }
+                out.push_str(")")
+            } else {
+                // MSL: designated initializer matches struct order safely.
+                out.push_str(sname)
+                out.push_str("{")
+                let ls = ast.exprs[eid.to_usize()].list_start.to_usize()
+                let ll = ast.exprs[eid.to_usize()].list_len.to_usize()
+                match find_struct_def(prog, sname) {
+                    Some((smi, siid)) => {
+                                                let fs = prog.mods[smi].ast.items[siid].fields_start.to_usize()
+                        let fl = prog.mods[smi].ast.items[siid].fields_len.to_usize()
+                        let mut fi = 0usize
+                        while fi < fl {
+                            if fi > 0usize { out.push_str(", ") }
+                            let want_s = prog.mods[smi].ast.fields[fs + fi].name.clone()
+                            let want = want_s.as_str()
+                            let mut j = 0usize
+                            let mut found = NO_NODE
+                            while j < ll {
+                                if ast.field_inits[ls + j].name.as_str() == want {
+                                    found = ast.field_inits[ls + j].value
+                                    break
+                                }
+                                j += 1usize
+                            }
+                            if found == NO_NODE {
+                                return Err(String.from("gpu backend: missing field in struct literal"))
+                            }
+                            emit_expr(prog, mut ctx, ast, found, mut out)?
+                            fi += 1usize
+                        }
+                    }
+                    None => return Err(String.from("gpu backend: unknown struct literal")),
+                }
+                out.push_str("}")
+            }
+        }
+        .Call => {
+            if ast.exprs[eid.to_usize()].a != NO_NODE && match ast.exprs[ast.exprs[eid.to_usize()].a.to_usize()].kind { .Path => true, _ => false } {
+                let raw_name_s = ast.exprs[ast.exprs[eid.to_usize()].a.to_usize()].text.clone()
+                let raw_name = raw_name_s.as_str()
+                out.push_str(map_shader_builtin(ctx.wgsl_mode, raw_name))
+            } else {
+                emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+            }
+            out.push_str("(")
+            let ls = ast.exprs[eid.to_usize()].list_start.to_usize()
+            let ll = ast.exprs[eid.to_usize()].list_len.to_usize()
+            let mut j = 0usize
+            while j < ll {
+                if j > 0usize { out.push_str(", ") }
+                emit_expr(prog, mut ctx, ast, ast.call_args[ls + j].value, mut out)?
+                j += 1usize
+            }
+            out.push_str(")")
+        }
+        .MethodCall => {
+            let m_s = ast.exprs[eid.to_usize()].text.clone()
+            let m = m_s.as_str()
+            let ls = ast.exprs[eid.to_usize()].list_start.to_usize()
+            let ll = ast.exprs[eid.to_usize()].list_len.to_usize()
+            if m == "to_f32" || m == "to_i32" || m == "to_u32" {
+                let tgt = m_s[3usize..m_s.len()]
+                out.push_str(map_shader_builtin(ctx.wgsl_mode, tgt))
+                out.push_str("(")
+                emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+                out.push_str(")")
+            } else if m == "len_sq" {
+                out.push_str("dot(")
+                emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+                out.push_str(", ")
+                emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+                out.push_str(")")
+            } else {
+                let mapped = if m == "len" { "length" } else { map_shader_builtin(ctx.wgsl_mode, m) }
+                out.push_str(mapped)
+                out.push_str("(")
+                emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+                let mut j = 0usize
+                while j < ll {
+                    out.push_str(", ")
+                    emit_expr(prog, mut ctx, ast, ast.call_args[ls + j].value, mut out)?
+                    j += 1usize
+                }
+                out.push_str(")")
+            }
+        }
+        .If => {
+            match is_simple_expr_if(ast, eid) {
+                Some((cond, bt, ct)) => {
+                    if ctx.wgsl_mode {
+                        out.push_str("select(")
+                        emit_expr(prog, mut ctx, ast, ct, mut out)?
+                        out.push_str(", ")
+                        emit_expr(prog, mut ctx, ast, bt, mut out)?
+                        out.push_str(", ")
+                        emit_expr(prog, mut ctx, ast, cond, mut out)?
+                        out.push_str(")")
+                    } else {
+                        out.push_str("((")
+                        emit_expr(prog, mut ctx, ast, cond, mut out)?
+                        out.push_str(") ? (")
+                        emit_expr(prog, mut ctx, ast, bt, mut out)?
+                        out.push_str(") : (")
+                        emit_expr(prog, mut ctx, ast, ct, mut out)?
+                        out.push_str("))")
+                    }
+                }
+                None => return Err(String.from("gpu backend: complex expression-position if requires statement form")),
+            }
+        }
+        .Array => {
+            let ls = ast.exprs[eid.to_usize()].list_start.to_usize()
+            let ll = ast.exprs[eid.to_usize()].list_len.to_usize()
+            if ctx.wgsl_mode { out.push_str("array(") } else { out.push_str("{") }
+            let mut j = 0usize
+            while j < ll {
+                if j > 0usize { out.push_str(", ") }
+                emit_expr(prog, mut ctx, ast, ast.expr_ids[ls + j], mut out)?
+                j += 1usize
+            }
+            if ctx.wgsl_mode { out.push_str(")") } else { out.push_str("}") }
+        }
+        .Return => {
+            out.push_str("return ")
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+        }
+        _ => return Err(String.from("gpu backend: unsupported expression in @cpu_gpu shader")),
+    }
+    Ok(())
+}
+
+fn push_indent(mut out: String, depth: usize) {
+    let mut i = 0usize
+    while i < depth { out.push_str("    "); i += 1usize }
+}
+
+fn emit_block(prog: ResolvedProgram, mut ctx: GpuCtx, ast: Ast, bid: u32, depth: usize, ret_tail: bool, mut out: String) -> Result<(), String> {
+    if bid == NO_NODE { return Ok(()) }
+    let ss = ast.blocks[bid.to_usize()].stmts_start.to_usize()
+    let sl = ast.blocks[bid.to_usize()].stmts_len.to_usize()
+    let mut i = 0usize
+    while i < sl {
+        let sid = ast.stmt_ids[ss + i].to_usize()
+        match ast.stmts[sid].kind {
+            .Let => {
+                let pname_s = ast.pats[ast.stmts[sid].pat.to_usize()].name.clone()
+                let pname = pname_s.as_str()
+                push_indent(mut out, depth)
+                if ctx.wgsl_mode {
+                    out.push_str(if ast.stmts[sid].is_mut { "var " } else { "let " })
+                    out.push_str(pname)
+                    if ast.stmts[sid].ty != NO_NODE {
+                        out.push_str(": ")
+                        out.push_str(wgsl_ty(ty_to_str(ast, ast.stmts[sid].ty).as_str()).as_str())
+                    }
+                    out.push_str(" = ")
+                    emit_expr(prog, mut ctx, ast, ast.stmts[sid].expr, mut out)?
+                    out.push_str(";\n")
+                } else {
+                    if ast.stmts[sid].ty != NO_NODE {
+                        out.push_str(msl_ty(ty_to_str(ast, ast.stmts[sid].ty).as_str(), false).as_str())
+                    } else {
+                        out.push_str("auto")
+                    }
+                    out.push_str(" ")
+                    out.push_str(pname)
+                    out.push_str(" = ")
+                    emit_expr(prog, mut ctx, ast, ast.stmts[sid].expr, mut out)?
+                    out.push_str(";\n")
+                }
+            }
+            .Assign => {
+                push_indent(mut out, depth)
+                emit_expr(prog, mut ctx, ast, ast.stmts[sid].expr, mut out)?
+                out.push_str(" ")
+                out.push_str(assign_op_str(ast.stmts[sid].op))
+                out.push_str(" ")
+                emit_expr(prog, mut ctx, ast, ast.stmts[sid].value, mut out)?
+                out.push_str(";\n")
+            }
+            .Expr => {
+                let expr_id = ast.stmts[sid].expr
+                let eu = expr_id.to_usize()
+                match ast.exprs[eu].kind {
+                    .If => emit_stmt_if(prog, mut ctx, ast, expr_id, depth, false, mut out)?,
+                    .While => {
+                        push_indent(mut out, depth)
+                        out.push_str("while (")
+                        emit_expr(prog, mut ctx, ast, ast.exprs[eu].a, mut out)?
+                        out.push_str(") {\n")
+                        let b_id = ast.exprs[eu].b.to_usize()
+                        if match ast.exprs[b_id].kind { .Block => true, _ => false } {
+                            emit_block(prog, mut ctx, ast, ast.exprs[b_id].a, depth + 1usize, false, mut out)?
+                        }
+                        push_indent(mut out, depth); out.push_str("}\n")
+                    }
+                    .For => {
+                        let pvar_s = ast.pats[ast.exprs[eu].u32_val.to_usize()].name.clone()
+                        let pvar = pvar_s.as_str()
+                        let r_id = ast.exprs[eu].a.to_usize()
+                        if !match ast.exprs[r_id].kind { .Range => true, _ => false } {
+                            return Err(String.from("gpu backend: for loops require integer range"))
+                        }
+                        push_indent(mut out, depth)
+                        out.push_str(if ctx.wgsl_mode { "for (var " } else { "for (int " })
+                        out.push_str(pvar); out.push_str(" = ")
+                        emit_expr(prog, mut ctx, ast, ast.exprs[r_id].a, mut out)?
+                        out.push_str("; "); out.push_str(pvar)
+                        out.push_str(if ast.exprs[r_id].bool_val { " <= " } else { " < " })
+                        emit_expr(prog, mut ctx, ast, ast.exprs[r_id].b, mut out)?
+                        out.push_str("; "); out.push_str(pvar); out.push_str(" += 1) {\n")
+                        let b_id = ast.exprs[eu].b.to_usize()
+                        if match ast.exprs[b_id].kind { .Block => true, _ => false } {
+                            emit_block(prog, mut ctx, ast, ast.exprs[b_id].a, depth + 1usize, false, mut out)?
+                        }
+                        push_indent(mut out, depth); out.push_str("}\n")
+                    }
+                    .Loop => {
+                        push_indent(mut out, depth)
+                        out.push_str(if ctx.wgsl_mode { "loop {\n" } else { "for (;;) {\n" })
+                        let b_id = ast.exprs[eu].a.to_usize()
+                        if match ast.exprs[b_id].kind { .Block => true, _ => false } {
+                            emit_block(prog, mut ctx, ast, ast.exprs[b_id].a, depth + 1usize, false, mut out)?
+                        }
+                        push_indent(mut out, depth); out.push_str("}\n")
+                    }
+                    .Break => { push_indent(mut out, depth); out.push_str("break;\n") }
+                    .Continue => { push_indent(mut out, depth); out.push_str("continue;\n") }
+                    .Return => {
+                        push_indent(mut out, depth)
+                        out.push_str("return ")
+                        emit_expr(prog, mut ctx, ast, ast.exprs[eu].a, mut out)?
+                        out.push_str(";\n")
+                    }
+                    _ => {
+                        push_indent(mut out, depth)
+                        emit_expr(prog, mut ctx, ast, expr_id, mut out)?
+                        out.push_str(";\n")
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1usize
+    }
+    if ast.blocks[bid.to_usize()].tail != NO_NODE {
+        let tid = ast.blocks[bid.to_usize()].tail
+        let tu = tid.to_usize()
+        if match ast.exprs[tu].kind { .If => true, _ => false } && ret_tail {
+            emit_stmt_if(prog, mut ctx, ast, tid, depth, true, mut out)?
+        } else if match ast.exprs[tu].kind { .If => true, _ => false } {
+            emit_stmt_if(prog, mut ctx, ast, tid, depth, false, mut out)?
+        } else if match ast.exprs[tu].kind { .Return => true, _ => false } {
+            push_indent(mut out, depth)
+            out.push_str("return ")
+            emit_expr(prog, mut ctx, ast, ast.exprs[tu].a, mut out)?
+            out.push_str(";\n")
+        } else {
+            push_indent(mut out, depth)
+            if ret_tail { out.push_str("return ") }
+            emit_expr(prog, mut ctx, ast, ast.blocks[bid.to_usize()].tail, mut out)?
+            out.push_str(";\n")
+        }
+    }
+    Ok(())
+}
+
+fn emit_stmt_if(prog: ResolvedProgram, mut ctx: GpuCtx, ast: Ast, eid: u32, depth: usize, ret_tail: bool, mut out: String) -> Result<(), String> {
+    push_indent(mut out, depth)
+    out.push_str("if (")
+    emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].a, mut out)?
+    out.push_str(") {\n")
+    if match ast.exprs[ast.exprs[eid.to_usize()].b.to_usize()].kind { .Block => true, _ => false } {
+        emit_block(prog, mut ctx, ast, ast.exprs[ast.exprs[eid.to_usize()].b.to_usize()].a, depth + 1usize, ret_tail, mut out)?
+    } else {
+        push_indent(mut out, depth + 1usize)
+        if ret_tail { out.push_str("return ") }
+        emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].b, mut out)?
+        out.push_str(";\n")
+    }
+    push_indent(mut out, depth)
+    out.push_str("}")
+    if ast.exprs[eid.to_usize()].c != NO_NODE {
+        out.push_str(" else {\n")
+        if match ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].kind { .Block => true, _ => false } {
+            emit_block(prog, mut ctx, ast, ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].a, depth + 1usize, ret_tail, mut out)?
+        } else if match ast.exprs[ast.exprs[eid.to_usize()].c.to_usize()].kind { .If => true, _ => false } {
+            emit_stmt_if(prog, mut ctx, ast, ast.exprs[eid.to_usize()].c, depth + 1usize, ret_tail, mut out)?
+        } else {
+            push_indent(mut out, depth + 1usize)
+            if ret_tail { out.push_str("return ") }
+            emit_expr(prog, mut ctx, ast, ast.exprs[eid.to_usize()].c, mut out)?
+            out.push_str(";\n")
+        }
+        push_indent(mut out, depth)
+        out.push_str("}")
+    }
+    out.push_str("\n")
+    Ok(())
+}
+
+fn emit_shared_helpers(ctx: GpuCtx, wgsl: bool, mut out: String) {
+    if ctx.need_round {
+        if wgsl {
+            out.push_str("fn slime_round_f32(x: f32) -> f32 {\n")
+            out.push_str("    let a = abs(x);\n")
+            out.push_str("    let f = floor(a);\n")
+            out.push_str("    let m = select(f, f + 1.0f, (a - f) >= 0.5f);\n")
+            out.push_str("    return bitcast<f32>((bitcast<u32>(m) & 0x7fffffffu) | (bitcast<u32>(x) & 0x80000000u));\n")
+            out.push_str("}\n\n")
+        } else {
+            out.push_str("static inline float slime_round_f32(float x) {\n")
+            out.push_str("    float a = fabs(x);\n")
+            out.push_str("    float f = floor(a);\n")
+            out.push_str("    float m = ((a - f) >= 0.5f) ? (f + 1.0f) : f;\n")
+            out.push_str("    return copysign(m, x);\n")
+            out.push_str("}\n\n")
+        }
+    }
+    if ctx.need_div_rn {
+        if wgsl {
+            out.push_str("fn slime_div_rn(a: f32, b: f32) -> f32 {\n")
+            out.push_str("    let x = bitcast<u32>(a) & 0x7fffffffu;\n")
+            out.push_str("    let y = bitcast<u32>(b) & 0x7fffffffu;\n")
+            out.push_str("    let sign = (bitcast<u32>(a) ^ bitcast<u32>(b)) & 0x80000000u;\n")
+            out.push_str("    let inf = 0x7f800000u;\n")
+            out.push_str("    if (x > inf || y > inf || (x == y && (x == 0u || x == inf))) { return bitcast<f32>(sign | 0x7fc00000u); }\n")
+            out.push_str("    if (x == inf || y == 0u) { return bitcast<f32>(sign | inf); }\n")
+            out.push_str("    if (x == 0u || y == inf) { return bitcast<f32>(sign); }\n")
+            out.push_str("    let hidden = 0x800000u;\n")
+            out.push_str("    let sx = select(0u, countLeadingZeros(x) - 8u, x < hidden);\n")
+            out.push_str("    let sy = select(0u, countLeadingZeros(y) - 8u, y < hidden);\n")
+            out.push_str("    let mx = ((x << sx) & 0x7fffffu) | hidden;\n")
+            out.push_str("    let my = ((y << sy) & 0x7fffffu) | hidden;\n")
+            out.push_str("    let extra = select(0u, 1u, mx < my);\n")
+            out.push_str("    let exponent = i32(max(x >> 23u, 1u)) - i32(max(y >> 23u, 1u)) + 127 - i32(sx) + i32(sy) - i32(extra);\n")
+            out.push_str("    if (exponent > 254) { return bitcast<f32>(sign | inf); }\n")
+            out.push_str("    if (exponent < -23) { return bitcast<f32>(sign); }\n")
+            out.push_str("    let numerator = mx << extra;\n")
+            out.push_str("    let reciprocal = 1.0f / f32(my);\n")
+            out.push_str("    let estimate = u32((f32(numerator) * 8388608.0f) * reciprocal);\n")
+            out.push_str("    let residual = bitcast<i32>((numerator << 23u) - estimate * my);\n")
+            out.push_str("    let correction = i32(slime_round_f32(f32(residual) * reciprocal));\n")
+            out.push_str("    let rest = residual - correction * i32(my);\n")
+            out.push_str("    let q = u32(i32(estimate) + correction - select(0, 1, rest < 0));\n")
+            out.push_str("    let r = u32(select(rest, rest + i32(my), rest < 0));\n")
+            out.push_str("    let shift = u32(max(1 - exponent, 0));\n")
+            out.push_str("    let kept = q >> shift;\n")
+            out.push_str("    let lost = q & ((1u << shift) - 1u);\n")
+            out.push_str("    let halfway = 1u << shift;\n")
+            out.push_str("    let twice = select(r * 2u, lost * 2u, shift != 0u);\n")
+            out.push_str("    let limit = select(my, halfway, shift != 0u);\n")
+            out.push_str("    let sticky = shift != 0u && r != 0u;\n")
+            out.push_str("    let up = twice > limit || (twice == limit && (sticky || (kept & 1u) != 0u));\n")
+            out.push_str("    let base = u32(max(exponent - 1, 0)) << 23u;\n")
+            out.push_str("    return bitcast<f32>(sign | (base + kept + select(0u, 1u, up)));\n")
+            out.push_str("}\n\n")
+        } else {
+            out.push_str("static inline float slime_div_rn(float a, float b) {\n")
+            out.push_str("    uint x = as_type<uint>(a) & 0x7fffffffu;\n")
+            out.push_str("    uint y = as_type<uint>(b) & 0x7fffffffu;\n")
+            out.push_str("    uint sign = (as_type<uint>(a) ^ as_type<uint>(b)) & 0x80000000u;\n")
+            out.push_str("    uint inf = 0x7f800000u;\n")
+            out.push_str("    if (x > inf || y > inf || (x == y && (x == 0u || x == inf))) { return as_type<float>(sign | 0x7fc00000u); }\n")
+            out.push_str("    if (x == inf || y == 0u) { return as_type<float>(sign | inf); }\n")
+            out.push_str("    if (x == 0u || y == inf) { return as_type<float>(sign); }\n")
+            out.push_str("    uint hidden = 0x800000u;\n")
+            out.push_str("    uint sx = (x < hidden) ? (clz(x) - 8u) : 0u;\n")
+            out.push_str("    uint sy = (y < hidden) ? (clz(y) - 8u) : 0u;\n")
+            out.push_str("    uint mx = ((x << sx) & 0x7fffffu) | hidden;\n")
+            out.push_str("    uint my = ((y << sy) & 0x7fffffu) | hidden;\n")
+            out.push_str("    uint extra = (mx < my) ? 1u : 0u;\n")
+            out.push_str("    int exponent = int(max(x >> 23u, 1u)) - int(max(y >> 23u, 1u)) + 127 - int(sx) + int(sy) - int(extra);\n")
+            out.push_str("    if (exponent > 254) { return as_type<float>(sign | inf); }\n")
+            out.push_str("    if (exponent < -23) { return as_type<float>(sign); }\n")
+            out.push_str("    uint numerator = mx << extra;\n")
+            out.push_str("    float reciprocal = 1.0f / float(my);\n")
+            out.push_str("    uint estimate = uint((float(numerator) * 8388608.0f) * reciprocal);\n")
+            out.push_str("    int residual = as_type<int>((numerator << 23u) - estimate * my);\n")
+            out.push_str("    int correction = int(slime_round_f32(float(residual) * reciprocal));\n")
+            out.push_str("    int rest = residual - correction * int(my);\n")
+            out.push_str("    uint q = uint(int(estimate) + correction - ((rest < 0) ? 1 : 0));\n")
+            out.push_str("    uint r = uint((rest < 0) ? (rest + int(my)) : rest);\n")
+            out.push_str("    uint shift = uint(max(1 - exponent, 0));\n")
+            out.push_str("    uint kept = q >> shift;\n")
+            out.push_str("    uint lost = q & ((1u << shift) - 1u);\n")
+            out.push_str("    uint halfway = 1u << shift;\n")
+            out.push_str("    uint twice = (shift != 0u) ? (lost * 2u) : (r * 2u);\n")
+            out.push_str("    uint limit = (shift != 0u) ? halfway : my;\n")
+            out.push_str("    bool sticky = (shift != 0u) && (r != 0u);\n")
+            out.push_str("    bool up = (twice > limit) || (twice == limit && (sticky || ((kept & 1u) != 0u)));\n")
+            out.push_str("    uint base = uint(max(exponent - 1, 0)) << 23u;\n")
+            out.push_str("    return as_type<float>(sign | (base + kept + (up ? 1u : 0u)));\n")
+            out.push_str("}\n\n")
+        }
+    }
+    if ctx.need_norm2 {
+        if wgsl {
+            out.push_str("fn slime_normalize2(x: vec2<f32>) -> vec2<f32> {\n")
+            out.push_str("    let len = length(x);\n")
+            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+            out.push_str("    let scaled = x * 0x1p+74f;\n")
+            out.push_str("    let squares = (scaled * 2.0f) * scaled;\n")
+            out.push_str("    let whole = floor(squares);\n")
+            out.push_str("    let fraction = squares - whole;\n")
+            out.push_str("    let m = (bitcast<vec2<u32>>(x) & vec2<u32>(0x7fffffu)) | vec2<u32>(0x800000u);\n")
+            out.push_str("    let low = (m * m) & vec2<u32>(0xffffffu);\n")
+            out.push_str("    let above = (low > vec2<u32>(0u)) & (low < vec2<u32>(0x800000u));\n")
+            out.push_str("    let up = (fraction > vec2<f32>(0.5f)) | ((fraction == vec2<f32>(0.5f)) & above);\n")
+            out.push_str("    let units = whole + select(vec2<f32>(0.0f), vec2<f32>(1.0f), up);\n")
+            out.push_str("    let sum = dot(units, vec2<f32>(0.5f));\n")
+            out.push_str("    if (sum == 0.0f) { return vec2<f32>(0.0f); }\n")
+            out.push_str("    return scaled / sqrt(sum);\n}\n\n")
+        } else {
+            out.push_str("static inline float2 slime_normalize(float2 x) {\n")
+            out.push_str("    float len = precise::sqrt(dot(x, x));\n")
+            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+            out.push_str("    float2 scaled = x * 0x1p+74f;\n")
+            out.push_str("    float2 squares = (scaled * 2.0f) * scaled;\n")
+            out.push_str("    float2 whole = floor(squares);\n")
+            out.push_str("    float2 fraction = squares - whole;\n")
+            out.push_str("    uint2 m = (as_type<uint2>(x) & uint2(0x7fffffu)) | uint2(0x800000u);\n")
+            out.push_str("    uint2 low = (m * m) & uint2(0xffffffu);\n")
+            out.push_str("    bool2 above = (low > uint2(0u)) & (low < uint2(0x800000u));\n")
+            out.push_str("    bool2 up = (fraction > float2(0.5f)) | ((fraction == float2(0.5f)) & above);\n")
+            out.push_str("    float2 units = whole + select(float2(0.0f), float2(1.0f), up);\n")
+            out.push_str("    float sum = dot(units, float2(0.5f));\n")
+            out.push_str("    if (sum == 0.0f) { return float2(0.0f); }\n")
+            out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
+        }
+    }
+    if ctx.need_norm3 {
+        if wgsl {
+            out.push_str("fn slime_normalize3(x: vec3<f32>) -> vec3<f32> {\n")
+            out.push_str("    let len = length(x);\n")
+            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+            out.push_str("    let scaled = x * 0x1p+74f;\n")
+            out.push_str("    let squares = (scaled * 2.0f) * scaled;\n")
+            out.push_str("    let whole = floor(squares);\n")
+            out.push_str("    let fraction = squares - whole;\n")
+            out.push_str("    let m = (bitcast<vec3<u32>>(x) & vec3<u32>(0x7fffffu)) | vec3<u32>(0x800000u);\n")
+            out.push_str("    let low = (m * m) & vec3<u32>(0xffffffu);\n")
+            out.push_str("    let above = (low > vec3<u32>(0u)) & (low < vec3<u32>(0x800000u));\n")
+            out.push_str("    let up = (fraction > vec3<f32>(0.5f)) | ((fraction == vec3<f32>(0.5f)) & above);\n")
+            out.push_str("    let units = whole + select(vec3<f32>(0.0f), vec3<f32>(1.0f), up);\n")
+            out.push_str("    let sum = dot(units, vec3<f32>(0.5f));\n")
+            out.push_str("    if (sum == 0.0f) { return vec3<f32>(0.0f); }\n")
+            out.push_str("    return scaled / sqrt(sum);\n}\n\n")
+        } else {
+            out.push_str("static inline float3 slime_normalize(float3 x) {\n")
+            out.push_str("    float len = precise::sqrt(dot(x, x));\n")
+            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+            out.push_str("    float3 scaled = x * 0x1p+74f;\n")
+            out.push_str("    float3 squares = (scaled * 2.0f) * scaled;\n")
+            out.push_str("    float3 whole = floor(squares);\n")
+            out.push_str("    float3 fraction = squares - whole;\n")
+            out.push_str("    uint3 m = (as_type<uint3>(x) & uint3(0x7fffffu)) | uint3(0x800000u);\n")
+            out.push_str("    uint3 low = (m * m) & uint3(0xffffffu);\n")
+            out.push_str("    bool3 above = (low > uint3(0u)) & (low < uint3(0x800000u));\n")
+            out.push_str("    bool3 up = (fraction > float3(0.5f)) | ((fraction == float3(0.5f)) & above);\n")
+            out.push_str("    float3 units = whole + select(float3(0.0f), float3(1.0f), up);\n")
+            out.push_str("    float sum = dot(units, float3(0.5f));\n")
+            out.push_str("    if (sum == 0.0f) { return float3(0.0f); }\n")
+            out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
+        }
+    }
+    if ctx.need_norm4 {
+        if wgsl {
+            out.push_str("fn slime_normalize4(x: vec4<f32>) -> vec4<f32> {\n")
+            out.push_str("    let len = length(x);\n")
+            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+            out.push_str("    let scaled = x * 0x1p+74f;\n")
+            out.push_str("    let squares = (scaled * 2.0f) * scaled;\n")
+            out.push_str("    let whole = floor(squares);\n")
+            out.push_str("    let fraction = squares - whole;\n")
+            out.push_str("    let m = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffu)) | vec4<u32>(0x800000u);\n")
+            out.push_str("    let low = (m * m) & vec4<u32>(0xffffffu);\n")
+            out.push_str("    let above = (low > vec4<u32>(0u)) & (low < vec4<u32>(0x800000u));\n")
+            out.push_str("    let up = (fraction > vec4<f32>(0.5f)) | ((fraction == vec4<f32>(0.5f)) & above);\n")
+            out.push_str("    let units = whole + select(vec4<f32>(0.0f), vec4<f32>(1.0f), up);\n")
+            out.push_str("    let sum = dot(units, vec4<f32>(0.5f));\n")
+            out.push_str("    if (sum == 0.0f) { return vec4<f32>(0.0f); }\n")
+            out.push_str("    return scaled / sqrt(sum);\n}\n\n")
+        } else {
+            out.push_str("static inline float4 slime_normalize(float4 x) {\n")
+            out.push_str("    float len = precise::sqrt(dot(x, x));\n")
+            out.push_str("    if (len >= 0x1p-50f) { return x / len; }\n")
+            out.push_str("    float4 scaled = x * 0x1p+74f;\n")
+            out.push_str("    float4 squares = (scaled * 2.0f) * scaled;\n")
+            out.push_str("    float4 whole = floor(squares);\n")
+            out.push_str("    float4 fraction = squares - whole;\n")
+            out.push_str("    uint4 m = (as_type<uint4>(x) & uint4(0x7fffffu)) | uint4(0x800000u);\n")
+            out.push_str("    uint4 low = (m * m) & uint4(0xffffffu);\n")
+            out.push_str("    bool4 above = (low > uint4(0u)) & (low < uint4(0x800000u));\n")
+            out.push_str("    bool4 up = (fraction > float4(0.5f)) | ((fraction == float4(0.5f)) & above);\n")
+            out.push_str("    float4 units = whole + select(float4(0.0f), float4(1.0f), up);\n")
+            out.push_str("    float sum = dot(units, float4(0.5f));\n")
+            out.push_str("    if (sum == 0.0f) { return float4(0.0f); }\n")
+            out.push_str("    return scaled / precise::sqrt(sum);\n}\n\n")
+        }
+    }
+}
+
+fn emit_structs(prog: ResolvedProgram, ctx: GpuCtx, wgsl: bool, mut out: String) -> Result<(), String> {
+    let mut i = 0usize
+    while i < ctx.structs.len() {
+        let s_mi = ctx.structs[i].mod_idx
+        let s_iid = ctx.structs[i].item_idx
+        let s_nm = ctx.structs[i].name.clone()
+        let fs = prog.mods[s_mi].ast.items[s_iid].fields_start.to_usize()
+        let fl = prog.mods[s_mi].ast.items[s_iid].fields_len.to_usize()
+        let (_, align) = layout_of(prog, s_nm.as_str(), false, 0usize)?
+        if wgsl {
+            out.push_str("struct ")
+            out.push_str(s_nm.as_str())
+            out.push_str(" {\n")
+            let mut fi = 0usize
+            while fi < fl {
+                                let fty = ty_to_str(prog.mods[s_mi].ast, prog.mods[s_mi].ast.fields[fs + fi].ty)
+                out.push_str("    ")
+                out.push_str(prog.mods[s_mi].ast.fields[fs + fi].name.as_str())
+                out.push_str(": ")
+                out.push_str(wgsl_ty(fty.as_str()).as_str())
+                out.push_str(",\n")
+                fi += 1usize
+            }
+            out.push_str("};\n\n")
+        } else {
+            out.push_str("struct alignas(")
+            out.push_u64_dec(align.to_u64())
+            out.push_str(") ")
+            out.push_str(s_nm.as_str())
+            out.push_str(" {\n")
+            let mut fi = 0usize
+            while fi < fl {
+                                let fty = ty_to_str(prog.mods[s_mi].ast, prog.mods[s_mi].ast.fields[fs + fi].ty)
+                out.push_str("    ")
+                if fty == "vec3" || fty == "vec3i" || fty == "vec3u" {
+                    out.push_str("alignas(16) ")
+                }
+                out.push_str(msl_ty(fty.as_str(), true).as_str())
+                out.push_str(" ")
+                out.push_str(prog.mods[s_mi].ast.fields[fs + fi].name.as_str())
+                out.push_str(";\n")
+                fi += 1usize
+            }
+            out.push_str("};\n\n")
+        }
+        i += 1usize
+    }
+    Ok(())
+}
+
+fn emit_fn_decl(prog: ResolvedProgram, mut ctx: GpuCtx, mi: usize, iid: usize, name: str, wgsl: bool, mut out: String) -> Result<(), String> {
+    ctx.wgsl_mode = wgsl
+    ctx.cur_mod = mi
+    let rty = if prog.mods[mi].ast.items[iid].ret_ty == NO_NODE { String.from("()") } else { ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iid].ret_ty) }
+    let ps = prog.mods[mi].ast.items[iid].params_start.to_usize()
+    let pl = prog.mods[mi].ast.items[iid].params_len.to_usize()
+    if wgsl {
+        out.push_str("fn ")
+        out.push_str(name)
+        out.push_str("(")
+        let mut pi = 0usize
+        while pi < pl {
+            if pi > 0usize { out.push_str(", ") }
+                        out.push_str(prog.mods[mi].ast.params[ps + pi].name.as_str())
+            out.push_str(": ")
+            out.push_str(wgsl_ty(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[ps + pi].ty).as_str()).as_str())
+            pi += 1usize
+        }
+        out.push_str(")")
+        if rty != "()" {
+            out.push_str(" -> ")
+            out.push_str(wgsl_ty(rty.as_str()).as_str())
+        }
+        out.push_str(" {\n")
+    } else {
+        out.push_str("static inline ")
+        out.push_str(if rty == "()" { "void" } else { msl_ty(rty.as_str(), false).as_str() })
+        out.push_str(" ")
+        out.push_str(name)
+        out.push_str("(")
+        let mut pi = 0usize
+        while pi < pl {
+            if pi > 0usize { out.push_str(", ") }
+                        out.push_str(msl_ty(ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[ps + pi].ty).as_str(), false).as_str())
+            out.push_str(" ")
+            out.push_str(prog.mods[mi].ast.params[ps + pi].name.as_str())
+            pi += 1usize
+        }
+        out.push_str(") {\n")
+    }
+    emit_block(prog, mut ctx, prog.mods[mi].ast, prog.mods[mi].ast.items[iid].body, 1usize, rty != "()", mut out)?
+    out.push_str("}\n\n")
+    Ok(())
+}
+
+fn push_struct_manifest(prog: ResolvedProgram, sr: GpuStructRef, mut out: String) -> Result<(), String> {
+    let fs = prog.mods[sr.mod_idx].ast.items[sr.item_idx].fields_start.to_usize()
+    let fl = prog.mods[sr.mod_idx].ast.items[sr.item_idx].fields_len.to_usize()
+    let (sz430, al430) = layout_of(prog, sr.name.as_str(), false, 0usize)?
+    let (sz140, al140) = layout_of(prog, sr.name.as_str(), true, 0usize)?
+    push_json_str(mut out, sr.name.as_str())
+    out.push_str(":{\"size\":")
+    out.push_u64_dec(sz430.to_u64())
+    out.push_str(",\"align\":")
+    out.push_u64_dec(al430.to_u64())
+    out.push_str(",\"std140_size\":")
+    out.push_u64_dec(sz140.to_u64())
+    out.push_str(",\"std140_align\":")
+    out.push_u64_dec(al140.to_u64())
+    out.push_str(",\"fields\":[")
+    let mut off = 0usize
+    let mut fi = 0usize
+    while fi < fl {
+        if fi > 0usize { out.push_str(",") }
+                let fty = ty_to_str(prog.mods[sr.mod_idx].ast, prog.mods[sr.mod_idx].ast.fields[fs + fi].ty)
+        let (fsz, fal) = layout_of(prog, fty.as_str(), false, 0usize)?
+        off = round_up(off, fal)
+        out.push_str("{\"name\":")
+        push_json_str(mut out, prog.mods[sr.mod_idx].ast.fields[fs + fi].name.as_str())
+        out.push_str(",\"type\":")
+        push_json_str(mut out, fty.as_str())
+        out.push_str(",\"offset\":")
+        out.push_u64_dec(off.to_u64())
+        out.push_str(",\"size\":")
+        out.push_u64_dec(fsz.to_u64())
+        out.push_str("}")
+        off += fsz
+        fi += 1usize
+    }
+    out.push_str("]}")
+    Ok(())
+}
+
+pub fn emit_gpu_shaders(prog: ResolvedProgram, source_path: str, edition: Edition, wgsl_name: str, msl_name: str) -> Result<GpuBundle, String> uses { Fs } {
+    let mut ctx = GpuCtx {
+        edition: edition,
+        kernels: Vec.new(),
+        helpers: Vec.new(),
+        structs: Vec.new(),
+        helper_order: Vec.new(),
+        visiting_fn: Vec.new(),
+        visited_fn: Vec.new(),
+        need_round: false,
+        need_div_rn: false,
+        need_norm2: false,
+        need_norm3: false,
+        need_norm4: false,
+        wgsl_mode: true,
+        cur_mod: 0usize,
+        expr_is_bool: false,
+        local_names: Vec.new(),
+        local_tys: Vec.new(),
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mpath = prog.mods[mi].path.clone()
+        match Fs.read_bytes(mpath.as_str()) {
+            Ok(bytes) => scan_module_kernels(prog, mut ctx, mi, bytes.as_slice())?,
+            Err(_) => {}
+        }
+        mi += 1usize
+    }
+    if ctx.kernels.len() == 0usize {
+        return Err(String.from("gpu backend: no @cpu_gpu kernels found"))
+    }
+    let mut ki = 0usize
+    while ki < ctx.kernels.len() {
+        let km = ctx.kernels[ki].mod_idx
+        let kii = ctx.kernels[ki].item_idx
+        let knm = ctx.kernels[ki].name.clone()
+        visit_fn_deps(prog, mut ctx, km, kii, knm.as_str())?
+        ki += 1usize
+    }
+
+    // Build WGSL output.
+    let mut wgsl = String.from("// Generated by Slime self-hosted GPU backend (backend_gpu.slime)\n\n")
+    emit_structs(prog, ctx, true, mut wgsl)?
+    emit_shared_helpers(ctx, true, mut wgsl)
+    let mut hi = 0usize
+    while hi < ctx.helper_order.len() {
+        let hidx = ctx.helper_order[hi]
+        let hmi = ctx.helpers[hidx].mod_idx
+        let hii = ctx.helpers[hidx].item_idx
+        let hnm = ctx.helpers[hidx].name.clone()
+        emit_fn_decl(prog, mut ctx, hmi, hii, hnm.as_str(), true, mut wgsl)?
+        hi += 1usize
+    }
+    ki = 0usize
+    while ki < ctx.kernels.len() {
+        let kmi = ctx.kernels[ki].mod_idx
+        let kii = ctx.kernels[ki].item_idx
+        let knm = ctx.kernels[ki].name.clone()
+        emit_fn_decl(prog, mut ctx, kmi, kii, knm.as_str(), true, mut wgsl)?
+        ki += 1usize
+    }
+
+    // Build MSL output.
+    let mut msl = String.from("// Generated by Slime self-hosted GPU backend (backend_gpu.slime)\n")
+    msl.push_str("#include <metal_stdlib>\n")
+    msl.push_str("#pragma clang fp contract(off)\n")
+    msl.push_str("using namespace metal;\n\n")
+    emit_structs(prog, ctx, false, mut msl)?
+    emit_shared_helpers(ctx, false, mut msl)
+    hi = 0usize
+    while hi < ctx.helper_order.len() {
+        let hidx = ctx.helper_order[hi]
+        let hmi = ctx.helpers[hidx].mod_idx
+        let hii = ctx.helpers[hidx].item_idx
+        let hnm = ctx.helpers[hidx].name.clone()
+        emit_fn_decl(prog, mut ctx, hmi, hii, hnm.as_str(), false, mut msl)?
+        hi += 1usize
+    }
+    ki = 0usize
+    while ki < ctx.kernels.len() {
+        let kmi = ctx.kernels[ki].mod_idx
+        let kii = ctx.kernels[ki].item_idx
+        let knm = ctx.kernels[ki].name.clone()
+        emit_fn_decl(prog, mut ctx, kmi, kii, knm.as_str(), false, mut msl)?
+        ki += 1usize
+    }
+
+    // Emit compute entry points and reflection manifest JSON.
+    let mut man = String.from("{\"version\":1,\"source\":")
+    push_json_str(mut man, source_path)
+    man.push_str(",\"wgsl_file\":")
+    push_json_str(mut man, wgsl_name)
+    man.push_str(",\"msl_file\":")
+    push_json_str(mut man, msl_name)
+    man.push_str(",\"structs\":{")
+    let mut si = 0usize
+    while si < ctx.structs.len() {
+        if si > 0usize { man.push_str(",") }
+        push_struct_manifest(prog, ctx.structs[si], mut man)?
+        si += 1usize
+    }
+    man.push_str("},\"entries\":[")
+
+    let mut wgsl_binding = 0u32
+    ki = 0usize
+    while ki < ctx.kernels.len() {
+        let prefix = if ctx.kernels.len() == 1usize { String.new() } else {
+            let mut p = String.from("_")
+            p.push_str(ctx.kernels[ki].name.as_str())
+            p
+        }
+        let mut entry_name = ctx.kernels[ki].name.clone()
+        entry_name.push_str("_entry")
+        let mut out_name = String.from("_out")
+        out_name.push_str(prefix.as_str())
+        let mut cnt_name = String.from("_slime_count")
+        cnt_name.push_str(prefix.as_str())
+
+        if ki > 0usize { man.push_str(",") }
+        man.push_str("{\"name\":")
+        push_json_str(mut man, ctx.kernels[ki].name.as_str())
+        man.push_str(",\"entry\":")
+        push_json_str(mut man, entry_name.as_str())
+        man.push_str(",\"stage\":\"compute\",\"workgroup_size\":[")
+        man.push_u64_dec(ctx.kernels[ki].wg_x.to_u64()); man.push_str(",")
+        man.push_u64_dec(ctx.kernels[ki].wg_y.to_u64()); man.push_str(",")
+        man.push_u64_dec(ctx.kernels[ki].wg_z.to_u64()); man.push_str("]")
+
+        let (out_stride, _) = layout_of(prog, ctx.kernels[ki].ret_ty.as_str(), false, 0usize)?
+        let can_step = !ctx.kernels[ki].params[0usize].is_uniform && ctx.kernels[ki].params[0usize].ty.as_str() == ctx.kernels[ki].ret_ty.as_str()
+        man.push_str(",\"can_step\":")
+        man.push_str(if can_step { "true" } else { "false" })
+        man.push_str(",\"output_stride\":")
+        man.push_u64_dec(out_stride.to_u64())
+        man.push_str(",\"pointwise\":{\"workgroup_width\":")
+        man.push_u64_dec(ctx.kernels[ki].wg_x.to_u64())
+        man.push_str(",\"inputs\":[")
+        let mut pi = 0usize
+        while pi < ctx.kernels[ki].params.len() {
+            if pi > 0usize { man.push_str(",") }
+            push_json_str(mut man, ctx.kernels[ki].params[pi].name.as_str())
+            pi += 1usize
+        }
+        man.push_str("],\"output\":")
+        push_json_str(mut man, out_name.as_str())
+        man.push_str(",\"count\":")
+        push_json_str(mut man, cnt_name.as_str())
+        man.push_str("},\"bindings\":[")
+
+        let mut metal_slot = 0u32
+        let mut msl_params = String.new()
+        let mut call_args = String.new()
+        pi = 0usize
+        while pi < ctx.kernels[ki].params.len() {
+            let (stride, _) = layout_of(prog, ctx.kernels[ki].params[pi].ty.as_str(), ctx.kernels[ki].params[pi].is_uniform, 0usize)?
+            let mut bname = String.from(if ctx.kernels[ki].params[pi].is_uniform { "_u_" } else { "_in_" })
+            bname.push_str(ctx.kernels[ki].params[pi].name.as_str())
+            bname.push_str(prefix.as_str())
+
+            wgsl.push_str("@group(0) @binding(")
+            wgsl.push_u64_dec(wgsl_binding.to_u64())
+            wgsl.push_str(") var<")
+            if ctx.kernels[ki].params[pi].is_uniform {
+                wgsl.push_str("uniform> ")
+                wgsl.push_str(bname.as_str())
+                wgsl.push_str(": ")
+                wgsl.push_str(wgsl_ty(ctx.kernels[ki].params[pi].ty.as_str()).as_str())
+            } else {
+                wgsl.push_str("storage, read> ")
+                wgsl.push_str(bname.as_str())
+                wgsl.push_str(": array<")
+                wgsl.push_str(wgsl_ty(ctx.kernels[ki].params[pi].ty.as_str()).as_str())
+                wgsl.push_str(">")
+            }
+            wgsl.push_str(";\n")
+
+            if pi > 0usize { msl_params.push_str(",\n"); call_args.push_str(", ") }
+            msl_params.push_str("    ")
+            if ctx.kernels[ki].params[pi].is_uniform {
+                msl_params.push_str("constant ")
+                msl_params.push_str(msl_ty(ctx.kernels[ki].params[pi].ty.as_str(), false).as_str())
+                msl_params.push_str("& ")
+                msl_params.push_str(bname.as_str())
+                msl_params.push_str(" [[buffer(")
+                msl_params.push_u64_dec(metal_slot.to_u64())
+                msl_params.push_str(")]]")
+                call_args.push_str(bname.as_str())
+            } else {
+                msl_params.push_str("const device ")
+                msl_params.push_str(msl_ty(ctx.kernels[ki].params[pi].ty.as_str(), false).as_str())
+                msl_params.push_str("* ")
+                msl_params.push_str(bname.as_str())
+                msl_params.push_str(" [[buffer(")
+                msl_params.push_u64_dec(metal_slot.to_u64())
+                msl_params.push_str(")]]")
+                call_args.push_str(bname.as_str())
+                call_args.push_str("[_slime_gid.x]")
+            }
+
+            if pi > 0usize { man.push_str(",") }
+            man.push_str("{\"binding\":"); man.push_u64_dec(wgsl_binding.to_u64())
+            man.push_str(",\"group\":0,\"metal_slot\":"); man.push_u64_dec(metal_slot.to_u64())
+            man.push_str(",\"name\":"); push_json_str(mut man, ctx.kernels[ki].params[pi].name.as_str())
+            man.push_str(",\"kind\":"); push_json_str(mut man, if ctx.kernels[ki].params[pi].is_uniform { "uniform" } else { "storage_read" })
+            man.push_str(",\"type\":"); push_json_str(mut man, ctx.kernels[ki].params[pi].ty.as_str())
+            man.push_str(",\"elem_stride\":"); man.push_u64_dec(stride.to_u64())
+            man.push_str(",\"layout\":"); push_json_str(mut man, if ctx.kernels[ki].params[pi].is_uniform { "std140" } else { "std430" })
+            man.push_str("}")
+
+            wgsl_binding += 1u32
+            metal_slot += 1u32
+            pi += 1usize
+        }
+
+        // Output storage buffer.
+        wgsl.push_str("@group(0) @binding(")
+        wgsl.push_u64_dec(wgsl_binding.to_u64())
+        wgsl.push_str(") var<storage, read_write> ")
+        wgsl.push_str(out_name.as_str())
+        wgsl.push_str(": array<")
+        wgsl.push_str(wgsl_ty(ctx.kernels[ki].ret_ty.as_str()).as_str())
+        wgsl.push_str(">;\n")
+        msl_params.push_str(",\n    device ")
+        msl_params.push_str(msl_ty(ctx.kernels[ki].ret_ty.as_str(), false).as_str())
+        msl_params.push_str("* ")
+        msl_params.push_str(out_name.as_str())
+        msl_params.push_str(" [[buffer(")
+        msl_params.push_u64_dec(metal_slot.to_u64())
+        msl_params.push_str(")]]")
+        man.push_str(",{\"binding\":"); man.push_u64_dec(wgsl_binding.to_u64())
+        man.push_str(",\"group\":0,\"metal_slot\":"); man.push_u64_dec(metal_slot.to_u64())
+        man.push_str(",\"name\":"); push_json_str(mut man, out_name.as_str())
+        man.push_str(",\"kind\":\"storage_read_write\",\"type\":"); push_json_str(mut man, ctx.kernels[ki].ret_ty.as_str())
+        man.push_str(",\"elem_stride\":"); man.push_u64_dec(out_stride.to_u64())
+        man.push_str(",\"layout\":\"std430\"}")
+        wgsl_binding += 1u32
+        metal_slot += 1u32
+
+        // Count uniform buffer.
+        wgsl.push_str("@group(0) @binding(")
+        wgsl.push_u64_dec(wgsl_binding.to_u64())
+        wgsl.push_str(") var<uniform> ")
+        wgsl.push_str(cnt_name.as_str())
+        wgsl.push_str(": u32;\n\n")
+        msl_params.push_str(",\n    constant uint& ")
+        msl_params.push_str(cnt_name.as_str())
+        msl_params.push_str(" [[buffer(")
+        msl_params.push_u64_dec(metal_slot.to_u64())
+        msl_params.push_str(")]]")
+        man.push_str(",{\"binding\":"); man.push_u64_dec(wgsl_binding.to_u64())
+        man.push_str(",\"group\":0,\"metal_slot\":"); man.push_u64_dec(metal_slot.to_u64())
+        man.push_str(",\"name\":"); push_json_str(mut man, cnt_name.as_str())
+        man.push_str(",\"kind\":\"uniform\",\"type\":\"u32\",\"elem_stride\":4,\"layout\":\"std140\"}]}")
+        wgsl_binding += 1u32
+
+        // WGSL entry point.
+        wgsl.push_str("@compute @workgroup_size(")
+        wgsl.push_u64_dec(ctx.kernels[ki].wg_x.to_u64()); wgsl.push_str(", ")
+        wgsl.push_u64_dec(ctx.kernels[ki].wg_y.to_u64()); wgsl.push_str(", ")
+        wgsl.push_u64_dec(ctx.kernels[ki].wg_z.to_u64()); wgsl.push_str(")\n")
+        wgsl.push_str("fn "); wgsl.push_str(entry_name.as_str())
+        wgsl.push_str("(@builtin(global_invocation_id) _slime_gid: vec3<u32>) {\n")
+        wgsl.push_str("    if (_slime_gid.x >= "); wgsl.push_str(cnt_name.as_str()); wgsl.push_str(") { return; }\n")
+        wgsl.push_str("    "); wgsl.push_str(out_name.as_str()); wgsl.push_str("[_slime_gid.x] = ")
+        wgsl.push_str(ctx.kernels[ki].name.as_str()); wgsl.push_str("("); wgsl.push_str(call_args.as_str()); wgsl.push_str(");\n}\n\n")
+
+        // MSL entry point.
+        msl.push_str("kernel void "); msl.push_str(entry_name.as_str()); msl.push_str("(\n")
+        msl.push_str(msl_params.as_str())
+        msl.push_str(",\n    uint3 _slime_gid [[thread_position_in_grid]]\n) {\n")
+        msl.push_str("    if (_slime_gid.x >= "); msl.push_str(cnt_name.as_str()); msl.push_str(") { return; }\n")
+        msl.push_str("    "); msl.push_str(out_name.as_str()); msl.push_str("[_slime_gid.x] = ")
+        msl.push_str(ctx.kernels[ki].name.as_str()); msl.push_str("("); msl.push_str(call_args.as_str()); msl.push_str(");\n}\n\n")
+
+        ki += 1usize
+    }
+    man.push_str("]}\n")
+    Ok(GpuBundle { wgsl: wgsl, msl: msl, manifest: man, entry_count: ctx.kernels.len() })
+}
