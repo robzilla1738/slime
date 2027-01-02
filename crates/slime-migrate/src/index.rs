@@ -31,6 +31,8 @@ pub struct CrateIndex {
     /// Mutable parameter positions, including any explicit receiver. An
     /// empty owner indexes bare calls. Conflicting signatures resolve to None.
     pub(crate) call_modes: BTreeMap<(String, String), Option<Vec<bool>>>,
+    /// Parameter positions expecting `mut f: FnMut(...)` (for call-site `mut ` insertion).
+    pub(crate) fn_mut_params: BTreeMap<(String, String), Option<Vec<bool>>>,
     /// Free function name -> simplified Slime return type (only when unambiguous).
     pub fn_rets: BTreeMap<String, Option<String>>,
     /// Free function name -> unambiguous safe Rust `&`/`&mut` return depth.
@@ -53,6 +55,8 @@ pub struct CrateIndex {
     pub tuple_struct_fields: BTreeMap<String, Option<Vec<String>>>,
     /// Tuple struct name -> unambiguous ordered field safe-ref depths.
     pub tuple_struct_ref_depths: BTreeMap<String, Option<Vec<usize>>>,
+    /// Enum name -> unambiguous ordered variant names (for `use EnumName::*;` expansion).
+    pub(crate) enum_variant_lists: BTreeMap<String, Option<Vec<String>>>,
     /// `(EnumName, VariantName)` -> unambiguous integer discriminant for C-like unit enums.
     pub(crate) unit_enum_discs: BTreeMap<(String, String), Option<i128>>,
     /// `(EnumName, VariantName)` -> unambiguous tuple-variant payload Slime types.
@@ -82,13 +86,23 @@ pub struct CrateIndex {
 }
 
 impl CrateIndex {
-    fn index_call_modes(&mut self, owner: &str, sig: &syn::Signature) {
+    fn index_call_modes(
+        &mut self,
+        owner: &str,
+        sig: &syn::Signature,
+        shadowed_fn_traits: &BTreeSet<String>,
+    ) {
         let modes = sig.inputs.iter().map(|arg| match arg {
             syn::FnArg::Receiver(r) => r.reference.is_some() && r.mutability.is_some(),
             syn::FnArg::Typed(p) => matches!(&*p.ty, syn::Type::Reference(r) if r.mutability.is_some()),
         }).collect();
+        let fn_mut_modes: Vec<bool> = sig.inputs.iter().map(|arg| match arg {
+            syn::FnArg::Receiver(_) => false,
+            syn::FnArg::Typed(p) => is_impl_fn_mut_ty(&p.ty, shadowed_fn_traits),
+        }).collect();
         let key = (owner.to_owned(), escape_ident(&sig.ident.to_string()));
-        insert_unambiguous_val(&mut self.call_modes, key, modes);
+        insert_unambiguous_val(&mut self.call_modes, key.clone(), modes);
+        insert_unambiguous_val(&mut self.fn_mut_params, key, fn_mut_modes);
     }
 
     /// Builds an index from a single parsed Rust file.
@@ -111,6 +125,7 @@ impl CrateIndex {
     fn collect_items(&mut self, items: &[Item], mod_leaf: Option<&str>) {
         use crate::emit_item::display;
         let paths = display::paths(items);
+        let shadowed_fn_traits = crate::emit_item::collect_shadowed_fn_traits(items, "", None);
         for item in items {
             match item {
                 Item::Mod(im) => {
@@ -123,9 +138,9 @@ impl CrateIndex {
                     let name = escape_ident(&func.sig.ident.to_string());
                     let ret = return_type_name(&func.sig.output, None);
                     let depth = return_safe_ref_depth(&func.sig.output);
-                    self.index_call_modes("", &func.sig);
+                    self.index_call_modes("", &func.sig, &shadowed_fn_traits);
                     if let Some(owner) = mod_leaf {
-                        self.index_call_modes(owner, &func.sig);
+                        self.index_call_modes(owner, &func.sig, &shadowed_fn_traits);
                     }
                     insert_unambiguous(&mut self.fn_rets, name.clone(), ret.clone());
                     insert_unambiguous_val(&mut self.fn_ret_ref_depths, name.clone(), depth);
@@ -181,7 +196,7 @@ impl CrateIndex {
                                 .or_default()
                                 .insert(mname.clone());
                             let ret = return_type_name(&tf.sig.output, Some(&tname));
-                            self.index_call_modes(&tname, &tf.sig);
+                            self.index_call_modes(&tname, &tf.sig, &shadowed_fn_traits);
                             let key = (tname.clone(), mname);
                             insert_unambiguous(&mut self.method_rets, key.clone(), ret);
                             insert_unambiguous_val(
@@ -288,6 +303,12 @@ impl CrateIndex {
                 }
                 Item::Enum(ie) => {
                     let ename = escape_ident(&ie.ident.to_string());
+                    let all_variants: Vec<String> = ie
+                        .variants
+                        .iter()
+                        .map(|v| escape_ident(&v.ident.to_string()))
+                        .collect();
+                    insert_unambiguous_val(&mut self.enum_variant_lists, ename.clone(), all_variants);
                     let is_view = crate::lifetimes::has_lifetime_params(&ie.generics)
                         || ie
                             .variants
@@ -447,7 +468,7 @@ impl CrateIndex {
                             ImplItem::Fn(mf) => {
                                 let mname = escape_ident(&mf.sig.ident.to_string());
                                 let ret = return_type_name(&mf.sig.output, Some(&target));
-                                self.index_call_modes(&target, &mf.sig);
+                                self.index_call_modes(&target, &mf.sig, &shadowed_fn_traits);
                                 let key = (target.clone(), mname);
                                 insert_unambiguous(&mut self.method_rets, key.clone(), ret);
                                 insert_unambiguous_val(
@@ -1229,6 +1250,7 @@ impl CrateIndex {
                 .extend(methods.iter().cloned());
         }
         merge_opt_map(&mut self.call_modes, &other.call_modes);
+        merge_opt_map(&mut self.fn_mut_params, &other.fn_mut_params);
         merge_opt_map(&mut self.fn_rets, &other.fn_rets);
         merge_opt_map(&mut self.fn_ret_ref_depths, &other.fn_ret_ref_depths);
         merge_opt_map(&mut self.method_rets, &other.method_rets);
@@ -1242,6 +1264,7 @@ impl CrateIndex {
         merge_opt_map(&mut self.tuple_struct_ref_depths, &other.tuple_struct_ref_depths);
         merge_opt_map(&mut self.enum_variant_fields, &other.enum_variant_fields);
         merge_opt_map(&mut self.unit_enum_discs, &other.unit_enum_discs);
+        merge_opt_map(&mut self.enum_variant_lists, &other.enum_variant_lists);
         merge_opt_map(&mut self.enum_variant_ref_depths, &other.enum_variant_ref_depths);
         merge_opt_map(&mut self.enum_struct_fields, &other.enum_struct_fields);
         merge_opt_map(&mut self.enum_struct_ref_depths, &other.enum_struct_ref_depths);
@@ -1431,4 +1454,62 @@ fn return_safe_ref_depth(output: &ReturnType) -> usize {
         ReturnType::Default => 0,
         ReturnType::Type(_, ty) => crate::emit_expr::safe_ref_depth_of_type(ty),
     }
+}
+
+fn is_impl_fn_mut_ty(ty: &syn::Type, shadowed_fn_traits: &BTreeSet<String>) -> bool {
+    let mut inner = ty;
+    loop {
+        match inner {
+            syn::Type::Paren(p) => inner = &p.elem,
+            syn::Type::Group(g) => inner = &g.elem,
+            _ => break,
+        }
+    }
+    let syn::Type::Reference(tr) = inner else {
+        return false;
+    };
+    if tr.mutability.is_none() {
+        return false;
+    }
+    let mut target = tr.elem.as_ref();
+    loop {
+        match target {
+            syn::Type::Paren(p) => target = &p.elem,
+            syn::Type::Group(g) => target = &g.elem,
+            _ => break,
+        }
+    }
+    let syn::Type::ImplTrait(it) = target else {
+        return false;
+    };
+    if it.bounds.len() != 1 {
+        return false;
+    }
+    let Some(syn::TypeParamBound::Trait(tb)) = it.bounds.first() else {
+        return false;
+    };
+    if tb.lifetimes.is_some() || !matches!(tb.modifier, syn::TraitBoundModifier::None) {
+        return false;
+    }
+    let joined = tb
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    if !matches!(
+        joined.as_str(),
+        "FnMut" | "std::ops::FnMut" | "core::ops::FnMut"
+    ) {
+        return false;
+    }
+    let is_bare = tb.path.segments.len() == 1;
+    let root_seg = tb.path.segments.first().map(|s| s.ident.to_string());
+    !((is_bare
+        && (shadowed_fn_traits.contains("FnMut") || shadowed_fn_traits.contains("*")))
+        || (!is_bare
+            && root_seg
+                .as_deref()
+                .is_some_and(|r| shadowed_fn_traits.contains(r))))
 }

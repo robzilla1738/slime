@@ -46,6 +46,19 @@ pub struct Emitter {
     pub(crate) text_prefix: String,
     pub(crate) text_helpers: crate::emit_expr::utf8::TextHelpers,
     pub(crate) debug_fmt: crate::emit_expr::debug_fmt::DebugFmt,
+    /// Active `OnceLock<T>` names lowered to `@once const` in the current scope.
+    pub(crate) once_lock_inits: BTreeMap<String, syn::Expr>,
+    /// Names of `OnceLock<T>` / `LazyLock<T>` bindings lowered to `@once const` in scope.
+    pub(crate) once_rewrites: BTreeSet<String>,
+    /// Names of `LazyLock<T>` bindings lowered to `@once const` (deref `*NAME` -> `NAME`).
+    pub(crate) lazy_deref_names: BTreeSet<String>,
+    /// True while emitting a `const` / `static` initializer so fixed-width integer
+    /// literal casts can fold to compile-time Slime integer literals.
+    pub(crate) in_const_expr: bool,
+    /// Variants brought into scope by `use EnumName::*;` (`Variant -> EnumName.Variant`).
+    pub(crate) enum_glob_variants: BTreeMap<String, String>,
+    /// Names explicitly bound by non-glob `use` items so later globs never override them.
+    pub(crate) enum_explicit_variants: BTreeSet<String>,
     /// Output Slime buffer.
     pub out: String,
     /// Current nesting depth (4 spaces per level).
@@ -159,6 +172,12 @@ impl Emitter {
             text_prefix: fresh_prefix("__migrate_utf8"),
             text_helpers: Default::default(),
             debug_fmt: Default::default(),
+            once_lock_inits: BTreeMap::new(),
+            once_rewrites: BTreeSet::new(),
+            lazy_deref_names: BTreeSet::new(),
+            in_const_expr: false,
+            enum_glob_variants: BTreeMap::new(),
+            enum_explicit_variants: BTreeSet::new(),
             out: String::with_capacity(src.len()),
             indent: 0,
             comments: CommentCursor::scan(src),

@@ -5,6 +5,7 @@ mod from_str;
 pub(crate) mod hasher;
 pub(crate) mod owned_iter;
 pub(crate) mod into_text;
+pub(crate) mod once_static;
 
 use crate::emit::Emitter;
 use crate::keywords::{escape_ident, escape_path_seg};
@@ -65,7 +66,7 @@ fn standard_trait_paths(items: &[Item], module: &str, name: &str) -> BTreeSet<St
     paths
 }
 
-fn collect_shadowed_fn_traits(
+pub(crate) fn collect_shadowed_fn_traits(
     items: &[Item],
     module_dot: &str,
     index: Option<&crate::index::CrateIndex>,
@@ -123,6 +124,15 @@ impl Emitter {
         self.text_parsers = from_str::adapters(&file.items);
         self.hasher = hasher::Hasher::for_items(&file.items);
         self.owned_iter = owned_iter::OwnedIter::for_items(&file.items, &self.index);
+        self.once_lock_inits = once_static::collect_once_lock_inits_in_items(
+            &file.items,
+            &self.file_local_names,
+            &self.index,
+        )
+        .into_iter()
+        .map(|(k, v)| (k, v.clone()))
+        .collect();
+        self.once_rewrites = self.once_lock_inits.keys().cloned().collect();
         if !self.index.mod_exported_names.is_empty() {
             self.dispatch.configure(mod_dot, self.index.clone());
         }
@@ -286,7 +296,13 @@ impl Emitter {
                 if let Some((code, msg)) = ty.note {
                     self.flag(code, line, msg);
                 }
-                let val = self.render_expr(&ic.expr);
+                let val = {
+                    let prev_const = self.in_const_expr;
+                    self.in_const_expr = true;
+                    let v = self.render_expr(&ic.expr);
+                    self.in_const_expr = prev_const;
+                    v
+                };
                 self.flush_pending_obligations();
                 self.write_indent();
                 if !in_block { self.emit_vis_named(&ic.vis, &name); }
@@ -296,6 +312,57 @@ impl Emitter {
                 self.emit_doc_attrs(&ist.attrs);
                 let line = ist.static_token.span.start().line;
                 self.emit_non_test_cfg(&ist.attrs, line);
+                let name = escape_ident(&ist.ident.to_string());
+                if !matches!(ist.mutability, syn::StaticMutability::Mut(_)) {
+                    let mut forbidden = BTreeSet::new();
+                    if in_block {
+                        for scope in &self.local_types {
+                            forbidden.extend(scope.keys().cloned());
+                        }
+                    }
+                    let plan_owned = {
+                        let once_refs: std::collections::BTreeMap<String, &syn::Expr> = self
+                            .once_lock_inits
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v))
+                            .collect();
+                        once_static::plan_static_item(
+                            ist,
+                            &once_refs,
+                            &self.file_local_names,
+                            &forbidden,
+                            &self.index,
+                        )
+                        .map(|plan| match plan {
+                            once_static::OnceStaticPlan::LazyLock { inner_ty, init } => {
+                                (inner_ty.clone(), init.clone(), false, true)
+                            }
+                            once_static::OnceStaticPlan::OnceLock { inner_ty, init } => {
+                                (inner_ty.clone(), init.clone(), true, false)
+                            }
+                            once_static::OnceStaticPlan::PlainNonConst { ty, init } => {
+                                (ty.clone(), init.clone(), false, false)
+                            }
+                        })
+                    };
+                    if let Some((ty_ast, init_ast, is_once_lock, is_lazy)) = plan_owned {
+                        let ty = translate_type(&ty_ast, self.self_ty_name.as_deref()).text;
+                        let val = self.render_expr(&init_ast);
+                        if is_once_lock {
+                            self.once_rewrites.insert(name.clone());
+                        }
+                        if is_lazy {
+                            self.lazy_deref_names.insert(name.clone());
+                        }
+                        self.flush_pending_obligations();
+                        self.write_indent();
+                        self.out.push_str("@once\n");
+                        self.write_indent();
+                        if !in_block { self.emit_vis_named(&ist.vis, &name); }
+                        self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
+                        return;
+                    }
+                }
                 if matches!(ist.mutability, syn::StaticMutability::Mut(_)) {
                     let ob = obligation_for_static_mut(ist, &mut self.obligation_counter);
                     self.emit_obligations(vec![ob]);
@@ -303,7 +370,6 @@ impl Emitter {
                 } else {
                     self.flag("M_STATIC", line, "Rust `static` mapped to Slime `const`");
                 }
-                let name = escape_ident(&ist.ident.to_string());
                 let ty = translate_type(&ist.ty, self.self_ty_name.as_deref()).text;
                 let val = self.render_expr(&ist.expr);
                 self.flush_pending_obligations();
@@ -537,6 +603,110 @@ impl Emitter {
                     if self.emit_glob_modules(path, !matches!(iu.vis, Visibility::Inherited)) {
                         continue;
                     }
+                    let leaf = path.rsplit('.').next().unwrap_or(path);
+                    let root = path.split('.').next().unwrap_or(path);
+                    let is_crate_rel = (path.starts_with("crate.")
+                        || path.starts_with("self.")
+                        || path.starts_with("super.")
+                        || self.file_local_names.contains(root)
+                        || self.known_modules.contains(root))
+                        && !self.known_modules.contains(path)
+                        && !self.known_modules.contains(path.strip_prefix("crate.").unwrap_or(path))
+                        && !path.starts_with("std.")
+                        && !path.starts_with("core.")
+                        && !path.starts_with("alloc.");
+                    if is_crate_rel {
+                        if let Some(Some(variants)) = self.index.enum_variant_lists.get(leaf).cloned() {
+                            if !variants.is_empty() {
+                                for v in variants {
+                                    if !self.enum_explicit_variants.contains(&v) {
+                                        self.enum_glob_variants
+                                            .entry(v.clone())
+                                            .or_insert_with(|| format!("{leaf}.{v}"));
+                                    }
+                                }
+                                self.write_indent();
+                                self.out.push_str(&format!("// rust enum-glob import expanded: {rewritten}\n"));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if matches!(iu.vis, Visibility::Inherited) {
+                    if let Some((enum_path, rest)) = rewritten.split_once(".{") {
+                        if let Some(inner) = rest.strip_suffix('}') {
+                            let leaf = enum_path.rsplit('.').next().unwrap_or(enum_path);
+                            let root = enum_path.split('.').next().unwrap_or(enum_path);
+                            let is_crate_rel = (enum_path.starts_with("crate.")
+                                || enum_path.starts_with("self.")
+                                || enum_path.starts_with("super.")
+                                || self.file_local_names.contains(root)
+                                || self.known_modules.contains(root))
+                                && !self.known_modules.contains(enum_path)
+                                && !self.known_modules.contains(enum_path.strip_prefix("crate.").unwrap_or(enum_path))
+                                && !enum_path.starts_with("std.")
+                                && !enum_path.starts_with("core.")
+                                && !enum_path.starts_with("alloc.");
+                            if is_crate_rel {
+                                if let Some(Some(variants)) = self.index.enum_variant_lists.get(leaf).cloned() {
+                                    let parts: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                                    let all_vars = !parts.is_empty() && parts.iter().all(|p| {
+                                        let orig = p.split_once(" as ").map_or(*p, |(s, _)| s.trim());
+                                        variants.iter().any(|v| v == orig)
+                                    });
+                                    if all_vars {
+                                        for p in &parts {
+                                            let (orig, alias) = p.split_once(" as ").map_or((*p, *p), |(s, a)| (s.trim(), a.trim()));
+                                            self.enum_glob_variants.insert(alias.to_owned(), format!("{leaf}.{orig}"));
+                                            self.enum_explicit_variants.insert(alias.to_owned());
+                                        }
+                                        self.write_indent();
+                                        self.out.push_str(&format!("// rust enum-variant import expanded: {rewritten}\n"));
+                                        continue;
+                                    }
+                                }
+                            }
+                            for raw in inner.split(',') {
+                                let p = raw.trim();
+                                if !p.is_empty() && !p.contains('{') && p != "*" {
+                                    let alias = p.split_once(" as ").map_or(p, |(_, a)| a.trim());
+                                    if let Some(local) = alias.rsplit('.').next() {
+                                        self.enum_glob_variants.remove(local);
+                                        self.enum_explicit_variants.insert(local.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some((enum_path, var_part)) = rewritten.rsplit_once('.') {
+                        if !var_part.contains('{') && var_part != "*" {
+                            let leaf = enum_path.rsplit('.').next().unwrap_or(enum_path);
+                            let root = enum_path.split('.').next().unwrap_or(enum_path);
+                            let (orig, alias) = var_part.split_once(" as ").map_or((var_part, var_part), |(s, a)| (s.trim(), a.trim()));
+                            let is_crate_rel = (enum_path.starts_with("crate.")
+                                || enum_path.starts_with("self.")
+                                || enum_path.starts_with("super.")
+                                || self.file_local_names.contains(root)
+                                || self.known_modules.contains(root))
+                                && !self.known_modules.contains(enum_path)
+                                && !self.known_modules.contains(enum_path.strip_prefix("crate.").unwrap_or(enum_path))
+                                && !enum_path.starts_with("std.")
+                                && !enum_path.starts_with("core.")
+                                && !enum_path.starts_with("alloc.");
+                            if is_crate_rel {
+                                if let Some(Some(variants)) = self.index.enum_variant_lists.get(leaf).cloned() {
+                                    if variants.iter().any(|v| v == orig) {
+                                        self.enum_glob_variants.insert(alias.to_owned(), format!("{leaf}.{orig}"));
+                                        self.enum_explicit_variants.insert(alias.to_owned());
+                                        self.write_indent();
+                                        self.out.push_str(&format!("// rust enum-variant import expanded: {rewritten}\n"));
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.enum_glob_variants.remove(alias);
+                            self.enum_explicit_variants.insert(alias.to_owned());
+                        }
+                    }
                 }
                 if let Some((alias, target_mod)) = self.match_module_reexport(&rewritten) {
                     if !self.file_local_names.contains(&alias) {
@@ -713,12 +883,13 @@ impl Emitter {
                 } else {
                     format!("{full_lookup_pfx}.{sym}")
                 };
-                if let Some(target) = self.crate_use_rewrites.get(&lookup_key) {
+                if let Some((key, target)) = self.chain_crate_use_rewrite(&lookup_key) {
+                    let _ = key;
                     if let Some(a) = alias {
                         let source = target.split_once(" as ").map_or(target.as_str(), |(s, _)| s);
                         rewritten.push(format!("{source} as {a}"));
                     } else {
-                        rewritten.push(target.clone());
+                        rewritten.push(target);
                     }
                 } else {
                     unchanged.push(p.to_owned());
@@ -756,24 +927,58 @@ impl Emitter {
         } else {
             format!("{lookup_root}.{path_part}")
         };
-        let best_match = crate::lookup_crate_use_rewrite(&lookup_path, &self.crate_use_rewrites);
+        let best_match = self.chain_crate_use_rewrite_prefix(&lookup_path);
         if let Some((key, target)) = best_match {
             if target.is_empty() && key.ends_with(".*") {
                 // The entire glob is shadowed by explicit bindings.
                 return Vec::new();
             }
-            let tail = lookup_path.strip_prefix(key).and_then(|t| t.strip_prefix('.'));
-            let target = if tail.is_some() || alias.is_some() {
-                target.split_once(" as ").map_or(target, |(s, _)| s)
-            } else { target };
+            let tail = lookup_path.strip_prefix(&key).and_then(|t| t.strip_prefix('.'));
+            let target_s = if tail.is_some() || alias.is_some() {
+                target.split_once(" as ").map_or(target.as_str(), |(s, _)| s)
+            } else {
+                target.as_str()
+            };
             return match (tail, alias) {
-                (Some(t), Some(a)) => vec![format!("{target}.{t} as {a}")],
-                (Some(t), None) => vec![format!("{target}.{t}")],
-                (None, Some(a)) => vec![format!("{target} as {a}")],
-                (None, None) => vec![target.to_owned()],
+                (Some(t), Some(a)) => vec![format!("{target_s}.{t} as {a}")],
+                (Some(t), None) => vec![format!("{target_s}.{t}")],
+                (None, Some(a)) => vec![format!("{target_s} as {a}")],
+                (None, None) => vec![target_s.to_owned()],
             };
         }
         vec![line.to_owned()]
+    }
+
+    fn chain_crate_use_rewrite(&self, key: &str) -> Option<(String, String)> {
+        let mut cur = self.crate_use_rewrites.get(key)?.clone();
+        for _ in 0..8 {
+            let next_key = cur.strip_prefix("crate.").unwrap_or(cur.as_str());
+            let Some(next) = self.crate_use_rewrites.get(next_key) else {
+                break;
+            };
+            if next == &cur {
+                break;
+            }
+            cur = next.clone();
+        }
+        Some((key.to_owned(), cur))
+    }
+
+    fn chain_crate_use_rewrite_prefix(&self, lookup_path: &str) -> Option<(String, String)> {
+        let (key, target) = crate::lookup_crate_use_rewrite(lookup_path, &self.crate_use_rewrites)?;
+        let key_s = key.to_owned();
+        let mut cur = target.to_owned();
+        for _ in 0..8 {
+            let next_key = cur.strip_prefix("crate.").unwrap_or(cur.as_str());
+            let Some(next) = self.crate_use_rewrites.get(next_key) else {
+                break;
+            };
+            if next == &cur {
+                break;
+            }
+            cur = next.clone();
+        }
+        Some((key_s, cur))
     }
 
     fn emit_mod(&mut self, im: &ItemMod) {
@@ -813,6 +1018,21 @@ impl Emitter {
             let parent_casts = std::mem::take(&mut self.float_casts);
             let parent_helpers = std::mem::take(&mut self.text_helpers);
             let parent_debug_fmt = std::mem::take(&mut self.debug_fmt);
+            let child_once_inits: std::collections::BTreeMap<String, syn::Expr> =
+                once_static::collect_once_lock_inits_in_items(
+                    items,
+                    &self.file_local_names,
+                    &self.index,
+                )
+                .into_iter()
+                .map(|(k, v)| (k, v.clone()))
+                .collect();
+            let child_once_rewrites: BTreeSet<String> = child_once_inits.keys().cloned().collect();
+            let parent_once_inits = std::mem::replace(&mut self.once_lock_inits, child_once_inits);
+            let parent_once_rewrites = std::mem::replace(&mut self.once_rewrites, child_once_rewrites);
+            let parent_lazy_derefs = std::mem::take(&mut self.lazy_deref_names);
+            let parent_enum_globs = std::mem::take(&mut self.enum_glob_variants);
+            let parent_enum_explicit = std::mem::take(&mut self.enum_explicit_variants);
             let prev_test = self.in_test_context;
             if is_cfg_test {
                 self.in_test_context = true;
@@ -839,6 +1059,11 @@ impl Emitter {
             self.float_casts = parent_casts;
             self.text_helpers = parent_helpers;
             self.debug_fmt = parent_debug_fmt;
+            self.once_lock_inits = parent_once_inits;
+            self.once_rewrites = parent_once_rewrites;
+            self.lazy_deref_names = parent_lazy_derefs;
+            self.enum_glob_variants = parent_enum_globs;
+            self.enum_explicit_variants = parent_enum_explicit;
             self.display_paths = parent_display;
             self.text_parsers = parent_parsers;
             self.file_local_names = parent_names;
@@ -1434,7 +1659,7 @@ impl Emitter {
                     }
                 }
                 FnArg::Typed(pt) => {
-                    let mut is_local_mut = false;
+                    let is_local_mut = matches!(pt.pat.as_ref(), Pat::Ident(pi) if pi.mutability.is_some());
                     let impl_fn = self.translate_impl_fn_param(&pt.ty, self_ty);
                     let (override_mode, mapped) = match impl_fn {
                         Some((mode, m)) => (Some(mode), m),
@@ -1445,7 +1670,6 @@ impl Emitter {
                     }
                     let pname = match pt.pat.as_ref() {
                         Pat::Ident(pi) if pi.ident != "_" => {
-                            is_local_mut = pi.mutability.is_some();
                             let nm = escape_ident(&pi.ident.to_string());
                             let depth = if self.in_unsafe || override_mode.is_some() {
                                 0
@@ -1579,6 +1803,7 @@ impl Emitter {
         }
         let mode = match (kind, is_ref, is_mut_ref) {
             ("Fn", false, false) | ("Fn", true, false) | ("FnOnce", false, false) => "take ",
+            ("FnMut", true, true) => "mut ",
             _ => return None,
         };
         let last = tb.path.segments.last()?;
