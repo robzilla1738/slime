@@ -96,3 +96,22 @@ python3 -B runtime/contracts/check_contracts.py
 - **Windows D3D12 live hardware compile & parity run:** `slime_gpu_d3d12.c` `#ifdef SLIME_GPU_LIB` path and Windows `LoadLibraryA`/`GetProcAddress` loader remain untested on Windows.
 - **In-process texture/render commands:** `CREATE_TEX`, `READ_TEX`, and `RENDER_QUAD` remain stdio-RPC only (`InprocGpuDriver` serves compute buffers, pipelines, dispatches, copies, fences, faults, and recovery).
 - **Quiet-machine latency qualification:** measurements above were taken while other swarm builds ran concurrently on the same host.
+
+## Review Rework Addendum (`7d7610b3`)
+
+Fast-forwarded `origin/v0.1.0/review/helium-g08-inproc` (`7d7610b3`) untouched and fixed all 3 bugs plus 2 non-blocking notes from review:
+
+1. **`read_buffer` OOB pre-allocation abort (`crates/slime-gpu/inproc/src/lib.rs`):** tracked `buf_sizes: HashMap<u32, u64>` (clamped `bytes.max(4)` matching C runtimes, cleared on `free`/`recover`) and `device_lost: bool` (`fault("device_lost")` / `fault("clear")` / `recover`), rejecting lost-device/stale/OOB reads **before** calling `Vec::try_reserve_exact`. `read_buffer(1, 0, 1u64 << 50)` now returns `Err(GpuErrorKind::ShaderInvalid)` with 0 bytes allocated.
+2. **D3D12 `D3DCOMPILE_IEEE_STRICTNESS` (`runtime/slime-rt-gpu/slime_gpu_d3d12.c:172`):** restored `D3DCOMPILE_IEEE_STRICTNESS` in `D3DCompile`.
+3. **Vulkan unaligned SPIR-V cast (`runtime/slime-rt-gpu/slime_gpu_vulkan.c:372-383`):** `slime_gpu_inproc_compile` now copies valid multiple-of-4 payloads into a heap-allocated `uint32_t *aligned` buffer with `memcpy` before `do_compile` (eliminating any `(const uint32_t *)src` cast).
+4. **Metal polish (`runtime/slime-rt-gpu/slime_gpu_metal.m:191,234`):** restored `SLIME_GPU_ERR_STALE_HANDLE` on invalid indirect-args buffers and waited on active command buffers (`[g_fences[i].cb waitUntilCompleted]`) inside `slime_gpu_inproc_shutdown` before `reset_resources()`.
+
+### Rework Verification
+
+- `amalgamate.py --check`: fresh (`10 files`).
+- Ratchet: **`core=4151/4151 full=46261/46397 headroom=136`**.
+- `g08_inproc_parity` (release, 300 iters, live M5 Max Metal 4): **2/2 PASS (`0.60s`)** — `rpc_dispatch_us=321.92`, `inproc_dispatch_us=154.14` (**`2.09x`**), `rpc_rt_us=216.55`, `inproc_rt_us=207.59` (`1.04x`).
+- `g08_review_helium_inproc` (release, live M5 Max Metal 4): **8/8 PASS (`0.60s`)** (note: under heavy concurrent load on one earlier run, the test's `30 ms` sleep allowed `t2` to acquire `INPROC_BUSY` before `t1` entered `open`; the mutex+condvar itself remained strictly serialized).
+- `test_inproc_parity.py`: `OK: libslime_gpu_metal.dylib backend=metal device=Apple M5 Max`.
+- `inproc_bench` (C11, 500 iters, 4 KB `axpy`): `rpc_dispatch_us=174.51 -> inproc_dispatch_us=160.67` (**`1.09x`**), `rpc_rt_us=196.70 -> inproc_rt_us=140.09` (**`1.40x`**).
+- Strict Clippy `-D warnings`: `slime-gpu-inproc` **0w/0e**, `slime-gpu` **0w/0e**.

@@ -169,7 +169,7 @@ static void do_rw_buf(uint32_t id, uint64_t off, uint64_t len, const uint8_t *ws
 static void do_compile(uint32_t id, uint32_t tx, uint32_t ty, uint32_t tz, const char *entry, const uint8_t *hlsl, uint32_t slen) {
     if (!d3d_check_alive()) return;
     if (!entry || !hlsl || !slen) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "short HLSL payload"); return; }
-    ID3DBlob *code = NULL, *err = NULL; HRESULT hr = D3DCompile(hlsl, slen, "slime.hlsl", NULL, NULL, entry, "cs_5_0", 0, 0, &code, &err);
+    ID3DBlob *code = NULL, *err = NULL; HRESULT hr = D3DCompile(hlsl, slen, "slime.hlsl", NULL, NULL, entry, "cs_5_0", D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &err);
     if (FAILED(hr) || !code) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, err ? (const char *)ID3D10Blob_GetBufferPointer(err) : "D3DCompile failed"); d3d_rel(err); return; }
     d3d_rel(err);
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = { .pRootSignature = g_root_sig, .CS = { ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code) } };

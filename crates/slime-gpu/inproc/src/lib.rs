@@ -400,6 +400,8 @@ mod unix {
     pub(super) struct LoadedLib {
         handle: *mut c_void,
         _guard: SlotGuard,
+        buf_sizes: std::collections::HashMap<u32, u64>,
+        device_lost: bool,
         f_shutdown: FnShutdown,
         f_math_mode: FnStr,
         f_fault: FnStr,
@@ -501,6 +503,8 @@ mod unix {
                     Self {
                         handle,
                         _guard: guard,
+                        buf_sizes: std::collections::HashMap::new(),
+                        device_lost: false,
                         f_shutdown,
                         f_math_mode,
                         f_fault,
@@ -539,26 +543,51 @@ mod unix {
                 .map_err(|_| GpuError::new(GpuErrorKind::Unsupported, "invalid fault mode"))?;
             let mut err = [0u8; 512];
             let rc = unsafe { (self.f_fault)(cm.as_ptr(), err.as_mut_ptr().cast(), err.len()) };
-            if rc == 0 { Ok(()) } else { Err(err_from_buf(&err)) }
+            if rc == 0 {
+                if mode == "device_lost" {
+                    self.device_lost = true;
+                } else if mode == "clear" {
+                    self.device_lost = false;
+                }
+                Ok(())
+            } else {
+                Err(err_from_buf(&err))
+            }
         }
 
         pub(super) fn recover(&mut self) -> Result<(), GpuError> {
             let mut epoch = 0u64;
             let mut err = [0u8; 512];
             let rc = unsafe { (self.f_recover)(&mut epoch, err.as_mut_ptr().cast(), err.len()) };
-            if rc == 0 { Ok(()) } else { Err(err_from_buf(&err)) }
+            if rc == 0 {
+                self.buf_sizes.clear();
+                self.device_lost = false;
+                Ok(())
+            } else {
+                Err(err_from_buf(&err))
+            }
         }
 
         pub(super) fn alloc(&mut self, id: u32, bytes: u64, usage: u32) -> Result<(), GpuError> {
             let mut err = [0u8; 512];
             let rc = unsafe { (self.f_alloc)(id, bytes, usage, err.as_mut_ptr().cast(), err.len()) };
-            if rc == 0 { Ok(()) } else { Err(err_from_buf(&err)) }
+            if rc == 0 {
+                self.buf_sizes.entry(id).or_insert_with(|| bytes.max(4));
+                Ok(())
+            } else {
+                Err(err_from_buf(&err))
+            }
         }
 
         pub(super) fn free(&mut self, id: u32) -> Result<(), GpuError> {
             let mut err = [0u8; 512];
             let rc = unsafe { (self.f_free)(id, err.as_mut_ptr().cast(), err.len()) };
-            if rc == 0 { Ok(()) } else { Err(err_from_buf(&err)) }
+            if rc == 0 {
+                self.buf_sizes.remove(&id);
+                Ok(())
+            } else {
+                Err(err_from_buf(&err))
+            }
         }
 
         pub(super) fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), GpuError> {
@@ -571,9 +600,24 @@ mod unix {
         }
 
         pub(super) fn read(&mut self, id: u32, offset: u64, len: u64) -> Result<Vec<u8>, GpuError> {
+            if self.device_lost {
+                return Err(GpuError::new(
+                    GpuErrorKind::DeviceLost,
+                    "device epoch is lost; call RECOVER",
+                ));
+            }
+            let Some(&cap) = self.buf_sizes.get(&id) else {
+                return Err(GpuError::new(GpuErrorKind::StaleHandle, "unknown buffer id"));
+            };
+            if offset > cap || len > cap - offset {
+                return Err(GpuError::new(GpuErrorKind::ShaderInvalid, "READ range out of bounds"));
+            }
             let n = usize::try_from(len)
                 .map_err(|_| GpuError::new(GpuErrorKind::Validation, "read length overflows usize"))?;
-            let mut buf = vec![0u8; n];
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(n)
+                .map_err(|_| GpuError::new(GpuErrorKind::OutOfMemory, "readback allocation failed"))?;
+            buf.resize(n, 0);
             let mut err = [0u8; 512];
             let ptr = if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() };
             let rc = unsafe { (self.f_read)(id, offset, ptr, len, err.as_mut_ptr().cast(), err.len()) };

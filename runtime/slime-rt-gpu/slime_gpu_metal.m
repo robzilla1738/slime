@@ -188,7 +188,7 @@ static void do_dispatch(const SlimeGpuDispatch *d, uint64_t *out_fence, uint64_t
     MTLSize tpg = MTLSizeMake(ps->tx, ps->ty, ps->tz);
     if (d->indirect) {
         BufSlot *ab = find_buf((uint32_t)d->g0);
-        if (!ab || d->g1 > ab->bytes || ab->bytes - d->g1 < 12) { [enc endEncoding]; slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "invalid indirect args buffer"); return; }
+        if (!ab || d->g1 > ab->bytes || ab->bytes - d->g1 < 12) { [enc endEncoding]; slime_gpu_reply_err(SLIME_GPU_ERR_STALE_HANDLE, "invalid indirect args buffer"); return; }
         [enc dispatchThreadgroupsWithIndirectBuffer:ab->buf indirectBufferOffset:(NSUInteger)d->g1 threadsPerThreadgroup:tpg];
     } else [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)d->g0, (NSUInteger)d->g1, (NSUInteger)d->g2) threadsPerThreadgroup:tpg];
     [enc endEncoding];
@@ -231,6 +231,7 @@ SLIME_GPU_EXPORT int slime_gpu_inproc_init(char *probe, size_t pcap, char *err, 
 }
 SLIME_GPU_EXPORT void slime_gpu_inproc_shutdown(void) {
     @autoreleasepool {
+        for (int i = 0; i < SLIME_GPU_MAX_FENCES; i++) if (g_fences[i].active && g_fences[i].cb) [g_fences[i].cb waitUntilCompleted];
         reset_resources();
         for (int i = 0; i < SLIME_GPU_MAX_QUEUES; i++) { g_queues[i] = nil; g_events[i] = nil; }
         g_dev = nil; g_device_lost = 0; g_inject_queue_fault = 0; g_math_mode = 0; g_next_fence = 1; g_epoch = 1;

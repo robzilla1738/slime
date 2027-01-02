@@ -370,7 +370,16 @@ SLIME_GPU_EXPORT int slime_gpu_inproc_read(uint32_t id, uint64_t off, uint8_t *d
     return slime_gpu_end_inproc();
 }
 SLIME_GPU_EXPORT int slime_gpu_inproc_compile(uint32_t pid, uint32_t tx, uint32_t ty, uint32_t tz, const char *en, const uint8_t *src, uint32_t slen, char *err, size_t ecap) {
-    slime_gpu_begin_inproc(err, ecap); do_compile(pid, tx, ty, tz, en, (const uint32_t *)src, slen); return slime_gpu_end_inproc();
+    slime_gpu_begin_inproc(err, ecap);
+    uint32_t *aligned = NULL;
+    if (src && slen && (slen % 4u) == 0u) {
+        aligned = (uint32_t *)malloc(slen);
+        if (!aligned) { slime_gpu_reply_err(SLIME_GPU_ERR_OOM, "SPIR-V buffer alloc failed"); return slime_gpu_end_inproc(); }
+        memcpy(aligned, src, slen);
+    }
+    do_compile(pid, tx, ty, tz, en, aligned, slen);
+    free(aligned);
+    return slime_gpu_end_inproc();
 }
 SLIME_GPU_EXPORT int slime_gpu_inproc_dispatch(const SlimeGpuInprocDispatch *in, uint64_t *fence, uint64_t *gpu_ns, char *err, size_t ecap) {
     slime_gpu_begin_inproc(err, ecap);
