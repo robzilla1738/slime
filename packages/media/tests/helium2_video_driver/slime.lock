@@ -17,8 +17,8 @@ origin = "path"
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "sha256:fdb72c79d3fe61bcf5d2edbad4e49a01e0298289382ade700a46049fa1e83751"
-sha256 = "fdb72c79d3fe61bcf5d2edbad4e49a01e0298289382ade700a46049fa1e83751"
+source = "sha256:823de869364f50308ecb4e627ed35b29223f46d66a074ce1f7b4caed35314d46"
+sha256 = "823de869364f50308ecb4e627ed35b29223f46d66a074ce1f7b4caed35314d46"
 dependencies = ["text"]
 origin = "path"
 slime = ">=0.0.10"
