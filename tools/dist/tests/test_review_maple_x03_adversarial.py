@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ def _load_mod():
     spec = importlib.util.spec_from_file_location("desktop_installers", SCRIPT_PATH)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

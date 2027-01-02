@@ -45,7 +45,30 @@ class Compiler(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", script, self.work, "--llvm", incomplete],
                                 text=True, capture_output=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("missing license notice", result.stderr)
+        distro_notice = (
+            sys.platform == "linux"
+            and any(Path(p).is_file() for p in (
+                "/usr/share/doc/llvm-23/copyright",
+                "/usr/share/doc/clang-23/copyright",
+            ))
+        )
+        if distro_notice:
+            # On Linux distros supplying LLVM copyright under /usr/share/doc,
+            # linux_notice succeeds and staging still fails closed on libLTO.so.
+            # Exercise linux_notice directly to prove missing notices fail closed.
+            self.assertIn("missing libLTO.so", result.stderr)
+            sys.path.insert(0, str(script.parent))
+            try:
+                import stage as stage_mod
+                with self.assertRaisesRegex(ValueError, "missing license notice"):
+                    stage_mod.linux_notice(
+                        [incomplete / "LICENSE.TXT", incomplete / "copyright"],
+                        self.work / "unused-notice.txt",
+                    )
+            finally:
+                sys.path.pop(0)
+        else:
+            self.assertIn("missing license notice", result.stderr)
         self.assertFalse((self.root / "slime-clang-v1").exists())
 
     def test_missing_root_blocks_native_and_wasm_even_with_host_tools(self):

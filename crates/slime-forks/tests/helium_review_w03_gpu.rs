@@ -2,12 +2,15 @@
 //! SoA column round-trips & bounds, `dispatch_compiled_fork_metal` fail-closed limits,
 //! and `MetalMathMode::Safe` + `#pragma clang fp contract(off)` edge-float bit parity.
 
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+use slime_forks::{dispatch_compiled_fork_metal, MetalMathMode, PHYSICS_MSL_NATIVE_F32_SOURCE};
 use slime_forks::{
-    dispatch_compiled_fork_metal, MatchColumns, MatchWorld, MetalMathMode, RetryColumns,
-    RetryWorld, ShopColumns, ShopWorld, PHYSICS_MSL_NATIVE_F32_SOURCE,
+    MatchColumns, MatchWorld, RetryColumns, RetryWorld, ShopColumns, ShopWorld,
 };
+#[cfg(target_os = "macos")]
 use slime_gpu::{
     compile_gpu_module, exact::startup_test::build_startup_probe_module,
     ir::PointwiseDispatch, naga_emit::CompileOptions, validate::BackendLimits, BufferDesc,
@@ -15,6 +18,7 @@ use slime_gpu::{
     QueueId,
 };
 
+#[cfg(target_os = "macos")]
 fn metal_bin() -> PathBuf {
     if let Ok(p) = std::env::var("SLIME_GPU_METAL") {
         let pb = PathBuf::from(p);
@@ -88,6 +92,7 @@ fn shop_match_retry_columns_extreme_values_empty_and_length_reject() {
     assert!(RetryColumns::from_le_bytes(1, &rb[..rb.len() - 1]).is_none());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn dispatch_compiled_fork_metal_enforces_slot_limit_input_checks_and_zero_count_validation() {
     let rt = metal_bin();
@@ -156,6 +161,7 @@ kernel void k_id(
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn metal_safe_pragma_preserves_edge_floats_and_fma_non_contraction() {
     let rt = metal_bin();
