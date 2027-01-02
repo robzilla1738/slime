@@ -1111,6 +1111,42 @@ impl<'a> MirLowerCtx<'a> {
             if let Some(cols_place) = self.lower_place(bc, base) {
                 let raw_idx = self.lower_expr(bc, index);
                 let idx = self.coerce_u32_index(bc, raw_idx, span);
+                if let Type::ColumnsView { elem_type, fields, .. } = self.place_ty(&bc.func, &cols_place) {
+                    let elem_ty = self.module.table_types[elem_type.index()].elem_ty.clone();
+                    if let Type::Struct(sid) = elem_ty {
+                        let sfields_len = self.module.structs[sid.index()].fields.len();
+                        let positions: Option<Vec<(u32, usize)>> = (0..sfields_len as u32)
+                            .map(|fi| fields.iter().position(|&f| f == fi).map(|pos| (fi, pos)))
+                            .collect();
+                        if let Some(positions) = positions {
+                            let idx_ml = bc.value_local(idx, Type::U32, span);
+                            let mut operands = Vec::with_capacity(positions.len());
+                            for (fi, pos) in positions {
+                                let col_ty = self.column_field_ty(elem_type, fi);
+                                let slice_ty = Type::Slice { mutable: false, elem: Box::new(col_ty.clone()) };
+                                let col = bc.new_temp(slice_ty, span);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(col),
+                                    rvalue: Rvalue::ColumnsViewField {
+                                        view: cols_place.clone(),
+                                        field_pos: pos as u32,
+                                    },
+                                    span,
+                                });
+                                operands.push(bc.value(
+                                    col_ty,
+                                    Rvalue::Use(Operand::Copy(Place::local(col).index(idx_ml))),
+                                    span,
+                                ));
+                            }
+                            return bc.value(
+                                Type::Struct(sid),
+                                Rvalue::Aggregate { kind: AggregateKind::Struct(sid), operands },
+                                span,
+                            );
+                        }
+                    }
+                }
                 let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
                 return bc.value(
                     elem_ty,

@@ -98,6 +98,37 @@ pub struct ComptimeStats {
     pub expanded_items: u64,
 }
 
+/// Metadata for automatic runtime GPU dispatch of a GPU-eligible `forks(...)` call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ForkGpuKernel {
+    /// Worker leaf function emitted by `emit_par_for_reduce`.
+    pub map_leaf: FuncId,
+    /// Reduction merge function emitted by `emit_par_for_reduce`.
+    pub merge: FuncId,
+    /// Validated pointwise MIR element function (`__fork_gpu_*`), cleared if shaken post-MSL compile.
+    pub kernel_fn: Option<FuncId>,
+    /// Packed `env` struct holding captures, snapshot world, and output slice.
+    pub env_struct: StructId,
+    /// Field index of the snapshot world value inside `env_struct`.
+    pub world_field: u32,
+    /// Field index of the output `BufferView` slice inside `env_struct`.
+    pub out_view_field: u32,
+    /// Field indices of plain/scalar captures inside `env_struct`, in kernel param order.
+    pub capture_fields: Vec<u32>,
+    /// Pre-compiled MSL source with `#pragma clang fp contract(off)` for `MTLMathModeSafe`.
+    pub msl_source: String,
+    /// Metal entry-point function name inside `msl_source`.
+    pub msl_entry: String,
+    /// 1D compute workgroup X size.
+    pub workgroup_x: u32,
+    /// Exact little-endian ABI byte size of the snapshot world (`Abi == Std430`).
+    pub world_bytes: u32,
+    /// Exact little-endian ABI byte sizes of each capture (`Abi == Std430`).
+    pub capture_bytes: Vec<u32>,
+    /// Exact little-endian ABI byte size of each output element (`Abi == Std430`).
+    pub out_bytes: u32,
+}
+
 /// A typed CFG MIR module.
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -175,6 +206,8 @@ pub struct Module {
     pub shared_structs: std::collections::BTreeMap<StructId, Type>,
     /// Dual-target `@cpu_gpu` functions checked against the target GPU profile by `check_gpu_for_target`.
     pub cpu_gpu_fns: std::collections::BTreeSet<FuncId>,
+    /// Pre-compiled GPU dispatch metadata for pure GPU-eligible `forks(...)` calls (empty = zero cost).
+    pub fork_gpu_kernels: Vec<ForkGpuKernel>,
     /// Validated `@lanes` SIMD kernel metadata keyed by `FuncId` (empty = zero cost).
     pub lanes_metadata: std::collections::BTreeMap<FuncId, crate::simd::LanesMetadata>,
     /// Fat-pointer trait-object / stored-closure structs (`{ data: u64, vtable: u64 }`).
@@ -250,6 +283,7 @@ impl Module {
             budget_frame_ms: None,
             shared_structs: Default::default(),
             cpu_gpu_fns: Default::default(),
+            fork_gpu_kernels: Vec::new(),
             lanes_metadata: Default::default(),
             fat_ptr_structs: Default::default(),
             vtables: Vec::new(),

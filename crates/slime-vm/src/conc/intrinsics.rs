@@ -686,6 +686,9 @@ impl<'m> Vm<'m> {
                 if len == 0 {
                     return Ok(Ok(identity));
                 }
+                if self.try_fork_gpu(len, map_leaf, merge, user_ctx, span)?.is_some() {
+                    return Ok(Ok(identity));
+                }
                 self.vm_par_reduce(0, len, leaf, &identity, map_leaf, merge, user_ctx, span, caps, tracer).map(Ok)
             }
 

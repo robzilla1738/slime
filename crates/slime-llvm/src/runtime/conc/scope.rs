@@ -535,6 +535,20 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "  %res = load {lty}, ptr %outp, align {al}");
                 let _ = writeln!(out, "  ret {ret_hdr} %res");
             } else if workers.all.contains(*map_leaf) || workers.all.contains(*merge) {
+                super::fork_gpu::emit_call_if_eligible(
+                    out,
+                    m,
+                    options,
+                    *map_leaf,
+                    *merge,
+                    workers.current.is_some(),
+                    ret_hdr,
+                    |out| {
+                        let _ = writeln!(out, "  %fg_idv = load {lty}, ptr %idp, align {al}");
+                        let _ = writeln!(out, "  store {lty} %fg_idv, ptr %outp, align {al}");
+                        emit_pf_ret(out, "_gpu");
+                    },
+                );
                 let _ = writeln!(out, "  %pf_ctx = alloca {{ i64, i32 }}, align 8");
                 let _ = writeln!(out, "  store i64 %p4, ptr %pf_ctx, align 8");
                 let _ = writeln!(out, "  %pf_err_p = getelementptr i8, ptr %pf_ctx, i64 8");
@@ -564,6 +578,20 @@ pub(super) fn emit_lock_scope_par(
                 let _ = writeln!(out, "pf_ok:");
                 emit_pf_ret(out, "");
             } else {
+                super::fork_gpu::emit_call_if_eligible(
+                    out,
+                    m,
+                    options,
+                    *map_leaf,
+                    *merge,
+                    workers.current.is_some(),
+                    ret_hdr,
+                    |out| {
+                        let _ = writeln!(out, "  %fg_idv = load {lty}, ptr %idp, align {al}");
+                        let _ = writeln!(out, "  store {lty} %fg_idv, ptr %outp, align {al}");
+                        emit_pf_ret(out, "_gpu");
+                    },
+                );
                 let _ = writeln!(out, "  %ucp = inttoptr i64 %p4 to ptr");
                 let _ = writeln!(
                     out,

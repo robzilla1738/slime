@@ -229,6 +229,8 @@ impl MirLowerCtx<'_> {
             "len" | "is_empty" | "capacity" => {
                 let n = if method == "capacity" {
                     b.value(Type::U32, Rvalue::BufferCapacity { table: rows.at }, s)
+                } else if matches!(self.place_ty(&b.func, &rows.at), Type::Slice { .. }) {
+                    b.value(Type::U32, Rvalue::Len(rows.at), s)
                 } else {
                     rows.len(b, s)
                 };

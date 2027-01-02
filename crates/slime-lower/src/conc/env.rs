@@ -78,7 +78,7 @@ impl<'a> MirLowerCtx<'a> {
         // the environment so field projection and reborrowing start at the
         // referent in the worker, including for nested spawns.
         let fields = caps.iter().map(|c| {
-            let implicit_ref = !matches!(c.ty, Type::Slice { mutable: true, .. })
+            let implicit_ref = !matches!(c.ty, Type::Slice { .. } | Type::ColumnsView { .. })
                 && c.hl.and_then(|hl| bc.locals.get(&hl)).is_some_and(|ml| bc.is_ref_param.get(ml) == Some(&true));
             EnvField { hl: c.hl, ty: c.ty.clone(), implicit_ref }
         }).collect();

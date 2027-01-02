@@ -8,6 +8,7 @@
 //! identical binary chunk-tree reduction order.
 
 use std::fmt::Write as _;
+mod fork_gpu;
 mod scope;
 
 
@@ -258,6 +259,7 @@ pub(crate) fn emit_conc_helpers(
 ) {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
+    fork_gpu::emit_helpers(out, m, options);
     for f in &m.functions {
         let Some(intr) = &f.intrinsic else { continue };
         match intr {

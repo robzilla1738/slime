@@ -1213,6 +1213,70 @@ pub(crate) extern "C" fn rt_par_for_reduce(
         }
         return TrapCode::Panic as u32;
     };
+    if len > 0 {
+        if let Some(k) = module
+            .fork_gpu_kernels
+            .iter()
+            .find(|k| k.map_leaf.0 == map_fid && k.merge.0 == merge_fid)
+        {
+            let env_bytes = {
+                let cells = sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+                cells.get(&user_ctx).and_then(|(_, _, b)| b.as_ref().map(|x| x.as_bytes().to_vec()))
+            };
+            if let (Some(env_bytes), Some(slay)) = (
+                env_bytes,
+                slime_mir::compute_struct_layout(&module, k.env_struct, slime_mir::LayoutRule::Abi),
+            ) {
+                let slice_at = |fi: u32, want: u32| -> Option<&[u8]> {
+                    let fl = slay.fields.get(fi as usize)?;
+                    let start = fl.offset as usize;
+                    let end = start.checked_add(want as usize)?;
+                    env_bytes.get(start..end)
+                };
+                let read_u64 = |off: usize| -> Option<u64> {
+                    Some(u64::from_ne_bytes(env_bytes.get(off..off + 8)?.try_into().ok()?))
+                };
+                let out_fl = slay.fields.get(k.out_view_field as usize);
+                if let (Some(wb), Some(ofl)) = (slice_at(k.world_field, k.world_bytes), out_fl) {
+                    let caps: Option<Vec<&[u8]>> = k
+                        .capture_fields
+                        .iter()
+                        .zip(&k.capture_bytes)
+                        .map(|(&fi, &sz)| slice_at(fi, sz))
+                        .collect();
+                    let out_off = ofl.offset as usize;
+                    if let (Some(caps), Some(sptr), Some(slen)) = (caps, read_u64(out_off), read_u64(out_off + 8)) {
+                        if sptr != 0 && slen >= len {
+                            match slime_vm::fork_gpu::try_dispatch_fork_gpu(k, len as usize, wb, &caps) {
+                                Ok(Some(res_bytes)) => {
+                                    let copy_ok = with_bytes_mut(sptr as usize as *mut u8, res_bytes.len(), |dst| {
+                                        dst.copy_from_slice(&res_bytes);
+                                    });
+                                    let ret_ok = n == 0
+                                        || with_bytes_mut(out_ptr, n, |dst| dst.copy_from_slice(&identity[..n]))
+                                            .is_some();
+                                    if let Some((_, pool_mu)) = par_handles {
+                                        let pool = pool_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+                                        let _ = with_host_mut(ctx, |host| super::par_handles::finish_par_handles(host, pool));
+                                    }
+                                    return if copy_ok.is_some() && ret_ok { 0 } else { TrapCode::Panic as u32 };
+                                }
+                                Ok(None) => {}
+                                Err(msg) => {
+                                    eprintln!("[slime-forks-gpu] error: {msg}");
+                                    if let Some((_, pool_mu)) = par_handles {
+                                        let pool = pool_mu.into_inner().unwrap_or_else(|e| e.into_inner());
+                                        let _ = with_host_mut(ctx, |host| super::par_handles::finish_par_handles(host, pool));
+                                    }
+                                    return TrapCode::Panic as u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let trapped = Arc::new(AtomicU64::new(0));
     let scopes = with_host_mut(ctx, |host| host.step_scopes.clone()).unwrap_or_default();
     let res = par_for_reduce(
