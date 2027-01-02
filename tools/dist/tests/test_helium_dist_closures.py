@@ -198,7 +198,17 @@ class TestHeliumDistClosures(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory(prefix="slime_x03_codec_") as td:
             root = Path(td)
-            for codec in ("xz", "zst"):
+            codecs = ["xz"]
+            has_zstd = shutil.which("zstd") is not None
+            if not has_zstd:
+                try:
+                    import compression.zstd  # type: ignore[import-not-found]  # noqa: F401
+                    has_zstd = True
+                except ImportError:
+                    pass
+            if has_zstd:
+                codecs.append("zst")
+            for codec in codecs:
                 deb = root / f"notes_0.1.0_{codec}.deb"
                 _build_ar_deb(deb, ctrl, entries, codec=codec)
                 res = di.verify_deb(deb, "dev.slime.notes", "notes", "0.1.0")

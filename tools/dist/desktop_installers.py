@@ -287,6 +287,24 @@ def _open_deb_tar(name: str, data: bytes) -> tarfile.TarFile:
     raise tarfile.ReadError(f"unsupported .deb tar member compression: {name}")
 
 
+def _open_deb_member_tar(
+    deb_path: Path, name: str, data: bytes, *, is_control: bool
+) -> tarfile.TarFile:
+    if name.endswith(".zst") and not shutil.which("zstd"):
+        try:
+            from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            _stdlib_zstd = None
+        if _stdlib_zstd is None and shutil.which("dpkg-deb"):
+            flag = "--ctrl-tarfile" if is_control else "--fsys-tarfile"
+            proc = subprocess.run(["dpkg-deb", flag, str(deb_path)], capture_output=True)
+            if proc.returncode != 0:
+                msg = proc.stderr.decode("utf-8", "replace").strip()
+                raise tarfile.ReadError(f"dpkg-deb {flag} failed for {deb_path}: {msg}")
+            return tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:")
+    return _open_deb_tar(name, data)
+
+
 def classify_installed_tree(root: Path, slug: str, app_rel_exe: str | None = None) -> dict[str, int]:
     """Partitions regular files in an installed app tree into exhaustive non-overlapping buckets."""
     app_binary = 0
@@ -437,7 +455,7 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     launcher_text = ""
     needed_by_lib: dict[str, list[str]] = {}
     if len(names) >= 2 and names[1] in ALLOWED_CONTROL_MEMBERS:
-        with _open_deb_tar(members[1][0], members[1][1]) as ct:
+        with _open_deb_member_tar(deb_path, members[1][0], members[1][1], is_control=True) as ct:
             member = ct.extractfile("./control") or ct.extractfile("control")
             if member is None:
                 errors.append(f"missing control file in {members[1][0]}")
@@ -446,7 +464,7 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     with tempfile.TemporaryDirectory(prefix="slime_vdeb_") as td:
         tmp = Path(td)
         if len(names) >= 3 and names[2] in ALLOWED_DATA_MEMBERS:
-            with _open_deb_tar(members[2][0], members[2][1]) as dt:
+            with _open_deb_member_tar(deb_path, members[2][0], members[2][1], is_control=False) as dt:
                 for info in dt.getmembers():
                     norm = info.name.lstrip("./")
                     data_names.add(norm)
@@ -1053,7 +1071,7 @@ def _rehearse_linux_deb(
     for d in (install_root, state_dir, docs_dir):
         d.mkdir(parents=True, exist_ok=True)
     members = parse_ar_members(deb_path)
-    with _open_deb_tar(members[2][0], members[2][1]) as dt:
+    with _open_deb_member_tar(deb_path, members[2][0], members[2][1], is_control=False) as dt:
         dt.extractall(install_root, filter="data")
     real_exe = install_root / f"usr/lib/{spec.slug}/{spec.slug}"
     if not real_exe.is_file():
@@ -1092,7 +1110,7 @@ def _rehearse_linux_deb(
         else:
             try:
                 up_members = parse_ar_members(upgrade_deb_path)
-                with _open_deb_tar(up_members[2][0], up_members[2][1]) as udt:
+                with _open_deb_member_tar(upgrade_deb_path, up_members[2][0], up_members[2][1], is_control=False) as udt:
                     udt.extractall(upgrade_root, filter="data")
                 up_exe = upgrade_root / f"usr/lib/{spec.slug}/{spec.slug}"
                 if not up_exe.is_file():
