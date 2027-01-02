@@ -430,6 +430,7 @@ impl MirLowerCtx<'_> {
         let spawned_fns = self.module.functions.len() != prev_fns;
         self.diagnostics.truncate(prev_diags);
         if new_diags || spawned_fns {
+            self.module.functions.truncate(prev_fns);
             return;
         }
         if !gbc.terminated {
@@ -437,6 +438,7 @@ impl MirLowerCtx<'_> {
                 Operand::copy_local(w_local)
             } else {
                 let Some(v) = result else {
+                    self.module.functions.truncate(prev_fns);
                     return;
                 };
                 v
@@ -455,8 +457,8 @@ impl MirLowerCtx<'_> {
             64,
         )
         .is_ok();
-        if !ok && self.module.functions.len() == prev_fns + 1 {
-            self.module.functions.pop();
+        if !ok {
+            self.module.functions.truncate(prev_fns);
         }
     }
 }

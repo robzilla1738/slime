@@ -952,7 +952,11 @@ pub enum MetalMathMode {
     /// Leave `MTLCompileOptions` unset (`nil`).
     #[default]
     Default,
-    /// Strict IEEE-754 non-contracted hardware floating point (`MTLMathModeSafe`).
+    /// Non-contracted hardware floating point (`MTLMathModeSafe` +
+    /// `#pragma clang fp contract(off)`). Note: Apple Silicon GPU hardware
+    /// still flushes subnormal `f32` results to zero (FTZ) on native `float`
+    /// `+`/`-`/`*`; use [`PHYSICS_MSL_SOURCE`] (pure-`u32` soft-float) when
+    /// subnormal-exact IEEE-754 parity is required.
     Safe,
     /// Driver fast math (explicit opt-in only; never used for exact parity).
     Fast,
@@ -973,9 +977,11 @@ impl MetalMathMode {
 /// [`MetalMathMode::Safe`]: disables FMA contraction via
 /// `#pragma clang fp contract(off)` (because Metal 4 `MTLMathModeSafe` alone
 /// still contracts `a * b + c` on Apple Silicon!), runs `+`, `-`, `*`, and
-/// comparisons on native hardware `float`, and computes `sqrt` and `/` via
-/// exact round-to-nearest-even `fsqrt_exact`/`fdiv_exact`.
-/// [`PHYSICS_MSL_SOURCE`] remains the universal fast-math-immune default.
+/// comparisons on native hardware `float` (**FTZ on subnormals** on Apple GPUs —
+/// `MTLCompileOptions` exposes no denorm-preserve flag), and computes `sqrt`
+/// and `/` via exact round-to-nearest-even `fsqrt_exact`/`fdiv_exact`.
+/// [`PHYSICS_MSL_SOURCE`] (pure-`u32` soft-float) remains the sole
+/// subnormal-exact, fast-math-immune default.
 pub const PHYSICS_MSL_NATIVE_F32_SOURCE: &str = r#"#pragma clang fp contract(off)
 #include <metal_stdlib>
 using namespace metal;

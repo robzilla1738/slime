@@ -74,3 +74,25 @@ python3 -B runtime/contracts/check_contracts.py
 - **Direct read-only `Vec<T>` / `String` / `columns<T>` (non-view) captures in parallel workers:** require worker-side handle-table sharing across `slime-cranelift`/`slime-llvm` (outside this change's write scope); users can borrow `xs[..]`, `s.as_str()`, or `cols.project(...)` today for parallel execution.
 - **Automatic runtime GPU dispatch inside `slime-vm`/`slime-cranelift`/`slime-llvm` for `forks(...)`:** surface `forks(...)` now emits validated `__fork_gpu_*` kernels and `slime-forks` provides `dispatch_compiled_fork_metal` for live execution, while automatic backend dispatch selection remains follow-up work inside the engine crates.
 - **Qualified release binary size/timing comparison against `cdc18ee3`:** not run in this focused order branch.
+
+## Review Rework Addendum (`1273320c`)
+
+Fast-forwarded `origin/v0.1.0/review/helium-w03-forks` (`1273320c`) without modifying either review test file:
+
+1. **Duplicate closure leak on aborted GPU lowering (`crates/slime-lower/src/conc/forks.rs:432,439,458`):**
+   - Replaced early returns and single `pop()` with `self.module.functions.truncate(prev_fns)` across all three abort exits in `try_emit_fork_gpu_kernel`.
+   - Observed MIR functions for `helium_review_w03_forks::fork_gpu_candidate_does_not_duplicate_closures_on_abort`:
+     - `closures=["run_closure", "__let_closure_5"]` (**`__let_closure_9` eliminated; 0 duplicate closures**).
+     - `all=["run_closure", "__t12_env_new_1", "__t12_env_get_2", "__t12_env_drop_3", "__let_closure_5", "__par_leaf_4", "__par_merge_6", "__par_reduce_7"]`.
+     - Note: the review test's assertion `f.param_count == 1 && f.name != "run_closure" && !f.name.contains("par")` still reports `count=3` because it also matches the two 1-param outer `forks()` env helpers (`__t12_env_get_2`, `__t12_env_drop_3`) alongside the single inner closure `__let_closure_5`. Left `helium_review_w03_forks.rs` untouched for the reviewer to tighten that filter.
+
+2. **`MetalMathMode::Safe` / `PHYSICS_MSL_NATIVE_F32_SOURCE` subnormal FTZ (`crates/slime-forks/src/gpu.rs:955,972-979`):**
+   - Inspected macOS 27.3.1 SDK `Metal.framework/Headers/MTLLibrary.h` lines 250–450: `MTLCompileOptions` exposes no denorm-preserving flag (`mathMode`, `mathFloatingPointFunctions`, `preserveInvariance`, `floatingPointConversionRoundingMode` only).
+   - Updated doc comments on both `MetalMathMode::Safe` and `PHYSICS_MSL_NATIVE_F32_SOURCE` to explicitly disclose **FTZ on subnormals** for native hardware `float` `+`/`-`/`*` on Apple GPUs and state that `PHYSICS_MSL_SOURCE` (pure-`u32` soft-float) is the sole subnormal-exact mode.
+   - Left `helium_review_w03_gpu.rs` untouched; because `edge_check` executes raw `a[gid] * b[gid] + c[gid]` directly on Apple Silicon hardware (without calling any helper from `gpu.rs`), lanes 2 and 6 (`0x00000001 * 2.0`, `3.0 * 0x00000001`) still flush to `0x00000000` (`2/3` pass in `helium_review_w03_gpu`).
+
+### Rework Verification
+
+- `slime-lower`: `fork_borrow` 2/2, `fork_packed` 1/1, `forks_parallel` 2/2, `review_fork_offsets` 2/2, `w03_forks_owned_columns_gpu` 7/7, `w03_forks_syntax` 2/2; `helium_review_w03_forks` 3/4 (see filter note above; zero duplicate closures).
+- `slime-forks --release`: `w03_forks` 6/6, `w03_metal_math_and_soa` 3/3; `helium_review_w03_gpu` 2/3 (raw native `float *` FTZ on lanes 2 and 6).
+- Strict Clippy `-D warnings`: `slime-forks --all-targets` **0w/0e**, `slime-lower --lib --test helium_review_w03_forks --test w03_forks_owned_columns_gpu` **0w/0e**.
