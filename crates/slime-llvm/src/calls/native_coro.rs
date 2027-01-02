@@ -240,7 +240,7 @@ chk_stale:
   %is_stale = icmp eq i32 %prc_net, 16
   br i1 %is_stale, label %disarm_stale, label %chk_closed
 chk_closed:
-  %is_cl = icmp eq i32 %prc_net, 2
+  %is_cl = icmp eq i32 %prc_net, 15
   br i1 %is_cl, label %ret_to, label %chk_rdy
 chk_rdy:
   %rf = load i32, ptr %rdy_p, align 4
@@ -282,7 +282,7 @@ chk_s2:
   %s2 = icmp eq i32 %prc2, 16
   br i1 %s2, label %disarm_stale, label %chk_c2
 chk_c2:
-  %c2 = icmp eq i32 %prc2, 2
+  %c2 = icmp eq i32 %prc2, 15
   br i1 %c2, label %ret_to, label %chk_r2
 chk_r2:
   %rf2 = load i32, ptr %rdy_p, align 4
@@ -1344,9 +1344,17 @@ fn emit_suspend_call(
             let _ = writeln!(em.out, "{alloc_rb}:");
             let rbytes = em.next_tmp();
             let hp_rb = em.next_tmp();
+            let rb_null = em.next_tmp();
+            let rb_oom = em.next_lbl("nw_rb_oom");
             let _ = writeln!(em.out, "  {rbytes} = mul i64 {clen}, 8");
             let _ = writeln!(em.out, "  {hp_rb} = call ptr @malloc(i64 {rbytes})");
-            let _ = writeln!(em.out, "  br label %{have_rb}");
+            let _ = writeln!(em.out, "  {rb_null} = icmp eq ptr {hp_rb}, null");
+            let _ = writeln!(em.out, "  br i1 {rb_null}, label %{rb_oom}, label %{have_rb}");
+            let _ = writeln!(em.out, "{rb_oom}:");
+            let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {nw_slot})");
+            let _ = writeln!(em.out, "  call void @__slime_nwait_oc(ptr %__slime_task, i32 {nw_slot}, ptr {sb})");
+            let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
+            let _ = writeln!(em.out, "  ret i32 0");
             let _ = writeln!(em.out, "{have_rb}:");
             let rbuf = em.next_tmp();
             let rcnt_p = em.next_tmp();
