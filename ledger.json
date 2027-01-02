@@ -660,7 +660,16 @@
   }
  },
  "active": {},
- "held": {},
+ "held": {
+  "Q10": {
+   "at": "2027-01-02T05:41:58Z",
+   "author": "helium-candidate",
+   "commit": "64783de04ca17ac8e088f3db6b5e6654b0c8f2bc",
+   "evidence": "docs/v0.1.0/evidence/orders/Q10/README.md",
+   "open": "see OWNER-LIST.md",
+   "reviewer": "helium-q10-reviewer"
+  }
+ },
  "provisional": {
   "B05": {
    "at": "2026-12-30T21:19:32Z",
@@ -1431,25 +1440,5 @@
    "second": "helium-spruce"
   }
  },
- "review": {
-  "Q10": {
-   "agent": "helium-candidate",
-   "branch": "v0.1.0/work/Q10-decide-v0-1-0-on-one-immutable-candidate",
-   "commit": "1d9b078be8a3f7076c95c81dea24776a5254ed61",
-   "evidence": "docs/v0.1.0/evidence/orders/Q10/README.md",
-   "since": "2027-01-01T23:57:41Z",
-   "submitted": "2027-01-02T05:38:05Z",
-   "writes": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/qualify-linux.yml",
-    "HANDOFF.md",
-    "bench/v008/verify",
-    "bench/v010/q10",
-    "docs/v0.1.0/FEATURES.md",
-    "docs/v0.1.0/HANDOFF.md",
-    "docs/v0.1.0/QUALIFICATION-BACKLOG.md",
-    "docs/v0.1.0/feature-evidence.json"
-   ]
-  }
- }
+ "review": {}
 }
