@@ -354,7 +354,7 @@ impl ColumnData {
 /// Complete SoA `table<T>` runtime instance with dense columns, slot map,
 /// reverse index, generation counters (never reusing wrapped generations),
 /// and deterministic FIFO free list.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TableInstance {
     pub table_id: u32,
     pub arena_id: u32,
@@ -372,6 +372,32 @@ pub struct TableInstance {
     /// Cached immutable byte snapshot created by `Rvalue::FreezeBuffer` for `Owned<V>`.
     /// Cloning preserves `Arc::as_ptr` provenance across moves in the VM.
     pub frozen: Option<std::sync::Arc<[u8]>>,
+}
+
+impl Clone for TableInstance {
+    fn clone(&self) -> Self {
+        // Preserve pre-reserved slot and index capacities so `try_reserve` does
+        // not report a spurious reallocation on the next insert after cloning.
+        let mut slots = Vec::with_capacity(self.slots.capacity());
+        slots.extend(self.slots.iter().cloned());
+        let mut dense_to_slot = Vec::with_capacity(self.dense_to_slot.capacity());
+        dense_to_slot.extend_from_slice(&self.dense_to_slot);
+        Self {
+            table_id: self.table_id,
+            arena_id: self.arena_id,
+            struct_id: self.struct_id,
+            col_names: self.col_names.clone(),
+            collection_id: self.collection_id,
+            columns: self.columns.clone(),
+            slots,
+            dense_to_slot,
+            free_list: self.free_list.clone(),
+            capacity: self.capacity,
+            alloc_events: self.alloc_events,
+            growth_count: self.growth_count,
+            frozen: self.frozen.clone(),
+        }
+    }
 }
 
 impl TableInstance {
