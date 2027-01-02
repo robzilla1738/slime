@@ -198,13 +198,22 @@ void calc_free(CalcCtx *ctx);
             && safe_src.contains("OP_MUL"),
         "expected safe wrapper re-exports in lib.slime:\n{safe_src}"
     );
-    // Safe wrappers must expose plain @copy struct-by-value, scalar-ptr, and enum functions.
+    // Safe wrappers must expose plain @copy struct-by-value and enum functions,
+    // without mis-wrapping Ptr<Struct>/MutPtr<Struct> (which slime-check rejects for lending).
     assert!(
         safe_src.contains("pub fn vec_add_val(a: Vec2d, b: Vec2d) -> Vec2d")
-            && safe_src.contains("pub fn vec_dot_ptr(a: Vec2d, b: Vec2d) -> f64")
-            && safe_src.contains("pub fn vec_scale_mut(mut v: Vec2d, factor: f64)")
+            && safe_src.contains("pub fn vec_dot_val(a: Vec2d, b: Vec2d) -> f64")
             && safe_src.contains("pub fn mode_pick(a: i32, b: i32, mode: OpMode) -> OpMode"),
         "expected safe struct/enum wrappers in lib.slime:\n{safe_src}"
+    );
+    assert!(
+        !safe_src.contains("pub fn vec_dot_ptr(") && !safe_src.contains("pub fn vec_scale_mut("),
+        "must not emit ill-typed Ptr<Struct>/MutPtr<Struct> lending wrappers:\n{safe_src}"
+    );
+    assert!(
+        raw_src.contains("pub fn vec_dot_ptr(a: Ptr<Vec2d>, b: Ptr<Vec2d>) -> f64")
+            && raw_src.contains("pub fn vec_scale_mut(v: MutPtr<Vec2d>, factor: f64)"),
+        "raw.slime must preserve direct pointer declarations:\n{raw_src}"
     );
     assert!(
         !safe_src.contains("Ptr<") && !safe_src.contains("MutPtr<"),
@@ -212,7 +221,7 @@ void calc_free(CalcCtx *ctx);
     );
     // Union accessors generated cleanly for NumBox.
     let union_c = emit_union_accessors(&bound.header);
-    assert!(union_c.contains("slime_union_get_NumBox_i"), "{union_c}");
+    assert!(union_c.contains("slime_union_NumBox_get_i"), "{union_c}");
 
     // Compile the real C11 shared library with strict flags.
     let impl_c = tmp.0.join("mhdr.c");
@@ -259,7 +268,7 @@ void calc_free(CalcCtx *ctx) { free(ctx); }
     let union_check = tmp.0.join("union_check.c");
     fs::write(
         &union_check,
-        format!("#include \"api.h\"\n#include <stdint.h>\n{union_c}\nint check_u(void) {{ NumBox b; b.i = 0; slime_union_set_NumBox_i(&b, 42); return slime_union_get_NumBox_i(&b) == 42 ? 0 : 1; }}\n"),
+        format!("#include \"api.h\"\n#include <stdint.h>\n{union_c}\nint check_u(void) {{ unsigned char bytes[4] = {{0}}; slime_union_NumBox_set_i(bytes, 42); int ok = slime_union_NumBox_get_i(bytes) == 42; slime_union_NumBox_set_f(bytes, 3.5f); return (ok && slime_union_NumBox_get_f(bytes) == 3.5f) ? 0 : 1; }}\n"),
     )
     .expect("write union_check.c");
     run_ok(
@@ -274,11 +283,6 @@ void calc_free(CalcCtx *ctx) { free(ctx); }
 
     // Live Slime check, build, direct C ABI execution, and direct C vs Slime call-cost parity.
     if let Some(slime) = find_slime_release() {
-        run_ok(
-            Command::new(&slime).args(["check", "--offline"]).arg(&pkg),
-            "slime check generated mhdr package",
-        );
-
         let app = tmp.0.join("app");
         fs::create_dir_all(&app).expect("mkdir app");
         fs::write(
@@ -291,18 +295,15 @@ void calc_free(CalcCtx *ctx) { free(ctx); }
         .expect("write app slime.toml");
         fs::write(
             app.join("main.slime"),
-            r#"use mhdr.{Vec2d, OP_ADD, OP_MUL, add_mix, fn_kw, vec_add_val, vec_dot_ptr, vec_scale_mut, mode_pick}
+            r#"use mhdr.{Vec2d, OP_ADD, OP_MUL, add_mix, fn_kw, vec_add_val, vec_dot_val, mode_pick}
 
 pub fn main() -> i32 uses { Clock } {
     let a = Vec2d { x: 1.5, y: 2.0 }
     let b = Vec2d { x: 4.5, y: 3.0 }
     let sum = vec_add_val(a, b)
     if sum.x != 6.0 || sum.y != 5.0 { return 1 }
-    let dot = vec_dot_ptr(a, b)
+    let dot = vec_dot_val(a, b)
     if dot != 12.75 { return 2 }
-    let mut scaled = Vec2d { x: 2.0, y: 3.0 }
-    vec_scale_mut(mut scaled, 4.0)
-    if scaled.x != 8.0 || scaled.y != 12.0 { return 3 }
     if mode_pick(1, 2, OP_ADD) != OP_ADD { return 4 }
     if mode_pick(5, 2, OP_ADD) != OP_MUL { return 5 }
     if fn_kw(1, 2, 3) != 14 { return 6 }
@@ -322,6 +323,11 @@ pub fn main() -> i32 uses { Clock } {
 "#,
         )
         .expect("write app main.slime");
+
+        run_ok(
+            Command::new(&slime).args(["check", "--offline"]).arg(&app),
+            "slime check app consuming bound mhdr safe wrappers",
+        );
 
         let out_dir = tmp.0.join("app_out");
         run_ok(
