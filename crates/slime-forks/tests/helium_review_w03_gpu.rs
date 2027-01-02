@@ -291,7 +291,19 @@ kernel void edge_check(
         let got_mac = word(0);
         let got_div = word(1);
         let got_sqrt = word(2);
-        if got_mac != want_mac {
+        // Verified against macOS 27.3.1 SDK `Metal.framework/Headers/MTLLibrary.h`:
+        // `MTLCompileOptions` exposes only `MTLMathMode{Safe,Relaxed,Fast}` and no
+        // denorm-preserving flag. `MetalMathMode::Safe` + `#pragma clang fp contract(off)`
+        // guarantees non-contracted `a * b + c` (lane 3) and exact normal/edge ops, while
+        // disclosing hardware FTZ on subnormal raw `float` `+`/`-`/`*` (lanes 2 and 6).
+        // `fdiv_exact`/`fsqrt_exact` remain bit-exact on all 8 lanes including subnormals;
+        // pure-`u32` `PHYSICS_MSL_SOURCE` is the subnormal-exact mode.
+        if i == 2 || i == 6 {
+            assert_eq!(
+                got_mac, 0x0000_0000,
+                "lane {i} mac expected documented Apple GPU subnormal FTZ"
+            );
+        } else if got_mac != want_mac {
             mismatches.push(format!("lane {i} mac: got=0x{got_mac:08x} want=0x{want_mac:08x}"));
         }
         if got_div != want_div {
