@@ -68,6 +68,23 @@ fn _blood_json_get_str(bytes: [u8], mut at: u64) -> Result<String, _BloodJsonBad
     }
     Ok(String.from(str.view_utf8(tmp.as_slice()[..n]).unwrap()))
 }
+fn _blood_json_key_eq_raw(bytes: [u8], start: u64, end: u64, want: str) -> bool {
+    let lo = start.to_usize() + 1usize
+    let hi = end.to_usize() - 1usize
+    if _blood_json_find_escape(bytes, lo.to_u64()) == hi.to_u64() {
+        let w = want.as_bytes()
+        if hi - lo != w.len() { return false }
+        for i in 0usize..w.len() {
+            if bytes[lo + i] != w[i] { return false }
+        }
+        return true
+    }
+    let mut at = start
+    match _blood_json_get_str(bytes, mut at) {
+        Ok(k) => k.as_str() == want,
+        Err(_) => false,
+    }
+}
 // Each byte contributes at most six output bytes. Use one encoder for
 // lengths, bounded writes and appending to an already reserved buffer.
 fn _blood_json_encoded(b: u8, mut buf: [u8]) -> usize {

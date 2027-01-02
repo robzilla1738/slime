@@ -271,7 +271,23 @@ impl BloodCtx<'_> {
             };
             let map_key = idx == 0
                 && matches!(callee,Expr::Field(owner,method,_) if method=="insert" && self.infer_expr_type(owner).is_some_and(|t|t.starts_with("_BloodRecordMap_")));
-            if *is_take || map_key {
+            if self.in_attempt
+                && *is_take
+                && matches!(arg_expr, Expr::Ident(..))
+                && self.infer_expr_type(arg_expr).as_deref() == Some("Vec<u8>")
+            {
+                self.declare(
+                    "_blood_replace_u8",
+                    "fn _blood_replace_u8(mut target: Vec<u8>, take value: Vec<u8>) -> Vec<u8> {
+    let mut previous = value
+    swap(mut target, mut previous)
+    previous
+}",
+                );
+                arg_s = format!(
+                    "take _blood_replace_u8(mut {arg_s}, take Vec.<u8>.with_capacity(0usize))"
+                );
+            } else if *is_take || map_key {
                 arg_s = format!("take {arg_s}");
             } else if wants_mut && !arg_s.starts_with("mut ") {
                 arg_s = format!("mut {arg_s}");

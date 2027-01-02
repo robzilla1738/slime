@@ -236,6 +236,15 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 _ => {}
             }
         }
+        if class == "std.text" && method == "contains" {
+            if let [hay, needle] = args {
+                return Some(format!(
+                    "{}.contains({})",
+                    self.render_expr(&hay.2, Some("str")),
+                    self.render_expr(&needle.2, Some("str"))
+                ));
+            }
+        }
         if !self.compact_text && class == "std.text" {
             match (method, args) {
                 ("with_capacity", [n]) => {
@@ -317,6 +326,14 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
                 (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("_BloodText") =>
                     return Some(format!("{}.duplicate()",self.render_expr(owner,None))),
                 (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("str") => return Some(format!("_BloodText.from_str({})",self.render_expr(owner,None))),
+                (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("Option<_BloodText>") => {
+                    let s = self.render_expr(owner, None);
+                    return Some(format!("(match {s} {{ Some(_s) => Some(_s.duplicate()), None => None }})"));
+                }
+                (_,"clone",[]) if self.infer_expr_type(owner).as_deref()==Some("Option<str>") => {
+                    let s = self.render_expr(owner, None);
+                    return Some(format!("(match {s} {{ Some(_s) => Some(_BloodText.from_str(_s)), None => None }})"));
+                }
                 _ => {}
             }
         }

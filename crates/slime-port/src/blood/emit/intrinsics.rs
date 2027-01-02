@@ -274,6 +274,19 @@ impl BloodCtx<'_> {
                     "String"
                 }
             )),
+            (_, "read_str") if self.infer_expr_type(owner).as_deref() == Some("_BloodJsonPull") => {
+                Some(format!(
+                    "Result<{}, _BloodJsonBad>",
+                    if self.compact_text {
+                        "_BloodText"
+                    } else {
+                        "String"
+                    }
+                ))
+            }
+            (_, "view") if self.infer_expr_type(owner).as_deref() == Some("_BloodOptionalText") => {
+                Some("Option<str>".into())
+            }
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
             ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
             ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
@@ -1209,7 +1222,7 @@ pub enum Ordering { Less, Equal, Greater }",
         }
         match (class, method, args) {
             ("std.bytes.Bytes", "from_vec", [v]) => return Some(self.render_expr(&v.2, None)),
-            ("std.bytes.Bytes", "new", []) => return Some("Vec.<u8>.new()".into()),
+            ("std.bytes.Bytes", "new", []) => return Some("Vec.<u8>.with_capacity(0usize)".into()),
             ("std.bytes.Bytes", "with_capacity", [n]) => {
                 return Some(format!(
                     "Vec.<u8>.with_capacity({})",
@@ -1741,7 +1754,7 @@ pub enum Ordering { Less, Equal, Greater }",
     if str.view_utf8(bytes.as_slice()).is_none() {
         return _BloodText.from_str(_blood_utf8_lossy(bytes.as_slice()).as_str())
     }
-    if n > 23usize { return _BloodText { short: [0u8; 23], count: n, spill: bytes } }
+    if n > 23usize { return _BloodText { short: [0u8; 23], count: n, spill: bytes, static_id: 0u32 } }
     _BloodText.from_str(str.view_utf8(bytes.as_slice()).unwrap())
 }",
                     );
@@ -1909,7 +1922,22 @@ pub enum Ordering { Less, Equal, Greater }",
             ("into_vec", []) => Some(recv),
             ("into_str", []) => {
                 self.declare_utf8_decode();
-                Some(format!("_blood_decode({recv}.as_slice())"))
+                if self.compact_text {
+                    self.declare(
+                        "bytes_into_text",
+                        "fn _blood_bytes_into_text(take bytes: Vec<u8>) -> Result<_BloodText, Malformed> {
+    if str.view_utf8(bytes.as_slice()).is_none() {
+        return Err(_blood_malformed(bytes.as_slice(), 0usize))
+    }
+    let n = bytes.len()
+    if n > 23usize { return Ok(_BloodText { short: [0u8; 23], count: n, spill: bytes, static_id: 0u32 }) }
+    Ok(_BloodText.from_str(str.view_utf8(bytes.as_slice()).unwrap()))
+}",
+                    );
+                    Some(format!("_blood_bytes_into_text({recv})"))
+                } else {
+                    Some(format!("_blood_decode({recv}.as_slice())"))
+                }
             }
             ("consume", [v]) => {
                 self.declare(

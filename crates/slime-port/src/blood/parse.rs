@@ -1924,7 +1924,7 @@ impl<'a> Parser<'a> {
             });
         }
         for kw in ["handler", "resume", "unsafe", "comptime", "perform"] {
-            if kw=="resume" && !matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Sym("{" | "("))) {continue}
+            if matches!(kw, "handler" | "resume") && !matches!(self.peek(1).map(|t|&t.kind),Some(TokKind::Sym("{" | "("))) {continue}
             if self.eat_kw(kw) {
                 let body = if self.check_sym("{") {
                     self.parse_block()?
