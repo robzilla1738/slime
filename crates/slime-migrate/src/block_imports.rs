@@ -24,14 +24,23 @@ fn binding(line: &str) -> (&str, &str) {
 
 fn qualify(module: &str, path: &str) -> String {
     let root = module.split('.').next().unwrap_or(module);
+    if path == "crate" {
+        return root.to_owned();
+    }
     if let Some(tail) = path.strip_prefix("crate.") {
         return format!("{root}.{tail}");
     }
     let mut parent = module;
     let mut tail = path.strip_prefix("self.").unwrap_or(path);
+    if tail == "self" {
+        return module.to_owned();
+    }
     while let Some(rest) = tail.strip_prefix("super.") {
         parent = parent.rsplit_once('.').map_or(parent, |(p, _)| p);
         tail = rest;
+    }
+    if tail == "super" {
+        return parent.rsplit_once('.').map_or(parent, |(p, _)| p).to_owned();
     }
     format!("{parent}.{tail}")
 }

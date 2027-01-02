@@ -1,7 +1,10 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
 pub(crate) mod float_cast;
+pub(crate) mod utf8;
 mod mutable_iteration;
+mod map_or;
+mod ascii;
 
 use crate::emit::Emitter;
 use crate::keywords::escape_ident;
@@ -222,7 +225,28 @@ impl Emitter {
                         return self
                             .lookup_local_type(&name)
                             .or_else(|| self.index.const_type(&name))
-                            .map(str::to_owned);
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                (name == "None"
+                                    && !self.file_local_names.contains("None")
+                                    && !self.file_local_names.contains("Option"))
+                                .then(|| "Option<unknown>".to_owned())
+                            });
+                    }
+                    if !self.file_local_names.contains("Option") {
+                        let joined = ep
+                            .path
+                            .segments
+                            .iter()
+                            .map(|s| s.ident.to_string())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if matches!(
+                            joined.as_str(),
+                            "Option::None" | "std::option::Option::None" | "core::option::Option::None"
+                        ) {
+                            return Some("Option<unknown>".to_owned());
+                        }
                     }
                     if ep.path.segments.len() == 2 {
                         let first = ep.path.segments[0].ident.to_string();
@@ -323,10 +347,38 @@ impl Emitter {
                             if self.lookup_local_info(&name).is_some() {
                                 return None;
                             }
+                            if name == "Some"
+                                && ec.args.len() == 1
+                                && !self.file_local_names.contains("Some")
+                                && !self.file_local_names.contains("Option")
+                            {
+                                let inner = self
+                                    .infer_simple_expr_type(&ec.args[0])
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                return Some(format!("Option<{inner}>"));
+                            }
                             if matches!(name.as_str(), "size_of" | "align_of" | "size_of_val" | "align_of_val") {
                                 return Some("usize".to_owned());
                             }
                             return self.index.fn_ret(&name).map(str::to_owned);
+                        }
+                        if ec.args.len() == 1 && !self.file_local_names.contains("Option") {
+                            let joined = ep
+                                .path
+                                .segments
+                                .iter()
+                                .map(|s| s.ident.to_string())
+                                .collect::<Vec<_>>()
+                                .join("::");
+                            if matches!(
+                                joined.as_str(),
+                                "Option::Some" | "std::option::Option::Some" | "core::option::Option::Some"
+                            ) {
+                                let inner = self
+                                    .infer_simple_expr_type(&ec.args[0])
+                                    .unwrap_or_else(|| "unknown".to_owned());
+                                return Some(format!("Option<{inner}>"));
+                            }
                         }
                         if ep.path.segments.len() == 2 {
                             let first = ep.path.segments[0].ident.to_string();
@@ -393,6 +445,48 @@ impl Emitter {
             }
             Expr::MethodCall(mc) => {
                 let m = mc.method.to_string();
+                if let Some(ty) = self.first_text_type(mc) {
+                    return Some(ty.to_owned());
+                }
+                if mc.method == "next" && mc.args.is_empty() && mc.turbofish.is_none() {
+                    if let Expr::MethodCall(iter) = unwrap_parens(&mc.receiver) {
+                        if matches!(
+                            iter.method.to_string().as_str(),
+                            "rsplit"
+                                | "split_terminator"
+                                | "rsplit_terminator"
+                                | "split_inclusive"
+                                | "split_whitespace"
+                                | "split_ascii_whitespace"
+                                | "lines"
+                        ) && self
+                            .infer_simple_expr_type(&iter.receiver)
+                            .is_some_and(|t| {
+                                matches!(self.index.resolve_type_alias(&t), "str" | "String")
+                            })
+                        {
+                            return Some("Option<str>".to_owned());
+                        }
+                    }
+                }
+                if matches!(
+                    m.as_str(),
+                    "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+                ) {
+                    if let Expr::MethodCall(entry_mc) = unwrap_parens(&mc.receiver) {
+                        if entry_mc.method == "entry" && entry_mc.args.len() == 1 {
+                            if let Some(raw_map_ty) = self.infer_simple_expr_type(&entry_mc.receiver)
+                            {
+                                let map_ty = self.index.resolve_type_alias(&raw_map_ty);
+                                if is_known_safe_container(map_ty) {
+                                    if let Some(val_ty) = extract_map_val_type(map_ty) {
+                                        return Some(val_ty.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(raw_recv_ty) = self.infer_simple_expr_type(&mc.receiver) {
                     let recv_ty = self.index.resolve_type_alias(&raw_recv_ty).to_owned();
                     if let Some(ret) = self.index.method_ret(&recv_ty, &escape_ident(&m)) {
@@ -425,6 +519,11 @@ impl Emitter {
                             || (m == "repeat" && mc.args.len() == 1)
                         {
                             return Some("String".to_owned());
+                        }
+                        if matches!(m.as_str(), "find" | "rfind") && mc.args.len() == 1
+                            && (recv_ty == "str" || !self.custom_string())
+                        {
+                            return Some("Option<usize>".to_owned());
                         }
                         if matches!(m.as_str(), "split_once" | "rsplit_once") && mc.args.len() == 1 {
                             return Some("Option<(str, str)>".to_owned());
@@ -651,21 +750,16 @@ impl Emitter {
                     return None;
                 };
                 let t2 = self.infer_simple_expr_type(else_expr)?;
-                if t1 == t2 {
-                    Some(t1)
-                } else {
-                    None
-                }
+                unify_simple_expr_type(&t1, &t2)
             }
             Expr::Match(em) => {
                 let mut agreed: Option<String> = None;
                 for arm in &em.arms {
                     let ty = self.infer_simple_expr_type(&arm.body)?;
-                    match &agreed {
-                        None => agreed = Some(ty),
-                        Some(prev) if prev == &ty => {}
-                        _ => return None,
-                    }
+                    agreed = match agreed {
+                        None => Some(ty),
+                        Some(prev) => Some(unify_simple_expr_type(&prev, &ty)?),
+                    };
                 }
                 agreed
             }
@@ -1503,6 +1597,22 @@ impl Emitter {
         }
         let hint = match method {
             "and_then" => return self.payload_closure_hint(receiver),
+            "and_modify" => {
+                if let Expr::MethodCall(entry_mc) = unwrap_parens(receiver) {
+                    if entry_mc.method == "entry" && entry_mc.args.len() == 1 {
+                        if let Some(raw) = self.infer_simple_expr_type(&entry_mc.receiver) {
+                            let resolved = self.index.resolve_type_alias(&raw);
+                            if is_known_safe_container(resolved) {
+                                let val = extract_map_val_type(resolved)?;
+                                return self
+                                    .is_safe_non_ptr_ty(val)
+                                    .then(|| self.for_iter_info_from_ty(val, true));
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
             "map" => self.payload_closure_hint(receiver),
             "sort_by_key" | "dedup_by_key" | "retain" => {
                 self.infer_simple_expr_type(receiver).and_then(|raw| {
@@ -2060,15 +2170,19 @@ impl Emitter {
         }
     }
 
+    fn custom_string(&self) -> bool {
+        self.file_local_names.contains("String") || self.index.copy_types.contains_key("String")
+    }
+
     fn text_pattern(&self, method: &str, call: &syn::ExprMethodCall, rendered: &str) -> Option<String> {
         if call.turbofish.is_some() || !matches!((method, call.args.len()),
-            ("contains" | "starts_with" | "ends_with" | "find" | "split" | "split_once"
+            ("contains" | "starts_with" | "ends_with" | "find" | "rfind" | "split" | "split_once"
                 | "strip_prefix" | "strip_suffix", 1) | ("replace", 2))
         {
             return None;
         }
         let receiver = self.infer_simple_expr_type(&call.receiver)?;
-        let custom_string = self.file_local_names.contains("String") || self.index.copy_types.contains_key("String");
+        let custom_string = self.custom_string();
         match self.index.resolve_type_alias(&receiver) {
             "str" => {}
             "String" if !custom_string => {}
@@ -2080,7 +2194,8 @@ impl Emitter {
         }
         // An iterator can retain the separator, so restrict temporary text
         // to calls that finish using the pattern before returning.
-        if method == "split" || custom_string || self.infer_simple_expr_type(pattern)? != "char" {
+        let pat_ty = self.infer_simple_expr_type(pattern)?;
+        if method == "split" || custom_string || self.index.resolve_type_alias(&pat_ty) != "char" {
             return None;
         }
         let text = self.fresh_slice_tmp("_pattern", &[]);
@@ -2088,6 +2203,12 @@ impl Emitter {
     }
 
     fn render_method_call(&mut self, emc: &syn::ExprMethodCall) -> String {
+        if let Some(first) = self.first_text_item(emc) {
+            return first;
+        }
+        if let Some(mapped) = self.map_or(emc) {
+            return mapped;
+        }
         if let Some(value) = self.copied_lookup(emc) {
             return value;
         }
@@ -2099,6 +2220,9 @@ impl Emitter {
         } else {
             raw_recv
         };
+        if let Some(search) = self.reverse_predicate(emc, &recv) {
+            return search;
+        }
         if let Some(parsed) = self.typed_text_parse(emc, &recv) {
             return parsed;
         }
@@ -2118,6 +2242,11 @@ impl Emitter {
         } else {
             self.render_call_args(&emc.args)
         };
+        if let [argument] = args.as_slice() {
+            if let Some(offset) = self.text_offset_call(&method, emc, &recv, argument) {
+                return offset;
+            }
+        }
         if let Some(first) = args.first_mut() {
             if let Some(pattern) = self.text_pattern(&method, emc, first) {
                 *first = pattern;
@@ -2155,6 +2284,9 @@ impl Emitter {
 
         // Direct idiomatic method rewrites for everyday Rust -> Slime (only when type-sound!).
         if args.is_empty() && targs.is_empty() {
+            if let Some(test) = self.ascii_test(emc, &method, &recv) {
+                return test;
+            }
             match method.as_str() {
                 "first" | "last" => {
                     if let Some(raw) = self.infer_simple_expr_type(&emc.receiver) {
@@ -2171,10 +2303,11 @@ impl Emitter {
                     }
                 }
                 "to_owned" => {
-                    let is_text = matches!(
-                        self.infer_simple_expr_type(&emc.receiver).as_deref(),
-                        Some("str" | "String")
-                    );
+                    let is_text = self
+                        .infer_simple_expr_type(&emc.receiver)
+                        .is_some_and(|t| {
+                            matches!(self.index.resolve_type_alias(&t), "str" | "String")
+                        });
                     if is_text {
                         return format!("{recv}.to_string()");
                     }
@@ -4658,6 +4791,19 @@ fn match_counter_inc(stmt: &Stmt, var_name: &str) -> Option<(String, i128)> {
         }
         _ => None,
     }
+}
+
+fn unify_simple_expr_type(a: &str, b: &str) -> Option<String> {
+    if a == b {
+        return Some(a.to_owned());
+    }
+    if a == "Option<unknown>" && b.starts_with("Option<") {
+        return Some(b.to_owned());
+    }
+    if b == "Option<unknown>" && a.starts_with("Option<") {
+        return Some(a.to_owned());
+    }
+    None
 }
 
 fn needs_parens_for_postfix(expr: &Expr) -> bool {

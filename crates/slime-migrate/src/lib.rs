@@ -2221,7 +2221,13 @@ fn plan_sibling_cycle_breaks(
      -> BTreeMap<String, String> {
         let mut active_rw = cycle_plan.rewrites.clone();
         for (mod_rel, _, sp) in submod_plans.iter() {
-            let dir_pfx = format!("{}/", mod_rel.strip_suffix("/mod.rs").unwrap_or("src"));
+            let dir_pfx = format!(
+                "{}/",
+                mod_rel
+                    .strip_suffix("/mod.rs")
+                    .or_else(|| mod_rel.strip_suffix(".rs"))
+                    .unwrap_or("src")
+            );
             if rel != mod_rel && rel.starts_with(&dir_pfx) {
                 for (k, v) in &sp.rewrites {
                     active_rw.insert(k.clone(), v.clone());
@@ -2413,7 +2419,7 @@ fn plan_sibling_cycle_breaks(
             let (tgt_rel, tgt_src, Some(tgt_file), _) = &files[tgt_fidx] else {
                 continue;
             };
-            if tgt_rel.ends_with("/mod.rs") || tgt_rel == "src/lib.rs" || tgt_rel == "src/main.rs" {
+            if tgt_rel == "src/lib.rs" || tgt_rel == "src/main.rs" {
                 continue;
             }
             let needed_items: BTreeSet<String> = imports_by_mod
@@ -2426,13 +2432,19 @@ fn plan_sibling_cycle_breaks(
             if needed_items.is_empty() || needed_items.contains("*") {
                 continue;
             }
-            let Some((parent_dir, file_stem)) = tgt_rel.rsplit_once('/') else {
+            let rel_no_mod = tgt_rel.strip_suffix("/mod.rs").unwrap_or(tgt_rel);
+            let Some((parent_dir, file_stem)) = rel_no_mod.rsplit_once('/') else {
                 continue;
             };
             let parent_rel = if parent_dir == "src" {
                 "src/lib.rs".to_owned()
             } else {
-                format!("{parent_dir}/mod.rs")
+                let mod_rs = format!("{parent_dir}/mod.rs");
+                if files.iter().any(|(r, _, p, _)| r == &mod_rs && p.is_some()) {
+                    mod_rs
+                } else {
+                    format!("{parent_dir}.rs")
+                }
             };
             if !files.iter().any(|(r, _, p, _)| r == &parent_rel && p.is_some()) {
                 continue;
@@ -2444,95 +2456,177 @@ fn plan_sibling_cycle_breaks(
                 .enumerate()
                 .filter(|(idx, _)| !already_skip.is_some_and(|s| s.contains(idx)))
                 .filter_map(|(idx, item)| {
+                    if matches!(item, syn::Item::Mod(_)) {
+                        return None;
+                    }
                     let raw = item_decl_raw_name(item)?;
                     let esc = crate::keywords::escape_ident(&raw);
                     Some((idx, raw, esc, item_is_public(item)))
                 })
                 .collect();
-            let mut selected = BTreeSet::new();
-            let mut extracted_raw = BTreeSet::new();
-            let mut extracted_esc = BTreeSet::new();
-            for nm in &needed_items {
-                if let Some((idx, raw, esc, _)) = decls.iter().find(|(_, _, e, _)| e == nm) {
-                    selected.insert(*idx);
-                    extracted_raw.insert(raw.clone());
-                    extracted_esc.insert(esc.clone());
+            let tgt_active_rw = active_rewrites_for(tgt_rel, submod_plans, &res.rewrites_by_rel);
+            let try_extract = |seeds: &BTreeSet<String>| -> Option<(
+                BTreeSet<usize>,
+                BTreeSet<String>,
+                Vec<String>,
+            )> {
+                let mut selected = BTreeSet::new();
+                let mut extracted_raw = BTreeSet::new();
+                let mut extracted_esc = BTreeSet::new();
+                for nm in seeds {
+                    if let Some((idx, raw, esc, _)) = decls.iter().find(|(_, _, e, _)| e == nm) {
+                        selected.insert(*idx);
+                        extracted_raw.insert(raw.clone());
+                        extracted_esc.insert(esc.clone());
+                    }
                 }
-            }
-            if extracted_esc.len() != needed_items.len() {
-                continue;
-            }
-            // Pull in impls and transitive local deps inside `tgt_file`.
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (idx, item) in tgt_file.items.iter().enumerate() {
-                    if already_skip.is_some_and(|s| s.contains(&idx)) {
-                        continue;
-                    }
-                    let is_sel = selected.contains(&idx)
-                        || matches!(item, syn::Item::Impl(imp) if matches!(imp.self_ty.as_ref(), syn::Type::Path(tp) if tp.qself.is_none() && tp.path.segments.len() == 1 && extracted_raw.contains(&tp.path.segments[0].ident.to_string())));
-                    if is_sel && selected.insert(idx) {
-                        changed = true;
-                    }
-                    if !is_sel {
-                        continue;
-                    }
-                    let refs = collect_item_ident_tokens(item);
-                    for (dep_idx, dep_raw, dep_esc, _) in &decls {
-                        if !selected.contains(dep_idx) && refs.contains(dep_raw) {
-                            selected.insert(*dep_idx);
-                            extracted_raw.insert(dep_raw.clone());
-                            extracted_esc.insert(dep_esc.clone());
+                if extracted_esc.len() != seeds.len() || selected.is_empty() {
+                    return None;
+                }
+                // Pull in impls and transitive local deps inside `tgt_file`.
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for (idx, item) in tgt_file.items.iter().enumerate() {
+                        if already_skip.is_some_and(|s| s.contains(&idx)) {
+                            continue;
+                        }
+                        let is_sel = selected.contains(&idx)
+                            || matches!(item, syn::Item::Impl(imp) if matches!(imp.self_ty.as_ref(), syn::Type::Path(tp) if tp.qself.is_none() && tp.path.segments.len() == 1 && extracted_raw.contains(&tp.path.segments[0].ident.to_string())));
+                        if is_sel && matches!(item, syn::Item::Mod(_)) {
+                            return None;
+                        }
+                        if is_sel && selected.insert(idx) {
                             changed = true;
                         }
-                    }
-                }
-            }
-            let mut all_refs = BTreeSet::new();
-            for &idx in &selected {
-                all_refs.extend(collect_item_ident_tokens(&tgt_file.items[idx]));
-            }
-            // Reject if extracted items depend on any import from `cycle`.
-            let tgt_active_rw = active_rewrites_for(tgt_rel, submod_plans, &res.rewrites_by_rel);
-            let mut touches_cycle = false;
-            let mut needed_use_lines = Vec::new();
-            for item in &tgt_file.items {
-                if let syn::Item::Use(iu) = item {
-                    let mut leaves = Vec::new();
-                    collect_use_leaves(&iu.tree, Vec::new(), &mut leaves);
-                    let referenced = leaves.iter().any(|l| {
-                        let base = l.split_once(" as ").map_or(l.as_str(), |(_, a)| a.trim());
-                        let nm = base.rsplit('.').next().unwrap_or(base);
-                        all_refs.contains(nm)
-                    });
-                    if !referenced {
-                        continue;
-                    }
-                    let hits_cycle = leaves.iter().any(|l| {
-                        resolve_use_target_mod(l, tgt_mod, known_modules, &tgt_active_rw)
-                            .is_some_and(|(m, _)| cycle_set.contains(&m))
-                    });
-                    if hits_cycle {
-                        touches_cycle = true;
-                        break;
-                    }
-                    let mut uem = Emitter::new("", false);
-                    uem.known_modules = known_modules.clone();
-                    uem.module_path = format!("{pkg_name}::{}", tgt_mod.replace('.', "::"));
-                    uem.crate_use_rewrites = tgt_active_rw.clone();
-                    uem.emit_item(&syn::Item::Use(iu.clone()));
-                    for line in uem.out.lines() {
-                        let t = line.trim();
-                        if !t.is_empty() && !t.starts_with("//") {
-                            needed_use_lines.push(t.to_owned());
+                        if !is_sel {
+                            continue;
+                        }
+                        let refs = collect_item_ident_tokens(item);
+                        for (dep_idx, dep_raw, dep_esc, _) in &decls {
+                            if !selected.contains(dep_idx) && refs.contains(dep_raw) {
+                                selected.insert(*dep_idx);
+                                extracted_raw.insert(dep_raw.clone());
+                                extracted_esc.insert(dep_esc.clone());
+                                changed = true;
+                            }
                         }
                     }
                 }
-            }
-            if touches_cycle {
-                continue;
-            }
+                let mut all_refs = BTreeSet::new();
+                for &idx in &selected {
+                    all_refs.extend(collect_item_ident_tokens(&tgt_file.items[idx]));
+                }
+                let mut needed_use_lines = Vec::new();
+                if let Some(extra_uses) = res.extra_header_uses.get(tgt_rel) {
+                    for line in extra_uses {
+                        let trimmed = line.trim();
+                        if let Some(path) = trimmed
+                            .strip_prefix("pub ")
+                            .unwrap_or(trimmed)
+                            .strip_prefix("use ")
+                        {
+                            let base = path.split_once(" as ").map_or(path, |(_, a)| a.trim());
+                            let nm = base.rsplit('.').next().unwrap_or(base);
+                            let hits_cycle =
+                                resolve_use_target_mod(path, tgt_mod, known_modules, &tgt_active_rw)
+                                    .is_some_and(|(m, _)| cycle_set.contains(&m));
+                            if nm == "*" || all_refs.contains(nm) {
+                                if hits_cycle {
+                                    return None;
+                                }
+                                needed_use_lines.push(trimmed.to_owned());
+                            }
+                        }
+                    }
+                }
+                for (item_idx, item) in tgt_file.items.iter().enumerate() {
+                    if already_skip.is_some_and(|s| s.contains(&item_idx)) {
+                        continue;
+                    }
+                    if let syn::Item::Use(iu) = item {
+                        let mut leaves = Vec::new();
+                        collect_use_leaves(&iu.tree, Vec::new(), &mut leaves);
+                        let ref_leaves: Vec<&String> = leaves
+                            .iter()
+                            .filter(|l| {
+                                let base = l.split_once(" as ").map_or(l.as_str(), |(_, a)| a.trim());
+                                let nm = base.rsplit('.').next().unwrap_or(base);
+                                nm == "*" || all_refs.contains(nm)
+                            })
+                            .collect();
+                        if ref_leaves.is_empty() {
+                            continue;
+                        }
+                        if ref_leaves.iter().any(|l| {
+                            resolve_use_target_mod(l, tgt_mod, known_modules, &tgt_active_rw)
+                                .is_some_and(|(m, _)| cycle_set.contains(&m))
+                        }) {
+                            return None;
+                        }
+                        let any_unreferenced_hits_cycle = leaves.len() != ref_leaves.len()
+                            && leaves.iter().any(|l| {
+                                resolve_use_target_mod(l, tgt_mod, known_modules, &tgt_active_rw)
+                                    .is_some_and(|(m, _)| cycle_set.contains(&m))
+                            });
+                        if any_unreferenced_hits_cycle {
+                            let vis_pfx = if matches!(iu.vis, syn::Visibility::Public(_)) {
+                                "pub "
+                            } else {
+                                ""
+                            };
+                            for l in ref_leaves {
+                                let (raw_path, alias) = l
+                                    .split_once(" as ")
+                                    .map_or((l.as_str(), None), |(p, a)| (p.trim(), Some(a.trim())));
+                                let target = resolve_use_target_mod(
+                                    l,
+                                    tgt_mod,
+                                    known_modules,
+                                    &tgt_active_rw,
+                                )
+                                .map_or_else(
+                                    || raw_path.to_owned(),
+                                    |(m, it)| format!("crate.{m}.{it}"),
+                                );
+                                match alias {
+                                    Some(a) => needed_use_lines.push(format!("{vis_pfx}use {target} as {a}")),
+                                    None => needed_use_lines.push(format!("{vis_pfx}use {target}")),
+                                }
+                            }
+                        } else {
+                            let mut uem = Emitter::new("", false);
+                            uem.known_modules = known_modules.clone();
+                            uem.module_path = format!("{pkg_name}::{}", tgt_mod.replace('.', "::"));
+                            uem.crate_use_rewrites = tgt_active_rw.clone();
+                            uem.emit_item(&syn::Item::Use(iu.clone()));
+                            for line in uem.out.lines() {
+                                let t = line.trim();
+                                if !t.is_empty() && !t.starts_with("//") {
+                                    needed_use_lines.push(t.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                Some((selected, extracted_esc, needed_use_lines))
+            };
+            let (extracted_needed, selected, extracted_esc, needed_use_lines) =
+                if let Some((sel, esc, uses)) = try_extract(&needed_items) {
+                    (needed_items.clone(), sel, esc, uses)
+                } else {
+                    let mut subset = BTreeSet::new();
+                    for nm in &needed_items {
+                        let single = BTreeSet::from([nm.clone()]);
+                        if try_extract(&single).is_some() {
+                            subset.insert(nm.clone());
+                        }
+                    }
+                    let Some((sel, esc, uses)) = try_extract(&subset) else {
+                        continue;
+                    };
+                    (subset, sel, esc, uses)
+                };
             let all_pub = selected
                 .iter()
                 .all(|idx| {
@@ -2605,7 +2699,7 @@ fn plan_sibling_cycle_breaks(
                 .extend(selected);
             let imp_rel = &files[file_by_mod[imp_mod]].0;
             let rw = res.rewrites_by_rel.entry(imp_rel.clone()).or_default();
-            for nm in &needed_items {
+            for nm in &extracted_needed {
                 rw.insert(format!("{tgt_mod}.{nm}"), format!("crate.{shared_dot}.{nm}"));
             }
             res.extracted_files.push((
