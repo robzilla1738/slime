@@ -145,7 +145,15 @@ impl BloodCtx<'_> {
                 "std.f32" | "std.f64",
                 "pow" | "ln" | "exp" | "exp2" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt"
                 | "cbrt" | "min" | "max" | "clamp" | "copysign" | "from_bits" | "fma"
-                | "rem_euclid",
+                | "rem_euclid"
+                | "ceil"
+                | "floor"
+                | "fract"
+                | "black_box"
+                | "acos"
+                | "atan2"
+                | "hypot"
+                | "lerp",
             ) => Some(class[4..].into()),
             (
                 "std.BitSet",
@@ -254,6 +262,39 @@ impl BloodCtx<'_> {
             ("std.rand", "seeded") => Some("_BloodRng".into()),
             ("std.enc", "hex_decode") => Some("Result<u64, Malformed>".into()),
             ("std.enc", "hex_32" | "hex_str") => Some("String".into()),
+            ("std.json", "str_encoded_len") => Some("u64".into()),
+            (_, "into_str_lossy") if self.infer_expr_type(owner).as_deref() == Some("Vec<u8>") => {
+                Some(
+                    if self.compact_text {
+                        "_BloodText"
+                    } else {
+                        "String"
+                    }
+                    .into(),
+                )
+            }
+            ("std.json", "key_eq") => Some("bool".into()),
+            ("std.json", "key_str") => Some(format!(
+                "Result<{}, _BloodJsonBad>",
+                if self.compact_text {
+                    "_BloodText"
+                } else {
+                    "String"
+                }
+            )),
+            (_, "read_str") if self.infer_expr_type(owner).as_deref() == Some("_BloodJsonPull") => {
+                Some(format!(
+                    "Result<{}, _BloodJsonBad>",
+                    if self.compact_text {
+                        "_BloodText"
+                    } else {
+                        "String"
+                    }
+                ))
+            }
+            (_, "view") if self.infer_expr_type(owner).as_deref() == Some("_BloodOptionalText") => {
+                Some("Option<str>".into())
+            }
             ("std.text", "from_hex") => Some("Result<Vec<u8>, Malformed>".into()),
             ("std.bytes", "utf8_safe_prefix_len") => Some("u64".into()),
             ("std.bytes", "load_i16_be" | "load_i16_le") => Some("i16".into()),
@@ -752,6 +793,56 @@ pub enum Ordering { Less, Equal, Greater }",
                 self.render_expr(&b.2, Some("str"))
             ));
         }
+        if matches!(
+            method,
+            "insert" | "get" | "contains" | "contains_bytes" | "contains_str" | "remove"
+        ) {
+            if let Some(ty) = self
+                .infer_expr_type(owner)
+                .filter(|t| t.starts_with("Map<"))
+            {
+                let map = self.render_expr(owner, None);
+                if !ty.starts_with("Map<String, ") {
+                    if let ("contains", [key]) = (method, args) {
+                        return Some(format!(
+                            "{map}.contains_key({})",
+                            self.render_expr(&key.2, None)
+                        ));
+                    }
+                } else {
+                    return match (method, args) {
+                        ("contains_bytes", [key]) => {
+                            let bytes = self.render_expr(&key.2, Some("[u8]"));
+                            let mut local = "_blood_key".to_owned();
+                            while self.lookup_type(&local).is_some() {
+                                local.push('_');
+                            }
+                            Some(format!("(match str.view_utf8({bytes}) {{ .Some({local}) => {map}.contains_key({local}), .None => false }})"))
+                        }
+                        ("contains" | "contains_str" | "get" | "remove", [key]) => {
+                            let op = if method.starts_with("contains") {
+                                "contains_key"
+                            } else {
+                                method
+                            };
+                            Some(format!(
+                                "{map}.{op}({})",
+                                self.render_expr(&key.2, Some("str"))
+                            ))
+                        }
+                        ("insert", [key, value]) => {
+                            let element = ty.strip_prefix("Map<String, ")?.strip_suffix('>')?;
+                            Some(format!(
+                                "{map}.insert({}, {})",
+                                self.render_expr(&key.2, Some("String")),
+                                self.render_expr(&value.2, Some(element))
+                            ))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
         if let ("insert" | "contains_str", [key]) = (method, args) {
             if self.infer_expr_type(owner).as_deref() == Some("Set<String>") {
                 let op = if method == "insert" {
@@ -841,6 +932,37 @@ pub enum Ordering { Less, Equal, Greater }",
             let name = format!("_blood_{elem}_{method}{n}");
             let slice = format!("[{elem}]");
             return match (method, args) {
+                ("min", [a, b]) => {
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(a: {ty}, b: {ty}) -> {ty} {{
+    let mut out = a
+    for i in 0usize..{n}usize {{ if b[i] < out[i] {{ out[i] = b[i] }} }}
+    out
+}}"
+                        ),
+                    );
+                    Some(format!(
+                        "{name}({}, {})",
+                        self.render_expr(&a.2, Some(&ty)),
+                        self.render_expr(&b.2, Some(&ty))
+                    ))
+                }
+                ("reduce_min" | "reduce_max", [v]) => {
+                    let cmp = if method == "reduce_min" { "<" } else { ">" };
+                    self.declare(
+                        &name,
+                        &format!(
+                            "fn {name}(v: {ty}) -> {elem} {{
+    let mut acc = v[0]
+    for i in 1usize..{n}usize {{ if v[i] {cmp} acc {{ acc = v[i] }} }}
+    acc
+}}"
+                        ),
+                    );
+                    Some(format!("{name}({})", self.render_expr(&v.2, Some(&ty))))
+                }
                 ("reduce_add", [v]) if elem.starts_with('f') => {
                     self.declare(
                         &name,
@@ -1139,7 +1261,7 @@ pub enum Ordering { Less, Equal, Greater }",
         }
         match (class, method, args) {
             ("std.bytes.Bytes", "from_vec", [v]) => return Some(self.render_expr(&v.2, None)),
-            ("std.bytes.Bytes", "new", []) => return Some("Vec.<u8>.new()".into()),
+            ("std.bytes.Bytes", "new", []) => return Some("Vec.<u8>.with_capacity(0usize)".into()),
             ("std.bytes.Bytes", "with_capacity", [n]) => {
                 return Some(format!(
                     "Vec.<u8>.with_capacity({})",
@@ -1661,21 +1783,49 @@ pub enum Ordering { Less, Equal, Greater }",
             (ty, "copy_within", _) if ty.starts_with("Vec<") => {
                 self.bytes_method(owner, method, args)
             }
-            ("Vec<u8>", "push_u64", [value]) => {
-                self.required
-                    .insert("std.io.fmt_u64".into(), "_blood_fmt_u64".into());
-                self.declare(
-                    "push_u64",
-                    "fn _blood_push_u64(mut dst: Vec<u8>, value: u64) {
-    let mut buf = [0u8; 20]
-    let length = _blood_fmt_u64(value, mut buf, 0usize).unwrap()
-    for i in 0usize..length { dst.push(buf[i]) }
+            ("Vec<u8>", "into_str_lossy", []) => {
+                self.declare("from_utf8_lossy", LOSSY);
+                if self.compact_text {
+                    self.declare(
+                        "bytes_text",
+                        "fn _blood_bytes_text(take bytes: Vec<u8>) -> _BloodText {
+    let n = bytes.len()
+    if str.view_utf8(bytes.as_slice()).is_none() {
+        return _BloodText.from_str(_blood_utf8_lossy(bytes.as_slice()).as_str())
+    }
+    if n > 23usize { return _BloodText { short: [0u8; 23], count: n, spill: bytes, static_id: 0u32 } }
+    _BloodText.from_str(str.view_utf8(bytes.as_slice()).unwrap())
 }",
+                    );
+                    Some(format!(
+                        "_blood_bytes_text({})",
+                        self.render_expr(owner, None)
+                    ))
+                } else {
+                    Some(format!(
+                        "_blood_utf8_lossy({}.as_slice())",
+                        self.render_expr(owner, None)
+                    ))
+                }
+            }
+            ("Vec<u8>", "push_u64" | "push_i64", [value]) => {
+                let ty = method.strip_prefix("push_")?;
+                self.required
+                    .insert(format!("std.io.fmt_{ty}"), format!("_blood_fmt_{ty}"));
+                self.declare(
+                    method,
+                    &format!(
+                        "fn _blood_{method}(mut dst: Vec<u8>, value: {ty}) {{
+    let mut buf = [0u8; 20]
+    let length = _blood_fmt_{ty}(value, mut buf, 0usize).unwrap()
+    for i in 0usize..length {{ dst.push(buf[i]) }}
+}}"
+                    ),
                 );
                 Some(format!(
-                    "_blood_push_u64(mut {}, {})",
+                    "_blood_{method}(mut {}, {})",
                     self.render_expr(owner, None),
-                    self.render_expr(&value.2, Some("u64"))
+                    self.render_expr(&value.2, Some(ty))
                 ))
             }
             ("Vec<u8>", _, _) => {
@@ -1811,7 +1961,22 @@ pub enum Ordering { Less, Equal, Greater }",
             ("into_vec", []) => Some(recv),
             ("into_str", []) => {
                 self.declare_utf8_decode();
-                Some(format!("_blood_decode({recv}.as_slice())"))
+                if self.compact_text {
+                    self.declare(
+                        "bytes_into_text",
+                        "fn _blood_bytes_into_text(take bytes: Vec<u8>) -> Result<_BloodText, Malformed> {
+    if str.view_utf8(bytes.as_slice()).is_none() {
+        return Err(_blood_malformed(bytes.as_slice(), 0usize))
+    }
+    let n = bytes.len()
+    if n > 23usize { return Ok(_BloodText { short: [0u8; 23], count: n, spill: bytes, static_id: 0u32 }) }
+    Ok(_BloodText.from_str(str.view_utf8(bytes.as_slice()).unwrap()))
+}",
+                    );
+                    Some(format!("_blood_bytes_into_text({recv})"))
+                } else {
+                    Some(format!("_blood_decode({recv}.as_slice())"))
+                }
             }
             ("consume", [v]) => {
                 self.declare(
@@ -2003,9 +2168,19 @@ impl BloodCtx<'_> {
             ("rem_euclid", 2) => "let r = x % y\n    if r < 0.0 { r + y.abs() } else { r }".into(),
             ("ln", 1) => "x.log()".into(),
             ("exp2", 1) => "exp2(x)".into(),
-            ("exp" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt", 1) => {
+            ("exp" | "log2" | "sin" | "cos" | "abs" | "round" | "sqrt" | "ceil" | "floor", 1) => {
                 format!("x.{method}()")
             }
+            ("fract", 1) => format!("if x >= 0.0{ty} {{ x - x.floor() }} else {{ x - x.ceil() }}"),
+            ("black_box", 1) => "x".into(),
+            ("acos", 1) => "acos(x)".into(),
+            ("atan2", 2) => "atan2(x, y)".into(),
+            ("hypot", 2) => format!(
+                "let ax = x.abs()\n    let ay = y.abs()\n    let inf = {ty}.from_bits({exponent})\n    if ax == inf || ay == inf {{ return inf }}\n    if ax != ax || ay != ay {{ return ax + ay }}\n    let m = ax.max(ay)\n    if m == 0.0{ty} {{ 0.0{ty} }} else {{ let sx = ax / m\n        let sy = ay / m\n        m * (sx * sx + sy * sy).sqrt() }}"
+            ),
+            ("lerp", 3) => format!(
+                "if x != x || y != y || z != z {{ return x + y + z }}\n    if (x <= 0.0{ty} && y >= 0.0{ty}) || (x >= 0.0{ty} && y <= 0.0{ty}) {{ return z * y + (1.0{ty} - z) * x }}\n    if z == 1.0{ty} {{ return y }}\n    let r = x + z * (y - x)\n    if r != r {{ return r }}\n    if (z > 1.0{ty}) == (y > x) {{ r.max(y) }} else {{ r.min(y) }}"
+            ),
             ("pow" | "min" | "max", 2) => format!("x.{method}(y)"),
             ("clamp", 3) => "x.clamp(y, z)".into(),
             _ => return None,

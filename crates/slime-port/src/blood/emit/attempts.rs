@@ -117,6 +117,63 @@ impl BloodCtx<'_> {
         *callback == super::safe_ident(name) && self.lookup_type(callback).as_ref() == Some(ty)
     }
 
+    pub(super) fn infer_closure_error(&self, stmts: &[Stmt]) -> Option<String> {
+        for stmt in stmts {
+            if let Some(err) = self.infer_stmt_error(stmt) {
+                return Some(err);
+            }
+        }
+        None
+    }
+
+    fn infer_stmt_error(&self, stmt: &Stmt) -> Option<String> {
+        match stmt {
+            Stmt::Fail(expr, _) => self.infer_expr_type(expr),
+            Stmt::Expr(expr)
+            | Stmt::Return(Some(expr), _)
+            | Stmt::Assign { value: expr, .. }
+            | Stmt::Let { init: expr, .. } => self.infer_expr_error(expr),
+            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+                self.infer_closure_error(body)
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_expr_error(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::TryQ(call, _) => {
+                let Expr::Call { callee, .. } = call.as_ref() else {
+                    return None;
+                };
+                if let Expr::Field(recv, method, _) = callee.as_ref() {
+                    if let Some(ty) = self.infer_expr_type(recv) {
+                        let key = super::safe_ident(&format!("{ty}.{method}"));
+                        if let Some(err) = self.failures.get(&key) {
+                            return Some(err.clone());
+                        }
+                    }
+                }
+                let key = super::safe_ident(&super::intrinsics::path(callee)?);
+                self.failures.get(&key).cloned().or_else(|| {
+                    let ty = self.lookup_type(&key)?;
+                    let (_, rest) = ty.rsplit_once(") -> Result<")?;
+                    let (_, error) = rest.rsplit_once(", ")?;
+                    Some(error.strip_suffix('>')?.into())
+                })
+            }
+            Expr::Call { args, .. } => args.iter().find_map(|(_, _, a)| self.infer_expr_error(a)),
+            Expr::Closure { body, .. } => self.infer_closure_error(body),
+            Expr::Match { arms, .. } => arms.iter().find_map(|a| self.infer_expr_error(&a.body)),
+            Expr::Block(stmts, _) => self.infer_closure_error(stmts),
+            Expr::If { cond, then_body, else_body, .. } => self
+                .infer_expr_error(cond)
+                .or_else(|| self.infer_closure_error(then_body))
+                .or_else(|| else_body.as_deref().and_then(|e| self.infer_expr_error(e))),
+            _ => None,
+        }
+    }
+
     pub(super) fn visitor_closure(
         &mut self,
         body: &[Stmt],
@@ -124,37 +181,42 @@ impl BloodCtx<'_> {
         reads: &str,
         expected: Option<&str>,
     ) -> String {
+        let ret_ty = expected
+            .and_then(|ty| ty.rsplit_once(") -> Result<"))
+            .and_then(|(_, rest)| rest.strip_suffix('>'))
+            .and_then(|inner| super::type_components(inner).next())
+            .unwrap_or("()");
         let forwarded = self.current_failure.as_ref().filter(|error| {
-            expected.is_some_and(|ty| ty.ends_with(&format!(") -> Result<(), {error}>")))
+            expected.is_some_and(|ty| ty.ends_with(&format!(", {error}>")))
         });
         let error = forwarded
             .cloned()
-            .or_else(|| {
-                body.iter().find_map(|stmt| {
-                    let Stmt::Expr(Expr::TryQ(call, _)) = stmt else {
-                        return None;
-                    };
-                    let Expr::Call { callee, .. } = call.as_ref() else {
-                        return None;
-                    };
-                    let key = super::safe_ident(&super::intrinsics::path(callee)?);
-                    self.failures.get(&key).cloned().or_else(|| {
-                        let ty = self.lookup_type(&key)?;
-                        let (_, error) = ty.rsplit_once(") -> Result<(), ")?;
-                        Some(error.strip_suffix('>')?.into())
-                    })
-                })
-            })
+            .or_else(|| self.infer_closure_error(body))
             .unwrap_or_else(|| "()".into());
         let outer_test = std::mem::replace(&mut self.in_test_body, false);
         let outer_fails = std::mem::replace(&mut self.in_fails_fn, true);
-        let outer_ret = self.cur_ret_ty.replace("()".into());
+        let outer_err = if error != "()" {
+            self.current_failure.replace(error.clone())
+        } else {
+            self.current_failure.clone()
+        };
+        let outer_ret = self.cur_ret_ty.replace(ret_ty.into());
         let block = self.render_inline_block(body);
         self.cur_ret_ty = outer_ret;
+        self.current_failure = outer_err;
         self.in_test_body = outer_test;
         self.in_fails_fn = outer_fails;
+        let tail_propagates = ret_ty == "()"
+            && error != "()"
+            && body.len() == 1
+            && matches!(&body[0], Stmt::Expr(e) if self.propagates_visitor_failure(e));
+        let tail = if ret_ty == "()" && !tail_propagates {
+            "\nOk(())"
+        } else {
+            ""
+        };
         format!(
-            "|{}| -> Result<(), {error}> {{ {reads}{block}\nOk(()) }}",
+            "|{}| -> Result<{ret_ty}, {error}> {{ {reads}{block}{tail} }}",
             inputs.join(", ")
         )
     }
@@ -223,7 +285,11 @@ impl BloodCtx<'_> {
             return None;
         };
         let ty = self.infer_expr_type(value)?;
-        let element = ty.strip_prefix("Option<")?.strip_suffix('>')?;
+        let element = if ty == "_BloodOptionalText" {
+            "str"
+        } else {
+            ty.strip_prefix("Option<")?.strip_suffix('>')?
+        };
         let read = self.render_expr(value, None);
         let missing = self.render_expr(body, Some(element));
         Some(format!(
@@ -245,9 +311,13 @@ impl BloodCtx<'_> {
         }
         let test = std::mem::replace(&mut self.in_test_body, false);
         let fails = std::mem::replace(&mut self.in_fails_fn, true);
+        let outer_err = self.current_failure.replace(error.to_owned());
+        let outer_attempt = std::mem::replace(&mut self.in_attempt, true);
         let outer = self.cur_ret_ty.replace(ty.clone());
         let code = self.render_block_with_type(body, Some(&ty));
         self.cur_ret_ty = outer;
+        self.in_attempt = outer_attempt;
+        self.current_failure = outer_err;
         self.in_test_body = test;
         self.in_fails_fn = fails;
         format!(

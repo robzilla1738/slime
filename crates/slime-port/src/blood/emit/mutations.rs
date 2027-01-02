@@ -129,6 +129,7 @@ impl BloodCtx<'_> {
                                 | "sort_unstable"
                                 | "shuffle"
                                 | "range_u64"
+                                | "range_i64"
                                 | "update"
                                 | "pick"
                                 | "show"
@@ -151,6 +152,7 @@ impl BloodCtx<'_> {
                                 | "insert_copy"
                                 | "remove_copy"
                                 | "push_u64"
+                                | "push_i64"
                                 | "remove"
                                 | "swap"
                                 | "reverse"
@@ -161,6 +163,16 @@ impl BloodCtx<'_> {
                                 | "push_scalar"
                                 | "push_byte"
                                 | "push_bytes"
+                                | "skip_value"
+                                | "read_str"
+                                | "read_str_raw"
+                                | "read_raw"
+                                | "read_i64"
+                                | "read_null"
+                                | "enter_object"
+                                | "enter_array"
+                                | "next_field_key"
+                                | "next_elem_kind"
                                 | "push_u16_le"
                                 | "push_u32_le"
                                 | "put_u64_le"
@@ -203,8 +215,17 @@ impl BloodCtx<'_> {
             }
             Expr::Match {
                 scrutinee, arms, ..
+            } => {
+                self.scan_expr_mut(scrutinee, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.scan_expr_mut(g, out);
+                    }
+                    self.scan_expr_mut(&arm.body, out);
+                }
             }
-            | Expr::Catch(scrutinee, arms, _) => {
+            Expr::Catch(scrutinee, arms, _) => {
+                self.scan_attempt_takes(scrutinee, out);
                 self.scan_expr_mut(scrutinee, out);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
@@ -282,5 +303,72 @@ fn place_root_ident(expr: &Expr) -> Option<String> {
         Expr::Ident(s, _) => Some(s.clone()),
         Expr::Field(base, _, _) | Expr::Index(base, _, _) => place_root_ident(base),
         _ => None,
+    }
+}
+
+impl BloodCtx<'_> {
+    fn scan_attempt_takes(&self, expr: &Expr, out: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                self.scan_attempt_takes(callee, out);
+                for (_, is_take, arg) in args {
+                    if *is_take {
+                        if let Expr::Ident(name, _) = arg {
+                            out.insert(safe_ident(name));
+                        }
+                    }
+                    self.scan_attempt_takes(arg, out);
+                }
+            }
+            Expr::Block(stmts, _) | Expr::Closure { body: stmts, .. } => {
+                for stmt in stmts {
+                    match stmt {
+                        Stmt::Let { init: e, .. }
+                        | Stmt::Assign { value: e, .. }
+                        | Stmt::Expr(e)
+                        | Stmt::Return(Some(e), _)
+                        | Stmt::Fail(e, _) => self.scan_attempt_takes(e, out),
+                        Stmt::For { iter, body, .. } => {
+                            self.scan_attempt_takes(iter, out);
+                            for s in body {
+                                if let Stmt::Expr(e) = s {
+                                    self.scan_attempt_takes(e, out);
+                                }
+                            }
+                        }
+                        Stmt::While { cond, body, .. } => {
+                            self.scan_attempt_takes(cond, out);
+                            for s in body {
+                                if let Stmt::Expr(e) = s {
+                                    self.scan_attempt_takes(e, out);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expr::TryQ(e, _) | Expr::Paren(e, _) | Expr::Unary(_, e, _) | Expr::Field(e, _, _) => {
+                self.scan_attempt_takes(e, out);
+            }
+            Expr::If { cond, then_body, else_body, .. } => {
+                self.scan_attempt_takes(cond, out);
+                for s in then_body {
+                    if let Stmt::Let { init: e, .. } | Stmt::Expr(e) = s {
+                        self.scan_attempt_takes(e, out);
+                    }
+                }
+                if let Some(el) = else_body {
+                    self.scan_attempt_takes(el, out);
+                }
+            }
+            Expr::Match { scrutinee, arms, .. } | Expr::Catch(scrutinee, arms, _) => {
+                self.scan_attempt_takes(scrutinee, out);
+                for arm in arms {
+                    self.scan_attempt_takes(&arm.body, out);
+                }
+            }
+            _ => {}
+        }
     }
 }

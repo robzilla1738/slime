@@ -1,12 +1,16 @@
-// A Blood string keeps the first 23 bytes inline until it spills.
+// A Blood string keeps the first 23 bytes inline or references a static literal until it spills.
 struct _BloodText {
     short: [u8; 23],
     count: usize,
     spill: Vec<u8>,
+    static_id: u32,
 }
 impl _BloodText {
     fn new() -> _BloodText {
-        _BloodText { short: [0u8; 23], count: 0usize, spill: Vec.with_capacity(0usize) }
+        _BloodText { short: [0u8; 23], count: 0usize, spill: Vec.with_capacity(0usize), static_id: 0u32 }
+    }
+    fn from_static(id: u32, len: usize) -> _BloodText {
+        _BloodText { short: [0u8; 23], count: len, spill: Vec.with_capacity(0usize), static_id: id }
     }
     fn from_str(s: str) -> _BloodText {
         let mut text = _BloodText.new()
@@ -37,6 +41,17 @@ impl _BloodText {
     // Reserve is capacity-only. Cross to external storage once the logical
     // length exceeds 23 and clear the former prefix for structural equality.
     fn prepare_append(mut self, extra: usize) -> bool {
+        if self.static_id != 0u32 {
+            let src = _blood_static_str(self.static_id).as_bytes()
+            self.static_id = 0u32
+            if self.count + extra > 23usize {
+                self.reserve(extra)
+                for i in 0usize..src.len() { self.spill.push(src[i]) }
+                return true
+            }
+            for i in 0usize..src.len() { self.short[i] = src[i] }
+            return false
+        }
         if self.count + extra <= 23usize { return false }
         self.reserve(extra)
         if self.count <= 23usize {
@@ -68,13 +83,18 @@ impl _BloodText {
         for i in 0usize..len { self.push_byte(bytes[i]) }
     }
     fn as_str(self) -> str from self {
-        if self.count <= 23usize {
+        if self.static_id != 0u32 {
+            _blood_static_str(self.static_id)
+        } else if self.count <= 23usize {
             str.view_utf8(self.short[..self.count]).unwrap()
         } else {
             str.view_utf8(self.spill.as_slice()).unwrap()
         }
     }
-    fn duplicate(self) -> _BloodText { _BloodText.from_str(self.as_str()) }
+    fn duplicate(self) -> _BloodText {
+        if self.static_id != 0u32 { _BloodText.from_static(self.static_id, self.count) }
+        else { _BloodText.from_str(self.as_str()) }
+    }
 }
 
 fn _blood_decode(bytes: [u8]) -> Result<_BloodText, Malformed> {

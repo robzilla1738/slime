@@ -72,20 +72,32 @@ impl BloodCtx<'_> {
     }
 
     pub(super) fn error_sum(&mut self, errors: &[String]) -> String {
-        let id = format!("_BloodErrors_{}", errors.join("_"));
-        self.declare("From", "trait From<T> { fn from(take value: T) -> Self }");
+        let base_id = format!("_BloodErrors_{}", errors.join("_"));
+        let generic_params: Vec<&str> = errors
+            .iter()
+            .filter(|e| e.len() == 1 && e.as_bytes()[0].is_ascii_uppercase())
+            .map(String::as_str)
+            .collect();
         let variants = errors
             .iter()
             .map(|e| format!("From_{e}({e})"))
             .collect::<Vec<_>>();
-        let mut union = format!("pub enum {id} {{ {} }}", variants.join(", "));
-        for e in errors {
-            union.push_str(&format!(
-                "\nimpl From<{e}> for {id} {{ fn from(take e: {e}) -> {id} {{ .From_{e}(e) }} }}"
-            ));
+        let tparams = if generic_params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", generic_params.join(", "))
+        };
+        let mut union = format!("pub enum {base_id}{tparams} {{ {} }}", variants.join(", "));
+        if generic_params.is_empty() {
+            self.declare("From", "trait From<T> { fn from(take value: T) -> Self }");
+            for e in errors {
+                union.push_str(&format!(
+                    "\nimpl From<{e}> for {base_id} {{ fn from(take e: {e}) -> {base_id} {{ .From_{e}(e) }} }}"
+                ));
+            }
         }
-        self.declare(&id, &union);
-        id
+        self.declare(&base_id, &union);
+        format!("{base_id}{tparams}")
     }
 
     /// Blood keeps low bits in all signed integer conversions. Go through a

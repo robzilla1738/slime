@@ -11,14 +11,68 @@ impl BloodCtx<'_> {
             return false;
         }
         let name = self.fmt_type(&decl.target);
+        if decl.trait_name.as_deref() == Some("std.Eq") {
+            self.equality.insert(name.clone());
+        }
         if decl.trait_name.as_deref() == Some("std.Ord") {
             self.declare(
                 "ordering",
                 "@copy\npub enum Ordering { Less, Equal, Greater }",
             );
         }
+        if decl.trait_name.as_deref() == Some("std.Eq") {
+            self.equality.insert(name.clone());
+        }
         if decl.trait_name.as_deref() == Some("std.Ord") {
             self.declare("ordering_reverse","impl Ordering { pub fn reverse(self) -> Ordering { match self { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } }");
+        }
+        if decl.trait_name.as_deref() == Some("std.Json") {
+            self.declare_pull();
+            let size = self.packed_sizes.get(&name).copied().unwrap_or(24);
+            let gens = super::type_args(&decl.generics);
+            let prev = self.current_impl_target.replace(name.clone());
+            self.em.writeln(&format!("impl{gens} Json for {name} {{"));
+            self.em.indent += 1;
+            self.em.writeln(&format!("fn json_size(self) -> u64 {{ {size}u64 }}"));
+            let mut from_method = None;
+            let mut extras = Vec::new();
+            for method in &decl.methods {
+                let mut f = method.clone();
+                f.is_pub = true;
+                for ty in f
+                    .params
+                    .iter_mut()
+                    .filter_map(|p| p.ty.as_mut())
+                    .chain(f.ret_ty.iter_mut())
+                {
+                    if matches!(ty, TypeExpr::Path { segments, .. } if segments.len() == 1 && segments[0] == "Self") {
+                        *ty = decl.target.clone();
+                    }
+                }
+                if method.name == "to_json" {
+                    self.emit_fn(&f, Some(&name));
+                } else if method.name == "from_json" {
+                    from_method = Some(f);
+                } else {
+                    extras.push(f);
+                }
+            }
+            self.em.indent -= 1;
+            self.em.writeln("}");
+            if let Some(f) = from_method {
+                self.em.writeln(&format!("impl{gens} FromJson for {name} {{"));
+                self.em.indent += 1;
+                self.emit_fn(&f, Some(&name));
+                self.em.indent -= 1;
+                self.em.writeln("}");
+            }
+            for mut f in extras {
+                f.name = format!("{name}.{}", f.name);
+                self.index_item(&crate::blood::ast::Item::Fn(f.clone()), None);
+                self.emit_fn(&f, None);
+            }
+            self.current_impl_target = prev;
+            return true;
         }
         for method in &decl.methods {
             let mut f = method.clone();
@@ -128,6 +182,13 @@ impl BloodCtx<'_> {
             ("std.mem.size_of", []) if types.len() == 1 => {
                 let ty = self.fmt_type(&types[0]);
                 let width = scalar_width(&ty).or_else(|| self.packed_sizes.get(&ty).copied());
+                if width.is_none() && self.json_params.contains(&ty) {
+                    if let Some(var) = self.local_types.iter().rev().find_map(|scope| {
+                        scope.iter().find_map(|(k, v)| (v == &ty).then(|| k.clone()))
+                    }) {
+                        return Some(format!("{var}.json_size()"));
+                    }
+                }
                 if width.is_none() {
                     self.em.diag(
                         "M_BLOOD_LAYOUT",
@@ -265,7 +326,10 @@ impl BloodCtx<'_> {
         if self.helpers.contains_key(&id) || !self.cloning.insert(id.clone()) {
             return call;
         }
-        let body = if let Some(elem) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
+        let body = if let Some(elem) = ty.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
+            let clone = self.clone_value(elem, "value");
+            format!("match input {{ Some(value) => Some({clone}), None => None }}")
+        } else if let Some(elem) = ty.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
             let clone = self.clone_value(elem, "input[i]");
             format!("let mut output: {ty} = Vec.with_capacity(input.len())\nfor i in 0usize..input.len() {{ output.push({clone}) }}\noutput")
         } else if self.defaults.contains_key(ty) {
@@ -355,7 +419,7 @@ impl BloodCtx<'_> {
 }}
 impl {name} {{
     fn new() -> {name} {{
-        {name} {{ heads: Map.new(), keys: Vec.new(), values: Vec.new(), next: Vec.new() }}
+        {name} {{ heads: Map.new(), keys: Vec.with_capacity(0usize), values: Vec.with_capacity(0usize), next: Vec.with_capacity(0usize) }}
     }}
     fn find(self, key: {key}, hash: u64) -> Option<usize> {{
         let mut at = self.heads.get(hash)
@@ -411,31 +475,65 @@ impl BloodCtx<'_> {
         {
             return;
         }
-        let mut fields = Vec::with_capacity(st.fields.len());
-        for field in &st.fields {
-            let layout = match &field.ty {
-                TypeExpr::Slice(_) => (16, 8),
-                _ => {
-                    let Some(n) = scalar_width(&self.fmt_type(&field.ty)) else {
-                        return;
-                    };
-                    (n, n)
+        self.pending_layouts.push((st.clone(), alias.map(str::to_owned)));
+    }
+
+    pub(super) fn resolve_layouts(&mut self) {
+        let pending = std::mem::take(&mut self.pending_layouts);
+        loop {
+            let before = self.packed_layouts.len();
+            for (st, alias) in &pending {
+                let key = safe_ident(alias.as_deref().unwrap_or(&st.name));
+                if self.packed_layouts.contains_key(&key) {
+                    continue;
                 }
-            };
-            fields.push(layout);
+                let mut fields = Vec::with_capacity(st.fields.len());
+                let mut resolved = true;
+                for field in &st.fields {
+                    let Some(layout) = self.type_layout(&field.ty) else {
+                        resolved = false;
+                        break;
+                    };
+                    fields.push(layout);
+                }
+                if !resolved {
+                    continue;
+                }
+                if !st.attrs.iter().any(|a| a.name == "repr") {
+                    fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
+                }
+                let mut size = 0u64;
+                let mut alignment = 1u64;
+                for (width, align) in fields {
+                    size = size.next_multiple_of(align) + width;
+                    alignment = alignment.max(align);
+                }
+                let total = size.next_multiple_of(alignment);
+                self.packed_layouts.insert(key.clone(), (total, alignment));
+                self.packed_sizes.insert(key, total);
+            }
+            if self.packed_layouts.len() == before {
+                break;
+            }
         }
-        if !st.attrs.iter().any(|a| a.name == "repr") {
-            fields.sort_by_key(|(_, alignment)| std::cmp::Reverse(*alignment));
+    }
+
+    fn type_layout(&self, ty: &TypeExpr) -> Option<(u64, u64)> {
+        match ty {
+            TypeExpr::Slice(_) => Some((16, 8)),
+            TypeExpr::Array(elem, len) => {
+                let (w, a) = self.type_layout(elem)?;
+                let n = len.parse::<u64>().ok()?;
+                Some((w.next_multiple_of(a) * n, a))
+            }
+            _ => {
+                let name = self.fmt_type(ty);
+                if let Some(w) = scalar_width(&name) {
+                    Some((w, w))
+                } else {
+                    self.packed_layouts.get(&safe_ident(&name)).copied()
+                }
+            }
         }
-        let mut size = 0u64;
-        let mut alignment = 1;
-        for (width, align) in fields {
-            size = size.next_multiple_of(align) + width;
-            alignment = alignment.max(align);
-        }
-        self.packed_sizes.insert(
-            safe_ident(alias.unwrap_or(&st.name)),
-            size.next_multiple_of(alignment),
-        );
     }
 }

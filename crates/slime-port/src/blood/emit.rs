@@ -50,6 +50,8 @@ struct BloodCtx<'a> {
     failures: BTreeMap<String, String>,
     multi_errors: BTreeMap<String, Vec<String>>,
     packed_sizes: BTreeMap<String, u64>,
+    packed_layouts: BTreeMap<String, (u64, u64)>,
+    pending_layouts: Vec<(StructDecl, Option<String>)>,
     /// True when the active function carries `@overflow(wrap)`.
     wrapping_ops: bool,
     uses_workers: bool,
@@ -58,7 +60,13 @@ struct BloodCtx<'a> {
     pool_in_scope: bool,
     /// True when the active function had a Blood `fails { ... }` clause.
     in_fails_fn: bool,
+    in_attempt: bool,
     current_failure: Option<String>,
+    reused_matches: BTreeSet<String>,
+    static_texts: Vec<String>,
+    static_text_ids: BTreeMap<String, u32>,
+    current_impl_target: Option<String>,
+    json_params: BTreeSet<String>,
     visitors: attempts::Visitors,
     error_union: Option<(String, Vec<String>)>,
     /// Local bindings known to be mutated (reassigned, compound-assigned, passed `mut`, or mutated via field/index/push/truncate).
@@ -88,6 +96,7 @@ struct BloodCtx<'a> {
     equality: BTreeSet<String>,
     aggregates: BTreeMap<String, crate::blood::ast::EnumDecl>,
     view_eq: BTreeSet<String>,
+    eq_structs: BTreeSet<String>,
     enum_tables: BTreeSet<String>,
     defaults: BTreeMap<String, Vec<(String, Expr)>>,
     cloning: BTreeSet<String>,
@@ -145,13 +154,21 @@ pub(super) fn emit_linked(
         failures: BTreeMap::new(),
         multi_errors: BTreeMap::new(),
         packed_sizes: BTreeMap::new(),
+        packed_layouts: BTreeMap::new(),
+        pending_layouts: Vec::new(),
         wrapping_ops: false,
         uses_workers: file.uses_workers,
         needs_pool: BTreeSet::new(),
         scheduler_grant: file.scheduler_grant,
         pool_in_scope: false,
         in_fails_fn: false,
+        in_attempt: false,
         current_failure: None,
+        reused_matches: BTreeSet::new(),
+        static_texts: Vec::new(),
+        static_text_ids: BTreeMap::new(),
+        current_impl_target: None,
+        json_params: BTreeSet::new(),
         visitors: attempts::Visitors::discover(items()),
         error_union: None,
         mut_locals: BTreeSet::new(),
@@ -204,6 +221,7 @@ pub(super) fn emit_linked(
         equality: BTreeSet::from(["_BloodBitSet".into()]),
         aggregates: BTreeMap::new(),
         view_eq: BTreeSet::new(),
+        eq_structs: BTreeSet::new(),
         enum_tables: BTreeSet::new(),
         defaults: BTreeMap::new(),
         cloning: BTreeSet::new(),
@@ -233,6 +251,7 @@ pub(super) fn emit_linked(
             ctx.index_item(item, None);
         }
     }
+    ctx.resolve_layouts();
 
     for projection in ctx
         .projections
@@ -278,6 +297,23 @@ pub(super) fn emit_linked(
         ctx.em.flush_remaining_comments();
     }
     ctx.emit_visitors();
+    if ctx.compact_text {
+        let mut body = String::from("fn _blood_static_str(id: u32) -> str {\n");
+        if ctx.static_texts.is_empty() {
+            body.push_str("    let _ = id\n    \"\"\n}");
+        } else {
+            body.push_str("    match id {\n");
+            for (idx, text) in ctx.static_texts.iter().enumerate() {
+                body.push_str(&format!(
+                    "        {}u32 => {},\n",
+                    idx + 1,
+                    escape_slime_string(text)
+                ));
+            }
+            body.push_str("        _ => \"\",\n    }\n}");
+        }
+        ctx.em.writeln(&body);
+    }
     if ctx.em.out.contains("_BloodUnit")
         || ctx.helpers.values().any(|body| body.contains("_BloodUnit"))
     {
@@ -314,6 +350,12 @@ fn derives_copy(attrs: &[Attr]) -> bool {
     attrs
         .iter()
         .any(|attr| attr.name == "derive" && attr.args.iter().any(|ty| ty == "Copy"))
+}
+
+fn derives_eq(attrs: &[Attr]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.name == "derive" && attr.args.iter().any(|ty| ty == "Eq" || ty == "std.Eq"))
 }
 
 fn computed_constant(expr:&Expr,calls:&BTreeSet<String>)->bool {
@@ -409,6 +451,11 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                 "text.Decoded" => "_BloodDecoded".into(),
                 "json.Token" => "_BloodJsonToken".into(),
                 "json.Bad" => "_BloodJsonBad".into(),
+                "json.Kind" => "_BloodJsonKind".into(),
+                "json.Pull" => "_BloodJsonPull".into(),
+                "json.Surrogate" => "_BloodJsonSurrogate".into(),
+                "json.Writer" => "_BloodJsonWriter".into(),
+                "json.Value" => "_BloodJsonValue".into(),
                 "u64.Wide" => "_BloodWide".into(),
                 "bigint.BigInt" => "BigInt".into(),
                 "buf" => "Vec".to_owned(),
@@ -434,6 +481,7 @@ fn fmt_scoped_type(ty: &TypeExpr, namespace: &[String], nested: &BTreeSet<String
                     .collect();
                 match (base.as_str(), a.as_slice()) {
                     ("Vec" | "Set",[elem]) if elem=="str" => format!("{base}<String>"),
+                    ("Map", [key, value]) if key == "str" => format!("Map<String, {value}>"),
                     ("simd", [elem, width]) if elem=="bool" && matches!(width.as_str(),"2" | "4" | "8" | "16" | "32" | "64") => format!("_Blood_{elem}x{width}"),
                     ("simd", [elem, width]) if intrinsics::lanes(&format!("_Blood_{elem}x{width}")).is_some() => format!("_Blood_{elem}x{width}"),
                     _ => format!("{base}<{}>", a.join(", ")),
@@ -451,8 +499,12 @@ impl BloodCtx<'_> {
                 let id = safe_ident(alias.unwrap_or(&c.name));
                 let ty = self.fmt_type(&c.ty);
                 self.local_types[0].insert(id.clone(), ty);
-                if c.name.contains('.') || !c.is_pub && (matches!(&c.value, Expr::Call { .. }) || matches!(&c.value, Expr::Array(items, _)
-                    if items.iter().any(|item| matches!(item, Expr::DotVariant { .. })))) {
+                if matches!(&c.value, Expr::StructLit { .. })
+                    || !c.is_pub
+                        && (matches!(&c.value, Expr::Call { .. })
+                            || matches!(&c.value, Expr::Array(items, _)
+                                if items.iter().any(|item| matches!(item, Expr::DotVariant { .. }))))
+                {
                     self.enum_tables.insert(id);
                 }
             }
@@ -513,7 +565,10 @@ impl BloodCtx<'_> {
                     self.struct_fields
                         .insert((safe_ident(alias.unwrap_or(&st.name)), fname.clone()), fty.clone());
                 }
-                if (fields.iter().any(|(_,ty)|ty.starts_with('[') || ty.starts_with("Vec<"))
+                if derives_eq(&st.attrs) {
+                    self.eq_structs.insert(safe_ident(alias.unwrap_or(&st.name)));
+                }
+                if (fields.iter().any(|(_,ty)|ty.starts_with('[') || ty.starts_with("Vec<") || matches!(ty.as_str(), "_BloodText" | "_BloodOptionalText"))
                     || !fields.is_empty() && fields.iter().all(|(_,ty)|is_int_type_name(ty) || ty == "bool"))
                     && st.attrs.iter().any(|a|a.name=="derive" && a.args.iter().any(|v| matches!(v.as_str(),"Eq" | "std.Eq"))) {
                     self.view_eq.insert(safe_ident(alias.unwrap_or(&st.name)));
@@ -751,24 +806,50 @@ impl BloodCtx<'_> {
                 let sink = self
                     .writeback
                     .get(&owner)
-                    .and_then(|plan| plan.sink_type(imp.trait_name.as_deref()?));
+                    .and_then(|plan| plan.sink_type(imp.trait_name.as_deref()?))
+                    .map(str::to_owned);
                 self.writing_sink = sink.is_some();
+                let is_json_impl = imp.trait_name.as_deref() == Some("std.Json");
+                let target_ty = sink.as_deref().unwrap_or(&owner);
                 let header = match &imp.trait_name {
+                    Some(tr) if tr == "std.Json" => {
+                        self.declare_pull();
+                        format!("impl{gens} Json for {target_ty} {{")
+                    }
                     Some(tr) => format!(
-                        "impl{gens} {tr}{} for {} {{",
-                        type_args(&arguments),
-                        sink.unwrap_or(&owner)
+                        "impl{gens} {tr}{} for {target_ty} {{",
+                        type_args(&arguments)
                     ),
                     None => format!("impl{gens} {owner} {{"),
                 };
+                self.current_impl_target = Some(owner.clone());
                 self.em.writeln(&header);
                 self.em.indent += 1;
+                if is_json_impl {
+                    let size = self.packed_sizes.get(&owner).copied().unwrap_or(24);
+                    self.em.writeln(&format!("fn json_size(self) -> u64 {{ {size}u64 }}"));
+                }
+                let mut extras = Vec::new();
                 for m in &imp.methods {
-                    self.emit_fn(m, Some(&owner));
+                    if is_json_impl && !matches!(m.name.as_str(), "to_json" | "from_json") {
+                        extras.push(m);
+                    } else {
+                        self.emit_fn(m, Some(&owner));
+                    }
                 }
                 self.writing_sink = false;
                 self.em.indent -= 1;
                 self.em.writeln("}");
+                if !extras.is_empty() {
+                    self.em.writeln(&format!("impl{gens} {owner} {{"));
+                    self.em.indent += 1;
+                    for m in extras {
+                        self.emit_fn(m, Some(&owner));
+                    }
+                    self.em.indent -= 1;
+                    self.em.writeln("}");
+                }
+                self.current_impl_target = None;
                 self.em.writeln("");
             }
             Item::Unsupported {
@@ -914,6 +995,218 @@ impl BloodCtx<'_> {
         format!(" uses {{ {} }}", mapped.join(", "))
     }
 
+    fn eq_field_expr(&mut self, ty: &str, a: &str, b: &str) -> String {
+        if let Some(elem) = ty
+            .strip_prefix("Vec<")
+            .and_then(|s| s.strip_suffix('>'))
+            .filter(|elem| {
+                matches!(*elem, "_BloodText" | "_BloodOptionalText")
+                    || self.equality.contains(*elem)
+                    || self.view_eq.contains(*elem)
+                    || self.eq_structs.contains(*elem)
+                    || self.aggregates.get(*elem).is_some_and(|e| derives_eq(&e.attrs))
+            })
+        {
+            let elem_cmp = if elem == "_BloodText" {
+                "a[i].as_str() == b[i].as_str()".to_owned()
+            } else if elem == "_BloodOptionalText" {
+                "a[i].view() == b[i].view()".to_owned()
+            } else if self.equality.contains(elem) {
+                "a[i].eq(b[i])".to_owned()
+            } else if self.view_eq.contains(elem) || self.eq_structs.contains(elem) {
+                let h = self.declare_struct_eq(elem);
+                format!("{h}(a[i], b[i])")
+            } else {
+                let h = self.declare_enum_eq(elem);
+                format!("{h}(a[i], b[i])")
+            };
+            let id = format!("_blood_eq_rows_{}", safe_ident(elem));
+            self.declare(
+                &id,
+                &format!(
+                    "fn {id}(a: Vec<{elem}>, b: Vec<{elem}>) -> bool {{
+    if a.len() != b.len() {{ return false }}
+    for i in 0usize..a.len() {{ if !({elem_cmp}) {{ return false }} }}
+    true
+}}"
+                ),
+            );
+            format!("{id}({a}, {b})")
+        } else if self.equality.contains(ty) {
+            format!("{a}.eq({b})")
+        } else if self.view_eq.contains(ty) || self.eq_structs.contains(ty) {
+            let helper = self.declare_struct_eq(ty);
+            format!("{helper}({a}, {b})")
+        } else if self.aggregates.get(ty).is_some_and(|e| derives_eq(&e.attrs)) {
+            let helper = self.declare_enum_eq(ty);
+            format!("{helper}({a}, {b})")
+        } else if ty == "_BloodText" {
+            format!("{a}.as_str() == {b}.as_str()")
+        } else if ty == "_BloodOptionalText" {
+            format!("{a}.view() == {b}.view()")
+        } else if ty.starts_with('[') && !ty.contains(';') {
+            self.declare_slice_eq();
+            format!("_blood_eq_slice({a}, {b})")
+        } else {
+            format!("{a} == {b}")
+        }
+    }
+
+    fn declare_struct_eq(&mut self, name: &str) -> String {
+        let helper = format!("_blood_eq_{}", safe_ident(name));
+        if self.helpers.contains_key(&helper) {
+            return helper;
+        }
+        self.helpers.insert(helper.clone(), String::new());
+        let fields: Vec<(String, String)> = self
+            .struct_fields
+            .iter()
+            .filter(|((owner, _), _)| owner == name)
+            .map(|((_, field), ty)| (field.clone(), ty.clone()))
+            .collect();
+        let comparisons: Vec<String> = fields
+            .iter()
+            .map(|(field, ty)| self.eq_field_expr(ty, &format!("a.{field}"), &format!("b.{field}")))
+            .collect();
+        let cond = if comparisons.is_empty() {
+            "true".to_owned()
+        } else {
+            comparisons.join(" && ")
+        };
+        self.helpers.insert(
+            helper.clone(),
+            format!("fn {helper}(a: {name}, b: {name}) -> bool {{ {cond} }}"),
+        );
+        helper
+    }
+
+    fn declare_enum_eq(&mut self, name: &str) -> String {
+        let helper = format!("_blood_eq_{}", safe_ident(name));
+        if self.helpers.contains_key(&helper) {
+            return helper;
+        }
+        self.helpers.insert(helper.clone(), String::new());
+        let Some(en) = self.aggregates.get(name).cloned() else {
+            return helper;
+        };
+        let mut arms = Vec::new();
+        for v in &en.variants {
+            let tag = safe_ident(&v.name);
+            if !v.struct_fields.is_empty() {
+                let lhs_binds: Vec<String> = v
+                    .struct_fields
+                    .iter()
+                    .map(|f| {
+                        let id = safe_ident(&f.name);
+                        format!("{id}: _a_{id}")
+                    })
+                    .collect();
+                let rhs_binds: Vec<String> = v
+                    .struct_fields
+                    .iter()
+                    .map(|f| {
+                        let id = safe_ident(&f.name);
+                        format!("{id}: _b_{id}")
+                    })
+                    .collect();
+                let checks: Vec<String> = v
+                    .struct_fields
+                    .iter()
+                    .map(|f| {
+                        let id = safe_ident(&f.name);
+                        let ty = self.owned_type(&f.ty);
+                        self.eq_field_expr(&ty, &format!("_a_{id}"), &format!("_b_{id}"))
+                    })
+                    .collect();
+                arms.push(format!(
+                    ".{tag} {{ {} }} => match b {{ .{tag} {{ {} }} => {}, _ => false }}",
+                    lhs_binds.join(", "),
+                    rhs_binds.join(", "),
+                    checks.join(" && ")
+                ));
+            } else if !v.tuple_fields.is_empty() {
+                let lhs_binds: Vec<String> = (0..v.tuple_fields.len()).map(|i| format!("_a_{i}")).collect();
+                let rhs_binds: Vec<String> = (0..v.tuple_fields.len()).map(|i| format!("_b_{i}")).collect();
+                let checks: Vec<String> = v
+                    .tuple_fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fty)| {
+                        let ty = self.owned_type(fty);
+                        self.eq_field_expr(&ty, &format!("_a_{i}"), &format!("_b_{i}"))
+                    })
+                    .collect();
+                arms.push(format!(
+                    ".{tag}({}) => match b {{ .{tag}({}) => {}, _ => false }}",
+                    lhs_binds.join(", "),
+                    rhs_binds.join(", "),
+                    checks.join(" && ")
+                ));
+            } else {
+                arms.push(format!(".{tag} => match b {{ .{tag} => true, _ => false }}"));
+            }
+        }
+        self.helpers.insert(
+            helper.clone(),
+            format!("fn {helper}(a: {name}, b: {name}) -> bool {{ match a {{ {} }} }}", arms.join(", ")),
+        );
+        helper
+    }
+
+    fn blood_text_lit(&mut self, s: &str) -> String {
+        if s.len() <= 23 {
+            return format!("_BloodText.from_str({})", escape_slime_string(s));
+        }
+        let id = if let Some(&id) = self.static_text_ids.get(s) {
+            id
+        } else {
+            let id = (self.static_texts.len() + 1) as u32;
+            self.static_texts.push(s.to_owned());
+            self.static_text_ids.insert(s.to_owned(), id);
+            id
+        };
+        format!("_BloodText.from_static({id}u32, {}usize)", s.len())
+    }
+
+    pub(super) fn propagates_visitor_failure(&self, expr: &Expr) -> bool {
+        let Expr::Call { args, .. } = expr else {
+            return false;
+        };
+        let Some((_, _, Expr::Closure { body, .. })) = args.last() else {
+            return false;
+        };
+        let Some(err) = self.infer_closure_error(body) else {
+            return false;
+        };
+        self.current_failure.as_deref() == Some(err.as_str())
+    }
+
+    fn match_scrutinee_or_clone(&mut self, scrutinee: &Expr, expected_ty: Option<&str>) -> String {
+        if let Expr::Ident(name, _) = scrutinee {
+            let sname = safe_ident(name);
+            if self.reused_matches.contains(&sname) {
+                if let Some(ty) = self.lookup_type(&sname) {
+                    let non_copy_opt = ty
+                        .strip_prefix("Option<")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .is_some_and(|inner| {
+                            !is_int_type_name(inner)
+                                && !is_float_type_name(inner)
+                                && !matches!(inner, "bool" | "char" | "str")
+                                && !self.copy_records.contains(inner)
+                        });
+                    if !self.copy_records.contains(&ty)
+                        && (non_copy_opt
+                            || self.aggregates.get(&ty).is_some_and(|e| !derives_copy(&e.attrs)))
+                    {
+                        return self.clone_value(&ty, &sname);
+                    }
+                }
+            }
+        }
+        self.match_subject(scrutinee, expected_ty)
+    }
+
     fn emit_fn(&mut self, f: &FnDecl, receiver_type: Option<&str>) {
         let required = receiver_type == Some("Self") && f.body.is_none();
         if !required {
@@ -938,6 +1231,43 @@ impl BloodCtx<'_> {
         let fname = safe_ident(method.map_or(&f.name, |(_, name)| name));
         let mut receiver = None;
         let mut generics = f.generics.clone();
+        // Split decode-capable `std.Json` bounds so write-only `Json` types like `str` and `Vec<u8>` work cleanly.
+        let uses_decode = |name: &str| {
+            matches!(
+                (f.name.rsplit('.').next().unwrap_or(&f.name), name),
+                ("receive_one_typed" | "request" | "request_into", "R")
+                    | ("decode_params" | "decode_result", "P" | "T")
+            ) || f
+                .body
+                .as_ref()
+                .is_some_and(|stmts| stmts_call_decode(stmts, name))
+        };
+        for g in &mut generics {
+            if let Some((name, bound)) = g.split_once(':') {
+                let name = name.trim();
+                let parts: Vec<&str> = bound.split('+').map(str::trim).collect();
+                if parts.iter().any(|b| matches!(*b, "std.Json" | "Json")) && uses_decode(name) {
+                    let mapped: Vec<String> = parts
+                        .iter()
+                        .map(|b| if matches!(*b, "std.Json" | "Json") { "Json + FromJson".to_owned() } else { (*b).to_owned() })
+                        .collect();
+                    *g = format!("{name}: {}", mapped.join(" + "));
+                }
+            }
+        }
+        self.json_params = generics
+            .iter()
+            .filter_map(|g| {
+                let (name, bound) = g.split_once(':')?;
+                bound
+                    .split('+')
+                    .any(|b| matches!(b.trim(), "std.Json" | "Json"))
+                    .then(|| name.trim().to_owned())
+            })
+            .collect();
+        if !self.json_params.is_empty() {
+            self.declare_pull();
+        }
         let mut owner_ty = None;
         if let Some((owner, _)) = method {
             let mut params = Vec::new();
@@ -1057,7 +1387,7 @@ impl BloodCtx<'_> {
             .map(|t| self.result_type(t,f.ret_view))
             .unwrap_or_else(|| "()".to_owned());
         self.declare_type(&ok_ty);
-        let ok_ty = if in_impl
+        let ok_ty = if (in_impl || owner_ty.is_some())
             && f.ret_view
             && !ok_ty.starts_with('[')
             && !ok_ty.starts_with("Option<")
@@ -1189,6 +1519,13 @@ impl BloodCtx<'_> {
             let prev_fails = self.in_fails_fn;
             let prev_reads=std::mem::take(&mut self.read_params);
             let prev_mut = std::mem::replace(&mut self.mut_locals, pre_mut);
+            let prev_reused = std::mem::replace(
+                &mut self.reused_matches,
+                f.body
+                    .as_ref()
+                    .map(|b| collect_reused_matches(b))
+                    .unwrap_or_default(),
+            );
             let prev_ret = self.cur_ret_ty.replace(ok_ty);
             self.borrowed_methods.set_bounds(&f.generics);
             let prev_aliases = std::mem::take(&mut self.view_aliases);
@@ -1232,6 +1569,7 @@ impl BloodCtx<'_> {
             self.in_fails_fn = prev_fails;
             self.read_params=prev_reads;
             self.mut_locals = prev_mut;
+            self.reused_matches = prev_reused;
             self.cur_ret_ty = prev_ret;
             self.view_aliases = prev_aliases;
             self.borrowed_methods.set_bounds(&[]);
@@ -1251,7 +1589,22 @@ impl BloodCtx<'_> {
 
     fn result_type(&self, ty:&TypeExpr, view:bool) -> String {
         if view { return self.fmt_type(ty); }
-        if self.compact_text && self.fmt_type(ty)=="Option<str>" {return "Option<_BloodText>".into()}
+        if self.compact_text {
+            let rendered = self.fmt_type(ty);
+            if rendered == "Option<str>" { return "Option<_BloodText>".into(); }
+            if let Some(inner) = rendered.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                let mapped: Vec<String> = type_components(inner)
+                    .map(|part| match part.trim() {
+                        "str" => "_BloodText".to_owned(),
+                        "Option<str>" => "Option<_BloodText>".to_owned(),
+                        other => other.to_owned(),
+                    })
+                    .collect();
+                if mapped.iter().any(|p| p == "_BloodText" || p == "Option<_BloodText>") {
+                    return format!("({})", mapped.join(", "));
+                }
+            }
+        }
         self.owned_type(ty)
     }
 
@@ -1261,6 +1614,7 @@ impl BloodCtx<'_> {
             match ty.as_str() {
                 "str" => "_BloodText".into(),
                 "Option<str>" => "_BloodOptionalText".into(),
+                "Vec<String>" => "Vec<_BloodText>".into(),
                 _ => ty,
             }
         } else {
@@ -1283,7 +1637,12 @@ impl BloodCtx<'_> {
     }
 
     fn fmt_type(&self, ty: &TypeExpr) -> String {
-        fmt_scoped_type(ty, self.namespace, &self.nested)
+        let rendered = fmt_scoped_type(ty, self.namespace, &self.nested);
+        if self.compact_text && rendered == "Vec<String>" {
+            "Vec<_BloodText>".into()
+        } else {
+            rendered
+        }
     }
 
     fn bind_local(&mut self, name: &str, ty: String) {
@@ -1309,6 +1668,29 @@ impl BloodCtx<'_> {
         let outer_mut = self.mut_locals.clone();
         let writes = self.collect_mut_locals(stmts);
         for (idx, stmt) in stmts.iter().enumerate() {
+            if let (
+                Stmt::Defer(defer_expr, defer_line),
+                [Stmt::Expr(Expr::TryQ(call_expr, _)), assign_stmt],
+            ) = (stmt, &stmts[idx + 1..])
+            {
+                if matches!(assign_stmt, Stmt::Assign { .. }) {
+                    self.em.flush_comments_before(*defer_line);
+                    let call_s = self.fallible_expr(call_expr);
+                    let assign_s = {
+                        let out = std::mem::take(&mut self.em.out);
+                        self.emit_stmt(assign_stmt, false);
+                        std::mem::replace(&mut self.em.out, out)
+                    };
+                    let defer_s = self.render_expr(defer_expr, None);
+                    self.em.writeln(&format!(
+                        "let _blood_defer_res = match {call_s} {{ Ok(_ok) => {{ {}\nOk(_ok) }}, Err(_e) => Err(_e) }}",
+                        assign_s.trim()
+                    ));
+                    self.em.writeln(&defer_s);
+                    self.em.writeln("return _blood_defer_res");
+                    break;
+                }
+            }
             if let Stmt::Let {
                 pat: Pattern::Ident(name),
                 ..
@@ -1349,6 +1731,17 @@ impl BloodCtx<'_> {
                 }
                 if let Some(other) = fallback {
                     let mut pattern = self.render_pattern(pat);
+                    let mut effective_pat = pat.clone();
+                    if matches!(pat, Pattern::Variant { name, .. } if name == "Ok")
+                        && self
+                            .infer_expr_type(init)
+                            .is_some_and(|t| t.starts_with("Option<"))
+                    {
+                        pattern = render_option_pat(&pattern);
+                        if let Pattern::Variant { name, .. } = &mut effective_pat {
+                            *name = "Some".to_owned();
+                        }
+                    }
                     if let Expr::Unary("try", e, _) = init {
                         if matches!(e.as_ref(), Expr::Call{callee,..} if matches!(callee.as_ref(),Expr::Field(_,name,_) if name=="pop")) {
                             pattern = render_option_pat(&pattern);
@@ -1367,8 +1760,8 @@ impl BloodCtx<'_> {
                     self.em.writeln(&format!("let {pattern} = {value} else {{ {body} }}"));
                     let ty = self.infer_expr_type(init);
                     let mut bindings=BTreeMap::new();
-                    bind_match_pat_type(pat,ty.as_deref(),&mut bindings);
-                    self.bind_record_fields(pat,ty.as_deref(),&mut bindings);
+                    bind_match_pat_type(&effective_pat,ty.as_deref(),&mut bindings);
+                    self.bind_record_fields(&effective_pat,ty.as_deref(),&mut bindings);
                     if let Some(scope) = self.local_types.last_mut() {
                         scope.extend(bindings);
                     }
@@ -1432,8 +1825,19 @@ impl BloodCtx<'_> {
                     if self.fmt_type(t)=="str" && self.infer_expr_type(init).as_deref()==Some("String") {
                         return "String".into();
                     }
-                    if self.compact_text && self.fmt_type(t)=="str" && self.infer_expr_type(init).as_deref()==Some("_BloodText") {
+                    if self.compact_text && self.fmt_type(t)=="str" && matches!(self.infer_expr_type(init).as_deref(), Some("_BloodText")) {
                         return "_BloodText".into()
+                    }
+                    if self.compact_text && self.fmt_type(t)=="Option<str>" {
+                        if self.infer_expr_type(init).as_deref() == Some("Option<_BloodText>") {
+                            return "Option<_BloodText>".into();
+                        }
+                        if matches!(init, Expr::If { then_body, .. } if then_body.iter().any(|s| matches!(s, Stmt::Let { init: Expr::TryQ(..), .. } | Stmt::Let { init: Expr::Catch(..), .. }))) {
+                            return "_BloodOptionalText".into();
+                        }
+                    }
+                    if self.compact_text && self.fmt_type(t)=="str" && matches!(init, Expr::Catch(scrut, ..) if intrinsics::path(match scrut.as_ref() { Expr::Call { callee, .. } => callee, other => other }).as_deref() == Some("std.json.Pull.read_str") || matches!(scrut.as_ref(), Expr::Call { callee, .. } if matches!(callee.as_ref(), Expr::Field(_, m, _) if m == "read_str"))) {
+                        return "_BloodText".into();
                     }
                     if matches!(pat, Pattern::Ident(name) if self.mut_locals.contains(&safe_ident(name))) {
                         self.result_type(t, false)
@@ -1498,8 +1902,39 @@ impl BloodCtx<'_> {
                         ));
                     }
                     other => {
-                        self.em
-                            .writeln(&format!("let {} = {init_s}", self.render_pattern(other)));
+                        let rendered = if let Pattern::Record { path, fields, rest } = other {
+                            let head = self.record_pattern_head(path);
+                            let mut parts = fields
+                                .iter()
+                                .map(|(name, pat)| {
+                                    let field = safe_ident(name);
+                                    let kw = match pat {
+                                        Pattern::Ident(n) if self.mut_locals.contains(&safe_ident(n)) => "mut ",
+                                        _ => "",
+                                    };
+                                    let binding = self.render_pattern(pat);
+                                    if binding == field {
+                                        format!("{kw}{field}")
+                                    } else {
+                                        format!("{field}: {kw}{binding}")
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            if *rest {
+                                parts.push("..".into());
+                            }
+                            format!("{head} {{ {} }}", parts.join(", "))
+                        } else {
+                            self.render_pattern(other)
+                        };
+                        self.em.writeln(&format!("let {rendered} = {init_s}"));
+                        let bound_ty = ty_s.or_else(|| self.infer_expr_type(init));
+                        let mut bindings = BTreeMap::new();
+                        bind_match_pat_type(other, bound_ty.as_deref(), &mut bindings);
+                        self.bind_record_fields(other, bound_ty.as_deref(), &mut bindings);
+                        if let Some(scope) = self.local_types.last_mut() {
+                            scope.extend(bindings);
+                        }
                     }
                 }
             }
@@ -1562,7 +1997,8 @@ impl BloodCtx<'_> {
                 }
                 if let Some((id,errors))=&self.error_union {
                     if let Some(ty)=self.infer_expr_type(expr).filter(|t|errors.contains(t)) {
-                        s=format!("{id}.From_{ty}({s})");
+                        let enum_base = id.split('<').next().unwrap_or(id);
+                        s=format!("{enum_base}.From_{ty}({s})");
                     } else {
                         self.em.diag("M_BLOOD_MULTI_FAILS",*line,"cannot determine error union variant");
                     }
@@ -1763,6 +2199,8 @@ impl BloodCtx<'_> {
                 let s = self.render_expr(expr, expected.as_deref());
                 if is_tail && self.in_fails_fn {
                     self.em.writeln(&format!("Ok({s})"));
+                } else if !is_tail && self.in_fails_fn && self.propagates_visitor_failure(expr) {
+                    self.em.writeln(&format!("{s}?"));
                 } else {
                     self.em.writeln(&s);
                 }
@@ -1847,7 +2285,7 @@ impl BloodCtx<'_> {
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                let s = self.match_subject(scrutinee, self.infer_expr_type(expr).as_deref());
+                let s = self.match_scrutinee_or_clone(scrutinee, self.infer_expr_type(expr).as_deref());
                 let is_checked_opt = is_checked_int_expr(scrutinee);
                 let scrut_ty = self.infer_expr_type(scrutinee);
                 self.em.writeln(&format!("match {s} {{"));
@@ -2288,6 +2726,7 @@ impl BloodCtx<'_> {
                         "to_usize" => return Some("usize".to_owned()),
                         "to_f32" => return Some("f32".to_owned()),
                         "to_f64" => return Some("f64".to_owned()),
+                        "abs" if args.is_empty() && owner.as_deref().is_some_and(|t| is_float_type_name(t) || is_int_type_name(t)) => return owner,
                         "to_bits" => return Some(if owner.as_deref() == Some("f64") { "u64" } else { "u32" }.into()),
                         "next_word" => return Some("(u64, u64)".to_owned()),
                         "byte" => return Some("u8".to_owned()),
@@ -2494,6 +2933,10 @@ impl BloodCtx<'_> {
             }
             Pattern::Variant { prefix, name, args } => {
                 let head = match prefix {
+                    Some(p) if p == "std.json.Token" => format!("_BloodJsonToken.{}", safe_ident(name)),
+                    Some(p) if p == "std.json.Kind" => format!("_BloodJsonKind.{}", safe_ident(name)),
+                    Some(p) if p == "std.json.Surrogate" => format!("_BloodJsonSurrogate.{}", safe_ident(name)),
+                    Some(p) if p == "std.json.Value" => format!("_BloodJsonValue.{}", safe_ident(name)),
                     Some(p) => format!("{}.{}", p, safe_ident(name)),
                     None => format!(".{}", safe_ident(name)),
                 };
@@ -2534,11 +2977,7 @@ impl BloodCtx<'_> {
                     && matches!(path[1].as_str(),"Some"|"Ok"|"Err") && !self.variants.contains_key(&path[1]) {
                     return format!(".{}(_)",path[1]);
                 }
-                let path = path.strip_prefix(self.namespace).unwrap_or(path);
-                let path = if matches!(path,[ns, name] if ns == "std" && matches!(name.as_str(), "Overflow" | "Malformed" | "DivByZero" | "NotFound")) { &path[1..] }
-                    else { path };
-                let head = if path==["std","json","Bad"] { "_BloodJsonBad".into() } else {path.iter().map(|p| if p.is_empty() { String::new() } else { safe_ident(p) })
-                    .collect::<Vec<_>>().join(".") };
+                let head = self.record_pattern_head(path);
                 let mut parts = fields.iter().map(|(name, pat)| {
                     let field = safe_ident(name);
                     let binding = self.render_pattern(pat);
@@ -2553,6 +2992,24 @@ impl BloodCtx<'_> {
                 Expr::Str(s, _) => escape_slime_string(s),
                 _ => "_".to_owned(),
             },
+        }
+    }
+
+    fn record_pattern_head(&self, path: &[String]) -> String {
+        let path = path.strip_prefix(self.namespace).unwrap_or(path);
+        let path = if matches!(path,[ns, name] if ns == "std" && matches!(name.as_str(), "Overflow" | "Malformed" | "DivByZero" | "NotFound")) {
+            &path[1..]
+        } else {
+            path
+        };
+        match path {
+            [a, b, c] if a == "std" && b == "json" && c == "Bad" => "_BloodJsonBad".into(),
+            [a, b, c, d] if a == "std" && b == "json" && c == "Value" => format!("_BloodJsonValue.{d}"),
+            _ => path
+                .iter()
+                .map(|p| if p.is_empty() { String::new() } else { safe_ident(p) })
+                .collect::<Vec<_>>()
+                .join("."),
         }
     }
 
@@ -2645,6 +3102,21 @@ impl BloodCtx<'_> {
         if expected_ty == Some("String") && !matches!(expr,Expr::Str(..)) && self.infer_expr_type(expr).as_deref()==Some("str") {
             return format!("String.from({})",self.render_expr(expr,None));
         }
+        if expected_ty==Some("Option<_BloodText>") && self.infer_expr_type(expr).as_deref()==Some("Option<str>") {
+            let s = self.render_expr(expr, None);
+            return format!("(match {s} {{ Some(_opt_s) => Some(_BloodText.from_str(_opt_s)), None => None }})");
+        }
+        if expected_ty==Some("_BloodOptionalText") {
+            let inferred = self.infer_expr_type(expr);
+            if matches!(inferred.as_deref(), Some("Option<str>")) {
+                let s = self.render_expr(expr, None);
+                return format!("(match {s} {{ Some(_opt_s) => _BloodOptionalText.some(take _BloodText.from_str(_opt_s)), None => _BloodOptionalText.none() }})");
+            }
+            if matches!(inferred.as_deref(), Some("Option<_BloodText>")) {
+                let s = self.render_expr(expr, None);
+                return format!("(match {s} {{ Some(_opt_s) => _BloodOptionalText.some(take _opt_s), None => _BloodOptionalText.none() }})");
+            }
+        }
         if expected_ty==Some("_BloodText") && !matches!(expr,Expr::Str(..)) && self.infer_expr_type(expr).as_deref()==Some("str") {
             return format!("_BloodText.from_str({})",self.render_expr(expr,None));
         }
@@ -2677,8 +3149,10 @@ impl BloodCtx<'_> {
             Expr::Bool(b, _) => b.to_string(),
             Expr::Format(items,tail,_) => self.render_interpolation(items,tail),
             Expr::Str(s, _) => {
+                if expected_ty == Some("_BloodText") {
+                    return self.blood_text_lit(s);
+                }
                 let value = escape_slime_string(s);
-                if expected_ty == Some("_BloodText") { return format!("_BloodText.from_str({value})"); }
                 if s.is_empty() && expected_ty == Some("String") {
                     return "String.with_capacity(0usize)".into();
                 }
@@ -2761,8 +3235,8 @@ impl BloodCtx<'_> {
                             }).cloned().unwrap_or_default();
                         let mut out = Vec::with_capacity(list.len());
                         for (index, a) in list.iter().enumerate() {
-                            let expected = if name == "Some" && expected_ty == Some("Option<str>") {
-                                Some("str")
+                            let expected = if matches!(name.as_str(), "Some" | "Ok" | "Err") {
+                                variant_input(name, expected_ty)
                             } else {
                                 payload.get(index).map(String::as_str)
                             };
@@ -2777,9 +3251,13 @@ impl BloodCtx<'_> {
                 if elems.is_empty() && expected_ty == Some("_BloodUnit") {
                     return "_BloodUnit {}".into();
                 }
+                let expected_parts: Vec<&str> = expected_ty
+                    .and_then(|t| t.strip_prefix('(')?.strip_suffix(')'))
+                    .map(|inner| type_components(inner).collect())
+                    .unwrap_or_default();
                 let mut out = Vec::with_capacity(elems.len());
-                for e in elems {
-                    out.push(self.render_expr(e, None));
+                for (idx, e) in elems.iter().enumerate() {
+                    out.push(self.render_expr(e, expected_parts.get(idx).copied()));
                 }
                 format!("({})", out.join(", "))
             }
@@ -2944,6 +3422,20 @@ impl BloodCtx<'_> {
                 {
                     return "None".into();
                 }
+                if let Some(owner) = intrinsics::path(base) {
+                    if owner == "std.json.Token" {
+                        self.declare_json();
+                        return format!("_BloodJsonToken.{field}");
+                    }
+                    if owner == "std.json.Kind" {
+                        self.declare_pull();
+                        return format!("_BloodJsonKind.{field}");
+                    }
+                    if owner == "std.json.Surrogate" {
+                        self.declare_pull();
+                        return format!("_BloodJsonSurrogate.{field}");
+                    }
+                }
                 if field == "HEX_VALUES" && matches!(&**base, Expr::Field(root, enc, _) if enc == "enc" && matches!(&**root, Expr::Ident(name, _) if name == "std")) {
                     let table = (0u8..=255).map(|byte| {
                         char::from(byte).to_digit(16).unwrap_or(255).to_string()
@@ -2960,7 +3452,9 @@ impl BloodCtx<'_> {
                     }
                 }
                 let bs = self.render_expr(base, None);
-                if self.infer_expr_type(expr).as_deref() == Some("_BloodOptionalText") {
+                if self.infer_expr_type(expr).as_deref() == Some("_BloodOptionalText")
+                    && expected_ty != Some("_BloodOptionalText")
+                {
                     return format!("{bs}.{}.view()",safe_ident(field));
                 }
                 if field == "len" && self.infer_expr_type(base).is_some_and(|t| t.starts_with("Vec<") || t.starts_with('[') || matches!(t.as_str(),"str"|"String"|"_BloodText")) {
@@ -3025,6 +3519,7 @@ impl BloodCtx<'_> {
                 }
                 let value = self
                     .buffer_call(callee, type_args, args, expected_ty)
+                    .or_else(|| self.json_call_with_expected(callee, type_args, args, expected_ty))
                     .unwrap_or_else(|| self.render_call(callee, type_args, args, *line));
                 if self.forwarding_failure(callee) {
                     format!("{value}?")
@@ -3081,8 +3576,63 @@ impl BloodCtx<'_> {
                 if let Some(call) = self.inline_visitor(inner) {
                     return format!("{call}?");
                 }
+                if let Some((outer, errors)) = self.error_union.clone() {
+                    if errors
+                        .iter()
+                        .any(|e| e.len() == 1 && e.as_bytes()[0].is_ascii_uppercase())
+                    {
+                        let rendered = self.fallible_expr(inner);
+                        let err_ty = self
+                            .call_errors(inner)
+                            .and_then(|mut v| v.pop())
+                            .or_else(|| {
+                                if let Expr::Call { callee, .. } = inner.as_ref() {
+                                    if let Expr::Ident(n, _) = callee.as_ref() {
+                                        let ret = self.lookup_type(&safe_ident(n))?;
+                                        if ret.contains("Result<") {
+                                            return errors
+                                                .iter()
+                                                .find(|e| e.len() == 1 && e.as_bytes()[0].is_ascii_uppercase())
+                                                .cloned();
+                                        }
+                                    }
+                                }
+                                errors.first().cloned()
+                            })
+                            .unwrap_or_else(|| errors[0].clone());
+                        let enum_base = outer.split('<').next().unwrap_or(&outer);
+                        return format!(
+                            "(match {rendered} {{ Ok(_ok) => _ok, Err(_err) => return Err({enum_base}.From_{err_ty}(_err)) }})"
+                        );
+                    }
+                }
+                if self.error_union.is_none() {
+                    if let (Some(outer_err), Some(errs)) = (self.current_failure.clone(), self.call_errors(inner)) {
+                        if errs.len() == 2
+                            && errs[0] == outer_err
+                            && errs[1].len() == 1
+                            && errs[1].as_bytes()[0].is_ascii_uppercase()
+                        {
+                            let rendered = self.fallible_expr(inner);
+                            return format!(
+                                "(match {rendered} {{ Ok(_ok) => _ok, Err(.From_{outer_err}(_err)) => return Err(_err), Err(.From_{}(_err)) => return Err(_err) }})",
+                                errs[1]
+                            );
+                        }
+                    }
+                }
                 self.propagate_errors(inner);
-                format!("{}?", self.fallible_expr(inner))
+                let rendered = if let Expr::Call { callee, type_args, args, .. } = inner.as_ref() {
+                    if matches!(expected_ty, Some("i64" | "i32" | "u64" | "bool")) {
+                        self.json_call_with_expected(callee, type_args, args, expected_ty)
+                            .unwrap_or_else(|| self.fallible_expr(inner))
+                    } else {
+                        self.fallible_expr(inner)
+                    }
+                } else {
+                    self.fallible_expr(inner)
+                };
+                format!("{rendered}?")
             },
             Expr::Is(scrut, pat, _) => {
                 let s = self.inspected(scrut);
@@ -3107,13 +3657,23 @@ impl BloodCtx<'_> {
                                     success = format!("Ok(_ok) => .{}(_ok)", safe_ident(name));
                                 }
                             }
-                            [Stmt::Expr(Expr::TryQ(call,_)),Stmt::Expr(value)] if matches!(value,Expr::Bool(..)|Expr::Int(..)|Expr::Str(..))=>{
+                            [Stmt::Expr(Expr::TryQ(call,_)),Stmt::Expr(value)] if matches!(value,Expr::Bool(..)|Expr::Int(..)|Expr::Str(..)|Expr::DotVariant{args:None,..})=>{
                                 target=call;
                                 success=format!("Ok(_) => {}",self.render_expr(value,expected_ty));
                             }
-                            [Stmt::Let { pat, init: Expr::TryQ(call, _), .. }, tail @ ..] if tail.len()<=1 => {
+                            [Stmt::Let { pat, init: Expr::TryQ(call, _), .. }, tail @ ..]
+                                if tail.len() <= 1 && !matches!(tail, [Stmt::Expr(Expr::TryQ(..))]) =>
+                            {
                                 target = call;
+                                let mut scope = BTreeMap::new();
+                                bind_match_pat_type(
+                                    pat,
+                                    variant_input("Ok", self.infer_expr_type(call).as_deref()),
+                                    &mut scope,
+                                );
+                                self.local_types.push(scope);
                                 success = format!("Ok({}) => {{ {} }}", self.render_pattern(pat), self.render_inline_block(tail));
+                                self.local_types.pop();
                             }
                             _ => {
                                 if let Some(name)=arms.iter().find_map(|arm| {
@@ -3162,7 +3722,7 @@ impl BloodCtx<'_> {
                     let mut scope=BTreeMap::new();
                     self.bind_record_fields(&arm.pat,None,&mut scope);
                     self.local_types.push(scope);
-                    let b = self.render_expr(&arm.body, decoded.then_some(decoded_ty));
+                    let b = self.render_expr(&arm.body, if decoded { Some(decoded_ty) } else { expected_ty });
                     let kind = match &arm.pat {
                         Pattern::Record { path, fields, rest: true } if (numeric || decoded) && fields.is_empty()
                             && path.len() == 2 && path[0] == "std" => Some(path[1].as_str()),
@@ -3179,6 +3739,23 @@ impl BloodCtx<'_> {
                             let pat = if kind == Some("Malformed") { "_" } else { &p };
                             let suffix = guard.map(|g| format!(" if {g}")).unwrap_or_default();
                             rendered.push(format!("Err({pat}){suffix} => {b}"));
+                        }
+                    }
+                }
+                if let Some(errs) = multi.as_deref() {
+                    if errs.iter().any(|e| e.len() == 1 && e.as_bytes()[0].is_ascii_uppercase()) {
+                        let closure_fails_err = matches!(target, Expr::Call { args, .. } if args.last().is_some_and(|(_, _, a)| matches!(a, Expr::Closure { body, .. } if self.infer_closure_error(body).is_some_and(|e| errs.contains(&e)))));
+                        if closure_fails_err && rendered.len() >= 2 {
+                            let body = rendered[1].split_once(" => ").map(|(_, b)| b).unwrap_or("false");
+                            rendered.push(format!("Err(.From_E(_blood_e)) => {{ let _ = _blood_e\n{body} }}"));
+                        } else {
+                            let fallback = match expected_ty {
+                                Some("bool") => "\nfalse",
+                                Some("i64") => "\n0i64",
+                                Some("u64") => "\n0u64",
+                                _ => "",
+                            };
+                            rendered.push(format!("Err(_) => {{ assert false{fallback} }}"));
                         }
                     }
                 }
@@ -3223,7 +3800,7 @@ impl BloodCtx<'_> {
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                let s = self.match_subject(
+                let s = self.match_scrutinee_or_clone(
                     scrutinee,
                     expected_ty.or(self.infer_expr_type(expr).as_deref()),
                 );
@@ -3302,7 +3879,7 @@ impl BloodCtx<'_> {
                     .collect();
                 self.local_types.push(scope);
                 let visitor = expected_ty
-                    .is_some_and(|t| t.starts_with("fn(") && t.contains(") -> Result<(), "));
+                    .is_some_and(|t| t.starts_with("fn(") && t.contains(") -> Result<"));
                 let rendered = if visitor {
                     self.visitor_closure(body, &ps, &reads, expected_ty)
                 } else {
@@ -3460,19 +4037,26 @@ impl BloodCtx<'_> {
         if let Some(call) = self.render_builtin(callee, args) { return call; }
         let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));
         let callee = resolved.as_ref().unwrap_or(callee);
-        // Rewrite `Vec.with_capacity<T>(n)` -> `Vec.<T>.with_capacity(n.to_usize())`.
+        // Rewrite `Vec.with_capacity<T>(n)` and `Map.with_capacity<K, V>(n)` to take `usize`.
         if let Expr::Field(owner, meth, _) = callee {
-            if matches!(owner.as_ref(), Expr::Ident(n, _) if n == "Vec") && meth == "with_capacity" {
-                let ta = if let Some(t) = type_args.first() {
-                    format!(".<{}>", self.fmt_type(t))
-                } else {
-                    String::new()
-                };
-                let arg = args
-                    .first()
-                    .map(|(_, _, e)| self.render_as_usize(e))
-                    .unwrap_or_default();
-                return format!("Vec{ta}.with_capacity({arg})");
+            if let Expr::Ident(n, _) = owner.as_ref() {
+                if matches!(n.as_str(), "Vec" | "Map") && meth == "with_capacity" {
+                    let ta = if type_args.is_empty() {
+                        String::new()
+                    } else {
+                        let mut ts: Vec<String> =
+                            type_args.iter().map(|t| self.type_argument(t)).collect();
+                        if n == "Map" && ts.first().is_some_and(|t| t == "str") {
+                            ts[0] = "String".into();
+                        }
+                        format!(".<{}>", ts.join(", "))
+                    };
+                    let arg = args
+                        .first()
+                        .map(|(_, _, e)| self.render_as_usize(e))
+                        .unwrap_or_default();
+                    return format!("{n}{ta}.with_capacity({arg})");
+                }
             }
             // Rewrite `Particle.SoA.with_capacity(n)` -> `ParticleSoA.with_capacity(n.to_usize())`.
             if let Expr::Field(st_id, soa, _) = owner.as_ref() {
@@ -3546,10 +4130,16 @@ impl BloodCtx<'_> {
         };
         let callee_s = self.render_expr(callee, None);
         let (ptypes, pmuts) = match callee {
-            Expr::Field(owner,method,_) if intrinsics::path(owner).is_some_and(|s|self.defaults.contains_key(s.rsplit('.').next().unwrap_or(""))) => {
+            Expr::Field(owner,method,_) if intrinsics::path(owner).is_some_and(|s| {
+                let leaf = s.rsplit('.').next().unwrap_or("");
+                self.defaults.contains_key(leaf) || self.aggregates.contains_key(leaf)
+            }) => {
                 let ty=intrinsics::path(owner).unwrap_or_default();
                 let name=safe_ident(&format!("{}.{}",ty.rsplit('.').next().unwrap_or(""),method));
                 (self.fn_param_types.get(&name).cloned().unwrap_or_default(),self.fn_param_muts.get(&name).cloned().unwrap_or_default())
+            }
+            Expr::Field(owner, method, _) if method == "object" && self.infer_expr_type(owner).as_deref() == Some("_BloodJsonWriter") => {
+                (vec!["fn(mut _BloodJsonWriter) -> Result<(), _>".into()], vec![false])
             }
             Expr::Field(owner,method,_) => {
                 let ty = self.infer_expr_type(owner).unwrap_or_default();
@@ -3558,6 +4148,18 @@ impl BloodCtx<'_> {
                         if let Some(elem)=ty.strip_prefix("Vec<").and_then(|s|s.strip_suffix('>')) {
                             if matches!(args[0].2,Expr::DotVariant{..}) {
                                 return format!("{callee_s}({})",self.render_expr(&args[0].2,Some(elem)));
+                            }
+                            if self.compact_text && elem == "_BloodText" {
+                                let recv = self.render_expr(owner, None);
+                                let val = self.render_expr(&args[0].2, Some(elem));
+                                self.declare(
+                                    "vec_push_text",
+                                    "fn _blood_vec_push_text(mut v: Vec<_BloodText>, take x: _BloodText) {
+    if v.capacity() == 0usize { v.reserve(4usize) }
+    v.push(x)
+}",
+                                );
+                                return format!("_blood_vec_push_text(mut {recv}, take {val})");
                             }
                         }
                     }
@@ -3582,7 +4184,15 @@ impl BloodCtx<'_> {
         let ta = if type_args.is_empty() {
             String::new()
         } else {
-            let ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
+            let mut ts: Vec<String> = type_args.iter().map(|t| self.type_argument(t)).collect();
+            if ts.first().is_some_and(|t| t == "str")
+                && matches!(
+                    intrinsics::path(callee).as_deref(),
+                    Some("Map.new" | "Map.with_capacity")
+                )
+            {
+                ts[0] = "String".into();
+            }
             format!(".<{}>", ts.join(", "))
         };
         let call = self
@@ -3723,52 +4333,36 @@ impl BloodCtx<'_> {
             let prefix=if op=="!=" { "!" } else { "" };
             return format!("{prefix}{}.eq({})",self.render_expr(lhs,None),self.render_expr(rhs,None));
         }
+        if matches!(op, "==" | "!=") && (lt == rt || rt.is_none() || matches!(rhs, Expr::DotVariant { .. })) {
+            if let Some(name) = lt.as_ref().filter(|t| self.aggregates.get(*t).is_some_and(|e| derives_eq(&e.attrs))) {
+                let helper = self.declare_enum_eq(name);
+                let prefix = if op == "!=" { "!" } else { "" };
+                return format!("{prefix}{helper}({}, {})", self.render_expr(lhs, Some(name)), self.render_expr(rhs, Some(name)));
+            }
+        }
         if matches!(op, "==" | "!=") && (lt == rt || rt.is_none()) && !matches!(rhs,Expr::DotVariant{..}) {
             if lt.as_ref().is_some_and(|t|self.equality.contains(t)) {
                 let prefix = if op == "!=" { "!" } else { "" };
                 return format!("{prefix}{}.eq({})", self.render_expr(lhs,None),self.render_expr(rhs,None));
             }
-            if let Some(name) = lt.as_ref().filter(|t|self.view_eq.contains(*t)) {
-                let mut comparisons = Vec::new();
-                let mut custom = BTreeSet::new();
-                for ((owner,field),ty) in &self.struct_fields {
-                    if owner != name { continue; }
-                    if let Some(elem) = ty.strip_prefix("Vec<").and_then(|ty|ty.strip_suffix('>')).filter(|elem|self.equality.contains(*elem)) {
-                        comparisons.push(format!("_blood_eq_rows_{elem}(a.{field}, b.{field})"));
-                        custom.insert(elem.to_owned());
-                    } else if self.equality.contains(ty) {
-                        comparisons.push(format!("a.{field}.eq(b.{field})"));
-                    } else if ty.starts_with('[') && !ty.contains(';') {
-                        comparisons.push(format!("_blood_eq_slice(a.{field}, b.{field})"));
-                    } else {
-                        comparisons.push(format!("a.{field} == b.{field}"));
-                    }
-                }
-                for elem in custom {
-                    let id = format!("_blood_eq_rows_{elem}");
-                    self.declare(
-                        &id,
-                        &format!(
-                            "fn {id}(a: Vec<{elem}>, b: Vec<{elem}>) -> bool {{
-    if a.len() != b.len() {{ return false }}
-    for i in 0usize..a.len() {{ if !a[i].eq(b[i]) {{ return false }} }}
-    true
-}}"
-                        ),
-                    );
-                }
-                self.declare_slice_eq();
-                let helper = format!("_blood_eq_{name}");
-                self.declare(&helper,&format!("fn {helper}(a: {name}, b: {name}) -> bool {{ {} }}",comparisons.join(" && ")));
+            if let Some(name) = lt.as_ref().filter(|t| self.view_eq.contains(*t) || self.eq_structs.contains(*t)) {
+                let helper = self.declare_struct_eq(name);
                 let prefix = if op == "!=" { "!" } else { "" };
-                return format!("{prefix}{helper}({}, {})",self.render_expr(lhs,Some(name)),self.render_expr(rhs,Some(name)));
+                return format!("{prefix}{helper}({}, {})", self.render_expr(lhs, Some(name)), self.render_expr(rhs, Some(name)));
             }
         }
         if let Some(s) = self.render_lanes(op, lhs, rhs, lt.as_deref(), rt.as_deref()) { return s; }
-        let shared = expected_ty
-            .filter(|t| is_int_type_name(t) || is_float_type_name(t))
-            .or_else(|| lt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)))
-            .or_else(|| rt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)));
+        let shared = if matches!(op, "&" | "|" | "^") {
+            lt.as_deref()
+                .filter(|t| is_int_type_name(t))
+                .or_else(|| rt.as_deref().filter(|t| is_int_type_name(t)))
+                .or_else(|| expected_ty.filter(|t| is_int_type_name(t)))
+        } else {
+            expected_ty
+                .filter(|t| is_int_type_name(t) || is_float_type_name(t))
+                .or_else(|| lt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)))
+                .or_else(|| rt.as_deref().filter(|t| is_int_type_name(t) || is_float_type_name(t)))
+        };
 
         let l = self.render_expr(lhs, shared);
         let shift = matches!(op, "<<" | ">>");
@@ -3857,7 +4451,6 @@ fn variant_input<'a>(name: &str, expected: Option<&'a str>) -> Option<&'a str> {
 
 fn bind_match_pat_type(pat: &Pattern, scrut_ty: Option<&str>, scope: &mut BTreeMap<String, String>) {
     let Some(st) = scrut_ty else { return };
-    let st=if st=="_BloodOptionalText" {"Option<str>"} else {st};
     match pat {
         Pattern::Ident(var) => { scope.insert(safe_ident(var), st.to_owned()); }
         Pattern::Tuple(items) => {
@@ -3868,6 +4461,7 @@ fn bind_match_pat_type(pat: &Pattern, scrut_ty: Option<&str>, scope: &mut BTreeM
             }
         }
         Pattern::Variant { name, args, .. } if args.len() == 1 => {
+            let st = if st == "_BloodOptionalText" { "Option<str>" } else { st };
             bind_match_pat_type(&args[0], variant_input(name, Some(st)), scope);
         }
         _ => {}
@@ -3897,6 +4491,9 @@ fn blood_std_const(ty: &str, name: &str) -> Option<&'static str> {
         ("bigint", "MAX_LIMBS") => Some("8388608u64"),
         ("f64", "INF") => Some("0x7ff0000000000000u64"),
         ("f64", "SIGN") => Some("0x8000000000000000u64"),
+        ("f32", "SIGN") => Some("0x80000000u32"),
+        ("f32", "PI") => Some("3.141592653589793f32"),
+        ("f32", "TAU") => Some("6.283185307179586f32"),
         ("f32", "EPSILON") => Some("1.1920928955078125e-7f32"),
         ("f64", "EPSILON") => Some("2.220446049250313e-16f64"),
         ("f32", "MIN") => Some("f32.from_bits(0xff7fffffu32)"),
@@ -3945,4 +4542,174 @@ fn char_to_u8_literal(raw: &str) -> String {
         _ => return "0u8".to_owned(),
     };
     format!("{val}u8")
+}
+
+fn stmts_call_decode(stmts: &[Stmt], param: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Let { init: e, .. }
+        | Stmt::Assign { value: e, .. }
+        | Stmt::Expr(e)
+        | Stmt::Return(Some(e), _)
+        | Stmt::Fail(e, _)
+        | Stmt::Assert(e, _, _) => expr_calls_decode(e, param),
+        Stmt::Defer(e, _) | Stmt::ErrDefer(e, _) => expr_calls_decode(e, param),
+        Stmt::For { iter, body, exhausted, .. } => {
+            expr_calls_decode(iter, param)
+                || stmts_call_decode(body, param)
+                || exhausted.as_ref().is_some_and(|b| stmts_call_decode(b, param))
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_calls_decode(cond, param) || stmts_call_decode(body, param)
+        }
+        _ => false,
+    })
+}
+
+fn expr_calls_decode(expr: &Expr, param: &str) -> bool {
+    match expr {
+        Expr::Call { callee, type_args, args, .. } => {
+            let is_decode = matches!(callee.as_ref(), Expr::Ident(n, _) if n == "decode" || n == "decode_bytes")
+                || matches!(callee.as_ref(), Expr::Field(_, m, _) if m == "decode" || m == "decode_bytes");
+            let matches_param = type_args.iter().any(|t| fmt_type_static(t, &[]) == param);
+            (is_decode && matches_param)
+                || expr_calls_decode(callee, param)
+                || args.iter().any(|(_, _, a)| expr_calls_decode(a, param))
+        }
+        Expr::TryQ(e, _) | Expr::Paren(e, _) | Expr::Unary(_, e, _) | Expr::Field(e, _, _) => {
+            expr_calls_decode(e, param)
+        }
+        Expr::Binary(_, l, r, _) | Expr::Index(l, r, _) => {
+            expr_calls_decode(l, param) || expr_calls_decode(r, param)
+        }
+        Expr::Block(stmts, _) | Expr::Closure { body: stmts, .. } => stmts_call_decode(stmts, param),
+        Expr::If { cond, then_body, else_body, .. } => {
+            expr_calls_decode(cond, param)
+                || stmts_call_decode(then_body, param)
+                || else_body.as_deref().is_some_and(|e| expr_calls_decode(e, param))
+        }
+        Expr::Match { scrutinee, arms, .. } | Expr::Catch(scrutinee, arms, _) => {
+            expr_calls_decode(scrutinee, param)
+                || arms.iter().any(|a| expr_calls_decode(&a.body, param))
+        }
+        Expr::Tuple(elems, _)
+        | Expr::Array(elems, _)
+        | Expr::DotVariant { args: Some(elems), .. } => {
+            elems.iter().any(|e| expr_calls_decode(e, param))
+        }
+        Expr::StructLit { fields, base, .. } => {
+            fields.iter().any(|(_, e)| expr_calls_decode(e, param))
+                || base.as_deref().is_some_and(|e| expr_calls_decode(e, param))
+        }
+        _ => false,
+    }
+}
+
+fn collect_reused_matches(stmts: &[Stmt]) -> BTreeSet<String> {
+    let mut matched = BTreeSet::new();
+    let mut other_reads = BTreeSet::new();
+    scan_match_uses_stmts(stmts, &mut matched, &mut other_reads);
+    matched.intersection(&other_reads).cloned().collect()
+}
+
+fn scan_match_uses_stmts(stmts: &[Stmt], matched: &mut BTreeSet<String>, other: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { init: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e), _)
+            | Stmt::Fail(e, _) => scan_match_uses_expr(e, matched, other),
+            Stmt::Defer(e, _) | Stmt::ErrDefer(e, _) => scan_match_uses_expr(e, matched, other),
+            Stmt::Assert(c, m, _) => {
+                scan_match_uses_expr(c, matched, other);
+                if let Some(m) = m {
+                    scan_match_uses_expr(m, matched, other);
+                }
+            }
+            Stmt::For { iter, body, exhausted, .. } => {
+                scan_match_uses_expr(iter, matched, other);
+                scan_match_uses_stmts(body, matched, other);
+                if let Some(b) = exhausted {
+                    scan_match_uses_stmts(b, matched, other);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                scan_match_uses_expr(cond, matched, other);
+                scan_match_uses_stmts(body, matched, other);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_match_uses_expr(expr: &Expr, matched: &mut BTreeSet<String>, other: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Ident(name, _) => {
+            other.insert(safe_ident(name));
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            if let Expr::Ident(name, _) = scrutinee.as_ref() {
+                matched.insert(safe_ident(name));
+            } else {
+                scan_match_uses_expr(scrutinee, matched, other);
+            }
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    scan_match_uses_expr(g, matched, other);
+                }
+                scan_match_uses_expr(&arm.body, matched, other);
+            }
+        }
+        Expr::Catch(scrutinee, arms, _) => {
+            scan_match_uses_expr(scrutinee, matched, other);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    scan_match_uses_expr(g, matched, other);
+                }
+                scan_match_uses_expr(&arm.body, matched, other);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            scan_match_uses_expr(callee, matched, other);
+            for (_, _, a) in args {
+                scan_match_uses_expr(a, matched, other);
+            }
+        }
+        Expr::TryQ(e, _) | Expr::Paren(e, _) | Expr::Unary(_, e, _) | Expr::Field(e, _, _) | Expr::Is(e, _, _) => {
+            scan_match_uses_expr(e, matched, other);
+        }
+        Expr::Binary(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r, _) => {
+            scan_match_uses_expr(l, matched, other);
+            scan_match_uses_expr(r, matched, other);
+        }
+        Expr::Block(stmts, _) | Expr::Closure { body: stmts, .. } | Expr::SpecialBlock { body: stmts, .. } => {
+            scan_match_uses_stmts(stmts, matched, other);
+        }
+        Expr::If { cond, then_body, else_body, .. } => {
+            scan_match_uses_expr(cond, matched, other);
+            scan_match_uses_stmts(then_body, matched, other);
+            if let Some(el) = else_body {
+                scan_match_uses_expr(el, matched, other);
+            }
+        }
+        Expr::Tuple(elems, _) | Expr::Array(elems, _) | Expr::DotVariant { args: Some(elems), .. } => {
+            for e in elems {
+                scan_match_uses_expr(e, matched, other);
+            }
+        }
+        Expr::StructLit { fields, base, .. } => {
+            for (_, e) in fields {
+                scan_match_uses_expr(e, matched, other);
+            }
+            if let Some(b) = base {
+                scan_match_uses_expr(b, matched, other);
+            }
+        }
+        Expr::Format(items, _, _) => {
+            for (_, e) in items {
+                scan_match_uses_expr(e, matched, other);
+            }
+        }
+        _ => {}
+    }
 }
