@@ -579,7 +579,16 @@ fn promote_mut_ref_params(work: &mut Function, cfg: &CfgInfo, exit_bb: BlockId) 
                             Rvalue::ColumnsGetAt { columns, index } => {
                                 place_uses_leading_deref(columns, p) && op_uses_ref_safely(index, p)
                             }
-                            _ => true,
+                            Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) => true,
+                            Rvalue::TableNew { .. }
+                            | Rvalue::TableInsert { .. }
+                            | Rvalue::TableTryInsert { .. }
+                            | Rvalue::TableGetMut { .. }
+                            | Rvalue::ColumnsNew { .. }
+                            | Rvalue::ColumnsTryPush { .. }
+                            | Rvalue::TableIntoColumns { .. }
+                            | Rvalue::ColumnsIntoTable { .. }
+                            | Rvalue::Alloc { .. } => false,
                         }
                 }
                 Statement::Swap { a, b: bp, .. } => {
@@ -677,7 +686,17 @@ fn promote_mut_ref_params(work: &mut Function, cfg: &CfgInfo, exit_bb: BlockId) 
                                 rewrite_place(columns, p, shadow);
                                 rewrite_op(index, p, shadow);
                             }
-                            _ => {}
+                            Rvalue::StaticBytes(_)
+                            | Rvalue::ReadGlobal(_)
+                            | Rvalue::TableNew { .. }
+                            | Rvalue::TableInsert { .. }
+                            | Rvalue::TableTryInsert { .. }
+                            | Rvalue::TableGetMut { .. }
+                            | Rvalue::ColumnsNew { .. }
+                            | Rvalue::ColumnsTryPush { .. }
+                            | Rvalue::TableIntoColumns { .. }
+                            | Rvalue::ColumnsIntoTable { .. }
+                            | Rvalue::Alloc { .. } => {}
                         }
                     }
                     Statement::Swap { a, b, .. } => {

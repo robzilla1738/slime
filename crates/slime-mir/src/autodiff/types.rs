@@ -796,7 +796,7 @@ pub fn emit_tangent_add(
                     span,
                 });
             } else {
-                // Non-unit zero variant: check scalar fields on `l` equal 0.0 when `l_tag == z_var`.
+                // Non-unit zero variant: recursively verify every payload field on `l` is zero.
                 let chk_bb = ctx.func.add_block();
                 ctx.func.blocks[diff_bb.index()].set_term(Terminator::Branch {
                     cond: Operand::copy_local(l_is_zvar),
@@ -804,40 +804,17 @@ pub fn emit_tangent_add(
                     else_block: take_l_bb,
                     span,
                 });
-                let mut cur_chk = chk_bb;
-                let mut all_zero = ctx.func.add_local("__ad_ez", Type::Bool, true, span);
-                ctx.func.blocks[cur_chk.index()].push(Statement::Assign {
-                    place: Place::local(all_zero),
-                    rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
+                let mut chk_ctx = EmitCtx::new(ctx.func, chk_bb, span);
+                let all_zero = emit_bool_all_zero_fields(
+                    module,
+                    &mut chk_ctx,
+                    &Place::local(l_tmp),
+                    Some(z_var),
+                    z_payload,
                     span,
-                });
-                for (fi, fty) in z_payload.iter().enumerate() {
-                    if let Some(z) = scalar_zero(fty).filter(|_| matches!(fty, Type::F32 | Type::F64)) {
-                        let f_eq = ctx.func.add_local("__ad_efz", Type::Bool, true, span);
-                        ctx.func.blocks[cur_chk.index()].push(Statement::Assign {
-                            place: Place::local(f_eq),
-                            rvalue: Rvalue::BinaryOp {
-                                op: BinOp::Eq,
-                                lhs: Operand::Copy(Place::local(l_tmp).downcast(z_var).field(fi as u32)),
-                                rhs: Operand::Const(z),
-                            },
-                            span,
-                        });
-                        let next_all = ctx.func.add_local("__ad_ez2", Type::Bool, true, span);
-                        ctx.func.blocks[cur_chk.index()].push(Statement::Assign {
-                            place: Place::local(next_all),
-                            rvalue: Rvalue::BinaryOp {
-                                op: BinOp::And,
-                                lhs: Operand::copy_local(all_zero),
-                                rhs: Operand::copy_local(f_eq),
-                            },
-                            span,
-                        });
-                        all_zero = next_all;
-                    }
-                }
-                let _ = &mut cur_chk;
-                ctx.func.blocks[cur_chk.index()].set_term(Terminator::Branch {
+                );
+                let chk_end = chk_ctx.cur_bb;
+                chk_ctx.func.blocks[chk_end.index()].set_term(Terminator::Branch {
                     cond: Operand::copy_local(all_zero),
                     then_block: take_r_bb,
                     else_block: take_l_bb,
@@ -861,6 +838,245 @@ pub fn emit_tangent_add(
         _ => {}
     }
     out
+}
+
+/// Emits a boolean local that is `true` iff every field of `place` (optionally downcast to `variant`)
+/// is recursively zero. Returns `false` conservatively for any unsupported type so a non-zero
+/// operand is never silently dropped.
+fn emit_bool_all_zero_fields(
+    module: &Module,
+    ctx: &mut EmitCtx<'_>,
+    base: &crate::ir::Place,
+    variant: Option<u32>,
+    field_tys: &[Type],
+    span: Span,
+) -> LocalId {
+    use crate::ir::{BinOp, Place};
+    let mut all_zero = ctx.func.add_local("__ad_ez", Type::Bool, true, span);
+    ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+        place: Place::local(all_zero),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(true))),
+        span,
+    });
+    for (fi, fty) in field_tys.iter().enumerate() {
+        let fp = match variant {
+            Some(v) => base.clone().downcast(v).field(fi as u32),
+            None => base.clone().field(fi as u32),
+        };
+        let f_zero = emit_is_tangent_zero(module, ctx, fty, Operand::Copy(fp), span);
+        let next_all = ctx.func.add_local("__ad_ez_and", Type::Bool, true, span);
+        ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+            place: Place::local(next_all),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::And,
+                lhs: Operand::copy_local(all_zero),
+                rhs: Operand::copy_local(f_zero),
+            },
+            span,
+        });
+        all_zero = next_all;
+    }
+    all_zero
+}
+
+/// Emits a boolean local that is `true` iff tangent value `op` of type `ty` is identically zero.
+/// Conservatively returns `false` for unknown/non-tangent types so non-zero gradients are preserved.
+fn emit_is_tangent_zero(
+    module: &Module,
+    ctx: &mut EmitCtx<'_>,
+    ty: &Type,
+    op: Operand,
+    span: Span,
+) -> LocalId {
+    use crate::ir::{BinOp, Place, Terminator};
+    let emit_bool = |ctx: &mut EmitCtx<'_>, b: bool| {
+        let out = ctx.func.add_local("__ad_iz", Type::Bool, true, span);
+        ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(b))),
+            span,
+        });
+        out
+    };
+    let emit_f_eq_zero = |ctx: &mut EmitCtx<'_>, lhs: Operand, z: ConstValue| {
+        let out = ctx.func.add_local("__ad_fz", Type::Bool, true, span);
+        ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs,
+                rhs: Operand::Const(z),
+            },
+            span,
+        });
+        out
+    };
+    match ty {
+        Type::F32 => emit_f_eq_zero(ctx, op, ConstValue::F32(0.0)),
+        Type::F64 => emit_f_eq_zero(ctx, op, ConstValue::F64(0.0)),
+        Type::Vec2 | Type::Vec3 | Type::Vec4 => {
+            let n = match ty {
+                Type::Vec2 => 2,
+                Type::Vec3 => 3,
+                _ => 4,
+            };
+            let tmp = ensure_local(ctx.func, ctx.cur_bb, op, ty, span);
+            let mut all_zero = emit_bool(ctx, true);
+            for i in 0..n {
+                let cz = emit_f_eq_zero(
+                    ctx,
+                    Operand::Copy(Place::local(tmp).field(i)),
+                    ConstValue::F32(0.0),
+                );
+                let next = ctx.func.add_local("__ad_vz", Type::Bool, true, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(next),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::And,
+                        lhs: Operand::copy_local(all_zero),
+                        rhs: Operand::copy_local(cz),
+                    },
+                    span,
+                });
+                all_zero = next;
+            }
+            all_zero
+        }
+        Type::Mat4 => {
+            let tmp = ensure_local(ctx.func, ctx.cur_bb, op, ty, span);
+            let mut all_zero = emit_bool(ctx, true);
+            for i in 0..16u32 {
+                let idx = ctx.func.add_local("__ad_mzi", Type::U32, false, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(idx),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i))),
+                    span,
+                });
+                let cz = emit_f_eq_zero(
+                    ctx,
+                    Operand::Copy(Place::local(tmp).index(idx)),
+                    ConstValue::F32(0.0),
+                );
+                let next = ctx.func.add_local("__ad_mz", Type::Bool, true, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(next),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::And,
+                        lhs: Operand::copy_local(all_zero),
+                        rhs: Operand::copy_local(cz),
+                    },
+                    span,
+                });
+                all_zero = next;
+            }
+            all_zero
+        }
+        Type::Array(elem, n) => {
+            let tmp = ensure_local(ctx.func, ctx.cur_bb, op, ty, span);
+            let mut all_zero = emit_bool(ctx, true);
+            for i in 0..*n {
+                let idx = ctx.func.add_local("__ad_azi", Type::U32, false, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(idx),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i))),
+                    span,
+                });
+                let ez = emit_is_tangent_zero(
+                    module,
+                    ctx,
+                    elem,
+                    Operand::Copy(Place::local(tmp).index(idx)),
+                    span,
+                );
+                let next = ctx.func.add_local("__ad_az", Type::Bool, true, span);
+                ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                    place: Place::local(next),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::And,
+                        lhs: Operand::copy_local(all_zero),
+                        rhs: Operand::copy_local(ez),
+                    },
+                    span,
+                });
+                all_zero = next;
+            }
+            all_zero
+        }
+        Type::Tuple(elems) => {
+            let tmp = ensure_local(ctx.func, ctx.cur_bb, op, ty, span);
+            emit_bool_all_zero_fields(module, ctx, &Place::local(tmp), None, elems, span)
+        }
+        Type::Struct(sid) => {
+            let Some(def) = module.structs.get(sid.index()) else {
+                return emit_bool(ctx, false);
+            };
+            let ftys: Vec<Type> = def.fields.iter().map(|f| f.ty.clone()).collect();
+            let tmp = ensure_local(ctx.func, ctx.cur_bb, op, ty, span);
+            emit_bool_all_zero_fields(module, ctx, &Place::local(tmp), None, &ftys, span)
+        }
+        Type::Enum(eid) => {
+            let Some(def) = module.enums.get(eid.index()).cloned() else {
+                return emit_bool(ctx, false);
+            };
+            let z_var = enum_zero_variant(&def);
+            let tmp = ensure_local(ctx.func, ctx.cur_bb, op, ty, span);
+            let tag = ctx.func.add_local("__ad_eztag", Type::U32, true, span);
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(tag),
+                rvalue: Rvalue::EnumTag(Place::local(tmp)),
+                span,
+            });
+            let is_zvar = ctx.func.add_local("__ad_ezv", Type::Bool, true, span);
+            ctx.func.blocks[ctx.cur_bb.index()].push(Statement::Assign {
+                place: Place::local(is_zvar),
+                rvalue: Rvalue::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs: Operand::copy_local(tag),
+                    rhs: Operand::Const(ConstValue::U32(z_var)),
+                },
+                span,
+            });
+            let z_payload = &def.variants[z_var as usize].payload;
+            if z_payload.is_empty() {
+                return is_zvar;
+            }
+            let out = ctx.func.add_local("__ad_ezo", Type::Bool, true, span);
+            let then_bb = ctx.func.add_block();
+            let else_bb = ctx.func.add_block();
+            let merge_bb = ctx.func.add_block();
+            ctx.func.blocks[ctx.cur_bb.index()].set_term(Terminator::Branch {
+                cond: Operand::copy_local(is_zvar),
+                then_block: then_bb,
+                else_block: else_bb,
+                span,
+            });
+            let mut tctx = EmitCtx::new(ctx.func, then_bb, span);
+            let pz = emit_bool_all_zero_fields(
+                module,
+                &mut tctx,
+                &Place::local(tmp),
+                Some(z_var),
+                z_payload,
+                span,
+            );
+            let t_end = tctx.cur_bb;
+            tctx.func.blocks[t_end.index()].push(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Use(Operand::copy_local(pz)),
+                span,
+            });
+            tctx.func.blocks[t_end.index()].set_term(Terminator::Goto(merge_bb));
+            ctx.func.blocks[else_bb.index()].push(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(false))),
+                span,
+            });
+            ctx.func.blocks[else_bb.index()].set_term(Terminator::Goto(merge_bb));
+            ctx.cur_bb = merge_bb;
+            out
+        }
+        _ => emit_bool(ctx, false),
+    }
 }
 
 /// Ensures `op` is stored in a plain local (without redundant copy when already a plain local).

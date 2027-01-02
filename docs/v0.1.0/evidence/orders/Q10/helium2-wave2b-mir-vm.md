@@ -93,6 +93,54 @@ cargo clippy --locked --offline -p slime-hir -p slime-check -p slime-lower -p sl
 # exit 0 (0 warnings, 0 errors)
 ```
 
+## Round 2 Fixes (`#488`)
+
+Merged verbatim blind review tests from `origin/v0.1.0/review/helium2-wave2b-mir-vm` (`a09bd2938637983db98f0afe843cb9058553f7c5`; `crates/slime-vm/tests/test_rev_gamma_blind_m02_g09.rs` and `crates/slime-lower/tests/test_rev_gamma_blind_w03_p07_c05.rs` left completely untouched).
+
+- **Blocker 1 — W03 `columns_view_origins` soundness (`crates/slime-lower/src/mir_lower.rs`, `crates/slime-lower/src/core/types.rs`):**
+  - Changed `BodyCtx::columns_view_origins` from `HashMap<LocalId, Place>` to a monotone lattice `HashMap<LocalId, Option<Place>>`.
+  - When a `ColumnsView` local receives conflicting backing `Place`s across control-flow paths (or an unknown origin), `BodyCtx::emit` permanently downgrades its entry to `None`.
+  - `lower_columns_project` now requires `Some(Some(origin))` and fails closed with `"cannot re-project a columns view without a unique backing columns local"` instead of silently picking the last lowered branch's columns local (`w03_if_else_distinct_backing_columns_project_soundness`).
+- **Blocker 2 — M02 non-unit zero-variant check (`crates/slime-mir/src/autodiff/types.rs`):**
+  - Replaced the scalar-only (`F32`/`F64`) check in `emit_tangent_add`'s `diff_bb` branch with recursive `emit_bool_all_zero_fields` and `emit_is_tangent_zero` covering `F32`, `F64`, `Vec2`, `Vec3`, `Vec4`, `Mat4`, `Array`, `Tuple`, `Struct`, and `Enum` (conservatively returning `false` for unknown types so non-zero gradients are never dropped).
+  - Fixes `m02_enum_non_unit_zero_variant_vec2_reverse_soundness` where `EV::V(Vec2(3.0, 4.0)) + EV::S(5.0)` previously dropped the non-zero `Vec2` payload.
+- **Non-blocking hygiene — exhaustive `Rvalue` matching (`crates/slime-mir/src/autodiff/reverse.rs`):**
+  - Removed the `_ => true` and `_ => {}` wildcards in `promote_mut_ref_params` by explicitly matching all 37 `Rvalue` variants: `StaticBytes` / `ReadGlobal` stay safe (`true`), and the 9 allocating/mutating `Table*` / `Columns*` / `Alloc` variants fail closed (`false`).
+
+### Round 2 Commands & Results
+
+```sh
+git diff --exit-code a09bd293 -- crates/slime-vm/tests/test_rev_gamma_blind_m02_g09.rs crates/slime-lower/tests/test_rev_gamma_blind_w03_p07_c05.rs
+# BLIND_TESTS_UNTOUCHED=ok
+
+cargo clippy --locked --offline -p slime-hir -p slime-check -p slime-lower -p slime-mir -p slime-vm -p slime-verify --all-targets -- -D warnings
+# CLIPPY_CLEAN=ok (0 warnings, 0 errors)
+
+cargo test --locked --offline -p slime-vm --test test_rev_gamma_blind_m02_g09 --test helium2_m02_autodiff --test m02_autodiff --test m02_review_adversarial --test helium2_g09_recovery --test helium_review_m02_vec_mat
+# test_rev_gamma_blind_m02_g09: 9 passed; 0 failed
+# helium2_m02_autodiff: 7 passed; 0 failed
+# m02_autodiff: 9 passed; 0 failed
+# m02_review_adversarial: 4 passed; 0 failed
+# helium2_g09_recovery: 4 passed; 0 failed
+# helium_review_m02_vec_mat: 3 passed; 0 failed
+
+cargo test --locked --offline -p slime-lower --test test_rev_gamma_blind_w03_p07_c05 --test helium2_w03_p07_g01 --test columns_sparse --test g09_recovery --test helium2_z01_closures --test helium2_z01_once
+# test_rev_gamma_blind_w03_p07_c05: 5 passed; 0 failed
+# helium2_w03_p07_g01: 6 passed; 0 failed
+# columns_sparse: 6 passed; 0 failed
+# g09_recovery: 9 passed; 0 failed (incl. live Metal)
+# helium2_z01_closures: 2 passed; 0 failed
+# helium2_z01_once: 4 passed; 0 failed
+
+cargo test --locked --offline -p slime-check --test columns
+# 6 passed; 0 failed
+
+cargo test --locked --offline -p slime-mir --test m02_scalar_storage
+# 1 passed; 0 failed
+```
+
+Note: `g01_std_56_gpu_sweep` and `slime-verify` suites (`c05_verification_suite`, `helium2_c05_parsers`) were unchanged in Round 2 (Round 1 results above remain current).
+
 ## Open Items & Honest Limitations
 - **M02:** Loops performing read-and-write mutations on dynamic `&mut [T]` slices (`s[i] = s[i] * x`) remain rejected with `E_AD_BUDGET_EXCEEDED` under `MemoryBudget::Bytes(_)` because unbounded dynamic element aliasing cannot be snapshotted within a fixed byte budget.
 - **P07:** Multi-file `mod raw` root-package flattening is verified via `slime_hir::lower_scoped_module` (matching `slime-pkg`'s `linked_source.rs`); `slime-pkg` itself is outside this slice's ownership. Single-file unlinked `mod raw { ... }` (without `ModuleScopes`) continues to treat items as one flat namespace.

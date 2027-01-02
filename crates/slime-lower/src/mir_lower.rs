@@ -1299,7 +1299,7 @@ pub(crate) struct BodyCtx {
     moved_owned: std::collections::HashSet<LocalId>,
     secret_hir_locals: std::collections::HashSet<HirLocalId>,
     conc_locals: HashMap<LocalId, conc::ConcKind>,
-    columns_view_origins: HashMap<LocalId, Place>,
+    columns_view_origins: HashMap<LocalId, Option<Place>>,
     yield_stub: Option<FuncId>,
     yield_defers: Vec<(BlockId, Vec<HirExpr>)>,
 }
@@ -1393,19 +1393,30 @@ impl BodyCtx {
     fn emit(&mut self, stmt: Statement) {
         if let Statement::Assign { place, rvalue, .. } = &stmt {
             if place.is_plain_local() {
-                match rvalue {
-                    Rvalue::ColumnsProject { columns, .. } => {
-                        self.columns_view_origins.insert(place.local, columns.clone());
-                    }
+                let is_view = matches!(
+                    self.func.locals[place.local.index()].ty,
+                    Type::ColumnsView { .. }
+                );
+                let new_origin = match rvalue {
+                    Rvalue::ColumnsProject { columns, .. } => Some(columns.clone()),
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_plain_local() => {
-                        if let Some(origin) = self.columns_view_origins.get(&src.local).cloned() {
-                            self.columns_view_origins.insert(place.local, origin);
-                        } else {
-                            self.columns_view_origins.remove(&place.local);
-                        }
+                        self.columns_view_origins.get(&src.local).cloned().flatten()
                     }
-                    _ => {
-                        self.columns_view_origins.remove(&place.local);
+                    _ => None,
+                };
+                if is_view
+                    || new_origin.is_some()
+                    || self.columns_view_origins.contains_key(&place.local)
+                {
+                    match self.columns_view_origins.get_mut(&place.local) {
+                        None => {
+                            self.columns_view_origins.insert(place.local, new_origin);
+                        }
+                        Some(slot @ Some(_)) if *slot != new_origin => {
+                            // Conflicting or unknown backing columns across paths: fail closed.
+                            *slot = None;
+                        }
+                        Some(_) => {}
                     }
                 }
             }

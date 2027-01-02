@@ -473,8 +473,8 @@ impl<'a> MirLowerCtx<'a> {
                 if mutable && !view_mut {
                     return self.unsupported_value(span, "cannot mutably project an immutable columns view");
                 }
-                let Some(origin) = bc.columns_view_origins.get(&place.local).cloned() else {
-                    return self.unsupported_value(span, "cannot re-project a columns view without a backing columns local");
+                let Some(Some(origin)) = bc.columns_view_origins.get(&place.local).cloned() else {
+                    return self.unsupported_value(span, "cannot re-project a columns view without a unique backing columns local");
                 };
                 place = origin;
                 (elem_type, Some(fields))
