@@ -1052,17 +1052,9 @@ impl SlimeDb {
                     break;
                 }
             }
-            (start < end).then(|| s[start..end].to_ascii_lowercase())
+            (start < end).then_some(&s[start..end])
         });
-        let mut raw_items = self.completions_cross_pkg(file, offset);
-        if raw_items.len() > 256 {
-            if let Some(ref pre) = prefix_needle {
-                raw_items.retain(|it| it.label.to_ascii_lowercase().starts_with(pre));
-            }
-            if raw_items.len() > 256 {
-                raw_items.truncate(256);
-            }
-        }
+        let raw_items = self.completions_cross_pkg_bounded(file, offset, prefix_needle, 256);
         let mut calls: Vec<NextCallInfo> = raw_items
             .into_iter()
             .map(|item| {
