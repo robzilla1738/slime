@@ -143,20 +143,3 @@ pub fn composite_over_u8(
     let a = clamp(out.w * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
     (r, g, b, a)
 }
-
-/// Applies `@cpu_gpu jpeg_ycbcr_to_rgba` across a packed YCbCr byte buffer (3 bytes/px) into RGBA8.
-pub fn convert_jpeg_ycbcr_packed_to_rgba(ycbcr: [u8]) -> Vec<u8> {
-    let px = ycbcr.len() / 3usize
-    let mut out: Vec<u8> = Vec.with_capacity(px * 4usize)
-    let mut i = 0usize
-    while i < px {
-        let off = i * 3usize
-        let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(ycbcr[off], ycbcr[off + 1usize], ycbcr[off + 2usize], 255u8)
-        out.push(r)
-        out.push(g)
-        out.push(b)
-        out.push(a)
-        i += 1usize
-    }
-    out
-}
