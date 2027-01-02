@@ -567,6 +567,29 @@ impl Function {
             .then_some(function)
     }
 
+    /// Return whether every non-synthetic source location in this function lies within `range`.
+    /// Functions that inline an external `const` initializer fail this check so incremental
+    /// reuse/shifting cannot leave stale spans when the constant moves.
+    pub fn all_spans_within(&self, range: Span) -> bool {
+        let ok = |span: Span| -> bool {
+            span.is_synthetic()
+                || (span.file == range.file && span.start >= range.start && span.end <= range.end)
+        };
+        if !ok(self.span)
+            || !self.carried_transfer.iter().all(|f| ok(f.span))
+            || !self.lexical_scopes.iter().all(|&s| ok(s))
+            || !self.locals.iter().all(|l| ok(l.span))
+        {
+            return false;
+        }
+        for block in &self.blocks {
+            if !block.stmts.iter().all(|s| ok(s.span())) || !ok(block.terminator.span()) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Return whether every embedded source location can be relocated from `old` to `new`
     /// without mutating this function.
     pub fn can_relocate_source_spans(&self, old: Span, new: Span) -> bool {
@@ -585,35 +608,11 @@ impl Function {
         if old == new {
             return true;
         }
-        if self.has_embedded_dbg_offset() {
+        if self.has_embedded_dbg_offset() || !self.all_spans_within(old) {
             return false;
         }
-        let ok = |span: Span| -> bool {
-            if span.is_synthetic() {
-                return true;
-            }
-            if span.file != old.file || span.start < old.start || span.end > old.end {
-                return false;
-            }
-            new.start.checked_add(span.start - old.start).is_some()
-                && new.start.checked_add(span.end - old.start).is_some()
-        };
-        if !ok(self.span)
-            || !self.carried_transfer.iter().all(|f| ok(f.span))
-            || !self.lexical_scopes.iter().all(|&s| ok(s))
-            || !self.locals.iter().all(|l| ok(l.span))
-        {
-            return false;
-        }
-        for block in &self.blocks {
-            if !block.stmts.iter().all(|s| ok(s.span())) {
-                return false;
-            }
-            if !ok(block.terminator.span()) {
-                return false;
-            }
-        }
-        true
+        let max_off = old.end - old.start;
+        new.start.checked_add(max_off).is_some()
     }
 
     fn has_embedded_dbg_offset(&self) -> bool {

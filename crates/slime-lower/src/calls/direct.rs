@@ -62,10 +62,56 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Ty::Box(boxed) => {
                     if let Ty::Closure { kind, params: p_chk, ret: r_chk, .. } = *boxed {
-                        let mutable = kind == slime_check::ClosureKind::FnMut;
+                        let consumes = kind == slime_check::ClosureKind::FnOnce;
+                        let mutable = kind == slime_check::ClosureKind::FnMut || consumes;
                         let mut box_place = self.materialize_place(bc, callee, mutable, span);
                         if matches!(self.place_ty(&bc.func, &box_place), Type::Ref { .. }) {
                             box_place = box_place.deref();
+                        }
+                        if consumes {
+                            // Move the Box into a mutable temp and pop the FnOnce fat pointer
+                            // out before calling so FatPtrCall drops its env once and we free
+                            // only the empty buffer shell (matching `Box.into_inner`, with
+                            // `owned_tmp` freed immediately so nothing leaks).
+                            let box_ty = self.place_ty(&bc.func, &box_place);
+                            let Type::Table(etid) = box_ty else {
+                                return self.unsupported_value(span, "expected boxed FnOnce storage");
+                            };
+                            let owned_tmp = bc.new_temp(box_ty.clone(), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(owned_tmp),
+                                rvalue: Rvalue::Use(Operand::Move(box_place)),
+                                span,
+                            });
+                            t10::mark_moved_expr(bc, callee);
+                            let owned_box = Place::local(owned_tmp);
+                            let inner_ty = self.module.table_types[etid.index()].elem_ty.clone();
+                            let (_, tid) = self.buffer_for_elem(inner_ty.clone());
+                            let handle = bc.value(
+                                Type::Handle(tid),
+                                Rvalue::TableHandleAt {
+                                    table: owned_box.clone(),
+                                    dense_index: Operand::Const(ConstValue::U32(0)),
+                                },
+                                span,
+                            );
+                            let out = bc.new_temp(inner_ty, span);
+                            bc.emit(Statement::TableTake {
+                                table: owned_box.clone(),
+                                handle,
+                                swap: true,
+                                dst: Place::local(out),
+                                span,
+                            });
+                            let res = self.emit_closure_call(
+                                bc,
+                                t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                                Err(Operand::Move(Place::local(out))),
+                                args,
+                                span,
+                            );
+                            self.emit_t10_drop_place(bc, owned_box, &box_ty, span);
+                            return res;
                         }
                         let view = self.buffer_view(bc, box_place, mutable, span);
                         let idx0 = bc.value_local(Operand::Const(ConstValue::U32(0)), Type::U32, span);

@@ -524,6 +524,9 @@ pub fn lower_to_mir_in_place_same_bindings(
                         break;
                     }
                     shifted_log.push((idx, old_sp, new_sp));
+                } else if !old_sp.is_synthetic() && !ctx.module.functions[idx].all_spans_within(old_sp) {
+                    failed = true;
+                    break;
                 }
             }
         }
