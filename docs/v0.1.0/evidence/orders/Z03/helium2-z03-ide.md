@@ -39,17 +39,17 @@ export PATH="/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH"
 SLIME="<shared-seed-64783de0>/slime" SLIMEC_CC="$(command -v clang)" Z03_WORK=.z03_ide_stage bash compiler/tests/stage_bootstrap.sh
 ```
 
-| Metric | Prior Standalone (`helium-z03-standalone`) | With `db.slime` + `lsp.slime` + `Stdio` |
+| Metric | Prior Standalone (`helium-z03-standalone`) | With `db.slime` + `lsp.slime` + `Stdio` (Round 2) |
 | --- | ---: | ---: |
-| `stage1_bytes` | — | `3,443,608` (`24.607 s` Rust seed) |
-| `stage2_bytes` == `stage3_bytes` | `1,476,632` | `1,681,032` (`+204,400 B`, full DB + SHA-256 + JSON + LSP server) |
-| `stage2.c` == `stage3.c` bytes | `4,403,923` | `5,086,608` |
-| `stage1_to_stage2_sec` | `11.761 s` | `13.613 s` |
-| `stage2_to_stage3_sec` | `11.534 s` | `13.654 s` |
+| `stage1_bytes` | — | `3,477,256` (`20.990 s` Rust seed) |
+| `stage2_bytes` == `stage3_bytes` | `1,476,632` | `1,698,056` (`+221,424 B`, full DB + SHA-256 + JSON + LSP server) |
+| `stage2.c` == `stage3.c` bytes | `4,403,923` | `5,119,564` |
+| `stage1_to_stage2_sec` | `11.761 s` | `11.735 s` |
+| `stage2_to_stage3_sec` | `11.534 s` | `11.278 s` |
 | `stage2_self_check` | `{"modules":22,"diags":[]}` | `{"modules":24,"diags":[]}` |
 
-- `stage2.c == stage3.c` SHA-256: `8ad63ec21dcbc49304d61ba824a41bb29e281ac44d193ae33f77404e66292808`
-- `stage2 == stage3` SHA-256: `0b78dab74859e19ed7ffb0771c698fb3333b2aec01d2c61c20ac02c26de554ea`
+- `stage2.c == stage3.c` SHA-256: `146f20585d1a7d0740402f9951af566bdcc9fec7f47c32591989ce6b9487c80b`
+- `stage2 == stage3` SHA-256: `52edaaa1ddef3fbf51d09d216bf221fc6054df7b1abcbf3ef128f065ad89bc5d`
 - Negative controls: `20/20 PASS`
 - Differential execution: `7/7 PASS` + `25/25` generated corpus (`traps=3`)
 
@@ -63,30 +63,32 @@ clang -O1 -g -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer \
 Z03_SLIMEC="$PWD/.z03_ide_stage/s2/slimec_asan" python3 -B compiler/tests/helium2_z03_db_lsp.py
 ```
 
-- `helium2_z03_db_lsp.py` on `stage2`: **`6/6 OK` (`3.406 s`)**
-  - `test_01_protocol_lifecycle_and_negative_controls`: PASS (`-32002`, `-32700`, `-32601`, `-32800`, `-32602`, shutdown+exit=0, exit-no-shutdown=1, missing/oversized `Content-Length` rejected).
-  - `test_02_cli_incremental_cache_and_corruption_fallback`: PASS (cold, hit `0/0`, body-only `rechecked=1 skipped=3`, iface field rename invalidation matching clean `slimec check`, corrupt + wrong-version cache recovery).
-  - `test_03_lsp_hover_definition_completion_rename_and_utf16`: PASS (emoji UTF-16 surrogate pair column offsets, hover, cross-module def for fn/method/variant/field, dot completion hiding private items, ranged edit, shadowed local rename, cross-module fn rename, `didClose` clearing).
-  - `test_04_generic_repeat_soundness_and_randomized_fuzz`: PASS (`E0407` generic repeat soundness + **50/50** randomized multi-module edits matching clean `slimec check` across both CLI `--incremental` and live LSP, `body_only_skips=9`, zero missed/phantom diagnostics).
-  - `test_05_latency_benchmark_small_and_50_module`: PASS (see table below).
-  - `test_06_rename_disambiguation_and_100k_latency`: PASS (`Alpha.x` rename leaves `Beta.x` untouched and targets only the identifier token span; local `x` rename leaves struct-literal label `x:` untouched; 111,079-line benchmark below).
-- `helium2_z03_db_lsp.py` on `stage2` built with `-fsanitize=address,undefined`: **`6/6 OK` (`7.947 s`, zero ASan/UBSan findings)**.
+- `test_rev_delta_blind_z03_ide.py` on `stage2`: **`10/10 OK` (`1.526 s`)** — verbatim from `46da8851`.
+- `test_rev_delta_blind_z03_ide.py` on `stage2_asan` (`-fsanitize=address,undefined`): **`10/10 OK` (`2.355 s`, zero ASan/UBSan findings)**.
+- `helium2_z03_db_lsp.py` on `stage2`: **`6/6 OK` (`2.506 s`)**
+- `helium2_z03_db_lsp.py` on `stage2_asan` (`-fsanitize=address,undefined`): **`6/6 OK` (`8.696 s`, zero ASan/UBSan findings)**.
+- Unhandled `if`-const expression probe (`pub const LEN: usize = if true { 1usize } else { 2usize }` -> `2usize / 3usize`): `iface_changed: true`, `rechecked: 2`, exact match vs clean `slimec check`.
 
-### Bugs Caught & Fixed During Development
-1. **Cross-module `use` reverse-dep gap:** Initially `extract_dep_edges` tracked only `mod` declarations, missing `mid.slime -> leaf.slime` via `use crate.leaf.*`. Added `populate_use_deps` using `resolve.expand_use_paths` so interface edits invalidate all `use` importers transitively.
-2. **O(S^2) duplicate symbol scan & unrelated module cloning on 100k-line edit:** Initial 111,079-line warm edit measured `132.18 ms` p50 (`147.85 ms` p95; cold `13,367.5 ms`). Replaced linear `has_dup_sym` with O(1) FNV-1a open-addressed `sym_set_contains_or_insert`, narrowed `check_one_module` to `collect_target_closure`, and reused cached global `resolve_diags` on body-only edits — improving 111k-line warm latency **30.5x** (`4.33 ms` p50, `5.07 ms` p95) and cold load **51.5x** (`259.7 ms`).
-3. **Struct field rename span clobber:** Initially `handle_rename` used `fields[fi].start..end` (covering `pub x: i32`). Fixed to locate the exact `.Ident` token matching `old_name` inside the field span, and added receiver-type disambiguation + struct-literal label exclusion for local renames.
+### Round 2 Blockers Fixed (from `@rev-delta` `#376`)
+1. **Non-`pub` `use` swap invalidation (`db.slime`):** `hash_item_iface` now hashes both `PUBUSE:` and `USE:` imports canonically so swapping imported nominal types invalidates dependents.
+2. **Deep / unhandled `hash_expr_canon` fallback (`db.slime`):** Passing `src` into `hash_ty_node` / `hash_expr_canon`; depth `> 32` or unhandled `ExprKind` falls back to `RAW:<sha256(src[start..end])>`.
+3. **Parameter rename overlap (`lsp.slime`):** Resolves the exact `.Ident` token inside `decl_start..decl_end` and adds a non-overlap guard in `push_edit`.
+4. **LSP `resolve_diags` publishing (`db.slime`, `lsp.slime`):** Preserves `db.resolve_diags` across cache hits and publishes them on `db.entry_path` (`publish_one_path` / `publish_dirty`), fixing swallowed `E0204`/`E0201`/`E0202`/`E0212`.
+5. **`didClose` overlay reversion (`db.slime`):** `db_close_overlay` reloads bytes from disk, re-parses if changed, clears `checked_valid`, and runs `db_update_entry` (or drops `has_ast` if deleted on disk).
+6. **AST-based pattern/tuple shadowing (`lsp.slime`):** Replaced token-lookback shadow tracking with AST `collect_shadow_block` / `collect_shadow_expr` / `pat_binds_name` covering `.Ident`, `.Tuple`, `.Variant`, `.StructPat`, `.SlicePat`, `.OrPat`, `if let`, `match`, and `for`.
+7. **Protocol strictness (`lsp.slime`):** Rejects conflicting duplicate `Content-Length` headers and returns `-32600` for requests received after `shutdown`.
+8. **Cache validation (`db.slime`):** `db_load_cache` validates 64-char hex SHA-256 fields, boolean `"0"`/`"1"` flags, and rejects duplicate `M` path rows.
 
-## Measured Latency Benchmarks (Compiled `stage2` `slimec lsp`, Stdio Pipes)
+## Measured Latency Benchmarks (Compiled `stage2` `slimec lsp`, Round 2)
 
 End-to-end `textDocument/didChange` (single-line body edit) -> `textDocument/publishDiagnostics` on macOS arm64:
 
 | Workspace | Lines | Modules | Cold Open | Warm p50 | Warm p95 | Warm Max | Rechecked / Skipped |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Small 4-module | ~40 | 4 | `8.96 ms` | **`0.15 ms`** | **`0.22 ms`** | `0.34 ms` | `1 / 3` |
-| 50-module | ~500 | 50 | `353.13 ms` | **`0.65 ms`** | **`0.77 ms`** | `0.90 ms` | `1 / 49` |
-| Self-hosted `slimec` (`token.slime` edit) | `32,451` | 24 | `487.2 ms` | **`1.76 ms`** | **`1.91 ms`** | `2.18 ms` | `1 / 23` |
-| 100k-line synthetic (`m0.slime` edit) | `111,079` | 100 | `259.7 ms` | **`4.33 ms`** | **`5.07 ms`** | `5.28 ms` | `1 / 99` |
+| Small 4-module | ~40 | 4 | `5.42 ms` | **`0.14 ms`** | **`0.21 ms`** | `0.25 ms` | `1 / 3` |
+| 50-module | ~500 | 50 | `44.26 ms` | **`0.64 ms`** | **`0.74 ms`** | `0.81 ms` | `1 / 49` |
+| Self-hosted `slimec` (`token.slime` edit, Round 1) | `32,451` | 24 | `487.2 ms` | **`1.76 ms`** | **`1.91 ms`** | `2.18 ms` | `1 / 23` |
+| 100k-line synthetic (`m0.slime` edit) | `111,079` | 100 | `206.4 ms` | **`4.79 ms`** | **`5.21 ms`** | `5.27 ms` | `1 / 99` |
 
 *(Compare A17 targets: comment/private diagnostics `<= 20 ms` / `<= 30 ms` on 100k lines, stretch `5 ms`. Measured `111,079`-line warm p50 is `4.33 ms`, p95 is `5.07 ms`; quiet-host F100 fanout/10,000-edit RSS growth qualification remains open.)*
 

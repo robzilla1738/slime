@@ -987,7 +987,7 @@ fn push_len_str(mut out: String, s: str) {
     out.push_str(";")
 }
 
-fn hash_ty_node(ast: Ast, tid: u32, mut out: String) {
+fn hash_ty_node(ast: Ast, src: [u8], tid: u32, mut out: String) {
     if tid == NO_NODE || tid.to_usize() >= ast.tys.len() {
         out.push_str("_")
         return
@@ -1003,7 +1003,7 @@ fn hash_ty_node(ast: Ast, tid: u32, mut out: String) {
             out.push_str("A(")
             push_len_str(mut out, ast.tys[tu].array_len.as_str())
             if ast.tys[tu].array_expr != NO_NODE {
-                hash_expr_canon(ast, ast.tys[tu].array_expr, mut out, 0u32)
+                hash_expr_canon(ast, src, ast.tys[tu].array_expr, mut out, 0u32)
             }
         }
         .Tuple => { out.push_str("T(") }
@@ -1016,21 +1016,37 @@ fn hash_ty_node(ast: Ast, tid: u32, mut out: String) {
     let mut i = ast.tys[tu].args_start.to_usize()
     let end = i + ast.tys[tu].args_len.to_usize()
     while i < end {
-        hash_ty_node(ast, ast.ty_ids[i], mut out)
+        hash_ty_node(ast, src, ast.ty_ids[i], mut out)
         out.push_str(",")
         i += 1usize
     }
     out.push_str("->")
-    hash_ty_node(ast, ast.tys[tu].inner, mut out)
+    hash_ty_node(ast, src, ast.tys[tu].inner, mut out)
     out.push_str(")")
 }
 
-fn hash_expr_canon(ast: Ast, eid: u32, mut out: String, depth: u32) {
-    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() || depth > 32u32 {
+fn hash_expr_raw_slice(ast: Ast, src: [u8], e: usize, mut out: String) {
+    let s = ast.exprs[e].start.to_usize()
+    let en = if ast.exprs[e].end.to_usize() > src.len() { src.len() } else { ast.exprs[e].end.to_usize() }
+    out.push_str("RAW:")
+    if en > s {
+        push_len_str(mut out, sha256_hex(src[s..en]).as_str())
+    } else {
+        push_len_str(mut out, ast.exprs[e].text.as_str())
+        out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
+    }
+}
+
+fn hash_expr_canon(ast: Ast, src: [u8], eid: u32, mut out: String, depth: u32) {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() {
         out.push_str("_")
         return
     }
     let e = eid.to_usize()
+    if depth > 32u32 {
+        hash_expr_raw_slice(ast, src, e, mut out)
+        return
+    }
     let k = ast.exprs[e].kind
     match k {
         .Int => {
@@ -1051,21 +1067,21 @@ fn hash_expr_canon(ast: Ast, eid: u32, mut out: String, depth: u32) {
             out.push_str("u(")
             out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
             out.push_str(",")
-            hash_expr_canon(ast, ast.exprs[e].a, mut out, depth + 1u32)
+            hash_expr_canon(ast, src, ast.exprs[e].a, mut out, depth + 1u32)
             out.push_str(")")
         }
         .Binary => {
             out.push_str("b(")
             out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
             out.push_str(",")
-            hash_expr_canon(ast, ast.exprs[e].a, mut out, depth + 1u32)
+            hash_expr_canon(ast, src, ast.exprs[e].a, mut out, depth + 1u32)
             out.push_str(",")
-            hash_expr_canon(ast, ast.exprs[e].b, mut out, depth + 1u32)
+            hash_expr_canon(ast, src, ast.exprs[e].b, mut out, depth + 1u32)
             out.push_str(")")
         }
         .Field => {
             out.push_str("fld(")
-            hash_expr_canon(ast, ast.exprs[e].a, mut out, depth + 1u32)
+            hash_expr_canon(ast, src, ast.exprs[e].a, mut out, depth + 1u32)
             out.push_str(".")
             push_len_str(mut out, ast.exprs[e].text.as_str())
             out.push_str(")")
@@ -1076,7 +1092,7 @@ fn hash_expr_canon(ast: Ast, eid: u32, mut out: String, depth: u32) {
             let mut i = ast.exprs[e].list_start.to_usize()
             let end = i + ast.exprs[e].list_len.to_usize()
             while i < end {
-                hash_expr_canon(ast, ast.expr_ids[i], mut out, depth + 1u32)
+                hash_expr_canon(ast, src, ast.expr_ids[i], mut out, depth + 1u32)
                 out.push_str(",")
                 i += 1usize
             }
@@ -1087,7 +1103,7 @@ fn hash_expr_canon(ast: Ast, eid: u32, mut out: String, depth: u32) {
             let mut i = ast.exprs[e].list_start.to_usize()
             let end = i + ast.exprs[e].list_len.to_usize()
             while i < end {
-                hash_expr_canon(ast, ast.expr_ids[i], mut out, depth + 1u32)
+                hash_expr_canon(ast, src, ast.expr_ids[i], mut out, depth + 1u32)
                 out.push_str(",")
                 i += 1usize
             }
@@ -1100,16 +1116,13 @@ fn hash_expr_canon(ast: Ast, eid: u32, mut out: String, depth: u32) {
             let end = i + ast.exprs[e].list_len.to_usize()
             while i < end {
                 push_len_str(mut out, ast.field_inits[i].name.as_str())
-                hash_expr_canon(ast, ast.field_inits[i].value, mut out, depth + 1u32)
+                hash_expr_canon(ast, src, ast.field_inits[i].value, mut out, depth + 1u32)
                 i += 1usize
             }
             out.push_str(")")
         }
         _ => {
-            out.push_str("x(")
-            push_len_str(mut out, ast.exprs[e].text.as_str())
-            out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
-            out.push_str(")")
+            hash_expr_raw_slice(ast, src, e, mut out)
         }
     }
 }
@@ -1155,12 +1168,12 @@ fn hash_item_fn_sig(ast: Ast, src: [u8], iu: usize, mut out: String) {
         out.push_str(ast.params[pi].mode.name())
         out.push_str(if ast.params[pi].is_self { ":self:" } else { ":" })
         push_len_str(mut out, ast.params[pi].name.as_str())
-        hash_ty_node(ast, ast.params[pi].ty, mut out)
+        hash_ty_node(ast, src, ast.params[pi].ty, mut out)
         out.push_str(",")
         pi += 1usize
     }
     out.push_str(")->")
-    hash_ty_node(ast, ast.items[iu].ret_ty, mut out)
+    hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
     out.push_str("uses{")
     let mut ui = ast.items[iu].uses_start.to_usize()
     let ue = ui + ast.items[iu].uses_len.to_usize()
@@ -1194,10 +1207,10 @@ fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
     match ast.items[iu].kind {
         .Test => {}
         .Use => {
-            if ast.items[iu].is_pub {
-                out.push_str("PUBUSE:")
-                push_len_str(mut out, ast.items[iu].name.as_str())
-            }
+            // Non-pub `use` imports also determine which nominal types exported
+            // signatures refer to (e.g. swapping `use crate.a.Foo` -> `use crate.b.Foo`).
+            out.push_str(if ast.items[iu].is_pub { "PUBUSE:" } else { "USE:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
         }
         .Mod => {
             out.push_str(if ast.items[iu].is_pub { "PMOD:" } else { "MOD:" })
@@ -1221,7 +1234,7 @@ fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
             while fi < fe {
                 out.push_str(if ast.fields[fi].is_pub { "P:" } else { "p:" })
                 push_len_str(mut out, ast.fields[fi].name.as_str())
-                hash_ty_node(ast, ast.fields[fi].ty, mut out)
+                hash_ty_node(ast, src, ast.fields[fi].ty, mut out)
                 out.push_str(",")
                 fi += 1usize
             }
@@ -1240,7 +1253,7 @@ fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
                 let fe = fi + ast.variants[vi].fields_len.to_usize()
                 while fi < fe {
                     push_len_str(mut out, ast.fields[fi].name.as_str())
-                    hash_ty_node(ast, ast.fields[fi].ty, mut out)
+                    hash_ty_node(ast, src, ast.fields[fi].ty, mut out)
                     out.push_str(",")
                     fi += 1usize
                 }
@@ -1262,8 +1275,8 @@ fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
         .Impl => {
             out.push_str("IMPL:")
             push_len_str(mut out, ast.items[iu].extra.as_str())
-            hash_ty_node(ast, ast.items[iu].impl_trait, mut out)
-            hash_ty_node(ast, ast.items[iu].impl_ty, mut out)
+            hash_ty_node(ast, src, ast.items[iu].impl_trait, mut out)
+            hash_ty_node(ast, src, ast.items[iu].impl_ty, mut out)
             hash_item_ty_params(ast, iu, mut out)
             let mut ii = ast.items[iu].items_start.to_usize()
             let ie = ii + ast.items[iu].items_len.to_usize()
@@ -1295,14 +1308,14 @@ fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
             out.push_str(if ast.items[iu].is_pub { "PTYPE:" } else { "TYPE:" })
             push_len_str(mut out, ast.items[iu].name.as_str())
             hash_item_ty_params(ast, iu, mut out)
-            hash_ty_node(ast, ast.items[iu].ret_ty, mut out)
+            hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
         }
         .Const => {
             out.push_str(if ast.items[iu].is_pub { "PCONST:" } else { "CONST:" })
             push_len_str(mut out, ast.items[iu].name.as_str())
-            hash_ty_node(ast, ast.items[iu].ret_ty, mut out)
+            hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
             out.push_str("=")
-            hash_expr_canon(ast, ast.items[iu].body, mut out, 0u32)
+            hash_expr_canon(ast, src, ast.items[iu].body, mut out, 0u32)
         }
         .Capability => {
             out.push_str(if ast.items[iu].is_pub { "PCAP:" } else { "CAP:" })
@@ -2578,6 +2591,17 @@ pub fn db_update_entry(mut db: CompilerDb, raw_entry: str, force_disk_check: boo
         db.stats.cache_hit = true
         db.stats.skipped_check = order.len().to_u64()
         let mut all_f: Vec<FileDiag> = Vec.new()
+        let mut rdi = 0usize
+        while rdi < db.resolve_diags.len() {
+            all_f.push(FileDiag {
+                path: entry.clone(),
+                code: db.resolve_diags[rdi].code.clone(),
+                message: db.resolve_diags[rdi].message.clone(),
+                start: db.resolve_diags[rdi].start,
+                end: db.resolve_diags[rdi].end,
+            })
+            rdi += 1usize
+        }
         let mut i = 0usize
         while i < order.len() {
             match find_mod_idx(db, order[i].as_str()) {
@@ -2598,7 +2622,7 @@ pub fn db_update_entry(mut db: CompilerDb, raw_entry: str, force_disk_check: boo
             }
             i += 1usize
         }
-        return (order.len(), all_f, Vec.new())
+        return (order.len(), all_f, clone_diags(db.resolve_diags.as_slice()))
     }
 
     let mut extra_res: Vec<Diag> = clone_diags(lib_diags.as_slice())
@@ -2720,7 +2744,7 @@ pub fn db_set_overlay(mut db: CompilerDb, raw_path: str, bytes: [u8]) -> (usize,
                 db.stats.skipped_check = 1u64
                 db.dirty_publish.clear()
                 db.dirty_publish.push(norm.clone())
-                return (1usize, Vec.new(), Vec.new())
+                return (1usize, Vec.new(), clone_diags(db.resolve_diags.as_slice()))
             }
             let prev_items = clone_item_hashes(db.mods[mi].item_hashes.as_slice())
             db.mods[mi].last_content_hash = db.mods[mi].content_hash.clone()
@@ -2758,9 +2782,26 @@ pub fn db_close_overlay(mut db: CompilerDb, raw_path: str) uses { Fs } {
     match find_mod_idx(db, norm.as_str()) {
         Some(mi) => {
             db.mods[mi].overlay = false
-            if !match Fs.exists(norm.as_str()) { Ok(b) => b, _ => false } {
-                db.mods[mi].checked_valid = false
-                db.mods[mi].mod_diags.clear()
+            match Fs.read_bytes(norm.as_str()) {
+                Ok(disk_bytes) => {
+                    let disk_hash = sha256_hex(disk_bytes.as_slice())
+                    if !db.mods[mi].has_ast || disk_hash != db.mods[mi].content_hash {
+                        db.mods[mi].last_content_hash = db.mods[mi].content_hash.clone()
+                        db.mods[mi].last_iface_hash = db.mods[mi].iface_hash.clone()
+                        db.mods[mi].last_deps_hash = db.mods[mi].deps_hash.clone()
+                        db.mods[mi].last_has_parse_err = db.mods[mi].has_parse_err
+                        db.mods[mi].has_prev_state = db.mods[mi].has_ast
+                        parse_into_mod(mut db.mods[mi], disk_bytes.as_slice(), db.edition)
+                        db.mods[mi].checked_valid = false
+                        let effective = find_effective_entry(db, norm.as_str())
+                        let _ = db_update_entry(mut db, effective.as_str(), false)
+                    }
+                }
+                Err(_) => {
+                    db.mods[mi].checked_valid = false
+                    db.mods[mi].has_ast = false
+                    db.mods[mi].mod_diags.clear()
+                }
             }
         }
         None => {}
@@ -2936,6 +2977,17 @@ pub fn db_save_cache(db: CompilerDb, cache_path: str) -> bool uses { Fs } {
     }
 }
 
+fn is_sha256_hex(s: str) -> bool {
+    let b = s.as_bytes()
+    if b.len() != 64usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        match hex_val(b[i]) { Some(_) => {}, None => return false }
+        i += 1usize
+    }
+    true
+}
+
 pub fn db_load_cache(mut db: CompilerDb, cache_path: str) -> bool uses { Fs } {
     let bytes = match Fs.read_bytes(cache_path) {
         Ok(b) => b,
@@ -2970,6 +3022,11 @@ pub fn db_load_cache(mut db: CompilerDb, cache_path: str) -> bool uses { Fs } {
                         let pkg = match decode_hex_str(cols[3usize].as_str()) { Some(s) => s, None => return false }
                         let par = match decode_hex_str(cols[4usize].as_str()) { Some(s) => s, None => return false }
                         let mut m = empty_mod(path.as_str(), mname.as_str(), pkg.as_str(), par.as_str())
+                        if !is_sha256_hex(cols[5usize].as_str()) || !is_sha256_hex(cols[6usize].as_str()) ||
+                           !is_sha256_hex(cols[7usize].as_str()) { return false }
+                        if (cols[8usize].as_str() != "0" && cols[8usize].as_str() != "1") ||
+                           (cols[9usize].as_str() != "0" && cols[9usize].as_str() != "1") { return false }
+                        if match find_mod_idx(db, path.as_str()) { Some(_) => true, None => false } { return false }
                         m.content_hash = cols[5usize].clone()
                         m.iface_hash = cols[6usize].clone()
                         m.deps_hash = cols[7usize].clone()

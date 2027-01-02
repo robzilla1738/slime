@@ -143,6 +143,9 @@ fn lsp_read_message(mut r: LspReader) -> (i32, String) uses { Stdio } {
         let (is_cl, valid, v) = parse_content_length_header(line.as_str())
         if is_cl {
             if !valid { return (-1, String.from("invalid Content-Length header")) }
+            if has_len && v != content_len {
+                return (-1, String.from("conflicting duplicate Content-Length header"))
+            }
             has_len = true
             content_len = v
         }
@@ -1566,7 +1569,11 @@ struct TextEdit {
 fn push_edit(mut edits: Vec<TextEdit>, path: str, start: u32, end: u32, new_text: str) {
     let mut i = 0usize
     while i < edits.len() {
-        if edits[i].path.as_str() == path && edits[i].start == start && edits[i].end == end { return }
+        if edits[i].path.as_str() == path {
+            if edits[i].start == start && edits[i].end == end { return }
+            // Never emit overlapping edits for the same file.
+            if !(end <= edits[i].start || start >= edits[i].end) { return }
+        }
         i += 1usize
     }
     edits.push(TextEdit {
@@ -1575,6 +1582,132 @@ fn push_edit(mut edits: Vec<TextEdit>, path: str, start: u32, end: u32, new_text
         end: end,
         new_text: String.from(new_text),
     })
+}
+
+fn pat_binds_name(ast: Ast, pid: u32, target: str) -> bool {
+    if pid == NO_NODE || pid.to_usize() >= ast.pats.len() { return false }
+    let pu = pid.to_usize()
+    match ast.pats[pu].kind {
+        .Ident => ast.pats[pu].name.as_str() == target,
+        .Tuple | .Variant | .StructPat | .SlicePat | .OrPat => {
+            let mut i = ast.pats[pu].kids_start.to_usize()
+            let end = i + ast.pats[pu].kids_len.to_usize()
+            while i < end {
+                if pat_binds_name(ast, ast.pat_ids[i], target) { return true }
+                i += 1usize
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn collect_shadow_expr(ast: Ast, eid: u32, target: str, decl_pat_s: u32, decl_pat_e: u32, mut spans: Vec<(u32, u32)>) {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Block => collect_shadow_block(ast, ast.exprs[eu].a, target, decl_pat_s, decl_pat_e, mut spans),
+        .If => {
+            if ast.exprs[eu].bool_val && ast.exprs[eu].b != NO_NODE {
+                let bt = ast.exprs[eu].b.to_usize()
+                if pat_binds_name(ast, ast.exprs[eu].u32_val, target) && bt < ast.blocks.len() {
+                    let ps = ast.pats[ast.exprs[eu].u32_val.to_usize()].start
+                    let pe = ast.pats[ast.exprs[eu].u32_val.to_usize()].end
+                    if !(ps == decl_pat_s && pe == decl_pat_e) {
+                        spans.push((ps, pe))
+                        spans.push((ast.blocks[bt].start, ast.blocks[bt].end))
+                    }
+                }
+            }
+            collect_shadow_expr(ast, ast.exprs[eu].a, target, decl_pat_s, decl_pat_e, mut spans)
+            collect_shadow_expr(ast, ast.exprs[eu].b, target, decl_pat_s, decl_pat_e, mut spans)
+            collect_shadow_expr(ast, ast.exprs[eu].c, target, decl_pat_s, decl_pat_e, mut spans)
+        }
+        .Match => {
+            collect_shadow_expr(ast, ast.exprs[eu].a, target, decl_pat_s, decl_pat_e, mut spans)
+            let mut ai = ast.exprs[eu].list_start.to_usize()
+            let ae = ai + ast.exprs[eu].list_len.to_usize()
+            while ai < ae {
+                let pid = ast.match_arms[ai].pat
+                if pat_binds_name(ast, pid, target) {
+                    let ps = ast.pats[pid.to_usize()].start
+                    let pe = ast.pats[pid.to_usize()].end
+                    if !(ps == decl_pat_s && pe == decl_pat_e) {
+                        spans.push((ast.match_arms[ai].start, ast.match_arms[ai].end))
+                    }
+                } else {
+                    collect_shadow_expr(ast, ast.match_arms[ai].guard, target, decl_pat_s, decl_pat_e, mut spans)
+                    collect_shadow_expr(ast, ast.match_arms[ai].body, target, decl_pat_s, decl_pat_e, mut spans)
+                }
+                ai += 1usize
+            }
+        }
+        .While => {
+            collect_shadow_expr(ast, ast.exprs[eu].a, target, decl_pat_s, decl_pat_e, mut spans)
+            collect_shadow_expr(ast, ast.exprs[eu].b, target, decl_pat_s, decl_pat_e, mut spans)
+        }
+        .For => {
+            collect_shadow_expr(ast, ast.exprs[eu].a, target, decl_pat_s, decl_pat_e, mut spans)
+            let pid = ast.exprs[eu].u32_val
+            if pat_binds_name(ast, pid, target) && ast.exprs[eu].b != NO_NODE {
+                let ps = ast.pats[pid.to_usize()].start
+                let pe = ast.pats[pid.to_usize()].end
+                if !(ps == decl_pat_s && pe == decl_pat_e) {
+                    spans.push((ps, pe))
+                    let bu = ast.exprs[eu].b.to_usize()
+                    if bu < ast.exprs.len() {
+                        spans.push((ast.exprs[bu].start, ast.exprs[bu].end))
+                    }
+                }
+            } else {
+                collect_shadow_expr(ast, ast.exprs[eu].b, target, decl_pat_s, decl_pat_e, mut spans)
+            }
+        }
+        .Loop => collect_shadow_expr(ast, ast.exprs[eu].a, target, decl_pat_s, decl_pat_e, mut spans),
+        _ => {}
+    }
+}
+
+fn collect_shadow_block(ast: Ast, bid: u32, target: str, decl_pat_s: u32, decl_pat_e: u32, mut spans: Vec<(u32, u32)>) {
+    if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return }
+    let bu = bid.to_usize()
+    let bend = ast.blocks[bu].end
+    let mut si = ast.blocks[bu].stmts_start.to_usize()
+    let se = si + ast.blocks[bu].stmts_len.to_usize()
+    while si < se {
+        let su = ast.stmt_ids[si].to_usize()
+        match ast.stmts[su].kind {
+            .Let => {
+                collect_shadow_expr(ast, ast.stmts[su].expr, target, decl_pat_s, decl_pat_e, mut spans)
+                let pid = ast.stmts[su].pat
+                if pat_binds_name(ast, pid, target) {
+                    let ps = ast.pats[pid.to_usize()].start
+                    let pe = ast.pats[pid.to_usize()].end
+                    if !(ps <= decl_pat_s && decl_pat_e <= pe) {
+                        spans.push((ps, pe))
+                        spans.push((ast.stmts[su].end, bend))
+                    }
+                }
+            }
+            .Expr => collect_shadow_expr(ast, ast.stmts[su].expr, target, decl_pat_s, decl_pat_e, mut spans),
+            .Assign => {
+                collect_shadow_expr(ast, ast.stmts[su].expr, target, decl_pat_s, decl_pat_e, mut spans)
+                collect_shadow_expr(ast, ast.stmts[su].value, target, decl_pat_s, decl_pat_e, mut spans)
+            }
+            _ => {}
+        }
+        si += 1usize
+    }
+    collect_shadow_expr(ast, ast.blocks[bu].tail, target, decl_pat_s, decl_pat_e, mut spans)
+}
+
+fn in_any_span(spans: [(u32, u32)], s: u32, e: u32) -> bool {
+    let mut i = 0usize
+    while i < spans.len() {
+        if s >= spans[i].0 && e <= spans[i].1 { return true }
+        i += 1usize
+    }
+    false
 }
 
 fn handle_rename(db: CompilerDb, path: str, line: u32, col: u32, new_name: str) -> (bool, String) {
@@ -1706,7 +1839,7 @@ fn handle_rename(db: CompilerDb, path: str, line: u32, col: u32, new_name: str) 
         None => {}
     }
 
-    // Case 2: local variable or parameter rename (strictly within declaring scope, respecting shadowing).
+    // Case 2: local variable or parameter rename (strictly within declaring scope, AST-aware pattern/tuple shadowing).
     if edits.len() == 0usize {
         match find_local_by_name(locals.as_slice(), old_name.as_str()) {
             Some(li) => {
@@ -1714,49 +1847,49 @@ fn handle_rename(db: CompilerDb, path: str, line: u32, col: u32, new_name: str) 
                 let sc_e = locals[li].scope_end
                 let decl_s = locals[li].decl_start
                 let decl_e = locals[li].decl_end
-                let mut depth = 0i32
-                let mut shadowed_depth = -1i32
+                // Resolve the exact `.Ident` token for `decl_s..decl_e` (for params, `decl_s..decl_e` covers `x: Ty`).
+                let mut decl_tok_s = decl_s
+                let mut decl_tok_e = decl_e
+                let mut dk = 0usize
+                while dk < db.mods[di].tokens.len() {
+                    if db.mods[di].tokens[dk].start >= decl_s &&
+                       db.mods[di].tokens[dk].end <= decl_e &&
+                       match db.mods[di].tokens[dk].kind { .Ident => true, _ => false } &&
+                       db.mods[di].tokens[dk].text.as_str() == old_name.as_str() {
+                        decl_tok_s = db.mods[di].tokens[dk].start
+                        decl_tok_e = db.mods[di].tokens[dk].end
+                        break
+                    }
+                    dk += 1usize
+                }
+                let mut shadow_spans: Vec<(u32, u32)> = Vec.new()
+                match find_enclosing_item(db.mods[di].ast, decl_tok_s) {
+                    Some((enc_iu, _)) => {
+                        collect_shadow_block(db.mods[di].ast, db.mods[di].ast.items[enc_iu].body,
+                            old_name.as_str(), decl_tok_s, decl_tok_e, mut shadow_spans)
+                    }
+                    None => {}
+                }
+                push_edit(mut edits, path, decl_tok_s, decl_tok_e, new_name)
                 let mut k = 0usize
                 while k < db.mods[di].tokens.len() {
                     let tk = db.mods[di].tokens[k].kind
-                    if db.mods[di].tokens[k].start >= sc_s && db.mods[di].tokens[k].end <= sc_e {
-                        if match tk { .LBrace => true, _ => false } { depth += 1 }
-                        else if match tk { .RBrace => true, _ => false } {
-                            if shadowed_depth == depth { shadowed_depth = -1 }
-                            depth -= 1
-                        }
-                        if shadowed_depth < 0 &&
-                           k > 0usize &&
-                           match db.mods[di].tokens[k - 1usize].kind { .Let => true, _ => false } &&
-                           match tk { .Ident => true, _ => false } &&
-                           db.mods[di].tokens[k].text.as_str() == old_name.as_str() &&
-                           db.mods[di].tokens[k].start != decl_s {
-                            shadowed_depth = depth
-                        }
-                        if shadowed_depth < 0 &&
-                           k > 1usize &&
-                           match db.mods[di].tokens[k - 2usize].kind { .Let => true, _ => false } &&
-                           match db.mods[di].tokens[k - 1usize].kind { .Mut => true, _ => false } &&
-                           match tk { .Ident => true, _ => false } &&
-                           db.mods[di].tokens[k].text.as_str() == old_name.as_str() &&
-                           db.mods[di].tokens[k].start != decl_s {
-                            shadowed_depth = depth
-                        }
-                        if shadowed_depth < 0 &&
-                           match tk { .Ident => true, _ => false } &&
-                           db.mods[di].tokens[k].text.as_str() == old_name.as_str() {
-                            let is_dot_member = k > 0usize && match db.mods[di].tokens[k - 1usize].kind { .Dot => true, _ => false }
-                            let is_field_label = db.mods[di].tokens[k].start > decl_e &&
-                                k > 0usize && (match db.mods[di].tokens[k - 1usize].kind { .LBrace => true, .Comma => true, _ => false }) &&
-                                k + 1usize < db.mods[di].tokens.len() && match db.mods[di].tokens[k + 1usize].kind { .Colon => true, _ => false }
-                            if !is_dot_member && !is_field_label {
-                                push_edit(mut edits, path, db.mods[di].tokens[k].start, db.mods[di].tokens[k].end, new_name)
-                            }
+                    let ts = db.mods[di].tokens[k].start
+                    let te = db.mods[di].tokens[k].end
+                    if ts >= decl_tok_s && ts >= sc_s && te <= sc_e &&
+                       match tk { .Ident => true, _ => false } &&
+                       db.mods[di].tokens[k].text.as_str() == old_name.as_str() &&
+                       !in_any_span(shadow_spans.as_slice(), ts, te) {
+                        let is_dot_member = k > 0usize && match db.mods[di].tokens[k - 1usize].kind { .Dot => true, _ => false }
+                        let is_field_label = ts > decl_tok_e &&
+                            k > 0usize && (match db.mods[di].tokens[k - 1usize].kind { .LBrace => true, .Comma => true, _ => false }) &&
+                            k + 1usize < db.mods[di].tokens.len() && match db.mods[di].tokens[k + 1usize].kind { .Colon => true, _ => false }
+                        if !is_dot_member && !is_field_label {
+                            push_edit(mut edits, path, ts, te, new_name)
                         }
                     }
                     k += 1usize
                 }
-                push_edit(mut edits, path, decl_s, decl_e, new_name)
             }
             None => {}
         }
@@ -1866,6 +1999,53 @@ fn apply_content_change(content: [u8], line_starts: [u32], has_range: bool, sl: 
     out
 }
 
+fn publish_one_path(db: CompilerDb, p: str) uses { Stdio } {
+    match find_mod_idx_pub(db, p) {
+        Some(mi) => {
+            let is_entry = p == db.entry_path.as_str()
+            if is_entry && db.resolve_diags.len() > 0usize {
+                let mut combined: Vec<Diag> = Vec.with_capacity(db.resolve_diags.len() + db.mods[mi].mod_diags.len())
+                let mut k = 0usize
+                while k < db.resolve_diags.len() {
+                    combined.push(Diag {
+                        code: db.resolve_diags[k].code.clone(),
+                        message: db.resolve_diags[k].message.clone(),
+                        start: db.resolve_diags[k].start,
+                        end: db.resolve_diags[k].end,
+                    })
+                    k += 1usize
+                }
+                k = 0usize
+                while k < db.mods[mi].mod_diags.len() {
+                    combined.push(Diag {
+                        code: db.mods[mi].mod_diags[k].code.clone(),
+                        message: db.mods[mi].mod_diags[k].message.clone(),
+                        start: db.mods[mi].mod_diags[k].start,
+                        end: db.mods[mi].mod_diags[k].end,
+                    })
+                    k += 1usize
+                }
+                let msg = publish_diags_json(
+                    path_to_uri(p).as_str(),
+                    db.mods[mi].content.as_slice(),
+                    db.mods[mi].line_starts.as_slice(),
+                    combined.as_slice(),
+                )
+                let _ = lsp_write_message(msg.as_str())
+            } else {
+                let msg = publish_diags_json(
+                    path_to_uri(p).as_str(),
+                    db.mods[mi].content.as_slice(),
+                    db.mods[mi].line_starts.as_slice(),
+                    db.mods[mi].mod_diags.as_slice(),
+                )
+                let _ = lsp_write_message(msg.as_str())
+            }
+        }
+        None => {}
+    }
+}
+
 fn publish_dirty(db: CompilerDb, fallback_path: str) uses { Stdio } {
     let mut published: Vec<String> = Vec.new()
     let mut i = 0usize
@@ -1879,18 +2059,7 @@ fn publish_dirty(db: CompilerDb, fallback_path: str) uses { Stdio } {
         }
         if !seen {
             published.push(p.clone())
-            match find_mod_idx_pub(db, p.as_str()) {
-                Some(mi) => {
-                    let msg = publish_diags_json(
-                        path_to_uri(p.as_str()).as_str(),
-                        db.mods[mi].content.as_slice(),
-                        db.mods[mi].line_starts.as_slice(),
-                        db.mods[mi].mod_diags.as_slice(),
-                    )
-                    let _ = lsp_write_message(msg.as_str())
-                }
-                None => {}
-            }
+            publish_one_path(db, p.as_str())
         }
         i += 1usize
     }
@@ -1902,17 +2071,19 @@ fn publish_dirty(db: CompilerDb, fallback_path: str) uses { Stdio } {
         j += 1usize
     }
     if !saw_fb {
-        match find_mod_idx_pub(db, fallback_path) {
-            Some(mi) => {
-                let msg = publish_diags_json(
-                    path_to_uri(fallback_path).as_str(),
-                    db.mods[mi].content.as_slice(),
-                    db.mods[mi].line_starts.as_slice(),
-                    db.mods[mi].mod_diags.as_slice(),
-                )
-                let _ = lsp_write_message(msg.as_str())
-            }
-            None => {}
+        publish_one_path(db, fallback_path)
+    }
+    // Ensure entry file also receives updated global resolve_diags (E0204/E0212/E0201/E0202).
+    if db.entry_path.len() > 0usize && db.resolve_diags.len() > 0usize {
+        let mut saw_entry = false
+        let mut k = 0usize
+        while k < published.len() {
+            if published[k].as_str() == db.entry_path.as_str() { saw_entry = true; break }
+            k += 1usize
+        }
+        if !saw_entry && db.entry_path.as_str() != fallback_path {
+            let ep = db.entry_path.clone()
+            publish_one_path(db, ep.as_str())
         }
     }
 }
@@ -2028,6 +2199,12 @@ pub fn lsp_serve(edition: Edition) -> i32 uses { Stdio, Fs, Console } {
         if ms == "shutdown" {
             shutdown_requested = true
             let _ = lsp_write_message(rpc_result(id_js.as_str(), "null").as_str())
+            continue
+        }
+        if shutdown_requested {
+            if has_id {
+                let _ = lsp_write_message(rpc_error(id_js.as_str(), -32600, "Invalid Request: server is shutting down").as_str())
+            }
             continue
         }
         if ms == "slime/stats" {
