@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use slime_mir::{
-    align_up, place_type, FuncId, FuncSig, FuncSigId, Function, LocalId, MirIntrinsic, Module,
+    align_up, place_type, BlockId, FuncId, FuncSig, FuncSigId, Function, LocalId, MirIntrinsic, Module,
     Operand, Place, Rvalue, Statement, Terminator, Type,
 };
 
@@ -39,6 +39,7 @@ pub(crate) struct CoroPlan {
     task_wraps: BTreeSet<FuncId>,
     pub(crate) native_roots: BTreeSet<FuncId>,
     pub(crate) needs_child_free: BTreeSet<FuncId>,
+    pub(crate) frame_drops: BTreeMap<FuncId, BTreeMap<BlockId, Vec<LocalId>>>,
     pub(crate) needs_unlock_cb: bool,
     pub(crate) uses_chan_recv_wait: bool,
     pub(crate) uses_chan_send_wait: bool,
@@ -426,7 +427,31 @@ impl CoroPlan {
                 Target::Native,
                 NATIVE_FRAME_HDR_BYTES,
             );
+            let f = &m.functions[fid.index()];
+            let suspend_blocks: BTreeSet<BlockId> = f
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.terminator {
+                    Terminator::Call { callee, .. } if plan.classify_call(m, f, callee).is_some() => {
+                        Some(b.id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut drops = slime_mir::ownership::call_failure_drops(m, f, &suspend_blocks);
+            for locals in drops.values_mut() {
+                locals.retain(|l| layout.local_offsets.contains_key(l));
+            }
+            drops.retain(|_, locals| !locals.is_empty());
+            if !drops.is_empty() {
+                plan.frame_drops.insert(fid, drops);
+            }
             plan.layouts.insert(fid, layout);
+        }
+        for (&root, sub) in &root_subgraphs {
+            if sub.iter().any(|fid| plan.frame_drops.contains_key(fid)) {
+                plan.needs_child_free.insert(root);
+            }
         }
         plan
     }

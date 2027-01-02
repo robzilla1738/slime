@@ -27,7 +27,7 @@ use self::suspend::emit_suspend_call;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use slime_mir::{FuncId, Function, Module, Place, Terminator, TrapCode, Type};
+use slime_mir::{BlockId, FuncId, Function, LocalId, Module, Place, Terminator, TrapCode, Type};
 
 use crate::emit::{
     llvm_type, llvm_type_size_align, shaped_storage_layout, shaped_storage_type,
@@ -68,10 +68,12 @@ pub(crate) fn emit_native_coro(
         .layout(f.id)
         .ok_or_else(|| CodegenError::new(format!("missing native coro layout for {}", f.name)))?;
     let mut dispatch_arms: Vec<(u32, String)> = Vec::new();
+    let mut drop_arms: Vec<(u32, BlockId, Vec<LocalId>)> = Vec::new();
     let mut extra_defs: Vec<String> = Vec::new();
     let mut next_state: u32 = 1;
     let mut next_lock_slot: i32 = 1;
     let cleanup = workers.cleanup(m, f);
+    let fn_frame_drops = plan.frame_drops.get(&f.id);
 
     if let Some(ff) = fn_facts {
         ff.install_alias_scopes(tbaa, None);
@@ -125,6 +127,9 @@ pub(crate) fn emit_native_coro(
         em.cur_span = block.terminator.span();
         if let Terminator::Call { callee, args, dst, next, .. } = &block.terminator {
             if let Some(kind) = plan.classify_call(m, f, callee) {
+                let block_drops = fn_frame_drops
+                    .and_then(|map| map.get(&block.id))
+                    .map(Vec::as_slice);
                 emit_suspend_call(
                     &mut em,
                     plan,
@@ -133,10 +138,13 @@ pub(crate) fn emit_native_coro(
                     kind,
                     args,
                     dst.as_ref(),
+                    block.id,
+                    block_drops,
                     next.0,
                     &mut next_state,
                     &mut next_lock_slot,
                     &mut dispatch_arms,
+                    &mut drop_arms,
                     &mut extra_defs,
                 )?;
                 if !em.borrow_writes.is_empty() || !em.direct_writes.is_empty() {
@@ -154,6 +162,43 @@ pub(crate) fn emit_native_coro(
     let literals = std::mem::take(&mut em.literals);
     let scratch = std::mem::take(&mut em.scratch);
     let blocks_ir = std::mem::take(&mut em.out);
+    let drop_def: Option<String> = if fn_frame_drops.is_some() {
+        let mut drop_allocs = String::new();
+        for l in &f.locals {
+            if let Some(&off) = layout.local_offsets.get(&l.id) {
+                let _ = writeln!(drop_allocs, "  %l{} = getelementptr i8, ptr %__slime_frame, i32 {off}", l.id.0);
+            }
+        }
+        let mut drop_body = String::new();
+        for (sid, bid, locals) in &drop_arms {
+            em.cur_block = Some(bid.0);
+            let _ = writeln!(em.out, "d{sid}:");
+            em.emit_call_failure_drops(locals)?;
+            let _ = writeln!(em.out, "  br label %done");
+        }
+        drop_body.push_str(&std::mem::take(&mut em.out));
+        let drop_scratch = std::mem::take(&mut em.scratch);
+        let mut d = String::new();
+        let _ = writeln!(d, "define internal void @__slime_ncoro_drop_{}(ptr %__slime_frame) nounwind #{attr_group} {{", f.id.0);
+        let _ = writeln!(d, "entry:");
+        d.push_str(&drop_scratch);
+        d.push_str(&drop_allocs);
+        let _ = writeln!(d, "  %stp = getelementptr i8, ptr %__slime_frame, i32 {FRAME_OFF_STATE}");
+        let _ = writeln!(d, "  %st = load i32, ptr %stp, align 4");
+        let _ = writeln!(d, "  store i32 0, ptr %stp, align 4");
+        let _ = writeln!(d, "  switch i32 %st, label %done [");
+        for (sid, _, _) in &drop_arms {
+            let _ = writeln!(d, "    i32 {sid}, label %d{sid}");
+        }
+        let _ = writeln!(d, "  ]");
+        d.push_str(&drop_body);
+        let _ = writeln!(d, "done:");
+        let _ = writeln!(d, "  ret void");
+        let _ = writeln!(d, "}}\n");
+        Some(d)
+    } else {
+        None
+    };
     drop(em);
     tbaa.clear_active_alias_scopes();
 
@@ -174,6 +219,9 @@ pub(crate) fn emit_native_coro(
     let _ = writeln!(out, "  ]");
     out.push_str(&blocks_ir);
     let _ = writeln!(out, "}}\n");
+    if let Some(d) = drop_def {
+        out.push_str(&d);
+    }
     for def in extra_defs {
         out.push_str(&def);
     }
@@ -242,13 +290,29 @@ pub(super) fn emit_store_dst(em: &mut FnEmitter<'_>, dst: Option<&Place>, val: &
     Ok(())
 }
 
+pub(super) fn emit_fail_cleanup_and_ret(
+    em: &mut FnEmitter<'_>,
+    drops: Option<&[LocalId]>,
+    ret_code: u32,
+) -> Result<(), CodegenError> {
+    let stp = em.next_tmp();
+    let _ = writeln!(em.out, "  {stp} = getelementptr i8, ptr %__slime_frame, i32 {FRAME_OFF_STATE}");
+    let _ = writeln!(em.out, "  store i32 0, ptr {stp}, align 4");
+    if let Some(d) = drops {
+        em.emit_call_failure_drops(d)?;
+    }
+    let _ = writeln!(em.out, "  ret i32 {ret_code}");
+    Ok(())
+}
+
 pub(super) fn emit_lock_try_poll(
     em: &mut FnEmitter<'_>,
     blk_off: u32,
     sid: u32,
+    drops: Option<&[LocalId]>,
     try_lbl: &str,
     ok_lbl: &str,
-) {
+) -> Result<(), CodegenError> {
     let cn_ret = em.next_lbl("la_cn");
     let poll_lbl = em.next_lbl("la_poll");
     let self_trap = em.next_lbl("la_self");
@@ -261,7 +325,7 @@ pub(super) fn emit_lock_try_poll(
     let (tid, cn) = emit_load_tid_and_cancelled(em);
     let _ = writeln!(em.out, "  br i1 {cn}, label %{cn_ret}, label %{poll_lbl}");
     let _ = writeln!(em.out, "{cn_ret}:");
-    let _ = writeln!(em.out, "  ret i32 3");
+    emit_fail_cleanup_and_ret(em, drops, 3)?;
     let _ = writeln!(em.out, "{poll_lbl}:");
     let bs = em.next_tmp();
     let blk = em.next_tmp();
@@ -276,7 +340,7 @@ pub(super) fn emit_lock_try_poll(
     let _ = writeln!(em.out, "  br i1 {is_self}, label %{self_trap}, label %{acq_lbl}");
     let _ = writeln!(em.out, "{self_trap}:");
     let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::Panic as u32);
-    let _ = writeln!(em.out, "  ret i32 0");
+    emit_fail_cleanup_and_ret(em, drops, 0)?;
     let _ = writeln!(em.out, "{acq_lbl}:");
     let lk = em.next_tmp();
     let got = em.next_tmp();
@@ -297,9 +361,10 @@ pub(super) fn emit_lock_try_poll(
     let _ = writeln!(em.out, "{poison_lbl}:");
     let _ = writeln!(em.out, "  call i1 @slime_lock_release(ptr {lk}, i64 {tid})");
     let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::Panic as u32);
-    let _ = writeln!(em.out, "  ret i32 0");
+    emit_fail_cleanup_and_ret(em, drops, 0)?;
     let _ = writeln!(em.out, "{ok_lbl}:");
     let _ = writeln!(em.out, "  store atomic i64 {tid}, ptr {tp} release, align 8");
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -309,9 +374,12 @@ pub(super) fn emit_child_drive_native(
     ret_ty: &Type,
     lock_cleanup: Option<(u32, i32)>,
     dst: Option<&Place>,
+    block_id: BlockId,
+    drops: Option<&[LocalId]>,
     next_bb: u32,
     next_state: &mut u32,
     dispatch_arms: &mut Vec<(u32, String)>,
+    drop_arms: &mut Vec<(u32, BlockId, Vec<LocalId>)>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(em.m, ret_ty);
     let is_void = ret_lty == "{}";
@@ -324,6 +392,9 @@ pub(super) fn emit_child_drive_native(
     let sid = *next_state;
     *next_state += 1;
     dispatch_arms.push((sid, drive_lbl.clone()));
+    if let Some(d) = drops {
+        drop_arms.push((sid, block_id, d.to_vec()));
+    }
 
     let _ = writeln!(em.out, "  br label %{drive_lbl}");
     let _ = writeln!(em.out, "{drive_lbl}:");
@@ -387,11 +458,10 @@ pub(super) fn emit_child_drive_native(
     let _ = writeln!(em.out, "  br i1 {is_cn}, label %{cn_lbl}, label %{chk_trap}");
     let _ = writeln!(em.out, "{cn_lbl}:");
     release_lock(em, false);
-    let fail_drops = em.worker.and_then(|w| w.drops(em.cur_block)).map(<[_]>::to_vec);
-    if let Some(ref drops) = fail_drops {
-        em.emit_call_failure_drops(drops)?;
-    }
-    let _ = writeln!(em.out, "  ret i32 3");
+    let fail_drops = drops
+        .map(<[_]>::to_vec)
+        .or_else(|| em.worker.and_then(|w| w.drops(em.cur_block)).map(<[_]>::to_vec));
+    emit_fail_cleanup_and_ret(em, fail_drops.as_deref(), 3)?;
     let _ = writeln!(em.out, "{chk_trap}:");
     let tc = em.next_tmp();
     let is_tc = em.next_tmp();
@@ -400,10 +470,7 @@ pub(super) fn emit_child_drive_native(
     let _ = writeln!(em.out, "  br i1 {is_tc}, label %{trap_lbl}, label %{ok_lbl}");
     let _ = writeln!(em.out, "{trap_lbl}:");
     release_lock(em, true);
-    if let Some(ref drops) = fail_drops {
-        em.emit_call_failure_drops(drops)?;
-    }
-    let _ = writeln!(em.out, "  ret i32 0");
+    emit_fail_cleanup_and_ret(em, fail_drops.as_deref(), 0)?;
     let _ = writeln!(em.out, "{ok_lbl}:");
     release_lock(em, false);
     if !is_void {

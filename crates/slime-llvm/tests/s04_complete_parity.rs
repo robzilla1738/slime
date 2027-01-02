@@ -169,11 +169,7 @@ fn compile_and_run(m: &Module, c_harness: &str, with_net: bool) -> (String, Stri
     );
 
     let mut run_cmd = Command::new(&bin);
-    if !cfg!(target_os = "macos") {
-        run_cmd.env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1");
-    } else {
-        run_cmd.env("ASAN_OPTIONS", "halt_on_error=1");
-    }
+    run_cmd.env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1");
     if with_net {
         run_cmd.env("SLIME_GRANT_NET", "loopback");
     }
@@ -726,6 +722,8 @@ fn native_net_wait_uses_compact_frames() {
         bd.push(Statement::WriteGlobal { global: g_out_stream, value: Operand::copy_local(out_s), span: sp() });
         bd.push(Statement::WriteGlobal { global: g_msg, value: Operand::copy_local(out_m), span: sp() });
         bd.push(Statement::WriteGlobal { global: g_ready_cnt, value: Operand::copy_local(rlen), span: sp() });
+        bd.push(Statement::Drop { place: Place::local(ready), span: sp() });
+        bd.push(Statement::Drop { place: Place::local(conns), span: sp() });
         bd.set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
         m.add_function(f)
     };

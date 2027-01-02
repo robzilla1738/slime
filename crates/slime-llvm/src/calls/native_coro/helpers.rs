@@ -6,7 +6,7 @@ use slime_mir::{FuncId, MirIntrinsic, Module};
 
 use crate::emit::wasm_coro::CoroPlan;
 
-use super::{CANCEL_SLOT_FREE_CHILDREN, FRAME_OFF_STATE, TFRAME_OFF_BYTES};
+use super::{CANCEL_SLOT_FREE_CHILDREN, FRAME_OFF_CHILD_STEP, FRAME_OFF_STATE, TFRAME_OFF_BYTES};
 
 pub(crate) fn emit_native_coro_decls(
     out: &mut String,
@@ -68,10 +68,28 @@ pub(crate) fn emit_native_coro_helpers(out: &mut String, m: &Module, plan: &Coro
     if plan.native_roots.is_empty() {
         return;
     }
-    if !plan.needs_child_free.is_empty() {
+    if !plan.frame_drops.is_empty() {
         let _ = writeln!(
             out,
-            "define internal void @__slime_ncoro_free_children(ptr %tframe, i32 %slot, ptr %unused) nounwind #0 {{"
+            "define internal void @__slime_ncoro_drop_frame(ptr %fr, ptr %step) nounwind #0 {{"
+        );
+        let _ = writeln!(out, "entry:");
+        for &fid in plan.frame_drops.keys() {
+            let _ = writeln!(out, "  %m{} = icmp eq ptr %step, @__slime_ncoro_{}", fid.0, fid.0);
+            let _ = writeln!(out, "  br i1 %m{}, label %d{}, label %n{}", fid.0, fid.0, fid.0);
+            let _ = writeln!(out, "d{}:", fid.0);
+            let _ = writeln!(out, "  call void @__slime_ncoro_drop_{}(ptr %fr)", fid.0);
+            let _ = writeln!(out, "  ret void");
+            let _ = writeln!(out, "n{}:", fid.0);
+        }
+        let _ = writeln!(out, "  ret void");
+        let _ = writeln!(out, "}}\n");
+    }
+    if !plan.needs_child_free.is_empty() {
+        let has_drops = !plan.frame_drops.is_empty();
+        let _ = writeln!(
+            out,
+            "define internal void @__slime_ncoro_free_children(ptr %tframe, i32 %slot, ptr %root_step) nounwind #0 {{"
         );
         let _ = writeln!(out, "entry:");
         let _ = writeln!(out, "  %bp = getelementptr i8, ptr %tframe, i32 {TFRAME_OFF_BYTES}");
@@ -81,13 +99,27 @@ pub(crate) fn emit_native_coro_helpers(out: &mut String, m: &Module, plan: &Coro
         let _ = writeln!(out, "first:");
         let _ = writeln!(out, "  %c0 = load ptr, ptr %root, align 8");
         let _ = writeln!(out, "  store ptr null, ptr %root, align 8");
+        if has_drops {
+            let _ = writeln!(out, "  %s0p = getelementptr i8, ptr %root, i32 {FRAME_OFF_CHILD_STEP}");
+            let _ = writeln!(out, "  %s0 = load ptr, ptr %s0p, align 8");
+            let _ = writeln!(out, "  store ptr null, ptr %s0p, align 8");
+            let _ = writeln!(out, "  call void @__slime_ncoro_drop_frame(ptr %root, ptr %root_step)");
+        }
         let _ = writeln!(out, "  br label %loop");
         let _ = writeln!(out, "loop:");
         let _ = writeln!(out, "  %cur = phi ptr [ %c0, %first ], [ %nxt, %step ]");
+        if has_drops {
+            let _ = writeln!(out, "  %cstep = phi ptr [ %s0, %first ], [ %snxt, %step ]");
+        }
         let _ = writeln!(out, "  %end = icmp eq ptr %cur, null");
         let _ = writeln!(out, "  br i1 %end, label %done, label %step");
         let _ = writeln!(out, "step:");
         let _ = writeln!(out, "  %nxt = load ptr, ptr %cur, align 8");
+        if has_drops {
+            let _ = writeln!(out, "  %snxt_p = getelementptr i8, ptr %cur, i32 {FRAME_OFF_CHILD_STEP}");
+            let _ = writeln!(out, "  %snxt = load ptr, ptr %snxt_p, align 8");
+            let _ = writeln!(out, "  call void @__slime_ncoro_drop_frame(ptr %cur, ptr %cstep)");
+        }
         let _ = writeln!(out, "  call void @__slime_free(ptr %cur)");
         let _ = writeln!(out, "  br label %loop");
         let _ = writeln!(out, "done:");
@@ -385,7 +417,8 @@ fn emit_task_wrapper(
     if plan.needs_child_free.contains(&task_fn) {
         let _ = writeln!(
             out,
-            "  call i1 @slime_frame_register_on_cancel(ptr %tframe, i32 {CANCEL_SLOT_FREE_CHILDREN}, ptr @__slime_tlabel, ptr @__slime_ncoro_free_children, ptr %tframe)"
+            "  call i1 @slime_frame_register_on_cancel(ptr %tframe, i32 {CANCEL_SLOT_FREE_CHILDREN}, ptr @__slime_tlabel, ptr @__slime_ncoro_free_children, ptr @__slime_ncoro_{})",
+            task_fn.0
         );
     }
     if let Some(p0) = tf.param_locals().first() {
