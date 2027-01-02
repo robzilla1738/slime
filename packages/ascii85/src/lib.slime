@@ -1,0 +1,93 @@
+//! Raw ASCII85 with z compression for zero tuples. Decode whitespace and short tails. Strip Adobe delimiters first. Reject impossible 32-bit groups, incomplete tails and misplaced z.
+
+@copy
+pub enum Ascii85Error {
+    BufferTooSmall,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode_ascii85(src: [u8], mut dst: [u8]) -> Result<usize, Ascii85Error> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        let mut value = 0u64
+        let start = i
+        for j in 0usize..4usize {
+            value = value << 8u32
+            if i < src.len() {
+                value += src[i].to_u64()
+                i += 1usize
+            }
+        }
+        let size = i - start + 1usize
+        if value == 0u64 && size == 5usize {
+            if pos == dst.len() { return Err(.BufferTooSmall) }
+            dst[pos] = 122u8
+            pos += 1usize
+        } else {
+            if dst.len() - pos < size { return Err(.BufferTooSmall) }
+            for k in 0usize..5usize {
+                if 4usize - k < size { dst[pos + (4usize - k)] = 33u8 + (value % 85u64).to_u8() }
+                value /= 85u64
+            }
+            pos += size
+        }
+    }
+    Ok(pos)
+}
+
+@no_alloc
+fn emit(value: u64, count: usize, mut dst: [u8], start: usize) -> Result<usize, Ascii85Error> {
+    if value > 4294967295u64 { return Err(.InvalidInput) }
+    if dst.len() - start < count { return Err(.BufferTooSmall) }
+    for i in 0usize..count {
+        dst[start + i] = ((value >> (24u32 - 8u32 * i.to_u32())) & 255u64).to_u8()
+    }
+    Ok(start + count)
+}
+
+@no_alloc
+pub fn decode_ascii85(src: [u8], mut dst: [u8]) -> Result<usize, Ascii85Error> {
+    let mut pos = 0usize
+    let mut value = 0u64
+    let mut count = 0usize
+    for i in 0usize..src.len() {
+        let b = src[i]
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) { continue }
+        if b == 122u8 && count == 0usize {
+            pos = emit(0u64, 4usize, mut dst, pos)?
+            continue
+        }
+        if b < 33u8 || b > 117u8 { return Err(.InvalidInput) }
+        value = value * 85u64 + (b - 33u8).to_u64()
+        count += 1usize
+        if count == 5usize {
+            pos = emit(value, 4usize, mut dst, pos)?
+            value = 0u64
+            count = 0usize
+        }
+    }
+    if count == 1usize { return Err(.InvalidInput) }
+    if count == 0usize { return Ok(pos) }
+    for k in count..5usize { value = value * 85u64 + 84u64 }
+    emit(value, count - 1usize, mut dst, pos)
+}
+
+test "seeded round trips across increasing capacities" {
+    let mut input = [0u8; 256]
+    let mut encoded = [0u8; 768]
+    let mut output = [0u8; 256]
+    let mut state = 117u32
+    let sizes = [0usize, 1usize, 2usize, 3usize, 4usize, 15usize, 32usize, 63usize, 128usize, 255usize, 256usize]
+    for case_idx in 0usize..sizes.len() {
+        let size = sizes[case_idx]
+        for i in 0usize..size {
+            state = (state * 25173u32 + 13849u32) % 65536u32
+            input[i] = (state >> 8u32).to_u8()
+        }
+        let n = encode_ascii85(input[0usize..size], mut encoded)?
+        assert decode_ascii85(encoded[0usize..n], mut output)? == size
+        for i in 0usize..size { assert output[i] == input[i] }
+    }
+}

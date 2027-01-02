@@ -1,0 +1,40 @@
+use std.http.{H3Client, H3Fields}
+
+fn fetch() -> Result<i32, IoError> uses { Fs, Net } {
+    let certificate = Fs.read_bytes("cert.der")?
+    let client = H3Client.connect("ENDPOINT", certificate.as_slice())?
+    let headers = H3Fields.new()
+    match client.open_with_deadline("GET", "/bad", headers, 0u64) {
+        Err(IoError.InvalidInput) => {},
+        _ => { return Ok(11i32) },
+    }
+    let headers2 = H3Fields.new()
+    match client.open_with_deadline("GET", "/overflow", headers2, 18446744073709551615u64) {
+        Err(IoError.InvalidInput) => {},
+        _ => { return Ok(12i32) },
+    }
+    let mut headers3 = H3Fields.new()
+    headers3.add("x-dl", "ok".as_bytes())?
+    let req = client.open_with_deadline("POST", "/echo", headers3, 5000u64)?
+    req.write("hello".as_bytes())?
+    let trailers = H3Fields.new()
+    req.finish(trailers)?
+    req.response()?
+    let head = req.head()?
+    if head.line.as_str() != "200" { return Ok(1i32) }
+    let mut size = 0usize
+    loop {
+        match req.read()? {
+            Some(chunk) => { size += chunk.len() },
+            None => { break },
+        }
+    }
+    if size != 5usize { return Ok(2i32) }
+    req.close()?
+    client.close()?
+    Ok(0i32)
+}
+
+pub fn main() -> i32 uses { Fs, Net } {
+    match fetch() { Ok(n) => n, Err(_) => 10i32 }
+}

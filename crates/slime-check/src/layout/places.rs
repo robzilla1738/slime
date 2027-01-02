@@ -4,6 +4,8 @@ use super::*;
 /// Single projection step in a [`PlacePath`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlaceProj {
+    /// Anonymous storage with the lifetime of the binding, disjoint from its header.
+    Temporary,
     Field(String),
     /// Constant literal index (`Some(i)`) or dynamic runtime index (`None`).
     Index(Option<i64>),
@@ -26,7 +28,7 @@ impl PlaceProj {
         match self {
             Self::Range { start, end } => (*start, *end),
             Self::Index(index) => (*index, index.and_then(|i| i.checked_add(1))),
-            Self::Field(_) => (None, None),
+            Self::Field(_) | Self::Temporary => (None, None),
         }
     }
 }
@@ -39,6 +41,28 @@ pub(crate) struct PlacePath {
 }
 
 impl PlacePath {
+    fn same_root(&self, other: &Self) -> bool {
+        self.root == other.root
+            && matches!(self.projs.first(), Some(PlaceProj::Temporary))
+                == matches!(other.projs.first(), Some(PlaceProj::Temporary))
+    }
+
+    // Only the owner's leading fields share coordinates across views.
+    // Indices and ranges may be relative to a reborrowed slice.
+    pub(crate) fn same_storage(&self, b: &Self) -> bool {
+        if !self.same_root(b) {
+            return false;
+        }
+        for (left, right) in self.projs.iter().zip(&b.projs) {
+            match (left, right) {
+                (PlaceProj::Field(x), PlaceProj::Field(y)) if x == y => {}
+                (PlaceProj::Field(_), PlaceProj::Field(_)) => return false,
+                _ => break,
+            }
+        }
+        true
+    }
+
     pub(crate) fn local(root: LocalId) -> Self {
         Self { root, projs: Vec::new() }
     }
@@ -54,7 +78,7 @@ impl PlacePath {
     }
 
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
-        if self.root != other.root {
+        if !self.same_root(other) {
             return false;
         }
         // Two projections conflict unless they diverge on distinct struct fields
@@ -95,6 +119,7 @@ impl PlacePath {
         let mut out = base.to_owned();
         for p in &self.projs {
             match p {
+                PlaceProj::Temporary => out.push_str(".<temporary>"),
                 PlaceProj::Field(f) => {
                     out.push('.');
                     out.push_str(f);

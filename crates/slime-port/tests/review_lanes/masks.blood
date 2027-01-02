@@ -1,0 +1,23 @@
+namespace lanes
+
+pub fn tagged(bytes: [u8], start: u64) -> u32 {
+    let lanes: simd<u8, 32> = std.simd.u8x32.load(bytes, start)
+    ((lanes & std.simd.u8x32.splat(0xF0u8)) == std.simd.u8x32.splat(0xD0u8)).bitmask()
+}
+
+pub fn delimiters(bytes: [u8], start: u64) -> u32 {
+    let v: simd<u8, 16> = std.simd.u8x16.load(bytes, start)
+    ((v == 0x2Cu8) | (v == 0x3Bu8)).bitmask()
+}
+
+test "nonzero offsets and last lane" {
+    let buf = std.bytes.Bytes.new()
+    buf.resize(35u64, 'a')
+    buf.set(0u64, 0xDFu8)
+    buf.set(3u64, 0xD0u8)
+    buf.set(34u64, 0xDCu8)
+    buf.set(18u64, 0x2Cu8)
+    buf.set(19u64, 0x3Bu8)
+    assert tagged(buf.view_of(), 3u64) == 0x80000001u32
+    assert delimiters(buf.view_of(), 4u64) == 0xC000u32
+}

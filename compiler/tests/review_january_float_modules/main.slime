@@ -1,0 +1,5 @@
+mod unrelated
+pub fn main() {
+    println(cos(0.0f64) == 1.0f64)
+    println(atan2(-3.0f32, -4.0f32) < -2.49f32)
+}

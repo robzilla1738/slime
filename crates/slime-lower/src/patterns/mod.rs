@@ -188,9 +188,28 @@ impl MirLowerCtx<'_> {
                 }
             }
             P::TupleStruct { .. } | P::Path(..) | P::Struct { .. } | P::EnumShorthand { .. } => {
-                if matches!(&pat.kind, P::Path(Resolution::Builtin(BuiltinSym::FmtError), _))
-                    && *ty == Type::U32
-                {
+                if *ty == Type::U32 {
+                    let namespace = self.check.expr_types.get(&pat.id);
+                    // FmtError has a single unit constructor.
+                    if matches!(namespace, Some(Ty::FmtError)) {
+                        return;
+                    }
+                    let variant = match &pat.kind {
+                        P::Path(_, segments) => segments.last(),
+                        P::EnumShorthand { name, .. } => Some(name),
+                        _ => None,
+                    };
+                    let code = namespace.zip(variant).and_then(|(ty, name)| ty.error_code(name));
+                    let Some(code) = code else {
+                        return self.pattern_error(pat, "unresolved error variant");
+                    };
+                    bc.compare(
+                        Operand::Copy(place),
+                        BinOp::Eq,
+                        Operand::Const(ConstValue::U32(code)),
+                        fail,
+                        span,
+                    );
                     return;
                 }
                 let Type::Enum(eid) = ty else {
@@ -387,30 +406,71 @@ impl MirLowerCtx<'_> {
 }
 
 impl MirLowerCtx<'_> {
-    // Layout validation permits recursion through a Vec. Structural comparison
-    // emits inline loops, so such a back edge needs a diagnostic rather than
-    // another expansion (also for an inferred or generic nested type).
-    pub(super) fn recursive_comparison(&self, ty: &Type, path: &mut Vec<ElemTypeId>) -> bool {
+    // Cut cycles at buffer edges. Register each signature before expanding
+    // its body so mutually recursive payloads can refer to each other.
+    pub(super) fn prepare_comparisons(&mut self, ty: &Type, path: &mut Vec<ElemTypeId>) {
         match ty {
             Type::Table(id) if self.module.table_types[id.index()].buffer.is_some() => {
+                if self.comparison_helpers.contains_key(id) {
+                    return;
+                }
+                let item = self.module.table_types[id.index()].elem_ty.clone();
                 if path.contains(id) {
-                    return true;
+                    self.comparison_helper(*id, item);
+                    return;
                 }
                 path.push(*id);
-                let item = &self.module.table_types[id.index()].elem_ty;
-                let recursive = self.recursive_comparison(item, path);
+                self.prepare_comparisons(&item, path);
                 path.pop();
-                recursive
             }
-            Type::Struct(id) => self.module.structs[id.index()].fields.iter()
-                .any(|f| self.recursive_comparison(&f.ty, path)),
-            Type::Enum(id) => self.module.enums[id.index()].variants.iter()
-                .flat_map(|v| &v.payload)
-                .any(|t| self.recursive_comparison(t, path)),
-            Type::Array(t, _) | Type::Slice { elem: t, .. } => self.recursive_comparison(t, path),
-            Type::Tuple(items) => items.iter().any(|t| self.recursive_comparison(t, path)),
-            _ => false,
+            Type::Struct(id) => {
+                for i in 0..self.module.structs[id.index()].fields.len() {
+                    let field = self.module.structs[id.index()].fields[i].ty.clone();
+                    self.prepare_comparisons(&field, path);
+                }
+            }
+            Type::Enum(id) => {
+                for i in 0..self.module.enums[id.index()].variants.len() {
+                    let fields = self.module.enums[id.index()].variants[i].payload.clone();
+                    for field in fields {
+                        self.prepare_comparisons(&field, path);
+                    }
+                }
+            }
+            Type::Array(t, _) | Type::Slice { elem: t, .. } => self.prepare_comparisons(t, path),
+            Type::Tuple(items) => {
+                for item in items {
+                    self.prepare_comparisons(item, path);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn comparison_helper(&mut self, id: ElemTypeId, item: Type) {
+        let span = MirSpan::synthetic();
+        let view = Type::Slice { elem: Box::new(item.clone()), mutable: false };
+        let mut func = Function::new(format!("__slime_eq_buffer_{}", id.0), Type::Bool, span);
+        let args = ["left", "right"].map(|name| {
+            let local = func.add_param(name, view.clone(), false, span);
+            if let Some(shape) = self.module.buffer_narrow_shape(id) {
+                let shape = match shape {
+                    slime_mir::NarrowShape::Bits(_) => shape,
+                    other => slime_mir::NarrowShape::Array(Box::new(other)),
+                };
+                core::types::insert_local_shape(&mut func, local, shape);
+            }
+            Operand::copy_local(local)
+        });
+        let start = func.add_block();
+        func.entry_block = start;
+        let fid = self.module.add_function(func);
+        self.comparison_helpers.insert(id, fid);
+        self.prepare_comparisons(&item, &mut Vec::new());
+        let mut body = BodyCtx::empty(self.module.functions[fid.index()].clone(), start);
+        let value = self.aggregate_eq(&mut body, args, &view, None, true, span);
+        body.func.block_mut(body.cur_block).set_term(Terminator::Return { value, span });
+        self.module.functions[fid.index()] = body.func;
     }
 
     pub(super) fn aggregate_eq(
@@ -443,6 +503,29 @@ impl MirLowerCtx<'_> {
         }
         bc.cur_block = join;
         Operand::copy_local(result)
+    }
+
+    // MIR uses the same integer carrier for u8, u16 and u32. Retain
+    // nominal field types when projecting slices so their loads use the
+    // element stride from the source declaration, including substitutions.
+    fn comparison_field(
+        &self,
+        owner: Option<&Ty>,
+        variant: Option<usize>,
+        index: usize,
+    ) -> Option<Ty> {
+        let Ty::Named(id, args) = owner? else { return None };
+        let field = if let Some(i) = variant {
+            match &self.hir.enums.get(id)?.variants.get(i)?.kind {
+                HirVariantKind::Unit => return None,
+                HirVariantKind::Tuple(fields) => fields.get(index)?,
+                HirVariantKind::Struct(fields) => &fields.get(index)?.ty,
+            }
+        } else {
+            &self.hir.structs.get(id)?.fields.get(index)?.ty
+        };
+        let ty = slime_check::resolve_hir_type(self.hir, field);
+        Some(slime_check::ty::subst_ty(&ty, args))
     }
 
     fn require_equal(
@@ -478,12 +561,13 @@ impl MirLowerCtx<'_> {
                     targets.push((i as u64, bc.cur_block));
                     for (j, t) in v.payload.iter().enumerate() {
                         let project = |p: Place| p.downcast(i as u32).field(j as u32);
+                        let nominal = self.comparison_field(chk_ty, Some(i), j);
                         let payload_chk = match chk_ty {
                             Some(Ty::Option(inner)) if j == 0 => Some(inner.as_ref()),
                             Some(Ty::Result(ok, err)) if j == 0 => {
                                 Some(if i == 0 { ok.as_ref() } else { err.as_ref() })
                             }
-                            _ => None,
+                            _ => nominal.as_ref(),
                         };
                         self.require_equal(
                             bc,
@@ -509,22 +593,40 @@ impl MirLowerCtx<'_> {
             Type::Table(id) if self.module.table_types[id.index()].buffer.is_some() => {
                 let lhs = Place::local(self.buffer_view(bc, l, false, span));
                 let rhs = Place::local(self.buffer_view(bc, r, false, span));
+                if let Some(&fid) = self.comparison_helpers.get(id) {
+                    let result = bc.new_temp(Type::Bool, span);
+                    let next = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+                        callee: Operand::FuncRef(fid),
+                        args: vec![Operand::Copy(lhs), Operand::Copy(rhs)],
+                        dst: Some(Place::local(result)),
+                        next,
+                        span,
+                    });
+                    bc.cur_block = next;
+                    bc.require(Operand::copy_local(result), fail, span);
+                    return;
+                }
                 let view_ty = self.place_ty(&bc.func, &lhs);
                 self.require_equal(bc, [lhs, rhs], &view_ty, chk_ty, fail, span);
             }
             Type::Array(elem, _) | Type::Slice { elem, .. } => {
-                // Narrow byte slices (`str`, `String`, `[u8]`) projected from aggregates
-                // lose `narrow_views` on the root local, so bind them to byte-typed temps.
-                let is_byte_slice = matches!(ty, Type::Slice { .. })
-                    && matches!(chk_ty, Some(Ty::Str | Ty::String))
-                    || matches!(chk_ty, Some(Ty::Slice(e)) if matches!(e.as_ref(), Ty::Int(IntTy::U8)));
-                let (l, r) = if is_byte_slice {
+                let width = match chk_ty {
+                    Some(Ty::Str | Ty::String) => Some(8),
+                    Some(Ty::Slice(elem)) => match elem.as_ref() {
+                        Ty::Int(IntTy::U8 | IntTy::I8) => Some(8),
+                        Ty::Int(IntTy::U16 | IntTy::I16) => Some(16),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (l, r) = if let (Type::Slice { .. }, Some(bits)) = (ty, width) {
                     let bind = |bc: &mut BodyCtx, p: Place| {
-                        if p.is_plain_local() && bc.func.narrow_views.get(&p.local) == Some(&8) {
+                        if p.is_plain_local() && bc.func.narrow_views.get(&p.local) == Some(&bits) {
                             return p;
                         }
                         let tmp = bc.new_temp(ty.clone(), span);
-                        bc.func.narrow_views.insert(tmp, 8);
+                        bc.func.narrow_views.insert(tmp, bits);
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
                             rvalue: Rvalue::Use(Operand::Copy(p)),
@@ -584,7 +686,7 @@ impl MirLowerCtx<'_> {
                         bc,
                         [l.clone().field(i as u32), r.clone().field(i as u32)],
                         &f.ty,
-                        None,
+                        self.comparison_field(chk_ty, None, i).as_ref(),
                         fail,
                         span,
                     );

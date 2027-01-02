@@ -1,0 +1,46 @@
+//! Normalize packed image bytes using the eight EXIF orientation codes.
+
+@copy
+pub enum OrientationError { InvalidShape, InvalidOrientation, Capacity }
+
+@no_alloc
+pub fn orient(src: [u8], width: usize, channels: usize, code: u8,
+              mut dst: [u8]) -> Result<usize, OrientationError> {
+    if code < 1u8 || code > 8u8 { return Err(.InvalidOrientation) }
+    if width == 0usize || channels == 0usize || width > src.len() / channels {
+        return Err(.InvalidShape)
+    }
+    let stride = width * channels
+    if src.len() % stride != 0usize { return Err(.InvalidShape) }
+    if dst.len() < src.len() { return Err(.Capacity) }
+    let height = src.len() / stride
+    let flip_x = code == 2u8 || code == 3u8 || code >= 7u8
+    let flip_y = code == 3u8 || code == 4u8 || code == 6u8 || code == 7u8
+    for y in 0usize..height {
+        let row = if flip_y { height - y - 1usize } else { y }
+        for x in 0usize..width {
+            let col = if flip_x { width - x - 1usize } else { x }
+            let target = if code >= 5u8 { col * height + row } else { row * width + col }
+            for c in 0usize..channels {
+                dst[target * channels + c] = src[y * stride + x * channels + c]
+            }
+        }
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut dst = [0u8; 6]
+    let data = [1u8,2u8,3u8,4u8,5u8,6u8]
+    assert orient(data, 3usize, 1usize, 6u8, mut dst)? == 6usize
+    assert dst[0usize] == 4u8 && dst[1usize] == 1u8 && dst[5usize] == 3u8
+}
+
+test "boundaries" {
+    let mut dst = [33u8; 4]
+    assert orient([1u8; 4], 2usize, 2usize, 9u8, mut dst).is_err()
+    assert orient([1u8; 4], 3usize, 1usize, 1u8, mut dst).is_err()
+    assert orient([1u8; 4], 2usize, 0usize, 2u8, mut dst).is_err()
+    assert orient([1u8; 6], 2usize, 1usize, 8u8, mut dst).is_err()
+    assert dst[0usize] == 33u8
+}

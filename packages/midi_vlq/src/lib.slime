@@ -1,0 +1,67 @@
+//! Pack and read sequences of standard MIDI file variable-length quantities. Use minimal one-to-four-byte encodings, most significant group first. Reject redundant leading zero groups and values above 268435455. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum MidiVlqError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u32], mut dst: [u8]) -> Result<usize, MidiVlqError> {
+    let mut pos = 0usize
+    for i in 0usize..src.len() {
+        let value = src[i]
+        if value > 268435455u32 { return Err(.Overflow) }
+        let mut shift = 0u32
+        while (value >> shift) >= 128u32 { shift += 7u32 }
+        loop {
+            if pos == dst.len() { return Err(.Capacity) }
+            let part = ((value >> shift) & 127u32).to_u8()
+            dst[pos] = if shift == 0u32 { part } else { part | 128u8 }
+            pos += 1usize
+            if shift == 0u32 { break }
+            shift -= 7u32
+        }
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u32]) -> Result<usize, MidiVlqError> {
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        if src[i] == 128u8 { return Err(.InvalidInput) }
+        let end = i + (src.len() - i).min(4usize)
+        let mut value = 0u32
+        loop {
+            if i == end { return Err(.InvalidInput) }
+            let v = src[i]
+            i += 1usize
+            value = (value << 7u32) | (v & 127u8).to_u32()
+            if v < 128u8 { break }
+        }
+        if pos == dst.len() { return Err(.Capacity) }
+        dst[pos] = value
+        pos += 1usize
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 3]
+    assert encode([0u32,128u32], mut buf)? == 3usize
+    let mut out = [0u32; 2]
+    assert decode(buf, mut out)? == 2usize && out[1usize] == 128u32
+}
+
+test "reject malformed or short buffers" {
+    let mut values = [0u32; 1]
+    assert decode([129u8,128u8,128u8,128u8,0u8], mut values).is_err()
+    assert decode([128u8,0u8], mut values).is_err()
+    let mut buf = [0u8; 4]
+    assert encode([268435456u32], mut buf).is_err()
+    assert encode([268435455u32], mut buf)? == 4usize
+    assert decode(buf, mut values)? == 1usize && values[0usize] == 268435455u32
+}

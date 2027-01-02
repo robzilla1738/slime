@@ -1155,10 +1155,16 @@ fn walk_expr(
         HirExprKind::ComptimeFor { body, .. } => {
             walk_block(checker, cleanup, body, provided, diags, dropped_sites);
         }
-        HirExprKind::When { then_branch, else_branch, .. } => {
-            walk_block(checker, cleanup, then_branch, provided, diags, dropped_sites);
+        HirExprKind::When { cond, then_branch, else_branch, .. } => {
+            // Keep move and explicit-drop diagnostics on both arms. Only
+            // reachable destructors contribute runtime capabilities.
+            let (take_then, take_else) = super::effects::reachable_when_arms(checker.hir, expr.span, cond);
+            let mut inactive = Vec::new();
+            let sites = if take_then { &mut *dropped_sites } else { &mut inactive };
+            walk_block(checker, cleanup, then_branch, provided, diags, sites);
             if let Some(other) = else_branch {
-                walk_expr(checker, cleanup, other, provided, diags, dropped_sites);
+                let sites = if take_else { dropped_sites } else { &mut inactive };
+                walk_expr(checker, cleanup, other, provided, diags, sites);
             }
         }
         HirExprKind::Range { start, end, .. } => {
@@ -1383,10 +1389,15 @@ fn scan_hir_expr_drops(
         HirExprKind::ComptimeFor { body, .. } => {
             scan_hir_block_drops(hir, cleanup, body, provided, seen, out);
         }
-        HirExprKind::When { then_branch, else_branch, .. } => {
-            scan_hir_block_drops(hir, cleanup, then_branch, provided, seen, out);
-            if let Some(other) = else_branch {
-                scan_hir_expr_drops(hir, cleanup, other, provided, seen, out);
+        HirExprKind::When { cond, then_branch, else_branch, .. } => {
+            let (take_then, take_else) = super::effects::reachable_when_arms(hir, expr.span, cond);
+            if take_then {
+                scan_hir_block_drops(hir, cleanup, then_branch, provided, seen, out);
+            }
+            if take_else {
+                if let Some(other) = else_branch {
+                    scan_hir_expr_drops(hir, cleanup, other, provided, seen, out);
+                }
             }
         }
         HirExprKind::Range { start, end, .. } => {

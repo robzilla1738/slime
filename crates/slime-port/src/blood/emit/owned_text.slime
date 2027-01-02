@@ -1,0 +1,115 @@
+// A Blood string keeps the first 23 bytes inline or references a static literal until it spills.
+struct _BloodText {
+    short: [u8; 23],
+    count: usize,
+    spill: Vec<u8>,
+    static_id: u32,
+}
+impl _BloodText {
+    fn new() -> _BloodText {
+        _BloodText { short: [0u8; 23], count: 0usize, spill: Vec.with_capacity(0usize), static_id: 0u32 }
+    }
+    fn from_static(id: u32, len: usize) -> _BloodText {
+        _BloodText { short: [0u8; 23], count: len, spill: Vec.with_capacity(0usize), static_id: id }
+    }
+    fn from_str(s: str) -> _BloodText {
+        let mut text = _BloodText.new()
+        text.push_str(s)
+        text
+    }
+    fn with_capacity(size: usize) -> _BloodText {
+        let mut text = _BloodText.new()
+        text.reserve(size)
+        text
+    }
+    fn push_i64(mut self, n: i64) {
+        if n < 0i64 {
+            self.push_byte(45u8)
+            self.push_u64((-(n + 1i64)).to_u64() + 1u64)
+        } else { self.push_u64(n.to_u64()) }
+    }
+    fn len(self) -> usize { self.count }
+    fn contains(self, value: str) -> bool { self.as_str().contains(value) }
+    fn starts_with(self, value: str) -> bool { self.as_str().starts_with(value) }
+    fn ends_with(self, value: str) -> bool { self.as_str().ends_with(value) }
+    fn reserve(mut self, extra: usize) {
+        let need = self.count + extra
+        if need > 23usize && need > self.spill.capacity() {
+            self.spill.reserve(need - self.spill.len())
+        }
+    }
+    // Reserve is capacity-only. Cross to external storage once the logical
+    // length exceeds 23 and clear the former prefix for structural equality.
+    fn prepare_append(mut self, extra: usize) -> bool {
+        if self.static_id != 0u32 {
+            let src = _blood_static_str(self.static_id).as_bytes()
+            self.static_id = 0u32
+            if self.count + extra > 23usize {
+                self.reserve(extra)
+                for i in 0usize..src.len() { self.spill.push(src[i]) }
+                return true
+            }
+            for i in 0usize..src.len() { self.short[i] = src[i] }
+            return false
+        }
+        if self.count + extra <= 23usize { return false }
+        self.reserve(extra)
+        if self.count <= 23usize {
+            for i in 0usize..self.count {
+                self.spill.push(self.short[i])
+                self.short[i] = 0u8
+            }
+        }
+        true
+    }
+    fn push_byte(mut self, byte: u8) {
+        if self.prepare_append(1usize) { self.spill.push(byte) }
+        else { self.short[self.count] = byte }
+        self.count += 1usize
+    }
+    fn push_str(mut self, text: str) {
+        let bytes = text.as_bytes()
+        if !self.prepare_append(bytes.len()) {
+            for i in 0usize..bytes.len() { self.short[self.count + i] = bytes[i] }
+        } else {
+            for i in 0usize..bytes.len() { self.spill.push(bytes[i]) }
+        }
+        self.count += bytes.len()
+    }
+    fn push_u64(mut self, n: u64) {
+        let mut bytes = [0u8; 20]
+        let len = _blood_write_decimal(mut bytes, 0u64, n).to_usize()
+        self.reserve(len)
+        for i in 0usize..len { self.push_byte(bytes[i]) }
+    }
+    fn as_str(self) -> str from self {
+        if self.static_id != 0u32 {
+            _blood_static_str(self.static_id)
+        } else if self.count <= 23usize {
+            str.view_utf8(self.short[..self.count]).unwrap()
+        } else {
+            str.view_utf8(self.spill.as_slice()).unwrap()
+        }
+    }
+    fn duplicate(self) -> _BloodText {
+        if self.static_id != 0u32 { _BloodText.from_static(self.static_id, self.count) }
+        else { _BloodText.from_str(self.as_str()) }
+    }
+}
+
+fn _blood_decode(bytes: [u8]) -> Result<_BloodText, Malformed> {
+    if let Some(text) = str.view_utf8(bytes) { return Ok(_BloodText.from_str(text)) }
+    Err(_blood_malformed(bytes,0usize))
+}
+
+struct _BloodOptionalText { present: bool, text: _BloodText }
+impl _BloodOptionalText {
+    fn none() -> _BloodOptionalText { _BloodOptionalText { present: false, text: _BloodText.new() } }
+    fn some(take value: _BloodText) -> _BloodOptionalText { _BloodOptionalText { present: true, text: value } }
+    fn view(self) -> Option<str> from self {
+        if self.present { Some(self.text.as_str()) } else { None }
+    }
+    fn duplicate(self) -> _BloodOptionalText {
+        _BloodOptionalText { present: self.present, text: self.text.duplicate() }
+    }
+}

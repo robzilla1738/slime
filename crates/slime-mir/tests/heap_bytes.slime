@@ -1,0 +1,22 @@
+pub fn main() -> i32 {
+    let events = heap_allocs()
+    let start = heap_bytes()
+    let mut text: Vec<u8> = Vec.with_capacity(131072usize)
+    let first = heap_bytes()
+    if first - start < 131072u64 || heap_allocs() <= events { return 1i32 }
+    text.push(42u8)
+    if heap_bytes() != first { return 2i32 }
+    let mut tiny: Vec<u8> = Vec.with_capacity(2usize)
+    tiny.push(text[0usize])
+    let second = heap_bytes()
+    if second - first < 2u64 || second - first >= 4096u64 { return 3i32 }
+    tiny.reserve(70000usize)
+    let third = heap_bytes()
+    if third - second < tiny.capacity().to_u64() { return 4i32 }
+    tiny.clear()
+    if heap_bytes() != third { return 5i32 }
+    let mut wide: Vec<u64> = Vec.with_capacity(1024usize)
+    wide.push(77u64)
+    if heap_bytes() - third < 8192u64 || wide[0usize] != 77u64 { return 6i32 }
+    0i32
+}

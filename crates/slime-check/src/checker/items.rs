@@ -77,6 +77,7 @@ impl Checker<'_> {
         self.fn_sigs.insert(
             def_id,
             std::sync::Arc::new(FnSigInfo {
+                has_receiver: f.params.first().is_some_and(|p| p.is_self),
                 params,
                 ret,
                 return_loans,
@@ -207,6 +208,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
         self.opaque_locals.clear();
         for p in &t.params {
             let ty = self.lower_hir_type(&p.ty);
@@ -223,6 +225,7 @@ impl Checker<'_> {
         {
             let mut loan_diags = Vec::new();
             views::check_caller_loans(
+                &self.tctx,
                 self.hir,
                 &[],
                 &self.local_types,
@@ -274,6 +277,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
     }
 
     pub(crate) fn check_fn(&mut self, f: &HirFn) {
@@ -314,7 +318,7 @@ impl Checker<'_> {
         if let Some(ref s) = sig {
             for (gp, bounds) in f.generics.iter().zip(s.generic_bounds.iter()) {
                 self.active_type_param_bounds
-                    .insert(gp.index, bounds.clone());
+                    .insert(gp.index, bounds.iter().map(|b| (b.id, b.name.clone(), b.span)).collect());
                 if gp.is_const {
                     self.active_const_params.insert(gp.index);
                 }
@@ -385,6 +389,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
         self.opaque_locals.clear();
 
         let saved_moved = self.moved_locals.clone();
@@ -502,6 +507,7 @@ impl Checker<'_> {
         {
             let mut loan_diags = Vec::new();
             views::check_caller_loans(
+                &self.tctx,
                 self.hir,
                 &f.params,
                 &self.local_types,
@@ -623,6 +629,7 @@ impl Checker<'_> {
         self.temp_row_view_ids.clear();
         self.mut_access_exprs.clear();
         self.move_access_exprs.clear();
+        self.sum_bindings.clear();
     }
 
     pub(crate) fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
@@ -656,6 +663,11 @@ impl Checker<'_> {
                     targets::check_hir_type_guards(self, t);
                 }
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
+                let inspect_pattern = else_branch.is_some()
+                    && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. });
+                if inspect_pattern {
+                    self.borrowed_place_exprs.insert(init.id);
+                }
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
                 let final_ty = if let Some(ref ann) = ann_ty {
                     if let Some(bounds) = self.opaque_exprs.get(&init.id) {
@@ -699,6 +711,32 @@ impl Checker<'_> {
                     self.reject_t10_in_restricted_fn(&init_ty, init.span);
                     init_ty
                 };
+                // A local `mut [T]` range borrows the backing elements directly.
+                // Keep the loan on the initializer, and type the binding like
+                // the mutable slice produced by as_mut_slice().
+                let final_ty = match (&init.kind, final_ty) {
+                    (HirExprKind::Index { base, index }, Ty::MutView(inner))
+                        if matches!(index.kind, HirExprKind::Range { .. }) && matches!(*inner, Ty::Slice(_)) =>
+                    {
+                        if !*is_mut {
+                            self.diagnostics.push(Diagnostic::error("exclusive slice requires a mutable binding")
+                                .with_code("E0405").with_primary(pattern.span, "use `let mut` for an exclusive range"));
+                        }
+                        if let Some(root) = self.place_root_local(base).filter(|id|
+                            !self.is_shared_view(base) && self.hir.local(*id).is_some_and(|l| l.is_mut)
+                            && !matches!(self.local_types.get(id), Some(Ty::View(_)))
+                        ) {
+                            self.mut_access_exprs.insert(base.id);
+                            self.invalidate_place_views(root, base, None, init.span);
+                        } else {
+                            self.diagnostics.push(Diagnostic::error("exclusive range requires mutable backing storage")
+                                .with_code("E0405").with_primary(base.span, "cannot borrow this buffer mutably"));
+                        }
+                        self.expr_types.insert(init.id, Ty::MutView(inner.clone()));
+                        *inner
+                    }
+                    (_, ty) => ty,
+                };
                 if matches!(
                     self.tctx.resolve(&final_ty),
                     Ty::ComptimeField | Ty::ComptimeVariant
@@ -712,10 +750,19 @@ impl Checker<'_> {
                     );
                 }
                 if let Some(fallback) = else_branch {
+                    // The initializer ran on both paths. Outside a loop a
+                    // diverging mismatch cannot carry moves past the let.
+                    // In loops break/continue can still carry them to an
+                    // exit or the next iteration, as in a one-armed if.
+                    let success_moves = self.loops.is_empty().then(|| self.moved_locals.clone());
                     let outer = std::mem::replace(&mut self.conditional_writes, true);
                     let result = self.check_block(fallback, None);
                     self.conditional_writes = outer;
-                    if self.tctx.resolve(&result) != Ty::Never {
+                    if self.tctx.resolve(&result) == Ty::Never {
+                        if let Some(moves) = success_moves {
+                            self.moved_locals = moves;
+                        }
+                    } else {
                         self.diagnostics.push(Diagnostic::error("the else block must exit on pattern mismatch")
                             .with_code("E0314").with_primary(fallback.span, "bindings would be uninitialized")
                             .with_help("return, break, continue, or use match to produce a value"));
@@ -729,11 +776,11 @@ impl Checker<'_> {
                 {
                     if segments.len() == 1
                         && !matches!(final_ty, Ty::Slice(_) | Ty::Str | Ty::Fn { .. })
-                        && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
+                        && !self.copy_proven(&self.tctx.zonk(&final_ty, true)) {
                         self.record_move(init, &final_ty);
                         self.moved_locals.insert(*src_id, init.span);
                     }
-                } else {
+                } else if !inspect_pattern || !self.non_copy_index_ids.contains(&init.id) {
                     self.record_move(init, &final_ty);
                 }
                 self.bind_pattern(pattern, &final_ty);
@@ -750,7 +797,7 @@ impl Checker<'_> {
                     self.invalid_pattern(pattern.span, "refutable binding requires if let, let else or match");
                 }
                 if matches!(self.tctx.resolve(&final_ty), Ty::Slice(_))
-                    && !matches!(&init.kind, HirExprKind::MethodCall { method, .. } if method=="as_mut_slice") {
+                    && !exclusive_slice_init(self.hir, &self.expr_types, init) {
                     collect_pat_locals(pattern, &mut self.shared_slices);
                 }
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety
@@ -866,7 +913,7 @@ impl Checker<'_> {
                     if is_through_view || !self.is_shared_binding(root) {
                         self.invalidate_place_views(root, target, None, target.span);
                     } else {
-                        self.check_task_write(&PlacePath::local(root), target.span);
+                        self.check_captured_write(&PlacePath::local(root), target.span);
                     }
                 }
                 self.borrowed_place_exprs.insert(target.id);
@@ -917,6 +964,14 @@ impl Checker<'_> {
                 };
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let v_ty = self.check_binary_rhs(op_to_bin(*op), &t_ty, value);
+                if matches!(t_ty, Ty::Slice(_))
+                    && rebind.is_some_and(|id| !self.is_shared_binding(id) && self.borrowed_views.contains_key(&id))
+                    && (self.is_shared_view(value)
+                        || self.place_root_local(value).is_some_and(|id| self.hir.local(id).is_some_and(|l| !l.is_mut)))
+                {
+                    self.diagnostics.push(Diagnostic::error("cannot replace an exclusive slice with shared storage")
+                        .with_code("E0405").with_primary(value.span, "read-only slice"));
+                }
                 if *op == AssignOp::Assign {
                     self.record_move(value, &t_ty);
                 }

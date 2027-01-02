@@ -1,0 +1,91 @@
+//! AV1 §7.11.3.11–14. Compute each wedge directly from the 64-pixel
+//! master profile instead of storing a mask for every block size.
+use super.av1_inter_tables.{INTRA_WEIGHTS}
+
+@copy
+pub struct Wedge {
+    direction: usize,
+    x: usize,
+    y: usize,
+    invert: bool,
+}
+
+fn ramp(position: i32, row: usize) -> i32 {
+    // All three normative 64-entry profiles are constant outside
+    // positions 28..35. The middle profile uses odd scan lines.
+    if position < 28i32 { return 0i32 }
+    if position > 35i32 { return 64i32 }
+    let levels = [1i32,4i32,11i32,27i32,46i32,58i32,62i32,63i32,
+                  1i32,2i32,6i32,18i32,37i32,53i32,60i32,63i32,
+                  0i32,2i32,7i32,21i32,43i32,57i32,62i32,64i32]
+    levels[row * 8usize + position.to_usize() - 28usize]
+}
+
+fn diagonal(x: usize, y: usize) -> i32 {
+    ramp(x.to_i32() - 16i32 + ((y + 1usize) / 2usize).to_i32(), y % 2usize)
+}
+
+impl Wedge {
+    fn value(self, col: usize, row: usize) -> i32 {
+        let x = self.x + col
+        let y = self.y + row
+        if self.direction == 0usize { return ramp(y.to_i32(), 2usize) }
+        if self.direction == 1usize { return ramp(x.to_i32(), 2usize) }
+        if self.direction == 2usize { return diagonal(y, x) }
+        if self.direction == 3usize { return diagonal(x, y) }
+        if self.direction == 4usize { return 64i32 - diagonal(63usize - x, y) }
+        64i32 - diagonal(y, 63usize - x)
+    }
+
+    pub fn new(w: usize, h: usize, index: usize, sign: bool) -> Wedge {
+        let mut mask = Wedge { direction: 0usize, x: 0usize, y: 0usize, invert: false }
+        let mut dx = 4usize
+        let mut dy = 4usize
+        if index < 4usize { mask.direction = 2usize + index }
+        else if index < 8usize {
+            let n = index - 4usize
+            if h == w {
+                mask.direction = n / 2usize
+                if n < 2usize { dy = 2usize + 4usize * n }
+                else { dx = 2usize + 4usize * (n % 2usize) }
+            } else if h > w {
+                if n == 3usize { mask.direction = 1usize } else { dy = 2usize + 2usize * n }
+            } else if n != 3usize {
+                mask.direction = 1usize
+                dx = 2usize + 2usize * n
+            }
+        } else {
+            let dir = [2usize,5usize,3usize,4usize]
+            mask.direction = dir[(index - 8usize) / 2usize]
+            if index < 12usize { dy = 2usize + 4usize * (index % 2usize) }
+            else { dx = 2usize + 4usize * (index % 2usize) }
+        }
+        mask.x = 32usize - dx * w / 8usize
+        mask.y = 32usize - dy * h / 8usize
+        let mut sum = 0i32
+        for i in 0usize..w { sum += mask.value(i, 0usize) }
+        for j in 1usize..h { sum += mask.value(0usize, j) }
+        let n = (w + h - 1usize).to_i32()
+        mask.invert = ((sum + n / 2i32) / n < 32i32) != sign
+        mask
+    }
+
+    pub fn weight(self, col: usize, row: usize, scale: usize) -> i32 {
+        let mut sum = 0i32
+        for j in 0usize..scale {
+            for i in 0usize..scale {
+                sum += self.value(col * scale + i, row * scale + j)
+            }
+        }
+        let n = (scale * scale).to_i32()
+        if self.invert { sum = n * 64i32 - sum }
+        (sum + n / 2i32) / n
+    }
+}
+
+pub fn intra_weight(mode: usize, x: usize, y: usize, w: usize, h: usize) -> i32 {
+    if mode == 0usize { return 32i32 }
+    let scale = 128usize / (if w > h { w } else { h })
+    let offset = if mode == 1usize { y } else if mode == 2usize || x < y { x } else { y }
+    INTRA_WEIGHTS[scale * offset]
+}

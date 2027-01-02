@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::admission::{AdmissionBudget, TransportKind};
 use crate::crypto::sha256;
 
 use super::protocol::{
@@ -1009,6 +1010,30 @@ pub struct TcpRpcServer {
 impl TcpRpcServer {
     /// Bind `addr` (e.g. `127.0.0.1:0`) and begin accepting `SRP2` connections.
     pub fn bind(addr: SocketAddr, server: Arc<RpcV2Server>) -> Result<Self, RpcV2Error> {
+        Self::bind_inner(addr, server, None)
+    }
+
+    /// Bind `addr` sharing an [`AdmissionBudget`] with other TCP and UDP transports.
+    pub fn bind_with_budget(
+        addr: SocketAddr,
+        server: Arc<RpcV2Server>,
+        budget: AdmissionBudget,
+    ) -> Result<Self, RpcV2Error> {
+        Self::bind_inner(addr, server, Some(budget))
+    }
+
+    fn bind_inner(
+        addr: SocketAddr,
+        server: Arc<RpcV2Server>,
+        budget: Option<AdmissionBudget>,
+    ) -> Result<Self, RpcV2Error> {
+        let listener_lease = match &budget {
+            Some(b) => Some(
+                b.try_reserve_connection(TransportKind::Tcp)
+                    .map_err(|_| RpcV2Error::Overloaded)?,
+            ),
+            None => None,
+        };
         let listener = TcpListener::bind(addr)
             .map_err(|e| RpcV2Error::Protocol(format!("bind {addr}: {e}")))?;
         listener
@@ -1020,13 +1045,30 @@ impl TcpRpcServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
+            let _listener_lease = listener_lease;
             let mut conns = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let leases = match &budget {
+                            Some(b) => {
+                                let (Ok(conn_l), Ok(work_l)) = (
+                                    b.try_reserve_connection(TransportKind::Tcp),
+                                    b.try_reserve_worker(),
+                                ) else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                Some((conn_l, work_l))
+                            }
+                            None => None,
+                        };
                         let srv = Arc::clone(&server);
                         let stop_conn = Arc::clone(&stop_bg);
-                        conns.push(thread::spawn(move || serve_connection(stream, srv, stop_conn)));
+                        conns.push(thread::spawn(move || {
+                            let _leases = leases;
+                            serve_connection(stream, srv, stop_conn);
+                        }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -1268,6 +1310,7 @@ impl Default for ClientConfig {
 pub struct RpcV2Client {
     endpoint: ProviderEndpoint,
     cfg: ClientConfig,
+    budget: Option<AdmissionBudget>,
     next_request_id: AtomicU64,
 }
 
@@ -1277,8 +1320,15 @@ impl RpcV2Client {
         Self {
             endpoint,
             cfg,
+            budget: None,
             next_request_id: AtomicU64::new(1),
         }
+    }
+
+    /// Share an [`AdmissionBudget`] across outbound TCP dials and other transports.
+    pub fn with_budget(mut self, budget: AdmissionBudget) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// Invoke a unary RPC with bounded idempotency-gated retries, deadline, cancel, and tracing.
@@ -1347,9 +1397,14 @@ impl RpcV2Client {
 
             let attempt_res = match &self.endpoint {
                 ProviderEndpoint::Local(server) => Ok(server.dispatch_unary(&req, cancel.clone())),
-                ProviderEndpoint::Remote(addr) => {
-                    round_trip_tcp(*addr, &req, cancel, self.cfg.io_timeout, deadline)
-                }
+                ProviderEndpoint::Remote(addr) => round_trip_tcp(
+                    *addr,
+                    &req,
+                    cancel,
+                    self.cfg.io_timeout,
+                    deadline,
+                    self.budget.as_ref(),
+                ),
             };
 
             match attempt_res {
@@ -1550,6 +1605,13 @@ impl RpcV2Client {
         match &self.endpoint {
             ProviderEndpoint::Local(server) => server.dispatch_stream(&req, cancel, &mut on_item),
             ProviderEndpoint::Remote(addr) => {
+                let _lease = match &self.budget {
+                    Some(b) => Some(
+                        b.try_reserve_connection(TransportKind::Tcp)
+                            .map_err(|_| RpcV2Error::Overloaded)?,
+                    ),
+                    None => None,
+                };
                 let connect_timeout = self
                     .cfg
                     .io_timeout
@@ -1701,7 +1763,15 @@ fn round_trip_tcp(
     cancel: &CancellationToken,
     io_timeout: Duration,
     deadline: Deadline,
+    budget: Option<&AdmissionBudget>,
 ) -> Result<RpcV2Response, RpcV2Error> {
+    let _lease = match budget {
+        Some(b) => Some(
+            b.try_reserve_connection(TransportKind::Tcp)
+                .map_err(|_| RpcV2Error::Overloaded)?,
+        ),
+        None => None,
+    };
     let connect_timeout = io_timeout.min(Duration::from_millis(deadline.remaining_ms(now_unix_ms()).max(1)));
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| RpcV2Error::LinkLost {
         stage: LinkStage::BeforeSend,

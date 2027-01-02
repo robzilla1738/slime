@@ -46,11 +46,25 @@ impl<'a> MirLowerCtx<'a> {
             }
             _ => return Operand::Const(ConstValue::Unit),
         };
-        let operands: Vec<Operand> = args
-            .unwrap_or(&[])
-            .iter()
-            .map(|a| self.lower_expr(bc, &a.value))
-            .collect();
+        self.lower_enum_payload(bc, eid, vidx, args.unwrap_or_default(), span)
+    }
+
+    // Shorthand and qualified constructors must coerce to the same
+    // instantiated payload while retaining left-to-right evaluation.
+    pub(crate) fn lower_enum_payload(
+        &mut self,
+        bc: &mut BodyCtx,
+        eid: EnumId,
+        vidx: u32,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let types = self.module.enums[eid.index()].variants[vidx as usize].payload.clone();
+        if types.len() != args.len() {
+            return self.unsupported_value(span, "enum constructor payload count mismatch");
+        }
+        let values = args.iter().map(|arg| &arg.value);
+        let operands = self.lower_ordered_values(bc, values, Some(&types));
         let tmp = bc.new_temp(Type::Enum(eid), span);
         bc.emit(Statement::Assign {
             place: Place::local(tmp),
@@ -75,7 +89,7 @@ impl<'a> MirLowerCtx<'a> {
         if elems.is_empty() {
             return Operand::Const(ConstValue::Unit);
         }
-        let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
+        let ops = self.lower_ordered_values(bc, elems.iter(), None);
         let tys: Vec<Type> = ops.iter().map(|o| self.operand_ty(&bc.func, o)).collect();
         let tmp = bc.new_temp(Type::Tuple(tys), span);
         bc.emit(Statement::Assign {
@@ -120,7 +134,7 @@ impl<'a> MirLowerCtx<'a> {
             }
             return Operand::Move(Place::local(tmp));
         }
-        let ops: Vec<Operand> = elems.iter().map(|e| self.lower_expr(bc, e)).collect();
+        let ops = self.lower_ordered_values(bc, elems.iter(), None);
         let ety = if let Some(first) = ops.first() {
             self.operand_ty(&bc.func, first)
         } else if let Some(Ty::Array(inner, _) | Ty::Slice(inner)) =
@@ -213,7 +227,7 @@ impl<'a> MirLowerCtx<'a> {
                     return self.unsupported_value(span, "missing concrete struct type");
                 };
                 let declared = self.hir.structs[did].fields.clone();
-                let ops = self.named_operands(bc, &declared, fields, Some(sid), rest);
+                let ops = self.named_operands(bc, &declared, fields, AggregateKind::Struct(sid), rest);
                 if bc.terminated { return Operand::Const(ConstValue::Unit); }
                 let tmp = bc.new_temp(Type::Struct(sid), span);
                 bc.emit(Statement::Assign {
@@ -231,7 +245,9 @@ impl<'a> MirLowerCtx<'a> {
                     return self.unsupported_value(span, "missing concrete enum type");
                 };
                 let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
-                    HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None, rest),
+                    HirVariantKind::Struct(declared) => self.named_operands(
+                        bc, &declared.clone(), fields, AggregateKind::Enum { enum_id: eid, variant: *vidx as u32 }, rest,
+                    ),
                     _ => Vec::new(),
                 };
                 if bc.terminated { return Operand::Const(ConstValue::Unit); }
@@ -459,6 +475,21 @@ impl<'a> MirLowerCtx<'a> {
         let l_chk = self.effective_expr_ty(lhs);
         let r_chk = self.effective_expr_ty(rhs);
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+            if let (Some(Ty::VecList(elem)), Some(Ty::VecList(_) | Ty::Array(..) | Ty::Slice(_)))
+                | (Some(Ty::Array(..) | Ty::Slice(_)), Some(Ty::VecList(elem))) =
+                (l_chk.as_ref(), r_chk.as_ref())
+            {
+                // Keep the first loan live across the second evaluation.
+                // Never copy an owning header into an equality temporary.
+                let slice = Ty::Slice(elem.clone());
+                let view = self.lower_checked_ty(&slice);
+                let operands = [lhs, rhs].map(|arg| {
+                    let place = self.slice_source(bc, arg, span);
+                    self.shared_slice_operand(bc, Operand::Copy(place), &view, span)
+                });
+                self.prepare_comparisons(&view, &mut Vec::new());
+                return self.aggregate_eq(bc, operands, &view, Some(&slice), *op == BinaryOp::Eq, span);
+            }
             // Comparing against None only observes the discriminant.
             // Never clone, move or compare the possibly owned payload.
             let none = |expr: &HirExpr| matches!(expr.kind, HirExprKind::Path {
@@ -516,7 +547,10 @@ impl<'a> MirLowerCtx<'a> {
             let rp = self.materialize_place(bc, rhs, false, span);
             return self.lower_bigint_binary_p(bc, *op, &lp, &rp, span);
         }
-        let l = self.lower_expr(bc, lhs);
+        let mut l = self.lower_expr(bc, lhs);
+        if Self::may_change_place(rhs) && matches!(l, Operand::Copy(_)) {
+            l = self.capture_value(bc, l, Self::mir_span(lhs.span));
+        }
         let r = self.lower_expr(bc, rhs);
         if let Some(is_bf16) = numeric::half_float::is_half_ty(l_chk.as_ref()) {
             let bop = match op {
@@ -571,9 +605,7 @@ impl<'a> MirLowerCtx<'a> {
                     && lty == rty
                     && matches!(lty, Type::Enum(_) | Type::Struct(_) | Type::Tuple(_) | Type::Array(..) | Type::Slice { mutable: false, .. })
                 {
-                    if self.recursive_comparison(&lty, &mut Vec::new()) {
-                        return self.unsupported_value(span, "recursive collection equality needs a comparison function");
-                    }
+                    self.prepare_comparisons(&lty, &mut Vec::new());
                     return self.aggregate_eq(bc, [l, r], &lty, l_chk.as_ref(), *op == BinaryOp::Eq, span);
                 }
                 let b = match op {
@@ -1035,6 +1067,16 @@ impl<'a> MirLowerCtx<'a> {
         }
         let b_op = self.lower_expr(bc, base);
         let b_ty = self.operand_ty(&bc.func, &b_op);
+        // Indexing a temporary collection already materialized its owner.
+        // Project directly from the row so a copyable field does not move
+        // the rest of a non-Copy record out through a shared slice.
+        if let Operand::Move(place) | Operand::Copy(place) = &b_op {
+            if !place.is_plain_local() && matches!(b_ty, Type::Struct(_) | Type::Tuple(_)) {
+                if let Some(idx) = self.field_idx_for_ty(&bty_chk, field) {
+                    return self.read_place_op(&bc.func, place.clone().field(idx as u32));
+                }
+            }
+        }
         let tmp = bc.new_temp(b_ty.clone(), span);
         bc.emit(Statement::Assign {
             place: Place::local(tmp),
@@ -1047,7 +1089,8 @@ impl<'a> MirLowerCtx<'a> {
             (Place::local(tmp), &b_ty)
         };
         let idx = self.field_idx_for_ty(&bty_chk, field).unwrap_or(0) as u32;
-        Operand::Copy(vectors::lane(place, eff_ty, idx, bc, span))
+        let field = vectors::lane(place, eff_ty, idx, bc, span);
+        self.read_place_op(&bc.func, field)
     }
 
     pub(crate) fn lower_index_expr(
@@ -1068,6 +1111,42 @@ impl<'a> MirLowerCtx<'a> {
             if let Some(cols_place) = self.lower_place(bc, base) {
                 let raw_idx = self.lower_expr(bc, index);
                 let idx = self.coerce_u32_index(bc, raw_idx, span);
+                if let Type::ColumnsView { elem_type, fields, .. } = self.place_ty(&bc.func, &cols_place) {
+                    let elem_ty = self.module.table_types[elem_type.index()].elem_ty.clone();
+                    if let Type::Struct(sid) = elem_ty {
+                        let sfields_len = self.module.structs[sid.index()].fields.len();
+                        let positions: Option<Vec<(u32, usize)>> = (0..sfields_len as u32)
+                            .map(|fi| fields.iter().position(|&f| f == fi).map(|pos| (fi, pos)))
+                            .collect();
+                        if let Some(positions) = positions {
+                            let idx_ml = bc.value_local(idx, Type::U32, span);
+                            let mut operands = Vec::with_capacity(positions.len());
+                            for (fi, pos) in positions {
+                                let col_ty = self.column_field_ty(elem_type, fi);
+                                let slice_ty = Type::Slice { mutable: false, elem: Box::new(col_ty.clone()) };
+                                let col = bc.new_temp(slice_ty, span);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(col),
+                                    rvalue: Rvalue::ColumnsViewField {
+                                        view: cols_place.clone(),
+                                        field_pos: pos as u32,
+                                    },
+                                    span,
+                                });
+                                operands.push(bc.value(
+                                    col_ty,
+                                    Rvalue::Use(Operand::Copy(Place::local(col).index(idx_ml))),
+                                    span,
+                                ));
+                            }
+                            return bc.value(
+                                Type::Struct(sid),
+                                Rvalue::Aggregate { kind: AggregateKind::Struct(sid), operands },
+                                span,
+                            );
+                        }
+                    }
+                }
                 let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
                 return bc.value(
                     elem_ty,

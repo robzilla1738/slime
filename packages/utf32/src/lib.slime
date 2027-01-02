@@ -1,0 +1,63 @@
+//! Convert strict UTF-8 to UTF-32 and back. Pass true for little endian and false for big endian. Preserve byte order marks as ordinary scalars and reject surrogate code points. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum Utf32Error {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+use std.utf8.{Utf8Policy, Utf8SliceIter, encode_utf8_scalar}
+
+@no_alloc
+pub fn encode(src: [u8], little: bool, mut dst: [u8]) -> Result<usize, Utf32Error> {
+    let mut iter = Utf8SliceIter.new(0usize, src.len(), Utf8Policy.Strict)
+    let mut pos = 0usize
+    loop {
+        let cp = match iter.next_scalar(src) {
+            .Some(.Ok(value)) => value,
+            .Some(.Err(_)) => return Err(.InvalidInput),
+            .None => return Ok(pos),
+        }
+        if dst.len() - pos < 4usize { return Err(.Capacity) }
+        for i in 0usize..4usize {
+            let k = if little { i } else { 3usize - i }
+            dst[pos+k] = ((cp >> (8u32*i.to_u32())) & 255u32).to_u8()
+        }
+        pos += 4usize
+    }
+}
+
+@no_alloc
+pub fn decode(src: [u8], little: bool, mut dst: [u8]) -> Result<usize, Utf32Error> {
+    if src.len() % 4usize != 0usize { return Err(.InvalidShape) }
+    let mut pos = 0usize
+    for j in 0usize..src.len()/4usize {
+        let mut cp = 0u32
+        for i in 0usize..4usize {
+            let k = if little { i } else { 3usize - i }
+            cp = cp | (src[4usize*j+k].to_u32() << (8u32*i.to_u32()))
+        }
+        if cp > 1114111u32 || (cp >= 55296u32 && cp < 57344u32) { return Err(.InvalidInput) }
+        let written = match encode_utf8_scalar(cp, mut dst, pos) {
+            .Ok(n) => n,
+            .Err(_) => return Err(.Capacity),
+        }
+        pos += written
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 4]
+    assert encode([195u8,169u8], true, mut buf)? == 4usize
+    let mut out = [0u8; 2]
+    assert decode(buf, true, mut out)? == 2usize && out[1usize] == 169u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 4]
+    assert decode([0u8,0u8,216u8,1u8], false, mut out).is_err()
+    assert decode([0u8,0u8,17u8,0u8], true, mut out).is_err()
+    assert encode([192u8,128u8], true, mut out).is_err()
+}

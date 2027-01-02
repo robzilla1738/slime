@@ -272,52 +272,20 @@ impl<'a> MirLowerCtx<'a> {
                     let ty = self.lower_checked_ty(&Ty::from_builtin(*sym, vec![]).expect("vector type"));
                     return self.construct_vector(bc, ty, args, span);
                 }
-                BuiltinSym::Some => {
-                    let [a0] = args else {
-                        return self.unsupported_value(span, "Some expects 1 argument");
+                BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err => {
+                    let (eid, variant) = match self.check.expr_types.get(&call_hir_id).cloned() {
+                        Some(Ty::Option(inner)) if *sym == BuiltinSym::Some => {
+                            let ty = self.lower_checked_ty(&inner);
+                            (self.ensure_option_enum(ty), 1)
+                        }
+                        Some(Ty::Result(ok, err)) if *sym != BuiltinSym::Some => {
+                            let ok = self.lower_checked_ty(&ok);
+                            let err = self.lower_checked_ty(&err);
+                            (self.ensure_result_enum(ok, err), u32::from(*sym == BuiltinSym::Err))
+                        }
+                        _ => return self.unsupported_value(span, "missing option or result type"),
                     };
-                    let v = self.lower_expr(bc, &a0.value);
-                    let vt = self.operand_ty(&bc.func, &v);
-                    let eid = self.ensure_option_enum(vt);
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum { enum_id: eid, variant: 1 },
-                            operands: vec![v],
-                        },
-                        span,
-                    });
-                    return self.read_place_op(&bc.func, Place::local(tmp));
-                }
-                BuiltinSym::Ok | BuiltinSym::Err => {
-                    let is_ok = *sym == BuiltinSym::Ok;
-                    let [a0] = args else {
-                        return self.unsupported_value(
-                            span,
-                            if is_ok { "Ok expects 1 argument" } else { "Err expects 1 argument" },
-                        );
-                    };
-                    let v = self.lower_expr(bc, &a0.value);
-                    let (ok_ty, err_ty) = match self.check.expr_types.get(&call_hir_id) {
-                        Some(Ty::Result(o, e)) => (self.lower_checked_ty(o), self.lower_checked_ty(e)),
-                        _ if is_ok => (self.operand_ty(&bc.func, &v), Type::I32),
-                        _ => (Type::I32, self.operand_ty(&bc.func, &v)),
-                    };
-                    let eid = self.ensure_result_enum(ok_ty, err_ty);
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: if is_ok { 0 } else { 1 },
-                            },
-                            operands: vec![v],
-                        },
-                        span,
-                    });
-                    return self.read_place_op(&bc.func, Place::local(tmp));
+                    return self.lower_enum_payload(bc, eid, variant, args, span);
                 }
                 BuiltinSym::FnDot => {
                     let [a0, a1] = args else {
@@ -346,6 +314,34 @@ impl<'a> MirLowerCtx<'a> {
                         span,
                     });
                     return Operand::Copy(Place::local(tmp));
+                }
+                BuiltinSym::FnBufferCopies => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__buffer_copies".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::BufferCopies, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
+                }
+                BuiltinSym::FnVmSteps => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__vm_steps".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::VmSteps, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
+                }
+                BuiltinSym::FnHeapBytes => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__heap_bytes".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::HeapBytes, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
+                }
+                BuiltinSym::FnHeapAllocs => {
+                    let fid = self.get_or_add_conc_stub(
+                        "__heap_allocs".into(), Vec::new(), Type::U64,
+                        slime_mir::MirIntrinsic::HeapAllocs, span,
+                    );
+                    return self.emit_direct_call(bc, fid, Vec::new(), span);
                 }
                 BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
                     let newline = *sym == BuiltinSym::FnPrintln;
@@ -542,20 +538,39 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn is_pure_deferred_call_arg(&self, arg: &HirCallArg, mode: ParamMode) -> bool {
-        if !Self::is_pure_place_read(&arg.value) {
+    // Compute value arguments before activating pending exclusive loans.
+    // A user call, including an overloaded operator, can have effects and
+    // must remain a boundary even when its result is scalar.
+    fn pure_call_value(&self, expr: &HirExpr) -> bool {
+        if self.check.call_trait_ids.contains_key(&expr.id)
+            || !matches!(self.effective_expr_ty(expr),
+                Some(Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)))
+        {
             return false;
         }
-        if mode == ParamMode::Mut {
-            return true;
+        match &expr.kind {
+            HirExprKind::Literal(_) => true,
+            HirExprKind::Unary { expr, .. } => self.pure_call_value(expr),
+            HirExprKind::Binary { lhs, rhs, .. } => self.pure_call_value(lhs) && self.pure_call_value(rhs),
+            HirExprKind::MethodCall { base, method, args, .. } => {
+                args.is_empty()
+                    && matches!(method.as_str(),
+                        "to_u8" | "to_u16" | "to_u32" | "to_u64" | "to_usize"
+                        | "to_i8" | "to_i16" | "to_i32" | "to_i64" | "to_isize"
+                        | "to_f32" | "to_f64")
+                    && matches!(self.effective_expr_ty(base), Some(Ty::Int(_) | Ty::Float(_) | Ty::Bool))
+                    && self.pure_call_value(base)
+            }
+            _ => Self::is_pure_place_read(expr),
         }
-        self.check.expr_types.get(&arg.value.id).is_some_and(|ty| {
-            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
-            matches!(
-                concrete,
-                Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)
-            )
-        })
+    }
+
+    pub(crate) fn is_pure_deferred_call_arg(&self, arg: &HirCallArg, mode: ParamMode) -> bool {
+        if mode == ParamMode::Mut {
+            Self::is_pure_place_read(&arg.value)
+        } else {
+            self.pure_call_value(&arg.value)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -721,7 +736,7 @@ impl<'a> MirLowerCtx<'a> {
             None if param_mode == ParamMode::Read
                 && (slice_param
                     || self.effective_expr_ty(expr).is_some_and(|ty| {
-                        self.read_by_reference(&ty)
+                        ty.read_by_reference(self.hir)
                             || (matches!(ty, Ty::Named(..) | Ty::Option(_) | Ty::Array(..)) && !ty.is_copy(self.hir))
                     })) =>
             {
@@ -1285,7 +1300,7 @@ impl<'a> MirLowerCtx<'a> {
             Type::U32,
             span,
         );
-        let (etid, tid) = self.buffer_type(&Ty::VecList(Box::new(elem_chk)));
+        let (etid, tid) = self.buffer_type(&Ty::VecList(Box::new(elem_chk.clone())));
         let out_local = bc.new_temp(Type::Table(etid), span);
         bc.emit(Statement::Assign {
             place: Place::local(out_local),
@@ -1295,6 +1310,13 @@ impl<'a> MirLowerCtx<'a> {
             },
             span,
         });
+
+        // Workers receive a frozen-length output slice. Owned or borrowed
+        // results still require ordered insertion with full owner tracking.
+        if let Some(map) = self.prepare_fork_map(bc, &body_arg.value, start_local, &elem_chk, span) {
+            self.emit_fork_map(bc, map, out_local, count_local, tid, span);
+            return Operand::Move(Place::local(out_local));
+        }
 
         let idx_local = bc.func.add_local("__fork_idx", Type::U64, true, span);
         bc.emit(Statement::Assign {

@@ -9,12 +9,12 @@ impl<'m> Vm<'m> {
         if let Some(trace) = &mut self.collection_trace {
             trace.record(&releases);
         }
-        let mut count = releases.collections;
+        let mut cells = 0;
         for id in releases.heap_ids {
-            count += u64::from(self.heap_cells.remove(&id).is_some());
+            cells += u64::from(self.heap_cells.remove(&id).is_some());
         }
-        self.free_count += count;
-        self.drop_count += count;
+        self.free_count += releases.backed_collections + cells;
+        self.drop_count += releases.collections + cells;
     }
     pub(crate) fn drop_value(&mut self, val: Value) {
         let mut releases = Releases::default();

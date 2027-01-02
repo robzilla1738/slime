@@ -1,0 +1,13 @@
+struct Jar<T> { value: T }
+struct Token { x: u32 }
+trait Count { fn count(self) -> u32 }
+impl Count for Jar<u32> { fn count(self) -> u32 { self.value + 10u32 } }
+impl Count for Jar<Token> { fn count(self) -> u32 { self.value.x + 20u32 } }
+fn twice<C: Count>(a: C) -> u32 { a.count() + a.count() }
+pub fn main() -> i32 {
+    let first: Jar<Token> = Jar { value: Token { x: 7u32 } }
+    let second: Jar<u32> = Jar { value: 7u32 }
+    if twice(first) != 54u32 { return 1i32 }
+    if twice(second) != 34u32 { return 2i32 }
+    0i32
+}

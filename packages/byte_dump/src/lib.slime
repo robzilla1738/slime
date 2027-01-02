@@ -1,0 +1,47 @@
+//! Write a single hex dump row from an offset and up to sixteen bytes. Format is eight lowercase hex digits, two spaces, a space-separated hexadecimal field padded to 47 columns, two spaces and a pipe-delimited printable ASCII column. Nonprintable bytes become dots. Returns bytes written, without a newline.
+
+@copy
+pub enum ByteDumpError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn digit(n: u32) -> u8 {
+    if n < 10u32 { 48u8 + n.to_u8() } else { 87u8 + n.to_u8() }
+}
+
+@no_alloc
+pub fn row(offset: u32, data: [u8], mut dst: [u8]) -> Result<usize, ByteDumpError> {
+    if data.len() > 16usize { return Err(.InvalidShape) }
+    if dst.len() < 61usize + data.len() { return Err(.Capacity) }
+    let mut value = offset
+    for i in 0usize..8usize {
+        dst[7usize-i] = digit(value & 15u32)
+        value = value >> 4u32
+    }
+    for i in 8usize..59usize { dst[i] = 32u8 }
+    dst[59usize] = 124u8
+    for i in 0usize..data.len() {
+        let x = data[i]
+        dst[10usize+3usize*i] = digit(x.to_u32() >> 4u32)
+        dst[11usize+3usize*i] = digit(x.to_u32() & 15u32)
+        dst[60usize+i] = if x >= 32u8 && x <= 126u8 { x } else { 46u8 }
+    }
+    dst[60usize+data.len()] = 124u8
+    Ok(61usize+data.len())
+}
+
+test "example" {
+    let mut buf = [0u8; 77]
+    assert row(255u32, [65u8, 0u8], mut buf)? == 63usize
+    assert buf[7usize] == 102u8 && buf[61usize] == 46u8
+}
+
+test "boundaries" {
+    let mut buf = [0u8; 76]
+    assert row(0u32, [0u8; 17], mut buf).is_err()
+    assert row(0u32, [0u8; 16], mut buf).is_err()
+    assert row(4294967295u32, [0u8; 0], mut buf)? == 61usize
+    assert buf[0usize] == 102u8 && buf[60usize] == 124u8
+}

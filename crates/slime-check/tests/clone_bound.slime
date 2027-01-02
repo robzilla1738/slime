@@ -1,0 +1,23 @@
+@derive(Clone)
+struct Label { text: String, counts: Vec<u32> }
+fn duplicate<T: Clone>(value: T) -> T { value.clone() }
+fn duplicate_all<T: Clone>(values: Vec<T>) -> Vec<T> { values.clone() }
+fn forward<T: Clone>(value: T) -> T { duplicate(value) }
+pub fn main() -> i32 {
+    let mut counts: Vec<u32> = Vec.new()
+    counts.push(7u32)
+    let label = Label { text: String.from("keep"), counts: counts }
+    let mut another = forward(label)
+    another.counts.push(9u32)
+    if label.counts.len() != 1usize { return 1i32 }
+    let mut values: Vec<Label> = Vec.new()
+    values.push(another)
+    let mut independent = duplicate_all(values)
+    let mut last = independent.pop().unwrap()
+    last.text.push_str("er")
+    if last.text.as_str() != "keeper" { return 2i32 }
+    if values[0usize].text.as_str() != "keep" { return 3i32 }
+    if values[0usize].counts[1usize] != 9u32 { return 4i32 }
+    if duplicate(3u32) != 3u32 { return 5i32 }
+    0i32
+}

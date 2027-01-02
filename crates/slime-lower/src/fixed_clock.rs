@@ -70,7 +70,7 @@ impl MirLowerCtx<'_> {
             }
         }
         if let Some(body) = function.body.as_ref() {
-            collect_provided_caps_block_full(body, &mut needs);
+            collect_provided_caps_block(body, &mut needs);
             if block_uses_host_replay(body) {
                 needs.insert("Replay");
             }
@@ -215,7 +215,7 @@ impl MirLowerCtx<'_> {
     }
 }
 
-fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
+pub(super) fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
     let HirExprKind::Call { callee, args, .. } = &provider.kind else {
         return None;
     };
@@ -228,132 +228,7 @@ fn cap_binding(provider: &HirExpr) -> Option<(&str, &HirExpr)> {
     None
 }
 
-fn collect_provided_caps_block_full(block: &HirBlock, caps: &mut CapabilitySet) {
-    for stmt in &block.stmts {
-        match &stmt.kind {
-            HirStmtKind::Let {
-                init, else_branch, ..
-            } => {
-                collect_provided_caps_expr_full(init, caps);
-                if let Some(eb) = else_branch {
-                    collect_provided_caps_block_full(eb, caps);
-                }
-            }
-            HirStmtKind::Assign { target, value, .. } => {
-                collect_provided_caps_expr_full(target, caps);
-                collect_provided_caps_expr_full(value, caps);
-            }
-            HirStmtKind::Expr { expr, .. }
-            | HirStmtKind::Defer { body: expr }
-            | HirStmtKind::ErrDefer { body: expr } => collect_provided_caps_expr_full(expr, caps),
-            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        collect_provided_caps_expr_full(tail, caps);
-    }
-}
-
-fn collect_provided_caps_expr_full(expr: &HirExpr, caps: &mut CapabilitySet) {
-    match &expr.kind {
-        HirExprKind::Provide { providers, body } => {
-            for p in providers {
-                let explicit = cap_binding(p);
-                let val_expr = explicit.map_or(p, |(_, val)| val);
-                if fixed_delta(val_expr).is_some() {
-                    continue;
-                }
-                if let Some((name, _)) = explicit {
-                    caps.insert(name);
-                } else if let Some(name) = extract_cap_name(p) {
-                    caps.insert(name);
-                }
-            }
-            collect_provided_caps_block_full(body, caps);
-        }
-        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
-            collect_provided_caps_block_full(b, caps);
-        }
-        HirExprKind::When { then_branch, else_branch, .. } => {
-            collect_provided_caps_block_full(then_branch, caps);
-            if let Some(eb) = else_branch {
-                collect_provided_caps_expr_full(eb, caps);
-            }
-        }
-        HirExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_provided_caps_expr_full(cond, caps);
-            collect_provided_caps_block_full(then_branch, caps);
-            if let Some(eb) = else_branch {
-                collect_provided_caps_expr_full(eb, caps);
-            }
-        }
-        HirExprKind::While { cond, body, .. } => {
-            collect_provided_caps_expr_full(cond, caps);
-            collect_provided_caps_block_full(body, caps);
-        }
-        HirExprKind::For { iter, body, .. } => {
-            collect_provided_caps_expr_full(iter, caps);
-            collect_provided_caps_block_full(body, caps);
-        }
-        HirExprKind::Match { scrutinee, arms } => {
-            collect_provided_caps_expr_full(scrutinee, caps);
-            for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_provided_caps_expr_full(g, caps);
-                }
-                collect_provided_caps_expr_full(&a.body, caps);
-            }
-        }
-        HirExprKind::Call { callee, args, .. } => {
-            collect_provided_caps_expr_full(callee, caps);
-            for a in args {
-                collect_provided_caps_expr_full(&a.value, caps);
-            }
-        }
-        HirExprKind::MethodCall { base, args, .. } => {
-            collect_provided_caps_expr_full(base, caps);
-            for a in args {
-                collect_provided_caps_expr_full(&a.value, caps);
-            }
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        } => {
-            collect_provided_caps_expr_full(lhs, caps);
-            collect_provided_caps_expr_full(rhs, caps);
-        }
-        HirExprKind::Unary { expr: e, .. }
-        | HirExprKind::Try(e)
-        | HirExprKind::Field { base: e, .. }
-        | HirExprKind::FieldProject { base: e, .. }
-        | HirExprKind::TypeApply { expr: e, .. }
-        | HirExprKind::Return(Some(e))
-        | HirExprKind::Break { value: Some(e), .. }
-        | HirExprKind::Yield(e) => collect_provided_caps_expr_full(e, caps),
-        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
-            for e in es {
-                collect_provided_caps_expr_full(e, caps);
-            }
-        }
-        HirExprKind::StructLit { fields, rest, .. } => {
-            for (_, e, _) in fields {
-                collect_provided_caps_expr_full(e, caps);
-            }
-            if let Some(r) = rest {
-                collect_provided_caps_expr_full(r, caps);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn fixed_delta(provider: &HirExpr) -> Option<&HirExpr> {
+pub(super) fn fixed_delta(provider: &HirExpr) -> Option<&HirExpr> {
     let HirExprKind::MethodCall { base, method, args, .. } = &provider.kind else {
         return None;
     };

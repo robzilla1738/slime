@@ -13,6 +13,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 #[derive(Default)]
 pub(crate) struct Outcome {
     pub stdout: String,
+    pub cap_trace: Vec<crate::cap_providers::RecordedCapCall>,
     pub trap: Option<TrapCode>,
     pub message: Option<String>,
     pub ms: f64,
@@ -149,6 +150,7 @@ fn execute(
     vm: &VmImage,
     sources: &SourceMap,
     (_, name, id): &Test,
+    allow_clock: bool,
 ) -> Result<Outcome, String> {
     let start = Instant::now();
     let mir = vm.module();
@@ -177,7 +179,7 @@ fn execute(
     let mut replay = tape.as_ref().map(|t| t.replay());
     let mut sandbox = TestCaps {
         replay: slime_replay::ReplayCapabilityProvider::from_image(vm),
-        host: crate::cap_providers::HostCapabilities::test_sandbox(),
+        host: crate::cap_providers::HostCapabilities::test_providers(allow_clock),
     };
     let caps: &mut dyn slime_vm::CapabilityProvider = match &mut replay {
         Some(provider) => provider,
@@ -214,6 +216,9 @@ fn execute(
     if let Some(provider) = replay {
         result.message = provider.finish().err().or(result.message);
     }
+    if result.message.is_some() {
+        result.cap_trace.extend_from_slice(sandbox.host.recorded_calls());
+    }
     result.ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(result)
 }
@@ -223,16 +228,17 @@ pub(crate) fn batch(
     vm: &VmImage,
     sources: &SourceMap,
     tests: &[Test],
+    allow_clock: bool,
 ) -> Result<std::collections::VecDeque<Outcome>, String> {
     if let [test] = tests {
-        return execute(jit, vm, sources, test).map(|result| [result].into());
+        return execute(jit, vm, sources, test, allow_clock).map(|result| [result].into());
     }
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(tests.len());
         for test in tests {
             let worker = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, move || execute(jit, vm, sources, test))
+                .spawn_scoped(scope, move || execute(jit, vm, sources, test, allow_clock))
                 .map_err(|e| format!("cannot create JIT test worker: {e}"))?;
             handles.push(worker);
         }

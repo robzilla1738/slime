@@ -19,7 +19,7 @@ pub enum EditOp {
 pub fn fnv1a_line(line: [u8]) -> u64 {
     let mut h = 14695981039346656037u64
     for i in 0usize..line.len() {
-        h = (h ^ ((line[i]).to_u64())) * 1099511628211u64
+        h = (h ^ ((line[i]).to_u64())).wrapping_mul(1099511628211u64)
     }
     h
 }

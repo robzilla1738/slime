@@ -1,0 +1,89 @@
+//! Find overlapping byte patterns in linear time across arbitrary chunks. Build the prefix table once. Feed each chunk in order with the same state. Reset the state for a new stream. An empty pattern is invalid.
+
+@copy
+pub enum KmpSearchError {
+    EmptyPattern,
+    InvalidState,
+    Overflow,
+}
+
+@copy
+pub struct SearchState {
+    pub seen: usize,
+    pub first: usize,
+    matched: usize,
+    found: bool,
+}
+
+@no_alloc
+pub fn start_search() -> SearchState {
+    SearchState { seen: 0usize, first: 0usize, matched: 0usize, found: false }
+}
+
+@no_alloc
+pub fn prepare(pat: [u8], mut table: [usize]) -> Result<(), KmpSearchError> {
+    if pat.len() == 0usize { return Err(.EmptyPattern) }
+    if table.len() < pat.len() { return Err(.InvalidState) }
+    table[0usize] = 0usize
+    let mut k = 0usize
+    for i in 1usize..pat.len() {
+        while k > 0usize && pat[i] != pat[k] { k = table[k - 1usize] }
+        if pat[i] == pat[k] { k += 1usize }
+        table[i] = k
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn feed(pat: [u8], table: [usize], mut state: SearchState, bytes: [u8]) -> Result<usize, KmpSearchError> {
+    if pat.len() == 0usize { return Err(.EmptyPattern) }
+    if table.len() < pat.len() || state.matched >= pat.len() || state.matched > state.seen {
+        return Err(.InvalidState)
+    }
+    if state.seen.saturating_add(bytes.len()) - state.seen < bytes.len() { return Err(.Overflow) }
+    let mut k = state.matched
+    let mut count = 0usize
+    let mut first = state.first
+    for i in 0usize..bytes.len() {
+        while k > 0usize && bytes[i] != pat[k] {
+            let next = table[k - 1usize]
+            if next >= k { return Err(.InvalidState) }
+            k = next
+        }
+        if bytes[i] == pat[k] { k += 1usize }
+        if k == pat.len() {
+            if !state.found && count == 0usize { first = state.seen + i + 1usize - k }
+            count += 1usize
+            k = table[k - 1usize]
+            if k >= pat.len() { return Err(.InvalidState) }
+        }
+    }
+    state.found = state.found || count != 0usize
+    state.first = first
+    state.matched = k
+    state.seen += bytes.len()
+    Ok(count)
+}
+
+test "public operations and failure boundaries" {
+    let pat = "abab".as_bytes()
+    let mut table = [0usize; 4]
+    prepare(pat, mut table)?
+    let mut state = start_search()
+    assert feed(pat, table, mut state, "xxaba".as_bytes())? == 0usize
+    assert feed(pat, table, mut state, "bab".as_bytes())? == 2usize
+    assert state.first == 2usize && state.seen == 8usize
+    assert prepare("".as_bytes(), mut table).is_err()
+}
+
+test "repeated borders survive chunk boundaries" {
+    let pat = "aaa".as_bytes()
+    let mut table = [0usize; 3]
+    prepare(pat, mut table)?
+    let mut s = start_search()
+    let mut total = 0usize
+    for i in 0usize..100usize { total += feed(pat, table, mut s, "a".as_bytes())? }
+    assert total == 98usize
+    table[1usize] = 2usize
+    assert feed(pat, table, mut s, "b".as_bytes()).is_err()
+}

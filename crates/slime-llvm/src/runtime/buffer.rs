@@ -103,18 +103,18 @@ pub(crate) fn emit(out: &mut String, m: &Module, id: u32, target: Target, shape:
         let _ = writeln!(
             out,
             r#"
-define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
+define internal %slime.Buffer @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
 entry:
-  %t0 = insertvalue %slime.Table zeroinitializer, ptr null, 0
-  %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
-  %t2 = insertvalue %slime.Table %t1, i32 %tid, 3
-  ret %slime.Table %t2
+  %t0 = insertvalue %slime.Buffer zeroinitializer, ptr null, 0
+  %t1 = insertvalue %slime.Buffer %t0, i32 %cap, 2
+  %t2 = insertvalue %slime.Buffer %t1, i32 %tid, 3
+  ret %slime.Buffer %t2
 }}
 
 define internal i1 @__slime_tbl{id}_try_reserve(ptr %t, i32 %add) nounwind #0 {{
 entry:
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
-  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
   %len = load i32, ptr %lp
   %cap = load i32, ptr %cp
   %needed = add i32 %len, %add
@@ -154,7 +154,7 @@ entry:
 }}
 
 define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounwind #0 {{
-  %tp = getelementptr %slime.Table, ptr %t, i32 0, i32 3
+  %tp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 3
   %tid = load i32, ptr %tp
   %h0 = insertvalue %slime.Handle undef, i32 %tid, 0
   %h1 = insertvalue %slime.Handle %h0, i32 %idx, 1
@@ -164,7 +164,7 @@ define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounw
 
 define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
   call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
   %next = add i32 %len, 1
   store i32 %next, ptr %lp
@@ -174,7 +174,7 @@ define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwi
 
 define internal i1 @__slime_tbl{id}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
   %valid = icmp ult i32 %idx, %len
   br i1 %valid, label %done, label %fail
@@ -189,7 +189,7 @@ done:
 
 define internal i1 @__slime_tbl{id}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
   %valid = icmp ult i32 %idx, %len
   br i1 %valid, label %pop, label %fail
@@ -222,7 +222,7 @@ pop:
     let _ = writeln!(
         out,
         r#"
-define internal %slime.Table @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
+define internal %slime.Buffer @__slime_tbl{id}_new(i32 %tid, i32 %cap) nounwind #0 {{
 entry:
   %empty = icmp eq i32 %cap, 0
   br i1 %empty, label %init, label %allocate
@@ -240,16 +240,16 @@ new_go:
   br label %init
 init:
   %data = phi ptr [ null, %entry ], [ %storage, %new_go ]
-  %t0 = insertvalue %slime.Table zeroinitializer, ptr %data, 0
-  %t1 = insertvalue %slime.Table %t0, i32 %cap, 2
-  %t2 = insertvalue %slime.Table %t1, i32 %tid, 3
-  ret %slime.Table %t2
+  %t0 = insertvalue %slime.Buffer zeroinitializer, ptr %data, 0
+  %t1 = insertvalue %slime.Buffer %t0, i32 %cap, 2
+  %t2 = insertvalue %slime.Buffer %t1, i32 %tid, 3
+  ret %slime.Buffer %t2
 }}
 
 define internal i1 @__slime_tbl{id}_try_reserve(ptr %t, i32 %add) nounwind #0 {{
 entry:
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
-  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
   %len = load i32, ptr %lp
   %cap = load i32, ptr %cp
   %needed = add i32 %len, %add
@@ -287,8 +287,8 @@ fail:
 }}
 
 define internal void @__slime_tbl{id}_reserve(ptr %t, i32 %add) nounwind #0 {{
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
-  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
   %len = load i32, ptr %lp
   %cap = load i32, ptr %cp
   %needed = add i32 %len, %add
@@ -344,7 +344,7 @@ define internal {row} @__slime_tbl{id}_read_at(ptr %t, i32 %idx) nounwind #0 {{
 }}
 
 define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounwind #0 {{
-  %tp = getelementptr %slime.Table, ptr %t, i32 0, i32 3
+  %tp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 3
   %tid = load i32, ptr %tp
   %h0 = insertvalue %slime.Handle undef, i32 %tid, 0
   %h1 = insertvalue %slime.Handle %h0, i32 %idx, 1
@@ -354,7 +354,7 @@ define internal %slime.Handle @__slime_tbl{id}_handle_at(ptr %t, i32 %idx) nounw
 
 define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwind #0 {{
   call void @__slime_tbl{id}_reserve(ptr %t, i32 1)
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
   call void @__slime_tbl{id}_write_at(ptr %t, i32 %len, {row} %val)
   %next = add i32 %len, 1
@@ -365,7 +365,7 @@ define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwi
 
 define internal i1 @__slime_tbl{id}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
   %valid = icmp ult i32 %idx, %len
   br i1 %valid, label %shift, label %fail
@@ -394,7 +394,7 @@ done:
 
 define internal i1 @__slime_tbl{id}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1
-  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %lp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
   %valid = icmp ult i32 %idx, %len
   br i1 %valid, label %check_tail, label %fail

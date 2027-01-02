@@ -13,6 +13,7 @@ mod expr;
 mod items;
 mod module;
 mod pattern;
+mod providers;
 
 pub use builtin::*;
 pub use expr::*;

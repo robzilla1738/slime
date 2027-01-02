@@ -1,0 +1,114 @@
+//! Compress byte slices with a 4095-byte sliding window. Each low-bit-first flag byte covers up to eight tokens. A clear bit stores a literal, a set bit stores a big-endian word with 12 bits of distance and four bits of length minus three. The longest match wins, nearest on ties. Overlap is allowed. Unused flag bits must be zero. Both functions return byte counts. Discard partial output on error.
+
+@copy
+pub enum LzssError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn longest(src: [u8], pos: usize) -> (usize, usize) {
+    let mut distance = 0usize
+    let mut best = 2usize
+    let mut back = 1usize
+    while back <= pos && back <= 4095usize {
+        let mut n = 0usize
+        while n < 18usize && n < src.len()-pos && src[pos-back+n] == src[pos+n] {
+            n += 1usize
+        }
+        if n > best {
+            distance = back
+            best = n
+            if n == 18usize || n == src.len()-pos { break }
+        }
+        back += 1usize
+    }
+    (distance, best)
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, LzssError> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        if pos == dst.len() { return Err(.Capacity) }
+        let flag = pos
+        pos += 1usize
+        let mut bits = 0u32
+        for index in 0usize..8usize {
+            if i == src.len() { break }
+            if pos == dst.len() { return Err(.Capacity) }
+            let (back, length) = longest(src, i)
+            if back == 0usize {
+                dst[pos] = src[i]
+                i += 1usize
+                pos += 1usize
+            } else {
+                if dst.len()-pos < 2usize { return Err(.Capacity) }
+                bits = bits | (1u32 << index.to_u32())
+                dst[pos] = (back/16usize).to_u8()
+                dst[pos+1usize] = ((back%16usize)*16usize + length-3usize).to_u8()
+                i += length
+                pos += 2usize
+            }
+        }
+        dst[flag] = bits.to_u8()
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, LzssError> {
+    let mut pos = 0usize
+    let mut i = 0usize
+    while i < src.len() {
+        let mut bits = src[i].to_u32()
+        i += 1usize
+        if i == src.len() { return Err(.InvalidInput) }
+        for index in 0usize..8usize {
+            if i == src.len() {
+                if bits != 0u32 { return Err(.InvalidInput) }
+                break
+            }
+            if (bits & 1u32) == 0u32 {
+                if pos == dst.len() { return Err(.Capacity) }
+                dst[pos] = src[i]
+                i += 1usize
+                pos += 1usize
+            } else {
+                if src.len()-i < 2usize { return Err(.InvalidInput) }
+                let low = src[i+1usize].to_usize()
+                let distance = src[i].to_usize()*16usize + low/16usize
+                let length = low%16usize + 3usize
+                if distance == 0usize || distance > pos { return Err(.InvalidInput) }
+                if length > dst.len()-pos { return Err(.Capacity) }
+                for j in 0usize..length {
+                    dst[pos] = dst[pos-distance]
+                    pos += 1usize
+                }
+                i += 2usize
+            }
+            bits = bits >> 1u32
+        }
+    }
+    Ok(pos)
+}
+
+test "example" {
+    let mut buf = [0u8; 4]
+    let mut out = [0u8; 12]
+    assert encode([65u8; 12], mut buf)? == 4usize
+    assert buf[0usize] == 2u8 && buf[3usize] == 24u8
+    assert decode(buf, mut out)? == 12usize
+    assert out[11usize] == 65u8
+}
+
+test "boundaries" {
+    let mut buf = [0u8; 5]
+    assert decode([0u8], mut buf).is_err()
+    assert decode([1u8,0u8,16u8], mut buf).is_err()
+    assert decode([2u8,1u8,0u8,0u8], mut buf).is_err()
+    assert decode([4u8,1u8], mut buf).is_err()
+    assert decode([2u8,1u8,0u8,31u8], mut buf).is_err()
+    assert encode([1u8,2u8,3u8,4u8,5u8], mut buf).is_err()
+}

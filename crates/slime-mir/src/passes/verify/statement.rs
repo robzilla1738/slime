@@ -210,21 +210,28 @@ pub(crate) fn verify_stmt(
             extra_args,
             span,
         } => {
-            let elem_ty = match check_table_place(module, func, table, true) {
-                Ok((_, et)) => et,
+            let (etid, elem_ty) = match check_table_place(module, func, table, true) {
+                Ok(pair) => pair,
                 Err(m) => {
                     diags.push(err("E_TABLE_OP", m, *span));
                     return;
                 }
             };
+            let mut fixed = Vec::with_capacity(2);
+            if let Some(id) = module.functions.get(callback.index()).and_then(Function::table_callback_handle) {
+                if module.tables.get(id.index()).is_none_or(|def| def.elem_type != etid)
+                    || module.table_types[etid.index()].buffer.is_some()
+                {
+                    diags.push(err("E_WRONG_TABLE_HANDLE", "retain callback ID does not match this table".into(), *span));
+                }
+                fixed.push(Type::Handle(id));
+            }
+            fixed.push(Type::Ref { mutable: true, inner: Box::new(elem_ty) });
             verify_table_callback(
                 module,
                 func,
                 *callback,
-                &[Type::Ref {
-                    mutable: true,
-                    inner: Box::new(elem_ty),
-                }],
+                &fixed,
                 extra_args,
                 &Type::Bool,
                 "TableRetainMut",
@@ -348,22 +355,29 @@ pub(crate) fn verify_stmt(
             dst,
             span,
         } => {
-            let elem_ty = match check_columns_place(module, func, columns, *mutable) {
-                Ok((_, et)) => et,
-                Err(m) => {
-                    diags.push(err("E_TABLE_OP", m, *span));
+            let storage = if matches!(place_type(module, func, columns), Ok((Type::Table(_), _))) {
+                check_table_place(module, func, columns, *mutable).and_then(|(id, elem)| {
+                    if module.table_types[id.index()].buffer.is_some() {
+                        return Err("a contiguous buffer has no row IDs".into());
+                    }
+                    check_handle_matches(module, index, func, id)?;
+                    Ok(elem)
+                })
+            } else {
+                check_columns_place(module, func, columns, *mutable).and_then(|(_, elem)| {
+                    match operand_type(module, func, index)? {
+                        Type::U32 => Ok(elem),
+                        ty => Err(format!("ColumnsWithAt index expects U32, got {ty:?}")),
+                    }
+                })
+            };
+            let elem_ty = match storage {
+                Ok(elem) => elem,
+                Err(message) => {
+                    diags.push(err("E_TABLE_OP", message, *span));
                     return;
                 }
             };
-            match operand_type(module, func, index) {
-                Ok(Type::U32) => {}
-                Ok(t) => diags.push(err(
-                    "E_TYPE_MISMATCH",
-                    format!("ColumnsWithAt index expects U32, got {:?}", t),
-                    *span,
-                )),
-                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
-            }
             let expected_ret = if let Some(d) = dst {
                 match place_type(module, func, d) {
                     Ok((t, _)) => t,
@@ -429,6 +443,10 @@ pub(crate) fn verify_stmt(
             span,
         } => {
             let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((id, _)) if module.table_types[id.index()].buffer.is_some() => {
+                    diags.push(err("E_TABLE_OP", "handle pairs require a generational table".into(), *span));
+                    return;
+                }
                 Ok((_, et)) => et,
                 Err(m) => {
                     diags.push(err("E_TABLE_OP", m, *span));
@@ -459,22 +477,29 @@ pub(crate) fn verify_stmt(
             extra_args,
             span,
         } => {
-            let elem_ty = match check_table_place(module, func, table, true) {
-                Ok((_, et)) => et,
+            let (etid, elem_ty) = match check_table_place(module, func, table, true) {
+                Ok(pair) => pair,
                 Err(m) => {
                     diags.push(err("E_TABLE_OP", m, *span));
                     return;
                 }
             };
-            let mut_ref = Type::Ref {
-                mutable: true,
-                inner: Box::new(elem_ty),
+            let row = Type::Ref { mutable: true, inner: Box::new(elem_ty) };
+            let fixed = if let Some(id) = module.functions.get(callback.index()).and_then(Function::table_callback_handle) {
+                if module.tables.get(id.index()).is_none_or(|def| def.elem_type != etid)
+                    || module.table_types[etid.index()].buffer.is_some()
+                {
+                    diags.push(err("E_WRONG_TABLE_HANDLE", "pair callback ID does not match this table".into(), *span));
+                }
+                vec![Type::Handle(id), row.clone(), Type::Handle(id), row]
+            } else {
+                vec![row.clone(), row]
             };
             verify_table_callback(
                 module,
                 func,
                 *callback,
-                &[mut_ref.clone(), mut_ref],
+                &fixed,
                 extra_args,
                 &Type::Unit,
                 "TableForEachPairMut",
@@ -489,7 +514,7 @@ pub(crate) fn verify_stmt(
             dst,
             span,
         } => {
-            if !caller_satisfies_cap(func, cap) {
+            if !caller_satisfies_cap(module, func, cap) {
                 diags.push(err(
                     "E_MISSING_CAPABILITY",
                     format!(
@@ -592,7 +617,7 @@ pub(crate) fn verify_table_callback(
         diags.push(err("E_BAD_FUNC_ID", format!("{} callback {:?} does not exist", op_name, callback)));
         return;
     };
-    if !caller_satisfies_caps(&cb.needs, func) {
+    if !caller_satisfies_caps(module, &cb.needs, func) {
         diags.push(err(
             "E_MISSING_CAPABILITY",
             format!(

@@ -75,6 +75,10 @@ pub struct BindOptions {
     pub emit_safe_wrappers: bool,
     /// Optional fixed-arity C11 trampoline specifications emitted for variadic declarations.
     pub variadic_trampolines: Vec<VariadicWrapperSpec>,
+    /// Confine `clang` bindgen subprocesses with OS network/write sandboxing (defaults to `true`
+    /// on macOS via `sandbox-exec`; on Linux uses `slime-bindgen-sandbox` via
+    /// `SLIME_BINDGEN_SANDBOX` or sibling `bin/slime-bindgen-sandbox`, failing closed if absent).
+    pub sandbox_bindgen: bool,
 }
 
 impl BindOptions {
@@ -98,6 +102,7 @@ impl BindOptions {
             include_umbrella_siblings: false,
             emit_safe_wrappers: false,
             variadic_trampolines: Vec::new(),
+            sandbox_bindgen: cfg!(target_os = "macos"),
         }
     }
 }
@@ -409,7 +414,7 @@ pub struct BoundResult {
 pub fn bind_header(opts: &BindOptions) -> Result<BoundResult, BindError> {
     let header_path = &opts.header;
     let ast_json = run_clang_ast_json(opts)?;
-    let macro_defs = run_clang_macros(opts).unwrap_or_default();
+    let macro_defs = run_clang_macros(opts)?;
     let header_text = fs::read_to_string(header_path).unwrap_or_default();
     let mut header_macro_names = collect_header_macro_names(&header_text);
 
@@ -1020,6 +1025,7 @@ fn detect_linear_handles(
         ("init", "end", "init/end"),
         ("prepare", "finalize", "prepare/finalize"),
         ("alloc", "free", "alloc/free"),
+        ("new", "free", "new/free"),
     ];
 
     // Map canonical handle type -> list of (func_name, ctor_stem, pattern_idx).
@@ -1172,42 +1178,30 @@ fn propose_ownership_note(f: &BoundFunc, handles: &[LinearHandlePair]) -> String
     }
 }
 
-fn unwrap_handle_name(
+/// Count pointer layers through typedefs. A handle, a caller-owned slot
+/// containing a handle, and a by-value struct have distinct calling conventions.
+fn mutable_record(
     ty: &CType,
     raw_typedefs: &HashMap<String, (String, Option<String>)>,
     structs: &BTreeMap<String, BoundStruct>,
-    depth: usize,
     long_is_64: bool,
-) -> Option<String> {
-    if depth > 6 {
-        return None;
-    }
-    match ty {
-        CType::Ptr { pointee, .. } => {
-            if matches!(pointee.as_ref(), CType::Void) {
-                return None;
+) -> Option<(String, usize)> {
+    let mut pointers = 0;
+    let mut current = ty.clone();
+    let mut seen = BTreeSet::new();
+    loop {
+        match current {
+            CType::Ptr { pointee, const_pointee: false } if pointers < 2 => {
+                pointers += 1;
+                current = *pointee;
             }
-            unwrap_handle_name(pointee, raw_typedefs, structs, depth + 1, long_is_64)
+            CType::Named(name) if structs.contains_key(&name) => return Some((name, pointers)),
+            CType::Named(name) if seen.insert(name.clone()) => {
+                let (qt, dq) = raw_typedefs.get(&name)?;
+                current = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
+            }
+            _ => return None,
         }
-        CType::Named(name) => {
-            if structs.contains_key(name) {
-                return Some(name.clone());
-            }
-            if let Some((qt, dq)) = raw_typedefs.get(name) {
-                let target = parse_c_type_with_width(qt, dq.as_deref(), long_is_64);
-                if !matches!(&target, CType::Named(n) if n == name) {
-                    if let Some(found) = unwrap_handle_name(&target, raw_typedefs, structs, depth + 1, long_is_64)
-                    {
-                        return Some(found);
-                    }
-                }
-                if matches!(target, CType::Ptr { .. }) {
-                    return Some(name.clone());
-                }
-            }
-            None
-        }
-        _ => None,
     }
 }
 
@@ -1218,18 +1212,21 @@ fn candidate_ctor_handles(
     long_is_64: bool,
 ) -> Vec<String> {
     let mut handles = Vec::new();
-    if let Some(h) = unwrap_handle_name(&f.ret, raw_typedefs, structs, 0, long_is_64) {
-        handles.push(h);
+    if let Some((name, 1)) = mutable_record(&f.ret, raw_typedefs, structs, long_is_64) {
+        handles.push(name);
     }
-    for p in &f.params {
-        // Out-parameter `T **` (e.g., `sqlite3_open(const char*, sqlite3**)`)
-        // or caller-allocated init `T *` (e.g., `deflateInit_(z_streamp, ...)`).
-        let is_out_or_mut = matches!(&p.ty, CType::Ptr { const_pointee: false, .. });
-        if is_out_or_mut {
-            if let Some(h) = unwrap_handle_name(&p.ty, raw_typedefs, structs, 0, long_is_64) {
-                handles.push(h);
-            }
+    // Prefer an explicit T * return or T ** out slot (sqlite3_open). For
+    // in-place construction the caller supplies T * storage (deflateInit_).
+    let mut in_place = Vec::new();
+    for param in &f.params {
+        match mutable_record(&param.ty, raw_typedefs, structs, long_is_64) {
+            Some((name, 2)) => handles.push(name),
+            Some((name, 1)) => in_place.push(name),
+            _ => {}
         }
+    }
+    if handles.is_empty() {
+        handles = in_place;
     }
     handles.sort();
     handles.dedup();
@@ -1242,8 +1239,13 @@ fn candidate_dtor_handle(
     structs: &BTreeMap<String, BoundStruct>,
     long_is_64: bool,
 ) -> Option<String> {
-    let first = f.params.first()?;
-    unwrap_handle_name(&first.ty, raw_typedefs, structs, 0, long_is_64)
+    // The generated close(take self) passes exactly one T *. Keep complex
+    // cleanup APIs and callback setters available with their full raw signature.
+    let [handle] = f.params.as_slice() else { return None };
+    let (name, 1) = mutable_record(&handle.ty, raw_typedefs, structs, long_is_64)? else {
+        return None;
+    };
+    Some(name)
 }
 
 fn find_typedef_record_id(node: &Json) -> Option<&str> {
@@ -1853,7 +1855,7 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
         let params = f
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+            .map(|p| format!("{}: {}", sanitize_ident(&p.name), p.ty.to_slime()))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = if matches!(f.ret, CType::Void) {
@@ -1918,7 +1920,7 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
         let params = f
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+            .map(|p| format!("{}: {}", sanitize_ident(&p.name), p.ty.to_slime()))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = if matches!(f.ret, CType::Void) {
@@ -1966,6 +1968,72 @@ fn is_scalar_ctype(ty: &CType) -> bool {
     )
 }
 
+fn is_safe_field_ctype(
+    ty: &CType,
+    typedefs: &HashMap<&str, &CType>,
+    enum_names: &BTreeSet<&str>,
+    safe_structs: &BTreeSet<String>,
+) -> bool {
+    match resolve_ctype(ty, typedefs, 0) {
+        t if is_scalar_ctype(t) => true,
+        CType::Named(name) => enum_names.contains(name.as_str()) || safe_structs.contains(name),
+        CType::Array { elem, .. } => is_safe_field_ctype(elem, typedefs, enum_names, safe_structs),
+        _ => false,
+    }
+}
+
+fn collect_safe_value_structs(
+    bound: &BoundHeader,
+    typedefs: &HashMap<&str, &CType>,
+    enum_names: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let mut safe = BTreeSet::new();
+    for st in &bound.structs {
+        if !st.is_opaque && st.is_union && st.layout.is_some() {
+            safe.insert(st.name.clone());
+        }
+    }
+    loop {
+        let mut added = false;
+        for st in &bound.structs {
+            if st.is_opaque || st.is_union || st.layout.is_none() || safe.contains(&st.name) {
+                continue;
+            }
+            if st
+                .fields
+                .iter()
+                .all(|f| !f.is_bitfield && is_safe_field_ctype(&f.ty, typedefs, enum_names, &safe))
+            {
+                safe.insert(st.name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    safe
+}
+
+fn safe_value_type_name(
+    orig: &CType,
+    resolved: &CType,
+    enum_names: &BTreeSet<&str>,
+    safe_structs: &BTreeSet<String>,
+) -> Option<String> {
+    if let CType::Named(name) = orig {
+        if enum_names.contains(name.as_str()) || safe_structs.contains(name) {
+            return Some(sanitize_ident(name));
+        }
+    }
+    match resolved {
+        t if is_scalar_ctype(t) => Some(t.to_slime()),
+        CType::Named(name) if enum_names.contains(name.as_str()) => Some(sanitize_ident(name)),
+        CType::Named(name) if safe_structs.contains(name) => Some(sanitize_ident(name)),
+        _ => None,
+    }
+}
+
 fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -1982,28 +2050,38 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
         .map(|td| (td.name.as_str(), &td.target))
         .collect();
     let enum_names: BTreeSet<&str> = bound.enums.iter().map(|e| e.name.as_str()).collect();
+    let safe_structs = collect_safe_value_structs(bound, &typedefs, &enum_names);
+    let const_names: BTreeSet<String> = bound
+        .constants
+        .iter()
+        .map(|c| sanitize_ident(&c.name))
+        .collect();
 
     let mut wrappers: Vec<(String, Vec<String>, Vec<String>, String)> = Vec::new();
+    let mut wrapper_names: BTreeSet<String> = BTreeSet::new();
     for f in &bound.functions {
         let ret_res = resolve_ctype(&f.ret, &typedefs, 0);
-        if !matches!(ret_res, CType::Void) && !is_scalar_ctype(ret_res) {
+        let ret_ty = if matches!(ret_res, CType::Void) {
+            Some(String::new())
+        } else {
+            safe_value_type_name(&f.ret, ret_res, &enum_names, &safe_structs)
+                .map(|ty| format!(" -> {ty}"))
+        };
+        let Some(ret) = ret_ty else {
             continue;
-        }
+        };
         let mut sig_params = Vec::with_capacity(f.params.len());
         let mut call_args = Vec::with_capacity(f.params.len());
         let mut supported = true;
         for p in &f.params {
             let pname = sanitize_ident(&p.name);
             let pr = resolve_ctype(&p.ty, &typedefs, 0);
+            if let Some(vty) = safe_value_type_name(&p.ty, pr, &enum_names, &safe_structs) {
+                sig_params.push(format!("{pname}: {vty}"));
+                call_args.push(pname);
+                continue;
+            }
             match pr {
-                t if is_scalar_ctype(t) => {
-                    sig_params.push(format!("{pname}: {}", t.to_slime()));
-                    call_args.push(pname);
-                }
-                CType::Named(en) if enum_names.contains(en.as_str()) => {
-                    sig_params.push(format!("{pname}: i32"));
-                    call_args.push(pname);
-                }
                 CType::Ptr { const_pointee, pointee } => {
                     let pt = resolve_ctype(pointee, &typedefs, 0);
                     match (const_pointee, pt) {
@@ -2039,14 +2117,61 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
             continue;
         }
         let fname = sanitize_ident(&f.name);
-        let ret = if matches!(ret_res, CType::Void) {
-            String::new()
-        } else {
-            format!(" -> {}", ret_res.to_slime())
-        };
+        wrapper_names.insert(fname.clone());
         wrappers.push((fname, sig_params, call_args, ret));
     }
 
+    let mut reexports: BTreeSet<String> = BTreeSet::new();
+    let struct_names: BTreeSet<String> = bound
+        .structs
+        .iter()
+        .map(|s| sanitize_ident(&s.name))
+        .collect();
+    let enum_sanitized: BTreeSet<String> = bound
+        .enums
+        .iter()
+        .map(|e| sanitize_ident(&e.name))
+        .collect();
+    for en in &bound.enums {
+        let ename = sanitize_ident(&en.name);
+        if !const_names.contains(&ename) && !wrapper_names.contains(&ename) {
+            reexports.insert(ename);
+        }
+        for (vname, _) in &en.variants {
+            let sv = sanitize_ident(vname);
+            if !const_names.contains(&sv) && !wrapper_names.contains(&sv) {
+                reexports.insert(sv);
+            }
+        }
+    }
+    for st in &bound.structs {
+        if safe_structs.contains(&st.name) {
+            let sname = sanitize_ident(&st.name);
+            if !const_names.contains(&sname) && !wrapper_names.contains(&sname) {
+                reexports.insert(sname);
+            }
+        }
+    }
+    for td in &bound.typedefs {
+        let name = sanitize_ident(&td.name);
+        if struct_names.contains(&name)
+            || enum_sanitized.contains(&name)
+            || const_names.contains(&name)
+            || wrapper_names.contains(&name)
+            || td.target.to_slime() == name
+        {
+            continue;
+        }
+        let resolved = resolve_ctype(&td.target, &typedefs, 0);
+        if safe_value_type_name(&td.target, resolved, &enum_names, &safe_structs).is_some() {
+            reexports.insert(name);
+        }
+    }
+
+    if !reexports.is_empty() {
+        let items: Vec<String> = reexports.into_iter().collect();
+        let _ = writeln!(out, "pub use raw.{{{}}}", items.join(", "));
+    }
     if !wrappers.is_empty() {
         let imports: Vec<String> = wrappers
             .iter()
@@ -2073,13 +2198,22 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
     out
 }
 
+fn bindgen_sandbox_paths(opts: &BindOptions) -> crate::c_sandbox::BindgenSandboxPaths {
+    crate::c_sandbox::BindgenSandboxPaths::for_header(
+        &opts.header,
+        &opts.include_dirs,
+        opts.sysroot.as_deref(),
+        Some(opts.out_dir.as_path()),
+    )
+}
+
 fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
-    let mut cmd = clang_base_cmd(opts);
+    let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-Xclang", "-ast-dump=json", "-fsyntax-only"])
         .arg(&opts.header);
-    let output = cmd
-        .output()
-        .map_err(|e| BindError::ToolIo(e.to_string()))?;
+    let sandbox_paths = bindgen_sandbox_paths(opts);
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen, &sandbox_paths)
+        .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -2089,11 +2223,11 @@ fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
 }
 
 fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
-    let mut cmd = clang_base_cmd(opts);
+    let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-dM", "-E"]).arg(&opts.header);
-    let output = cmd
-        .output()
-        .map_err(|e| BindError::ToolIo(e.to_string()))?;
+    let sandbox_paths = bindgen_sandbox_paths(opts);
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen, &sandbox_paths)
+        .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -2102,14 +2236,14 @@ fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
     String::from_utf8(output.stdout).map_err(|e| BindError::InvalidAstJson(e.to_string()))
 }
 
-fn clang_base_cmd(opts: &BindOptions) -> Command {
-    let mut cmd = Command::new("clang");
+fn clang_base_cmd(opts: &BindOptions) -> Result<Command, BindError> {
+    let mut cmd = crate::compiler::command("clang").map_err(BindError::ToolIo)?;
     if let Some(triple) = &opts.target_triple {
         cmd.arg(format!("--target={triple}"));
     }
     if let Some(sysroot) = &opts.sysroot {
         cmd.arg("-isysroot").arg(sysroot);
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(target_os = "macos") && Path::new(cmd.get_program()).is_relative() {
         if let Ok(out) = Command::new("xcrun").arg("--show-sdk-path").output() {
             if out.status.success() {
                 let sdk = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -2125,7 +2259,7 @@ fn clang_base_cmd(opts: &BindOptions) -> Command {
     for def in &opts.defines {
         cmd.arg(format!("-D{def}"));
     }
-    cmd
+    Ok(cmd)
 }
 
 fn collect_header_macro_names(text: &str) -> BTreeSet<String> {
@@ -2776,6 +2910,21 @@ pub struct VariadicWrapperSpec {
     pub extra_args: Vec<CType>,
 }
 
+fn is_c_or_slime_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
+            | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
+            | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+            | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
+            | "volatile" | "while" | "as" | "async" | "await" | "fn" | "impl" | "in" | "let"
+            | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "self" | "Self"
+            | "trait" | "true" | "false" | "type" | "use" | "where"
+            | "uses" | "needs" | "take" | "defer" | "errdefer" | "test"
+            | "capability" | "export" | "linear" | "copy"
+    )
+}
+
 fn is_clean_c_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false };
@@ -2846,9 +2995,10 @@ pub fn emit_variadic_trampolines(
     }
     for t in &bound.typedefs { used.insert(t.name.clone()); }
     for c in &bound.constants { used.insert(c.name.clone()); }
+    for lh in &bound.linear_handles { used.insert(lh.wrapper_name.clone()); }
 
     for spec in specs {
-        if !is_clean_c_ident(&spec.wrapper_name) {
+        if !is_clean_c_ident(&spec.wrapper_name) || is_c_or_slime_keyword(&spec.wrapper_name) {
             return Err(BindError::Io(format!(
                 "invalid wrapper identifier `{}`",
                 spec.wrapper_name
@@ -2927,10 +3077,30 @@ pub fn emit_variadic_trampolines(
     Ok((c_out, slime_out))
 }
 
-/// Renders explicit diagnostics for every skipped variadic C function.
+/// Renders explicit diagnostics for every skipped variadic C function,
+/// distinguishing wrappable declarations from unsupported fixed-signature ABI shapes.
 pub fn format_variadic_wrapper_notes(bound: &BoundHeader) -> String {
     let mut out = String::new();
     for sk in bound.skipped.iter().filter(|s| s.reason.contains("variadic")) {
+        if let Some(decl) = bound.variadics.iter().find(|v| v.name == sk.name) {
+            let bad_shape = ctype_to_c_decl(&decl.ret).err().or_else(|| {
+                decl.params.iter().find_map(|p| {
+                    if matches!(p.ty, CType::Void) {
+                        Some(BindError::Io(format!("void fixed parameter `{}`", p.name)))
+                    } else {
+                        ctype_to_c_decl(&p.ty).err()
+                    }
+                })
+            });
+            if let Some(err) = bad_shape {
+                let _ = writeln!(
+                    out,
+                    "variadic `{}`: {} — unsupported ABI shape for generated trampoline ({err})",
+                    sk.name, sk.reason
+                );
+                continue;
+            }
+        }
         let _ = writeln!(
             out,
             "variadic `{}`: {} — use `emit_variadic_trampolines` to generate typed fixed-arity C wrappers",
@@ -3028,6 +3198,16 @@ fn is_slime_keyword(s: &str) -> bool {
             | "assert"
             | "where"
             | "uses"
+            | "needs"
+            | "defer"
+            | "errdefer"
+            | "export"
+            | "linear"
+            | "as"
+            | "async"
+            | "await"
+            | "move"
+            | "ref"
             | "with"
             | "self"
             | "Self"

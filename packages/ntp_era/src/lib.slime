@@ -1,0 +1,35 @@
+//! Unfold unsigned 32-bit NTP second fields around an i64 Unix-second pivot. Select the closest era for each word with ties to the earlier instant. Returns number of i64 Unix timestamps. No leap-second correction. Overflow preserves prior results and capacity errors write nothing.
+
+@copy
+pub enum NtpEraError {
+    Overflow,
+    Capacity,
+}
+
+@no_alloc
+pub fn expand(words: [u32], pivot: i64, mut dst: [i64]) -> Result<usize, NtpEraError> {
+    if dst.len() < words.len() { return Err(.Capacity) }
+    let period = 4294967296i64
+    let middle = 2147483648i64
+    let base = (pivot % period + period + 2208988800i64) % period
+    for i in 0usize..words.len() {
+        let delta = (words[i].to_i64() + period - base + middle) % period - middle
+        if delta > 0i64 && pivot > 9223372036854775807i64 - delta { return Err(.Overflow) }
+        if delta < 0i64 && pivot < -9223372036854775807i64 - 1i64 - delta { return Err(.Overflow) }
+        dst[i] = pivot + delta
+    }
+    Ok(words.len())
+}
+
+test "example" {
+    let mut dst = [0i64; 2]
+    assert expand([4294967295u32,0u32],2085978496i64,mut dst)? == 2usize
+    assert dst[0usize] == 2085978495i64 && dst[1usize] == 2085978496i64
+}
+
+test "boundaries" {
+    let mut out = [0i64; 1]
+    assert expand([2208988800u32],2147483648i64,mut out)? == 1usize
+    assert out[0usize] == 0i64
+    assert expand([2208988800u32],9223372036854775807i64,mut out).is_err()
+}

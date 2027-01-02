@@ -464,6 +464,20 @@ pub fn relower_module(
     } else {
         crate::constants::Constants::new(module, &empty_scopes, pointer_bits)
     };
+    // Body edits retain struct DefIds. Rebuild constructor identity from
+    // declarations so zero-field tuple structs stay distinct from unit structs.
+    let symbols = new_symbols.unwrap_or_else(|| std::mem::take(&mut hir.symbols));
+    let mut tuple_structs = HashMap::new();
+    if !hir.structs.is_empty() {
+        for item in &module.items {
+            if let ItemKind::Struct(s) = &item.kind {
+                if let StructBody::Tuple(fields) = &s.body {
+                    let id = symbols.get(&s.name.name).ok_or(RelowerFallback)?;
+                    tuple_structs.insert(*id, fields.len());
+                }
+            }
+        }
+    }
     let mut ctx = LowerCtx {
         names: &empty_scopes,
         constants,
@@ -472,7 +486,8 @@ pub fn relower_module(
         has_shader_operations: false,
         has_secrets: false,
         defs: new_defs_vec.unwrap_or_else(|| std::mem::take(&mut hir.defs)),
-        symbols: new_symbols.unwrap_or_else(|| std::mem::take(&mut hir.symbols)),
+        symbols,
+        tuple_structs,
         cond_groups: std::mem::take(&mut hir.cond_groups),
         item_def_ids: HashMap::new(),
         imports: Vec::new(),
@@ -515,8 +530,8 @@ pub fn relower_module(
         array_const_exprs: HashMap::new(),
         const_generic_args: HashMap::new(),
         self_type_stack: Vec::new(),
-        self_builtin_target: Vec::new(),
-        in_self_builtin_expansion: false,
+        self_impl_target: Vec::new(),
+        in_self_impl_expansion: false,
         next_hir_id: old_hir_start,
         pending_std_uses: Vec::new(),
         std_bindings: Vec::new(),

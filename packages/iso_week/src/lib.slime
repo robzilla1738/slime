@@ -1,0 +1,68 @@
+//! Convert positive Gregorian dates (i32 YYYYMMDD, years 1 through 9999) to ISO week dates packed as i32 YYYYWWD. Monday is 1. The week year can differ from the calendar year. Return the count. Bad dates leave only earlier results. Short outputs fail before writing.
+
+@copy
+pub enum IsoWeekError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn days(y: i32, m: i32) -> i32 {
+    if m == 2i32 {
+        if y % 4i32 == 0i32 && (y % 100i32 != 0i32 || y % 400i32 == 0i32) { return 29i32 }
+        return 28i32
+    }
+    if m == 4i32 || m == 6i32 || m == 9i32 || m == 11i32 { return 30i32 }
+    31i32
+}
+
+@no_alloc
+fn january(y: i32) -> i32 {
+    let a = y - 1i32
+    (a + a / 4i32 - a / 100i32 + a / 400i32) % 7i32
+}
+
+@no_alloc
+fn weeks(y: i32) -> i32 {
+    let start = january(y)
+    if start == 3i32 || (start == 2i32 && days(y, 2i32) == 29i32) { return 53i32 }
+    52i32
+}
+
+@no_alloc
+pub fn week_dates(dates: [i32], mut dst: [i32]) -> Result<usize, IsoWeekError> {
+    if dates.len() > dst.len() { return Err(.Capacity) }
+    for i in 0usize..dates.len() {
+        let mut y = dates[i] / 10000i32
+        let m = dates[i] / 100i32 % 100i32
+        let mut ordinal = dates[i] % 100i32
+        if y < 1i32 || y > 9999i32 || m < 1i32 || m > 12i32 || ordinal < 1i32 || ordinal > days(y,m) {
+            return Err(.InvalidInput)
+        }
+        for j in 1i32..m { ordinal += days(y,j) }
+        let weekday = (january(y) + ordinal - 1i32) % 7i32 + 1i32
+        let mut week = (ordinal - weekday + 10i32) / 7i32
+        if week == 0i32 {
+            y -= 1i32
+            week = weeks(y)
+        } else if week > weeks(y) {
+            y += 1i32
+            week = 1i32
+        }
+        dst[i] = y * 1000i32 + week * 10i32 + weekday
+    }
+    Ok(dates.len())
+}
+
+test "example" {
+    let mut dst = [0i32; 2]
+    assert week_dates([20210101i32,20191230i32], mut dst)? == 2usize
+    assert dst[0usize] == 2020535i32 && dst[1usize] == 2020011i32
+}
+
+test "boundaries" {
+    let mut out = [0i32; 1]
+    assert week_dates([19000229i32], mut out).is_err()
+    assert week_dates([10101i32], mut out)? == 1usize
+    assert out[0usize] == 1011i32
+}

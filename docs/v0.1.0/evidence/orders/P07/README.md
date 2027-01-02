@@ -346,3 +346,7 @@ Fixed all **9** blind adversarial review defects found on PR #137 (`fb97a8fc`):
   - `p07_proof_first`: **11/11 PASS**.
   - `w1g_p05_p07`: **4/4 PASS** (Kotlin `Str`/`Handle` callback codegen + negative controls; end-to-end `clang` compile & execute of generated `variadic_shims.c`; end-to-end `clang++ -std=c++17` compile & execute of `Box<int>` template instantiation with `const`, throwing, `noexcept`, and `static` methods; plus `P05` 3-crate `pub use` chain).
   - `cargo clippy --locked --offline --no-deps -p slime-net -p slime-interop -- -D warnings`: **0 warnings, 0 errors**.
+
+## Local macOS compiler companion and real header checks
+
+[Compiler bundle evidence](compiler.md) covers a relocatable macOS ARM64 Clang and LLD installation, a live generated C++ bridge, and six unmodified header imports. The matcher fix at 61570366 makes the libpng and OpenSSL packages type-check while preserving the full cleanup and callback APIs. This is implementation progress. Cross-host qualification, full direct-call parity, and the other P07 targets remain open.

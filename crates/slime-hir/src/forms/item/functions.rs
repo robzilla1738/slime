@@ -6,6 +6,7 @@ use super::apply_where_clause_resolved;
 struct ImplTraitBound {
     def_id: Option<DefId>,
     name: String,
+    args: Vec<HirType>,
     fn_sig: Option<HirType>,
     span: Span,
 }
@@ -50,6 +51,7 @@ impl<'a> LowerCtx<'a> {
                         let fn_sig = self.lower_closure_bound_sig(bp, &name);
                         out.push(ImplTraitBound {
                             def_id: bid,
+                            args: self.bound_arguments(bp, bid),
                             name,
                             fn_sig,
                             span: bt.span,
@@ -73,19 +75,35 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    pub(super) fn bound_arguments(&mut self, path: &Path, id: Option<DefId>) -> Vec<HirType> {
+        match (id, path.segments.last()) {
+            (Some(_), Some(seg)) => self.lower_generic_args(&seg.generics, false),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn lower_generic_params(
         &mut self,
         params: &[GenericParam],
         base_index: u32,
     ) -> (Vec<HirGenericParam>, HashMap<String, (u32, bool)>) {
         let mut out = Vec::new();
-        let mut map = HashMap::new();
+        // A bound can mention another parameter in this same declaration.
+        let map: HashMap<_, _> = params.iter().enumerate().map(|(i, param)| {
+            let (name, is_const) = match param {
+                GenericParam::Type { name, .. } => (name, false),
+                GenericParam::Const { name, .. } => (name, true),
+            };
+            (name.name.clone(), (base_index + i as u32, is_const))
+        }).collect();
+        self.type_param_scopes.push(map.clone());
         for (i, gp) in params.iter().enumerate() {
             let idx = base_index + i as u32;
             match gp {
                 GenericParam::Type {
                     name, bounds, default, span,
                 } => {
+                    let mut bound_args = Vec::new();
                     let mut bound_names = Vec::new();
                     let mut bound_ids = Vec::new();
                     let mut fn_bounds = Vec::new();
@@ -96,18 +114,19 @@ impl<'a> LowerCtx<'a> {
                                 if let Some(sig) = self.lower_closure_bound_sig(p, &n) {
                                     fn_bounds.push((n.clone(), sig));
                                 }
+                                bound_args.push(self.bound_arguments(p, bid));
                                 bound_names.push(n);
                                 bound_ids.push(bid);
                             }
                         }
                     }
                     let default_ty = default.as_ref().map(|dt| Box::new(self.lower_type(dt)));
-                    map.insert(name.name.clone(), (idx, false));
                     out.push(HirGenericParam {
                         index: idx,
                         name: name.name.clone(),
                         bounds: bound_names,
                         bound_ids,
+                        bound_args,
                         fn_bounds,
                         is_const: false,
                         const_ty: None,
@@ -160,12 +179,12 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                     });
-                    map.insert(name.name.clone(), (idx, true));
                     out.push(HirGenericParam {
                         index: idx,
                         name: name.name.clone(),
                         bounds: Vec::new(),
                         bound_ids: Vec::new(),
+                        bound_args: Vec::new(),
                         fn_bounds: Vec::new(),
                         is_const: true,
                         const_ty: Some(Box::new(lowered_ty)),
@@ -176,6 +195,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
+        self.type_param_scopes.pop();
         (out, map)
     }
 
@@ -241,12 +261,14 @@ impl<'a> LowerCtx<'a> {
                         let idx = generics.len() as u32;
                         let name = format!("__impl_{idx}");
                         let mut bounds = Vec::with_capacity(impl_bounds.len());
+                        let mut bound_args = Vec::with_capacity(impl_bounds.len());
                         let mut bound_ids = Vec::with_capacity(impl_bounds.len());
                         let mut fn_bounds = Vec::new();
-                        for ImplTraitBound { def_id: bid, name: bname, fn_sig, .. } in impl_bounds {
+                        for ImplTraitBound { def_id: bid, name: bname, args, fn_sig, .. } in impl_bounds {
                             if let Some(sig) = fn_sig {
                                 fn_bounds.push((bname.clone(), sig));
                             }
+                            bound_args.push(args);
                             bounds.push(bname);
                             bound_ids.push(bid);
                         }
@@ -255,6 +277,7 @@ impl<'a> LowerCtx<'a> {
                             name: name.clone(),
                             bounds,
                             bound_ids,
+                            bound_args,
                             fn_bounds,
                             is_const: false,
                             const_ty: None,
@@ -277,8 +300,8 @@ impl<'a> LowerCtx<'a> {
                     }
                 })
                 .or_else(|| {
-                    if p.is_self && builtin_owner.is_some() {
-                        let target_ast = self.self_builtin_target.last()?.clone()?;
+                    if p.is_self {
+                        let target_ast = self.self_impl_target.last()?.clone()?;
                         Some(self.lower_type_at(&target_ast, true))
                     } else {
                         None

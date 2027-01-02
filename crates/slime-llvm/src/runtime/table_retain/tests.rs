@@ -26,6 +26,7 @@ fn make_cb(sid: StructId, stmts: Vec<Statement>, term: Terminator) -> Function {
         name: "cb".into(),
         is_pub: false,
         is_no_alloc: true,
+        step_budget: None,
         is_real_time: false,
         is_may_park: false,
         is_worker_blocking: false,

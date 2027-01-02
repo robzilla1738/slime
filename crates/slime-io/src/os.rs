@@ -15,10 +15,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
     fnv1a64, is_forbidden_resolved_ip, normalize_hostname, parse_host_ip_literal, parse_ip_port,
-    ready, resolve_os_rooted_path, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap,
-    FileHandle, FileMeta, FsCap, FsGrant, FsHandleCap, FsMetaToken, HandleTable, IoError,
-    IoErrorKind, IoResult, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap, OpenMode,
-    ProcessCap, ProcessOutput, SocketAddr, StreamHandle, StreamId, TimerId, UdpId,
+    ready, resolve_os_rooted_path, AdmissionBudget, ArgsCap, CancelToken, ClockCap,
+    ConnectionLease, ConsoleCap, Deadline, EnvCap, FileHandle, FileMeta, FsCap, FsGrant,
+    FsHandleCap, FsMetaToken, HandleTable, IoError, IoErrorKind, IoResult, ListenerHandle,
+    ListenerId, NetCap, NetGrant, NetHandleCap, OpenMode, ProcessCap, ProcessOutput, SocketAddr,
+    StreamHandle, StreamId, TimerId, TransportKind, UdpId, WorkerLease,
 };
 
 fn map_io_err(err: io::Error) -> IoError {
@@ -466,17 +467,24 @@ impl FsHandleCap for RootedOsFs {
 /// generation-counted handles for [`NetHandleCap`].
 pub struct OsNet {
     grant: NetGrant,
-    listeners: BTreeMap<ListenerId, TcpListener>,
-    streams: BTreeMap<StreamId, TcpStream>,
-    udp_sockets: BTreeMap<UdpId, UdpSocket>,
-    listener_handles: HandleTable<TcpListener>,
+    admission: Option<AdmissionBudget>,
+    listeners: BTreeMap<ListenerId, (TcpListener, Option<ConnectionLease>)>,
+    streams: BTreeMap<StreamId, (TcpStream, Option<ConnectionLease>)>,
+    udp_sockets: BTreeMap<UdpId, (UdpSocket, Option<ConnectionLease>)>,
+    listener_handles: HandleTable<OsListenerEntry>,
     stream_handles: HandleTable<OsStreamEntry>,
     next_id: u64,
+}
+
+struct OsListenerEntry {
+    listener: TcpListener,
+    _lease: Option<ConnectionLease>,
 }
 
 struct OsStreamEntry {
     stream: TcpStream,
     write_closed: bool,
+    _lease: Option<ConnectionLease>,
 }
 
 impl Default for OsNet {
@@ -504,6 +512,7 @@ impl OsNet {
         let max_conns = grant.max_connections.max(1);
         Self {
             grant,
+            admission: None,
             listeners: BTreeMap::new(),
             streams: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
@@ -511,6 +520,39 @@ impl OsNet {
             stream_handles: HandleTable::new(max_conns),
             next_id: 1,
         }
+    }
+
+    /// Creates an OS network provider sharing `budget` across TCP, UDP, and DNS workers.
+    /// Reservations remain capped by `grant.max_connections`.
+    pub fn with_grant_and_budget(grant: NetGrant, budget: AdmissionBudget) -> Self {
+        let mut net = Self::with_grant(grant);
+        net.admission = Some(budget);
+        net
+    }
+
+    /// Returns the shared admission budget attached to this provider, if any.
+    pub fn budget(&self) -> Option<&AdmissionBudget> {
+        self.admission.as_ref()
+    }
+
+    fn reserve_conn(&self, kind: TransportKind) -> IoResult<Option<ConnectionLease>> {
+        let Some(budget) = &self.admission else {
+            return Ok(None);
+        };
+        budget
+            .try_reserve_connection_capped(kind, self.grant.max_connections)
+            .map(Some)
+            .map_err(|e| IoError::new(IoErrorKind::LimitExceeded, e.to_string()))
+    }
+
+    fn reserve_worker(&self) -> IoResult<Option<WorkerLease>> {
+        let Some(budget) = &self.admission else {
+            return Ok(None);
+        };
+        budget
+            .try_reserve_worker()
+            .map(Some)
+            .map_err(|e| IoError::new(IoErrorKind::LimitExceeded, e.to_string()))
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -524,6 +566,7 @@ impl OsNet {
         addrs: &[std::net::SocketAddr],
         deadline: Deadline,
         clock: &mut impl ClockCap,
+        lease: Option<ConnectionLease>,
     ) -> IoResult<StreamHandle> {
         let mut last_err = IoError::new(IoErrorKind::NotFound, "no resolved addresses");
         for &target in addrs {
@@ -543,6 +586,7 @@ impl OsNet {
                     let id = self.stream_handles.insert(OsStreamEntry {
                         stream,
                         write_closed: false,
+                        _lease: lease,
                     })?;
                     return Ok(StreamHandle(id));
                 }
@@ -562,6 +606,7 @@ const DNS_MAX_WORKERS: usize = 4;
 const DNS_MAX_QUEUE: usize = 64;
 
 type DnsJob = Box<dyn FnOnce() + Send + 'static>;
+type HostConnectOutcome = (IoResult<StreamHandle>, Option<Vec<IpAddr>>);
 
 struct DnsPoolState {
     queue: VecDeque<DnsJob>,
@@ -658,6 +703,7 @@ impl OsNet {
         connect_deadline: Deadline,
         clock: &mut impl ClockCap,
         ips: Vec<IpAddr>,
+        lease: Option<ConnectionLease>,
     ) -> (IoResult<StreamHandle>, Option<Vec<IpAddr>>) {
         if ips.is_empty() {
             return (
@@ -679,7 +725,7 @@ impl OsNet {
         }
         let targets: Vec<std::net::SocketAddr> =
             ips.iter().map(|&ip| std::net::SocketAddr::new(ip, port)).collect();
-        (self.connect_std_addrs(&targets, connect_deadline, clock), Some(ips))
+        (self.connect_std_addrs(&targets, connect_deadline, clock, lease), Some(ips))
     }
 
     fn prepare_host_connect(
@@ -688,7 +734,7 @@ impl OsNet {
         port: u16,
         deadline: Deadline,
         clock: &mut impl ClockCap,
-    ) -> Result<String, (IoResult<StreamHandle>, Option<Vec<IpAddr>>)> {
+    ) -> Result<(String, Option<ConnectionLease>), HostConnectOutcome> {
         if port == 0 || host.is_empty() || host.bytes().any(|b| b == 0) {
             return Err((
                 Err(IoError::new(
@@ -712,7 +758,11 @@ impl OsNet {
                     None,
                 ));
             }
-            return Err((self.connect_std_addrs(&[target], deadline, clock), None));
+            let lease = match self.reserve_conn(TransportKind::Tcp) {
+                Ok(l) => l,
+                Err(e) => return Err((Err(e), None)),
+            };
+            return Err((self.connect_std_addrs(&[target], deadline, clock, lease), None));
         }
         let normalized = match normalize_hostname(host) {
             Ok(h) => h,
@@ -731,7 +781,11 @@ impl OsNet {
                 None,
             ));
         }
-        Ok(normalized)
+        let lease = match self.reserve_conn(TransportKind::Tcp) {
+            Ok(l) => l,
+            Err(e) => return Err((Err(e), None)),
+        };
+        Ok((normalized, lease))
     }
 
     /// Connects to an IP literal or granted hostname using a caller-supplied resolver
@@ -748,15 +802,15 @@ impl OsNet {
     where
         F: FnOnce(&str, u16) -> IoResult<Vec<IpAddr>>,
     {
-        let normalized = match self.prepare_host_connect(host, port, deadline, clock) {
-            Ok(h) => h,
+        let (normalized, lease) = match self.prepare_host_connect(host, port, deadline, clock) {
+            Ok(pair) => pair,
             Err(done) => return done,
         };
         let ips = match resolve(&normalized, port) {
             Ok(list) => list,
             Err(e) => return (Err(e), None),
         };
-        self.finish_resolved_connect(&normalized, port, deadline, clock, ips)
+        self.finish_resolved_connect(&normalized, port, deadline, clock, ips, lease)
     }
 
     fn deadline_after_rel(clock: &mut impl ClockCap, timeout_ns: u64) -> Deadline {
@@ -781,8 +835,8 @@ impl OsNet {
     {
         let ip_dl = connect_timeout_ns
             .map_or(dns_deadline, |rel| Self::deadline_after_rel(clock, rel));
-        let normalized = match self.prepare_host_connect(host, port, ip_dl, clock) {
-            Ok(h) => h,
+        let (normalized, lease) = match self.prepare_host_connect(host, port, ip_dl, clock) {
+            Ok(pair) => pair,
             Err(done) => return done,
         };
         if dns_deadline.at_ns == 0 {
@@ -792,6 +846,10 @@ impl OsNet {
             );
         }
         let ips = if dns_deadline.at_ns == u64::MAX {
+            let _worker = match self.reserve_worker() {
+                Ok(w) => w,
+                Err(e) => return (Err(e), None),
+            };
             match resolve(&normalized, port) {
                 Ok(list) => list,
                 Err(e) => return (Err(e), None),
@@ -803,10 +861,15 @@ impl OsNet {
                     None,
                 );
             }
+            let worker = match self.reserve_worker() {
+                Ok(w) => w,
+                Err(e) => return (Err(e), None),
+            };
             let rem_ns = dns_deadline.remaining_ns(clock);
             let (tx, rx) = mpsc::sync_channel(1);
             let host_owned = normalized.clone();
             if let Err(e) = global_dns_pool().submit(Box::new(move || {
+                let _worker = worker;
                 let res = resolve(&host_owned, port);
                 let _ = tx.send(res);
             })) {
@@ -831,7 +894,7 @@ impl OsNet {
         };
         let conn_dl = connect_timeout_ns
             .map_or(dns_deadline, |rel| Self::deadline_after_rel(clock, rel));
-        self.finish_resolved_connect(&normalized, port, conn_dl, clock, ips)
+        self.finish_resolved_connect(&normalized, port, conn_dl, clock, ips, lease)
     }
 
     /// Same contract as `connect_tcp_host_with_resolver`, but runs finite-deadline
@@ -940,24 +1003,32 @@ impl OsNet {
 impl NetHandleCap for OsNet {
     fn bind_tcp(&mut self, addr: SocketAddr) -> IoResult<ListenerHandle> {
         self.grant.check_bind(addr)?;
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
         let listener = TcpListener::bind(to_std_addr(addr)).map_err(map_io_err)?;
         listener.set_nonblocking(true).map_err(map_io_err)?;
-        let id = self.listener_handles.insert(listener)?;
+        let id = self.listener_handles.insert(OsListenerEntry {
+            listener,
+            _lease: lease,
+        })?;
         Ok(ListenerHandle(id))
     }
 
     fn bind_tcp_addr(&mut self, addr: &str) -> IoResult<ListenerHandle> {
         let parsed = parse_ip_port(addr)?;
         self.grant.check_listen_std(parsed)?;
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
         let listener = TcpListener::bind(parsed).map_err(map_io_err)?;
         listener.set_nonblocking(true).map_err(map_io_err)?;
-        let id = self.listener_handles.insert(listener)?;
+        let id = self.listener_handles.insert(OsListenerEntry {
+            listener,
+            _lease: lease,
+        })?;
         Ok(ListenerHandle(id))
     }
 
     fn listener_local_addr(&self, listener: ListenerHandle) -> IoResult<SocketAddr> {
-        let l = self.listener_handles.get(listener.0)?;
-        from_std_addr(l.local_addr().map_err(map_io_err)?)
+        let entry = self.listener_handles.get(listener.0)?;
+        from_std_addr(entry.listener.local_addr().map_err(map_io_err)?)
     }
 
     fn stream_peer_addr(&self, stream: StreamHandle) -> IoResult<SocketAddr> {
@@ -972,13 +1043,15 @@ impl NetHandleCap for OsNet {
                 format!("connection limit {} reached", self.grant.max_connections),
             ));
         }
-        let l = self.listener_handles.get(listener.0)?;
-        let (stream, peer) = l.accept().map_err(map_io_err)?;
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
+        let entry = self.listener_handles.get(listener.0)?;
+        let (stream, peer) = entry.listener.accept().map_err(map_io_err)?;
         stream.set_nonblocking(true).map_err(map_io_err)?;
         let _ = stream.set_nodelay(true);
         let id = self.stream_handles.insert(OsStreamEntry {
             stream,
             write_closed: false,
+            _lease: lease,
         })?;
         Ok((StreamHandle(id), from_std_addr(peer)?))
     }
@@ -991,12 +1064,14 @@ impl NetHandleCap for OsNet {
                 format!("connection limit {} reached", self.grant.max_connections),
             ));
         }
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
         let stream = TcpStream::connect(to_std_addr(addr)).map_err(map_io_err)?;
         stream.set_nonblocking(true).map_err(map_io_err)?;
         let _ = stream.set_nodelay(true);
         let id = self.stream_handles.insert(OsStreamEntry {
             stream,
             write_closed: false,
+            _lease: lease,
         })?;
         Ok(StreamHandle(id))
     }
@@ -1073,13 +1148,13 @@ impl NetHandleCap for OsNet {
 
     fn close_stream(&mut self, stream: StreamHandle) -> IoResult<()> {
         let entry = self.stream_handles.remove(stream.0)?;
-        drop(entry.stream);
+        drop(entry);
         Ok(())
     }
 
     fn close_listener(&mut self, listener: ListenerHandle) -> IoResult<()> {
-        let l = self.listener_handles.remove(listener.0)?;
-        drop(l);
+        let entry = self.listener_handles.remove(listener.0)?;
+        drop(entry);
         Ok(())
     }
 
@@ -1093,7 +1168,7 @@ impl NetHandleCap for OsNet {
     #[cfg(unix)]
     fn poll_fd_listener(&self, listener: ListenerHandle) -> Option<i32> {
         use std::os::unix::io::AsRawFd;
-        self.listener_handles.get(listener.0).ok().map(|l| l.as_raw_fd())
+        self.listener_handles.get(listener.0).ok().map(|e| e.listener.as_raw_fd())
     }
 
     #[cfg(unix)]
@@ -1105,15 +1180,16 @@ impl NetHandleCap for OsNet {
 
 impl NetCap for OsNet {
     fn tcp_listen(&mut self, addr: SocketAddr) -> IoResult<ListenerId> {
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
         let listener = TcpListener::bind(to_std_addr(addr)).map_err(map_io_err)?;
         listener.set_nonblocking(true).map_err(map_io_err)?;
         let id = ListenerId(self.alloc_id());
-        self.listeners.insert(id, listener);
+        self.listeners.insert(id, (listener, lease));
         Ok(id)
     }
 
     fn tcp_local_addr(&self, listener: ListenerId) -> IoResult<SocketAddr> {
-        let l = self
+        let (l, _) = self
             .listeners
             .get(&listener)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown listener"))?;
@@ -1121,27 +1197,29 @@ impl NetCap for OsNet {
     }
 
     fn tcp_accept(&mut self, listener: ListenerId) -> IoResult<(StreamId, SocketAddr)> {
-        let l = self
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
+        let (l, _) = self
             .listeners
             .get(&listener)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown listener"))?;
         let (stream, peer) = l.accept().map_err(map_io_err)?;
         stream.set_nonblocking(true).map_err(map_io_err)?;
         let id = StreamId(self.alloc_id());
-        self.streams.insert(id, stream);
+        self.streams.insert(id, (stream, lease));
         Ok((id, from_std_addr(peer)?))
     }
 
     fn tcp_connect(&mut self, addr: SocketAddr) -> IoResult<StreamId> {
+        let lease = self.reserve_conn(TransportKind::Tcp)?;
         let stream = TcpStream::connect(to_std_addr(addr)).map_err(map_io_err)?;
         stream.set_nonblocking(true).map_err(map_io_err)?;
         let id = StreamId(self.alloc_id());
-        self.streams.insert(id, stream);
+        self.streams.insert(id, (stream, lease));
         Ok(id)
     }
 
     fn tcp_read(&mut self, stream: StreamId, buf: &mut [u8]) -> IoResult<usize> {
-        let s = self
+        let (s, _) = self
             .streams
             .get_mut(&stream)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown stream"))?;
@@ -1149,7 +1227,7 @@ impl NetCap for OsNet {
     }
 
     fn tcp_write(&mut self, stream: StreamId, buf: &[u8]) -> IoResult<usize> {
-        let s = self
+        let (s, _) = self
             .streams
             .get_mut(&stream)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown stream"))?;
@@ -1165,15 +1243,16 @@ impl NetCap for OsNet {
     }
 
     fn udp_bind(&mut self, addr: SocketAddr) -> IoResult<UdpId> {
+        let lease = self.reserve_conn(TransportKind::Udp)?;
         let socket = UdpSocket::bind(to_std_addr(addr)).map_err(map_io_err)?;
         socket.set_nonblocking(true).map_err(map_io_err)?;
         let id = UdpId(self.alloc_id());
-        self.udp_sockets.insert(id, socket);
+        self.udp_sockets.insert(id, (socket, lease));
         Ok(id)
     }
 
     fn udp_local_addr(&self, socket: UdpId) -> IoResult<SocketAddr> {
-        let s = self
+        let (s, _) = self
             .udp_sockets
             .get(&socket)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown UDP socket"))?;
@@ -1181,7 +1260,7 @@ impl NetCap for OsNet {
     }
 
     fn udp_send_to(&mut self, socket: UdpId, data: &[u8], to: SocketAddr) -> IoResult<usize> {
-        let s = self
+        let (s, _) = self
             .udp_sockets
             .get(&socket)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown UDP socket"))?;
@@ -1189,7 +1268,7 @@ impl NetCap for OsNet {
     }
 
     fn udp_recv_from(&mut self, socket: UdpId, buf: &mut [u8]) -> IoResult<(usize, SocketAddr)> {
-        let s = self
+        let (s, _) = self
             .udp_sockets
             .get(&socket)
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, "unknown UDP socket"))?;

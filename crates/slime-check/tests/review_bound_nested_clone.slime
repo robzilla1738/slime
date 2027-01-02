@@ -1,0 +1,30 @@
+@derive(Clone, PartialEq)
+struct Bundle { cells: Option<Result<Vec<i32>, String>> }
+
+fn duplicate<T: Clone>(value: T) -> T { value.clone() }
+
+pub fn main() -> i32 {
+    let mut raw: Vec<i32> = Vec.new()
+    raw.push(47)
+    let live = Bundle { cells: Some(Ok(raw)) }
+    let copy = duplicate(live)
+    assert copy == live
+    match copy.cells {
+        Some(Ok(xs)) => {
+            let mut edited = xs
+            edited.push(65)
+            assert edited.len() == 2usize
+        }
+        _ => { assert false }
+    }
+    match live.cells {
+        Some(Ok(xs)) => { assert xs.len() == 1usize; assert xs[0usize] == 47 }
+        _ => { assert false }
+    }
+    let bad = Bundle { cells: Some(Err(String.from("fault"))) }
+    let again = duplicate(bad)
+    assert again == bad
+    let empty = Bundle { cells: None }
+    assert duplicate(empty) == empty
+    0i32
+}

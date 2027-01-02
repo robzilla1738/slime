@@ -12,6 +12,56 @@ use crate::ty::{subst_ty, InferKind, Ty, TypeCtx};
 
 pub(crate) type ActiveBounds = HashMap<u32, Vec<(Option<DefId>, String, Span)>>;
 
+/// A fresh impl probe owns a separate inference table. Caller variables,
+/// including nested ones, have no meaning in that table even if ids coincide.
+pub(super) fn pending_input(ty: &Ty) -> bool {
+    use crate::ty::ConstLen;
+    match ty {
+        Ty::Infer(_) | Ty::Array(_, Some(ConstLen::Infer(_))) => true,
+        Ty::TypeRef(t)
+        | Ty::Option(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::ColumnsView { elem: t, .. }
+        | Ty::Id(t)
+        | Ty::Set(t)
+        | Ty::Tape(t)
+        | Ty::DiffWitness(t)
+        | Ty::Owned(t)
+        | Ty::Shared(t)
+        | Ty::Weak(t)
+        | Ty::Box(t)
+        | Ty::Ptr(t)
+        | Ty::MutPtr(t)
+        | Ty::Secret(t)
+        | Ty::Wrapping(t)
+        | Ty::Saturating(t)
+        | Ty::Chan(t)
+        | Ty::RecvState(t)
+        | Ty::SendOwnedResult(t)
+        | Ty::RecvWaitResult(t)
+        | Ty::SendWaitResult(t)
+        | Ty::WaitEvent(t)
+        | Ty::Lock(t)
+        | Ty::Iter(t)
+        | Ty::Slice(t)
+        | Ty::View(t)
+        | Ty::MutView(t)
+        | Ty::Range(t)
+        | Ty::Array(t, _) => pending_input(t),
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) | Ty::Run(a, b) => {
+            pending_input(a) || pending_input(b)
+        }
+        Ty::Branch(a, b, c) => pending_input(a) || pending_input(b) || pending_input(c),
+        Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(pending_input),
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
+            params.iter().any(|(_, t)| pending_input(t)) || pending_input(ret)
+        }
+        _ => false,
+    }
+}
+
 /// Instantiates an `impl` block's generic params with fresh disjoint inference variables.
 fn freshen_impl(
     tctx: &mut TypeCtx,
@@ -144,19 +194,34 @@ pub(crate) fn find_matching_impl<'a>(
     active_bounds: &ActiveBounds,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
     let mut visited = HashSet::new();
-    find_impl_inner(hir, ty, trait_id, trait_args, active_bounds, &mut visited, 0)
+    find_impl_inner(hir, ty, trait_id, Some(trait_args), active_bounds, &mut visited, 0)
+}
+
+/// Infer only if the receiver selects one implementation. Multiple
+/// matching heads must wait for the caller to constrain the result.
+pub(super) fn unique_trait_args(
+    hir: &HirModule,
+    ty: &Ty,
+    trait_id: DefId,
+    active: &ActiveBounds,
+) -> Option<Vec<Ty>> {
+    let (imp, vars) = find_impl_inner(hir, ty, trait_id, None, active, &mut HashSet::new(), 0)?;
+    let args: Vec<_> = imp.trait_args.iter()
+        .map(|arg| subst_ty(&resolve_hir_type(hir, arg), &vars)).collect();
+    (!args.iter().any(pending_input)).then_some(args)
 }
 
 fn find_impl_inner<'a>(
     hir: &'a HirModule,
     ty: &Ty,
     trait_id: DefId,
-    trait_args: &[Ty],
+    arguments: Option<&[Ty]>,
     active_bounds: &ActiveBounds,
     visited: &mut HashSet<(DefId, String)>,
     depth: usize,
 ) -> Option<(&'a HirImpl, Vec<Ty>)> {
-    if depth > 16 {
+    let trait_args = arguments.unwrap_or_default();
+    if depth > 16 || pending_input(ty) || trait_args.iter().any(pending_input) {
         return None;
     }
     let args_key: String = trait_args
@@ -224,8 +289,14 @@ fn find_impl_inner<'a>(
             }
         }
         if bounds_ok {
+            if result.is_some() {
+                result = None;
+                break;
+            }
             result = Some((imp, concrete_args));
-            break;
+            if arguments.is_some() {
+                break;
+            }
         }
     }
     visited.remove(&key);
@@ -259,6 +330,9 @@ fn type_satisfies_bound_inner(
         return false;
     }
     if trait_id.is_none() {
+        if trait_name == "Clone" {
+            return super::super::derive::supports_clone(hir, ty, active_bounds);
+        }
         if trait_name == "Copy" {
             return match ty {
                 Ty::TypeParam(index, _) => active_bounds.get(index).is_some_and(|bounds| {
@@ -337,7 +411,7 @@ fn type_satisfies_bound_inner(
         return false;
     }
     if let Some(tid) = trait_id {
-        if find_impl_inner(hir, ty, tid, &[], active_bounds, visited, depth).is_some() {
+        if find_impl_inner(hir, ty, tid, Some(&[]), active_bounds, visited, depth).is_some() {
             return true;
         }
     }
@@ -788,28 +862,8 @@ fn validate_impl_against_trait(
 }
 
 fn subst_trait_params(ty: &Ty, trait_args: &[Ty], tr_gen_len: usize) -> Ty {
-    if tr_gen_len == 0 || trait_args.is_empty() {
-        return ty.clone();
-    }
-    match ty {
-        Ty::TypeParam(idx, _) if (*idx as usize) < tr_gen_len => {
-            trait_args.get(*idx as usize).cloned().unwrap_or_else(|| ty.clone())
-        }
-        Ty::Option(t) => Ty::Option(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
-        Ty::Result(a, b) => Ty::Result(
-            Box::new(subst_trait_params(a, trait_args, tr_gen_len)),
-            Box::new(subst_trait_params(b, trait_args, tr_gen_len)),
-        ),
-        Ty::VecList(t) => Ty::VecList(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
-        Ty::Slice(t) => Ty::Slice(Box::new(subst_trait_params(t, trait_args, tr_gen_len))),
-        Ty::Array(t, n) => Ty::Array(Box::new(subst_trait_params(t, trait_args, tr_gen_len)), n.clone()),
-        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_trait_params(t, trait_args, tr_gen_len)).collect()),
-        Ty::Named(id, args) => Ty::Named(
-            *id,
-            args.iter().map(|a| subst_trait_params(a, trait_args, tr_gen_len)).collect(),
-        ),
-        other => other.clone(),
-    }
+    // Leave the method's own parameters unbound.
+    subst_ty(ty, &trait_args[..trait_args.len().min(tr_gen_len)])
 }
 
 fn resolve_trait_through_aliases(hir: &HirModule, mut tid: DefId) -> Option<DefId> {

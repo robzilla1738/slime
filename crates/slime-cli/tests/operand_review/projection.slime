@@ -1,0 +1,24 @@
+struct Cursor { offset: usize }
+
+fn advance(mut c: Cursor) -> usize {
+    c.offset += 1usize
+    c.offset
+}
+
+pub fn main() {
+    let values = [51usize, 39usize, 26usize]
+    let mut c = Cursor { offset: 0usize }
+    let row: (usize, usize, usize, usize, usize) = (
+        c.offset,
+        values[c.offset],
+        advance(mut c),
+        c.offset,
+        values[advance(mut c)],
+    )
+    println(row.0)
+    println(row.1)
+    println(row.2)
+    println(row.3)
+    println(row.4)
+    println(c.offset)
+}

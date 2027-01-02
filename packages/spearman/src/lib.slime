@@ -1,0 +1,62 @@
+//! Calculate Spearman correlation between paired samples with average ranks for ties. Supply two equal, nonconstant series and two scratch slices each at least as long as the series. Quadratic rank counting is intended for short windows. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum SpearmanError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+fn ranks(data: [f64], mut out: [f64]) -> Result<(), SpearmanError> {
+    if out.len() < data.len() { return Err(.Capacity) }
+    for i in 0usize..data.len() {
+        if !finite(data[i]) { return Err(.InvalidInput) }
+        let mut rank = 0.0f64
+        for j in 0usize..data.len() {
+            if data[j] < data[i] { rank += 1.0f64 }
+            if data[j] == data[i] { rank += 0.5f64 }
+        }
+        out[i] = rank - data.len().to_f64()*0.5f64
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn correlation(x: [f64], y: [f64], mut a: [f64], mut b: [f64]) -> Result<f64, SpearmanError> {
+    if x.len() != y.len() || x.len() < 2usize { return Err(.InvalidShape) }
+    ranks(x, mut a)?
+    ranks(y, mut b)?
+    let mut xx = 0.0f64
+    let mut yy = 0.0f64
+    let mut xy = 0.0f64
+    for i in 0usize..x.len() {
+        xx += a[i]*a[i]
+        yy += b[i]*b[i]
+        xy += a[i]*b[i]
+    }
+    if xx == 0.0f64 || yy == 0.0f64 { return Err(.InvalidInput) }
+    let rho = xy/(xx*yy).sqrt()
+    if !finite(rho) { return Err(.Overflow) }
+    Ok(clamp(rho,-1.0f64,1.0f64))
+}
+
+test "example" {
+    let mut a = [0.0f64; 3]
+    let mut b = [0.0f64; 3]
+    let r = correlation([1.0f64,1.0f64,3.0f64],[8.0f64,8.0f64,4.0f64],mut a,mut b)?
+    assert abs(r + 1.0f64) < 0.000000001f64
+}
+
+test "invalid inputs and bounds" {
+    let mut a = [0.0f64; 2]
+    let mut b = [0.0f64; 2]
+    assert correlation([1.0f64,1.0f64],[1.0f64,2.0f64],mut a,mut b).is_err()
+    assert correlation([1.0f64],[1.0f64,2.0f64],mut a,mut b).is_err()
+}

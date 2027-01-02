@@ -1,0 +1,32 @@
+enum Parcel { Text(String), Number(u64) }
+struct Queue { active: Parcel, backup: String }
+fn measure(value: Parcel) -> usize {
+    match value {
+        .Text(s) => s.len(),
+        .Number(_) => 0usize,
+    }
+}
+fn select(take queue: Queue, enabled: bool) -> Queue {
+    let before = measure(queue.active)
+    match queue.active {
+        .Text(inner) if enabled && inner.len() == 3usize => Queue {
+            active: .Text(inner), backup: queue.backup,
+        },
+        _ => {
+            assert before == measure(queue.active)
+            queue
+        },
+    }
+}
+fn batch() -> Queue {
+    Queue { active: .Text(String.from("box")), backup: String.from("safe") }
+}
+pub fn main() -> i32 {
+    let a = select(batch(), false)
+    let b = select(batch(), true)
+    assert measure(a.active) == 3usize && measure(b.active) == 3usize
+    assert a.backup.as_str() == "safe" && b.backup.as_str() == "safe"
+    let c = select(Queue { active: .Number(2u64), backup: String.from("other") }, true)
+    assert c.backup.as_str() == "other"
+    0i32
+}

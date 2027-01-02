@@ -1,0 +1,40 @@
+struct Row { bytes: Vec<u8> }
+fn worker(handle:u64) {
+    let mut cell: Option<Row> = .None
+    assert Box.lease(handle, mut cell)
+    let .Some(mut row) = cell else { assert false; return }
+    defer {
+        let mut back: Option<Row> = .Some(row)
+        assert Box.restore(handle, mut back)
+    }
+    row.bytes.push(45u8)
+}
+
+pub fn main() -> i32 {
+    let mut cell: Option<Row> = .Some(Row { bytes: Vec.new() })
+    let handle = Box.publish(mut cell)
+    tasks(max: 1) {
+        spawn { worker(handle) }
+    }
+    assert Box.retire(handle, mut cell)
+    let .Some(row) = cell else { return 1i32 }
+    if row.bytes[0usize] != 45u8 { return 2i32 }
+    let mut number: Option<u8> = .Some(5u8)
+    let key = Box.publish(mut number)
+    let wins = AtomicU64.new(0u64)
+    tasks(max: 2) {
+        spawn {
+            let mut first: Option<u8> = .None
+            if Box.lease(key, mut first) { let _ = wins.fetch_add(1u64) }
+        }
+        spawn {
+            let mut second: Option<u8> = .None
+            if Box.lease(key, mut second) { let _ = wins.fetch_add(1u64) }
+        }
+    }
+    if wins.load() != 1u64 { return 3i32 }
+    let mut replacement: Option<u8> = .Some(6u8)
+    if !Box.restore(key, mut replacement) { return 4i32 }
+    if !Box.retire(key, mut number) { return 5i32 }
+    0i32
+}

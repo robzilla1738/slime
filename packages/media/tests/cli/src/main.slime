@@ -1,19 +1,26 @@
 //! Real consumer CLI exercising every `media` decoder, encoder, shaper, and
 //! container demuxer for differential testing, adversarial tests, and fuzzing.
 
+mod corpus
 use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, AudioPcm, sniff_format}
-use media.png.{decode_png, probe_png, encode_png_rgba}
-use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
+use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
+use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg, convert_jpeg_ycbcr_packed_to_rgba}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
-use media.avif.{decode_avif, probe_avif}
+use media.av1.{decode_av1_ivf10, decode_mp4_av1_main10, decode_mp4_av1_main10_timed, decode_av1_main10, decode_av1_still, decode_av1_video, decode_av1_ivf}
+use media.avif.{decode_avif, decode_avif_with_gpu, decode_avif_animation, probe_avif}
 use media.svg.{render_svg}
-use media.opentype.{probe_font, shape_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
-use media.gpu.{composite_over_u8, convert_jpeg_ycbcr_packed_to_rgba}
+use media.opentype.{probe_font, shape_text, layout_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
+use media.gpu.{composite_over_u8}
 use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
-use media.mp3.{decode_mp3, probe_mp3}
-use media.opus.{decode_opus_ogg, probe_opus_ogg}
-use media.video.{probe_mp4, probe_webm, probe_avi}
+use media.mp3.{decode_mp3, decode_mp3_gapless, probe_mp3}
+use media.opus.{decode_opus_ogg, decode_opus_ogg_serial, decode_opus_chain, probe_opus_ogg, probe_opus_ogg_serial}
+use media.hevc.{decode_hevc_video, decode_hevc_main10, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
+use media.h264.{decode_h264_idr, decode_h264_video}
+use media.vp8.{decode_vp8_ivf}
+use media.vp9.{decode_vp9_keyframe_depth, decode_vp9_ivf_depth}
+use media.video.{decode_webm_av1_main10, Mp4Timeline, mp4_movie_clock, decode_mp4_h264_timed, decode_mp4_av1_timed, decode_mp4_hevc_timed,
+                 decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9_depth, decode_webm_av1}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -101,7 +108,7 @@ fn write_pcm_f32_le(path: str, pcm: AudioPcm) -> bool uses { Fs } {
     write_all_bytes(path, out.as_slice())
 }
 
-fn xorshift64(mut s: u64) -> u64 {
+pub fn xorshift64(mut s: u64) -> u64 {
     let mut x = s
     if x == 0u64 { x = 0x9e3779b97f4a7c15u64 }
     x = x ^ (x << 13u32)
@@ -109,6 +116,11 @@ fn xorshift64(mut s: u64) -> u64 {
     x = x ^ (x << 17u32)
     s = x
     x
+}
+
+fn append_signed(mut s: String, value: i32) {
+    if value < 0i32 { s.push_str("-"); s.push_u64_dec((-value.to_i64()).to_u64()) }
+    else { s.push_u64_dec(value.to_u64()) }
 }
 
 fn parse_u64(s: str) -> u64 {
@@ -257,6 +269,24 @@ fn run_fuzz(iters: u64, seed_in: u64) -> i32 uses { Console } {
     0i32
 }
 
+fn timestamps(times: Mp4Timeline) uses { Console } {
+    let mut s = String.new()
+    s.push_u64_dec(times.timescale.to_u64())
+    for i in 0usize..times.frames.len() {
+        let frame = times.frames[i]
+        s.push_str(" ")
+        if frame.pts < 0i64 { s.push_str("-"); s.push_u64_dec((-frame.pts).to_u64()) }
+        else { s.push_u64_dec(frame.pts.to_u64()) }
+        s.push_str(":")
+        s.push_u64_dec(frame.sample.to_u64())
+        s.push_str(":")
+        s.push_u64_dec(frame.dts.to_u64())
+        s.push_str(":")
+        s.push_u64_dec(frame.duration.to_u64())
+    }
+    println(s.as_str())
+}
+
 fn run_cli() -> i32 uses { Process, Console, Fs } {
     if Process.arg_count() < 3u32 {
         Console.eprintln("usage: media-cli <cmd> <arg> ...")
@@ -289,6 +319,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             return 2i32
         }
     }
+    if cmd == "fuzz-decode" {
+        if Process.arg_count() != 6u32 { return 2i32 }
+        return corpus.exercise(Process.arg(3u32), take data, Process.arg(4u32), Process.arg(5u32))
+    }
     let sl = data.as_slice()
     if cmd == "sniff" {
         println(fmt_name(sniff_format(sl)))
@@ -312,6 +346,29 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Ok(out) => {
                 let mut s = String.from("OK len=")
                 s.push_u64_dec(out.len().to_u64())
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "apng-decode" && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        match decode_apng(sl, caps) {
+            Ok(movie) => {
+                let mut raw: Vec<u8> = Vec.new()
+                let mut s = String.from("OK plays=")
+                s.push_u64_dec(movie.plays.to_u64())
+                for i in 0usize..movie.frames.len() {
+                    s.push_str(" ")
+                    s.push_u64_dec(movie.frames[i].delay_num.to_u64())
+                    s.push_str("/")
+                    s.push_u64_dec(movie.frames[i].delay_den.to_u64())
+                    for j in 0usize..movie.frames[i].pixels.len() { raw.push(movie.frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
                 println(s.as_str())
                 return 0i32
             }
@@ -440,14 +497,77 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         println(s.as_str())
         return 0i32
     }
+    if cmd == "webp-playback" {
+        match probe_webp(sl, lim) {
+            Ok(info) => {
+                let mut s = String.from("OK loops=")
+                s.push_u64_dec(info.loop_count.to_u64())
+                s.push_str(" argb=")
+                s.push_u64_dec(info.background_argb.to_u64())
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "webp-probe" {
         match probe_webp(sl, lim) {
             Ok(info) => { print_img_ok(info.width, info.height); return 0i32 }
             Err(e) => { print_err(e); return 1i32 }
         }
     }
+    if (cmd == "hevc-video" || cmd == "mp4-hevc" || cmd == "hevc-main10" || cmd == "mp4-hevc-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "mp4-hevc" { decode_mp4_hevc(sl, lim) }
+                     else if cmd == "mp4-hevc-main10" { decode_mp4_hevc_main10(sl, lim) }
+                     else if cmd == "hevc-main10" { decode_hevc_main10(sl, lim) }
+                     else { decode_hevc_video(sl, lim) }
+        match result {
+            Ok(video) => {
+                if !write_all_bytes(Process.arg(3u32), video.pixels.as_slice()) { return 2i32 }
+                print_img_ok(video.width, video.height)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if (cmd == "h264-video" || cmd == "mp4-h264") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "mp4-h264" { decode_mp4_h264(sl, lim) } else { decode_h264_video(sl, lim) }
+        match result {
+            Ok(video) => {
+                if !write_all_bytes(Process.arg(3u32), video.pixels.as_slice()) { return 2i32 }
+                print_img_ok(video.width, video.height)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "h264-idr" && Process.arg_count() >= 4u32 {
+        match decode_h264_idr(sl, lim) {
+            Ok(picture) => {
+                if !write_all_bytes(Process.arg(3u32), picture.pixels.as_slice()) { return 2i32 }
+                print_img_ok(picture.width, picture.height)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if (cmd == "vp8-ivf" || cmd == "webm-vp8") && Process.arg_count() >= 4u32 {
+        let decoded = if cmd == "vp8-ivf" { decode_vp8_ivf(sl, lim) } else { decode_webm_vp8(sl, lim) }
+        match decoded {
+            Ok(video) => {
+                if !write_all_bytes(Process.arg(3u32), video.pixels.as_slice()) { return 2i32 }
+                print_img_ok(video.width, video.height)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "webp-decode" && Process.arg_count() >= 4u32 {
-        match decode_webp(sl, lim) {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        if Process.arg_count() >= 7u32 { caps.max_chunks = parse_u64(Process.arg(6u32)).to_usize() }
+        match decode_webp(sl, caps) {
             Ok(img) => {
                 if !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
                 print_img_ok(img.width, img.height)
@@ -457,7 +577,11 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
         }
     }
     if cmd == "webp-anim" && Process.arg_count() >= 4u32 {
-        match decode_webp_animation(sl, lim) {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        if Process.arg_count() >= 7u32 { caps.max_chunks = parse_u64(Process.arg(6u32)).to_usize() }
+        match decode_webp_animation(sl, caps) {
             Ok(frames) => {
                 let mut out: Vec<u8> = Vec.new()
                 let mut s = String.from("OK frames=")
@@ -501,9 +625,172 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "avif-decode" {
-        match decode_avif(sl, lim) {
-            Ok(img) => { print_img_ok(img.width, img.height); return 0i32 }
+    let vp9_key = cmd == "vp9-key" || cmd == "vp9-key-10" || cmd == "vp9-key-12"
+    let vp9_webm = cmd == "webm-vp9" || cmd == "webm-vp9-10" || cmd == "webm-vp9-12"
+    let vp9_ivf = cmd == "vp9-ivf" || cmd == "vp9-ivf-10" || cmd == "vp9-ivf-12"
+    if (vp9_key || vp9_webm || vp9_ivf) && Process.arg_count() >= 4u32 {
+        let depth = if cmd == "vp9-key-10" || cmd == "vp9-ivf-10" || cmd == "webm-vp9-10" { 10u32 }
+                    else if cmd == "vp9-key-12" || cmd == "vp9-ivf-12" || cmd == "webm-vp9-12" { 12u32 }
+                    else { 8u32 }
+        let result = if vp9_key { decode_vp9_keyframe_depth(sl, depth, lim) }
+                     else if vp9_webm { decode_webm_vp9_depth(sl, depth, lim) }
+                     else { decode_vp9_ivf_depth(sl, depth, lim) }
+        match result {
+            Ok(clip) => {
+                if !write_all_bytes(Process.arg(3u32), clip.pixels.as_slice()) { return 2i32 }
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "avi-video" && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        match decode_avi_video(sl, caps) {
+            Ok(frames) => {
+                let mut raw: Vec<u8> = Vec.new()
+                for i in 0usize..frames.len() {
+                    for j in 0usize..frames[i].pixels.len() { raw.push(frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "movie-h264" && Process.arg_count() >= 4u32 {
+        let movie = match mp4_movie_clock(sl, .H264, lim) {
+            Ok(value) => value,
+            Err(e) => { print_err(e); return 1i32 }
+        }
+        let mut report = String.new()
+        report.push_u64_dec(movie.timescale.to_u64())
+        report.push_str(" ")
+        report.push_u64_dec(movie.edits.len().to_u64())
+        for i in 4u32..Process.arg_count() {
+            let Some(tick) = corpus.decimal(Process.arg(i)) else { return 2i32 }
+            report.push_str(" ")
+            match movie.frame_at(tick) {
+                None => report.push_str("-"),
+                Some(index) => report.push_u64_dec(index.to_u64()),
+            }
+        }
+        match decode_mp4_h264_timed(sl, lim) {
+            Ok(result) => {
+                let (frames, times) = result
+                if times.frames.len() != movie.media.frames.len() { return 1i32 }
+                if !write_all_bytes(Process.arg(3u32), frames.pixels.as_slice()) { return 2i32 }
+                println(report.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "timed-h264" && Process.arg_count() >= 4u32 {
+        match decode_mp4_h264_timed(sl, lim) {
+            Ok(result) => {
+                let (frames, times) = result
+                if !write_all_bytes(Process.arg(3u32), frames.pixels.as_slice()) { return 2i32 }
+                timestamps(times)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if (cmd == "timed-hevc" || cmd == "timed-hevc-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "timed-hevc-main10" { decode_mp4_hevc_main10_timed(sl, lim) }
+                     else { decode_mp4_hevc_timed(sl, lim) }
+        match result {
+            Ok(result) => {
+                let (frames, times) = result
+                if !write_all_bytes(Process.arg(3u32), frames.pixels.as_slice()) { return 2i32 }
+                timestamps(times)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if (cmd == "timed-av1" || cmd == "timed-av1-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "timed-av1-main10" { decode_mp4_av1_main10_timed(sl, lim) }
+                     else { decode_mp4_av1_timed(sl, lim) }
+        match result {
+            Ok(result) => {
+                let (frames, times) = result
+                let mut raw: Vec<u8> = Vec.new()
+                for i in 0usize..frames.len() {
+                    for j in 0usize..frames[i].pixels.len() { raw.push(frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
+                timestamps(times)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if (cmd == "av1-video" || cmd == "av1-main10" || cmd == "av1-ivf" || cmd == "webm-av1" || cmd == "mp4-av1" ||
+        cmd == "av1-ivf-main10" || cmd == "webm-av1-main10" || cmd == "mp4-av1-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "av1-main10" { decode_av1_main10(sl, lim) }
+                     else if cmd == "av1-ivf-main10" { decode_av1_ivf10(sl, lim) }
+                     else if cmd == "mp4-av1-main10" { decode_mp4_av1_main10(sl, lim) }
+                     else if cmd == "webm-av1-main10" { decode_webm_av1_main10(sl, lim) }
+                     else if cmd == "av1-ivf" { decode_av1_ivf(sl, lim) }
+                     else if cmd == "mp4-av1" { decode_mp4_av1(sl, lim) }
+                     else if cmd == "webm-av1" { decode_webm_av1(sl, lim) }
+                     else { decode_av1_video(sl, lim) }
+        match result {
+            Ok(frames) => {
+                let mut raw: Vec<u8> = Vec.new()
+                for i in 0usize..frames.len() {
+                    for j in 0usize..frames[i].pixels.len() { raw.push(frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "av1-still" && Process.arg_count() >= 4u32 {
+        match decode_av1_still(sl, lim) {
+            Ok(img) => {
+                if !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
+                print_img_ok(img.width.to_u32(), img.height.to_u32())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "avif-sequence" && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_output_bytes = parse_u64(Process.arg(5u32)).to_usize() }
+        match decode_avif_animation(sl, caps) {
+            Ok(movie) => {
+                let mut raw: Vec<u8> = Vec.new()
+                let mut s = String.from("OK scale=")
+                s.push_u64_dec(movie.timescale.to_u64())
+                s.push_str(" plays=")
+                s.push_u64_dec(movie.plays)
+                for i in 0usize..movie.frames.len() {
+                    s.push_str(" ")
+                    s.push_u64_dec(movie.durations[i].to_u64())
+                    for j in 0usize..movie.frames[i].pixels.len() { raw.push(movie.frames[i].pixels[j]) }
+                }
+                if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
+                println(s.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "avif-decode" || cmd == "avif-decode-gpu" {
+        let result = if cmd == "avif-decode-gpu" { decode_avif_with_gpu(sl, lim) } else { decode_avif(sl, lim) }
+        match result {
+            Ok(img) => {
+                if Process.arg_count() >= 4u32 && !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
+                print_img_ok(img.width, img.height)
+                return 0i32
+            }
             Err(e) => { print_err(e); return 1i32 }
         }
     }
@@ -534,8 +821,14 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "font-shape" && Process.arg_count() >= 4u32 {
-        match shape_text(sl, Process.arg(3u32), lim) {
+    if (cmd == "font-shape" || cmd == "font-layout") && Process.arg_count() >= 4u32 {
+        let mut bounds = lim
+        if cmd == "font-layout" && Process.arg_count() >= 5u32 {
+            bounds.max_output_bytes = parse_u64(Process.arg(4u32)).to_usize()
+        }
+        let result = if cmd == "font-layout" { layout_text(sl, Process.arg(3u32), bounds) }
+                     else { shape_text(sl, Process.arg(3u32), bounds) }
+        match result {
             Ok(gs) => {
                 let mut s = String.from("OK count=")
                 s.push_u64_dec(gs.len().to_u64())
@@ -544,7 +837,15 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
                     s.push_str(" ")
                     s.push_u64_dec(gs[i].glyph_id.to_u64())
                     s.push_str(":")
-                    s.push_u64_dec(gs[i].x_advance.to_u64())
+                    append_signed(mut s, gs[i].x_advance)
+                    if cmd == "font-layout" {
+                        s.push_str(":")
+                        s.push_u64_dec(gs[i].cluster.to_u64())
+                        s.push_str(":")
+                        append_signed(mut s, gs[i].x_offset)
+                        s.push_str(":")
+                        append_signed(mut s, gs[i].y_offset)
+                    }
                     i += 1usize
                 }
                 println(s.as_str())
@@ -553,26 +854,39 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "font-glyph" && Process.arg_count() >= 4u32 {
-        let gid = parse_u64(Process.arg(3u32)).to_u16()
-        match read_glyph_outline(sl, gid, lim) {
-            Ok(g) => {
-                let mut s = String.from("OK contours=")
-                s.push_u64_dec(g.contour_ends.len().to_u64())
-                s.push_str(" points=")
-                s.push_u64_dec(g.points.len().to_u64())
-                if g.points.len() > 0usize {
-                    let p0 = g.points[0usize]
-                    s.push_str(" p0=(")
-                    if p0.x < 0i32 { s.push_str("-"); s.push_u64_dec(0i64.wrapping_sub(p0.x.to_i64()).to_u64()) } else { s.push_u64_dec(p0.x.to_u64()) }
-                    s.push_str(",")
-                    if p0.y < 0i32 { s.push_str("-"); s.push_u64_dec(0i64.wrapping_sub(p0.y.to_i64()).to_u64()) } else { s.push_u64_dec(p0.y.to_u64()) }
-                    s.push_str(")")
+    if cmd == "font-glyph" || cmd == "font-glyph-box" {
+        if Process.arg_count() >= 4u32 {
+            let gid = parse_u64(Process.arg(3u32)).to_u16()
+            match read_glyph_outline(sl, gid, lim) {
+                Ok(g) => {
+                    let mut s = String.from("OK contours=")
+                    s.push_u64_dec(g.contour_ends.len().to_u64())
+                    s.push_str(" points=")
+                    s.push_u64_dec(g.points.len().to_u64())
+                    if g.points.len() > 0usize {
+                        let p0 = g.points[0usize]
+                        s.push_str(" p0=(")
+                        append_signed(mut s, p0.x)
+                        s.push_str(",")
+                        append_signed(mut s, p0.y)
+                        s.push_str(")")
+                    }
+                    if cmd == "font-glyph-box" {
+                        s.push_str(" box=(")
+                        append_signed(mut s, g.x_min.to_i32())
+                        s.push_str(",")
+                        append_signed(mut s, g.y_min.to_i32())
+                        s.push_str(",")
+                        append_signed(mut s, g.x_max.to_i32())
+                        s.push_str(",")
+                        append_signed(mut s, g.y_max.to_i32())
+                        s.push_str(")")
+                    }
+                    println(s.as_str())
+                    return 0i32
                 }
-                println(s.as_str())
-                return 0i32
+                Err(e) => { print_err(e); return 1i32 }
             }
-            Err(e) => { print_err(e); return 1i32 }
         }
     }
     if cmd == "font-rasterize" && Process.arg_count() >= 6u32 {
@@ -708,11 +1022,81 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "mp3-decode" && Process.arg_count() >= 4u32 {
-        match decode_mp3(sl, lim) {
+    if (cmd == "mp3-decode" || cmd == "mp3-gapless") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "mp3-gapless" { decode_mp3_gapless(sl, lim) } else { decode_mp3(sl, lim) }
+        match result {
             Ok(pcm) => {
                 if !write_pcm_f32_le(Process.arg(3u32), pcm) { return 2i32 }
                 print_pcm_ok(pcm)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if (cmd == "opus-decode" || cmd == "opus-chain" || cmd == "webm-opus") && Process.arg_count() >= 4u32 {
+        let mut caps = lim
+        if Process.arg_count() >= 5u32 { caps.max_frames = parse_u64(Process.arg(4u32)).to_usize() }
+        if Process.arg_count() >= 6u32 { caps.max_samples = parse_u64(Process.arg(5u32)) }
+        if Process.arg_count() >= 7u32 { caps.max_output_bytes = parse_u64(Process.arg(6u32)).to_usize() }
+        if cmd == "opus-chain" {
+            match decode_opus_chain(sl, caps) {
+                Ok(links) => {
+                    let mut raw: Vec<u8> = Vec.new()
+                    let mut s = String.from("OK")
+                    for i in 0usize..links.len() {
+                        s.push_str(" ")
+                        s.push_u64_dec(links[i].sample_rate.to_u64())
+                        s.push_str("/")
+                        s.push_u64_dec(links[i].channels.to_u64())
+                        s.push_str("/")
+                        s.push_u64_dec(links[i].frames)
+                        for j in 0usize..links[i].samples.len() {
+                            push_u32_le(mut raw, links[i].samples[j].to_bits())
+                        }
+                    }
+                    if !write_all_bytes(Process.arg(3u32), raw.as_slice()) { return 2i32 }
+                    println(s.as_str())
+                    return 0i32
+                }
+                Err(e) => { print_err(e); return 1i32 }
+            }
+        }
+        let result = if cmd == "webm-opus" { decode_webm_opus(sl, caps) } else { decode_opus_ogg(sl, caps) }
+        match result {
+            Ok(pcm) => {
+                if !write_pcm_f32_le(Process.arg(3u32), pcm) { return 2i32 }
+                print_pcm_ok(pcm)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "opus-decode-serial" && Process.arg_count() >= 5u32 {
+        let ser = parse_u64(Process.arg(3u32)).to_u32()
+        match decode_opus_ogg_serial(sl, ser, lim) {
+            Ok(pcm) => {
+                if !write_pcm_f32_le(Process.arg(4u32), pcm) { return 2i32 }
+                print_pcm_ok(pcm)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "opus-probe-serial" && Process.arg_count() >= 4u32 {
+        let ser = parse_u64(Process.arg(3u32)).to_u32()
+        match probe_opus_ogg_serial(sl, ser, lim) {
+            Ok(info) => {
+                let mut s = String.from("OK serial=")
+                s.push_u64_dec(info.serial_number.to_u64())
+                s.push_str(" ch=")
+                s.push_u64_dec(info.head.channels.to_u64())
+                s.push_str(" sr=")
+                s.push_u64_dec(info.head.input_sample_rate.to_u64())
+                s.push_str(" pages=")
+                s.push_u64_dec(info.page_count.to_u64())
+                s.push_str(" pkts=")
+                s.push_u64_dec(info.packet_count.to_u64())
+                println(s.as_str())
                 return 0i32
             }
             Err(e) => { print_err(e); return 1i32 }

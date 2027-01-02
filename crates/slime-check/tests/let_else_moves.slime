@@ -1,0 +1,29 @@
+struct Cell { value: Vec<u64> }
+enum Pair { Both { a: Cell, b: Cell }, Small { x: u64, y: u64 } }
+impl Cell {
+    fn get(self) -> Result<u64, ()> {
+        if self.value.len() == 0usize { Err(()) } else { Ok(self.value[0usize]) }
+    }
+}
+fn shrink(take num: Cell, take den: Cell) -> Pair {
+    let .Ok(n) = num.get() else { return Pair.Both { a: num, b: den } }
+    let .Ok(d) = den.get() else { return Pair.Both { a: num, b: den } }
+    Pair.Small { x: n, y: d }
+}
+fn cell(x: u64) -> Cell {
+    let mut v: Vec<u64> = Vec.new()
+    if x > 0u64 { v.push(x) }
+    Cell { value: v }
+}
+fn inspect(take p: Pair) -> u64 {
+    match p {
+        .Both { a, b } => a.value.len().to_u64() * 10u64 + b.value.len().to_u64(),
+        .Small { x, y } => x * y,
+    }
+}
+fn main() -> i32 {
+    if inspect(shrink(cell(0u64), cell(4u64))) != 1u64 { return 1i32 }
+    if inspect(shrink(cell(5u64), cell(0u64))) != 10u64 { return 2i32 }
+    if inspect(shrink(cell(5u64), cell(4u64))) != 20u64 { return 3i32 }
+    0i32
+}

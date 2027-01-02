@@ -1,0 +1,17 @@
+fn snapshot() -> u64 { vm_steps() }
+
+pub fn main() -> i32 {
+    let pre = snapshot()
+    let mut last = pre
+    let mut sum = 0u64
+    for i in 1u64..25u64 {
+        sum += i
+        let next = snapshot()
+        if pre == 0u64 && next != 0u64 { return 2 }
+        if pre != 0u64 && next <= last { return 3 }
+        last = next
+    }
+    if sum != 300u64 { return 4 }
+    if pre != 0u64 { return 1 }
+    0
+}

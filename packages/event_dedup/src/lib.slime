@@ -1,0 +1,42 @@
+//! Filter timestamped byte keys by a minimum separation per key. Retain the first and then any event at least that many ticks after the last retained occurrence. Return retained indices in source order and their count. Require equally long keys and nondecreasing times. Validate output capacity before writing.
+
+@copy
+pub enum EventDedupError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn distinct(times: [u64], keys: [u8], separation: u64, mut dst: [usize]) -> Result<usize, EventDedupError> {
+    if times.len() != keys.len() { return Err(.InvalidShape) }
+    let mut count = 0usize
+    for pass in 0usize..2usize {
+        let mut last = [0usize; 256]
+        count = 0usize
+        for i in 0usize..times.len() {
+            if i > 0usize && times[i] < times[i-1usize] { return Err(.InvalidInput) }
+            let k = keys[i].to_usize()
+            if last[k] == 0usize || times[i]-times[last[k]-1usize] >= separation {
+                if count == dst.len() { return Err(.Capacity) }
+                if pass == 1usize { dst[count] = i }
+                count += 1usize
+                last[k] = i+1usize
+            }
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0usize; 2]
+    assert distinct([3u64,4u64,5u64],[1u8; 3],2u64,mut out)? == 2usize
+    assert out[1usize] == 2usize
+}
+
+test "boundaries" {
+    let mut out = [1usize; 1]
+    assert distinct([5u64; 2],[1u8; 2],0u64,mut out).is_err()
+    assert out[0usize] == 1usize
+    assert distinct([5u64; 2],[1u8; 2],1u64,mut out)? == 1usize
+}

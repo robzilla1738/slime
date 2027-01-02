@@ -1,0 +1,51 @@
+//! Convert 28-bit ID3 sizes to and from four synchsafe bytes each.
+
+@copy
+pub enum Id3SynchsafeError { InvalidData, Capacity }
+
+@no_alloc
+pub fn pack(values: [u32], mut dst: [u8]) -> Result<usize, Id3SynchsafeError> {
+    if values.len() > dst.len() / 4usize { return Err(.Capacity) }
+    for i in 0usize..values.len() {
+        if values[i] > 268435455u32 { return Err(.InvalidData) }
+    }
+    for i in 0usize..values.len() {
+        let mut value = values[i]
+        for j in 0usize..4usize {
+            dst[i * 4usize + 3usize - j] = (value % 128u32).to_u8()
+            value = value / 128u32
+        }
+    }
+    Ok(values.len() * 4usize)
+}
+
+@no_alloc
+pub fn unpack(src: [u8], mut dst: [u32]) -> Result<usize, Id3SynchsafeError> {
+    if src.len() % 4usize != 0usize { return Err(.InvalidData) }
+    if src.len() / 4usize > dst.len() { return Err(.Capacity) }
+    for i in 0usize..src.len() {
+        if src[i] >= 128u8 { return Err(.InvalidData) }
+    }
+    for i in 0usize..(src.len() / 4usize) {
+        let mut value = 0u32
+        for j in 0usize..4usize { value = value * 128u32 + src[i * 4usize + j].to_u32() }
+        dst[i] = value
+    }
+    Ok(src.len() / 4usize)
+}
+
+test "example" {
+    let mut raw = [0u8; 4]
+    let mut value = [0u32; 1]
+    assert pack([128u32],mut raw)? == 4usize && raw[2usize] == 1u8
+    assert unpack(raw,mut value)? == 1usize && value[0usize] == 128u32
+}
+
+test "boundaries" {
+    let mut bytes = [99u8; 8]
+    let mut out = [77u32; 2]
+    assert pack([0u32,268435456u32],mut bytes).is_err() && bytes[0usize] == 99u8
+    assert unpack([0u8,0u8,0u8,128u8],mut out).is_err() && out[0usize] == 77u32
+    unpack([127u8; 4],mut out)?
+    assert out[0usize] == 268435455u32
+}

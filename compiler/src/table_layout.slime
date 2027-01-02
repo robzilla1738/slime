@@ -1,0 +1,227 @@
+//! Logical table bytes match the seed MIR. A record's top-level fields
+//! are independent columns. Nested fields follow the target ABI, including
+//! padding. Native Slime uses widened MIR words for narrow integers.
+use crate.ast.{Ast, ItemKind, nominal_name}
+use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, split_top_comma, ty_to_str}
+use crate.resolve.{ResolvedProgram, resolve_type}
+use crate.instantiate.{specialize_type, concrete_type}
+use crate.token.{IntBase, unsigned_magnitude, diag_new}
+
+fn padded(width: u64, align: u64) -> u64 {
+    ((width + align - 1u64) / align) * align
+}
+
+fn record_layout(prog: ResolvedProgram, ast: Ast, item: usize, first: u32, count: u32,
+                 args: [String], columns: bool, mut stack: Vec<String>) -> Option<(u64, u64)> {
+    let mut size = 0u64
+    let mut align = 1u64
+    for i in 0u32..count {
+        let raw = ty_to_str(ast, ast.fields[(first + i).to_usize()].ty)
+        let field = specialize_type(ast, item, args, raw.as_str())
+        let (bytes, a) = layout(prog, field.as_str(), false, mut stack)?
+        if !columns { size = padded(size, a) }
+        size += bytes
+        if size > 4294967295u64 { return None }
+        if a > align { align = a }
+    }
+    Some((if columns { size } else { padded(size, align) }, align))
+}
+
+fn nominal(prog: ResolvedProgram, ty: str, columns: bool, mut stack: Vec<String>) -> Option<(u64, u64)> {
+    let args = split_top_comma(generic_inner(ty))
+    for mi in 0usize..prog.mods.len() {
+        for ti in 0usize..prog.mods[mi].ast.top_items.len() {
+            let item = prog.mods[mi].ast.top_items[ti].to_usize()
+            let kind = prog.mods[mi].ast.items[item].kind
+            if !match kind { .Struct => true, .Enum => true, _ => false } { continue }
+            if nominal_name(prog.mods[mi].ast, item).as_str() != base_type_head(ty) { continue }
+            if args.len() != prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return None }
+            let first = prog.mods[mi].ast.items[item].fields_start
+            let count = prog.mods[mi].ast.items[item].fields_len
+            if match kind { .Struct => true, _ => false } {
+                return record_layout(prog, prog.mods[mi].ast, item, first, count, args.as_slice(), columns, mut stack)
+            }
+            let mut size = 0u64
+            let mut align = 4u64
+            for vi in 0u32..count {
+                let id = (first + vi).to_usize()
+                let start = prog.mods[mi].ast.variants[id].fields_start
+                let n = prog.mods[mi].ast.variants[id].fields_len
+                let (bytes, a) = record_layout(prog, prog.mods[mi].ast, item, start, n, args.as_slice(), false, mut stack)?
+                if bytes > size { size = bytes }
+                if a > align { align = a }
+            }
+            return Some((align + padded(size, align), align))
+        }
+    }
+    None
+}
+
+fn layout(prog: ResolvedProgram, ty: str, columns: bool, mut stack: Vec<String>) -> Option<(u64, u64)> {
+    if ty == "()" { return Some((0u64, 1u64)) }
+    if ty == "bool" { return Some((1u64, 1u64)) }
+    if ty == "u8" || ty == "i8" || ty == "u16" || ty == "i16" || ty == "i32" || ty == "u32" ||
+       ty == "char" || ty == "f32" || ty == "f16" || ty == "bf16" { return Some((4u64, 4u64)) }
+    if ty == "i64" || ty == "u64" || ty == "f64" || ty == "usize" || ty == "isize" || ty.starts_with("fn<") {
+        return Some((8u64, 8u64))
+    }
+    if ty == "i128" || ty == "u128" || ty == "str" { return Some((16u64, 8u64)) }
+    if ty.starts_with("Id<") { return Some((12u64, 4u64)) }
+    if ty == "String" || ty.starts_with("Vec<") || ty.starts_with("table<") { return Some((72u64, 8u64)) }
+    if ty == "vec2" || ty == "vec2i" || ty == "vec2u" { return Some((8u64, 4u64)) }
+    if ty == "vec3" || ty == "vec3i" || ty == "vec3u" { return Some((12u64, 4u64)) }
+    if ty == "vec4" || ty == "vec4i" || ty == "vec4u" { return Some((16u64, 4u64)) }
+    if ty == "mat4" { return Some((64u64, 4u64)) }
+    if ty.starts_with("[") && ty.ends_with("]") {
+        let element = array_elem_ty(ty)
+        if ty.len() == element.len() + 2usize { return Some((16u64, 8u64)) }
+        let n = unsigned_magnitude(IntBase.Decimal, ty[element.len() + 2usize..ty.len() - 1usize])?
+        let (bytes, a) = layout(prog, element.as_str(), false, mut stack)?
+        if n > 4294967295u64 || bytes > 4294967295u64 { return None }
+        return Some((bytes * n, a))
+    }
+    if ty.starts_with("(") || ty.starts_with("Option<") || ty.starts_with("Result<") {
+        let tuple = ty.starts_with("(")
+        let parts = split_top_comma(if tuple { ty[1usize..ty.len() - 1usize] } else { generic_inner(ty) })
+        let mut size = 0u64
+        let mut align = if tuple { 1u64 } else { 4u64 }
+        for i in 0usize..parts.len() {
+            let (bytes, a) = layout(prog, parts[i].as_str(), false, mut stack)?
+            if bytes > 4294967295u64 { return None }
+            if a > align { align = a }
+            if tuple { size = padded(size, a) + bytes }
+            else if bytes > size { size = bytes }
+            if size > 4294967295u64 { return None }
+        }
+        if !tuple { size += align }
+        return Some((padded(size, align), align))
+    }
+    for i in 0usize..stack.len() {
+        if stack[i].as_str() == ty { return None }
+    }
+    stack.push(String.from(ty))
+    let result = nominal(prog, ty, columns, mut stack)
+    let _ = stack.pop()
+    result
+}
+
+pub fn stat_width(checked: CheckResult, ty: str) -> Option<u32> {
+    for i in 0usize..checked.table_widths.len() {
+        if checked.table_widths[i].0.as_str() == ty { return Some(checked.table_widths[i].1) }
+    }
+    None
+}
+
+fn register_width(prog: ResolvedProgram, mut checked: CheckResult, ty: str, start: u32) {
+    if stat_width(checked, ty).is_some() { return }
+    let mut stack: Vec<String> = Vec.new()
+    if let Some((width, _)) = layout(prog, generic_inner(ty), true, mut stack) {
+        if width <= 4294967295u64 {
+            checked.table_widths.push((String.from(ty), width.to_u32()))
+            return
+        }
+    }
+    checked.diags.push(diag_new("E0301", "table statistics require a representable row layout", start, start))
+}
+
+pub fn concrete_field(ast: Ast, item: usize, field: usize, record: str) -> String {
+    let ty = ty_to_str(ast, ast.fields[field].ty)
+    if ast.items[item].ty_params_len == 0u32 { return ty }
+    let args = split_top_comma(generic_inner(record))
+    specialize_type(ast, item, args.as_slice(), ty.as_str())
+}
+
+/// Both native walkers and snapshot validation follow these concrete payloads.
+pub fn nominal_fields(prog: ResolvedProgram, mi: usize, iid: usize, key: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    if match prog.mods[mi].ast.items[iid].kind { .Struct => true, _ => false } {
+        let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+        let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+        let mut fi = 0usize
+        while fi < fl {
+            out.push(concrete_field(prog.mods[mi].ast, iid, fs + fi, key))
+            fi += 1usize
+        }
+        return out
+    }
+    let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+    let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+    let mut vi = 0usize
+    while vi < vl {
+        let f0 = prog.mods[mi].ast.variants[vs + vi].fields_start.to_usize()
+        let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
+        let mut fi = 0usize
+        while fi < fl {
+            out.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, key))
+            fi += 1usize
+        }
+        vi += 1usize
+    }
+    out
+}
+
+/// A table is an arena with its own identity. It can be transferred by
+/// remove but cannot appear in a value independently cloned by get.
+fn snapshot_supported(prog: ResolvedProgram, module_id: usize, ty: str, mut path: Vec<String>) -> bool {
+    if ty.starts_with("table<") { return false }
+    if ty.starts_with("Id<") { return true }
+    if ty.starts_with("[") {
+        return snapshot_supported(prog, module_id, array_elem_ty(ty).as_str(), mut path)
+    }
+    let mut fields: Vec<String> = Vec.new()
+    let mut owner = module_id
+    if ty.starts_with("(") && ty.ends_with(")") {
+        fields = split_top_comma(ty[1usize..ty.len() - 1usize])
+    } else if ty.starts_with("Option<") || ty.starts_with("Result<") || ty.starts_with("Vec<") ||
+              ty.starts_with("Map<") || ty.starts_with("Set<") {
+        fields = split_top_comma(generic_inner(ty))
+    } else {
+        let Some(decl) = resolve_type(prog, module_id, base_type_head(ty)) else { return true }
+        for i in 0usize..path.len() {
+            if path[i].as_str() == ty { return true }
+        }
+        owner = decl.0
+        fields = nominal_fields(prog, owner, decl.1, ty)
+    }
+    path.push(String.from(ty))
+    let mut supported = true
+    for i in 0usize..fields.len() {
+        if !snapshot_supported(prog, owner, fields[i].as_str(), mut path) {
+            supported = false
+            break
+        }
+    }
+    let _ = path.pop()
+    supported
+}
+
+fn check_table_site(prog: ResolvedProgram, mut checked: CheckResult, index: usize, ty: str) {
+    let start = checked.table_sites[index].4
+    if !checked.table_sites[index].3 {
+        register_width(prog, mut checked, ty, start)
+        return
+    }
+    let mut path: Vec<String> = Vec.new()
+    if !snapshot_supported(prog, checked.table_sites[index].0, generic_inner(ty), mut path) {
+        checked.diags.push(diag_new("E0401", "cannot duplicate a nested table in a row snapshot", start, start))
+    }
+}
+
+pub fn collect_widths(prog: ResolvedProgram, mut checked: CheckResult) {
+    if checked.diags.len() != 0usize { return }
+    for i in 0usize..checked.table_sites.len() {
+        let mi = checked.table_sites[i].0
+        let item = checked.table_sites[i].1
+        let raw = checked.table_sites[i].2.clone()
+        if prog.mods[mi].ast.items[item].ty_params_len == 0u32 {
+            check_table_site(prog, mut checked, i, raw.as_str())
+        } else {
+            for k in 0usize..checked.instances.bodies.len() {
+                if checked.instances.bodies[k].module_id == mi && checked.instances.bodies[k].item_id == item {
+                    let ty = concrete_type(prog.mods[mi].ast, checked.instances, k.to_u32(), raw.as_str())
+                    check_table_site(prog, mut checked, i, ty.as_str())
+                }
+            }
+        }
+    }
+}

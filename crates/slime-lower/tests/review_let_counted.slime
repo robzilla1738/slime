@@ -1,0 +1,24 @@
+fn advance(mut pos: usize) -> usize {
+    let old = pos
+    pos += 1usize
+    old
+}
+
+fn inspect(rows: Vec<Option<String>>, mut pos: usize) -> usize {
+    let Some(word) = rows[advance(mut pos)] else { return 99usize }
+    word.len()
+}
+
+pub fn main() -> i32 {
+    let mut rows: Vec<Option<String>> = Vec.new()
+    rows.push(Some(String.from("four")))
+    rows.push(None)
+    rows.push(Some(String.from("repeat")))
+    for pass in 0usize..2usize {
+        let mut pos = 0usize
+        if inspect(rows, mut pos) != 4usize || pos != 1usize { return 1i32 }
+        if inspect(rows, mut pos) != 99usize || pos != 2usize { return 2i32 }
+        if inspect(rows, mut pos) != 6usize || pos != 3usize { return 3i32 }
+    }
+    0i32
+}

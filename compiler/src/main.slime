@@ -5,31 +5,45 @@
 //!   resolve - Multi-file module loading, cycle detection, symbol table
 //!   check   - Static type checking + ownership/borrow checking
 //!   mir     - Typed CFG MIR lowering, verification, and canonical print
+//!   test    - Isolated MIR tests and seeded properties
 //!   run     - Direct MIR execution on the pure-Slime VM interpreter
 //!   emit-c  - Deterministic standalone ISO C11 emission
 //!   build   - Full pipeline -> C11 -> clang native executable
 
 mod token
+mod integer
 mod lexer
 mod ast
 mod parser
+mod manifest
 mod resolve
+mod instantiate
 mod check
+mod table_layout
 mod borrow
+mod reflection
+mod specialize
 mod mir
+mod order_index
+mod table_index
 mod backend_vm
+mod testing
 mod backend_c
+mod backend_wasm
 
-use token.{Diag, Edition, push_json_str}
+use token.{Diag, Edition, IntBase, push_json_str, unsigned_magnitude}
 use lexer.{lex_bytes, format_lex_json}
 use parser.{parse_bytes}
 use ast.{format_ast_json}
-use resolve.{resolve_entry}
-use check.{check_program}
+use resolve.{resolve_check, resolve_entry}
+use check.{lift_closures}
+use specialize.{check_program}
 use borrow.{borrow_check_program}
-use mir.{lower_to_mir, verify_mir, format_mir}
+use testing.{push_arg_nul, run_suite}
+use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
 use backend_vm.{run_mir_main}
 use backend_c.{emit_c_program}
+use backend_wasm.{emit_wasm_module}
 
 fn print_diags_json(diags: [Diag]) -> String {
     let mut out = String.from("[")
@@ -51,16 +65,6 @@ fn print_diags_json(diags: [Diag]) -> String {
     out
 }
 
-fn push_arg_nul(mut buf: Vec<u8>, s: str) {
-    let b = s.as_bytes()
-    let mut i = 0usize
-    while i < b.len() {
-        buf.push(b[i])
-        i += 1usize
-    }
-    buf.push(0u8)
-}
-
 fn bytes_to_str_lossy(src: [u8]) -> String {
     let mut out = String.with_capacity(src.len())
     let mut i = 0usize
@@ -80,7 +84,7 @@ fn bytes_to_str_lossy(src: [u8]) -> String {
 pub fn main() uses { Process, Fs, Console } {
     let argc = Process.arg_count()
     if argc < 3u32 {
-        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|emit-c|build> [--edition 0.4|0.5] [-o <out>] [--rt <path>] <file>")
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|emit-wasm|build> [--edition 0.4|0.5] [--backend vm|native] [--target native|wasm] [-o <out>] [--rt <path>] <file>")
         Process.exit(2)
         return
     }
@@ -89,10 +93,47 @@ pub fn main() uses { Process, Fs, Console } {
     let mut file_path = String.new()
     let mut out_path = String.new()
     let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
+    let mut target = String.from("native")
+    let mut filters: Vec<String> = Vec.new()
+    let mut json = false
+    let mut native = false
+    let mut seed = 0u64
+    let mut cases = 64u64
     let mut idx = 2u32
     while idx < argc {
         let a = Process.arg(idx)
-        if a.as_str() == "--edition" && idx + 1u32 < argc {
+        if cmd == "test" && a == "--json" { json = true }
+        else if cmd == "test" && a == "--backend" && idx + 1u32 < argc {
+            idx += 1u32
+            let backend = Process.arg(idx)
+            if backend != "vm" && backend != "native" {
+                Console.eprintln("test backend must be vm or native")
+                Process.exit(2)
+                return
+            }
+            native = backend == "native"
+        }
+        else if cmd == "test" && a == "--no-record" {
+            // The stage VM keeps reports in memory.
+        } else if cmd == "test" && a == "--filter" && idx + 1u32 < argc {
+            idx += 1u32
+            filters.push(Process.arg(idx))
+        } else if cmd == "test" && (a == "--seed" || a == "--fuzz-cases") && idx + 1u32 < argc {
+            idx += 1u32
+            let raw = Process.arg(idx)
+            if raw.len() == 0usize || raw.contains("_") {
+                Console.eprintln("expected unsigned integer"); Process.exit(2); return
+            }
+            let parsed = unsigned_magnitude(IntBase.Decimal, raw.as_str())
+            match parsed {
+                Some(n) => {
+                    if a == "--seed" { seed = n }
+                    else if n > 0u64 { cases = n }
+                    else { Console.eprintln("expected positive case count"); Process.exit(2); return }
+                }
+                None => { Console.eprintln("expected unsigned integer"); Process.exit(2); return }
+            }
+        } else if a.as_str() == "--edition" && idx + 1u32 < argc {
             idx += 1u32
             let ev = Process.arg(idx)
             if ev.as_str() == "0.4" {
@@ -110,6 +151,18 @@ pub fn main() uses { Process, Fs, Console } {
         } else if a.as_str() == "--rt" && idx + 1u32 < argc {
             idx += 1u32
             rt_path = Process.arg(idx)
+        } else if a.as_str() == "--target" && idx + 1u32 < argc {
+            idx += 1u32
+            target = Process.arg(idx)
+            if target != "native" && target != "wasm" {
+                Console.eprintln("invalid target (expected native or wasm)")
+                Process.exit(2)
+                return
+            }
+        } else if cmd == "test" && (a.starts_with("-") || file_path.len() > 0usize) {
+            Console.eprintln("unexpected test argument")
+            Process.exit(2)
+            return
         } else {
             file_path = a
         }
@@ -167,9 +220,9 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "check" {
-        let res = resolve_entry(file_path.as_str(), edition)
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let res = resolve_check(file_path.as_str(), edition)
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         let mut all: Vec<Diag> = Vec.new()
         let mut i = 0usize
         while i < res.diags.len() {
@@ -196,9 +249,14 @@ pub fn main() uses { Process, Fs, Console } {
         return
     }
     if cs == "mir" {
-        let res = resolve_entry(file_path.as_str(), edition)
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let mut res = resolve_entry(file_path.as_str(), edition)
+        if res.diags.len() > 0usize {
+            Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
             let mut all: Vec<Diag> = Vec.new()
             let mut di = 0usize
@@ -215,6 +273,7 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
+        lift_closures(mut res, checked)
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
         println(format_mir(mm).as_str())
@@ -224,25 +283,50 @@ pub fn main() uses { Process, Fs, Console } {
         }
         return
     }
-    if cs == "run" {
-        let res = resolve_entry(file_path.as_str(), edition)
+    if cs == "run" || cs == "test" {
+        let mut res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
             Process.exit(1)
             return
         }
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
             Console.eprintln("type or ownership errors prevent execution")
             Process.exit(1)
             return
         }
-        let mm = lower_to_mir(res, checked)
+        lift_closures(mut res, checked)
+        let mm = lower_program(res, checked, cs == "test")
         let vdiags = verify_mir(mm)
         if vdiags.len() > 0usize {
             Console.eprintln("MIR verification failed")
             Process.exit(1)
+            return
+        }
+        if cs == "test" {
+            let mut binary = String.new()
+            if native {
+                if out_path.len() == 0usize || out_path == file_path || out_path == rt_path {
+                    Console.eprintln("native tests require -o <test executable>")
+                    Process.exit(2)
+                    return
+                }
+                let Ok(bytes) = Fs.read_bytes(rt_path.as_str()) else {
+                    Console.eprintln("failed to read runtime C source")
+                    Process.exit(1)
+                    return
+                }
+                let rt = bytes_to_str_lossy(bytes.as_slice())
+                let code = emit_c_program(res, take checked, rt.as_str(), true)
+                compile_native(code.as_str(), out_path.as_str())
+                if !out_path.contains("/") { binary.push_str("./") }
+                binary.push_str(out_path.as_str())
+            }
+            let report = run_suite(mm, file_path.as_str(), filters.as_slice(), cases, seed, json, binary.as_str())
+            print(report.text.as_str())
+            if report.failed > 0usize { Process.exit(1) }
             return
         }
         let vr = run_mir_main(mm)
@@ -253,15 +337,15 @@ pub fn main() uses { Process, Fs, Console } {
         }
         return
     }
-    if cs == "emit-c" || cs == "build" {
-        let res = resolve_entry(file_path.as_str(), edition)
+    if cs == "emit-c" || cs == "emit-wasm" || cs == "build" {
+        let mut res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
             Process.exit(1)
             return
         }
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
             let mut all: Vec<Diag> = Vec.new()
             let mut di = 0usize
@@ -278,11 +362,35 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
+        lift_closures(mut res, checked)
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
         if vdiags.len() > 0usize {
             Console.eprintln("MIR verification failed")
             Process.exit(1)
+            return
+        }
+        if cs == "emit-wasm" || (cs == "build" && target == "wasm") {
+            if out_path.len() == 0usize {
+                Console.eprintln("wasm output requires -o <output.wasm>")
+                Process.exit(2)
+                return
+            }
+            match emit_wasm_module(mm) {
+                Ok(wasm_bytes) => {
+                    match Fs.write_atomic(out_path.as_str(), wasm_bytes.as_slice()) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            Console.eprintln("failed to write wasm output")
+                            Process.exit(1)
+                        }
+                    }
+                }
+                Err(msg) => {
+                    Console.eprintln(msg.as_str())
+                    Process.exit(1)
+                }
+            }
             return
         }
         let rt_bytes = match Fs.read_bytes(rt_path.as_str()) {
@@ -294,7 +402,7 @@ pub fn main() uses { Process, Fs, Console } {
             }
         }
         let rt_src = bytes_to_str_lossy(rt_bytes.as_slice())
-        let c_src = emit_c_program(res, rt_src.as_str())
+        let c_src = emit_c_program(res, take checked, rt_src.as_str(), false)
         if cs == "emit-c" {
             if out_path.len() > 0usize {
                 match Fs.write_atomic(out_path.as_str(), c_src.as_bytes()) {
@@ -309,67 +417,82 @@ pub fn main() uses { Process, Fs, Console } {
             }
             return
         }
-        if out_path.len() == 0usize {
-            Console.eprintln("build requires -o <output>")
-            Process.exit(2)
-            return
-        }
-        let mut c_path = out_path.clone()
-        c_path.push_str(".c")
-        match Fs.write_atomic(c_path.as_str(), c_src.as_bytes()) {
-            Ok(_) => {}
-            Err(_) => {
-                Console.eprintln("failed to write intermediate C file")
-                Process.exit(1)
-                return
-            }
-        }
-        let scope = match Process.child_scope_open() {
-            Ok(s) => s,
-            Err(_) => {
-                Console.eprintln("failed to open child process scope")
-                Process.exit(1)
-                return
-            }
-        }
-        let mut args_nul: Vec<u8> = Vec.new()
-        push_arg_nul(mut args_nul, "-O2")
-        push_arg_nul(mut args_nul, "-std=c11")
-        push_arg_nul(mut args_nul, "-Wno-unused-function")
-        push_arg_nul(mut args_nul, "-Wno-unused-variable")
-        push_arg_nul(mut args_nul, "-Wno-unused-parameter")
-        push_arg_nul(mut args_nul, "-Wno-parentheses-equality")
-        push_arg_nul(mut args_nul, "-x")
-        push_arg_nul(mut args_nul, "c")
-        push_arg_nul(mut args_nul, c_path.as_str())
-        push_arg_nul(mut args_nul, "-o")
-        push_arg_nul(mut args_nul, out_path.as_str())
-        let cc = match Process.env("SLIMEC_CC") {
-            Some(c) => c,
-            None => String.from("clang"),
-        }
-        let pipe_h = match Process.child_run_piped(scope, cc.as_str(), args_nul.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
-            Ok(h) => h,
-            Err(_) => {
-                Console.eprintln("failed to invoke C compiler")
-                let _ = Process.child_scope_close(scope, 1000u64)
-                Process.exit(1)
-                return
-            }
-        }
-        let ec = Process.child_pipe_exit_code(pipe_h)
-        if ec != 0 {
-            let err_txt = Process.child_pipe_stderr(pipe_h)
-            Console.eprintln(err_txt.as_str())
-            let _ = Process.child_pipe_free(pipe_h)
-            let _ = Process.child_scope_close(scope, 1000u64)
-            Process.exit(1)
-            return
-        }
-        let _ = Process.child_pipe_free(pipe_h)
-        let _ = Process.child_scope_close(scope, 1000u64)
+        compile_native(c_src.as_str(), out_path.as_str())
         return
     }
     Console.eprintln("unknown command")
     Process.exit(2)
+}
+
+fn compile_native(c_src: str, out_path: str) uses { Process, Console, Fs } {
+    if out_path.len() == 0usize {
+        Console.eprintln("build requires -o <output>")
+        Process.exit(2)
+        return
+    }
+    let mut c_path = String.from(out_path)
+    c_path.push_str(".c")
+    match Fs.write_atomic(c_path.as_str(), c_src.as_bytes()) {
+        Ok(_) => {}
+        Err(_) => {
+            Console.eprintln("failed to write intermediate C file")
+            Process.exit(1)
+            return
+        }
+    }
+    let scope = match Process.child_scope_open() {
+        Ok(s) => s,
+        Err(_) => {
+            Console.eprintln("failed to open child process scope")
+            Process.exit(1)
+            return
+        }
+    }
+    let mut args_nul: Vec<u8> = Vec.new()
+    push_arg_nul(mut args_nul, "-O2")
+    push_arg_nul(mut args_nul, "-std=c11")
+    push_arg_nul(mut args_nul, "-Wno-unused-function")
+    push_arg_nul(mut args_nul, "-Wno-unused-variable")
+    push_arg_nul(mut args_nul, "-Wno-unused-parameter")
+    push_arg_nul(mut args_nul, "-Wno-parentheses-equality")
+    push_arg_nul(mut args_nul, "-x")
+    push_arg_nul(mut args_nul, "c")
+    push_arg_nul(mut args_nul, c_path.as_str())
+    push_arg_nul(mut args_nul, "-lm")
+    push_arg_nul(mut args_nul, "-pthread")
+    push_arg_nul(mut args_nul, "-o")
+    push_arg_nul(mut args_nul, out_path)
+    let cc = match Process.env("SLIMEC_CC") {
+        Some(c) => c,
+        None => String.from("clang"),
+    }
+    let pipe_h = match Process.child_run_piped(scope, cc.as_str(), args_nul.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
+        Ok(h) => h,
+        Err(_) => {
+            Console.eprintln("failed to invoke C compiler")
+            let _ = Process.child_scope_close(scope, 1000u64)
+            Process.exit(1)
+            return
+        }
+    }
+    let ec = Process.child_pipe_exit_code(pipe_h)
+    if ec != 0 {
+        if ec < 0 {
+            Console.eprintln("invalid C compiler process handle")
+        } else {
+            let mut status = String.from("C compiler exited with status ")
+            status.push_u64_dec(ec.to_u64())
+            Console.eprintln(status.as_str())
+        }
+        let err_txt = Process.child_pipe_stderr(pipe_h)
+        if err_txt.len() > 0usize { Console.eprintln(err_txt.as_str()) }
+        let out_txt = Process.child_pipe_stdout(pipe_h)
+        if out_txt.len() > 0usize { Console.eprintln(out_txt.as_str()) }
+        let _ = Process.child_pipe_free(pipe_h)
+        let _ = Process.child_scope_close(scope, 1000u64)
+        Process.exit(1)
+        return
+    }
+    let _ = Process.child_pipe_free(pipe_h)
+    let _ = Process.child_scope_close(scope, 1000u64)
 }

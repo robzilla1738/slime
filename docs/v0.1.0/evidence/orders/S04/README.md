@@ -349,4 +349,8 @@ node bench/v008/semantics/run.mjs target/debug/slime "$scratch/semantics"
   - `slime-cranelift::s04_jit_heap_frames`: **3/3 PASS** (`0.17s`) — nested `recv_worker -> recv_inner -> chan_recv_wait` + `chan_send_wait` over rendezvous `cap == 0` matches `slime-vm` (`coro=2, fiber=0, live=0`); `10,000` simultaneously parked tasks (`coro=10000, fiber=0, live=0`); `ChanSelectWait` and `--jit-verify` fall back cleanly to OS fibers.
   - `slime-cranelift::t12b_concurrency_jit`: **3/3 PASS** (`0.17s`); `v03_cranelift_simd`: **3/3 PASS** (`0.02s`); `conc::tests`: **4/4 PASS** (`0.00s`).
   - `slime-llvm::s04_native_heap_frames`: **4/4 PASS** (`4.81s`).
-- **Still open:** `slime-cranelift` heap-frame lowering does not yet handle `ChanSelectWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`, or `NetWait` (these fall back cleanly to OS fibers); `100,000`-socket multi-host test and `1M`-task sanitizer run remain external.
+- **Open at Wave 2A:** `slime-cranelift` heap-frame lowering did not yet handle `ChanSelectWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`, or `NetWait`; subsequent S04 evidence pages record later coverage. The `100,000`-socket multi-host test and `1M`-task sanitizer run remain external.
+
+The later [compact discard follow-up](discard.md) covers pollable nested
+workers with discard and cancellation hooks. It also retains a fiber test
+for an unsupported indirect-select worker with a discard hook.

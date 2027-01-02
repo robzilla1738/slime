@@ -1,0 +1,44 @@
+//! Return the count and original indices of nondominated cost pairs (flat i16, minimize both). Equal pairs are retained in input order. Reject odd length. Short output leaves a valid prefix.
+
+@copy
+pub enum ParetoFrontError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn front(p: [i16], mut dst: [usize]) -> Result<usize, ParetoFrontError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    let mut count = 0usize
+    for i in 0usize..n {
+        let a = p[i * 2usize]
+        let b = p[i * 2usize + 1usize]
+        let mut dominated = false
+        for j in 0usize..n {
+            let c = p[j * 2usize]
+            let d = p[j * 2usize + 1usize]
+            if c <= a && d <= b && (c < a || d < b) {
+                dominated = true
+                break
+            }
+        }
+        if dominated { continue }
+        if count == dst.len() { return Err(.Capacity) }
+        dst[count] = i
+        count += 1usize
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut ids = [0usize; 2]
+    assert front([5i16,9i16, 2i16,7i16, 6i16,4i16], mut ids)? == 2usize
+    assert ids[0usize] == 1usize && ids[1usize] == 2usize
+}
+
+test "boundaries" {
+    let mut out = [0usize; 2]
+    assert front([1i16,1i16, 1i16,1i16], mut out)? == 2usize
+    assert front([1i16], mut out).is_err()
+}

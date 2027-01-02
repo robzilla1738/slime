@@ -21,33 +21,23 @@ typedef struct {
 } heap_snap_t;
 #endif
 
+typedef struct { uint8_t *data; size_t len, cap; int overflow; } http_buffer;
+typedef struct { uint8_t header[10], have, failed, fragmented; uint64_t payload, remaining; } ws_cursor;
+
 typedef struct rec_conn {
     struct rec_conn *next;
     int pipeline_ok, pipelined, overlapping_tail;
     int used;
     uint64_t handle;
-    uint8_t *rx;
-    size_t rx_len;
-    size_t rx_cap;
-    int rx_overflow;
-    int req_emitted;
-    int active;
-    int reusable;
-    int private_target;
-    int peer_eof;
-    uint8_t *tx;
-    size_t tx_len;
-    size_t tx_cap;
-    int tx_overflow;
-    int resp_emitted;
-    int ws_upgraded;
+    http_buffer rx, tx;
+    int req_emitted, active, reusable, private_target, peer_eof;
+    int resp_emitted, ws_upgraded;
+    ws_cursor ws[2];
     char req_id[128];
 #ifdef SLIME_RECORD_HEAP
     size_t heap_index; /* One-based. Zero means outside a measured interval. */
-    uint64_t heap_start;
-    uint64_t heap_count_start, copy_ops_start_hi, copy_ops_start_lo;
-    uint64_t heap_bytes_start_hi, heap_bytes_start_lo;
-    uint64_t copy_bytes_start_hi, copy_bytes_start_lo;
+    uint64_t heap_start, heap_count_start;
+    rec_u128_t heap_bytes_start, copy_ops_start, copy_bytes_start;
     int heap_overflow;
     int has_retired_snap;
     heap_snap_t retired_snap;

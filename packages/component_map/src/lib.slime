@@ -1,0 +1,62 @@
+//! Label four-connected islands of nonzero pixels in a nonempty row-major mask. Provide a width, one output usize per pixel and at least as many scratch cells. Returns the island count. Zero labels mean background. Positive labels follow first pixel order.
+
+@copy
+pub enum ComponentMapError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn adjacent(i: usize, w: usize, n: usize, side: usize) -> usize {
+    if side == 0usize && i >= w { return i - w }
+    if side == 1usize && i < n - w { return i + w }
+    if side == 2usize && i % w > 0usize { return i - 1usize }
+    if side == 3usize && i % w < w - 1usize { return i + 1usize }
+    i
+}
+
+@no_alloc
+pub fn components(src: [u8], w: usize, mut dst: [usize], mut queue: [usize]) -> Result<usize, ComponentMapError> {
+    if w == 0usize || src.len() == 0usize || src.len() % w != 0usize { return Err(.InvalidShape) }
+    if dst.len() != src.len() { return Err(.Capacity) }
+    if queue.len() < src.len() { return Err(.Capacity) }
+    for i in 0usize..src.len() { dst[i] = 0usize }
+    let mut count = 0usize
+    for start in 0usize..src.len() {
+        if src[start] != 0u8 && dst[start] == 0usize {
+            count += 1usize
+            dst[start] = count
+            queue[0usize] = start
+            let mut next = 0usize
+            let mut tail = 1usize
+            while next < tail {
+                let i = queue[next]
+                next += 1usize
+                for side in 0usize..4usize {
+                    let j = adjacent(i, w, src.len(), side)
+                    if src[j] != 0u8 && dst[j] == 0usize {
+                        dst[j] = count
+                        queue[tail] = j
+                        tail += 1usize
+                    }
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0usize; 6]
+    let mut q = [0usize; 6]
+    assert components([8u8, 0u8, 5u8, 3u8, 0u8, 1u8], 3usize, mut out, mut q)? == 2usize
+    assert out[3usize] == 1usize && out[4usize] == 0usize && out[5usize] == 2usize
+}
+
+test "insufficient scratch leaves labels intact" {
+    let mut out = [9usize; 2]
+    let mut q = [0usize; 1]
+    assert components([1u8; 2], 2usize, mut out, mut q).is_err()
+    assert out[0usize] == 9usize
+}

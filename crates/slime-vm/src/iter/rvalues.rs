@@ -99,7 +99,10 @@ impl<'m> Vm<'m> {
                     }
                 };
                 if cap > 0 {
-                    self.alloc_count += 1;
+                    self.record_alloc(layout::table_requested_bytes(self.module, table_id.0, owner.capacity));
+                    if self.module.is_buffer_copy(*table_id) {
+                        self.buffer_copies = self.buffer_copies.saturating_add(1);
+                    }
                 }
                 if tt.buffer.is_none() {
                     owner.arena_id = self.next_arena_id;
@@ -145,7 +148,7 @@ impl<'m> Vm<'m> {
                     }
                 };
                 if cap > 0 {
-                    self.alloc_count += 1;
+                    self.record_alloc(Self::columns_requested_bytes(self.module, &owner));
                 }
                 if let Some(trace) = &mut self.collection_trace {
                     owner.collection_id = trace.create(CollectionId::Columns);
@@ -232,7 +235,7 @@ impl<'m> Vm<'m> {
                     return Err(VmError::Runtime("expected Columns value".into()));
                 };
                 if cols.capacity.max(cols.len) > 0 {
-                    self.alloc_count += 1;
+                    self.record_alloc(u64::from(cols.capacity.max(cols.len)) * 16);
                 }
                 let mut owner = cols.into_table(table_id.0);
                 let tdef = &self.module.tables[table_id.index()];
@@ -306,6 +309,14 @@ impl<'m> Vm<'m> {
                 Ok(Value::Slice { target, start: 0, len: len as usize })
             }
 
+            Rvalue::TableMetric { table, metric } => {
+                let value = self.with_table(frame_idx, table, span, |t| Ok(t.metric(*metric)))?;
+                Ok(Value::U32(value))
+            }
+            Rvalue::BufferCapacity { table } => {
+                let capacity = self.with_table(frame_idx, table, span, |t| Ok(t.capacity))?;
+                Ok(Value::U32(capacity))
+            }
             Rvalue::TableLen { table } => {
                 let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
                 Ok(Value::U32(len))
@@ -332,10 +343,17 @@ impl<'m> Vm<'m> {
                     })?;
                     self.charge_memory(grow_bytes, span)?;
                 }
-                let (h, did_alloc) =
-                    self.with_table_mut(frame_idx, table, span, |t| t.insert(val))?;
+                let ((h, did_alloc), was_backed) =
+                    self.with_table_mut(frame_idx, table, span, |t| {
+                        let was_backed = t.capacity != 0;
+                        Ok((t.insert(val)?, was_backed))
+                    })?;
                 if did_alloc {
-                    self.alloc_count += 1;
+                    let bytes = self.with_table(frame_idx, table, span, |t| {
+                        Ok(layout::table_requested_bytes(self.module, t.table_id, t.capacity))
+                    })?;
+                    self.free_count += u64::from(was_backed);
+                    self.record_alloc(bytes);
                 }
                 Ok(Value::Handle(h))
             }
@@ -346,8 +364,13 @@ impl<'m> Vm<'m> {
                 result_enum,
             } => {
                 let val = self.eval_operand(frame_idx, value, span)?;
-                let maybe_h =
-                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?;
+                let maybe_h = if self.with_table(frame_idx, table, span, |t| Ok(t.has_spare_row()))? {
+                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?
+                } else {
+                    // The call consumes its argument on both paths.
+                    self.drop_value(val);
+                    None
+                };
                 match maybe_h {
                     Some(h) => Ok(Value::Enum {
                         id: *result_enum,
@@ -378,7 +401,24 @@ impl<'m> Vm<'m> {
 
             Rvalue::TableGet { table, handle } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
-                self.with_table_diag(frame_idx, table, Some(h), None, span, |t| t.get(h))
+                let module = self.module;
+                let row = self.with_table_diag(frame_idx, table, Some(h), None, span, |t| {
+                    let id = module.tables[t.table_id as usize].elem_type;
+                    if module.type_needs_drop(&module.table_types[id.index()].elem_ty) {
+                        t.resolve_handle(h)?;
+                        Ok(None)
+                    } else {
+                        t.get(h).map(Some)
+                    }
+                })?;
+                match row {
+                    Some(value) => Ok(value),
+                    None => Ok(Value::Ref(RefTarget::TableRow {
+                        owner: Box::new(self.make_ref_target(frame_idx, table, span)?),
+                        slot: h.slot,
+                        row_steps: Vec::new(),
+                    })),
+                }
             }
 
             Rvalue::TableGetMut { table, handle } => {
@@ -461,6 +501,16 @@ impl<'m> Vm<'m> {
                 }),
             _ => std::mem::size_of::<Value>() as u64,
         }
+    }
+
+    pub(crate) fn columns_requested_bytes(module: &Module, cols: &ColumnsInstance) -> u64 {
+        let width = match cols.struct_id {
+            Some(id) => module.structs[id.index()].fields.iter()
+                .map(|f| layout::allocation_width(module, &f.ty))
+                .fold(0, u64::saturating_add),
+            None => Self::vm_cols_row_bytes(&cols.columns),
+        };
+        width.saturating_mul(u64::from(cols.capacity))
     }
 
     pub(crate) fn vm_cols_row_bytes(cols: &[ColumnData]) -> u64 {

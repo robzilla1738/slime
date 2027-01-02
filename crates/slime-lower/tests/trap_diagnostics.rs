@@ -481,6 +481,7 @@ fn direct_mir_traps_and_multifile_spans_match_across_four_backends() {
             entry_block: BlockId(0),
             is_pub: true,
             is_no_alloc: false,
+            step_budget: None,
             is_real_time: false,
             is_may_park: false,
             is_worker_blocking: false,

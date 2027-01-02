@@ -1,0 +1,11 @@
+fn outer<T>(value: T) {
+    inner([value])
+}
+
+fn inner<U>(values: U) {
+    outer(values)
+}
+
+pub fn main() {
+    outer(7i32)
+}

@@ -1,0 +1,40 @@
+//! Gate quiet signed PCM samples. A magnitude at least threshold (0 through 32768) opens the gate for that sample and the next hold samples. Each new crossing retriggers it. Start closed. Return samples written.
+
+@copy
+pub enum SilenceGateError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn gate(src: [i16], threshold: u32, hold: usize, mut dst: [i16]) -> Result<usize, SilenceGateError> {
+    if threshold > 32768u32 { return Err(.InvalidInput) }
+    if dst.len() < src.len() { return Err(.Capacity) }
+    let mut remaining = 0usize
+    for i in 0usize..src.len() {
+        let x = src[i].to_i32()
+        let magnitude = if x < 0i32 { -x } else { x }
+        if magnitude.to_u32() >= threshold {
+            remaining = hold
+            dst[i] = src[i]
+        } else if remaining != 0usize {
+            remaining -= 1usize
+            dst[i] = src[i]
+        } else { dst[i] = 0i16 }
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut out = [0i16; 5]
+    assert gate([1i16,-8i16,3i16,2i16,4i16], 8u32, 2usize, mut out)? == 5usize
+    assert out[0usize] == 0i16 && out[3usize] == 2i16 && out[4usize] == 0i16
+}
+
+test "boundaries" {
+    let mut y = [7i16; 2]
+    assert gate([0i16], 32769u32, 0usize, mut y).is_err()
+    assert gate([-32768i16,32767i16], 32768u32, 0usize, mut y)? == 2usize
+    assert y[0usize] == -32768i16 && y[1usize] == 0i16
+    assert gate([0i16; 3], 0u32, 1usize, mut y).is_err()
+}

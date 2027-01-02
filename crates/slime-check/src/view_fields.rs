@@ -213,7 +213,7 @@ impl Checker<'_> {
         }
     }
 
-    fn field_sources(&self, local: LocalId, value: &HirExpr, path: &[PlaceProj]) -> Vec<PlacePath> {
+    fn field_sources(&self, anchor: PlacePath, value: &HirExpr, path: &[PlaceProj]) -> Vec<PlacePath> {
         let mut sources = Vec::new();
         field_values(value, path, &mut |expr, rest| {
             if matches!(self.expr_types.get(&expr.id), Some(Ty::Never)) {
@@ -241,7 +241,7 @@ impl Checker<'_> {
             let origins = self.view_sources(expr);
             if origins.is_empty() && !self.is_static_view_expr(expr) {
                 // A temporary cannot acquire a parameter lifetime by being packaged.
-                sources.push(PlacePath::local(local));
+                sources.push(anchor.clone());
             }
             for source in origins {
                 if !sources.contains(&source) {
@@ -261,7 +261,11 @@ impl Checker<'_> {
         let fields = paths
             .into_iter()
             .map(|path| ViewField {
-                sources: self.field_sources(local, init, &path),
+                sources: self.field_sources(
+                    PlacePath { root: local, projs: vec![PlaceProj::Temporary] },
+                    init,
+                    &path,
+                ),
                 path,
                 invalidated_at: None,
             })
@@ -281,7 +285,7 @@ impl Checker<'_> {
         for field in &mut info.fields {
             if let Some(rest) = field.suffix(prefix) {
                 let next = ViewField {
-                    sources: self.field_sources(local, value, rest),
+                    sources: self.field_sources(PlacePath::local(local), value, rest),
                     path: field.path.clone(),
                     invalidated_at: None,
                 };

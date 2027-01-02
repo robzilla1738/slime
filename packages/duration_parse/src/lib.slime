@@ -1,0 +1,57 @@
+//! Parse compact nonempty durations into u64 milliseconds. Concatenate one or more unsigned decimal amounts followed by d, h, m, s or ms. Repeated units add. A day is exactly 24 hours. Reject whitespace, signs, fractions, missing units and arithmetic overflow.
+
+@copy
+pub enum DurationParseError {
+    Overflow,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn millis(text: str) -> Result<u64, DurationParseError> {
+    let data = text.as_bytes()
+    if data.len() == 0usize { return Err(.InvalidInput) }
+    let limit = 18446744073709551615u64
+    let mut offset = 0usize
+    let mut total = 0u64
+    while offset < data.len() {
+        let start = offset
+        let mut amount = 0u64
+        while offset < data.len() && data[offset] >= 48u8 && data[offset] <= 57u8 {
+            let digit = data[offset].to_u64() - 48u64
+            if amount > (limit - digit) / 10u64 { return Err(.Overflow) }
+            amount = amount * 10u64 + digit
+            offset += 1usize
+        }
+        if offset == start || offset == data.len() { return Err(.InvalidInput) }
+        let tag = data[offset]
+        offset += 1usize
+        let mut multiplier = 1u64
+        if tag == 109u8 {
+            if offset < data.len() && data[offset] == 115u8 {
+                offset += 1usize
+            } else {
+                multiplier = 60000u64
+            }
+        } else if tag == 100u8 { multiplier = 86400000u64 }
+        else if tag == 104u8 { multiplier = 3600000u64 }
+        else if tag == 115u8 { multiplier = 1000u64 }
+        else { return Err(.InvalidInput) }
+        if amount > (limit - total) / multiplier { return Err(.Overflow) }
+        total += amount * multiplier
+    }
+    Ok(total)
+}
+
+test "example" {
+    assert millis("1d2h3m4s5ms")? == 93784005u64
+    assert millis("1ms1m")? == 60001u64
+}
+
+test "boundaries" {
+    assert millis("18446744073709551615ms")? == 18446744073709551615u64
+    assert millis("18446744073709551615ms1ms").is_err()
+    assert millis("18446744073709551616ms").is_err()
+    assert millis("3h7").is_err()
+    assert millis("3m 2s").is_err()
+    assert millis("").is_err()
+}

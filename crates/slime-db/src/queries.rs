@@ -1042,7 +1042,10 @@ impl SlimeDb {
         let is_gpu = enclosing.is_some_and(|f| f.attrs.gpu_stage.is_some());
 
         let prefix_needle = self.source(file).and_then(|s| {
-            let end = (offset as usize).min(s.len());
+            let mut end = (offset as usize).min(s.len());
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
             let mut start = end;
             while start > 0 {
                 let b = s.as_bytes()[start - 1];
@@ -1052,17 +1055,9 @@ impl SlimeDb {
                     break;
                 }
             }
-            (start < end).then(|| s[start..end].to_ascii_lowercase())
+            (start < end).then(|| &s[start..end])
         });
-        let mut raw_items = self.completions_cross_pkg(file, offset);
-        if raw_items.len() > 256 {
-            if let Some(ref pre) = prefix_needle {
-                raw_items.retain(|it| it.label.to_ascii_lowercase().starts_with(pre));
-            }
-            if raw_items.len() > 256 {
-                raw_items.truncate(256);
-            }
-        }
+        let raw_items = self.completions_cross_pkg_bounded(file, offset, prefix_needle, 256);
         let mut calls: Vec<NextCallInfo> = raw_items
             .into_iter()
             .map(|item| {

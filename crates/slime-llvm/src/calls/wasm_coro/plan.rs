@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use slime_mir::{
-    align_up, place_type, FuncId, FuncSig, FuncSigId, Function, LocalId, MirIntrinsic, Module,
+    align_up, place_type, BlockId, FuncId, FuncSig, FuncSigId, Function, LocalId, MirIntrinsic, Module,
     Operand, Place, Rvalue, Statement, Terminator, Type,
 };
 
@@ -25,6 +25,8 @@ pub(crate) struct FrameLayout {
     pub(crate) wait_chan_off: Option<u32>,
     pub(crate) wait_out_off: Option<u32>,
     pub(crate) wait_dl_off: Option<u32>,
+    pub(crate) srun_ctx_off: Option<u32>,
+    pub(crate) alloc_sz_offsets: BTreeMap<LocalId, u32>,
 }
 
 pub(crate) const NATIVE_FRAME_HDR_BYTES: u32 = 24;
@@ -38,9 +40,15 @@ pub(crate) struct CoroPlan {
     task_wraps: BTreeSet<FuncId>,
     pub(crate) native_roots: BTreeSet<FuncId>,
     pub(crate) needs_child_free: BTreeSet<FuncId>,
+    pub(crate) frame_drops: BTreeMap<FuncId, BTreeMap<BlockId, Vec<LocalId>>>,
     pub(crate) needs_unlock_cb: bool,
     pub(crate) uses_chan_recv_wait: bool,
     pub(crate) uses_chan_send_wait: bool,
+    pub(crate) uses_chan_select: bool,
+    pub(crate) uses_net_wait: bool,
+    pub(crate) uses_task_spawn: bool,
+    pub(crate) uses_scope_join: bool,
+    pub(crate) uses_task_scope_run: bool,
     pub(crate) uses_lock_poll: bool,
     pub(crate) uses_lock_with_coro: bool,
 }
@@ -55,10 +63,12 @@ pub(crate) enum SuspendKind {
     ChanRecvWait { elem_ty: Type },
     ChanSendWait { elem_ty: Type },
     ChanSelectWait,
+    NetWait { ready_etid: u32 },
     LockAcquire,
     LockWith { elem_ty: Type, callback: FuncId },
     TaskScopeJoin,
-    TaskScopeRun { tasks: Vec<FuncId>, on_cancel: Vec<FuncId> },
+    TaskScopeRun { intr_fid: FuncId, tasks: Vec<FuncId>, on_cancel: Vec<FuncId> },
+    TaskSpawn { intr_fid: FuncId, task_fn: FuncId, discard: Option<FuncId> },
     CoroCall(FuncId),
     IndirectCall(FuncSigId),
 }
@@ -195,9 +205,10 @@ impl CoroPlan {
         plan
     }
 
-    /// Analyzes statically pollable native `TaskSpawn` (`discard: None`) and `TaskScopeRun`
-    /// roots that transitively suspend on `ChanRecvWait`, `ChanSendWait`, `LockAcquire`, or
-    /// `LockWith`. Non-pollable roots stay on the OS fiber path untouched.
+    /// Analyzes statically pollable native `TaskSpawn` and `TaskScopeRun`
+    /// roots that transitively suspend on `ChanRecvWait`, `ChanSendWait`,
+    /// `ChanSelectWait`, `LockAcquire`, `LockWith`, `TaskScopeJoin`, or
+    /// `TaskScopeRun`. Non-pollable roots stay on the OS fiber path untouched.
     pub(crate) fn analyze_native(
         m: &Module,
         options: &CodegenOptions,
@@ -208,7 +219,7 @@ impl CoroPlan {
         let mut candidates = BTreeSet::new();
         for f in &m.functions {
             match &f.intrinsic {
-                Some(MirIntrinsic::TaskSpawn { task_fn, discard: None, .. }) => {
+                Some(MirIntrinsic::TaskSpawn { task_fn, .. }) => {
                     candidates.insert(*task_fn);
                 }
                 Some(MirIntrinsic::TaskScopeRun { tasks, .. }) => {
@@ -247,7 +258,18 @@ impl CoroPlan {
                     match intr {
                         MirIntrinsic::ChanRecvWait { .. }
                         | MirIntrinsic::ChanSendWait { .. }
+                        | MirIntrinsic::ChanSelectWait
+                        | MirIntrinsic::TaskScopeJoin
+                        | MirIntrinsic::TaskScopeRun { .. }
+                        | MirIntrinsic::TaskSpawn { .. }
                         | MirIntrinsic::LockAcquire => {
+                            has_suspend = true;
+                            local_seeds.push(fid);
+                        }
+                        MirIntrinsic::NetWait { .. }
+                            if !options.native_triple.contains("windows")
+                                && f.param_locals().len() == 7 =>
+                        {
                             has_suspend = true;
                             local_seeds.push(fid);
                         }
@@ -257,11 +279,7 @@ impl CoroPlan {
                             local_callers.push((*callback, fid));
                             stack.push(*callback);
                         }
-                        MirIntrinsic::ChanSelectWait
-                        | MirIntrinsic::NetWait { .. }
-                        | MirIntrinsic::TaskScopeJoin
-                        | MirIntrinsic::TaskScopeRun { .. }
-                        | MirIntrinsic::TaskSpawn { .. }
+                        MirIntrinsic::NetWait { .. }
                         | MirIntrinsic::ParForReduce { .. }
                         | MirIntrinsic::FatPtrCall { .. } => {
                             pollable = false;
@@ -362,6 +380,14 @@ impl CoroPlan {
             match &m.functions[fid.index()].intrinsic {
                 Some(MirIntrinsic::ChanRecvWait { .. }) => plan.uses_chan_recv_wait = true,
                 Some(MirIntrinsic::ChanSendWait { .. }) => plan.uses_chan_send_wait = true,
+                Some(MirIntrinsic::ChanSelectWait) => plan.uses_chan_select = true,
+                Some(MirIntrinsic::NetWait { .. }) => plan.uses_net_wait = true,
+                Some(MirIntrinsic::TaskSpawn { .. }) => plan.uses_task_spawn = true,
+                Some(MirIntrinsic::TaskScopeJoin) => plan.uses_scope_join = true,
+                Some(MirIntrinsic::TaskScopeRun { .. }) => {
+                    plan.uses_scope_join = true;
+                    plan.uses_task_scope_run = true;
+                }
                 Some(MirIntrinsic::LockAcquire) => plan.uses_lock_poll = true,
                 Some(MirIntrinsic::LockWith { callback, .. }) => {
                     plan.uses_lock_poll = true;
@@ -402,7 +428,31 @@ impl CoroPlan {
                 Target::Native,
                 NATIVE_FRAME_HDR_BYTES,
             );
+            let f = &m.functions[fid.index()];
+            let suspend_blocks: BTreeSet<BlockId> = f
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.terminator {
+                    Terminator::Call { callee, .. } if plan.classify_call(m, f, callee).is_some() => {
+                        Some(b.id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut drops = slime_mir::ownership::call_failure_drops(m, f, &suspend_blocks);
+            for locals in drops.values_mut() {
+                locals.retain(|l| layout.local_offsets.contains_key(l));
+            }
+            drops.retain(|_, locals| !locals.is_empty());
+            if !drops.is_empty() {
+                plan.frame_drops.insert(fid, drops);
+            }
             plan.layouts.insert(fid, layout);
+        }
+        for (&root, sub) in &root_subgraphs {
+            if sub.iter().any(|fid| plan.frame_drops.contains_key(fid)) {
+                plan.needs_child_free.insert(root);
+            }
         }
         plan
     }
@@ -435,6 +485,25 @@ impl CoroPlan {
                         Some(SuspendKind::ChanSendWait { elem_ty: elem_ty.clone() })
                     }
                     Some(MirIntrinsic::ChanSelectWait) => Some(SuspendKind::ChanSelectWait),
+                    Some(MirIntrinsic::NetWait { .. })
+                        if !self.native_roots.is_empty() && target.param_locals().len() == 7 =>
+                    {
+                        let ready_etid = match target.param_locals().get(5).map(|p| &p.ty) {
+                            Some(Type::Ref { inner, .. }) => match inner.as_ref() {
+                                Type::Table(etid) => etid.0,
+                                _ => return None,
+                            },
+                            _ => return None,
+                        };
+                        Some(SuspendKind::NetWait { ready_etid })
+                    }
+                    Some(MirIntrinsic::TaskSpawn { task_fn, discard, .. }) if !self.native_roots.is_empty() => {
+                        Some(SuspendKind::TaskSpawn {
+                            intr_fid: *fid,
+                            task_fn: *task_fn,
+                            discard: *discard,
+                        })
+                    }
                     Some(MirIntrinsic::LockAcquire) => Some(SuspendKind::LockAcquire),
                     Some(MirIntrinsic::LockWith { elem_ty, callback }) => Some(SuspendKind::LockWith {
                         elem_ty: elem_ty.clone(),
@@ -443,6 +512,7 @@ impl CoroPlan {
                     Some(MirIntrinsic::TaskScopeJoin) => Some(SuspendKind::TaskScopeJoin),
                     Some(MirIntrinsic::TaskScopeRun { tasks, on_cancel }) => {
                         Some(SuspendKind::TaskScopeRun {
+                            intr_fid: *fid,
                             tasks: tasks.clone(),
                             on_cancel: on_cancel.clone(),
                         })
@@ -666,6 +736,8 @@ fn collect_rvalue_uses(rv: &Rvalue, uses: &mut BTreeSet<LocalId>, addr_taken: &m
         Rvalue::Len(p)
         | Rvalue::EnumTag(p)
         | Rvalue::TableLen { table: p }
+        | Rvalue::BufferCapacity { table: p }
+        | Rvalue::TableMetric { table: p, .. }
         | Rvalue::BufferView { table: p, .. }
         | Rvalue::FreezeBuffer { table: p }
         | Rvalue::TableIntoColumns { table: p }
@@ -833,6 +905,7 @@ fn compute_frame_layout(
 ) -> FrameLayout {
     let mut spilled: BTreeSet<LocalId> = BTreeSet::new();
     let mut addr_taken: BTreeSet<LocalId> = BTreeSet::new();
+    let mut alloc_sz_locals: BTreeSet<LocalId> = BTreeSet::new();
     for p in f.param_locals() {
         spilled.insert(p.id);
     }
@@ -849,6 +922,7 @@ fn compute_frame_layout(
     let mut need_wait_chan = false;
     let mut need_wait_out = false;
     let mut need_wait_dl = false;
+    let mut need_srun_ctx = false;
 
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut uses = BTreeSet::new();
@@ -872,6 +946,19 @@ fn compute_frame_layout(
                         }
                     }
                     match kind {
+                        SuspendKind::NetWait { .. } => {
+                            // Resume block re-evaluates live operand addresses (listener, conns ref, out refs).
+                            for a in args {
+                                collect_operand_uses(a, &mut spilled);
+                            }
+                            let (sz, al) = llvm_type_size_align(m, &Type::I32, target);
+                            bump_max(&mut max_child_ret, sz, al);
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_wait_out = true;
+                                need_wait_dl = true;
+                            }
+                        }
                         SuspendKind::ChanRecvWait { .. } | SuspendKind::ChanSelectWait => {
                             let (sz, al) = llvm_type_size_align(m, &Type::I32, target);
                             bump_max(&mut max_child_ret, sz, al);
@@ -915,7 +1002,24 @@ fn compute_frame_layout(
                         SuspendKind::LockAcquire => {
                             need_lock_blk = true;
                         }
-                        SuspendKind::TaskScopeJoin | SuspendKind::TaskScopeRun { .. } => {}
+                        SuspendKind::TaskScopeJoin => {
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_wait_out = true;
+                            }
+                        }
+                        SuspendKind::TaskSpawn { .. } => {
+                            // Resume block re-evaluates scope and context operands on retry after parking.
+                            for a in args {
+                                collect_operand_uses(a, &mut spilled);
+                            }
+                        }
+                        SuspendKind::TaskScopeRun { .. } => {
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_srun_ctx = true;
+                            }
+                        }
                     }
                 }
                 for a in args {
@@ -929,6 +1033,13 @@ fn compute_frame_layout(
             Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
         }
         for stmt in b.stmts.iter().rev() {
+            if target == Target::Native && m.contains_secrets {
+                if let Statement::Assign { place, rvalue: Rvalue::Alloc { .. }, .. } = stmt {
+                    if place.is_plain_local() {
+                        alloc_sz_locals.insert(place.local);
+                    }
+                }
+            }
             let mut su = BTreeSet::new();
             let mut sd = BTreeSet::new();
             collect_stmt_uses_defs(stmt, &mut su, &mut sd, &mut addr_taken);
@@ -1036,6 +1147,21 @@ fn compute_frame_layout(
         off += 8;
         slot
     });
+    let srun_ctx_off = need_srun_ctx.then(|| {
+        off = align_up(off, 8);
+        let slot = off;
+        off += 16;
+        slot
+    });
+    // Keep secret Rvalue::Alloc sizes in the frame across suspend/resume and cancel drops.
+    let mut alloc_sz_offsets = BTreeMap::new();
+    for lid in alloc_sz_locals {
+        if local_offsets.contains_key(&lid) {
+            off = align_up(off, 8);
+            alloc_sz_offsets.insert(lid, off);
+            off += 8;
+        }
+    }
 
     FrameLayout {
         total_bytes: align_up(off, 8).max(hdr_bytes),
@@ -1047,6 +1173,8 @@ fn compute_frame_layout(
         wait_chan_off,
         wait_out_off,
         wait_dl_off,
+        srun_ctx_off,
+        alloc_sz_offsets,
     }
 }
 

@@ -250,6 +250,7 @@ pub(crate) fn place_root_in_expr(e: &HirExpr) -> Option<(LocalId, Span)> {
 }
 
 pub(crate) fn collect_block_mut_free_locals(
+    is_mut: &dyn Fn(&HirExpr) -> bool,
     block: &HirBlock,
     bound: &HashSet<LocalId>,
     out: &mut Vec<(LocalId, Span)>,
@@ -263,9 +264,9 @@ pub(crate) fn collect_block_mut_free_locals(
                 else_branch,
                 ..
             } => {
-                collect_expr_mut_free_locals(init, &b, out);
+                collect_expr_mut_free_locals(is_mut, init, &b, out);
                 if let Some(eb) = else_branch {
-                    collect_block_mut_free_locals(eb, &b, out);
+                    collect_block_mut_free_locals(is_mut, eb, &b, out);
                 }
                 collect_pat_locals(pattern, &mut b);
             }
@@ -275,21 +276,22 @@ pub(crate) fn collect_block_mut_free_locals(
                         out.push((lid, sp));
                     }
                 }
-                collect_expr_mut_free_locals(target, &b, out);
-                collect_expr_mut_free_locals(value, &b, out);
+                collect_expr_mut_free_locals(is_mut, target, &b, out);
+                collect_expr_mut_free_locals(is_mut, value, &b, out);
             }
             HirStmtKind::Expr { expr, .. }
             | HirStmtKind::Defer { body: expr }
-            | HirStmtKind::ErrDefer { body: expr } => collect_expr_mut_free_locals(expr, &b, out),
+            | HirStmtKind::ErrDefer { body: expr } => collect_expr_mut_free_locals(is_mut, expr, &b, out),
             HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_expr_mut_free_locals(tail, &b, out);
+        collect_expr_mut_free_locals(is_mut, tail, &b, out);
     }
 }
 
 pub(crate) fn collect_expr_mut_free_locals(
+    is_mut: &dyn Fn(&HirExpr) -> bool,
     expr: &HirExpr,
     bound: &HashSet<LocalId>,
     out: &mut Vec<(LocalId, Span)>,
@@ -299,52 +301,52 @@ pub(crate) fn collect_expr_mut_free_locals(
         | HirExprKind::Try(e)
         | HirExprKind::Field { base: e, .. }
         | HirExprKind::FieldProject { base: e, .. }
-        | HirExprKind::TypeApply { expr: e, .. } => collect_expr_mut_free_locals(e, bound, out),
+        | HirExprKind::TypeApply { expr: e, .. } => collect_expr_mut_free_locals(is_mut, e, bound, out),
         HirExprKind::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_expr_mut_free_locals(s, bound, out);
+                collect_expr_mut_free_locals(is_mut, s, bound, out);
             }
             if let Some(e) = end {
-                collect_expr_mut_free_locals(e, bound, out);
+                collect_expr_mut_free_locals(is_mut, e, bound, out);
             }
         }
         HirExprKind::ArrayRepeat { value, count, .. } => {
-            collect_expr_mut_free_locals(value, bound, out);
-            collect_expr_mut_free_locals(count, bound, out);
+            collect_expr_mut_free_locals(is_mut, value, bound, out);
+            collect_expr_mut_free_locals(is_mut, count, bound, out);
         }
         HirExprKind::EnumShorthand { args: Some(args), .. } => {
             for arg in args {
-                collect_expr_mut_free_locals(&arg.value, bound, out);
+                collect_expr_mut_free_locals(is_mut, &arg.value, bound, out);
             }
         }
         HirExprKind::MapLit(entries) => {
             for (k, v) in entries {
-                collect_expr_mut_free_locals(k, bound, out);
-                collect_expr_mut_free_locals(v, bound, out);
+                collect_expr_mut_free_locals(is_mut, k, bound, out);
+                collect_expr_mut_free_locals(is_mut, v, bound, out);
             }
         }
         HirExprKind::Provide { providers, body } => {
             for p in providers {
-                collect_expr_mut_free_locals(p, bound, out);
+                collect_expr_mut_free_locals(is_mut, p, bound, out);
             }
-            collect_block_mut_free_locals(body, bound, out);
+            collect_block_mut_free_locals(is_mut, body, bound, out);
         }
         HirExprKind::FormatString { parts } => {
             for p in parts {
                 if let slime_hir::HirFormatPart::Expr { expr: inner, .. } = p {
-                    collect_expr_mut_free_locals(inner, bound, out);
+                    collect_expr_mut_free_locals(is_mut, inner, bound, out);
                 }
             }
         }
         HirExprKind::ComptimeFor { binder, body, .. } => {
             let mut nb = bound.clone();
             nb.insert(*binder);
-            collect_block_mut_free_locals(body, &nb, out);
+            collect_block_mut_free_locals(is_mut, body, &nb, out);
         }
         HirExprKind::When { then_branch, else_branch, .. } => {
-            collect_block_mut_free_locals(then_branch, bound, out);
+            collect_block_mut_free_locals(is_mut, then_branch, bound, out);
             if let Some(other) = else_branch {
-                collect_expr_mut_free_locals(other, bound, out);
+                collect_expr_mut_free_locals(is_mut, other, bound, out);
             }
         }
         HirExprKind::Binary { lhs, rhs, .. }
@@ -352,11 +354,11 @@ pub(crate) fn collect_expr_mut_free_locals(
             base: lhs,
             index: rhs,
         } => {
-            collect_expr_mut_free_locals(lhs, bound, out);
-            collect_expr_mut_free_locals(rhs, bound, out);
+            collect_expr_mut_free_locals(is_mut, lhs, bound, out);
+            collect_expr_mut_free_locals(is_mut, rhs, bound, out);
         }
         HirExprKind::Call { callee, args, .. } => {
-            collect_expr_mut_free_locals(callee, bound, out);
+            collect_expr_mut_free_locals(is_mut, callee, bound, out);
             for a in args {
                 if a.mode == ArgMode::Mut {
                     if let Some((lid, sp)) = place_root_in_expr(&a.value) {
@@ -365,20 +367,20 @@ pub(crate) fn collect_expr_mut_free_locals(
                         }
                     }
                 }
-                collect_expr_mut_free_locals(&a.value, bound, out);
+                collect_expr_mut_free_locals(is_mut, &a.value, bound, out);
             }
         }
         HirExprKind::MethodCall {
             base, method, args, ..
         } => {
-            if is_builtin_mutating_method(method) {
+            if is_mut(expr) || is_builtin_mutating_method(method) {
                 if let Some((lid, sp)) = place_root_in_expr(base) {
                     if !bound.contains(&lid) && !out.iter().any(|(x, _)| *x == lid) {
                         out.push((lid, sp));
                     }
                 }
             }
-            collect_expr_mut_free_locals(base, bound, out);
+            collect_expr_mut_free_locals(is_mut, base, bound, out);
             for a in args {
                 if a.mode == ArgMode::Mut {
                     if let Some((lid, sp)) = place_root_in_expr(&a.value) {
@@ -387,39 +389,39 @@ pub(crate) fn collect_expr_mut_free_locals(
                         }
                     }
                 }
-                collect_expr_mut_free_locals(&a.value, bound, out);
+                collect_expr_mut_free_locals(is_mut, &a.value, bound, out);
             }
         }
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
             for e in es {
-                collect_expr_mut_free_locals(e, bound, out);
+                collect_expr_mut_free_locals(is_mut, e, bound, out);
             }
         }
         HirExprKind::StructLit { fields, rest, .. } => {
             for (_, e, _) in fields {
-                collect_expr_mut_free_locals(e, bound, out);
+                collect_expr_mut_free_locals(is_mut, e, bound, out);
             }
             if let Some(r) = rest {
-                collect_expr_mut_free_locals(r, bound, out);
+                collect_expr_mut_free_locals(is_mut, r, bound, out);
             }
         }
         HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } => {
-            collect_block_mut_free_locals(b, bound, out)
+            collect_block_mut_free_locals(is_mut, b, bound, out)
         }
         HirExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            collect_expr_mut_free_locals(cond, bound, out);
-            collect_block_mut_free_locals(then_branch, bound, out);
+            collect_expr_mut_free_locals(is_mut, cond, bound, out);
+            collect_block_mut_free_locals(is_mut, then_branch, bound, out);
             if let Some(eb) = else_branch {
-                collect_expr_mut_free_locals(eb, bound, out);
+                collect_expr_mut_free_locals(is_mut, eb, bound, out);
             }
         }
         HirExprKind::While { cond, body, .. } => {
-            collect_expr_mut_free_locals(cond, bound, out);
-            collect_block_mut_free_locals(body, bound, out);
+            collect_expr_mut_free_locals(is_mut, cond, bound, out);
+            collect_block_mut_free_locals(is_mut, body, bound, out);
         }
         HirExprKind::For {
             binders,
@@ -427,22 +429,22 @@ pub(crate) fn collect_expr_mut_free_locals(
             body,
             ..
         } => {
-            collect_expr_mut_free_locals(iter, bound, out);
+            collect_expr_mut_free_locals(is_mut, iter, bound, out);
             let mut nb = bound.clone();
             for (_, p) in binders {
                 collect_pat_locals(p, &mut nb);
             }
-            collect_block_mut_free_locals(body, &nb, out);
+            collect_block_mut_free_locals(is_mut, body, &nb, out);
         }
         HirExprKind::Match { scrutinee, arms } => {
-            collect_expr_mut_free_locals(scrutinee, bound, out);
+            collect_expr_mut_free_locals(is_mut, scrutinee, bound, out);
             for a in arms {
                 let mut nb = bound.clone();
                 collect_pat_locals(&a.pattern, &mut nb);
                 if let Some(ref g) = a.guard {
-                    collect_expr_mut_free_locals(g, &nb, out);
+                    collect_expr_mut_free_locals(is_mut, g, &nb, out);
                 }
-                collect_expr_mut_free_locals(&a.body, &nb, out);
+                collect_expr_mut_free_locals(is_mut, &a.body, &nb, out);
             }
         }
         HirExprKind::Closure { params, body, .. } => {
@@ -450,17 +452,17 @@ pub(crate) fn collect_expr_mut_free_locals(
             for (_, p, _) in params {
                 collect_pat_locals(p, &mut nb);
             }
-            collect_expr_mut_free_locals(body, &nb, out);
+            collect_expr_mut_free_locals(is_mut, body, &nb, out);
         }
         HirExprKind::Return(Some(e))
         | HirExprKind::Break { value: Some(e), .. }
         | HirExprKind::Yield(e) => {
-            collect_expr_mut_free_locals(e, bound, out);
+            collect_expr_mut_free_locals(is_mut, e, bound, out);
         }
         HirExprKind::Assert { cond, message } => {
-            collect_expr_mut_free_locals(cond, bound, out);
+            collect_expr_mut_free_locals(is_mut, cond, bound, out);
             if let Some(m) = message {
-                collect_expr_mut_free_locals(m, bound, out);
+                collect_expr_mut_free_locals(is_mut, m, bound, out);
             }
         }
         _ => {}
@@ -469,6 +471,11 @@ pub(crate) fn collect_expr_mut_free_locals(
 
 
 impl Checker<'_> {
+    pub(crate) fn is_mut_receiver(&self, expr: &HirExpr) -> bool {
+        matches!(&expr.kind, HirExprKind::MethodCall { base, .. }
+            if self.mut_access_exprs.contains(&base.id))
+    }
+
     pub(crate) fn check_closure(
         &mut self,
         params: &[(ParamMode, HirPattern, Option<HirType>)],
@@ -535,7 +542,7 @@ impl Checker<'_> {
             }
             let mut mut_caps_set = HashSet::new();
             let mut mut_caps = Vec::new();
-            collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+            collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), body, &bound, &mut mut_caps);
             for (lid, _) in &mut_caps {
                 mut_caps_set.insert(*lid);
             }
@@ -621,7 +628,7 @@ impl Checker<'_> {
                     collect_pat_locals(pat, &mut bound);
                 }
                 let mut free = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut free);
+                collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), body, &bound, &mut free);
                 for (lid, _) in free {
                     if !caps.contains(&lid) {
                         caps.push(lid);
@@ -686,7 +693,7 @@ impl Checker<'_> {
                 let mut caps = Vec::new();
                 collect_expr_free_locals(body, &bound, &mut caps);
                 let mut mut_caps = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), body, &bound, &mut mut_caps);
                 let mut extra_caps = Vec::new();
                 let mut extra_mut = Vec::new();
                 for &(cid, _) in &caps {
@@ -887,7 +894,7 @@ impl Checker<'_> {
                 let mut caps = Vec::new();
                 collect_expr_free_locals(body, &bound, &mut caps);
                 let mut mut_caps = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), body, &bound, &mut mut_caps);
                 if emit {
                     for (cid, cspan) in caps {
                         let is_mut = mut_caps.iter().any(|(m, _)| *m == cid);
@@ -1116,7 +1123,7 @@ impl Checker<'_> {
                 let mut caps = Vec::new();
                 collect_expr_free_locals(body, &bound, &mut caps);
                 let mut mut_caps = Vec::new();
-                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), body, &bound, &mut mut_caps);
                 if let Some(&hit) = mut_caps.first().or_else(|| caps.first()) {
                     out.push(hit);
                 }
@@ -1196,3 +1203,20 @@ impl Checker<'_> {
 
 #[cfg(test)]
 mod tests;
+
+impl CheckResult {
+    /// Reuse the same scope and assignment analysis during MIR lowering.
+    /// Reconstruct method modes from the checked receiver and resolved traits.
+    pub fn mutable_captures(&self, hir: &HirModule, body: &HirExpr, bound: &[LocalId]) -> Vec<LocalId> {
+        let mut captures = Vec::new();
+        let receiver = |call: &HirExpr| {
+            let HirExprKind::MethodCall { base, method, .. } = &call.kind else { return false };
+            views::resolve_method_def(hir, base, method, call.id, &self.expr_types, &self.call_trait_ids)
+                .and_then(|id| hir.fns.get(&id))
+                .and_then(|function| function.params.first())
+                .is_some_and(|p| p.name == "self" && p.mode == ParamMode::Mut)
+        };
+        collect_expr_mut_free_locals(&receiver, body, &bound.iter().copied().collect(), &mut captures);
+        captures.into_iter().map(|(local, _)| local).collect()
+    }
+}

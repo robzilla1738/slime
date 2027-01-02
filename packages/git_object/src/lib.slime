@@ -1,0 +1,77 @@
+//! Build or parse a canonical Git object header without its payload. Types are blob, tree, commit and tag. The header ends with NUL and contains a decimal u64 size without leading zeros. The writer returns bytes written. The parser returns the type length and payload size.
+
+@copy
+pub enum GitObjectError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn valid(kind: [u8]) -> bool {
+    if kind.len() == 3usize { return kind[0usize] == 116u8 && kind[1usize] == 97u8 && kind[2usize] == 103u8 }
+    if kind.len() == 4usize {
+        let blob = kind[0usize] == 98u8 && kind[1usize] == 108u8 && kind[2usize] == 111u8 && kind[3usize] == 98u8
+        return blob || (kind[0usize] == 116u8 && kind[1usize] == 114u8 && kind[2usize] == 101u8 && kind[3usize] == 101u8)
+    }
+    if kind.len() != 6usize { return false }
+    let expected = "commit".as_bytes()
+    for i in 0usize..6usize { if kind[i] != expected[i] { return false } }
+    true
+}
+
+@no_alloc
+pub fn header(kind: [u8], size: u64, mut dst: [u8]) -> Result<usize, GitObjectError> {
+    if !valid(kind) { return Err(.InvalidInput) }
+    let mut n = size
+    let mut digits = 1usize
+    while n >= 10u64 {
+        digits += 1usize
+        n /= 10u64
+    }
+    let end = kind.len() + digits + 1usize
+    if end >= dst.len() { return Err(.Capacity) }
+    for i in 0usize..kind.len() { dst[i] = kind[i] }
+    dst[kind.len()] = 32u8
+    dst[end] = 0u8
+    n = size
+    for i in 0usize..digits {
+        dst[end-1usize-i] = 48u8 + (n%10u64).to_u8()
+        n /= 10u64
+    }
+    Ok(end+1usize)
+}
+
+@no_alloc
+pub fn parse_header(src: [u8]) -> Result<(usize, u64), GitObjectError> {
+    if src.len() < 6usize || src[src.len()-1usize] != 0u8 { return Err(.InvalidInput) }
+    let mut k = 0usize
+    while k < src.len() && src[k] != 32u8 { k += 1usize }
+    if !valid(src[0usize..k]) || src.len()-k < 3usize { return Err(.InvalidInput) }
+    if src[k+1usize] == 48u8 && src.len()-k != 3usize { return Err(.InvalidInput) }
+    let mut n = 0u64
+    for i in (k+1usize)..(src.len()-1usize) {
+        if src[i] < 48u8 || src[i] > 57u8 { return Err(.InvalidInput) }
+        let digit = (src[i]-48u8).to_u64()
+        if n > (18446744073709551615u64-digit)/10u64 { return Err(.Overflow) }
+        n = n*10u64 + digit
+    }
+    Ok((k, n))
+}
+
+test "example" {
+    let mut out = [0u8; 8]
+    assert header("tree".as_bytes(), 11u64, mut out)? == 8usize
+    let (k, len) = parse_header(out)?
+    assert k == 4usize && len == 11u64
+}
+
+test "boundaries" {
+    let mut out = [0u8; 28]
+    assert header("commit".as_bytes(), 18446744073709551615u64, mut out)? == 28usize
+    let (k, n) = parse_header(out)?
+    assert k == 6usize && n == 18446744073709551615u64
+    out[26usize] = 54u8
+    assert parse_header(out).is_err()
+    assert parse_header([116u8,97u8,103u8,32u8,48u8,48u8,0u8]).is_err()
+}

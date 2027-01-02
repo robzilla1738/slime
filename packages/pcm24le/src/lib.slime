@@ -1,0 +1,56 @@
+//! Read and write signed 24-bit little-endian PCM. Pass i32 samples from -8388608 through 8388607. Packing validates every sample before writing and returns bytes. Unpacking rejects incomplete triples and returns samples.
+
+@copy
+pub enum Pcm24leError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn pack(src: [i32], mut dst: [u8]) -> Result<usize, Pcm24leError> {
+    if dst.len()/3usize < src.len() { return Err(.Capacity) }
+    for i in 0usize..src.len() {
+        if src[i] < -8388608i32 || src[i] > 8388607i32 { return Err(.InvalidInput) }
+    }
+    for i in 0usize..src.len() {
+        let x = if src[i] < 0i32 { src[i]+16777216i32 } else { src[i] }
+        let at = i*3usize
+        dst[at] = (x%256i32).to_u8()
+        dst[at+1usize] = ((x/256i32)%256i32).to_u8()
+        dst[at+2usize] = (x/65536i32).to_u8()
+    }
+    Ok(src.len()*3usize)
+}
+
+@no_alloc
+pub fn unpack(src: [u8], mut dst: [i32]) -> Result<usize, Pcm24leError> {
+    if src.len()%3usize != 0usize { return Err(.InvalidShape) }
+    let n = src.len()/3usize
+    if dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let at = i*3usize
+        let x = src[at].to_i32() + src[at+1usize].to_i32()*256i32 + src[at+2usize].to_i32()*65536i32
+        dst[i] = if x >= 8388608i32 { x-16777216i32 } else { x }
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut data = [0u8; 6]
+    let mut out = [0i32; 2]
+    assert pack([-2i32,256i32], mut data)? == 6usize
+    assert data[0usize] == 254u8 && data[4usize] == 1u8
+    assert unpack(data, mut out)? == 2usize
+    assert out[0usize] == -2i32
+}
+
+test "boundaries" {
+    let mut bytes = [7u8; 6]
+    let mut y = [0i32; 2]
+    assert pack([1i32,8388608i32], mut bytes).is_err()
+    assert bytes[0usize] == 7u8
+    assert unpack([0u8; 2], mut y).is_err()
+    assert pack([-8388608i32,8388607i32], mut bytes)? == 6usize
+    assert unpack(bytes, mut y)? == 2usize && y[0usize] == -8388608i32 && y[1usize] == 8388607i32
+}

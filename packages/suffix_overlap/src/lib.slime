@@ -1,0 +1,59 @@
+//! Compute adjacent common prefix lengths in suffix array order using Kasai's linear scan. The first value is zero. Validate all offsets, uniqueness and lexical order before writing output. Provide one scratch cell and one output cell per byte. Scratch may change on invalid input.
+
+@copy
+pub enum SuffixOverlapError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn adjacent(data: [u8], order: [usize], mut rank: [usize], mut out: [usize]) -> Result<usize, SuffixOverlapError> {
+    let n = data.len()
+    if order.len() != n { return Err(.InvalidShape) }
+    if rank.len() < n || out.len() < n { return Err(.Capacity) }
+    for i in 0usize..n { rank[i] = n }
+    for i in 0usize..n {
+        let pos = order[i]
+        if pos >= n || rank[pos] != n { return Err(.InvalidInput) }
+        rank[pos] = i
+    }
+    for i in 1usize..n {
+        let a = order[i - 1usize]
+        let b = order[i]
+        if data[a] > data[b] { return Err(.InvalidInput) }
+        if data[a] == data[b] && (b + 1usize == n || (a + 1usize < n && rank[a + 1usize] >= rank[b + 1usize])) {
+            return Err(.InvalidInput)
+        }
+    }
+    let mut matched = 0usize
+    for i in 0usize..n {
+        let k = rank[i]
+        if k == 0usize {
+            out[k] = 0usize
+            matched = 0usize
+        } else {
+            let j = order[k - 1usize]
+            while matched < n - i && matched < n - j && data[i + matched] == data[j + matched] { matched += 1usize }
+            out[k] = matched
+            if matched > 0usize { matched -= 1usize }
+        }
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut rank = [0usize; 4]
+    let mut out = [0usize; 4]
+    assert adjacent("abab".as_bytes(), [2usize, 0usize, 3usize, 1usize], mut rank, mut out)? == 4usize
+    assert out[1usize] == 2usize && out[3usize] == 1usize
+}
+
+test "boundaries" {
+    let mut rank = [0usize; 2]
+    let mut out = [7usize; 2]
+    assert adjacent("aa".as_bytes(), [0usize, 1usize], mut rank, mut out).is_err()
+    assert adjacent("aa".as_bytes(), [1usize, 1usize], mut rank, mut out).is_err()
+    assert adjacent("aa".as_bytes(), [8usize, 0usize], mut rank, mut out).is_err()
+    assert out[0usize] == 7usize
+}

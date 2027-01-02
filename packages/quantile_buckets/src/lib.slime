@@ -1,0 +1,37 @@
+//! Classify samples against an ordered list of integer cut points by binary search. Output the number of cut points less than or equal to each sample, counting ties separately. Return samples written. Reject decreasing cut points or a short output before writes.
+
+@copy
+pub enum QuantileBucketsError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn classify(values: [i32], cuts: [i32], mut dst: [usize]) -> Result<usize, QuantileBucketsError> {
+    if dst.len() < values.len() { return Err(.Capacity) }
+    for i in 1usize..cuts.len() {
+        if cuts[i] < cuts[i-1usize] { return Err(.InvalidInput) }
+    }
+    for i in 0usize..values.len() {
+        let mut lo = 0usize
+        let mut hi = cuts.len()
+        while lo < hi {
+            let mid = lo+(hi-lo)/2usize
+            if cuts[mid] <= values[i] { lo = mid+1usize } else { hi = mid }
+        }
+        dst[i] = lo
+    }
+    Ok(values.len())
+}
+
+test "example" {
+    let mut dst = [0usize; 3]
+    assert classify([-1i32,0i32,1i32],[0i32,0i32,1i32],mut dst)? == 3usize
+    assert dst[0usize] == 0usize && dst[1usize] == 2usize && dst[2usize] == 3usize
+}
+
+test "boundaries" {
+    let mut dst = [7usize; 1]
+    assert classify([0i32],[1i32,0i32],mut dst).is_err()
+    assert dst[0usize] == 7usize
+}

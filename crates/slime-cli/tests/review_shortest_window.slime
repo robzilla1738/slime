@@ -1,0 +1,35 @@
+use std.io.fmt_f64_shortest
+
+// With three sentinel bytes and an exact-sized destination, the sign and
+// exponent must fit. Removing one byte must leave the entire buffer intact.
+fn verify(bits: u64, want: str) {
+    let v = f64.from_bits(bits)
+    let mut data = [222u8; 40]
+    let end = want.len() + 3usize
+    let start = heap_allocs()
+    let Err(.BufferTooSmall) = fmt_f64_shortest(v, mut data[..end-1usize], 3usize) else { assert false; return }
+    for i in 0usize..40usize { assert data[i] == 222u8 }
+    assert fmt_f64_shortest(v, mut data[..end], 3usize).unwrap() == want.len()
+    assert heap_allocs() == start
+    assert data[2usize] == 222u8 && data[end] == 222u8
+    assert str.view_utf8(data[3usize..end]).unwrap() == want
+}
+
+pub fn main() -> i32 {
+    verify(0x3ee4f8b588e368f0u64, "9.999999999999999e-6")
+    verify(0x3ee4f8b588e368f1u64, "0.00001")
+    verify(0x3ee4f8b588e368f2u64, "0.000010000000000000003")
+    verify(0xc341c37937e08001u64, "-1.0000000000000002e+16")
+    verify(0xc341c37937e08000u64, "-1e+16")
+    verify(0xc341c37937e07fffu64, "-9999999999999998.0")
+    verify(0x433fffffffffffffu64, "9007199254740991.0")
+    verify(0x4340000000000000u64, "9007199254740992.0")
+    verify(0x4340000000000001u64, "9007199254740994.0")
+    verify(0x80a18e3b9b37416au64, "-1.2500000000000002e-305")
+    verify(0x80a18e3b9b374169u64, "-1.25e-305")
+    verify(0x80a18e3b9b374168u64, "-1.2499999999999997e-305")
+    verify(0x6ab8a1f508c114a9u64, "1.2356859324999998e+206")
+    verify(0x6ab8a1f508c114aau64, "1.2356859325e+206")
+    verify(0x6ab8a1f508c114abu64, "1.2356859325000002e+206")
+    0i32
+}

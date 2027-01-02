@@ -1,0 +1,50 @@
+//! Linear-time running minima and maxima on bytes. Supply a scratch queue of at least one window and output for twice the number of complete windows. Output stores all minima followed by all maxima. The window width must be positive and fit the input.
+
+@copy
+pub enum RollingBoundsError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn extrema(src: [u8], width: usize, mut queue: [usize], mut out: [u8]) -> Result<(), RollingBoundsError> {
+    if width == 0usize || width > src.len() { return Err(.InvalidShape) }
+    let count = src.len() - width + 1usize
+    if queue.len() < width || out.len() / 2usize < count { return Err(.Capacity) }
+    for pass in 0usize..2usize {
+        let mut head = 0usize
+        let mut size = 0usize
+        for i in 0usize..src.len() {
+            if size > 0usize && i - queue[head] >= width {
+                head = (head + 1usize) % width
+                size -= 1usize
+            }
+            while size > 0usize {
+                let last = src[queue[(head + size - 1usize) % width]]
+                if (pass == 0usize && last < src[i]) || (pass == 1usize && last > src[i]) { break }
+                size -= 1usize
+            }
+            queue[(head + size) % width] = i
+            size += 1usize
+            if i + 1usize >= width { out[pass * count + (i + 1usize - width)] = src[queue[head]] }
+        }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut result = [0u8; 6]
+    let mut queue = [0usize; 2]
+    extrema([1u8, 5u8, 4u8, 7u8], 2usize, mut queue, mut result)?
+    assert result[0usize] == 1u8 && result[1usize] == 4u8 && result[2usize] == 4u8
+    assert result[3usize] == 5u8 && result[4usize] == 5u8 && result[5usize] == 7u8
+}
+
+test "reject zero window and short queue" {
+    let mut result = [9u8; 4]
+    let mut queue = [0usize; 1]
+    assert extrema([1u8, 2u8], 0usize, mut queue, mut result).is_err()
+    assert extrema([1u8, 2u8], 2usize, mut queue, mut result).is_err()
+    assert result[0usize] == 9u8
+}

@@ -1,0 +1,60 @@
+//! Stable ascending lexicographic order for two parallel i32 columns. Returns the row count and writes zero-based row indices. Supply separate scratch and output slices with at least one slot per row. Checks shape and capacity before writing. Iterative merge sort uses O(n log n) time.
+
+@copy
+pub enum ColumnOrderError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn before(a: [i32], b: [i32], i: usize, j: usize) -> bool {
+    a[i] < a[j] || (a[i] == a[j] && b[i] <= b[j])
+}
+
+@no_alloc
+pub fn order(a: [i32], b: [i32], mut scratch: [usize], mut out: [usize]) -> Result<usize, ColumnOrderError> {
+    let n = a.len()
+    if n != b.len() { return Err(.InvalidShape) }
+    if scratch.len() < n || out.len() < n { return Err(.Capacity) }
+    for i in 0usize..n { out[i] = i }
+    let mut width = 1usize
+    while width < n {
+        let mut start = 0usize
+        while start < n {
+            let mid = if n - start < width { n } else { start + width }
+            let end = if n - mid < width { n } else { mid + width }
+            let mut i = start
+            let mut j = mid
+            for k in start..end {
+                if j == end || (i < mid && before(a, b, out[i], out[j])) {
+                    scratch[k] = out[i]
+                    i += 1usize
+                } else {
+                    scratch[k] = out[j]
+                    j += 1usize
+                }
+            }
+            start = end
+        }
+        for i in 0usize..n { out[i] = scratch[i] }
+        if width >= n - width { break }
+        width *= 2usize
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0usize; 3]
+    let mut scratch = [0usize; 3]
+    assert order([5i32, 1i32, 1i32], [3i32, 8i32, 7i32], mut scratch, mut out)? == 3usize
+    assert out[0usize] == 2usize && out[1usize] == 1usize && out[2usize] == 0usize
+}
+
+test "boundaries" {
+    let mut out = [7usize; 2]
+    let mut scratch = [9usize; 2]
+    assert order([2i32], [1i32, 2i32], mut scratch, mut out).is_err()
+    assert out[0usize] == 7usize && scratch[0usize] == 9usize
+    assert order([1i32, 1i32], [0i32, 0i32], mut scratch, mut out)? == 2usize
+    assert out[0usize] == 0usize && out[1usize] == 1usize
+}

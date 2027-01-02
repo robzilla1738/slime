@@ -1,0 +1,200 @@
+// Primitive values checked at runtime by typeof and string or number overloads.
+use std.io.{parse_f64_slice, is_finite_f64, is_neg_zero_f64}
+
+pub struct TsFlag { pub key: String, pub value: bool }
+pub enum TsValue {
+    Num(f64), Text(String), Flag(bool), Options(Vec<TsFlag>), EmptyArray, Null, Undefined,
+}
+
+impl TsValue {
+    pub fn kind(self) -> str {
+        match self {
+            TsValue.Num(_) => "number",
+            TsValue.Text(_) => "string",
+            TsValue.Flag(_) => "boolean",
+            TsValue.Undefined => "undefined",
+            _ => "object",
+        }
+    }
+
+    pub fn truthy(self) -> bool {
+        match self {
+            TsValue.Flag(b) => b,
+            TsValue.Text(t) => t.len() != 0usize,
+            TsValue.Num(n) => n == n && n != 0.0f64,
+            TsValue.Null => false,
+            TsValue.Undefined => false,
+            _ => true,
+        }
+    }
+
+    pub fn get_flag(self, name: str) -> TsValue {
+        if let TsValue.Options(props) = self {
+            for i in 0usize..props.len() {
+                if props[i].key.as_str() == name { return TsValue.Flag(props[i].value) }
+            }
+        }
+        TsValue.Undefined
+    }
+
+    pub fn number(self) -> f64 {
+        match self { TsValue.Num(n) => n, _ => 0.0f64 / 0.0f64 }
+    }
+
+    pub fn finite(self) -> bool { is_finite_f64(self.number()) }
+
+    pub fn nan(self) -> bool {
+        match self { TsValue.Num(n) => n != n, _ => false }
+    }
+
+    pub fn same(self, other: TsValue) -> bool {
+        if self.kind() != other.kind() { return false }
+        match self {
+            TsValue.Num(n) => n == other.number(),
+            TsValue.Flag(b) => b == other.truthy(),
+            TsValue.Text(t) => t.as_str() == other.display().as_str(),
+            TsValue.Null => match other { TsValue.Null => true, _ => false },
+            TsValue.Undefined => true,
+            _ => false,
+        }
+    }
+
+    // Object.is underlies Jest toBe and Node assert.strictEqual, unlike ===.
+    pub fn identical(self, other: TsValue) -> bool {
+        if self.kind() == "number" && other.kind() == "number" {
+            let a = self.number()
+            let b = other.number()
+            if a != a { return b != b }
+            if a == 0.0f64 && b == 0.0f64 { return is_neg_zero_f64(a) == is_neg_zero_f64(b) }
+        }
+        self.same(other)
+    }
+
+    pub fn owned(self) -> TsValue {
+        match self {
+            TsValue.Num(n) => TsValue.Num(n),
+            TsValue.Text(t) => TsValue.Text(String.from(t.as_str())),
+            TsValue.Flag(b) => TsValue.Flag(b),
+            TsValue.Null => TsValue.Null,
+            TsValue.Undefined => TsValue.Undefined,
+            TsValue.EmptyArray => TsValue.EmptyArray,
+            TsValue.Options(items) => {
+                let mut copy: Vec<TsFlag> = Vec.new()
+                for i in 0usize..items.len() {
+                    copy.push(TsFlag { key: String.from(items[i].key.as_str()), value: items[i].value })
+                }
+                TsValue.Options(copy)
+            },
+        }
+    }
+
+    pub fn add(self, other: TsValue) -> TsValue {
+        if self.kind() == "string" || other.kind() == "string" {
+            let mut out = self.display()
+            out.push_str(other.display().as_str())
+            return TsValue.Text(out)
+        }
+        TsValue.Num(self.number() + other.number())
+    }
+
+    pub fn display(self) -> String {
+        match self {
+            TsValue.Num(n) => if n == 0.0f64 { String.from("0") } else { "{n}" },
+            TsValue.Text(t) => String.from(t.as_str()),
+            TsValue.Flag(b) => b.to_string(),
+            TsValue.Null => String.from("null"),
+            TsValue.Undefined => String.from("undefined"),
+            TsValue.EmptyArray => String.new(),
+            TsValue.Options(_) => String.from("[object Object]"),
+        }
+    }
+
+    pub fn json(self) -> String {
+        match self {
+            TsValue.Text(t) => quoted(t.as_str()),
+            TsValue.Num(n) => if is_finite_f64(n) { TsValue.Num(n).display() } else { String.from("null") },
+            TsValue.EmptyArray => String.from("[]"),
+            TsValue.Options(props) => {
+                let mut out = String.from("{{")
+                for i in 0usize..props.len() {
+                    if i > 0usize { out.push_str(",") }
+                    out.push_str(quoted(props[i].key.as_str()).as_str())
+                    out.push_str(":")
+                    out.push_str(props[i].value.to_string().as_str())
+                }
+                out.push_str("}}")
+                out
+            },
+            TsValue.Flag(b) => b.to_string(),
+            TsValue.Null => String.from("null"),
+            TsValue.Undefined => String.from("undefined"),
+        }
+    }
+
+    pub fn length(self) -> f64 {
+        let value = self.display()
+        let bytes = value.as_bytes()
+        let mut size = 0.0f64
+        for i in 0usize..bytes.len() {
+            let c = bytes[i]
+            if c < 128u8 || c >= 192u8 { size += 1.0f64 }
+            if c >= 240u8 { size += 1.0f64 }
+        }
+        size
+    }
+
+    pub fn rounded(self) -> TsValue {
+        let n = self.number()
+        if n == 0.0f64 || !is_finite_f64(n) { return TsValue.Num(n) }
+        if n < 0.0f64 && n >= -0.5f64 { return TsValue.Num(-0.0f64) }
+        let lo = n.floor()
+        TsValue.Num(if n - lo >= 0.5f64 { lo + 1.0f64 } else { lo })
+    }
+
+    pub fn parse_number(self) -> TsValue {
+        let input = self.display()
+        let txt = input.as_str()
+        let mut normalized = String.new()
+        if txt.starts_with("-.") {
+            normalized.push_str("-0")
+            normalized.push_str(txt[1usize..txt.len()])
+        } else {
+            if txt.starts_with(".") { normalized.push_str("0") }
+            normalized.push_str(txt)
+        }
+        match parse_f64_slice(normalized.as_bytes(), 0usize, normalized.len()) {
+            Ok(n) => TsValue.Num(n),
+            Err(_) => TsValue.Num(0.0f64 / 0.0f64),
+        }
+    }
+}
+
+fn quoted(s: str) -> String {
+    let mut out = String.from("\"")
+    let b = s.as_bytes()
+    let mut start = 0usize
+    for i in 0usize..b.len() {
+        let c = b[i]
+        if c > 31u8 && c != 34u8 && c != 92u8 { continue }
+        out.push_str(s[start..i])
+        start = i + 1usize
+        out.push_str("\\")
+        if c == 34u8 || c == 92u8 { out.push_str(s[i..start]) }
+        else if c == 8u8 { out.push_str("b") }
+        else if c == 9u8 { out.push_str("t") }
+        else if c == 10u8 { out.push_str("n") }
+        else if c == 12u8 { out.push_str("f") }
+        else if c == 13u8 { out.push_str("r") }
+        else {
+            let digits = "0123456789abcdef"
+            let hi = (c / 16u8).to_usize()
+            let lo = (c % 16u8).to_usize()
+            out.push_str("u00")
+            out.push_str(digits[hi..(hi + 1usize)])
+            out.push_str(digits[lo..(lo + 1usize)])
+        }
+    }
+    out.push_str(s[start..s.len()])
+    out.push_str("\"")
+    out
+}

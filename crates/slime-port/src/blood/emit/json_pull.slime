@@ -1,0 +1,642 @@
+// Strict RFC 8259 pull parser, writer, and scalar JSON codecs matching Blood's
+// std.json.MAX_DEPTH (128) and surrogate rejection policy. Zero heap allocation
+// on the pull path.
+@copy
+pub enum _BloodJsonKind { Null, Bool, Number, Str, Array, Object }
+@copy
+pub enum _BloodJsonSurrogate { Replace, Reject }
+
+fn _blood_json_hex(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+    else { -1i32 }
+}
+
+fn _blood_json_hex4(src: [u8], at: usize) -> i32 {
+    if src.len() - at < 4usize { return -1i32 }
+    let a = _blood_json_hex(src[at])
+    let b = _blood_json_hex(src[at + 1usize])
+    let c = _blood_json_hex(src[at + 2usize])
+    let d = _blood_json_hex(src[at + 3usize])
+    if a < 0i32 || b < 0i32 || c < 0i32 || d < 0i32 { return -1i32 }
+    (a << 12u32) | (b << 8u32) | (c << 4u32) | d
+}
+
+fn _blood_json_skip_ws_usize(src: [u8], start: usize) -> usize {
+    let mut i = start
+    while i < src.len() {
+        let c = src[i]
+        if c != 32u8 && c != 10u8 && c != 13u8 && c != 9u8 { break }
+        i += 1usize
+    }
+    i
+}
+
+fn _blood_json_scan_str(src: [u8], start: usize, reject: bool) -> Result<usize, _BloodJsonBad> {
+    if start >= src.len() || src[start] != 34u8 {
+        return Err(_blood_bad(start.to_u64(), if start >= src.len() { .End } else { .Other }))
+    }
+    let mut i = start + 1usize
+    while i < src.len() {
+        let b = src[i]
+        if b < 32u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+        if b == 34u8 {
+            if str.view_utf8(src[start + 1usize..i]).is_none() {
+                return Err(_blood_bad((start + 1usize).to_u64(), .Other))
+            }
+            return Ok(i + 1usize)
+        }
+        if b == 92u8 {
+            if src.len() - i < 2usize { return Err(_blood_bad(src.len().to_u64(), .End)) }
+            let esc = src[i + 1usize]
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8 || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8 {
+                i += 2usize
+            } else if esc == 117u8 {
+                if src.len() - i < 6usize { return Err(_blood_bad(src.len().to_u64(), .End)) }
+                let u1 = _blood_json_hex4(src, i + 2usize)
+                if u1 < 0i32 { return Err(_blood_bad(i.to_u64(), .Other)) }
+                if u1 >= 55296i32 && u1 <= 56319i32 {
+                    if src.len() - i >= 12usize && src[i + 6usize] == 92u8 && src[i + 7usize] == 117u8 {
+                        let u2 = _blood_json_hex4(src, i + 8usize)
+                        if u2 >= 56320i32 && u2 <= 57343i32 {
+                            i += 12usize
+                        } else if reject {
+                            return Err(_blood_bad(i.to_u64(), .Other))
+                        } else {
+                            i += 6usize
+                        }
+                    } else if reject {
+                        return Err(_blood_bad(i.to_u64(), .Other))
+                    } else {
+                        i += 6usize
+                    }
+                } else if u1 >= 56320i32 && u1 <= 57343i32 {
+                    if reject { return Err(_blood_bad(i.to_u64(), .Other)) }
+                    i += 6usize
+                } else {
+                    i += 6usize
+                }
+            } else {
+                return Err(_blood_bad(i.to_u64(), .Other))
+            }
+        } else {
+            i += 1usize
+        }
+    }
+    Err(_blood_bad(src.len().to_u64(), .End))
+}
+
+fn _blood_json_scan_num(src: [u8], start: usize) -> Result<usize, _BloodJsonBad> {
+    let mut i = start
+    if i < src.len() && src[i] == 45u8 { i += 1usize }
+    if i >= src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+    if src[i] == 48u8 {
+        i += 1usize
+    } else if src[i] >= 49u8 && src[i] <= 57u8 {
+        i += 1usize
+        while i < src.len() && src[i] >= 48u8 && src[i] <= 57u8 { i += 1usize }
+    } else {
+        return Err(_blood_bad(i.to_u64(), .Other))
+    }
+    if i < src.len() && src[i] == 46u8 {
+        i += 1usize
+        if i >= src.len() || src[i] < 48u8 || src[i] > 57u8 {
+            return Err(_blood_bad(i.to_u64(), .Other))
+        }
+        while i < src.len() && src[i] >= 48u8 && src[i] <= 57u8 { i += 1usize }
+    }
+    if i < src.len() && (src[i] == 101u8 || src[i] == 69u8) {
+        i += 1usize
+        if i < src.len() && (src[i] == 43u8 || src[i] == 45u8) { i += 1usize }
+        if i >= src.len() || src[i] < 48u8 || src[i] > 57u8 {
+            return Err(_blood_bad(i.to_u64(), .Other))
+        }
+        while i < src.len() && src[i] >= 48u8 && src[i] <= 57u8 { i += 1usize }
+    }
+    Ok(i)
+}
+
+fn _blood_json_match_lit(src: [u8], start: usize, lit: [u8]) -> Result<usize, _BloodJsonBad> {
+    if src.len() - start < lit.len() { return Err(_blood_bad(start.to_u64(), .Other)) }
+    for j in 0usize..lit.len() {
+        if src[start + j] != lit[j] { return Err(_blood_bad((start + j).to_u64(), .Other)) }
+    }
+    Ok(start + lit.len())
+}
+
+fn _blood_json_peek_at(src: [u8], start: usize) -> Result<_BloodJsonKind, _BloodJsonBad> {
+    let i = _blood_json_skip_ws_usize(src, start)
+    if i >= src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+    let c = src[i]
+    if c == 123u8 { Ok(.Object) }
+    else if c == 91u8 { Ok(.Array) }
+    else if c == 34u8 { Ok(.Str) }
+    else if c == 110u8 { Ok(.Null) }
+    else if c == 116u8 || c == 102u8 { Ok(.Bool) }
+    else if c == 45u8 || (c >= 48u8 && c <= 57u8) { Ok(.Number) }
+    else { Err(_blood_bad(i.to_u64(), .Other)) }
+}
+
+fn _blood_json_scan_value(src: [u8], start: usize, depth: usize, reject: bool) -> Result<usize, _BloodJsonBad> {
+    let mut i = _blood_json_skip_ws_usize(src, start)
+    if i >= src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+    let c = src[i]
+    if c == 34u8 { return _blood_json_scan_str(src, i, reject) }
+    if c == 110u8 { return _blood_json_match_lit(src, i, [110u8, 117u8, 108u8, 108u8]) }
+    if c == 116u8 { return _blood_json_match_lit(src, i, [116u8, 114u8, 117u8, 101u8]) }
+    if c == 102u8 { return _blood_json_match_lit(src, i, [102u8, 97u8, 108u8, 115u8, 101u8]) }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) { return _blood_json_scan_num(src, i) }
+    if c != 91u8 && c != 123u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+    if depth >= 128usize { return Err(_blood_bad(i.to_u64(), .Other)) }
+    let is_obj = c == 123u8
+    let close = if is_obj { 125u8 } else { 93u8 }
+    i = _blood_json_skip_ws_usize(src, i + 1usize)
+    if i >= src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+    if src[i] == close { return Ok(i + 1usize) }
+    loop {
+        if is_obj {
+            i = _blood_json_scan_str(src, i, reject)?
+            i = _blood_json_skip_ws_usize(src, i)
+            if i >= src.len() || src[i] != 58u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+            i += 1usize
+        }
+        i = _blood_json_scan_value(src, i, depth + 1usize, reject)?
+        i = _blood_json_skip_ws_usize(src, i)
+        if i >= src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+        if src[i] == close { return Ok(i + 1usize) }
+        if src[i] != 44u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+        i = _blood_json_skip_ws_usize(src, i + 1usize)
+        if i >= src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+    }
+}
+
+view struct _BloodJsonPull {
+    src: [u8],
+    pos: usize,
+    depth: usize,
+    reject: bool,
+    // 1 = array first, 2 = array rest, 3 = object first, 4 = object rest
+    stack: [u8; 128],
+}
+
+impl _BloodJsonPull {
+    fn with_surrogates(src: [u8], policy: _BloodJsonSurrogate) -> _BloodJsonPull from src {
+        let reject = match policy { .Reject => true, .Replace => false }
+        _BloodJsonPull { src: src, pos: 0usize, depth: 0usize, reject: reject, stack: [0u8; 128] }
+    }
+    fn offset(self) -> u64 { self.pos.to_u64() }
+    fn at_end(self) -> bool { _blood_json_skip_ws_usize(self.src, self.pos) == self.src.len() }
+    fn peek_kind(self) -> Result<_BloodJsonKind, _BloodJsonBad> {
+        _blood_json_peek_at(self.src, self.pos)
+    }
+    fn enter_array(mut self) -> Result<(), _BloodJsonBad> {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        if i >= self.src.len() || self.src[i] != 91u8 || self.depth >= 128usize {
+            return Err(_blood_bad(i.to_u64(), if i >= self.src.len() { .End } else { .Other }))
+        }
+        self.stack[self.depth] = 1u8
+        self.depth += 1usize
+        self.pos = i + 1usize
+        Ok(())
+    }
+    fn enter_object(mut self) -> Result<(), _BloodJsonBad> {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        if i >= self.src.len() || self.src[i] != 123u8 || self.depth >= 128usize {
+            return Err(_blood_bad(i.to_u64(), if i >= self.src.len() { .End } else { .Other }))
+        }
+        self.stack[self.depth] = 3u8
+        self.depth += 1usize
+        self.pos = i + 1usize
+        Ok(())
+    }
+    fn next_elem_kind(mut self) -> Result<Option<_BloodJsonKind>, _BloodJsonBad> {
+        if self.depth == 0usize { return Err(_blood_bad(self.pos.to_u64(), .Other)) }
+        let idx = self.depth - 1usize
+        let st = self.stack[idx]
+        if st != 1u8 && st != 2u8 { return Err(_blood_bad(self.pos.to_u64(), .Other)) }
+        let mut i = _blood_json_skip_ws_usize(self.src, self.pos)
+        if i >= self.src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+        if self.src[i] == 93u8 {
+            self.depth = idx
+            self.pos = i + 1usize
+            return Ok(None)
+        }
+        if st == 2u8 {
+            if self.src[i] != 44u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+            i = _blood_json_skip_ws_usize(self.src, i + 1usize)
+            if i >= self.src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+        } else {
+            self.stack[idx] = 2u8
+        }
+        self.pos = i
+        Ok(Some(_blood_json_peek_at(self.src, i)?))
+    }
+    fn next_field_key(mut self) -> Result<Option<[u8]>, _BloodJsonBad> from self {
+        if self.depth == 0usize { return Err(_blood_bad(self.pos.to_u64(), .Other)) }
+        let idx = self.depth - 1usize
+        let st = self.stack[idx]
+        if st != 3u8 && st != 4u8 { return Err(_blood_bad(self.pos.to_u64(), .Other)) }
+        let mut i = _blood_json_skip_ws_usize(self.src, self.pos)
+        if i >= self.src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+        if self.src[i] == 125u8 {
+            self.depth = idx
+            self.pos = i + 1usize
+            return Ok(None)
+        }
+        if st == 4u8 {
+            if self.src[i] != 44u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+            i = _blood_json_skip_ws_usize(self.src, i + 1usize)
+            if i >= self.src.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+        } else {
+            self.stack[idx] = 4u8
+        }
+        let end = _blood_json_scan_str(self.src, i, self.reject)?
+        let after = _blood_json_skip_ws_usize(self.src, end)
+        if after >= self.src.len() || self.src[after] != 58u8 {
+            return Err(_blood_bad(after.to_u64(), .Other))
+        }
+        self.pos = after + 1usize
+        Ok(Some(self.src[i + 1usize..end - 1usize]))
+    }
+    fn read_str_raw(mut self) -> Result<[u8], _BloodJsonBad> from self {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        let end = _blood_json_scan_str(self.src, i, self.reject)?
+        self.pos = end
+        Ok(self.src[i + 1usize..end - 1usize])
+    }
+    fn read_str(mut self) -> Result<_PullText, _BloodJsonBad> {
+        let raw = self.read_str_raw()?
+        let mut text = _PullText.new()
+        let mut buf = [0u8; 4]
+        let mut at = 0usize
+        while at < raw.len() {
+            let end = _blood_json_find_escape(raw, at.to_u64()).to_usize()
+            if end != at {
+                let Some(chunk) = str.view_utf8(raw[at..end]) else { return Err(_blood_bad(at.to_u64(), .Other)) }
+                text.push_str(chunk)
+                at = end
+            }
+            if at == raw.len() { break }
+            let n = _blood_json_escape(raw, mut at, mut buf, self.reject)
+            if n == 0usize { return Err(_blood_bad(at.to_u64(), .Other)) }
+            text.push_str(str.view_utf8(buf[..n]).unwrap())
+        }
+        Ok(take text)
+    }
+    fn read_raw(mut self) -> Result<[u8], _BloodJsonBad> from self {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        let end = _blood_json_scan_value(self.src, i, self.depth, self.reject)?
+        self.pos = end
+        Ok(self.src[i..end])
+    }
+    fn skip_value(mut self) -> Result<(), _BloodJsonBad> {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        self.pos = _blood_json_scan_value(self.src, i, self.depth, self.reject)?
+        Ok(())
+    }
+    fn read_null(mut self) -> Result<(), _BloodJsonBad> {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        self.pos = _blood_json_match_lit(self.src, i, [110u8, 117u8, 108u8, 108u8])?
+        Ok(())
+    }
+    fn read_i64(mut self) -> Result<i64, _BloodJsonBad> {
+        let i = _blood_json_skip_ws_usize(self.src, self.pos)
+        let end = _blood_json_scan_num(self.src, i)?
+        let value = _blood_json_parse_i64_slice(self.src[i..end], i.to_u64())?
+        self.pos = end
+        Ok(value)
+    }
+}
+
+fn _blood_json_parse_i64_slice(tok: [u8], err_at: u64) -> Result<i64, _BloodJsonBad> {
+    if tok.len() == 0usize { return Err(_blood_bad(err_at, .Other)) }
+    let neg = tok[0] == 45u8
+    let start = if neg { 1usize } else { 0usize }
+    if start >= tok.len() { return Err(_blood_bad(err_at, .Other)) }
+    let limit = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let mut acc = 0u64
+    for j in start..tok.len() {
+        let c = tok[j]
+        if c < 48u8 || c > 57u8 { return Err(_blood_bad(err_at, .Number)) }
+        let d = (c - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 { return Err(_blood_bad(err_at, .Number)) }
+        acc = acc * 10u64 + d
+    }
+    if neg {
+        if acc == 0u64 { Ok(0i64) }
+        else if acc == 9223372036854775808u64 { Ok(-9223372036854775807i64 - 1i64) }
+        else { Ok(-(acc.to_i64())) }
+    } else {
+        Ok(acc.to_i64())
+    }
+}
+
+fn _blood_json_parse_u64_slice(tok: [u8], err_at: u64) -> Result<u64, _BloodJsonBad> {
+    if tok.len() == 0usize || tok[0] == 45u8 { return Err(_blood_bad(err_at, .Number)) }
+    let limit = 18446744073709551615u64
+    let mut acc = 0u64
+    for j in 0usize..tok.len() {
+        let c = tok[j]
+        if c < 48u8 || c > 57u8 { return Err(_blood_bad(err_at, .Number)) }
+        let d = (c - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 { return Err(_blood_bad(err_at, .Number)) }
+        acc = acc * 10u64 + d
+    }
+    Ok(acc)
+}
+
+fn _blood_json_raw_or_null(mut out: [u8], mut at: u64, raw: str) {
+    let bytes = raw.as_bytes()
+    let start = _blood_json_skip_ws_usize(bytes, 0usize)
+    let valid = if start < bytes.len() {
+        match _blood_json_scan_value(bytes, start, 0usize, true) {
+            Ok(end) => _blood_json_skip_ws_usize(bytes, end) == bytes.len(),
+            Err(_) => false,
+        }
+    } else { false }
+    if valid { _blood_json_raw(mut out, mut at, raw) }
+    else { _blood_json_raw(mut out, mut at, "null") }
+}
+
+fn _blood_json_put_u64(mut out: [u8], mut at: u64, value: u64) {
+    let mut buf = [0u8; 20]
+    let mut n = 0usize
+    let mut v = value
+    if v == 0u64 { _blood_json_put(mut out, mut at, 48u8); return }
+    while v > 0u64 { buf[n] = 48u8 + (v % 10u64).to_u8(); v /= 10u64; n += 1usize }
+    while n > 0usize { n -= 1usize; _blood_json_put(mut out, mut at, buf[n]) }
+}
+
+fn _blood_json_put_i64(mut out: [u8], mut at: u64, value: i64) {
+    if value < 0i64 {
+        _blood_json_put(mut out, mut at, 45u8)
+        _blood_json_put_u64(mut out, mut at, (-(value + 1i64)).to_u64() + 1u64)
+    } else {
+        _blood_json_put_u64(mut out, mut at, value.to_u64())
+    }
+}
+
+fn _blood_json_put_bool(mut out: [u8], mut at: u64, value: bool) {
+    _blood_json_raw(mut out, mut at, if value { "true" } else { "false" })
+}
+
+fn _blood_json_from_i64(bytes: [u8], mut at: u64) -> Result<i64, _BloodJsonBad> {
+    let i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+    let end = _blood_json_scan_num(bytes, i)?
+    let v = _blood_json_parse_i64_slice(bytes[i..end], i.to_u64())?
+    at = end.to_u64()
+    Ok(v)
+}
+
+fn _blood_json_from_i32(bytes: [u8], mut at: u64) -> Result<i32, _BloodJsonBad> {
+    let start = at
+    let v = _blood_json_from_i64(bytes, mut at)?
+    if v < -2147483648i64 || v > 2147483647i64 { return Err(_blood_bad(start, .Number)) }
+    Ok(v.to_i32())
+}
+
+fn _blood_json_from_u64(bytes: [u8], mut at: u64) -> Result<u64, _BloodJsonBad> {
+    let i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+    let end = _blood_json_scan_num(bytes, i)?
+    let v = _blood_json_parse_u64_slice(bytes[i..end], i.to_u64())?
+    at = end.to_u64()
+    Ok(v)
+}
+
+fn _blood_json_from_bool(bytes: [u8], mut at: u64) -> Result<bool, _BloodJsonBad> {
+    let i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+    if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+    if bytes[i] == 116u8 {
+        at = _blood_json_match_lit(bytes, i, [116u8, 114u8, 117u8, 101u8])?.to_u64()
+        Ok(true)
+    } else if bytes[i] == 102u8 {
+        at = _blood_json_match_lit(bytes, i, [102u8, 97u8, 108u8, 115u8, 101u8])?.to_u64()
+        Ok(false)
+    } else {
+        Err(_blood_bad(i.to_u64(), .Other))
+    }
+}
+
+pub struct _BloodJsonWriter {
+    out: Vec<u8>,
+    sep: bool,
+    depth: usize,
+}
+
+impl _BloodJsonWriter {
+    fn from_bytes(take out: Vec<u8>) -> _BloodJsonWriter {
+        _BloodJsonWriter { out: out, sep: false, depth: 0usize }
+    }
+    fn finish_bytes(take self) -> Vec<u8> { self.out }
+    fn object<E>(mut self, body: fn(mut _BloodJsonWriter) -> Result<(), E>) -> Result<(), E> {
+        if self.sep { self.out.push(44u8) }
+        self.out.push(123u8)
+        let prev = self.sep
+        self.sep = false
+        self.depth += 1usize
+        let res = body(mut self)
+        self.depth -= 1usize
+        if res.is_ok() { self.out.push(125u8); self.sep = true } else { self.sep = prev }
+        res
+    }
+    fn field_str(mut self, key: str, value: str) {
+        if self.sep { self.out.push(44u8) }
+        _blood_json_push_str(mut self.out, key)
+        self.out.push(58u8)
+        _blood_json_push_str(mut self.out, value)
+        self.sep = true
+    }
+    fn field_i64(mut self, key: str, value: i64) {
+        if self.sep { self.out.push(44u8) }
+        _blood_json_push_str(mut self.out, key)
+        self.out.push(58u8)
+        let mut buf = [0u8; 24]
+        let mut at = 0u64
+        _blood_json_put_i64(mut buf, mut at, value)
+        for i in 0usize..at.to_usize() { self.out.push(buf[i]) }
+        self.sep = true
+    }
+}
+
+pub enum _BloodJsonValue {
+    Null,
+    Bool { value: bool },
+    Number { raw: _PullText },
+    Str { value: _PullText },
+    Array { items: Vec<_BloodJsonValue> },
+    Object { entries: Vec<(_PullText, _BloodJsonValue)> },
+}
+
+fn _blood_json_parse_value(bytes: [u8], mut at: u64, depth: usize) -> Result<_BloodJsonValue, _BloodJsonBad> {
+    if depth >= 128usize { return Err(_blood_bad(at, .Other)) }
+    let start = _blood_json_skip_ws_usize(bytes, at.to_usize())
+    let k = _blood_json_peek_at(bytes, start)?
+    match k {
+        .Null => {
+            let end = _blood_json_match_lit(bytes, start, [110u8, 117u8, 108u8, 108u8])?
+            at = end.to_u64()
+            Ok(.Null)
+        },
+        .Bool => {
+            let v = _blood_json_from_bool(bytes, mut at)?
+            Ok(_BloodJsonValue.Bool { value: v })
+        },
+        .Number => {
+            let end = _blood_json_scan_num(bytes, start)?
+            at = end.to_u64()
+            Ok(_BloodJsonValue.Number { raw: _PullText.from_str(str.view_utf8(bytes[start..end]).unwrap()) })
+        },
+        .Str => {
+            let mut sp = _BloodJsonPull.with_surrogates(bytes[start..], .Reject)
+            let s = sp.read_str()?
+            at = start.to_u64() + sp.offset()
+            Ok(_BloodJsonValue.Str { value: s })
+        },
+        .Array => {
+            let mut i = _blood_json_skip_ws_usize(bytes, start + 1usize)
+            let mut items: Vec<_BloodJsonValue> = Vec.with_capacity(0usize)
+            if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+            if bytes[i] == 93u8 { at = (i + 1usize).to_u64(); return Ok(_BloodJsonValue.Array { items: items }) }
+            loop {
+                at = i.to_u64()
+                items.push(_blood_json_parse_value(bytes, mut at, depth + 1usize)?)
+                i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+                if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+                if bytes[i] == 93u8 { at = (i + 1usize).to_u64(); return Ok(_BloodJsonValue.Array { items: items }) }
+                if bytes[i] != 44u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+                i = _blood_json_skip_ws_usize(bytes, i + 1usize)
+            }
+        },
+        .Object => {
+            let mut i = _blood_json_skip_ws_usize(bytes, start + 1usize)
+            let mut entries: Vec<(_PullText, _BloodJsonValue)> = Vec.with_capacity(0usize)
+            if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+            if bytes[i] == 125u8 { at = (i + 1usize).to_u64(); return Ok(_BloodJsonValue.Object { entries: entries }) }
+            loop {
+                let mut kp = _BloodJsonPull.with_surrogates(bytes[i..], .Reject)
+                let key = kp.read_str()?
+                i = _blood_json_skip_ws_usize(bytes, i + kp.offset().to_usize())
+                if i >= bytes.len() || bytes[i] != 58u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+                at = (i + 1usize).to_u64()
+                let val = _blood_json_parse_value(bytes, mut at, depth + 1usize)?
+                entries.push((key, val))
+                i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+                if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+                if bytes[i] == 125u8 { at = (i + 1usize).to_u64(); return Ok(_BloodJsonValue.Object { entries: entries }) }
+                if bytes[i] != 44u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+                i = _blood_json_skip_ws_usize(bytes, i + 1usize)
+            }
+        },
+    }
+}
+
+impl _BloodJsonValue {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<_BloodJsonValue, _BloodJsonBad> {
+        _blood_json_parse_value(bytes, mut at, 0usize)
+    }
+}
+
+pub trait Json {
+    fn to_json(self, mut out: [u8], mut at: u64)
+    fn json_size(self) -> u64
+}
+pub trait FromJson {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<Self, _BloodJsonBad>
+}
+impl Json for bool {
+    fn to_json(self, mut out: [u8], mut at: u64) { _blood_json_put_bool(mut out, mut at, self) }
+    fn json_size(self) -> u64 { 1u64 }
+}
+impl FromJson for bool {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<bool, _BloodJsonBad> { _blood_json_from_bool(bytes, mut at) }
+}
+impl Json for i32 {
+    fn to_json(self, mut out: [u8], mut at: u64) { _blood_json_put_i64(mut out, mut at, self.to_i64()) }
+    fn json_size(self) -> u64 { 4u64 }
+}
+impl FromJson for i32 {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<i32, _BloodJsonBad> { _blood_json_from_i32(bytes, mut at) }
+}
+impl Json for i64 {
+    fn to_json(self, mut out: [u8], mut at: u64) { _blood_json_put_i64(mut out, mut at, self) }
+    fn json_size(self) -> u64 { 8u64 }
+}
+impl FromJson for i64 {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<i64, _BloodJsonBad> { _blood_json_from_i64(bytes, mut at) }
+}
+impl Json for u64 {
+    fn to_json(self, mut out: [u8], mut at: u64) { _blood_json_put_u64(mut out, mut at, self) }
+    fn json_size(self) -> u64 { 8u64 }
+}
+impl FromJson for u64 {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<u64, _BloodJsonBad> { _blood_json_from_u64(bytes, mut at) }
+}
+impl Json for str {
+    fn to_json(self, mut out: [u8], mut at: u64) { _blood_json_string(mut out, mut at, self) }
+    fn json_size(self) -> u64 { 16u64 }
+}
+impl Json for Vec<u8> {
+    fn to_json(self, mut out: [u8], mut at: u64) {
+        _blood_json_put(mut out, mut at, 91u8)
+        for i in 0usize..self.len() {
+            if i > 0usize { _blood_json_put(mut out, mut at, 44u8) }
+            _blood_json_put_u64(mut out, mut at, self[i].to_u64())
+        }
+        _blood_json_put(mut out, mut at, 93u8)
+    }
+    fn json_size(self) -> u64 { 24u64 }
+}
+impl Json for Vec<i64> {
+    fn to_json(self, mut out: [u8], mut at: u64) {
+        _blood_json_put(mut out, mut at, 91u8)
+        for i in 0usize..self.len() {
+            if i > 0usize { _blood_json_put(mut out, mut at, 44u8) }
+            _blood_json_put_i64(mut out, mut at, self[i])
+        }
+        _blood_json_put(mut out, mut at, 93u8)
+    }
+    fn json_size(self) -> u64 { 24u64 }
+}
+impl FromJson for Vec<i64> {
+    fn from_json(bytes: [u8], mut at: u64) -> Result<Vec<i64>, _BloodJsonBad> {
+        let mut i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+        if i >= bytes.len() || bytes[i] != 91u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+        let mut out: Vec<i64> = Vec.with_capacity(0usize)
+        i = _blood_json_skip_ws_usize(bytes, i + 1usize)
+        if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+        if bytes[i] == 93u8 { at = (i + 1usize).to_u64(); return Ok(out) }
+        loop {
+            at = i.to_u64()
+            out.push(_blood_json_from_i64(bytes, mut at)?)
+            i = _blood_json_skip_ws_usize(bytes, at.to_usize())
+            if i >= bytes.len() { return Err(_blood_bad(i.to_u64(), .End)) }
+            if bytes[i] == 93u8 { at = (i + 1usize).to_u64(); return Ok(out) }
+            if bytes[i] != 44u8 { return Err(_blood_bad(i.to_u64(), .Other)) }
+            i = _blood_json_skip_ws_usize(bytes, i + 1usize)
+        }
+    }
+}
+fn _blood_json_encode_generic<T: Json>(value: T) -> String {
+    let mut empty = [0u8; 0]
+    let mut n = 0u64
+    value.to_json(mut empty, mut n)
+    let mut out = _blood_json_buf(n.to_usize())
+    let mut at = 0u64
+    value.to_json(mut out.as_mut_slice(), mut at)
+    assert at == n
+    String.from(str.view_utf8(out.as_slice()).unwrap())
+}
+fn _blood_json_decode_generic<T: FromJson>(src: str) -> Result<T, _BloodJsonBad> {
+    let bytes = src.as_bytes()
+    let mut at = 0u64
+    let value = T.from_json(bytes, mut at)?
+    if _blood_json_skip_ws(bytes, at) != bytes.len().to_u64() { return Err(_blood_bad(at, .Other)) }
+    Ok(value)
+}
+fn _blood_json_decode_bytes_generic<T: FromJson>(bytes: [u8]) -> Result<T, _BloodJsonBad> {
+    let mut at = 0u64
+    let value = T.from_json(bytes, mut at)?
+    if _blood_json_skip_ws(bytes, at) != bytes.len().to_u64() { return Err(_blood_bad(at, .Other)) }
+    Ok(value)
+}

@@ -1,0 +1,13 @@
+@copy
+enum Measurement { Empty, Pair([u16], [i8]) }
+
+pub fn main() -> i32 {
+    let digits = [13u16, 257u16, 514u16, 771u16]
+    let offsets = [-92i8, -1i8, 0i8, 127i8]
+    let sample: Measurement = .Pair(digits[1usize..], offsets[1usize..])
+    if sample != .Pair([257u16, 514u16, 771u16][..], [-1i8, 0i8, 127i8][..]) { return 1 }
+    if sample == .Pair([257u16, 514u16, 3u16][..], offsets[1usize..]) { return 2 }
+    if sample == .Pair(digits[1usize..], [-1i8, 0i8, 126i8][..]) { return 3 }
+    if sample == .Empty { return 4 }
+    0
+}

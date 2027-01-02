@@ -123,7 +123,9 @@ pub fn verify_module_reusing(
         if !is_synth_option_or_result_enum(e) {
             for v in &e.variants {
                 for p in &v.payload {
-                    if p.is_scoped_borrow() {
+                    let checked_slice = e.is_copy && module.view_enums.contains(&e.id)
+                        && matches!(p, Type::Slice { mutable: false, .. });
+                    if p.is_scoped_borrow() && !checked_slice {
                         diags.push(MirDiagnostic::error(
                             "E_BORROW_ESCAPE",
                             format!(
@@ -294,6 +296,9 @@ pub fn verify_module_reusing(
     }
     trust::verify_trust_boundaries(module, &mut diags);
 
+    // The same handle tag can be consumed by another function, even one
+    // already verified individually. Keep type consistency module-wide.
+    let mut handle_types = HashMap::new();
     // 6. Verify every function.
     for (idx, func) in module.functions.iter().enumerate() {
         if func.id.index() != idx {
@@ -305,6 +310,17 @@ pub fn verify_module_reusing(
                 )
                 .with_func(&func.name),
             );
+        }
+        if let Some(crate::MirIntrinsic::HandleSlot { tag, .. }) = func.intrinsic {
+            if let Some(slot) = func.locals.get(1) {
+                if handle_types.insert(tag, &slot.ty).is_some_and(|ty| *ty != slot.ty) {
+                    diags.push(MirDiagnostic::error(
+                        "E_BAD_INTRINSIC",
+                        format!("handle tag {tag} has conflicting slot types"),
+                        func.span,
+                    ));
+                }
+            }
         }
         if !already_verified[idx] {
             verify_function(module, func, &mut diags);
@@ -610,18 +626,20 @@ fn is_synth_option_or_result_enum(e: &crate::types::EnumDef) -> bool {
 }
 
 
-pub(crate) fn caller_satisfies_cap(caller: &Function, cap: &str) -> bool {
-    caller.needs.contains(cap) || (caller.name == "main" && cap == "Console")
+pub(crate) fn caller_satisfies_cap(module: &Module, caller: &Function, cap: &str) -> bool {
+    caller.needs.contains(cap)
+        || (cap == "Console" && (caller.name == "main" || module.test_roots.contains(&caller.id)))
 }
 
 pub(crate) fn caller_satisfies_caps(
+    module: &Module,
     callee_needs: &crate::types::CapabilitySet,
     caller: &Function,
 ) -> bool {
     callee_needs
         .caps
         .iter()
-        .all(|cap| caller_satisfies_cap(caller, cap))
+        .all(|cap| caller_satisfies_cap(module, caller, cap))
 }
 
 mod function;

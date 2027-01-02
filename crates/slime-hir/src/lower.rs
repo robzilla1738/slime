@@ -120,6 +120,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) imports: Vec<HirImport>,
     pub(crate) items: Vec<HirItem>,
     pub(crate) structs: HashMap<DefId, HirStruct>,
+    // Register before lowering bodies so constructors may precede their declarations.
+    pub(crate) tuple_structs: HashMap<DefId, usize>,
     pub(crate) enums: HashMap<DefId, HirEnum>,
     pub(crate) fns: HashMap<DefId, HirFn>,
     pub(crate) traits: HashMap<DefId, HirTrait>,
@@ -144,8 +146,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) array_const_exprs: HashMap<HirId, ConstLenExpr>,
     pub(crate) const_generic_args: HashMap<HirId, HirConstArg>,
     pub(crate) self_type_stack: Vec<Option<DefId>>,
-    pub(crate) self_builtin_target: Vec<Option<TypeExpr>>,
-    pub(crate) in_self_builtin_expansion: bool,
+    pub(crate) self_impl_target: Vec<Option<TypeExpr>>,
+    pub(crate) in_self_impl_expansion: bool,
     pub(crate) next_hir_id: u32,
     pub(crate) pending_std_uses: Vec<(crate::std_imports::StdUseTarget, Span)>,
     pub(crate) std_bindings: Vec<(String, Span)>,
@@ -155,6 +157,18 @@ pub(crate) struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
+    pub(crate) fn tuple_owner(&self, res: &Resolution) -> Option<(DefId, usize)> {
+        if self.tuple_structs.is_empty() {
+            return None;
+        }
+        let id = match res {
+            Resolution::Def(id) | Resolution::SelfType(Some(id)) => self.constructor_def(*id),
+            _ => return None,
+        };
+        self.tuple_structs.get(&id).map(|&arity| (id, arity))
+    }
+
+
     pub(crate) fn new(module_id: ModuleId, module: &'a Module, width: PointerWidth, names: &'a crate::ModuleScopes) -> Self {
         let mut diagnostics = DiagnosticBag::new();
         let mod_attrs = validate_attrs(&module.attrs, true, &mut diagnostics);
@@ -179,6 +193,7 @@ impl<'a> LowerCtx<'a> {
             imports: Vec::new(),
             items: Vec::with_capacity(module.items.len()),
             structs: HashMap::new(),
+            tuple_structs: HashMap::new(),
             enums: HashMap::new(),
             fns: HashMap::new(),
             traits: HashMap::new(),
@@ -203,8 +218,8 @@ impl<'a> LowerCtx<'a> {
             array_const_exprs: HashMap::new(),
             const_generic_args: HashMap::new(),
             self_type_stack: Vec::new(),
-            self_builtin_target: Vec::new(),
-            in_self_builtin_expansion: false,
+            self_impl_target: Vec::new(),
+            in_self_impl_expansion: false,
             next_hir_id: 0,
             pending_std_uses: Vec::new(),
             std_bindings: Vec::new(),

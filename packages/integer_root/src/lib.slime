@@ -1,0 +1,36 @@
+//! Compute floor square roots with exact remainders for unsigned 64-bit values. Write alternating root and remainder, returning output element count. Reject short output before writing.
+
+@copy
+pub enum IntegerRootError {
+    Capacity,
+}
+
+@no_alloc
+pub fn roots(values: [u64], mut dst: [u64]) -> Result<usize, IntegerRootError> {
+    if dst.len()/2usize < values.len() { return Err(.Capacity) }
+    for i in 0usize..values.len() {
+        let x = values[i]
+        let mut low = 0u64
+        let mut high = 4294967296u64
+        while high-low > 1u64 {
+            let middle = (high+low)/2u64
+            if middle*middle <= x { low = middle } else { high = middle }
+        }
+        dst[i*2usize] = low
+        dst[i*2usize+1usize] = x-low*low
+    }
+    Ok(values.len()*2usize)
+}
+
+test "example" {
+    let mut dst = [0u64;2]
+    assert roots([35u64],mut dst)? == 2usize
+    assert dst[0usize] == 5u64 && dst[1usize] == 10u64
+}
+
+test "boundaries" {
+    let mut dst = [0u64;4]
+    assert roots([0u64,18446744073709551615u64],mut dst)? == 4usize
+    assert dst[2usize] == 4294967295u64 && dst[3usize] == 8589934590u64
+    assert roots([1u64;3],mut dst).is_err()
+}

@@ -1,0 +1,43 @@
+//! Find text fields, track and genre in a 128-byte ID3v1 trailer.
+
+@copy
+pub enum Id3v1FieldsError { InvalidData, Capacity }
+
+@no_alloc
+pub fn ranges(tag: [u8], mut dst: [usize]) -> Result<usize, Id3v1FieldsError> {
+    if tag.len() != 128usize || tag[0usize] != 84u8 || tag[1usize] != 65u8 || tag[2usize] != 71u8 {
+        return Err(.InvalidData)
+    }
+    if dst.len() < 12usize { return Err(.Capacity) }
+    let track = if tag[125usize] == 0u8 { tag[126usize].to_usize() } else { 0usize }
+    let last = if track > 0usize { 125usize } else { 127usize }
+    let positions = [3usize,33usize,63usize,93usize,97usize,last]
+    for i in 0usize..5usize {
+        let start = positions[i]
+        let mut end = positions[i + 1usize]
+        while end > start && (tag[end - 1usize] == 0u8 || tag[end - 1usize] == 32u8) { end -= 1usize }
+        dst[2usize * i] = start
+        dst[2usize * i + 1usize] = end - start
+    }
+    dst[10usize] = track
+    dst[11usize] = tag[127usize].to_usize()
+    Ok(12usize)
+}
+
+test "example" {
+    let mut tag = [0u8; 128]
+    tag[0usize] = 84u8
+    tag[1usize] = 65u8
+    tag[2usize] = 71u8
+    tag[3usize] = 65u8
+    tag[126usize] = 9u8
+    let mut fields = [0usize; 12]
+    assert ranges(tag,mut fields)? == 12usize
+    assert fields[1usize] == 1usize && fields[10usize] == 9usize
+}
+
+test "boundaries" {
+    let mut fields = [11usize; 12]
+    assert ranges([0u8; 128],mut fields).is_err()
+    assert ranges([0u8; 127],mut fields).is_err() && fields[0usize] == 11usize
+}

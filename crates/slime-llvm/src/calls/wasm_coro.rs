@@ -612,7 +612,7 @@ fn emit_coro_suspend_call(
             }
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
         }
-        SuspendKind::TaskScopeRun { tasks, on_cancel } => {
+        SuspendKind::TaskScopeRun { tasks, on_cancel, .. } => {
             let (ctx_i64, _) = em.eval_operand(&args[0])?;
             let sc_p = em.next_tmp();
             let _ = writeln!(em.out, "  {sc_p} = call ptr @__slime_ws_scope_new()");
@@ -672,6 +672,9 @@ fn emit_coro_suspend_call(
             let _ = writeln!(em.out, "  store ptr @__slime_coro_{}, ptr {cpp}, align 4", fid.0);
 
             emit_child_drive(em, layout, &cf.ret_ty, dst, next_bb, next_state, dispatch_arms)?;
+        }
+        SuspendKind::NetWait { .. } | SuspendKind::TaskSpawn { .. } => {
+            return Err(CodegenError::new("unsupported suspend kind in wasm coro lowering"));
         }
         SuspendKind::IndirectCall(sid) => {
             let (fn_ptr, _) = em.eval_operand(callee)?;

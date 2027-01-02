@@ -1,0 +1,127 @@
+//! G.711 expansion and four-bit WAV blocks. Each block starts with
+//! independent channel history. A declared fact length can trim its tail.
+use super.common.{MediaError, media_err, read_i16_le, read_u16_le}
+
+pub fn compand_sample(code: u8, alaw: bool) -> f32 {
+    let word = code ^ (if alaw { 85u8 } else { 255u8 })
+    let shift = ((word >> 4u32) & 7u8).to_u32()
+    let low = (word & 15u8).to_i32()
+    let magnitude = if !alaw { ((132i32 + 8i32 * low) << shift) - 132i32 }
+                    else if shift == 0u32 { 16i32 * low + 8i32 }
+                    else { (264i32 + 16i32 * low) << (shift - 1u32) }
+    let signed = if (word >= 128u8) == alaw { magnitude } else { -magnitude }
+    signed.to_f32() / 32768.0f32
+}
+
+pub fn block_frames(ima: bool, channels: usize, size: usize, at: usize) -> Result<usize, MediaError> {
+    let header = (if ima { 4usize } else { 7usize }) * channels
+    if size < header || (ima && size % header != 0usize) {
+        return Err(media_err(.InvalidData, at, 330u32))
+    }
+    let initial = if ima { 1usize } else { 2usize }
+    Ok(initial + (size - header) * 2usize / channels)
+}
+
+pub fn validate_format(data: [u8], at: usize, size: usize, ima: bool, channels: usize,
+                       align: usize) -> Result<(), MediaError> {
+    if channels > 2usize { return Err(media_err(.UnsupportedFeature, at, 331u32)) }
+    if size < 20usize { return Err(media_err(.InvalidHeader, at, 332u32)) }
+    let extra = read_u16_le(data, at + 16usize)?.to_usize()
+    let frames = read_u16_le(data, at + 18usize)?.to_usize()
+    if extra < 2usize || extra > size - 18usize || frames != block_frames(ima, channels, align, at)? {
+        return Err(media_err(.InvalidHeader, at, 333u32))
+    }
+    if !ima {
+        if extra < 4usize { return Err(media_err(.InvalidHeader, at, 334u32)) }
+        let count = read_u16_le(data, at + 20usize)?.to_usize()
+        if count == 0usize || count > 256usize || count * 4usize > extra - 4usize {
+            return Err(media_err(.InvalidHeader, at, 335u32))
+        }
+    }
+    Ok(())
+}
+
+const STEP: [i32; 89] = [
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,
+    66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,
+    371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,
+    1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,
+    18500,20350,22385,24623,27086,29794,32767,
+]
+const INDEX: [i32; 8] = [-1,-1,-1,-1,2,4,6,8]
+
+pub fn ima_block(data: [u8], at: usize, channels: usize, frames: usize, mut out: Vec<f32>) -> Result<(), MediaError> {
+    let mut previous = [0i32; 2]
+    let mut index = [0i32; 2]
+    for c in 0usize..channels {
+        let header = at + c * 4usize
+        previous[c] = read_i16_le(data, header)?.to_i32()
+        index[c] = data[header + 2usize].to_i32()
+        if index[c] > 88i32 || data[header + 3usize] != 0u8 {
+            return Err(media_err(.InvalidData, header + 2usize, 336u32))
+        }
+        out.push(previous[c].to_f32() / 32768.0f32)
+    }
+    // Channel packets contain eight low-nibble-first differences.
+    for i in 0usize..(frames - 1usize) {
+        let base = at + (1usize + i / 8usize) * channels * 4usize
+        for c in 0usize..channels {
+            let packed = data[base + c * 4usize + (i % 8usize) / 2usize]
+            let code = if i % 2usize == 0usize { packed & 15u8 } else { packed >> 4u32 }
+            let step = STEP[index[c].to_usize()]
+            let mut delta = step / 8i32
+            if (code & 1u8) != 0u8 { delta += step / 4i32 }
+            if (code & 2u8) != 0u8 { delta += step / 2i32 }
+            if (code & 4u8) != 0u8 { delta += step }
+            if code >= 8u8 { delta = -delta }
+            previous[c] = (previous[c] + delta).clamp(-32768i32, 32767i32)
+            index[c] = (index[c] + INDEX[(code & 7u8).to_usize()]).clamp(0i32, 88i32)
+            out.push(previous[c].to_f32() / 32768.0f32)
+        }
+    }
+    Ok(())
+}
+
+const ADAPT: [i64; 16] = [230,230,230,230,307,409,512,614,768,614,512,409,307,230,230,230]
+
+pub fn ms_block(data: [u8], fmt: usize, at: usize, channels: usize, frames: usize,
+                mut out: Vec<f32>) -> Result<(), MediaError> {
+    let count = read_u16_le(data, fmt + 20usize)?.to_usize()
+    let mut a = [0i64; 2]
+    let mut b = [0i64; 2]
+    let mut step = [0i64; 2]
+    let mut recent = [0i64; 2]
+    let mut older = [0i64; 2]
+    for c in 0usize..channels {
+        let predictor = data[at + c].to_usize()
+        if predictor >= count { return Err(media_err(.InvalidData, at + c, 337u32)) }
+        let coeff = fmt + 22usize + 4usize * predictor
+        a[c] = read_i16_le(data, coeff)?.to_i64()
+        b[c] = read_i16_le(data, coeff + 2usize)?.to_i64()
+        let offset = at + channels + 2usize * c
+        step[c] = read_u16_le(data, offset)?.to_i64()
+        if step[c] < 16i64 { return Err(media_err(.InvalidData, offset, 338u32)) }
+        recent[c] = read_i16_le(data, offset + 2usize * channels)?.to_i64()
+        older[c] = read_i16_le(data, offset + 4usize * channels)?.to_i64()
+        out.push(older[c].to_f32() / 32768.0f32)
+    }
+    if frames == 1usize { return Ok(()) }
+    for c in 0usize..channels { out.push(recent[c].to_f32() / 32768.0f32) }
+    // The high nibble is earlier in time for mono and the left channel for stereo.
+    for i in 0usize..((frames - 2usize) * channels) {
+        let c = i % channels
+        let pos = at + 7usize * channels + i / 2usize
+        let packed = data[pos]
+        let code = if i % 2usize == 0usize { packed >> 4u32 } else { packed & 15u8 }
+        let signed = if code >= 8u8 { code.to_i64() - 16i64 } else { code.to_i64() }
+        let pred = (recent[c] * a[c] + older[c] * b[c]) / 256i64
+        older[c] = recent[c]
+        recent[c] = (pred + signed * step[c]).clamp(-32768i64,32767i64)
+        let next = step[c] * ADAPT[code.to_usize()] / 256i64
+        if next > 2147483647i64 { return Err(media_err(.InvalidData, pos, 339u32)) }
+        step[c] = if next < 16i64 { 16i64 } else { next }
+        out.push(recent[c].to_f32() / 32768.0f32)
+    }
+    Ok(())
+}

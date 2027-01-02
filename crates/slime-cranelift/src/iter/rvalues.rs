@@ -167,9 +167,22 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 Ok(())
             }
 
-            Rvalue::TableLen { table } => {
+            Rvalue::TableMetric { table, metric } => {
                 let th = self.load_table_handle(table, span)?;
-                let call = self.runtime_call(Helper::TableLen, &[self.ctx_ptr, th, dst_addr])?;
+                let kind = self.builder.ins().iconst(types::I32, *metric as i64);
+                let call = self.runtime_call(Helper::TableMetric, &[self.ctx_ptr, th, kind, dst_addr])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span)?;
+                Ok(())
+            }
+            Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
+                let th = self.load_table_handle(table, span)?;
+                let helper = if matches!(rv, Rvalue::BufferCapacity { .. }) {
+                    Helper::BufferCapacity
+                } else {
+                    Helper::TableLen
+                };
+                let call = self.runtime_call(helper, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span)?;
                 Ok(())
@@ -215,10 +228,17 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Rvalue::TableGet { table, handle } => {
                 let th = self.load_table_handle(table, span)?;
                 let (h_addr, _) = self.eval_operand_temp(handle, span)?;
-                let out_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, dst_ty)? as i64);
+                let (row, ty) = if let Type::Ref { mutable: false, inner } = dst_ty {
+                    let (_, row) = self.stack_storage(type_size_abi(self.module, inner)?, false);
+                    self.builder.ins().store(MemFlagsData::new(), row, dst_addr, 0);
+                    (row, inner.as_ref())
+                } else {
+                    (dst_addr, dst_ty)
+                };
+                let out_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, ty)? as i64);
                 let call = self.runtime_call(
                     Helper::TableGet,
-                    &[self.ctx_ptr, th, h_addr, dst_addr, out_len],
+                    &[self.ctx_ptr, th, h_addr, row, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span)?;

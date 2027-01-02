@@ -1,0 +1,12 @@
+fn pick(use_first: bool, a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    let chosen = if use_first { a? } else { b? }
+    Some(chosen * 2i32)
+}
+fn display(x: Option<i32>) {
+    match x { Some(v) => println(v), None => println(2i32), }
+}
+fn main() {
+    display(pick(false, None, Some(17i32)))
+    display(pick(true, None, Some(17i32)))
+    display(pick(true, Some(13i32), None))
+}

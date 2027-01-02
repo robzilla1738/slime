@@ -1,0 +1,19 @@
+fn middle(source: [u8]) -> Option<str> from source {
+    str.view_utf8(source[1usize..source.len() - 1usize])
+}
+pub fn main() -> i32 {
+    // Invalid padding, embedded NUL, and U+10FFFF inside the selected range.
+    let mut buf = [0xffu8, 0u8, 0xf4u8, 0x8fu8, 0xbfu8, 0xbfu8, 0x80u8]
+    let before = heap_allocs()
+    let text = middle(buf).unwrap()
+    assert text.len() == 5usize
+    assert text.as_bytes()[0usize] == 0u8
+    assert text.as_bytes()[4usize] == 191u8
+    assert heap_allocs() == before
+    buf[3usize] = 0x90u8
+    assert middle(buf).is_none()
+    assert str.view_utf8([237u8, 160u8, 128u8]).is_none()
+    assert str.view_utf8(buf[2usize..4usize]).is_none()
+    assert str.view_utf8(buf[2usize..2usize]).unwrap().len() == 0usize
+    0
+}

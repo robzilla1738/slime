@@ -42,6 +42,8 @@ pub fn snapshot_vm(
         steps: exec.steps,
         virtual_now_ns: exec.virtual_now_ns,
         alloc_count: exec.alloc_count,
+        alloc_bytes: exec.alloc_bytes,
+        buffer_copies: exec.buffer_copies,
         free_count: exec.free_count,
         drop_count: exec.drop_count,
         max_memory_bytes: exec.max_memory_bytes,
@@ -104,6 +106,12 @@ pub fn snapshot_vm(
                 )
             })
             .collect(),
+        typed_handles: super::PortableHandles {
+            last_key: exec.handles.last_key,
+            slots: exec.handles.slots.iter().map(|(&key, entry)| {
+                (key, (entry.tag, entry.value.as_ref().map(val_to_p)))
+            }).collect(),
+        },
         locks: exec
             .locks
             .iter()
@@ -172,6 +180,8 @@ pub fn restore_vm<'m>(
         tick: snap.counters.tick,
         steps: snap.counters.steps,
         alloc_count: snap.counters.alloc_count,
+        alloc_bytes: snap.counters.alloc_bytes,
+        buffer_copies: snap.counters.buffer_copies,
         free_count: snap.counters.free_count,
         drop_count: snap.counters.drop_count,
         max_memory_bytes: snap.counters.max_memory_bytes,
@@ -228,6 +238,16 @@ pub fn restore_vm<'m>(
                 ))
             })
             .collect::<Result<_, SnapshotError>>()?,
+        handles: slime_mir::handles::Handles {
+            last_key: snap.typed_handles.last_key,
+            slots: snap.typed_handles.slots.iter().map(|(&key, (tag, value))| {
+                Ok((key, slime_mir::handles::Slot {
+                    tag: *tag,
+                    value: value.as_ref().map(p_to_val).transpose()?,
+                    spare: (),
+                }))
+            }).collect::<Result<_, SnapshotError>>()?,
+        },
         locks: snap
             .locks
             .iter()

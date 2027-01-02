@@ -1,0 +1,36 @@
+//! Smooth signed samples using a complete sliding window. Compute integer means toward zero in linear time. Width must fit the input and be between 1 and 4294967296. Pass one output per complete window and receive the number written. Check all sizes up front.
+
+@copy
+pub enum MovingAverageError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn smooth(values: [i32], width: usize, mut dst: [i32]) -> Result<usize, MovingAverageError> {
+    if width == 0usize || width > values.len() { return Err(.InvalidShape) }
+    if width.to_u64() > 4294967296u64 { return Err(.Overflow) }
+    let count = values.len()-width+1usize
+    if dst.len() < count { return Err(.Capacity) }
+    let mut sum = 0i64
+    for i in 0usize..values.len() {
+        if i >= width { sum -= values[i-width].to_i64() }
+        sum += values[i].to_i64()
+        if i+1usize >= width { dst[i+1usize-width] = (sum/width.to_i64()).to_i32() }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut dst = [0i32; 2]
+    assert smooth([-5i32,0i32,7i32],2usize,mut dst)? == 2usize
+    assert dst[0usize] == -2i32 && dst[1usize] == 3i32
+}
+
+test "boundaries" {
+    let mut out = [9i32; 1]
+    assert smooth([0i32],0usize,mut out).is_err()
+    assert smooth([-2147483648i32; 2],2usize,mut out)? == 1usize
+    assert out[0usize] == -2147483648i32
+}

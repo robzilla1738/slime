@@ -1,0 +1,68 @@
+//! Replace isolated outliers with a local median. Pass a radius, nonnegative threshold in unscaled median absolute deviations, output for every sample and scratch space for the largest clipped window. Replacement uses strict greater-than and the unmodified input. Even windows use the two central values’ mean. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum HampelError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+fn median(mut work: [f64], n: usize) -> f64 {
+    for i in 1usize..n {
+        let v = work[i]
+        let mut j = i
+        while j > 0usize && work[j-1usize] > v {
+            work[j] = work[j-1usize]
+            j -= 1usize
+        }
+        work[j] = v
+    }
+    let mid = n / 2usize
+    if n % 2usize == 1usize { return work[mid] }
+    work[mid-1usize]*0.5f64 + work[mid]*0.5f64
+}
+
+@no_alloc
+pub fn smooth(data: [f64], radius: usize, threshold: f64, mut out: [f64], mut work: [f64]) -> Result<(), HampelError> {
+    if !finite(threshold) || threshold < 0.0f64 { return Err(.InvalidInput) }
+    if out.len() < data.len() { return Err(.Capacity) }
+    for i in 0usize..data.len() {
+        let start = i.saturating_sub(radius)
+        let end = i+1usize + radius.min(data.len()-i-1usize)
+        let n = end-start
+        if work.len() < n { return Err(.Capacity) }
+        for j in 0usize..n {
+            if !finite(data[start+j]) { return Err(.InvalidInput) }
+            work[j] = data[start+j]
+        }
+        let center = median(mut work,n)
+        for j in 0usize..n {
+            work[j] = abs(work[j]-center)
+            if !finite(work[j]) { return Err(.Overflow) }
+        }
+        let bound = threshold*median(mut work,n)
+        if !finite(bound) { return Err(.Overflow) }
+        out[i] = if abs(data[i]-center) > bound { center } else { data[i] }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0.0f64; 3]
+    let mut work = [0.0f64; 3]
+    smooth([2.0f64,50.0f64,2.0f64],1usize,3.0f64,mut out,mut work)?
+    assert out[1usize] == 2.0f64
+}
+
+test "invalid inputs and bounds" {
+    let mut out = [0.0f64; 2]
+    let mut work = [0.0f64; 1]
+    assert smooth([1.0f64,2.0f64],1usize,2.0f64,mut out,mut work).is_err()
+    assert smooth([1.0f64],0usize,-1.0f64,mut out,mut work).is_err()
+}

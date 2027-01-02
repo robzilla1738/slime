@@ -1,9 +1,9 @@
 //! MPEG-1 / MPEG-2 / MPEG-2.5 audio frame parser, ID3v2/ID3v1 tag skipper,
-//! Xing/Info/VBRI VBR header reader, and pure-Slime ISO/IEC 11172-3
-//! (MPEG-1 Layer III) PCM decoder (Huffman, scale-factors, dequantization,
+//! Xing/Info/VBRI VBR header reader, and pure-Slime ISO/IEC 11172-3 and 13818-3
+//! Layer III PCM decoder (Huffman, scale-factors, dequantization,
 //! MS & intensity stereo, short/mixed reorder, antialias, IMDCT-36/12 with
 //! overlap-add, DCT-II & 32-subband polyphase synthesis filterbank, bit reservoir).
-//! Non-MPEG-1-Layer-III streams return explicit `UnsupportedFeature`.
+//! Other MPEG audio layers return explicit `UnsupportedFeature`.
 
 use super.common.{
     MediaError, MediaLimits, AudioPcm, media_err,
@@ -163,6 +163,28 @@ fn read_id3v2_size(data: [u8], pos: usize) -> Result<usize, MediaError> {
     Ok(10usize + sz.to_usize() + (if has_footer { 10usize } else { 0usize }))
 }
 
+fn side_bytes(version: u8, channels: u32) -> usize {
+    if version == 1u8 {
+        if channels == 1u32 { 17usize } else { 32usize }
+    } else if channels == 1u32 { 9usize } else { 17usize }
+}
+
+// LAME places the marker at a fixed distance from the frame header,
+// even in CRC-protected files. Other writers place it after the CRC.
+fn xing_offset(data: [u8], pos: usize, end: usize, header: Mp3FrameHeader) -> Option<usize> {
+    let skip = 4usize + side_bytes(header.version, header.channels)
+    if end.saturating_sub(pos) < skip + 8usize { return None }
+    for i in 0usize..2usize {
+        if i == 1usize && (!header.has_crc || end - pos < skip + 10usize) { break }
+        let marker = pos + skip + i * 2usize
+        if match_fourcc(data, marker, 88u8, 105u8, 110u8, 103u8) ||
+           match_fourcc(data, marker, 73u8, 110u8, 102u8, 111u8) {
+            return Some(marker)
+        }
+    }
+    None
+}
+
 /// Validates ID3 tags, MPEG audio frames, side-info headers, and Xing/Info VBR headers.
 pub fn probe_mp3(data: [u8], limits: MediaLimits) -> Result<Mp3Info, MediaError> {
     if data.len() == 0usize {
@@ -217,26 +239,18 @@ pub fn probe_mp3(data: [u8], limits: MediaLimits) -> Result<Mp3Info, MediaError>
         }
         if frames == 0usize {
             first = hdr
-            let side_len = if hdr.version == 1u8 {
-                if hdr.channels == 1u32 { 17usize } else { 32usize }
-            } else {
-                if hdr.channels == 1u32 { 9usize } else { 17usize }
-            }
-            let xoff = pos + 4usize + (if hdr.has_crc { 2usize } else { 0usize }) + side_len
-            if end.saturating_sub(xoff) >= 12usize &&
-                (match_fourcc(data, xoff, 88u8, 105u8, 110u8, 103u8) ||
-                 match_fourcc(data, xoff, 73u8, 110u8, 102u8, 111u8))
-            {
+            if let Some(xoff) = xing_offset(data, pos, next_pos, hdr) {
                 has_xing = true
                 let flags = read_u32_be(data, xoff + 4usize)?
                 if (flags & 1u32) != 0u32 {
+                    if next_pos - xoff < 12usize { return Err(media_err(.Truncated, xoff, 1148u32)) }
                     xing_frames = read_u32_be(data, xoff + 8usize)?
                 }
             }
         }
-        if hdr.version == 1u8 && hdr.layer == 3u8 {
+        if hdr.layer == 3u8 {
             let side_off = pos + 4usize + (if hdr.has_crc { 2usize } else { 0usize })
-            let side_len = if hdr.channels == 1u32 { 17usize } else { 32usize }
+            let side_len = side_bytes(hdr.version, hdr.channels)
             if next_pos.saturating_sub(side_off) < side_len {
                 return Err(media_err(.Truncated, side_off, 1125u32))
             }
@@ -389,11 +403,19 @@ fn pow_43(x_in: i32) -> f32 {
     POW43[(16i32 + ((x + sign) >> 6u32)).to_usize()] * (1.0f32 + frac * ((4.0f32 / 3.0f32) + frac * (2.0f32 / 9.0f32))) * mult
 }
 
-fn read_side_info_m1(mut bs: Mp3Bs, frame_limit_bits: usize, sr_bits: usize, is_mono: bool, mut grs: [GrInfo; 4]) -> Result<usize, MediaError> {
-    let gr_count = if is_mono { 2usize } else { 4usize }
-    let sr_row = 5usize + sr_bits // MPEG-1: 44.1->5, 48->6, 32->7
-    let main_data_begin = bs.get_bits(9u32).to_usize()
-    let mut scfsi = bs.get_bits(if is_mono { 9u32 } else { 11u32 })
+fn read_side_info(mut bs: Mp3Bs, frame_limit_bits: usize, sr_bits: usize, hdr: Mp3FrameHeader,
+                  intensity: bool, mut grs: [GrInfo; 4]) -> Result<usize, MediaError> {
+    let lsf = hdr.version != 1u8
+    let is_mono = hdr.channels == 1u32
+    let gr_count = hdr.channels.to_usize() * (if lsf { 1usize } else { 2usize })
+    // 11.025 and 12 kHz share the first band table. 8 kHz has its own.
+    let sr_row = if !lsf { 5usize + sr_bits }
+                 else if hdr.version == 2u8 { 2usize + sr_bits }
+                 else if sr_bits == 2usize { 1usize } else { 0usize }
+    let main_data_begin = bs.get_bits(if lsf { 8u32 } else { 9u32 }).to_usize()
+    let mut scfsi = 0u32
+    if lsf { let _ = bs.get_bits(hdr.channels) }
+    else { scfsi = bs.get_bits(if is_mono { 9u32 } else { 11u32 }) }
     let mut part23_sum = 0usize
     let mut gi = 0usize
     while gi < gr_count {
@@ -407,7 +429,7 @@ fn read_side_info_m1(mut bs: Mp3Bs, frame_limit_bits: usize, sr_bits: usize, is_
             return Err(media_err(.InvalidData, 0usize, 1141u32))
         }
         g.global_gain = bs.get_bits(8u32).to_i32()
-        g.scalefac_compress = bs.get_bits(4u32).to_usize()
+        g.scalefac_compress = bs.get_bits(if lsf { 9u32 } else { 4u32 }).to_usize()
         g.sfb_kind = 0u8
         g.n_long_sfb = 22usize
         g.n_short_sfb = 0usize
@@ -431,7 +453,7 @@ fn read_side_info_m1(mut bs: Mp3Bs, frame_limit_bits: usize, sr_bits: usize, is_
                     g.n_short_sfb = 39usize
                 } else {
                     g.sfb_kind = 2u8
-                    g.n_long_sfb = 8usize
+                    g.n_long_sfb = if lsf { 6usize } else { 8usize }
                     g.n_short_sfb = 30usize
                 }
             }
@@ -450,7 +472,8 @@ fn read_side_info_m1(mut bs: Mp3Bs, frame_limit_bits: usize, sr_bits: usize, is_
         g.table_select[0usize] = ((tables >> 10u32) & 31u32).to_usize()
         g.table_select[1usize] = ((tables >> 5u32) & 31u32).to_usize()
         g.table_select[2usize] = (tables & 31u32).to_usize()
-        g.preflag = bs.get_bits(1u32) != 0u32
+        g.preflag = if lsf { g.scalefac_compress >= 500usize && !(intensity && gi == 1usize) }
+                    else { bs.get_bits(1u32) != 0u32 }
         g.scalefac_scale = bs.get_bits(1u32)
         g.count1_table = bs.get_bits(1u32) != 0u32
         g.scfsi = (scfsi >> 12u32) & 15u32
@@ -464,19 +487,49 @@ fn read_side_info_m1(mut bs: Mp3Bs, frame_limit_bits: usize, sr_bits: usize, is_
     Ok(main_data_begin)
 }
 
-fn decode_scalefactors_m1(
+// ISO/IEC 13818-3 §2.4. One nine-bit code selects the band partition
+// counts and the four scalefactor widths. In the right intensity channel
+// its low bit instead controls the attenuation step.
+fn scale_widths(code: usize, lsf: bool, intensity: bool) -> (usize, [u32; 4]) {
+    if !lsf {
+        let enc = SCFC_DECODE[code]
+        let a = (enc >> 2u32).to_u32()
+        let b = (enc & 3u8).to_u32()
+        return (0usize, [a, a, b, b])
+    }
+    let mut n = code.to_u32()
+    if intensity {
+        n = n >> 1u32
+        if n < 180u32 { return (4usize, [n / 36u32, n / 6u32 % 6u32, n % 6u32, 0u32]) }
+        if n < 244u32 {
+            n -= 180u32
+            return (5usize, [n / 16u32, n / 4u32 % 4u32, n % 4u32, 0u32])
+        }
+        n -= 244u32
+        return (6usize, [n / 3u32, n % 3u32, 0u32, 0u32])
+    }
+    if n < 400u32 { return (1usize, [n / 80u32, n / 16u32 % 5u32, n / 4u32 % 4u32, n % 4u32]) }
+    if n < 500u32 {
+        n -= 400u32
+        return (2usize, [n / 20u32, n / 4u32 % 5u32, n % 4u32, 0u32])
+    }
+    n -= 500u32
+    (3usize, [n / 3u32, n % 3u32, 0u32, 0u32])
+}
+
+fn decode_scalefactors(
     is_ms: bool,
+    intensity: bool,
+    limit_bits: usize,
     mut ist_pos: [u8; 40],
     mut bs: Mp3Bs,
     gr: GrInfo,
     mut scf: [f32; 42],
-) {
+) -> Result<(), MediaError> {
     let part_row = (if gr.n_short_sfb > 0usize { 1usize } else { 0usize }) + (if gr.n_long_sfb == 0usize { 1usize } else { 0usize })
-    let part_base = part_row * 28usize
-    let enc = SCFC_DECODE[gr.scalefac_compress]
-    let s0 = (enc >> 2u32).to_u32()
-    let s1 = (enc & 3u8).to_u32()
-    let scf_size: [u32; 4] = [s0, s0, s1, s1]
+    let lsf = gr.sr_row < 5usize
+    let (group, scf_size) = scale_widths(gr.scalefac_compress, lsf, intensity)
+    let part_base = part_row * 28usize + group * 4usize
     let mut iscf: [i32; 42] = [0i32; 42]
     let mut scfsi = gr.scfsi
     let mut pos = 0usize
@@ -492,6 +545,9 @@ fn decode_scalefactors_m1(
             }
         } else {
             let bits = scf_size[i]
+            if bs.pos + cnt * bits.to_usize() > limit_bits {
+                return Err(media_err(.InvalidData, bs.pos / 8usize, 1148u32))
+            }
             if bits == 0u32 {
                 let mut k = 0usize
                 while k < cnt {
@@ -503,7 +559,9 @@ fn decode_scalefactors_m1(
                 let mut k = 0usize
                 while k < cnt {
                     let s = bs.get_bits(bits)
-                    ist_pos[pos + k] = s.to_u8()
+                    ist_pos[pos + k] = if lsf && intensity && s == (1u32 << bits) - 1u32 {
+                        255u8
+                    } else { s.to_u8() }
                     iscf[pos + k] = s.to_i32()
                     k += 1usize
                 }
@@ -544,6 +602,7 @@ fn decode_scalefactors_m1(
         scf[k] = 0.0f32
         k += 1usize
     }
+    Ok(())
 }
 
 fn decode_huffman(mut dst: Vec<f32>, dst_off: usize, mut bs: Mp3Bs, gr: GrInfo, scf: [f32; 42], limit_bits: usize) {
@@ -706,7 +765,9 @@ fn midside_stereo(mut grbuf: Vec<f32>, off: usize, n: usize) {
     }
 }
 
-fn intensity_stereo_m1(mut grbuf: Vec<f32>, mut ist_pos: [u8; 40], gr: GrInfo, is_ms: bool) {
+fn intensity_stereo(mut grbuf: Vec<f32>, mut ist_pos: [u8; 40], gr: GrInfo, is_ms: bool, step: i32) {
+    let lsf = gr.sr_row < 5usize
+    let default_pos = if lsf { 0u8 } else { 3u8 }
     let n_sfb = gr.n_long_sfb + gr.n_short_sfb
     let max_blocks = if gr.n_short_sfb > 0usize { 3usize } else { 1usize }
     let mut max_band: [i32; 3] = [-1i32; 3]
@@ -734,7 +795,7 @@ fn intensity_stereo_m1(mut grbuf: Vec<f32>, mut ist_pos: [u8; 40], gr: GrInfo, i
     while i < max_blocks {
         let itop = n_sfb - max_blocks + i
         let prev = itop - max_blocks
-        ist_pos[itop] = if max_band[i] >= prev.to_i32() { 3u8 } else { ist_pos[prev] }
+        ist_pos[itop] = if max_band[i] >= prev.to_i32() { default_pos } else { ist_pos[prev] }
         i += 1usize
     }
     let s = if is_ms { 1.41421356f32 } else { 1.0f32 }
@@ -744,9 +805,16 @@ fn intensity_stereo_m1(mut grbuf: Vec<f32>, mut ist_pos: [u8; 40], gr: GrInfo, i
         let blen = sfb_len(gr, i)
         if blen == 0usize { break }
         let ipos = ist_pos[i].to_usize()
-        if i.to_i32() > max_band[i % 3usize] && ipos < 7usize {
-            let kl = PAN[2usize * ipos] * s
-            let kr = PAN[2usize * ipos + 1usize] * s
+        if i.to_i32() > max_band[i % 3usize] && ipos < (if lsf { 255usize } else { 7usize }) {
+            let mut kl = s
+            let mut kr = s
+            if lsf {
+                let attenuated = ldexp_q2(s, (ipos.to_i32() + 1i32) / 2i32 * step)
+                if ipos % 2usize != 0usize { kl = attenuated } else { kr = attenuated }
+            } else {
+                kl *= PAN[2usize * ipos]
+                kr *= PAN[2usize * ipos + 1usize]
+            }
             let mut k = 0usize
             while k < blen {
                 let lv = grbuf[loff + k]
@@ -1114,18 +1182,84 @@ fn synth_granule(mut qmf_state: Vec<f32>, mut grbuf: Vec<f32>, nch: usize, mut p
     }
 }
 
-/// Decodes MPEG-1 Layer III (`MP3`) audio frames into interleaved `f32` PCM samples (`[-1.0, 1.0]`)
-/// using a pure-Slime ISO/IEC 11172-3 decoder (Huffman, scale-factors, dequantization,
+/// Decodes MPEG-1, MPEG-2 and MPEG-2.5 Layer III (`MP3`) audio frames into interleaved `f32` PCM samples (`[-1.0, 1.0]`)
+/// using a pure-Slime Layer III decoder (Huffman, scale-factors, dequantization,
 /// MS & intensity stereo, reorder, antialias, IMDCT-36/12 with overlap-add, DCT-II &
 /// 32-subband polyphase synthesis filterbank, and main-data bit reservoir).
-/// Non-MPEG-1-Layer-III streams return explicit `UnsupportedFeature`.
+/// Other MPEG audio layers return explicit `UnsupportedFeature`.
 pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
     let info = probe_mp3(data, limits)?
-    if info.version != 1u8 || info.layer != 3u8 {
+    decode_frames(data, limits, info)
+}
+
+// Return leading and trailing PCM frame counts. Decode delay moves
+// samples from the end to the front and leaves the total trim unchanged.
+fn gapless_bounds(data: [u8], info: Mp3Info) -> Result<(usize, usize), MediaError> {
+    if !info.has_xing { return Ok((0usize, 0usize)) }
+    let start = info.audio_offset
+    let first = parse_mp3_frame_header(data, start)?
+    let end = checked_add_usize(start, first.frame_bytes, start)?
+    let Some(xing) = xing_offset(data, start, end, first) else {
+        return Err(media_err(.InvalidHeader, start, 1149u32))
+    }
+    let flags = read_u32_be(data, xing + 4usize)?
+    if flags > 15u32 { return Err(media_err(.UnsupportedFeature, xing, 1150u32)) }
+    let mut fields = 8usize
+    if flags & 1u32 != 0u32 {
+        if info.xing_frames.to_usize() != info.frame_count - 1usize {
+            return Err(media_err(.InvalidHeader, xing, 1151u32))
+        }
+        fields += 4usize
+    }
+    if flags & 2u32 != 0u32 { fields += 4usize }
+    if flags & 4u32 != 0u32 { fields += 100usize }
+    if flags & 8u32 != 0u32 { fields += 4usize }
+    if fields > end - xing { return Err(media_err(.Truncated, xing, 1152u32)) }
+    let tag = xing + fields
+    if end - tag < 4usize ||
+       !(match_fourcc(data, tag, 76u8, 65u8, 77u8, 69u8) ||
+         match_fourcc(data, tag, 76u8, 97u8, 118u8, 99u8) ||
+         match_fourcc(data, tag, 76u8, 97u8, 118u8, 102u8)) {
+        return Ok((0usize, 0usize))
+    }
+    if end - tag < 24usize { return Err(media_err(.Truncated, tag, 1153u32)) }
+    let high = data[tag + 21usize].to_usize()
+    let mid = data[tag + 22usize].to_usize()
+    let low = data[tag + 23usize].to_usize()
+    let delay = high * 16usize + mid / 16usize
+    let padding = (mid % 16usize) * 256usize + low
+    if delay == 0usize && padding == 0usize { return Ok((0usize, 0usize)) }
+    let synthesis_delay = 529usize
+    if padding < synthesis_delay { return Err(media_err(.InvalidData, tag + 22usize, 1154u32)) }
+    Ok((delay + synthesis_delay, padding - synthesis_delay))
+}
+
+/// Return the audio interval described by an optional LAME-compatible
+/// extension. With no gapless metadata, keep the full decoded granules.
+pub fn decode_mp3_gapless(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    let info = probe_mp3(data, limits)?
+    let (leading, trailing) = gapless_bounds(data, info)?
+    let mut pcm = decode_frames(data, limits, info)?
+    if (leading + trailing).to_u64() > pcm.frames {
+        return Err(media_err(.InvalidData, info.audio_offset, 1155u32))
+    }
+    pcm.frames -= (leading + trailing).to_u64()
+    let skip = leading * pcm.channels.to_usize()
+    let keep = pcm.frames.to_usize() * pcm.channels.to_usize()
+    if skip > 0usize {
+        for i in 0usize..keep { pcm.samples[i] = pcm.samples[i + skip] }
+    }
+    while pcm.samples.len() > keep { let _ = pcm.samples.pop() }
+    Ok(pcm)
+}
+
+fn decode_frames(data: [u8], limits: MediaLimits, info: Mp3Info) -> Result<AudioPcm, MediaError> {
+    if info.layer != 3u8 {
         return Err(media_err(.UnsupportedFeature, info.audio_offset, 1140u32))
     }
     let audio_frames = if info.has_xing && info.frame_count > 0usize { info.frame_count - 1usize } else { info.frame_count }
-    let est_samples = checked_mul_u64(audio_frames.to_u64(), 1152u64, info.audio_offset)?
+    let granules = if info.version == 1u8 { 2usize } else { 1usize }
+    let est_samples = checked_mul_u64(audio_frames.to_u64(), granules.to_u64() * 576u64, info.audio_offset)?
     let est_total_samples = checked_mul_u64(est_samples, info.channels.to_u64(), info.audio_offset)?
     if est_total_samples > limits.max_samples {
         return Err(media_err(.LimitExceeded, info.audio_offset, 1146u32))
@@ -1160,7 +1294,7 @@ pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErro
     let mut frame_idx = 0usize
     while pos + 4usize <= end {
         let hdr = parse_mp3_frame_header(data, pos)?
-        if hdr.version != 1u8 || hdr.layer != 3u8 {
+        if hdr.version != info.version || hdr.layer != 3u8 {
             return Err(media_err(.UnsupportedFeature, pos, 1145u32))
         }
         if hdr.channels != info.channels || hdr.sample_rate != info.sample_rate {
@@ -1181,16 +1315,17 @@ pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErro
         let is_test_ms = (h3 & 0x20u8) != 0u8
         let nch = hdr.channels.to_usize()
         let side_off = pos + 4usize + (if hdr.has_crc { 2usize } else { 0usize })
-        let side_len = if nch == 1usize { 17usize } else { 32usize }
+        let side_len = side_bytes(hdr.version, hdr.channels)
         let sr_bits = ((data[pos + 2usize] >> 2u32) & 3u8).to_usize()
         let mut side_bs = Mp3Bs.new(data, side_off, side_len)
         let mut grs: [GrInfo; 4] = [empty_gr(); 4]
-        let main_data_begin = read_side_info_m1(mut side_bs, (next_pos - side_off) * 8usize, sr_bits, nch == 1usize, mut grs)?
+        let main_data_begin = read_side_info(mut side_bs, (next_pos - side_off) * 8usize, sr_bits, hdr, is_i, mut grs)?
 
         // Restore bit reservoir + append current frame main data
         let md_off = side_off + side_len
         let md_len = next_pos - md_off
-        let bytes_have = if reserv_buf.len() < main_data_begin { reserv_buf.len() } else { main_data_begin }
+        if reserv_buf.len() < main_data_begin { return Err(media_err(.InvalidData, side_off, 1149u32)) }
+        let bytes_have = main_data_begin
         let rstart = reserv_buf.len() - bytes_have
         let mut maindata: Vec<u8> = Vec.with_capacity(bytes_have + md_len + 8usize)
         let mut bi = 0usize
@@ -1200,68 +1335,66 @@ pub fn decode_mp3(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaErro
         let main_total_bytes = bytes_have + md_len
         let mut mbs = Mp3Bs.new(maindata.as_slice(), 0usize, main_total_bytes)
 
-        if reserv_buf.len() >= main_data_begin {
-            let mut ist_pos: [[u8; 40]; 2] = [[0u8; 40]; 2]
-            let frame_pcm_base = pcm.len()
-            let need_pcm = 1152usize * nch
-            let mut pi = 0usize
-            while pi < need_pcm { pcm.push(0.0f32); pi += 1usize }
-
-            let mut igr = 0usize
-            while igr < 2usize {
-                let mut zi = 0usize
-                while zi < 2usize * 576usize { grbuf[zi] = 0.0f32; zi += 1usize }
-                let mut ch = 0usize
-                while ch < nch {
-                    let g = grs[igr * nch + ch]
-                    let lim_bits = mbs.pos + g.part_23_length
-                    let mut scf: [f32; 42] = [0.0f32; 42]
-                    decode_scalefactors_m1(is_ms, mut ist_pos[ch], mut mbs, g, mut scf)
-                    decode_huffman(mut grbuf, ch * 576usize, mut mbs, g, scf, lim_bits)
-                    ch += 1usize
-                }
-                if nch == 2usize {
-                    if is_i {
-                        intensity_stereo_m1(mut grbuf, mut ist_pos[1usize], grs[igr * 2usize], is_test_ms)
-                    } else if is_ms {
-                        midside_stereo(mut grbuf, 0usize, 576usize)
-                    }
-                }
-                ch = 0usize
-                while ch < nch {
-                    let g = grs[igr * nch + ch]
-                    let n_long_bands = if g.mixed_block_flag { 2usize } else { 0usize }
-                    let mut aa_bands = 31i32
-                    if g.n_short_sfb > 0usize {
-                        aa_bands = n_long_bands.to_i32() - 1i32
-                        reorder_short(mut grbuf, ch * 576usize + n_long_bands * 18usize, g, mut scratch)
-                    }
-                    antialias(mut grbuf, ch * 576usize, aa_bands)
-                    if n_long_bands > 0usize {
-                        imdct36(mut grbuf, ch * 576usize, mut mdct_ovl, ch * 288usize, 0usize, n_long_bands)
-                    }
-                    if g.block_type == 2u8 {
-                        imdct_short(mut grbuf, ch * 576usize + n_long_bands * 18usize, mut mdct_ovl, ch * 288usize + n_long_bands * 9usize, 32usize - n_long_bands)
-                    } else {
-                        let wr = if g.block_type == 3u8 { 1usize } else { 0usize }
-                        imdct36(mut grbuf, ch * 576usize + n_long_bands * 18usize, mut mdct_ovl, ch * 288usize + n_long_bands * 9usize, wr, 32usize - n_long_bands)
-                    }
-                    // Frequency inversion on odd subbands & odd samples
-                    let mut sb = 1usize
-                    while sb < 32usize {
-                        let mut ss = 1usize
-                        while ss < 18usize {
-                            let idx = ch * 576usize + sb * 18usize + ss
-                            grbuf[idx] = -grbuf[idx]
-                            ss += 2usize
-                        }
-                        sb += 2usize
-                    }
-                    ch += 1usize
-                }
-                synth_granule(mut qmf_state, mut grbuf, nch, mut pcm, frame_pcm_base + igr * 576usize * nch, mut lins)
-                igr += 1usize
+        let mut ist_pos: [[u8; 40]; 2] = [[0u8; 40]; 2]
+        let frame_pcm_base = pcm.len()
+        let need_pcm = granules * 576usize * nch
+        let mut pi = 0usize
+        while pi < need_pcm { pcm.push(0.0f32); pi += 1usize }
+        let mut igr = 0usize
+        while igr < granules {
+            let mut zi = 0usize
+            while zi < 2usize * 576usize { grbuf[zi] = 0.0f32; zi += 1usize }
+            let mut ch = 0usize
+            while ch < nch {
+                let g = grs[igr * nch + ch]
+                let lim_bits = mbs.pos + g.part_23_length
+                let mut scf: [f32; 42] = [0.0f32; 42]
+                decode_scalefactors(is_ms, is_i && ch == 1usize, lim_bits, mut ist_pos[ch], mut mbs, g, mut scf)?
+                decode_huffman(mut grbuf, ch * 576usize, mut mbs, g, scf, lim_bits)
+                ch += 1usize
             }
+            if nch == 2usize {
+                if is_i {
+                    let step = 1i32 + (grs[igr * 2usize + 1usize].scalefac_compress & 1usize).to_i32()
+                    intensity_stereo(mut grbuf, mut ist_pos[1usize], grs[igr * 2usize], is_test_ms, step)
+                } else if is_ms {
+                    midside_stereo(mut grbuf, 0usize, 576usize)
+                }
+            }
+            ch = 0usize
+            while ch < nch {
+                let g = grs[igr * nch + ch]
+                let n_long_bands = if !g.mixed_block_flag { 0usize } else if g.sr_row == 1usize { 4usize } else { 2usize }
+                let mut aa_bands = 31i32
+                if g.n_short_sfb > 0usize {
+                    aa_bands = n_long_bands.to_i32() - 1i32
+                    reorder_short(mut grbuf, ch * 576usize + n_long_bands * 18usize, g, mut scratch)
+                }
+                antialias(mut grbuf, ch * 576usize, aa_bands)
+                if n_long_bands > 0usize {
+                    imdct36(mut grbuf, ch * 576usize, mut mdct_ovl, ch * 288usize, 0usize, n_long_bands)
+                }
+                if g.block_type == 2u8 {
+                    imdct_short(mut grbuf, ch * 576usize + n_long_bands * 18usize, mut mdct_ovl, ch * 288usize + n_long_bands * 9usize, 32usize - n_long_bands)
+                } else {
+                    let wr = if g.block_type == 3u8 { 1usize } else { 0usize }
+                    imdct36(mut grbuf, ch * 576usize + n_long_bands * 18usize, mut mdct_ovl, ch * 288usize + n_long_bands * 9usize, wr, 32usize - n_long_bands)
+                }
+                // Frequency inversion on odd subbands & odd samples
+                let mut sb = 1usize
+                while sb < 32usize {
+                    let mut ss = 1usize
+                    while ss < 18usize {
+                        let idx = ch * 576usize + sb * 18usize + ss
+                        grbuf[idx] = -grbuf[idx]
+                        ss += 2usize
+                    }
+                    sb += 2usize
+                }
+                ch += 1usize
+            }
+            synth_granule(mut qmf_state, mut grbuf, nch, mut pcm, frame_pcm_base + igr * 576usize * nch, mut lins)
+            igr += 1usize
         }
 
         // Save remaining unread bytes into bit reservoir

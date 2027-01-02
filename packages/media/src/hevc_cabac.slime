@@ -1,0 +1,150 @@
+//! H.265 (08/2021), clauses 9.3.2 and 9.3.4. I, P and B slice probability
+//! initialization (Tables 9-5 to 9-31) and arithmetic transitions (9-52/53).
+use super.cabac.{Arithmetic}
+use super.nal.{Bits}
+
+pub const SAO_MERGE: usize = 0usize
+pub const SAO_TYPE: usize = 1usize
+pub const SPLIT_CU: usize = 2usize
+pub const BYPASS: usize = 5usize
+pub const CU_SKIP: usize = 6usize
+pub const PRED_MODE: usize = 9usize
+pub const PART: usize = 10usize
+pub const PREV: usize = 14usize
+pub const CHROMA: usize = 15usize
+pub const ROOT_CBF: usize = 16usize
+pub const MERGE: usize = 17usize
+pub const MERGE_IDX: usize = 18usize
+pub const MVP: usize = 19usize
+pub const SPLIT_TU: usize = 20usize
+pub const CBF_Y: usize = 23usize
+pub const CBF_C: usize = 25usize
+pub const MVD: usize = 30usize
+pub const DELTA_QP: usize = 32usize
+pub const SKIP: usize = 34usize
+pub const LAST_X: usize = 36usize
+pub const LAST_Y: usize = 54usize
+pub const GROUP: usize = 72usize
+pub const SIG: usize = 76usize
+pub const GT1: usize = 118usize
+pub const GT2: usize = 142usize
+
+pub const REF_IDX: usize = 148usize
+pub const DIRECTION: usize = 150usize
+const INTER: [u8; 7] = [153u8, 153u8, 95u8, 79u8, 63u8, 31u8, 31u8]
+
+// Rows indexed by initType, including the alternate initialization for P slices.
+const INIT: [u8; 444] = [
+    153u8, 200u8, 139u8, 141u8, 157u8, 154u8, 154u8, 154u8, 154u8, 154u8, 184u8, 154u8,
+    154u8, 154u8, 184u8, 63u8, 154u8, 154u8, 154u8, 154u8, 153u8, 138u8, 138u8, 111u8,
+    141u8, 94u8, 138u8, 182u8, 154u8, 154u8, 154u8, 154u8, 154u8, 154u8, 139u8, 139u8,
+    110u8, 110u8, 124u8, 125u8, 140u8, 153u8, 125u8, 127u8, 140u8, 109u8, 111u8, 143u8,
+    127u8, 111u8, 79u8, 108u8, 123u8, 63u8, 110u8, 110u8, 124u8, 125u8, 140u8, 153u8,
+    125u8, 127u8, 140u8, 109u8, 111u8, 143u8, 127u8, 111u8, 79u8, 108u8, 123u8, 63u8,
+    91u8, 171u8, 134u8, 141u8, 111u8, 111u8, 125u8, 110u8, 110u8, 94u8, 124u8, 108u8,
+    124u8, 107u8, 125u8, 141u8, 179u8, 153u8, 125u8, 107u8, 125u8, 141u8, 179u8, 153u8,
+    125u8, 107u8, 125u8, 141u8, 179u8, 153u8, 125u8, 140u8, 139u8, 182u8, 182u8, 152u8,
+    136u8, 152u8, 136u8, 153u8, 136u8, 139u8, 111u8, 136u8, 139u8, 111u8, 140u8, 92u8,
+    137u8, 138u8, 140u8, 152u8, 138u8, 139u8, 153u8, 74u8, 149u8, 92u8, 139u8, 107u8,
+    122u8, 152u8, 140u8, 179u8, 166u8, 182u8, 140u8, 227u8, 122u8, 197u8, 138u8, 153u8,
+    136u8, 167u8, 152u8, 152u8,
+    153u8, 185u8, 107u8, 139u8, 126u8, 154u8, 197u8, 185u8, 201u8, 149u8, 154u8, 139u8,
+    154u8, 154u8, 154u8, 152u8, 79u8, 110u8, 122u8, 168u8, 124u8, 138u8, 94u8, 153u8,
+    111u8, 149u8, 107u8, 167u8, 154u8, 154u8, 140u8, 198u8, 154u8, 154u8, 139u8, 139u8,
+    125u8, 110u8, 94u8, 110u8, 95u8, 79u8, 125u8, 111u8, 110u8, 78u8, 110u8, 111u8,
+    111u8, 95u8, 94u8, 108u8, 123u8, 108u8, 125u8, 110u8, 94u8, 110u8, 95u8, 79u8,
+    125u8, 111u8, 110u8, 78u8, 110u8, 111u8, 111u8, 95u8, 94u8, 108u8, 123u8, 108u8,
+    121u8, 140u8, 61u8, 154u8, 155u8, 154u8, 139u8, 153u8, 139u8, 123u8, 123u8, 63u8,
+    153u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 166u8, 183u8, 140u8, 136u8, 153u8,
+    154u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 170u8, 153u8, 123u8, 123u8, 107u8,
+    121u8, 107u8, 121u8, 167u8, 151u8, 183u8, 140u8, 151u8, 183u8, 140u8, 154u8, 196u8,
+    196u8, 167u8, 154u8, 152u8, 167u8, 182u8, 182u8, 134u8, 149u8, 136u8, 153u8, 121u8,
+    136u8, 137u8, 169u8, 194u8, 166u8, 167u8, 154u8, 167u8, 137u8, 182u8, 107u8, 167u8,
+    91u8, 122u8, 107u8, 167u8,
+    153u8, 160u8, 107u8, 139u8, 126u8, 154u8, 197u8, 185u8, 201u8, 134u8, 154u8, 139u8,
+    154u8, 154u8, 183u8, 152u8, 79u8, 154u8, 137u8, 168u8, 224u8, 167u8, 122u8, 153u8,
+    111u8, 149u8, 92u8, 167u8, 154u8, 154u8, 169u8, 198u8, 154u8, 154u8, 139u8, 139u8,
+    125u8, 110u8, 124u8, 110u8, 95u8, 94u8, 125u8, 111u8, 111u8, 79u8, 125u8, 126u8,
+    111u8, 111u8, 79u8, 108u8, 123u8, 93u8, 125u8, 110u8, 124u8, 110u8, 95u8, 94u8,
+    125u8, 111u8, 111u8, 79u8, 125u8, 126u8, 111u8, 111u8, 79u8, 108u8, 123u8, 93u8,
+    121u8, 140u8, 61u8, 154u8, 170u8, 154u8, 139u8, 153u8, 139u8, 123u8, 123u8, 63u8,
+    124u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 166u8, 183u8, 140u8, 136u8, 153u8,
+    154u8, 166u8, 183u8, 140u8, 136u8, 153u8, 154u8, 170u8, 153u8, 138u8, 138u8, 122u8,
+    121u8, 122u8, 121u8, 167u8, 151u8, 183u8, 140u8, 151u8, 183u8, 140u8, 154u8, 196u8,
+    167u8, 167u8, 154u8, 152u8, 167u8, 182u8, 182u8, 134u8, 149u8, 136u8, 153u8, 121u8,
+    136u8, 122u8, 169u8, 208u8, 166u8, 167u8, 154u8, 152u8, 167u8, 182u8, 107u8, 167u8,
+    91u8, 107u8, 107u8, 167u8,
+]
+
+pub struct Cabac {
+    pub bits: Bits,
+    state: [u8; 155],
+    synchronized: [u8; 155],
+    engine: Arithmetic,
+}
+
+impl Cabac {
+    pub fn start(take input: Bits, qp: i32, table: usize) -> Cabac {
+        let mut states = [0u8; 155]
+        for i in 0usize..states.len() {
+            let value = if i < 148usize { INIT[table * 148usize + i] } else { INTER[i - 148usize] }
+            let m = (value / 16u8).to_i32() * 5i32 - 45i32
+            let n = (value % 16u8).to_i32() * 8i32 - 16i32
+            let init = if qp < 0i32 { 0i32 } else { qp }
+            let raw = ((m * init) >> 4u32) + n
+            let pre = if raw < 1i32 { 1i32 } else if raw > 126i32 { 126i32 } else { raw }
+            states[i] = if pre < 64i32 { (2i32 * (63i32 - pre)).to_u8() }
+                        else { (2i32 * (pre - 64i32) + 1i32).to_u8() }
+        }
+        let mut r = Cabac { bits: input, state: states, synchronized: states, engine: Arithmetic.create() }
+        r.engine.start(mut r.bits)
+        r
+    }
+
+    // In wavefront mode the second CTU's probability states seed the
+    // following row, while range and offset restart on a byte boundary.
+    pub fn synchronize(mut self) {
+        self.synchronized = self.state
+    }
+
+    pub fn restart(mut self, start: usize, expected: usize) -> bool {
+        if !self.end() || self.bits.failed || self.bits.pos == 0usize { return false }
+        let final_bit = self.bits.pos - 1usize
+        let mask = 128u8 >> (final_bit % 8usize).to_u32()
+        if (self.bits.bytes[final_bit / 8usize] & mask) == 0u8 { return false }
+        while self.bits.pos % 8usize != 0usize {
+            if self.bits.flag() { return false }
+        }
+        // Entry offsets count emulation-prevention bytes, but the reader
+        // stores the unescaped RBSP. Recount only this completed row.
+        let end = self.bits.pos / 8usize
+        let mut bytes = end - start
+        let mut zeros = 0usize
+        for i in start..end {
+            let value = self.bits.bytes[i]
+            if zeros == 2usize && value <= 3u8 { bytes += 1usize; zeros = 0usize }
+            zeros = if value == 0u8 { zeros + 1usize } else { 0usize }
+        }
+        if bytes != expected { return false }
+        self.state = self.synchronized
+        self.engine.start(mut self.bits)
+        !self.bits.failed
+    }
+
+    pub fn bin(mut self, ctx: usize) -> bool {
+        self.engine.bin(mut self.bits, mut self.state, ctx)
+    }
+
+    pub fn bypass(mut self) -> bool { self.engine.bypass(mut self.bits) }
+
+    pub fn raw(mut self, count: usize) -> usize {
+        let mut value = 0usize
+        for i in 0usize..count {
+            value *= 2usize
+            if self.bypass() { value += 1usize }
+        }
+        value
+    }
+
+    pub fn end(mut self) -> bool { self.engine.end(mut self.bits) }
+}

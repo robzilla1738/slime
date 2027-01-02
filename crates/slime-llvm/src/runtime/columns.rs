@@ -648,7 +648,7 @@ pub(crate) fn emit_helpers_for_type(
         let _ = writeln!(out, "  %sb = mul i64 %cap64, 12");
         let _ = writeln!(out, "  %slots = call ptr @__slime_alloc(i64 %sb)");
         let _ = writeln!(out, "  %db = mul i64 %cap64, 4");
-        let _ = writeln!(out, "  %d2s = call ptr @__slime_alloc(i64 %db)");
+        super::tables::emit_new_reverse_index(out);
         let _ = writeln!(out, "  %fl = call ptr @__slime_alloc(i64 %db)");
         let _ = writeln!(out, "  br label %init_hdr");
         let _ = writeln!(out, "init_hdr:");
@@ -1378,15 +1378,25 @@ pub(crate) fn emit_columns_with_at(
     extra_args: &[Operand],
     dst: Option<&Place>,
 ) -> Result<(), CodegenError> {
-    let (cptr, Type::Columns(etid)) = em.emit_place_ptr(columns)? else {
-        return Err(CodegenError::new("ColumnsWithAt expects Columns"));
+    let (cptr, storage) = em.emit_place_ptr(columns)?;
+    let (index, _) = em.eval_operand(index)?;
+    let (etid, prefix, idx) = match storage {
+        Type::Columns(id) => {
+            em.emit_columns_bounds_check(&cptr, &index);
+            (id, "col", index)
+        }
+        Type::Table(id) => {
+            let dense = em.next_tmp();
+            let _ = writeln!(em.out, "  {dense} = call i32 @__slime_tbl_resolve(ptr {cptr}, %slime.Handle {index})");
+            (id, "tbl", dense)
+        }
+        _ => return Err(CodegenError::new("ColumnsWithAt expects SoA storage")),
     };
     let elem_ty = em.m.table_types[etid.index()].elem_ty.clone();
     let row_lty = llvm_type(em.m, &elem_ty);
     let cb = &em.m.functions[callback.index()];
     let cb_name = cb.name.clone();
     let ret_ty = cb.ret_ty.clone();
-    let (idx, _) = em.eval_operand(index)?;
     let mut cb_args = Vec::with_capacity(1 + extra_args.len());
     let row_buf = em.next_tmp();
     let _ = writeln!(em.scratch, "  {row_buf} = alloca {row_lty}");
@@ -1395,11 +1405,10 @@ pub(crate) fn emit_columns_with_at(
         let (v, t) = em.eval_operand(ea)?;
         cb_args.push(format!("{} {v}", llvm_type(em.m, &t)));
     }
-    em.emit_columns_bounds_check(&cptr, &idx);
     let rv = em.next_tmp();
     let _ = writeln!(
         em.out,
-        "  {rv} = call {row_lty} @__slime_col{}_read_at(ptr {cptr}, i32 {idx})",
+        "  {rv} = call {row_lty} @__slime_{prefix}{}_read_at(ptr {cptr}, i32 {idx})",
         etid.0
     );
     let _ = writeln!(em.out, "  store {row_lty} {rv}, ptr {row_buf}");
@@ -1417,7 +1426,7 @@ pub(crate) fn emit_columns_with_at(
         let _ = writeln!(em.out, "  {uv} = load {row_lty}, ptr {row_buf}");
         let _ = writeln!(
             em.out,
-            "  call void @__slime_col{}_write_at(ptr {cptr}, i32 {idx}, {row_lty} {uv})",
+            "  call void @__slime_{prefix}{}_write_at(ptr {cptr}, i32 {idx}, {row_lty} {uv})",
             etid.0
         );
     }

@@ -1,0 +1,230 @@
+//! Seek-free RIFF playback. Follow the stream order in hdrl and walk movi
+//! records directly, including media in OpenDML AVIX continuation segments.
+use super.common.{ImageRgba, MediaError, MediaLimits, media_err, read_u16_le, read_u32_le,
+                  read_u32_be, validate_image_rgba_bytes}
+use super.jpeg.{decode_mjpeg_frame}
+
+const RIFF: u32 = 0x52494646u32
+const AVI: u32 = 0x41564920u32
+const AVIX: u32 = 0x41564958u32
+const LIST: u32 = 0x4c495354u32
+const HDRL: u32 = 0x6864726cu32
+const AVIH: u32 = 0x61766968u32
+const STRL: u32 = 0x7374726cu32
+const STRH: u32 = 0x73747268u32
+const STRF: u32 = 0x73747266u32
+const VIDS: u32 = 0x76696473u32
+const MJPG: u32 = 0x4d4a5047u32
+const MOVI: u32 = 0x6d6f7669u32
+const RECORD: u32 = 0x72656320u32
+
+@copy
+struct Chunk {
+    tag: u32,
+    start: usize,
+    end: usize,
+    next: usize,
+}
+
+impl Chunk {
+    fn require(self, length: usize) -> Result<(), MediaError> {
+        if length > self.end - self.start { return Err(media_err(.Truncated, self.start, 1300u32)) }
+        Ok(())
+    }
+
+    fn kind(self, data: [u8]) -> Result<u32, MediaError> {
+        self.require(4usize)?
+        read_u32_be(data, self.start)
+    }
+}
+
+@copy
+struct Track {
+    id: u32,
+    frames: usize,
+    width: u32,
+    height: u32,
+    pixels: usize,
+    top_down: bool,
+    bytes_per_pixel: usize,
+}
+
+fn bitmap(data: [u8], track: Track) -> Result<ImageRgba, MediaError> {
+    // BI_RGB stores BGR or BGRX, padded out to a DWORD after each row.
+    let width = track.width.to_usize()
+    let height = track.height.to_usize()
+    let row = width * track.bytes_per_pixel
+    let stride = row + (4usize - row % 4usize) % 4usize
+    if data.len() / height != stride || data.len() % height != 0usize {
+        return Err(media_err(.InvalidData, 0usize, 1301u32))
+    }
+    let mut rgba: Vec<u8> = Vec.with_capacity(track.pixels)
+    for y in 0usize..height {
+        let source = if track.top_down { y } else { height - 1usize - y }
+        let mut pos = source * stride
+        for x in 0usize..width {
+            rgba.push(data[pos + 2usize])
+            rgba.push(data[pos + 1usize])
+            rgba.push(data[pos])
+            rgba.push(255u8)
+            pos += track.bytes_per_pixel
+        }
+    }
+    Ok(ImageRgba { width: track.width, height: track.height, pixels: rgba })
+}
+
+struct Reader {
+    limits: MediaLimits,
+    remaining: usize,
+    output: Vec<ImageRgba>,
+}
+
+impl Reader {
+    fn chunk(mut self, data: [u8], at: usize, end: usize, depth: usize) -> Result<Chunk, MediaError> {
+        if self.remaining == 0usize { return Err(media_err(.LimitExceeded, at, 1302u32)) }
+        if depth > self.limits.max_depth { return Err(media_err(.DepthExceeded, at, 1303u32)) }
+        self.remaining -= 1usize
+        if end.saturating_sub(at) < 8usize { return Err(media_err(.Truncated, at, 1304u32)) }
+        let length = read_u32_le(data, at + 4usize)?.to_usize()
+        let body = at + 8usize
+        if length > end - body || (length == end - body && length % 2usize != 0usize) {
+            return Err(media_err(.Truncated, at, 1305u32))
+        }
+        let finish = body + length
+        Ok(Chunk { tag: read_u32_be(data, at)?, start: body, end: finish, next: finish + length % 2usize })
+    }
+
+    fn stream(mut self, data: [u8], list: Chunk, number: usize) -> Result<Option<Track>, MediaError> {
+        let mut pos = list.start + 4usize
+        let mut header: Option<Chunk> = None
+        let mut format: Option<Chunk> = None
+        while pos < list.end {
+            let child = self.chunk(data, pos, list.end, 3usize)?
+            if child.tag == STRH {
+                if header.is_some() { return Err(media_err(.InvalidHeader, pos, 1306u32)) }
+                header = Some(child)
+            }
+            if child.tag == STRF {
+                if format.is_some() { return Err(media_err(.InvalidHeader, pos, 1307u32)) }
+                format = Some(child)
+            }
+            pos = child.next
+        }
+        let Some(h) = header else { return Err(media_err(.InvalidHeader, list.start, 1308u32)) }
+        if h.kind(data)? != VIDS { return Ok(None) }
+        h.require(48usize)?
+        let Some(f) = format else { return Err(media_err(.InvalidHeader, list.start, 1309u32)) }
+        f.require(40usize)?
+        let size = read_u32_le(data, f.start)?.to_usize()
+        if size < 40usize || size > f.end - f.start || read_u16_le(data, f.start + 12usize)? != 1u16 {
+            return Err(media_err(.InvalidHeader, f.start, 1310u32))
+        }
+        let codec = read_u32_be(data, f.start + 16usize)?
+        let bits = read_u16_le(data, f.start + 14usize)?
+        if codec != MJPG && !(codec == 0u32 && (bits == 24u16 || bits == 32u16)) { return Ok(None) }
+        if number >= 100usize { return Err(media_err(.UnsupportedFeature, f.start, 1311u32)) }
+        let width = read_u32_le(data, f.start + 4usize)?
+        let raw_height = read_u32_le(data, f.start + 8usize)?
+        let top_down = raw_height >= 0x80000000u32
+        let height = if top_down { 0xffffffffu32 - raw_height + 1u32 } else { raw_height }
+        let pixels = validate_image_rgba_bytes(width, height, self.limits, f.start)?
+        let frames = read_u32_le(data, h.start + 32usize)?.to_usize()
+        let id = ((48u32 + number.to_u32() / 10u32) << 24u32) | ((48u32 + number.to_u32() % 10u32) << 16u32)
+        Ok(Some(Track { id: id, frames: frames, width: width, height: height,
+                        pixels: pixels, top_down: top_down,
+                        bytes_per_pixel: if codec == MJPG { 0usize } else { bits.to_usize() / 8usize } }))
+    }
+
+    fn headers(mut self, data: [u8], list: Chunk) -> Result<Track, MediaError> {
+        let mut pos = list.start + 4usize
+        let mut main: Option<Chunk> = None
+        let mut selected: Option<Track> = None
+        let mut streams = 0usize
+        while pos < list.end {
+            let child = self.chunk(data, pos, list.end, 2usize)?
+            if child.tag == AVIH {
+                if main.is_some() { return Err(media_err(.InvalidHeader, pos, 1312u32)) }
+                child.require(40usize)?
+                main = Some(child)
+            } else if child.tag == LIST && child.kind(data)? == STRL {
+                if selected.is_none() { selected = self.stream(data, child, streams)? }
+                streams += 1usize
+            }
+            pos = child.next
+        }
+        let Some(h) = main else { return Err(media_err(.InvalidHeader, list.start, 1313u32)) }
+        let Some(track) = selected else { return Err(media_err(.UnsupportedCodec, list.start, 1314u32)) }
+        if read_u32_le(data, h.start + 24usize)?.to_usize() != streams ||
+           read_u32_le(data, h.start + 32usize)? != track.width ||
+           read_u32_le(data, h.start + 36usize)? != track.height {
+            return Err(media_err(.InvalidHeader, h.start, 1315u32))
+        }
+        Ok(track)
+    }
+
+    fn records(mut self, data: [u8], list: Chunk, track: Track, depth: usize) -> Result<(), MediaError> {
+        let mut pos = list.start + 4usize
+        while pos < list.end {
+            let chunk = self.chunk(data, pos, list.end, depth)?
+            if chunk.tag == LIST && chunk.kind(data)? == RECORD {
+                if depth != 2usize { return Err(media_err(.InvalidData, pos, 1316u32)) }
+                self.records(data, chunk, track, depth + 1usize)?
+            } else if chunk.tag == (track.id | 0x6463u32) || chunk.tag == (track.id | 0x6462u32) {
+                if self.output.len() >= self.limits.max_frames ||
+                   self.output.len() >= self.limits.max_output_bytes / track.pixels {
+                    return Err(media_err(.LimitExceeded, pos, 1317u32))
+                }
+                let bytes = data[chunk.start..chunk.end]
+                let image = if track.bytes_per_pixel == 0usize {
+                    let mut bounds = self.limits
+                    bounds.max_width = track.width
+                    bounds.max_height = track.height
+                    decode_mjpeg_frame(bytes, bounds)?
+                } else { bitmap(bytes, track)? }
+                if image.width != track.width || image.height != track.height {
+                    return Err(media_err(.InvalidDimensions, chunk.start, 1318u32))
+                }
+                self.output.push(take image)
+            }
+            pos = chunk.next
+        }
+        Ok(())
+    }
+}
+
+/// Decode one self-contained Motion JPEG or uncompressed BGR/BGRX AVI
+/// track to RGBA8. Ignore unrelated streams and optional seek indexes.
+pub fn decode_avi_video(data: [u8], limits: MediaLimits) -> Result<Vec<ImageRgba>, MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1319u32)) }
+    let mut reader = Reader { limits: limits, remaining: limits.max_chunks, output: Vec.new() }
+    let mut selected: Option<Track> = None
+    let mut pos = 0usize
+    while pos < data.len() {
+        let segment = reader.chunk(data, pos, data.len(), 0usize)?
+        let expected = if pos == 0usize { AVI } else { AVIX }
+        if segment.tag != RIFF || segment.kind(data)? != expected {
+            return Err(media_err(.InvalidMagic, pos, 1320u32))
+        }
+        let mut cursor = segment.start + 4usize
+        while cursor < segment.end {
+            let item = reader.chunk(data, cursor, segment.end, 1usize)?
+            if item.tag == LIST {
+                let kind = item.kind(data)?
+                if kind == HDRL {
+                    if selected.is_some() || pos > 0usize { return Err(media_err(.InvalidHeader, cursor, 1321u32)) }
+                    selected = Some(reader.headers(data, item)?)
+                } else if kind == MOVI {
+                    let Some(track) = selected else { return Err(media_err(.InvalidHeader, cursor, 1322u32)) }
+                    reader.records(data, item, track, 2usize)?
+                }
+            }
+            cursor = item.next
+        }
+        pos = segment.next
+    }
+    let Some(track) = selected else { return Err(media_err(.InvalidHeader, 0usize, 1323u32)) }
+    if reader.output.is_empty() || (track.frames != 0usize && track.frames != reader.output.len()) {
+        return Err(media_err(.InvalidData, pos, 1324u32))
+    }
+    Ok(reader.output)
+}

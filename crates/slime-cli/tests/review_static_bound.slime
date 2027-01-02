@@ -1,0 +1,15 @@
+trait Load<P> { fn at(data: [Self], n: P) -> P }
+impl Load<u32> for i32 {
+    fn at(data: [i32], n: u32) -> u32 { data[1usize].to_u32() + n }
+}
+impl Load<u64> for u8 {
+    fn at(data: [u8], n: u64) -> u64 { data[0usize].to_u64() + n }
+}
+fn probe<T: Copy + Sync + Load<P>, P: Sync>(data: [T], n: P) -> P {
+    T.at(data, n)
+}
+pub fn main() -> i32 {
+    if probe.<i32,u32>([3i32, 7i32], 10u32) != 17u32 { return 1i32 }
+    if probe.<u8,u64>([5u8, 6u8], 40u64) != 45u64 { return 2i32 }
+    0i32
+}

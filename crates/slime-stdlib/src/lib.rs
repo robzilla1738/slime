@@ -633,6 +633,14 @@ pub const ALL_MODULES: &[StdModule] = &[
         source: StdSource::Lzss { bytes: FORKS_SLIME_LZSS, slot: 56 },
         test_ranges: FORKS_TEST_RANGES,
     },
+    StdModule {
+        name: "crypto",
+        path: "std/crypto/src/lib.slime",
+        layer: StdLayer::Freestanding,
+        edition: Edition::V04,
+        source: StdSource::Lzss { bytes: CRYPTO_SLIME_LZSS, slot: 57 },
+        test_ranges: CRYPTO_TEST_RANGES,
+    },
 ];
 
 /// Looks up a bundled standard library module by name (e.g. `"math"`).

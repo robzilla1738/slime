@@ -1,0 +1,42 @@
+//! Return the lower weighted median of unsorted i32 values with u32 frequencies. Require equal lengths and a positive weight total fitting u64. Use a fixed 32-step search over values without expanding or changing the input.
+
+@copy
+pub enum WeightedMedianError {
+    Overflow,
+    InvalidShape,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn median(values: [i32], weights: [u32]) -> Result<i32, WeightedMedianError> {
+    if values.len() != weights.len() { return Err(.InvalidShape) }
+    let mut total = 0u64
+    for i in 0usize..weights.len() {
+        let w = weights[i].to_u64()
+        if total > 18446744073709551615u64-w { return Err(.Overflow) }
+        total += w
+    }
+    if total == 0u64 { return Err(.InvalidInput) }
+    let target = (total-1u64)/2u64
+    let mut lo = -2147483648i64
+    let mut hi = 2147483647i64
+    while lo < hi {
+        let mid = lo+(hi-lo)/2i64
+        let mut left = 0u64
+        for i in 0usize..values.len() {
+            if values[i].to_i64() <= mid { left += weights[i].to_u64() }
+        }
+        if left > target { hi = mid } else { lo = mid+1i64 }
+    }
+    Ok(lo.to_i32())
+}
+
+test "example" {
+    assert median([8i32,1i32,2i32],[2u32,1u32,1u32])? == 2i32
+}
+
+test "boundaries" {
+    assert median([0i32],[0u32]).is_err()
+    assert median([1i32,2i32],[1u32]).is_err()
+    assert median([-2147483648i32,2147483647i32],[1u32,1u32])? == -2147483648i32
+}

@@ -1,0 +1,77 @@
+//! Compress signed 16-bit PCM samples. Predict from the previous sample (initially zero), ZigZag the difference and write canonical unsigned LEB128. Encoding returns bytes, decoding returns samples. Reject nonminimal codes and out-of-range reconstruction. Discard partial output on error.
+
+@copy
+pub enum PcmDeltaError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [i16], mut dst: [u8]) -> Result<usize, PcmDeltaError> {
+    let mut pos = 0usize
+    let mut previous = 0i32
+    for i in 0usize..src.len() {
+        let sample = src[i].to_i32()
+        let delta = sample-previous
+        previous = sample
+        let mut code = if delta < 0i32 { -2i32*delta-1i32 } else { 2i32*delta }
+        while code >= 128i32 {
+            if pos == dst.len() { return Err(.Capacity) }
+            dst[pos] = (128i32 + code%128i32).to_u8()
+            pos += 1usize
+            code = code/128i32
+        }
+        if pos == dst.len() { return Err(.Capacity) }
+        dst[pos] = code.to_u8()
+        pos += 1usize
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [i16]) -> Result<usize, PcmDeltaError> {
+    let mut pos = 0usize
+    let mut count = 0usize
+    let mut value = 0i32
+    while pos < src.len() {
+        let mut code = 0i32
+        let mut factor = 1i32
+        loop {
+            if pos == src.len() || factor > 16384i32 { return Err(.InvalidInput) }
+            let byte = src[pos].to_i32()
+            pos += 1usize
+            if factor > 1i32 && byte == 0i32 { return Err(.InvalidInput) }
+            code += (byte%128i32)*factor
+            if byte < 128i32 { break }
+            factor *= 128i32
+        }
+        if code%2i32 == 0i32 { value += code/2i32 }
+        else { value -= code/2i32+1i32 }
+        if value < -32768i32 || value > 32767i32 { return Err(.Overflow) }
+        if count == dst.len() { return Err(.Capacity) }
+        dst[count] = value.to_i16()
+        count += 1usize
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut buf = [0u8; 4]
+    let mut out = [0i16; 3]
+    assert encode([1i16,-1i16,64i16], mut buf)? == 4usize
+    assert buf[1usize] == 3u8 && buf[2usize] == 130u8
+    assert decode(buf, mut out)? == 3usize
+    assert out[2usize] == 64i16
+}
+
+test "boundaries" {
+    let mut out = [0i16; 2]
+    let mut buf = [0u8; 6]
+    assert encode([-32768i16,32767i16], mut buf)? == 6usize
+    assert decode(buf, mut out)? == 2usize
+    assert out[0usize] == -32768i16 && out[1usize] == 32767i16
+    assert decode([128u8,0u8], mut out).is_err()
+    assert decode([128u8], mut out).is_err()
+    assert decode([128u8,128u8,4u8], mut out).is_err()
+}

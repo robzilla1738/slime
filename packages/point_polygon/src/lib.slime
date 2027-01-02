@@ -1,0 +1,41 @@
+//! Exact even-odd containment of an i16 point in a closed ring of flat i16 x,y pairs. Outside is 0, inside is 1, any edge or vertex is 2. Includes the implicit closing edge. Empty rings are outside. Odd coordinates fail.
+
+@copy
+pub enum PointPolygonError {
+    InvalidShape,
+}
+
+@no_alloc
+pub fn classify(p: [i16], x: i16, y: i16) -> Result<u8, PointPolygonError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    if n == 0usize { return Ok(0u8) }
+    let mut a = p[p.len() - 2usize].to_i64() - x.to_i64()
+    let mut b = p[p.len() - 1usize].to_i64() - y.to_i64()
+    let mut inside = false
+    for i in 0usize..n {
+        let c = p[2usize * i].to_i64() - x.to_i64()
+        let d = p[2usize * i + 1usize].to_i64() - y.to_i64()
+        let side = a * d - b * c
+        if side == 0i64 && a * c + b * d <= 0i64 { return Ok(2u8) }
+        if (b > 0i64) != (d > 0i64) && (side > 0i64) == (d > b) {
+            inside = !inside
+        }
+        a = c
+        b = d
+    }
+    if inside { return Ok(1u8) }
+    Ok(0u8)
+}
+
+test "example" {
+    let ring = [0i16,0i16, 9i16,0i16, 0i16,9i16]
+    assert classify(ring, 2i16, 2i16)? == 1u8
+    assert classify(ring, 4i16, 5i16)? == 2u8
+}
+
+test "boundaries" {
+    assert classify([1i16,2i16], 1i16, 2i16)? == 2u8
+    assert classify([1i16,2i16], 3i16, 2i16)? == 0u8
+    assert classify([1i16], 0i16, 0i16).is_err()
+}

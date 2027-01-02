@@ -566,7 +566,13 @@ fn step_block_stmts(
                                     && matches!(
                                         lhs,
                                         Operand::Copy(p) | Operand::Move(p)
-                                            if p.is_plain_local() && st.lt_facts.iter().any(|&(a, _)| a == p.local)
+                                            // Copies share a symbolic value. A later overwrite changes
+                                            // that symbol, so it cannot inherit the overflow proof.
+                                            if p.is_plain_local() && st.lt_facts.iter().any(|&(a, _)| {
+                                                st.locals.get(&a) == Some(&lv)
+                                                    && f.locals.get(a.index()).zip(f.locals.get(p.local.index()))
+                                                        .is_some_and(|(src, dst)| src.ty == dst.ty)
+                                            })
                                     );
                                 if !proved_safe && !rel_safe {
                                     let ov = arena.make_overflow(*op, &tk, lv, rv);

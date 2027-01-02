@@ -213,6 +213,23 @@ slime_io_err_t slime_net_v1_wait(
     size_t ready_cap,
     size_t *out_ready_count,
     void *out_msg);
+/* Non-blocking Net.wait probe for stackless tasks: returns immediately with
+ * *out_ready_flag=1 if listener or any stream is ready, or exports OS fds+events. */
+slime_io_err_t slime_net_v1_wait_probe(
+    slime_net_v1_t *net,
+    uint64_t listener,
+    const uint64_t *conns,
+    size_t conn_count,
+    uint32_t *out_kind,
+    uint64_t *out_stream,
+    uint64_t *out_ready_indices,
+    size_t ready_cap,
+    size_t *out_ready_count,
+    int *out_fds,
+    short *out_events,
+    size_t fds_cap,
+    size_t *out_fd_count,
+    int *out_ready_flag);
 
 #ifdef __cplusplus
 }

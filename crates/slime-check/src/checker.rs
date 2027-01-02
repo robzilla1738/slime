@@ -218,7 +218,45 @@ pub struct CheckResult {
     pub opaque_returns: Option<Box<HashMap<DefId, Ty>>>,
 }
 
+fn exclusive_slice_init(hir: &HirModule, types: &HirIdMap<Ty>, expr: &HirExpr) -> bool {
+    if matches!(&expr.kind, HirExprKind::Index { index, .. } if matches!(index.kind, HirExprKind::Range { .. })) {
+        return matches!(types.get(&expr.id), Some(Ty::MutView(inner)) if matches!(**inner, Ty::Slice(_)));
+    }
+    let HirExprKind::MethodCall { base, method, .. } = &expr.kind else { return false };
+    method == "as_mut_slice"
+        && views::collection_return_loan(hir, types, base, method, types.get(&expr.id)) == Some(true)
+}
+
 impl CheckResult {
+    /// Resolve a checked bound after monomorphization, using the same
+    /// coherence rules as the checker. Parameterized traits require their
+    /// separate trait arguments and cannot be selected by receiver alone.
+    pub fn concrete_bound_method(
+        &self,
+        hir: &HirModule,
+        call: HirId,
+        receiver: &Ty,
+        method: &str,
+        caller_args: &[Ty],
+    ) -> Option<(DefId, Vec<Ty>)> {
+        let trait_id = *self.call_trait_ids.get(&call)?;
+        let count = hir.traits.get(&trait_id)?.generics.len();
+        let args = self.call_type_args.get(&call).map_or(&[][..], |a| a.as_slice());
+        let trait_args: Vec<_> = args.get(..count)?.iter()
+            .map(|arg| crate::ty::subst_ty(arg, caller_args)).collect();
+        let (implementation, args) = traits::coherence::find_matching_impl(
+            hir, receiver, trait_id, &trait_args, &Default::default(),
+        )?;
+        let id = implementation.methods.iter().copied()
+            .find(|mid| hir.fns.get(mid).is_some_and(|f| f.name == method))?;
+        Some((id, args))
+    }
+
+    /// Whether the initializer produces a built-in exclusive slice loan.
+    pub fn is_exclusive_slice_init(&self, hir: &HirModule, expr: &HirExpr) -> bool {
+        exclusive_slice_init(hir, &self.expr_types, expr)
+    }
+
     /// Returns `true` if `id` is a string literal visibly coerced into an owned `String`.
     pub fn is_coerced_string_literal(&self, id: HirId) -> bool {
         self.coerced_string_literals
@@ -319,19 +357,40 @@ type SharedSignature = std::sync::Arc<FnSigInfo>;
 
 #[derive(Clone)]
 struct FnSigInfo {
+    has_receiver: bool,
     params: Vec<(String, ParamMode, Ty, bool /* has_default */, Option<HirExpr>)>,
     ret: Ty,
     return_loans: views::ReturnLoanInfo,
     needs: Vec<String>,
     num_generics: usize,
     impl_generics_count: usize,
-    /// Per-type-parameter resolved trait bounds `(trait_def_id, trait_name, param_span)`.
-    generic_bounds: Vec<Vec<(Option<DefId>, String, Span)>>,
+    generic_bounds: Vec<Vec<traits::ResolvedBound>>,
 }
 
 pub(super) type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
 
-type LoopEntry = (Option<String>, Option<(Ty, bool)>);
+struct LoopEntry {
+    label: Option<String>,
+    result: Option<(Ty, bool)>,
+    /// The iteration's binders and body locals do not survive a jump.
+    outer_scope: usize,
+    /// Branch joins discard diverging arms. Keep the moves that reach
+    /// this loop's exit or next iteration, even across nested matches.
+    break_moves: HashMap<LocalId, Span>,
+    continue_moves: HashMap<LocalId, Span>,
+}
+
+impl LoopEntry {
+    fn new(label: Option<String>, result: Option<Ty>, outer_scope: usize) -> Self {
+        Self {
+            label,
+            result: result.map(|ty| (ty, false)),
+            outer_scope,
+            break_moves: HashMap::new(),
+            continue_moves: HashMap::new(),
+        }
+    }
+}
 
 struct Checker<'a> {
     calls: Option<Box<DirectCalls>>,
@@ -345,6 +404,7 @@ struct Checker<'a> {
     expr_types: HirIdMap<Ty>,
     call_type_args: HirIdMap<Vec<Ty>>,
     bounded_function_values: Vec<(HirId, DefId, Span, String)>,
+    deferred_bounds: Vec<traits::DeferredBound>,
     transfer_owner: Option<(DefId, u32, u32)>,
     transfers: TransferFacts,
     call_trait_ids: HirIdMap<DefId>,
@@ -389,6 +449,8 @@ struct Checker<'a> {
     tasks_allowed_spawns: HashSet<HirId>,
     task_captures: Vec<t12::TaskCapture>,
     task_body: Option<HirId>,
+    /// First step-local binding and closure depth of the innermost forks expression.
+    fork_scope: Option<(usize, usize)>,
     cur_fn_has_on_cancel: bool,
     is_trusted: bool,
     embed_root: Option<std::path::PathBuf>,
@@ -398,6 +460,8 @@ struct Checker<'a> {
     active_mut_iters: Vec<ActiveMutIter>,
     /// Straight-line moved non-Copy locals.
     moved_locals: HashMap<LocalId, Span>,
+    // Pattern locals that refer to a read-mode Option or Result parameter.
+    sum_bindings: HashMap<LocalId, usize>,
     /// Borrowed slice/view locals tracked back to their owner for refill/escape checks.
     borrowed_views: HashMap<LocalId, BorrowedViewInfo>,
     view_access: Option<view_fields::Access>,
@@ -422,7 +486,7 @@ struct Checker<'a> {
     split_owners: Vec<(LocalId, Span)>,
     shared_slices: HashSet<LocalId>,
     closure_depth: usize,
-    /// Active loops: `(optional label, Some((result type, saw break)) for value-producing loops)`.
+    /// Active loops, from outermost to innermost.
     loops: Vec<LoopEntry>,
     /// Active `defer`/`errdefer` bodies storing enclosing loop depth.
     defer_scopes: Vec<usize>,
@@ -468,6 +532,7 @@ impl<'a> Checker<'a> {
             expr_types: HirIdMap::default(),
             call_type_args: HirIdMap::default(),
             bounded_function_values: Vec::new(),
+            deferred_bounds: Vec::new(),
             transfer_owner: None,
             transfers: TransferFacts::default(),
             call_trait_ids: HirIdMap::default(),
@@ -498,6 +563,7 @@ impl<'a> Checker<'a> {
             tasks_allowed_spawns: HashSet::new(),
             task_captures: Vec::new(),
             task_body: None,
+            fork_scope: None,
             cur_fn_has_on_cancel: false,
             is_trusted: hir.attrs.is_trusted,
             embed_root: None,
@@ -505,6 +571,7 @@ impl<'a> Checker<'a> {
             inferred_caps: t11::infer_private_uses(hir),
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
+            sum_bindings: HashMap::new(),
             borrowed_views: HashMap::new(),
             view_access: None,
             conditional_writes: false,
@@ -546,6 +613,7 @@ impl<'a> Checker<'a> {
     }
     pub(crate) fn finish_with_gpu_check(mut self, run_gpu: bool, previous: Option<&CheckResult>) -> CheckResult {
         let pointer_width = self.pointer_width;
+        self.finish_deferred_bounds();
         for ty in self.expr_types.values_mut() {
             self.tctx.zonk_in_place(ty, true);
         }

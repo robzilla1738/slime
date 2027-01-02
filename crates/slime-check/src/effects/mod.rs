@@ -26,9 +26,28 @@ pub(crate) fn extract_provider_cap(expr: &HirExpr) -> Option<String> {
     }
 }
 
+/// A file may select its own features. Without a concrete target both arms
+/// must contribute effects, including effects reached through a destructor.
+pub(super) fn reachable_when_arms(
+    hir: &HirModule,
+    span: Span,
+    cond: &slime_syntax::targets::TargetCond,
+) -> (bool, bool) {
+    let selected = hir.target_context_for_file(span.file).map(|ctx| cond.eval(ctx));
+    (selected != Some(false), selected != Some(true))
+}
 
 impl Checker<'_> {
-    pub(crate) fn record_call_edge(&mut self, callee: DefId) {
+    fn inactive_on_target(&self, span: Span) -> bool {
+        self.hir
+            .target_context_for_file(span.file)
+            .is_some_and(|ctx| !self.active_when_cond.eval(ctx))
+    }
+
+    pub(crate) fn record_call_edge(&mut self, callee: DefId, span: Span) {
+        if self.inactive_on_target(span) {
+            return;
+        }
         if let Some(caller) = self.current_fn_id {
             self.fn_direct_callees.entry(caller).or_default().push(callee);
         } else if self.in_test {
@@ -37,7 +56,7 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_unavailable_cap_call(&mut self, cap: &str, span: Span) {
-        if is_cap_runtime_active(cap) {
+        if is_cap_runtime_active(cap) || self.inactive_on_target(span) {
             return;
         }
         if let Some(fid) = self.current_fn_id {
@@ -408,6 +427,9 @@ impl Checker<'_> {
     }
 
     pub(crate) fn require_call_caps(&mut self, required: &[String], span: Span, callee: Option<DefId>) {
+        if self.inactive_on_target(span) {
+            return;
+        }
         for cap in required {
             if self.in_entry_point && cap == "Console" {
                 continue;
@@ -446,8 +468,9 @@ impl Checker<'_> {
                         )),
                 );
             } else if self.in_entry_point && !is_cap_runtime_active(cap) {
-                let provided_by_with = self.hir.capabilities.contains_key(cap)
-                    && self.span_is_provided_by_with(cap, span);
+                let provided_by_with = self.hir.capabilities.values().any(|decl| {
+                    super::t10::package_leaf_name(&decl.name) == cap && decl.span.file == span.file
+                }) && self.span_is_provided_by_with(cap, span);
                 if !provided_by_with {
                     self.emit_unavailable_cap_provider(cap, span, None);
                 }
@@ -785,16 +808,11 @@ impl Checker<'_> {
                     scan_block(checker, body, out);
                 }
                 HirExprKind::When { cond, then_branch, else_branch, .. } => {
-                    let active = checker
-                        .hir
-                        .file_target_contexts
-                        .get(&expr.span.file)
-                        .or(checker.hir.target_context.as_ref())
-                        .map(|ctx| cond.eval(ctx));
-                    if active != Some(false) {
+                    let (take_then, take_else) = reachable_when_arms(checker.hir, expr.span, cond);
+                    if take_then {
                         scan_block(checker, then_branch, out);
                     }
-                    if active != Some(true) {
+                    if take_else {
                         if let Some(other) = else_branch {
                             scan_expr(checker, other, out);
                         }

@@ -1,0 +1,5 @@
+fn leak(flag: bool) -> Option<str> {
+    let data = [90u8]
+    let view = if flag { str.view_utf8(data) } else { None }
+    view
+}

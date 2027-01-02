@@ -1,0 +1,37 @@
+//! Partition ordered timestamps into zero-based sessions whenever a gap strictly exceeds the timeout. Duplicate times stay together. Returns the number of sessions, zero for empty input. Reordered streams fail before any write.
+
+@copy
+pub enum SessionizeError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn groups(events: [u64], timeout: u64, mut ids: [usize]) -> Result<usize, SessionizeError> {
+    if ids.len() < events.len() { return Err(.Capacity) }
+    if events.len() == 0usize { return Ok(0usize) }
+    for i in 1usize..events.len() {
+        if events[i] < events[i - 1usize] { return Err(.InvalidInput) }
+    }
+    let mut group = 0usize
+    ids[0usize] = group
+    for i in 1usize..events.len() {
+        if events[i] - events[i - 1usize] > timeout { group += 1usize }
+        ids[i] = group
+    }
+    Ok(group + 1usize)
+}
+
+test "example" {
+    let mut ids = [0usize; 5]
+    let count = groups([2u64, 3u64, 3u64, 9u64, 11u64], 2u64, mut ids)?
+    assert count == 2usize && ids[2usize] == 0usize && ids[4usize] == 1usize
+}
+
+test "ordered extremes" {
+    let mut ids = [9usize; 2]
+    assert groups([2u64, 1u64], 0u64, mut ids).is_err()
+    assert ids[0usize] == 9usize
+    assert groups([0u64, 18446744073709551615u64], 0u64, mut ids)? == 2usize
+}

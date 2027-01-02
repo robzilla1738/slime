@@ -14,7 +14,7 @@ use slime_mir::{
 
 use super::{BodyCtx, MirLowerCtx, YieldFn};
 
-fn is_pure_iter_closure(expr: &HirExpr) -> bool {
+fn is_pure_iter_closure(ctx: &MirLowerCtx<'_>, expr: &HirExpr) -> bool {
     let HirExprKind::Closure { params, body, .. } = &expr.kind else {
         return false;
     };
@@ -22,8 +22,7 @@ fn is_pure_iter_closure(expr: &HirExpr) -> bool {
     for (_, p, _) in params {
         crate::mir_lower::collect_pattern_locals(p, &mut bound);
     }
-    let mut mut_caps = Vec::new();
-    crate::mir_lower::collect_mut_free_locals_expr(body, &bound, &mut mut_caps);
+    let mut_caps = ctx.check.mutable_captures(ctx.hir, body, &bound);
     if !mut_caps.is_empty() {
         return false;
     }
@@ -774,7 +773,7 @@ impl<'a> MirLowerCtx<'a> {
             "rev" | "enumerate" => args.is_empty() && self.is_pure_chain(base),
             "skip" | "take" => args.len() == 1 && self.is_pure_chain(base),
             "filter" | "map" => {
-                args.len() == 1 && self.is_pure_chain(base) && is_pure_iter_closure(&args[0].value)
+                args.len() == 1 && self.is_pure_chain(base) && is_pure_iter_closure(self, &args[0].value)
             }
             "chain" | "zip" => {
                 args.len() == 1 && self.is_pure_chain(base) && self.is_pure_chain(&args[0].value)

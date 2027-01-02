@@ -1094,6 +1094,8 @@ def observe(slime: str, program: str, backend: str, work: Path) -> tuple[str, st
     src = str(ROOT / program)
     env = os.environ.copy()
     env["SLIME_DESKTOP_HEADLESS"] = "1"
+    # Use the same in-memory picker behavior as the VM and JIT providers.
+    env["SLIME_DESKTOP_VIRTUAL_PICKER"] = "1"
     env.pop("SLIME_ENFORCE_TIMING", None)
     fixtures = ROOT / "conformance" / "cases" / "fixtures"
     if fixtures.is_dir():

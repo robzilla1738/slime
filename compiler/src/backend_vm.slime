@@ -8,7 +8,13 @@
 //! every read, so the interpreter has plain value semantics. Any MIR the VM
 //! cannot execute fails with an explicit error instead of a silent default.
 
-use crate.token.{Diag, diag_new}
+use crate.ast.{NO_NODE}
+use crate.lexer.{decode_utf8}
+use crate.table_index.{TableIndex, empty_table, copy_table, table_holes, table_reserve, table_lookup, table_id, table_insert, table_remove}
+use crate.order_index.{IndexSlot, append_row, copy_index, erase_row, reserve_rows}
+use crate.check.{arithmetic_method, scalar_method, shift_method, float_method, generic_inner, math_arity, is_float_vector, matrix_width, vector_component, vector_method, vector_width}
+use crate.integer.{arithmetic, arithmetic_op, bits, checked, ready}
+use crate.token.{Diag, IntBase, diag_new, strip_underscores, wide_magnitude}
 use crate.mir.{
     MStmtKind, MirFunc, MirModule, MirOp, MirRval, OpKind, RvalKind, TermKind,
 }
@@ -17,6 +23,11 @@ use crate.mir.{
 pub enum ValKind {
     Unit,
     Int,
+    UInt,
+    Function,
+    Wide,
+    F32,
+    F64,
     Bool,
     Str,
     Char,
@@ -24,8 +35,12 @@ pub enum ValKind {
 }
 
 pub struct Val {
+    pub table: Vec<TableIndex>,
+    pub slots: Vec<IndexSlot>,
     pub kind: ValKind,
     pub i: i64,
+    pub wide: u128,
+    pub f: f64,
     pub b: bool,
     pub s: String,     // `Str` text; `Agg` struct name or enum variant name
     pub c: u32,
@@ -39,54 +54,175 @@ pub struct VmResult {
     pub error: String,
 }
 
-fn val_unit() -> Val { Val { kind: .Unit, i: 0i64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_int(v: i64) -> Val { Val { kind: .Int, i: v, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_bool(v: bool) -> Val { Val { kind: .Bool, i: 0i64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_str(v: str) -> Val { Val { kind: .Str, i: 0i64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
-fn val_char(v: u32) -> Val { Val { kind: .Char, i: 0i64, b: false, s: String.new(), c: v, kids: Vec.new() } }
-fn val_agg(name: str) -> Val { Val { kind: .Agg, i: 0i64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
+pub fn val_unit() -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_int(v: i64) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_bool(v: bool) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_str(v: str) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
+fn val_char(v: u32) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
+fn val_agg(name: str) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
 
-fn clone_val(v: Val) -> Val {
+fn val_f32(value: f32) -> Val {
+    let mut v = val_unit()
+    v.kind = .F32
+    v.f = value.to_f64()
+    v
+}
+
+fn val_f64(value: f64) -> Val {
+    let mut v = val_unit()
+    v.kind = .F64
+    v.f = value
+    v
+}
+
+fn is_float_value(v: Val) -> bool {
+    match v.kind { .F32 => true, .F64 => true, _ => false }
+}
+
+fn decimal_value(text: str, single: bool) -> Option<Val> {
+    if single {
+        return match text.parse.<f32>() {
+            Ok(f) => Some(val_f32(f)),
+            Err(_) => None,
+        }
+    }
+    match text.parse.<f64>() {
+        Ok(f) => Some(val_f64(f)),
+        Err(_) => None,
+    }
+}
+
+pub fn clone_val(v: Val) -> Val {
+    if v.kids.len() == 0usize && v.s.len() == 0usize && v.table.len() == 0usize && v.slots.len() == 0usize {
+        return Val { table: Vec.new(), slots: Vec.new(), wide: v.wide, kind: v.kind, i: v.i, f: v.f, b: v.b, s: String.new(), c: v.c, kids: Vec.new() }
+    }
     let mut ks: Vec<Val> = Vec.with_capacity(v.kids.len())
     let mut k = 0usize
     while k < v.kids.len() {
         ks.push(clone_val(v.kids[k]))
         k += 1usize
     }
-    Val { kind: v.kind, i: v.i, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
+    let mut tbl: Vec<TableIndex> = Vec.new()
+    if v.table.len() > 0usize { tbl.push(copy_table(v.table[0usize])) }
+    let slts = if v.slots.len() == 0usize { Vec.new() } else { copy_index(v.slots.as_slice()) }
+    Val { table: tbl, slots: slts, wide: v.wide, kind: v.kind, i: v.i, f: v.f, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
 }
 
-fn parse_i64_text(txt: str) -> i64 {
-    let b = txt.as_bytes()
-    if b.len() == 0usize { return 0i64 }
-    let mut i = 0usize
-    let mut neg = false
-    if b[0usize] == 45u8 { neg = true; i = 1usize }
-    // Handle 0x / 0b / 0o prefixes if present
-    let mut radix = 10i64
-    if i + 1usize < b.len() && b[i] == 48u8 {
-        if b[i + 1usize] == 120u8 || b[i + 1usize] == 88u8 { radix = 16i64; i += 2usize }
-        else if b[i + 1usize] == 98u8 || b[i + 1usize] == 66u8 { radix = 2i64; i += 2usize }
-        else if b[i + 1usize] == 111u8 || b[i + 1usize] == 79u8 { radix = 8i64; i += 2usize }
+fn take_local(mut locals: Vec<Val>, lid: usize) -> Val {
+    let last = locals.len()
+    locals.push(val_unit())
+    locals.swap(lid, last)
+    locals.pop().unwrap()
+}
+
+// UInt stores all 64 bits in the existing integer slot. High-bit values
+// are negative as i64, so no unchecked conversion is needed for indexing.
+pub fn val_uint(v: u64) -> Val {
+    let bits = if v <= 9223372036854775807u64 { v.to_i64() } else { ~(~v).to_i64() }
+    let mut out = val_int(bits)
+    out.kind = .UInt
+    out
+}
+
+fn unsigned_bits(v: i64) -> u64 {
+    if v >= 0i64 { v.to_u64() } else { ~(~v).to_u64() }
+}
+
+fn wide_uint(ty: str) -> bool { ty == "u64" || ty == "usize" }
+
+fn val_wide(x: u128) -> Val {
+    let mut v = val_unit()
+    v.kind = .Wide
+    v.wide = x
+    v
+}
+
+fn unsigned_value(v: Val) -> u128 {
+    match v.kind {
+        .Wide => v.wide,
+        _ => unsigned_bits(v.i).to_u128(),
     }
-    let mut acc = 0i64
+}
+
+fn wide_literal(text: str) -> Val {
+    let base = if text.starts_with("0x") { IntBase.Hex }
+        else if text.starts_with("0b") { IntBase.Binary }
+        else if text.starts_with("0o") { IntBase.Octal }
+        else { IntBase.Decimal }
+    // The checker has validated the token and its full width.
+    val_wide(wide_magnitude(base, text[base.prefix().len()..text.len()]).unwrap())
+}
+
+fn wide_decimal(x: u128) -> String {
+    let mut digits = [0u64; 39]
+    let mut n = x
+    let mut count = 0usize
+    loop {
+        digits[count] = (n % 10u128).to_u64()
+        count += 1usize
+        n = n / 10u128
+        if n == 0u128 { break }
+    }
+    let mut out = String.new()
+    while count > 0usize {
+        count -= 1usize
+        out.push_u64_dec(digits[count])
+    }
+    out
+}
+
+fn parse_magnitude(txt: str) -> u64 {
+    let b = txt.as_bytes()
+    if b.len() == 0usize { return 0u64 }
+    let mut i = 0usize
+    // Handle 0x / 0b / 0o prefixes if present
+    let mut radix = 10u64
+    if i + 1usize < b.len() && b[i] == 48u8 {
+        if b[i + 1usize] == 120u8 || b[i + 1usize] == 88u8 { radix = 16u64; i += 2usize }
+        else if b[i + 1usize] == 98u8 || b[i + 1usize] == 66u8 { radix = 2u64; i += 2usize }
+        else if b[i + 1usize] == 111u8 || b[i + 1usize] == 79u8 { radix = 8u64; i += 2usize }
+    }
+    let mut acc = 0u64
     while i < b.len() {
         let ch = b[i]
         if ch == 95u8 { i += 1usize; continue }
-        let d: i64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_i64() }
-            else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_i64() }
-            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_i64() }
-            else { 0i64 }
+        let d: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+            else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_u64() }
+            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_u64() }
+            else { 0u64 }
         acc = acc * radix + d
         i += 1usize
     }
-    if neg { -acc } else { acc }
+    acc
 }
 
 fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
     let oi = oid.to_usize()
     match m.funcs[fi].ops[oi].kind {
-        .IntLit => val_int(parse_i64_text(m.funcs[fi].ops[oi].text.as_str())),
+        .IntLit => {
+            if m.funcs[fi].ops[oi].suffix == "u128" { return wide_literal(m.funcs[fi].ops[oi].text.as_str()) }
+            let magnitude = parse_magnitude(m.funcs[fi].ops[oi].text.as_str())
+            if wide_uint(m.funcs[fi].ops[oi].suffix.as_str()) { val_uint(magnitude) }
+            else { val_int(magnitude.to_i64()) }
+        }
+        .FloatLit => {
+            let text = strip_underscores(m.funcs[fi].ops[oi].text.as_str())
+            match decimal_value(text.as_str(), m.funcs[fi].ops[oi].suffix.as_str() == "f32") {
+                Some(number) => number,
+                // The lexer has already validated the unsigned decimal token.
+                // Unlike str.parse, an overflowing literal denotes infinity.
+                None => {
+                    if m.funcs[fi].ops[oi].suffix.as_str() == "f32" { val_f32(1.0f32 / 0.0f32) }
+                    else { val_f64(1.0f64 / 0.0f64) }
+                }
+            }
+        }
+        .Function => {
+            let mut value = val_unit()
+            value.kind = .Function
+            value.s = m.funcs[fi].ops[oi].text.clone()
+            value
+        }
         .BoolLit => val_bool(m.funcs[fi].ops[oi].bool_val),
         .StrLit => val_str(m.funcs[fi].ops[oi].text.as_str()),
         .CharLit => val_char(m.funcs[fi].ops[oi].u32_val),
@@ -98,10 +234,15 @@ fn eval_op(m: MirModule, fi: usize, oid: u32, locals: [Val]) -> Val {
     }
 }
 
-fn find_func(m: MirModule, name: str) -> Option<usize> {
+fn find_func(m: MirModule, name: str, current: str) -> Option<usize> {
+    let leaf = last_segment(name)
+    let qualified = leaf.len() < name.len()
+    let module_name = if qualified { name[0usize..name.len() - leaf.len() - 1usize] } else { current }
     let mut i = 0usize
     while i < m.funcs.len() {
-        if m.funcs[i].name.as_str() == name { return Some(i) }
+        if m.funcs[i].name.as_str() == leaf {
+            if m.funcs[i].mod_name.as_str() == module_name { return Some(i) }
+        }
         i += 1usize
     }
     None
@@ -126,13 +267,22 @@ fn check_int_bounds(ty: str, val: i64, op_name: str) -> Option<String> {
     None
 }
 
-fn val_to_string(v: Val) -> String {
+pub fn val_to_string(v: Val) -> String {
     match v.kind {
         .Str => v.s.clone(),
         .Bool => if v.b { String.from("true") } else { String.from("false") },
         .Char => {
             let mut o = String.new()
             let _ = o.push_scalar(v.c)
+            o
+        }
+        .F32 => v.f.to_f32().to_string(),
+        .F64 => v.f.to_string(),
+        .Function => v.s.clone(),
+        .Wide => wide_decimal(v.wide),
+        .UInt => {
+            let mut o = String.new()
+            o.push_u64_dec(unsigned_bits(v.i))
             o
         }
         .Int => {
@@ -179,12 +329,24 @@ fn is_digits(s: str) -> bool {
 /// Index of a named field in the aggregate `agg_name` (struct declared order),
 /// tuple position (`0`, `1`, ...), or enum payload position (`__payloadN`).
 fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
-    if fname.starts_with("__payload") {
-        let digits = fname[9usize..fname.len()]
-        if is_digits(digits) { return Some(parse_i64_text(digits).to_usize()) }
+    if agg_name == "TableStats" {
+        if fname == "len" { return Some(0usize) }
+        if fname == "capacity" { return Some(1usize) }
+        if fname == "holes" { return Some(2usize) }
+        if fname == "retired_slots" { return Some(3usize) }
+        if fname == "growth_count" { return Some(4usize) }
+        if fname == "bytes_used" { return Some(5usize) }
         return None
     }
-    if is_digits(fname) { return Some(parse_i64_text(fname).to_usize()) }
+    if is_float_vector(agg_name) && fname.len() == 1usize {
+        return Some(vector_component(fname.as_bytes()[0usize]))
+    }
+    if fname.starts_with("__payload") {
+        let digits = fname[9usize..fname.len()]
+        if is_digits(digits) { return Some(parse_magnitude(digits).to_usize()) }
+        return None
+    }
+    if is_digits(fname) { return Some(parse_magnitude(fname).to_usize()) }
     let mut si = 0usize
     while si < m.structs.len() {
         if m.structs[si].name.as_str() == agg_name {
@@ -196,6 +358,29 @@ fn field_index(m: MirModule, agg_name: str, fname: str) -> Option<usize> {
             return None
         }
         si += 1usize
+    }
+    let variant = last_segment(agg_name)
+    if variant.len() < agg_name.len() {
+        let owner = agg_name[0usize..agg_name.len() - variant.len() - 1usize]
+        let mut ei = 0usize
+        while ei < m.enums.len() {
+            if m.enums[ei].name.as_str() == owner {
+                let mut vi = 0usize
+                while vi < m.enums[ei].variant_names.len() {
+                    if m.enums[ei].variant_names[vi].as_str() == variant {
+                        let start = m.enums[ei].variant_field_starts[vi].to_usize()
+                        let mut fi = 0usize
+                        while fi < m.enums[ei].variant_field_lens[vi].to_usize() {
+                            if m.enums[ei].field_names[start + fi].as_str() == fname { return Some(fi) }
+                            fi += 1usize
+                        }
+                        return None
+                    }
+                    vi += 1usize
+                }
+            }
+            ei += 1usize
+        }
     }
     None
 }
@@ -209,26 +394,718 @@ fn vm_err(prefix: str, name: str) -> String {
 }
 
 /// Checked integer conversion `x.to_T()`; traps out of range like Rust `slime`.
-fn conv_int(m_name: str, v: i64) -> (bool, Val, String) {
+fn conv_int(m_name: str, source: Val) -> (bool, Val, String) {
     let target = m_name[3usize..m_name.len()]
+    if is_float_value(source) {
+        let x = source.f
+        if target == "i32" && x >= -2147483648.0f64 && x < 2147483648.0f64 {
+            return (true, val_int(x.to_i32().to_i64()), String.new())
+        }
+        if target == "i64" && x >= -9223372036854775808.0f64 && x < 9223372036854775808.0f64 {
+            return (true, val_int(x.to_i64()), String.new())
+        }
+        if target == "u32" && x >= 0.0f64 && x < 4294967296.0f64 {
+            return (true, val_int(x.to_u32().to_i64()), String.new())
+        }
+        if target == "u64" && x >= 0.0f64 && x < 18446744073709551616.0f64 {
+            return (true, val_uint(x.to_u64()), String.new())
+        }
+        return (false, val_unit(), String.from("floating cast overflow"))
+    }
+    if target == "u128" {
+        if source.i < 0i64 && match source.kind { .Int => true, _ => false } {
+            return (false, val_unit(), String.from("u128 cast overflow"))
+        }
+        return (true, val_wide(unsigned_value(source)), String.new())
+    }
+    if match source.kind { .Wide => true, _ => false } {
+        if source.wide > 18446744073709551615u128 { return (false, val_unit(), String.from("integer cast overflow")) }
+        return conv_int(m_name, val_uint(source.wide.to_u64()))
+    }
+    let v = source.i
+    let unsigned = match source.kind { .UInt => true, _ => false }
+    if unsigned && !wide_uint(target) && v < 0i64 {
+        return (false, val_unit(), String.from("integer cast overflow"))
+    }
+    if wide_uint(target) && (unsigned || v >= 0i64) {
+        return (true, val_uint(unsigned_bits(v)), String.new())
+    }
     match check_int_bounds(target, v, "cast") {
         Some(msg) => (false, val_unit(), msg),
         None => (true, val_int(v), String.new()),
     }
 }
 
-fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bool, Val, String) {
-    let os = m.funcs[fi].rvals[rvi].ops_start
-    let ol = m.funcs[fi].rvals[rvi].ops_len
-    let mname_s = m.funcs[fi].rvals[rvi].name.clone()
-    let mname = mname_s.as_str()
-    if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
-    let recv = eval_op(m, fi, os, locals.as_slice())
-    if mname == "__tag_is" {
-        let pat = eval_op(m, fi, os + 1u32, locals.as_slice())
-        let is_agg = match recv.kind { .Agg => true, _ => false }
-        return (true, val_bool(is_agg && last_segment(recv.s.as_str()) == last_segment(pat.s.as_str())), String.new())
+fn build_matrix(ty: str, columns: [Val]) -> (bool, Val, String) {
+    let n = matrix_width(ty)
+    let mut result = val_agg(ty)
+    let mut j = 0usize
+    while j < n {
+        if columns.len() == 0usize {
+            let mut col = val_agg(if n == 2usize { "vec2" } else if n == 3usize { "vec3" } else { "vec4" })
+            let mut i = 0usize
+            while i < n {
+                col.kids.push(val_f32(if i == j { 1.0f32 } else { 0.0f32 }))
+                i += 1usize
+            }
+            result.kids.push(col)
+        } else if columns.len() == n && vector(columns[j]) && columns[j].kids.len() == n {
+            result.kids.push(clone_val(columns[j]))
+        } else { return (false, val_unit(), String.from("invalid matrix columns")) }
+        j += 1usize
     }
+    (true, result, String.new())
+}
+
+fn transform(matrix: Val, column: Val) -> Val {
+    let mut out = val_agg(column.s.as_str())
+    let mut i = 0usize
+    while i < column.kids.len() {
+        let mut total = 0.0f32
+        let mut j = 0usize
+        while j < column.kids.len() {
+            let term = component(matrix.kids[j], i) * component(column, j)
+            total = if j == 0usize { term } else { total + term }
+            j += 1usize
+        }
+        out.kids.push(val_f32(total))
+        i += 1usize
+    }
+    out
+}
+
+fn matrix_product(a: Val, b: Val) -> (bool, Val, String) {
+    if b.kids.len() != a.kids.len() {
+        return (false, val_unit(), String.from("matrix dimensions differ"))
+    }
+    if vector(b) { return (true, transform(a, b), String.new()) }
+    if a.s != b.s { return (false, val_unit(), String.from("invalid matrix product")) }
+    let mut result = val_agg(b.s.as_str())
+    let mut j = 0usize
+    while j < b.kids.len() {
+        result.kids.push(transform(a, b.kids[j]))
+        j += 1usize
+    }
+    (true, result, String.new())
+}
+
+fn vector(v: Val) -> bool {
+    match v.kind { .Agg => is_float_vector(v.s.as_str()), _ => false }
+}
+
+fn build_vector(name: str, args: [Val]) -> (bool, Val, String) {
+    let mut result = val_agg(name)
+    let mut i = 0usize
+    while i < args.len() {
+        if vector(args[i]) {
+            let mut j = 0usize
+            while j < args[i].kids.len() {
+                result.kids.push(clone_val(args[i].kids[j]))
+                j += 1usize
+            }
+        } else if is_float_value(args[i]) {
+            result.kids.push(val_f32(args[i].f.to_f32()))
+        } else { return (false, val_unit(), vm_err("invalid vector component", name)) }
+        i += 1usize
+    }
+    if result.kids.len() == 1usize {
+        let scalar = result.kids[0usize].f.to_f32()
+        while result.kids.len() < vector_width(name) { result.kids.push(val_f32(scalar)) }
+    }
+    if result.kids.len() != vector_width(name) { return (false, val_unit(), vm_err("invalid vector width", name)) }
+    (true, result, String.new())
+}
+
+fn component(v: Val, index: usize) -> f32 {
+    if vector(v) { v.kids[index].f.to_f32() } else { v.f.to_f32() }
+}
+
+fn vector_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
+    let ty = if vector(a) { a.s.as_str() } else { b.s.as_str() }
+    if (vector(a) && vector(b) && a.s != b.s) ||
+        (!vector(a) && !is_float_value(a)) || (!vector(b) && !is_float_value(b)) {
+        return (false, val_unit(), String.from("invalid vector operands"))
+    }
+    let mut result = val_agg(ty)
+    let mut equal = true
+    let mut i = 0usize
+    while i < vector_width(ty) {
+        let x = component(a, i)
+        let y = component(b, i)
+        if op == 2u32 || op == 3u32 { equal = equal && x == y }
+        else {
+            let (ok, value, error) = float_binary(op, val_f32(x), val_f32(y))
+            if !ok { return (false, val_unit(), error) }
+            result.kids.push(value)
+        }
+        i += 1usize
+    }
+    if op == 2u32 || op == 3u32 { return (true, val_bool(equal == (op == 2u32)), String.new()) }
+    (true, result, String.new())
+}
+
+fn vector_call(name: str, a: Val, b: Val) -> (bool, Val, String) {
+    let binary = name == "dot" || name == "distance" || name == "cross"
+    if !vector(a) || (binary && (!vector(b) || a.s != b.s)) || (name == "cross" && a.s != "vec3") {
+        return (false, val_unit(), vm_err("invalid vector operands", name))
+    }
+    let mut result = val_agg(a.s.as_str())
+    let mut sum = 0.0f32
+    let mut i = 0usize
+    while i < a.kids.len() {
+        let x = component(a, i)
+        if name == "cross" {
+            let j = (i + 1usize) % 3usize
+            let k = (i + 2usize) % 3usize
+            result.kids.push(val_f32(component(a, j) * component(b, k) - component(a, k) * component(b, j)))
+        } else if name == "neg" { result.kids.push(val_f32(-x)) }
+        else if name == "abs" { result.kids.push(val_f32(abs(x))) }
+        else {
+            let t = if name == "distance" { x - component(b, i) } else { x }
+            let y = if name == "dot" { component(b, i) } else { t }
+            sum = if i == 0usize { t * y } else { sum + t * y }
+        }
+        i += 1usize
+    }
+    if name == "dot" || name == "len_sq" { return (true, val_f32(sum), String.new()) }
+    if name == "length" || name == "len" || name == "distance" { return (true, val_f32(sqrt(sum)), String.new()) }
+    if name == "normalize" {
+        let norm = sqrt(sum)
+        i = 0usize
+        while i < a.kids.len() {
+            result.kids.push(val_f32(if norm == 0.0f32 { 0.0f32 } else { component(a, i) / norm }))
+            i += 1usize
+        }
+    }
+    if result.kids.len() != a.kids.len() { return (false, val_unit(), vm_err("unsupported vector operation", name)) }
+    (true, result, String.new())
+}
+
+fn byte_value(v: Val, saturate: bool) -> (bool, Val, String) {
+    if is_float_value(v) {
+        let f = if saturate { clamp(v.f, 0.0f64, 255.0f64) } else { v.f % 256.0f64 }
+        if !(f > -256.0f64 && f < 256.0f64) {
+            return (false, val_unit(), String.from("non-finite byte conversion"))
+        }
+        return (true, val_int(f.to_i64() & 255i64), String.new())
+    }
+    if saturate && v.i < 0i64 && match v.kind { .Int => true, _ => false } {
+        return (true, val_int(0i64), String.new())
+    }
+    let bits = unsigned_value(v)
+    let low = if saturate && bits > 255u128 { 255u128 } else { bits & 255u128 }
+    (true, val_int(low.to_i64()), String.new())
+}
+
+// Aggregate equality compares both the discriminant and every value.
+// Empty alternatives still differ even when neither has a payload.
+fn equal_value(a: Val, b: Val) -> bool {
+    match a.kind {
+        .Agg => {
+            if !match b.kind { .Agg => true, _ => false } || a.s != b.s || a.kids.len() != b.kids.len() { return false }
+            let mut i = 0usize
+            while i < a.kids.len() {
+                if !equal_value(a.kids[i], b.kids[i]) { return false }
+                i += 1usize
+            }
+            true
+        }
+        .Str => a.s == b.s,
+        .Bool => a.b == b.b,
+        .Char => a.c == b.c,
+        .Wide => a.wide == b.wide,
+        .F32 => a.f == b.f,
+        .F64 => a.f == b.f,
+        .Function => a.s == b.s && a.c == b.c,
+        _ => a.i == b.i,
+    }
+}
+
+fn split_text(text: str, delim: str) -> Val {
+    let bytes = text.as_bytes()
+    let mut start = 0usize
+    while start <= bytes.len() {
+        if (start == bytes.len() || (bytes[start] & 192u8) != 128u8) && text[start..text.len()].starts_with(delim) {
+            let mut pair = val_agg("")
+            pair.kids.push(val_str(text[0usize..start]))
+            pair.kids.push(val_str(text[start + delim.len()..text.len()]))
+            let mut found = val_agg("Some")
+            found.kids.push(pair)
+            return found
+        }
+        start += 1usize
+    }
+    val_agg("None")
+}
+
+fn write_text(mut locals: Vec<Val>, lid: usize, op: str, arg: Val) -> (bool, Val, String) {
+    if lid >= locals.len() { return (false, val_unit(), String.from("missing string receiver")) }
+    if op == "push" {
+        let _ = locals[lid].s.push_scalar(arg.c)
+        return (true, val_unit(), String.new())
+    }
+    if op == "push_str" { locals[lid].s.push_str(arg.s.as_str()) }
+    else if op == "push_scalar" {
+        if arg.i < 0i64 || arg.i > 1114111i64 { return (true, val_bool(false), String.new()) }
+        let ok = locals[lid].s.push_scalar(arg.i.to_u32())
+        return (true, val_bool(ok), String.new())
+    }
+    else if op == "push_u64_dec" { locals[lid].s.push_u64_dec(unsigned_bits(arg.i)) }
+    else if op == "clear" { locals[lid].s.clear() }
+    else { return (false, val_unit(), vm_err("unsupported text mutation", op)) }
+    (true, val_unit(), String.new())
+}
+
+fn vector_storage(mut locals: Vec<Val>, lid: usize, op: str, arg: Val, other: Val) -> (bool, Val, String) {
+    if lid >= locals.len() { return (false, val_unit(), String.from("missing vector receiver")) }
+    let count = locals[lid].kids.len()
+    if op == "clear" {
+        locals[lid].kids.clear()
+        return (true, val_unit(), String.new())
+    }
+    if op == "reserve" {
+        if arg.i < 0i64 || arg.i.to_usize() > 9223372036854775807usize - count {
+            return (false, val_unit(), String.from("invalid capacity"))
+        }
+        locals[lid].kids.reserve(arg.i.to_usize())
+        return (true, val_unit(), String.new())
+    }
+    let i = if op == "pop" && count != 0usize { count - 1usize }
+        else if arg.i < 0i64 { count } else { arg.i.to_usize() }
+    if op == "swap" {
+        if i >= count || other.i < 0i64 || other.i.to_usize() >= count {
+            return (false, val_unit(), String.from("swap index out of bounds"))
+        }
+        let j = other.i.to_usize()
+        let saved = clone_val(locals[lid].kids[i])
+        locals[lid].kids[i] = clone_val(locals[lid].kids[j])
+        locals[lid].kids[j] = saved
+        return (true, val_unit(), String.new())
+    }
+    if i >= count { return (true, val_agg("None"), String.new()) }
+    let mut result = val_agg("Some")
+    result.kids.push(clone_val(locals[lid].kids[i]))
+    if op == "swap_remove" {
+        locals[lid].kids[i] = clone_val(locals[lid].kids[count - 1usize])
+    } else if op == "remove" {
+        let mut j = i + 1usize
+        while j < count {
+            locals[lid].kids[j - 1usize] = clone_val(locals[lid].kids[j])
+            j += 1usize
+        }
+    }
+    let _ = locals[lid].kids.pop()
+    (true, result, String.new())
+}
+
+fn range_bits(value: Val) -> u128 {
+    if value.i < 0i64 && match value.kind { .Int => true, _ => false } {
+        return 340282366920938463463374607431768211455u128 - (~value.i).to_u128()
+    }
+    unsigned_value(value)
+}
+
+// Keep the number of remaining advances, not a count. Even an inclusive
+// range spanning every u64 then fits in a word. The two raw operands
+// remain available to the index/slice instructions.
+fn range_value(take first: Val, take end: Val, inclusive: bool) -> Val {
+    let mut r = val_agg("#range")
+    let low = range_bits(first)
+    let high = range_bits(end)
+    let before = match first.kind { .Int => first.i < end.i, _ => low < high }
+    let active = before || (inclusive && low == high)
+    let delta = high.wrapping_sub(low)
+    r.b = inclusive
+    r.c = if active { 1u32 } else { 0u32 }
+    r.kids.push(take first)
+    r.kids.push(take end)
+    r.kids.push(val_wide(1u128))
+    r.kids.push(val_wide(if active && !inclusive { delta - 1u128 } else { delta }))
+    r
+}
+
+fn range_at(r: Val, index: u128) -> (bool, Val, String) {
+    if r.c == 0u32 || index > r.kids[3usize].wide {
+        return (false, val_unit(), String.from("range index out of bounds"))
+    }
+    let distance = index.wrapping_mul(r.kids[2usize].wide)
+    let bits = range_bits(r.kids[0usize]).wrapping_add(distance)
+    if match r.kids[0usize].kind { .Wide => true, _ => false } {
+        return (true, val_wide(bits), String.new())
+    }
+    let mut result = val_uint((bits & 18446744073709551615u128).to_u64())
+    result.kind = r.kids[0usize].kind
+    (true, result, String.new())
+}
+
+fn advance_range(mut r: Val) -> (bool, Val, String) {
+    let current = clone_val(r.kids[0usize])
+    let remaining = r.kids[3usize].wide
+    if remaining == 0u128 { r.c = 0u32 }
+    else {
+        let (_, next, _) = range_at(r, 1u128)
+        r.kids[0usize] = next
+        r.kids[3usize] = val_wide(remaining - 1u128)
+    }
+    (true, current, String.new())
+}
+
+// Collection keys use structural equality. Include lengths and variant
+// names so adjacent text and aggregate fields have distinct boundaries.
+fn mix_word(hash: u32, word: u32) -> u32 {
+    (hash ^ word).wrapping_mul(16777619u32)
+}
+
+fn key_hash(value: Val, initial: u32) -> u32 {
+    let mut h = initial
+    match value.kind {
+        .Int => {
+            let bits = unsigned_bits(value.i)
+            h = mix_word(mix_word(h, (bits & 4294967295u64).to_u32()), (bits >> 32u32).to_u32())
+        }
+        .UInt => {
+            let bits = unsigned_bits(value.i)
+            h = mix_word(mix_word(h, (bits & 4294967295u64).to_u32()), (bits >> 32u32).to_u32())
+        }
+        .Wide => {
+            let mut bits = value.wide
+            for i in 0usize..4usize {
+                h = mix_word(h, (bits & 4294967295u128).to_u32())
+                bits = bits >> 32u32
+            }
+        }
+        .Bool => { h = mix_word(h, if value.b { 1u32 } else { 0u32 }) }
+        .Char => { h = mix_word(h, value.c) }
+        _ => {
+            let bytes = value.s.as_bytes()
+            h = mix_word(h, bytes.len().to_u32())
+            for i in 0usize..bytes.len() { h = mix_word(h, bytes[i].to_u32()) }
+            h = mix_word(h, value.kids.len().to_u32())
+            for j in 0usize..value.kids.len() { h = key_hash(value.kids[j], h) }
+        }
+    }
+    h ^ (h >> 16u32)
+}
+
+fn collection(v: Val) -> bool {
+    match v.kind { .Agg => v.s == "#map" || v.s == "#set", _ => false }
+}
+
+fn bucket_for(data: Val, key: Val, hash: u32) -> (usize, u32) {
+    let cap = data.slots.len()
+    if cap == 0usize { return (0usize, 0u32) }
+    let mut b = hash.to_usize() & (cap - 1usize)
+    while data.slots[b].bucket != 0u32 {
+        let row = data.slots[b].bucket
+        if data.slots[cap - row.to_usize()].aux == hash {
+            let i = row.to_usize() - 1usize
+            let same = if data.s == "#map" { equal_value(data.kids[i].kids[0usize], key) }
+                else { equal_value(data.kids[i], key) }
+            if same { return (b, row) }
+        }
+        b = (b + 1usize) & (cap - 1usize)
+    }
+    (b, 0u32)
+}
+
+fn ordered_rows(data: Val) -> Val {
+    let mut rows = val_agg("")
+    if data.slots.len() == 0usize { return rows }
+    let end = data.slots[0usize].order.to_usize() + 1usize
+    for i in 1usize..end {
+        let row = data.slots[i].order
+        if row != 0u32 { rows.kids.push(clone_val(data.kids[row.to_usize() - 1usize])) }
+    }
+    rows
+}
+
+fn collection_method(mut data: Val, name: str, arity: u32, take key: Val, take item: Val) -> (bool, Val, String) {
+    let map = data.s == "#map"
+    let count = data.kids.len()
+    if name == "len" { return (true, val_uint(count.to_u64()), String.new()) }
+    if name == "is_empty" { return (true, val_bool(count == 0usize), String.new()) }
+    if name == "clear" {
+        data.kids.clear()
+        data.slots.clear()
+        return (true, val_unit(), String.new())
+    }
+    if name == "clone" { return (true, clone_val(data), String.new()) }
+    if name == "#rows" { return (true, ordered_rows(data), String.new()) }
+    if name == "reserve" && arity == 1u32 {
+        if key.i < 0i64 || !reserve_rows(mut data.slots, count + key.i.to_usize()) {
+            return (false, val_unit(), String.from("collection capacity overflow"))
+        }
+        return (true, val_unit(), String.new())
+    }
+    let expected = if map && name == "insert" { 2u32 } else { 1u32 }
+    if arity != expected { return (false, val_unit(), vm_err("bad collection arity", name)) }
+    let hash = key_hash(key, 2166136261u32)
+    let (bucket, row) = bucket_for(data, key, hash)
+    if name == "insert" {
+        if row != 0u32 {
+            if !map { return (true, val_bool(false), String.new()) }
+            data.kids[row.to_usize() - 1usize].kids[1usize] = item
+            return (true, val_unit(), String.new())
+        }
+        if !reserve_rows(mut data.slots, count + 1usize) {
+            return (false, val_unit(), String.from("collection capacity overflow"))
+        }
+        append_row(mut data.slots, count.to_u32() + 1u32, hash)
+        if map {
+            let mut pair = val_agg("")
+            pair.kids.push(key)
+            pair.kids.push(item)
+            data.kids.push(pair)
+            return (true, val_unit(), String.new())
+        }
+        data.kids.push(key)
+        return (true, val_bool(true), String.new())
+    }
+    if (name == "contains_key" && map) || (name == "contains" && !map) {
+        return (true, val_bool(row != 0u32), String.new())
+    }
+    let remove = name == "remove" || name == "swap_remove"
+    if !remove && !(map && name == "get") {
+        return (false, val_unit(), vm_err("unsupported collection operation", name))
+    }
+    if row == 0u32 {
+        return (true, if map { val_agg("None") } else { val_bool(false) }, String.new())
+    }
+    let index = row.to_usize() - 1usize
+    let mut result = if map { val_agg("Some") } else { val_bool(true) }
+    if map { result.kids.push(clone_val(data.kids[index].kids[1usize])) }
+    if remove {
+        erase_row(mut data.slots, bucket, count.to_u32(), name == "swap_remove")
+        match data.kids.pop() {
+            Some(last) => { if index < count - 1usize { data.kids[index] = last } }
+            None => { return (false, val_unit(), String.from("invalid collection row")) }
+        }
+    }
+    (true, result, String.new())
+}
+
+fn utf8_value(data: Val, owned: bool) -> Val {
+    let mut bytes: Vec<u8> = Vec.with_capacity(data.kids.len())
+    let mut i = 0usize
+    while i < data.kids.len() {
+        bytes.push(data.kids[i].i.to_u8())
+        i += 1usize
+    }
+    let mut text = String.new()
+    i = 0usize
+    while i < bytes.len() {
+        let (scalar, width) = decode_utf8(bytes.as_slice(), i)
+        // A real replacement character is encoded in three bytes.
+        if width == 1usize && scalar == 0xfffdu32 {
+            if !owned { return val_agg("None") }
+            let mut failure = val_agg("Err")
+            failure.kids.push(val_str("invalid UTF-8"))
+            return failure
+        }
+        let _ = text.push_scalar(scalar)
+        i += width
+    }
+    let mut result = val_agg(if owned { "Ok" } else { "Some" })
+    let mut value = val_unit()
+    value.kind = .Str
+    value.s = text
+    result.kids.push(value)
+    result
+}
+
+fn parsed_value(text: str, ty: str) -> Option<Val> {
+    if ty == "f32" || ty == "f64" { return decimal_value(text, ty == "f32") }
+    if ty == "bool" {
+        if text == "true" || text == "false" { return Some(val_bool(text == "true")) }
+        return None
+    }
+    let neg = text.starts_with("-")
+    if neg && ty.starts_with("u") { return None }
+    let digits = if neg { text[1usize..text.len()] } else { text }
+    if digits.len() == 0usize || digits.contains("_") { return None }
+    let Some(n) = wide_magnitude(IntBase.Decimal, digits) else { return None }
+    if ty == "u128" { return Some(val_wide(n)) }
+    if n > 18446744073709551615u128 { return None }
+    let number = checked(ty, n.to_u64(), neg)
+    if !ready(number) { return None }
+    if wide_uint(ty) { return Some(val_uint(number.magnitude)) }
+    if number.negative { return Some(val_int(-1i64 - (number.magnitude - 1u64).to_i64())) }
+    Some(val_int(number.magnitude.to_i64()))
+}
+
+fn is_table(v: Val) -> bool {
+    v.table.len() > 0usize && v.table[0usize].arena != 0u32
+}
+
+fn row_handle(data: Val, dense: usize) -> Val {
+    let (slot, generation) = table_id(data.table[0usize], dense)
+    let mut id = val_agg("#id")
+    id.kids.push(val_int(data.table[0usize].arena.to_i64()))
+    id.kids.push(val_int(slot.to_i64()))
+    id.kids.push(val_int(generation.to_i64()))
+    id
+}
+
+fn resolve_row(data: Val, id: Val) -> Option<usize> {
+    if id.s != "#id" || id.kids.len() != 3usize || data.table.len() == 0usize { return None }
+    table_lookup(data.table[0usize], id.kids[0usize].i.to_u32(), id.kids[1usize].i.to_u32(), id.kids[2usize].i.to_u32())
+}
+
+fn remove_row(mut data: Val, dense: usize, swap: bool) {
+    let count = data.kids.len()
+    table_remove(mut data.table[0usize], dense, count, swap)
+    if swap {
+        let last = data.kids.pop().unwrap()
+        if dense + 1usize < count { data.kids[dense] = last }
+    } else {
+        let _ = data.kids.remove(dense)
+    }
+}
+
+fn table_method(mut data: Val, name: str, width: u32, take key: Val, take item: Val) -> (bool, Val, String) {
+    let count = data.kids.len()
+    if name == "capacity" { return (true, val_uint(data.table[0usize].capacity.to_u64()), String.new()) }
+    if name == "stats" {
+        let mut stats = val_agg("TableStats")
+        stats.kids.push(val_uint(count.to_u64()))
+        stats.kids.push(val_uint(data.table[0usize].capacity.to_u64()))
+        stats.kids.push(val_uint(table_holes(data.table[0usize], count).to_u64()))
+        stats.kids.push(val_uint(data.table[0usize].retired.to_u64()))
+        stats.kids.push(val_uint(data.table[0usize].growth.to_u64()))
+        stats.kids.push(val_uint(width.to_u64() * count.to_u64()))
+        return (true, stats, String.new())
+    }
+    if name == "len" { return (true, val_uint(count.to_u64()), String.new()) }
+    if name == "is_empty" { return (true, val_bool(count == 0usize), String.new()) }
+    if name == "clear" {
+        while data.kids.len() > 0usize {
+            let last = data.kids.len() - 1usize
+            remove_row(mut data, last, true)
+        }
+        return (true, val_unit(), String.new())
+    }
+    if name == "reserve" {
+        if key.i < 0i64 || key.i > 4294967295i64 - count.to_i64() {
+            return (false, val_unit(), String.from("table capacity overflow"))
+        }
+        let need = count.to_u32() + key.i.to_u32()
+        if !table_reserve(mut data.table[0usize], need) { return (false, val_unit(), String.from("table slot overflow")) }
+        data.kids.reserve(key.i.to_usize())
+        return (true, val_unit(), String.new())
+    }
+    if name == "#rows" {
+        let mut rows = val_agg("")
+        for i in 0usize..count {
+            let mut pair = val_agg("")
+            pair.kids.push(row_handle(data, i))
+            pair.kids.push(clone_val(data.kids[i]))
+            rows.kids.push(pair)
+        }
+        return (true, rows, String.new())
+    }
+    if name == "insert" || name == "try_insert" {
+        let fixed = name == "try_insert"
+        if !table_insert(mut data.table[0usize], count, fixed) {
+            if !fixed { return (false, val_unit(), String.from("table capacity overflow")) }
+            let mut err = val_agg("Err")
+            err.kids.push(val_agg("CapacityError"))
+            return (true, err, String.new())
+        }
+        data.kids.push(key)
+        let handle = row_handle(data, count)
+        if !fixed { return (true, handle, String.new()) }
+        let mut ok = val_agg("Ok")
+        ok.kids.push(handle)
+        return (true, ok, String.new())
+    }
+    if name == "set" {
+        let Some(dense) = resolve_row(data, key) else { return (true, val_bool(false), String.new()) }
+        data.kids[dense] = item
+        return (true, val_bool(true), String.new())
+    }
+    if name == "get" || name == "remove" || name == "swap_remove" {
+        let Some(dense) = resolve_row(data, key) else { return (true, val_agg("None"), String.new()) }
+        let mut result = val_agg("Some")
+        result.kids.push(clone_val(data.kids[dense]))
+        if name != "get" { remove_row(mut data, dense, name == "swap_remove") }
+        return (true, result, String.new())
+    }
+    (false, val_unit(), vm_err("unsupported table operation", name))
+}
+
+// The VM visits source elements in order. Floating sums use the same
+// midpoint splits and automatic leaf width as the runtime. The tree has
+// at most 256 leaves. Wrapping integer addition needs only one partial.
+fn reduction_zero(ty: str) -> Val {
+    if ty == "f64" || ty == "float" { return val_f64(0.0f64) }
+    if ty == "f32" { return val_f32(0.0f32) }
+    if ty == "bool" { return val_bool(false) }
+    if ty == "u128" { return val_wide(0u128) }
+    if wide_uint(ty) { return val_uint(0u64) }
+    val_int(0i64)
+}
+
+fn reduction_add(ty: str, a: Val, b: Val) -> Val {
+    if ty == "f64" || ty == "float" { return val_f64(a.f + b.f) }
+    if ty == "f32" { return val_f32(a.f.to_f32() + b.f.to_f32()) }
+    if ty == "bool" { return val_bool(a.b != b.b) }
+    if ty == "u128" { return val_wide(unsigned_value(a).wrapping_add(unsigned_value(b))) }
+    let n = arithmetic(ty, "wrapping_add", unsigned_bits(a.i), unsigned_bits(b.i))
+    if wide_uint(ty) { return val_uint(n.magnitude) }
+    if n.negative { return val_int(~(n.magnitude - 1u64).to_i64()) }
+    val_int(n.magnitude.to_i64())
+}
+
+fn reduction_tree(ty: str, count: u128, width: u128) -> Val {
+    if count <= width {
+        let mut leaf = reduction_zero(ty)
+        leaf.wide = count
+        return leaf
+    }
+    let mut node = val_agg("#split")
+    let half = count / 2u128
+    node.kids.push(reduction_tree(ty, half, width))
+    node.kids.push(reduction_tree(ty, count - half, width))
+    node
+}
+
+fn reduction_init(ty: str, source: Val) -> Val {
+    let mut state = val_agg(ty)
+    if ty == "f32" || ty == "f64" || ty == "float" {
+        let n = if source.s == "#range" {
+            if source.c == 0u32 { 0u128 } else { source.kids[3usize].wide + 1u128 }
+        } else { unsigned_value(source) }
+        let width = n / 256u128 + if n % 256u128 == 0u128 { 0u128 } else { 1u128 }
+        state.kids.push(reduction_tree(ty, n, width))
+    } else { state.kids.push(reduction_zero(ty)) }
+    state
+}
+
+fn reduction_push(ty: str, mut node: Val, value: Val) {
+    if node.s == "#split" {
+        let index = node.c.to_usize()
+        reduction_push(ty, mut node.kids[index], value)
+        if node.kids[index].wide == 0u128 { node.c += 1u32 }
+        node.wide = if node.c < 2u32 { 1u128 } else { 0u128 }
+    } else {
+        let left = node.wide
+        node = reduction_add(ty, node, value)
+        if is_float_value(node) { node.wide = left - 1u128 }
+    }
+}
+
+fn reduction_result(ty: str, node: Val) -> Val {
+    if node.s != "#split" { return clone_val(node) }
+    let first = reduction_result(ty, node.kids[0usize])
+    let last = reduction_result(ty, node.kids[1usize])
+    reduction_add(ty, first, last)
+}
+
+fn reads_receiver(name: str) -> bool {
+    name == "len" || name == "is_empty" || name == "get" || name == "first" || name == "last"
+}
+
+fn inspect_receiver(m: MirModule, fi: usize, os: u32, ol: u32, mname: str, recv: Val, locals: [Val]) -> (bool, Val, String) {
     if mname == "len" {
         let n = match recv.kind {
             .Agg => recv.kids.len(),
@@ -241,29 +1118,619 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, mut locals: Vec<Val>) -> (bo
         let n = match recv.kind { .Agg => recv.kids.len(), .Str => recv.s.len(), _ => 0usize }
         return (true, val_bool(n == 0usize), String.new())
     }
-    if mname == "push" {
-        let recv_is_local = match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false }
-        let is_agg = match recv.kind { .Agg => true, _ => false }
-        if !recv_is_local || !is_agg || ol != 2u32 {
-            return (false, val_unit(), vm_err("VM `push` needs a local Vec receiver in", m.funcs[fi].name.as_str()))
+    if match recv.kind { .Agg => true, _ => false } {
+        if (ol == 2u32 && mname == "get") || (ol == 1u32 && (mname == "first" || mname == "last")) {
+            let count = recv.kids.len()
+            let index = if mname == "first" { 0i64 } else if mname == "last" { count.to_i64() - 1i64 }
+                else { eval_op(m, fi, os + 1u32, locals).i }
+            if index < 0i64 || index.to_usize() >= count { return (true, val_agg("None"), String.new()) }
+            let mut result = val_agg("Some")
+            result.kids.push(clone_val(recv.kids[index.to_usize()]))
+            return (true, result, String.new())
         }
+    }
+    (false, val_unit(), vm_err("invalid VM read operation", mname))
+}
+
+fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec<Val>) -> (bool, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    let ol = m.funcs[fi].rvals[rvi].ops_len
+    let mname_s = m.funcs[fi].rvals[rvi].name.clone()
+    let mname = mname_s.as_str()
+    if ol == 0u32 { return (false, val_unit(), vm_err("VM method call without receiver", mname)) }
+    if match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
         let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
-        let arg = eval_op(m, fi, os + 1u32, locals.as_slice())
-        let mut grown = recv
-        grown.kids.push(arg)
-        if lid < locals.len() { locals[lid] = grown }
-        return (true, val_unit(), String.new())
+        if mname == "#reduce_init" {
+            return (true, reduction_init(target, locals[lid]), String.new())
+        }
+        if mname == "#reduce_push" || mname == "#reduce_done" {
+            let ty = locals[lid].s.clone()
+            if mname == "#reduce_done" {
+                return (true, reduction_result(ty.as_str(), locals[lid].kids[0usize]), String.new())
+            }
+            let value = eval_op(m, fi, os + 1u32, locals.as_slice())
+            reduction_push(ty.as_str(), mut locals[lid].kids[0usize], value)
+            return (true, val_unit(), String.new())
+        }
+        if mname == "#range_take" && lid < locals.len() && locals[lid].s == "#range" {
+            return advance_range(mut locals[lid])
+        }
+        if lid < locals.len() && (collection(locals[lid]) || is_table(locals[lid])) {
+            let key = if ol > 1u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+            let item = if ol > 2u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
+            if is_table(locals[lid]) {
+                return table_method(mut locals[lid], mname, m.funcs[fi].rvals[rvi].op_code, take key, take item)
+            }
+            return collection_method(mut locals[lid], mname, ol - 1u32, take key, take item)
+        }
+        if lid < locals.len() {
+            if reads_receiver(mname) && locals[lid].s != "#range" && !vector(locals[lid]) {
+                return inspect_receiver(m, fi, os, ol, mname, locals[lid], locals.as_slice())
+            }
+            if match locals[lid].kind { .Str => true, _ => false } {
+                if (ol == 2u32 && (mname == "push" || mname == "push_str" || mname == "push_scalar" || mname == "push_u64_dec")) ||
+                   (ol == 1u32 && mname == "clear") {
+                    let arg = if ol == 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+                    return write_text(mut locals, lid, mname, arg)
+                }
+            }
+            if match locals[lid].kind { .Agg => true, _ => false } {
+                if mname == "push" && ol == 2u32 {
+                    let arg = eval_op(m, fi, os + 1u32, locals.as_slice())
+                    locals[lid].kids.push(arg)
+                    return (true, val_unit(), String.new())
+                }
+                if (ol == 2u32 && (mname == "reserve" || mname == "remove" || mname == "swap_remove")) ||
+                   (ol == 1u32 && (mname == "pop" || mname == "clear")) || (ol == 3u32 && mname == "swap") {
+                    let arg = if ol >= 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+                    let other = if ol == 3u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
+                    return vector_storage(mut locals, lid, mname, arg, other)
+                }
+            }
+        }
+        if mname == "#rows" && lid < locals.len() { return (true, clone_val(locals[lid]), String.new()) }
+    }
+    let recv = eval_op(m, fi, os, locals.as_slice())
+    if recv.s == "#range" && match recv.kind { .Agg => true, _ => false } {
+        let remaining = recv.kids[3usize].wide
+        let stride = recv.kids[2usize].wide
+        if mname == "#range_more" { return (true, val_bool(recv.c != 0u32), String.new()) }
+        if mname == "rev" {
+            let mut reversed = recv
+            if reversed.c != 0u32 {
+                let (_, last, _) = range_at(reversed, remaining)
+                reversed.kids[0usize] = last
+                reversed.kids[2usize] = val_wide(0u128.wrapping_sub(stride))
+            }
+            return (true, reversed, String.new())
+        }
+        if mname == "step_by" && ol == 2u32 {
+            let step = eval_op(m, fi, os + 1u32, locals.as_slice())
+            let amount = unsigned_value(step)
+            if amount == 0u128 || (step.i < 0i64 && match step.kind { .Int => true, _ => false }) {
+                return (false, val_unit(), String.from("INVALID_REFINEMENT"))
+            }
+            let mut stepped = recv
+            stepped.kids[2usize] = val_wide(stride.wrapping_mul(amount))
+            stepped.kids[3usize] = val_wide(remaining / amount)
+            return (true, stepped, String.new())
+        }
+        if mname == "is_empty" { return (true, val_bool(recv.c == 0u32), String.new()) }
+        if mname == "len" {
+            if recv.c == 0u32 { return (true, val_uint(0u64), String.new()) }
+            if remaining >= 18446744073709551615u128 { return (false, val_unit(), String.from("range too long")) }
+            return (true, val_uint(remaining.to_u64() + 1u64), String.new())
+        }
+    }
+    if match recv.kind { .Str => true, _ => false } {
+        if ol == 2u32 && (mname == "starts_with" || mname == "ends_with" || mname == "contains" || mname == "split_once") {
+            let arg = eval_op(m, fi, os + 1u32, locals.as_slice())
+            let text = recv.s.as_str()
+            let needle = arg.s.as_str()
+            if mname == "split_once" { return (true, split_text(text, needle), String.new()) }
+            let ok = if mname == "starts_with" { text.starts_with(needle) }
+                else if mname == "ends_with" { text.ends_with(needle) } else { text.contains(needle) }
+            return (true, val_bool(ok), String.new())
+        }
+    }
+    if (mname == "wrap_u8" || mname == "clamp_u8") && ol == 1u32 {
+        return byte_value(recv, mname == "clamp_u8")
+    }
+    if vector(recv) && vector_method(mname) {
+        let rhs = if ol == 2u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
+        return vector_call(mname, recv, rhs)
+    }
+    let optional = target.starts_with("Option<")
+    let ty = if optional { generic_inner(target) } else { target }
+    if ol == 2u32 && arithmetic_method(ty, mname) {
+        let rhs = eval_op(m, fi, os + 1u32, locals.as_slice())
+        if shift_method(mname) { return (true, shifted_value(recv, ty, mname, rhs.i.to_u32()), String.new()) }
+        if ty == "u128" {
+            let x = recv.wide
+            let y = rhs.wide
+            if mname == "wrapping_add" { return (true, val_wide(x.wrapping_add(y)), String.new()) }
+            if mname == "wrapping_sub" { return (true, val_wide(x.wrapping_sub(y)), String.new()) }
+            if mname == "wrapping_mul" { return (true, val_wide(x.wrapping_mul(y)), String.new()) }
+            if mname == "saturating_add" { return (true, val_wide(x.saturating_add(y)), String.new()) }
+            if mname == "saturating_sub" { return (true, val_wide(x.saturating_sub(y)), String.new()) }
+            if mname == "saturating_mul" { return (true, val_wide(x.saturating_mul(y)), String.new()) }
+            let (ok, value, _) = unsigned_binary(arithmetic_op(mname), x, y, true)
+            if !ok { return (true, val_agg("None"), String.new()) }
+            let mut result = val_agg("Some")
+            result.kids.push(value)
+            return (true, result, String.new())
+        }
+        let n = arithmetic(ty, mname, unsigned_bits(recv.i), unsigned_bits(rhs.i))
+        if !ready(n) {
+            if optional { return (true, val_agg("None"), String.new()) }
+            return (false, val_unit(), vm_err("invalid arithmetic", mname))
+        }
+        let value = if wide_uint(ty) { val_uint(n.magnitude) }
+        else if !n.negative { val_int(n.magnitude.to_i64()) }
+        else { val_int(~(n.magnitude - 1u64).to_i64()) }
+        if !optional { return (true, value, String.new()) }
+        let mut some = val_agg("Some")
+        some.kids.push(value)
+        return (true, some, String.new())
+    }
+    if ol == math_arity(mname) && (float_method(target, mname) || scalar_method(target, mname)) {
+        let mut args: Vec<Val> = Vec.new()
+        args.push(recv)
+        let mut arg = 1u32
+        while arg < ol { args.push(eval_op(m, fi, os + arg, locals.as_slice())); arg += 1u32 }
+        return eval_math(mname, args.as_slice(), target)
+    }
+    if mname == "__tag_is" {
+        let pat = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let is_agg = match recv.kind { .Agg => true, _ => false }
+        return (true, val_bool(is_agg && last_segment(recv.s.as_str()) == last_segment(pat.s.as_str())), String.new())
+    }
+    if reads_receiver(mname) {
+        return inspect_receiver(m, fi, os, ol, mname, recv, locals.as_slice())
+    }
+    if mname == "to_char" && ol == 1u32 && recv.i >= 0i64 && recv.i <= 255i64 {
+        return (true, val_char(recv.i.to_u32()), String.new())
+    }
+    if mname == "push" || mname == "remove" || mname == "swap_remove" || mname == "reserve" ||
+       mname == "clear" || mname == "pop" || mname == "swap" || mname == "push_str" ||
+       mname == "push_scalar" || mname == "push_u64_dec" {
+        return (false, val_unit(), String.from("invalid mutation or missing local receiver"))
+    }
+    if mname == "as_bytes" && match recv.kind { .Str => true, _ => false } {
+        let bytes = recv.s.as_bytes()
+        let mut result = val_agg("")
+        let mut i = 0usize
+        while i < bytes.len() {
+            result.kids.push(val_int(bytes[i].to_i64()))
+            i += 1usize
+        }
+        return (true, result, String.new())
+    }
+    if (mname == "as_slice" || mname == "as_mut_slice") && match recv.kind { .Agg => true, _ => false } {
+        return (true, recv, String.new())
+    }
+    if mname == "as_utf8" && target == "Option<str>" {
+        return (true, utf8_value(recv, false), String.new())
+    }
+    if mname == "parse" && target.starts_with("Result<") && target.ends_with(",FmtError>") {
+        match parsed_value(recv.s.as_str(), target[7usize..target.len() - 10usize]) {
+            Some(value) => {
+                let mut ok = val_agg("Ok")
+                ok.kids.push(value)
+                return (true, ok, String.new())
+            }
+            None => {
+                let mut err = val_agg("Err")
+                err.kids.push(val_agg("BufferTooSmall"))
+                return (true, err, String.new())
+            }
+        }
+    }
+    if mname == "to_bits" && is_float_value(recv) {
+        let out = match recv.kind {
+            .F32 => val_int(recv.f.to_f32().to_bits().to_i64()),
+            _ => val_uint(recv.f.to_bits()),
+        }
+        return (true, out, String.new())
+    }
+    if mname == "to_string" && is_float_value(recv) {
+        return (true, val_str(val_to_string(recv).as_str()), String.new())
+    }
+    if mname == "trunc_i32" { return conv_int("to_i32", recv) }
+    if mname == "trunc_i64" { return conv_int("to_i64", recv) }
+    if mname == "round_i32" {
+        return conv_int("to_i32", val_f64(round(recv.f)))
+    }
+    if mname == "to_f32" || mname == "to_f64" {
+        let single = mname == "to_f32"
+        let result = match recv.kind {
+            .Int => if single { val_f32(recv.i.to_f32()) } else { val_f64(recv.i.to_f64()) },
+            .UInt => if single { val_f32(unsigned_bits(recv.i).to_f32()) } else { val_f64(unsigned_bits(recv.i).to_f64()) },
+            _ => if single { val_f32(recv.f.to_f32()) } else { val_f64(recv.f) },
+        }
+        return (true, result, String.new())
     }
     if mname == "clone" || mname == "as_str" || mname == "to_string" || mname == "to_owned" {
         return (true, recv, String.new())
     }
     if mname.starts_with("to_") && !mname.starts_with("to_f") && (mname.ends_with("8") || mname.ends_with("16") || mname.ends_with("32") || mname.ends_with("64") || mname.ends_with("size")) {
-        return conv_int(mname, recv.i)
+        return conv_int(mname, recv)
     }
     (false, val_unit(), vm_err("unsupported VM method", mname))
 }
 
-fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u32) -> (bool, Val, String) {
+fn slice_bounds(n: usize, lo: Val, hi: Val, inclusive: bool) -> (bool, usize, usize) {
+    let start = match lo.kind { .Unit => 0i64, _ => lo.i }
+    let mut end = match hi.kind { .Unit => n.to_i64(), _ => hi.i }
+    if start < 0i64 || end < 0i64 || end > n.to_i64() || (inclusive && end == n.to_i64()) {
+        return (false, 0usize, 0usize)
+    }
+    if inclusive { end += 1i64 }
+    if start > end { return (false, 0usize, 0usize) }
+    let a = start.to_usize()
+    let b = end.to_usize()
+    (true, a, b)
+}
+
+fn slice_value(base: Val, lo: Val, hi: Val, inclusive: bool) -> (bool, Val, String) {
+    let n = match base.kind {
+        .Agg => base.kids.len(),
+        .Str => base.s.len(),
+        _ => { return (false, val_unit(), String.from("VM slice on non-indexable value")) }
+    }
+    let (ok, a, b) = slice_bounds(n, lo, hi, inclusive)
+    if !ok { return (false, val_unit(), String.from("slice out of bounds")) }
+    if match base.kind { .Str => true, _ => false } {
+        let bytes = base.s.as_bytes()
+        if (a < n && (bytes[a] & 192u8) == 128u8) || (b < n && (bytes[b] & 192u8) == 128u8) {
+            return (false, val_unit(), String.from("str slice out of bounds"))
+        }
+        return (true, val_str(base.s.as_str()[a..b]), String.new())
+    }
+    let mut result = val_agg("")
+    let mut i = a
+    while i < b {
+        result.kids.push(clone_val(base.kids[i]))
+        i += 1usize
+    }
+    (true, result, String.new())
+}
+
+fn float_binary(op: u32, a: Val, b: Val) -> (bool, Val, String) {
+    let x = a.f
+    let y = b.f
+    if op == 2u32 { return (true, val_bool(x == y), String.new()) }
+    if op == 3u32 { return (true, val_bool(x != y), String.new()) }
+    if op == 4u32 { return (true, val_bool(x < y), String.new()) }
+    if op == 5u32 { return (true, val_bool(x <= y), String.new()) }
+    if op == 6u32 { return (true, val_bool(x > y), String.new()) }
+    if op == 7u32 { return (true, val_bool(x >= y), String.new()) }
+    let single = match a.kind { .F32 => true, _ => false }
+    let result = if op == 13u32 {
+        if single { val_f32(x.to_f32() + y.to_f32()) } else { val_f64(x + y) }
+    } else if op == 14u32 {
+        if single { val_f32(x.to_f32() - y.to_f32()) } else { val_f64(x - y) }
+    } else if op == 15u32 {
+        if single { val_f32(x.to_f32() * y.to_f32()) } else { val_f64(x * y) }
+    } else if op == 16u32 {
+        if single { val_f32(x.to_f32() / y.to_f32()) } else { val_f64(x / y) }
+    } else if op == 17u32 {
+        if single { val_f32(x.to_f32() % y.to_f32()) } else { val_f64(x % y) }
+    } else {
+        return (false, val_unit(), String.from("unsupported float operation"))
+    }
+    (true, result, String.new())
+}
+
+fn eval_math(name: str, args: [Val], ty: str) -> (bool, Val, String) {
+    if name.len() > 4usize && name.starts_with("mat") && (name.ends_with(".identity") || name.ends_with(".from_cols")) {
+        let ty = name[0usize..4usize]
+        if matrix_width(ty) > 0usize { return build_matrix(ty, args) }
+    }
+    if is_float_vector(name) { return build_vector(name, args) }
+    if args.len() > 0usize && vector(args[0usize]) {
+        let rhs = if args.len() == 2usize { clone_val(args[1usize]) } else { val_unit() }
+        return vector_call(name, args[0usize], rhs)
+    }
+    let arity = math_arity(name)
+    if arity == 0u32 { return (false, val_unit(), vm_err("unknown VM function", name)) }
+    if (name == "min" || name == "max") && args.len() == 2usize {
+        let choose_right = if is_float_value(args[0usize]) {
+            let a = args[0usize].f
+            let b = args[1usize].f
+            a != a || (name == "min" && a > b) || (name == "max" && a < b)
+        } else if ty == "u128" {
+            if name == "min" { args[0usize].wide > args[1usize].wide } else { args[0usize].wide < args[1usize].wide }
+        } else if wide_uint(ty) {
+            let a = unsigned_bits(args[0usize].i)
+            let b = unsigned_bits(args[1usize].i)
+            if name == "min" { a > b } else { a < b }
+        } else {
+            let a = args[0usize].i
+            let b = args[1usize].i
+            if name == "min" { a > b } else { a < b }
+        }
+        let pick = if choose_right { 1usize } else { 0usize }
+        return (true, clone_val(args[pick]), String.new())
+    }
+    if name == "clamp" && args.len() == 3usize && !is_float_value(args[0usize]) {
+        if ty == "u128" {
+            let pick = if args[0usize].wide < args[1usize].wide { 1usize }
+                else if args[0usize].wide > args[2usize].wide { 2usize } else { 0usize }
+            return (true, clone_val(args[pick]), String.new())
+        }
+        let x = args[0usize].i
+        let lo = args[1usize].i
+        let hi = args[2usize].i
+        let below = if wide_uint(ty) { unsigned_bits(x) < unsigned_bits(lo) } else { x < lo }
+        let above = if wide_uint(ty) { unsigned_bits(x) > unsigned_bits(hi) } else { x > hi }
+        let pick = if below { 1usize } else if above { 2usize } else { 0usize }
+        return (true, clone_val(args[pick]), String.new())
+    }
+    if name == "abs" && args.len() == 1usize {
+        match args[0usize].kind {
+            .Wide => return (true, clone_val(args[0usize]), String.new()),
+            .UInt => return (true, clone_val(args[0usize]), String.new()),
+            .Int => {
+                let n = args[0usize].i
+                if n == -9223372036854775807i64 - 1i64 {
+                    return (false, val_unit(), String.from("i64 abs overflow"))
+                }
+                let magnitude = if n < 0i64 { -n } else { n }
+                match check_int_bounds(ty, magnitude, "abs") {
+                    Some(msg) => return (false, val_unit(), msg),
+                    None => return (true, val_int(magnitude), String.new()),
+                }
+            }
+            _ => {}
+        }
+    }
+    if args.len() != arity.to_usize() || !is_float_value(args[0usize]) ||
+       (arity >= 2u32 && !is_float_value(args[1usize])) ||
+       (arity == 3u32 && !is_float_value(args[2usize])) {
+        return (false, val_unit(), vm_err("expected scalar float operands", name))
+    }
+    let x = args[0usize].f
+    if name == "clamp" {
+        let lo = args[1usize].f
+        let hi = args[2usize].f
+        let upper = if x < lo || x != x { 1usize } else { 0usize }
+        let bounded = args[upper].f
+        let pick = if bounded > hi || bounded != bounded { 2usize } else { upper }
+        return (true, clone_val(args[pick]), String.new())
+    }
+    let y = if arity == 2u32 { args[1usize].f } else { 0.0f64 }
+    let single = match args[0usize].kind { .F32 => true, _ => false }
+    if name == "abs" {
+        let out = if single { val_f32(abs(x.to_f32())) } else { val_f64(abs(x)) }
+        return (true, out, String.new())
+    }
+    if name == "sin" {
+        let out = if single { val_f32(sin(x.to_f32())) } else { val_f64(sin(x)) }
+        return (true, out, String.new())
+    }
+    if name == "cos" {
+        let out = if single { val_f32(cos(x.to_f32())) } else { val_f64(cos(x)) }
+        return (true, out, String.new())
+    }
+    if name == "tan" {
+        let out = if single { val_f32(tan(x.to_f32())) } else { val_f64(tan(x)) }
+        return (true, out, String.new())
+    }
+    if name == "asin" {
+        let out = if single { val_f32(asin(x.to_f32())) } else { val_f64(asin(x)) }
+        return (true, out, String.new())
+    }
+    if name == "acos" {
+        let out = if single { val_f32(acos(x.to_f32())) } else { val_f64(acos(x)) }
+        return (true, out, String.new())
+    }
+    if name == "atan" {
+        let out = if single { val_f32(atan(x.to_f32())) } else { val_f64(atan(x)) }
+        return (true, out, String.new())
+    }
+    if name == "log" {
+        let out = if single { val_f32(log(x.to_f32())) } else { val_f64(log(x)) }
+        return (true, out, String.new())
+    }
+    if name == "log2" {
+        let out = if single { val_f32(log2(x.to_f32())) } else { val_f64(log2(x)) }
+        return (true, out, String.new())
+    }
+    if name == "exp" {
+        let out = if single { val_f32(exp(x.to_f32())) } else { val_f64(exp(x)) }
+        return (true, out, String.new())
+    }
+    if name == "exp2" {
+        let out = if single { val_f32(exp2(x.to_f32())) } else { val_f64(exp2(x)) }
+        return (true, out, String.new())
+    }
+    if name == "floor" {
+        let out = if single { val_f32(floor(x.to_f32())) } else { val_f64(floor(x)) }
+        return (true, out, String.new())
+    }
+    if name == "ceil" {
+        let out = if single { val_f32(ceil(x.to_f32())) } else { val_f64(ceil(x)) }
+        return (true, out, String.new())
+    }
+    if name == "round" {
+        let out = if single { val_f32(round(x.to_f32())) } else { val_f64(round(x)) }
+        return (true, out, String.new())
+    }
+    if name == "sqrt" {
+        let out = if single { val_f32(sqrt(x.to_f32())) } else { val_f64(sqrt(x)) }
+        return (true, out, String.new())
+    }
+    if name == "atan2" {
+        let out = if single { val_f32(atan2(x.to_f32(), y.to_f32())) } else { val_f64(atan2(x, y)) }
+        return (true, out, String.new())
+    }
+    if name == "hypot" {
+        let out = if single { val_f32(hypot(x.to_f32(), y.to_f32())) } else { val_f64(hypot(x, y)) }
+        return (true, out, String.new())
+    }
+    if name == "pow" {
+        let out = if single { val_f32(pow(x.to_f32(), y.to_f32())) } else { val_f64(pow(x, y)) }
+        return (true, out, String.new())
+    }
+    return (false, val_unit(), vm_err("unimplemented math function", name))
+}
+
+// Mask the input before rotating. Arithmetic right shift retains the
+// original sign bit. A multiple of the width leaves the value unchanged.
+fn shifted_value(x: Val, ty: str, method: str, count: u32) -> Val {
+    let width = if ty == "u128" { 128u32 } else { bits(ty) }
+    let shift = count % width
+    let high = 1u128 << (width - 1u32)
+    let mask = high | (high - 1u128)
+    let raw = unsigned_value(x) & mask
+    let mut value = raw
+    if shift != 0u32 {
+        if method == "wrapping_shr" {
+            value = raw >> shift
+            if ty.starts_with("i") && (raw & high) != 0u128 { value = value | (mask ^ (mask >> shift)) }
+        } else if method == "wrapping_shl" { value = (raw << shift) & mask }
+        else {
+            let k = if method == "rotate_left" { shift } else { width - shift }
+            value = ((raw << k) & mask) | (raw >> (width - k))
+        }
+    }
+    if ty == "u128" { return val_wide(value) }
+    if wide_uint(ty) { return val_uint(value.to_u64()) }
+    if ty.starts_with("i") && (value & high) != 0u128 { return val_int(~(mask - value).to_i64()) }
+    val_int(value.to_i64())
+}
+
+fn unsigned_binary(op: u32, x: u128, y: u128, wide: bool) -> (bool, Val, String) {
+    let max = if wide { 340282366920938463463374607431768211455u128 } else { 18446744073709551615u128 }
+    let mut result = 0u128
+    if op == 2u32 { return (true, val_bool(x == y), String.new()) }
+    else if op == 3u32 { return (true, val_bool(x != y), String.new()) }
+    else if op == 4u32 { return (true, val_bool(x < y), String.new()) }
+    else if op == 5u32 { return (true, val_bool(x <= y), String.new()) }
+    else if op == 6u32 { return (true, val_bool(x > y), String.new()) }
+    else if op == 7u32 { return (true, val_bool(x >= y), String.new()) }
+    else if op == 8u32 { result = x | y }
+    else if op == 9u32 { result = x ^ y }
+    else if op == 10u32 { result = x & y }
+    else if op == 11u32 || op == 12u32 {
+        let width = if wide { 128u128 } else { 64u128 }
+        if y >= width { return (false, val_unit(), String.from(if wide { "u128 shift overflow" } else { "u64 shift overflow" })) }
+        result = if op == 11u32 { x << y.to_u32() } else { x >> y.to_u32() }
+    } else if op == 13u32 {
+        if x > max - y { return (false, val_unit(), String.from(if wide { "u128 add overflow" } else { "u64 add overflow" })) }
+        result = x + y
+    } else if op == 14u32 {
+        if x < y { return (false, val_unit(), String.from(if wide { "u128 sub overflow" } else { "u64 sub overflow" })) }
+        result = x - y
+    } else if op == 15u32 {
+        if y != 0u128 && x > max / y { return (false, val_unit(), String.from(if wide { "u128 mul overflow" } else { "u64 mul overflow" })) }
+        result = x * y
+    } else if op == 16u32 {
+        if y == 0u128 { return (false, val_unit(), String.from("divide by zero")) }
+        result = x / y
+    } else if op == 17u32 {
+        if y == 0u128 { return (false, val_unit(), String.from("remainder by zero")) }
+        result = x % y
+    } else { return (false, val_unit(), String.from("invalid unsigned operation")) }
+    (true, if wide { val_wide(result) } else { val_uint((result & max).to_u64()) }, String.new())
+}
+
+@copy
+struct Guard {
+    entry: u32,
+    on_error: bool,
+}
+
+struct CleanupStack {
+    guards: Vec<Guard>,
+    steps: u64,
+}
+
+fn is_error_exit(value: Val) -> bool {
+    if !match value.kind { .Agg => true, _ => false } { return false }
+    let tag = last_segment(value.s.as_str())
+    tag == "Err" || tag == "None"
+}
+
+/// Pop before executing a guard. If it traps, the frame still owns
+/// every older registration and can resume unwinding without repeating it.
+// Function values carry an index into the active lexical environments.
+// All aliases use one slot. A frame releases its slots after defer cleanup.
+struct Environment {
+    depth: u32,
+    site: usize,
+    local_ids: Vec<usize>,
+    values: Vec<Val>,
+    changed: Vec<bool>,
+}
+
+fn bind_environment(m: MirModule, fi: usize, rvi: usize, depth: u32, locals: [Val], mut env: Vec<Environment>) -> (bool, Val, String) {
+    let start = m.funcs[fi].rvals[rvi].ops_start.to_usize()
+    let count = m.funcs[fi].rvals[rvi].ops_len.to_usize()
+    let mut record = Environment { depth: depth, site: rvi, local_ids: Vec.new(), values: Vec.new(), changed: Vec.new() }
+    let mut i = 0usize
+    while i < count {
+        let lid = m.funcs[fi].ops[start + i].u32_val.to_usize()
+        if !match m.funcs[fi].ops[start + i].kind { .Local => true, _ => false } || lid >= locals.len() {
+            return (false, val_unit(), String.from("missing closure binding"))
+        }
+        record.local_ids.push(lid)
+        record.values.push(clone_val(locals[lid]))
+        record.changed.push(false)
+        i += 1usize
+    }
+    let mut id = 0usize
+    while id < env.len() && (env[id].depth != depth || env[id].site != rvi) { id += 1usize }
+    if id == env.len() { env.push(record) } else { env[id] = record }
+    let mut value = val_unit()
+    value.kind = .Function
+    value.s = m.funcs[fi].rvals[rvi].name.clone()
+    value.c = id.to_u32() + 1u32
+    (true, value, String.new())
+}
+
+fn sync_environments(depth: u32, mut locals: Vec<Val>, mut env: Vec<Environment>) {
+    let mut id = env.len()
+    while id > 0usize {
+        id -= 1usize
+        if env[id].depth < depth { break }
+        let mut i = 0usize
+        while i < env[id].values.len() {
+            if env[id].changed[i] {
+                let lid = env[id].local_ids[i]
+                locals[lid] = clone_val(env[id].values[i])
+                env[id].changed[i] = false
+            }
+            i += 1usize
+        }
+    }
+}
+
+// Arena identities belong to a whole run, including nested calls. Row
+// memory is owned by the table value and is dropped with the value.
+struct Runtime {
+    diagnostics: Vec<String>,
+    env: Vec<Environment>,
+    last_arena: u32,
+    atomics: Vec<u64>,
+}
+
+fn unwind(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
+          mut stack: CleanupStack, mark: usize, error_exit: bool) -> String {
+    let mut failure = String.new()
+    while stack.guards.len() > mark {
+        let next = stack.guards[stack.guards.len() - 1usize]
+        let _ = stack.guards.pop()
+        if !next.on_error || error_exit || failure.len() > 0usize {
+            let (ok, _, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut runtime, mut stack, next.entry.to_usize())
+            if !ok && failure.len() == 0usize { failure = err }
+        }
+    }
+    failure
+}
+
+fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
     if depth > 256u32 {
         return (false, val_unit(), String.from("stack overflow"))
     }
@@ -271,18 +1738,764 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
     let mut locals: Vec<Val> = Vec.with_capacity(nloc)
     let mut li = 0usize
     while li < nloc {
-        if li < args.len() {
-            locals.push(clone_val(args[li]))
-        } else {
-            locals.push(val_unit())
-        }
+        locals.push(val_unit())
         li += 1usize
     }
-    let mut bb = 0usize
-    let mut steps = 0u64
+    let mut ai = args.len()
+    while ai > 0usize {
+        ai -= 1usize
+        if let Some(v) = args.pop() {
+            if ai < nloc { locals[ai] = v }
+        }
+    }
+    let mut stack = CleanupStack { guards: Vec.new(), steps: 0u64 }
+    let base = runtime.env.len()
+    let (ok, rv, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut runtime, mut stack, 0usize)
+    let fallible = m.funcs[fi].ret_ty.starts_with("Option<") || m.funcs[fi].ret_ty.starts_with("Result<")
+    let failure = unwind(m, fi, mut locals, mut stdout, depth, mut runtime, mut stack, 0usize, !ok || (fallible && is_error_exit(rv)))
+    while runtime.env.len() > base { let _ = runtime.env.pop() }
+    let pcount = m.funcs[fi].param_count.to_usize()
+    let mut i = 0usize
+    while i < pcount {
+        args.push(val_unit())
+        i += 1usize
+    }
+    let mut lj = locals.len()
+    while lj > 0usize {
+        lj -= 1usize
+        if let Some(v) = locals.pop() {
+            if lj < pcount { args[lj] = v }
+        }
+    }
+    if !ok { return (false, val_unit(), err) }
+    if failure.len() > 0usize { return (false, val_unit(), failure) }
+    (true, rv, String.new())
+}
+
+fn invoke(m: MirModule, tfi: usize, handle: u32, mut cargs: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
+    let explicit = cargs.len()
+    if handle != 0u32 {
+        let id = (handle - 1u32).to_usize()
+        if id >= runtime.env.len() { return (false, val_unit(), String.from("expired capture")) }
+        let mut i = 0usize
+        while i < runtime.env[id].values.len() {
+            cargs.push(clone_val(runtime.env[id].values[i]))
+            i += 1usize
+        }
+    }
+    let (ok, rv, err) = exec_func(m, tfi, mut cargs, mut stdout, depth + 1u32, mut runtime)
+    if handle != 0u32 {
+        let id = (handle - 1u32).to_usize()
+        let mut i = 0usize
+        while i < runtime.env[id].values.len() {
+            if m.funcs[tfi].locals[explicit + i].is_mut {
+                runtime.env[id].values[i] = clone_val(cargs[explicit + i])
+                runtime.env[id].changed[i] = true
+            }
+            i += 1usize
+        }
+    }
+    (ok, rv, err)
+}
+
+fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals: Vec<Val>, mut stdout: String,
+               depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
+    let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+    let callback = eval_op(m, fi, os + ol - 1u32, locals.as_slice())
+    let Some(tfi) = find_func(m, callback.s.as_str(), m.funcs[fi].mod_name.as_str()) else {
+        return (false, val_unit(), String.from("table callback not found"))
+    }
+    let retain = name == "retain_mut" || name == "retain_id_mut"
+    let mut i = 0usize
+    let mut j = 1usize
+    let single = name == "with_mut"
+    let paired = !single && !retain
+    let ids = name == "for_each_pair_id_mut"
+    if single {
+        let key = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let Some(a) = resolve_row(locals[lid], key) else { return (true, val_agg("None"), String.new()) }
+        i = a
+    } else if name == "pair_mut" {
+        let left = eval_op(m, fi, os + 1u32, locals.as_slice())
+        let right = eval_op(m, fi, os + 2u32, locals.as_slice())
+        let Some(a) = resolve_row(locals[lid], left) else { return (true, val_agg("None"), String.new()) }
+        let Some(b) = resolve_row(locals[lid], right) else { return (true, val_agg("None"), String.new()) }
+        if a == b { return (false, val_unit(), String.from("AliasedPairMut")) }
+        i = a
+        j = b
+    }
+    while i < locals[lid].kids.len() {
+        if paired && j >= locals[lid].kids.len() {
+            i += 1usize
+            j = i + 1usize
+            continue
+        }
+        let mut args: Vec<Val> = Vec.new()
+        if ids || name == "retain_id_mut" { args.push(row_handle(locals[lid], i)) }
+        let first = args.len()
+        args.push(clone_val(locals[lid].kids[i]))
+        if ids { args.push(row_handle(locals[lid], j)) }
+        let second = args.len()
+        if paired { args.push(clone_val(locals[lid].kids[j])) }
+        let (ok, result, error) = invoke(m, tfi, callback.c, mut args, mut stdout, depth, mut runtime)
+        locals[lid].kids[i] = clone_val(args[first])
+        if paired { locals[lid].kids[j] = clone_val(args[second]) }
+        if !ok { return (false, val_unit(), error) }
+        if single || name == "pair_mut" {
+            let mut value = val_agg("Some")
+            value.kids.push(result)
+            return (true, value, String.new())
+        }
+        if retain {
+            if result.b { i += 1usize }
+            else { remove_row(mut locals[lid], i, false) }
+        } else { j += 1usize }
+    }
+    (true, val_unit(), String.new())
+}
+
+fn indexed_field(m: MirModule, owner: Val, field: str) -> Option<usize> {
+    let slot = match field_index(m, owner.s.as_str(), field) {
+        Some(p) => p,
+        None => return None,
+    }
+    if slot < owner.kids.len() { Some(slot) } else { None }
+}
+
+/// A projection borrows its root for this instruction only. Its result
+/// always owns its values, even when the destination is another local.
+fn read_projection(m: MirModule, fi: usize, rvi: usize, dst: usize, locals: [Val]) -> (bool, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    if match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+        let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+        if lid >= locals.len() { return (false, val_unit(), String.from("unknown projection local")) }
+        let indexed = match m.funcs[fi].rvals[rvi].kind { .Field => false, _ => true }
+        if indexed && m.funcs[fi].rvals[rvi].name.len() > 0usize {
+            let slot = match indexed_field(m, locals[lid], m.funcs[fi].rvals[rvi].name.as_str()) {
+                Some(p) => p,
+                None => return (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].rvals[rvi].name.as_str())),
+            }
+            return project_value(m, fi, rvi, dst, locals, locals[lid].kids[slot])
+        }
+        return project_value(m, fi, rvi, dst, locals, locals[lid])
+    }
+    let base = eval_op(m, fi, os, locals)
+    project_value(m, fi, rvi, dst, locals, base)
+}
+
+fn project_value(m: MirModule, fi: usize, rvi: usize, dst: usize, locals: [Val], base: Val) -> (bool, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    let oc = m.funcs[fi].rvals[rvi].op_code
+    let mut out_v = val_unit()
+    match m.funcs[fi].rvals[rvi].kind {
+        .Field => {
+            let fname = m.funcs[fi].rvals[rvi].name.clone()
+            let is_agg = match base.kind { .Agg => true, _ => false }
+            if !is_agg { return (false, val_unit(), vm_err("VM field access on non-aggregate:", fname.as_str())) }
+            if vector(base) && fname.len() > 1usize {
+                let mut v = val_agg(m.funcs[fi].locals[dst].ty.as_str())
+                let mut j = 0usize
+                while j < fname.len() {
+                    let index = vector_component(fname.as_bytes()[j])
+                    if index >= base.kids.len() { return (false, val_unit(), vm_err("invalid swizzle", fname.as_str())) }
+                    v.kids.push(clone_val(base.kids[index]))
+                    j += 1usize
+                }
+                out_v = v
+            } else { match field_index(m, base.s.as_str(), fname.as_str()) {
+                Some(p) => {
+                    if p >= base.kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
+                    out_v = clone_val(base.kids[p])
+                }
+                None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
+            } }
+        }
+        .Slice => {
+            let lo = eval_op(m, fi, os + 1u32, locals)
+            let hi = eval_op(m, fi, os + 2u32, locals)
+            let (ok, rv, err) = slice_value(base, lo, hi, oc == 1u32)
+            if !ok { return (false, val_unit(), err) }
+            out_v = rv
+        }
+        .Index => {
+            let idx = eval_op(m, fi, os + 1u32, locals)
+            match base.kind {
+                .Agg => {
+                    if base.s == "#map" {
+                        let (_, row) = bucket_for(base, idx, key_hash(idx, 2166136261u32))
+                        if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
+                        out_v = clone_val(base.kids[row.to_usize() - 1usize].kids[1usize])
+                    } else if base.s == "#range" {
+                        let (ok, item, error) = range_at(base, unsigned_value(idx))
+                        if !ok { return (false, val_unit(), error) }
+                        out_v = item
+                    } else if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
+                        let (ok, value, error) = slice_value(base, idx.kids[0usize], idx.kids[1usize], idx.b)
+                        if !ok { return (false, val_unit(), error) }
+                        out_v = value
+                    } else {
+                        if idx.i < 0i64 || idx.i.to_u64() >= base.kids.len().to_u64() {
+                            return (false, val_unit(), String.from("index out of bounds"))
+                        }
+                        out_v = clone_val(base.kids[idx.i.to_usize()])
+                    }
+                }
+                .Str => {
+                    let bs = base.s.as_bytes()
+                    if idx.i < 0i64 || idx.i.to_u64() >= bs.len().to_u64() {
+                        return (false, val_unit(), String.from("index out of bounds"))
+                    }
+                    out_v = val_int(bs[idx.i.to_usize()].to_i64())
+                }
+                _ => { return (false, val_unit(), String.from("VM index on non-indexable value")) }
+            }
+        }
+        _ => return (false, val_unit(), String.from("invalid VM projection")),
+    }
+    (true, out_v, String.new())
+}
+
+fn store_index(mut base: Val, idx: Val, take v: Val) -> (bool, Val, String) {
+    if base.s == "#map" {
+        let (_, row) = bucket_for(base, idx, key_hash(idx, 2166136261u32))
+        if row == 0u32 { return (false, val_unit(), String.from("index out of bounds")) }
+        base.kids[row.to_usize() - 1usize].kids[1usize] = v
+    } else if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } {
+        let (ok, start, end) = slice_bounds(base.kids.len(), idx.kids[0usize], idx.kids[1usize], idx.b)
+        if !ok || end - start != v.kids.len() {
+            return (false, val_unit(), String.from("invalid mutable slice writeback"))
+        }
+        let mut j = start
+        while j < end {
+            base.kids[j] = clone_val(v.kids[j - start])
+            j += 1usize
+        }
+    } else {
+        if idx.i < 0i64 || idx.i.to_u64() >= base.kids.len().to_u64() {
+            return (false, val_unit(), String.from("index out of bounds"))
+        }
+        base.kids[idx.i.to_usize()] = v
+    }
+    (true, val_unit(), String.new())
+}
+
+fn op_uses_local(m: MirModule, fi: usize, oid: u32, lid: u32) -> bool {
+    let oi = oid.to_usize()
+    match m.funcs[fi].ops[oi].kind { .Local => m.funcs[fi].ops[oi].u32_val == lid, _ => false }
+}
+
+fn stmt_reads_local(m: MirModule, fi: usize, st_i: usize, lid: u32) -> bool {
+    let sk = m.funcs[fi].stmts[st_i].kind
+    match sk {
+        .Assign => {
+            let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+            let os = m.funcs[fi].rvals[rvi].ops_start
+            let ol = m.funcs[fi].rvals[rvi].ops_len
+            let mut k = 0u32
+            while k < ol {
+                if op_uses_local(m, fi, os + k, lid) { return true }
+                k += 1u32
+            }
+            false
+        }
+        .StoreField => op_uses_local(m, fi, m.funcs[fi].rvals[m.funcs[fi].stmts[st_i].rval.to_usize()].ops_start, lid) || m.funcs[fi].stmts[st_i].dst == lid,
+        .StoreIndex => m.funcs[fi].stmts[st_i].dst == lid || op_uses_local(m, fi, m.funcs[fi].stmts[st_i].idx_op, lid) ||
+            op_uses_local(m, fi, m.funcs[fi].rvals[m.funcs[fi].stmts[st_i].rval.to_usize()].ops_start, lid),
+        .Assert => op_uses_local(m, fi, m.funcs[fi].stmts[st_i].dst, lid),
+        .Unwind => m.funcs[fi].stmts[st_i].idx_op != NO_NODE && op_uses_local(m, fi, m.funcs[fi].stmts[st_i].idx_op, lid),
+        _ => true,
+    }
+}
+
+fn is_single_block_temp(m: MirModule, fi: usize, s0: usize, sl: usize, start_si: usize, bb: usize, lid: u32) -> bool {
+    if !m.funcs[fi].locals[lid.to_usize()].name.starts_with("_t") { return false }
+    let mut k = start_si
+    while k < sl {
+        let st_i = s0 + k
+        if stmt_reads_local(m, fi, st_i, lid) { return false }
+        if match m.funcs[fi].stmts[st_i].kind { .Assign => true, _ => false } && m.funcs[fi].stmts[st_i].dst == lid {
+            return true
+        }
+        k += 1usize
+    }
+    let tk = m.funcs[fi].blocks[bb].term.kind
+    if match tk { .Branch => true, .Return => true, _ => false } {
+        if op_uses_local(m, fi, m.funcs[fi].blocks[bb].term.cond_op, lid) { return false }
+    }
+    true
+}
+
+fn peek_chain(m: MirModule, fi: usize, s0: usize, sl: usize, si: usize, bb: usize,
+              base: Val, prev_dst: u32, depth: usize, locals: [Val]) -> (bool, usize, u32, Val, String) {
+    if si >= sl {
+        let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+        return (true, 0usize, prev_dst, out, String.new())
+    }
+    let st_i = s0 + si
+    if !match m.funcs[fi].stmts[st_i].kind { .Assign => true, _ => false } {
+        let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+        return (true, 0usize, prev_dst, out, String.new())
+    }
+    let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+    let rk = m.funcs[fi].rvals[rvi].kind
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    let ol = m.funcs[fi].rvals[rvi].ops_len
+    if ol == 0u32 || !op_uses_local(m, fi, os, prev_dst) {
+        let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+        return (true, 0usize, prev_dst, out, String.new())
+    }
+    let next_dst = m.funcs[fi].stmts[st_i].dst
+    if !is_single_block_temp(m, fi, s0, sl, si + 1usize, bb, prev_dst) {
+        let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+        return (true, 0usize, prev_dst, out, String.new())
+    }
+    match rk {
+        .Field => {
+            if !match base.kind { .Agg => true, _ => false } || vector(base) {
+                let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+                return (true, 0usize, prev_dst, out, String.new())
+            }
+            let fname = m.funcs[fi].rvals[rvi].name.clone()
+            let slot = match field_index(m, base.s.as_str(), fname.as_str()) {
+                Some(p) => p,
+                None => return (false, 0usize, prev_dst, val_unit(), vm_err("unknown VM field", fname.as_str())),
+            }
+            if slot >= base.kids.len() {
+                return (false, 0usize, prev_dst, val_unit(), vm_err("VM field out of range:", fname.as_str()))
+            }
+            let (ok, more, fd, val, err) = peek_chain(m, fi, s0, sl, si + 1usize, bb, base.kids[slot], next_dst, depth + 1usize, locals)
+            return (ok, 1usize + more, fd, val, err)
+        }
+        .Index => {
+            let mut k = 1u32
+            while k < ol {
+                if op_uses_local(m, fi, os + k, prev_dst) {
+                    let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+                    return (true, 0usize, prev_dst, out, String.new())
+                }
+                k += 1u32
+            }
+            if si + 1usize < sl && m.funcs[fi].locals[next_dst.to_usize()].name.starts_with("_t") {
+                if let Some(elem_idx) = plain_vec_index(m, fi, rvi, base, locals) {
+                    let (ok, more, fd, val, err) = if m.funcs[fi].rvals[rvi].name.len() > 0usize {
+                        match indexed_field(m, base, m.funcs[fi].rvals[rvi].name.as_str()) {
+                            Some(slot) => peek_chain(m, fi, s0, sl, si + 1usize, bb, base.kids[slot].kids[elem_idx], next_dst, depth + 1usize, locals),
+                            None => (false, 0usize, next_dst, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].rvals[rvi].name.as_str())),
+                        }
+                    } else {
+                        peek_chain(m, fi, s0, sl, si + 1usize, bb, base.kids[elem_idx], next_dst, depth + 1usize, locals)
+                    }
+                    if !ok { return (false, 0usize, fd, val_unit(), err) }
+                    if more > 0usize { return (true, 1usize + more, fd, val, String.new()) }
+                }
+            }
+            let (ok, val, err) = if m.funcs[fi].rvals[rvi].name.len() > 0usize {
+                match indexed_field(m, base, m.funcs[fi].rvals[rvi].name.as_str()) {
+                    Some(slot) => project_value(m, fi, rvi, next_dst.to_usize(), locals, base.kids[slot]),
+                    None => (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].rvals[rvi].name.as_str())),
+                }
+            } else {
+                project_value(m, fi, rvi, next_dst.to_usize(), locals, base)
+            }
+            return (ok, 1usize, next_dst, val, err)
+        }
+        .MethodCall => {
+            let mname = m.funcs[fi].rvals[rvi].name.clone()
+            if !reads_receiver(mname.as_str()) || base.s == "#range" || vector(base) || collection(base) || is_table(base) {
+                let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+                return (true, 0usize, prev_dst, out, String.new())
+            }
+            if ol > 1u32 && op_uses_local(m, fi, os + 1u32, prev_dst) {
+                let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+                return (true, 0usize, prev_dst, out, String.new())
+            }
+            let (ok, val, err) = inspect_receiver(m, fi, os, ol, mname.as_str(), base, locals)
+            return (ok, 1usize, next_dst, val, err)
+        }
+        _ => {
+            let out = if depth == 0usize { val_unit() } else { clone_val(base) }
+            (true, 0usize, prev_dst, out, String.new())
+        }
+    }
+}
+
+fn plain_vec_elem_index(target: Val, m: MirModule, fi: usize, rvi: usize, locals: [Val]) -> Option<usize> {
+    if !match target.kind { .Agg => true, _ => false } || target.s == "#map" || target.s == "#range" {
+        return None
+    }
+    let idx = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start + 1u32, locals)
+    if idx.s == "#range" && match idx.kind { .Agg => true, _ => false } { return None }
+    if idx.i < 0i64 || idx.i.to_u64() >= target.kids.len().to_u64() { return None }
+    Some(idx.i.to_usize())
+}
+
+fn plain_vec_index(m: MirModule, fi: usize, rvi: usize, base: Val, locals: [Val]) -> Option<usize> {
+    if m.funcs[fi].rvals[rvi].name.len() > 0usize {
+        match indexed_field(m, base, m.funcs[fi].rvals[rvi].name.as_str()) {
+            Some(slot) => plain_vec_elem_index(base.kids[slot], m, fi, rvi, locals),
+            None => None,
+        }
+    } else {
+        plain_vec_elem_index(base, m, fi, rvi, locals)
+    }
+}
+
+fn read_index_chain(m: MirModule, fi: usize, rvi: usize, dst: usize, s0: usize, sl: usize, si: usize, bb: usize, locals: [Val]) -> (bool, usize, u32, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+    if lid >= locals.len() { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+    if let Some(elem_idx) = plain_vec_index(m, fi, rvi, locals[lid], locals) {
+        if m.funcs[fi].rvals[rvi].name.len() > 0usize {
+            if let Some(slot) = indexed_field(m, locals[lid], m.funcs[fi].rvals[rvi].name.as_str()) {
+                return peek_chain(m, fi, s0, sl, si + 1usize, bb, locals[lid].kids[slot].kids[elem_idx], dst.to_u32(), 0usize, locals)
+            }
+            return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+        }
+        return peek_chain(m, fi, s0, sl, si + 1usize, bb, locals[lid].kids[elem_idx], dst.to_u32(), 0usize, locals)
+    }
+    (true, 0usize, dst.to_u32(), val_unit(), String.new())
+}
+
+fn read_field_chain(m: MirModule, fi: usize, rvi: usize, dst: usize, s0: usize, sl: usize, si: usize, bb: usize, locals: [Val]) -> (bool, usize, u32, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+    if lid >= locals.len() || !match locals[lid].kind { .Agg => true, _ => false } || vector(locals[lid]) {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let fname = m.funcs[fi].rvals[rvi].name.clone()
+    let slot = match field_index(m, locals[lid].s.as_str(), fname.as_str()) {
+        Some(p) => p,
+        None => return (true, 0usize, dst.to_u32(), val_unit(), String.new()),
+    }
+    if slot >= locals[lid].kids.len() { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+    peek_chain(m, fi, s0, sl, si + 1usize, bb, locals[lid].kids[slot], dst.to_u32(), 0usize, locals)
+}
+
+fn can_move_field_to_mut_call(m: MirModule, fi: usize, s0: usize, sl: usize, si: usize, bb: usize,
+                              dst: u32, root_lid: u32, field_name: str) -> bool {
+    let mut k = si + 1usize
+    while k < sl {
+        let st_k = s0 + k
+        if !match m.funcs[fi].stmts[st_k].kind { .Assign => true, _ => false } { return false }
+        let k_dst = m.funcs[fi].stmts[st_k].dst
+        if k_dst == root_lid || k_dst == dst { return false }
+        let c_rvi = m.funcs[fi].stmts[st_k].rval.to_usize()
+        if stmt_reads_local(m, fi, st_k, dst) {
+            if k + 1usize >= sl { return false }
+            if !match m.funcs[fi].rvals[c_rvi].kind { .Call => true, _ => false } ||
+               m.funcs[fi].rvals[c_rvi].op_code != 0u32 { return false }
+            let next_st = st_k + 1usize
+            if !match m.funcs[fi].stmts[next_st].kind { .StoreField => true, _ => false } { return false }
+            if m.funcs[fi].stmts[next_st].dst != root_lid || m.funcs[fi].stmts[next_st].field.as_str() != field_name {
+                return false
+            }
+            let s_rvi = m.funcs[fi].stmts[next_st].rval.to_usize()
+            if !match m.funcs[fi].rvals[s_rvi].kind { .Use => true, _ => false } ||
+               m.funcs[fi].rvals[s_rvi].ops_len != 1u32 ||
+               !op_uses_local(m, fi, m.funcs[fi].rvals[s_rvi].ops_start, dst) { return false }
+            if !is_single_block_temp(m, fi, s0, sl, k + 2usize, bb, dst) { return false }
+            let c_os = m.funcs[fi].rvals[c_rvi].ops_start
+            let c_ol = m.funcs[fi].rvals[c_rvi].ops_len
+            let c_modes = m.funcs[fi].rvals[c_rvi].modes_start.to_usize()
+            let mut match_arg = c_ol
+            let mut ai = 0u32
+            while ai < c_ol {
+                let aop = c_os + ai
+                if op_uses_local(m, fi, aop, root_lid) { return false }
+                if op_uses_local(m, fi, aop, dst) {
+                    if match_arg != c_ol { return false }
+                    match_arg = ai
+                }
+                ai += 1u32
+            }
+            if match_arg >= c_ol || !match m.funcs[fi].arg_modes[c_modes + match_arg.to_usize()] { .Mut => true, _ => false } {
+                return false
+            }
+            return match find_func(m, m.funcs[fi].rvals[c_rvi].name.as_str(), m.funcs[fi].mod_name.as_str()) {
+                Some(_) => true,
+                None => false,
+            }
+        }
+        if stmt_reads_local(m, fi, st_k, root_lid) {
+            let rk = m.funcs[fi].rvals[c_rvi].kind
+            let other_field_ok = match rk {
+                .Field => m.funcs[fi].rvals[c_rvi].name.as_str() != field_name,
+                .Index => m.funcs[fi].rvals[c_rvi].name.len() > 0usize &&
+                          m.funcs[fi].rvals[c_rvi].name.as_str() != field_name &&
+                          !op_uses_local(m, fi, m.funcs[fi].rvals[c_rvi].ops_start + 1u32, root_lid),
+                _ => false,
+            }
+            if !other_field_ok { return false }
+        }
+        k += 1usize
+    }
+    false
+}
+
+fn assigned_in_block_before(m: MirModule, fi: usize, s0: usize, si: usize, lid: u32) -> bool {
+    let mut k = 0usize
+    while k < si {
+        let st_k = s0 + k
+        if match m.funcs[fi].stmts[st_k].kind { .Assign => true, _ => false } && m.funcs[fi].stmts[st_k].dst == lid {
+            return true
+        }
+        k += 1usize
+    }
+    false
+}
+
+fn eval_unary(m: MirModule, fi: usize, dst: usize, os: u32, oc: u32, locals: [Val]) -> (bool, Val, String) {
+    // A signed literal's positive token can exceed i64 by one.
+    // Keep its magnitude unsigned until applying the minus sign.
+    let literal = oc == 0u32 && match m.funcs[fi].ops[os.to_usize()].kind { .IntLit => true, _ => false }
+    let a = if literal { val_uint(parse_magnitude(m.funcs[fi].ops[os.to_usize()].text.as_str())) }
+        else { eval_op(m, fi, os, locals) }
+    if oc == 0u32 && vector(a) {
+        return vector_call("neg", a, val_unit())
+    }
+    if oc == 0u32 && is_float_value(a) {
+        return (true, match a.kind { .F32 => val_f32(-a.f.to_f32()), _ => val_f64(-a.f) }, String.new())
+    }
+    if oc == 0u32 {
+        let i64_min = -9223372036854775807i64 - 1i64
+        let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+        if (literal && a.i < 0i64 && a.i != i64_min) || (!literal && a.i == i64_min) {
+            return (false, val_unit(), String.from("i64 neg overflow"))
+        }
+        let r = if a.i == i64_min { i64_min } else { 0i64 - a.i }
+        match check_int_bounds(dst_ty.as_str(), r, "neg") {
+            Some(msg) => return (false, val_unit(), msg),
+            None => {}
+        }
+        return (true, val_int(r), String.new())
+    }
+    if oc == 1u32 { return (true, val_bool(!a.b), String.new()) }
+    if match a.kind { .Wide => true, _ => false } { return (true, val_wide(~a.wide), String.new()) }
+    if match a.kind { .UInt => true, _ => false } { return (true, val_uint(~unsigned_bits(a.i)), String.new()) }
+    let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+    let raw = ~a.i
+    let masked = if dst_ty == "u8" { raw & 0xffi64 }
+        else if dst_ty == "u16" { raw & 0xffffi64 }
+        else if dst_ty == "u32" { raw & 0xffffffffi64 }
+        else { raw }
+    (true, val_int(masked), String.new())
+}
+
+fn eval_binary(m: MirModule, fi: usize, dst: usize, os: u32, oc: u32, locals: [Val]) -> (bool, Val, String) {
+    let a = eval_op(m, fi, os, locals)
+    let b = eval_op(m, fi, os + 1u32, locals)
+    let wide = match a.kind { .Wide => true, _ => false }
+    let au = match a.kind { .UInt => true, .Wide => true, _ => false }
+    let bu = match b.kind { .UInt => true, _ => false }
+    if matrix_width(a.s.as_str()) > 0usize && match a.kind { .Agg => true, _ => false } {
+        if oc != 15u32 { return (false, val_unit(), String.from("invalid matrix operation")) }
+        return matrix_product(a, b)
+    }
+    if vector(a) || vector(b) {
+        return vector_binary(oc, a, b)
+    }
+    if is_float_value(a) || is_float_value(b) {
+        if !is_float_value(a) || !is_float_value(b) {
+            return (false, val_unit(), String.from("invalid mixed numeric operation"))
+        }
+        return float_binary(oc, a, b)
+    }
+    if au || (bu && oc != 11u32 && oc != 12u32) {
+        return unsigned_binary(oc, unsigned_value(a), unsigned_value(b), wide)
+    }
+    if oc == 0u32 { return (true, val_bool(a.b || b.b), String.new()) }
+    if oc == 1u32 { return (true, val_bool(a.b && b.b), String.new()) }
+    if oc == 2u32 { return (true, val_bool(equal_value(a, b)), String.new()) }
+    if oc == 3u32 { return (true, val_bool(!equal_value(a, b)), String.new()) }
+    if oc == 4u32 { return (true, val_bool(a.i < b.i), String.new()) }
+    if oc == 5u32 { return (true, val_bool(a.i <= b.i), String.new()) }
+    if oc == 6u32 { return (true, val_bool(a.i > b.i), String.new()) }
+    if oc == 7u32 { return (true, val_bool(a.i >= b.i), String.new()) }
+    if oc == 8u32 { return (true, val_int(a.i | b.i), String.new()) }
+    if oc == 9u32 { return (true, val_int(a.i ^ b.i), String.new()) }
+    if oc == 10u32 { return (true, val_int(a.i & b.i), String.new()) }
+    if oc == 11u32 || oc == 12u32 {
+        let ty = m.funcs[fi].locals[dst].ty.clone()
+        if b.i < 0i64 || b.i >= bits(ty.as_str()).to_i64() {
+            return (false, val_unit(), String.from("shift overflow"))
+        }
+        return (true, shifted_value(a, ty.as_str(), if oc == 11u32 { "wrapping_shl" } else { "wrapping_shr" }, b.i.to_u32()), String.new())
+    }
+    if oc == 13u32 {
+        let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+        let r = a.i + b.i
+        match check_int_bounds(dst_ty.as_str(), r, "add") {
+            Some(msg) => return (false, val_unit(), msg),
+            None => {}
+        }
+        return (true, val_int(r), String.new())
+    }
+    if oc == 14u32 {
+        let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+        let r = a.i - b.i
+        match check_int_bounds(dst_ty.as_str(), r, "sub") {
+            Some(msg) => return (false, val_unit(), msg),
+            None => {}
+        }
+        return (true, val_int(r), String.new())
+    }
+    if oc == 15u32 {
+        let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+        let r = a.i * b.i
+        match check_int_bounds(dst_ty.as_str(), r, "mul") {
+            Some(msg) => return (false, val_unit(), msg),
+            None => {}
+        }
+        return (true, val_int(r), String.new())
+    }
+    if oc == 16u32 {
+        if b.i == 0i64 { return (false, val_unit(), String.from("divide by zero")) }
+        let i64_min = -9223372036854775807i64 - 1i64
+        if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 div overflow")) }
+        let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+        let r = a.i / b.i
+        match check_int_bounds(dst_ty.as_str(), r, "div") {
+            Some(msg) => return (false, val_unit(), msg),
+            None => {}
+        }
+        return (true, val_int(r), String.new())
+    }
+    if oc == 17u32 {
+        if b.i == 0i64 { return (false, val_unit(), String.from("remainder by zero")) }
+        let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+        let i64_min = -9223372036854775807i64 - 1i64
+        if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 rem overflow")) }
+        if dst_ty.as_str() == "i32" && a.i == -2147483648i64 && b.i == -1i64 { return (false, val_unit(), String.from("i32 rem overflow")) }
+        if dst_ty.as_str() == "i16" && a.i == -32768i64 && b.i == -1i64 { return (false, val_unit(), String.from("i16 rem overflow")) }
+        if dst_ty.as_str() == "i8" && a.i == -128i64 && b.i == -1i64 { return (false, val_unit(), String.from("i8 rem overflow")) }
+        return (true, val_int(a.i % b.i), String.new())
+    }
+    (true, val_unit(), String.new())
+}
+
+fn follow_field_hops_to_index(m: MirModule, fi: usize, s0: usize, hop_si: usize, hops_end: usize, idx_si: usize,
+                               base: Val, locals: [Val]) -> (bool, Val, String) {
+    if hop_si < hops_end {
+        if !match base.kind { .Agg => true, _ => false } || vector(base) {
+            return (false, val_unit(), vm_err("VM field access on non-aggregate:", m.funcs[fi].rvals[m.funcs[fi].stmts[s0 + hop_si].rval.to_usize()].name.as_str()))
+        }
+        let rvi = m.funcs[fi].stmts[s0 + hop_si].rval.to_usize()
+        let fname = m.funcs[fi].rvals[rvi].name.clone()
+        let slot = match field_index(m, base.s.as_str(), fname.as_str()) {
+            Some(p) => p,
+            None => return (false, val_unit(), vm_err("unknown VM field", fname.as_str())),
+        }
+        if slot >= base.kids.len() {
+            return (false, val_unit(), vm_err("VM field out of range:", fname.as_str()))
+        }
+        return follow_field_hops_to_index(m, fi, s0, hop_si + 1usize, hops_end, idx_si, base.kids[slot], locals)
+    }
+    let st_idx = s0 + idx_si
+    let rvi = m.funcs[fi].stmts[st_idx].rval.to_usize()
+    let dst = m.funcs[fi].stmts[st_idx].dst.to_usize()
+    if m.funcs[fi].rvals[rvi].name.len() > 0usize {
+        match indexed_field(m, base, m.funcs[fi].rvals[rvi].name.as_str()) {
+            Some(slot) => project_value(m, fi, rvi, dst, locals, base.kids[slot]),
+            None => (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].rvals[rvi].name.as_str())),
+        }
+    } else {
+        project_value(m, fi, rvi, dst, locals, base)
+    }
+}
+
+fn exec_bridged_field_index_chain(m: MirModule, fi: usize, rvi: usize, dst: usize, s0: usize, sl: usize, si: usize, bb: usize,
+                                  mut locals: Vec<Val>) -> (bool, usize, u32, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let root_lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+    if root_lid >= locals.len() || !match locals[root_lid].kind { .Agg => true, _ => false } || vector(locals[root_lid]) {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let mut cur_dst = dst.to_u32()
+    let mut hops_end = si + 1usize
+    while hops_end < sl {
+        let st_h = s0 + hops_end
+        if !match m.funcs[fi].stmts[st_h].kind { .Assign => true, _ => false } { break }
+        let h_rvi = m.funcs[fi].stmts[st_h].rval.to_usize()
+        if !match m.funcs[fi].rvals[h_rvi].kind { .Field => true, _ => false } { break }
+        let h_os = m.funcs[fi].rvals[h_rvi].ops_start
+        if m.funcs[fi].rvals[h_rvi].ops_len == 0u32 || !op_uses_local(m, fi, h_os, cur_dst) { break }
+        if !is_single_block_temp(m, fi, s0, sl, hops_end + 1usize, bb, cur_dst) { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+        let next_dst = m.funcs[fi].stmts[st_h].dst
+        if !m.funcs[fi].locals[next_dst.to_usize()].name.starts_with("_t") { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+        cur_dst = next_dst
+        hops_end += 1usize
+    }
+    let mut idx_si = hops_end
+    let limit = if hops_end + 8usize < sl { hops_end + 8usize } else { sl }
+    while idx_si < limit {
+        let st_p = s0 + idx_si
+        if !match m.funcs[fi].stmts[st_p].kind { .Assign => true, _ => false } { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+        let p_rvi = m.funcs[fi].stmts[st_p].rval.to_usize()
+        let p_rk = m.funcs[fi].rvals[p_rvi].kind
+        if match p_rk { .Use => true, .Unary => true, .Binary => true, _ => false } {
+            let p_dst = m.funcs[fi].stmts[st_p].dst
+            if p_dst.to_usize() == root_lid || p_dst == cur_dst || !m.funcs[fi].locals[p_dst.to_usize()].name.starts_with("_t") {
+                return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+            }
+            if stmt_reads_local(m, fi, st_p, cur_dst) || stmt_reads_local(m, fi, st_p, root_lid.to_u32()) {
+                return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+            }
+            idx_si += 1usize
+        } else {
+            break
+        }
+    }
+    if idx_si == hops_end || idx_si >= sl { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+    let st_idx = s0 + idx_si
+    if !match m.funcs[fi].stmts[st_idx].kind { .Assign => true, _ => false } { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+    let i_rvi = m.funcs[fi].stmts[st_idx].rval.to_usize()
+    if !match m.funcs[fi].rvals[i_rvi].kind { .Index => true, _ => false } || m.funcs[fi].rvals[i_rvi].ops_len != 2u32 {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let i_os = m.funcs[fi].rvals[i_rvi].ops_start
+    if !op_uses_local(m, fi, i_os, cur_dst) || op_uses_local(m, fi, i_os + 1u32, cur_dst) {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    if !is_single_block_temp(m, fi, s0, sl, idx_si + 1usize, bb, cur_dst) {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let mut p = hops_end
+    while p < idx_si {
+        let st_p = s0 + p
+        let p_dst = m.funcs[fi].stmts[st_p].dst.to_usize()
+        let p_rvi = m.funcs[fi].stmts[st_p].rval.to_usize()
+        let p_rk = m.funcs[fi].rvals[p_rvi].kind
+        let p_os = m.funcs[fi].rvals[p_rvi].ops_start
+        let p_oc = m.funcs[fi].rvals[p_rvi].op_code
+        let (ok, pv, err) = match p_rk {
+            .Use => (true, eval_op(m, fi, p_os, locals.as_slice()), String.new()),
+            .Unary => eval_unary(m, fi, p_dst, p_os, p_oc, locals.as_slice()),
+            .Binary => eval_binary(m, fi, p_dst, p_os, p_oc, locals.as_slice()),
+            _ => (false, val_unit(), String.from("invalid bridge op")),
+        }
+        if !ok { return (false, 0usize, dst.to_u32(), val_unit(), err) }
+        if p_dst < locals.len() { locals[p_dst] = pv }
+        p += 1usize
+    }
+    let (ok, val, err) = follow_field_hops_to_index(m, fi, s0, si, hops_end, idx_si, locals[root_lid], locals.as_slice())
+    (ok, idx_si - si, m.funcs[fi].stmts[st_idx].dst, val, err)
+}
+
+fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
+             mut stack: CleanupStack, entry: usize) -> (bool, Val, String) {
+    let mut bb = entry
     loop {
-        steps += 1u64
-        if steps > 10000000u64 {
+        stack.steps += 1u64
+        if stack.steps > 10000000u64 {
             return (false, val_unit(), String.from("step limit exceeded"))
         }
         if bb >= m.funcs[fi].blocks.len() {
@@ -308,104 +2521,14 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                             out_v = eval_op(m, fi, os, locals.as_slice())
                         }
                         .Unary => {
-                            let a = eval_op(m, fi, os, locals.as_slice())
-                            if oc == 0u32 {
-                                let i64_min = -9223372036854775807i64 - 1i64
-                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                if a.i == i64_min {
-                                    return (false, val_unit(), String.from("i64 neg overflow"))
-                                }
-                                let r = 0i64 - a.i
-                                match check_int_bounds(dst_ty.as_str(), r, "neg") {
-                                    Some(msg) => return (false, val_unit(), msg),
-                                    None => {}
-                                }
-                                out_v = val_int(r)
-                            }
-                            else if oc == 1u32 { out_v = val_bool(!a.b) }
-                            else { out_v = val_int(~a.i) }
+                            let (ok, rv, err) = eval_unary(m, fi, dst, os, oc, locals.as_slice())
+                            if !ok { return (false, val_unit(), err) }
+                            out_v = rv
                         }
                         .Binary => {
-                            let a = eval_op(m, fi, os, locals.as_slice())
-                            let b = eval_op(m, fi, os + 1u32, locals.as_slice())
-                            if oc == 0u32 { out_v = val_bool(a.b || b.b) }
-                            else if oc == 1u32 { out_v = val_bool(a.b && b.b) }
-                            else if oc == 2u32 {
-                                let eq = match a.kind {
-                                    .Str => a.s.as_str() == b.s.as_str(),
-                                    .Bool => a.b == b.b,
-                                    .Char => a.c == b.c,
-                                    _ => a.i == b.i,
-                                }
-                                out_v = val_bool(eq)
-                            }
-                            else if oc == 3u32 {
-                                let eq = match a.kind {
-                                    .Str => a.s.as_str() == b.s.as_str(),
-                                    .Bool => a.b == b.b,
-                                    .Char => a.c == b.c,
-                                    _ => a.i == b.i,
-                                }
-                                out_v = val_bool(!eq)
-                            }
-                            else if oc == 4u32 { out_v = val_bool(a.i < b.i) }
-                            else if oc == 5u32 { out_v = val_bool(a.i <= b.i) }
-                            else if oc == 6u32 { out_v = val_bool(a.i > b.i) }
-                            else if oc == 7u32 { out_v = val_bool(a.i >= b.i) }
-                            else if oc == 8u32 { out_v = val_int(a.i | b.i) }
-                            else if oc == 9u32 { out_v = val_int(a.i ^ b.i) }
-                            else if oc == 10u32 { out_v = val_int(a.i & b.i) }
-                            else if oc == 11u32 { out_v = val_int(a.i << b.i.to_u32()) }
-                            else if oc == 12u32 { out_v = val_int(a.i >> b.i.to_u32()) }
-                            else if oc == 13u32 {
-                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                let r = a.i + b.i
-                                match check_int_bounds(dst_ty.as_str(), r, "add") {
-                                    Some(msg) => return (false, val_unit(), msg),
-                                    None => {}
-                                }
-                                out_v = val_int(r)
-                            }
-                            else if oc == 14u32 {
-                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                let r = a.i - b.i
-                                match check_int_bounds(dst_ty.as_str(), r, "sub") {
-                                    Some(msg) => return (false, val_unit(), msg),
-                                    None => {}
-                                }
-                                out_v = val_int(r)
-                            }
-                            else if oc == 15u32 {
-                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                let r = a.i * b.i
-                                match check_int_bounds(dst_ty.as_str(), r, "mul") {
-                                    Some(msg) => return (false, val_unit(), msg),
-                                    None => {}
-                                }
-                                out_v = val_int(r)
-                            }
-                            else if oc == 16u32 {
-                                if b.i == 0i64 { return (false, val_unit(), String.from("divide by zero")) }
-                                let i64_min = -9223372036854775807i64 - 1i64
-                                if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 div overflow")) }
-                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                let r = a.i / b.i
-                                match check_int_bounds(dst_ty.as_str(), r, "div") {
-                                    Some(msg) => return (false, val_unit(), msg),
-                                    None => {}
-                                }
-                                out_v = val_int(r)
-                            }
-                            else if oc == 17u32 {
-                                if b.i == 0i64 { return (false, val_unit(), String.from("remainder by zero")) }
-                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
-                                let i64_min = -9223372036854775807i64 - 1i64
-                                if a.i == i64_min && b.i == -1i64 { return (false, val_unit(), String.from("i64 rem overflow")) }
-                                if dst_ty.as_str() == "i32" && a.i == -2147483648i64 && b.i == -1i64 { return (false, val_unit(), String.from("i32 rem overflow")) }
-                                if dst_ty.as_str() == "i16" && a.i == -32768i64 && b.i == -1i64 { return (false, val_unit(), String.from("i16 rem overflow")) }
-                                if dst_ty.as_str() == "i8" && a.i == -128i64 && b.i == -1i64 { return (false, val_unit(), String.from("i8 rem overflow")) }
-                                out_v = val_int(a.i % b.i)
-                            }
+                            let (ok, rv, err) = eval_binary(m, fi, dst, os, oc, locals.as_slice())
+                            if !ok { return (false, val_unit(), err) }
+                            out_v = rv
                         }
                         .EnumLit => {
                             let en = m.funcs[fi].rvals[rvi].name.clone()
@@ -416,6 +2539,11 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                                 ai += 1u32
                             }
                             out_v = agg
+                        }
+                        .Range => {
+                            let first = eval_op(m, fi, os, locals.as_slice())
+                            let end = eval_op(m, fi, os + 1u32, locals.as_slice())
+                            out_v = range_value(take first, take end, oc == 1u32)
                         }
                         .StructLit => {
                             let sn = m.funcs[fi].rvals[rvi].name.clone()
@@ -472,53 +2600,190 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                             out_v = agg
                         }
                         .Field => {
-                            let base = eval_op(m, fi, os, locals.as_slice())
-                            let fname = m.funcs[fi].rvals[rvi].name.clone()
-                            let is_agg = match base.kind { .Agg => true, _ => false }
-                            if !is_agg { return (false, val_unit(), vm_err("VM field access on non-aggregate:", fname.as_str())) }
-                            match field_index(m, base.s.as_str(), fname.as_str()) {
-                                Some(p) => {
-                                    if p >= base.kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
-                                    out_v = clone_val(base.kids[p])
+                            let mut handled = false
+                            if si + 2usize < sl && runtime.env.len() == 0usize &&
+                               m.funcs[fi].locals[dst].name.starts_with("_t") &&
+                               match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+                                let root_lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+                                let field_name = m.funcs[fi].rvals[rvi].name.clone()
+                                if root_lid < locals.len() && can_move_field_to_mut_call(m, fi, s0, sl, si, bb, dst.to_u32(), root_lid.to_u32(), field_name.as_str()) {
+                                    if let Some(slot) = field_index(m, locals[root_lid].s.as_str(), field_name.as_str()) {
+                                        if slot < locals[root_lid].kids.len() {
+                                            out_v = take_local(mut locals[root_lid].kids, slot)
+                                            handled = true
+                                        }
+                                    }
                                 }
-                                None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
                             }
+                            if !handled && si + 1usize < sl && m.funcs[fi].locals[dst].name.starts_with("_t") {
+                                let (ok, extra, final_dst, value, error) = exec_bridged_field_index_chain(m, fi, rvi, dst, s0, sl, si, bb, mut locals)
+                                if !ok { return (false, val_unit(), error) }
+                                if extra > 0usize {
+                                    if final_dst.to_usize() < locals.len() { locals[final_dst.to_usize()] = value }
+                                    si += 1usize + extra
+                                    continue
+                                }
+                                let (ok2, extra2, final_dst2, value2, error2) = read_field_chain(m, fi, rvi, dst, s0, sl, si, bb, locals.as_slice())
+                                if !ok2 { return (false, val_unit(), error2) }
+                                if extra2 > 0usize {
+                                    if final_dst2.to_usize() < locals.len() { locals[final_dst2.to_usize()] = value2 }
+                                    si += 1usize + extra2
+                                    continue
+                                }
+                            }
+                            if !handled {
+                                let (ok, value, error) = read_projection(m, fi, rvi, dst, locals.as_slice())
+                                if !ok { return (false, val_unit(), error) }
+                                out_v = value
+                            }
+                        }
+                        .Slice => {
+                            let (ok, value, error) = read_projection(m, fi, rvi, dst, locals.as_slice())
+                            if !ok { return (false, val_unit(), error) }
+                            out_v = value
                         }
                         .Index => {
-                            let base = eval_op(m, fi, os, locals.as_slice())
-                            let idx = eval_op(m, fi, os + 1u32, locals.as_slice())
-                            match base.kind {
-                                .Agg => {
-                                    if idx.i < 0i64 || idx.i.to_u64() >= base.kids.len().to_u64() {
-                                        return (false, val_unit(), String.from("index out of bounds"))
-                                    }
-                                    out_v = clone_val(base.kids[idx.i.to_usize()])
+                            if si + 1usize < sl && m.funcs[fi].locals[dst].name.starts_with("_t") {
+                                let (ok, extra, final_dst, value, error) = read_index_chain(m, fi, rvi, dst, s0, sl, si, bb, locals.as_slice())
+                                if !ok { return (false, val_unit(), error) }
+                                if extra > 0usize {
+                                    if final_dst.to_usize() < locals.len() { locals[final_dst.to_usize()] = value }
+                                    si += 1usize + extra
+                                    continue
                                 }
-                                .Str => {
-                                    let bs = base.s.as_bytes()
-                                    if idx.i < 0i64 || idx.i.to_u64() >= bs.len().to_u64() {
-                                        return (false, val_unit(), String.from("index out of bounds"))
-                                    }
-                                    out_v = val_int(bs[idx.i.to_usize()].to_i64())
-                                }
-                                _ => { return (false, val_unit(), String.from("VM index on non-indexable value")) }
                             }
+                            let (ok, value, error) = read_projection(m, fi, rvi, dst, locals.as_slice())
+                            if !ok { return (false, val_unit(), error) }
+                            out_v = value
+                        }
+                        .Closure => {
+                            let (ok, value, error) = bind_environment(m, fi, rvi, depth, locals.as_slice(), mut runtime.env)
+                            if !ok { return (false, val_unit(), error) }
+                            out_v = value
                         }
                         .MethodCall => {
-                            let (ok, rv, err) = exec_method(m, fi, rvi, mut locals)
+                            let method = m.funcs[fi].rvals[rvi].name.clone()
+                            let callback = method == "with_mut" || method == "for_each_pair_id_mut" ||
+                                method == "for_each_pair_mut" || method == "pair_mut" ||
+                                method == "retain_mut" || method == "retain_id_mut"
+                            let mut handled_rt = false
+                            let mut rt_ok = true
+                            let mut rt_rv = val_unit()
+                            let mut rt_err = String.new()
+                            if ol > 0u32 && (method == "new" || method == "draw_instanced" || method == "dispatch" || method == "load" || method == "store" || method == "fetch_add" || method == "swap" || method == "compare_exchange") {
+                                let recv_kind_ok = match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false }
+                                let recv_name = if recv_kind_ok { locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].s.clone() } else { String.new() }
+                                let recv_id = if recv_kind_ok { locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].i.to_usize() } else { 0usize }
+                                if method == "new" && ol == 2u32 && (recv_name == "AtomicU64" || recv_name == "AtomicBool") {
+                                    let id = runtime.atomics.len()
+                                    let av = eval_op(m, fi, os + 1u32, locals.as_slice())
+                                    runtime.atomics.push(if recv_name == "AtomicU64" { unsigned_bits(av.i) } else if av.b { 1u64 } else { 0u64 })
+                                    let mut v = val_agg(recv_name.as_str())
+                                    v.i = id.to_i64()
+                                    rt_rv = v; handled_rt = true
+                                } else if (method == "draw_instanced" || method == "dispatch") && last_segment(recv_name.as_str()) == "Gpu" {
+                                    handled_rt = true
+                                } else if recv_name == "AtomicU64" && recv_id < runtime.atomics.len() {
+                                    if method == "load" && ol == 1u32 { rt_rv = val_uint(runtime.atomics[recv_id]); handled_rt = true }
+                                    else if method == "store" && ol == 2u32 { runtime.atomics[recv_id] = unsigned_bits(eval_op(m, fi, os + 1u32, locals.as_slice()).i); handled_rt = true }
+                                    else if method == "fetch_add" && ol == 2u32 {
+                                        let prev = runtime.atomics[recv_id]
+                                        let d = unsigned_bits(eval_op(m, fi, os + 1u32, locals.as_slice()).i)
+                                        runtime.atomics[recv_id] = prev.wrapping_add(d)
+                                        rt_rv = val_uint(prev); handled_rt = true
+                                    } else if method == "compare_exchange" && ol == 3u32 {
+                                        let exp = unsigned_bits(eval_op(m, fi, os + 1u32, locals.as_slice()).i)
+                                        let des = unsigned_bits(eval_op(m, fi, os + 2u32, locals.as_slice()).i)
+                                        let prev = runtime.atomics[recv_id]
+                                        if prev == exp { runtime.atomics[recv_id] = des }
+                                        rt_rv = val_uint(prev); handled_rt = true
+                                    }
+                                } else if recv_name == "AtomicBool" && recv_id < runtime.atomics.len() {
+                                    if method == "load" && ol == 1u32 { rt_rv = val_bool(runtime.atomics[recv_id] != 0u64); handled_rt = true }
+                                    else if method == "store" && ol == 2u32 { runtime.atomics[recv_id] = if eval_op(m, fi, os + 1u32, locals.as_slice()).b { 1u64 } else { 0u64 }; handled_rt = true }
+                                    else if method == "swap" && ol == 2u32 {
+                                        let prev = runtime.atomics[recv_id] != 0u64
+                                        runtime.atomics[recv_id] = if eval_op(m, fi, os + 1u32, locals.as_slice()).b { 1u64 } else { 0u64 }
+                                        rt_rv = val_bool(prev); handled_rt = true
+                                    } else if method == "compare_exchange" && ol == 3u32 {
+                                        let exp = if eval_op(m, fi, os + 1u32, locals.as_slice()).b { 1u64 } else { 0u64 }
+                                        let des = if eval_op(m, fi, os + 2u32, locals.as_slice()).b { 1u64 } else { 0u64 }
+                                        let prev = runtime.atomics[recv_id]
+                                        if prev == exp { runtime.atomics[recv_id] = des }
+                                        rt_rv = val_bool(prev != 0u64); handled_rt = true
+                                    }
+                                }
+                            }
+                            let (ok, rv, err) = if handled_rt { (rt_ok, rt_rv, rt_err) } else if callback && ol > 1u32 &&
+                                match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } &&
+                                is_table(locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()]) {
+                                let result = visit_table(m, fi, os, ol, method.as_str(), mut locals, mut stdout, depth, mut runtime)
+                                sync_environments(depth, mut locals, mut runtime.env)
+                                result
+                            } else { exec_method(m, fi, rvi, m.funcs[fi].locals[dst].ty.as_str(), mut locals) }
                             if !ok { return (false, val_unit(), err) }
                             out_v = rv
                         }
                         .Call => {
-                            let cname_s = m.funcs[fi].rvals[rvi].name.clone()
+                            let cname_s = if oc == 0u32 {
+                                m.funcs[fi].rvals[rvi].name.clone()
+                            } else {
+                                let id = (oc - 1u32).to_usize()
+                                if id >= locals.len() || !match locals[id].kind { .Function => true, _ => false } {
+                                    return (false, val_unit(), String.from("invalid function value"))
+                                }
+                                locals[id].s.clone()
+                            }
                             let cname = cname_s.as_str()
-                            let mut cargs: Vec<Val> = Vec.new()
+                            let builtin_call = cname == "Console.eprintln" || cname == "println" || cname == "print" ||
+                                cname == "str.view_utf8" || cname == "String.from_utf8" || cname == "f64.from_bits" ||
+                                cname == "f32.from_bits" || cname == "String.from" || cname == "String.new" ||
+                                cname == "String.with_capacity" || cname == "table.new" || cname == "table.with_capacity" ||
+                                cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" ||
+                                cname == "Set.with_capacity" || cname == "Vec.new" || cname == "Vec.with_capacity" ||
+                                cname == "AtomicU64.new" || cname == "AtomicBool.new"
+                            let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
+                            let target_fn = if builtin_call { None } else { find_func(m, cname, m.funcs[fi].mod_name.as_str()) }
+                            let mut moved_args: Vec<bool> = Vec.new()
+                            let mut cargs: Vec<Val> = Vec.with_capacity(ol.to_usize())
                             let mut ai = 0u32
                             while ai < ol {
-                                cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                let op = os.to_usize() + ai.to_usize()
+                                let mut move_it = match target_fn {
+                                    Some(tfi) => runtime.env.len() == 0usize &&
+                                        match m.funcs[fi].ops[op].kind { .Local => true, _ => false } &&
+                                        (match m.funcs[fi].arg_modes[modes + ai.to_usize()] { .Mut => true, _ => false } ||
+                                         (!match m.funcs[fi].arg_modes[modes + ai.to_usize()] { .Take => true, _ => false } &&
+                                          ai < m.funcs[tfi].param_count && !m.funcs[tfi].locals[ai.to_usize()].is_mut &&
+                                          match m.funcs[tfi].locals[ai.to_usize()].mode { .Mut => false, .Take => false, _ => true })),
+                                    None => false,
+                                }
+                                if move_it {
+                                    let lid = m.funcs[fi].ops[op].u32_val.to_usize()
+                                    if lid >= locals.len() { move_it = false }
+                                    else {
+                                        let mut j = 0u32
+                                        while j < ol {
+                                            if j != ai && match m.funcs[fi].ops[os.to_usize() + j.to_usize()].kind { .Local => true, _ => false } &&
+                                               m.funcs[fi].ops[os.to_usize() + j.to_usize()].u32_val.to_usize() == lid {
+                                                move_it = false
+                                                break
+                                            }
+                                            j += 1u32
+                                        }
+                                    }
+                                }
+                                moved_args.push(move_it)
+                                if move_it {
+                                    cargs.push(take_local(mut locals, m.funcs[fi].ops[op].u32_val.to_usize()))
+                                } else {
+                                    cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                }
                                 ai += 1u32
                             }
-                            if cname == "println" {
+                            if cname == "Console.eprintln" {
+                                runtime.diagnostics.push(cargs[0usize].s.clone())
+                            } else if cname == "println" {
                                 if cargs.len() > 0usize {
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
@@ -529,19 +2794,87 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                                     let line = val_to_string(clone_val(cargs[0usize]))
                                     stdout.push_str(line.as_str())
                                 }
-                            } else if cname == "String.from" || cname == "String.new" {
-                                out_v = if cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
+                            } else if (cname == "str.view_utf8" || cname == "String.from_utf8") && cargs.len() == 1usize {
+                                out_v = utf8_value(cargs[0usize], cname == "String.from_utf8")
+                            } else if cname == "f64.from_bits" && cargs.len() == 1usize {
+                                out_v = val_f64(f64.from_bits(unsigned_bits(cargs[0usize].i)))
+                            } else if cname == "f32.from_bits" && cargs.len() == 1usize {
+                                out_v = val_f32(f32.from_bits(cargs[0usize].i.to_u32()))
+                            } else if cname == "String.from" || cname == "String.new" || cname == "String.with_capacity" {
+                                out_v = if cname == "String.from" && cargs.len() > 0usize { val_str(cargs[0usize].s.as_str()) } else { val_str("") }
+                            } else if cname == "table.new" || cname == "table.with_capacity" {
+                                let limit = if cargs.len() == 1usize { cargs[0usize].i } else { 8i64 }
+                                if limit < 0i64 || limit > 4294967295i64 || runtime.last_arena == 4294967295u32 {
+                                    return (false, val_unit(), String.from("table capacity or arena id overflow"))
+                                }
+                                runtime.last_arena += 1u32
+                                let mut data = val_agg("#table")
+                                let mut tbl = empty_table()
+                                tbl.arena = runtime.last_arena
+                                let _ = table_reserve(mut tbl, limit.to_u32())
+                                tbl.growth = 0u32
+                                data.table.push(tbl)
+                                data.kids.reserve(limit.to_usize())
+                                out_v = data
+                            } else if cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" || cname == "Set.with_capacity" {
+                                let mut data = val_agg(if cname.starts_with("Map.") { "#map" } else { "#set" })
+                                if cargs.len() == 1usize && (cargs[0usize].i < 0i64 || !reserve_rows(mut data.slots, cargs[0usize].i.to_usize())) {
+                                    return (false, val_unit(), String.from("collection capacity overflow"))
+                                }
+                                out_v = data
+                            } else if cname == "AtomicU64.new" && cargs.len() == 1usize {
+                                let id = runtime.atomics.len()
+                                runtime.atomics.push(unsigned_bits(cargs[0usize].i))
+                                let mut v = val_agg("AtomicU64")
+                                v.i = id.to_i64()
+                                out_v = v
+                            } else if cname == "AtomicBool.new" && cargs.len() == 1usize {
+                                let id = runtime.atomics.len()
+                                runtime.atomics.push(if cargs[0usize].b { 1u64 } else { 0u64 })
+                                let mut v = val_agg("AtomicBool")
+                                v.i = id.to_i64()
+                                out_v = v
                             } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
                                 out_v = val_agg("")
                             } else {
-                                match find_func(m, cname) {
+                                match target_fn {
                                     Some(tfi) => {
-                                        let (ok, rv, err) = exec_func(m, tfi, cargs.as_slice(), mut stdout, depth + 1u32)
+                                        let handle = if oc == 0u32 { 0u32 } else { locals[(oc - 1u32).to_usize()].c }
+                                        let explicit = cargs.len()
+                                        let (ok, rv, err) = invoke(m, tfi, handle, mut cargs, mut stdout, depth, mut runtime)
+                                        if runtime.env.len() > 0usize { sync_environments(depth, mut locals, mut runtime.env) }
+                                        let mut arg = explicit
+                                        while arg > 0usize {
+                                            arg -= 1usize
+                                            let is_mut_arg = match m.funcs[fi].arg_modes[modes + arg] { .Mut => true, _ => false }
+                                            if let Some(val) = cargs.pop() {
+                                                if is_mut_arg || moved_args[arg] {
+                                                    let op = os.to_usize() + arg
+                                                    let lid = m.funcs[fi].ops[op].u32_val.to_usize()
+                                                    let local = match m.funcs[fi].ops[op].kind { .Local => true, _ => false }
+                                                    if !local || lid >= locals.len() {
+                                                        return (false, val_unit(), String.from("VM mut argument needs a local"))
+                                                    }
+                                                    locals[lid] = val
+                                                }
+                                            }
+                                        }
                                         if !ok { return (false, val_unit(), err) }
                                         out_v = rv
                                     }
                                     None => {
-                                        return (false, val_unit(), vm_err("unknown VM function", cname))
+                                        let (ok, result, err) = eval_math(cname, cargs.as_slice(), m.funcs[fi].locals[dst].ty.as_str())
+                                        let mut arg = cargs.len()
+                                        while arg > 0usize {
+                                            arg -= 1usize
+                                            if let Some(val) = cargs.pop() {
+                                                if moved_args[arg] {
+                                                    locals[m.funcs[fi].ops[os.to_usize() + arg].u32_val.to_usize()] = val
+                                                }
+                                            }
+                                        }
+                                        if !ok { return (false, val_unit(), err) }
+                                        out_v = result
                                     }
                                 }
                             }
@@ -555,17 +2888,27 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                     let lid = m.funcs[fi].stmts[st_i].dst.to_usize()
                     let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
                     let fname = m.funcs[fi].stmts[st_i].field.clone()
-                    let v = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start, locals.as_slice())
                     if lid >= locals.len() { return (false, val_unit(), String.from("VM store to unknown local")) }
-                    let mut agg = clone_val(locals[lid])
-                    match field_index(m, agg.s.as_str(), fname.as_str()) {
+                    match field_index(m, locals[lid].s.as_str(), fname.as_str()) {
                         Some(p) => {
-                            if p >= agg.kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
-                            agg.kids[p] = v
+                            if p >= locals[lid].kids.len() { return (false, val_unit(), vm_err("VM field out of range:", fname.as_str())) }
+                            let rval_os = m.funcs[fi].rvals[rvi].ops_start
+                            let v = if !match m.funcs[fi].blocks[bb].term.kind { .Schedule => true, _ => false } &&
+                                       match m.funcs[fi].rvals[rvi].kind { .Use => true, _ => false } &&
+                                       m.funcs[fi].rvals[rvi].ops_len == 1u32 &&
+                                       match m.funcs[fi].ops[rval_os.to_usize()].kind { .Local => true, _ => false } &&
+                                       m.funcs[fi].ops[rval_os.to_usize()].u32_val.to_usize() < locals.len() &&
+                                       m.funcs[fi].ops[rval_os.to_usize()].u32_val.to_usize() != lid &&
+                                       assigned_in_block_before(m, fi, s0, si, m.funcs[fi].ops[rval_os.to_usize()].u32_val) &&
+                                       is_single_block_temp(m, fi, s0, sl, si + 1usize, bb, m.funcs[fi].ops[rval_os.to_usize()].u32_val) {
+                                take_local(mut locals, m.funcs[fi].ops[rval_os.to_usize()].u32_val.to_usize())
+                            } else {
+                                eval_op(m, fi, rval_os, locals.as_slice())
+                            }
+                            locals[lid].kids[p] = v
                         }
                         None => { return (false, val_unit(), vm_err("unknown VM field", fname.as_str())) }
                     }
-                    locals[lid] = agg
                 }
                 .StoreIndex => {
                     let lid = m.funcs[fi].stmts[st_i].dst.to_usize()
@@ -573,18 +2916,31 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
                     let idx = eval_op(m, fi, m.funcs[fi].stmts[st_i].idx_op, locals.as_slice())
                     let v = eval_op(m, fi, m.funcs[fi].rvals[rvi].ops_start, locals.as_slice())
                     if lid >= locals.len() { return (false, val_unit(), String.from("VM store to unknown local")) }
-                    let mut agg = clone_val(locals[lid])
-                    if idx.i < 0i64 || idx.i.to_u64() >= agg.kids.len().to_u64() {
-                        return (false, val_unit(), String.from("index out of bounds"))
-                    }
-                    agg.kids[idx.i.to_usize()] = v
-                    locals[lid] = agg
+                    let (ok, _, error) = if m.funcs[fi].stmts[st_i].field.len() > 0usize {
+                        let slot = match indexed_field(m, locals[lid], m.funcs[fi].stmts[st_i].field.as_str()) {
+                            Some(p) => p,
+                            None => return (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].stmts[st_i].field.as_str())),
+                        }
+                        store_index(mut locals[lid].kids[slot], idx, take v)
+                    } else { store_index(mut locals[lid], idx, take v) }
+                    if !ok { return (false, val_unit(), error) }
+                }
+                .Unwind => {
+                    let count = m.funcs[fi].stmts[st_i].dst.to_usize()
+                    if count > stack.guards.len() { return (false, val_unit(), String.from("invalid cleanup depth")) }
+                    let mark = stack.guards.len() - count
+                    let op = m.funcs[fi].stmts[st_i].idx_op
+                    let failed = op != NO_NODE && is_error_exit(eval_op(m, fi, op, locals.as_slice()))
+                    let err = unwind(m, fi, mut locals, mut stdout, depth, mut runtime, mut stack, mark, failed)
+                    if err.len() > 0usize { return (false, val_unit(), err) }
                 }
                 .Assert => {
                     let cop = m.funcs[fi].stmts[st_i].dst
                     let cv = eval_op(m, fi, cop, locals.as_slice())
                     if !cv.b {
-                        return (false, val_unit(), String.from("assertion failed"))
+                        let mut message = String.from("assertion failed at byte ")
+                        message.push_u64_dec(m.funcs[fi].stmts[st_i].rval.to_u64())
+                        return (false, val_unit(), message)
                     }
                 }
                 _ => {
@@ -598,15 +2954,16 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
         let tb = m.funcs[fi].blocks[bb].term.target_b
         let cop = m.funcs[fi].blocks[bb].term.cond_op
         match tk {
+            .Schedule => {
+                stack.guards.push(Guard { entry: ta, on_error: cop == 1u32 })
+                bb = tb.to_usize()
+            }
             .Goto => { bb = ta.to_usize() }
             .Branch => {
                 let cv = eval_op(m, fi, cop, locals.as_slice())
                 bb = if cv.b { ta.to_usize() } else { tb.to_usize() }
             }
-            .Return => {
-                let rv = eval_op(m, fi, cop, locals.as_slice())
-                return (true, rv, String.new())
-            }
+            .Return => return (true, eval_op(m, fi, cop, locals.as_slice()), String.new()),
             .Trap => {
                 return (false, val_unit(), m.funcs[fi].blocks[bb].term.msg.clone())
             }
@@ -617,12 +2974,28 @@ fn exec_func(m: MirModule, fi: usize, args: [Val], mut stdout: String, depth: u3
     }
 }
 
-pub fn run_mir_main(m: MirModule) -> VmResult {
-    match find_func(m, "main") {
+pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
+    let mut stdout = String.new()
+    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new() }
+    let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32, mut runtime)
+    VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
+}
+
+pub fn run_mir_main(m: MirModule) -> VmResult uses { Console } {
+    match find_func(m, "crate.main", "crate") {
         Some(fi) => {
             let mut stdout = String.new()
-            let empty: Vec<Val> = Vec.new()
-            let (ok, rv, err) = exec_func(m, fi, empty.as_slice(), mut stdout, 0u32)
+            let mut empty: Vec<Val> = Vec.new()
+            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new() }
+            let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32, mut runtime)
+            for i in 0usize..runtime.diagnostics.len() {
+                Console.eprintln(runtime.diagnostics[i].as_str())
+            }
+            if ok && m.funcs[fi].ret_ty != "()" {
+                let line = val_to_string(clone_val(rv))
+                stdout.push_str(line.as_str())
+                stdout.push_str("\n")
+            }
             VmResult {
                 ok: ok,
                 ret: rv.i,

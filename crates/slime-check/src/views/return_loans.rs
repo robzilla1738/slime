@@ -54,7 +54,7 @@ pub(crate) fn call_arg_param_indices(
     skip_self: bool,
     args: &[HirCallArg],
 ) -> Vec<(usize, usize)> {
-    let offset = usize::from(skip_self && !sig.params.is_empty());
+    let offset = usize::from(skip_self && sig.has_receiver);
     let params = &sig.params[offset..];
     let mut position = 0usize;
     let mut slots = Vec::new();
@@ -576,22 +576,10 @@ pub(crate) fn param_ty(hir: &slime_hir::HirModule, f: &HirFn, p: &HirParam) -> T
     if let Some(t) = &p.ty {
         resolve_hir_type(hir, t)
     } else if p.is_self {
-        f.owner
-            .map(|id| {
-                let gparams = hir
-                    .structs
-                    .get(&id)
-                    .map(|s| s.generics.as_slice())
-                    .or_else(|| hir.enums.get(&id).map(|e| e.generics.as_slice()))
-                    .unwrap_or(&[]);
-                Ty::Named(
-                    id,
-                    gparams
-                        .iter()
-                        .map(|g| Ty::TypeParam(g.index, g.name.clone()))
-                        .collect(),
-                )
-            })
+        // Trait declarations have an abstract Self until the implementation
+        // is chosen. Check its receiver mode just like the implicit origin.
+        f.owner.or(f.trait_id)
+            .map(|id| super::super::self_type_for_def(hir, id))
             .unwrap_or(Ty::Error)
     } else {
         Ty::Error

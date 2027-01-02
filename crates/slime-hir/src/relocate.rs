@@ -565,6 +565,7 @@ impl Relocator<'_> {
             name: _,
             bounds: _,
             bound_ids: _,
+            bound_args,
             fn_bounds,
             is_const: _,
             const_ty,
@@ -573,7 +574,8 @@ impl Relocator<'_> {
             span,
         } = g;
         self.shift_span(span);
-        fn_bounds.iter_mut().all(|(_, ty)| self.relocate_type(ty))
+        bound_args.iter_mut().flatten().all(|ty| self.relocate_type(ty))
+            && fn_bounds.iter_mut().all(|(_, ty)| self.relocate_type(ty))
             && const_ty.as_mut().map_or(true, |ty| self.relocate_type(ty))
             && default_ty.as_mut().map_or(true, |ty| self.relocate_type(ty))
     }

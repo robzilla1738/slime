@@ -1,0 +1,51 @@
+//! Count the triangles touching each vertex, ignoring edge weights. Return the highest local count. Each triple is visited once. Per-vertex counts fit because the matrix itself fits in memory. Cubic worst-case time. Use a flat row-major n by n byte matrix with n positive. Zero means no edge. Supply symmetric weights and a zero diagonal. Provide at least n slots per vector and n squared per matrix.
+
+@copy
+pub enum TriangleCountError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+/// Return the maximum local count without summing into a potentially overflowing total.
+@no_alloc
+pub fn incidence(edges: [u8], n: usize, mut out: [usize]) -> Result<usize, TriangleCountError> {
+    if n == 0usize || edges.len() / n != n || edges.len() % n != 0usize { return Err(.InvalidShape) }
+    for i in 0usize..n {
+        if edges[i * n + i] != 0u8 { return Err(.InvalidInput) }
+        for j in 0usize..i {
+            if edges[i * n + j] != edges[j * n + i] { return Err(.InvalidInput) }
+        }
+    }
+    if out.len() < n { return Err(.Capacity) }
+    for i in 0usize..n { out[i] = 0usize }
+    for i in 0usize..n {
+        for j in 0usize..i {
+            if edges[i * n + j] == 0u8 { continue }
+            for k in 0usize..j {
+                if edges[i * n + k] != 0u8 && edges[j * n + k] != 0u8 {
+                    out[i] += 1usize
+                    out[j] += 1usize
+                    out[k] += 1usize
+                }
+            }
+        }
+    }
+    let mut peak = 0usize
+    for i in 0usize..n { if out[i] > peak { peak = out[i] } }
+    Ok(peak)
+}
+
+test "example" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    assert incidence(graph, 3usize, mut out)? == 0usize
+    assert out[1usize] == 0usize
+}
+
+test "invalid matrix leaves output untouched" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    assert incidence(graph, 4usize, mut out).is_err()
+    assert out[0usize] == 0usize
+}

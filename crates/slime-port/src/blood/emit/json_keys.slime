@@ -1,0 +1,67 @@
+// Decode one escape, distinguishing the replacement policy of key_str
+// from a strict cursor. Do not consume the next escape on a lone high half.
+fn _blood_json_escape(raw: [u8], mut at: usize, mut buf: [u8], strict: bool) -> usize {
+    let start = at
+    if raw.len() - start < 2usize { return 0usize }
+    let wide = raw[start+1usize] == 117u8
+    let width = if wide { 6usize } else { 2usize }
+    if raw.len() - start < width { return 0usize }
+    let end = start + width
+    match _blood_unescape(raw, start, end, mut buf, 0usize) {
+        Ok(n) => { at = end; return n },
+        Err(e) => { if e.kind != .LoneSurrogate { return 0usize } },
+    }
+    if raw.len() - end >= 6usize && raw[end] == 92u8 && raw[end+1usize] == 117u8 {
+        if let Ok(n) = _blood_unescape(raw, start, end+6usize, mut buf, 0usize) {
+            at = end + 6usize
+            return n
+        }
+    }
+    if strict { return 0usize }
+    at = end
+    buf[0usize] = 239u8
+    buf[1usize] = 191u8
+    buf[2usize] = 189u8
+    3usize
+}
+
+fn _blood_json_key_eq(raw: [u8], want: str) -> bool {
+    let expected = want.as_bytes()
+    let mut buf = [0u8; 4]
+    let mut at = 0usize
+    let mut pos = 0usize
+    while at < raw.len() {
+        let b = raw[at]
+        if b == 92u8 {
+            let n = _blood_json_escape(raw, mut at, mut buf, false)
+            if n == 0usize || n > expected.len() - pos { return false }
+            for k in 0usize..n { if expected[pos+k] != buf[k] { return false } }
+            pos += n
+        } else {
+            if b < 32u8 || b == 34u8 || pos == expected.len() || b != expected[pos] { return false }
+            pos += 1usize
+            at += 1usize
+        }
+    }
+    pos == expected.len()
+}
+
+fn _blood_json_key_str(raw: [u8]) -> Result<_KeyText, _BloodJsonBad> {
+    let mut text = _KeyText.new()
+    let mut buf = [0u8; 4]
+    let mut at = 0usize
+    while at < raw.len() {
+        let end = _blood_json_find_escape(raw, at.to_u64()).to_usize()
+        if end != at {
+            let Some(chunk) = str.view_utf8(raw[at..end]) else { return Err(_blood_bad(at.to_u64(), .Other)) }
+            text.push_str(chunk)
+            at = end
+        }
+        if at == raw.len() { break }
+        if raw[at] != 92u8 { return Err(_blood_bad(at.to_u64(), .Other)) }
+        let n = _blood_json_escape(raw, mut at, mut buf, false)
+        if n == 0usize { return Err(_blood_bad(at.to_u64(), .Other)) }
+        text.push_str(str.view_utf8(buf[..n]).unwrap())
+    }
+    Ok(take text)
+}

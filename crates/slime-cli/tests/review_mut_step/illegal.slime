@@ -1,0 +1,6 @@
+fn apply_mut(mut n: u64, op: fn(mut u64)) {
+    op(mut n)
+}
+fn bad(n: u64) {
+    apply_mut(mut n, |mut sum| { sum += 1u64 })
+}

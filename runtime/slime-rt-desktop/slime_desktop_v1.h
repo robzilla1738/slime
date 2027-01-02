@@ -28,6 +28,8 @@ extern "C" {
 #define SLIME_DESKTOP_FLAG_NO_VSYNC    (1u << 4)
 #define SLIME_DESKTOP_FLAG_PREFER_X11  (1u << 5)
 #define SLIME_DESKTOP_FLAG_PREFER_WL   (1u << 6)
+/* Headless only. Select empty, in-memory files by suggested basename. */
+#define SLIME_DESKTOP_FLAG_VIRTUAL_PICKER (1u << 7)
 
 #define SLIME_DESKTOP_MOD_SHIFT  (1u << 0)
 #define SLIME_DESKTOP_MOD_CTRL   (1u << 1)

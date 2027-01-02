@@ -1,7 +1,7 @@
 //! Baseline sequential (`SOF0`), extended sequential (`SOF1`), and progressive
 //! (`SOF2`) JPEG decoder (ISO/IEC 10918-1). Supports 8-bit and 16-bit DQT, DHT
 //! with 8-bit fast lookup tables, DRI/RST0-7 restart markers, byte stuffing,
-//! spectral selection, successive approximation, grayscale/YCbCr/Adobe RGB/CMYK,
+//! spectral selection, successive approximation, grayscale/YCbCr/Adobe RGB/CMYK/YCCK,
 //! arbitrary chroma subsampling (up to 4x4), fast separable AAN 8x8 IDCT, and
 //! strict dimension, component, MCU, and memory bounds.
 
@@ -322,11 +322,6 @@ fn clamp_u8_i32(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
 
-fn clamp_u8_q10(v: i64) -> u8 {
-    let s = (v + 131584i64) >> 10u32
-    if s < 0i64 { 0u8 } else if s > 255i64 { 255u8 } else { s.to_u8() }
-}
-
 fn coeff_in_i64_range(c: i32) -> bool {
     c >= -65535i32 && c <= 65535i32
 }
@@ -553,7 +548,8 @@ fn idct_8x8_aan_i64_write(
     if !any_non_dc_row {
         let mut x = 0usize
         while x < 8usize {
-            let v = clamp_u8_q10(ws[x])
+            let s0q = (ws[x] + 131584i64) >> 10u32
+            let v = if s0q < 0i64 { 0u8 } else if s0q > 255i64 { 255u8 } else { s0q.to_u8() }
             let mut y = 0usize
             while y < 8usize {
                 plane[(base_y + y) * cw + base_x + x] = v
@@ -594,14 +590,22 @@ fn idct_8x8_aan_i64_write(
         let t5 = ot11 - t6
         let t4 = ot10 - t5
         let col = base_x + x
-        plane[base_y * cw + col] = clamp_u8_q10(t0 + t7)
-        plane[(base_y + 7usize) * cw + col] = clamp_u8_q10(t0 - t7)
-        plane[(base_y + 1usize) * cw + col] = clamp_u8_q10(t1 + t6)
-        plane[(base_y + 6usize) * cw + col] = clamp_u8_q10(t1 - t6)
-        plane[(base_y + 2usize) * cw + col] = clamp_u8_q10(t2 + t5)
-        plane[(base_y + 5usize) * cw + col] = clamp_u8_q10(t2 - t5)
-        plane[(base_y + 3usize) * cw + col] = clamp_u8_q10(t3 + t4)
-        plane[(base_y + 4usize) * cw + col] = clamp_u8_q10(t3 - t4)
+        let q0 = (t0 + t7 + 131584i64) >> 10u32
+        plane[base_y * cw + col] = if q0 < 0i64 { 0u8 } else if q0 > 255i64 { 255u8 } else { q0.to_u8() }
+        let q7 = (t0 - t7 + 131584i64) >> 10u32
+        plane[(base_y + 7usize) * cw + col] = if q7 < 0i64 { 0u8 } else if q7 > 255i64 { 255u8 } else { q7.to_u8() }
+        let q1 = (t1 + t6 + 131584i64) >> 10u32
+        plane[(base_y + 1usize) * cw + col] = if q1 < 0i64 { 0u8 } else if q1 > 255i64 { 255u8 } else { q1.to_u8() }
+        let q6 = (t1 - t6 + 131584i64) >> 10u32
+        plane[(base_y + 6usize) * cw + col] = if q6 < 0i64 { 0u8 } else if q6 > 255i64 { 255u8 } else { q6.to_u8() }
+        let q2 = (t2 + t5 + 131584i64) >> 10u32
+        plane[(base_y + 2usize) * cw + col] = if q2 < 0i64 { 0u8 } else if q2 > 255i64 { 255u8 } else { q2.to_u8() }
+        let q5 = (t2 - t5 + 131584i64) >> 10u32
+        plane[(base_y + 5usize) * cw + col] = if q5 < 0i64 { 0u8 } else if q5 > 255i64 { 255u8 } else { q5.to_u8() }
+        let q3 = (t3 + t4 + 131584i64) >> 10u32
+        plane[(base_y + 3usize) * cw + col] = if q3 < 0i64 { 0u8 } else if q3 > 255i64 { 255u8 } else { q3.to_u8() }
+        let q4 = (t3 - t4 + 131584i64) >> 10u32
+        plane[(base_y + 4usize) * cw + col] = if q4 < 0i64 { 0u8 } else if q4 > 255i64 { 255u8 } else { q4.to_u8() }
         x += 1usize
     }
 }
@@ -1120,6 +1124,28 @@ fn convert_gray_to_rgba(p0: [u8], w: usize, h: usize, cw0: usize, out_bytes: usi
     rgba
 }
 
+@copy
+enum AdobeTransform {
+    Unspecified,
+    Direct,
+    Ycbcr,
+    Ycck,
+}
+
+@no_alloc
+fn jpeg_channels(y: u8, cb_sample: u8, cr_sample: u8, use_gpu: bool) -> (u8, u8, u8) {
+    if use_gpu {
+        let (r, g, b, _) = jpeg_ycbcr_u8_to_rgba_u8(y, cb_sample, cr_sample, 255u8)
+        return (r, g, b)
+    }
+    let cb = cb_sample.to_i32() - 128i32
+    let cr = cr_sample.to_i32() - 128i32
+    let r = y.to_i32() + ((91881i32 * cr + 32768i32) >> 16u32)
+    let g = y.to_i32() + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)
+    let b = y.to_i32() + ((116130i32 * cb + 32768i32) >> 16u32)
+    (clamp_u8_i32(r), clamp_u8_i32(g), clamp_u8_i32(b))
+}
+
 fn convert_444_to_rgba(p0: [u8], p1: [u8], p2: [u8], w: usize, h: usize, cw0: usize, out_bytes: usize, use_gpu: bool) -> Vec<u8> {
     let mut rgba: Vec<u8> = Vec.with_capacity(out_bytes)
     let mut y = 0usize
@@ -1131,12 +1157,15 @@ fn convert_444_to_rgba(p0: [u8], p1: [u8], p2: [u8], w: usize, h: usize, cw0: us
                 let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(p0[r0 + x], p1[r0 + x], p2[r0 + x], 255u8)
                 rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(a)
             } else {
-                let y_v = p0[r0 + x].to_i32()
+                let yv = p0[r0 + x].to_i32()
                 let cb = p1[r0 + x].to_i32() - 128i32
                 let cr = p2[r0 + x].to_i32() - 128i32
-                rgba.push(clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32)))
-                rgba.push(clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)))
-                rgba.push(clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32)))
+                let rv = yv + ((91881i32 * cr + 32768i32) >> 16u32)
+                let gv = yv + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)
+                let bv = yv + ((116130i32 * cb + 32768i32) >> 16u32)
+                rgba.push(if rv < 0i32 { 0u8 } else if rv > 255i32 { 255u8 } else { rv.to_u8() })
+                rgba.push(if gv < 0i32 { 0u8 } else if gv > 255i32 { 255u8 } else { gv.to_u8() })
+                rgba.push(if bv < 0i32 { 0u8 } else if bv > 255i32 { 255u8 } else { bv.to_u8() })
                 rgba.push(255u8)
             }
             x += 1usize
@@ -1183,14 +1212,20 @@ fn convert_42x_to_rgba(
                 let dg = (-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32
                 let db = (116130i32 * cb + 32768i32) >> 16u32
                 let y0 = p0[r0 + x].to_i32()
-                rgba.push(clamp_u8_i32(y0 + dr))
-                rgba.push(clamp_u8_i32(y0 + dg))
-                rgba.push(clamp_u8_i32(y0 + db))
+                let r0v = y0 + dr
+                let g0v = y0 + dg
+                let b0v = y0 + db
+                rgba.push(if r0v < 0i32 { 0u8 } else if r0v > 255i32 { 255u8 } else { r0v.to_u8() })
+                rgba.push(if g0v < 0i32 { 0u8 } else if g0v > 255i32 { 255u8 } else { g0v.to_u8() })
+                rgba.push(if b0v < 0i32 { 0u8 } else if b0v > 255i32 { 255u8 } else { b0v.to_u8() })
                 rgba.push(255u8)
                 let y1 = p0[r0 + x + 1usize].to_i32()
-                rgba.push(clamp_u8_i32(y1 + dr))
-                rgba.push(clamp_u8_i32(y1 + dg))
-                rgba.push(clamp_u8_i32(y1 + db))
+                let r1v = y1 + dr
+                let g1v = y1 + dg
+                let b1v = y1 + db
+                rgba.push(if r1v < 0i32 { 0u8 } else if r1v > 255i32 { 255u8 } else { r1v.to_u8() })
+                rgba.push(if g1v < 0i32 { 0u8 } else if g1v > 255i32 { 255u8 } else { g1v.to_u8() })
+                rgba.push(if b1v < 0i32 { 0u8 } else if b1v > 255i32 { 255u8 } else { b1v.to_u8() })
                 rgba.push(255u8)
             }
             x += 2usize
@@ -1224,7 +1259,7 @@ fn convert_planes_to_rgba(
     mcus_x: usize,
     max_h: usize,
     max_v: usize,
-    is_adobe_rgb: bool,
+    transform: AdobeTransform,
     out_bytes: usize,
     use_gpu: bool,
 ) -> Vec<u8> {
@@ -1241,6 +1276,7 @@ fn convert_planes_to_rgba(
         let cw0 = mcus_x * h0 * 8usize
         let cw1 = mcus_x * h1 * 8usize
         let cw2 = mcus_x * h2 * 8usize
+        let is_adobe_rgb = transform == .Direct
         let is_444 = !is_adobe_rgb && h0 == 1usize && v0 == 1usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
         let is_420 = !is_adobe_rgb && h0 == 2usize && v0 == 2usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
         let is_422 = !is_adobe_rgb && h0 == 2usize && v0 == 1usize && h1 == 1usize && v1 == 1usize && h2 == 1usize && v2 == 1usize
@@ -1268,16 +1304,9 @@ fn convert_planes_to_rgba(
                 let dst = dst_row + x * 4usize
                 if is_adobe_rgb {
                     rgba[dst] = c0; rgba[dst + 1usize] = c1; rgba[dst + 2usize] = c2
-                } else if use_gpu {
-                    let (r, g, b, _a) = jpeg_ycbcr_u8_to_rgba_u8(c0, c1, c2, 255u8)
-                    rgba[dst] = r; rgba[dst + 1usize] = g; rgba[dst + 2usize] = b
                 } else {
-                    let y_v = c0.to_i32()
-                    let cb = c1.to_i32() - 128i32
-                    let cr = c2.to_i32() - 128i32
-                    rgba[dst] = clamp_u8_i32(y_v + ((91881i32 * cr + 32768i32) >> 16u32))
-                    rgba[dst + 1usize] = clamp_u8_i32(y_v + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32))
-                    rgba[dst + 2usize] = clamp_u8_i32(y_v + ((116130i32 * cb + 32768i32) >> 16u32))
+                    let (r, g, b) = jpeg_channels(c0, c1, c2, use_gpu)
+                    rgba[dst] = r; rgba[dst + 1usize] = g; rgba[dst + 2usize] = b
                 }
                 rgba[dst + 3usize] = 255u8
                 x += 1usize
@@ -1301,14 +1330,20 @@ fn convert_planes_to_rgba(
         let dst_row = y * w * 4usize
         let mut x = 0usize
         while x < w {
-            let c_v = planes[0usize][sy0 * cw0 + (x * comps[0usize].h_samp.to_usize() / max_h)].to_i32()
-            let m_v = planes[1usize][sy1 * cw1 + (x * comps[1usize].h_samp.to_usize() / max_h)].to_i32()
-            let y_v = planes[2usize][sy2 * cw2 + (x * comps[2usize].h_samp.to_usize() / max_h)].to_i32()
-            let k_v = planes[3usize][sy3 * cw3 + (x * comps[3usize].h_samp.to_usize() / max_h)].to_i32()
+            let c0 = planes[0usize][sy0 * cw0 + (x * comps[0usize].h_samp.to_usize() / max_h)]
+            let c1 = planes[1usize][sy1 * cw1 + (x * comps[1usize].h_samp.to_usize() / max_h)]
+            let c2 = planes[2usize][sy2 * cw2 + (x * comps[2usize].h_samp.to_usize() / max_h)]
+            let k = planes[3usize][sy3 * cw3 + (x * comps[3usize].h_samp.to_usize() / max_h)].to_i32()
+            // YCCK applies the JPEG matrix to the complements of the
+            // direct CMY bytes. K is passed through in both encodings.
+            let (c, m, ink_y) = if transform == .Ycck {
+                let (r, g, b) = jpeg_channels(c0, c1, c2, use_gpu)
+                (255u8 - r, 255u8 - g, 255u8 - b)
+            } else { (c0, c1, c2) }
             let dst = dst_row + x * 4usize
-            rgba[dst] = clamp_u8_i32((c_v * k_v) / 255i32)
-            rgba[dst + 1usize] = clamp_u8_i32((m_v * k_v) / 255i32)
-            rgba[dst + 2usize] = clamp_u8_i32((y_v * k_v) / 255i32)
+            rgba[dst] = ((c.to_i32() * k + 127i32) / 255i32).to_u8()
+            rgba[dst + 1usize] = ((m.to_i32() * k + 127i32) / 255i32).to_u8()
+            rgba[dst + 2usize] = ((ink_y.to_i32() * k + 127i32) / 255i32).to_u8()
             rgba[dst + 3usize] = 255u8
             x += 1usize
         }
@@ -1319,15 +1354,74 @@ fn convert_planes_to_rgba(
 
 /// Decodes a baseline (`SOF0`), extended sequential (`SOF1`), or progressive (`SOF2`) JPEG image to RGBA8.
 pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    decode_jpeg_inner(data, limits, false)
+    decode_jpeg_inner(data, limits, false, false)
 }
 
 /// Decodes a JPEG image to RGBA8 routing YCbCr-to-RGBA conversion through `media.gpu`'s `@cpu_gpu` kernel.
 pub fn decode_jpeg_with_gpu(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
-    decode_jpeg_inner(data, limits, true)
+    decode_jpeg_inner(data, limits, true, false)
 }
 
-fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<ImageRgba, MediaError> {
+/// Applies `@cpu_gpu jpeg_ycbcr_to_rgba` across a packed YCbCr byte buffer (3 bytes/px) into RGBA8.
+/// Kept out of `media.gpu` so `gpu.slime` remains directly Wasm32 ABI-exportable (`--lib --target web`).
+pub fn convert_jpeg_ycbcr_packed_to_rgba(ycbcr: [u8]) -> Vec<u8> {
+    let px = ycbcr.len() / 3usize
+    let mut out: Vec<u8> = Vec.with_capacity(px * 4usize)
+    let mut i = 0usize
+    while i < px {
+        let off = i * 3usize
+        let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(ycbcr[off], ycbcr[off + 1usize], ycbcr[off + 2usize], 255u8)
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+        i += 1usize
+    }
+    out
+}
+
+// ISO/IEC 10918-1, Annex K. AVI Motion JPEG streams may omit the
+// four standard Huffman tables. Keep their codes in DHT wire order so
+// abbreviated and explicit frames use exactly the same table validator.
+fn mjpeg_tables(mut dc: [HuffTable; 4], mut ac: [HuffTable; 4]) -> Result<(), MediaError> {
+    let tables = [
+        0u8, 0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 16u8, 0u8, 2u8,
+        1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8, 1u8, 2u8,
+        3u8, 0u8, 4u8, 17u8, 5u8, 18u8, 33u8, 49u8, 65u8, 6u8, 19u8, 81u8, 97u8, 7u8, 34u8, 113u8,
+        20u8, 50u8, 129u8, 145u8, 161u8, 8u8, 35u8, 66u8, 177u8, 193u8, 21u8, 82u8, 209u8, 240u8, 36u8, 51u8,
+        98u8, 114u8, 130u8, 9u8, 10u8, 22u8, 23u8, 24u8, 25u8, 26u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8,
+        52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8,
+        84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8,
+        116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8,
+        147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8,
+        170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8, 198u8, 199u8,
+        200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 225u8, 226u8, 227u8, 228u8,
+        229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 241u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8,
+        1u8, 0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 17u8, 0u8, 2u8,
+        1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8, 0u8, 1u8,
+        2u8, 3u8, 17u8, 4u8, 5u8, 33u8, 49u8, 6u8, 18u8, 65u8, 81u8, 7u8, 97u8, 113u8, 19u8, 34u8,
+        50u8, 129u8, 8u8, 20u8, 66u8, 145u8, 161u8, 177u8, 193u8, 9u8, 35u8, 51u8, 82u8, 240u8, 21u8, 98u8,
+        114u8, 209u8, 10u8, 22u8, 36u8, 52u8, 225u8, 37u8, 241u8, 23u8, 24u8, 25u8, 26u8, 38u8, 39u8, 40u8,
+        41u8, 42u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8,
+        83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8,
+        115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 130u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8,
+        138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8,
+        168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8,
+        198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 226u8, 227u8,
+        228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8,
+    ]
+    parse_dht(tables, 0usize, 416usize, mut dc, mut ac)
+}
+
+/// Decode an AVI Motion JPEG frame. Abbreviated baseline streams use
+/// the standard DHT when no explicit tables precede the first scan.
+pub fn decode_mjpeg_frame(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    decode_jpeg_inner(data, limits, false, true)
+}
+
+fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool) -> Result<ImageRgba, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 550u32))
     }
@@ -1351,7 +1445,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
     let mut saw_sos = false
     let mut saw_eoi = false
     let mut dri = 0usize
-    let mut is_adobe_rgb = false
+    let mut transform = AdobeTransform.Unspecified
     let mut max_h = 1usize
     let mut max_v = 1usize
     let mut mcus_x = 0usize
@@ -1363,6 +1457,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
     let mut pending_marker = 0u8
     let mut baseline_scan_pos = 0usize
     let mut baseline_ready = false
+    let mut saw_dht = false
     while pos < data.len() || pending_marker != 0u8 {
         chunks += 1usize
         if chunks > limits.max_chunks {
@@ -1403,26 +1498,29 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
             parse_dqt(data, body, end, mut dqts)?
         } else if marker == 0xc4u8 {
             parse_dht(data, body, end, mut dc_huff, mut ac_huff)?
+            saw_dht = true
         } else if marker == 0xddu8 {
             if seg_len != 4usize {
                 return Err(media_err(.InvalidHeader, body, 558u32))
             }
             dri = read_u16_be(data, body)?.to_usize()
         } else if marker == 0xeeu8 {
-            // Adobe APP14 marker: 0=RGB/CMYK, 1=YCbCr, 2=YCCK (not decoded yet).
+            // Adobe APP14 marker: 0=RGB/CMYK, 1=YCbCr, 2=YCCK.
             if seg_len >= 14usize &&
                 data[body] == 65u8 && data[body + 1usize] == 100u8 &&
                 data[body + 2usize] == 111u8 && data[body + 3usize] == 98u8 &&
                 data[body + 4usize] == 101u8
             {
-                let xf = data[body + 11usize]
-                if xf == 0u8 {
-                    is_adobe_rgb = true
-                } else if xf == 2u8 {
-                    return Err(media_err(.UnsupportedFeature, body + 11usize, 558u32))
-                } else if xf > 2u8 {
+                let xf = match data[body + 11usize] {
+                    0u8 => AdobeTransform.Direct,
+                    1u8 => AdobeTransform.Ycbcr,
+                    2u8 => AdobeTransform.Ycck,
+                    _ => { return Err(media_err(.InvalidHeader, body + 11usize, 558u32)) }
+                }
+                if (saw_sos || transform != .Unspecified) && transform != xf {
                     return Err(media_err(.InvalidHeader, body + 11usize, 558u32))
                 }
+                transform = xf
             }
         } else if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 {
             if saw_sof || seg_len < 8usize {
@@ -1506,7 +1604,11 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
             }
             saw_sof = true
         } else if marker == 0xdau8 {
-            if !saw_sof {
+            if mjpeg && !saw_dht && !is_progressive {
+                mjpeg_tables(mut dc_huff, mut ac_huff)?
+            }
+            if !saw_sof || seg_len < 8usize ||
+                (transform == .Ycck && nf != 4usize) || (transform == .Ycbcr && nf != 3usize) {
                 return Err(media_err(.InvalidHeader, body, 565u32))
             }
             let ns = data[body].to_usize()
@@ -1661,7 +1763,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
             }
             c += 1usize
         }
-        let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes, use_gpu)
+        let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, transform, out_bytes, use_gpu)
         return Ok(ImageRgba { width: width, height: height, pixels: rgba })
     }
     if !baseline_ready {
@@ -1706,7 +1808,23 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
                         let mut coeffs: [i32; 64] = [0i32; 64]
                         let mut dc_cat = 0u32
                         let mut dc_ok = false
-                        if br.bits < 24u32 { br.refill_fast(data) }
+                        if br.bits < 24u32 {
+                            if br.pending_marker == 0u8 && !br.eof_hit && br.pos + 4usize <= br.end {
+                                let b0 = data[br.pos]
+                                let b1 = data[br.pos + 1usize]
+                                let b2 = data[br.pos + 2usize]
+                                let b3 = data[br.pos + 3usize]
+                                if b0 != 0xffu8 && b1 != 0xffu8 && b2 != 0xffu8 && b3 != 0xffu8 {
+                                    br.buf = (br.buf << 32u32) | (b0.to_u64() << 24u32) | (b1.to_u64() << 16u32) | (b2.to_u64() << 8u32) | b3.to_u64()
+                                    br.pos += 4usize
+                                    br.bits += 32u32
+                                } else {
+                                    br.refill_fast(data)
+                                }
+                            } else {
+                                br.refill_fast(data)
+                            }
+                        }
                         if br.bits > 0u32 {
                             let peek = if br.bits >= 8u32 { ((br.buf >> (br.bits - 8u32)) & 0xffu64).to_u32() } else { ((br.buf << (8u32 - br.bits)) & 0xffu64).to_u32() }
                             let entry = dc_huff[td].fast[peek.to_usize()]
@@ -1742,7 +1860,23 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
                         while k < 64usize {
                             let mut sym = 0u32
                             let mut ac_ok = false
-                            if br.bits < 24u32 { br.refill_fast(data) }
+                            if br.bits < 24u32 {
+                                if br.pending_marker == 0u8 && !br.eof_hit && br.pos + 4usize <= br.end {
+                                    let b0 = data[br.pos]
+                                    let b1 = data[br.pos + 1usize]
+                                    let b2 = data[br.pos + 2usize]
+                                    let b3 = data[br.pos + 3usize]
+                                    if b0 != 0xffu8 && b1 != 0xffu8 && b2 != 0xffu8 && b3 != 0xffu8 {
+                                        br.buf = (br.buf << 32u32) | (b0.to_u64() << 24u32) | (b1.to_u64() << 16u32) | (b2.to_u64() << 8u32) | b3.to_u64()
+                                        br.pos += 4usize
+                                        br.bits += 32u32
+                                    } else {
+                                        br.refill_fast(data)
+                                    }
+                                } else {
+                                    br.refill_fast(data)
+                                }
+                            }
                             if br.bits > 0u32 {
                                 let peek = if br.bits >= 8u32 { ((br.buf >> (br.bits - 8u32)) & 0xffu64).to_u32() } else { ((br.buf << (8u32 - br.bits)) & 0xffu64).to_u32() }
                                 let entry = ac_huff[ta].fast[peek.to_usize()]
@@ -1810,6 +1944,6 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<I
     if end_m != 0xd9u8 {
         return Err(media_err(.Truncated, br.pos, 580u32))
     }
-    let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, is_adobe_rgb, out_bytes, use_gpu)
+    let rgba = convert_planes_to_rgba(planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, transform, out_bytes, use_gpu)
     Ok(ImageRgba { width: width, height: height, pixels: rgba })
 }

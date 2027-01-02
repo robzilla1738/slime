@@ -126,7 +126,7 @@ pub(crate) fn self_type_for_def(hir: &HirModule, def_id: DefId) -> Ty {
 
 
 impl Checker<'_> {
-    pub(crate) fn resolve_generic_bounds(&self, f: &HirFn) -> Vec<Vec<(Option<DefId>, String, Span)>> {
+    pub(crate) fn resolve_generic_bounds(&self, f: &HirFn) -> Vec<Vec<traits::ResolvedBound>> {
         f.generics
             .iter()
             .map(|gp| {
@@ -147,7 +147,12 @@ impl Checker<'_> {
                                     .copied()
                                     .filter(|id| self.hir.traits.contains_key(id))
                             });
-                        (tid, bname.clone(), gp.span)
+                        traits::ResolvedBound {
+                            id: tid,
+                            name: bname.clone(),
+                            span: gp.span,
+                            args: gp.bound_args[i].iter().map(|t| resolve_hir_type(self.hir, t)).collect(),
+                        }
                     })
                     .collect()
             })

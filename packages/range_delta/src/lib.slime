@@ -1,0 +1,40 @@
+//! Aggregate signed increments over half-open index ranges in linear time. Supply matching arrays of starts, ends and increments. Overwrite every destination cell with the sum of covering increments and return its length. Validate all ranges before writing. Supports up to 4294967295 ranges.
+
+@copy
+pub enum RangeDeltaError {
+    Overflow,
+    InvalidShape,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn apply_ranges(starts: [usize], ends: [usize], increments: [i32], mut dst: [i64]) -> Result<usize, RangeDeltaError> {
+    if starts.len() != ends.len() || starts.len() != increments.len() { return Err(.InvalidShape) }
+    if starts.len().to_u64() > 4294967295u64 { return Err(.Overflow) }
+    for i in 0usize..starts.len() {
+        if starts[i] > ends[i] || ends[i] > dst.len() { return Err(.InvalidInput) }
+    }
+    for i in 0usize..dst.len() { dst[i] = 0i64 }
+    for i in 0usize..starts.len() {
+        if starts[i] < ends[i] {
+            dst[starts[i]] += increments[i].to_i64()
+            if ends[i] < dst.len() { dst[ends[i]] -= increments[i].to_i64() }
+        }
+    }
+    for i in 1usize..dst.len() { dst[i] += dst[i-1usize] }
+    Ok(dst.len())
+}
+
+test "example" {
+    let mut dst = [0i64; 3]
+    assert apply_ranges([0usize,1usize],[2usize,3usize],[4i32,-3i32],mut dst)? == 3usize
+    assert dst[0usize] == 4i64 && dst[1usize] == 1i64 && dst[2usize] == -3i64
+}
+
+test "boundaries" {
+    let mut dst = [9i64; 2]
+    assert apply_ranges([1usize],[3usize],[1i32],mut dst).is_err()
+    assert dst[0usize] == 9i64
+    assert apply_ranges([2usize],[2usize],[1i32],mut dst)? == 2usize
+    assert dst[0usize] == 0i64
+}

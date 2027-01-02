@@ -1,0 +1,37 @@
+//! Compute the Hamming distance to a byte pattern at every full alignment, including overlaps. Distances count unequal bytes. Reject empty patterns. A longer pattern has no alignments. Use one cell per alignment. Insufficient space leaves output unchanged.
+
+@copy
+pub enum ByteMismatchError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn distances(data: [u8], pattern: [u8], mut out: [usize]) -> Result<usize, ByteMismatchError> {
+    if pattern.len() == 0usize { return Err(.InvalidInput) }
+    if pattern.len() > data.len() { return Ok(0usize) }
+    let count = data.len() - pattern.len() + 1usize
+    if out.len() < count { return Err(.Capacity) }
+    for start in 0usize..count {
+        let mut changes = 0usize
+        for i in 0usize..pattern.len() {
+            if data[start + i] != pattern[i] { changes += 1usize }
+        }
+        out[start] = changes
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0usize; 3]
+    assert distances("abrab".as_bytes(), "abr".as_bytes(), mut out)? == 3usize
+    assert out[0usize] == 0usize && out[1usize] == 3usize
+}
+
+test "boundaries" {
+    let mut out = [42usize; 1]
+    assert distances([0u8], "".as_bytes(), mut out).is_err()
+    assert distances([0u8, 255u8], [0u8], mut out).is_err()
+    assert distances([1u8], [1u8, 2u8], mut out)? == 0usize
+    assert out[0usize] == 42usize
+}

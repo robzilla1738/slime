@@ -7,15 +7,51 @@ pub mod gpu
 pub mod png
 pub mod jpeg
 pub mod webp
+mod ivf
+mod mp4
 pub mod vp8
+mod vp9_tables
+mod vp9_transform
+mod vp9_motion
+mod vp9_entropy
+pub mod vp9
+mod nal
+mod cabac
+mod avc_tables
+mod avc_transform
+mod avc_cabac
+pub mod h264
+mod hevc_cabac
+mod hevc_motion
+mod hevc_transform
+mod hevc_intra
+mod hevc_header
+mod hevc_filter
+pub mod hevc
+mod av1_samples
+mod av1_tables
+mod av1_transform
+mod av1_inter_tables
+mod av1_restore
+mod av1_warp
+mod av1_blend
+mod av1_motion
+pub mod av1
 pub mod avif
 pub mod svg
+mod arabic
+mod cff
 pub mod opentype
+mod wav_block
 pub mod wav
 pub mod flac
 pub mod mp3_tables
 pub mod mp3
+mod opus_range
+mod celt
+mod silk
 pub mod opus
+mod avi
 pub mod video
 
 pub use common.{
@@ -156,4 +192,503 @@ test "media sniff, vp8 negative controls, and svg text/gradients" {
     assert img.pixels[0usize] > img.pixels[2usize]
     let right_i = 31usize * 4usize
     assert img.pixels[right_i + 2usize] > img.pixels[right_i]
+}
+
+test "VP8 packet, output and reference bounds" {
+    // First two libvpx packets from the blue 32x32 FFmpeg control.
+    let data: [u8; 74] = [
+        208u8, 2u8, 0u8, 157u8, 1u8, 42u8, 32u8, 0u8, 32u8, 0u8,
+        0u8, 71u8, 8u8, 133u8, 133u8, 136u8, 133u8, 132u8, 136u8, 2u8,
+        2u8, 2u8, 117u8, 170u8, 3u8, 248u8, 2u8, 8u8, 33u8, 8u8,
+        61u8, 0u8, 254u8, 255u8, 77u8, 18u8, 255u8, 252u8, 88u8, 87u8,
+        241u8, 97u8, 95u8, 197u8, 133u8, 127u8, 241u8, 97u8, 95u8, 252u8,
+        252u8, 206u8, 237u8, 197u8, 252u8, 230u8, 0u8, 177u8, 1u8, 0u8,
+        5u8, 16u8, 172u8, 0u8, 24u8, 0u8, 24u8, 88u8, 47u8, 244u8,
+        0u8, 8u8, 112u8, 0u8,
+    ]
+    let packets = [
+        vp8.Vp8Packet { start: 0usize, end: 57usize, invisible: false },
+        vp8.Vp8Packet { start: 57usize, end: 74usize, invisible: false },
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 1usize
+    assert vp8.decode_vp8_packets(data, packets, 32u32, 32u32, limits).is_err()
+    limits.max_frames = 2usize
+    limits.max_output_bytes = 3071usize
+    assert vp8.decode_vp8_packets(data, packets, 32u32, 32u32, limits).is_err()
+    limits.max_output_bytes = 3072usize
+    let video = vp8.decode_vp8_packets(data, packets, 32u32, 32u32, limits)?
+    assert video.frame_count == 2usize && video.pixels.len() == 3072usize
+    assert video.pixels[1536usize] == 41u8
+    assert video.pixels[2560usize] == 240u8
+    assert video.pixels[2816usize] == 110u8
+}
+
+test "H264 baseline picture bounds and planar samples" {
+    // 16x16 red libx264 stream at QP 26 with the optional SEI removed.
+    let input = [
+        0u8, 0u8, 0u8, 1u8, 103u8, 66u8, 192u8, 10u8, 221u8, 236u8,
+        4u8, 64u8, 0u8, 0u8, 3u8, 0u8, 64u8, 0u8, 0u8, 12u8,
+        131u8, 196u8, 137u8, 224u8, 0u8, 0u8, 0u8, 1u8, 104u8, 206u8,
+        50u8, 200u8, 0u8, 0u8, 1u8, 101u8, 136u8, 132u8, 58u8, 17u8,
+        138u8, 0u8, 2u8, 16u8, 241u8, 192u8, 0u8, 64u8, 214u8, 56u8,
+        0u8, 8u8, 111u8, 96u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_output_bytes = 383usize
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_output_bytes = 384usize
+    limits.max_chunks = 2usize
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_chunks = 3usize
+    limits.max_pixels = 255u64
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_pixels = 256u64
+    let picture = h264.decode_h264_idr(input, limits)?
+    assert picture.width == 16u32 && picture.height == 16u32
+    assert picture.pixels.len() == 384usize
+    for i in 0usize..384usize {
+        let sample = if i < 256usize { 81u8 } else if i < 320usize { 90u8 } else { 240u8 }
+        assert picture.pixels[i] == sample
+    }
+}
+
+test "H264 predictive video respects aggregate limits" {
+    // Two red 16x16 pictures encoded with libx264, without the optional SEI.
+    let input = [
+        0u8, 0u8, 0u8, 1u8, 103u8, 66u8, 192u8, 10u8, 218u8, 123u8,
+        1u8, 16u8, 0u8, 0u8, 3u8, 0u8, 16u8, 0u8, 0u8, 3u8,
+        3u8, 32u8, 241u8, 34u8, 106u8, 0u8, 0u8, 0u8, 1u8, 104u8,
+        206u8, 15u8, 44u8, 128u8, 0u8, 0u8, 1u8, 101u8, 136u8, 132u8,
+        63u8, 17u8, 138u8, 0u8, 2u8, 24u8, 241u8, 192u8, 0u8, 65u8,
+        102u8, 56u8, 0u8, 8u8, 162u8, 96u8, 0u8, 0u8, 0u8, 1u8,
+        65u8, 154u8, 35u8, 212u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    assert h264.decode_h264_idr(input, limits).is_err()
+    limits.max_frames = 1usize
+    assert h264.decode_h264_video(input, limits).is_err()
+    limits.max_frames = 2usize
+    limits.max_output_bytes = 767usize
+    assert h264.decode_h264_video(input, limits).is_err()
+    limits.max_output_bytes = 768usize
+    let video = h264.decode_h264_video(input, limits)?
+    assert video.frame_count == 2usize && video.pixels.len() == 768usize
+    for i in 0usize..384usize { assert video.pixels[i] == video.pixels[384usize + i] }
+}
+
+test "SILK sample and allocation limits apply before trimming" {
+    // 20 ms of seeded pink noise at 8 kHz from libopus, with zero pre-skip.
+    // The independent decoder provides the expected waveform.
+    let input = [
+        79u8, 103u8, 103u8, 83u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 27u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 196u8, 250u8,
+        169u8, 184u8, 1u8, 19u8, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 0u8, 0u8, 64u8, 31u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8,
+        103u8, 103u8, 83u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 27u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 141u8, 130u8, 75u8,
+        72u8, 1u8, 16u8, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8, 103u8, 103u8, 83u8, 0u8,
+        4u8, 192u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8, 0u8,
+        0u8, 2u8, 0u8, 0u8, 0u8, 228u8, 165u8, 140u8, 121u8, 1u8, 26u8, 8u8,
+        132u8, 158u8, 193u8, 188u8, 117u8, 169u8, 212u8, 84u8, 193u8, 165u8, 4u8, 100u8,
+        250u8, 159u8, 247u8, 103u8, 212u8, 3u8, 218u8, 237u8, 213u8, 152u8, 129u8, 138u8,
+        95u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_samples = 159u64
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_samples = 160u64
+    limits.max_output_bytes = 639usize
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_output_bytes = 640usize
+    let pcm = opus.decode_opus_ogg(input, limits)?
+    assert pcm.sample_rate == 8000u32 && pcm.channels == 1u32
+    assert pcm.frames == 160u64 && pcm.samples.len() == 160usize
+    for i in 0usize..5usize { assert pcm.samples[i] == 0.0f32 }
+    assert pcm.samples[64usize] >= -0.2100454f32 && pcm.samples[64usize] <= -0.2080454f32
+    assert pcm.samples[101usize] >= 0.0348887f32 && pcm.samples[101usize] <= 0.0368887f32
+}
+
+test "CELT overlap and 48 kHz capacity" {
+    // Two libopus 2.5 ms packets from a 570 Hz sine, with 120 pre-skip samples.
+    let input = [
+        79u8, 103u8, 103u8, 83u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 27u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 132u8, 43u8,
+        65u8, 103u8, 1u8, 19u8, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8,
+        1u8, 1u8, 120u8, 0u8, 128u8, 187u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8,
+        103u8, 103u8, 83u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 27u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 141u8, 130u8, 75u8,
+        72u8, 1u8, 16u8, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 79u8, 103u8, 103u8, 83u8, 0u8,
+        0u8, 120u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8, 0u8,
+        0u8, 2u8, 0u8, 0u8, 0u8, 6u8, 124u8, 162u8, 72u8, 1u8, 45u8, 224u8,
+        115u8, 24u8, 121u8, 65u8, 163u8, 198u8, 245u8, 212u8, 105u8, 221u8, 186u8, 156u8,
+        104u8, 157u8, 168u8, 9u8, 172u8, 30u8, 155u8, 10u8, 193u8, 244u8, 172u8, 252u8,
+        255u8, 194u8, 186u8, 205u8, 228u8, 89u8, 81u8, 151u8, 40u8, 138u8, 185u8, 204u8,
+        55u8, 152u8, 10u8, 230u8, 7u8, 119u8, 254u8, 246u8, 79u8, 103u8, 103u8, 83u8,
+        0u8, 4u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 27u8, 0u8,
+        0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 101u8, 199u8, 103u8, 227u8, 1u8, 38u8,
+        224u8, 180u8, 209u8, 162u8, 109u8, 104u8, 243u8, 233u8, 55u8, 15u8, 254u8, 223u8,
+        218u8, 226u8, 141u8, 150u8, 209u8, 123u8, 74u8, 164u8, 18u8, 135u8, 239u8, 128u8,
+        18u8, 209u8, 84u8, 230u8, 182u8, 5u8, 132u8, 123u8, 58u8, 222u8, 126u8, 9u8,
+        151u8, 213u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_sample_rate = 47999u32
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_sample_rate = 48000u32
+    limits.max_output_bytes = 959usize
+    assert opus.decode_opus_ogg(input, limits).is_err()
+    limits.max_output_bytes = 960usize
+    let pcm = opus.decode_opus_ogg(input, limits)?
+    assert pcm.sample_rate == 48000u32 && pcm.frames == 120u64 && pcm.samples.len() == 120usize
+    assert pcm.samples[16usize] > 0.1187170f32 && pcm.samples[16usize] < 0.1189170f32
+    assert pcm.samples[96usize] > 0.0970549f32 && pcm.samples[96usize] < 0.0972549f32
+}
+
+test "AV1 reduced still picture validates framing and output limits" {
+    // libavif 24x16 flat RGB(45,22,19), 4:2:0 planes verified with libdav1d.
+    let mut input: [u8; 32] = [
+        18u8, 0u8, 10u8, 9u8, 24u8, 16u8, 239u8, 236u8,
+        16u8, 16u8, 208u8, 104u8, 64u8, 50u8, 17u8, 16u8,
+        0u8, 0u8, 0u8, 31u8, 124u8, 142u8, 56u8, 89u8,
+        146u8, 236u8, 110u8, 109u8, 186u8, 144u8, 66u8, 101u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_pixels = 383u64
+    assert av1.decode_av1_still(input, limits).is_err()
+    limits.max_pixels = 384u64
+    limits.max_output_bytes = 1535usize
+    assert av1.decode_av1_still(input, limits).is_err()
+    limits.max_output_bytes = 1536usize
+    let frame = av1.decode_av1_still(input, limits)?
+    assert frame.width == 24usize && frame.height == 16usize && frame.sub == 2usize
+    assert frame.pixels.len() == 576usize && frame.pixels[383usize] == 29u8
+    assert frame.pixels[384usize] == 122u8 && frame.pixels[575usize] == 139u8
+    input[0usize] = 19u8
+    assert av1.parse_av1_obus(input, limits).is_err()
+    input[0usize] = 18u8
+    input[31usize] = 100u8
+    assert av1.decode_av1_still(input, limits).is_err()
+}
+
+test "AV1 inverse quantization and edge filtering" {
+    // Pillow libavif Q70 gradient with libdav1d planar output.
+    let input: [u8; 43] = [
+        18u8, 0u8, 10u8, 8u8, 24u8, 8u8, 191u8, 104u8, 128u8, 134u8, 131u8, 66u8,
+        50u8, 29u8, 21u8, 199u8, 135u8, 134u8, 101u8, 66u8, 138u8, 40u8, 190u8, 85u8,
+        0u8, 0u8, 0u8, 72u8, 87u8, 79u8, 67u8, 247u8, 215u8, 29u8, 182u8, 214u8,
+        42u8, 182u8, 70u8, 170u8, 202u8, 173u8, 12u8,
+    ]
+    let expected: [u8; 96] = [
+        3u8, 5u8, 7u8, 9u8, 11u8, 14u8, 16u8, 18u8, 7u8, 9u8, 11u8, 14u8,
+        16u8, 18u8, 20u8, 22u8, 12u8, 14u8, 16u8, 19u8, 21u8, 24u8, 26u8, 28u8,
+        17u8, 19u8, 22u8, 24u8, 26u8, 28u8, 31u8, 33u8, 22u8, 24u8, 27u8, 29u8,
+        31u8, 34u8, 36u8, 38u8, 28u8, 30u8, 32u8, 34u8, 37u8, 39u8, 42u8, 44u8,
+        33u8, 35u8, 37u8, 39u8, 42u8, 44u8, 47u8, 49u8, 37u8, 39u8, 42u8, 44u8,
+        46u8, 49u8, 51u8, 53u8, 128u8, 129u8, 131u8, 132u8, 127u8, 128u8, 130u8, 131u8,
+        125u8, 126u8, 128u8, 129u8, 124u8, 125u8, 127u8, 128u8, 126u8, 132u8, 140u8, 146u8,
+        120u8, 126u8, 134u8, 140u8, 111u8, 117u8, 126u8, 132u8, 105u8, 111u8, 120u8, 126u8,
+    ]
+    let limits = MediaLimits.strict_default()
+    let frame = av1.decode_av1_still(input, limits)?
+    assert frame.width == 8usize && frame.height == 8usize && frame.sub == 2usize
+    assert frame.pixels.len() == expected.len()
+    for i in 0usize..expected.len() { assert frame.pixels[i] == expected[i] }
+    assert av1.decode_av1_still(input[0usize..42usize], limits).is_err()
+}
+
+test "AV1 copy vectors respect chroma footprints and the source delay" {
+    let field = av1_motion.Field.new(112usize, 32usize, 16usize, true)
+    let mut v = field.predict(80usize, 0usize, 1usize, 2usize)
+    assert v.dx == -320i32 && v.dy == 0i32
+    assert field.valid(v, 80usize, 0usize, false)
+    // 4x8 luma at an odd column also copies the preceding chroma pair.
+    assert field.valid(v, 81usize, 0usize, true)
+    v.dx = -324i32
+    assert field.valid(v, 81usize, 0usize, false)
+    assert !field.valid(v, 81usize, 0usize, true)
+    v.dx = -256i32
+    assert !field.valid(v, 80usize, 0usize, false)
+    v.dx = -321i32
+    assert !field.valid(v, 80usize, 0usize, false)
+    v = field.predict(16usize, 16usize, 2usize, 2usize)
+    assert v.dy == -64i32 && field.valid(v, 16usize, 16usize, true)
+}
+
+test "AV1 keyframe streams enforce frame count and cumulative planar bytes" {
+    // SVT-AV1 64x64, three frames. libdav1d reports Y=81 U=90 V=240 throughout.
+    let input: [u8; 114] = [
+        18u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8, 21u8, 127u8, 252u8, 74u8,
+        249u8, 0u8, 64u8, 50u8, 21u8, 16u8, 0u8, 164u8, 2u8, 4u8, 16u8, 32u8,
+        129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8, 126u8, 176u8, 159u8, 37u8,
+        11u8, 111u8, 18u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8, 21u8, 127u8,
+        252u8, 74u8, 249u8, 0u8, 64u8, 50u8, 21u8, 16u8, 4u8, 164u8, 2u8, 4u8,
+        16u8, 32u8, 129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8, 126u8, 176u8,
+        159u8, 37u8, 11u8, 111u8, 18u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8,
+        21u8, 127u8, 252u8, 74u8, 249u8, 0u8, 64u8, 50u8, 21u8, 16u8, 8u8, 164u8,
+        2u8, 4u8, 16u8, 32u8, 129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8,
+        126u8, 176u8, 159u8, 37u8, 11u8, 111u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 2usize
+    assert av1.decode_av1_video(input, limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_output_bytes = 18431usize
+    assert av1.decode_av1_video(input, limits).is_err()
+    limits.max_output_bytes = 18432usize
+    let frames = av1.decode_av1_video(input, limits)?
+    assert frames.len() == 3usize
+    for i in 0usize..3usize {
+        assert frames[i].pixels.len() == 6144usize
+        assert frames[i].pixels[0usize] == 81u8 && frames[i].pixels[4096usize] == 90u8
+        assert frames[i].pixels[6143usize] == 240u8
+    }
+}
+
+test "VP9 keyframe budgets, arithmetic termination and lossless planes" {
+    // libvpx-vp9 16x16 solid red. Both FFmpeg decoders returned 81/90/240.
+    let mut input: [u8; 42] = [
+        130u8, 73u8, 131u8, 66u8, 0u8, 0u8, 240u8, 0u8, 246u8, 0u8, 56u8, 36u8,
+        28u8, 24u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 16u8, 191u8, 255u8, 255u8,
+        200u8, 215u8, 128u8, 49u8, 255u8, 255u8, 255u8, 236u8, 252u8, 135u8, 15u8, 255u8,
+        255u8, 255u8, 108u8, 140u8, 0u8, 0u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_output_bytes = 1023usize
+    assert vp9.decode_vp9_keyframe(input, limits).is_err()
+    limits.max_output_bytes = 1024usize
+    limits.max_frames = 0usize
+    assert vp9.decode_vp9_keyframe(input, limits).is_err()
+    limits.max_frames = 1usize
+    let frame = vp9.decode_vp9_keyframe(input, limits)?
+    assert frame.width == 16usize && frame.height == 16usize && frame.pixels.len() == 384usize
+    for i in 0usize..384usize {
+        let ref_value = if i < 256usize { 81u8 } else if i < 320usize { 90u8 } else { 240u8 }
+        assert frame.pixels[i] == ref_value
+    }
+    input[41usize] = 1u8
+    assert vp9.decode_vp9_keyframe(input, limits).is_err()
+}
+
+test "VP9 packet ranges and invisible reference budgets" {
+    // The keyframe is hidden by the container. The next two packets display
+    // reference slots zero and seven, both initialized by the same keyframe.
+    let input: [u8; 44] = [
+        130u8, 73u8, 131u8, 66u8, 0u8, 0u8, 240u8, 0u8, 246u8, 0u8, 56u8, 36u8,
+        28u8, 24u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 16u8, 191u8, 255u8, 255u8,
+        200u8, 215u8, 128u8, 49u8, 255u8, 255u8, 255u8, 236u8, 252u8, 135u8,
+        15u8, 255u8, 255u8, 255u8, 108u8, 140u8, 0u8, 0u8, 136u8, 143u8,
+    ]
+    let mut packets = [
+        vp9.Vp9Packet { start: 0usize, end: 42usize, invisible: true },
+        vp9.Vp9Packet { start: 42usize, end: 43usize, invisible: false },
+        vp9.Vp9Packet { start: 43usize, end: 44usize, invisible: false },
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 2usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_output_bytes = 1151usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_output_bytes = 1152usize
+    let result = vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits)?
+    assert result.frame_count == 2usize && result.pixels.len() == 768usize
+    assert result.pixels[0usize] == 81u8 && result.pixels[767usize] == 240u8
+    packets[2usize].end = 45usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    packets[2usize].end = 44usize
+    packets[2usize].start = 42usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+}
+
+test "AV1 track header at byte zero shares the packet OBU budget" {
+    // The first encoded picture from the stream above, with the sequence
+    // moved into CodecPrivate and the frame occupying its packet to the end.
+    let data = [
+        129u8, 0u8, 12u8, 0u8, 10u8, 11u8, 2u8, 0u8, 0u8, 5u8, 21u8, 127u8, 252u8,
+        74u8, 249u8, 0u8, 64u8, 48u8, 16u8, 0u8, 164u8, 2u8, 4u8, 16u8, 32u8,
+        129u8, 0u8, 0u8, 3u8, 37u8, 5u8, 161u8, 101u8, 126u8, 176u8, 159u8, 37u8,
+        11u8, 111u8,
+    ]
+    let config = av1.Av1Packet { start: 0usize, end: 17usize }
+    let packets = [av1.Av1Packet { start: 17usize, end: 39usize }]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_chunks = 1usize
+    assert av1.decode_av1_packets(data, packets, 64u32, 64u32, Some(config), limits).is_err()
+    limits.max_chunks = 2usize
+    assert av1.decode_av1_packets(data, packets, 64u32, 64u32, None, limits).is_err()
+    let frames = av1.decode_av1_packets(data, packets, 64u32, 64u32, Some(config), limits)?
+    assert frames.len() == 1usize && frames[0usize].pixels.len() == 6144usize
+    assert frames[0usize].pixels[0usize] == 81u8 && frames[0usize].pixels[4096usize] == 90u8
+    assert frames[0usize].pixels[6143usize] == 240u8
+}
+
+test "HEVC frame, output and NAL limits use the whole IDR sequence" {
+    // x265 4.4 red 16x16 with optional encoder SEI stripped. FFmpeg's
+    // independent decoder returns 256, 64 and 64 constant samples.
+    let picture = [
+        0u8, 0u8, 1u8, 64u8, 1u8, 12u8, 1u8, 255u8, 255u8, 4u8, 8u8, 0u8,
+        0u8, 3u8, 0u8, 159u8, 168u8, 0u8, 0u8, 3u8, 0u8, 0u8, 30u8, 186u8,
+        2u8, 64u8, 0u8, 0u8, 1u8, 66u8, 1u8, 1u8, 4u8, 8u8, 0u8, 0u8,
+        3u8, 0u8, 159u8, 168u8, 0u8, 0u8, 3u8, 0u8, 0u8, 30u8, 160u8, 136u8,
+        69u8, 150u8, 234u8, 175u8, 11u8, 192u8, 90u8, 2u8, 0u8, 0u8, 3u8, 0u8,
+        2u8, 0u8, 0u8, 3u8, 0u8, 50u8, 16u8, 0u8, 0u8, 1u8, 68u8, 1u8,
+        193u8, 113u8, 129u8, 164u8, 128u8, 0u8, 0u8, 1u8, 40u8, 1u8, 172u8, 92u8,
+        218u8, 203u8, 254u8, 76u8, 167u8, 253u8, 191u8, 76u8, 60u8, 201u8, 120u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_chunks = 3usize
+    assert hevc.decode_hevc_video(picture, limits).is_err()
+    limits.max_chunks = 12usize
+    let mut stream: Vec<u8> = Vec.new()
+    for frame in 0usize..3usize {
+        for i in 0usize..picture.len() { stream.push(picture[i]) }
+    }
+    limits.max_frames = 2usize
+    assert hevc.decode_hevc_video(stream.as_slice(), limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_output_bytes = 1151usize
+    assert hevc.decode_hevc_video(stream.as_slice(), limits).is_err()
+    limits.max_output_bytes = 1152usize
+    let result = hevc.decode_hevc_video(stream.as_slice(), limits)?
+    assert result.width == 16u32 && result.height == 16u32 && result.frame_count == 3usize
+    assert result.pixels.len() == 1152usize
+    for i in 0usize..1152usize {
+        let at = i % 384usize
+        let expected = if at < 256usize { 81u8 } else if at < 320usize { 90u8 } else { 240u8 }
+        assert result.pixels[i] == expected
+    }
+}
+
+test "Main-profile CABAC stop bit and frame limit" {
+    // x264 Main 16x16 CRF 22. FFmpeg returns red I420 with constant planes.
+    let mut data = [
+        0u8, 0u8, 1u8, 103u8, 77u8, 64u8, 10u8, 218u8, 123u8, 1u8, 16u8, 0u8,
+        0u8, 3u8, 0u8, 16u8, 0u8, 0u8, 3u8, 3u8, 32u8, 241u8, 34u8, 106u8,
+        0u8, 0u8, 1u8, 104u8, 238u8, 4u8, 203u8, 32u8, 0u8, 0u8, 1u8, 101u8,
+        136u8, 132u8, 10u8, 255u8, 254u8, 219u8, 91u8, 243u8, 44u8, 150u8, 10u8, 42u8,
+        176u8, 201u8, 177u8, 194u8, 230u8, 177u8,
+    ]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 0usize
+    assert h264.decode_h264_video(data, limits).is_err()
+    limits.max_frames = 1usize
+    let result = h264.decode_h264_video(data, limits)?
+    assert result.frame_count == 1usize && result.pixels.len() == 384usize
+    for i in 0usize..384usize {
+        let expected = if i < 256usize { 81u8 } else if i < 320usize { 90u8 } else { 240u8 }
+        assert result.pixels[i] == expected
+    }
+    data[53usize] = 0u8
+    assert h264.decode_h264_video(data, limits).is_err()
+}
+
+test "AV1 temporal projection chooses the right 8x8 cell and rounds quarter-pel vectors" {
+    let mut source = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    let mut block = av1_motion.blank(2usize, 2usize)
+    block.reference = 1u8
+    block.dx = 129i32
+    block.dy = -9i32
+    source.record(4usize, 4usize, block)
+    let saved = source.save([2usize; 7])
+    let mut current = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    current.prepare([1usize; 7], false, false)
+    current.overlay(saved.as_slice(), 1usize)
+    let mut target = av1_motion.blank(2usize, 2usize)
+    target.reference = 1u8
+    // Project by half a frame interval, then drop the low precision bit.
+    let stack = current.stack(2usize, 4usize, target)
+    assert stack.count == 1usize && stack.zero_ctx == 1usize
+    assert stack.list[0usize].dx == 64i32 && stack.list[0usize].dy == -4i32
+    let hole = current.stack(0usize, 0usize, target)
+    assert hole.count == 0usize && hole.zero_ctx == 1usize
+}
+
+test "VP9 superframe budgets include hidden coded pictures" {
+    // One container packet carries a hidden keyframe followed by two displays.
+    let input: [u8; 49] = [
+        128u8, 73u8, 131u8, 66u8, 0u8, 0u8, 240u8, 0u8, 246u8, 0u8, 56u8, 36u8,
+        28u8, 24u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 16u8, 191u8, 255u8, 255u8,
+        200u8, 215u8, 128u8, 49u8, 255u8, 255u8, 255u8, 236u8, 252u8, 135u8,
+        15u8, 255u8, 255u8, 255u8, 108u8, 140u8, 0u8, 0u8, 136u8, 143u8,
+        194u8, 42u8, 1u8, 1u8, 194u8,
+    ]
+    let packets = [vp9.Vp9Packet { start: 0usize, end: 49usize, invisible: false }]
+    let mut limits = MediaLimits.strict_default()
+    limits.max_frames = 2usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_frames = 3usize
+    limits.max_chunks = 2usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_chunks = 3usize
+    limits.max_output_bytes = 1151usize
+    assert vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits).is_err()
+    limits.max_output_bytes = 1152usize
+    let result = vp9.decode_vp9_packets(input, packets, 16u32, 16u32, limits)?
+    assert result.frame_count == 2usize && result.pixels.len() == 768usize
+    assert result.pixels[0usize] == 81u8 && result.pixels[767usize] == 240u8
+}
+
+test "AV1 projects a later source onto both signed compound references" {
+    let mut source = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    let mut v = av1_motion.blank(2usize, 2usize)
+    v.reference = 1u8
+    v.second = 2u8
+    v.dx = 64i32
+    v.sx = 128i32
+    v.sy = -12i32
+    source.record(4usize, 4usize, v)
+    let saved = source.save([2usize; 7])
+    let mut current = av1_motion.Field.new(16usize, 16usize, 16usize, true)
+    current.set_bias([false,false,false,false,false,true,true,true], 128usize)
+    current.prepare([3usize,3usize,3usize,3usize,127usize,127usize,127usize], true, false)
+    // Project the second stored vector forward one cell from the next
+    // picture. The block references pictures three before and one after it.
+    current.overlay(saved.as_slice(), 127usize)
+    let mut target = av1_motion.blank(2usize, 2usize)
+    target.reference = 1u8
+    target.second = 5u8
+    let stack = current.stack(6usize, 4usize, target)
+    assert stack.list[0usize].dx == 192i32 && stack.list[0usize].dy == -18i32
+    assert stack.list[0usize].sx == -64i32 && stack.list[0usize].sy == 6i32
+}
+
+test "AV1 16x8 wedge signs and subsampled chroma rounding match dav1d" {
+    // Weighted pixel sums from dav1d 1.5.5 WEDGE_MASK for sign zero.
+    let luma = [174226i32,227184i32,270192i32,194414i32,408160i32,248224i32,384416i32,146432i32,
+                78414i32,294876i32,432572i32,312274i32,99695i32,363242i32,386145i32,405786i32]
+    let uv = [10867i32,13676i32,16268i32,13373i32,26812i32,14916i32,23876i32,9792i32,
+              4766i32,18626i32,26866i32,20786i32,5764i32,22627i32,25460i32,25195i32]
+    for i in 0usize..16usize {
+        let mask = av1_blend.Wedge.new(16usize, 8usize, i, false)
+        let mut sum = 0i32
+        let mut chroma = 0i32
+        for j in 0usize..128usize {
+            sum += (j.to_i32() + 1i32) * mask.weight(j % 16usize, j / 16usize, 1usize)
+        }
+        for j in 0usize..32usize {
+            chroma += (j.to_i32() + 1i32) * mask.weight(j % 8usize, j / 8usize, 2usize)
+        }
+        assert sum == luma[i]
+        assert chroma == uv[i]
+    }
+}
+
+test "SVG reference limits count shadow elements and open groups" {
+    let source = "<svg width='2' height='1'><defs><rect id='tile' width='1' height='1'/></defs><use x='1' href='#tile'/></svg>"
+    let mut limits = MediaLimits.strict_default()
+    limits.max_depth = 2usize
+    limits.max_svg_elements = 5usize
+    let img = svg.render_svg(source, limits)?
+    assert img.pixels[3usize] == 0u8 && img.pixels[7usize] == 255u8
+    limits.max_svg_elements = 4usize
+    assert svg.render_svg(source, limits).is_err()
+    limits.max_svg_elements = 8usize
+    let nested = "<svg width='2' height='1'><defs><g id='g'/><use href='#g' id='link'/></defs><use href='#link'/></svg>"
+    assert svg.render_svg(nested, limits).is_err()
+    limits.max_depth = 3usize
+    let blank = svg.render_svg(nested, limits)?
+    assert blank.pixels[3usize] == 0u8
 }

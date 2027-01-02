@@ -1,0 +1,11 @@
+namespace fuzzy
+
+test "review Unicode folds across widths and byte locations" {
+    let input = "🧪/Kſ-x/ks"
+    assert exact_at("ks", input, .Smart).unwrap_or(99u64) == 5u64
+    assert exact_at("ks", input, .Sensitive).unwrap_or(99u64) == 13u64
+    assert exact_at("KS", input, .Smart) is .None
+    assert anchored("KS", "Kſ", .Insensitive, .Whole) is .Some
+    assert anchored("KS", "Kſ!", .Insensitive, .Whole) is .None
+    assert exact_at("", input, .Smart) is .None
+}

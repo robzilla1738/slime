@@ -148,13 +148,13 @@ pub fn cmd_run(
         None if !no_record
             && save_run.is_none()
             && !record_clock
-            && has_service_handler
             && mir_has_effects(&mir) =>
         {
             Some(slime_replay::policy::RecordMode::Failed)
         }
         None => None,
     };
+    let default_main_record = record_mode_opt.is_none() && !has_service_handler;
     let show_record_fields = record_mode_opt.is_some();
     if let Some(gpu_out) = record_gpu_opt {
         let src_text = read_source(file)?;
@@ -374,23 +374,45 @@ pub fn cmd_run(
                             }
                         }
                     } else if let Some(mode) = explicit_record_mode {
-                        let handler_fn = if mir.func_by_name("handle_request").is_some() {
-                            "handle_request"
+                        let rec_res = if default_main_record {
+                            let trap_kind = recorded_trap_kind(code);
+                            let code_s = format!("{code:?}");
+                            crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                                observed: None,
+                                save_path: record_out_opt,
+                                file,
+                                func: &target_name,
+                                args: raw_args,
+                                is_trap: true,
+                                trap_kind,
+                                trap_code: &code_s,
+                                message: &message,
+                                line: 0,
+                                col: 0,
+                                stdout: &stdout,
+                                cap_trace: host_caps.recorded_calls(),
+                            })
+                            .map(|p| Some(p.display().to_string()))
                         } else {
-                            &target_name
+                            let handler_fn = if mir.func_by_name("handle_request").is_some() {
+                                "handle_request"
+                            } else {
+                                &target_name
+                            };
+                            crate::v05_cli::request::record_service_run_if_enabled(
+                                crate::v05_cli::request::ServiceRecording {
+                                    mode,
+                                    policy_path: record_policy_opt,
+                                    out_path: record_out_opt,
+                                },
+                                file,
+                                handler_fn,
+                                &mir,
+                                &source_bytes,
+                                true,
+                            )
                         };
-                        match crate::v05_cli::request::record_service_run_if_enabled(
-                            crate::v05_cli::request::ServiceRecording {
-                                mode,
-                                policy_path: record_policy_opt,
-                                out_path: record_out_opt,
-                            },
-                            file,
-                            handler_fn,
-                            &mir,
-                            &source_bytes,
-                            true,
-                        ) {
+                        match rec_res {
                             Ok(Some(p)) => saved_note = format!(" (saved .slimerun: {p})"),
                             Ok(None) => {}
                             Err(e) => saved_note = format!(" (failed to save .slimerun: {e})"),
@@ -647,24 +669,48 @@ pub fn cmd_run(
             None
         }
     } else if let Some((mode, mir)) = recording {
-        let handler_fn = if mir.func_by_name("handle_request").is_some() {
-            "handle_request"
-        } else {
-            &target_name
-        };
         let is_failed = val_str != "0" && target_name == "main" && ret_ty == MirType::I32;
-        crate::v05_cli::request::record_service_run_if_enabled(
-            crate::v05_cli::request::ServiceRecording {
-                mode,
-                policy_path: record_policy_opt,
-                out_path: record_out_opt,
-            },
-            file,
-            handler_fn,
-            &mir,
-            &source_bytes,
-            is_failed,
-        )?
+        if default_main_record {
+            if is_failed {
+                let msg = format!("main exited with {val_str}");
+                let p = crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                    observed: None,
+                    save_path: record_out_opt,
+                    file,
+                    func: &target_name,
+                    args: raw_args,
+                    is_trap: true,
+                    trap_kind: slime_debug::TrapKind::Assertion,
+                    trap_code: "NONZERO_EXIT",
+                    message: &msg,
+                    line: 1,
+                    col: 1,
+                    stdout: &printed,
+                    cap_trace: &[],
+                })?;
+                Some(p.display().to_string())
+            } else {
+                None
+            }
+        } else {
+            let handler_fn = if mir.func_by_name("handle_request").is_some() {
+                "handle_request"
+            } else {
+                &target_name
+            };
+            crate::v05_cli::request::record_service_run_if_enabled(
+                crate::v05_cli::request::ServiceRecording {
+                    mode,
+                    policy_path: record_policy_opt,
+                    out_path: record_out_opt,
+                },
+                file,
+                handler_fn,
+                &mir,
+                &source_bytes,
+                is_failed,
+            )?
+        }
     } else {
         None
     };

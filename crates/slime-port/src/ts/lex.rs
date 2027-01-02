@@ -56,6 +56,12 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
     let mut tokens: Vec<Token> = Vec::with_capacity(src.len() / 4);
     let mut comments = Vec::new();
     let mut prev_allows_regex = true;
+    // Skip leading Unix shebang (e.g. `#!/usr/bin/env node`).
+    if bytes.starts_with(b"#!") {
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -164,18 +170,7 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
                     if i >= bytes.len() {
                         break;
                     }
-                    let esc = src[i..].chars().next().unwrap_or('\0');
-                    i += esc.len_utf8();
-                    match esc {
-                        'n' => val.push('\n'),
-                        'r' => val.push('\r'),
-                        't' => val.push('\t'),
-                        '0' => val.push('\0'),
-                        '\\' => val.push('\\'),
-                        '"' => val.push('"'),
-                        '\'' => val.push('\''),
-                        other => val.push(other),
-                    }
+                    push_js_escape(src, &mut i, &mut val);
                 } else {
                     if ch == '\n' {
                         line += 1;
@@ -211,14 +206,7 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
                 }
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 1;
-                    let esc = src[i..].chars().next().unwrap_or('\0');
-                    i += esc.len_utf8();
-                    match esc {
-                        'n' => cur_text.push('\n'),
-                        'r' => cur_text.push('\r'),
-                        't' => cur_text.push('\t'),
-                        other => cur_text.push(other),
-                    }
+                    push_js_escape(src, &mut i, &mut cur_text);
                     continue;
                 }
                 if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
@@ -227,21 +215,7 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
                     }
                     i += 2;
                     let expr_start = i;
-                    let mut depth = 1usize;
-                    while i < bytes.len() && depth > 0 {
-                        if bytes[i] == b'\n' {
-                            line += 1;
-                        }
-                        if bytes[i] == b'{' {
-                            depth += 1;
-                        } else if bytes[i] == b'}' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        i += 1;
-                    }
+                    skip_template_expr(src, &mut i, &mut line);
                     parts.push(TemplatePart::Expr(src[expr_start..i].trim().to_owned()));
                     if i < bytes.len() {
                         i += 1;
@@ -303,15 +277,25 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
             prev_allows_regex = false;
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+        if b.is_ascii_alphabetic()
+            || b == b'_'
+            || b == b'$'
+            || (b == b'#'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_' || *c == b'$'))
+        {
             let start = i;
+            if b == b'#' {
+                i += 1;
+            }
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
                 i += 1;
             }
             let word = &src[start..i];
             prev_allows_regex = matches!(
                 word,
-                "return" | "throw" | "case" | "in" | "of" | "typeof" | "void" | "delete" | "new" | "await" | "yield"
+                "return" | "throw" | "case" | "else" | "in" | "of" | "typeof" | "void" | "delete" | "new" | "await" | "yield"
             );
             tokens.push(Token {
                 kind: TokKind::Ident(word.to_owned()),
@@ -337,6 +321,136 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
         line,
     });
     Ok(LexOutput { tokens, comments })
+}
+
+fn push_js_escape(src: &str, i: &mut usize, out: &mut String) {
+    let esc = src[*i..].chars().next().unwrap_or('\0');
+    *i += esc.len_utf8();
+    match esc {
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        '0' => out.push('\0'),
+        '\\' => out.push('\\'),
+        '"' => out.push('"'),
+        '\'' => out.push('\''),
+        'x' => {
+            if let Some(hex) = src.get(*i..*i + 2) {
+                if let Ok(code) = u32::from_str_radix(hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        *i += 2;
+                        out.push(ch);
+                        return;
+                    }
+                }
+            }
+            out.push('x');
+        }
+        'u' => {
+            if src.as_bytes().get(*i) == Some(&b'{') {
+                if let Some(end_rel) = src[*i + 1..].find('}') {
+                    let hex = &src[*i + 1..*i + 1 + end_rel];
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            *i += end_rel + 2;
+                            out.push(ch);
+                            return;
+                        }
+                    }
+                }
+            } else if let Some(hex) = src.get(*i..*i + 4) {
+                if let Ok(code) = u32::from_str_radix(hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        *i += 4;
+                        out.push(ch);
+                        return;
+                    }
+                }
+            }
+            out.push('u');
+        }
+        other => out.push(other),
+    }
+}
+
+fn skip_template_expr(src: &str, i: &mut usize, line: &mut usize) {
+    let bytes = src.as_bytes();
+    let mut depth = 1usize;
+    while *i < bytes.len() && depth > 0 {
+        let b = bytes[*i];
+        if b == b'\n' {
+            *line += 1;
+            *i += 1;
+        } else if b == b'"' || b == b'\'' {
+            let quote = b;
+            *i += 1;
+            while *i < bytes.len() {
+                if bytes[*i] == b'\\' {
+                    *i = (*i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[*i] == b'\n' {
+                    *line += 1;
+                }
+                let done = bytes[*i] == quote;
+                *i += 1;
+                if done {
+                    break;
+                }
+            }
+        } else if b == b'`' {
+            *i += 1;
+            while *i < bytes.len() {
+                if bytes[*i] == b'\\' {
+                    *i = (*i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[*i] == b'\n' {
+                    *line += 1;
+                }
+                if bytes[*i] == b'$' && bytes.get(*i + 1) == Some(&b'{') {
+                    *i += 2;
+                    skip_template_expr(src, i, line);
+                    if *i < bytes.len() {
+                        *i += 1;
+                    }
+                    continue;
+                }
+                let done = bytes[*i] == b'`';
+                *i += 1;
+                if done {
+                    break;
+                }
+            }
+        } else if b == b'/' && bytes.get(*i + 1) == Some(&b'/') {
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else if b == b'/' && bytes.get(*i + 1) == Some(&b'*') {
+            *i += 2;
+            while *i + 1 < bytes.len() {
+                if bytes[*i] == b'\n' {
+                    *line += 1;
+                }
+                if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                    *i += 2;
+                    break;
+                }
+                *i += 1;
+            }
+        } else if b == b'{' {
+            depth += 1;
+            *i += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+            *i += 1;
+        } else {
+            *i += 1;
+        }
+    }
 }
 
 fn match_sym(rest: &str) -> Option<&'static str> {

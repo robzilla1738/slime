@@ -42,7 +42,7 @@ pub(crate) fn archive(
     } else {
         "rcs"
     };
-    let res = std::process::Command::new(tool)
+    let res = slime_llvm::compiler::command(tool).map_err(io::Error::other)?
         .envs(slime_llvm::targets::sanitize_env_for_repro())
         .arg(mode)
         .arg(output)

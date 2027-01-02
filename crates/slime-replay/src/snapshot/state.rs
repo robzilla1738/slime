@@ -18,6 +18,9 @@ pub struct RuntimeCounters {
     pub steps: u64,
     pub virtual_now_ns: u64,
     pub alloc_count: u64,
+    pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub max_memory_bytes: u64,
@@ -774,6 +777,14 @@ pub trait CapabilityRebinder {
     fn rebind(&mut self, req: &ExternalEffectRequest) -> Result<LogicalHandle, SnapshotError>;
 }
 
+/// Last issued key and idle or leased handles. Keys are program-visible
+/// integers, so rebasing internal resources never renumbers them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortableHandles {
+    pub last_key: u64,
+    pub slots: BTreeMap<u64, (u32, Option<PortableValue>)>,
+}
+
 /// Complete portable snapshot of a running Slime program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramSnapshot {
@@ -790,6 +801,7 @@ pub struct ProgramSnapshot {
     pub fat_cell_vtables: BTreeMap<u64, u32>,
     pub atomics: BTreeMap<u64, AtomicSnapshot>,
     pub chans: BTreeMap<u64, PortableChan>,
+    pub typed_handles: PortableHandles,
     pub locks: BTreeMap<u64, PortableLock>,
     pub task_scopes: BTreeMap<u64, PortableTaskScope>,
     pub scheduler: Option<PortableScheduler>,
@@ -1151,6 +1163,13 @@ impl ProgramSnapshot {
                 }
             }
         }
+        for (&key, (tag, value)) in &self.typed_handles.slots {
+            if key == 0 || key > self.typed_handles.last_key || *tag == 0
+                || value.as_ref().is_some_and(|v| !matches!(v, PortableValue::Enum { variant: 1, payload, .. } if payload.len() == 1))
+            {
+                return Err(SnapshotError::InvalidData(format!("invalid typed handle {key}")));
+            }
+        }
         for (&lid, lk) in &self.locks {
             if let Some(tid) = lk.owner {
                 if !has_task(tid) {
@@ -1303,6 +1322,11 @@ impl ProgramSnapshot {
                 (*remap.chans.get(&cid).unwrap_or(&cid), c)
             })
             .collect();
+        for (_, value) in out.typed_handles.slots.values_mut() {
+            if let Some(value) = value {
+                rewrite_value(value, remap);
+            }
+        }
         out.locks = out
             .locks
             .into_iter()
@@ -1633,6 +1657,7 @@ fn max_arena_id(snap: &ProgramSnapshot) -> u32 {
         .chain(snap.shared_cells.values().filter_map(|(_, _, v)| v.as_ref()))
         .chain(snap.chans.values().flat_map(|c| c.buf.iter()))
         .chain(snap.chans.values().flat_map(|c| c.send_waiters.iter().map(|(_, v)| v)))
+        .chain(snap.typed_handles.slots.values().filter_map(|(_, v)| v.as_ref()))
         .chain(snap.locks.values().map(|l| &l.value))
     {
         max_arena_in_value(v, &mut best);

@@ -1,0 +1,52 @@
+//! Compute the minimum sum of squared distances over monotone paths through two nonempty series. Paths may advance either series or both at each step. Start and end at the corners. Supply scratch space for one row, as long as the second series. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum TimeWarpError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+pub fn distance(a: [f64], b: [f64], mut work: [f64]) -> Result<f64, TimeWarpError> {
+    if a.len() == 0usize || b.len() == 0usize { return Err(.InvalidShape) }
+    if work.len() < b.len() { return Err(.Capacity) }
+    for j in 0usize..b.len() { if !finite(b[j]) { return Err(.InvalidInput) } }
+    for i in 0usize..a.len() {
+        if !finite(a[i]) { return Err(.InvalidInput) }
+        let mut diagonal = 0.0f64
+        for j in 0usize..b.len() {
+            let above = work[j]
+            let cost = if j == 0usize {
+                if i == 0usize { 0.0f64 } else { above }
+            } else if i == 0usize {
+                work[j-1usize]
+            } else {
+                min(diagonal,min(above,work[j-1usize]))
+            }
+            let delta = a[i]-b[j]
+            work[j] = cost + delta*delta
+            diagonal = above
+        }
+    }
+    let value = work[b.len()-1usize]
+    if !finite(value) { return Err(.Overflow) }
+    Ok(value)
+}
+
+test "example" {
+    let mut work = [0.0f64; 2]
+    assert distance([1.0f64,1.0f64,3.0f64],[1.0f64,3.0f64],mut work)? == 0.0f64
+}
+
+test "invalid inputs and bounds" {
+    let mut work = [0.0f64; 1]
+    assert distance([1.0f64],[0.0f64,0.0f64],mut work).is_err()
+    assert distance([1.0e300f64],[0.0f64],mut work).is_err()
+}

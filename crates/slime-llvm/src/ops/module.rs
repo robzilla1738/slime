@@ -207,7 +207,18 @@ pub(crate) fn emit_module_inner(
         && !options.native_triple.starts_with("aarch64_be");
     let uses_wasm_sched =
         options.target == Target::Wasm32 && wasm_sched::module_uses_wasm_parked_waits(m);
+    let mut observers = HeapObservers::default();
+    for f in &m.functions {
+        match f.intrinsic {
+            Some(slime_mir::MirIntrinsic::HeapAllocs) => observers.events = true,
+            Some(slime_mir::MirIntrinsic::HeapBytes) => observers.bytes = true,
+            _ => {}
+        }
+    }
+    let uses_slots = m.functions.iter().any(|f|
+        matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::HandleSlot { .. })));
     let mut uses_alloc = uses_tables
+        || uses_slots
         || uses_columns
         || module_uses_alloc(m)
         || (options.target == Target::Wasm32 && options.host_allocator)
@@ -283,6 +294,7 @@ pub(crate) fn emit_module_inner(
 
     if uses_tables || module_mentions_table_types(m) {
         let _ = writeln!(out, "%slime.Handle = type {{ i32, i32, i32 }}");
+        let _ = writeln!(out, "%slime.Buffer = type {{ ptr, i32, i32, i32, i32 }}");
         let _ = writeln!(out, "%slime.Slot = type {{ i32, i32, i32 }}");
         let _ = writeln!(
             out,
@@ -504,8 +516,22 @@ pub(crate) fn emit_module_inner(
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
+    if observers.events {
+        out.push_str("@__slime_heap_events = internal global i64 0, align 8\n");
+    }
+    if m.functions.iter().any(|f| f.intrinsic == Some(slime_mir::MirIntrinsic::BufferCopies)) {
+        let storage = if options.target == Target::Native { "thread_local " } else { "" };
+        let _ = writeln!(out, "@__slime_buffer_copies = internal {storage}global i64 0, align 8");
+    }
+    if observers.bytes {
+        let storage = if options.target == Target::Native { "thread_local " } else { "" };
+        let _ = writeln!(out, "@__slime_heap_bytes = internal {storage}global i64 0, align 8");
+    }
+    if uses_slots {
+        crate::runtime::handles::emit_registry(&mut out, options.target);
+    }
     if uses_alloc {
-        emit_allocator(&mut out, options.target);
+        emit_allocator(&mut out, options.target, observers);
     } else if options.target == Target::Wasm32 && uses_slices {
         let _ = writeln!(out, "declare i32 @llvm.wasm.memory.size.i32(i32)");
     }
@@ -634,7 +660,7 @@ pub(crate) fn emit_module_inner(
             out,
             r#"define internal void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz) nounwind #0 {{
 entry:
-  %sp = getelementptr %slime.Table, ptr %t, i32 0, i32 11
+  %sp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 4
   %sec = load i32, ptr %sp
   %is_sec = icmp ne i32 %sec, 0
   %nz = icmp ne ptr %data, null
@@ -653,7 +679,7 @@ done:
 define internal void @__slime_secret_free_buf(ptr %t, i64 %elem_sz) nounwind #0 {{
 entry:
   %data = load ptr, ptr %t
-  %cp = getelementptr %slime.Table, ptr %t, i32 0, i32 2
+  %cp = getelementptr %slime.Buffer, ptr %t, i32 0, i32 2
   %cap = load i32, ptr %cp
   call void @__slime_secret_buf_wipe(ptr %t, ptr %data, i32 %cap, i64 %elem_sz)
   call void @__slime_free(ptr %data)
@@ -754,6 +780,10 @@ entry:
         .enumerate()
         .map(|(fi, func)| crate::limits::needs_stack_guard(&depth_plan, func_frame_bytes[fi], func))
         .collect();
+    if m.has_function_budgets() {
+        let tls = if options.target == Target::Native { "thread_local " } else { "" };
+        let _ = writeln!(out, "@__slime_steps_remaining = internal {tls}global i64 -1, align 8");
+    }
     crate::limits::emit_depth_globals(
         &mut out,
         options.target,
@@ -800,7 +830,7 @@ entry:
         let uses_select = m.functions.iter().any(|f| matches!(f.intrinsic, Some(slime_mir::MirIntrinsic::ChanSelectWait)));
         let already_now = uses_select || conc::module_uses_task_deadlines(m);
         if !uses_alloc {
-            emit_allocator(&mut out, Target::Native);
+            emit_allocator(&mut out, Target::Native, observers);
             uses_alloc = true;
         }
         native_coro::emit_native_coro_decls(&mut out, plan, already_now);

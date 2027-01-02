@@ -1,0 +1,11 @@
+const BASE: i32 = 7i32
+const STRIDE: i32 = (BASE + 2i32) * 3i32
+fn adjust(x: i32) -> i32 {
+    const DELTA: i32 = (STRIDE - BASE) / 2i32
+    x + DELTA
+}
+fn main() {
+    let STRIDE = 41i32
+    println(adjust(STRIDE))
+    println(BASE)
+}

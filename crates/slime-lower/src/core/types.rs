@@ -2,6 +2,21 @@ use super::*;
 use slime_mir::NarrowShape;
 
 impl<'a> MirLowerCtx<'a> {
+    pub(crate) fn ensure_table_stats(&mut self) -> StructId {
+        if let Some(def) = self.module.structs.iter().find(|s| s.name == "__SlimeTableStats") {
+            return def.id;
+        }
+        let word = self.lower_checked_ty(&Ty::Int(IntTy::Usize));
+        let span = MirSpan::synthetic();
+        let fields = Ty::TABLE_STATS_FIELDS
+            .into_iter()
+            .map(|name| FieldDef { name: name.to_owned(), ty: word.clone(), span, default_value: None })
+            .collect();
+        self.module.add_struct(StructDef {
+            id: StructId(0), name: "__SlimeTableStats".to_owned(), fields, is_copy: true, is_world: false, span,
+        })
+    }
+
     pub(crate) fn new(name: &str, hir: &'a HirModule, check: &'a CheckResult) -> Self {
         let mut module = Module::new(name);
         module.contains_secrets = hir.has_secrets;
@@ -72,6 +87,7 @@ impl<'a> MirLowerCtx<'a> {
             t10: t10::T10State::default(),
             t12: conc::T12State::default(),
             math_stubs: HashMap::new(),
+            comparison_helpers: HashMap::new(),
             grad_stubs: HashMap::new(),
             pending_grads: Vec::new(),
             extern_call_stubs: HashMap::new(),
@@ -728,6 +744,7 @@ impl<'a> MirLowerCtx<'a> {
                         let concrete = slime_check::ty::subst_ty(&resolved, &self.type_args);
                         self.lower_checked_ty(&concrete)
                     }
+                    BuiltinSym::TableStats => Type::Struct(self.ensure_table_stats()),
                     BuiltinSym::Table => {
                         let inner = args
                             .first()
@@ -1091,6 +1108,7 @@ impl<'a> MirLowerCtx<'a> {
                     Type::Table(self.buffer_for_elem(collections::slot_type()).0),
                 ])
             }
+            Ty::TableStats => Type::Struct(self.ensure_table_stats()),
             Ty::Table(t) => {
                 let inner = self.lower_checked_ty(t);
                 let (etid, _) = self.ensure_table_type(inner);
@@ -1190,11 +1208,6 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn read_by_reference(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String)
-            || matches!(ty, Ty::Named(id, _) if self.hir.structs.contains_key(id) && !ty.is_copy(self.hir))
-    }
-
     #[inline]
     pub(crate) fn lookup_func(&self, did: &DefId) -> Option<FuncId> {
         let active = self.resolve_active_def(*did);
@@ -1288,17 +1301,15 @@ impl<'a> MirLowerCtx<'a> {
                     && !matches!(base_ty, Type::Ref { .. }))
                 || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
                     && (matches!(base_ty, Type::Struct(_))
-                        // Nominal payload enums can be inspected through a borrowed
-                        // element. Built-in Option and Result still pass their
-                        // containers by value so match can transfer an owner.
+                        // A read-only match borrows. Built-in Option and
+                        // Result also permit by-value payload transfers.
+                        // Keep the call ABI consistent with the body.
                         || (matches!(base_ty, Type::Enum(_))
                             && self.module.type_needs_drop(&base_ty)
-                            && (p.is_self || p.ty.as_ref().is_some_and(|t| matches!(
-                                slime_check::resolve_hir_type(self.hir, t), Ty::Named(..)
-                            ))))
+                            && !self.check.transfers.consumes_param(f.def_id, i))
                         || self.module.is_type_linear(&base_ty)
                         || p.ty.as_ref().is_some_and(|t|
-                            self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
+                            slime_check::resolve_hir_type(self.hir, t).read_by_reference(self.hir))))
             {
                 if matches!(base_ty, Type::Ref { .. }) {
                     base_ty

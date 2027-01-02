@@ -24,11 +24,18 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         match intr {
+            MirIntrinsic::HandleSlot { op, tag } => {
+                let key = arg_u64(&args, 0, "HandleSlot")?;
+                let Some(Value::Ref(rt)) = args.get(1) else {
+                    return Err(VmError::Runtime("handle exchange requires a slot".into()));
+                };
+                Ok(Ok(Value::U64(self.handle_exchange(op, tag, key, rt, span)?)))
+            }
             MirIntrinsic::AtomicU64New => {
                 let init = arg_u64(&args, 0, "AtomicU64New")?;
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc(8);
                 self.atomic_u64s.insert(id, Arc::new(AtomicU64::new(init)));
                 Ok(Ok(Value::U64(id)))
             }
@@ -89,7 +96,7 @@ impl<'m> Vm<'m> {
                 };
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc(1);
                 self.atomic_bools.insert(id, Arc::new(AtomicBool::new(*init)));
                 Ok(Ok(Value::U64(id)))
             }
@@ -135,11 +142,11 @@ impl<'m> Vm<'m> {
                 Ok(Ok(Value::Unit))
             }
 
-            MirIntrinsic::ChanNew { .. } => {
+            MirIntrinsic::ChanNew { elem_ty } => {
                 let cap = arg_u64(&args, 0, "ChanNew")?.max(1) as usize;
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc((cap as u64).saturating_mul(layout::allocation_width(self.module, &elem_ty)));
                 self.chans.insert(
                     id,
                     VmChan {
@@ -156,7 +163,7 @@ impl<'m> Vm<'m> {
             MirIntrinsic::ChanNewRendezvous { .. } => {
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc(0);
                 self.chans.insert(
                     id,
                     VmChan {
@@ -406,11 +413,11 @@ impl<'m> Vm<'m> {
                 Ok(Ok(Value::Unit))
             }
 
-            MirIntrinsic::LockNew { .. } => {
+            MirIntrinsic::LockNew { elem_ty } => {
                 let init = args.into_iter().next().ok_or_else(|| VmError::Runtime("LockNew expects init".into()))?;
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc(layout::allocation_width(self.module, &elem_ty));
                 self.locks.insert(
                     id,
                     VmLock {
@@ -526,7 +533,7 @@ impl<'m> Vm<'m> {
             MirIntrinsic::TaskScopeNew => {
                 let id = self.next_sync_id;
                 self.next_sync_id += 1;
-                self.alloc_count += 1;
+                self.record_alloc(0);
                 self.task_scopes.insert(id, VmTaskScope::default());
                 Ok(Ok(Value::U64(id)))
             }
@@ -677,6 +684,9 @@ impl<'m> Vm<'m> {
                 let identity = args.get(3).cloned().ok_or_else(|| VmError::Runtime("ParForReduce expects identity".into()))?;
                 let user_ctx = arg_u64(&args, 4, "ParForReduce")?;
                 if len == 0 {
+                    return Ok(Ok(identity));
+                }
+                if self.try_fork_gpu(len, map_leaf, merge, user_ctx, span)?.is_some() {
                     return Ok(Ok(identity));
                 }
                 self.vm_par_reduce(0, len, leaf, &identity, map_leaf, merge, user_ctx, span, caps, tracer).map(Ok)

@@ -8,6 +8,8 @@
 //! - `IoMode::Memory` uses `MemFs`, `LoopbackNet`, `FixedClock`, and `:memory:` SQLite.
 //! - `IoMode::Recorded` replays a captured JSONL/TSV transcript offline (zero live I/O).
 
+mod h3;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -16,9 +18,9 @@ use slime_io::memory::{CaptureConsole, FixedClock, LoopbackNet, MemArgs, MemEnv,
 use slime_io::os::{OsArgs, OsClock, OsEnv, OsNet, RootedOsFs};
 use slime_io::random::{OsRandom, SeededRandom};
 use slime_io::{
-    ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap, FileHandle, FsCap, FsGrant,
-    FsHandleCap, HandleId, IoErrorKind, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
-    OpenMode, RandomCap, SocketAddr, StreamHandle, StreamId,
+    AdmissionBudget, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap, FileHandle,
+    FsCap, FsGrant, FsHandleCap, HandleId, IoErrorKind, ListenerHandle, ListenerId, NetCap,
+    NetGrant, NetHandleCap, OpenMode, RandomCap, SocketAddr, StreamHandle, StreamId,
 };
 use slime_mir::{EnumId, TrapCode};
 use slime_net::http1::{Http1Config, Http1Error, Http1Request, Http1Response};
@@ -647,6 +649,7 @@ pub(crate) struct RecordedCaps {
 pub(crate) struct OsProviders {
     fs: RootedOsFs,
     net: OsNet,
+    h3: h3::Http3,
     clock: OsClock,
     rng: Option<OsRandom>,
     env: OsEnv,
@@ -680,8 +683,9 @@ pub(crate) enum HostCapabilities {
     Failing {
         trace: Vec<RecordedCapCall>,
     },
-    /// Default `slime test` sandbox: allows ONLY `Console` at runtime.
+    /// Test-local providers. No system clock unless explicitly granted.
     TestSandbox {
+        clock: Option<OsClock>,
         console: CaptureConsole,
         input: ScriptedInput,
         window: VirtualWindow,
@@ -698,6 +702,7 @@ impl HostCapabilities {
             providers: Box::new(OsProviders {
                 fs: RootedOsFs::denied(),
                 net: OsNet::denied(),
+                h3: h3::Http3::new(NetGrant::denied()),
                 clock: OsClock::new(),
                 rng: OsRandom::open().ok(),
                 env: OsEnv,
@@ -729,7 +734,9 @@ impl HostCapabilities {
                         .map_err(|e| format!("invalid `--grant-fs`: {e}"))?,
                     None => RootedOsFs::denied(),
                 };
-                let net = OsNet::with_grant(cfg.net_grant()?);
+                let grant = cfg.net_grant()?;
+                let budget = AdmissionBudget::new(grant.max_connections, grant.max_connections.min(4));
+                let net = OsNet::with_grant_and_budget(grant.clone(), budget.clone());
                 let db = match &cfg.db_grant {
                     Some(g) => DbRpcClient::with_grant(g.clone()),
                     None => DbRpcClient::denied(),
@@ -743,6 +750,7 @@ impl HostCapabilities {
                     providers: Box::new(OsProviders {
                         fs,
                         net,
+                        h3: h3::Http3::with_budget(grant, budget),
                         clock: OsClock::new(),
                         rng: OsRandom::open().ok(),
                         env: OsEnv,
@@ -861,9 +869,15 @@ impl HostCapabilities {
         Self::Failing { trace: Vec::new() }
     }
 
-    /// Constructs the default `slime test` sandbox allowing only `Console`.
+    #[cfg(test)]
     pub(crate) fn test_sandbox() -> Self {
+        Self::test_providers(false)
+    }
+
+    /// Construct a fresh isolated sandbox per test, including parallel workers.
+    pub(crate) fn test_providers(allow_clock: bool) -> Self {
         Self::TestSandbox {
+            clock: allow_clock.then(OsClock::new),
             console: CaptureConsole::new(),
             input: ScriptedInput::default(),
             window: VirtualWindow::default(),
@@ -970,7 +984,8 @@ impl CapabilityProvider for HostCapabilities {
                 "Stdio" => Ok(res_err(IoErrorKind::Io)),
                 _ => Err(TrapCode::MissingCapability),
             },
-            Self::TestSandbox { console, input, window, audio, .. } => match cap {
+            Self::TestSandbox { console, input, window, audio, clock, .. } => match cap {
+                "Clock" => clock.as_mut().ok_or(TrapCode::MissingCapability).and_then(|c| call_clock(c, method, args)),
                 "Console" => call_console_mem(console, method, args),
                 "Stdio" => call_stdio(method, args, false),
                 "Input" => input.call(method, args),
@@ -1010,6 +1025,7 @@ impl CapabilityProvider for HostCapabilities {
                     "Tls" => net_tls
                         .as_mut()
                         .map_or(Err(TrapCode::MissingCapability), |rpc| call_tls_rpc(rpc, method, args)),
+                    "Net" if method.starts_with("h3_") => providers.h3.call(method, args),
                     "Net" if net_tls.is_some() => call_net_rpc(net_tls.as_mut().expect("checked"), method, args),
                     "Net" if method == "resolve_host" => {
                         let host = val_to_string(args.first())?;
@@ -1045,6 +1061,7 @@ impl CapabilityProvider for HostCapabilities {
                 }
             }
             Self::Memory(m) => match cap {
+                "Net" if method.starts_with("h3_") => Ok(res_err(IoErrorKind::NotSupported)),
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Desktop" => m.desktop.call(method, args),
                 "Http" => m.http.call(method, args),
@@ -1183,7 +1200,8 @@ impl CapabilityProvider for HostCapabilities {
         match self {
             Self::RealOs { providers, .. } => Some(providers.clock.now_ns()),
             Self::Memory(m) => Some(m.clock.now_ns()),
-            Self::Recorded(_) | Self::TestSandbox { .. } | Self::Failing { .. } => None,
+            Self::TestSandbox { clock, .. } => clock.as_mut().map(ClockCap::now_ns),
+            Self::Recorded(_) | Self::Failing { .. } => None,
         }
     }
 

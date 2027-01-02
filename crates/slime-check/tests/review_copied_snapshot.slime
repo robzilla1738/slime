@@ -1,0 +1,28 @@
+@copy
+struct Grade { weight: u64, visible: bool }
+struct Packet { grade: Grade, label: String }
+
+trait Field<T> { fn read(self) -> view T from self }
+impl Field<Grade> for Packet {
+    fn read(self) -> view Grade from self { self.grade }
+}
+
+fn snapshot<F: Field<Grade>>(packet: F) -> Grade {
+    packet.read().copied()
+}
+
+fn change(mut packet: Packet) {
+    packet.grade.weight += 3u64
+    packet.grade.visible = false
+}
+
+pub fn main() -> i32 {
+    let mut packet = Packet { grade: Grade { weight: 8589934599u64, visible: true }, label: String.from("review") }
+    let first = snapshot(packet)
+    change(mut packet)
+    let second = snapshot(packet)
+    if !first.visible || first.weight != 8589934599u64 { return 1i32 }
+    if second.visible || second.weight != first.weight + 3u64 { return 2i32 }
+    if packet.label.as_str() != "review" { return 3i32 }
+    0i32
+}

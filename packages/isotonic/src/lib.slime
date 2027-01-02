@@ -1,0 +1,60 @@
+//! Fit the least-squares nondecreasing approximation with pooled adjacent violators. Provide output and usize scratch slices at least as long as the input. Each sample has unit weight. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum IsotonicError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+pub fn fit(y: [f64], mut out: [f64], mut sizes: [usize]) -> Result<(), IsotonicError> {
+    if out.len() < y.len() || sizes.len() < y.len() { return Err(.Capacity) }
+    let mut count = 0usize
+    for i in 0usize..y.len() {
+        if !finite(y[i]) { return Err(.InvalidInput) }
+        out[count] = y[i]
+        sizes[count] = 1usize
+        count += 1usize
+        while count >= 2usize {
+            let b = count - 1usize
+            let a = b - 1usize
+            if out[a] <= out[b] { break }
+            let size = sizes[a]+sizes[b]
+            let weight = sizes[b].to_f64()/size.to_f64()
+            out[a] = (1.0f64-weight)*out[a] + weight*out[b]
+            if !finite(out[a]) { return Err(.Overflow) }
+            sizes[a] = size
+            count -= 1usize
+        }
+    }
+    // Expanding from the right avoids overwriting an unread block mean.
+    let mut end = y.len()
+    while count > 0usize {
+        count -= 1usize
+        let mean = out[count]
+        let begin = end - sizes[count]
+        for i in begin..end { out[i] = mean }
+        end = begin
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0.0f64; 3]
+    let mut sizes = [0usize; 3]
+    fit([3.0f64,1.0f64,4.0f64], mut out, mut sizes)?
+    assert out[0usize] == 2.0f64 && out[2usize] == 4.0f64
+}
+
+test "invalid inputs and bounds" {
+    let mut out = [0.0f64; 2]
+    let mut sizes = [0usize; 1]
+    assert fit([1.0f64,0.0f64], mut out, mut sizes).is_err()
+    assert fit([f64.from_bits(0x7ff0000000000000u64)], mut out, mut sizes).is_err()
+}

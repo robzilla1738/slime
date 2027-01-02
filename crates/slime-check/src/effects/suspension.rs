@@ -472,10 +472,15 @@ fn check_call_callback_bounds_expr<'h>(
         HirExprKind::ComptimeFor { body, .. } => {
             check_call_callback_bounds_block(checker, body, env, diags);
         }
-        HirExprKind::When { then_branch, else_branch, .. } => {
-            check_call_callback_bounds_block(checker, then_branch, env, diags);
-            if let Some(other) = else_branch {
-                check_call_callback_bounds_expr(checker, other, env, diags);
+        HirExprKind::When { cond, then_branch, else_branch, .. } => {
+            let (take_then, take_else) = super::reachable_when_arms(checker.hir, expr.span, cond);
+            if take_then {
+                check_call_callback_bounds_block(checker, then_branch, env, diags);
+            }
+            if take_else {
+                if let Some(other) = else_branch {
+                    check_call_callback_bounds_expr(checker, other, env, diags);
+                }
             }
         }
         _ => {}
@@ -1178,10 +1183,15 @@ impl<'h> WalkCtx<'_, 'h> {
                 }
             }
             HirExprKind::ComptimeFor { body, .. } => self.block(body, row),
-            HirExprKind::When { then_branch, else_branch, .. } => {
-                self.block(then_branch, row);
-                if let Some(other) = else_branch {
-                    self.expr(other, row);
+            HirExprKind::When { cond, then_branch, else_branch, .. } => {
+                let (take_then, take_else) = super::reachable_when_arms(self.checker.hir, expr.span, cond);
+                if take_then {
+                    self.block(then_branch, row);
+                }
+                if take_else {
+                    if let Some(other) = else_branch {
+                        self.expr(other, row);
+                    }
                 }
             }
             HirExprKind::Assert { cond, message } => {
@@ -1204,6 +1214,7 @@ fn classify_cap_op(cap: &str, method: &str) -> (ExecutionClass, &'static str) {
         ("Db", _) => (ExecutionClass::WorkerBlocking, "Db"),
         ("Stdio", _) => (ExecutionClass::WorkerBlocking, "Stdio"),
         ("Process", _) => (ExecutionClass::WorkerBlocking, "Process"),
+        ("Net", op) if op.starts_with("h3_") => (ExecutionClass::WorkerBlocking, "NetBlocking"),
         ("Http", _) => (ExecutionClass::WorkerBlocking, "Http"),
         ("Tls", _) => (ExecutionClass::WorkerBlocking, "Tls"),
         ("Desktop", _) => (ExecutionClass::WorkerBlocking, "Desktop"),

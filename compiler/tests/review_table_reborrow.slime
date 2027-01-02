@@ -1,0 +1,16 @@
+@copy
+struct Meter { value: i32 }
+fn main() {
+    let mut t = table.<Meter>.with_capacity(2usize)
+    let a = t.insert(Meter { value: 5i32 })
+    let b = t.insert(Meter { value: 11i32 })
+    let _ = t.remove(a)
+    let d = t.insert(Meter { value: 3i32 })
+    let v = t.pair_mut(d, b, |mut x, mut y| { x.value += y.value; y.value -= 2i32; x.value })
+    assert v.expect("pair") == 14i32
+    assert t.get(b).expect("live").value == 9i32
+    assert t.get(a).is_none()
+    let w = t.with_mut(d, |mut x| { x.value += 8i32; x.value })
+    assert w.expect("value") == 22i32
+    assert t.get(d).expect("live").value == 22i32
+}

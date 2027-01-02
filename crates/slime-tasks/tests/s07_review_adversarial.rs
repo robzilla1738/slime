@@ -490,7 +490,11 @@ fn select_set_edge_cases_cleanup_and_external_cancel() {
     assert_eq!(SelectSet::new().wait(None, None), SelectResult::AllClosed);
     let _ = c0.try_send_owned(7);
     let dup = select_recv(&[Arc::clone(&c0), Arc::clone(&c0)], None, None);
-    assert_eq!(dup, SelectOutcome::Ready(0, 7));
+    // select_recv rotates tie-breaking via global NEXT_SELECT_START (compose.rs:408).
+    assert!(
+        matches!(dup, SelectOutcome::Ready(0 | 1, 7)),
+        "expected Ready(0 | 1, 7) from duplicate channel select, got {dup:?}"
+    );
 
     // Re-entrant on_recv closing the channel & sending another item.
     let _ = c0.try_send_owned(11);

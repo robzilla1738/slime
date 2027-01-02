@@ -8,7 +8,7 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"SLMWLD01";
 
 /// Canonical, pointer-free `@world` snapshot containing exact bit patterns
 /// and full SoA table state (dense columns, slot map, generations, exhausted flags,
-/// reverse index, FIFO free list, capacity).
+/// reverse index, FIFO free list, capacity and growth counter).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldSnapshot {
     pub bytes: Vec<u8>,
@@ -160,7 +160,9 @@ fn encode_value(val: &Value, out: &mut Vec<u8>) -> Result<(), TrapCode> {
             encode_u32(h.gen, out);
         }
         Value::Table(t) => {
-            encode_u8(17, out);
+            // Tag 17 remains byte-for-byte compatible for tables without
+            // any growth. Tag 19 includes observable growth history.
+            encode_u8(if t.growth_count == 0 { 17 } else { 19 }, out);
             encode_u32(t.table_id, out);
             match t.struct_id {
                 Some(sid) => {
@@ -170,6 +172,9 @@ fn encode_value(val: &Value, out: &mut Vec<u8>) -> Result<(), TrapCode> {
                 None => encode_u8(0, out),
             }
             encode_u32(t.capacity, out);
+            if t.growth_count != 0 {
+                encode_u32(t.growth_count, out);
+            }
             encode_u32(t.col_names.len() as u32, out);
             for (name, col) in t.col_names.iter().zip(&t.columns) {
                 encode_str(name, out);
@@ -436,7 +441,7 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
             slot: cur.read_u32()?,
             gen: cur.read_u32()?,
         }),
-        17 => {
+        17 | 19 => {
             let table_id = cur.read_u32()?;
             let has_sid = cur.read_u8()? != 0;
             let struct_id = if has_sid {
@@ -445,6 +450,10 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
                 None
             };
             let capacity = cur.read_u32()?;
+            let growth_count = if tag == 19 { cur.read_u32()? } else { 0 };
+            if growth_count > capacity {
+                return Err("table growth count exceeds capacity".into());
+            }
             let col_count = cur.read_u32()? as usize;
             let mut col_names = Vec::with_capacity(col_count);
             let mut columns = Vec::with_capacity(col_count);
@@ -487,7 +496,8 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
                 dense_to_slot,
                 free_list,
                 capacity,
-                alloc_events: 0,
+                alloc_events: u64::from(capacity > 0) + u64::from(growth_count),
+                growth_count,
                 frozen: None,
             })
         }
@@ -1013,6 +1023,9 @@ pub struct VmExecSnapshot {
     pub tick: u64,
     pub steps: u64,
     pub alloc_count: u64,
+    pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub max_memory_bytes: u64,
@@ -1031,6 +1044,7 @@ pub struct VmExecSnapshot {
     pub atomic_u64s: std::collections::BTreeMap<u64, u64>,
     pub atomic_bools: std::collections::BTreeMap<u64, bool>,
     pub chans: std::collections::BTreeMap<u64, VmChanSnapshot>,
+    pub handles: slime_mir::handles::Handles<Value>,
     pub locks: std::collections::BTreeMap<u64, VmLockSnapshot>,
     pub task_id: u32,
     pub last_task_id: u32,
@@ -1338,6 +1352,8 @@ impl<'m> crate::vm::Vm<'m> {
             tick: self.tick,
             steps: self.steps,
             alloc_count: self.alloc_count,
+            alloc_bytes: self.alloc_bytes,
+            buffer_copies: self.buffer_copies,
             free_count: self.free_count,
             drop_count: self.drop_count,
             max_memory_bytes: self.max_memory_bytes,
@@ -1387,6 +1403,7 @@ impl<'m> crate::vm::Vm<'m> {
                     )
                 })
                 .collect(),
+            handles: self.handles.clone(),
             locks: self
                 .locks
                 .iter()
@@ -1540,6 +1557,8 @@ impl<'m> crate::vm::Vm<'m> {
         vm.tick = snap.tick;
         vm.steps = snap.steps;
         vm.alloc_count = snap.alloc_count;
+        vm.alloc_bytes = snap.alloc_bytes;
+        vm.buffer_copies = snap.buffer_copies;
         vm.free_count = snap.free_count;
         vm.drop_count = snap.drop_count;
         vm.max_memory_bytes = snap.max_memory_bytes;
@@ -1722,6 +1741,27 @@ impl<'m> crate::vm::Vm<'m> {
             Box::new(sched)
         });
         vm.virtual_now_ns = snap.virtual_now_ns;
+        if !snap.handles.slots.is_empty() {
+            let mut payload_types = std::collections::HashMap::new();
+            for function in &module.functions {
+                if let Some(slime_mir::MirIntrinsic::HandleSlot { tag, .. }) = function.intrinsic {
+                    if let Some(slime_mir::Type::Ref { inner, .. }) = function.locals.get(1).map(|l| &l.ty) {
+                        payload_types.insert(tag, inner.as_ref());
+                    }
+                }
+            }
+            for (&key, entry) in &snap.handles.slots {
+                let Some(slime_mir::Type::Enum(expected)) = payload_types.get(&entry.tag) else {
+                    return Err(format!("snapshot typed handle {key} has unknown tag"));
+                };
+                if key == 0 || key > snap.handles.last_key || entry.value.as_ref().is_some_and(|v|
+                    !matches!(v, Value::Enum { id, variant: 1, payload } if id == expected && payload.len() == 1))
+                {
+                    return Err(format!("snapshot typed handle {key} has invalid payload"));
+                }
+            }
+        }
+        vm.handles = snap.handles;
         vm.next_sync_id = snap.next_sync_id;
         vm.stdout = snap.stdout;
         Ok(vm)

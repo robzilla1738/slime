@@ -980,6 +980,7 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         && previous.linear_structs == registered.linear_structs
         && previous.view_structs == registered.view_structs
         && previous.owned_structs == registered.owned_structs
+        && previous.view_enums == registered.view_enums
         && previous.linear_enums == registered.linear_enums
         && previous.user_drops.struct_drops.keys().eq(registered.user_drops.struct_drops.keys())
         && previous.user_drops.enum_drops.keys().eq(registered.user_drops.enum_drops.keys())
@@ -1231,6 +1232,7 @@ pub(crate) struct MirLowerCtx<'a> {
     t10: t10::T10State,
     t12: conc::T12State,
     math_stubs: HashMap<(BuiltinSym, bool, bool), FuncId>,
+    comparison_helpers: HashMap<ElemTypeId, FuncId>,
     grad_stubs: HashMap<FuncId, FuncId>,
     pending_grads: Vec<(FuncId, FuncId, MirSpan)>,
     extern_call_stubs: HashMap<(slime_mir::ExternFnId, Vec<slime_mir::ExternArgMode>), FuncId>,
@@ -1357,6 +1359,16 @@ impl BodyCtx {
         yes: impl FnOnce(&mut Self) -> Operand,
         no: impl FnOnce(&mut Self) -> Operand,
     ) -> Operand {
+        Operand::copy_local(self.select_local(ty, cond, span, yes, no))
+    }
+
+    /// Return the join place without assuming the selected type is Copy.
+    /// Consumers of arbitrary payloads choose a move or copy via read_place_op.
+    fn select_local(
+        &mut self, ty: Type, cond: Operand, span: MirSpan,
+        yes: impl FnOnce(&mut Self) -> Operand,
+        no: impl FnOnce(&mut Self) -> Operand,
+    ) -> LocalId {
         let dst = self.new_temp(ty, span);
         let then_block = self.func.add_block();
         let else_block = self.func.add_block();
@@ -1373,7 +1385,7 @@ impl BodyCtx {
         self.emit(Statement::Assign { place: Place::local(dst), rvalue: Rvalue::Use(b), span });
         self.func.block_mut(self.cur_block).set_term(Terminator::Goto(join));
         self.cur_block = join;
-        Operand::copy_local(dst)
+        dst
     }
 
     fn emit(&mut self, stmt: Statement) {

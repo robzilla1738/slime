@@ -5,8 +5,8 @@
    - 48 kHz mono 96 kbps sine
    - 32 kHz joint-stereo 128 kbps sweep + impulse train (short/mixed blocks & bit reservoir)
    - 44.1 kHz stereo VBR (`-q:a 2`) with ID3v2 + Xing header
-   - Negative controls: empty, truncated header/frame, bad ID3v2, MPEG-2 (22050 Hz),
-     MPEG-2.5 (11025 Hz), Layer II, memory/output limit exceeded.
+   - Silence PCM and truncated frames at MPEG-2 (22050 Hz) and
+     MPEG-2.5 (11025 Hz). Negative controls include bad ID3v2, Layer II and limit errors.
 2. OpenType shaping parity & bounds:
    - `cmap` Format 12 non-BMP emoji `U+1F600` (lookup via `font-shape`, truncated & OOB gid)
    - `GPOS` LookupType 2 Format 1 (pair value array `-40` / `0` + truncated)
@@ -101,6 +101,25 @@ def best_aligned_corr_rmse(got: list[float], ref: list[int], ch: int) -> tuple[f
     return best
 
 
+def check_lsf_silence(cli: str, tmp: Path, name: str, rate: int) -> None:
+    src = tmp / f"{name}.mp3"
+    pcm = tmp / f"{name}.pcm"
+    r = run_cli(cli, tmp, ["mp3-decode", src.name, pcm.name])
+    assert r.returncode == 0 and f"sr={rate}".encode() in r.stdout and b"ch=1" in r.stdout
+    # FFmpeg trims encoder delay using Xing metadata. The Slime API emits
+    # whole granules, so count the audio packets independently.
+    packets = int(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "a:0", "-count_packets",
+        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", src]))
+    samples = read_f32le_as_s16(pcm)
+    assert packets > 0 and len(samples) == packets * 576
+    assert all(value == 0 for value in samples)
+    truncated = tmp / f"{name}_short.mp3"
+    truncated.write_bytes(src.read_bytes()[:-1])
+    expect_err(cli, tmp, ["mp3-decode", truncated.name, pcm.name], "Truncated", name)
+    assert read_f32le_as_s16(pcm) == samples
+
+
 def test_mp3_decoder(cli: str, tmp: Path) -> None:
     cases = []
     # 1. 44.1 kHz stereo 128 kbps sine pair
@@ -183,17 +202,17 @@ def test_mp3_decoder(cli: str, tmp: Path) -> None:
     (tmp / "bad_id3.mp3").write_bytes(b"ID3\x03\x00\x00\x80\x00\x00\x00" + b"\x00" * 16)
     expect_err(cli, tmp, ["mp3-decode", "bad_id3.mp3", "x.pcm"], "InvalidHeader", "mp3-bad-id3")
 
-    # MPEG-2 (22050 Hz) -> UnsupportedFeature
+    # MPEG-2 (22050 Hz) silence and truncated copy
     wav22 = tmp / "m2.wav"
     write_wav_s16(wav22, 22050, 1, [0] * 4096)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav22), "-c:a", "libmp3lame", "-b:a", "64k", str(tmp / "m2.mp3")], check=True)
-    expect_err(cli, tmp, ["mp3-decode", "m2.mp3", "x.pcm"], "UnsupportedFeature", "mp3-mpeg2")
+    check_lsf_silence(cli, tmp, "m2", 22050)
 
-    # MPEG-2.5 (11025 Hz) -> UnsupportedFeature
+    # MPEG-2.5 (11025 Hz) silence and truncated copy
     wav11 = tmp / "m25.wav"
     write_wav_s16(wav11, 11025, 1, [0] * 2048)
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav11), "-c:a", "libmp3lame", "-b:a", "32k", str(tmp / "m25.mp3")], check=True)
-    expect_err(cli, tmp, ["mp3-decode", "m25.mp3", "x.pcm"], "UnsupportedFeature", "mp3-mpeg25")
+    check_lsf_silence(cli, tmp, "m25", 11025)
 
     # Layer II (MP2) -> UnsupportedFeature
     wav48 = tmp / "l2.wav"
@@ -217,7 +236,7 @@ def test_mp3_decoder(cli: str, tmp: Path) -> None:
     expect_err(cli, tmp, ["mp3-decode", "switch_ch.mp3", "x.pcm"], "UnsupportedFeature", "mp3-switch-ch")
     (tmp / "switch_sr.mp3").write_bytes(f_s44 + f_s48)
     expect_err(cli, tmp, ["mp3-decode", "switch_sr.mp3", "x.pcm"], "UnsupportedFeature", "mp3-switch-sr")
-    print("PASS mp3-decoder: 4/4 real MP3s match ffmpeg & CoreAudio afconvert + 9/9 neg controls")
+    print("PASS mp3-decoder: 4/4 real MP3s match ffmpeg & CoreAudio afconvert + 2/2 LSF silence + 9/9 neg controls")
 
 
 def make_ttf(tables: list[tuple[bytes, bytes]]) -> bytes:

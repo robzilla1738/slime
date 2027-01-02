@@ -1,0 +1,225 @@
+//! Expand checked generic calls, including per-field descriptor dispatch.
+use crate.ast.{ExprKind, NO_NODE}
+use crate.table_layout.{collect_widths}
+use crate.reflection.{split_array_ty}
+use crate.token.{Diag, diag_new}
+use crate.resolve.{ResolvedProgram, resolve_trait, resolve_type}
+use crate.check.{check_bodies, CheckResult, ReceiverCall, base_type_head, formal_type, generic_inner, infer_generic, is_copy_primitive, method_leaf, ty_to_str}
+use crate.reflection.{Descriptor, expand_schema}
+use crate.instantiate.{Dispatch, GenericCall, Instance, Instances, concrete_type, expands_recursively}
+
+pub fn check_program(prog: ResolvedProgram) -> CheckResult {
+    let (initial, calls) = check_bodies(prog)
+    let mut result = initial
+    result.instances = build_instances(prog, calls.as_slice(), mut result.diags)
+    bind_receivers(prog, mut result)
+    check_generic_repeats(prog, mut result)
+    collect_widths(prog, mut result)
+    result
+}
+
+fn is_copy_concrete(prog: ResolvedProgram, mod_id: usize, ty: str) -> bool {
+    if ty.starts_with("[") {
+        let (elem, width) = split_array_ty(ty)
+        return width.len() == 0usize || is_copy_concrete(prog, mod_id, elem.as_str())
+    }
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return is_copy_concrete(prog, mod_id, generic_inner(ty)) }
+    let (mi, item) = match resolve_type(prog, mod_id, base_type_head(ty)) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    prog.mods[mi].ast.items[item].is_copy
+}
+
+fn check_generic_repeats(prog: ResolvedProgram, mut checked: CheckResult) {
+    for bi in 0usize..checked.instances.bodies.len() {
+        let mi = checked.instances.bodies[bi].module_id
+        let item = checked.instances.bodies[bi].item_id
+        let off = checked.mod_type_offsets[mi].to_usize()
+        let ast_len = prog.mods[mi].ast.exprs.len()
+        for eu in 0usize..ast_len {
+            if !prog.mods[mi].ast.exprs[eu].bool_val { continue }
+            if !match prog.mods[mi].ast.exprs[eu].kind { .Array => true, _ => false } { continue }
+            let start = prog.mods[mi].ast.items[item].start
+            let end = prog.mods[mi].ast.items[item].end
+            let es = prog.mods[mi].ast.exprs[eu].start
+            let ee = prog.mods[mi].ast.exprs[eu].end
+            if es < start || ee > end { continue }
+            let (elem, width) = split_array_ty(checked.expr_types[off + eu].as_str())
+            if width == "0" || width == "1" || width.len() == 0usize { continue }
+            let actual = concrete_type(prog.mods[mi].ast, checked.instances, bi.to_u32(), elem.as_str())
+            if actual != elem && !is_copy_concrete(prog, mi, actual.as_str()) {
+                checked.diags.push(diag_new("E0407", "array repetition requires a Copy element", es, ee))
+            }
+        }
+    }
+}
+
+fn find_impl_in_mod(prog: ResolvedProgram, mi: usize, nominal: usize, site: ReceiverCall, decl: usize, ty: str) -> Option<(usize, usize)> {
+    let name = prog.mods[mi].ast.items[nominal].name.clone()
+    for item in 0usize..prog.mods[mi].ast.items.len() {
+        let target = prog.mods[mi].ast.items[item].impl_ty
+        let tr = prog.mods[mi].ast.items[item].impl_trait
+        if target == NO_NODE || tr == NO_NODE || prog.mods[mi].ast.items[item].name != site.name ||
+           prog.mods[mi].ast.tys[target.to_usize()].name != name { continue }
+        let path = prog.mods[mi].ast.tys[tr.to_usize()].name.clone()
+        if let Some(pair) = resolve_trait(prog, mi, path.as_str()) {
+            if pair.0 != site.module_id || pair.1 != decl { continue }
+            let params = prog.mods[mi].ast.items[item].params_len.to_usize()
+            if params != prog.mods[site.module_id].ast.items[site.item].params_len.to_usize() { continue }
+            let start = prog.mods[mi].ast.items[item].params_start.to_usize()
+            let first = prog.mods[site.module_id].ast.items[site.item].params_start.to_usize()
+            if !prog.mods[mi].ast.params[start].is_self { continue }
+            for j in 0usize..params {
+                if prog.mods[mi].ast.params[start + j].mode.name() != prog.mods[site.module_id].ast.params[first + j].mode.name() { return None }
+                if j > 0usize && formal_type(prog.mods[mi].ast, item, j) != formal_type(prog.mods[site.module_id].ast, site.item, j) { return None }
+            }
+            let ret = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty)
+            let want = ty_to_str(prog.mods[site.module_id].ast, prog.mods[site.module_id].ast.items[site.item].ret_ty)
+            if want != ret && !(want == "Self" && ret == ty) { return None }
+            return Some((mi, item))
+        }
+    }
+    None
+}
+
+// Select only the impl of the declared bound for this nominal type.
+// An unrelated inherent method or a different trait with the same member
+// cannot satisfy the contract.
+fn bound_target(prog: ResolvedProgram, site: ReceiverCall, caller: usize, ty: str, decl: usize) -> Option<(usize, usize)> {
+    match resolve_type(prog, caller, base_type_head(ty)) {
+        Some((mi, nominal)) => return find_impl_in_mod(prog, mi, nominal, site, decl, ty),
+        None => {}
+    }
+    let head = base_type_head(ty)
+    for si in 0usize..prog.syms.len() {
+        if prog.syms[si].name.as_str() != head { continue }
+        let is_nom = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
+        if !is_nom { continue }
+        for mi in 0usize..prog.mods.len() {
+            if prog.mods[mi].name != prog.syms[si].mod_name { continue }
+            if let Some(hit) = find_impl_in_mod(prog, mi, prog.syms[si].item_id.to_usize(), site, decl, ty) {
+                return Some(hit)
+            }
+        }
+    }
+    None
+}
+
+fn bind_receivers(prog: ResolvedProgram, mut checked: CheckResult) {
+    let count = checked.receivers.len()
+    for s in 0usize..count {
+        if let Some(bound) = checked.receivers[s].bound {
+            for i in 0usize..checked.instances.bodies.len() {
+                if checked.instances.bodies[i].module_id != bound.caller_mod || checked.instances.bodies[i].item_id != bound.caller_item ||
+                   bound.param >= checked.instances.bodies[i].args.len() { continue }
+                let arg = checked.instances.bodies[i].args[bound.param].clone()
+                match bound_target(prog, checked.receivers[s], bound.caller_mod, arg.as_str(), bound.trait_item) {
+                    Some((mi, item)) => {
+                        let target = prog.mods[mi].ast.items[item].impl_ty.to_usize()
+                        let mut label = prog.mods[mi].ast.tys[target].name.clone()
+                        label.push_str("__"); label.push_str(method_leaf(prog.mods[mi].ast, item).as_str())
+                        let site = ReceiverCall {
+                            bound: None, instance: i.to_u32(), slot: checked.receivers[s].slot, module_id: mi, item: item,
+                            name: label, module_name: prog.mods[mi].name.clone(), has_self: true,
+                            mode: checked.receivers[s].mode, iterator_result: String.new(),
+                        }
+                        checked.receivers.push(site)
+                    }
+                    None => {
+                        let pos = prog.mods[bound.caller_mod].ast.items[bound.caller_item].start
+                        checked.diags.push(diag_new("E0301", "missing compatible trait implementation", pos, pos))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn same_arguments(a: [String], b: [String]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0usize
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1usize
+    }
+    true
+}
+
+fn instantiate_call(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32) {
+    if call.source != NO_NODE {
+        let empty: Vec<Descriptor> = Vec.new()
+        match expand_schema(prog.mods[call.caller_mod].ast, call.source.to_usize(), empty.as_slice(), instances, caller) {
+            Some(fields) => {
+                let mut i = 0usize
+                while i < fields.len() {
+                    instantiate_member(prog, mut instances, call, caller, fields[i].index, fields[i].ty.as_str())
+                    i += 1usize
+                }
+                return
+            }
+            None => {}
+        }
+    }
+    instantiate_member(prog, mut instances, call, caller, NO_NODE, "")
+}
+
+fn instantiate_member(prog: ResolvedProgram, mut instances: Instances, call: GenericCall, caller: u32, index: u32, field: str) {
+    let mut args: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < call.args.len() {
+        let actual = concrete_type(prog.mods[call.caller_mod].ast, instances, caller, call.args[i].as_str())
+        args.push(actual)
+        i += 1usize
+    }
+    if index != NO_NODE && call.param < prog.mods[call.module_id].ast.items[call.item_id].params_len {
+        let formal = formal_type(prog.mods[call.module_id].ast, call.item_id, call.param.to_usize())
+        let _ = infer_generic(prog.mods[call.module_id].ast, call.item_id, formal.as_str(), field, mut args)
+    }
+    let mut target = 0usize
+    while target < instances.bodies.len() {
+        if instances.bodies[target].module_id == call.module_id && instances.bodies[target].item_id == call.item_id &&
+            same_arguments(instances.bodies[target].args.as_slice(), args.as_slice()) { break }
+        target += 1usize
+    }
+    if target == instances.bodies.len() {
+        let mut name = String.from("sl_instance_")
+        name.push_u64_dec(target.to_u64())
+        instances.bodies.push(Instance {
+            module_id: call.module_id, item_id: call.item_id, args: args, name: name,
+        })
+    }
+    instances.calls.push(Dispatch {
+        source: if index == NO_NODE { NO_NODE } else { call.source }, index: index,
+        caller: caller, slot: call.slot, target: target.to_u32(),
+    })
+}
+
+pub fn build_instances(prog: ResolvedProgram, calls: [GenericCall], mut diags: Vec<Diag>) -> Instances {
+    let mut instances = Instances { bodies: Vec.new(), calls: Vec.new() }
+    let mut i = 0usize
+    while i < calls.len() {
+        if prog.mods[calls[i].caller_mod].ast.items[calls[i].caller_item].ty_params_len == 0u32 {
+            instantiate_call(prog, mut instances, calls[i], NO_NODE)
+        }
+        i += 1usize
+    }
+    let mut cursor = 0usize
+    while cursor < instances.bodies.len() {
+        i = 0usize
+        while i < calls.len() {
+            if calls[i].caller_mod == instances.bodies[cursor].module_id && calls[i].caller_item == instances.bodies[cursor].item_id {
+                if expands_recursively(prog, calls, calls[i]) {
+                    let pos = prog.mods[calls[i].module_id].ast.items[calls[i].item_id].start
+                    diags.push(diag_new("E0408", "unbounded generic specialization", pos, pos))
+                    return instances
+                }
+                instantiate_call(prog, mut instances, calls[i], cursor.to_u32())
+            }
+            i += 1usize
+        }
+        cursor += 1usize
+    }
+    instances
+}

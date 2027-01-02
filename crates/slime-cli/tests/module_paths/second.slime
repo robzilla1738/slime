@@ -1,0 +1,2 @@
+fn adjust(x: i32) -> i32 { x - 1 }
+pub fn score(x: i32) -> i32 { adjust(x) }

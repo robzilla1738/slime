@@ -1,0 +1,29 @@
+enum Body { Empty, Words(Vec<String>) }
+struct Letter { text: Body, number: u32 }
+
+fn message() -> Letter {
+    let mut words: Vec<String> = Vec.new()
+    words.push(String.from("keep"))
+    words.push(String.from("after removal"))
+    Letter { text: .Words(words), number: 41u32 }
+}
+
+pub fn main() -> i32 {
+    let mut rows = table.<Letter>.with_capacity(1usize)
+    let id = rows.insert(message())
+    let Some(first) = rows.get(id) else { return 1i32 }
+    let Some(second) = rows.get(id) else { return 2i32 }
+    let _ = rows.swap_remove(id)
+    let new_id = rows.insert(Letter { text: .Empty, number: 42u32 })
+    if rows.get(id).is_some() { return 3i32 }
+    let Some(last) = rows.get(new_id) else { return 4i32 }
+    if last.number != 42u32 || first.number != 41u32 { return 5i32 }
+    let .Words(a) = first.text else { return 6i32 }
+    let .Words(b) = second.text else { return 7i32 }
+    let mut scratch = a
+    scratch[0usize].clear()
+    scratch[0usize].push_str("edit")
+    if scratch[0usize].as_str() != "edit" { return 8i32 }
+    if b[0usize].as_str() != "keep" || b[1usize].as_str() != "after removal" { return 9i32 }
+    0i32
+}

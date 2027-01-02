@@ -1,0 +1,8 @@
+fn first<T>(value: T, next: i32) -> i32 {
+    if next == 0i32 { return 12i32 }
+    second(Some(4i32), next - 1i32)
+}
+
+fn second<U>(value: U, next: i32) -> i32 { first(value, next) }
+
+pub fn main() -> i32 { first(false, 2i32) }

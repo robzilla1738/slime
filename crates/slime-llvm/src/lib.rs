@@ -1,6 +1,8 @@
 //! Self-contained LLVM 18 IR codegen backend targeting native x86-64 (-O3) and freestanding wasm32.
 #![allow(missing_docs)]
 
+#[path = "../../../tools/toolchain/compiler.rs"]
+pub mod compiler;
 mod debug;
 pub mod containment;
 mod limits;

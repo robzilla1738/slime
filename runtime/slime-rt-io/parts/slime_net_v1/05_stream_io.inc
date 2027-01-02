@@ -85,16 +85,9 @@ static slime_io_err_t close_stream_internal(slime_net_v1_t *net, uint64_t stream
     }
     pthread_mutex_unlock(&s->mu);
     pthread_mutex_unlock(&net->mu);
-    if (defer_close || notify_waiters) {
-        /* Wake parked readers/writers and slime_net_v1_wait without closing or
-         * reusing the OS descriptor until the final in-flight ref drops. */
-        if (defer_close) (void)shutdown(fd, SHUT_RDWR);
-        slime_net_cancel_fd_fn ch = atomic_load_explicit(&g_cancel_fd_hook, memory_order_acquire);
-        if (ch) {
-            ch(fd);
-            if (wake_rfd >= 0) ch(wake_rfd);
-        }
-    }
+    if (defer_close) (void)shutdown(fd, SHUT_RDWR);
+    slime_net_cancel_fd_fn ch = atomic_load_explicit(&g_cancel_fd_hook, memory_order_acquire);
+    if (ch) { ch(fd); if ((defer_close || notify_waiters) && wake_rfd >= 0) ch(wake_rfd); }
     if (defer_close) return SLIME_IO_OK;
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }
@@ -143,13 +136,8 @@ slime_io_err_t slime_net_v1_listener_close(slime_net_v1_t *net, uint64_t listene
     }
     pthread_mutex_unlock(&l->mu);
     pthread_mutex_unlock(&net->mu);
-    if (defer_close || notify_waiters) {
-        slime_net_cancel_fd_fn ch = atomic_load_explicit(&g_cancel_fd_hook, memory_order_acquire);
-        if (ch) {
-            ch(fd);
-            if (wake_rfd >= 0) ch(wake_rfd);
-        }
-    }
+    slime_net_cancel_fd_fn ch = atomic_load_explicit(&g_cancel_fd_hook, memory_order_acquire);
+    if (ch) { ch(fd); if ((defer_close || notify_waiters) && wake_rfd >= 0) ch(wake_rfd); }
     if (defer_close) return SLIME_IO_OK;
     return (close(fd) == 0) ? SLIME_IO_OK : map_net_errno(errno);
 }

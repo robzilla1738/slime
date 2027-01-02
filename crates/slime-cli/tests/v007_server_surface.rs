@@ -3,13 +3,16 @@
 //!    `Fs.read_dir`, `Net`, `Http`, `Db` (`canon_json`, `barrier`, `last_error_detail`),
 //!    and `tasks { spawn { ... } }` handles concurrent loopback HTTP requests, honors
 //!    `SIGTERM` graceful shutdown, stays under 1 MiB stripped+gzipped, and links ZERO
-//!    GPU/TLS/recorder/barrier symbols.
+//!    GPU/TLS/barrier symbols. `--no-record` removes the recorder.
 //! 2. Opt-in `--record-runtime` native build emits a valid, redacted `SLMRUN02` capture
-//!    (consumable by `slime rewind`), while default builds contain ZERO recorder symbols.
+//!    (consumable by `slime rewind`), while `--no-record` builds contain ZERO recorder symbols.
 //! 3. Standalone native TLS + WebSocket binary passes real verified TLS 1.3 (OpenSSL)
 //!    handshake, cert rotation, untrusted-CA rejection, RFC 6455 upgrade, and frame echo.
 //! 4. `Fs.read_dir`, `Clock.deadline_after_ns`, `Clock.is_expired`, `Db.canon_json`,
 //!    `DbConn.last_error_detail`, `Process`, and `Console.eprintln` work across VM/JIT/Native.
+
+#[path = "support/recording.rs"]
+mod recording;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -276,17 +279,16 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
         "stripped+gzip binary must be < 1 MiB, got {gz_sz} B"
     );
 
-    let syms = nm_symbols(&bin);
+    let plain = recording::build_without_recorder(&src, &bin);
+    let off_symbols = nm_symbols(&plain);
+    recording::assert_no_recorder_symbols(&off_symbols);
+    let syms = format!("{}\n{off_symbols}", nm_symbols(&bin));
     for forbidden in [
         "slime_gpu",
         "MTLCreateSystemDefaultDevice",
         "wgpu",
         "slime_tls_",
         "slime_cap_tls_",
-        "slime_record_",
-        "slime_runtime_record_",
-        "slime_ckpt_",
-        "slime_slimerun_",
         "slime_store_v1_barrier",
         "slime_cap_db_barrier",
         "slime_store_v1_set_fault",
@@ -405,7 +407,7 @@ fn server_surface_http_db_process_tasks_concurrent_sigterm_and_hygiene() {
 }
 
 #[test]
-fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_symbols() {
+fn server_surface_opt_in_record_emits_slmrun02_and_opt_out_has_zero_recorder_symbols() {
     let dir = temp_dir("rec");
     let db_path = dir.join("rec.db");
     let policy = dir.join("record.toml");
@@ -506,17 +508,9 @@ fn server_surface_opt_in_record_emits_slmrun02_and_default_has_zero_recorder_sym
         "default build failed:\n{}",
         String::from_utf8_lossy(&b_def.stderr)
     );
-    let def_syms = nm_symbols(&def_out.join(exe_name("rec_app")));
-    for forbidden in [
-        "slime_record_",
-        "slime_runtime_record_",
-        "slime_store_v1_set_recorder",
-    ] {
-        assert!(
-            !def_syms.contains(forbidden),
-            "default build leaked `{forbidden}`"
-        );
-    }
+    let plain = recording::build_without_recorder(&src, &def_out.join(exe_name("rec_app")));
+    let off_symbols = nm_symbols(&plain);
+    recording::assert_no_recorder_symbols(&off_symbols);
 
     let rec_out = dir.join("rec_out");
     let b_rec = Command::new(slime_bin())

@@ -9,13 +9,19 @@ fn check_shape(
     ty: &Ty,
     derive: &str,
     stack: &mut HashSet<DefId>,
-    declaration: bool,
+    bounds: Option<&traits::coherence::ActiveBounds>,
     require_derive: bool,
 ) -> Result<(), Ty> {
-    let mut child = |t: &Ty| check_shape(hir, t, derive, stack, declaration, require_derive);
+    let mut child = |t: &Ty| check_shape(hir, t, derive, stack, bounds, require_derive);
     match ty {
         Ty::String => Ok(()),
-        Ty::TypeParam(..) if declaration => Ok(()),
+        // A declaration is checked again at use with its concrete arguments.
+        Ty::TypeParam(..) if bounds.is_none() => Ok(()),
+        Ty::TypeParam(index, _) if derive == "Clone" && bounds
+            .and_then(|active| active.get(index))
+            .is_some_and(|required| required.iter().any(|(id, name, _)|
+                id.is_none() && matches!(name.as_str(), "Clone" | "Copy" | "Ord")
+            )) => Ok(()),
         Ty::VecList(t) | Ty::Option(t) => child(t),
         Ty::Result(t, e) => child(t).and_then(|()| child(e)),
         Ty::Tuple(items) => items.iter().try_for_each(child),
@@ -29,7 +35,7 @@ fn check_shape(
             }
             let mut field = |t: &HirType| {
                 let ty = subst_ty(&resolve_hir_type(hir, t), args);
-                check_shape(hir, &ty, derive, stack, declaration, require_derive)
+                check_shape(hir, &ty, derive, stack, bounds, require_derive)
             };
             let result = if let Some(s) = hir.structs.get(id) {
                 s.fields.iter().try_for_each(|f| field(&f.ty))
@@ -51,7 +57,15 @@ fn check_shape(
 }
 
 pub(super) fn supports_partial_eq(hir: &HirModule, ty: &Ty) -> bool {
-    check_shape(hir, ty, "PartialEq", &mut HashSet::new(), true, true).is_ok()
+    check_shape(hir, ty, "PartialEq", &mut HashSet::new(), None, true).is_ok()
+}
+
+pub(super) fn supports_clone(
+    hir: &HirModule,
+    ty: &Ty,
+    bounds: &traits::coherence::ActiveBounds,
+) -> bool {
+    check_shape(hir, ty, "Clone", &mut HashSet::new(), Some(bounds), true).is_ok()
 }
 
 impl Checker<'_> {
@@ -66,7 +80,7 @@ impl Checker<'_> {
                 &Ty::Named(id, vec![]),
                 name,
                 &mut HashSet::new(),
-                true,
+                None,
                 true,
             ) {
                 self.diagnostics.push(
@@ -89,7 +103,8 @@ impl Checker<'_> {
             .and_then(|id| self.hir.fns.get(&id))
             .is_some_and(|f| f.from_std);
         match ty {
-            Ty::VecList(_) | Ty::String => {}
+            Ty::VecList(_) | Ty::String | Ty::Option(_) | Ty::Result(..) | Ty::Tuple(_) => {}
+            Ty::TypeParam(..) if supports_clone(self.hir, ty, &self.active_type_param_bounds) => {}
             Ty::Named(id, _)
                 if in_std
                     || self
@@ -102,7 +117,7 @@ impl Checker<'_> {
             _ => return None,
         }
         let ty = self.tctx.zonk(ty, true);
-        if let Err(bad) = check_shape(self.hir, &ty, "Clone", &mut HashSet::new(), false, !in_std) {
+        if let Err(bad) = check_shape(self.hir, &ty, "Clone", &mut HashSet::new(), Some(&self.active_type_param_bounds), !in_std) {
             self.diagnostics.push(
                 Diagnostic::error(format!("cannot clone `{}`", ty.display(self.hir)))
                     .with_code("E0310")

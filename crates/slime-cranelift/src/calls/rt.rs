@@ -297,7 +297,7 @@ pub(crate) extern "C" fn rt_shared_new(
             }
         }
         let id = host.sync.next_shared_id.fetch_add(1, Ordering::Relaxed);
-        host.alloc_count += 1;
+        host.record_alloc(u64::from(byte_len) + 16);
         host.sync
             .shared_cells
             .lock()
@@ -369,6 +369,52 @@ pub(crate) extern "C" fn rt_shared_get(
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
+pub(crate) extern "C" fn rt_enter_steps(ctx: *mut JitContext, limit: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.step_scopes.push(Arc::new(AtomicU64::new(limit)));
+        0
+    }).unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_leave_steps(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.step_scopes.pop();
+        0
+    }).unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_charge_step(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        for limit in &host.step_scopes {
+            if limit.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+                host.sync.mark_step_failure();
+                return TrapCode::Panic as u32;
+            }
+        }
+        if host.sync.charge_step() { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_buffer_copies(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if write_raw_u64(out, host.buffer_copies) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_heap_bytes(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if write_raw_u64(out, host.alloc_bytes) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+pub(crate) extern "C" fn rt_heap_allocs(ctx: *mut JitContext, out: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if write_raw_u64(out, host.alloc_count) { 0 } else { TrapCode::Panic as u32 }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
 pub(crate) extern "C" fn rt_shared_rc(ctx: *mut JitContext, handle: u64, out_rc_ptr: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
         let rc = host
@@ -557,7 +603,7 @@ pub(crate) extern "C" fn rt_fat_alloc(
         }
         let id = host.next_fat_id;
         host.next_fat_id += 1;
-        host.alloc_count += 1;
+        host.record_alloc(u64::from(byte_len));
         let (sid, _) = host.shadow.register_heap(
             None,
             buf.as_mut_ptr() as usize,

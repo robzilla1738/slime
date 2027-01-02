@@ -57,7 +57,7 @@ fn is_unicode_ws(cp: u32) -> bool {
 
 /// Decodes one UTF-8 scalar at `pos`, returning `(codepoint, byte_len)`.
 /// On malformed bytes, returns `(0xfffd, 1)` without panicking.
-fn decode_utf8(src: [u8], pos: usize) -> (u32, usize) {
+pub fn decode_utf8(src: [u8], pos: usize) -> (u32, usize) {
     let b0 = src[pos]
     if b0 < 0x80u8 {
         return (b0.to_u32(), 1usize)

@@ -1,0 +1,10 @@
+namespace decimal.tests
+
+test "review decimal halfway and notation boundary" {
+    let a = decimal.Decimal.from_i64_scale(-2475i64, 3u8)?
+    let b = decimal.Decimal.from_i64_scale(-2465i64, 3u8)?
+    let one = decimal.Decimal.from_i64(1i64)
+    assert a.mul_rounded(one, 2u8, .HalfEven)?.to_str() == "-2.48"
+    assert b.mul_rounded(one, 2u8, .HalfEven)?.to_str() == "-2.46"
+    assert decimal.Decimal.from_f64(1e-6f64)?.to_str() == "0.000001"
+}

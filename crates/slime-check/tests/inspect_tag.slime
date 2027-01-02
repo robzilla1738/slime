@@ -1,0 +1,14 @@
+enum Cell { Empty, Run { payload:Vec<u64> } }
+fn is_run(value:Cell)->bool { match value { .Run { .. }=>true, _=>false } }
+fn preserve(take cell:Cell) -> Cell {
+    if let .Run { .. } = cell {
+        assert is_run(cell)
+        return cell
+    }
+    cell
+}
+pub fn main() -> i32 {
+    if !is_run(preserve(Cell.Run {payload:Vec.new()})) { return 1i32 }
+    if is_run(preserve(.Empty)) { return 2i32 }
+    0i32
+}

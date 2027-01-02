@@ -634,9 +634,9 @@ mod tests {
         let mut c = start(10);
         assert_eq!(add(&mut c, 5), 15);
         assert_eq!(finish(&c), 15);
-        assert!((shape_area(Shape::Circle(2.0)) - 12.56637).abs() < 0.001);
-        assert!((shape_area(Shape::Rect(Vec2 { x: 3.0, y: 4.0 })) - 12.0).abs() < 0.001);
-        assert_eq!(shape_area(Shape::Dot), 0.0);
+        assert!((shape_area(&Shape::Circle(2.0)) - 12.56637).abs() < 0.001);
+        assert!((shape_area(&Shape::Rect(Vec2 { x: 3.0, y: 4.0 })) - 12.0).abs() < 0.001);
+        assert_eq!(shape_area(&Shape::Dot), 0.0);
         let mut f = false;
         assert!(flip_flag(&mut f) && f);
         assert_eq!(check_code(6), Ok(12));

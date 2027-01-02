@@ -1,0 +1,97 @@
+//! Bounded double-ended queue of signed 64-bit values backed by a caller-owned ring. Keep one queue per buffer. Push and pop from either side in constant time. Full queues reject writes without evicting data.
+
+@copy
+pub enum CircularDequeError {
+    Empty,
+    Full,
+    InvalidState,
+}
+
+@copy
+pub struct Queue {
+    head: usize,
+    count: usize,
+    capacity: usize,
+}
+
+@no_alloc
+pub fn new_queue() -> Queue {
+    Queue { head: 0usize, count: 0usize, capacity: 0usize }
+}
+
+@no_alloc
+fn validate(q: Queue, size: usize) -> Result<(), CircularDequeError> {
+    if q.count != 0usize && (size != q.capacity || q.count > size || q.head >= size) {
+        return Err(.InvalidState)
+    }
+    Ok(())
+}
+
+@no_alloc
+fn slot(q: Queue, offset: usize) -> usize {
+    let tail = q.capacity - q.head
+    if offset >= tail { offset - tail } else { q.head + offset }
+}
+
+@no_alloc
+pub fn push_back(mut q: Queue, mut data: [i64], value: i64) -> Result<(), CircularDequeError> {
+    validate(q, data.len())?
+    if q.count == data.len() { return Err(.Full) }
+    if q.count == 0usize { q.capacity = data.len(); q.head = 0usize }
+    data[slot(q, q.count)] = value
+    q.count += 1usize
+    Ok(())
+}
+
+@no_alloc
+pub fn push_front(mut q: Queue, mut data: [i64], value: i64) -> Result<(), CircularDequeError> {
+    validate(q, data.len())?
+    if q.count == data.len() { return Err(.Full) }
+    if q.count == 0usize { q.capacity = data.len(); q.head = 0usize }
+    q.head = if q.head == 0usize { q.capacity - 1usize } else { q.head - 1usize }
+    data[q.head] = value
+    q.count += 1usize
+    Ok(())
+}
+
+@no_alloc
+pub fn pop_front(mut q: Queue, data: [i64]) -> Result<i64, CircularDequeError> {
+    validate(q, data.len())?
+    if q.count == 0usize { return Err(.Empty) }
+    let value = data[q.head]
+    q.head = slot(q, 1usize)
+    q.count -= 1usize
+    Ok(value)
+}
+
+@no_alloc
+pub fn pop_back(mut q: Queue, data: [i64]) -> Result<i64, CircularDequeError> {
+    validate(q, data.len())?
+    if q.count == 0usize { return Err(.Empty) }
+    q.count -= 1usize
+    Ok(data[slot(q, q.count)])
+}
+
+test "public operations and failure boundaries" {
+    let mut data = [0i64; 3]
+    let mut q = new_queue()
+    push_front(mut q, mut data, 4i64)?
+    push_back(mut q, mut data, 7i64)?
+    push_front(mut q, mut data, 1i64)?
+    assert push_back(mut q, mut data, 9i64).is_err()
+    assert pop_back(mut q, data)? == 7i64
+    assert pop_front(mut q, data)? == 1i64
+    assert pop_back(mut q, data)? == 4i64
+    assert pop_front(mut q, data).is_err()
+}
+
+test "repeated wrap without eviction" {
+    let mut q = new_queue()
+    let mut data = [0i64; 3]
+    push_back(mut q, mut data, 0i64)?
+    for i in 1usize..256usize {
+        push_back(mut q, mut data, i.to_i64())?
+        assert pop_front(mut q, data)? == i.to_i64() - 1i64
+    }
+    assert pop_back(mut q, data)? == 255i64
+}

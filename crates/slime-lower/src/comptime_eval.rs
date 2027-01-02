@@ -245,6 +245,8 @@ pub fn verify_pure_closure(
         }
         if let Some(intr) = &func.intrinsic {
             let forbidden = match intr {
+                MirIntrinsic::VmSteps => Some("runtime VM progress"),
+                MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies => Some("runtime heap observation"),
                 MirIntrinsic::SharedNew { .. }
                 | MirIntrinsic::SharedClone { .. }
                 | MirIntrinsic::SharedGet { .. }
@@ -299,6 +301,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::ChanClose
                 | MirIntrinsic::ChanStat
                 | MirIntrinsic::ChanDrop => Some("channel operation"),
+                MirIntrinsic::HandleSlot { .. } => Some("handle exchange"),
                 MirIntrinsic::LockNew { .. }
                 | MirIntrinsic::LockAcquire
                 | MirIntrinsic::LockRelease

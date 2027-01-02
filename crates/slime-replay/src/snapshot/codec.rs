@@ -269,7 +269,30 @@ pub fn encode_snapshot_bin(snap: &ProgramSnapshot) -> Result<Vec<u8>, SnapshotEr
     }
 
     w_str(&snap.stdout, &mut body)?;
+    // Preserve byte-for-byte encoding of snapshots without a byte counter.
+    // The optional field is covered by the same digest as the rest of the body.
+    if c.alloc_bytes != 0 {
+        body.extend_from_slice(b"HBY1");
+        body.extend_from_slice(&c.alloc_bytes.to_le_bytes());
+    }
+    if c.buffer_copies != 0 {
+        body.extend_from_slice(b"BCP1");
+        body.extend_from_slice(&c.buffer_copies.to_le_bytes());
+    }
 
+    if snap.typed_handles.last_key != 0 {
+        body.extend_from_slice(b"HND1");
+        body.extend_from_slice(&snap.typed_handles.last_key.to_le_bytes());
+        w_len(snap.typed_handles.slots.len(), MAX_SNAPSHOT_ITEMS, "typed handles", &mut body)?;
+        for (&key, (tag, value)) in &snap.typed_handles.slots {
+            body.extend_from_slice(&key.to_le_bytes());
+            body.extend_from_slice(&tag.to_le_bytes());
+            body.push(u8::from(value.is_some()));
+            if let Some(value) = value {
+                w_val(value, &mut body, 0)?;
+            }
+        }
+    }
     let total = 8usize
         .checked_add(body.len())
         .and_then(|n| n.checked_add(32))
@@ -340,11 +363,13 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
             .ok_or_else(|| SnapshotError::InvalidData("invalid fidelity tag".to_owned()))?,
         capability_epoch: cur.u64()?,
     };
-    let counters = RuntimeCounters {
+    let mut counters = RuntimeCounters {
         tick: cur.u64()?,
         steps: cur.u64()?,
         virtual_now_ns: cur.u64()?,
         alloc_count: cur.u64()?,
+        alloc_bytes: 0,
+        buffer_copies: 0,
         free_count: cur.u64()?,
         drop_count: cur.u64()?,
         max_memory_bytes: cur.u64()?,
@@ -621,6 +646,37 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
     }
 
     let stdout = cur.string()?;
+    if cur.data[cur.pos..].starts_with(b"HBY1") {
+        cur.pos += 4;
+        counters.alloc_bytes = cur.u64()?;
+        if counters.alloc_bytes == 0 {
+            return Err(SnapshotError::InvalidData("redundant allocation counter".into()));
+        }
+    }
+    if cur.data[cur.pos..].starts_with(b"BCP1") {
+        cur.pos += 4;
+        counters.buffer_copies = cur.u64()?;
+        if counters.buffer_copies == 0 {
+            return Err(SnapshotError::InvalidData("redundant copy counter".into()));
+        }
+    }
+    let mut typed_handles = super::PortableHandles::default();
+    if cur.data[cur.pos..].starts_with(b"HND1") {
+        cur.pos += 4;
+        typed_handles.last_key = cur.u64()?;
+        if typed_handles.last_key == 0 {
+            return Err(SnapshotError::InvalidData("redundant handle registry".into()));
+        }
+        let count = cur.count(MAX_SNAPSHOT_ITEMS, 13)?;
+        for _ in 0..count {
+            let key = cur.u64()?;
+            let tag = cur.u32()?;
+            let value = if cur.bool()? { Some(r_val(&mut cur, 0)?) } else { None };
+            if typed_handles.slots.insert(key, (tag, value)).is_some() {
+                return Err(SnapshotError::InvalidData("duplicate typed handle".into()));
+            }
+        }
+    }
     if cur.pos != cur.data.len() {
         return Err(SnapshotError::TrailingBytes(cur.data.len() - cur.pos));
     }
@@ -640,6 +696,7 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<ProgramSnapshot, SnapshotErro
         atomics,
         chans,
         locks,
+        typed_handles,
         task_scopes,
         scheduler,
         gpu_buffers,

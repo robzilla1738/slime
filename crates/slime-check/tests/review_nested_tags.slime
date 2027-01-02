@@ -1,0 +1,33 @@
+enum Line {
+    End,
+    Words { entries: Vec<u32> },
+}
+
+fn inspect(take node: Line, probe: bool) -> u32 {
+    if let .Words { .. } = node {
+        if probe {
+            match node {
+                .End => { return 91u32 },
+                .Words { entries } => { return entries[0usize] },
+            }
+        }
+    }
+    match node {
+        .End => 0u32,
+        .Words { entries } => entries[1usize],
+    }
+}
+
+fn sample() -> Line {
+    let mut words: Vec<u32> = Vec.new()
+    words.push(17u32)
+    words.push(23u32)
+    Line.Words { entries: words }
+}
+
+pub fn main() -> i32 {
+    if inspect(sample(), true) != 17u32 { return 1 }
+    if inspect(sample(), false) != 23u32 { return 2 }
+    if inspect(Line.End, true) != 0u32 { return 3 }
+    0
+}

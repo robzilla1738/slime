@@ -394,6 +394,9 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
             }
+            if let Some(limit) = hir.def(t.def_id).and_then(|d| d.attrs.max_steps).filter(|&n| n != 0) {
+                self.module.test_step_limits.insert(name.clone(), limit);
+            }
             if let Some(expected) = &t.releases {
                 self.module.release_tests.insert(name.clone(), expected.clone());
             }
@@ -403,6 +406,7 @@ impl<'a> MirLowerCtx<'a> {
                 self.module.forall_tests.insert(name, forall_params);
             }
             let fid = self.module.add_function(bc.func);
+            self.module.test_roots.insert(fid);
             self.module.entry_points.push(fid);
         }
     }
@@ -411,6 +415,7 @@ impl<'a> MirLowerCtx<'a> {
         let prev_in_std = std::mem::replace(&mut self.in_std_fn, hfn.from_std);
         self.comptime_fuel_used = 0;
         let mut func = self.module.functions[fid.index()].clone();
+        func.step_budget = hfn.attrs.max_steps;
         func.is_real_time = hfn.attrs.is_real_time;
         func.is_may_park = hfn.attrs.is_may_park;
         func.is_worker_blocking = hfn.attrs.is_worker_blocking;

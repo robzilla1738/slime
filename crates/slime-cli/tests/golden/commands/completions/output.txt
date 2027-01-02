@@ -133,7 +133,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--asset --why --attribution --diff-causes --source --old-source --bundle-dir --old-bundle-dir --manifest --opt --markdown --max-growth-bytes --max-growth-pct --target --target-triple --features --ledger --diff --budget-bytes --gzip-budget-bytes --budget-kib --budget-kb --gzip-budget-kib --gzip-budget-kb --json" -- "$cur") )
       ;;
     test)
-      COMPREPLY=( $(compgen -W "--sims --watch --plan --reuse --all --fresh --filter --backend --max-steps --jobs --jit-verify --gpu-oracle --fuzz-cases --seed --locked --offline --save-run --no-record --candidate --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--sims --watch --plan --reuse --all --fresh --filter --backend --max-steps --jobs --jit-verify --gpu-oracle --fuzz-cases --allow-clock --seed --locked --offline --save-run --no-record --candidate --json" -- "$cur") )
       ;;
     upgrade)
       COMPREPLY=( $(compgen -W "--advisories --advisory-sig --advisory-pubkey --min-seq --check --json" -- "$cur") )

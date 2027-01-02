@@ -2,7 +2,7 @@
 //! Mirrors `crates/slime-syntax/src/parser.rs` and `forms/`.
 
 use crate.token.{
-    Diag, Edition, IntBase, Token, TokenKind,
+    Diag, Edition, IntBase, Token, TokenKind, unsigned_magnitude,
     diag_new, token_describe, token_ends_stmt, token_is_continuation,
 }
 use crate.lexer.{LexResult, lex_bytes}
@@ -22,7 +22,13 @@ pub struct ParseResult {
     pub diags: Vec<Diag>,
 }
 
+struct LineIndent {
+    offset: u32,
+    columns: usize,
+}
+
 struct Parser {
+    indents: Vec<LineIndent>,
     pos: usize,
     delim_depth: u32,
     depth: u32,
@@ -277,7 +283,7 @@ fn push_str(mut p: Parser, take s: String) -> u32 {
     id
 }
 
-fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
+pub fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
     ItemNode {
         kind: kind,
         is_pub: is_pub,
@@ -286,6 +292,7 @@ fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
         is_trusted: false,
         name: String.new(),
         extra: String.new(),
+        impl_ty: NO_NODE, impl_trait: NO_NODE, impl_params: 0u32,
         ty_params_start: 0u32,
         ty_params_len: 0u32,
         params_start: 0u32,
@@ -305,10 +312,12 @@ fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
 }
 
 fn is_newline_enum_short(toks: [Token], p: Parser) -> bool {
-    cur_nl(toks, p) && check(toks, p, .Dot) && match peek_kind(toks, p, 1usize) {
-        .Ident => true,
-        _ => false,
-    }
+    if !cur_nl(toks, p) || !check(toks, p, .Dot) { return false }
+    if !match peek_kind(toks, p, 1usize) { .Ident => true, _ => false } { return false }
+    let next = p.pos + 1usize
+    if next >= toks.len() || toks[next].text.len() == 0usize { return false }
+    let c = toks[next].text.as_bytes()[0usize]
+    c >= 65u8 && c <= 90u8
 }
 
 fn is_dot_cont(toks: [Token], p: Parser) -> bool {
@@ -317,12 +326,63 @@ fn is_dot_cont(toks: [Token], p: Parser) -> bool {
 
 fn is_uncond_bin_cont(toks: [Token], p: Parser) -> bool {
     match cur_kind(toks, p) {
-        .AmpAmp => true, .PipePipe => true, .Plus => true, .Star => true, .Slash => true,
+        .AmpAmp => true, .Plus => true, .Star => true, .Slash => true,
         .Percent => true, .EqEq => true, .BangEq => true, .Lt => true,
         .LtEq => true, .Gt => true, .GtEq => true, .Amp => true,
         .Caret => true, .Shl => true, .Shr => true,
         _ => false,
     }
+}
+
+// A leading minus or || can start a fresh statement. Only an indented
+// continuation attaches to the left operand. Index changes in indentation
+// once, so a long expression never repeatedly scans its source line.
+fn line_indents(src: [u8]) -> Vec<LineIndent> {
+    let mut entries: Vec<LineIndent> = Vec.new()
+    let mut i = 0usize
+    let mut last = 0usize
+    while i < src.len() {
+        let start = i
+        let mut columns = 0usize
+        while i < src.len() {
+            if src[i] == 32u8 { columns += 1usize }
+            else if src[i] == 9u8 { columns = (columns / 4usize + 1usize) * 4usize }
+            else { break }
+            i += 1usize
+        }
+        if columns != last {
+            entries.push(LineIndent { offset: start.to_u32(), columns: columns })
+            last = columns
+        }
+        while i < src.len() && src[i] != 10u8 { i += 1usize }
+        i += 1usize
+    }
+    entries
+}
+
+fn line_indent(p: Parser, pos: u32) -> usize {
+    let mut low = 0usize
+    let mut high = p.indents.len()
+    while low < high {
+        let mid = low + (high - low) / 2usize
+        if p.indents[mid].offset <= pos { low = mid + 1usize } else { high = mid }
+    }
+    if low == 0usize { 0usize } else { p.indents[low - 1usize].columns }
+}
+
+fn continues_binary(toks: [Token], p: Parser, left: u32) -> bool {
+    let lhs = left.to_usize()
+    match p.ast.exprs[lhs].kind {
+        .Return => return false,
+        .Break => return false,
+        .Continue => return false,
+        .Assert => return false,
+        .Error => return false,
+        _ => {}
+    }
+    if is_uncond_bin_cont(toks, p) { return true }
+    (check(toks, p, .Minus) || check(toks, p, .PipePipe)) &&
+        line_indent(p, cur_start(toks, p)) > line_indent(p, p.ast.exprs[lhs].start)
 }
 
 fn at_stmt_term(toks: [Token], p: Parser) -> bool {
@@ -488,11 +548,19 @@ fn parse_type_params(toks: [Token], mut p: Parser) -> (u32, u32) {
         } else {
             names.push(tp)
         }
-        // Skip optional trait bounds `: A + B`
         if !is_const && eat(toks, mut p, .Colon) {
-            let _ = parse_dotted_path(toks, mut p)
-            while eat(toks, mut p, .Plus) {
-                let _ = parse_dotted_path(toks, mut p)
+            // Like the Rust checker, either built-in bound proves a copy.
+            let mut copy = false
+            loop {
+                let bound = parse_dotted_path(toks, mut p)
+                if bound == "Copy" || bound == "Ord" { copy = true }
+                let param = p.ast.strs.len() + names.len() - 1usize
+                p.ast.trait_bounds.push((param.to_u32(), bound))
+                if !eat(toks, mut p, .Plus) { break }
+            }
+            if copy {
+                let slot = p.ast.strs.len() + names.len() - 1usize
+                p.ast.copy_params.push(slot.to_u32())
             }
         }
         if p.pending_gt || !eat(toks, mut p, .Comma) { break }
@@ -519,7 +587,7 @@ fn parse_type_args(toks: [Token], mut p: Parser) -> (u32, u32) {
             let ti = bump_idx(toks, mut p)
             ids.push(push_ty(mut p, TyNode {
                 kind: .Named, name: toks[ti].text.clone(), args_start: 0u32, args_len: 0u32,
-                inner: NO_NODE, array_len: String.new(), start: toks[ti].start, end: toks[ti].end,
+                inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: toks[ti].start, end: toks[ti].end,
             }))
         } else {
             ids.push(parse_type(toks, mut p))
@@ -544,7 +612,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
     if !enter_rec(toks, mut p) {
         return push_ty(mut p, TyNode {
             kind: .Error, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: NO_NODE, array_len: String.new(), start: start, end: start,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: start,
         })
     }
     let mut result = NO_NODE
@@ -554,7 +622,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let end = p.ast.tys[inner.to_usize()].end
         result = push_ty(mut p, TyNode {
             kind: .MutView, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: inner, array_len: String.new(), start: start, end: end,
+            inner: inner, array_expr: NO_NODE, array_len: String.new(), start: start, end: end,
         })
     } else if check(toks, p, .Ident) && (toks[cur_idx(p, toks.len())].text.as_str() == "view" || toks[cur_idx(p, toks.len())].text.as_str() == "dyn") {
         let _ = bump_idx(toks, mut p)
@@ -562,19 +630,22 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let end = p.ast.tys[inner.to_usize()].end
         result = push_ty(mut p, TyNode {
             kind: .View, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: inner, array_len: String.new(), start: start, end: end,
+            inner: inner, array_expr: NO_NODE, array_len: String.new(), start: start, end: end,
         })
     } else if eat(toks, mut p, .LBracket) {
         let elem = parse_type(toks, mut p)
         let mut is_arr = false
         let mut arr_len = String.new()
+        let mut count = NO_NODE
         if eat(toks, mut p, .Semi) {
             is_arr = true
-            while !check(toks, p, .RBracket) && !at_eof(toks, p) {
-                let idx = bump_idx(toks, mut p)
+            let mut idx = p.pos
+            count = parse_expr(toks, mut p, false)
+            while idx < p.pos {
                 if toks[idx].text.len() > 0usize {
                     arr_len.push_str(toks[idx].text.as_str())
                 }
+                idx += 1usize
             }
         }
         let _ = expect(toks, mut p, .RBracket, " to close slice or array type")
@@ -582,7 +653,7 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         result = push_ty(mut p, TyNode {
             kind: if is_arr { .Array } else { .Slice },
             name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: elem, array_len: arr_len, start: start, end: _pe,
+            inner: elem, array_expr: count, array_len: arr_len, start: start, end: _pe,
         })
     } else if eat(toks, mut p, .LParen) {
         let mut elems: Vec<u32> = Vec.new()
@@ -597,13 +668,12 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Tuple, name: String.new(), args_start: as0, args_len: elems.len().to_u32(),
-            inner: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else if eat(toks, mut p, .Fn) {
         let mut params: Vec<u32> = Vec.new()
         if expect(toks, mut p, .LParen, " in function type") {
             while !check(toks, p, .RParen) && !at_eof(toks, p) {
-                let _ = eat(toks, mut p, .Mut)
                 params.push(parse_type(toks, mut p))
                 if !eat(toks, mut p, .Comma) { break }
             }
@@ -616,13 +686,13 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .FnTy, name: String.new(), args_start: as0, args_len: params.len().to_u32(),
-            inner: ret, array_len: String.new(), start: start, end: _pe,
+            inner: ret, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else if eat(toks, mut p, .Underscore) {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Infer, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else if is_ident_like(cur_kind(toks, p)) {
         let path = parse_dotted_path(toks, mut p)
@@ -630,14 +700,14 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         let _pe = prev_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Named, name: path, args_start: as0, args_len: alen,
-            inner: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
         })
     } else {
         err_expected(toks, mut p, "type")
         let _ce = cur_end(toks, p)
         result = push_ty(mut p, TyNode {
             kind: .Error, name: String.new(), args_start: 0u32, args_len: 0u32,
-            inner: NO_NODE, array_len: String.new(), start: start, end: _ce,
+            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _ce,
         })
     }
     exit_rec(mut p)
@@ -648,7 +718,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
     let start = cur_start(toks, p)
     if !enter_rec(toks, mut p) {
         return push_pat(mut p, PatNode {
-            kind: .Error, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .Error, name: String.new(), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: start,
         })
@@ -657,21 +727,21 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
     if eat(toks, mut p, .Underscore) {
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Wild, name: String.from("_"), is_mut: false,
+            int_suffix: String.new(), kind: .Wild, name: String.from("_"), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
     } else if eat(toks, mut p, .True) {
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Bool, name: String.from("true"), is_mut: false,
+            int_suffix: String.new(), kind: .Bool, name: String.from("true"), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
     } else if eat(toks, mut p, .False) {
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Bool, name: String.from("false"), is_mut: false,
+            int_suffix: String.new(), kind: .Bool, name: String.from("false"), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
@@ -682,20 +752,30 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         let mut txt = if neg { String.from("-") } else { String.new() }
         if check(toks, p, .Int) {
             let _ = bump_idx(toks, mut p)
-            txt.push_str(toks[idx].text.as_str())
+            // Keep the suffix for type checking. Canonical decimal digits
+            // let both backends compare the same value for 0b, 0o and 0x.
+            match unsigned_magnitude(toks[idx].base, toks[idx].text.as_str()) {
+                Some(magnitude) => txt.push_u64_dec(magnitude),
+                None => {
+                    // Retain the radix on overflow. Dropping it could make
+                    // oversized hex or binary digits fit as decimal.
+                    txt.push_str(toks[idx].base.prefix())
+                    txt.push_str(toks[idx].text.as_str())
+                }
+            }
         } else {
             err_expected(toks, mut p, "integer literal in pattern")
         }
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Int, name: txt, is_mut: false,
+            int_suffix: toks[idx].suffix.clone(), kind: .Int, name: txt, is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _pe,
         })
     } else if check(toks, p, .StrLit) || check(toks, p, .RawStrLit) {
         let idx = bump_idx(toks, mut p)
         res = push_pat(mut p, PatNode {
-            kind: .Str, name: toks[idx].text.clone(), is_mut: false,
+            int_suffix: String.new(), kind: .Str, name: toks[idx].text.clone(), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: toks[idx].end,
         })
@@ -704,7 +784,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         let mut cs = String.new()
         let _ = cs.push_scalar(toks[idx].char_code)
         res = push_pat(mut p, PatNode {
-            kind: .Char, name: cs, is_mut: false,
+            int_suffix: String.new(), kind: .Char, name: cs, is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: toks[idx].end,
         })
@@ -720,7 +800,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         while i < kids.len() { p.ast.pat_ids.push(kids[i]); i += 1usize }
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Tuple, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .Tuple, name: String.new(), is_mut: false,
             kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: 0u32,
             start: start, end: _pe,
         })
@@ -731,7 +811,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                 let _pe = prev_end(toks, p)
                 let _cs = cur_start(toks, p)
                 kids.push(push_pat(mut p, PatNode {
-                    kind: .Wild, name: String.from(".."), is_mut: false,
+                    int_suffix: String.new(), kind: .Wild, name: String.from(".."), is_mut: false,
                     kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                     start: _cs, end: _pe,
                 }))
@@ -746,7 +826,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         while i < kids.len() { p.ast.pat_ids.push(kids[i]); i += 1usize }
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .SlicePat, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .SlicePat, name: String.new(), is_mut: false,
             kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: 0u32,
             start: start, end: _pe,
         })
@@ -772,7 +852,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                     let _pe = prev_end(toks, p)
                     let _cs = cur_start(toks, p)
                     push_pat(mut p, PatNode {
-                        kind: .Ident, name: fn_name.clone(), is_mut: false,
+                        int_suffix: String.new(), kind: .Ident, name: fn_name.clone(), is_mut: false,
                         kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                         start: _cs, end: _pe,
                     })
@@ -793,7 +873,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         full.push_str(name.as_str())
         let _pe = prev_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: if is_struct { .StructPat } else { .Variant },
+            int_suffix: String.new(), kind: if is_struct { .StructPat } else { .Variant },
             name: full, is_mut: false,
             kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: fs,
             start: start, end: _pe,
@@ -813,7 +893,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             while i < kids.len() { p.ast.pat_ids.push(kids[i]); i += 1usize }
             let _pe = prev_end(toks, p)
             res = push_pat(mut p, PatNode {
-                kind: .Variant, name: path, is_mut: is_mut,
+                int_suffix: String.new(), kind: .Variant, name: path, is_mut: is_mut,
                 kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: 0u32,
                 start: start, end: _pe,
             })
@@ -830,7 +910,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
                     let _pe = prev_end(toks, p)
                     let _cs = cur_start(toks, p)
                     push_pat(mut p, PatNode {
-                        kind: .Ident, name: fn_name.clone(), is_mut: fm_mut,
+                        int_suffix: String.new(), kind: .Ident, name: fn_name.clone(), is_mut: fm_mut,
                         kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                         start: _cs, end: _pe,
                     })
@@ -848,7 +928,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             while fi < fnames.len() { p.ast.strs.push(fnames[fi].clone()); fi += 1usize }
             let _pe = prev_end(toks, p)
             res = push_pat(mut p, PatNode {
-                kind: .StructPat, name: path, is_mut: is_mut,
+                int_suffix: String.new(), kind: .StructPat, name: path, is_mut: is_mut,
                 kids_start: ks, kids_len: kids.len().to_u32(), field_names_start: fs,
                 start: start, end: _pe,
             })
@@ -856,7 +936,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
             let is_dotted = path.as_str().contains(".")
             let _pe = prev_end(toks, p)
             res = push_pat(mut p, PatNode {
-                kind: if is_dotted { .Path } else { .Ident },
+                int_suffix: String.new(), kind: if is_dotted { .Path } else { .Ident },
                 name: path, is_mut: is_mut,
                 kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
                 start: start, end: _pe,
@@ -866,7 +946,7 @@ fn parse_pattern_atom(toks: [Token], mut p: Parser) -> u32 {
         err_expected(toks, mut p, "pattern")
         let _ce = cur_end(toks, p)
         res = push_pat(mut p, PatNode {
-            kind: .Error, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .Error, name: String.new(), is_mut: false,
             kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
             start: start, end: _ce,
         })
@@ -886,7 +966,7 @@ fn parse_pattern(toks: [Token], mut p: Parser) -> u32 {
         let _ps = p.ast.pats[first.to_usize()].start
         let _phe = p.ast.pats[hi.to_usize()].end
         return push_pat(mut p, PatNode {
-            kind: .RangePat, name: String.new(), is_mut: false,
+            int_suffix: String.new(), kind: .RangePat, name: String.new(), is_mut: false,
             kids_start: ks, kids_len: 2u32, field_names_start: 0u32,
             start: _ps, end: _phe,
         })
@@ -903,7 +983,7 @@ fn parse_pattern(toks: [Token], mut p: Parser) -> u32 {
     let _pe = prev_end(toks, p)
     let _ps = p.ast.pats[first.to_usize()].start
     push_pat(mut p, PatNode {
-        kind: .OrPat, name: String.new(), is_mut: false,
+        int_suffix: String.new(), kind: .OrPat, name: String.new(), is_mut: false,
         kids_start: ks, kids_len: alts.len().to_u32(), field_names_start: 0u32,
         start: _ps, end: _pe,
     })
@@ -921,8 +1001,10 @@ fn parse_call_args(toks: [Token], mut p: Parser) -> (u32, u32) {
         else if check(toks, p, .Take) {
             let nk = peek_kind(toks, p, 1usize)
             let is_mod = match nk {
-                .Ident => true, .SelfLower => true, .Take => true, .Test => true,
-                .LBracket => true,
+                .Ident => true, .SelfLower => true, .SelfUpper => true, .Take => true, .Test => true,
+                .Int => true, .Float => true, .StrLit => true, .RawStrLit => true, .CharLit => true,
+                .True => true, .False => true, .LParen => true, .LBracket => true, .LBrace => true,
+                .Bang => true, .Minus => true, .Tilde => true, .Pipe => true, .PipePipe => true,
                 _ => false,
             }
             if is_mod { let _ = bump_idx(toks, mut p); mode = .Take }
@@ -1025,6 +1107,34 @@ fn parse_struct_lit(toks: [Token], mut p: Parser, path: String, start: u32) -> u
     push_expr(mut p, node)
 }
 
+fn parse_assignment(toks: [Token], mut p: Parser, start: u32, lhs: u32, op: AssignOp, arm: bool) -> u32 {
+    let rhs = parse_expr(toks, mut p, true)
+    let semi = !arm && eat(toks, mut p, .Semi)
+    let end = prev_end(toks, p)
+    push_stmt(mut p, StmtNode {
+        kind: .Assign, is_mut: false, has_semi: semi, op: op,
+        pat: NO_NODE, ty: NO_NODE, expr: lhs, value: rhs, else_blk: NO_NODE,
+        start: start, end: end,
+    })
+}
+
+// A bare assignment arm has the semantics and unit result of a one-statement
+// block. Append the statement index only after any nested RHS blocks.
+fn assignment_arm(toks: [Token], mut p: Parser, lhs: u32, op: AssignOp) -> u32 {
+    let start = p.ast.exprs[lhs.to_usize()].start
+    let stmt = parse_assignment(toks, mut p, start, lhs, op, true)
+    let end = prev_end(toks, p)
+    let first = p.ast.stmt_ids.len().to_u32()
+    p.ast.stmt_ids.push(stmt)
+    let block = p.ast.blocks.len().to_u32()
+    p.ast.blocks.push(BlockNode {
+        stmts_start: first, stmts_len: 1u32, tail: NO_NODE, start: start, end: end,
+    })
+    let mut node = make_expr(.Block, start, end)
+    node.a = block
+    push_expr(mut p, node)
+}
+
 fn parse_block(toks: [Token], mut p: Parser) -> u32 {
     let start = cur_start(toks, p)
     if !enter_rec(toks, mut p) {
@@ -1101,16 +1211,7 @@ fn parse_block(toks: [Token], mut p: Parser) -> u32 {
             let es = cur_start(toks, p)
             let ex = parse_expr(toks, mut p, true)
             match eat_assign_op(toks, mut p) {
-                Some(aop) => {
-                    let val = parse_expr(toks, mut p, true)
-                    let has_semi = eat(toks, mut p, .Semi)
-                    let _pe = prev_end(toks, p)
-                    sids.push(push_stmt(mut p, StmtNode {
-                        kind: .Assign, is_mut: false, has_semi: has_semi, op: aop,
-                        pat: NO_NODE, ty: NO_NODE, expr: ex, value: val, else_blk: NO_NODE,
-                        start: es, end: _pe,
-                    }))
-                }
+                Some(aop) => sids.push(parse_assignment(toks, mut p, es, ex, aop, false)),
                 None => {
                     if eat(toks, mut p, .Semi) {
                         let _pe = prev_end(toks, p)
@@ -1217,7 +1318,7 @@ fn parse_match_expr(toks: [Token], mut p: Parser) -> u32 {
         } else {
             let lhs = parse_expr(toks, mut p, true)
             match eat_assign_op(toks, mut p) {
-                Some(_) => { let _rhs = parse_expr(toks, mut p, true); lhs }
+                Some(op) => assignment_arm(toks, mut p, lhs, op),
                 None => lhs,
             }
         }
@@ -1311,10 +1412,11 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
             let ns = name.as_str()
             if (ns == "par" || ns == "comptime") && check(toks, p, .For) {
                 let fe = parse_primary_expr(toks, mut p, allow_struct_lit)
-                // `bool_val` on a `.For` node marks a `comptime for` (unrolled at
-                // compile time); `par for` keeps ordinary runtime semantics.
+                // Preserve contextual loop kind independently of user labels.
                 if ns == "comptime" && fe.to_usize() < p.ast.exprs.len() {
                     p.ast.exprs[fe.to_usize()].bool_val = true
+                } else if ns == "par" && fe.to_usize() < p.ast.exprs.len() {
+                    p.ast.exprs[fe.to_usize()].suffix = String.from("par")
                 }
                 return fe
             }
@@ -1504,13 +1606,33 @@ fn parse_primary_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u
                 }
                 let _pe = prev_end(toks, p)
                 push_pat(mut p, PatNode {
-                    kind: .Tuple, name: String.new(), is_mut: false,
+                    int_suffix: String.new(), kind: .Tuple, name: String.new(), is_mut: false,
                     kids_start: ps0, kids_len: pats.len().to_u32(),
                     field_names_start: 0u32, start: start, end: _pe,
                 })
             }
             let _ = expect(toks, mut p, .In, " in `for` loop")
-            let iter = parse_expr(toks, mut p, false)
+            let reflection = idx > 0usize && toks[idx - 1usize].text.as_str() == "comptime"
+            let iter = if reflection && check(toks, p, .Ident) && match peek_kind(toks, p, 1usize) { .Lt => true, _ => false } {
+                // In a reflection iterator, `Record<T>.fields` is a type
+                // application. Ordinary expressions keep comparison parsing.
+                let first = bump_idx(toks, mut p)
+                let mut base = make_expr(.Path, toks[first].start, toks[first].end)
+                base.text = toks[first].text.clone()
+                let path = push_expr(mut p, base)
+                let (ts, tl) = parse_type_args(toks, mut p)
+                let mut app = make_expr(.TypeApply, toks[first].start, prev_end(toks, p))
+                app.a = path
+                app.ty_start = ts
+                app.ty_len = tl
+                let receiver = push_expr(mut p, app)
+                let _ = expect(toks, mut p, .Dot, " before reflection selector")
+                let selector = expect_ident_str(toks, mut p, " in reflection selector")
+                let mut field = make_expr(.Field, toks[first].start, prev_end(toks, p))
+                field.a = receiver
+                field.text = selector
+                push_expr(mut p, field)
+            } else { parse_expr(toks, mut p, false) }
             let blk = parse_block(toks, mut p)
             let mut node = make_expr(.For, start, prev_end(toks, p))
             node.u32_val = pat
@@ -1641,40 +1763,40 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
         }
         .Pipe => {
             let _ = bump_idx(toks, mut p)
-            let ps0 = p.ast.strs.len().to_u32()
-            let mut plen = 0u32
-            let mut expect_name = true
-            let mut depth = 0u32
+            let mut names: Vec<String> = Vec.new()
+            let mut types: Vec<u32> = Vec.new()
+            let mut modes: Vec<ParamMode> = Vec.new()
             while !check(toks, p, .Pipe) && !at_eof(toks, p) {
-                let ck = cur_kind(toks, p)
-                let is_comma = match ck { .Comma => true, _ => false }
-                let is_colon = match ck { .Colon => true, _ => false }
-                let is_open = match ck { .LParen => true, .Lt => true, .LBracket => true, _ => false }
-                let is_close = match ck { .RParen => true, .Gt => true, .RBracket => true, _ => false }
-                let is_ident = match ck { .Ident => true, _ => false }
-                if is_open { depth += 1u32 }
-                else if is_close && depth > 0u32 { depth -= 1u32 }
-                if depth == 0u32 && is_comma {
-                    expect_name = true
-                    let _ = bump_idx(toks, mut p)
-                } else if depth == 0u32 && is_colon {
-                    expect_name = false
-                    let _ = bump_idx(toks, mut p)
-                } else if depth == 0u32 && expect_name && is_ident {
-                    let pidx = bump_idx(toks, mut p)
-                    p.ast.strs.push(toks[pidx].text.clone())
-                    plen += 1u32
-                    expect_name = false
-                } else {
-                    let _ = bump_idx(toks, mut p)
-                }
+                let mode = if eat(toks, mut p, .Mut) { ParamMode.Mut }
+                    else if eat(toks, mut p, .Take) { ParamMode.Take } else { ParamMode.Read }
+                modes.push(mode)
+                let name = if eat(toks, mut p, .Underscore) { String.from("_") }
+                    else { expect_ident_str(toks, mut p, " for closure parameter") }
+                names.push(name)
+                let hint = if eat(toks, mut p, .Colon) { parse_type(toks, mut p) } else { NO_NODE }
+                types.push(hint)
+                if !eat(toks, mut p, .Comma) { break }
             }
             let _ = expect(toks, mut p, .Pipe, " to close closure params")
+            let ps0 = p.ast.strs.len().to_u32()
+            let ts0 = p.ast.ty_ids.len().to_u32()
+            let plen = names.len().to_u32()
+            let ms0 = p.ast.closure_modes.len().to_u32()
+            let mut i = 0usize
+            while i < names.len() {
+                p.ast.strs.push(names[i].clone())
+                p.ast.ty_ids.push(types[i])
+                p.ast.closure_modes.push(modes[i])
+                i += 1usize
+            }
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
             node.list_start = ps0
             node.list_len = plen
+            node.ty_start = ts0
+            node.b = ms0
+            node.ty_len = plen
             push_expr(mut p, node)
         }
         .PipePipe => {
@@ -1696,7 +1818,7 @@ fn parse_expr_bp(toks: [Token], mut p: Parser, min_bp: u8, allow_struct_lit: boo
     }
     let mut lhs = parse_prefix_expr(toks, mut p, allow_struct_lit)
     loop {
-        if p.delim_depth == 0u32 && cur_nl(toks, p) && p.last_ended_stmt && !is_dot_cont(toks, p) && !is_uncond_bin_cont(toks, p) {
+        if p.delim_depth == 0u32 && cur_nl(toks, p) && p.last_ended_stmt && !is_dot_cont(toks, p) && !continues_binary(toks, p, lhs) {
             break
         }
         let k = cur_kind(toks, p)
@@ -2179,6 +2301,38 @@ fn parse_use_tail(toks: [Token], mut p: Parser) -> String {
     out
 }
 
+/// A method has a single substitution environment. Its own explicit
+/// parameters follow the implicit parameters inferred from the receiver.
+fn attach_impl(mut p: Parser, method: usize, target: u32, first: u32, count: u32) {
+    p.ast.items[method].impl_ty = target
+    p.ast.items[method].impl_params = count
+    if count == 0u32 { return }
+    let own = p.ast.items[method].ty_params_start
+    let total = count + p.ast.items[method].ty_params_len
+    let start = p.ast.strs.len().to_u32()
+    let mut i = 0u32
+    while i < total {
+        let old = if i < count { first + i } else { own + (i - count) }
+        let name = p.ast.strs[old.to_usize()].clone()
+        p.ast.strs.push(name)
+        let mut j = 0usize
+        while j < p.ast.copy_params.len() {
+            if p.ast.copy_params[j] == old { p.ast.copy_params.push(start + i); break }
+            j += 1usize
+        }
+        let count_bounds = p.ast.trait_bounds.len()
+        for b in 0usize..count_bounds {
+            if p.ast.trait_bounds[b].0 == old {
+                let path = p.ast.trait_bounds[b].1.clone()
+                p.ast.trait_bounds.push((start + i, path))
+            }
+        }
+        i += 1u32
+    }
+    p.ast.items[method].ty_params_start = start
+    p.ast.items[method].ty_params_len = total
+}
+
 fn parse_item(toks: [Token], mut p: Parser) -> u32 {
     let start = cur_start(toks, p)
     let flags = parse_attrs(toks, mut p)
@@ -2235,16 +2389,15 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
         .Impl => {
             let _ = bump_idx(toks, mut p)
             let (tp0, tpl) = if check(toks, p, .Lt) { parse_type_params(toks, mut p) } else { (0u32, 0u32) }
-            let first_ty = parse_dotted_path(toks, mut p)
-            if check(toks, p, .Lt) { let (_, _) = parse_type_args(toks, mut p) }
+            let mut target = parse_type(toks, mut p)
             let mut trait_name = String.new()
-            let mut target_name = first_ty
-            if check(toks, p, .For) {
-                let _ = bump_idx(toks, mut p)
-                trait_name = target_name
-                target_name = parse_dotted_path(toks, mut p)
-                if check(toks, p, .Lt) { let (_, _) = parse_type_args(toks, mut p) }
+            let mut trait_ty = NO_NODE
+            if eat(toks, mut p, .For) {
+                trait_ty = target
+                trait_name = p.ast.tys[target.to_usize()].name.clone()
+                target = parse_type(toks, mut p)
             }
+            let target_name = p.ast.tys[target.to_usize()].name.clone()
             skip_where_clause(toks, mut p)
             let mut kids: Vec<u32> = Vec.new()
             if expect(toks, mut p, .LBrace, " to open `impl`") {
@@ -2259,6 +2412,16 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let mut i = 0usize
             while i < kids.len() { p.ast.item_ids.push(kids[i]); i += 1usize }
             let mut it = make_item(.Impl, is_pub, start)
+            it.impl_ty = target
+            i = 0usize
+            while i < kids.len() {
+                let kid = kids[i].to_usize()
+                if match p.ast.items[kid].kind { .Fn => true, _ => false } {
+                    p.ast.items[kid].impl_trait = trait_ty
+                    attach_impl(mut p, kid, target, tp0, tpl)
+                }
+                i += 1usize
+            }
             it.name = target_name
             it.extra = trait_name
             it.ty_params_start = tp0
@@ -2471,6 +2634,7 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
 pub fn parse_bytes(src: [u8], edition: Edition) -> ParseResult {
     let lexed = lex_bytes(src, edition, false)
     let mut p = Parser {
+        indents: line_indents(src),
         pos: 0usize,
         delim_depth: 0u32,
         depth: 0u32,

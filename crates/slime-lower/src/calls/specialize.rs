@@ -61,38 +61,17 @@ impl<'a> MirLowerCtx<'a> {
         call_id: HirId,
         recv_type_args: Option<&[Ty]>,
     ) -> Vec<Ty> {
-        let mut type_args: Vec<Ty> = if let Some(recv) = recv_type_args {
-            if hfn.impl_generics_count > 0 && recv.len() >= hfn.impl_generics_count {
-                let mut combined = recv[..hfn.impl_generics_count].to_vec();
-                if let Some(call_args) = self.check.call_type_args.get(&call_id) {
-                    let start = if self.check.call_trait_ids.contains_key(&call_id) {
-                        0
-                    } else {
-                        hfn.impl_generics_count.min(call_args.len())
-                    };
-                    for t in &call_args[start..] {
-                        combined.push(slime_check::ty::subst_ty(t, &self.type_args));
-                    }
-                }
-                combined
-            } else {
-                self.check
-                    .call_type_args
-                    .get(&call_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-                    .collect()
+        let checked = self.check.call_type_args.get(&call_id).map_or(&[][..], Vec::as_slice);
+        let mut type_args = Vec::with_capacity(hfn.generics.len());
+        // A direct method call records the substitutions in impl parameter
+        // order, even when the receiver stores them in a different order.
+        // A trait call can record only the method-local arguments.
+        if checked.len() < hfn.generics.len() {
+            if let Some(recv) = recv_type_args.and_then(|r| r.get(..hfn.impl_generics_count)) {
+                type_args.extend_from_slice(recv);
             }
-        } else {
-            self.check
-                .call_type_args
-                .get(&call_id)
-                .into_iter()
-                .flatten()
-                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-                .collect()
-        };
+        }
+        type_args.extend(checked.iter().map(|t| slime_check::ty::subst_ty(t, &self.type_args)));
         if type_args.len() < hfn.generics.len() {
             type_args.resize(hfn.generics.len(), Ty::Error);
         }
@@ -135,6 +114,7 @@ impl<'a> MirLowerCtx<'a> {
         let mut func = Function::new(name, ret_ty.clone(), span);
         func.needs = self.function_needs(hfn);
         func.is_no_alloc = hfn.attrs.is_no_alloc;
+        func.step_budget = hfn.attrs.max_steps;
         func.is_real_time = hfn.attrs.is_real_time;
         func.is_may_park = hfn.attrs.is_may_park;
         func.is_worker_blocking = hfn.attrs.is_worker_blocking;
@@ -450,8 +430,7 @@ impl<'a> MirLowerCtx<'a> {
         }
         let mut free_hls: Vec<HirLocalId> = Vec::new();
         collect_free_locals_expr(body, &bound, &mut free_hls);
-        let mut mut_free_hls: Vec<HirLocalId> = Vec::new();
-        collect_mut_free_locals_expr(body, &bound, &mut mut_free_hls);
+        let mut_free_hls = self.check.mutable_captures(self.hir, body, &bound);
 
         let name = format!("__{prefix}_{}", self.synth_counter);
         self.synth_counter += 1;
@@ -786,6 +765,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
@@ -795,6 +775,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32

@@ -12,6 +12,17 @@ impl Checker<'_> {
     ) -> Ty {
         match res {
             Resolution::Local(lid) => {
+                if self.is_fork_capture(*lid) {
+                    if let Some(reason) = self.local_types.get(lid)
+                        .and_then(|ty| t10::contains_interior_mutability(self.hir, &self.tctx.resolve(ty)))
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("`forks` cannot capture shared mutable state ({reason})"))
+                                .with_code("E0421")
+                                .with_primary(span, "read the value before forking and pass a snapshot"),
+                        );
+                    }
+                }
                 if let Some((_, split)) = self.split_owners.iter().find(|(owner, _)| owner == lid) {
                     self.diagnostics.push(Diagnostic::error("cannot use the original buffer during a mutable split")
                         .with_code("E0404").with_primary(span, "access overlaps the split views")
@@ -597,12 +608,15 @@ impl Checker<'_> {
                     Ty::Error
                 }
             },
-            Ty::TableStats => match field {
-                "len" | "capacity" | "holes" | "retired_slots" | "growth_count" | "bytes_used" => {
+            Ty::TableStats => {
+                if Ty::TABLE_STATS_FIELDS.contains(&field) {
                     Ty::Int(IntTy::Usize)
+                } else {
+                    self.diagnostics.push(Diagnostic::error(format!("TableStats has no field `{field}`"))
+                        .with_code("E0306").with_primary(field_span, "unknown table counter"));
+                    Ty::Error
                 }
-                _ => Ty::Error,
-            },
+            }
             Ty::ColumnsView { elem, fields } => {
                 if !fields.iter().any(|f| f == field) {
                     self.diagnostics.push(

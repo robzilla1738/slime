@@ -107,6 +107,21 @@ static int run_case(const uint8_t *ws, size_t n, int is_tx, uint64_t handle) {{
     return (atomic_load(&s_rec_dropped_events) > before_drops) ? -1 : 0;
 }}
 
+static int run_eof_case(const uint8_t *ws, size_t n, uint64_t handle) {{
+    rec_conn_t *c = find_or_alloc_conn_locked(handle, 1);
+    assert(c != NULL);
+    c->ws_upgraded = 1;
+    strcpy(c->req_id, "r1");
+    s_rec_complete = 1;
+    uint64_t before_drops = atomic_load(&s_rec_dropped_events);
+    ws_scan_frames_locked(c, ws, n, 0, 1000u);
+    assert(c->ws[0].have > 0u && atomic_load(&s_rec_dropped_events) == before_drops);
+    enc_net_read(handle, NULL, 0, 1001u);
+    int failed = (atomic_load(&s_rec_dropped_events) > before_drops && s_rec_complete == 0 && c->ws[0].have == 0u);
+    enc_net_close(handle, 1002u);
+    return failed ? -1 : 0;
+}}
+
 int main(void) {{
     s_rec_enabled = 1;
     s_rec_complete = 1;
@@ -135,21 +150,21 @@ int main(void) {{
     const uint8_t bad_msb[] = {{ 0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1 }};
     assert(run_case(bad_msb, sizeof(bad_msb), 0, 15u) == -1);
 
-    /* Truncated 1-byte header. */
+    /* Truncated prefixes stay buffered mid-stream and fail closed at EOF. */
     const uint8_t bad_t1[] = {{ 0x81 }};
-    assert(run_case(bad_t1, sizeof(bad_t1), 0, 16u) == -1);
+    assert(run_eof_case(bad_t1, sizeof(bad_t1), 16u) == -1);
 
     /* Truncated 16-bit extended length. */
     const uint8_t bad_t16[] = {{ 0x81, 126, 0x00 }};
-    assert(run_case(bad_t16, sizeof(bad_t16), 0, 17u) == -1);
+    assert(run_eof_case(bad_t16, sizeof(bad_t16), 17u) == -1);
 
     /* Truncated 64-bit extended length. */
     const uint8_t bad_t64[] = {{ 0x81, 127, 0, 0, 0, 0 }};
-    assert(run_case(bad_t64, sizeof(bad_t64), 0, 18u) == -1);
+    assert(run_eof_case(bad_t64, sizeof(bad_t64), 18u) == -1);
 
     /* Truncated masked payload. */
     const uint8_t bad_tmask[] = {{ 0x81, 0x84, 1, 2, 3, 4, 'a', 'b' }};
-    assert(run_case(bad_tmask, sizeof(bad_tmask), 0, 19u) == -1);
+    assert(run_eof_case(bad_tmask, sizeof(bad_tmask), 19u) == -1);
 
     assert(s_rec_complete == 0);
     puts("WS_ADV_C_OK");

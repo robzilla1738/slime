@@ -1,0 +1,72 @@
+//! Split signed PCM into a low band of floor-rounded pair averages followed by a high band of differences (second minus first). Odd trailing samples pass through at the end of the low band. Both directions require one output slot per input sample. Invalid coefficients leave the output untouched.
+
+@copy
+pub enum HaarLiftError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn half(x: i32) -> i32 {
+    if x < 0i32 && x % 2i32 != 0i32 { return x / 2i32 - 1i32 }
+    x / 2i32
+}
+
+@no_alloc
+pub fn forward(samples: [i16], mut bands: [i32]) -> Result<(), HaarLiftError> {
+    if bands.len() < samples.len() { return Err(.Capacity) }
+    let pairs = samples.len() / 2usize
+    let high = samples.len() - pairs
+    for i in 0usize..pairs {
+        let a = samples[i * 2usize].to_i32()
+        let b = samples[i * 2usize + 1usize].to_i32()
+        bands[i] = half(a + b)
+        bands[high + i] = b - a
+    }
+    if high > pairs { bands[pairs] = samples[samples.len() - 1usize].to_i32() }
+    Ok(())
+}
+
+@no_alloc
+fn fits(x: i32) -> bool { x >= -32768i32 && x <= 32767i32 }
+
+@no_alloc
+pub fn inverse(bands: [i32], mut samples: [i16]) -> Result<(), HaarLiftError> {
+    if samples.len() < bands.len() { return Err(.Capacity) }
+    let pairs = bands.len() / 2usize
+    let high = bands.len() - pairs
+    for i in 0usize..high {
+        if !fits(bands[i]) { return Err(.InvalidInput) }
+    }
+    for i in 0usize..pairs {
+        let detail = bands[high + i]
+        if detail < -65535i32 || detail > 65535i32 { return Err(.InvalidInput) }
+        let first = bands[i] - half(detail)
+        if !fits(first) || !fits(first + detail) { return Err(.InvalidInput) }
+    }
+    for i in 0usize..pairs {
+        let detail = bands[high + i]
+        let first = bands[i] - half(detail)
+        samples[2usize * i] = first.to_i16()
+        samples[2usize * i + 1usize] = (first + detail).to_i16()
+    }
+    if high > pairs { samples[bands.len() - 1usize] = bands[pairs].to_i16() }
+    Ok(())
+}
+
+test "example" {
+    let mut bands = [0i32; 3]
+    forward([-3i16, 2i16, 10i16], mut bands)?
+    assert bands[0usize] == -1i32 && bands[1usize] == 10i32 && bands[2usize] == 5i32
+    let mut back = [0i16; 3]
+    inverse(bands, mut back)?
+    assert back[0usize] == -3i16 && back[1usize] == 2i16 && back[2usize] == 10i16
+}
+
+test "reject invalid reconstruction before writing" {
+    let mut dst = [9i16; 4]
+    assert inverse([0i32, 32767i32, 0i32, 1i32], mut dst).is_err()
+    assert inverse([0i32, 0i32, 0i32, 2147483647i32], mut dst).is_err()
+    assert dst[0usize] == 9i16
+}

@@ -1,0 +1,43 @@
+//! Encode integers 1 through 3999 as canonical subtractive uppercase Roman numerals in ASCII. Return bytes written with no terminator. Fifteen bytes suffice. Errors leave output unchanged.
+
+@copy
+pub enum RomanNumbersError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn format_roman(value: u32, mut dst: [u8]) -> Result<usize, RomanNumbersError> {
+    if value == 0u32 || value > 3999u32 { return Err(.InvalidInput) }
+    let steps = [1000u32,900u32,500u32,400u32,100u32,90u32,50u32,40u32,10u32,9u32,5u32,4u32,1u32]
+    let letters = ["M","CM","D","CD","C","XC","L","XL","X","IX","V","IV","I"]
+    let mut buf = [0u8;15]
+    let mut n = 0usize
+    let mut x = value
+    for i in 0usize..steps.len() {
+        let raw = letters[i].as_bytes()
+        while x >= steps[i] {
+            for j in 0usize..raw.len() {
+                buf[n] = raw[j]
+                n += 1usize
+            }
+            x -= steps[i]
+        }
+    }
+    if dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n { dst[i] = buf[i] }
+    Ok(n)
+}
+
+test "example" {
+    let mut dst = [0u8; 15]
+    assert format_roman(49u32,mut dst)? == 4usize
+    assert dst[0usize] == 88u8 && dst[3usize] == 88u8
+}
+
+test "boundaries" {
+    let mut out = [0u8;15]
+    assert format_roman(3888u32,mut out)? == 15usize
+    assert format_roman(0u32,mut out).is_err()
+    assert format_roman(4000u32,mut out).is_err()
+}

@@ -1,0 +1,7 @@
+namespace csv
+
+test "same input changes quoting with delimiter" {
+    let input = b"a,b"
+    assert needs_quotes(input, Options.rfc4180())
+    assert !needs_quotes(input, Options.tsv())
+}

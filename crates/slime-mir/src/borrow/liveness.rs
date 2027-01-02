@@ -335,7 +335,7 @@ pub(crate) fn visit_stmt_uses_and_def<'a>(
                 }
                 Rvalue::BufferView { table, .. }
                 | Rvalue::FreezeBuffer { table }
-                | Rvalue::TableLen { table } => on_read(table),
+                | Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } | Rvalue::TableMetric { table, .. } => on_read(table),
                 Rvalue::TableContains { table, handle }
                 | Rvalue::TableGet { table, handle }
                 | Rvalue::TableGetMut { table, handle } => {
@@ -803,4 +803,105 @@ fn compute_liveness_inner(
         loan_ends,
         extended,
     }
+}
+
+/// Conservative closed storage intervals for compiler temporaries. A position
+/// is a whole instruction: the destination must not overwrite an operand even
+/// on its last use. The caller must also pin any implicit cleanup operands.
+pub fn temporary_intervals(func: &Function) -> Vec<Option<(usize, usize)>> {
+    let (order, _) = order_and_cycles(func);
+    let mut live = vec![LivePlaces::with_locals(func.locals.len()); func.blocks.len()];
+    let mut cur = LivePlaces::with_locals(func.locals.len());
+    solve_live_in(func, &order, &mut live, &mut cur, &mut Vec::new(), None);
+
+    let mut ranges = vec![(usize::MAX, 0usize); func.locals.len()];
+    let mut pinned: Vec<_> = func
+        .locals
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            i < func.param_count
+                || !l.is_temporary
+                || live[func.entry_block.index()].contains(&LocalId(i as u32))
+        })
+        .collect();
+
+    // Both ends of every live edge count, including jumps over a use in
+    // layout order and loop back edges. The order only affects compactness.
+    let mut pos = 0;
+    for &bi in &order {
+        let bb = &func.blocks[bi];
+        note_live(&live[bi], pos, &mut ranges);
+        for stmt in &bb.stmts {
+            match stmt {
+                Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+                    pinned[local.index()] = true;
+                }
+                Statement::Assign { place, rvalue, .. } => {
+                    if !place.is_plain_local() {
+                        pinned[place.local.index()] = true;
+                        note_place(place, pos, &mut ranges);
+                    }
+                    // Derived references and array slices can outlast the
+                    // last direct use of the aggregate's address.
+                    if let Rvalue::Borrow { place, .. } | Rvalue::Subslice { place, .. } = rvalue {
+                        pinned[place.local.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(local) = visit_stmt_uses_and_def(stmt, |p| note_place(p, pos, &mut ranges))
+            {
+                note_local(local.index(), pos, &mut ranges);
+            }
+            pos += 1;
+        }
+        if let Some(local) =
+            visit_term_uses_and_def(&bb.terminator, |p| note_place(p, pos, &mut ranges))
+        {
+            note_local(local.index(), pos, &mut ranges);
+        }
+        for_each_successor(&bb.terminator, |next| {
+            note_live(&live[next.index()], pos, &mut ranges)
+        });
+        pos += 1;
+    }
+    ranges
+        .into_iter()
+        .zip(pinned)
+        .map(|(range, fixed)| (!fixed && range.0 != usize::MAX).then_some(range))
+        .collect()
+}
+
+fn note_place(p: &Place, pos: usize, ranges: &mut [(usize, usize)]) {
+    note_local(p.local.index(), pos, ranges);
+    for projection in &p.projections {
+        if let Projection::Index(i) = projection {
+            note_local(i.index(), pos, ranges);
+        }
+    }
+}
+
+fn note_live(live: &LivePlaces, pos: usize, ranges: &mut [(usize, usize)]) {
+    for local in live.fields.keys() {
+        note_local(local.index(), pos, ranges);
+    }
+    for (group, &mask) in live.whole.occupied.iter().enumerate() {
+        let mut words = mask;
+        while words != 0 {
+            let word = group * 64 + words.trailing_zeros() as usize;
+            let mut bits = live.whole.words[word];
+            while bits != 0 {
+                note_local(word * 64 + bits.trailing_zeros() as usize, pos, ranges);
+                bits &= bits - 1;
+            }
+            words &= words - 1;
+        }
+    }
+}
+
+fn note_local(i: usize, pos: usize, ranges: &mut [(usize, usize)]) {
+    let range = &mut ranges[i];
+    range.0 = range.0.min(pos);
+    range.1 = pos;
 }

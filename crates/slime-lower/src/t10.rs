@@ -13,7 +13,7 @@ use slime_mir::{
 use slime_syntax::ast::ParamMode;
 
 use super::{
-    collect_free_locals_expr, collect_mut_free_locals_expr, collect_pattern_locals,
+    collect_free_locals_expr, collect_pattern_locals,
     BodyCtx, MirLowerCtx,
 };
 

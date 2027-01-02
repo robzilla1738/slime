@@ -1,0 +1,23 @@
+@copy
+struct Cell { weight: u32 }
+pub fn main() -> i32 {
+    let mut rows = table.<Cell>.with_capacity(3usize)
+    let a = rows.insert(Cell { weight: 9u32 })
+    let b = rows.insert(Cell { weight: 22u32 })
+    let c = rows.insert(Cell { weight: 6u32 })
+    rows.remove(b)
+    let old = rows.stats()
+    rows.reserve(9usize)
+    let now = rows.stats()
+    if old.len != 2usize || old.holes != 1usize || old.bytes_used != 8usize { return 1i32 }
+    if now.len != old.len || now.capacity < 11usize || now.growth_count <= old.growth_count { return 2i32 }
+    if rows.with_mut(b, |mut row| { row.weight = 1u32; row.weight }).is_some() { return 3i32 }
+    let pair = rows.pair_mut(c, a, |mut x, mut y| { x.weight += y.weight; y.weight += 1u32; x.weight })
+    if pair.unwrap_or(0u32) != 15u32 { return 4i32 }
+    rows.clear()
+    let newer = rows.insert(Cell { weight: 2u32 })
+    if rows.get(a).is_some() || rows.get(b).is_some() || rows.get(c).is_some() || !rows.get(newer).is_some() { return 5i32 }
+    let last = rows.stats()
+    if last.len != 1usize || last.bytes_used != 4usize || last.growth_count != now.growth_count { return 6i32 }
+    0i32
+}

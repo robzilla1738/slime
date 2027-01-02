@@ -1,0 +1,23 @@
+namespace msgpack
+
+test "review negative width transitions and UTF8 following a NUL" {
+    let w: Writer = Writer.with_capacity(2u64)
+    w.write_array_len(5u32)
+    w.write_int64(-33i64)
+    w.write_int64(-129i64)
+    w.write_int64(-32769i64)
+    w.write_int64(-2147483649i64)
+    w.write_str("q\0λ")?
+    let r: Reader = Reader.new(w.view_of())?
+    assert r.read_array_len()? == 5u32
+    assert r.read_int64()? == -33i64
+    assert r.read_int64()? == -129i64
+    assert r.read_int64()? == -32769i64
+    assert r.read_int64()? == -2147483649i64
+    let raw = r.read_str_bytes()?
+    assert raw.len() == 4u64
+    assert raw[1u64] == 0u8
+    assert raw[2u64] == 206u8
+    assert raw[3u64] == 187u8
+    r.expect_end()?
+}

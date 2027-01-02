@@ -176,6 +176,9 @@ impl Checker<'_> {
                 "raw_str" => (vec![], Ty::Str, false),
                 _ => return None,
             },
+            Ty::Slice(e) if method == "as_utf8" && self.tctx.resolve(e) == u8_ty => {
+                (vec![], Ty::Option(Box::new(Ty::Str)), false)
+            }
             Ty::Str if method == "as_bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
             Ty::String | Ty::Str if method == "bytes" => (vec![], Ty::Slice(Box::new(u8_ty)), false),
             Ty::String | Ty::Str if method == "chars" => (vec![], Ty::VecList(Box::new(Ty::Char)), false),
@@ -269,6 +272,7 @@ impl Checker<'_> {
             Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String if method == "clear" => {
                 (vec![], Ty::Unit, true)
             }
+            Ty::VecList(_) | Ty::String if method == "capacity" => (vec![], index, false),
             Ty::VecList(_) | Ty::String if method == "reserve" => (vec![index], Ty::Unit, true),
             Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) if method == "sort_by_key" => (
                 vec![Ty::Fn {

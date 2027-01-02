@@ -1,0 +1,14 @@
+fn inspect(flag: bool) -> Result<i32, i32> {
+    defer println(90i32)
+    errdefer println(80i32)
+    if flag {
+        defer println(70i32)
+        errdefer println(60i32)
+        return Err(50i32)
+    }
+    Ok(40i32)
+}
+fn main() {
+    match inspect(false) { Ok(a) => println(a), Err(b) => println(b), }
+    match inspect(true) { Ok(a) => println(a), Err(b) => println(b), }
+}

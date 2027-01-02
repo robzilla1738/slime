@@ -166,12 +166,14 @@ fn test_closures() -> i32 {
         "unexpected residual Blood markers {codes:?} in:\n{slime}"
     );
     assert!(
-        slime.contains("if v > 10 =>"),
+        // `fece6574` propagates `Opt.Some`'s `i32` payload type into match guards (`10i32`).
+        slime.contains("Opt.Some(v) if v > 10i32 => v * 2i32,"),
         "match guard lost or mangled:\n{slime}"
     );
     assert!(
-        slime.contains("while true"),
-        "while let did not lower to while true match:\n{slime}"
+        // `e9200a93` lowers `while expr is pat` directly to Slime's native `loop {`.
+        slime.contains("loop {"),
+        "while let did not lower to loop match:\n{slime}"
     );
     assert!(
         slime.contains("break"),

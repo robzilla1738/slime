@@ -9,6 +9,17 @@ impl Checker<'_> {
     // Keep large match arms out of this recursive frame. In debug builds their
     // temporaries otherwise consume stack even on a plain chain of operators.
     pub(crate) fn check_expr_inner(&mut self, expr: &HirExpr, expected: Option<&Ty>) -> Ty {
+        // A step is lowered inline. An early exit must never return from the
+        // parent or propagate an error past the other copies.
+        if self.fork_scope.is_some_and(|(_, depth)| depth == self.closure_depth)
+            && matches!(expr.kind, HirExprKind::Return(_) | HirExprKind::Try(_) | HirExprKind::Yield(_))
+        {
+            self.diagnostics.push(
+                Diagnostic::error("control flow cannot escape a `forks` step")
+                    .with_code("E0314")
+                    .with_primary(expr.span, "use a final expression for this copy's result"),
+            );
+        }
         match &expr.kind {
             HirExprKind::Literal(lit) => match lit {
                 Literal::Int { suffix, .. } => match suffix.as_deref() {
@@ -297,12 +308,12 @@ impl Checker<'_> {
                         Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) | Ty::Shared(_)
                     )
                 });
-                if !self.task_captures.is_empty()
+                if (self.fork_scope.is_some() || !self.task_captures.is_empty())
                     && !shared_handle
                     && (self.mut_access_exprs.contains(&base.id) || is_builtin_mutating_method(method))
                 {
                     if let Some(place) = self.extract_place_path(base) {
-                        self.check_task_write(&place, expr.span);
+                        self.check_captured_write(&place, expr.span);
                     }
                 }
                 if self.non_copy_index_ids.contains(&base.id)
@@ -357,15 +368,25 @@ impl Checker<'_> {
                 cond,
                 then_branch,
                 else_branch,
-            } => self.check_if(cond, then_branch, else_branch.as_deref(), expected),
+            } => {
+                let ty = self.check_if(cond, then_branch, else_branch.as_deref(), expected);
+                self.join_back_edges();
+                ty
+            }
             HirExprKind::When {
                 cond,
                 cond_span,
                 then_branch,
                 else_branch,
-            } => self.check_when(cond, *cond_span, then_branch, else_branch.as_deref(), expected),
+            } => {
+                let ty = self.check_when(cond, *cond_span, then_branch, else_branch.as_deref(), expected);
+                self.join_back_edges();
+                ty
+            }
             HirExprKind::Match { scrutinee, arms } => {
-                self.check_match(scrutinee, arms, expected, expr.span)
+                let ty = self.check_match(scrutinee, arms, expected, expr.span);
+                self.join_back_edges();
+                ty
             }
             HirExprKind::For {
                 label,
@@ -378,23 +399,25 @@ impl Checker<'_> {
                 if !self.tctx.unify(&cty, &Ty::Bool) {
                     self.type_mismatch(cond.span, &Ty::Bool, &cty);
                 }
-                self.loops.push((label.clone(), None));
+                self.loops.push(LoopEntry::new(label.clone(), None, self.in_scope_locals.len()));
                 let _ = self.check_block(body, Some(&Ty::Unit));
-                self.loops.pop();
+                self.finish_loop();
                 Ty::Unit
             }
             HirExprKind::Loop { label, body } => {
                 let result = expected.cloned().unwrap_or_else(|| self.tctx.fresh(InferKind::General));
-                self.loops.push((label.clone(), Some((result.clone(), false))));
+                self.loops.push(LoopEntry::new(
+                    label.clone(), Some(result.clone()), self.in_scope_locals.len(),
+                ));
                 let _ = self.check_block(body, None);
-                match self.loops.pop() {
-                    Some((_, Some((_, true)))) => self.tctx.resolve(&result),
+                match self.finish_loop() {
+                    Some((_, true)) => self.tctx.resolve(&result),
                     _ => Ty::Never,
                 }
             }
             HirExprKind::Break { label, value: val } => {
                 let target_idx = match label.as_deref() {
-                    Some(l) => self.loops.iter().rposition(|(lbl, _)| lbl.as_deref() == Some(l)),
+                    Some(l) => self.loops.iter().rposition(|entry| entry.label.as_deref() == Some(l)),
                     None => self.loops.len().checked_sub(1),
                 };
                 if let Some(idx) = target_idx {
@@ -423,11 +446,11 @@ impl Checker<'_> {
                     );
                 }
                 let result = match target_idx.and_then(|idx| self.loops.get_mut(idx)) {
-                    Some((_, Some((ty, seen)))) => {
+                    Some(LoopEntry { result: Some((ty, seen)), .. }) => {
                         *seen = true;
                         Some(ty.clone())
                     }
-                    Some((_, None)) if val.is_none() => None,
+                    Some(LoopEntry { result: None, .. }) if val.is_none() => None,
                     other => {
                         let message = match (other.is_none(), label.as_deref()) {
                             (true, Some(l)) => format!("use of undeclared label `'{l}`"),
@@ -449,11 +472,14 @@ impl Checker<'_> {
                         self.type_mismatch(expr.span, &ty, &actual);
                     }
                 }
+                if let Some(idx) = target_idx {
+                    self.record_loop_jump(idx, false);
+                }
                 Ty::Never
             }
             HirExprKind::Continue { label } => {
                 let target_idx = match label.as_deref() {
-                    Some(l) => self.loops.iter().rposition(|(lbl, _)| lbl.as_deref() == Some(l)),
+                    Some(l) => self.loops.iter().rposition(|entry| entry.label.as_deref() == Some(l)),
                     None => self.loops.len().checked_sub(1),
                 };
                 if let Some(idx) = target_idx {
@@ -491,6 +517,9 @@ impl Checker<'_> {
                             .with_code("E0314")
                             .with_primary(expr.span, "invalid continue"),
                     );
+                }
+                if let Some(idx) = target_idx {
+                    self.record_loop_jump(idx, true);
                 }
                 Ty::Never
             }
@@ -886,6 +915,35 @@ impl Checker<'_> {
         }
     }
 
+    fn record_loop_jump(&mut self, idx: usize, is_continue: bool) {
+        let entry = &mut self.loops[idx];
+        let outer = &self.in_scope_locals[..entry.outer_scope];
+        let moves = if is_continue { &mut entry.continue_moves } else { &mut entry.break_moves };
+        for (&id, &span) in &self.moved_locals {
+            if outer.contains(&id) {
+                moves.entry(id).or_insert(span);
+            }
+        }
+    }
+
+    // A continue can revisit this join with an outer owner already moved.
+    // A break reaches only the target loop's exit.
+    fn join_back_edges(&mut self) {
+        if let Some(entry) = self.loops.last() {
+            for (&id, &span) in &entry.continue_moves {
+                self.moved_locals.entry(id).or_insert(span);
+            }
+        }
+    }
+
+    pub(super) fn finish_loop(&mut self) -> Option<(Ty, bool)> {
+        let entry = self.loops.pop()?;
+        for (id, span) in entry.break_moves.into_iter().chain(entry.continue_moves) {
+            self.moved_locals.entry(id).or_insert(span);
+        }
+        entry.result
+    }
+
     fn check_if(
         &mut self,
         cond: &HirExpr,
@@ -936,10 +994,8 @@ impl Checker<'_> {
             self.view_branches.finish_arm(&mut self.borrowed_views, true);
             self.view_branches.end(&mut self.borrowed_views);
             self.moved_locals = before_moved;
-            // A diverging arm cannot reach the implicit else join.
-            // Inside a loop, break and continue also have type Never
-            // and can carry a move to a later iteration or loop exit.
-            if then_ty != Ty::Never || !self.loops.is_empty() {
+            // Jumps go to the target loop, not the implicit else arm.
+            if then_ty != Ty::Never {
                 for (k, v) in then_moved {
                     self.moved_locals.entry(k).or_insert(v);
                 }
@@ -1003,7 +1059,7 @@ impl Checker<'_> {
             self.view_branches.finish_arm(&mut self.borrowed_views, true);
             self.view_branches.end(&mut self.borrowed_views);
             self.moved_locals = before_moved;
-            if then_ty != Ty::Never || !self.loops.is_empty() {
+            if then_ty != Ty::Never {
                 for (k, v) in then_moved {
                     self.moved_locals.entry(k).or_insert(v);
                 }

@@ -64,3 +64,43 @@ pub fn tensor_swiglu_gate(value: f32, gate: f32, @uniform gate_bias: f32) -> f32
     let g = gate + gate_bias
     value * (g * sigmoid_f32(g))
 }
+
+/// Fused GEMM epilogue (`alpha * acc + beta * prev`) matching the
+/// `apple.mps.matrix_multiplication.f32` provider bridge in `slime-gpu::mps_gemm`.
+@cpu_gpu
+pub fn gemm_f32_tile_epilogue(
+    acc: f32,
+    prev: f32,
+    @uniform alpha: f32,
+    @uniform beta: f32,
+) -> f32 {
+    alpha * acc + beta * prev
+}
+
+/// Shape and leading-dimension guard matching `slime_gpu::mps_gemm::GemmF32Request::validate`.
+@no_alloc
+pub fn gemm_f32_provider_request_valid(
+    m: u32,
+    n: u32,
+    k: u32,
+    lda: u32,
+    ldb: u32,
+    ldc: u32,
+    trans_a: bool,
+    trans_b: bool,
+) -> bool {
+    let rows_a = if trans_a { k } else { m }
+    let cols_a = if trans_a { m } else { k }
+    let rows_b = if trans_b { n } else { k }
+    let cols_b = if trans_b { k } else { n }
+    if rows_a > 0u32 && cols_a > 0u32 && lda < cols_a {
+        return false
+    }
+    if rows_b > 0u32 && cols_b > 0u32 && ldb < cols_b {
+        return false
+    }
+    if m > 0u32 && n > 0u32 && ldc < n {
+        return false
+    }
+    true
+}

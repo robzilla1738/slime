@@ -1,5 +1,11 @@
 //! Rust item emitter: modules, uses, structs, enums, traits, impls, functions, tests, and derives.
 
+pub(crate) mod display;
+mod from_str;
+pub(crate) mod hasher;
+pub(crate) mod owned_iter;
+pub(crate) mod into_text;
+
 use crate::emit::Emitter;
 use crate::keywords::{escape_ident, escape_path_seg};
 use crate::lifetimes::{analyze_fn_borrows, has_lifetime_params, is_borrowed_type, is_known_copy_type};
@@ -11,14 +17,92 @@ use crate::types::{
     format_trait_bounds, translate_generic_params, translate_type, translate_where_clause,
 };
 use quote::ToTokens;
+use std::collections::BTreeSet;
 use syn::{
     Attribute, Fields, FnArg, ImplItem, Item, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct,
     ItemTrait, ItemUse, Pat, ReturnType, Signature, TraitItem, UseTree, Visibility,
 };
 
+fn trait_path(imp: &ItemImpl) -> Option<String> {
+    let (None, path, _) = imp.trait_.as_ref()? else { return None };
+    Some(path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("."))
+}
+
+fn standard_trait_paths(items: &[Item], module: &str, name: &str) -> BTreeSet<String> {
+    let mut local = crate::collect_file_local_names(items);
+    let mut imports = Vec::new();
+    for item in items {
+        if let Item::Use(import) = item {
+            let mut lines = Vec::new();
+            crate::collect_use_leaves(&import.tree, Vec::new(), &mut lines);
+            for line in lines {
+                let (path, alias) = line.split_once(" as ").unwrap_or_else(|| {
+                    (line.as_str(), line.rsplit('.').next().unwrap_or_default())
+                });
+                if matches!(alias, "std" | "core") && path != alias {
+                    local.insert(alias.to_owned());
+                }
+                if import.attrs.is_empty() {
+                    imports.push((path.to_owned(), alias.to_owned()));
+                }
+            }
+        }
+    }
+    let mut paths = BTreeSet::new();
+    for root in ["std", "core"] {
+        if local.contains(root) { continue; }
+        let prefix = format!("{root}.{module}");
+        let full = format!("{prefix}.{name}");
+        for (path, alias) in &imports {
+            if *path == prefix || path.strip_suffix(".self") == Some(prefix.as_str()) {
+                paths.insert(format!("{alias}.{name}"));
+            } else if *path == full {
+                paths.insert(alias.clone());
+            }
+        }
+        paths.insert(full);
+    }
+    paths
+}
+
+fn collect_shadowed_fn_traits(items: &[Item]) -> BTreeSet<String> {
+    let mut names = crate::collect_file_local_names(items);
+    for item in items {
+        let Item::Use(import) = item else { continue };
+        let mut leaves = Vec::new();
+        crate::collect_use_leaves(&import.tree, Vec::new(), &mut leaves);
+        for leaf in leaves {
+            let (path, alias) = leaf.split_once(" as ").unwrap_or((&leaf, ""));
+            let local = if alias.is_empty() {
+                path.rsplit('.').next().unwrap_or("")
+            } else {
+                alias
+            };
+            match (local, path) {
+                ("Fn", "std.ops.Fn" | "core.ops.Fn")
+                | ("FnMut", "std.ops.FnMut" | "core.ops.FnMut")
+                | ("FnOnce", "std.ops.FnOnce" | "core.ops.FnOnce") => {}
+                ("Fn" | "FnMut" | "FnOnce" | "std" | "core" | "*", _) => {
+                    names.insert(local.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
+        self.inline_scope = crate::parent_imports::InlineScope::new(&file.items);
+        self.text_bound = into_text::TextBound::for_items(&file.items);
+        self.shadowed_fn_traits = collect_shadowed_fn_traits(&file.items);
+        self.display_paths = display::paths(&file.items);
+        self.text_parsers = from_str::adapters(&file.items);
+        self.hasher = hasher::Hasher::for_items(&file.items);
+        self.owned_iter = owned_iter::OwnedIter::for_items(&file.items, &self.index);
+        syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
                 let first_line = item_start_line(first);
@@ -47,16 +131,24 @@ impl Emitter {
                     self.extra_root_priv_reexports.join(", ")
                 ));
             }
-            for (is_pub, m) in &self.extra_root_mods {
-                let kw = if *is_pub { "pub mod" } else { "mod" };
+            for (is_pub, m) in self.extra_root_mods.clone() {
+                let kw = if is_pub { "pub mod" } else { "mod" };
                 let root_p = if self.extra_root_mod_path.is_empty() {
                     "crate._crate_root"
                 } else {
                     self.extra_root_mod_path.as_str()
                 };
-                self.out.push_str(&format!(
-                    "{kw} {m} {{\n    pub use {root_p}.{m}.*\n}}\n"
-                ));
+                let path = format!("{root_p}.{m}");
+                self.out.push_str(&format!("{kw} {m} {{\n"));
+                self.indent += 1;
+                let local = std::mem::take(&mut self.file_local_names);
+                if !self.emit_glob_modules(&path, true) {
+                    self.write_indent();
+                    self.out.push_str(&format!("pub use {path}.*\n"));
+                }
+                self.file_local_names = local;
+                self.indent -= 1;
+                self.out.push_str("}\n");
             }
             self.out.push('\n');
         }
@@ -111,6 +203,11 @@ impl Emitter {
             }
             self.emit_item(item);
         }
+        self.emit_float_helpers();
+        self.emit_text_helpers();
+        self.text_bound.emit(&mut self.out, self.indent);
+        self.owned_iter.emit(&mut self.out, self.indent);
+        self.hasher.emit(&mut self.out, self.indent);
         if only_set.is_none() {
             self.flush_eof_comments();
         }
@@ -140,6 +237,12 @@ impl Emitter {
 
     /// Emits one Rust top-level or nested item as readable Slime.
     pub fn emit_item(&mut self, item: &Item) {
+        self.emit_scoped_item(item, false);
+    }
+
+    // Only module items can be shared through an extracted module. Slime
+    // block items remain lexical even when Rust spells a visibility there.
+    pub(crate) fn emit_scoped_item(&mut self, item: &Item, in_block: bool) {
         match item {
             Item::Use(iu) => self.emit_use(iu),
             Item::Mod(im) => self.emit_mod(im),
@@ -161,7 +264,7 @@ impl Emitter {
                 let val = self.render_expr(&ic.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                self.emit_vis(&ic.vis);
+                if !in_block { self.emit_vis(&ic.vis); }
                 self.out.push_str(&format!("const {name}: {} = {val}\n", ty.text));
             }
             Item::Static(ist) => {
@@ -180,7 +283,7 @@ impl Emitter {
                 let val = self.render_expr(&ist.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                self.emit_vis(&ist.vis);
+                if !in_block { self.emit_vis(&ist.vis); }
                 self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
             }
             Item::Type(it) => {
@@ -201,7 +304,7 @@ impl Emitter {
             Item::Enum(ie) => self.emit_enum(ie),
             Item::Trait(tr) => self.emit_trait(tr),
             Item::Impl(imp) => self.emit_impl(imp),
-            Item::Fn(func) => self.emit_fn(func, None),
+            Item::Fn(func) => self.emit_fn(func, None, in_block),
             Item::ForeignMod(fm) => {
                 let line = fm.abi.extern_token.span.start().line;
                 let obs = obligations_for_foreign_mod(fm, &mut self.obligation_counter);
@@ -313,6 +416,16 @@ impl Emitter {
             // First rewrite `crate.<sym>` imports targeting extracted `_crate_root` items/modules,
             // then emit a forwarding shim module if the rewritten path names a known module.
             for rewritten in self.rewrite_crate_use(&line) {
+                if is_omitted_rust_std_import(&rewritten) {
+                    self.write_indent();
+                    self.out.push_str(&format!("// rust import omitted: {rewritten}\n"));
+                    continue;
+                }
+                if let Some(path) = rewritten.strip_suffix(".*") {
+                    if self.emit_glob_modules(path, !matches!(iu.vis, Visibility::Inherited)) {
+                        continue;
+                    }
+                }
                 if let Some((alias, target_mod)) = self.match_module_reexport(&rewritten) {
                     if !self.file_local_names.contains(&alias) {
                         self.write_indent();
@@ -335,6 +448,27 @@ impl Emitter {
                 self.out.push_str(&format!("use {rewritten}\n"));
             }
         }
+    }
+
+    // Return true only when the forwarded names exhaust the glob.
+    fn emit_glob_modules(&mut self, path: &str, public: bool) -> bool {
+        let Some(local) = path.strip_prefix("crate.") else { return false };
+        let original = if self.index.glob_modules.contains_key(local) {
+            local.to_owned()
+        } else {
+            local.strip_prefix("_crate_root.").unwrap_or(local).replacen("._crate_root.", ".", 1)
+        };
+        let Some(surface) = self.index.glob_modules.get(&original).cloned() else {
+            return false;
+        };
+        let visibility = if public { "pub " } else { "" };
+        for (name, target) in surface.modules {
+            if self.file_local_names.insert(name.clone()) {
+                self.write_indent();
+                self.out.push_str(&format!("{visibility}mod {name} {{ pub use crate.{target}.* }}\n"));
+            }
+        }
+        !surface.has_items
     }
 
     fn match_module_reexport(&self, line: &str) -> Option<(String, String)> {
@@ -458,7 +592,8 @@ impl Emitter {
                 };
                 if let Some(target) = self.crate_use_rewrites.get(&lookup_key) {
                     if let Some(a) = alias {
-                        rewritten.push(format!("{target} as {a}"));
+                        let source = target.split_once(" as ").map_or(target.as_str(), |(s, _)| s);
+                        rewritten.push(format!("{source} as {a}"));
                     } else {
                         rewritten.push(target.clone());
                     }
@@ -500,7 +635,14 @@ impl Emitter {
         };
         let best_match = crate::lookup_crate_use_rewrite(&lookup_path, &self.crate_use_rewrites);
         if let Some((key, target)) = best_match {
+            if target.is_empty() && key.ends_with(".*") {
+                // The entire glob is shadowed by explicit bindings.
+                return Vec::new();
+            }
             let tail = lookup_path.strip_prefix(key).and_then(|t| t.strip_prefix('.'));
+            let target = if tail.is_some() || alias.is_some() {
+                target.split_once(" as ").map_or(target, |(s, _)| s)
+            } else { target };
             return match (tail, alias) {
                 (Some(t), Some(a)) => vec![format!("{target}.{t} as {a}")],
                 (Some(t), None) => vec![format!("{target}.{t}")],
@@ -518,6 +660,25 @@ impl Emitter {
         self.emit_non_test_cfg(&im.attrs, line);
         let name = escape_ident(&im.ident.to_string());
         if let Some((_, items)) = &im.content {
+            let was_root = std::mem::replace(&mut self.is_root_file, false);
+            let path_len = self.module_path.len();
+            self.module_path.push_str("::");
+            self.module_path.push_str(&name);
+            let (scope, inherited) = self.inline_scope.child(items);
+            let inherited = inherited.map(|lines| {
+                lines.into_iter().flat_map(|line| self.rewrite_crate_use(&line)).collect()
+            });
+            let parent_scope = std::mem::replace(&mut self.inline_scope, scope);
+            let parent_glob = std::mem::replace(&mut self.super_glob_lines, inherited);
+            let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
+            let parent_hasher = std::mem::replace(&mut self.hasher, hasher::Hasher::for_items(items));
+            let parent_iter = std::mem::replace(&mut self.owned_iter, owned_iter::OwnedIter::for_items(items, &self.index));
+            let parent_parsers = std::mem::replace(&mut self.text_parsers, from_str::adapters(items));
+            let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
+            let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
+            let parent_fn_shadows = std::mem::replace(&mut self.shadowed_fn_traits, collect_shadowed_fn_traits(items));
+            let parent_casts = std::mem::take(&mut self.float_casts);
+            let parent_helpers = std::mem::take(&mut self.text_helpers);
             let prev_test = self.in_test_context;
             if is_cfg_test {
                 self.in_test_context = true;
@@ -531,6 +692,24 @@ impl Emitter {
                 self.flush_comments_before(line, false);
                 self.emit_item(sub);
             }
+            self.emit_float_helpers();
+            self.emit_text_helpers();
+            self.text_bound.emit(&mut self.out, self.indent);
+            self.owned_iter.emit(&mut self.out, self.indent);
+            self.hasher.emit(&mut self.out, self.indent);
+            self.hasher = parent_hasher;
+            self.owned_iter = parent_iter;
+            self.text_bound = parent_text;
+            self.shadowed_fn_traits = parent_fn_shadows;
+            self.float_casts = parent_casts;
+            self.text_helpers = parent_helpers;
+            self.display_paths = parent_display;
+            self.text_parsers = parent_parsers;
+            self.file_local_names = parent_names;
+            self.inline_scope = parent_scope;
+            self.super_glob_lines = parent_glob;
+            self.module_path.truncate(path_len);
+            self.is_root_file = was_root;
             let end_line = im
                 .content
                 .as_ref()
@@ -891,6 +1070,9 @@ impl Emitter {
     }
 
     fn emit_impl(&mut self, imp: &ItemImpl) {
+        let inherent = from_str::inherent(imp, &self.text_parsers)
+            .or_else(|| self.owned_iter.inherent(imp));
+        let imp = inherent.as_ref().unwrap_or(imp);
         let line = imp.impl_token.span.start().line;
         self.emit_doc_attrs(&imp.attrs);
         self.emit_non_test_cfg(&imp.attrs, line);
@@ -905,7 +1087,23 @@ impl Emitter {
         }
         let gens = translate_generic_params(&imp.generics, Some(&target.text));
         let wc = translate_where_clause(imp.generics.where_clause.as_ref(), Some(&target.text));
+        // Match the inherent constructor emitted by #[derive(Default)].
+        let default_impl = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+            self.index.is_std_default(path.segments.iter())
+                && matches!(imp.items.as_slice(), [ImplItem::Fn(f)] if f.sig.ident == "default" && f.sig.inputs.is_empty())
+        });
+        let is_display = display::is_display(imp, &self.display_paths);
+        let adapter = match imp.items.as_slice() {
+            [ImplItem::Fn(m)] if is_display
+                && !self.index.method_rets.contains_key(&(crate::types::strip_generic_args(&target.text).to_owned(), "to_string".into())) =>
+            {
+                display::adapter(m)
+            }
+            _ => None,
+        };
         let trait_prefix = match &imp.trait_ {
+            Some(_) if default_impl || adapter.is_some() => String::new(),
+            Some(_) if self.hasher.matches(imp) => "RustHasher for ".to_owned(),
             Some((_, path, _)) => {
                 let tp = crate::types::translate_type_path(path, Some(&target.text));
                 if let Some((code, msg)) = tp.note {
@@ -928,7 +1126,9 @@ impl Emitter {
                     let fline = mf.sig.fn_token.span.start().line;
                     self.flush_comments_before(first_token_line(mf, fline), false);
                     let qname = format!("{}.{}", target.text, mf.sig.ident);
-                    self.emit_method(mf, &qname);
+                    let public = Visibility::Public(Default::default());
+                    let vis = if default_impl || adapter.is_some() { &public } else { &mf.vis };
+                    self.emit_method(adapter.as_ref().unwrap_or(mf), &qname, vis, is_display && adapter.is_none());
                     if idx + 1 < total_items {
                         self.out.push('\n');
                     }
@@ -967,13 +1167,16 @@ impl Emitter {
         self.in_trait_impl = prev_in_trait_impl;
     }
 
-    fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str) {
+    fn emit_method(&mut self, mf: &syn::ImplItemFn, qname: &str, vis: &Visibility, unresolved_display: bool) {
         let line = mf.sig.fn_token.span.start().line;
         let is_test = has_test_attr(&mf.attrs) || self.in_test_context;
         self.emit_doc_attrs(&mf.attrs);
         self.begin_fn(qname.to_owned());
         self.push_type_scope();
         self.emit_non_test_cfg(&mf.attrs, line);
+        if unresolved_display {
+            self.flag("M_DISPLAY", line, "formatter state or conflicting to_string method requires manual conversion");
+        }
         let prev_unsafe = self.in_unsafe;
         if mf.sig.unsafety.is_some() {
             let ob = obligation_for_unsafe_fn(&mf.sig, qname, &mut self.obligation_counter);
@@ -985,8 +1188,9 @@ impl Emitter {
             self.flag("M_ASYNC", line, "async method requires Slime task/channel rewrite");
         }
         self.write_indent();
-        self.emit_vis(&mf.vis);
-        let prelude = self.emit_fn_sig(&mf.sig, true);
+        self.emit_vis(vis);
+        let specialized = self.text_bound.specialize(&mf.sig);
+        let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&mf.sig), true);
         self.out.push(' ');
         self.emit_block_with_prelude(&mf.block, &prelude);
         self.out.push('\n');
@@ -995,7 +1199,7 @@ impl Emitter {
         self.end_fn(qname.to_owned(), line, is_test);
     }
 
-    fn emit_fn(&mut self, func: &ItemFn, qprefix: Option<&str>) {
+    fn emit_fn(&mut self, func: &ItemFn, qprefix: Option<&str>, in_block: bool) {
         let line = func.sig.fn_token.span.start().line;
         let raw_name = func.sig.ident.to_string();
         let qname = match qprefix {
@@ -1042,8 +1246,9 @@ impl Emitter {
         }
 
         self.write_indent();
-        self.emit_vis(&func.vis);
-        let prelude = self.emit_fn_sig(&func.sig, true);
+        if !in_block { self.emit_vis(&func.vis); }
+        let specialized = self.text_bound.specialize(&func.sig);
+        let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&func.sig), true);
         self.out.push(' ');
         self.emit_block_with_prelude(&func.block, &prelude);
         self.out.push('\n');
@@ -1053,6 +1258,8 @@ impl Emitter {
     }
 
     fn emit_fn_sig(&mut self, sig: &Signature, include_from: bool) -> Vec<String> {
+        let hasher = self.hasher.specialize(sig);
+        let sig = hasher.as_ref().unwrap_or(sig);
         let line = sig.fn_token.span.start().line;
         let fname = escape_ident(&sig.ident.to_string());
         let self_ty_owned = self.self_ty_name.clone();
@@ -1069,7 +1276,7 @@ impl Emitter {
                 FnArg::Receiver(r) => {
                     if let Some(st) = self_ty {
                         let depth = if r.reference.is_some() && !self.in_unsafe { 1 } else { 0 };
-                        self.bind_local_info("self", st, depth);
+                        self.bind_reference("self", st, depth, r.reference.is_some() && r.mutability.is_some());
                     }
                     if r.reference.is_some() && r.mutability.is_some() {
                         params.push("mut self".to_owned());
@@ -1081,7 +1288,11 @@ impl Emitter {
                 }
                 FnArg::Typed(pt) => {
                     let mut is_local_mut = false;
-                    let mapped = translate_type(&pt.ty, self_ty);
+                    let impl_fn = self.translate_impl_fn_param(&pt.ty, self_ty);
+                    let (override_mode, mapped) = match impl_fn {
+                        Some((mode, m)) => (Some(mode), m),
+                        None => (None, translate_type(&pt.ty, self_ty)),
+                    };
                     if let Some((code, msg)) = mapped.note {
                         self.flag(code, line, msg);
                     }
@@ -1089,12 +1300,14 @@ impl Emitter {
                         Pat::Ident(pi) if pi.ident != "_" => {
                             is_local_mut = pi.mutability.is_some();
                             let nm = escape_ident(&pi.ident.to_string());
-                            let depth = if self.in_unsafe {
+                            let depth = if self.in_unsafe || override_mode.is_some() {
                                 0
                             } else {
                                 crate::emit_expr::safe_ref_depth_of_type(&pt.ty)
                             };
-                            self.bind_local_info(nm.clone(), mapped.text.clone(), depth);
+                            let mutable = override_mode.is_none()
+                                && matches!(pt.ty.as_ref(), syn::Type::Reference(r) if r.mutability.is_some());
+                            self.bind_reference(nm.clone(), mapped.text.clone(), depth, mutable);
                             nm
                         }
                         Pat::Wild(_) | Pat::Ident(_) => {
@@ -1109,11 +1322,15 @@ impl Emitter {
                             tmp
                         }
                     };
-                    let mode_prefix = match pt.ty.as_ref() {
-                        syn::Type::Reference(tr) if tr.mutability.is_some() => "mut ",
-                        syn::Type::Reference(_) => "",
-                        other if !is_known_copy_type(other) && !is_borrowed_type(other) => "take ",
-                        _ => "",
+                    let mode_prefix = if let Some(m) = override_mode {
+                        m
+                    } else {
+                        match pt.ty.as_ref() {
+                            syn::Type::Reference(tr) if tr.mutability.is_some() => "mut ",
+                            syn::Type::Reference(_) => "",
+                            other if !is_known_copy_type(other) && !is_borrowed_type(other) => "take ",
+                            _ => "",
+                        }
                     };
                     // In Rust, `mut x: T` (by value) mutates a local copy, not the caller's binding.
                     if is_local_mut && mode_prefix != "mut " && !pname.starts_with("_unused_") {
@@ -1146,6 +1363,107 @@ impl Emitter {
         self.out
             .push_str(&format!("fn {fname}{gens}({}){ret_str}{wc}", params.join(", ")));
         prelude
+    }
+
+    fn translate_impl_fn_param(
+        &self,
+        ty: &syn::Type,
+        self_ty: Option<&str>,
+    ) -> Option<(&'static str, crate::types::MappedType)> {
+        let mut inner = ty;
+        loop {
+            match inner {
+                syn::Type::Paren(p) => inner = &p.elem,
+                syn::Type::Group(g) => inner = &g.elem,
+                _ => break,
+            }
+        }
+        let (is_ref, is_mut_ref, it) = match inner {
+            syn::Type::Reference(tr) => {
+                let mut target = tr.elem.as_ref();
+                loop {
+                    match target {
+                        syn::Type::Paren(p) => target = &p.elem,
+                        syn::Type::Group(g) => target = &g.elem,
+                        _ => break,
+                    }
+                }
+                let syn::Type::ImplTrait(it) = target else {
+                    return None;
+                };
+                (true, tr.mutability.is_some(), it)
+            }
+            syn::Type::ImplTrait(it) => (false, false, it),
+            _ => return None,
+        };
+        if it.bounds.len() != 1 {
+            return None;
+        }
+        let syn::TypeParamBound::Trait(tb) = it.bounds.first()? else {
+            return None;
+        };
+        if tb.lifetimes.is_some() || !matches!(tb.modifier, syn::TraitBoundModifier::None) {
+            return None;
+        }
+        let path_str = tb
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
+        let kind = match path_str.as_str() {
+            "Fn" | "std::ops::Fn" | "core::ops::Fn" => "Fn",
+            "FnMut" | "std::ops::FnMut" | "core::ops::FnMut" => "FnMut",
+            "FnOnce" | "std::ops::FnOnce" | "core::ops::FnOnce" => "FnOnce",
+            _ => return None,
+        };
+        let is_bare = tb.path.segments.len() == 1;
+        let root_seg = tb.path.segments.first().map(|s| s.ident.to_string());
+        if (is_bare
+            && (self.shadowed_fn_traits.contains(kind)
+                || self.shadowed_fn_traits.contains("*")))
+            || (!is_bare
+                && root_seg
+                    .as_deref()
+                    .is_some_and(|r| self.shadowed_fn_traits.contains(r)))
+        {
+            return None;
+        }
+        let mode = match (kind, is_ref, is_mut_ref) {
+            ("Fn", false, false) | ("Fn", true, false) | ("FnOnce", false, false) => "take ",
+            _ => return None,
+        };
+        let last = tb.path.segments.last()?;
+        let syn::PathArguments::Parenthesized(pargs) = &last.arguments else {
+            return None;
+        };
+        let mut note = None;
+        let mut inputs = Vec::with_capacity(pargs.inputs.len());
+        for arg_ty in &pargs.inputs {
+            let mapped = translate_type(arg_ty, self_ty);
+            if note.is_none() {
+                note = mapped.note;
+            }
+            inputs.push(mapped.text);
+        }
+        let ret = match &pargs.output {
+            ReturnType::Default => String::new(),
+            ReturnType::Type(_, rty) => {
+                let mapped = translate_type(rty, self_ty);
+                if note.is_none() {
+                    note = mapped.note;
+                }
+                format!(" -> {}", mapped.text)
+            }
+        };
+        Some((
+            mode,
+            crate::types::MappedType {
+                text: format!("{kind}({}){ret}", inputs.join(", ")),
+                note,
+            },
+        ))
     }
 
     fn emit_vis(&mut self, vis: &Visibility) {

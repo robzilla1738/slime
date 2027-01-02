@@ -1,5 +1,6 @@
 //! Infer transfer requirements from generic bodies. Store only direct facts
 //! between edits, so removing a transfer also removes its transitive effects.
+use super::layout::SpecializationFlow;
 use super::t12::{transfer_error, Boundary};
 use super::{remap_nominal_ty, CheckResult, Checker, HirIdMap};
 use crate::ty::Ty;
@@ -44,16 +45,50 @@ struct CallSites {
     spellings: Option<Arc<BTreeMap<u32, String>>>,
 }
 
+impl CallSites {
+    fn instances<'a>(
+        &'a self,
+        key: (DefId, DefId),
+        args: &'a HirIdMap<Vec<Ty>>,
+        previous: Option<&'a CheckResult>,
+    ) -> impl Iterator<Item = (&'a Call, &'a [Ty])> {
+        // Unchanged bodies still live in the previous revision. Read their
+        // type table in place until the checker merges revisions.
+        let prior = previous.and_then(|old| {
+            let base = old.transfers.callers.get(&key)?.node_start;
+            Some((base, &old.call_type_args))
+        });
+        self.calls.iter().map(move |call| {
+            let types = args
+                .get(&HirId(self.node_start + call.node))
+                .or_else(|| {
+                    let (base, table) = prior?;
+                    table.get(&HirId(base + call.node))
+                })
+                .expect("checked generic instance has type arguments");
+            (call, types.as_slice())
+        })
+    }
+}
+
 /// Direct requirements and incoming generic specializations. Ordering by (callee, caller)
 /// lets validation visit one callee's sites in definition order without
 /// building a second index on each edit.
 #[derive(Default, Debug, Clone)]
 pub struct TransferFacts {
+    // Positions survive edits that renumber locals or shift the body.
+    consumed_params: HashSet<(DefId, usize)>,
     requirements: BTreeMap<DefId, Vec<(u32, Boundary, Location)>>,
     callers: BTreeMap<(DefId, DefId), CallSites>,
 }
 
 impl Checker<'_> {
+    pub(super) fn record_sum_transfer(&mut self, local: slime_hir::LocalId) {
+        let Some(id) = self.current_fn_id else { return };
+        let Some(&index) = self.sum_bindings.get(&local) else { return };
+        self.transfers.consumed_params.insert((id, index));
+    }
+
     pub(super) fn check_boundary(
         &mut self,
         ty: &Ty,
@@ -132,6 +167,11 @@ impl Checker<'_> {
             };
             retained(owner).then_some(owner)
         };
+        for &(id, index) in &old.transfers.consumed_params {
+            if let Some(owner) = retained_owner(id) {
+                self.transfers.consumed_params.insert((owner, index));
+            }
+        }
         for (&id, requirements) in &old.transfers.requirements {
             if let Some(owner) = retained_owner(id) {
                 self.transfers
@@ -186,6 +226,48 @@ impl Checker<'_> {
 }
 
 impl TransferFacts {
+    /// True when a built-in sum parameter passes an owned payload out of its match.
+    pub fn consumes_param(&self, owner: DefId, index: usize) -> bool {
+        self.consumed_params.contains(&(owner, index))
+    }
+
+    fn check_specializations(
+        &self,
+        hir: &HirModule,
+        args: &HirIdMap<Vec<Ty>>,
+        previous: Option<&CheckResult>,
+        diagnostics: &mut DiagnosticBag,
+    ) {
+        let mut flow = SpecializationFlow::new();
+        for (&key @ (callee, owner), sites) in &self.callers {
+            if !hir.fns.get(&owner).is_some_and(|f| !f.generics.is_empty()) {
+                continue;
+            }
+            for (call, types) in sites.instances(key, args, previous) {
+                flow.record(owner, callee, types, (callee, call.location));
+            }
+        }
+
+        let mut reported = HashSet::new();
+        for (owner, (callee, location)) in flow.unbounded() {
+            if reported.insert(owner) {
+                let def = &hir.defs[owner.0 as usize];
+                let target = &hir.defs[callee.0 as usize];
+                diagnostics.push(
+                    Diagnostic::error(format!(
+                        "unbounded generic specialization of `{}` through `{}`",
+                        def.name, target.name
+                    ))
+                    .with_code("E0408")
+                    .with_primary(
+                        location.resolve(def.span),
+                        "recursive arguments gain a layer on every cycle",
+                    ),
+                );
+            }
+        }
+    }
+
     pub(super) fn validate(
         &self,
         hir: &HirModule,
@@ -193,6 +275,7 @@ impl TransferFacts {
         previous: Option<&CheckResult>,
         diagnostics: &mut DiagnosticBag,
     ) {
+        self.check_specializations(hir, args, previous, diagnostics);
         let mut pending = VecDeque::new();
         let mut seen = HashSet::new();
         for (&owner, requirements) in &self.requirements {
@@ -206,26 +289,13 @@ impl TransferFacts {
         while let Some((callee, index, boundary, origin)) = pending.pop_front() {
             let range = (callee, DefId(0))..=(callee, DefId(u32::MAX));
             for (&key @ (_, owner), sites) in self.callers.range(range) {
-                // Unchanged bodies still live in the previous revision. Read
-                // their type table in place until the checker merges revisions.
-                let prior = previous.and_then(|old| {
-                    let base = old.transfers.callers.get(&key)?.node_start;
-                    Some((base, &old.call_type_args))
-                });
                 let mut require = |i, mode| {
                     if seen.insert((owner, i, mode)) {
                         pending.push_back((owner, i, mode, origin));
                     }
                 };
                 let mut last: Option<(Ty, Option<String>)> = None;
-                for call in sites.calls.iter() {
-                    let types = args
-                        .get(&HirId(sites.node_start + call.node))
-                        .or_else(|| {
-                            let (base, table) = prior?;
-                            table.get(&HirId(base + call.node))
-                        })
-                        .expect("checked generic instance has type arguments");
+                for (call, types) in sites.instances(key, args, previous) {
                     let Some(arg) = types.get(index as usize) else {
                         continue;
                     };

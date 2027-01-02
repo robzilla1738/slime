@@ -1,0 +1,32 @@
+// Traverse past equal non-empty siblings. The distinguishing value is a
+// scalar after the recursive child vector, under an option.
+struct Level { children: Vec<Branch>, score: Option<i64> }
+enum Branch { Tip, Sub(Level), Alternate(Vec<Branch>) }
+
+fn tree(depth: usize, final_score: i64, capacity: usize) -> Branch {
+    let mut next: Vec<Branch> = Vec.with_capacity(capacity)
+    next.push(.Tip)
+    if depth > 0usize {
+        next.push(tree(depth-1usize, final_score, capacity))
+        next.push(.Tip)
+    }
+    let score = if depth == 0usize { Some(final_score) } else { None }
+    .Sub(Level { children: next, score: score })
+}
+fn equal(a: Branch, b: Branch) -> bool { a == b }
+
+pub fn main() -> i32 {
+    let a = tree(19usize, -13i64, 3usize)
+    let b = tree(19usize, -13i64, 17usize)
+    let c = tree(19usize, 13i64, 3usize)
+    let d = tree(18usize, -13i64, 3usize)
+    if !equal(a,b) { return 1 }
+    if equal(a,c) { return 2 }
+    if equal(d,b) { return 3 }
+    if a != b { return 4 }
+    if c == d { return 5 }
+    let mut leaves:Vec<Branch> = Vec.new()
+    leaves.push(.Tip)
+    if a == .Alternate(leaves) { return 6 }
+    0
+}

@@ -57,6 +57,7 @@ Method receivers follow `self`, `mut self` (no `mut` before the dot), and `take 
 ### 1.2.1 Lifetime-Free Returned Views (`view` / `mut` / `from`)
 - Functions may return **`view T`**, **`mut T`**, `str`, `[T]`, `Option<view T>`, `Result<str, E>`, or tuples tied automatically to `self` or a single borrowable parameter via bitmask return-loan tracking (`slime-check/src/views.rs`).
 - Multi-source functions, `let` bindings, and view-carrying parameters declare contextual **`from a, b`** (`E0409` on undeclared/unknown sources, `E0404` on conflicting mutation of a source while the view is live).
+- **Proposed for v0.1.0** — `v.copied()` reads a `T` from `view T` or `mut T` when `T` is Copy. The read leaves the owner in place. It does not clone a collection or duplicate a mutable loan. Generic callers must prove Copy. In a bound such as `P: Lookup<u64>`, the declared argument determines the type of the borrowed result.
 - Direct place mutation works through returned mutable views (`shop.item_mut().stock += 2u32`).
 
 ### 1.2.2 Zero-Copy `view struct`, Spans & `Owned<V>`

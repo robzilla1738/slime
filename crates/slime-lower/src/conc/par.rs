@@ -10,9 +10,6 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: slime_hir::HirId,
         span: MirSpan,
     ) -> Operand {
-        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
-            return Operand::Const(ConstValue::Unit);
-        };
         let out_chk = self
             .check
             .expr_types
@@ -20,6 +17,22 @@ impl<'a> MirLowerCtx<'a> {
             .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             .unwrap_or(Ty::Unit);
         let elem_ty = self.lower_checked_ty(&out_chk);
+        let sum = self.lower_par_for_carrier(bc, for_expr, elem_ty, span);
+        // Each merge adds modulo the carrier width. Projecting once at the
+        // end preserves the low bits of every intermediate wrapping sum.
+        crate::mir_lower::wrap_to_source_width(bc, Some(&out_chk), sum, span)
+    }
+
+    fn lower_par_for_carrier(
+        &mut self,
+        bc: &mut BodyCtx,
+        for_expr: &HirExpr,
+        elem_ty: Type,
+        span: MirSpan,
+    ) -> Operand {
+        let HirExprKind::For { binders, iter, body, .. } = &for_expr.kind else {
+            return Operand::Const(ConstValue::Unit);
+        };
         let is_float = elem_ty.is_float();
         let zero = match elem_ty {
             Type::F64 => ConstValue::F64(0.0),
@@ -62,6 +75,7 @@ impl<'a> MirLowerCtx<'a> {
                 let len = crate::mir_lower::emit_cast(bc, slime_mir::CastKind::U32ToU64, len32, Type::U64, span);
                 let st = self.place_ty(&bc.func, &sp);
                 let holder = if sp.is_plain_local() { sp.local } else { bc.value_local(Operand::Copy(sp), st, span) };
+                self.record_view_width(bc, holder, iter);
                 (holder, len)
             }
             Some(Ty::ColumnsView { .. }) => {
@@ -254,6 +268,7 @@ impl<'a> MirLowerCtx<'a> {
                 place = place.deref();
             }
             let pty = self.place_ty(&bc.func, &place);
+            let shape = bc.func.place_narrow_shape(&self.module, &place);
             let slice_cap = match pty {
                 Type::Table(_) => {
                     let view = self.buffer_view(bc, place, true, span);
@@ -294,6 +309,9 @@ impl<'a> MirLowerCtx<'a> {
                 _ => None,
             };
             if let Some((ty, op)) = slice_cap {
+                if let (Some(shape), Operand::Move(view)) = (shape, &op) {
+                    crate::mir_lower::core::types::insert_local_shape(&mut bc.func, view.local, shape);
+                }
                 captured.retain(|&c| c != hl);
                 out_caps.push(EnvCap { hl: Some(hl), ty, op });
             }
@@ -421,7 +439,34 @@ impl<'a> MirLowerCtx<'a> {
         );
         lbc.fork(cond, body_bb, done_bb, span);
         lbc.cur_block = body_bb;
+        let fork = matches!(mode, ParLeafMode::Fork { .. });
         match mode {
+            ParLeafMode::Fork { world, ordinal, retain_world } => {
+                let snapshot = lbc.locals[&world];
+                let world_ty = lbc.func.locals[snapshot.index()].ty.clone();
+                // Clone the immutable environment value inside the loop, once
+                // per index. Never mutate the snapshot shared by a whole chunk.
+                let local = lbc.func.add_local("__fork_world", world_ty, true, span);
+                lbc.emit(Statement::Assign {
+                    place: Place::local(local),
+                    rvalue: Rvalue::Use(Operand::copy_local(snapshot)),
+                    span,
+                });
+                lbc.locals.insert(world, local);
+                let index = lbc.value_local(Operand::copy_local(idx), Type::U64, span);
+                lbc.locals.insert(ordinal, index);
+                let out = synth_slot.expect("fork output slice");
+                let at = self.coerce_u32_index(&mut lbc, Operand::copy_local(idx), span);
+                let at = lbc.value_local(at, Type::U32, span);
+                let dest = Place::local(out).index(at);
+                let ty = self.place_ty(&lbc.func, &dest);
+                let result = self.lower_block_coerced(&mut lbc, body, (!retain_world).then_some(&ty));
+                if !lbc.terminated {
+                    let value = if retain_world { Operand::copy_local(local) }
+                        else { result.expect("checked non-unit fork step") };
+                    lbc.emit(Statement::Assign { place: dest, rvalue: Rvalue::Use(value), span });
+                }
+            }
             ParLeafMode::Range { idx_binder, item_binder, binder_ty, lo_source } => {
                 let raw_i = match lo_source {
                     LoSource::Const(0) => Operand::copy_local(idx),
@@ -494,7 +539,7 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             );
             lbc.emit(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(next_acc), span });
-        } else {
+        } else if !fork {
             self.lower_block(&mut lbc, body);
         }
         let next_idx = lbc.value(
@@ -588,17 +633,21 @@ impl<'a> MirLowerCtx<'a> {
     }
 }
 
+fn record_write_target(target: &HirExpr, out: &mut Vec<HirLocal>) {
+    if let HirExprKind::Index { base, .. } = &target.kind {
+        if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind {
+            if !out.contains(lid) {
+                out.push(*lid);
+            }
+        }
+    }
+}
+
 fn collect_disjoint_write_targets_block(block: &HirBlock, out: &mut Vec<HirLocal>) {
     for stmt in &block.stmts {
         match &stmt.kind {
             HirStmtKind::Assign { target, value, .. } => {
-                if let HirExprKind::Index { base, .. } = &target.kind {
-                    if let HirExprKind::Path { res: Resolution::Local(lid), .. } = &base.kind {
-                        if !out.contains(lid) {
-                            out.push(*lid);
-                        }
-                    }
-                }
+                record_write_target(target, out);
                 collect_disjoint_write_targets_expr(value, out);
             }
             HirStmtKind::Let { init, else_branch, .. } => {
@@ -675,15 +724,12 @@ fn collect_disjoint_write_targets_expr(expr: &HirExpr, out: &mut Vec<HirLocal>) 
             collect_disjoint_write_targets_expr(lhs, out);
             collect_disjoint_write_targets_expr(rhs, out);
         }
-        HirExprKind::Call { callee, args, .. } => {
-            collect_disjoint_write_targets_expr(callee, out);
-            for a in args {
-                collect_disjoint_write_targets_expr(&a.value, out);
-            }
-        }
-        HirExprKind::MethodCall { base, args, .. } => {
+        HirExprKind::Call { callee: base, args, .. } | HirExprKind::MethodCall { base, args, .. } => {
             collect_disjoint_write_targets_expr(base, out);
             for a in args {
+                if a.mode == slime_syntax::ast::ArgMode::Mut {
+                    record_write_target(&a.value, out);
+                }
                 collect_disjoint_write_targets_expr(&a.value, out);
             }
         }

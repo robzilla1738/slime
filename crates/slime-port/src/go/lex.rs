@@ -136,38 +136,33 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
         if b == b'"' {
             let start_line = line;
             i += 1;
-            let mut val = String::new();
+            let mut val = Vec::new();
             let mut closed = false;
             while i < bytes.len() {
-                let ch = src[i..].chars().next().unwrap_or('\0');
-                if ch == '"' {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                if ch == '\\' {
-                    i += 1;
-                    if i >= bytes.len() {
-                        break;
+                let byte = bytes[i];
+                i += 1;
+                match byte {
+                    b'"' => { closed = true; break; }
+                    b'\\' => {
+                        let escaped = escape(&src[i..], start_line)?;
+                        i += escaped.1;
+                        if escaped.2 {
+                            val.push(escaped.0 as u8);
+                        } else {
+                            let scalar = char::from_u32(escaped.0)
+                                .ok_or((start_line, "invalid escaped scalar".to_owned()))?;
+                            val.extend_from_slice(scalar.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
                     }
-                    let esc = src[i..].chars().next().unwrap_or('\0');
-                    i += esc.len_utf8();
-                    match esc {
-                        'n' => val.push('\n'),
-                        'r' => val.push('\r'),
-                        't' => val.push('\t'),
-                        '\\' => val.push('\\'),
-                        '"' => val.push('"'),
-                        other => val.push(other),
-                    }
-                } else {
-                    val.push(ch);
-                    i += ch.len_utf8();
+                    b'\n' => break,
+                    _ => val.push(byte),
                 }
             }
             if !closed {
                 return Err((start_line, "unterminated string literal".to_owned()));
             }
+            let val = String::from_utf8(val).map_err(|_| (start_line,
+                "Go string contains non-UTF-8 bytes; use a raw byte representation".to_owned()))?;
             tokens.push(Token {
                 kind: TokKind::Str(val),
                 line: start_line,
@@ -309,4 +304,28 @@ fn match_sym(rest: &str) -> Option<&'static str> {
         "+", "-", "*", "/", "%", "&", "|", "^", "!", "=", "<", ">", "~",
     ];
     SYMS.iter().copied().find(|s| rest.starts_with(s))
+}
+
+// Byte escapes contribute bytes (several may form one scalar). Unicode
+// escapes encode one scalar. Return the payload and source length.
+fn escape(src: &str, line: usize) -> Result<(u32, usize, bool), (usize, String)> {
+    let bad = || (line, "invalid Go escape".to_owned());
+    let ch = *src.as_bytes().first().ok_or_else(bad)?;
+    let (start, end, base, byte) = match ch {
+        b'x' => (1, 3, 16, true),
+        b'0'..=b'7' => (0, 3, 8, true),
+        b'u' => (1, 5, 16, false),
+        b'U' => (1, 9, 16, false),
+        _ => {
+            let code = match ch {
+                b'a' => 7, b'b' => 8, b't' => 9, b'n' => 10, b'v' => 11, b'f' => 12, b'r' => 13,
+                b'\\' | b'"' | b'\'' => u32::from(ch),
+                _ => return Err(bad()),
+            };
+            return Ok((code, 1, true));
+        }
+    };
+    let n = u32::from_str_radix(src.get(start..end).ok_or_else(bad)?, base).map_err(|_| bad())?;
+    if byte && n > 255 { return Err(bad()); }
+    Ok((n, end, byte))
 }

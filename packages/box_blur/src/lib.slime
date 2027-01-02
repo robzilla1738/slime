@@ -1,0 +1,63 @@
+//! Blur a grayscale byte image using a clipped square window.
+
+@copy
+pub enum BlurError { InvalidShape, Capacity }
+
+@no_alloc
+fn end_index(i: usize, radius: usize, limit: usize) -> usize {
+    if radius >= limit - i { limit } else { i + radius + 1usize }
+}
+
+@no_alloc
+pub fn blur(src: [u8], width: usize, radius: usize, mut sums: [u64],
+            mut dst: [u8]) -> Result<usize, BlurError> {
+    if width == 0usize || src.len() == 0usize || src.len() % width != 0usize ||
+       src.len().to_u64() > 72057594037927935u64 { return Err(.InvalidShape) }
+    if sums.len() < width || dst.len() < src.len() { return Err(.Capacity) }
+    let height = src.len() / width
+    for x in 0usize..width { sums[x] = 0u64 }
+    let mut added = 0usize
+    for y in 0usize..height {
+        let bottom = end_index(y, radius, height)
+        if y > radius {
+            let old = (y - radius - 1usize) * width
+            for x in 0usize..width { sums[x] -= src[old + x].to_u64() }
+        }
+        while added < bottom {
+            for x in 0usize..width { sums[x] += src[added * width + x].to_u64() }
+            added += 1usize
+        }
+        let rows = bottom - y.saturating_sub(radius)
+        let mut total = 0u64
+        let mut next = 0usize
+        for x in 0usize..width {
+            let right = end_index(x, radius, width)
+            if x > radius { total -= sums[x - radius - 1usize] }
+            while next < right {
+                total += sums[next]
+                next += 1usize
+            }
+            let area = (rows * (right - x.saturating_sub(radius))).to_u64()
+            dst[y * width + x] = ((total + area / 2u64) / area).to_u8()
+        }
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut sums = [0u64; 3]
+    let mut dst = [0u8; 3]
+    assert blur([0u8,90u8,0u8], 3usize, 1usize, mut sums, mut dst)? == 3usize
+    assert dst[0usize] == 45u8 && dst[1usize] == 30u8 && dst[2usize] == 45u8
+}
+
+test "boundaries" {
+    let mut sums = [77u64; 2]
+    let mut dst = [88u8; 4]
+    assert blur([1u8; 4], 4usize, 1usize, mut sums, mut dst).is_err()
+    assert dst[0usize] == 88u8 && sums[0usize] == 77u64
+    blur([0u8,1u8,2u8,3u8], 2usize, 4294967295usize, mut sums, mut dst)?
+    for i in 0usize..4usize { assert dst[i] == 2u8 }
+    blur([3u8,2u8,1u8,0u8], 2usize, 0usize, mut sums, mut dst)?
+    assert dst[0usize] == 3u8 && dst[3usize] == 0u8
+}

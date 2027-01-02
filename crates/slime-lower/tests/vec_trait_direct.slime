@@ -1,0 +1,49 @@
+trait Append {
+    fn add(mut self, x: u64)
+}
+
+impl Append for Vec<u64> {
+    fn add(mut self, x: u64) {
+        self.push(x + 1u64)
+    }
+}
+
+trait Width {
+    fn cells(self) -> usize
+}
+
+impl<T> Width for Vec<T> {
+    fn cells(self) -> usize { self.len() }
+}
+
+trait OtherLen {
+    fn len(self) -> usize
+}
+impl OtherLen for Vec<u64> {
+    fn len(self) -> usize { 99usize }
+}
+
+fn append_bounded<T: Append>(mut values: T) {
+    values.add(5u64)
+}
+
+fn other_length<T: OtherLen>(values: T) -> usize {
+    values.len()
+}
+
+fn main() -> i32 {
+    let mut values: Vec<u64> = Vec.with_capacity(5usize)
+    values.push(42u64)
+    append_bounded(mut values)
+    values.add(7u64)
+    assert values.len() == 3usize
+    assert other_length(values) == 99usize
+    assert values.cells() == 3usize
+    assert values[0usize] == 42u64
+    assert values[1usize] == 6u64
+    assert values[2usize] == 8u64
+    let mut small: Vec<u8> = Vec.new()
+    small.push(4u8)
+    assert small.cells() == 1usize
+    0
+}

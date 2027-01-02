@@ -1,0 +1,97 @@
+fn _blood_find_non_ascii(bytes:[u8], start:u64, end:u64) -> u64 {
+    assert start <= end && end <= bytes.len().to_u64()
+    for i in start..end {
+        if bytes[i.to_usize()] >= 128u8 {return i}
+    }
+    end
+}
+fn _blood_is_ascii(bytes:[u8]) -> bool {
+    let len = bytes.len().to_u64()
+    _blood_find_non_ascii(bytes,0u64,len) == len
+}
+fn _blood_mask64(bytes:[u8], start:u64, value:u8) -> u64 {
+    let at = start.to_usize()
+    assert at <= bytes.len() && bytes.len() - at >= 64usize
+    let mut mask = 0u64
+    for i in 0usize..64usize {
+        if bytes[at+i] == value { mask = mask | 1u64.wrapping_shl(i.to_u32()) }
+    }
+    mask
+}
+// Crochemore-Perrin two-way search. Compute the maximal suffix under
+// each alphabet order. The later cut gives a critical factorization.
+fn _blood_suffix(pattern: [u8], reverse: bool) -> (usize, usize) {
+    let mut cut = 0usize
+    let mut candidate = 1usize
+    let mut matched = 0usize
+    let mut period = 1usize
+    while candidate + matched < pattern.len() {
+        let a = pattern[cut + matched]
+        let b = pattern[candidate + matched]
+        if a == b {
+            matched += 1usize
+            if matched == period {
+                candidate += matched
+                matched = 0usize
+            }
+        } else if (a < b) != reverse {
+            cut = candidate
+            candidate += 1usize
+            period = 1usize
+            matched = 0usize
+        } else {
+            candidate += matched + 1usize
+            period = candidate - cut
+            matched = 0usize
+        }
+    }
+    (cut, period)
+}
+
+fn _blood_find_bytes(bytes: [u8], start: u64, end: u64, needle: [u8]) -> u64 {
+    assert start <= end && end <= bytes.len().to_u64()
+    let n = needle.len()
+    if n == 0usize { return start }
+    if n.to_u64() > end - start { return end }
+    if n == 1usize {
+        for i in start.to_usize()..end.to_usize() {
+            if bytes[i] == needle[0usize] { return i.to_u64() }
+        }
+        return end
+    }
+    let (a, pa) = _blood_suffix(needle, false)
+    let (b, pb) = _blood_suffix(needle, true)
+    let cut = if a > b { a } else { b }
+    let mut shift = if a > b { pa } else { pb }
+
+    // For periodic patterns the last n-shift bytes are known to match
+    // after a shift. Otherwise the critical cut bounds a safe long skip.
+    let mut overlap = n - shift
+    for j in 0usize..cut {
+        if needle[j] != needle[j + shift] {
+            overlap = 0usize
+            let right = n - cut + 1usize
+            shift = if right > cut { right } else { cut }
+            break
+        }
+    }
+
+    let limit = end.to_usize() - n
+    let mut at = start.to_usize()
+    let mut known = 0usize
+    while at <= limit {
+        let mut j = if cut < known { known } else { cut }
+        while j < n && needle[j] == bytes[at + j] { j += 1usize }
+        if j < n {
+            at += (j - cut) + 1usize
+            known = 0usize
+        } else {
+            j = cut
+            while j > known && needle[j - 1usize] == bytes[at + j - 1usize] { j -= 1usize }
+            if j <= known { return at.to_u64() }
+            at += shift
+            known = overlap
+        }
+    }
+    end
+}

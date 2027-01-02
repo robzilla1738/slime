@@ -13,6 +13,18 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        if let Some(value) = self.lower_builtin_bound(bc, base, method, args, call_hir_id, span) {
+            return value;
+        }
+        if method == "copied" && args.is_empty() {
+            if let Some(Ty::View(inner) | Ty::MutView(inner)) = self.effective_expr_ty(base) {
+                if inner.is_copy(self.hir) {
+                    if let Some(place) = self.lower_place(bc, base) {
+                        return Operand::Copy(place);
+                    }
+                }
+            }
+        }
         if method == "clone" && args.is_empty() {
             if let Some(value) = self.lower_derived_clone(bc, base, span) {
                 return value;
@@ -772,20 +784,7 @@ impl<'a> MirLowerCtx<'a> {
                 .and_then(|decl| decl.variants.iter().position(|v| v.name == method))
             {
                 if let Some(eid) = self.enum_for_expr(call_hir_id) {
-                    let ops: Vec<Operand> = args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
-                    let tmp = bc.new_temp(Type::Enum(eid), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: vidx as u32,
-                            },
-                            operands: ops,
-                        },
-                        span,
-                    });
-                    return self.read_place_op(&bc.func, Place::local(tmp));
+                    return self.lower_enum_payload(bc, eid, vidx as u32, args, span);
                 }
             }
             if let Some(&mid) = self.resolve_method_def_id(*did, method, call_hir_id) {
@@ -805,16 +804,22 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &base.kind
         {
-            if let Some(Ty::Named(did, recv_args)) = self
+            if let Some(concrete) = self
                 .type_args
                 .get(*idx as usize)
                 .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             {
-                if let Some(&mid) = self.resolve_method_def_id(did, method, call_hir_id) {
+                let selected = self.check.concrete_bound_method(self.hir, call_hir_id, &concrete, method, &self.type_args);
+                let selected = selected.or_else(|| {
+                    let Ty::Named(did, recv_args) = concrete else { return None };
+                    let mid = *self.resolve_method_def_id(did, method, call_hir_id)?;
+                    Some((mid, recv_args))
+                });
+                if let Some((mid, recv_args)) = selected {
                     if let Some(hfn) = self.hir.fns.get(&mid) {
-                        if self.lookup_func(&mid).is_some()
-                            || (callbacks::is_template(hfn) && hfn.body.is_some())
-                        {
+                        // Primitive implementations, like generic templates,
+                        // are lowered from the checked body on first use.
+                        if self.lookup_func(&mid).is_some() || hfn.body.is_some() {
                             return self.lower_known_call_with_recv(
                                 bc,
                                 hfn,
@@ -1152,20 +1157,38 @@ impl<'a> MirLowerCtx<'a> {
                 return enum_tag_is(bc, recv, tag, span);
             }
             ("unwrap_or", Type::Enum(eid)) if args.len() == 1 => {
-                let success = u32::from(matches!(self.check.expr_types.get(&base.id), Some(Ty::Option(_))));
-                let elem = self.module.enums[eid.index()].variants[success as usize].payload[0].clone();
-                let tmp = bc.new_temp(rty, span);
-                bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(recv), span });
+                let (success, failure) = match self.check.expr_types.get(&base.id) {
+                    Some(Ty::Option(_)) => (1, 0),
+                    _ => (0, 1),
+                };
+                let variants = &self.module.enums[eid.index()].variants;
+                let elem = variants[success as usize].payload[0].clone();
+                let drop_error = variants[failure]
+                    .payload
+                    .iter()
+                    .any(|ty| self.module.type_needs_drop(ty));
+                let tmp = bc.value_local(recv, rty, span);
                 let default = self.lower_expr(bc, &args[0].value);
-                let fallback = bc.new_temp(elem.clone(), span);
-                bc.emit(Statement::Assign { place: Place::local(fallback), rvalue: Rvalue::Use(default), span });
+                let fallback = bc.value_local(default, elem.clone(), span);
                 let tag = bc.value(Type::U32, Rvalue::EnumTag(Place::local(tmp)), span);
                 let cond = bc.value(Type::Bool, Rvalue::BinaryOp {
                     lhs: tag, op: BinOp::Eq, rhs: Operand::Const(ConstValue::U32(success)),
                 }, span);
-                return bc.select_operand(elem, cond, span,
+                // The success edge moves a downcast projection. The other
+                // edge still owns the complete enum, including any Err payload.
+                let chosen = bc.select_local(
+                    elem,
+                    cond,
+                    span,
                     |bc| self.read_place_op(&bc.func, Place::local(tmp).downcast(success).field(0)),
-                    |bc| self.read_place_op(&bc.func, Place::local(fallback)));
+                    |bc| {
+                        if drop_error {
+                            bc.emit(Statement::Drop { place: Place::local(tmp), span });
+                        }
+                        self.read_place_op(&bc.func, Place::local(fallback))
+                    },
+                );
+                return self.read_place_op(&bc.func, Place::local(chosen));
             }
             ("expect" | "unwrap", Type::Enum(eid)) => {
                 let eid = *eid;

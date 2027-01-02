@@ -43,7 +43,8 @@ fn print_help() {
          \n\
          Usage:\n\
            slime-port file <input> [--lang blood|c|go|ts] [-o <out.slime>] [--json]\n\
-           slime-port pkg <lang> <pkg_dir> -o <out_dir> [--check-with <slime>] [--no-tests] [--json]\n\
+           slime-port pkg <lang> <pkg_dir> -o <out_dir> [--c-opaque-addresses] [--check-with <slime>] [--no-tests] [--json]\n\
+             --c-opaque-addresses  Use process-local identity salts for intptr_t/uintptr_t casts in C main(argc,argv). Only for opaque seed inputs.\n\
            slime-port batch <lang> <dir_list_file> -o <out_root> [--check-with <slime>] [--no-tests] [--json]\n\
            slime-port verify <ref_bin> <slime_bin> [--arg <val>]... [--iters <N>] [--json]"
     );
@@ -136,6 +137,7 @@ fn cmd_pkg(args: &[String]) -> Result<(), String> {
                 opts.translate_tests = false;
                 opts.run_slime_tests = false;
             }
+            "--c-opaque-addresses" if lang == SourceLang::C => opts.c_opaque_addresses = true,
             "--no-run-tests" => opts.run_slime_tests = false,
             "--json" => as_json = true,
             other => return Err(format!("unknown flag `{other}`")),

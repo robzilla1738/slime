@@ -41,6 +41,7 @@ fn empty_func(id: u32, name: &str, locals: Vec<LocalDecl>, blocks: Vec<BasicBloc
         name: name.into(),
         is_pub: true,
         is_no_alloc: false,
+        step_budget: None,
         is_real_time: false,
         is_may_park: false,
         is_worker_blocking: false,

@@ -57,6 +57,7 @@ fn mk_fn(id: u32, name: &str, locals: Vec<LocalDecl>, param_count: usize, ret_ty
         entry_block: BlockId(0),
         is_pub: true,
         is_no_alloc: true,
+        step_budget: None,
         is_real_time: false,
         is_may_park: false,
         is_worker_blocking: false,
@@ -474,12 +475,13 @@ fn blind_trap_precedence_and_checked_op_traps_match_all_4_backends() {
         "pub fn main() {\n    let a: [i32; 2] = [1i32, 2i32]\n    let z: i32 = 0i32\n    let i: usize = 9usize\n    let _ = (1i32 / z) + a[i]\n}\n",
         Some(TrapCode::DivideByZero),
     );
-    // Pre-existing `slime-lower` hoists `1i32 / z` before evaluating `a[i]` in `Rvalue::BinaryOp`,
-    // so all 4 backends agree on DivideByZero (2). Tracked as a non-V01 lowering observation.
+    // `slime-lower` (`expr_ops.rs` + `may_change_place`) evaluates `lhs` (`a[i]`)
+    // into a temp before lowering the trapping `rhs` (`1i32 / z`), so strict
+    // left-to-right order traps OutOfBounds (3) across all 4 backends.
     run_vm_jit_native_wasm_source(
         "binop_rhs_after_oob",
         "pub fn main() {\n    let a: [i32; 2] = [1i32, 2i32]\n    let z: i32 = 0i32\n    let i: usize = 9usize\n    let _ = a[i] + (1i32 / z)\n}\n",
-        Some(TrapCode::DivideByZero),
+        Some(TrapCode::OutOfBounds),
     );
     // 3. Checked signed MIN / -1 and MIN % -1 -> IntegerOverflow (1).
     run_vm_jit_native_wasm_source(

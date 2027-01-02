@@ -182,28 +182,25 @@ impl MirLowerCtx<'_> {
                     Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => (params, ret),
                     _ => return None,
                 };
-                if params.iter().any(|(mode, pat, _)| {
-                    *mode == ParamMode::Mut
-                        || !matches!(
-                            pat.kind,
-                            HirPatternKind::Binding { .. } | HirPatternKind::Wildcard
-                        )
+                if params.iter().any(|(_, pat, _)| {
+                    !matches!(pat.kind, HirPatternKind::Binding { .. } | HirPatternKind::Wildcard)
                 }) {
                     return None;
                 }
-                let args = types
+                // Inline and let-bound closures use the same parameter ABI.
+                // Borrowing a parameter is independent of capturing a local.
+                let args: Vec<Type> = types
                     .iter()
-                    .map(|(_, t)| self.lower_checked_ty(t))
+                    .map(|(mode, t)| {
+                        let inner = self.lower_checked_ty(t);
+                        t10::abi_param_ty(&self.module, *mode, inner)
+                    })
                     .collect();
+                let by_refs: Vec<_> = args.iter().map(|ty| matches!(ty, Type::Ref { .. })).collect();
                 let ret = self.lower_checked_ty(&ret);
-                Some(self.synthesize_value_callback(
-                    bc,
-                    "closure",
-                    args,
-                    params,
-                    ret,
-                    body,
-                    Self::mir_span(expr.span),
+                Some(self.synthesize_closure_callback(
+                    bc, "closure", args, params, ret, body, Self::mir_span(expr.span),
+                    &by_refs, false,
                 ))
             }
             _ => None,

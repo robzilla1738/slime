@@ -108,14 +108,35 @@ impl<'a> LowerCtx<'a> {
                 let segs: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
                 let res = self.constructor_path(&segs, pat.span);
-                let h_fields = fields
-                    .iter()
-                    .map(|f| self.lower_pattern_inner(f, default_mut, refutable))
-                    .collect();
-                HirPatternKind::TupleStruct {
-                    res,
-                    segments: segs,
-                    fields: h_fields,
+                if let Some((owner, arity)) = self.tuple_owner(&res) {
+                    if fields.len() < arity {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("expected {arity} tuple fields, found {}", fields.len()))
+                                .with_code("E0320")
+                                .with_primary(pat.span, "incomplete tuple struct pattern")
+                                .with_help("use _ for unused fields"),
+                        );
+                    }
+                    HirPatternKind::Struct {
+                        res: Resolution::Def(owner),
+                        segments: segs,
+                        fields: fields.iter().enumerate().map(|(i, field)| HirStructPatField {
+                            name: i.to_string(),
+                            is_mut: default_mut,
+                            shorthand_local: None,
+                            pattern: Some(self.lower_pattern_inner(field, default_mut, refutable)),
+                            span: field.span,
+                        }).collect(),
+                        has_rest: false,
+                    }
+                } else {
+                    HirPatternKind::TupleStruct {
+                        res,
+                        segments: segs,
+                        fields: fields.iter()
+                            .map(|f| self.lower_pattern_inner(f, default_mut, refutable))
+                            .collect(),
+                    }
                 }
             }
             PatternKind::Struct {

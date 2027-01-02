@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 57, "expected 57 std modules");
+    assert_eq!(ALL_MODULES.len(), 58, "expected 58 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -46,9 +46,13 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("cli").is_some());
     assert!(get_module("serde").is_some());
     assert!(get_module("graph").is_some());
+    let crypto = get_module("crypto").expect("embedded crypto package root");
+    assert_eq!(crypto.layer, StdLayer::Freestanding);
+    assert_eq!(crypto.path, "std/crypto/src/lib.slime");
+    assert_eq!(crypto.source(), include_str!("../../../std/crypto/src/lib.slime"));
     assert!(get_module("nonexistent").is_none());
 
-    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 13);
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 14);
     assert_eq!(modules_in_layer(StdLayer::Collections).count(), 24);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 7);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 4);

@@ -1,0 +1,308 @@
+//! H.265 residual coding (7.3.8.11, 9.3.4.2) and inverse transform (8.6).
+use super.hevc_cabac.{Cabac, LAST_X, LAST_Y, GROUP, SIG, GT1, GT2, SKIP}
+use super.nal.{Bits}
+use super.common.{MediaError, media_err}
+
+fn coord_prefix(mut r: Cabac, base: usize, log: usize, color: bool) -> usize {
+    let offset = if color { 15usize } else { 3usize * (log - 2usize) + (log - 1usize) / 4usize }
+    let shift = if color { log - 2usize } else { (log + 1usize) / 4usize }
+    let mut prefix = 0usize
+    while prefix < 2usize * log - 1usize && r.bin(base + offset + (prefix >> shift.to_u32())) {
+        prefix += 1usize
+    }
+    prefix
+}
+
+fn coord(mut r: Cabac, prefix: usize) -> usize {
+    if prefix < 4usize { return prefix }
+    let n = prefix / 2usize - 1usize
+    ((2usize + prefix % 2usize) << n.to_u32()) + r.raw(n)
+}
+
+// Position within a coefficient group, or of a group within its transform.
+fn scan(i: usize, size: usize, direction: usize) -> (usize, usize) {
+    if direction == 1usize { return (i % size, i / size) }
+    if direction == 2usize { return (i / size, i % size) }
+    let mut k = i
+    let mut diag = 0usize
+    loop {
+        let first = (diag + 1usize).saturating_sub(size)
+        let count = diag + 1usize - first * 2usize
+        if k < count { return (first + k, diag - first - k) }
+        k -= count
+        diag += 1usize
+    }
+}
+
+// H.265 7.4.5. Keep the compact coded grids. A 16x16 or 32x32
+// transform repeats each entry and has a separately coded DC term.
+@copy
+pub struct Scaling {
+    weight: [u8; 64],
+    dc: u8,
+}
+
+const INTRA: [u8; 64] = [
+    16u8,16u8,16u8,16u8,17u8,18u8,21u8,24u8,
+    16u8,16u8,16u8,16u8,17u8,19u8,22u8,25u8,
+    16u8,16u8,17u8,18u8,20u8,22u8,25u8,29u8,
+    16u8,16u8,18u8,21u8,24u8,27u8,31u8,36u8,
+    17u8,17u8,20u8,24u8,30u8,35u8,41u8,47u8,
+    18u8,19u8,22u8,27u8,35u8,44u8,54u8,65u8,
+    21u8,22u8,25u8,31u8,41u8,54u8,70u8,88u8,
+    24u8,25u8,29u8,36u8,47u8,65u8,88u8,115u8,
+]
+const INTER: [u8; 64] = [
+    16u8,16u8,16u8,16u8,17u8,18u8,20u8,24u8,
+    16u8,16u8,16u8,17u8,18u8,20u8,24u8,25u8,
+    16u8,16u8,17u8,18u8,20u8,24u8,25u8,28u8,
+    16u8,17u8,18u8,20u8,24u8,25u8,28u8,33u8,
+    17u8,18u8,20u8,24u8,25u8,28u8,33u8,41u8,
+    18u8,20u8,24u8,25u8,28u8,33u8,41u8,54u8,
+    20u8,24u8,25u8,28u8,33u8,41u8,54u8,71u8,
+    24u8,25u8,28u8,33u8,41u8,54u8,71u8,91u8,
+]
+
+fn read_matrix(mut b: Bits, log: usize) -> Result<Scaling, MediaError> {
+    let mut list = Scaling { weight: [0u8; 64], dc: 16u8 }
+    let mut next = 8i32
+    if log > 3usize {
+        next += b.se()
+        if next < 1i32 || next > 255i32 {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2072u32))
+        }
+        list.dc = next.to_u8()
+    }
+    let n = if log == 2usize { 4usize } else { 8usize }
+    for i in 0usize..(n * n) {
+        let delta = b.se()
+        if delta < -128i32 || delta > 127i32 || b.failed {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2073u32))
+        }
+        next = (next + delta + 256i32) % 256i32
+        let (x, y) = scan(i, n, 0usize)
+        list.weight[y * n + x] = next.to_u8()
+    }
+    Ok(list)
+}
+
+pub fn read_lists(mut b: Bits, present: bool, mut lists: Vec<Scaling>) -> Result<(), MediaError> {
+    for log in 2usize..6usize {
+        // 4:2:0 has no 32x32 chroma transforms. Use compact indices
+        // for its two luma matrices, including prediction distances.
+        let count = if log == 5usize { 2usize } else { 6usize }
+        for index in 0usize..count {
+            if present && b.flag() {
+                let list = read_matrix(mut b, log)?
+                lists.push(list)
+            } else {
+                let delta = if present { b.ue().to_usize() } else { 0usize }
+                if delta > index || b.failed {
+                    return Err(media_err(.InvalidHeader, b.pos / 8usize, 2074u32))
+                }
+                if delta > 0usize {
+                    let prior = lists[lists.len() - delta]
+                    lists.push(prior)
+                } else {
+                    let grid = if log == 2usize { [16u8; 64] }
+                               else if index < count / 2usize { INTRA } else { INTER }
+                    lists.push(Scaling { weight: grid, dc: 16u8 })
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn weight(lists: [Scaling], log: usize, channel: usize, inter: bool, i: usize) -> i64 {
+    if lists.len() == 0usize { return 16i64 }
+    let cols = if log == 5usize { 1usize } else { 3usize }
+    let index = (log - 2usize) * 6usize + channel + (if inter { cols } else { 0usize })
+    if log <= 3usize { return lists[index].weight[i].to_i64() }
+    if i == 0usize { return lists[index].dc.to_i64() }
+    let shift = (log - 3usize).to_u32()
+    let x = (i >> shift) % 8usize
+    let y = i >> (log.to_u32() + shift)
+    lists[index].weight[y * 8usize + x].to_i64()
+}
+
+const MAP: [usize; 16] = [0usize, 1usize, 4usize, 5usize, 2usize, 3usize, 4usize, 5usize,
+                          6usize, 6usize, 8usize, 8usize, 7usize, 7usize, 8usize, 8usize]
+
+fn significant(log: usize, color: bool, direction: usize, pattern: usize, x: usize, y: usize) -> usize {
+    let base = if color { SIG + 27usize } else { SIG }
+    if log == 2usize { return base + MAP[y * 4usize + x] }
+    if x + y == 0usize { return base }
+    let mut index = if pattern == 3usize { 2usize }
+        else if pattern == 2usize { 2usize.saturating_sub(x % 4usize) }
+        else if pattern == 1usize { 2usize.saturating_sub(y % 4usize) }
+        else if x % 4usize + y % 4usize == 0usize { 2usize }
+        else if x % 4usize + y % 4usize < 3usize { 1usize }
+        else { 0usize }
+    if color { return base + index + (if log == 3usize { 9usize } else { 12usize }) }
+    if x >= 4usize || y >= 4usize { index += 3usize }
+    base + index + (if log != 3usize { 21usize } else if direction == 0usize { 9usize } else { 15usize })
+}
+
+fn remainder(mut r: Cabac, rice: usize) -> usize {
+    let mut prefix = 0usize
+    while r.bypass() {
+        prefix += 1usize
+        if prefix > 18usize { r.bits.failed = true; return 0usize }
+    }
+    if prefix < 3usize { return (prefix << rice.to_u32()) + r.raw(rice) }
+    ((2usize + (1usize << (prefix - 3usize).to_u32())) << rice.to_u32()) + r.raw(rice + prefix - 3usize)
+}
+
+fn levels(mut r: Cabac, indices: [usize; 16], count: usize, hidden: bool, set: usize,
+          mut matrix: [i32; 1024]) -> bool {
+    let mut magnitude = [1usize; 16]
+    let mut first = 16usize
+    let mut ctx = 1usize
+    for i in 0usize..count {
+        if i >= 8usize { break }
+        if r.bin(GT1 + set * 4usize + ctx) {
+            if first == 16usize { first = i }
+            magnitude[i] = 2usize
+            ctx = 0usize
+        } else if ctx > 0usize && ctx < 3usize { ctx += 1usize }
+    }
+    if first != 16usize && r.bin(GT2 + set) { magnitude[first] = 3usize }
+    let mut signs = [false; 16]
+    for i in 0usize..count {
+        if !hidden || i + 1usize < count { signs[i] = r.bypass() }
+    }
+    let mut rice = 0usize
+    let mut sum = 0usize
+    for i in 0usize..count {
+        let mut m = magnitude[i]
+        if i >= 8usize || m == 3usize || (m == 2usize && i != first) {
+            m += remainder(mut r, rice)
+            if m > (3usize << rice.to_u32()) && rice < 4usize { rice += 1usize }
+        }
+        if m > 32768usize { r.bits.failed = true; return false }
+        sum += m
+        let negative = signs[i] || (hidden && i + 1usize == count && sum % 2usize != 0usize)
+        matrix[indices[i]] = if negative { -m.to_i32() } else { m.to_i32() }
+    }
+    ctx == 0usize
+}
+
+fn coefficients(mut r: Cabac, log: usize, color: bool, mode: usize, hide: bool,
+                mut matrix: [i32; 1024]) -> Result<(), MediaError> {
+    let size = 1usize << log.to_u32()
+    let direction = if log > 3usize || (color && log == 3usize) { 0usize }
+                    else if mode >= 6usize && mode <= 14usize { 2usize }
+                    else if mode >= 22usize && mode <= 30usize { 1usize }
+                    else { 0usize }
+    // The two context-coded prefixes precede both bypass-coded suffixes.
+    let px = coord_prefix(mut r, LAST_X, log, color)
+    let py = coord_prefix(mut r, LAST_Y, log, color)
+    let a = coord(mut r, px)
+    let b = coord(mut r, py)
+    let last = if direction == 2usize { a * size + b } else { b * size + a }
+    let groups = size / 4usize
+    let mut present = [false; 64]
+    let mut started = false
+    let mut greater = false
+    let mut group = groups * groups
+    while group > 0usize {
+        group -= 1usize
+        let (gx, gy) = scan(group, groups, direction)
+        let pos = gy * groups + gx
+        let mut pattern = 0usize
+        if gx + 1usize < groups && present[pos + 1usize] { pattern += 1usize }
+        if gy + 1usize < groups && present[pos + groups] { pattern += 2usize }
+        if started && group > 0usize {
+            let base = if color { GROUP + 2usize } else { GROUP }
+            if !r.bin(base + (if pattern == 0usize { 0usize } else { 1usize })) { continue }
+        }
+        let mut indices = [0usize; 16]
+        let mut count = 0usize
+        let mut highest = 0usize
+        let mut lowest = 0usize
+        let mut k = 16usize
+        while k > 0usize {
+            k -= 1usize
+            let (u, v) = scan(k, 4usize, direction)
+            let x = 4usize * gx + u
+            let y = 4usize * gy + v
+            let at = y * size + x
+            if !started {
+                if at != last { continue }
+                started = true
+            } else if (k != 0usize || group == 0usize || count != 0usize) &&
+                      !r.bin(significant(log, color, direction, pattern, x, y)) { continue }
+            if count == 0usize { highest = k }
+            lowest = k
+            indices[count] = at
+            count += 1usize
+        }
+        if !started { continue }
+        present[pos] = true
+        if count != 0usize {
+            let mut set = if color { 4usize } else if group > 0usize { 2usize } else { 0usize }
+            if greater { set += 1usize }
+            greater = levels(mut r, indices, count, hide && highest - lowest >= 4usize, set, mut matrix)
+        }
+        if r.bits.failed { return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1960u32)) }
+    }
+    Ok(())
+}
+
+const SCALE: [i32; 6] = [40i32, 45i32, 51i32, 57i32, 64i32, 72i32]
+const DST: [i32; 16] = [29i32, 55i32, 74i32, 84i32, 74i32, 74i32, 0i32, -74i32,
+                        84i32, -29i32, -74i32, 55i32, 55i32, -84i32, 74i32, -29i32]
+// The first column of (8-319), extended by cosine symmetry.
+const DCT: [i32; 33] = [64i32, 90i32, 90i32, 90i32, 89i32, 88i32, 87i32, 85i32, 83i32,
+                        82i32, 80i32, 78i32, 75i32, 73i32, 70i32, 67i32, 64i32, 61i32,
+                        57i32, 54i32, 50i32, 46i32, 43i32, 38i32, 36i32, 31i32, 25i32,
+                        22i32, 18i32, 13i32, 9i32, 4i32, 0i32]
+
+fn transform(k: usize, x: usize, n: usize, dst: bool) -> i32 {
+    if dst { return DST[k * 4usize + x] }
+    let mut angle = k * (2usize * x + 1usize) * (32usize / n) % 128usize
+    if angle > 64usize { angle = 128usize - angle }
+    if angle > 32usize { -DCT[64usize - angle] } else { DCT[angle] }
+}
+
+fn clip(value: i32) -> i32 {
+    if value < -32768i32 { -32768i32 } else if value > 32767i32 { 32767i32 } else { value }
+}
+
+pub fn residual(mut r: Cabac, lists: [Scaling], log: usize, channel: usize, mode: usize, hide: bool,
+                bypass: bool, skip_enabled: bool, inter: bool, qp: usize, extra: u32, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
+    let color = channel != 0usize
+    let skip = !bypass && skip_enabled && log == 2usize && r.bin(if color { SKIP + 1usize } else { SKIP })
+    coefficients(mut r, log, color, mode, hide && !bypass, mut matrix)?
+    if bypass { return Ok(()) }
+    let n = 1usize << log.to_u32()
+    let scale = SCALE[qp % 6usize] << (qp / 6usize).to_u32()
+    let add = 1i64 << ((log + 2usize).to_u32() + extra)
+    for i in 0usize..(n * n) {
+        let factor = scale.to_i64() * weight(lists, log, channel, inter, i)
+        let value = (matrix[i].to_i64() * factor + add) >> ((log + 3usize).to_u32() + extra)
+        let d = value.clamp(-32768i64, 32767i64).to_i32()
+        matrix[i] = if skip { (d + (16i32 >> extra)) >> (5u32 - extra) } else { d }
+    }
+    if skip { return Ok(()) }
+    let dst = !inter && !color && n == 4usize
+    let mut temp = [0i32; 1024]
+    for y in 0usize..n {
+        for k in 0usize..n {
+            let factor = transform(k, y, n, dst)
+            for x in 0usize..n {
+                temp[y * n + x] += matrix[k * n + x] * factor
+            }
+        }
+    }
+    for i in 0usize..(n * n) { temp[i] = clip((temp[i] + 64i32) >> 7u32) }
+    for y in 0usize..n {
+        for x in 0usize..n {
+            let mut sum = 2048i32 >> extra
+            for k in 0usize..n { sum += temp[y * n + k] * transform(k, x, n, dst) }
+            matrix[y * n + x] = sum >> (12u32 - extra)
+        }
+    }
+    Ok(())
+}

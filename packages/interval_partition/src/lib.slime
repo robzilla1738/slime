@@ -1,0 +1,41 @@
+//! Assign half-open intervals in increasing start order to the fewest rooms. Each zero-based room ID in out identifies the room for that input. Return the number of rooms used. Supply n output and n finish scratch cells. Ties reuse the lowest available room. O(n times peak overlap).
+
+@copy
+pub enum IntervalPartitionError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn assign(start: [u32], end: [u32], mut out: [usize], mut finish: [u32]) -> Result<usize, IntervalPartitionError> {
+    let n = start.len()
+    if end.len() != n { return Err(.InvalidShape) }
+    if out.len() < n || finish.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        if start[i] >= end[i] || (i > 0usize && start[i] < start[i - 1usize]) { return Err(.InvalidInput) }
+    }
+    let mut used = 0usize
+    for i in 0usize..n {
+        let mut room = 0usize
+        while room < used && finish[room] > start[i] { room += 1usize }
+        if room == used { used += 1usize }
+        out[i] = room
+        finish[room] = end[i]
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut rooms = [0usize; 3]
+    let mut work = [0u32; 3]
+    assert assign([0u32,1u32,2u32], [2u32,4u32,3u32], mut rooms, mut work)? == 2usize
+    assert rooms[0usize] == rooms[2usize]
+}
+
+test "empty interval leaves assignments untouched" {
+    let mut rooms = [7usize; 2]
+    let mut work = [0u32; 2]
+    assert assign([0u32,2u32], [1u32,2u32], mut rooms, mut work).is_err()
+    assert rooms[0usize] == 7usize
+}

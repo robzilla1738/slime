@@ -1,0 +1,42 @@
+//! Debounce a digital trace. Require a nonzero number of consecutive samples in the new state before switching at the confirming sample. Input and initial state must be zero or one. Return the number of samples written. Discard partial output on error.
+
+@copy
+pub enum SampleDebounceError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn clean(src: [u8], required: usize, initial: u8, mut dst: [u8]) -> Result<usize, SampleDebounceError> {
+    if required == 0usize || initial > 1u8 { return Err(.InvalidInput) }
+    if src.len() > dst.len() { return Err(.Capacity) }
+    let mut stable = initial
+    let mut pending = 0usize
+    for i in 0usize..src.len() {
+        let x = src[i]
+        if x > 1u8 { return Err(.InvalidInput) }
+        if x != stable {
+            pending += 1usize
+            if pending == required {
+                stable = x
+                pending = 0usize
+            }
+        } else { pending = 0usize }
+        dst[i] = stable
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut dst = [0u8; 5]
+    assert clean([1u8,0u8,1u8,1u8,0u8], 2usize, 0u8, mut dst)? == 5usize
+    assert dst[2usize] == 0u8 && dst[3usize] == 1u8 && dst[4usize] == 1u8
+}
+
+test "boundaries" {
+    let mut y = [0u8; 2]
+    assert clean([1u8], 0usize, 1u8, mut y).is_err()
+    assert clean([0u8,2u8], 1usize, 0u8, mut y).is_err()
+    assert clean([0u8,1u8], 1usize, 1u8, mut y)? == 2usize
+    assert y[0usize] == 0u8 && y[1usize] == 1u8
+}

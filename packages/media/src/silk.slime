@@ -1,0 +1,985 @@
+//! RFC 6716 section 4.2 SILK decoder, at the native SILK sample rate.
+//! All per-frame work is bounded by 320 samples and 20 shell blocks.
+
+use super.common.{MediaError, media_err}
+
+use super.opus_range.{Range}
+
+fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn sign(x: i32) -> i32 { if x > 0i32 { 1i32 } else if x < 0i32 { -1i32 } else { 0i32 } }
+
+fn gain(index: i32) -> f64 {
+    let log = ((0x1d1c71i32 * index) >> 16u32) + 2090i32
+    let base = 1i32 << (log >> 7u32).to_u32()
+    let frac = log & 127i32
+    let curve = ((-174i32 * frac * (128i32 - frac)) >> 16u32) + frac
+    (base + curve * (base >> 7u32)).to_f64() / 65536.0f64
+}
+
+fn stabilize(mut lsf: [i32; 16], order: usize) {
+    let base = if order == 10usize { 0usize } else { 11usize }
+    for round in 0usize..20usize {
+        let mut worst = 0i32
+        let mut at = 0usize
+        let mut prev = 0i32
+        for i in 0usize..(order + 1usize) {
+            let next = if i == order { 32768i32 } else { lsf[i] }
+            let gap = next - prev - MIN_SPACING[base + i]
+            if gap < worst { worst = gap; at = i }
+            prev = next
+        }
+        if worst == 0i32 { return }
+        let sep = MIN_SPACING[base + at]
+        if at == 0usize {
+            lsf[at] = sep
+        } else if at == order {
+            lsf[at - 1usize] = 32768i32 - sep
+        } else {
+            let mut lo = sep / 2i32
+            let mut hi = 32768i32 - (sep + 1i32) / 2i32
+            for i in 0usize..at { lo += MIN_SPACING[base + i] }
+            for i in (at + 1usize)..(order + 1usize) { hi -= MIN_SPACING[base + i] }
+            let center = clamp((lsf[at - 1usize] + lsf[at] + 1i32) >> 1u32, lo, hi)
+            lsf[at - 1usize] = center - sep / 2i32
+            lsf[at] = lsf[at - 1usize] + sep
+        }
+    }
+    for i in 1usize..order {
+        let v = lsf[i]
+        let mut j = i
+        while j > 0usize && lsf[j - 1usize] > v {
+            lsf[j] = lsf[j - 1usize]
+            j -= 1usize
+        }
+        lsf[j] = v
+    }
+    let mut lo = 0i32
+    for i in 0usize..order {
+        lo += MIN_SPACING[base + i]
+        if lsf[i] < lo { lsf[i] = lo }
+        lo = lsf[i]
+    }
+    let mut hi = 32768i32
+    for i in 0usize..order {
+        let k = order - 1usize - i
+        hi -= MIN_SPACING[base + k + 1usize]
+        if lsf[k] > hi { lsf[k] = hi }
+        hi = lsf[k]
+    }
+}
+
+fn frequencies(mut r: Range, order: usize, voiced: bool, mut lsf: [i32; 16]) {
+    let wb = order == 16usize
+    let row = (if wb { 64usize } else { 0usize }) + (if voiced { 32usize } else { 0usize })
+    let book = r.symbol(STAGE1, row)
+    let start = (if wb { 320usize } else { 0usize }) + book * order
+    let mut indices = [0i32; 16]
+    for i in 0usize..order {
+        let code = r.symbol(STAGE2, LSF_BOOK[start + i] * 9usize).to_i32() - 4i32
+        indices[i] = code
+        if code == 4i32 || code == -4i32 {
+            indices[i] += sign(code) * r.symbol(EXTENSION, 0usize).to_i32()
+        }
+    }
+    let step = if wb { 9830i32 } else { 11796i32 }
+    let mut res = 0i32
+    for j in 0usize..order {
+        let i = order - 1usize - j
+        let k = start + i
+        let idx = indices[i]
+        res = ((res * PREDICTOR[k]) >> 8u32) + (((idx * 1024i32 - sign(idx) * 102i32) * step) >> 16u32)
+        lsf[i] = clamp(COARSE[k] * 128i32 + (res * 16384i32) / WEIGHT[k], 0i32, 32767i32)
+    }
+    stabilize(mut lsf, order)
+}
+
+// Build one even or odd cosine polynomial. Each step only needs the
+// previous symmetric row, so update high orders first.
+fn polynomial(cosine: [i64; 16], half: usize, odd: usize, mut coeff: [i64; 9]) {
+    coeff[0usize] = 65536i64
+    coeff[1usize] = -cosine[odd]
+    for k in 1usize..half {
+        let c = cosine[2usize * k + odd]
+        coeff[k + 1usize] = coeff[k - 1usize]
+        for i in 0usize..(k + 1usize) {
+            let j = k + 1usize - i
+            let low = if j >= 2usize { coeff[j - 2usize] } else { 0i64 }
+            coeff[j] += low - ((c * coeff[j - 1usize] + 32768i64) >> 16u32)
+        }
+    }
+}
+
+fn expand(mut a: [i64; 16], order: usize, factor: i64) {
+    let mut scale = factor
+    for i in 0usize..order {
+        a[i] = (a[i] * scale) >> 16u32
+        scale = (scale * factor + 32768i64) >> 16u32
+    }
+}
+
+fn stable(coeff: [f64; 16], order: usize) -> bool {
+    let mut a = coeff
+    let mut inv_gain = 1.0f64
+    for j in 0usize..order {
+        let k = order - j - 1usize
+        let v = a[k]
+        if v > 0.99975f64 || v < -0.99975f64 { return false }
+        let factor = 1.0f64 - v * v
+        inv_gain *= factor
+        if inv_gain < 0.0001f64 { return false }
+        let old = a
+        for i in 0usize..k {
+            a[i] = (old[i] + v * old[k - 1usize - i]) / factor
+        }
+    }
+    true
+}
+
+fn lpc(lsf: [i32; 16], order: usize, mut coeff: [f64; 16]) {
+    let mut c = [0i64; 16]
+    let offset = if order == 16usize { 10usize } else { 0usize }
+    for k in 0usize..order {
+        let i = (lsf[k] >> 8u32).to_usize()
+        let f = lsf[k] & 255i32
+        let v = COS_Q12[i] * 256i32 + (COS_Q12[i + 1usize] - COS_Q12[i]) * f
+        c[ORDER[offset + k]] = ((v + 4i32) >> 3u32).to_i64()
+    }
+    let half = order / 2usize
+    let mut p = [0i64; 9]
+    let mut q = [0i64; 9]
+    polynomial(c, half, 0usize, mut p)
+    polynomial(c, half, 1usize, mut q)
+    let mut a = [0i64; 16]
+    for i in 0usize..half {
+        let sum = p[i + 1usize] + p[i]
+        let diff = q[i + 1usize] - q[i]
+        a[i] = -diff - sum
+        a[order - 1usize - i] = diff - sum
+    }
+    for round in 0usize..10usize {
+        let mut peak = 0i64
+        let mut idx = 0usize
+        for i in 0usize..order {
+            let mag = if a[i] < 0i64 { -a[i] } else { a[i] }
+            if mag > peak { peak = mag; idx = i }
+        }
+        peak = (peak + 16i64) >> 5u32
+        if peak <= 32767i64 { break }
+        if peak > 163838i64 { peak = 163838i64 }
+        let sc = 65470i64 - ((peak - 32767i64) << 14u32) / ((peak * (idx + 1usize).to_i64()) >> 2u32)
+        expand(mut a, order, sc)
+    }
+    for round in 0usize..17usize {
+        for k in 0usize..order {
+            let v = clamp(((a[k] + 16i64) >> 5u32).to_i32(), -32768i32, 32767i32)
+            coeff[k] = v.to_f64() / 4096.0f64
+        }
+        if stable(coeff, order) { return }
+        expand(mut a, order, 65536i64 - (2i64 << round.to_u32()))
+    }
+}
+// RFC 6716, section 4.2.7. Tables are in row-major order. Each
+// probability row sums to 256. Rows of varying lengths are concatenated.
+const FRAME_TYPE: [u32; 12] = [
+    26u32, 230u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 24u32, 74u32, 148u32, 10u32,
+]
+const GAIN_MSB: [u32; 24] = [
+    32u32, 112u32, 68u32, 29u32, 12u32, 1u32, 1u32, 1u32, 2u32, 17u32, 45u32, 60u32, 62u32, 47u32, 19u32, 4u32,
+    1u32, 3u32, 26u32, 71u32, 94u32, 50u32, 9u32, 2u32,
+]
+const GAIN_DELTA: [u32; 41] = [
+    6u32, 5u32, 11u32, 31u32, 132u32, 21u32, 8u32, 4u32, 3u32, 2u32, 2u32, 2u32, 1u32, 1u32, 1u32, 1u32,
+    1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+]
+const STAGE1: [u32; 128] = [
+    44u32, 34u32, 30u32, 19u32, 21u32, 12u32, 11u32, 3u32, 3u32, 2u32, 16u32, 2u32, 2u32, 1u32, 5u32, 2u32,
+    1u32, 3u32, 3u32, 1u32, 1u32, 2u32, 2u32, 2u32, 3u32, 1u32, 9u32, 9u32, 2u32, 7u32, 2u32, 1u32,
+    1u32, 10u32, 1u32, 8u32, 3u32, 8u32, 8u32, 14u32, 13u32, 14u32, 1u32, 14u32, 12u32, 13u32, 11u32, 11u32,
+    12u32, 11u32, 10u32, 10u32, 11u32, 8u32, 9u32, 8u32, 7u32, 8u32, 1u32, 1u32, 6u32, 1u32, 6u32, 5u32,
+    31u32, 21u32, 3u32, 17u32, 1u32, 8u32, 17u32, 4u32, 1u32, 18u32, 16u32, 4u32, 2u32, 3u32, 1u32, 10u32,
+    1u32, 3u32, 16u32, 11u32, 16u32, 2u32, 2u32, 3u32, 2u32, 11u32, 1u32, 4u32, 9u32, 8u32, 7u32, 3u32,
+    1u32, 4u32, 16u32, 5u32, 18u32, 11u32, 5u32, 14u32, 15u32, 1u32, 3u32, 12u32, 13u32, 14u32, 14u32, 6u32,
+    14u32, 12u32, 2u32, 6u32, 1u32, 12u32, 12u32, 11u32, 10u32, 3u32, 10u32, 5u32, 1u32, 1u32, 1u32, 3u32,
+]
+const STAGE2: [u32; 144] = [
+    1u32, 1u32, 1u32, 15u32, 224u32, 11u32, 1u32, 1u32, 1u32, 1u32, 1u32, 2u32, 34u32, 183u32, 32u32, 1u32,
+    1u32, 1u32, 1u32, 1u32, 4u32, 42u32, 149u32, 55u32, 2u32, 1u32, 1u32, 1u32, 1u32, 8u32, 52u32, 123u32,
+    61u32, 8u32, 1u32, 1u32, 1u32, 3u32, 16u32, 53u32, 101u32, 74u32, 6u32, 1u32, 1u32, 1u32, 3u32, 17u32,
+    55u32, 90u32, 73u32, 15u32, 1u32, 1u32, 1u32, 7u32, 24u32, 53u32, 74u32, 67u32, 26u32, 3u32, 1u32, 1u32,
+    1u32, 18u32, 63u32, 78u32, 58u32, 30u32, 6u32, 1u32, 1u32, 1u32, 1u32, 9u32, 232u32, 9u32, 1u32, 1u32,
+    1u32, 1u32, 1u32, 2u32, 28u32, 186u32, 35u32, 1u32, 1u32, 1u32, 1u32, 1u32, 3u32, 42u32, 152u32, 53u32,
+    2u32, 1u32, 1u32, 1u32, 1u32, 10u32, 49u32, 126u32, 65u32, 2u32, 1u32, 1u32, 1u32, 4u32, 19u32, 48u32,
+    100u32, 77u32, 5u32, 1u32, 1u32, 1u32, 1u32, 14u32, 54u32, 100u32, 72u32, 12u32, 1u32, 1u32, 1u32, 1u32,
+    15u32, 61u32, 87u32, 61u32, 25u32, 4u32, 1u32, 1u32, 7u32, 21u32, 50u32, 77u32, 81u32, 17u32, 1u32, 1u32,
+]
+const EXTENSION: [u32; 7] = [
+    156u32, 60u32, 24u32, 9u32, 4u32, 2u32, 1u32,
+]
+const LSF_BOOK: [usize; 832] = [
+    0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 1usize, 3usize, 1usize, 2usize, 2usize, 1usize,
+    2usize, 1usize, 1usize, 1usize, 2usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 1usize, 2usize,
+    2usize, 2usize, 2usize, 1usize, 2usize, 1usize, 1usize, 1usize, 2usize, 3usize, 3usize, 3usize, 3usize, 2usize, 2usize, 2usize,
+    2usize, 2usize, 0usize, 5usize, 3usize, 3usize, 2usize, 2usize, 2usize, 2usize, 1usize, 1usize, 0usize, 2usize, 2usize, 2usize,
+    2usize, 2usize, 2usize, 2usize, 2usize, 1usize, 2usize, 3usize, 6usize, 4usize, 4usize, 4usize, 5usize, 4usize, 5usize, 5usize,
+    2usize, 4usize, 5usize, 5usize, 4usize, 5usize, 4usize, 6usize, 4usize, 4usize, 2usize, 4usize, 4usize, 7usize, 4usize, 5usize,
+    4usize, 5usize, 5usize, 4usize, 4usize, 3usize, 3usize, 3usize, 2usize, 3usize, 2usize, 2usize, 2usize, 2usize, 1usize, 5usize,
+    5usize, 6usize, 4usize, 5usize, 4usize, 5usize, 5usize, 5usize, 2usize, 7usize, 4usize, 6usize, 5usize, 5usize, 5usize, 5usize,
+    5usize, 5usize, 2usize, 7usize, 5usize, 5usize, 5usize, 5usize, 5usize, 6usize, 5usize, 4usize, 3usize, 3usize, 5usize, 4usize,
+    4usize, 5usize, 4usize, 5usize, 4usize, 4usize, 2usize, 3usize, 3usize, 5usize, 5usize, 4usize, 4usize, 4usize, 4usize, 4usize,
+    2usize, 4usize, 4usize, 6usize, 4usize, 5usize, 4usize, 5usize, 5usize, 5usize, 2usize, 5usize, 4usize, 6usize, 5usize, 5usize,
+    5usize, 4usize, 5usize, 4usize, 2usize, 7usize, 4usize, 5usize, 4usize, 5usize, 4usize, 5usize, 5usize, 5usize, 2usize, 5usize,
+    4usize, 6usize, 7usize, 6usize, 5usize, 6usize, 5usize, 4usize, 3usize, 6usize, 7usize, 4usize, 6usize, 5usize, 5usize, 6usize,
+    4usize, 5usize, 2usize, 7usize, 6usize, 4usize, 4usize, 4usize, 5usize, 4usize, 5usize, 5usize, 4usize, 5usize, 5usize, 4usize,
+    6usize, 6usize, 5usize, 6usize, 5usize, 4usize, 2usize, 5usize, 5usize, 6usize, 5usize, 6usize, 4usize, 6usize, 4usize, 4usize,
+    4usize, 5usize, 5usize, 5usize, 3usize, 7usize, 4usize, 5usize, 5usize, 4usize, 2usize, 3usize, 4usize, 5usize, 5usize, 6usize,
+    4usize, 5usize, 5usize, 4usize, 2usize, 3usize, 2usize, 3usize, 3usize, 4usize, 2usize, 3usize, 3usize, 3usize, 1usize, 1usize,
+    2usize, 2usize, 2usize, 2usize, 2usize, 3usize, 2usize, 2usize, 4usize, 5usize, 5usize, 6usize, 6usize, 6usize, 5usize, 6usize,
+    4usize, 5usize, 3usize, 5usize, 5usize, 4usize, 4usize, 4usize, 4usize, 3usize, 3usize, 2usize, 2usize, 5usize, 3usize, 7usize,
+    5usize, 5usize, 4usize, 4usize, 5usize, 4usize, 4usize, 4usize, 5usize, 4usize, 5usize, 6usize, 5usize, 6usize, 5usize, 4usize,
+    8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize,
+    10usize, 11usize, 11usize, 11usize, 11usize, 11usize, 10usize, 10usize, 10usize, 10usize, 10usize, 9usize, 9usize, 9usize, 8usize, 11usize,
+    10usize, 13usize, 13usize, 11usize, 15usize, 12usize, 12usize, 13usize, 10usize, 13usize, 12usize, 13usize, 13usize, 12usize, 11usize, 11usize,
+    8usize, 10usize, 9usize, 10usize, 10usize, 9usize, 9usize, 9usize, 9usize, 9usize, 8usize, 8usize, 8usize, 8usize, 8usize, 9usize,
+    8usize, 14usize, 13usize, 12usize, 14usize, 12usize, 15usize, 13usize, 12usize, 12usize, 12usize, 13usize, 13usize, 12usize, 12usize, 11usize,
+    8usize, 11usize, 13usize, 13usize, 12usize, 11usize, 11usize, 13usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize, 10usize, 12usize,
+    8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize,
+    8usize, 10usize, 14usize, 11usize, 15usize, 10usize, 13usize, 11usize, 12usize, 13usize, 13usize, 12usize, 11usize, 11usize, 10usize, 11usize,
+    8usize, 14usize, 10usize, 14usize, 14usize, 12usize, 13usize, 12usize, 14usize, 13usize, 12usize, 12usize, 13usize, 11usize, 11usize, 11usize,
+    10usize, 9usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize,
+    8usize, 9usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 9usize,
+    10usize, 10usize, 11usize, 12usize, 13usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize, 10usize, 10usize, 9usize, 11usize,
+    10usize, 10usize, 11usize, 11usize, 12usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize, 11usize, 10usize, 9usize, 11usize,
+    11usize, 12usize, 12usize, 12usize, 14usize, 12usize, 12usize, 13usize, 11usize, 13usize, 12usize, 12usize, 13usize, 12usize, 11usize, 12usize,
+    8usize, 14usize, 12usize, 13usize, 12usize, 15usize, 13usize, 10usize, 14usize, 13usize, 15usize, 12usize, 12usize, 11usize, 13usize, 11usize,
+    8usize, 9usize, 8usize, 9usize, 9usize, 9usize, 9usize, 9usize, 9usize, 9usize, 8usize, 8usize, 8usize, 8usize, 9usize, 8usize,
+    9usize, 14usize, 13usize, 15usize, 13usize, 12usize, 13usize, 11usize, 12usize, 13usize, 12usize, 12usize, 12usize, 11usize, 11usize, 12usize,
+    9usize, 11usize, 11usize, 12usize, 12usize, 11usize, 11usize, 13usize, 10usize, 11usize, 11usize, 13usize, 13usize, 13usize, 11usize, 12usize,
+    10usize, 11usize, 11usize, 10usize, 10usize, 10usize, 11usize, 10usize, 9usize, 10usize, 9usize, 10usize, 9usize, 9usize, 9usize, 12usize,
+    8usize, 10usize, 11usize, 13usize, 11usize, 11usize, 10usize, 10usize, 10usize, 9usize, 9usize, 8usize, 8usize, 8usize, 8usize, 8usize,
+    11usize, 12usize, 11usize, 13usize, 11usize, 11usize, 10usize, 10usize, 9usize, 9usize, 9usize, 9usize, 9usize, 10usize, 10usize, 12usize,
+    10usize, 14usize, 11usize, 15usize, 15usize, 12usize, 13usize, 12usize, 13usize, 11usize, 13usize, 11usize, 11usize, 10usize, 11usize, 11usize,
+    10usize, 11usize, 13usize, 14usize, 14usize, 11usize, 13usize, 11usize, 12usize, 12usize, 11usize, 11usize, 11usize, 11usize, 10usize, 12usize,
+    9usize, 11usize, 11usize, 12usize, 12usize, 12usize, 12usize, 11usize, 13usize, 13usize, 13usize, 11usize, 9usize, 9usize, 9usize, 9usize,
+    10usize, 13usize, 11usize, 14usize, 14usize, 12usize, 15usize, 12usize, 12usize, 13usize, 11usize, 12usize, 12usize, 11usize, 11usize, 11usize,
+    8usize, 14usize, 9usize, 9usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize, 8usize,
+    8usize, 14usize, 14usize, 11usize, 13usize, 10usize, 13usize, 13usize, 11usize, 12usize, 12usize, 15usize, 15usize, 12usize, 12usize, 12usize,
+    11usize, 11usize, 15usize, 11usize, 13usize, 12usize, 11usize, 11usize, 11usize, 10usize, 10usize, 11usize, 11usize, 11usize, 10usize, 11usize,
+    8usize, 8usize, 9usize, 8usize, 8usize, 8usize, 10usize, 9usize, 10usize, 9usize, 9usize, 10usize, 10usize, 10usize, 9usize, 9usize,
+    8usize, 11usize, 10usize, 13usize, 11usize, 11usize, 10usize, 11usize, 10usize, 9usize, 8usize, 8usize, 9usize, 8usize, 8usize, 9usize,
+    11usize, 13usize, 13usize, 12usize, 15usize, 13usize, 11usize, 11usize, 10usize, 11usize, 10usize, 10usize, 9usize, 8usize, 9usize, 8usize,
+    10usize, 11usize, 13usize, 11usize, 12usize, 11usize, 11usize, 11usize, 10usize, 9usize, 10usize, 14usize, 12usize, 8usize, 8usize, 8usize,
+]
+const PREDICTOR: [i32; 832] = [
+    179i32, 67i32, 140i32, 148i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 116i32, 138i32, 140i32, 148i32, 151i32, 149i32,
+    153i32, 151i32, 163i32, 0i32, 179i32, 138i32, 140i32, 148i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 116i32, 67i32,
+    82i32, 148i32, 151i32, 149i32, 153i32, 89i32, 163i32, 0i32, 179i32, 67i32, 140i32, 148i32, 151i32, 149i32, 153i32, 151i32,
+    163i32, 0i32, 179i32, 67i32, 140i32, 148i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 116i32, 138i32, 82i32, 59i32,
+    151i32, 149i32, 153i32, 89i32, 163i32, 0i32, 179i32, 67i32, 82i32, 148i32, 151i32, 72i32, 100i32, 151i32, 163i32, 0i32,
+    179i32, 138i32, 82i32, 59i32, 151i32, 72i32, 153i32, 89i32, 92i32, 0i32, 179i32, 138i32, 82i32, 59i32, 151i32, 149i32,
+    100i32, 89i32, 92i32, 0i32, 179i32, 138i32, 140i32, 148i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 179i32, 67i32,
+    140i32, 59i32, 92i32, 72i32, 100i32, 89i32, 163i32, 0i32, 179i32, 67i32, 140i32, 59i32, 92i32, 72i32, 100i32, 89i32,
+    163i32, 0i32, 179i32, 67i32, 82i32, 59i32, 92i32, 72i32, 100i32, 89i32, 163i32, 0i32, 116i32, 138i32, 82i32, 59i32,
+    151i32, 72i32, 100i32, 89i32, 92i32, 0i32, 179i32, 67i32, 82i32, 59i32, 92i32, 72i32, 153i32, 89i32, 163i32, 0i32,
+    179i32, 138i32, 82i32, 59i32, 151i32, 72i32, 153i32, 89i32, 163i32, 0i32, 179i32, 138i32, 82i32, 59i32, 92i32, 149i32,
+    100i32, 89i32, 92i32, 0i32, 179i32, 67i32, 82i32, 148i32, 151i32, 72i32, 100i32, 89i32, 163i32, 0i32, 179i32, 138i32,
+    140i32, 59i32, 92i32, 72i32, 153i32, 89i32, 163i32, 0i32, 179i32, 67i32, 82i32, 148i32, 151i32, 72i32, 153i32, 89i32,
+    163i32, 0i32, 179i32, 67i32, 82i32, 148i32, 151i32, 149i32, 100i32, 89i32, 163i32, 0i32, 179i32, 138i32, 140i32, 148i32,
+    151i32, 72i32, 100i32, 89i32, 92i32, 0i32, 179i32, 138i32, 82i32, 59i32, 151i32, 149i32, 153i32, 89i32, 92i32, 0i32,
+    179i32, 138i32, 140i32, 59i32, 151i32, 72i32, 100i32, 89i32, 92i32, 0i32, 179i32, 67i32, 82i32, 59i32, 92i32, 72i32,
+    100i32, 89i32, 163i32, 0i32, 179i32, 138i32, 140i32, 148i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 179i32, 138i32,
+    140i32, 148i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 179i32, 138i32, 82i32, 148i32, 92i32, 72i32, 153i32, 89i32,
+    163i32, 0i32, 116i32, 138i32, 140i32, 59i32, 151i32, 149i32, 153i32, 151i32, 163i32, 0i32, 179i32, 138i32, 140i32, 59i32,
+    92i32, 149i32, 100i32, 151i32, 92i32, 0i32, 116i32, 138i32, 82i32, 59i32, 151i32, 72i32, 100i32, 89i32, 92i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 176i32, 178i32, 117i32, 85i32, 90i32, 177i32, 136i32, 151i32, 142i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 62i32, 66i32, 176i32, 72i32, 173i32, 85i32, 90i32, 177i32, 136i32, 151i32, 142i32, 160i32, 142i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 182i32, 0i32,
+    68i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 142i32, 198i32, 142i32, 182i32, 0i32,
+    175i32, 62i32, 66i32, 176i32, 178i32, 173i32, 85i32, 164i32, 118i32, 136i32, 151i32, 182i32, 160i32, 192i32, 155i32, 0i32,
+    175i32, 62i32, 160i32, 60i32, 72i32, 173i32, 85i32, 164i32, 118i32, 174i32, 151i32, 142i32, 160i32, 142i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 155i32, 0i32,
+    175i32, 62i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 176i32, 72i32, 117i32, 85i32, 90i32, 118i32, 136i32, 151i32, 182i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 176i32, 178i32, 117i32, 174i32, 90i32, 177i32, 136i32, 196i32, 182i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 72i32, 117i32, 174i32, 90i32, 177i32, 136i32, 151i32, 142i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 62i32, 160i32, 176i32, 178i32, 117i32, 85i32, 164i32, 118i32, 136i32, 151i32, 182i32, 160i32, 142i32, 155i32, 0i32,
+    175i32, 148i32, 66i32, 60i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 160i32, 142i32, 182i32, 0i32,
+    175i32, 62i32, 66i32, 176i32, 72i32, 173i32, 85i32, 90i32, 118i32, 136i32, 151i32, 182i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 176i32, 178i32, 173i32, 174i32, 90i32, 177i32, 174i32, 151i32, 142i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 182i32, 0i32,
+    175i32, 62i32, 160i32, 60i32, 178i32, 117i32, 85i32, 164i32, 118i32, 174i32, 151i32, 182i32, 160i32, 142i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 60i32, 72i32, 117i32, 174i32, 90i32, 118i32, 174i32, 196i32, 142i32, 160i32, 192i32, 182i32, 0i32,
+    175i32, 62i32, 66i32, 176i32, 72i32, 173i32, 85i32, 164i32, 118i32, 174i32, 196i32, 182i32, 198i32, 142i32, 182i32, 0i32,
+    175i32, 148i32, 160i32, 60i32, 72i32, 173i32, 85i32, 164i32, 118i32, 136i32, 151i32, 142i32, 160i32, 142i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 155i32, 0i32,
+    175i32, 62i32, 66i32, 176i32, 178i32, 173i32, 85i32, 90i32, 177i32, 174i32, 151i32, 142i32, 160i32, 142i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 117i32, 174i32, 90i32, 118i32, 136i32, 151i32, 182i32, 160i32, 142i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 155i32, 0i32,
+    175i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 182i32, 198i32, 192i32, 155i32, 0i32,
+    68i32, 148i32, 160i32, 176i32, 178i32, 173i32, 174i32, 164i32, 177i32, 174i32, 196i32, 142i32, 198i32, 192i32, 182i32, 0i32,
+    175i32, 148i32, 66i32, 176i32, 178i32, 117i32, 85i32, 90i32, 177i32, 174i32, 151i32, 182i32, 198i32, 142i32, 182i32, 0i32,
+]
+const COARSE: [i32; 832] = [
+    12i32, 35i32, 60i32, 83i32, 108i32, 132i32, 157i32, 180i32, 206i32, 228i32, 15i32, 32i32, 55i32, 77i32, 101i32, 125i32,
+    151i32, 175i32, 201i32, 225i32, 19i32, 42i32, 66i32, 89i32, 114i32, 137i32, 162i32, 184i32, 209i32, 230i32, 12i32, 25i32,
+    50i32, 72i32, 97i32, 120i32, 147i32, 172i32, 200i32, 223i32, 26i32, 44i32, 69i32, 90i32, 114i32, 135i32, 159i32, 180i32,
+    205i32, 225i32, 13i32, 22i32, 53i32, 80i32, 106i32, 130i32, 156i32, 180i32, 205i32, 228i32, 15i32, 25i32, 44i32, 64i32,
+    90i32, 115i32, 142i32, 168i32, 196i32, 222i32, 19i32, 24i32, 62i32, 82i32, 100i32, 120i32, 145i32, 168i32, 190i32, 214i32,
+    22i32, 31i32, 50i32, 79i32, 103i32, 120i32, 151i32, 170i32, 203i32, 227i32, 21i32, 29i32, 45i32, 65i32, 106i32, 124i32,
+    150i32, 171i32, 196i32, 224i32, 30i32, 49i32, 75i32, 97i32, 121i32, 142i32, 165i32, 186i32, 209i32, 229i32, 19i32, 25i32,
+    52i32, 70i32, 93i32, 116i32, 143i32, 166i32, 192i32, 219i32, 26i32, 34i32, 62i32, 75i32, 97i32, 118i32, 145i32, 167i32,
+    194i32, 217i32, 25i32, 33i32, 56i32, 70i32, 91i32, 113i32, 143i32, 165i32, 196i32, 223i32, 21i32, 34i32, 51i32, 72i32,
+    97i32, 117i32, 145i32, 171i32, 196i32, 222i32, 20i32, 29i32, 50i32, 67i32, 90i32, 117i32, 144i32, 168i32, 197i32, 221i32,
+    22i32, 31i32, 48i32, 66i32, 95i32, 117i32, 146i32, 168i32, 196i32, 222i32, 24i32, 33i32, 51i32, 77i32, 116i32, 134i32,
+    158i32, 180i32, 200i32, 224i32, 21i32, 28i32, 70i32, 87i32, 106i32, 124i32, 149i32, 170i32, 194i32, 217i32, 26i32, 33i32,
+    53i32, 64i32, 83i32, 117i32, 152i32, 173i32, 204i32, 225i32, 27i32, 34i32, 65i32, 95i32, 108i32, 129i32, 155i32, 174i32,
+    210i32, 225i32, 20i32, 26i32, 72i32, 99i32, 113i32, 131i32, 154i32, 176i32, 200i32, 219i32, 34i32, 43i32, 61i32, 78i32,
+    93i32, 114i32, 155i32, 177i32, 205i32, 229i32, 23i32, 29i32, 54i32, 97i32, 124i32, 138i32, 163i32, 179i32, 209i32, 229i32,
+    30i32, 38i32, 56i32, 89i32, 118i32, 129i32, 158i32, 178i32, 200i32, 231i32, 21i32, 29i32, 49i32, 63i32, 85i32, 111i32,
+    142i32, 163i32, 193i32, 222i32, 27i32, 48i32, 77i32, 103i32, 133i32, 158i32, 179i32, 196i32, 215i32, 232i32, 29i32, 47i32,
+    74i32, 99i32, 124i32, 151i32, 176i32, 198i32, 220i32, 237i32, 33i32, 42i32, 61i32, 76i32, 93i32, 121i32, 155i32, 174i32,
+    207i32, 225i32, 29i32, 53i32, 87i32, 112i32, 136i32, 154i32, 170i32, 188i32, 208i32, 227i32, 24i32, 30i32, 52i32, 84i32,
+    131i32, 150i32, 166i32, 186i32, 203i32, 229i32, 37i32, 48i32, 64i32, 84i32, 104i32, 118i32, 156i32, 177i32, 201i32, 230i32,
+    7i32, 23i32, 38i32, 54i32, 69i32, 85i32, 100i32, 116i32, 131i32, 147i32, 162i32, 178i32, 193i32, 208i32, 223i32, 239i32,
+    13i32, 25i32, 41i32, 55i32, 69i32, 83i32, 98i32, 112i32, 127i32, 142i32, 157i32, 171i32, 187i32, 203i32, 220i32, 236i32,
+    15i32, 21i32, 34i32, 51i32, 61i32, 78i32, 92i32, 106i32, 126i32, 136i32, 152i32, 167i32, 185i32, 205i32, 225i32, 240i32,
+    10i32, 21i32, 36i32, 50i32, 63i32, 79i32, 95i32, 110i32, 126i32, 141i32, 157i32, 173i32, 189i32, 205i32, 221i32, 237i32,
+    17i32, 20i32, 37i32, 51i32, 59i32, 78i32, 89i32, 107i32, 123i32, 134i32, 150i32, 164i32, 184i32, 205i32, 224i32, 240i32,
+    10i32, 15i32, 32i32, 51i32, 67i32, 81i32, 96i32, 112i32, 129i32, 142i32, 158i32, 173i32, 189i32, 204i32, 220i32, 236i32,
+    8i32, 21i32, 37i32, 51i32, 65i32, 79i32, 98i32, 113i32, 126i32, 138i32, 155i32, 168i32, 179i32, 192i32, 209i32, 218i32,
+    12i32, 15i32, 34i32, 55i32, 63i32, 78i32, 87i32, 108i32, 118i32, 131i32, 148i32, 167i32, 185i32, 203i32, 219i32, 236i32,
+    16i32, 19i32, 32i32, 36i32, 56i32, 79i32, 91i32, 108i32, 118i32, 136i32, 154i32, 171i32, 186i32, 204i32, 220i32, 237i32,
+    11i32, 28i32, 43i32, 58i32, 74i32, 89i32, 105i32, 120i32, 135i32, 150i32, 165i32, 180i32, 196i32, 211i32, 226i32, 241i32,
+    6i32, 16i32, 33i32, 46i32, 60i32, 75i32, 92i32, 107i32, 123i32, 137i32, 156i32, 169i32, 185i32, 199i32, 214i32, 225i32,
+    11i32, 19i32, 30i32, 44i32, 57i32, 74i32, 89i32, 105i32, 121i32, 135i32, 152i32, 169i32, 186i32, 202i32, 218i32, 234i32,
+    12i32, 19i32, 29i32, 46i32, 57i32, 71i32, 88i32, 100i32, 120i32, 132i32, 148i32, 165i32, 182i32, 199i32, 216i32, 233i32,
+    17i32, 23i32, 35i32, 46i32, 56i32, 77i32, 92i32, 106i32, 123i32, 134i32, 152i32, 167i32, 185i32, 204i32, 222i32, 237i32,
+    14i32, 17i32, 45i32, 53i32, 63i32, 75i32, 89i32, 107i32, 115i32, 132i32, 151i32, 171i32, 188i32, 206i32, 221i32, 240i32,
+    9i32, 16i32, 29i32, 40i32, 56i32, 71i32, 88i32, 103i32, 119i32, 137i32, 154i32, 171i32, 189i32, 205i32, 222i32, 237i32,
+    16i32, 19i32, 36i32, 48i32, 57i32, 76i32, 87i32, 105i32, 118i32, 132i32, 150i32, 167i32, 185i32, 202i32, 218i32, 236i32,
+    12i32, 17i32, 29i32, 54i32, 71i32, 81i32, 94i32, 104i32, 126i32, 136i32, 149i32, 164i32, 182i32, 201i32, 221i32, 237i32,
+    15i32, 28i32, 47i32, 62i32, 79i32, 97i32, 115i32, 129i32, 142i32, 155i32, 168i32, 180i32, 194i32, 208i32, 223i32, 238i32,
+    8i32, 14i32, 30i32, 45i32, 62i32, 78i32, 94i32, 111i32, 127i32, 143i32, 159i32, 175i32, 192i32, 207i32, 223i32, 239i32,
+    17i32, 30i32, 49i32, 62i32, 79i32, 92i32, 107i32, 119i32, 132i32, 145i32, 160i32, 174i32, 190i32, 204i32, 220i32, 235i32,
+    14i32, 19i32, 36i32, 45i32, 61i32, 76i32, 91i32, 108i32, 121i32, 138i32, 154i32, 172i32, 189i32, 205i32, 222i32, 238i32,
+    12i32, 18i32, 31i32, 45i32, 60i32, 76i32, 91i32, 107i32, 123i32, 138i32, 154i32, 171i32, 187i32, 204i32, 221i32, 236i32,
+    13i32, 17i32, 31i32, 43i32, 53i32, 70i32, 83i32, 103i32, 114i32, 131i32, 149i32, 167i32, 185i32, 203i32, 220i32, 237i32,
+    17i32, 22i32, 35i32, 42i32, 58i32, 78i32, 93i32, 110i32, 125i32, 139i32, 155i32, 170i32, 188i32, 206i32, 224i32, 240i32,
+    8i32, 15i32, 34i32, 50i32, 67i32, 83i32, 99i32, 115i32, 131i32, 146i32, 162i32, 178i32, 193i32, 209i32, 224i32, 239i32,
+    13i32, 16i32, 41i32, 66i32, 73i32, 86i32, 95i32, 111i32, 128i32, 137i32, 150i32, 163i32, 183i32, 206i32, 225i32, 241i32,
+    17i32, 25i32, 37i32, 52i32, 63i32, 75i32, 92i32, 102i32, 119i32, 132i32, 144i32, 160i32, 175i32, 191i32, 212i32, 231i32,
+    19i32, 31i32, 49i32, 65i32, 83i32, 100i32, 117i32, 133i32, 147i32, 161i32, 174i32, 187i32, 200i32, 213i32, 227i32, 242i32,
+    18i32, 31i32, 52i32, 68i32, 88i32, 103i32, 117i32, 126i32, 138i32, 149i32, 163i32, 177i32, 192i32, 207i32, 223i32, 239i32,
+    16i32, 29i32, 47i32, 61i32, 76i32, 90i32, 106i32, 119i32, 133i32, 147i32, 161i32, 176i32, 193i32, 209i32, 224i32, 240i32,
+    15i32, 21i32, 35i32, 50i32, 61i32, 73i32, 86i32, 97i32, 110i32, 119i32, 129i32, 141i32, 175i32, 198i32, 218i32, 237i32,
+]
+const WEIGHT: [i32; 832] = [
+    2897i32, 2314i32, 2314i32, 2314i32, 2287i32, 2287i32, 2314i32, 2300i32, 2327i32, 2287i32, 2888i32, 2580i32, 2394i32, 2367i32, 2314i32, 2274i32,
+    2274i32, 2274i32, 2274i32, 2194i32, 2487i32, 2340i32, 2340i32, 2314i32, 2314i32, 2314i32, 2340i32, 2340i32, 2367i32, 2354i32, 3216i32, 2766i32,
+    2340i32, 2340i32, 2314i32, 2274i32, 2221i32, 2207i32, 2261i32, 2194i32, 2460i32, 2474i32, 2367i32, 2394i32, 2394i32, 2394i32, 2394i32, 2367i32,
+    2407i32, 2314i32, 3479i32, 3056i32, 2127i32, 2207i32, 2274i32, 2274i32, 2274i32, 2287i32, 2314i32, 2261i32, 3282i32, 3141i32, 2580i32, 2394i32,
+    2247i32, 2221i32, 2207i32, 2194i32, 2194i32, 2114i32, 4096i32, 3845i32, 2221i32, 2620i32, 2620i32, 2407i32, 2314i32, 2394i32, 2367i32, 2074i32,
+    3178i32, 3244i32, 2367i32, 2221i32, 2553i32, 2434i32, 2340i32, 2314i32, 2167i32, 2221i32, 3338i32, 3488i32, 2726i32, 2194i32, 2261i32, 2460i32,
+    2354i32, 2367i32, 2207i32, 2101i32, 2354i32, 2420i32, 2327i32, 2367i32, 2394i32, 2420i32, 2420i32, 2420i32, 2460i32, 2367i32, 3779i32, 3629i32,
+    2434i32, 2527i32, 2367i32, 2274i32, 2274i32, 2300i32, 2207i32, 2048i32, 3254i32, 3225i32, 2713i32, 2846i32, 2447i32, 2327i32, 2300i32, 2300i32,
+    2274i32, 2127i32, 3263i32, 3300i32, 2753i32, 2806i32, 2447i32, 2261i32, 2261i32, 2247i32, 2127i32, 2101i32, 2873i32, 2981i32, 2633i32, 2367i32,
+    2407i32, 2354i32, 2194i32, 2247i32, 2247i32, 2114i32, 3225i32, 3197i32, 2633i32, 2580i32, 2274i32, 2181i32, 2247i32, 2221i32, 2221i32, 2141i32,
+    3178i32, 3310i32, 2740i32, 2407i32, 2274i32, 2274i32, 2274i32, 2287i32, 2194i32, 2114i32, 3141i32, 3272i32, 2460i32, 2061i32, 2287i32, 2500i32,
+    2367i32, 2487i32, 2434i32, 2181i32, 3507i32, 3282i32, 2314i32, 2700i32, 2647i32, 2474i32, 2367i32, 2394i32, 2340i32, 2127i32, 3423i32, 3535i32,
+    3038i32, 3056i32, 2300i32, 1950i32, 2221i32, 2274i32, 2274i32, 2274i32, 3404i32, 3366i32, 2087i32, 2687i32, 2873i32, 2354i32, 2420i32, 2274i32,
+    2474i32, 2540i32, 3760i32, 3488i32, 1950i32, 2660i32, 2897i32, 2527i32, 2394i32, 2367i32, 2460i32, 2261i32, 3028i32, 3272i32, 2740i32, 2888i32,
+    2740i32, 2154i32, 2127i32, 2287i32, 2234i32, 2247i32, 3695i32, 3657i32, 2025i32, 1969i32, 2660i32, 2700i32, 2580i32, 2500i32, 2327i32, 2367i32,
+    3207i32, 3413i32, 2354i32, 2074i32, 2888i32, 2888i32, 2340i32, 2487i32, 2247i32, 2167i32, 3338i32, 3366i32, 2846i32, 2780i32, 2327i32, 2154i32,
+    2274i32, 2287i32, 2114i32, 2061i32, 2327i32, 2300i32, 2181i32, 2167i32, 2181i32, 2367i32, 2633i32, 2700i32, 2700i32, 2553i32, 2407i32, 2434i32,
+    2221i32, 2261i32, 2221i32, 2221i32, 2340i32, 2420i32, 2607i32, 2700i32, 3038i32, 3244i32, 2806i32, 2888i32, 2474i32, 2074i32, 2300i32, 2314i32,
+    2354i32, 2380i32, 2221i32, 2154i32, 2127i32, 2287i32, 2500i32, 2793i32, 2793i32, 2620i32, 2580i32, 2367i32, 3676i32, 3713i32, 2234i32, 1838i32,
+    2181i32, 2753i32, 2726i32, 2673i32, 2513i32, 2207i32, 2793i32, 3160i32, 2726i32, 2553i32, 2846i32, 2513i32, 2181i32, 2394i32, 2221i32, 2181i32,
+    3657i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2925i32, 2963i32, 2963i32, 2925i32, 2846i32,
+    3216i32, 3085i32, 2972i32, 3056i32, 3056i32, 3010i32, 3010i32, 3010i32, 2963i32, 2963i32, 3010i32, 2972i32, 2888i32, 2846i32, 2846i32, 2726i32,
+    3920i32, 4014i32, 2981i32, 3207i32, 3207i32, 2934i32, 3056i32, 2846i32, 3122i32, 3244i32, 2925i32, 2846i32, 2620i32, 2553i32, 2780i32, 2925i32,
+    3516i32, 3197i32, 3010i32, 3103i32, 3019i32, 2888i32, 2925i32, 2925i32, 2925i32, 2925i32, 2888i32, 2888i32, 2888i32, 2888i32, 2888i32, 2753i32,
+    5054i32, 5054i32, 2934i32, 3573i32, 3385i32, 3056i32, 3085i32, 2793i32, 3160i32, 3160i32, 2972i32, 2846i32, 2513i32, 2540i32, 2753i32, 2888i32,
+    4428i32, 4149i32, 2700i32, 2753i32, 2972i32, 3010i32, 2925i32, 2846i32, 2981i32, 3019i32, 2925i32, 2925i32, 2925i32, 2925i32, 2888i32, 2726i32,
+    3620i32, 3019i32, 2972i32, 3056i32, 3056i32, 2873i32, 2806i32, 3056i32, 3216i32, 3047i32, 2981i32, 3291i32, 3291i32, 2981i32, 3310i32, 2991i32,
+    5227i32, 5014i32, 2540i32, 3338i32, 3526i32, 3385i32, 3197i32, 3094i32, 3376i32, 2981i32, 2700i32, 2647i32, 2687i32, 2793i32, 2846i32, 2673i32,
+    5081i32, 5174i32, 4615i32, 4428i32, 2460i32, 2897i32, 3047i32, 3207i32, 3169i32, 2687i32, 2740i32, 2888i32, 2846i32, 2793i32, 2846i32, 2700i32,
+    3122i32, 2888i32, 2963i32, 2925i32, 2925i32, 2925i32, 2925i32, 2963i32, 2963i32, 2963i32, 2963i32, 2925i32, 2925i32, 2963i32, 2963i32, 2963i32,
+    4202i32, 3207i32, 2981i32, 3103i32, 3010i32, 2888i32, 2888i32, 2925i32, 2972i32, 2873i32, 2916i32, 3019i32, 2972i32, 3010i32, 3197i32, 2873i32,
+    3760i32, 3760i32, 3244i32, 3103i32, 2981i32, 2888i32, 2925i32, 2888i32, 2972i32, 2934i32, 2793i32, 2793i32, 2846i32, 2888i32, 2888i32, 2660i32,
+    3854i32, 4014i32, 3207i32, 3122i32, 3244i32, 2934i32, 3047i32, 2963i32, 2963i32, 3085i32, 2846i32, 2793i32, 2793i32, 2793i32, 2793i32, 2580i32,
+    3845i32, 4080i32, 3357i32, 3516i32, 3094i32, 2740i32, 3010i32, 2934i32, 3122i32, 3085i32, 2846i32, 2846i32, 2647i32, 2647i32, 2846i32, 2806i32,
+    5147i32, 4894i32, 3225i32, 3845i32, 3441i32, 3169i32, 2897i32, 3413i32, 3451i32, 2700i32, 2580i32, 2673i32, 2740i32, 2846i32, 2806i32, 2753i32,
+    4109i32, 3789i32, 3291i32, 3160i32, 2925i32, 2888i32, 2888i32, 2925i32, 2793i32, 2740i32, 2793i32, 2740i32, 2793i32, 2846i32, 2888i32, 2806i32,
+    5081i32, 5054i32, 3047i32, 3545i32, 3244i32, 3056i32, 3085i32, 2944i32, 3103i32, 2897i32, 2740i32, 2740i32, 2740i32, 2846i32, 2793i32, 2620i32,
+    4309i32, 4309i32, 2860i32, 2527i32, 3207i32, 3376i32, 3376i32, 3075i32, 3075i32, 3376i32, 3056i32, 2846i32, 2647i32, 2580i32, 2726i32, 2753i32,
+    3056i32, 2916i32, 2806i32, 2888i32, 2740i32, 2687i32, 2897i32, 3103i32, 3150i32, 3150i32, 3216i32, 3169i32, 3056i32, 3010i32, 2963i32, 2846i32,
+    4375i32, 3882i32, 2925i32, 2888i32, 2846i32, 2888i32, 2846i32, 2846i32, 2888i32, 2888i32, 2888i32, 2846i32, 2888i32, 2925i32, 2888i32, 2846i32,
+    2981i32, 2916i32, 2916i32, 2981i32, 2981i32, 3056i32, 3122i32, 3216i32, 3150i32, 3056i32, 3010i32, 2972i32, 2972i32, 2972i32, 2925i32, 2740i32,
+    4229i32, 4149i32, 3310i32, 3347i32, 2925i32, 2963i32, 2888i32, 2981i32, 2981i32, 2846i32, 2793i32, 2740i32, 2846i32, 2846i32, 2846i32, 2793i32,
+    4080i32, 4014i32, 3103i32, 3010i32, 2925i32, 2925i32, 2925i32, 2888i32, 2925i32, 2925i32, 2846i32, 2846i32, 2846i32, 2793i32, 2888i32, 2780i32,
+    4615i32, 4575i32, 3169i32, 3441i32, 3207i32, 2981i32, 2897i32, 3038i32, 3122i32, 2740i32, 2687i32, 2687i32, 2687i32, 2740i32, 2793i32, 2700i32,
+    4149i32, 4269i32, 3789i32, 3657i32, 2726i32, 2780i32, 2888i32, 2888i32, 3010i32, 2972i32, 2925i32, 2846i32, 2687i32, 2687i32, 2793i32, 2888i32,
+    4215i32, 3554i32, 2753i32, 2846i32, 2846i32, 2888i32, 2888i32, 2888i32, 2925i32, 2925i32, 2888i32, 2925i32, 2925i32, 2925i32, 2963i32, 2888i32,
+    5174i32, 4921i32, 2261i32, 3432i32, 3789i32, 3479i32, 3347i32, 2846i32, 3310i32, 3479i32, 3150i32, 2897i32, 2460i32, 2487i32, 2753i32, 2925i32,
+    3451i32, 3685i32, 3122i32, 3197i32, 3357i32, 3047i32, 3207i32, 3207i32, 2981i32, 3216i32, 3085i32, 2925i32, 2925i32, 2687i32, 2540i32, 2434i32,
+    2981i32, 3010i32, 2793i32, 2793i32, 2740i32, 2793i32, 2846i32, 2972i32, 3056i32, 3103i32, 3150i32, 3150i32, 3150i32, 3103i32, 3010i32, 3010i32,
+    2944i32, 2873i32, 2687i32, 2726i32, 2780i32, 3010i32, 3432i32, 3545i32, 3357i32, 3244i32, 3056i32, 3010i32, 2963i32, 2925i32, 2888i32, 2846i32,
+    3019i32, 2944i32, 2897i32, 3010i32, 3010i32, 2972i32, 3019i32, 3103i32, 3056i32, 3056i32, 3010i32, 2888i32, 2846i32, 2925i32, 2925i32, 2888i32,
+    3920i32, 3967i32, 3010i32, 3197i32, 3357i32, 3216i32, 3291i32, 3291i32, 3479i32, 3704i32, 3441i32, 2726i32, 2181i32, 2460i32, 2580i32, 2607i32,
+]
+const MIN_SPACING: [i32; 28] = [
+    250i32, 3i32, 6i32, 3i32, 3i32, 3i32, 4i32, 3i32, 3i32, 3i32, 461i32, 100i32, 3i32, 40i32, 3i32, 3i32,
+    3i32, 5i32, 14i32, 14i32, 10i32, 11i32, 3i32, 8i32, 9i32, 7i32, 3i32, 347i32,
+]
+const ORDER: [usize; 26] = [
+    0usize, 9usize, 6usize, 3usize, 4usize, 5usize, 8usize, 1usize, 2usize, 7usize, 0usize, 15usize, 8usize, 7usize, 4usize, 11usize,
+    12usize, 3usize, 2usize, 13usize, 10usize, 5usize, 6usize, 9usize, 14usize, 1usize,
+]
+const COS_Q12: [i32; 129] = [
+    4096i32, 4095i32, 4091i32, 4085i32, 4076i32, 4065i32, 4052i32, 4036i32, 4017i32, 3997i32, 3973i32, 3948i32, 3920i32, 3889i32, 3857i32, 3822i32,
+    3784i32, 3745i32, 3703i32, 3659i32, 3613i32, 3564i32, 3513i32, 3461i32, 3406i32, 3349i32, 3290i32, 3229i32, 3166i32, 3102i32, 3035i32, 2967i32,
+    2896i32, 2824i32, 2751i32, 2676i32, 2599i32, 2520i32, 2440i32, 2359i32, 2276i32, 2191i32, 2106i32, 2019i32, 1931i32, 1842i32, 1751i32, 1660i32,
+    1568i32, 1474i32, 1380i32, 1285i32, 1189i32, 1093i32, 995i32, 897i32, 799i32, 700i32, 601i32, 501i32, 401i32, 301i32, 201i32, 101i32,
+    0i32, -101i32, -201i32, -301i32, -401i32, -501i32, -601i32, -700i32, -799i32, -897i32, -995i32, -1093i32, -1189i32, -1285i32, -1380i32, -1474i32,
+    -1568i32, -1660i32, -1751i32, -1842i32, -1931i32, -2019i32, -2106i32, -2191i32, -2276i32, -2359i32, -2440i32, -2520i32, -2599i32, -2676i32, -2751i32, -2824i32,
+    -2896i32, -2967i32, -3035i32, -3102i32, -3166i32, -3229i32, -3290i32, -3349i32, -3406i32, -3461i32, -3513i32, -3564i32, -3613i32, -3659i32, -3703i32, -3745i32,
+    -3784i32, -3822i32, -3857i32, -3889i32, -3920i32, -3948i32, -3973i32, -3997i32, -4017i32, -4036i32, -4052i32, -4065i32, -4076i32, -4085i32, -4091i32, -4095i32,
+    -4096i32,
+]
+const PITCH: [u32; 32] = [
+    3u32, 3u32, 6u32, 11u32, 21u32, 30u32, 32u32, 19u32, 11u32, 10u32, 12u32, 13u32, 13u32, 12u32, 11u32, 9u32,
+    8u32, 7u32, 6u32, 4u32, 2u32, 2u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+]
+const PITCH_DELTA: [u32; 21] = [
+    46u32, 2u32, 2u32, 3u32, 4u32, 6u32, 10u32, 15u32, 26u32, 38u32, 30u32, 22u32, 15u32, 10u32, 7u32, 6u32,
+    4u32, 4u32, 2u32, 2u32, 2u32,
+]
+const CONTOUR: [u32; 60] = [
+    143u32, 50u32, 63u32, 68u32, 12u32, 21u32, 17u32, 19u32, 22u32, 30u32, 24u32, 17u32, 16u32, 10u32, 91u32, 46u32,
+    39u32, 19u32, 14u32, 12u32, 8u32, 7u32, 6u32, 5u32, 5u32, 4u32, 33u32, 22u32, 18u32, 16u32, 15u32, 14u32,
+    14u32, 13u32, 13u32, 10u32, 9u32, 9u32, 8u32, 6u32, 6u32, 6u32, 5u32, 4u32, 4u32, 4u32, 3u32, 3u32,
+    3u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 2u32, 1u32, 1u32, 1u32, 1u32,
+]
+const LAGS: [i32; 210] = [
+    0i32, 0i32, 1i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, 0i32, 2i32, 1i32, 0i32, -1i32, -1i32, 0i32,
+    1i32, 2i32, -1i32, 0i32, 0i32, 1i32, -1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 1i32, 0i32, 0i32,
+    1i32, 1i32, 1i32, 1i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, -1i32, 1i32, 0i32,
+    0i32, -1i32, 0i32, 0i32, 0i32, 1i32, 1i32, 0i32, -1i32, 1i32, 1i32, -1i32, -1i32, 2i32, 2i32, -1i32,
+    -2i32, 2i32, 2i32, -2i32, -2i32, 3i32, 3i32, -2i32, -3i32, 3i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32,
+    1i32, 1i32, 1i32, 1i32, 0i32, 0i32, -1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 1i32, 1i32, 0i32,
+    0i32, 0i32, -1i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, -1i32, -1i32, 0i32, 1i32, 2i32, 1i32, 0i32,
+    0i32, -1i32, -2i32, -1i32, 1i32, 2i32, 2i32, 1i32, 0i32, -1i32, -2i32, 0i32, 0i32, 2i32, -2i32, 0i32,
+    1i32, 3i32, 2i32, 1i32, -1i32, -2i32, -3i32, -1i32, 1i32, 3i32, 2i32, 0i32, 0i32, -2i32, 3i32, 1i32,
+    0i32, -2i32, -3i32, -1i32, 2i32, 4i32, -4i32, -1i32, 1i32, 4i32, 3i32, 1i32, -1i32, -3i32, -4i32, -1i32,
+    2i32, 5i32, 4i32, 2i32, -1i32, -3i32, 4i32, 1i32, -1i32, -4i32, -5i32, -1i32, 2i32, 6i32, 5i32, 2i32,
+    -1i32, -4i32, -6i32, -2i32, 2i32, 6i32, -5i32, -2i32, 2i32, 5i32, 6i32, 2i32, -1i32, -5i32, -7i32, -2i32,
+    3i32, 8i32, 6i32, 2i32, -2i32, -6i32, 5i32, 2i32, -2i32, -5i32, 8i32, 3i32, -2i32, -7i32, -9i32, -3i32,
+    3i32, 9i32,
+]
+const PERIOD: [u32; 3] = [
+    77u32, 80u32, 99u32,
+]
+const FILTER: [u32; 56] = [
+    185u32, 15u32, 13u32, 13u32, 9u32, 9u32, 6u32, 6u32, 57u32, 34u32, 21u32, 20u32, 15u32, 13u32, 12u32, 13u32,
+    10u32, 10u32, 9u32, 10u32, 9u32, 8u32, 7u32, 8u32, 15u32, 16u32, 14u32, 12u32, 12u32, 12u32, 11u32, 11u32,
+    11u32, 10u32, 9u32, 9u32, 9u32, 9u32, 8u32, 8u32, 8u32, 8u32, 7u32, 7u32, 6u32, 6u32, 5u32, 4u32,
+    5u32, 4u32, 4u32, 4u32, 3u32, 4u32, 3u32, 2u32,
+]
+const TAPS: [i32; 280] = [
+    4i32, 6i32, 24i32, 7i32, 5i32, 0i32, 0i32, 2i32, 0i32, 0i32, 12i32, 28i32, 41i32, 13i32, -4i32, -9i32,
+    15i32, 42i32, 25i32, 14i32, 1i32, -2i32, 62i32, 41i32, -9i32, -10i32, 37i32, 65i32, -4i32, 3i32, -6i32, 4i32,
+    66i32, 7i32, -8i32, 16i32, 14i32, 38i32, -3i32, 33i32, 13i32, 22i32, 39i32, 23i32, 12i32, -1i32, 36i32, 64i32,
+    27i32, -6i32, -7i32, 10i32, 55i32, 43i32, 17i32, 1i32, 1i32, 8i32, 1i32, 1i32, 6i32, -11i32, 74i32, 53i32,
+    -9i32, -12i32, 55i32, 76i32, -12i32, 8i32, -3i32, 3i32, 93i32, 27i32, -4i32, 26i32, 39i32, 59i32, 3i32, -8i32,
+    2i32, 0i32, 77i32, 11i32, 9i32, -8i32, 22i32, 44i32, -6i32, 7i32, 40i32, 9i32, 26i32, 3i32, 9i32, -7i32,
+    20i32, 101i32, -7i32, 4i32, 3i32, -8i32, 42i32, 26i32, 0i32, -15i32, 33i32, 68i32, 2i32, 23i32, -2i32, 55i32,
+    46i32, -2i32, 15i32, 3i32, -1i32, 21i32, 16i32, 41i32, -6i32, 27i32, 61i32, 39i32, 5i32, -11i32, 42i32, 88i32,
+    4i32, 1i32, -2i32, 60i32, 65i32, 6i32, -4i32, -1i32, -5i32, 73i32, 56i32, 1i32, -9i32, 19i32, 94i32, 29i32,
+    -9i32, 0i32, 12i32, 99i32, 6i32, 4i32, 8i32, -19i32, 102i32, 46i32, -13i32, 3i32, 2i32, 13i32, 3i32, 2i32,
+    9i32, -21i32, 84i32, 72i32, -18i32, -11i32, 46i32, 104i32, -22i32, 8i32, 18i32, 38i32, 48i32, 23i32, 0i32, -16i32,
+    70i32, 83i32, -21i32, 11i32, 5i32, -11i32, 117i32, 22i32, -8i32, -6i32, 23i32, 117i32, -12i32, 3i32, 3i32, -8i32,
+    95i32, 28i32, 4i32, -10i32, 15i32, 77i32, 60i32, -15i32, -1i32, 4i32, 124i32, 2i32, -4i32, 3i32, 38i32, 84i32,
+    24i32, -25i32, 2i32, 13i32, 42i32, 13i32, 31i32, 21i32, -4i32, 56i32, 46i32, -1i32, -1i32, 35i32, 79i32, -13i32,
+    19i32, -7i32, 65i32, 88i32, -9i32, -14i32, 20i32, 4i32, 81i32, 49i32, -29i32, 20i32, 0i32, 75i32, 3i32, -17i32,
+    5i32, -9i32, 44i32, 92i32, -8i32, 1i32, -3i32, 22i32, 69i32, 31i32, -6i32, 95i32, 41i32, -12i32, 5i32, 39i32,
+    67i32, 16i32, -4i32, 1i32, 0i32, -6i32, 120i32, 55i32, -36i32, -13i32, 44i32, 122i32, 4i32, -24i32, 81i32, 5i32,
+    11i32, 3i32, 7i32, 2i32, 0i32, 9i32, 10i32, 88i32,
+]
+const RATE: [u32; 18] = [
+    15u32, 51u32, 12u32, 46u32, 45u32, 13u32, 33u32, 27u32, 14u32, 33u32, 30u32, 36u32, 17u32, 34u32, 49u32, 18u32,
+    21u32, 18u32,
+]
+const COUNT: [u32; 198] = [
+    131u32, 74u32, 25u32, 8u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    1u32, 1u32, 58u32, 93u32, 60u32, 23u32, 7u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    1u32, 1u32, 1u32, 1u32, 43u32, 51u32, 46u32, 33u32, 24u32, 16u32, 11u32, 8u32, 6u32, 3u32, 3u32, 3u32,
+    2u32, 1u32, 1u32, 2u32, 1u32, 2u32, 17u32, 52u32, 71u32, 57u32, 31u32, 12u32, 5u32, 1u32, 1u32, 1u32,
+    1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 6u32, 21u32, 41u32, 53u32, 49u32, 35u32, 21u32, 11u32,
+    6u32, 3u32, 2u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 7u32, 14u32, 22u32, 28u32, 29u32, 28u32,
+    25u32, 20u32, 17u32, 13u32, 11u32, 9u32, 7u32, 5u32, 4u32, 4u32, 3u32, 10u32, 2u32, 5u32, 14u32, 29u32,
+    42u32, 46u32, 41u32, 31u32, 19u32, 11u32, 6u32, 3u32, 2u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 2u32,
+    4u32, 10u32, 19u32, 29u32, 35u32, 37u32, 34u32, 28u32, 20u32, 14u32, 8u32, 5u32, 4u32, 2u32, 2u32, 2u32,
+    1u32, 2u32, 2u32, 5u32, 9u32, 14u32, 20u32, 24u32, 27u32, 28u32, 26u32, 23u32, 20u32, 15u32, 11u32, 8u32,
+    6u32, 15u32, 1u32, 1u32, 1u32, 6u32, 27u32, 58u32, 56u32, 39u32, 25u32, 14u32, 10u32, 6u32, 3u32, 3u32,
+    2u32, 1u32, 1u32, 2u32, 2u32, 1u32, 6u32, 27u32, 58u32, 56u32, 39u32, 25u32, 14u32, 10u32, 6u32, 3u32,
+    3u32, 2u32, 1u32, 1u32, 2u32, 0u32,
+]
+const SPLIT: [u32; 608] = [
+    126u32, 130u32, 56u32, 142u32, 58u32, 25u32, 101u32, 104u32, 26u32, 12u32, 60u32, 108u32, 64u32, 12u32, 7u32, 35u32,
+    84u32, 87u32, 37u32, 6u32, 4u32, 20u32, 59u32, 86u32, 63u32, 21u32, 3u32, 3u32, 12u32, 38u32, 72u32, 75u32,
+    42u32, 12u32, 2u32, 2u32, 8u32, 25u32, 54u32, 73u32, 59u32, 27u32, 7u32, 1u32, 2u32, 5u32, 17u32, 39u32,
+    63u32, 65u32, 42u32, 18u32, 4u32, 1u32, 1u32, 4u32, 12u32, 28u32, 49u32, 63u32, 54u32, 30u32, 11u32, 3u32,
+    1u32, 1u32, 4u32, 8u32, 20u32, 37u32, 55u32, 57u32, 41u32, 22u32, 8u32, 2u32, 1u32, 1u32, 3u32, 7u32,
+    15u32, 28u32, 44u32, 53u32, 48u32, 33u32, 16u32, 6u32, 1u32, 1u32, 1u32, 2u32, 6u32, 12u32, 21u32, 35u32,
+    47u32, 48u32, 40u32, 25u32, 12u32, 5u32, 1u32, 1u32, 1u32, 1u32, 4u32, 10u32, 17u32, 27u32, 37u32, 47u32,
+    43u32, 33u32, 21u32, 9u32, 4u32, 1u32, 1u32, 1u32, 1u32, 1u32, 8u32, 14u32, 22u32, 33u32, 40u32, 43u32,
+    38u32, 28u32, 16u32, 8u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 13u32, 18u32, 27u32, 36u32, 41u32,
+    41u32, 34u32, 24u32, 14u32, 1u32, 1u32, 1u32, 1u32, 127u32, 129u32, 53u32, 149u32, 54u32, 22u32, 105u32, 106u32,
+    23u32, 11u32, 61u32, 111u32, 63u32, 10u32, 6u32, 35u32, 86u32, 88u32, 36u32, 5u32, 4u32, 20u32, 59u32, 87u32,
+    62u32, 21u32, 3u32, 3u32, 13u32, 40u32, 71u32, 73u32, 41u32, 13u32, 2u32, 3u32, 9u32, 27u32, 53u32, 70u32,
+    56u32, 28u32, 9u32, 1u32, 3u32, 8u32, 19u32, 37u32, 57u32, 61u32, 44u32, 20u32, 6u32, 1u32, 3u32, 7u32,
+    15u32, 28u32, 44u32, 54u32, 49u32, 33u32, 17u32, 5u32, 1u32, 1u32, 7u32, 13u32, 22u32, 34u32, 46u32, 48u32,
+    38u32, 28u32, 14u32, 4u32, 1u32, 1u32, 1u32, 11u32, 22u32, 27u32, 35u32, 42u32, 47u32, 33u32, 25u32, 10u32,
+    1u32, 1u32, 1u32, 1u32, 6u32, 14u32, 26u32, 37u32, 43u32, 43u32, 37u32, 26u32, 14u32, 6u32, 1u32, 1u32,
+    1u32, 1u32, 4u32, 10u32, 20u32, 31u32, 40u32, 42u32, 40u32, 31u32, 20u32, 10u32, 4u32, 1u32, 1u32, 1u32,
+    1u32, 3u32, 8u32, 16u32, 26u32, 35u32, 38u32, 38u32, 35u32, 26u32, 16u32, 8u32, 3u32, 1u32, 1u32, 1u32,
+    1u32, 2u32, 6u32, 12u32, 21u32, 30u32, 36u32, 38u32, 36u32, 30u32, 21u32, 12u32, 6u32, 2u32, 1u32, 1u32,
+    127u32, 129u32, 49u32, 157u32, 50u32, 20u32, 107u32, 109u32, 20u32, 11u32, 60u32, 113u32, 62u32, 10u32, 7u32, 36u32,
+    84u32, 87u32, 36u32, 6u32, 6u32, 24u32, 57u32, 82u32, 60u32, 23u32, 4u32, 5u32, 18u32, 39u32, 64u32, 68u32,
+    42u32, 16u32, 4u32, 6u32, 14u32, 29u32, 47u32, 61u32, 52u32, 30u32, 14u32, 3u32, 1u32, 15u32, 23u32, 35u32,
+    51u32, 50u32, 40u32, 30u32, 10u32, 1u32, 1u32, 1u32, 21u32, 32u32, 42u32, 52u32, 46u32, 41u32, 18u32, 1u32,
+    1u32, 1u32, 6u32, 16u32, 27u32, 36u32, 42u32, 42u32, 36u32, 27u32, 16u32, 6u32, 1u32, 1u32, 5u32, 12u32,
+    21u32, 31u32, 38u32, 40u32, 38u32, 31u32, 21u32, 12u32, 5u32, 1u32, 1u32, 3u32, 9u32, 17u32, 26u32, 34u32,
+    38u32, 38u32, 34u32, 26u32, 17u32, 9u32, 3u32, 1u32, 1u32, 3u32, 7u32, 14u32, 22u32, 29u32, 34u32, 36u32,
+    34u32, 29u32, 22u32, 14u32, 7u32, 3u32, 1u32, 1u32, 2u32, 5u32, 11u32, 18u32, 25u32, 31u32, 35u32, 35u32,
+    31u32, 25u32, 18u32, 11u32, 5u32, 2u32, 1u32, 1u32, 1u32, 4u32, 9u32, 15u32, 21u32, 28u32, 32u32, 34u32,
+    32u32, 28u32, 21u32, 15u32, 9u32, 4u32, 1u32, 1u32, 128u32, 128u32, 42u32, 172u32, 42u32, 21u32, 107u32, 107u32,
+    21u32, 12u32, 60u32, 112u32, 61u32, 11u32, 8u32, 34u32, 86u32, 86u32, 35u32, 7u32, 8u32, 23u32, 55u32, 90u32,
+    55u32, 20u32, 5u32, 5u32, 15u32, 38u32, 72u32, 72u32, 36u32, 15u32, 3u32, 6u32, 12u32, 27u32, 52u32, 77u32,
+    47u32, 20u32, 10u32, 5u32, 6u32, 19u32, 28u32, 35u32, 40u32, 40u32, 35u32, 28u32, 19u32, 6u32, 4u32, 14u32,
+    22u32, 31u32, 37u32, 40u32, 37u32, 31u32, 22u32, 14u32, 4u32, 3u32, 10u32, 18u32, 26u32, 33u32, 38u32, 38u32,
+    33u32, 26u32, 18u32, 10u32, 3u32, 2u32, 8u32, 13u32, 21u32, 29u32, 36u32, 38u32, 36u32, 29u32, 21u32, 13u32,
+    8u32, 2u32, 1u32, 5u32, 10u32, 17u32, 25u32, 32u32, 38u32, 38u32, 32u32, 25u32, 17u32, 10u32, 5u32, 1u32,
+    1u32, 4u32, 7u32, 13u32, 21u32, 29u32, 35u32, 36u32, 35u32, 29u32, 21u32, 13u32, 7u32, 4u32, 1u32, 1u32,
+    2u32, 5u32, 10u32, 17u32, 25u32, 32u32, 36u32, 36u32, 32u32, 25u32, 17u32, 10u32, 5u32, 2u32, 1u32, 1u32,
+    2u32, 4u32, 7u32, 13u32, 21u32, 28u32, 34u32, 36u32, 34u32, 28u32, 21u32, 13u32, 7u32, 4u32, 2u32, 1u32,
+]
+const SIGN: [u32; 84] = [
+    2u32, 254u32, 207u32, 49u32, 189u32, 67u32, 179u32, 77u32, 174u32, 82u32, 163u32, 93u32, 157u32, 99u32, 58u32, 198u32,
+    245u32, 11u32, 238u32, 18u32, 232u32, 24u32, 225u32, 31u32, 220u32, 36u32, 211u32, 45u32, 1u32, 255u32, 210u32, 46u32,
+    190u32, 66u32, 178u32, 78u32, 169u32, 87u32, 162u32, 94u32, 152u32, 104u32, 48u32, 208u32, 242u32, 14u32, 235u32, 21u32,
+    224u32, 32u32, 214u32, 42u32, 205u32, 51u32, 190u32, 66u32, 1u32, 255u32, 162u32, 94u32, 152u32, 104u32, 147u32, 109u32,
+    144u32, 112u32, 141u32, 115u32, 138u32, 118u32, 8u32, 248u32, 203u32, 53u32, 187u32, 69u32, 176u32, 80u32, 168u32, 88u32,
+    161u32, 95u32, 154u32, 102u32,
+]
+
+fn shell(mut r: Range, mut values: [i32; 320], start: usize, size: usize, count: usize, base: usize) {
+    if count == 0usize { return }
+    if size == 1usize {
+        values[start] = count.to_i32()
+        return
+    }
+    let row = base + (count - 1usize) * (count + 2usize) / 2usize
+    let left = r.symbol(SPLIT, row)
+    shell(mut r, mut values, start, size / 2usize, left, base + 152usize)
+    shell(mut r, mut values, start + size / 2usize, size / 2usize, count - left, base + 152usize)
+}
+
+fn excitation(mut r: Range, kind: usize, samples: usize, mut output: [f64; 320]) {
+    let mut seed = r.uniform(4u64).to_u32()
+    let level = r.symbol(RATE, if kind >= 4usize { 9usize } else { 0usize })
+    let blocks = (samples + 15usize) / 16usize
+    let mut counts = [0usize; 20]
+    let mut extra = [0usize; 20]
+    let mut raw = [0i32; 320]
+    for i in 0usize..blocks {
+        let mut n = r.symbol(COUNT, level * 18usize)
+        while n == 17usize {
+            extra[i] += 1usize
+            n = r.symbol(COUNT, if extra[i] == 10usize { 180usize } else { 162usize })
+        }
+        counts[i] = n
+    }
+    for i in 0usize..blocks {
+        shell(mut r, mut raw, i * 16usize, 16usize, counts[i], 0usize)
+    }
+    let lsb = [136u32, 120u32]
+    for i in 0usize..(blocks * 16usize) {
+        for bit in 0usize..extra[i / 16usize] {
+            raw[i] = 2i32 * raw[i] + r.symbol(lsb, 0usize).to_i32()
+        }
+    }
+    let offsets = [25i32,60i32,25i32,60i32,8i32,25i32]
+    for i in 0usize..(blocks * 16usize) {
+        let n = counts[i / 16usize]
+        let context = if n > 6usize { 6usize } else { n }
+        if raw[i] != 0i32 && r.symbol(SIGN, kind * 14usize + context * 2usize) == 0usize {
+            raw[i] = -raw[i]
+        }
+        seed = seed.wrapping_mul(196314165u32).wrapping_add(907633515u32)
+        let value = raw[i] * 256i32 - sign(raw[i]) * 20i32 + offsets[kind]
+        let signed = if seed & 0x80000000u32 == 0u32 { value } else { -value }
+        output[i] = signed.to_f64() / 8388608.0f64
+        if raw[i] < 0i32 { seed = seed.wrapping_sub((-raw[i]).to_u32()) }
+        else { seed = seed.wrapping_add(raw[i].to_u32()) }
+    }
+}
+
+@copy
+struct Pitch {
+    lag: i32,
+    delays: [usize; 4],
+    taps: [usize; 4],
+    scale: f64,
+}
+
+fn pitch(mut r: Range, khz: usize, subframes: usize, prev: i32, independent: bool, scale_coded: bool) -> Pitch {
+    let mut lag = 0i32
+    if !independent && prev != 0i32 {
+        let delta = r.symbol(PITCH_DELTA, 0usize)
+        if delta != 0usize { lag = prev + delta.to_i32() - 9i32 }
+    }
+    if lag == 0i32 {
+        let high = r.symbol(PITCH, 0usize)
+        let mb_low = [43u32,42u32,43u32,43u32,42u32,43u32]
+        let low = if khz == 12usize { r.symbol(mb_low, 0usize) } else { r.uniform((khz / 2usize).to_u64()) }
+        lag = (high * (khz / 2usize) + low + 2usize * khz).to_i32()
+    }
+    let mut result = Pitch { lag: lag, delays: [0usize; 4], taps: [0usize; 4], scale: 15565.0f64 / 16384.0f64 }
+    let narrow = khz == 8usize
+    let start = if narrow { 0usize } else { 14usize }
+    let base = if narrow { 0usize } else { 50usize }
+    let row = if subframes == 2usize { 0usize } else if narrow { 3usize } else { 12usize }
+    let shape = r.symbol(CONTOUR, start + row)
+    for i in 0usize..subframes {
+        let delta = LAGS[base + row * 2usize + shape * subframes + i]
+        result.delays[i] = clamp(lag + delta, 2i32 * khz.to_i32(), 18i32 * khz.to_i32()).to_usize()
+    }
+    let period = r.symbol(PERIOD, 0usize)
+    let first = if period == 0usize { 0usize } else if period == 1usize { 8usize } else { 24usize }
+    for i in 0usize..subframes {
+        result.taps[i] = (first + r.symbol(FILTER, first)) * 5usize
+    }
+    if scale_coded {
+        let scales = [15565.0f64, 12288.0f64, 8192.0f64]
+        let pdf = [128u32, 64u32, 64u32]
+        result.scale = scales[r.symbol(pdf, 0usize)] / 16384.0f64
+    }
+    result
+}
+
+struct Channel {
+    khz: usize,
+    output: [f64; 320],
+    coded: bool,
+    previous_gain: i32,
+    previous_lsf: [i32; 16],
+    previous_lag: i32,
+    history: [f64; 640],
+    residue: [f64; 640],
+}
+
+fn saturate(x: f64) -> f64 {
+    if x < -1.0f64 { -1.0f64 } else if x > 1.0f64 { 1.0f64 } else { x }
+}
+
+impl Channel {
+    fn new(rate: usize) -> Channel {
+        Channel { khz: rate, output: [0.0f64; 320], coded: false, previous_gain: 0i32,
+                      previous_lsf: [0i32; 16], previous_lag: 0i32,
+                      history: [0.0f64; 640], residue: [0.0f64; 640] }
+    }
+
+    fn synthesize(mut self, coeff: [f64; 16], order: usize, ltp: Pitch,
+                  exc: [f64; 320], g: f64, part: usize, interpolate: bool) {
+        let size = self.khz * 5usize
+        let start = 320usize + part * size
+        let lag = ltp.delays[part]
+        if lag != 0usize {
+            let second = interpolate && part >= 2usize
+            let boundary = if second { 320usize + 2usize * size } else { 320usize }
+            for i in (start - lag - 2usize)..start {
+                let mut diff = if i < boundary { saturate(self.history[i]) } else { self.history[i] }
+                for k in 0usize..order {
+                    let sample = self.history[i - 1usize - k]
+                    diff -= coeff[k] * (if i < boundary { saturate(sample) } else { sample })
+                }
+                if i < boundary {
+                    diff = saturate(diff)
+                    if !second { diff *= ltp.scale }
+                }
+                self.residue[i] = diff / g
+            }
+        }
+        for i in start..(start + size) {
+            let mut residual = exc[i - 320usize]
+            if lag != 0usize {
+                for k in 0usize..5usize {
+                    residual += self.residue[i - lag + 2usize - k] * TAPS[ltp.taps[part] + k].to_f64() / 128.0f64
+                }
+            }
+            self.residue[i] = residual
+            let mut sample = residual * g
+            for k in 0usize..order { sample += self.history[i - 1usize - k] * coeff[k] }
+            self.history[i] = sample
+            self.output[i - 320usize] = saturate(sample)
+        }
+    }
+
+    fn frame(mut self, mut r: Range, active: bool, first_interval: bool, subframes: usize) {
+        let independent = first_interval || !self.coded
+        let kind = if active { 2usize + r.symbol(FRAME_TYPE, 8usize) } else { r.symbol(FRAME_TYPE, 0usize) }
+        let voiced = kind >= 4usize
+        let mut gains = [0.0f64; 4]
+        for k in 0usize..subframes {
+            if k == 0usize && independent {
+                let index = r.symbol(GAIN_MSB, (kind / 2usize) * 8usize) * 8usize + r.uniform(8u64)
+                self.previous_gain = clamp(index.to_i32(), self.previous_gain - 16i32, 63i32)
+            } else {
+                let delta = r.symbol(GAIN_DELTA, 0usize).to_i32()
+                let candidate = self.previous_gain + delta - 4i32
+                let limit = 2i32 * delta - 16i32
+                self.previous_gain = clamp(if candidate > limit { candidate } else { limit }, 0i32, 63i32)
+            }
+            gains[k] = gain(self.previous_gain)
+        }
+        let order = if self.khz == 16usize { 16usize } else { 10usize }
+        let mut current = [0i32; 16]
+        frequencies(mut r, order, voiced, mut current)
+        let weights = [13u32,22u32,29u32,11u32,181u32]
+        let w = if subframes == 4usize { r.symbol(weights, 0usize).to_i32() } else { 4i32 }
+        let interpolate = w < 4i32 && self.coded
+        let mut ltp = Pitch { lag: 0i32, delays: [0usize; 4], taps: [0usize; 4], scale: 1.0f64 }
+        if voiced { ltp = pitch(mut r, self.khz, subframes, self.previous_lag, independent, first_interval) }
+        self.previous_lag = ltp.lag
+        let size = self.khz * 5usize * subframes
+        let mut exc = [0.0f64; 320]
+        excitation(mut r, kind, size, mut exc)
+        let mut coeff = [0.0f64; 16]
+        let mut first = current
+        if interpolate {
+            for k in 0usize..order {
+                let prev = self.previous_lsf[k]
+                first[k] = prev + (((current[k] - prev) * w) >> 2u32)
+            }
+        }
+        self.previous_lsf = current
+        self.coded = true
+        lpc(first, order, mut coeff)
+        for part in 0usize..subframes {
+            if interpolate && part == 2usize { lpc(current, order, mut coeff) }
+            self.synthesize(coeff, order, ltp, exc, gains[part], part, interpolate)
+        }
+        for i in 0usize..320usize { self.history[i] = self.history[i + size] }
+    }
+}
+
+// RFC 6716 section 4.2.7.1, tables 6 and 7.
+fn weight(mut r: Range, coarse: usize) -> f64 {
+    let table = [-13732i32, -10050i32, -8266i32, -7526i32, -6500i32, -5000i32, -2950i32, -820i32,
+                 820i32, 2950i32, 5000i32, 6500i32, 7526i32, 8266i32, 10050i32, 13732i32]
+    let middle = [85u32, 86u32, 85u32]
+    let fine = [51u32, 51u32, 52u32, 51u32, 51u32]
+    let index = 3usize * coarse + r.symbol(middle, 0usize)
+    let fraction = 2i32 * r.symbol(fine, 0usize).to_i32() + 1i32
+    let step = ((table[index + 1usize] - table[index]) * 6554i32) >> 16u32
+    (table[index] + step * fraction).to_f64() / 8192.0f64
+}
+
+fn stereo_weights(mut r: Range) -> [f64; 2] {
+    let joint = [7u32,2u32,1u32,1u32,1u32,10u32,24u32,8u32,1u32,1u32,3u32,23u32,92u32,
+                 23u32,3u32,1u32,1u32,8u32,24u32,10u32,1u32,1u32,1u32,2u32,7u32]
+    let n = r.symbol(joint, 0usize)
+    let first = weight(mut r, n / 5usize)
+    let second = weight(mut r, n % 5usize)
+    [first - second, second]
+}
+
+fn redundant_mask(mut r: Range, frames: usize, present: bool) -> usize {
+    if !present { return 0usize }
+    if frames == 1usize { return 1usize }
+    let flags = [53u32, 53u32, 150u32, 41u32, 20u32, 29u32, 41u32, 15u32, 28u32, 82u32]
+    1usize + r.symbol(flags, if frames == 2usize { 0usize } else { 3usize })
+}
+
+// RFC 6716 sections 4.2.4-5. In continuous playback the preceding audio
+// has already been played. These frames share the entropy stream but must
+// not replace the predictor history of the regular frames.
+fn read_redundancy(mut r: Range, rate: usize, frames: usize, subframes: usize,
+                   stereo: bool, mid_flags: usize, side_flags: usize) {
+    let mut mid = Channel.new(rate)
+    let mut side = Channel.new(rate)
+    let mid_only = [192u32, 64u32]
+    for i in 0usize..frames {
+        let bit = 1usize << i.to_u32()
+        if mid_flags & bit != 0usize {
+            if stereo {
+                let _ = stereo_weights(mut r)
+                if side_flags & bit == 0usize { let _ = r.symbol(mid_only, 0usize) }
+            }
+            mid.frame(mut r, true, (mid_flags & (bit >> 1u32)) == 0usize, subframes)
+        }
+        if side_flags & bit != 0usize {
+            side.frame(mut r, true, (side_flags & (bit >> 1u32)) == 0usize, subframes)
+        }
+    }
+}
+
+pub struct SilkDecoder {
+    pub khz: usize,
+    mid: Channel,
+    side: Channel,
+    previous: [f64; 2],
+    mid_delay: [f64; 2],
+    side_delay: f64,
+}
+
+impl SilkDecoder {
+    pub fn new() -> SilkDecoder {
+        SilkDecoder { khz: 0usize, mid: Channel.new(0usize), side: Channel.new(0usize),
+                      previous: [0.0f64; 2], mid_delay: [0.0f64; 2], side_delay: 0.0f64 }
+    }
+
+    // Both mono and stereo have one sample of delay so packet channel
+    // transitions preserve alignment. The predictor fades over 8 ms.
+    fn unmix(mut self, weights: [f64; 2], stereo: bool, channels: usize, count: usize, mut pcm: Vec<f32>) {
+        let ramp = 8usize * self.khz
+        for i in 0usize..count {
+            let mid = self.mid_delay[1usize]
+            let next = self.mid.output[i]
+            let lowpass = (self.mid_delay[0usize] + 2.0f64 * mid + next) * 0.25f64
+            self.mid_delay[0usize] = mid
+            self.mid_delay[1usize] = next
+            let mut side = 0.0f64
+            if stereo {
+                let t = if i < ramp { (i + 1usize).to_f64() / ramp.to_f64() } else { 1.0f64 }
+                let w0 = self.previous[0usize] + t * (weights[0usize] - self.previous[0usize])
+                let w1 = self.previous[1usize] + t * (weights[1usize] - self.previous[1usize])
+                side = self.side_delay + w0 * lowpass + w1 * mid
+                self.side_delay = self.side.output[i]
+            } else {
+                self.side_delay = 0.0f64
+            }
+            if channels == 2usize {
+                pcm.push(saturate(mid + side).to_f32())
+                pcm.push(saturate(mid - side).to_f32())
+            } else {
+                pcm.push(mid.to_f32())
+            }
+        }
+        self.previous = weights
+    }
+
+    pub fn decode(mut self, mut r: Range, rate: usize, duration_ms: usize, stereo: bool, channels: usize, mut pcm: Vec<f32>) -> Result<(), MediaError> {
+        if (rate != 8usize && rate != 12usize && rate != 16usize) ||
+           (self.khz != 0usize && self.khz != rate) ||
+           (duration_ms != 10usize && duration_ms != 20usize && duration_ms != 40usize && duration_ms != 60usize) {
+            return Err(media_err(.UnsupportedFeature, 0usize, 1051u32))
+        }
+        self.khz = rate
+        self.mid.khz = rate
+        self.side.khz = rate
+        let frames = if duration_ms == 10usize { 1usize } else { duration_ms / 20usize }
+        let subframes = if duration_ms == 10usize { 2usize } else { 4usize }
+        let mut vad = [false; 3]
+        let mut side_vad = [false; 3]
+        for i in 0usize..frames { vad[i] = r.uniform(2u64) != 0usize }
+        let mid_fec = r.uniform(2u64) != 0usize
+        let mut side_fec = false
+        if stereo {
+            for i in 0usize..frames { side_vad[i] = r.uniform(2u64) != 0usize }
+            side_fec = r.uniform(2u64) != 0usize
+        }
+        if mid_fec || side_fec {
+            let mid_mask = redundant_mask(mut r, frames, mid_fec)
+            let side_mask = redundant_mask(mut r, frames, side_fec)
+            read_redundancy(mut r, rate, frames, subframes, stereo, mid_mask, side_mask)
+        }
+        let mid_only = [192u32, 64u32]
+        for i in 0usize..frames {
+            let weights = if stereo { stereo_weights(mut r) } else { [0.0f64; 2] }
+            let coded = stereo && (side_vad[i] || r.symbol(mid_only, 0usize) == 0usize)
+            self.mid.frame(mut r, vad[i], i == 0usize, subframes)
+            if coded {
+                self.side.frame(mut r, side_vad[i], i == 0usize, subframes)
+            } else if self.side.coded {
+                self.side = Channel.new(rate)
+            }
+            self.unmix(weights, stereo, channels, subframes * rate * 5usize, mut pcm)
+        }
+        Ok(())
+    }
+}
+
+// Native SILK to the common 48 kHz timeline. Each channel has its own
+// delay, two all-pass branches and a polyphase interpolation filter.
+pub struct Wideband {
+    delay: [f64; 14],
+    state: [f64; 12],
+    taps: [f64; 16],
+    cursor: usize,
+}
+
+impl Wideband {
+    pub fn new() -> Wideband {
+        Wideband { delay: [0.0f64; 14], state: [0.0f64; 12], taps: [0.0f64; 16], cursor: 0usize }
+    }
+
+    pub fn mix(mut self, input: [f32], channels: usize, rate: usize, mut output: Vec<f32>, start: usize) {
+        let poles = [1746i32,14986i32,39083i32,6854i32,25769i32,55542i32]
+        let ratio = 48usize / rate
+        let delay = if rate == 16usize { 7usize } else if rate == 12usize { 4usize } else { 0usize }
+        let coefficients = [189i32,-600i32,617i32,30567i32,117i32,-159i32,-1070i32,29704i32,
+                            52i32,221i32,-2392i32,28276i32,-4i32,529i32,-3350i32,26341i32,
+                            -48i32,758i32,-3956i32,23973i32,-80i32,905i32,-4235i32,21254i32,
+                            -99i32,972i32,-4222i32,18278i32,-107i32,967i32,-3957i32,15143i32,
+                            -103i32,896i32,-3487i32,11950i32,-91i32,773i32,-2865i32,8798i32,
+                            -71i32,611i32,-2143i32,5784i32,-46i32,425i32,-1375i32,2996i32]
+        for i in 0usize..(input.len() / channels) {
+            for c in 0usize..channels {
+                let index = c * 7usize + self.cursor
+                let sample = if delay == 0usize { input[channels * i + c].to_f64() } else { self.delay[index] }
+                self.delay[index] = input[channels * i + c].to_f64()
+                let base = c * 8usize
+                let mut pair = [0.0f64; 2]
+                for phase in 0usize..2usize {
+                    let branch = phase * 3usize
+                    let mut x = sample
+                    for k in branch..(branch + 3usize) {
+                        let j = c * 6usize + k
+                        let diff = (x - self.state[j]) * poles[k].to_f64() / 65536.0f64
+                        let y = self.state[j] + diff
+                        self.state[j] = x + diff
+                        x = y
+                    }
+                    pair[phase] = saturate(x)
+                }
+                for phase in 0usize..ratio {
+                    let index12 = 24usize * phase / ratio
+                    let row = index12 % 12usize
+                    let mut value = 0.0f64
+                    for k in 0usize..8usize {
+                        let off = k + index12 / 12usize
+                        let tap = if off < 8usize { self.taps[base + off] } else { pair[0usize] }
+                        let coeff = if k < 4usize { 4usize * row + k } else { (11usize - row) * 4usize + 7usize - k }
+                        value += tap * coefficients[coeff].to_f64()
+                    }
+                    let dst = start + (i * ratio + phase) * channels + c
+                    output[dst] += saturate(value / 32768.0f64).to_f32()
+                }
+                for j in 0usize..6usize { self.taps[base + j] = self.taps[base + 2usize + j] }
+                self.taps[base + 6usize] = pair[0usize]
+                self.taps[base + 7usize] = pair[1usize]
+            }
+            if delay != 0usize { self.cursor = (self.cursor + 1usize) % delay }
+        }
+    }
+}

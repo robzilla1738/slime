@@ -1,0 +1,49 @@
+//! IVF framing for fixed-resolution video tracks. The payload stays in the
+//! original buffer. Every frame advances past its size and 64-bit timestamp.
+use super.common.{MediaError, MediaLimits, media_err, match_fourcc, read_u16_le, read_u32_le}
+
+pub struct Ivf {
+    pub width: u32,
+    pub height: u32,
+    pos: usize,
+    expected: u32,
+    count: usize,
+    limits: MediaLimits,
+}
+
+impl Ivf {
+    pub fn open(data: [u8], codec: [u8; 4], limits: MediaLimits) -> Result<Ivf, MediaError> {
+        if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1840u32)) }
+        if data.len() < 32usize { return Err(media_err(.Truncated, 0usize, 1841u32)) }
+        if !match_fourcc(data, 0usize, 68u8, 75u8, 73u8, 70u8) ||
+           !match_fourcc(data, 8usize, codec[0usize], codec[1usize], codec[2usize], codec[3usize]) {
+            return Err(media_err(.InvalidMagic, 0usize, 1842u32))
+        }
+        if read_u16_le(data, 4usize)? != 0u16 || read_u16_le(data, 6usize)? != 32u16 {
+            return Err(media_err(.InvalidHeader, 4usize, 1843u32))
+        }
+        let w = read_u16_le(data, 12usize)?.to_u32()
+        let h = read_u16_le(data, 14usize)?.to_u32()
+        let expected = read_u32_le(data, 24usize)?
+        Ok(Ivf { width: w, height: h, expected: expected, count: 0usize, pos: 32usize, limits: limits })
+    }
+
+    pub fn packet(mut self, data: [u8]) -> Result<Option<(usize, usize)>, MediaError> {
+        if self.pos == data.len() {
+            if self.expected != 0u32 && self.expected != 4294967295u32 && self.expected.to_usize() != self.count {
+                return Err(media_err(.InvalidData, self.pos, 1848u32))
+            }
+            return Ok(None)
+        }
+        if self.count >= self.limits.max_frames || self.count >= self.limits.max_chunks {
+            return Err(media_err(.LimitExceeded, self.pos, 1844u32))
+        }
+        if self.pos > data.len() || data.len() - self.pos < 12usize { return Err(media_err(.Truncated, self.pos, 1845u32)) }
+        let n = read_u32_le(data, self.pos)?.to_usize()
+        let start = self.pos + 12usize
+        if n == 0usize || n > data.len() - start { return Err(media_err(.Truncated, start, 1846u32)) }
+        self.pos = start + n
+        self.count += 1usize
+        Ok(Some((start, self.pos)))
+    }
+}

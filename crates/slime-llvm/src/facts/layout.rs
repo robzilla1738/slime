@@ -108,10 +108,13 @@ pub fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32)
             Target::Native => (16, 8), // %slime.Slice = { ptr, i64 }
             Target::Wasm32 => (8, 4),  // %slime.Slice = { ptr, i32 }
         },
-        Type::Table(_) => match target {
-            Target::Native => (72, 8),
-            Target::Wasm32 => (48, 4),
-        },
+        Type::Table(_) => {
+            let rule = match target {
+                Target::Native => slime_mir::LayoutRule::Abi,
+                Target::Wasm32 => slime_mir::LayoutRule::Wasm32Abi,
+            };
+            slime_mir::type_size_align(m, ty, rule).expect("verified collection layout")
+        }
         Type::Columns(_) => match target {
             Target::Native => (16, 8),
             Target::Wasm32 => (12, 4),
@@ -223,6 +226,7 @@ pub(crate) fn llvm_type(_m: &Module, ty: &Type) -> String {
             }
         }
         Type::Array(elem, len) => format!("[{} x {}]", len, llvm_type(_m, elem)),
+        Type::Table(id) if _m.table_types[id.index()].buffer.is_some() => "%slime.Buffer".into(),
         Type::Table(_) => "%slime.Table".into(),
         Type::Columns(_) => "%slime.Columns".into(),
         Type::ColumnsView { fields, .. } => {

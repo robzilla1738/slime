@@ -422,6 +422,8 @@ pub fn run(module: &mut Module) -> PrivateLayoutStats {
                             | Rvalue::EnumTag(p)
                             | Rvalue::Len(p)
                             | Rvalue::TableLen { table: p }
+                            | Rvalue::BufferCapacity { table: p }
+                            | Rvalue::TableMetric { table: p, .. }
                             | Rvalue::BufferView { table: p, .. }
                             | Rvalue::FreezeBuffer { table: p }
                             | Rvalue::ColumnsLen { columns: p }

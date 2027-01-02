@@ -1,0 +1,35 @@
+struct Samples {
+    left: Vec<u16>,
+    right: Vec<u16>,
+}
+
+fn apply(mut channel: [u16]) {
+    channel.swap(0usize, channel.len() - 1usize)
+    channel[1usize] = channel[1usize] + 5u16
+}
+
+fn process(mut samples: Samples) {
+    let mut block: [u16] = samples.left.as_mut_slice()
+    assert block.len() == 5usize
+    apply(mut block[1usize..4usize])
+    block[0usize] = block[1usize] - 10u16
+    assert block[3usize] == 0xffffu16
+}
+
+pub fn main() -> i32 {
+    let mut samples = Samples { left: Vec.new(), right: Vec.new() }
+    samples.right.push(67u16)
+    samples.left.push(50u16)
+    samples.left.push(65535u16)
+    samples.left.push(256u16)
+    samples.left.push(512u16)
+    samples.left.push(3u16)
+    process(mut samples)
+    assert samples.left[0usize] == 502u16
+    assert samples.left[1usize] == 512u16 && samples.left[2usize] == 261u16
+    assert samples.left[3usize] == 65535u16 && samples.left[4usize] == 3u16
+    assert samples.right[0usize] == 67u16
+    samples.left.push(1234u16)
+    assert samples.left[5usize] == 1234u16
+    0i32
+}

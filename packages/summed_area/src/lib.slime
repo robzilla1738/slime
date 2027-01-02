@@ -1,0 +1,54 @@
+//! Index nonempty row-major grayscale images for constant-time region sums. Supply one u64 cell per pixel, preserving width. Query half-open rectangles on the resulting inclusive prefix table. Empty rectangles sum to zero.
+
+@copy
+pub enum SummedAreaError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn integrate(src: [u8], w: usize, mut dst: [u64]) -> Result<(), SummedAreaError> {
+    if w == 0usize || src.len() == 0usize || src.len() % w != 0usize { return Err(.InvalidShape) }
+    if dst.len() != src.len() { return Err(.Capacity) }
+    let h = src.len() / w
+    if src.len().to_u64() > 18446744073709551615u64 / 255u64 { return Err(.Capacity) }
+    for y in 0usize..h {
+        let mut row = 0u64
+        for x in 0usize..w {
+            let i = y * w + x
+            row += src[i].to_u64()
+            dst[i] = if y == 0usize { row } else { dst[i - w] + row }
+        }
+    }
+    Ok(())
+}
+
+@no_alloc
+fn corner(t: [u64], w: usize, x: usize, y: usize) -> u64 {
+    if x == 0usize || y == 0usize { 0u64 } else { t[(y - 1usize) * w + x - 1usize] }
+}
+
+@no_alloc
+pub fn rectangle(t: [u64], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Result<u64, SummedAreaError> {
+    if w == 0usize || t.len() == 0usize || t.len() % w != 0usize { return Err(.InvalidShape) }
+    if x0 > x1 || x1 > w || y0 > y1 || y1 > t.len() / w { return Err(.InvalidInput) }
+    let a = corner(t, w, x1, y1)
+    let b = corner(t, w, x0, y1)
+    let c = corner(t, w, x1, y0)
+    let d = corner(t, w, x0, y0)
+    if a < b || c < d || a - b < c - d { return Err(.InvalidInput) }
+    Ok((a - b) - (c - d))
+}
+
+test "example" {
+    let mut table = [0u64; 6]
+    integrate([1u8, 2u8, 3u8, 4u8, 5u8, 6u8], 3usize, mut table)?
+    assert rectangle(table, 3usize, 1usize, 0usize, 3usize, 2usize)? == 16u64
+    assert rectangle(table, 3usize, 0usize, 0usize, 0usize, 2usize)? == 0u64
+}
+
+test "malformed table and out of range query" {
+    assert rectangle([9u64, 1u64], 2usize, 1usize, 0usize, 2usize, 1usize).is_err()
+    assert rectangle([9u64], 1usize, 0usize, 0usize, 2usize, 1usize).is_err()
+}

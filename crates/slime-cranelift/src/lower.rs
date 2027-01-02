@@ -380,19 +380,25 @@ fn compile_body_inner(
         Some(builder.ins().load(ptr_ty, MemFlagsData::new(), roots, offset))
     };
     let locals = &mir_func.locals[..mir_func.locals.len() - edit_words];
-    let mut local_slots: Vec<StackSlot> = Vec::with_capacity(locals.len());
-    let mut local_sizes: Vec<u32> = Vec::with_capacity(locals.len());
-    for local in locals {
-        let sz = type_size_abi(mir_module, &local.ty)?;
-        let alloc_sz = stack_slot_size(mir_module, &local.ty)?;
-        let ss = builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            alloc_sz,
-            4,
-        ));
-        local_slots.push(ss);
-        local_sizes.push(sz);
-    }
+    // Failure returns skip the normal successor and its drops. Use the
+    // verified ownership state *after* argument moves, excluding the result.
+    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
+        || matches!(l.ty, Type::Ref { mutable: true, .. }))
+    {
+        let calls = mir_func.blocks.iter().filter_map(|bb| {
+            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
+        }).collect();
+        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
+    } else {
+        Default::default()
+    };
+    let local_sizes = locals.iter().map(|l| type_size_abi(mir_module, &l.ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sizes = local_sizes.iter().map(|&s| s.max(1)).collect::<Vec<_>>();
+    let local_slots = frame::local_slots(
+        &mut builder, mir_func, &sizes, &failures,
+        !verify_memory && osr_entry.is_none() && coro_spec.is_none() && edit_words == 0,
+    );
 
     let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
     let is_coro = coro_spec.is_some();
@@ -451,10 +457,14 @@ fn compile_body_inner(
     }
 
     let target_mir_block = osr_entry.map_or(mir_func.entry_block, |(header, _)| header);
-    let entry_target = mir_blocks
+    let body_target = mir_blocks
         .get(target_mir_block.index())
         .copied()
         .ok_or_else(|| format!("invalid entry block {:?} in `{}`", target_mir_block, mir_func.name))?;
+    let metered = !mir_module.test_step_limits.is_empty() || mir_module.has_function_budgets();
+    let entry_target = if mir_func.step_budget.is_some() {
+        builder.create_block()
+    } else { body_target };
     if !is_coro && shadow_prologue_blk.is_none() {
         builder.ins().jump(entry_target, &[]);
     }
@@ -481,6 +491,8 @@ fn compile_body_inner(
         alloc_type_ids,
         verify_memory,
         current_span: mir_func.span,
+        scratch: Vec::new(),
+        scratch_cursor: 0,
         temp_slots: Vec::new(),
         coro_layout: None,
         coro_suspend_blocks: HashMap::new(),
@@ -519,18 +531,13 @@ fn compile_body_inner(
         lowerer.coro_layout = Some((fp, layout));
     }
 
-    // Failure returns skip the normal successor and its drops. Use the
-    // verified ownership state *after* argument moves, excluding the result.
-    let failures = if mir_func.locals.iter().any(|l| mir_module.type_needs_drop(&l.ty)
-        || matches!(l.ty, Type::Ref { mutable: true, .. }))
-    {
-        let calls = mir_func.blocks.iter().filter_map(|bb| {
-            matches!(bb.terminator, Terminator::Call { .. }).then_some(bb.id)
-        }).collect();
-        slime_mir::ownership::call_failure_drops(mir_module, mir_func, &calls)
-    } else {
-        Default::default()
-    };
+    if let Some(limit) = mir_func.step_budget {
+        lowerer.builder.switch_to_block(entry_target);
+        let bound = lowerer.builder.ins().iconst(types::I64, limit as i64);
+        lowerer.runtime_call(Helper::EnterSteps, &[lowerer.ctx_ptr, bound])?;
+        lowerer.builder.ins().jump(body_target, &[]);
+    }
+
     for (bi, bb) in mir_func.blocks.iter().enumerate() {
         let cl_bb = lowerer.mir_blocks[bi];
         lowerer.builder.switch_to_block(cl_bb);
@@ -540,6 +547,10 @@ fn compile_body_inner(
         }
         let mut terminated = false;
         for (si, stmt) in bb.stmts.iter().enumerate() {
+            lowerer.scratch_cursor = 0;
+            if metered {
+                lowerer.charge_step(stmt.span())?;
+            }
             if lowerer.lower_stmt(bb, si, stmt)? {
                 terminated = true;
                 break;
@@ -547,6 +558,10 @@ fn compile_body_inner(
         }
         if !terminated {
             let drops = failures.get(&bb.id).map_or(&[][..], Vec::as_slice);
+            lowerer.scratch_cursor = 0;
+            if metered {
+                lowerer.charge_step(bb.terminator.span())?;
+            }
             lowerer.lower_terminator(bb, drops)?;
         }
     }
@@ -585,6 +600,9 @@ pub(crate) struct FnLowerer<'a, 'f> {
     pub(crate) alloc_type_ids: HashMap<Type, u32>,
     pub(crate) verify_memory: bool,
     pub(crate) current_span: Span,
+    // Instruction-local copies, distinct from addressable MIR locals.
+    scratch: Vec<StackSlot>,
+    scratch_cursor: usize,
     pub(crate) temp_slots: Vec<(StackSlot, u32)>,
     pub(crate) coro_layout: Option<(ClValue, std::sync::Arc<crate::conc::coro::CoroFrameLayout>)>,
     pub(crate) coro_suspend_blocks:
@@ -818,12 +836,33 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     pub(crate) fn temp_slot(&mut self, bytes: u32) -> (StackSlot, ClValue) {
+        self.stack_storage(bytes, true)
+    }
+
+    pub(crate) fn stack_storage(&mut self, bytes: u32, statement_only: bool) -> (StackSlot, ClValue) {
         let size = bytes.max(1);
+        // A statement completes all reads of its operands, argument buffer
+        // and result staging area before control passes to its successor.
+        // Simultaneously live operands still require disjoint slots. Shadow
+        // memory tracks exact bounds, and suspended calls keep separate state.
+        let reuse = statement_only && !self.verify_memory && self.coro_layout.is_none();
+        if reuse {
+            let index = self.scratch_cursor;
+            self.scratch_cursor += 1;
+            if let Some(&ss) = self.scratch.get(index) {
+                let slot = &mut self.builder.func.sized_stack_slots[ss];
+                slot.size = slot.size.max(size);
+                return (ss, self.builder.ins().stack_addr(self.ptr_ty, ss, 0));
+            }
+        }
         let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             size,
             4,
         ));
+        if reuse {
+            self.scratch.push(ss);
+        }
         if self.verify_memory {
             self.temp_slots.push((ss, size));
         }
@@ -832,6 +871,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     pub(crate) fn emit_return_code(&mut self, code: ClValue) -> Result<(), String> {
+        if self.func.step_budget.is_some() {
+            self.runtime_call(Helper::LeaveSteps, &[self.ctx_ptr])?;
+        }
         let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 0);
         let cur_depth = self
             .builder
@@ -917,6 +959,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             types::F64 => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
             _ => self.builder.ins().uextend(types::I64, v),
         }
+    }
+
+    fn charge_step(&mut self, span: Span) -> Result<(), String> {
+        let call = self.runtime_call(Helper::ChargeStep, &[self.ctx_ptr])?;
+        let status = self.builder.inst_results(call)[0];
+        self.emit_check_status(status, span)
     }
 
     pub(crate) fn emit_check_status(&mut self, status: ClValue, span: Span) -> Result<(), String> {
@@ -1239,7 +1287,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         span: Span,
     ) -> Result<(), String> {
         match rv {
-            rv @ (Rvalue::BufferView { .. } | Rvalue::ColumnsCap { .. } | Rvalue::ColumnsGetAt { .. } | Rvalue::ColumnsIntoTable { .. } | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsNew { .. } | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsTryPush { .. } | Rvalue::ColumnsViewField { .. } | Rvalue::ColumnsViewLen { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::Len { .. } | Rvalue::SliceOffset { .. } | Rvalue::Subslice { .. } | Rvalue::TableContains { .. } | Rvalue::TableGet { .. } | Rvalue::TableGetAt { .. } | Rvalue::TableGetMut { .. } | Rvalue::TableHandleAt { .. } | Rvalue::TableInsert { .. } | Rvalue::TableIntoColumns { .. } | Rvalue::TableLen { .. } | Rvalue::TableNew { .. } | Rvalue::TableTryInsert { .. }) => self.eval_collection_rvalue_into(rv, dst_addr, dst_ty, span),
+            rv @ (Rvalue::BufferView { .. } | Rvalue::ColumnsCap { .. } | Rvalue::ColumnsGetAt { .. } | Rvalue::ColumnsIntoTable { .. } | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsNew { .. } | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsTryPush { .. } | Rvalue::ColumnsViewField { .. } | Rvalue::ColumnsViewLen { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::Len { .. } | Rvalue::SliceOffset { .. } | Rvalue::Subslice { .. } | Rvalue::TableContains { .. } | Rvalue::TableGet { .. } | Rvalue::TableGetAt { .. } | Rvalue::TableGetMut { .. } | Rvalue::TableHandleAt { .. } | Rvalue::TableInsert { .. } | Rvalue::TableIntoColumns { .. } | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::TableMetric { .. } | Rvalue::TableNew { .. } | Rvalue::TableTryInsert { .. }) => self.eval_collection_rvalue_into(rv, dst_addr, dst_ty, span),
             Rvalue::Use(op) => {
                 self.eval_operand_into(op, dst_addr, span)?;
                 Ok(())
@@ -1651,8 +1699,8 @@ fn compile_intrinsic_stub(
             verify_memory,
         };
         match intr {
-            intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => stub.lower_calls_intrinsic(intr)?,
-            intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => stub.lower_conc_intrinsic(intr)?,
+            intr @ (MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps | MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => stub.lower_calls_intrinsic(intr)?,
+            intr @ (MirIntrinsic::HandleSlot { .. } | MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => stub.lower_conc_intrinsic(intr)?,
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::SecretMarkBuf) => stub.lower_numeric_intrinsic(intr)?,
         }
     }

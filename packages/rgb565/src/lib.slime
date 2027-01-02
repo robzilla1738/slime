@@ -1,0 +1,57 @@
+//! Convert tightly packed RGB8 triples and RGB565 words in either direction.
+
+@copy
+pub enum RgbError { InvalidShape, Capacity }
+
+@no_alloc
+fn quantize(value: u8, maximum: u16) -> u16 {
+    (value.to_u16() * maximum + 127u16) / 255u16
+}
+
+@no_alloc
+pub fn pack(src: [u8], mut dst: [u16]) -> Result<usize, RgbError> {
+    if src.len() % 3usize != 0usize { return Err(.InvalidShape) }
+    let n = src.len() / 3usize
+    if dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let j = 3usize * i
+        dst[i] = (quantize(src[j], 31u16) << 11u32) |
+                 (quantize(src[j + 1usize], 63u16) << 5u32) |
+                 quantize(src[j + 2usize], 31u16)
+    }
+    Ok(n)
+}
+
+@no_alloc
+fn expand(value: u16, maximum: u16) -> u8 {
+    (((value & maximum) * 255u16 + maximum / 2u16) / maximum).to_u8()
+}
+
+@no_alloc
+pub fn unpack(src: [u16], mut dst: [u8]) -> Result<usize, RgbError> {
+    if src.len() > dst.len() / 3usize { return Err(.Capacity) }
+    for i in 0usize..src.len() {
+        let j = 3usize * i
+        dst[j] = expand(src[i] >> 11u32, 31u16)
+        dst[j + 1usize] = expand(src[i] >> 5u32, 63u16)
+        dst[j + 2usize] = expand(src[i], 31u16)
+    }
+    Ok(src.len() * 3usize)
+}
+
+test "example" {
+    let mut words = [0u16; 1]
+    assert pack([255u8,128u8,0u8], mut words)? == 1usize
+    assert words[0usize] == 0xfc00u16
+    let mut rgb = [0u8; 3]
+    assert unpack(words, mut rgb)? == 3usize && rgb[1usize] == 130u8
+}
+
+test "boundaries" {
+    let mut words = [44u16; 1]
+    assert pack([1u8; 4], mut words).is_err() && words[0usize] == 44u16
+    let mut rgb = [99u8; 3]
+    assert unpack([0u16; 2], mut rgb).is_err() && rgb[1usize] == 99u8
+    unpack([65535u16], mut rgb)?
+    for i in 0usize..3usize { assert rgb[i] == 255u8 }
+}

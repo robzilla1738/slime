@@ -1,0 +1,57 @@
+// A caller's array can remain live through its returned view alone.
+// Scratch values of the same shape must not overwrite it over a back edge.
+fn middle(src: [u64]) -> [u64] from src {
+    src[1usize..4usize]
+}
+
+fn fold_record(data: [u64]) -> u64 {
+    data[0usize] + data[1usize] * 3u64 + data[2usize] * 5u64
+}
+
+fn retained(early: bool) -> u64 {
+    let origin = [71u64, 11u64, 13u64, 17u64, 97u64]
+    let kept = middle(origin[..])
+    let mut persistent: Vec<u64> = Vec.with_capacity(8usize)
+    let mut total = 0u64
+    for i in 0usize..8usize {
+        let mut scratch: Vec<u64> = Vec.with_capacity(8usize)
+        let k = i.to_u64()
+        let tmp = [k, k + 1u64, 3u64, 7u64, 80u64]
+        scratch.push(fold_record(middle(tmp[..])))
+        if i == 3usize { continue }
+        if early && i == 6usize { return total + kept[0usize] }
+        if i == 7usize { break }
+        persistent.push(scratch[0usize])
+        total += fold_record(kept) + scratch[0usize]
+    }
+    total + persistent[4usize] + fold_record(kept)
+}
+
+test "borrowed array and owner survive continue, break and early cleanup" {
+    // kept = 135, scratch[i] = 45+i.
+    // Indices 0,1,2,4,5 give 912 plus 11 on early return.
+    assert retained(true) == 923u64
+    // Completing index 6 gives 1098, then 50 and 135.
+    assert retained(false) == 1283u64
+}
+
+fn packet(seed: u64) -> [u64; 256] {
+    let mut row = [0u64; 256]
+    row[1usize] = seed
+    row[2usize] = seed + 1u64
+    row[3usize] = seed + 2u64
+    row
+}
+
+test "two-kilobyte staged results leave the previous slice live" {
+    let source = packet(100u64)
+    let stable = middle(source[..])
+    for i in 0usize..11usize {
+        let left = packet(i.to_u64())
+        let first = middle(left[..])
+        let right = packet(50u64)
+        assert fold_record(first) == i.to_u64() * 9u64 + 13u64
+        assert fold_record(middle(right[..])) == 463u64
+        assert fold_record(stable) == 913u64
+    }
+}

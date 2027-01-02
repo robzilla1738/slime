@@ -2,9 +2,91 @@
 
 [Feature progress](FEATURES.md) · [Acceptance targets](SCORECARD.md) · [Previous measurements](STABILIZATION.md) · [Handoff](HANDOFF.md)
 
-The owner prioritized complete, honest functionality on December 31, 2026. Keep one [integration / development line](https://github.com/robzilla1738/slime/tree/v0.1.0/integration). Focused checks gate each merge; the unified post-Wave-4 cross-component sweep runs next before locking the immutable `Q10` candidate.
+## January 1 implementation review
 
-Live snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
+[Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
+
+At 87b5b845 self-hosted stages two and three matched at 1,306,280
+bytes. Scope cleanup grew the executable by 18.26% compared to
+1,104,616. Tagged payloads, nested rows and full media VM memory and
+timing remain open. A bounded combined media VM probe reached 270 s.
+The Blood reader grew 3.31% to 2,707,552 release bytes. The OpenType
+and SVG native driver changes grew it by 1.11% and 1.10% respectively.
+The HTTP/3 VM and JIT bridge grew the debug CLI from 167,435,504 to
+179,383,328 bytes across development checkpoints. Measure release
+builds against the last qualified result. All size targets still apply.
+
+After cf98d065 the two bootstrap stages match at 1,341,096 bytes,
+2.67% larger than 1,306,280. Tagged payloads and nested table ownership
+now pass the focused lifetime checks. The combined optimized CLI at
+0f6b9d5d was 39,205,632 bytes, up 11.14% from 35,277,328 at 3fc6c340.
+Recheck size against the qualified baseline, including transport archives
+and the installed SDK. These local deltas are for tracking only.
+
+At 49bec038 the self-hosted stage executable was 1,358,376 bytes, 1.29% above the prior 1,341,096 byte checkpoint. This is a local delta and still needs qualified baseline comparison.
+
+The [300-library audit](evidence/orders/Q06/inventory300.md) passed
+locally at 1c001f34, including 296 grant-free libraries. Review older
+packages for independent client coverage and keep per-target growth,
+fuzzing, compatibility, downgrade and five permitted outside projects
+open. The MP4 movie clock driver grew by 49,840 bytes (1.13%) over
+9ba48241. WAV changes added 16,816 bytes to the driver. Recheck
+guarded binaries against the last qualified build.
+
+Self-hosted stages two and three matched at 1,104,456 bytes at
+31570944. Earlier steps grew from 1,069,928 to 1,087,416 bytes
+(1.63%) and then to 1,104,088 (1.53%). Track peak memory and
+temporary cleanup separately from linear allocation scaling.
+Keep the 1% size limit against the last qualified build.
+
+The compact buffer case uses 52 KiB against the original 128 KiB limit.
+All 26 Bitmap tests plus the independent flip test passed in Blood and
+Slime JIT. The original 26-allocation compaction leak remains fixed in
+the combined checks. Wider resource shapes and cross-platform coverage
+remain open. Rebuild dependent native code for the changed internal layout.
+
+Earlier observations follow for comparison.
+
+At 8aa223a4 the self-hosted compiler grew from 967,288 to 984,168 bytes
+(1.75% over the prior stage). Compare to the last qualified build and meet
+the 1% size guard before release. Two native client runs exited with empty
+stderr and passed unchanged on rerun. This also happened in the later
+mixed-layout reflection test. Investigate before qualification.
+The package audit at fb5f0204 found 225 top-level packages, 233 manifests
+and 227 grant-free manifests. Additional devices and external use remain open.
+
+Keep all five original gaps below open. Four additional provisional orders contain missing functionality. W03 rejects enclosing writes and runs plain worlds in parallel. Read-only slices of plain elements now run in parallel. Nested and owned state still need coverage. Column layout and GPU dispatch remain open. S04 needs compact continuations for the remaining wait shapes. S05 needs safe Slime access to protected HTTP/3. P07 needs platform coverage for its compiler bundle. The owner approved adding locked QUIC/TLS libraries and preparing a local companion Clang bundle with license notices. The native HTTP/3 transport and grant provider are staged. Safe Slime and cross-engine support remain open.
+
+At 8e71951f the AVIF grid driver reached 3,560,760 bytes, an increase of 34,624 over its parent. Measure the combined media footprint and filter stripe scratch allocations against the qualified build. Keep high bit depth, other derived images and inter streams open. Measure table growth and snapshot size with the extra counter. The relational batch brings the catalog to 205 top-level packages, 213 audited manifests and 207 grant-free manifests. Preserve the individual three-agent review and grant checks as the catalog grows.
+
+At 4c49ea38 the VM has seven standard cases left. The self-hosted compiler grew to 882728 bytes in the table work. Check the final native layouts and callback costs. Track the 3.26% Rational reader growth, exact binary64 formatting cost for extreme exponents, B picture reordering and the scheduler under sustained nesting. The 195 top-level packages include new signal processing and compression libraries. No external project or device evidence is implied.
+
+At 18c1fe3c the native packed swap corruption below is fixed. The standard VM has ten outstanding cases. Track the larger compiler stage, complex text shaping, B pictures, interlacing and the media driver's increase to 3,438,456 bytes. Keep the independent native byte-vector and scope-exit checks in final qualification.
+
+At 4948c224 the AV1 preset 10 failure below is resolved. VP9 superframes, segmentation and temporal prediction have focused proof. Full conformance and physical testing remain open. The self-hosted executable reached 815,720 bytes. Twelve standard tests, native collection layouts and larger compiler execution remain open. The SemVer reader grew 2.71% to 2,115,280 bytes. Track insertion-sort scaling and 16 outstanding Blood packages. An independent big-integer client also exposed native packed swap corruption. The fix must land before relying on native byte-vector reversal.
+
+At c0f3eed5, temporal AV1 motion vectors still fail the documented SVT preset 10 restart. The self-hosted compiler increased from 731,512 to 748,712 bytes and the media driver grew by 68,160 bytes. The Blood reader grew 3.52% and reports allocation-budget violations at function exit. Keep instruction-level enforcement, the other 17 Blood packages, full standard library execution and guarded size comparisons open. The developer library batch brings the top-level count to 175 of 300. Manifest counts include nested projects.
+
+The following measurements guide optimization. They do not waive the 2% time and 1% size limits for guarded programs. Compare guarded artifacts with the last qualified build on a quiet host.
+
+- Migration batch wall time increased about 3% under concurrent load. The development port tool grew 5.69% versus its preceding change. Repeat on the qualified host.
+- The self-hosted compiler grew from 424,456 through 457,992 to 475,352 bytes. The media development client grew from 1,431,784 to 1,466,856 bytes with predictive AVC.
+- At 325ac398 the stage-two compiler measured 613,512 bytes. The VP9 WebM client measures 3,041,080 bytes. The C port reader grew 6.45% to 1,783,808 bytes. These are development observations.
+- Keep cross-platform CI, hardware, device, external project, maintainer and signing evidence separate from implementation. The owner has authorized no release.
+
+- The development migrator went from 9,770,096 to 10,089,552 bytes. The optimized port tool went from 1,451,088 to 1,544,176 to 1,582,992 bytes.
+- Later self-hosted binaries measured 509,080 then 526,360 bytes. Opus decoding grew the media development client to 2,100,376 bytes. The JIT development archive measured 14,402,272 bytes after direct lock support. The separate debug HTTP/3 echo example was 11,255,440 bytes.
+
+- At 4811b083 the self-hosted binary measured 544,488 bytes and the AV1 development client 2,252,584 bytes. A macOS rehearsal measured a 15,364,492-byte core and a separate 90,933,475-byte Clang archive before two subsequent fixes. Rebuild both together for qualification. The Apple SDK, direct ABI parity and other host platforms remain open.
+
+- The Go match depth test passed on native Slime and took 3.24 seconds on JIT against the original one-second bound. Keep the JIT timing miss open. The port tool grew to 1,675,776 bytes (+2.37% over the preceding ANSI build).
+- At e1e7d199 the latest individual builds measured 562,728 bytes for stage two, 2,537,416 for the media development client and 14,484,520 for the JIT archive. WebSocket stream capture added 577 bytes of object text and 9,216 bytes of static data. Measure the combined guarded artifacts against the qualified baseline.
+
+- The latest individual measurements through 18fc0a3f are 664,296 bytes for stage two, 3,093,032 for the MP4 client, 1,897,296 for the optimized C reader and 10,240,992 for the development Rust reader. The [local CI checks](evidence/orders/Q10/combined-checks.md) passed after fixing two cumulative failures. They do not establish other host or final candidate results.
+
+## December 31 history
+
+Historical snapshot at integration [`c0506c6e7800`](https://github.com/robzilla1738/slime/commit/c0506c6e78006f49b200eb2855531b8f7810a22e) / ledger [`d9d6ec594691`](https://github.com/robzilla1738/slime/commit/d9d6ec594691b52a2db75d30d795bc09468ca588): **94 accepted**, **82 provisional** (**77 implemented** awaiting perf/scale, hardware/devices, people/money/signing, or cross-OS CI; **5 kept honestly `Missing functionality`** for multi-year moonshots), **0 building**, **0 in review**, **0 held**, **1 unclaimed** (`Q10` — final 177th order!) — **171 of 177 orders** have confirmed implementations (**10/10 Wave 1 + 7/7 Wave 2 + 5/5 Wave 3 + 9/9 Wave 4 + `Q09` merged**).
 
 ## Merged Wave 4 PRs (after `Q09` `965616a1`)
 
@@ -25,7 +107,7 @@ Earlier merged batches also on `c0506c6e7800`: `Q09` (#587 `965616a1`), **5/5 Wa
 
 ## Section A · Remaining multi-year moonshot gaps (5 provisional orders)
 
-Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.md](FEATURES.md).
+These five were the original recorded gaps. The January notes and [tracker](FEATURES.md) supersede the counts and implementation details below.
 
 | Order | Landed | Remaining software or raised-bar gap |
 | --- | --- | --- |
@@ -37,7 +119,7 @@ Only these 5 orders stay honestly marked **Missing functionality** in [FEATURES.
 
 ## Section B · Implemented provisional orders — perf, hardware, people & cross-OS (77)
 
-All 77 orders below are marked **Implemented** in [FEATURES.md](FEATURES.md).
+This was the December classification. January review identified missing functionality in S04, S05 and P07.
 
 ### Performance / scale qualification (quiet-host or cluster load)
 - `B05` (quiet-host size/perf CI), `G07` (discrete GPU perf), `G08` (in-process zero-RPC perf + multi-vendor), `M02` (LP02 `3.044x` vs `3x` checkpoint cost), `M04` (4 physical GPU machines + quiet-host 80% scale), `Q03` (paired quiet-host benchmark campaign), `R18` (quiet-host cold-start 2% time / 1% size), `T02` (arbitrary `main()` ABI + quiet-host 30-pair `>=98%` throughput), `V02` (A33/Linux/AArch64 drift), `V03` (CPUID/HWCAP tuning + cross-OS vector perf), `V04` (cross-OS vector/PGO perf), `W01` (quiet-host perf), `Y05` (quiet-host `<1%` overhead), `Y06` (quiet-host large-dataset perf), `Y09` (`53.63 ms` vs `50 ms` busy-host).
@@ -53,8 +135,8 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 
 | Group | Orders |
 | --- | --- |
-| Section A (missing functionality, 5) | `D09`, `Q06`, `Z01`, `Z02`, `Z03` |
-| Section B (qualification only, 77) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P07`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S04`, `S05`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `W03`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
+| Identified implementation gaps (9) | `D09`, `Q06`, `Z01`, `Z02`, `Z03`, `S04`, `S05`, `P07`, `W03` |
+| Other provisional orders (73) | `B05`, `C01`, `C05`, `C06`, `D05`, `D06`, `E01`, `E08`, `F03`, `F04`, `G01`, `G04`, `G06`, `G07`, `G08`, `G09`, `G10`, `G11`, `G12`, `K01`, `K02`, `K03`, `L12`, `M01`, `M02`, `M03`, `M04`, `P05`, `P08`, `P09`, `Q02`, `Q03`, `Q04`, `Q05`, `Q08`, `Q09`, `R02`, `R12`, `R18`, `R19`, `S06`, `S07`, `T02`, `T05`, `T07`, `T09`, `V02`, `V03`, `V04`, `W01`, `X02`, `X03`, `X04`, `X05`, `X06`, `X07`, `X08`, `X09`, `X10`, `Y01`, `Y02`, `Y03`, `Y05`, `Y06`, `Y07`, `Y08`, `Y09`, `Y10`, `Y11`, `Y12`, `Z04`, `Z05`, `Z06` |
 
 ## Earlier baseline observations (retained for audit continuity)
 
@@ -65,3 +147,23 @@ Anchor summary retained for `#open-orders` links from [FEATURES.md](FEATURES.md)
 | M02 checkpoint cost | [#480](https://github.com/robzilla1738/slime/pull/480) and [#481](https://github.com/robzilla1738/slime/pull/481) retain bounds, trap spans and alias checks. | LP02 median `3.044x` remains above `3x`. |
 | C01 portability and size | Two native Windows TSan cases and whole-runtime line target remain unresolved. | Keep original coverage and limits; `FULL_RUNTIME_RATCHET_LINES = 46_397` enforced by `check_contracts.py`. |
 | Hardware and people | Physical GPU/board/phone matrices, power loss, real audio, clean installs, external audit, usability and security contact remain open where specified. | Attach exact hardware, signed evidence and human decisions to each original brief. No public release. |
+
+### Follow-ups 58–64
+
+Recheck the 10,402,848-byte development migrator, 680,904-byte stage-two compiler and 3,197,352-byte HEVC MP4 client on the qualified host. Track the software binary64 cost separately. The package audit at b655873e covered 151 manifests including 145 without grants. The unsigned 128-bit gap found here is fixed in cfe8ea06. See [focused results](evidence/orders/Q10/january-progress.md#staged-follow-ups-5864).
+
+### Follow-ups 65–70
+
+Stage two reached 697,720 bytes. Check Clang unsigned 128-bit support on each target and retain signed 128-bit execution as implementation work. The media driver measured 3,232,680 bytes. The allocation observer grew the debug CLI by 1,072 bytes. Verify execution context boundaries and measure observer overhead on the qualified hosts. See [results](evidence/orders/Q10/january-progress.md#staged-follow-ups-6570).
+
+### Follow-ups 71–78
+
+The release port reader measured 1,989,376 bytes, up 4.85% from 1,897,296. The debug Rust migrator measured 10,511,584 bytes, the self-hosted compiler 731,512 bytes and the media driver 3,284,280 bytes. Measure these against qualified artifacts before any acceptance decision. Keep the 18 unfinished Blood packages, anonymous closures, remaining codec profiles and 135 additional top-level packages visible as implementation work. [Evidence](evidence/orders/Q10/january-progress.md#staged-follow-ups-7178)
+
+### Through follow-up 128
+
+Track the native media test driver at 4,026,824 bytes (+380,352 with multistream Opus), the release port reader at 2,340,336 bytes (+5.52%) and stage two at 882,792 bytes. Compare to qualified artifacts before deciding the size gate. The 131 standard cases passed on the self-hosted VM. Native parity, the remaining 13 pinned Blood packages and whole-crate Rust conversions are still implementation work. [Reproduction](evidence/orders/Q10/january-progress.md#staged-follow-ups-121128)
+
+### Through follow-up 141
+
+Stage two measured 916,344, 933,640 and 950,504 bytes in successive native table and testing changes. Compare all size growth against the original qualified artifact. The optimized Blood reader measured 2,396,128 bytes (+2.38%). Check map cleanup cost. Wasm32 still allocates four bytes per u8 vector slot. Preserve the counter reporting actual requested bytes while improving byte packing. Improve the early source diagnostic for a conditional shared slice assigned to an exclusive binding. MIR rejects it today. Track the 25 files that did not compile in the self-hosted native baseline as implementation work. [Review log](evidence/orders/Q10/january-progress.md#staged-follow-ups-129141)

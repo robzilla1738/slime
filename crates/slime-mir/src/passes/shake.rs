@@ -329,12 +329,14 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                     | MirIntrinsic::ChanDrop
                     | MirIntrinsic::LockAcquire
                     | MirIntrinsic::LockRelease
+                    | MirIntrinsic::HandleSlot { .. }
                     | MirIntrinsic::LockDrop
                     | MirIntrinsic::TaskScopeNew
                     | MirIntrinsic::TaskScopeSetLimit
                     | MirIntrinsic::TaskScopeSetDeadline
                     | MirIntrinsic::TaskScopeCancel
                     | MirIntrinsic::TaskScopeStat
+                    | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
                     | MirIntrinsic::ChanSelectWait
                     | MirIntrinsic::TaskScopeJoin
                     | MirIntrinsic::FAsinF32
@@ -527,7 +529,7 @@ fn mark_reachable(module: &Module, explicit_roots: &[FuncId]) -> Marks {
                             | Rvalue::HandleParts(_)
                             | Rvalue::Len(_)
                             | Rvalue::SliceOffset { .. }
-                            | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::TableLen { .. }
+                            | Rvalue::BufferView { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::TableMetric { .. }
                             | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
                             | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
                             | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. } => {}

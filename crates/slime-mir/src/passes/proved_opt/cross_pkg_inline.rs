@@ -130,7 +130,8 @@ fn block_has_adapted_mut_borrow(module: &Module, func: &Function, bb: &BasicBloc
 }
 
 fn is_inlineable_callee(module: &Module, callee: &Function, cfg: &ProvedOptConfig) -> bool {
-    if callee.intrinsic.is_some()
+    if callee.step_budget.is_some()
+        || callee.intrinsic.is_some()
         || callee.extern_c.is_some()
         || callee.gpu_stage.is_some()
         || !callee.call_cleanup.is_empty()
@@ -286,6 +287,8 @@ fn remap_rvalue(rv: &Rvalue, lmap: &HashMap<LocalId, LocalId>) -> Rvalue {
         Rvalue::Len(p) => Rvalue::Len(remap_place(p, lmap)),
         Rvalue::HandleParts(op) => Rvalue::HandleParts(remap_operand(op, lmap)),
         Rvalue::TableLen { table } => Rvalue::TableLen { table: remap_place(table, lmap) },
+        Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity { table: remap_place(table, lmap) },
+        Rvalue::TableMetric { table, metric } => Rvalue::TableMetric { metric: *metric, table: remap_place(table, lmap) },
         Rvalue::TableContains { table, handle } => Rvalue::TableContains {
             table: remap_place(table, lmap),
             handle: remap_operand(handle, lmap),

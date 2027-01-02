@@ -362,8 +362,8 @@ impl<'a> FnEmitter<'a> {
                         let lv = self.next_tmp();
                         let _ = writeln!(
                             self.out,
-                            "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
-                            lp, ptr
+                            "  {} = getelementptr {}, ptr {}, i32 0, i32 1",
+                            lp, llvm_type(self.m, &ty), ptr
                         );
                         let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
                         Ok(lv)
@@ -414,9 +414,22 @@ impl<'a> FnEmitter<'a> {
                 let t = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = call %slime.Table @__slime_tbl{}_new(i32 {}, i32 {})",
-                    t, td.elem_type.0, tid_arg, cap
+                    "  {} = call {} @__slime_tbl{}_new(i32 {}, i32 {})",
+                    t, llvm_type(self.m, &Type::Table(td.elem_type)), td.elem_type.0, tid_arg, cap
                 );
+                if self.m.is_buffer_copy(*table_id)
+                    && self.m.functions.iter().any(|f| f.intrinsic == Some(slime_mir::MirIntrinsic::BufferCopies))
+                {
+                    let old = self.next_tmp();
+                    let nonempty = self.next_tmp();
+                    let step = self.next_tmp();
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.out, "  {old} = load i64, ptr @__slime_buffer_copies, align 8");
+                    let _ = writeln!(self.out, "  {nonempty} = icmp ne i32 {cap}, 0");
+                    let _ = writeln!(self.out, "  {step} = zext i1 {nonempty} to i64");
+                    let _ = writeln!(self.out, "  {next} = call i64 @llvm.uadd.sat.i64(i64 {old}, i64 {step})");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr @__slime_buffer_copies, align 8");
+                }
                 Ok(t)
             }
             Rvalue::SliceOffset { base, sub } => {
@@ -503,7 +516,7 @@ impl<'a> FnEmitter<'a> {
                 let lp = self.next_tmp();
                 let len = self.next_tmp();
                 let _ = writeln!(self.out, "  {data} = load ptr, ptr {tptr}");
-                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Table, ptr {tptr}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Buffer, ptr {tptr}, i32 0, i32 1");
                 let _ = writeln!(self.out, "  {len} = load i32, ptr {lp}");
                 let length = if self.opts.target == Target::Native {
                     let wide = self.next_tmp();
@@ -525,14 +538,51 @@ impl<'a> FnEmitter<'a> {
                 };
                 Ok(self.make_view(elem, buf_shape.as_ref(), None, &data, &length))
             }
-            Rvalue::TableLen { table } => {
-                let (tptr, _) = self.emit_place_ptr(table)?;
+            Rvalue::TableMetric { table, metric } => {
+                use slime_mir::TableMetric;
+                let (ptr, _) = self.emit_place_ptr(table)?;
+                let mut load = |field: u32, ty: &str| {
+                    let addr = self.next_tmp();
+                    let value = self.next_tmp();
+                    let _ = writeln!(self.out, "  {addr} = getelementptr %slime.Table, ptr {ptr}, i32 0, i32 {field}");
+                    let _ = writeln!(self.out, "  {value} = load {ty}, ptr {addr}");
+                    value
+                };
+                match metric {
+                    TableMetric::Capacity => Ok(load(2, "i32")),
+                    TableMetric::Holes => Ok(load(11, "i32")),
+                    TableMetric::Retired => {
+                        let slots = load(4, "i32");
+                        let free = load(11, "i32");
+                        let live = load(1, "i32");
+                        let occupied = self.next_tmp();
+                        let retired = self.next_tmp();
+                        let _ = writeln!(self.out, "  {occupied} = sub i32 {slots}, {free}");
+                        let _ = writeln!(self.out, "  {retired} = sub i32 {occupied}, {live}");
+                        Ok(retired)
+                    }
+                    TableMetric::Growth => {
+                        let cap = load(2, "i32");
+                        let d2s = load(7, "ptr");
+                        let index = self.next_tmp();
+                        let addr = self.next_tmp();
+                        let count = self.next_tmp();
+                        let _ = writeln!(self.out, "  {index} = zext i32 {cap} to i64");
+                        let _ = writeln!(self.out, "  {addr} = getelementptr i32, ptr {d2s}, i64 {index}");
+                        let _ = writeln!(self.out, "  {count} = load i32, ptr {addr}");
+                        Ok(count)
+                    }
+                }
+            }
+            Rvalue::TableLen { table } | Rvalue::BufferCapacity { table } => {
+                let field = if matches!(rv, Rvalue::BufferCapacity { .. }) { 2 } else { 1 };
+                let (tptr, ty) = self.emit_place_ptr(table)?;
                 let lp = self.next_tmp();
                 let lv = self.next_tmp();
                 let _ = writeln!(
                     self.out,
-                    "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
-                    lp, tptr
+                    "  {} = getelementptr {}, ptr {}, i32 0, i32 {field}",
+                    lp, llvm_type(self.m, &ty), tptr
                 );
                 let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
                 Ok(lv)
@@ -621,6 +671,15 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  store %slime.Handle {}, ptr {}", h, pay0);
                 let _ = writeln!(self.out, "  br label %{}", l_done);
                 let _ = writeln!(self.out, "{}:", l_err);
+                // The unsuccessful arm retains no owner and returns only
+                // CapacityError. The success arm moved the row into storage.
+                if self.m.type_needs_drop(&vty) {
+                    let rejected = self.next_tmp();
+                    let ty = llvm_type(self.m, &vty);
+                    let _ = writeln!(self.scratch, "  {rejected} = alloca {ty}");
+                    let _ = writeln!(self.out, "  store {ty} {v}, ptr {rejected}");
+                    self.emit_table_drops(&rejected, &vty);
+                }
                 let tag1 = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -657,6 +716,15 @@ impl<'a> FnEmitter<'a> {
                     tptr,
                     didx
                 );
+                if self.m.type_needs_drop(elem_ty) {
+                    // A structure-of-arrays read needs a contiguous descriptor
+                    // for its fields. Only the table owns the backing handles.
+                    let buf = self.next_tmp();
+                    let ty = llvm_type(self.m, elem_ty);
+                    let _ = writeln!(self.scratch, "  {buf} = alloca {ty}");
+                    let _ = writeln!(self.out, "  store {ty} {res}, ptr {buf}");
+                    return Ok(buf);
+                }
                 Ok(res)
             }
             Rvalue::TableGetMut { table, handle } => {

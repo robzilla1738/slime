@@ -1,1 +1,2 @@
 slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]
+slime inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders

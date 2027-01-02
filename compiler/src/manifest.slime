@@ -1,0 +1,190 @@
+//! Resolve declared local package paths without invoking an external tool.
+use std.toml.{parse_toml, TomlLimits, TomlValue, TomlEntry}
+use crate.token.{Diag, diag_new}
+
+pub struct SourceLibrary {
+    pub name: String,
+    pub path: String,
+    pub deps: Vec<Dependency>,
+}
+
+pub struct Dependency {
+    pub name: String,
+    pub path: String,
+}
+
+struct Package {
+    name: String,
+    lib: String,
+    deps: Vec<Dependency>,
+}
+
+pub fn dir_of(path: str) -> String {
+    let b = path.as_bytes()
+    let mut i = b.len()
+    while i > 0usize {
+        i -= 1usize
+        if b[i] == 47u8 {
+            if i == 0usize { return String.from("/") }
+            return String.from(path[0usize..i])
+        }
+    }
+    String.from(".")
+}
+
+pub fn join_path(dir: str, rel: str) -> String {
+    let mut out = String.from(dir)
+    if out.len() > 0usize && !dir.ends_with("/") { out.push_str("/") }
+    out.push_str(rel)
+    out
+}
+
+fn invalid(reason: str, path: str) -> Diag {
+    let mut msg = String.from(reason)
+    msg.push_str(" in ")
+    msg.push_str(path)
+    diag_new("E0202", msg.as_str(), 0u32, 0u32)
+}
+
+// Resolve sibling paths lexically, so a diamond reaches the same file
+// even when intermediate packages spell its location differently.
+fn relative(base: str, value: str) -> Result<String, Diag> {
+    if value.len() == 0usize || value.starts_with("/") { return Err(invalid("expected relative path", base)) }
+    let b = value.as_bytes()
+    let mut result = String.from(base)
+    let mut start = 0usize
+    for i in 0usize..(b.len() + 1usize) {
+        if i < b.len() && b[i] != 47u8 {
+            if b[i] == 0u8 || b[i] == 92u8 || b[i] == 58u8 { return Err(invalid("invalid path", base)) }
+            continue
+        }
+        let part = value[start..i]
+        if part == ".." {
+            if result == "." || result == ".." || result.as_str().ends_with("/..") {
+                result = join_path(result.as_str(), "..")
+            } else { result = dir_of(result.as_str()) }
+        } else if part.len() != 0usize && part != "." {
+            result = join_path(result.as_str(), part)
+        }
+        start = i + 1usize
+    }
+    Ok(result)
+}
+
+fn as_text(field: TomlValue, source: str) -> Result<String, Diag> {
+    match field {
+        .Str(text) => Ok(String.from(text.as_str())),
+        _ => Err(invalid("expected a string", source)),
+    }
+}
+
+fn empty_grant(field: TomlValue) -> bool {
+    match field { .Array(list) => list.len() == 0usize, _ => false }
+}
+
+fn dependency(value: TomlValue, source: str) -> Result<String, Diag> {
+    match value {
+        .InlineTable(fields) => {
+            let mut path = String.new()
+            for i in 0usize..fields.len() {
+                if fields[i].key == "path" {
+                    path = as_text(fields[i].value, source)?
+                } else if fields[i].key == "capabilities" && !empty_grant(fields[i].value) {
+                    return Err(invalid("dependency capability grants are not supported", source))
+                }
+            }
+            if path.len() == 0usize { return Err(invalid("expected a local dependency path", source)) }
+            Ok(path)
+        }
+        .Str(path) => Ok(String.from(path.as_str())),
+        _ => Err(invalid("invalid dependency", source)),
+    }
+}
+
+fn read_field(mut pkg: Package, entry: TomlEntry, dir: str, source: str) -> Result<(), Diag> {
+    let key = entry.key.as_str()
+    if key == "package.name" { pkg.name = as_text(entry.value, source)? }
+    else if key == "lib.path" { pkg.lib = as_text(entry.value, source)? }
+    else if key.starts_with("dependencies.") {
+        let name = key[13usize..key.len()]
+        if name == "crate" || name == "std" || name == "self" || name == "super" || name.contains(".") {
+            return Err(invalid("invalid dependency name", source))
+        }
+        let dep = dependency(entry.value, source)?
+        let folder = relative(dir, dep.as_str())?
+        pkg.deps.push(Dependency { name: String.from(name), path: folder })
+    }
+    Ok(())
+}
+
+fn read_package(dir: str) -> Result<Package, Diag> uses { Fs } {
+    let path = join_path(dir, "slime.toml")
+    let Ok(bytes) = Fs.read_bytes(path.as_str()) else { return Err(invalid("cannot read package", path.as_str())) }
+    let Some(src) = str.view_utf8(bytes.as_slice()) else { return Err(invalid("invalid UTF-8", path.as_str())) }
+    let Ok(items) = parse_toml(src, TomlLimits.strict_default()) else { return Err(invalid("invalid TOML", path.as_str())) }
+    let mut pkg = Package { name: String.new(), lib: String.from("src/lib.slime"), deps: Vec.new() }
+    for i in 0usize..items.len() {
+        read_field(mut pkg, items[i], dir, path.as_str())?
+    }
+    Ok(pkg)
+}
+
+struct Frame {
+    package: Package,
+    source: String,
+    next: usize,
+}
+
+// An explicit stack bounds host call depth even on a long dependency chain.
+// Emit a library only after its dependencies, once per (name, path).
+fn visit(take root: Package, mut libs: Vec<SourceLibrary>) -> Result<(), Diag> uses { Fs } {
+    let mut active: Vec<Frame> = Vec.new()
+    active.push(Frame { package: root, source: String.new(), next: 0usize })
+    while active.len() > 0usize {
+        let last = active.len() - 1usize
+        let i = active[last].next
+        if i == active[last].package.deps.len() {
+            let Some(frame) = active.pop() else { break }
+            let name = if frame.source.len() == 0usize { String.from("crate") } else { frame.package.name.clone() }
+            libs.push(SourceLibrary { name: name, path: frame.source, deps: frame.package.deps })
+            continue
+        }
+        active[last].next += 1usize
+        let name = active[last].package.deps[i].name.clone()
+        let dir = active[last].package.deps[i].path.clone()
+        for j in 0usize..active.len() {
+            if active[j].package.name == name {
+                return Err(diag_new("E0212", "cyclic package dependency", 0u32, 0u32))
+            }
+        }
+        let child = read_package(dir.as_str())?
+        if name != child.name { return Err(invalid("dependency name mismatch", dir.as_str())) }
+        let path = relative(dir.as_str(), child.lib.as_str())?
+        let mut loaded = false
+        for j in 0usize..libs.len() {
+            if libs[j].name == name {
+                if libs[j].path != path { return Err(invalid("conflicting dependency paths", dir.as_str())) }
+                loaded = true
+            }
+        }
+        if !loaded {
+            active.push(Frame { package: child, source: path, next: 0usize })
+        }
+    }
+    Ok(())
+}
+
+pub fn dependencies(entry: str) -> Result<Vec<SourceLibrary>, Diag> uses { Fs } {
+    let mut dir = dir_of(entry)
+    let mut libs: Vec<SourceLibrary> = Vec.new()
+    if !match Fs.exists(join_path(dir.as_str(), "slime.toml").as_str()) { Ok(b) => b, _ => false } {
+        if dir != "src" && !dir.as_str().ends_with("/src") { return Ok(libs) }
+        dir = dir_of(dir.as_str())
+        if !match Fs.exists(join_path(dir.as_str(), "slime.toml").as_str()) { Ok(b) => b, _ => false } {
+            return Ok(libs)
+        }
+    }
+    let root = read_package(dir.as_str())?
+    visit(take root, mut libs)?
+    Ok(libs)
+}

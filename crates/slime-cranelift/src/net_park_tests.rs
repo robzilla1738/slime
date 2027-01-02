@@ -189,7 +189,7 @@ fn multiplexed_wait_parks_until_a_visitor_arrives() {
                 let mut empty = [0u8; 8];
                 let mut ready = [0u8; 8];
                 let mut message = [0u8; 4];
-                let create = rt_chan_new(ctx, 1, chan.as_mut_ptr());
+                let create = rt_chan_new(ctx, 1, 4, chan.as_mut_ptr());
                 let status = rt_net_wait(
                     ctx,
                     1,

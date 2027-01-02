@@ -179,7 +179,7 @@ impl Checker<'_> {
             [name] => std::borrow::Cow::Borrowed(name.as_str()),
             _ => std::borrow::Cow::Owned(segments.join(".")),
         };
-        self.record_call_edge(target_did);
+        self.record_call_edge(target_did, call_span);
         self.require_callee_caps(target_did, &sig.needs, call_span);
         self.check_call_against_sig(&fn_name, &sig, &[], args, false, None, call_span);
 
@@ -375,7 +375,7 @@ impl Checker<'_> {
             targets::check_def_guard(self, *def_id, call_span);
             self.check_extern_def(*def_id, call_span);
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
-                self.record_call_edge(*def_id);
+                self.record_call_edge(*def_id, call_span);
                 let instantiated = self
                     .hir
                     .fns
@@ -646,7 +646,14 @@ impl Checker<'_> {
         }
         let got = self.check_expr(&arg.value, Some(pty));
 
-        if matches!(self.tctx.resolve(pty), Ty::Slice(_)) {
+        // A fresh generic parameter does not yet carry the argument's
+        // shape. Apply the same alias checks before unification either way.
+        let slice = match self.tctx.resolve(pty) {
+            Ty::Slice(_) => true,
+            Ty::Infer(_) => matches!(self.tctx.resolve(&got), Ty::Slice(_)),
+            _ => false,
+        };
+        if slice {
             let computed = matches!(arg.value.kind, HirExprKind::If { .. } | HirExprKind::Block(_));
             if pmode == ParamMode::Mut && computed {
                 self.diagnostics.push(Diagnostic::error("a conditional slice is a shared view")
@@ -677,11 +684,11 @@ impl Checker<'_> {
                         .with_primary(arg.span, "missing `mut` at call site"),
                 );
             }
-            // Only an explicit call loan can create a mutable range.
-            // Binding a range to a local still creates a shared slice.
+            // A call loan takes its mutability from the parameter mode.
+            // An inferred range local remains shared even with let mut.
             let borrowed = match &arg.value.kind {
                 HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
-                    && matches!(self.tctx.resolve(pty), Ty::Slice(_)) => base.as_ref(),
+                    && slice => base.as_ref(),
                 HirExprKind::MethodCall { base, method, .. } if method == "project"
                     && matches!(self.tctx.resolve(pty), Ty::ColumnsView { .. }) => base.as_ref(),
                 _ => &arg.value,
@@ -721,6 +728,17 @@ impl Checker<'_> {
         }
         if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
             self.mark_moved_if_non_copy(&arg.value, &got);
+        }
+        // Read-mode aggregate parameters already borrow their storage.
+        // Forward an existing view of the exact aggregate to that loan.
+        // This is not a conversion to an owned value or a mutable reference.
+        if pmode == ParamMode::Read && arg.mode == ArgMode::Normal {
+            if let Ty::View(inner) | Ty::MutView(inner) = self.tctx.resolve(&got) {
+                let target = self.tctx.resolve(pty);
+                if target.read_by_reference(self.hir) && self.tctx.resolve(&inner) == target {
+                    return;
+                }
+            }
         }
         let box_auto_deref = pmode != ParamMode::Take
             && matches!(self.tctx.resolve(&got), Ty::Box(_))

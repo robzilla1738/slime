@@ -56,6 +56,7 @@ fn build_rvalue_module(params: Vec<Type>, ret_ty: Type, rvalue: Rvalue) -> Modul
         entry_block: BlockId(0),
         is_pub: true,
         is_no_alloc: true,
+        step_budget: None,
         is_real_time: false,
         is_may_park: false,
         is_worker_blocking: false,
