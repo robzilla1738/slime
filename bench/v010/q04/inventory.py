@@ -248,8 +248,20 @@ def _collect_runtimes(slime_bin: Path | None) -> dict[str, Any]:
     }
 
 
+def _is_privileged() -> bool:
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except (AttributeError, OSError):
+            return False
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def collect_inventory(slime_bin: Path | None = None, profile: str = "release", repo_root: Path | None = None) -> dict[str, Any]:
     device, driver = _collect_device_and_driver()
+    sys_name = platform.system()
+    is_root = _is_privileged()
     inv: dict[str, Any] = {
         "schema": "slime.q04.inventory.v1",
         "os": _collect_os(),
@@ -262,14 +274,14 @@ def collect_inventory(slime_bin: Path | None = None, profile: str = "release", r
         "runtime": _collect_runtimes(slime_bin),
         "profile": {"build_profile": profile, "offline_mode": True},
         "loader": {
-            "dynamic_loader": "dyld" if platform.system() == "Darwin" else "ld.so",
+            "dynamic_loader": "dyld" if sys_name == "Darwin" else ("ntdll.dll" if sys_name == "Windows" else "ld.so"),
             "dyld_library_path_set": bool(os.environ.get("DYLD_LIBRARY_PATH")),
             "ld_library_path_set": bool(os.environ.get("LD_LIBRARY_PATH")),
         },
         "privileges": {
-            "is_root": os.geteuid() == 0 if hasattr(os, "geteuid") else False,
-            "uid_category": "root" if (hasattr(os, "geteuid") and os.geteuid() == 0) else "unprivileged",
-            "macos_sip": _cmd(["csrutil", "status"]) if platform.system() == "Darwin" else None,
+            "is_root": is_root,
+            "uid_category": "root" if is_root else "unprivileged",
+            "macos_sip": _cmd(["csrutil", "status"]) if sys_name == "Darwin" else None,
         },
     }
     leaks = scan_for_leaks(inv)

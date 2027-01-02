@@ -70,7 +70,7 @@ with tarfile.open(tar_path, mode="w", format=tarfile.GNU_FORMAT) as tf:
 if xz:
     # The standard XZ x86 filter normalizes relative calls for compression.
     # Select by payload, so a non-x86 host can reproduce and extract the kit.
-    filters = [{"id": lzma.FILTER_LZMA2, "preset": 9}]
+    filters = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}]
     if prefix.endswith("-linux-x86_64"):
         filters.insert(0, {"id": lzma.FILTER_X86})
     with tar_path.open("rb") as src, lzma.open(archive_path, "wb", format=lzma.FORMAT_XZ, filters=filters) as dst:

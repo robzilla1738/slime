@@ -30,6 +30,12 @@ impl Drop for CleanDir {
 }
 
 fn slime_bin() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("SLIME_BIN") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for rel in ["target/release/slime", "target/debug/slime"] {
         let p = root.join(rel);
