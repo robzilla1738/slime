@@ -322,11 +322,6 @@ fn clamp_u8_i32(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
 
-fn clamp_u8_q10(v: i64) -> u8 {
-    let s = (v + 131584i64) >> 10u32
-    if s < 0i64 { 0u8 } else if s > 255i64 { 255u8 } else { s.to_u8() }
-}
-
 fn coeff_in_i64_range(c: i32) -> bool {
     c >= -65535i32 && c <= 65535i32
 }
@@ -553,7 +548,8 @@ fn idct_8x8_aan_i64_write(
     if !any_non_dc_row {
         let mut x = 0usize
         while x < 8usize {
-            let v = clamp_u8_q10(ws[x])
+            let s0q = (ws[x] + 131584i64) >> 10u32
+            let v = if s0q < 0i64 { 0u8 } else if s0q > 255i64 { 255u8 } else { s0q.to_u8() }
             let mut y = 0usize
             while y < 8usize {
                 plane[(base_y + y) * cw + base_x + x] = v
@@ -594,14 +590,22 @@ fn idct_8x8_aan_i64_write(
         let t5 = ot11 - t6
         let t4 = ot10 - t5
         let col = base_x + x
-        plane[base_y * cw + col] = clamp_u8_q10(t0 + t7)
-        plane[(base_y + 7usize) * cw + col] = clamp_u8_q10(t0 - t7)
-        plane[(base_y + 1usize) * cw + col] = clamp_u8_q10(t1 + t6)
-        plane[(base_y + 6usize) * cw + col] = clamp_u8_q10(t1 - t6)
-        plane[(base_y + 2usize) * cw + col] = clamp_u8_q10(t2 + t5)
-        plane[(base_y + 5usize) * cw + col] = clamp_u8_q10(t2 - t5)
-        plane[(base_y + 3usize) * cw + col] = clamp_u8_q10(t3 + t4)
-        plane[(base_y + 4usize) * cw + col] = clamp_u8_q10(t3 - t4)
+        let q0 = (t0 + t7 + 131584i64) >> 10u32
+        plane[base_y * cw + col] = if q0 < 0i64 { 0u8 } else if q0 > 255i64 { 255u8 } else { q0.to_u8() }
+        let q7 = (t0 - t7 + 131584i64) >> 10u32
+        plane[(base_y + 7usize) * cw + col] = if q7 < 0i64 { 0u8 } else if q7 > 255i64 { 255u8 } else { q7.to_u8() }
+        let q1 = (t1 + t6 + 131584i64) >> 10u32
+        plane[(base_y + 1usize) * cw + col] = if q1 < 0i64 { 0u8 } else if q1 > 255i64 { 255u8 } else { q1.to_u8() }
+        let q6 = (t1 - t6 + 131584i64) >> 10u32
+        plane[(base_y + 6usize) * cw + col] = if q6 < 0i64 { 0u8 } else if q6 > 255i64 { 255u8 } else { q6.to_u8() }
+        let q2 = (t2 + t5 + 131584i64) >> 10u32
+        plane[(base_y + 2usize) * cw + col] = if q2 < 0i64 { 0u8 } else if q2 > 255i64 { 255u8 } else { q2.to_u8() }
+        let q5 = (t2 - t5 + 131584i64) >> 10u32
+        plane[(base_y + 5usize) * cw + col] = if q5 < 0i64 { 0u8 } else if q5 > 255i64 { 255u8 } else { q5.to_u8() }
+        let q3 = (t3 + t4 + 131584i64) >> 10u32
+        plane[(base_y + 3usize) * cw + col] = if q3 < 0i64 { 0u8 } else if q3 > 255i64 { 255u8 } else { q3.to_u8() }
+        let q4 = (t3 - t4 + 131584i64) >> 10u32
+        plane[(base_y + 4usize) * cw + col] = if q4 < 0i64 { 0u8 } else if q4 > 255i64 { 255u8 } else { q4.to_u8() }
         x += 1usize
     }
 }
@@ -1149,8 +1153,21 @@ fn convert_444_to_rgba(p0: [u8], p1: [u8], p2: [u8], w: usize, h: usize, cw0: us
         let r0 = y * cw0
         let mut x = 0usize
         while x < w {
-            let (r, g, b) = jpeg_channels(p0[r0 + x], p1[r0 + x], p2[r0 + x], use_gpu)
-            rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(255u8)
+            if use_gpu {
+                let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(p0[r0 + x], p1[r0 + x], p2[r0 + x], 255u8)
+                rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(a)
+            } else {
+                let yv = p0[r0 + x].to_i32()
+                let cb = p1[r0 + x].to_i32() - 128i32
+                let cr = p2[r0 + x].to_i32() - 128i32
+                let rv = yv + ((91881i32 * cr + 32768i32) >> 16u32)
+                let gv = yv + ((-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32)
+                let bv = yv + ((116130i32 * cb + 32768i32) >> 16u32)
+                rgba.push(if rv < 0i32 { 0u8 } else if rv > 255i32 { 255u8 } else { rv.to_u8() })
+                rgba.push(if gv < 0i32 { 0u8 } else if gv > 255i32 { 255u8 } else { gv.to_u8() })
+                rgba.push(if bv < 0i32 { 0u8 } else if bv > 255i32 { 255u8 } else { bv.to_u8() })
+                rgba.push(255u8)
+            }
             x += 1usize
         }
         y += 1usize
@@ -1195,14 +1212,20 @@ fn convert_42x_to_rgba(
                 let dg = (-22554i32 * cb - 46802i32 * cr + 32768i32) >> 16u32
                 let db = (116130i32 * cb + 32768i32) >> 16u32
                 let y0 = p0[r0 + x].to_i32()
-                rgba.push(clamp_u8_i32(y0 + dr))
-                rgba.push(clamp_u8_i32(y0 + dg))
-                rgba.push(clamp_u8_i32(y0 + db))
+                let r0v = y0 + dr
+                let g0v = y0 + dg
+                let b0v = y0 + db
+                rgba.push(if r0v < 0i32 { 0u8 } else if r0v > 255i32 { 255u8 } else { r0v.to_u8() })
+                rgba.push(if g0v < 0i32 { 0u8 } else if g0v > 255i32 { 255u8 } else { g0v.to_u8() })
+                rgba.push(if b0v < 0i32 { 0u8 } else if b0v > 255i32 { 255u8 } else { b0v.to_u8() })
                 rgba.push(255u8)
                 let y1 = p0[r0 + x + 1usize].to_i32()
-                rgba.push(clamp_u8_i32(y1 + dr))
-                rgba.push(clamp_u8_i32(y1 + dg))
-                rgba.push(clamp_u8_i32(y1 + db))
+                let r1v = y1 + dr
+                let g1v = y1 + dg
+                let b1v = y1 + db
+                rgba.push(if r1v < 0i32 { 0u8 } else if r1v > 255i32 { 255u8 } else { r1v.to_u8() })
+                rgba.push(if g1v < 0i32 { 0u8 } else if g1v > 255i32 { 255u8 } else { g1v.to_u8() })
+                rgba.push(if b1v < 0i32 { 0u8 } else if b1v > 255i32 { 255u8 } else { b1v.to_u8() })
                 rgba.push(255u8)
             }
             x += 2usize
@@ -1337,6 +1360,24 @@ pub fn decode_jpeg(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
 /// Decodes a JPEG image to RGBA8 routing YCbCr-to-RGBA conversion through `media.gpu`'s `@cpu_gpu` kernel.
 pub fn decode_jpeg_with_gpu(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     decode_jpeg_inner(data, limits, true, false)
+}
+
+/// Applies `@cpu_gpu jpeg_ycbcr_to_rgba` across a packed YCbCr byte buffer (3 bytes/px) into RGBA8.
+/// Kept out of `media.gpu` so `gpu.slime` remains directly Wasm32 ABI-exportable (`--lib --target web`).
+pub fn convert_jpeg_ycbcr_packed_to_rgba(ycbcr: [u8]) -> Vec<u8> {
+    let px = ycbcr.len() / 3usize
+    let mut out: Vec<u8> = Vec.with_capacity(px * 4usize)
+    let mut i = 0usize
+    while i < px {
+        let off = i * 3usize
+        let (r, g, b, a) = jpeg_ycbcr_u8_to_rgba_u8(ycbcr[off], ycbcr[off + 1usize], ycbcr[off + 2usize], 255u8)
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(a)
+        i += 1usize
+    }
+    out
 }
 
 // ISO/IEC 10918-1, Annex K. AVI Motion JPEG streams may omit the
@@ -1767,7 +1808,23 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
                         let mut coeffs: [i32; 64] = [0i32; 64]
                         let mut dc_cat = 0u32
                         let mut dc_ok = false
-                        if br.bits < 24u32 { br.refill_fast(data) }
+                        if br.bits < 24u32 {
+                            if br.pending_marker == 0u8 && !br.eof_hit && br.pos + 4usize <= br.end {
+                                let b0 = data[br.pos]
+                                let b1 = data[br.pos + 1usize]
+                                let b2 = data[br.pos + 2usize]
+                                let b3 = data[br.pos + 3usize]
+                                if b0 != 0xffu8 && b1 != 0xffu8 && b2 != 0xffu8 && b3 != 0xffu8 {
+                                    br.buf = (br.buf << 32u32) | (b0.to_u64() << 24u32) | (b1.to_u64() << 16u32) | (b2.to_u64() << 8u32) | b3.to_u64()
+                                    br.pos += 4usize
+                                    br.bits += 32u32
+                                } else {
+                                    br.refill_fast(data)
+                                }
+                            } else {
+                                br.refill_fast(data)
+                            }
+                        }
                         if br.bits > 0u32 {
                             let peek = if br.bits >= 8u32 { ((br.buf >> (br.bits - 8u32)) & 0xffu64).to_u32() } else { ((br.buf << (8u32 - br.bits)) & 0xffu64).to_u32() }
                             let entry = dc_huff[td].fast[peek.to_usize()]
@@ -1803,7 +1860,23 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
                         while k < 64usize {
                             let mut sym = 0u32
                             let mut ac_ok = false
-                            if br.bits < 24u32 { br.refill_fast(data) }
+                            if br.bits < 24u32 {
+                                if br.pending_marker == 0u8 && !br.eof_hit && br.pos + 4usize <= br.end {
+                                    let b0 = data[br.pos]
+                                    let b1 = data[br.pos + 1usize]
+                                    let b2 = data[br.pos + 2usize]
+                                    let b3 = data[br.pos + 3usize]
+                                    if b0 != 0xffu8 && b1 != 0xffu8 && b2 != 0xffu8 && b3 != 0xffu8 {
+                                        br.buf = (br.buf << 32u32) | (b0.to_u64() << 24u32) | (b1.to_u64() << 16u32) | (b2.to_u64() << 8u32) | b3.to_u64()
+                                        br.pos += 4usize
+                                        br.bits += 32u32
+                                    } else {
+                                        br.refill_fast(data)
+                                    }
+                                } else {
+                                    br.refill_fast(data)
+                                }
+                            }
                             if br.bits > 0u32 {
                                 let peek = if br.bits >= 8u32 { ((br.buf >> (br.bits - 8u32)) & 0xffu64).to_u32() } else { ((br.buf << (8u32 - br.bits)) & 0xffu64).to_u32() }
                                 let entry = ac_huff[ta].fast[peek.to_usize()]

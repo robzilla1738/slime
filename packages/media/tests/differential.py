@@ -453,14 +453,26 @@ def test_webp(cli: str, tmp: Path) -> None:
     run_cli(cli, tmp, ["webp-decode", str(wp_pal), str(opal)])
     assert opal.read_bytes() == pal_im.tobytes(), "WebP VP8L palette mismatch"
 
-    # Lossy VP8: probe succeeds, decode explicitly returns UnsupportedCodec
+    # Lossy VP8: decoded by pure-Slime RFC 6386 keyframe decoder (compare against dwebp -nofancy / PIL).
     wp_lossy = tmp / "wp_lossy.webp"
     run(["cwebp", "-quiet", "-q", "80", str(src), "-o", str(wp_lossy)])
     res = run_cli(cli, tmp, ["webp-probe", str(wp_lossy)])
     assert b"OK 43x31" in res.stdout
-    check_expect_err(cli, ["webp-decode", "wp_lossy.webp", "x"], "UnsupportedCodec", "webp lossy", cwd=tmp)
+    olossy = tmp / "wp_lossy.rgba"
+    res_d = run_cli(cli, tmp, ["webp-decode", str(wp_lossy), str(olossy)])
+    assert res_d.returncode == 0 and b"OK 43x31" in res_d.stdout, (res_d.stdout, res_d.stderr)
+    got_lossy = olossy.read_bytes()
+    if shutil.which("dwebp"):
+        ref_png = tmp / "wp_lossy_ref.png"
+        run(["dwebp", "-quiet", "-nofancy", str(wp_lossy), "-o", str(ref_png)])
+        ref_lossy = Image.open(ref_png).convert("RGBA").tobytes()
+    else:
+        ref_lossy = Image.open(wp_lossy).convert("RGBA").tobytes()
+    assert len(got_lossy) == len(ref_lossy) == 43 * 31 * 4
+    mae = sum(abs(a - b) for a, b in zip(got_lossy, ref_lossy)) / len(ref_lossy)
+    assert mae < 2.0, f"WebP VP8 lossy MAE={mae:.3f}"
 
-    print("PASS webp (VP8L lossless byte-exact gradient+alpha+palette vs PIL/cwebp, VP8 probed + honest UnsupportedCodec)")
+    print(f"PASS webp (VP8L lossless byte-exact gradient+alpha+palette vs PIL/cwebp, VP8 keyframe MAE={mae:.3f})")
 
 
 def test_svg(cli: str, tmp: Path) -> None:
@@ -677,7 +689,8 @@ def test_mp3_opus_video(cli: str, tmp: Path) -> None:
     avif_syn.write_bytes(ftyp + meta + box(b"mdat", obu_seq))
     ra_syn = run_cli(cli, tmp, ["avif-probe", "syn.avif"])
     assert b"OK 32x24 obus=1 seq=1" in ra_syn.stdout, ra_syn.stdout
-    check_expect_err(cli, ["avif-decode", "syn.avif"], "UnsupportedCodec", "avif syn decode", cwd=tmp)
+    # AV1 decoding is implemented; this synthetic 3-byte zeroed sequence-header-only OBU has no valid header/frame.
+    check_expect_err(cli, ["avif-decode", "syn.avif"], "InvalidData", "avif syn decode", cwd=tmp)
 
     # MP4 64-bit overflow box + depth bomb
     bad_mp4 = tmp / "bad64.mp4"

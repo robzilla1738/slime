@@ -188,7 +188,9 @@ def main() -> int:
         expect_err(cli, tmp, ["jpeg-decode", "dup.jpg", "x"], "InvalidHeader", "jpeg dup comp id")
         app14_ycck = b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x02"
         (tmp / "ycck.jpg").write_bytes(b"\xff\xd8" + app14_ycck + dqt + sof_1 + b"\xff\xd9")
-        expect_err(cli, tmp, ["jpeg-decode", "ycck.jpg", "x"], "UnsupportedFeature", "jpeg app14 ycck")
+        # Adobe 4-component YCCK decoding landed in ycck.md (verified exact vs Pillow in test_jpeg_ycck.py);
+        # this fixture sends a 1-component SOF0 followed immediately by EOI with no SOS scan, so jpeg.slime:1445 rejects it as InvalidData.
+        expect_err(cli, tmp, ["jpeg-decode", "ycck.jpg", "x"], "InvalidData", "jpeg app14 ycck")
 
         # 10. AVIF ipco > 65536 boxes + iloc before pitm
         ftyp = box(b"ftyp", b"avif\x00\x00\x00\x00avif")

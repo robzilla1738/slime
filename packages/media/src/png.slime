@@ -177,14 +177,6 @@ fn unfilter_row(filter: u8, row: [u8], prev: [u8], bpp: usize, mut dst: Vec<u8>,
     Err(media_err(.InvalidData, offset, 202u32))
 }
 
-fn paeth_pred(a: i32, b: i32, c: i32) -> i32 {
-    let p = a + b - c
-    let pa = if p >= a { p - a } else { a - p }
-    let pb = if p >= b { p - b } else { b - p }
-    let pc = if p >= c { p - c } else { c - p }
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
-}
-
 fn unfilter_rgba8_push(filter: u8, raw: [u8], raw_off: usize, mut rgba: Vec<u8>, has_prev: bool, rb: usize) -> Result<(), MediaError> {
     if filter == 0u8 {
         let mut i = 0usize
@@ -309,10 +301,26 @@ fn unfilter_rgba8_push(filter: u8, raw: [u8], raw_off: usize, mut rgba: Vec<u8>,
                 let b1 = rgba[prev_off + i + 1usize].to_i32()
                 let b2 = rgba[prev_off + i + 2usize].to_i32()
                 let b3 = rgba[prev_off + i + 3usize].to_i32()
-                a0 = (raw[raw_off + i].to_i32() + paeth_pred(a0, b0, c0)) & 0xffi32
-                a1 = (raw[raw_off + i + 1usize].to_i32() + paeth_pred(a1, b1, c1)) & 0xffi32
-                a2 = (raw[raw_off + i + 2usize].to_i32() + paeth_pred(a2, b2, c2)) & 0xffi32
-                a3 = (raw[raw_off + i + 3usize].to_i32() + paeth_pred(a3, b3, c3)) & 0xffi32
+                let p0 = a0 + b0 - c0
+                let pa0 = if p0 >= a0 { p0 - a0 } else { a0 - p0 }
+                let pb0 = if p0 >= b0 { p0 - b0 } else { b0 - p0 }
+                let pc0 = if p0 >= c0 { p0 - c0 } else { c0 - p0 }
+                a0 = (raw[raw_off + i].to_i32() + (if pa0 <= pb0 && pa0 <= pc0 { a0 } else if pb0 <= pc0 { b0 } else { c0 })) & 0xffi32
+                let p1 = a1 + b1 - c1
+                let pa1 = if p1 >= a1 { p1 - a1 } else { a1 - p1 }
+                let pb1 = if p1 >= b1 { p1 - b1 } else { b1 - p1 }
+                let pc1 = if p1 >= c1 { p1 - c1 } else { c1 - p1 }
+                a1 = (raw[raw_off + i + 1usize].to_i32() + (if pa1 <= pb1 && pa1 <= pc1 { a1 } else if pb1 <= pc1 { b1 } else { c1 })) & 0xffi32
+                let p2 = a2 + b2 - c2
+                let pa2 = if p2 >= a2 { p2 - a2 } else { a2 - p2 }
+                let pb2 = if p2 >= b2 { p2 - b2 } else { b2 - p2 }
+                let pc2 = if p2 >= c2 { p2 - c2 } else { c2 - p2 }
+                a2 = (raw[raw_off + i + 2usize].to_i32() + (if pa2 <= pb2 && pa2 <= pc2 { a2 } else if pb2 <= pc2 { b2 } else { c2 })) & 0xffi32
+                let p3 = a3 + b3 - c3
+                let pa3 = if p3 >= a3 { p3 - a3 } else { a3 - p3 }
+                let pb3 = if p3 >= b3 { p3 - b3 } else { b3 - p3 }
+                let pc3 = if p3 >= c3 { p3 - c3 } else { c3 - p3 }
+                a3 = (raw[raw_off + i + 3usize].to_i32() + (if pa3 <= pb3 && pa3 <= pc3 { a3 } else if pb3 <= pc3 { b3 } else { c3 })) & 0xffi32
                 rgba.push(a0.to_u8()); rgba.push(a1.to_u8()); rgba.push(a2.to_u8()); rgba.push(a3.to_u8())
                 c0 = b0; c1 = b1; c2 = b2; c3 = b3
                 i += 4usize

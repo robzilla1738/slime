@@ -244,17 +244,45 @@ fn packet_layout(pkt: [u8], offset: usize, delimited: bool, mut layout: Layout) 
 
 /// Parses an Ogg/Opus file verifying every page's Ogg CRC-32, `OpusHead`, `OpusTags`, and packet TOCs.
 pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
-    let mut decoder = Decoder.new()
-    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: None }
-    walk_ogg(data, limits, false, mut decoder, mut cursor)
+    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: 0usize, target_serial: None }
+    probe_ogg(data, limits, mut cursor)
 }
 
 /// Probes a specific logical Opus stream identified by Ogg `serial_number`.
 /// All container pages still undergo framing and CRC-32 verification.
 pub fn probe_opus_ogg_serial(data: [u8], serial: u32, limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
-    let mut decoder = Decoder.new()
-    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: Some(serial) }
-    walk_ogg(data, limits, false, mut decoder, mut cursor)
+    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: 0usize, target_serial: Some(serial) }
+    probe_ogg(data, limits, mut cursor)
+}
+
+fn observe_khz(khz: usize, info: OpusPacketInfo) -> usize {
+    let rate = if info.config >= 12u8 { 48usize } else { info.bandwidth_khz.to_usize() * 2usize }
+    if khz == 0usize { rate } else if khz != rate { 48usize } else { khz }
+}
+
+fn validate_stream_map(packet: [u8], head: OpusHead, limits: MediaLimits, decode: bool, offset: usize) -> Result<(usize, usize), MediaError> {
+    if head.channels.to_u32() > limits.max_channels {
+        return Err(media_err(.LimitExceeded, offset, 1050u32))
+    }
+    if head.mapping_family == 0u8 { return Ok((0usize, 0usize)) }
+    if head.mapping_family == 1u8 && head.channels > 8u8 {
+        return Err(media_err(.InvalidHeader, offset, 1051u32))
+    }
+    if decode && head.mapping_family != 1u8 && head.mapping_family != 255u8 {
+        return Err(media_err(.UnsupportedFeature, offset, 1040u32))
+    }
+    let count = packet[19usize].to_usize()
+    let coupled = packet[20usize].to_usize()
+    let decoded = count + coupled
+    if count == 0usize || coupled > count || decoded > 255usize {
+        return Err(media_err(.InvalidHeader, offset, 1052u32))
+    }
+    if decoded > limits.max_channels.to_usize() { return Err(media_err(.LimitExceeded, offset, 1053u32)) }
+    for i in 0usize..head.channels.to_usize() {
+        let index = packet[21usize + i]
+        if index != 255u8 && index.to_usize() >= decoded { return Err(media_err(.InvalidHeader, offset, 1054u32)) }
+    }
+    Ok((count, coupled))
 }
 
 struct Decoder {
@@ -268,12 +296,6 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn observe(mut self, info: OpusPacketInfo) {
-        let rate = if info.config >= 12u8 { 48usize } else { info.bandwidth_khz.to_usize() * 2usize }
-        if self.khz == 0usize { self.khz = rate }
-        else if self.khz != rate { self.khz = 48usize }
-    }
-
     fn new() -> Decoder {
         Decoder { silk: SilkDecoder.new(), celt: CeltDecoder.new(), up: Wideband.new(), previous: 0u8, primed: false, khz: 0usize, samples: Vec.new() }
     }
@@ -371,27 +393,12 @@ struct Streams {
 impl Streams {
     fn configure(mut self, packet: [u8], head: OpusHead, limits: MediaLimits,
                  decode: bool, khz: usize, offset: usize) -> Result<(), MediaError> {
-        if head.channels.to_u32() > limits.max_channels {
-            return Err(media_err(.LimitExceeded, offset, 1050u32))
-        }
+        let (count, coupled) = validate_stream_map(packet, head, limits, decode, offset)?
         if head.mapping_family == 0u8 { return Ok(()) }
-        if head.mapping_family == 1u8 && head.channels > 8u8 {
-            return Err(media_err(.InvalidHeader, offset, 1051u32))
-        }
-        if decode && head.mapping_family != 1u8 && head.mapping_family != 255u8 {
-            return Err(media_err(.UnsupportedFeature, offset, 1040u32))
-        }
-        self.count = packet[19usize].to_usize()
-        self.coupled = packet[20usize].to_usize()
-        let decoded = self.count + self.coupled
-        if self.count == 0usize || self.coupled > self.count || decoded > 255usize {
-            return Err(media_err(.InvalidHeader, offset, 1052u32))
-        }
-        if decoded > limits.max_channels.to_usize() { return Err(media_err(.LimitExceeded, offset, 1053u32)) }
+        self.count = count
+        self.coupled = coupled
         for i in 0usize..head.channels.to_usize() {
-            let index = packet[21usize + i]
-            if index != 255u8 && index.to_usize() >= decoded { return Err(media_err(.InvalidHeader, offset, 1054u32)) }
-            self.map[i] = index
+            self.map[i] = packet[21usize + i]
         }
         if decode {
             self.states = Vec.with_capacity(self.count)
@@ -417,7 +424,7 @@ impl Streams {
     }
 
     fn packet(mut self, bytes: [u8], head: OpusHead, limits: MediaLimits, offset: usize,
-              decode: bool, mut output: Decoder) -> Result<(), MediaError> {
+              mut output: Decoder) -> Result<(), MediaError> {
         let channels = head.channels.to_usize()
         let mut cursor = 0usize
         let mut duration = 0usize
@@ -429,31 +436,27 @@ impl Streams {
             let micros = info.frame_duration_us.to_usize() * info.frame_count
             if stream == 0usize {
                 duration = micros
-                if decode {
-                    frames = micros * output.khz / 1000usize
-                    let total = checked_add_usize(output.samples.len() / channels, frames, offset)?
-                    validate_audio_samples(output.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, offset)?
-                    validate_audio_samples(output.khz.to_u32() * 1000u32, (self.count + self.coupled).to_u32(),
-                                           frames.to_u64(), limits, offset)?
-                }
+                frames = micros * output.khz / 1000usize
+                let total = checked_add_usize(output.samples.len() / channels, frames, offset)?
+                validate_audio_samples(output.khz.to_u32() * 1000u32, head.channels.to_u32(), total.to_u64(), limits, offset)?
+                let _ = validate_audio_samples(output.khz.to_u32() * 1000u32, (self.count + self.coupled).to_u32(),
+                                               frames.to_u64(), limits, offset)?
             } else if micros != duration { return Err(media_err(.InvalidData, offset, 1055u32)) }
-            if decode {
-                let width = if stream < self.coupled { 2usize } else { 1usize }
-                self.states[stream].samples.clear()
-                let mut start = layout.start
-                for i in 0usize..info.frame_count {
-                    let end = start + layout.sizes[i]
-                    self.states[stream].decode(packet[start..end], info, width)?
-                    start = end
-                }
-                if self.states[stream].samples.len() != frames * width {
-                    return Err(media_err(.InvalidData, offset, 1056u32))
-                }
-            } else { output.observe(info) }
+            let width = if stream < self.coupled { 2usize } else { 1usize }
+            self.states[stream].samples.clear()
+            let mut start = layout.start
+            for i in 0usize..info.frame_count {
+                let end = start + layout.sizes[i]
+                self.states[stream].decode(packet[start..end], info, width)?
+                start = end
+            }
+            if self.states[stream].samples.len() != frames * width {
+                return Err(media_err(.InvalidData, offset, 1056u32))
+            }
             cursor += layout.used
         }
         if cursor != bytes.len() { return Err(media_err(.InvalidData, offset, 1057u32)) }
-        if decode { self.mix(channels, frames, mut output.samples) }
+        self.mix(channels, frames, mut output.samples)
         Ok(())
     }
 }
@@ -484,10 +487,76 @@ struct OggCursor {
     pages: usize,
     packets: usize,
     end: usize,
+    khz: usize,
     target_serial: Option<u32>,
 }
 
-fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder, mut cursor: OggCursor) -> Result<OpusStreamInfo, MediaError> {
+@copy
+struct OggPage {
+    hdr_len: usize,
+    body_start: usize,
+    page_end: usize,
+    nsegs: usize,
+    hdr_type: u8,
+    granule: u64,
+    serial: u32,
+}
+
+fn read_ogg_page(data: [u8], pos: usize, tbl: [u32; 256], limits: MediaLimits, split_stop: bool) -> Result<Option<OggPage>, MediaError> {
+    if data.len().saturating_sub(pos) < 27usize {
+        return Err(media_err(.Truncated, pos, 1023u32))
+    }
+    if data[pos] != 79u8 || data[pos + 1usize] != 103u8 || data[pos + 2usize] != 103u8 || data[pos + 3usize] != 83u8 {
+        return Err(media_err(.InvalidMagic, pos, 1024u32))
+    }
+    if data[pos + 4usize] != 0u8 {
+        return Err(media_err(.UnsupportedFeature, pos + 4usize, 1025u32))
+    }
+    let nsegs = data[pos + 26usize].to_usize()
+    let hdr_len = 27usize + nsegs
+    if data.len().saturating_sub(pos) < hdr_len {
+        return Err(media_err(.Truncated, pos + 26usize, 1026u32))
+    }
+    let mut body_len = 0usize
+    let mut s = 0usize
+    while s < nsegs {
+        body_len += data[pos + 27usize + s].to_usize()
+        s += 1usize
+    }
+    let page_end = checked_add_usize(pos + hdr_len, body_len, pos)?
+    if page_end > data.len() {
+        return Err(media_err(.Truncated, pos + hdr_len, 1027u32))
+    }
+    let hdr_type = data[pos + 5usize]
+    let body_start = pos + hdr_len
+    if split_stop && (hdr_type & 2u8) != 0u8 &&
+       match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
+        return Ok(None)
+    }
+    // Verify Ogg page CRC-32 with bytes 22..26 zeroed.
+    let want_crc = read_u32_le(data, pos + 22usize)?
+    let mut crc = ogg_crc32_update(tbl, 0u32, data[pos..(pos + 22usize)])
+    let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    crc = ogg_crc32_update(tbl, crc, zeros)
+    crc = ogg_crc32_update(tbl, crc, data[(pos + 26usize)..page_end])
+    if crc != want_crc {
+        return Err(media_err(.InvalidChecksum, pos + 22usize, 1028u32))
+    }
+    let granule = read_u64_le(data, pos + 6usize)?
+    let serial = read_u32_le(data, pos + 14usize)?
+    let _ = limits
+    Ok(Some(OggPage {
+        hdr_len: hdr_len,
+        body_start: body_start,
+        page_end: page_end,
+        nsegs: nsegs,
+        hdr_type: hdr_type,
+        granule: granule,
+        serial: serial,
+    }))
+}
+
+fn probe_ogg(data: [u8], limits: MediaLimits, mut cursor: OggCursor) -> Result<OpusStreamInfo, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 1020u32))
     }
@@ -497,119 +566,43 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder,
     let tbl = make_ogg_crc32_table()
     let mut pos = 0usize
     let mut pages = 0usize
-    let mut sequence = 0u32
     let mut ended = false
     let mut packets = 0usize
     let mut saw_head = false
     let mut saw_tags = false
     let mut head = OpusHead {
-        version: 0u8,
-        channels: 0u8,
-        pre_skip: 0u16,
-        input_sample_rate: 0u32,
-        output_gain_q8: 0i16,
-        mapping_family: 0u8,
+        version: 0u8, channels: 0u8, pre_skip: 0u16, input_sample_rate: 0u32, output_gain_q8: 0i16, mapping_family: 0u8,
     }
     let mut serial = 0u32
     let mut head_latched = false
     let mut last_granule = 0u64
     let mut pending_pkt: Vec<u8> = Vec.new()
-    let mut streams = Streams { count: 0usize, coupled: 0usize, map: [0u8; 255], states: Vec.new() }
+    let mut stream_count = 0usize
     while pos < data.len() {
-        if data.len().saturating_sub(pos) < 27usize {
-            return Err(media_err(.Truncated, pos, 1023u32))
-        }
-        if data[pos] != 79u8 || data[pos + 1usize] != 103u8 || data[pos + 2usize] != 103u8 || data[pos + 3usize] != 83u8 {
-            return Err(media_err(.InvalidMagic, pos, 1024u32))
-        }
-        if data[pos + 4usize] != 0u8 {
-            return Err(media_err(.UnsupportedFeature, pos + 4usize, 1025u32))
-        }
-        let nsegs = data[pos + 26usize].to_usize()
-        let hdr_len = 27usize + nsegs
-        if data.len().saturating_sub(pos) < hdr_len {
-            return Err(media_err(.Truncated, pos + 26usize, 1026u32))
-        }
-        let mut body_len = 0usize
-        let mut s = 0usize
-        while s < nsegs {
-            body_len += data[pos + 27usize + s].to_usize()
-            s += 1usize
-        }
-        let page_end = checked_add_usize(pos + hdr_len, body_len, pos)?
-        if page_end > data.len() {
-            return Err(media_err(.Truncated, pos + hdr_len, 1027u32))
-        }
-        if cursor.split && ended && data[pos + 5usize] & 2u8 != 0u8 &&
-           match_bytes8(data[(pos + hdr_len)..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
-            break
-        }
+        let Some(pg) = read_ogg_page(data, pos, tbl, limits, cursor.split && ended)? else { break }
         cursor.pages += 1usize
         if cursor.pages > limits.max_frames {
             return Err(media_err(.LimitExceeded, pos, 1022u32))
         }
-        // Verify Ogg page CRC-32 with bytes 22..26 zeroed.
-        let want_crc = read_u32_le(data, pos + 22usize)?
-        let mut crc = ogg_crc32_update(tbl, 0u32, data[pos..(pos + 22usize)])
-        let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
-        crc = ogg_crc32_update(tbl, crc, zeros)
-        crc = ogg_crc32_update(tbl, crc, data[(pos + 26usize)..page_end])
-        if crc != want_crc {
-            return Err(media_err(.InvalidChecksum, pos + 22usize, 1028u32))
-        }
-        let granule = read_u64_le(data, pos + 6usize)?
-        let pser = read_u32_le(data, pos + 14usize)?
-        let body_start = pos + hdr_len
         if !head_latched {
-            let hdr_type = data[pos + 5usize]
-            let is_opus_bos = nsegs != 0usize && (hdr_type & 0x02u8) != 0u8 && (hdr_type & 0x01u8) == 0u8 &&
-                match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
+            let is_opus_bos = pg.nsegs != 0usize && (pg.hdr_type & 0x02u8) != 0u8 && (pg.hdr_type & 0x01u8) == 0u8 &&
+                match_bytes8(data[pg.body_start..pg.page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
             if let Some(want) = cursor.target_serial {
-                if pser != want {
-                    pos = page_end
-                    continue
-                }
-                if !is_opus_bos {
-                    return Err(media_err(.InvalidHeader, pos, 1032u32))
-                }
-            } else if !is_opus_bos {
-                pos = page_end
-                continue
-            }
-            serial = pser
+                if pg.serial != want { pos = pg.page_end; continue }
+                if !is_opus_bos { return Err(media_err(.InvalidHeader, pos, 1032u32)) }
+            } else if !is_opus_bos { pos = pg.page_end; continue }
+            serial = pg.serial
             head_latched = true
-        } else if pser != serial {
-            if cursor.target_serial.is_none() && decode && ended && (data[pos + 5usize] & 2u8) != 0u8 &&
-               match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
-                return Err(media_err(.UnsupportedFeature, pos, 1042u32))
-            }
-            pos = page_end
+        } else if pg.serial != serial {
+            pos = pg.page_end
             continue
         }
-        // Probing can inspect a partial stream. Synthesis requires an
-        // uninterrupted sequence so no missing samples go undetected.
-        if decode {
-            let flags = data[pos + 5usize]
-            if ended || flags & 0xf8u8 != 0u8 ||
-               ((flags & 1u8) != 0u8) != (pending_pkt.len() > 0usize) ||
-               ((flags & 2u8) != 0u8) != (pages == 0usize) ||
-               read_u32_le(data, pos + 18usize)? != sequence {
-                return Err(media_err(.InvalidData, pos, 1043u32))
-            }
-            sequence = sequence.wrapping_add(1u32)
-            ended = flags & 4u8 != 0u8
-            if (ended && granule == 0xffffffffffffffffu64) || granule < last_granule {
-                return Err(media_err(.InvalidData, pos, 1044u32))
-            }
-        }
-        if cursor.split && data[pos + 5usize] & 4u8 != 0u8 { ended = true }
+        if cursor.split && (pg.hdr_type & 4u8) != 0u8 { ended = true }
         pages += 1usize
-        if granule != 0xffffffffffffffffu64 {
-            last_granule = granule
-        }
-        let mut bp = body_start
-        s = 0usize
-        while s < nsegs {
+        if pg.granule != 0xffffffffffffffffu64 { last_granule = pg.granule }
+        let mut bp = pg.body_start
+        let mut s = 0usize
+        while s < pg.nsegs {
             let sl = data[pos + 27usize + s].to_usize()
             let mut k = 0usize
             while k < sl {
@@ -628,7 +621,130 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder,
                 }
                 if !saw_head {
                     head = parse_opus_head(pending_pkt.as_slice(), bp)?
-                    streams.configure(pending_pkt.as_slice(), head, limits, decode, decoder.khz, bp)?
+                    let (sc, _) = validate_stream_map(pending_pkt.as_slice(), head, limits, false, bp)?
+                    stream_count = sc
+                    saw_head = true
+                } else if !saw_tags {
+                    if !match_bytes8(pending_pkt.as_slice(), 0usize, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8) {
+                        return Err(media_err(.InvalidHeader, bp, 1031u32))
+                    }
+                    saw_tags = true
+                } else if stream_count != 0usize {
+                    let bytes = pending_pkt.as_slice()
+                    let mut pcur = 0usize
+                    let mut dur = 0usize
+                    for st in 0usize..stream_count {
+                        let mut layout = Layout { start: 0usize, sizes: [0usize; 48], used: 0usize }
+                        let info = packet_layout(bytes[pcur..bytes.len()], bp, st + 1usize < stream_count, mut layout)?
+                        let micros = info.frame_duration_us.to_usize() * info.frame_count
+                        if st == 0usize { dur = micros } else if micros != dur { return Err(media_err(.InvalidData, bp, 1055u32)) }
+                        cursor.khz = observe_khz(cursor.khz, info)
+                        pcur += layout.used
+                    }
+                    if pcur != bytes.len() { return Err(media_err(.InvalidData, bp, 1057u32)) }
+                } else {
+                    let info = parse_opus_packet(pending_pkt.as_slice(), bp)?
+                    cursor.khz = observe_khz(cursor.khz, info)
+                }
+                pending_pkt = Vec.new()
+            }
+            s += 1usize
+        }
+        pos = pg.page_end
+    }
+    if pending_pkt.len() > 0usize { return Err(media_err(.Truncated, pos, 1033u32)) }
+    if !saw_head { return Err(media_err(.InvalidHeader, 0usize, 1032u32)) }
+    cursor.end = pos
+    Ok(OpusStreamInfo {
+        head: head, serial_number: serial, page_count: pages, packet_count: packets,
+        last_granule: last_granule, has_opus_tags: saw_tags,
+    })
+}
+
+fn decode_ogg_link(data: [u8], limits: MediaLimits, khz: usize, target_serial: Option<u32>, mut cursor: OggCursor) -> Result<(AudioPcm, usize), MediaError> {
+    if data.len() == 0usize {
+        return Err(media_err(.Empty, 0usize, 1020u32))
+    }
+    if data.len() > limits.max_input_bytes {
+        return Err(media_err(.LimitExceeded, 0usize, 1021u32))
+    }
+    let mut decoder = Decoder.new()
+    decoder.khz = khz
+    let tbl = make_ogg_crc32_table()
+    let mut pos = 0usize
+    let mut pages = 0usize
+    let mut sequence = 0u32
+    let mut ended = false
+    let mut packets = 0usize
+    let mut saw_head = false
+    let mut saw_tags = false
+    let mut head = OpusHead {
+        version: 0u8, channels: 0u8, pre_skip: 0u16, input_sample_rate: 0u32, output_gain_q8: 0i16, mapping_family: 0u8,
+    }
+    let mut serial = 0u32
+    let mut head_latched = false
+    let mut last_granule = 0u64
+    let mut pending_pkt: Vec<u8> = Vec.new()
+    let mut streams = Streams { count: 0usize, coupled: 0usize, map: [0u8; 255], states: Vec.new() }
+    while pos < data.len() {
+        let Some(pg) = read_ogg_page(data, pos, tbl, limits, false)? else { break }
+        cursor.pages += 1usize
+        if cursor.pages > limits.max_frames {
+            return Err(media_err(.LimitExceeded, pos, 1022u32))
+        }
+        if !head_latched {
+            let is_opus_bos = pg.nsegs != 0usize && (pg.hdr_type & 0x02u8) != 0u8 && (pg.hdr_type & 0x01u8) == 0u8 &&
+                match_bytes8(data[pg.body_start..pg.page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
+            if let Some(want) = target_serial {
+                if pg.serial != want { pos = pg.page_end; continue }
+                if !is_opus_bos { return Err(media_err(.InvalidHeader, pos, 1032u32)) }
+            } else if !is_opus_bos { pos = pg.page_end; continue }
+            serial = pg.serial
+            head_latched = true
+        } else if pg.serial != serial {
+            if target_serial.is_none() && ended && (pg.hdr_type & 2u8) != 0u8 &&
+               match_bytes8(data[pg.body_start..pg.page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
+                return Err(media_err(.UnsupportedFeature, pos, 1042u32))
+            }
+            pos = pg.page_end
+            continue
+        }
+        let flags = pg.hdr_type
+        if ended || flags & 0xf8u8 != 0u8 ||
+           ((flags & 1u8) != 0u8) != (pending_pkt.len() > 0usize) ||
+           ((flags & 2u8) != 0u8) != (pages == 0usize) ||
+           read_u32_le(data, pos + 18usize)? != sequence {
+            return Err(media_err(.InvalidData, pos, 1043u32))
+        }
+        sequence = sequence.wrapping_add(1u32)
+        ended = flags & 4u8 != 0u8
+        if (ended && pg.granule == 0xffffffffffffffffu64) || pg.granule < last_granule {
+            return Err(media_err(.InvalidData, pos, 1044u32))
+        }
+        pages += 1usize
+        if pg.granule != 0xffffffffffffffffu64 { last_granule = pg.granule }
+        let mut bp = pg.body_start
+        let mut s = 0usize
+        while s < pg.nsegs {
+            let sl = data[pos + 27usize + s].to_usize()
+            let mut k = 0usize
+            while k < sl {
+                if pending_pkt.len() >= limits.max_input_bytes {
+                    return Err(media_err(.LimitExceeded, bp, 1029u32))
+                }
+                pending_pkt.push(data[bp + k])
+                k += 1usize
+            }
+            bp += sl
+            if sl < 255usize {
+                packets += 1usize
+                cursor.packets += 1usize
+                if cursor.packets > limits.max_frames {
+                    return Err(media_err(.LimitExceeded, bp, 1030u32))
+                }
+                if !saw_head {
+                    head = parse_opus_head(pending_pkt.as_slice(), bp)?
+                    streams.configure(pending_pkt.as_slice(), head, limits, true, decoder.khz, bp)?
                     saw_head = true
                 } else if !saw_tags {
                     if !match_bytes8(pending_pkt.as_slice(), 0usize, 79u8, 112u8, 117u8, 115u8, 84u8, 97u8, 103u8, 115u8) {
@@ -636,35 +752,23 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder,
                     }
                     saw_tags = true
                 } else if streams.count != 0usize {
-                    streams.packet(pending_pkt.as_slice(), head, limits, bp, decode, mut decoder)?
-                } else if decode {
-                    decode_packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
+                    streams.packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
                 } else {
-                    let info = parse_opus_packet(pending_pkt.as_slice(), bp)?
-                    decoder.observe(info)
+                    decode_packet(pending_pkt.as_slice(), head, limits, bp, mut decoder)?
                 }
                 pending_pkt = Vec.new()
             }
             s += 1usize
         }
-        pos = page_end
+        pos = pg.page_end
     }
-    if pending_pkt.len() > 0usize {
-        return Err(media_err(.Truncated, pos, 1033u32))
-    }
-    if !saw_head {
-        return Err(media_err(.InvalidHeader, 0usize, 1032u32))
-    }
-    if decode && !ended { return Err(media_err(.Truncated, pos, 1045u32)) }
+    if pending_pkt.len() > 0usize { return Err(media_err(.Truncated, pos, 1033u32)) }
+    if !saw_head { return Err(media_err(.InvalidHeader, 0usize, 1032u32)) }
+    if !ended { return Err(media_err(.Truncated, pos, 1045u32)) }
     cursor.end = pos
-    Ok(OpusStreamInfo {
-        head: head,
-        serial_number: serial,
-        page_count: pages,
-        packet_count: packets,
-        last_granule: last_granule,
-        has_opus_tags: saw_tags,
-    })
+    let coded = decoder.samples.len()
+    let pcm = finish(take decoder, head, last_granule)?
+    Ok((pcm, coded))
 }
 
 /// Decode each selected logical Opus stream with independent predictor
@@ -674,13 +778,13 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder,
 pub fn decode_opus_chain(data: [u8], limits: MediaLimits) -> Result<Vec<AudioPcm>, MediaError> {
     if data.is_empty() { return Err(media_err(.Empty, 0usize, 1020u32)) }
     let mut cap = limits
-    let mut cursor = OggCursor { split: true, pages: 0usize, packets: 0usize, end: 0usize, target_serial: None }
+    let mut cursor = OggCursor { split: true, pages: 0usize, packets: 0usize, end: 0usize, khz: 0usize, target_serial: None }
     let mut serials: Map<u32, usize> = Map.new()
     let mut links: Vec<AudioPcm> = Vec.new()
     let mut start = 0usize
     while start < data.len() {
-        let mut decoder = Decoder.new()
-        let info = walk_ogg(data[start..data.len()], cap, false, mut decoder, mut cursor)?
+        cursor.khz = 0usize
+        let info = probe_ogg(data[start..data.len()], cap, mut cursor)?
         if serials.get(info.serial_number).is_some() {
             return Err(media_err(.InvalidHeader, start, 1069u32))
         }
@@ -688,12 +792,10 @@ pub fn decode_opus_chain(data: [u8], limits: MediaLimits) -> Result<Vec<AudioPcm
         let end = start + cursor.end
         // The first pass determines the output clock for mixed modes.
         // The second pass never consumes pages from the following link.
-        let mut read = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: None }
-        let decoded = walk_ogg(data[start..end], cap, true, mut decoder, mut read)?
-        let coded = decoder.samples.len()
+        let mut read = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: cursor.khz, target_serial: None }
+        let (pcm, coded) = decode_ogg_link(data[start..end], cap, cursor.khz, None, mut read)?
         cap.max_samples -= coded.to_u64()
         cap.max_output_bytes -= coded * 4usize
-        let pcm = finish(take decoder, decoded.head, decoded.last_granule)?
         links.push(take pcm)
         start = end
     }
@@ -721,12 +823,11 @@ pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, Medi
 /// Multiplexed pages belonging to other serial numbers are ignored after CRC-32 checks.
 pub fn decode_opus_ogg_serial(data: [u8], serial: u32, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
     if data.is_empty() { return Err(media_err(.Empty, 0usize, 1020u32)) }
-    let mut decoder = Decoder.new()
-    let mut probe_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: Some(serial) }
-    let _ = walk_ogg(data, limits, false, mut decoder, mut probe_cur)?
-    let mut decode_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: Some(serial) }
-    let info = walk_ogg(data, limits, true, mut decoder, mut decode_cur)?
-    finish(take decoder, info.head, info.last_granule)
+    let mut probe_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: 0usize, target_serial: Some(serial) }
+    let _ = probe_ogg(data, limits, mut probe_cur)?
+    let mut decode_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, khz: probe_cur.khz, target_serial: Some(serial) }
+    let (pcm, _coded) = decode_ogg_link(data, limits, probe_cur.khz, Some(serial), mut decode_cur)?
+    Ok(pcm)
 }
 
 @copy
@@ -769,7 +870,7 @@ pub fn decode_opus_packets(data: [u8], private: [u8], packets: [OpusPacket],
         if i == last_block { before_last = decoder.samples.len() }
         let packet = data[span.start..span.end]
         if streams.count != 0usize {
-            streams.packet(packet, head, limits, span.start, true, mut decoder)?
+            streams.packet(packet, head, limits, span.start, mut decoder)?
         } else {
             decode_packet(packet, head, limits, span.start, mut decoder)?
         }

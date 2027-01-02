@@ -4,13 +4,13 @@
 mod corpus
 use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, AudioPcm, sniff_format}
 use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
-use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
+use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg, convert_jpeg_ycbcr_packed_to_rgba}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
 use media.av1.{decode_av1_ivf10, decode_mp4_av1_main10, decode_mp4_av1_main10_timed, decode_av1_main10, decode_av1_still, decode_av1_video, decode_av1_ivf}
 use media.avif.{decode_avif, decode_avif_with_gpu, decode_avif_animation, probe_avif}
 use media.svg.{render_svg}
 use media.opentype.{probe_font, shape_text, layout_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
-use media.gpu.{composite_over_u8, convert_jpeg_ycbcr_packed_to_rgba}
+use media.gpu.{composite_over_u8}
 use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
 use media.mp3.{decode_mp3, decode_mp3_gapless, probe_mp3}

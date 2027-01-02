@@ -746,7 +746,9 @@ def test_jpeg_sof2_adversarial(cli: str, tmp: Path, findings: list[str]) -> None
         ("trunc_dqt", b"\xff\xdb\x00\x43\x00" + b"\x10" * 10, "Truncated"),
         ("trunc_dri", b"\xff\xdd\x00\x04\x00", "Truncated"),
         ("bad_dri_len", b"\xff\xdd\x00\x03\x00", "InvalidHeader"),
-        ("app14_ycck", b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x02" + dqt_ok + sof2_1 + b"\xff\xd9", "UnsupportedFeature"),
+        # Adobe 4-component YCCK decoding landed in ycck.md (verified exact vs Pillow in test_jpeg_ycck.py);
+        # this fixture sends a 1-component SOF2 followed immediately by EOI with no SOS scan, so jpeg.slime:1445 rejects it as InvalidData.
+        ("app14_ycck", b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x02" + dqt_ok + sof2_1 + b"\xff\xd9", "InvalidData"),
         ("bad_td_4", dqt_ok + dht_dc0 + sof2_1 + b"\xff\xda\x00\x08\x01\x01\x40\x00\x00\x00\x00\xff\xd9", "InvalidHeader"),
         ("bad_ta_4", dqt_ok + dht_dc0 + sof2_1 + b"\xff\xda\x00\x08\x01\x01\x04\x00\x00\x00\x00\xff\xd9", "InvalidHeader"),
         ("zero_dqt_late", dqt_ok + dht_dc0 + sof2_1 + make_sos_1c(0, 0, 0, 0) + b"\x00" + b"\xff\xdb\x00\x43\x00" + b"\x00" * 64 + b"\xff\xd9", "InvalidData"),
