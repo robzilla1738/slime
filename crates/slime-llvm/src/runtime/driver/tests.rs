@@ -123,6 +123,28 @@ fn http_source_follows_the_running_checkout() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn nested_target_dir_does_not_pick_outer_checkout() {
+    let temp = unique_temp_dir("slime_ffi_nested");
+    let outer = temp.join("repo");
+    let worktree = outer.join("worktrees/topic");
+    for root in [&outer, &worktree] {
+        let ffi = root.join("crates/slime-net/ffi");
+        fs::create_dir_all(&ffi).expect("create source fixture");
+        fs::create_dir_all(root.join("crates/slime-llvm")).expect("create compiler fixture");
+        fs::write(ffi.join("Cargo.toml"), "[package]\nname = \"fixture\"\n")
+            .expect("write source fixture");
+    }
+    let exe = outer.join("targets/topic/debug/slime");
+    let build = worktree.join("crates/slime-llvm");
+    assert_eq!(
+        super::source_net_ffi_root(&exe, &build),
+        Some(build.join("../slime-net/ffi"))
+    );
+    fs::remove_dir_all(temp).expect("remove source fixtures");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn concurrent_http_links_have_private_archives() {
     let build = || {
         let staging = unique_temp_dir("slime_ffi_link");

@@ -268,7 +268,7 @@ fn standard_library_diagnostic_spans_resolve_inside_library_source() {
     assert_eq!(file.name(), "std/http.slime");
     assert!(start.line > 1 && start.line <= file.line_count());
     assert!(
-        !file.line_text(start.line - 1).unwrap_or("").trim().is_empty(),
+        !file.line_text(start.line).unwrap_or("").trim().is_empty(),
         "diagnostic line must not fall on blank importing-file line 1024"
     );
 }
