@@ -151,3 +151,34 @@ bash compiler/tests/w4a2_enums_for_checks.sh                  # pass=34 fail=0
 ```
 
 Round 2 381-target corpus sweep: `CHECK 380/381` (only intentional invalid `packages/priority_queue/tests/invalid/src/lib.slime`), `VM TEST 377/377`, `NATIVE TEST 377/377`, `WASM BUILD 0/1` (`examples/v007_single_file_server.slime`: `Clock` unsupported). `stage2` binary size is unchanged from Round 1 (`1,544,088 B`).
+
+## Round 3 Fix (`rev-eps` Round 2 Probe `ab484fab`)
+
+Merged `origin/v0.1.0/review/helium2-z03-core` (`ab484fab1882d3f0fc7afce4693fdc1e0731d1d2`) verbatim (both `compiler/tests/test_rev_eps_blind_z03_core*.py` files untouched) and fixed the `Run.diff` `memcmp` fallback in `compiler/src/backend_c.slime`:
+- Whenever `!structured_equality(prog, obs_ty)`, `emit_method_call` (`Run.diff`) now emits a typed `static bool sl_req<wid>(const void *pa, const void *pb)` wrapper using `emit_bin_op_c(2u32, ...)` instead of passing `NULL` (covering `String`, `str`, `f32`, `f64` with `+0.0 == -0.0`, scalars, `Id<...>`, and float vectors), matching `stage2` VM semantics.
+
+### Round 3 Verification Results
+
+```sh
+slime check compiler/src/main.slime
+# ok: package `slimec` (1 package(s) checked, 0 errors)
+
+SLIME="$SLIME" Z03_WORK=".z03_r3" bash compiler/tests/stage_bootstrap.sh
+# stage1_bytes=4745976 rust_build_sec=34.037
+# stage2_bytes=1544088 stage2_c_bytes=4678453 stage1_to_stage2_sec=20.902
+# stage3_bytes=1544088 stage3_c_bytes=4678453 stage2_to_stage3_sec=18.299
+# stage2.c sha256=0378d67223665a1194bf8fdf623fe06301542c4b432c9b5d5ec071a5ccb17331
+# stage3.c sha256=0378d67223665a1194bf8fdf623fe06301542c4b432c9b5d5ec071a5ccb17331
+# stage2   sha256=b04a9f59e31ace1e44ceeac16aab8723c4fb3cc1908739a9da1376bbb3b44138
+# stage3   sha256=b04a9f59e31ace1e44ceeac16aab8723c4fb3cc1908739a9da1376bbb3b44138
+# stage2_self_check={"modules":22,"diags":[]}
+# neg 20/20, diff 7/7, gen 25/25 (traps=3)
+# ALL Z03 BOOTSTRAP CHECKS PASSED
+
+python3 -B compiler/tests/test_rev_eps_blind_z03_core.py -v    # 9/9 OK (8.018s)
+python3 -B compiler/tests/test_rev_eps_blind_z03_core_r2.py -v # 3/3 OK (0.903s)
+python3 -B compiler/tests/helium2_z03_core.py -v               # 8/8 OK (12.814s)
+"$S2" test --backend vm examples/04_landing_flight.slime       # 5 passed; 0 failed
+```
+
+`stage2` binary size remains unchanged at `1,544,088 B`.

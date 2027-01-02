@@ -5518,12 +5518,22 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let dw_ty = unwrap_gen(opt_parts[0usize].as_str(), "Option<")
             let obs_ty = unwrap_gen(dw_ty.as_str(), "DiffWitness<")
             let obs_walk = replay_walk_opt(mut cg, obs_ty.as_str())
+            let wid = fresh_tmp(mut cg)
             let mut obs_eq = String.from("NULL")
             if structured_equality(prog, obs_ty.as_str()) {
                 push_uniq(mut cg.keys, obs_ty.as_str())
                 obs_eq = String.from("sl_same_"); obs_eq.push_str(mangle_ty(obs_ty.as_str()).as_str())
+            } else {
+                let oct = c_ty(obs_ty.as_str())
+                let mut la = String.from("(*(const "); la.push_str(oct.as_str()); la.push_str(" *)pa)")
+                let mut rb = String.from("(*(const "); rb.push_str(oct.as_str()); rb.push_str(" *)pb)")
+                let mut eq_w = String.from("static bool sl_req"); eq_w.push_str(wid.as_str())
+                eq_w.push_str("(const void *pa, const void *pb) { return ")
+                eq_w.push_str(emit_bin_op_c(2u32, la.as_str(), rb.as_str(), obs_ty.as_str(), obs_ty.as_str()).as_str())
+                eq_w.push_str("; }\n")
+                cg.handlers.push_str(eq_w.as_str())
+                obs_eq = String.from("sl_req"); obs_eq.push_str(wid.as_str())
             }
-            let wid = fresh_tmp(mut cg)
             let mut wrap = String.from("static void sl_robs"); wrap.push_str(wid.as_str())
             wrap.push_str("(void **env, const void *vw, void *out) {\n  ")
             wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *cb = (")
