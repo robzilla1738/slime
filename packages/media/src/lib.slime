@@ -40,6 +40,7 @@ pub mod av1
 pub mod avif
 pub mod svg
 mod arabic
+mod cff
 pub mod opentype
 mod wav_block
 pub mod wav

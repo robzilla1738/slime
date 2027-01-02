@@ -4164,13 +4164,36 @@ pub fn decode_av1_track10(data: [u8], track: Track, limits: MediaLimits) -> Resu
 }
 
 fn track_depth(data: [u8], track: Track, limits: MediaLimits, extra: u32) -> Result<Vec<Av1Still>, MediaError> {
-    let config = Av1Packet { start: track.config.start, end: track.config.end }
-    let mut packets: Vec<Av1Packet> = Vec.new()
-    for i in 0usize..track.samples.len() {
-        let sample = track.samples[i]
-        packets.push(Av1Packet { start: sample.start, end: sample.end })
+    if track.sample_descs.is_empty() {
+        let config = Av1Packet { start: track.config.start, end: track.config.end }
+        let mut packets: Vec<Av1Packet> = Vec.new()
+        for i in 0usize..track.samples.len() {
+            let sample = track.samples[i]
+            packets.push(Av1Packet { start: sample.start, end: sample.end })
+        }
+        return packet_depth(data, packets.as_slice(), track.width, track.height, Some(config), limits, extra)
     }
-    packet_depth(data, packets.as_slice(), track.width, track.height, Some(config), limits, extra)
+    let mut frames: Vec<Av1Still> = Vec.new()
+    let mut pos = 0usize
+    while pos < track.samples.len() {
+        let desc = track.sample_descs[pos].to_usize()
+        if desc >= track.configs.len() { return Err(media_err(.InvalidData, track.samples[pos].start, 1704u32)) }
+        let mut end = pos + 1usize
+        while end < track.samples.len() && track.sample_descs[end].to_usize() == desc {
+            end += 1usize
+        }
+        let mut packets: Vec<Av1Packet> = Vec.with_capacity(end - pos)
+        for i in pos..end {
+            packets.push(Av1Packet { start: track.samples[i].start, end: track.samples[i].end })
+        }
+        let config = Av1Packet { start: track.configs[desc].start, end: track.configs[desc].end }
+        let mut batch = packet_depth(data, packets.as_slice(), track.width, track.height, Some(config), limits, extra)?
+        while let Some(frame) = batch.remove(0usize) {
+            frames.push(frame)
+        }
+        pos = end
+    }
+    Ok(frames)
 }
 
 test "AV1 temporal weights switch at the specified distance ratios" {

@@ -112,14 +112,22 @@ struct SvgFilter {
 }
 
 struct CssRule {
-    sel_kind: u8,
     sel: String,
+    specificity: u32,
+    order: usize,
     decls: String,
+}
+
+struct AncestorNode {
+    tag: String,
+    id: String,
+    classes: String,
 }
 
 @copy
 struct StyleState {
     transform: Affine2d,
+    color: RgbaColor,
     fill: RgbaColor,
     fill_grad: i32,
     stroke: RgbaColor,
@@ -137,6 +145,7 @@ struct StyleState {
 fn default_style() -> StyleState {
     StyleState {
         transform: affine_identity(),
+        color: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false },
         fill: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false },
         fill_grad: -1i32,
         stroke: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: true },
@@ -700,13 +709,23 @@ fn find_attr_ci(attrs: [(String, String)], key_lower: str) -> Option<String> {
     None
 }
 
+fn parse_color_or_current(val: str, current: RgbaColor) -> Result<RgbaColor, MediaError> {
+    let low = normalize_tag_local_lower(trim_ascii_ws(val))
+    if low.as_str() == "currentcolor" {
+        return Ok(current)
+    }
+    parse_svg_color(val)
+}
+
 fn apply_style_decl(key: str, val: str, base: StyleState) -> Result<StyleState, MediaError> {
     let mut st = base
-    if key == "fill" {
-        st.fill = parse_svg_color(val)?
+    if key == "color" {
+        st.color = parse_color_or_current(val, st.color)?
+    } else if key == "fill" {
+        st.fill = parse_color_or_current(val, st.color)?
         st.fill_grad = -1i32
     } else if key == "stroke" {
-        st.stroke = parse_svg_color(val)?
+        st.stroke = parse_color_or_current(val, st.color)?
     } else if key == "stroke-width" {
         let w = parse_length(val)?
         if w >= 0.0f32 { st.stroke_width = w }
@@ -730,7 +749,27 @@ fn apply_style_decl(key: str, val: str, base: StyleState) -> Result<StyleState, 
     Ok(st)
 }
 
-fn parse_inline_style(style_str: str, base: StyleState) -> Result<StyleState, MediaError> {
+fn split_important(raw: str) -> (str, bool) {
+    let b = raw.as_bytes()
+    let mut bang = b.len()
+    let mut i = b.len()
+    while i > 0usize {
+        i -= 1usize
+        if b[i] == 33u8 {
+            bang = i
+            break
+        }
+    }
+    if bang < b.len() {
+        let suffix = normalize_tag_local_lower(trim_ascii_ws(raw[(bang + 1usize)..b.len()]))
+        if suffix.as_str() == "important" {
+            return (trim_ascii_ws(raw[0usize..bang]), true)
+        }
+    }
+    (raw, false)
+}
+
+fn parse_decl_pass(style_str: str, base: StyleState, want_important: bool) -> Result<StyleState, MediaError> {
     if has_forbidden_css(style_str) {
         return Err(media_err(.SecurityViolation, 0usize, 831u32))
     }
@@ -756,9 +795,12 @@ fn parse_inline_style(style_str: str, base: StyleState) -> Result<StyleState, Me
             }
             if colon < db.len() {
                 let k_raw = trim_ascii_ws(decl[0usize..colon])
-                let v = trim_ascii_ws(decl[(colon + 1usize)..db.len()])
-                let k_low = normalize_tag_local_lower(k_raw)
-                st = apply_style_decl(k_low.as_str(), v, st)?
+                let v_raw = trim_ascii_ws(decl[(colon + 1usize)..db.len()])
+                let (v, is_imp) = split_important(v_raw)
+                if is_imp == want_important {
+                    let k_low = normalize_tag_local_lower(k_raw)
+                    st = apply_style_decl(k_low.as_str(), v, st)?
+                }
             }
         }
         start = end + 1usize
@@ -782,6 +824,71 @@ fn find_filter_idx(filters: [SvgFilter], id: str) -> i32 {
         i += 1usize
     }
     -1i32
+}
+
+fn is_sel_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+// Compute CSS3 specificity (ids << 16 | classes << 8 | tags) across descendant parts.
+fn selector_specificity(sel: str) -> u32 {
+    let b = sel.as_bytes()
+    let mut ids = 0u32
+    let mut classes = 0u32
+    let mut tags = 0u32
+    let mut i = 0usize
+    while i < b.len() {
+        while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+        let start = i
+        while i < b.len() && !is_sel_ws(b[i]) { i += 1usize }
+        let mut p = start
+        while p < i {
+            let c = b[p]
+            if c == 35u8 {
+                p += 1usize
+                while p < i && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
+                if ids < 255u32 { ids += 1u32 }
+            } else if c == 46u8 {
+                p += 1usize
+                while p < i && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
+                if classes < 255u32 { classes += 1u32 }
+            } else if c == 42u8 {
+                p += 1usize
+            } else {
+                while p < i && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
+                if tags < 255u32 { tags += 1u32 }
+            }
+        }
+    }
+    (ids << 16u32) | (classes << 8u32) | tags
+}
+
+fn compound_matches(part: str, tag: str, id_str: str, cls_str: str) -> bool {
+    let b = part.as_bytes()
+    if b.len() == 0usize { return false }
+    let mut p = 0usize
+    while p < b.len() {
+        let c = b[p]
+        if c == 35u8 {
+            p += 1usize
+            let s = p
+            while p < b.len() && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
+            if p == s || id_str != part[s..p] { return false }
+        } else if c == 46u8 {
+            p += 1usize
+            let s = p
+            while p < b.len() && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
+            if p == s || !class_attr_contains(cls_str, part[s..p]) { return false }
+        } else if c == 42u8 {
+            p += 1usize
+        } else {
+            let s = p
+            while p < b.len() && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
+            let want = normalize_tag_local_lower(part[s..p])
+            if want.as_str() != tag { return false }
+        }
+    }
+    true
 }
 
 fn parse_stylesheet_rules(css: str, mut rules: Vec<CssRule>) -> Result<(), MediaError> {
@@ -815,15 +922,14 @@ fn parse_stylesheet_rules(css: str, mut rules: Vec<CssRule>) -> Result<(), Media
             let mut se = sp
             while se < sb.len() && sb[se] != 44u8 { se += 1usize }
             let one = trim_ascii_ws(sel_all[sp..se])
-            let ob = one.as_bytes()
-            if ob.len() > 0usize {
-                if ob[0usize] == 46u8 && ob.len() > 1usize {
-                    rules.push(CssRule { sel_kind: 1u8, sel: String.from(one[1usize..ob.len()]), decls: String.from(decls) })
-                } else if ob[0usize] == 35u8 && ob.len() > 1usize {
-                    rules.push(CssRule { sel_kind: 2u8, sel: String.from(one[1usize..ob.len()]), decls: String.from(decls) })
-                } else {
-                    rules.push(CssRule { sel_kind: 0u8, sel: normalize_tag_local_lower(one), decls: String.from(decls) })
-                }
+            if one.len() > 0usize {
+                let ord = rules.len()
+                rules.push(CssRule {
+                    sel: String.from(one),
+                    specificity: selector_specificity(one),
+                    order: ord,
+                    decls: String.from(decls),
+                })
             }
             sp = se + 1usize
         }
@@ -836,33 +942,82 @@ fn class_attr_contains(cls: str, want: str) -> bool {
     let b = cls.as_bytes()
     let mut i = 0usize
     while i < b.len() {
-        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1usize }
+        while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
         let start = i
-        while i < b.len() && b[i] != 32u8 && b[i] != 9u8 && b[i] != 10u8 && b[i] != 13u8 { i += 1usize }
+        while i < b.len() && !is_sel_ws(b[i]) { i += 1usize }
         if i > start && cls[start..i] == want { return true }
     }
     false
 }
 
-fn apply_css_rules(rules: [CssRule], tag: str, attrs: [(String, String)], base: StyleState) -> Result<StyleState, MediaError> {
-    let mut st = base
+fn rule_matches(sel: str, ancestors: [AncestorNode], tag: str, id_str: str, cls_str: str) -> bool {
+    let b = sel.as_bytes()
+    let mut starts: Vec<usize> = Vec.new()
+    let mut ends: Vec<usize> = Vec.new()
+    let mut i = 0usize
+    while i < b.len() {
+        while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+        let s = i
+        while i < b.len() && !is_sel_ws(b[i]) { i += 1usize }
+        if i > s {
+            starts.push(s)
+            ends.push(i)
+        }
+    }
+    if starts.len() == 0usize { return false }
+    let last = starts.len() - 1usize
+    if !compound_matches(sel[starts[last]..ends[last]], tag, id_str, cls_str) {
+        return false
+    }
+    let mut anc_idx = ancestors.len()
+    let mut pi = last
+    while pi > 0usize {
+        pi -= 1usize
+        let part = sel[starts[pi]..ends[pi]]
+        let mut found = false
+        while anc_idx > 0usize {
+            anc_idx -= 1usize
+            if compound_matches(part, ancestors[anc_idx].tag.as_str(), ancestors[anc_idx].id.as_str(), ancestors[anc_idx].classes.as_str()) {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+fn collect_matched_rules(rules: [CssRule], ancestors: [AncestorNode], tag: str, attrs: [(String, String)]) -> Vec<usize> {
     let cls_str = match find_attr_ci(attrs, "class") { Some(cs) => cs, None => String.new() }
     let id_str = match find_attr_ci(attrs, "id") { Some(idv) => idv, None => String.new() }
+    let mut matched: Vec<usize> = Vec.new()
     let mut ri = 0usize
     while ri < rules.len() {
-        let hit = if rules[ri].sel_kind == 0u8 {
-            tag == rules[ri].sel.as_str()
-        } else if rules[ri].sel_kind == 1u8 {
-            cls_str.len() > 0usize && class_attr_contains(cls_str.as_str(), rules[ri].sel.as_str())
-        } else {
-            id_str.len() > 0usize && id_str.as_str() == rules[ri].sel.as_str()
-        }
-        if hit {
-            st = parse_inline_style(rules[ri].decls.as_str(), st)?
+        if rule_matches(rules[ri].sel.as_str(), ancestors, tag, id_str.as_str(), cls_str.as_str()) {
+            matched.push(ri)
         }
         ri += 1usize
     }
-    Ok(st)
+    // Insertion sort ascending by (specificity, order) so higher wins last.
+    let mut si = 1usize
+    while si < matched.len() {
+        let key = matched[si]
+        let ks = rules[key].specificity
+        let ko = rules[key].order
+        let mut j = si
+        while j > 0usize {
+            let prev = matched[j - 1usize]
+            if rules[prev].specificity > ks || (rules[prev].specificity == ks && rules[prev].order > ko) {
+                matched[j] = prev
+                j -= 1usize
+            } else {
+                break
+            }
+        }
+        matched[j] = key
+        si += 1usize
+    }
+    matched
 }
 
 fn apply_filter_to_layer(mut buf: Vec<u8>, w: usize, h: usize, blur_std: f32, has_saturate: bool, saturate: f32) {
@@ -1159,10 +1314,15 @@ fn apply_style_attrs(
     clips: [SvgClip],
     filters: [SvgFilter],
     rules: [CssRule],
+    ancestors: [AncestorNode],
     tag: str,
 ) -> Result<StyleState, MediaError> {
     let mut st = base
     let mut style_attrs: Vec<String> = Vec.new()
+    // Apply `color` first so presentation `fill`/`stroke="currentColor"` sees it.
+    if let Some(cv) = find_attr_ci(attrs, "color") {
+        st.color = parse_color_or_current(cv.as_str(), st.color)?
+    }
     let mut i = 0usize
     while i < attrs.len() {
         let k_low = normalize_tag_local_lower(attrs[i].0.as_str())
@@ -1177,6 +1337,8 @@ fn apply_style_attrs(
                 return Err(media_err(.SecurityViolation, 0usize, 831u32))
             }
             style_attrs.push(String.from(v))
+        } else if k == "color" {
+            // Already applied above.
         } else if k == "transform" {
             st.transform = parse_transform(v, st.transform)?
         } else if k == "fill" {
@@ -1187,14 +1349,14 @@ fn apply_style_attrs(
                     st.fill = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
                 }
             } else {
-                st.fill = parse_svg_color(v)?
+                st.fill = parse_color_or_current(v, st.color)?
                 st.fill_grad = -1i32
             }
         } else if k == "stroke" {
             if let Some(_gid) = parse_local_url_id(v)? {
                 st.stroke = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
             } else {
-                st.stroke = parse_svg_color(v)?
+                st.stroke = parse_color_or_current(v, st.color)?
             }
         } else if k == "clip-path" {
             if v == "none" {
@@ -1217,10 +1379,26 @@ fn apply_style_attrs(
         }
         i += 1usize
     }
-    st = apply_css_rules(rules, tag, attrs, st)?
+    // CSS3 cascade order: normal stylesheet -> normal inline -> !important stylesheet -> !important inline.
+    let matched = collect_matched_rules(rules, ancestors, tag, attrs)
+    let mut mi = 0usize
+    while mi < matched.len() {
+        st = parse_decl_pass(rules[matched[mi]].decls.as_str(), st, false)?
+        mi += 1usize
+    }
     let mut si = 0usize
     while si < style_attrs.len() {
-        st = parse_inline_style(style_attrs[si].as_str(), st)?
+        st = parse_decl_pass(style_attrs[si].as_str(), st, false)?
+        si += 1usize
+    }
+    mi = 0usize
+    while mi < matched.len() {
+        st = parse_decl_pass(rules[matched[mi]].decls.as_str(), st, true)?
+        mi += 1usize
+    }
+    si = 0usize
+    while si < style_attrs.len() {
+        st = parse_decl_pass(style_attrs[si].as_str(), st, true)?
         si += 1usize
     }
     Ok(st)
@@ -1949,6 +2127,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
     let mut rgba: Vec<u8> = Vec.new()
     let mut stack: Vec<StyleState> = Vec.new()
     let mut tag_stack: Vec<u8> = Vec.new()
+    let mut ancestors: Vec<AncestorNode> = Vec.new()
     let mut grads: Vec<SvgGradient> = Vec.new()
     let mut clips: Vec<SvgClip> = Vec.new()
     let mut filters: Vec<SvgFilter> = Vec.new()
@@ -1984,6 +2163,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 if done.self_closing {
                     let _ = stack.pop()
                     let _ = tag_stack.pop()
+                    let _ = ancestors.pop()
                 } else {
                     defs_depth += 1usize
                 }
@@ -2010,7 +2190,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     return Err(media_err(.DepthExceeded, i, 878u32))
                 }
                 let parent = if stack.len() > 0usize { stack[stack.len() - 1usize] } else { default_style() }
-                let mut st = apply_style_attrs(attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(), rules.as_slice(), tag)?
+                let mut st = apply_style_attrs(attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(), rules.as_slice(), ancestors.as_slice(), tag)?
                 let mut tag_kind: u8 = 0u8
                 if !saw_svg {
                     if tag != "svg" {
@@ -2503,11 +2683,17 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 if !self_closing {
                     stack.push(st)
                     tag_stack.push(tag_kind)
+                    let aid = match find_attr_ci(attrs.as_slice(), "id") { Some(v) => v, None => String.new() }
+                    let acls = match find_attr_ci(attrs.as_slice(), "class") { Some(v) => v, None => String.new() }
+                    ancestors.push(AncestorNode { tag: String.from(tag), id: aid, classes: acls })
                 }
             }
             .EndElem { name: _ } => {
                 if stack.len() > 0usize {
                     let _ = stack.pop()
+                }
+                if ancestors.len() > 0usize {
+                    let _ = ancestors.pop()
                 }
                 if tag_stack.len() > 0usize {
                     match tag_stack.pop() {

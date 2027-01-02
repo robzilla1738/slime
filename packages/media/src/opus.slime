@@ -245,7 +245,15 @@ fn packet_layout(pkt: [u8], offset: usize, delimited: bool, mut layout: Layout) 
 /// Parses an Ogg/Opus file verifying every page's Ogg CRC-32, `OpusHead`, `OpusTags`, and packet TOCs.
 pub fn probe_opus_ogg(data: [u8], limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
     let mut decoder = Decoder.new()
-    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize }
+    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: None }
+    walk_ogg(data, limits, false, mut decoder, mut cursor)
+}
+
+/// Probes a specific logical Opus stream identified by Ogg `serial_number`.
+/// All container pages still undergo framing and CRC-32 verification.
+pub fn probe_opus_ogg_serial(data: [u8], serial: u32, limits: MediaLimits) -> Result<OpusStreamInfo, MediaError> {
+    let mut decoder = Decoder.new()
+    let mut cursor = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: Some(serial) }
     walk_ogg(data, limits, false, mut decoder, mut cursor)
 }
 
@@ -476,6 +484,7 @@ struct OggCursor {
     pages: usize,
     packets: usize,
     end: usize,
+    target_serial: Option<u32>,
 }
 
 fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder, mut cursor: OggCursor) -> Result<OpusStreamInfo, MediaError> {
@@ -553,16 +562,24 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder,
         let body_start = pos + hdr_len
         if !head_latched {
             let hdr_type = data[pos + 5usize]
-            if nsegs == 0usize || (hdr_type & 0x02u8) == 0u8 || (hdr_type & 0x01u8) != 0u8 ||
-                !match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
-            {
+            let is_opus_bos = nsegs != 0usize && (hdr_type & 0x02u8) != 0u8 && (hdr_type & 0x01u8) == 0u8 &&
+                match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8)
+            if let Some(want) = cursor.target_serial {
+                if pser != want {
+                    pos = page_end
+                    continue
+                }
+                if !is_opus_bos {
+                    return Err(media_err(.InvalidHeader, pos, 1032u32))
+                }
+            } else if !is_opus_bos {
                 pos = page_end
                 continue
             }
             serial = pser
             head_latched = true
         } else if pser != serial {
-            if decode && ended && (data[pos + 5usize] & 2u8) != 0u8 &&
+            if cursor.target_serial.is_none() && decode && ended && (data[pos + 5usize] & 2u8) != 0u8 &&
                match_bytes8(data[body_start..page_end], 0usize, 79u8, 112u8, 117u8, 115u8, 72u8, 101u8, 97u8, 100u8) {
                 return Err(media_err(.UnsupportedFeature, pos, 1042u32))
             }
@@ -657,7 +674,7 @@ fn walk_ogg(data: [u8], limits: MediaLimits, decode: bool, mut decoder: Decoder,
 pub fn decode_opus_chain(data: [u8], limits: MediaLimits) -> Result<Vec<AudioPcm>, MediaError> {
     if data.is_empty() { return Err(media_err(.Empty, 0usize, 1020u32)) }
     let mut cap = limits
-    let mut cursor = OggCursor { split: true, pages: 0usize, packets: 0usize, end: 0usize }
+    let mut cursor = OggCursor { split: true, pages: 0usize, packets: 0usize, end: 0usize, target_serial: None }
     let mut serials: Map<u32, usize> = Map.new()
     let mut links: Vec<AudioPcm> = Vec.new()
     let mut start = 0usize
@@ -671,7 +688,7 @@ pub fn decode_opus_chain(data: [u8], limits: MediaLimits) -> Result<Vec<AudioPcm
         let end = start + cursor.end
         // The first pass determines the output clock for mixed modes.
         // The second pass never consumes pages from the following link.
-        let mut read = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize }
+        let mut read = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: None }
         let decoded = walk_ogg(data[start..end], cap, true, mut decoder, mut read)?
         let coded = decoder.samples.len()
         cap.max_samples -= coded.to_u64()
@@ -698,6 +715,18 @@ pub fn decode_opus_ogg(data: [u8], limits: MediaLimits) -> Result<AudioPcm, Medi
         first.frames += links[i].frames
     }
     Ok(first)
+}
+
+/// Decodes a specific logical Opus stream identified by Ogg `serial_number`.
+/// Multiplexed pages belonging to other serial numbers are ignored after CRC-32 checks.
+pub fn decode_opus_ogg_serial(data: [u8], serial: u32, limits: MediaLimits) -> Result<AudioPcm, MediaError> {
+    if data.is_empty() { return Err(media_err(.Empty, 0usize, 1020u32)) }
+    let mut decoder = Decoder.new()
+    let mut probe_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: Some(serial) }
+    let _ = walk_ogg(data, limits, false, mut decoder, mut probe_cur)?
+    let mut decode_cur = OggCursor { split: false, pages: 0usize, packets: 0usize, end: 0usize, target_serial: Some(serial) }
+    let info = walk_ogg(data, limits, true, mut decoder, mut decode_cur)?
+    finish(take decoder, info.head, info.last_granule)
 }
 
 @copy

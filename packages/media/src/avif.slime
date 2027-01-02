@@ -9,6 +9,7 @@ pub use super.av1.{Av1Obu, parse_av1_obus}
 use super.av1.{Av1Still, decode_av1_still, decode_av1_still10, decode_av1_track, decode_av1_track10}
 use super.av1_samples.{sample_size, read_sample}
 use super.mp4.{avif_tracks}
+use super.gpu.{ycbcr_bt601_to_rgba, ycbcr_bt709_to_rgba, ycbcr_bt2020_to_rgba}
 
 use super.common.{
     MediaError, MediaLimits, ImageRgba, media_err,
@@ -994,6 +995,16 @@ fn channel(value: i64, range: i64) -> u8 {
 
 /// Decode an 8-bit or 10-bit AV1 primary item and return straight alpha in display orientation.
 pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    decode_avif_inner(data, limits, false)
+}
+
+/// Decodes an AVIF still routing 8-bit limited-range BT.601/BT.709/BT.2020 YCbCr conversion
+/// through `media.gpu`'s `@cpu_gpu` kernels, falling back to exact integer ratios otherwise.
+pub fn decode_avif_with_gpu(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+    decode_avif_inner(data, limits, true)
+}
+
+fn decode_avif_inner(data: [u8], limits: MediaLimits, use_gpu: bool) -> Result<ImageRgba, MediaError> {
     let meta = parse_avif(data, limits)?
     let info = meta.info
     if meta.unsupported { return Err(media_err(.UnsupportedFeature, 0usize, 750u32)) }
@@ -1006,10 +1017,25 @@ pub fn decode_avif(data: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaEr
         mask = alpha.pixels
     }
     let frame = meta.colour_grid.decode(data, meta.main, limits, meta.layout)?
-    rgba(meta, frame, mask.as_slice(), limits)
+    rgba(meta, frame, mask.as_slice(), limits, use_gpu)
 }
 
-fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits) -> Result<ImageRgba, MediaError> {
+fn gpu_ycbcr_rgb(y_u8: u8, u_u8: u8, v_u8: u8, matrix: usize) -> (u8, u8, u8) {
+    let yuv = vec3(y_u8.to_f32() / 255.0f32, u_u8.to_f32() / 255.0f32, v_u8.to_f32() / 255.0f32)
+    let out = if matrix == 1usize {
+        ycbcr_bt709_to_rgba(yuv, 1.0f32)
+    } else if matrix == 9usize {
+        ycbcr_bt2020_to_rgba(yuv, 1.0f32)
+    } else {
+        ycbcr_bt601_to_rgba(yuv, 1.0f32)
+    }
+    let r = clamp(out.x * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let g = clamp(out.y * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    let b = clamp(out.z * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+    (r, g, b)
+}
+
+fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits, use_gpu: bool) -> Result<ImageRgba, MediaError> {
     let info = meta.info
     let offset = info.item_offset
     if frame.width != meta.layout.width.to_usize() || frame.height != meta.layout.height.to_usize() {
@@ -1053,6 +1079,9 @@ fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits) -> Res
             let v = read_sample(frame.pixels.as_slice(), index + plane, extra).to_i64()
             if frame.matrix == 0usize {
                 pixels.push(channel(v, full)); pixels.push(channel(luma, full)); pixels.push(channel(u, full))
+            } else if use_gpu && !frame.full && extra == 0u32 {
+                let (r, g, b) = gpu_ycbcr_rgb(luma.to_u8(), u.to_u8(), v.to_u8(), frame.matrix)
+                pixels.push(r); pixels.push(g); pixels.push(b)
             } else {
                 let base = y * crange * 10000i64
                 let red = 2i64 * (10000i64 - kr) * (v - center) * yrange
@@ -1132,7 +1161,7 @@ pub fn decode_avif_animation(data: [u8], limits: MediaLimits) -> Result<AvifAnim
     let empty: Vec<u8> = Vec.new()
     for i in 0usize..colour.len() {
         let plane = if alpha.is_empty() { empty.as_slice() } else { alpha[i].pixels.as_slice() }
-        let image = rgba(meta, colour[i], plane, limits)?
+        let image = rgba(meta, colour[i], plane, limits, false)?
         frames.push(take image)
     }
     Ok(AvifAnimation { timescale: clock.scale, plays: clock.plays, durations: clock.durations, frames: frames })

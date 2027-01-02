@@ -654,14 +654,33 @@ fn decode_track(data: [u8], track: Track, limits: MediaLimits, extra: u32) -> Re
     let mut state = State.create(extra)
     let mut output = HevcVideo { width: track.width, height: track.height, frame_count: 0usize, pixels: Vec.new() }
     state.indexed = true
-    state.configure(data, mut stream, limits, track.in_band, mut output)?
+    let multi = !track.sample_descs.is_empty()
+    let mut cur_desc = 0usize
+    let mut cur_in_band = track.in_band
+    if !multi {
+        state.configure(data, mut stream, limits, cur_in_band, mut output)?
+    } else {
+        cur_desc = track.configs.len()
+    }
     for i in 0usize..track.samples.len() {
+        if multi {
+            let want = track.sample_descs[i].to_usize()
+            if want >= track.configs.len() { return Err(media_err(.InvalidData, track.samples[i].start, 1988u32)) }
+            if want != cur_desc {
+                stream.pos = track.configs[want].start
+                stream.end = track.configs[want].end
+                stream.length_bytes = 2usize
+                cur_in_band = track.in_bands[want]
+                state.configure(data, mut stream, limits, cur_in_band, mut output)?
+                cur_desc = want
+            }
+        }
         stream.pos = track.samples[i].start
         stream.end = track.samples[i].end
         while stream.pos < stream.end {
             let unit = stream.unit(data)?
             let kind = data[unit.start] / 2u8
-            if (kind >= 32u8 && kind <= 34u8 && !track.in_band) ||
+            if (kind >= 32u8 && kind <= 34u8 && !cur_in_band) ||
                (kind <= 34u8 && output.frame_count != i) {
                 return Err(media_err(.InvalidData, unit.start, 1988u32))
             }

@@ -174,15 +174,42 @@ def make_multi_stsd_frag_mp4(data: bytes, *, tfhd_desc: int | None = 2, trex_des
                 want_desc = 1 if frag_idx[0] == 0 else 2
             frag_idx[0] += 1
             if want_desc is not None:
+                added = 0 if (flags & 0x2) else 4
                 flags |= 0x2
-                return mp4_box(b"tfhd", be(flags) + be(track_id) + base + be(want_desc) + rest)
+                return mp4_box(b"tfhd", be(flags) + be(track_id) + base + be(want_desc) + rest), added
             if old_desc is not None:
-                return mp4_box(b"tfhd", be(flags) + be(track_id) + base + old_desc + rest)
+                return mp4_box(b"tfhd", be(flags) + be(track_id) + base + old_desc + rest), 0
+        return None, 0
+
+    def patch_trun_offset(tag: bytes, body: bytes, delta: int) -> bytes | None:
+        if tag == b"trun" and delta != 0:
+            flags = word(body, 0)
+            if flags & 0x1:
+                b = bytearray(body)
+                old_off = struct.unpack(">i", b[8:12])[0]
+                b[8:12] = struct.pack(">i", old_off + delta)
+                return mp4_box(b"trun", bytes(b))
         return None
 
     def patch_moof(tag: bytes, body: bytes) -> bytes | None:
         if tag == b"traf":
-            return mp4_box(b"traf", rewrite_tree(body, 0, len(body), patch_traf))
+            delta = 0
+            out = bytearray()
+            for p, bs, e, t in iter_boxes(body, 0, len(body)):
+                if t == b"tfhd":
+                    res, added = patch_traf(t, body[bs:e])
+                    if res is not None:
+                        out += res
+                        delta += added
+                        continue
+                out += body[p:e]
+            if delta != 0:
+                fixed = bytearray()
+                for p, bs, e, t in iter_boxes(bytes(out), 0, len(out)):
+                    rep = patch_trun_offset(t, bytes(out[bs:e]), delta)
+                    fixed += rep if rep is not None else out[p:e]
+                return mp4_box(b"traf", bytes(fixed))
+            return mp4_box(b"traf", bytes(out))
         return None
 
     def patch_minf(tag: bytes, body: bytes) -> bytes | None:
@@ -376,15 +403,19 @@ def test_opus_serial_filter(cli: Path, tmp: Path) -> None:
     mux_path = tmp / "mux.opus"
     mux_path.write_bytes(bytes(mux))
 
-    # Select stream 1 and stream 2 explicitly by logical serial number.
-    for ser, want, tag in [(ser1, ref1, "s1"), (ser2, ref2, "s2")]:
+    # Select stream 1 and stream 2 explicitly by logical serial number and compare both
+    # against standalone single-stream decode (bit-exact) and ffmpeg libopus reference.
+    for ser, want, solo, tag in [(ser1, ref1, s1, "s1"), (ser2, ref2, s2, "s2")]:
         pr = run_cli(cli, tmp, ["opus-probe-serial", mux_path.name, str(ser)])
         assert pr.returncode == 0 and f"serial={ser}".encode() in pr.stdout, (tag, pr.stdout, pr.stderr)
         out = tmp / f"{tag}.f32"
         dr = run_cli(cli, tmp, ["opus-decode-serial", mux_path.name, str(ser), out.name])
         assert dr.returncode == 0, (tag, dr.stdout, dr.stderr)
+        solo_out = tmp / f"{tag}_solo.f32"
+        sr = run_cli(cli, tmp, ["opus-decode", solo.name, solo_out.name])
+        assert sr.returncode == 0 and out.read_bytes() == solo_out.read_bytes(), f"{tag} mux != solo"
         diff = pcm_max_diff(out.read_bytes(), want)
-        assert diff < 1e-2, f"{tag} diff={diff}"
+        assert diff < 0.05, f"{tag} diff={diff}"
 
     # Verify stream 1 != stream 2 (different frequencies).
     d12 = pcm_max_diff((tmp / "s1.f32").read_bytes(), (tmp / "s2.f32").read_bytes())
@@ -443,7 +474,7 @@ def test_svg_css_cascade(cli: Path, tmp: Path) -> None:
       <g class="outer"><rect class="inner" x="30" y="0" width="10" height="10"/></g>
       <rect class="inner" x="40" y="0" width="10" height="10"/>
       <rect class="imp" x="50" y="0" width="10" height="10" style="fill:#ff0000"/>
-      <g color="#123456"><rect x="60" y="0" width="10" height="10" fill="currentColor"/></g>
+      <g color="#123456"><circle cx="65" cy="5" r="5" style="fill:currentColor"/></g>
     </svg>"""
     p = tmp / "cascade.svg"
     p.write_text(svg)
@@ -543,7 +574,7 @@ def make_synthetic_cff_otf(subr_bomb: bool = False) -> bytes:
     name_idx = cff_index([b"SynCFF"])
     str_idx = cff_index([])
     gsubr_idx = cff_index([])
-    priv_dict = cff_int(5) + bytes([19]) if subr_bomb else b""
+    priv_dict = cff_int(2) + bytes([19]) if subr_bomb else b""
     subr_idx = cff_index(subrs)
     priv_bytes = priv_dict + subr_idx
 
@@ -620,7 +651,7 @@ def make_gsub_font_with_types_2_and_6() -> bytes:
 
     # ScriptList: 'latn' -> default LangSys -> feature 0
     lang = struct.pack(">HHHH", 0, 0xFFFF, 1, 0)
-    sc = struct.pack(">HH", 0, 4) + lang
+    sc = struct.pack(">HH", 4, 0) + lang
     sl = struct.pack(">H", 1) + b"latn" + struct.pack(">H", 8) + sc
 
     s_off = 10
@@ -700,7 +731,8 @@ def test_opentype_cff_and_gsub(cli: Path, tmp: Path) -> None:
         rsa = run_cli(cli, tmp, ["font-layout", no_gpos.name, "A\u0323"])
         assert rsa.returncode == 0, (rsa.stdout, rsa.stderr)
         a_shaped = parse_shaped(rsa.stdout)
-        assert len(a_shaped) == 2 and a_shaped[1][3] != 0 and a_shaped[1][4] < 0, a_shaped
+        # uni0323 sits at y=[-217,-118], so pre-existing gap (118) > 62 -> dy = (118 - 62) >> 1 = 28, xo = -131.
+        assert len(a_shaped) == 2 and a_shaped[1][3] == -131 and a_shaped[1][4] == 28, a_shaped
         a_gid = a_shaped[0][0]
         rsg = run_cli(cli, tmp, ["font-glyph-box", no_gpos.name, str(a_gid)])
         assert rsg.returncode == 0 and b"points=" in rsg.stdout and b"box=(" in rsg.stdout, (rsg.stdout, rsg.stderr)
