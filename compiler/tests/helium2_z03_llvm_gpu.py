@@ -28,6 +28,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -658,6 +659,8 @@ pub fn main() {{
             ("packages/dispatch_score/src/lib.slime", "dispatch", 2),
             ("packages/media/src/gpu.slime", "media_gpu", 8),
         ]
+        has_xcrun_metal = sys.platform == "darwin"
+        logged_xcrun_skip = False
         with tempfile.TemporaryDirectory(dir=".") as td:
             root = Path(td)
             for src_rel, stem, want_entries in repo_targets:
@@ -685,10 +688,14 @@ pub fn main() {{
                     self.assertIn("#pragma clang fp contract(off)", msl)
                     validate_wgsl_structure(wgsl, man)
                     # Live Apple Metal compiler validation (`xcrun -sdk macosx metal -c`)
-                    air = root / f"{stem}.air"
-                    mr = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", str(msl_path), "-o", str(air)],
-                                        capture_output=True, text=True, timeout=30)
-                    self.assertEqual(mr.returncode, 0, f"xcrun metal failed on {src_rel}:\n{mr.stderr}\n---\n{msl}")
+                    if has_xcrun_metal:
+                        air = root / f"{stem}.air"
+                        mr = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", str(msl_path), "-o", str(air)],
+                                            capture_output=True, text=True, timeout=30)
+                        self.assertEqual(mr.returncode, 0, f"xcrun metal failed on {src_rel}:\n{mr.stderr}\n---\n{msl}")
+                    elif not logged_xcrun_skip:
+                        print(f"\n  [skip] xcrun metal compiler check skipped on {sys.platform}; WGSL/MSL/manifest checks active", flush=True)
+                        logged_xcrun_skip = True
 
             # Verify std430/std140 layout for struct with vec3 + f32 via Metal static_assert!
             layout_src = root / "layout_vec3.slime"
@@ -712,16 +719,17 @@ fn scale_v3(r: V3Rec, @uniform k: f32) -> V3Rec {
             self.assertEqual(lman["structs"]["V3Rec"]["size"], 16)
             self.assertEqual(lman["structs"]["V3Rec"]["align"], 16)
             self.assertEqual(lman["structs"]["V3Rec"]["fields"][1]["offset"], 12)
-            assert_msl = root / "layout_assert.metal"
-            assert_msl.write_text(
-                Path(str(lp) + ".msl").read_text()
-                + "\nstatic_assert(sizeof(V3Rec) == 16, \"V3Rec std430 size\");\n"
-                + "static_assert(alignof(V3Rec) == 16, \"V3Rec std430 align\");\n"
-                + "static_assert(__builtin_offsetof(V3Rec, weight) == 12, \"weight offset\");\n"
-            )
-            mr = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", str(assert_msl), "-o", str(root / "la.air")],
-                                capture_output=True, text=True, timeout=30)
-            self.assertEqual(mr.returncode, 0, mr.stderr)
+            if has_xcrun_metal:
+                assert_msl = root / "layout_assert.metal"
+                assert_msl.write_text(
+                    Path(str(lp) + ".msl").read_text()
+                    + "\nstatic_assert(sizeof(V3Rec) == 16, \"V3Rec std430 size\");\n"
+                    + "static_assert(alignof(V3Rec) == 16, \"V3Rec std430 align\");\n"
+                    + "static_assert(__builtin_offsetof(V3Rec, weight) == 12, \"weight offset\");\n"
+                )
+                mr = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-c", str(assert_msl), "-o", str(root / "la.air")],
+                                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(mr.returncode, 0, mr.stderr)
 
             # Live Metal 4 execution parity for 67 active particles + 61 tail lanes!
             if not self.metal_rt:
