@@ -357,6 +357,7 @@ fn container_insert_and_extract_propagate_loans_in_mir() {
     let build = |mutate_before_read: bool| {
         let mut m = Module::new("table_loans");
         let etid = m.add_table_type("RefU32", ref_imm.clone());
+        // Immutable borrows are only permitted in dense buffers (`verify/mod.rs:180`).
         m.table_types[etid.index()].buffer = Some(BufferLayout { narrow_bits: None });
         let tid = m.add_table("refs", etid);
         let mut f = Function::new("store_ref", Type::U32, sp(0, 50));
@@ -399,9 +400,10 @@ fn container_insert_and_extract_propagate_loans_in_mir() {
         }
         f.block_mut(b0).push(Statement::Assign {
             place: Place::local(got),
-            rvalue: Rvalue::TableGet {
+            // Dense buffers lack a generational slot map (`43f50277`); extract by dense index.
+            rvalue: Rvalue::TableGetAt {
                 table: Place::local(t),
-                handle: Operand::copy_local(h),
+                dense_index: Operand::Const(ConstValue::U32(0)),
             },
             span: sp(8, 9),
         });
