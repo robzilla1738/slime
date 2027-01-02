@@ -105,6 +105,7 @@ pub fn bundled_root() -> Result<Option<PathBuf>, String> {
             [
                 "slime-clang-v1",
                 "lib/clang/23/include/stddef.h",
+                "include/slime-portable/inttypes.h",
                 "licenses/llvm.txt",
                 "licenses/lld.txt",
                 "licenses/llvm-support.txt",
