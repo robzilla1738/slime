@@ -1,10 +1,10 @@
 //! Stackless heap-frame coroutine analysis, layout, and runtime support for Cranelift JIT (`S04`).
 //!
-//! Zero `unsafe` code lives in this module. Eligible `TaskSpawn` (`discard: None`)
-//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select locks or nested scopes
+//! Zero `unsafe` code lives in this module. Eligible `TaskSpawn`
+//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select, `NetWait`, locks or nested scopes
 //! run directly on `slime-tasks`'s poll loop using compact heap-allocated [`CoroFrame`]s
 //! instead of `256 KiB` `mmap` OS fiber stacks. Unsupported shapes (indirect calls,
-//! unbounded select pointers, `NetWait`,
+//! unbounded select pointers,
 //! `ParForReduce`, `CapabilityCall`, `--jit-verify`, hot-swapped epochs) fall back cleanly
 //! to [`crate::trampoline::fiber::TaskFiber`].
 
@@ -19,7 +19,7 @@ use slime_mir::{
 use slime_tasks::{monotonic_now_ns, Chan, RecvWaitState, SendWaitOutcome, SendWaitState, TaskId};
 
 use super::{
-    channels::{attach_chan_item, detach_chan_item, SelectWait},
+    channels::{attach_chan_item, detach_chan_item, PendingNetWait, SelectWait},
     ChanItem,
 };
 use crate::layout::{is_direct_arg_type, type_size_align_abi};
@@ -48,6 +48,7 @@ pub(crate) enum CoroSuspendKind {
     ChanRecvWait,
     ChanSendWait,
     Select { capacity: u32 },
+    NetWait,
     LockAcquire,
     LockWith(FuncId),
     Scope(FuncId),
@@ -76,6 +77,7 @@ pub(crate) enum PendingWait {
     Join(u64),
     Callback(Box<super::locks::CallbackLease>),
     Select(Box<SelectWait>),
+    Net(Box<PendingNetWait>),
     Recv {
         ch: Arc<Chan<ChanItem>>,
         tid: TaskId,
@@ -131,6 +133,7 @@ impl CoroFrame {
                 PendingWait::Join(_) => {}
                 PendingWait::Callback(lease) => drop(lease),
                 PendingWait::Select(wait) => drop(wait),
+                PendingWait::Net(wait) => drop(wait),
                 PendingWait::Recv { ch, tid, .. } => {
                     let _ = ch.cancel_recv_waiter(tid);
                 }
@@ -175,6 +178,7 @@ fn is_pollable_wait_intrinsic(intr: &MirIntrinsic) -> bool {
     matches!(
         intr,
         MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::LockAcquire
+            | MirIntrinsic::NetWait { .. }
             | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeRun { .. }
             | MirIntrinsic::TaskSpawn { .. }
     )
@@ -427,6 +431,7 @@ fn collect_suspend_blocks(
                 Some(MirIntrinsic::ChanSelectWait) => Some(CoroSuspendKind::Select {
                     capacity: select_capacity(module.functions.get(cid.index())?)?,
                 }),
+                Some(MirIntrinsic::NetWait { .. }) => Some(CoroSuspendKind::NetWait),
                 None if coro_fns.contains(cid) => Some(CoroSuspendKind::CoroCall(*cid)),
                 _ => None,
             };
@@ -714,7 +719,8 @@ fn compute_frame_layout(
         if matches!(
             kind,
             CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait
-                | CoroSuspendKind::Scope(_) | CoroSuspendKind::Select { .. } | CoroSuspendKind::LockAcquire | CoroSuspendKind::LockWith(_)
+                | CoroSuspendKind::Scope(_) | CoroSuspendKind::Select { .. }
+                | CoroSuspendKind::NetWait | CoroSuspendKind::LockAcquire | CoroSuspendKind::LockWith(_)
         ) {
             if let Terminator::Call { args, .. } = &func.blocks[bi].terminator {
                 for a in args {

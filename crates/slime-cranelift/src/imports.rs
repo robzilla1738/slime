@@ -182,6 +182,7 @@ runtime_api! {
     CoroPollScope => coro_poll_scope(ptr, I32, I64, I64, I32, ptr) -> I32,
     CoroPollLock => coro_poll_lock(ptr, I64, I32) -> I32,
     CoroPollSelectWait => coro_poll_select_wait(ptr, ptr, I64, I32, I64, I32, ptr) -> I32,
+    CoroPollNetWait => coro_poll_net_wait(ptr, I64, ptr, I64, I64, ptr, ptr, ptr, I32, I32, ptr) -> I32,
     CoroPollRecvWait => coro_poll_recv_wait(ptr, I64, I64, ptr, I32, I32, ptr) -> I32,
     CoroPollSendWait => coro_poll_send_wait(ptr, I64, ptr, I32, I32, I64, ptr, I32, ptr) -> I32,
     CoroCallChild => coro_call_child(ptr, I32, ptr, ptr, I32) -> I32,
