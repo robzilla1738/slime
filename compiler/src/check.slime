@@ -49,6 +49,8 @@ pub struct ReceiverCall {
 /// longer needs a second, potentially different lookup in either backend.
 pub struct LiteralConstant {
     pub elements: Vec<LiteralConstant>,
+    pub names: Vec<String>,
+    pub field_tys: Vec<String>,
     pub kind: ExprKind,
     pub base: IntBase,
     pub text: String,
@@ -1252,9 +1254,11 @@ fn check_bound_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: us
 fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) -> Option<usize> {
     let head = base_type_head(ty)
     let mut mi = current
+    let mut resolved = false
     let owner = match resolve_type(prog, current, head) {
         Some((module_id, item)) => {
             mi = module_id
+            resolved = true
             prog.mods[module_id].ast.items[item].name.clone()
         }
         // Built-ins can have a local inherent extension, e.g. Result.trace.
@@ -1272,7 +1276,34 @@ fn receiver_symbol(prog: ResolvedProgram, current: usize, ty: str, method: str) 
         }
         i += 1usize
     }
-    candidate
+    if candidate.is_some() || resolved || head.contains(".") { return candidate }
+    // Cross-module return/field types may arrive unqualified when the caller
+    // did not import the type name itself. Accept only an unambiguous owner.
+    let mut fallback: Option<usize> = None
+    let mut fallback_inherent = false
+    let mut ambiguous = false
+    i = 0usize
+    while i < prog.syms.len() {
+        let method_kind = match prog.syms[i].kind { .Method => true, _ => false }
+        if method_kind && prog.syms[i].owner.as_str() == head && prog.syms[i].name.as_str() == method {
+            if let Some(m_idx) = find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
+                let item = prog.syms[i].item_id.to_usize()
+                let inherent = prog.mods[m_idx].ast.items[item].impl_trait == NO_NODE
+                if fallback.is_none() {
+                    fallback = Some(i)
+                    fallback_inherent = inherent
+                } else if inherent && !fallback_inherent {
+                    fallback = Some(i)
+                    fallback_inherent = true
+                    ambiguous = false
+                } else if inherent == fallback_inherent {
+                    ambiguous = true
+                }
+            }
+        }
+        i += 1usize
+    }
+    if ambiguous { None } else { fallback }
 }
 
 /// Multiple source types can convert into the same error. Keep the exact
@@ -1649,7 +1680,7 @@ fn intern_literal(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckC
             let mut digits = String.new()
             digits.push_u64_dec(value.magnitude)
             LiteralConstant {
-                elements: Vec.new(), kind: .Int, base: .Decimal,
+                elements: Vec.new(), names: Vec.new(), field_tys: Vec.new(), kind: .Int, base: .Decimal,
                 text: digits, scalar: 0u32, flag: false, negative: value.negative,
             }
         }
@@ -1685,6 +1716,27 @@ fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCt
 fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str) -> Option<LiteralConstant> {
     if body == NO_NODE { return None }
     let mut value = body.to_usize()
+    if match ast.exprs[value].kind { .StructLit => true, _ => false } {
+        let (smi, sitem) = resolve_type(prog, mi, ty)?
+        if !match prog.mods[smi].ast.items[sitem].kind { .Struct => true, _ => false } { return None }
+        let mut entries: Vec<LiteralConstant> = Vec.new()
+        let mut fnames: Vec<String> = Vec.new()
+        let mut ftys: Vec<String> = Vec.new()
+        let start = ast.exprs[value].list_start.to_usize()
+        let count = ast.exprs[value].list_len.to_usize()
+        for i in 0usize..count {
+            let fnm = ast.field_inits[start + i].name.clone()
+            let fval = ast.field_inits[start + i].value
+            let fty = lookup_struct_field(prog, prog.mods[mi].name.as_str(), ty, fnm.as_str())?
+            entries.push(constant_tree(prog, mi, ast, fval, fty.as_str())?)
+            fnames.push(fnm)
+            ftys.push(fty)
+        }
+        return Some(LiteralConstant {
+            elements: entries, names: fnames, field_tys: ftys, kind: .StructLit, base: .Decimal,
+            text: String.from(ty), scalar: 0u32, flag: false, negative: false,
+        })
+    }
     if match ast.exprs[value].kind { .Array => true, _ => false } {
         if !ty.starts_with("[") || !ty.ends_with("]") { return None }
         let elem = array_elem_ty(ty)
@@ -1705,7 +1757,7 @@ fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str)
             entries.push(constant_tree(prog, mi, ast, child, elem.as_str())?)
         }
         return Some(LiteralConstant {
-            elements: entries, kind: .Array, base: .Decimal, text: count,
+            elements: entries, names: Vec.new(), field_tys: Vec.new(), kind: .Array, base: .Decimal, text: count,
             scalar: 0u32, flag: repeated, negative: false,
         })
     }
@@ -1715,7 +1767,7 @@ fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str)
         let mut digits = String.new()
         digits.push_u64_dec(n.magnitude)
         return Some(LiteralConstant {
-            elements: Vec.new(), kind: .Int, base: .Decimal, text: digits,
+            elements: Vec.new(), names: Vec.new(), field_tys: Vec.new(), kind: .Int, base: .Decimal, text: digits,
             scalar: 0u32, flag: false, negative: n.negative,
         })
     }
@@ -1732,7 +1784,7 @@ fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str)
     }
     if !compatible { return None }
     Some(LiteralConstant {
-        elements: Vec.new(), kind: kind, base: ast.exprs[value].base,
+        elements: Vec.new(), names: Vec.new(), field_tys: Vec.new(), kind: kind, base: ast.exprs[value].base,
         text: ast.exprs[value].text.clone(), scalar: ast.exprs[value].u32_val,
         flag: ast.exprs[value].bool_val, negative: negative,
     })
@@ -2924,6 +2976,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                             if ns == "AtomicU64" && m == "new" && ell == 1u32 {
                                 set_expr_ty(mut ctx, eid, "AtomicU64")
                                 return String.from("AtomicU64")
+                            }
+                            if ns == "AtomicBool" && m == "new" && ell == 1u32 {
+                                set_expr_ty(mut ctx, eid, "AtomicBool")
+                                return String.from("AtomicBool")
                             }
                             if ns == "Secret" && ell == 1u32 {
                                 if m == "new" {

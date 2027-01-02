@@ -925,6 +925,22 @@ fn lower_pat_cond(ast: Ast, mut c: LowerCtx, pat_id: u32, scrut_op: u32) -> u32 
 }
 
 fn lower_constant(mut c: LowerCtx, literal: LiteralConstant, ty: str) -> u32 {
+    if match literal.kind { .StructLit => true, _ => false } {
+        let mut values: Vec<u32> = Vec.new()
+        for i in 0usize..literal.elements.len() {
+            values.push(lower_constant(mut c, literal.elements[i], literal.field_tys[i].as_str()))
+        }
+        let os = c.f.ops.len().to_u32()
+        let ns = c.f.strs.len().to_u32()
+        for i in 0usize..values.len() {
+            let _ = copy_op(mut c, values[i])
+            c.f.strs.push(literal.names[i].clone())
+        }
+        return emit_assign_rval(mut c, ty, MirRval {
+            kind: .StructLit, op_code: 0u32, name: String.from(base_type_head(ty)),
+            ops_start: os, ops_len: values.len().to_u32(), modes_start: 0u32, names_start: ns,
+        })
+    }
     if match literal.kind { .Array => true, _ => false } {
         let elem = array_elem_ty(ty)
         let mut values: Vec<u32> = Vec.new()

@@ -312,10 +312,12 @@ pub fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
 }
 
 fn is_newline_enum_short(toks: [Token], p: Parser) -> bool {
-    cur_nl(toks, p) && check(toks, p, .Dot) && match peek_kind(toks, p, 1usize) {
-        .Ident => true,
-        _ => false,
-    }
+    if !cur_nl(toks, p) || !check(toks, p, .Dot) { return false }
+    if !match peek_kind(toks, p, 1usize) { .Ident => true, _ => false } { return false }
+    let next = p.pos + 1usize
+    if next >= toks.len() || toks[next].text.len() == 0usize { return false }
+    let c = toks[next].text.as_bytes()[0usize]
+    c >= 65u8 && c <= 90u8
 }
 
 fn is_dot_cont(toks: [Token], p: Parser) -> bool {
