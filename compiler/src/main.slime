@@ -29,6 +29,7 @@ mod table_index
 mod backend_vm
 mod testing
 mod backend_c
+mod backend_wasm
 
 use token.{Diag, Edition, IntBase, push_json_str, unsigned_magnitude}
 use lexer.{lex_bytes, format_lex_json}
@@ -42,6 +43,7 @@ use testing.{push_arg_nul, run_suite}
 use mir.{lower_program, lower_to_mir, verify_mir, format_mir}
 use backend_vm.{run_mir_main}
 use backend_c.{emit_c_program}
+use backend_wasm.{emit_wasm_module}
 
 fn print_diags_json(diags: [Diag]) -> String {
     let mut out = String.from("[")
@@ -82,7 +84,7 @@ fn bytes_to_str_lossy(src: [u8]) -> String {
 pub fn main() uses { Process, Fs, Console } {
     let argc = Process.arg_count()
     if argc < 3u32 {
-        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|build> [--edition 0.4|0.5] [--backend vm|native] [-o <out>] [--rt <path>] <file>")
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|emit-wasm|build> [--edition 0.4|0.5] [--backend vm|native] [--target native|wasm] [-o <out>] [--rt <path>] <file>")
         Process.exit(2)
         return
     }
@@ -91,6 +93,7 @@ pub fn main() uses { Process, Fs, Console } {
     let mut file_path = String.new()
     let mut out_path = String.new()
     let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
+    let mut target = String.from("native")
     let mut filters: Vec<String> = Vec.new()
     let mut json = false
     let mut native = false
@@ -148,6 +151,14 @@ pub fn main() uses { Process, Fs, Console } {
         } else if a.as_str() == "--rt" && idx + 1u32 < argc {
             idx += 1u32
             rt_path = Process.arg(idx)
+        } else if a.as_str() == "--target" && idx + 1u32 < argc {
+            idx += 1u32
+            target = Process.arg(idx)
+            if target != "native" && target != "wasm" {
+                Console.eprintln("invalid target (expected native or wasm)")
+                Process.exit(2)
+                return
+            }
         } else if cmd == "test" && (a.starts_with("-") || file_path.len() > 0usize) {
             Console.eprintln("unexpected test argument")
             Process.exit(2)
@@ -326,7 +337,7 @@ pub fn main() uses { Process, Fs, Console } {
         }
         return
     }
-    if cs == "emit-c" || cs == "build" {
+    if cs == "emit-c" || cs == "emit-wasm" || cs == "build" {
         let mut res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
@@ -357,6 +368,29 @@ pub fn main() uses { Process, Fs, Console } {
         if vdiags.len() > 0usize {
             Console.eprintln("MIR verification failed")
             Process.exit(1)
+            return
+        }
+        if cs == "emit-wasm" || (cs == "build" && target == "wasm") {
+            if out_path.len() == 0usize {
+                Console.eprintln("wasm output requires -o <output.wasm>")
+                Process.exit(2)
+                return
+            }
+            match emit_wasm_module(mm) {
+                Ok(wasm_bytes) => {
+                    match Fs.write_atomic(out_path.as_str(), wasm_bytes.as_slice()) {
+                        Ok(_) => {}
+                        Err(_) => {
+                            Console.eprintln("failed to write wasm output")
+                            Process.exit(1)
+                        }
+                    }
+                }
+                Err(msg) => {
+                    Console.eprintln(msg.as_str())
+                    Process.exit(1)
+                }
+            }
             return
         }
         let rt_bytes = match Fs.read_bytes(rt_path.as_str()) {
