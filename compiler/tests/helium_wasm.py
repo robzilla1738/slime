@@ -22,15 +22,22 @@ if (!WebAssembly.validate(bytes)) {
 }
 
 const { createSlimeImports } = await import(pathToFileURL(path.resolve(hostPath)).href);
-let memory = null;
+let rawMemory = null;
+const decoder = new TextDecoder();
 const chunks = [];
-const imports = createSlimeImports({
-  memory: () => memory,
-  onPrint(text) { chunks.push(text); },
-});
+const imports = createSlimeImports(
+  () => ({
+    readUtf8(ptr, len) {
+      return decoder.decode(new Uint8Array(rawMemory.buffer, ptr, len));
+    },
+  }),
+  {
+    onPrint(text) { chunks.push(text); },
+  },
+);
 
 const { instance } = await WebAssembly.instantiate(bytes, imports);
-memory = instance.exports.memory;
+rawMemory = instance.exports.memory;
 try {
   instance.exports.main();
 } catch (err) {
@@ -103,6 +110,7 @@ class WasmBackend(unittest.TestCase):
             self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
             r = self.run_wasm(w, runner)
             self.assertNotEqual(r.returncode, 0, f"{name}: expected wasm trap, got stdout={r.stdout!r}")
+            self.assertIn("SlimeTrapError", r.stderr, f"{name}: unexpected error: {r.stderr}")
 
     def test_parity_suite(self):
         cases = [
