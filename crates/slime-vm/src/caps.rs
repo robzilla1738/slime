@@ -4,6 +4,17 @@ use slime_mir::{Module, TrapCode, Type};
 
 use crate::value::{TableInstance, Value};
 
+/// Resolves `etid` to its canonical non-copy `TableId` in `module.tables`.
+fn canonical_table_id(module: &Module, etid: slime_mir::ElemTypeId) -> u32 {
+    let copy_id = module.buffer_copy_tables.get(&etid).copied();
+    module
+        .tables
+        .iter()
+        .find(|t| t.elem_type == etid && Some(t.id) != copy_id)
+        .or_else(|| module.tables.iter().find(|t| t.elem_type == etid))
+        .map_or(etid.0, |t| t.id.0)
+}
+
 /// Normalizes module-specific `EnumId` / `TableId` tags on capability return values
 /// (e.g., generic `Result<T, E>` or byte-buffer `String`/`Vec<u8>` results) against `dst_ty`.
 pub fn normalize_cap_value(module: &Module, dst_ty: &Type, val: &mut Value) {
@@ -24,12 +35,12 @@ pub fn normalize_cap_value(module: &Module, dst_ty: &Type, val: &mut Value) {
         }
         Type::Table(tid) => match val {
             Value::Table(tbl) => {
-                tbl.table_id = tid.0;
+                tbl.table_id = canonical_table_id(module, *tid);
             }
             Value::Array(items) => {
                 if let Some(tdef) = module.table_types.get(tid.0 as usize) {
                     let mut tbl = TableInstance::new(
-                        tid.0,
+                        canonical_table_id(module, *tid),
                         None,
                         vec![("value".to_owned(), tdef.elem_ty.clone())],
                         items.len() as u32,
@@ -168,5 +179,64 @@ impl CapabilityProvider for ScriptedCapabilities {
             }
         }
         Err(TrapCode::MissingCapability)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cap_value_resolves_non_copy_table_id_for_nested_buffers() {
+        let mut m = Module::new("cap_table_id");
+        let str_etid = m.add_table_type("String", Type::U32);
+        let str_tid = m.add_table("String", str_etid);
+        let str_copy = m.add_table("String::copy", str_etid);
+        m.buffer_copy_tables.insert(str_etid, str_copy);
+
+        // ElemTypeId(1) now diverges from TableId(2) because String::copy took TableId(1).
+        let vec_etid = m.add_table_type("Vec<String>", Type::Table(str_etid));
+        let vec_copy_first = m.add_table("Vec<String>::copy", vec_etid);
+        let vec_tid = m.add_table("Vec<String>", vec_etid);
+        m.buffer_copy_tables.insert(vec_etid, vec_copy_first);
+
+        let mut nested = Value::Array(vec![Value::Array(vec![Value::U32(b'a' as u32)])]);
+        normalize_cap_value(&m, &Type::Table(vec_etid), &mut nested);
+        match nested {
+            Value::Table(outer) => {
+                assert_eq!(outer.table_id, vec_tid.0);
+                assert_eq!(outer.len(), 1);
+                match outer.read_row(0) {
+                    Value::Table(inner) => assert_eq!(inner.table_id, str_tid.0),
+                    other => panic!("expected inner Table, got {other:?}"),
+                }
+            }
+            other => panic!("expected outer Table, got {other:?}"),
+        }
+
+        let mut existing = Value::Table(TableInstance::new(
+            0,
+            None,
+            vec![("value".to_owned(), Type::Table(str_etid))],
+            0,
+        ));
+        normalize_cap_value(&m, &Type::Table(vec_etid), &mut existing);
+        match existing {
+            Value::Table(outer) => assert_eq!(outer.table_id, vec_tid.0),
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_instance_clone_preserves_reserved_slot_capacity() {
+        let mut tbl = TableInstance::new(0, None, vec![("v".to_owned(), Type::I32)], 4);
+        let (_, alloc0) = tbl.insert(Value::I32(10)).expect("insert row 0");
+        assert!(!alloc0);
+        let mut cloned = tbl.clone();
+        assert_eq!(cloned.capacity, 4);
+        assert!(cloned.slots.capacity() >= 4);
+        assert!(cloned.dense_to_slot.capacity() >= 4);
+        let (_, alloc1) = cloned.insert(Value::I32(20)).expect("insert row 1");
+        assert!(!alloc1, "clone must not cause spurious slot reallocation within capacity");
     }
 }
