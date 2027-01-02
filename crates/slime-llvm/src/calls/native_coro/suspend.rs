@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use slime_mir::{align_up, Operand, Place, TrapCode, Type};
+use slime_mir::{align_up, BlockId, LocalId, Operand, Place, TrapCode, Type};
 
 use crate::emit::{
     llvm_type, llvm_type_size_align,
@@ -12,8 +12,9 @@ use crate::emit::{
 };
 
 use super::{
-    emit_child_drive_native, emit_deadline_now_from, emit_load_tid_and_cancelled,
-    emit_lock_try_poll, emit_park, emit_store_dst, FRAME_OFF_CHILD_STEP, LOCK_HDR_BYTES_NATIVE,
+    emit_child_drive_native, emit_deadline_now_from, emit_fail_cleanup_and_ret,
+    emit_load_tid_and_cancelled, emit_lock_try_poll, emit_park, emit_store_dst,
+    FRAME_OFF_CHILD_STEP, LOCK_HDR_BYTES_NATIVE,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -25,16 +26,22 @@ pub(super) fn emit_suspend_call(
     kind: SuspendKind,
     args: &[Operand],
     dst: Option<&Place>,
+    block_id: BlockId,
+    drops: Option<&[LocalId]>,
     next_bb: u32,
     next_state: &mut u32,
     next_lock_slot: &mut i32,
     dispatch_arms: &mut Vec<(u32, String)>,
+    drop_arms: &mut Vec<(u32, BlockId, Vec<LocalId>)>,
     extra_defs: &mut Vec<String>,
 ) -> Result<(), CodegenError> {
-    let mut alloc_state = |lbl: String, arms: &mut Vec<(u32, String)>| -> u32 {
+    let mut alloc_state = |lbl: String, arms: &mut Vec<(u32, String)>, darms: &mut Vec<(u32, BlockId, Vec<LocalId>)>| -> u32 {
         let id = *next_state;
         *next_state += 1;
         arms.push((id, lbl));
+        if let Some(d) = drops {
+            darms.push((id, block_id, d.to_vec()));
+        }
         id
     };
 
@@ -66,7 +73,7 @@ pub(super) fn emit_suspend_call(
             let chk_oom = em.next_lbl("nrw_oomchk");
             let oom_lbl = em.next_lbl("nrw_oom");
             let res_lbl = em.next_lbl("nrw_res");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
 
             let _ = writeln!(em.out, "  br label %{try_lbl}");
             let _ = writeln!(em.out, "{try_lbl}:");
@@ -100,7 +107,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  br i1 {is_oom}, label %{oom_lbl}, label %{res_lbl}");
             let _ = writeln!(em.out, "{oom_lbl}:");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{res_lbl}:");
             emit_store_dst(em, dst, &rc)?;
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
@@ -150,7 +157,7 @@ pub(super) fn emit_suspend_call(
             let res_zero = em.next_lbl("nsw_zero");
             let res_cn = em.next_lbl("nsw_cn");
             let res_stay = em.next_lbl("nsw_stay");
-            let sid = alloc_state(res_lbl.clone(), dispatch_arms);
+            let sid = alloc_state(res_lbl.clone(), dispatch_arms, drop_arms);
 
             let p0 = em.next_tmp();
             let _ = writeln!(em.out, "  {p0} = icmp eq i32 {rc0}, 0");
@@ -163,7 +170,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  br i1 {is_oom}, label %{oom_lbl}, label %{done_lbl}");
             let _ = writeln!(em.out, "{oom_lbl}:");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{res_lbl}:");
             let rcs = em.next_tmp();
             let rch = em.next_tmp();
@@ -187,7 +194,7 @@ pub(super) fn emit_suspend_call(
             let (_, rcn) = emit_load_tid_and_cancelled(em);
             let _ = writeln!(em.out, "  br i1 {rcn}, label %{res_cn}, label %{res_stay}");
             let _ = writeln!(em.out, "{res_cn}:");
-            let _ = writeln!(em.out, "  ret i32 3");
+            emit_fail_cleanup_and_ret(em, drops, 3)?;
             let _ = writeln!(em.out, "{res_stay}:");
             let _ = writeln!(em.out, "  ret i32 1");
             let _ = writeln!(em.out, "{done_lbl}:");
@@ -206,8 +213,8 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  store ptr {blk}, ptr {bs}, align 8");
             let try_lbl = em.next_lbl("nla_try");
             let ok_lbl = em.next_lbl("nla_ok");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
-            emit_lock_try_poll(em, blk_off, sid, &try_lbl, &ok_lbl);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
+            emit_lock_try_poll(em, blk_off, sid, drops, &try_lbl, &ok_lbl)?;
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
         }
         SuspendKind::LockWith { elem_ty, callback } => {
@@ -226,8 +233,8 @@ pub(super) fn emit_suspend_call(
 
             let try_lbl = em.next_lbl("nlw_try");
             let run_lbl = em.next_lbl("nlw_run");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
-            emit_lock_try_poll(em, blk_off, sid, &try_lbl, &run_lbl);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
+            emit_lock_try_poll(em, blk_off, sid, drops, &try_lbl, &run_lbl)?;
 
             let (_, elem_al) = llvm_type_size_align(em.m, &elem_ty, Target::Native);
             let pay_off = align_up(LOCK_HDR_BYTES_NATIVE, elem_al.max(1));
@@ -258,6 +265,11 @@ pub(super) fn emit_suspend_call(
                     em.out,
                     "  call void @llvm.memset.p0.p0.i64(ptr {cfr}, i8 0, i64 {NATIVE_FRAME_HDR_BYTES}, i1 false)"
                 );
+                for &off in cb_layout.alloc_sz_offsets.values() {
+                    let szp = em.next_tmp();
+                    let _ = writeln!(em.out, "  {szp} = getelementptr i8, ptr {cfr}, i32 {off}");
+                    let _ = writeln!(em.out, "  store i64 0, ptr {szp}, align 8");
+                }
                 if let Some(p0) = cb_fn.param_locals().first() {
                     if let Some(&off) = cb_layout.local_offsets.get(&p0.id) {
                         let p0p = em.next_tmp();
@@ -282,9 +294,12 @@ pub(super) fn emit_suspend_call(
                     &cb_fn.ret_ty,
                     Some((blk_off, lock_slot)),
                     dst,
+                    block_id,
+                    drops,
                     next_bb,
                     next_state,
                     dispatch_arms,
+                    drop_arms,
                 )?;
             } else {
                 let use_worker = workers.contains(callback);
@@ -324,7 +339,7 @@ pub(super) fn emit_suspend_call(
                     let _ = writeln!(em.out, "  store i64 {tc64}, ptr {pp}, align 8");
                     let _ = writeln!(em.out, "  store atomic i64 0, ptr {tp} release, align 8");
                     let _ = writeln!(em.out, "  call i1 @slime_lock_release(ptr {lk}, i64 {tid})");
-                    let _ = writeln!(em.out, "  ret i32 0");
+                    emit_fail_cleanup_and_ret(em, drops, 0)?;
                     let _ = writeln!(em.out, "{rlbl}:");
                 }
                 let _ = writeln!(em.out, "  store atomic i64 0, ptr {tp} release, align 8");
@@ -346,6 +361,11 @@ pub(super) fn emit_suspend_call(
                 em.out,
                 "  call void @llvm.memset.p0.p0.i64(ptr {cfr}, i8 0, i64 {NATIVE_FRAME_HDR_BYTES}, i1 false)"
             );
+            for &off in clayout.alloc_sz_offsets.values() {
+                let szp = em.next_tmp();
+                let _ = writeln!(em.out, "  {szp} = getelementptr i8, ptr {cfr}, i32 {off}");
+                let _ = writeln!(em.out, "  store i64 0, ptr {szp}, align 8");
+            }
             for (a, p) in args.iter().zip(cf.param_locals().iter()) {
                 if matches!(p.ty, Type::Unit) {
                     continue;
@@ -369,9 +389,12 @@ pub(super) fn emit_suspend_call(
                 &cf.ret_ty,
                 None,
                 dst,
+                block_id,
+                drops,
                 next_bb,
                 next_state,
                 dispatch_arms,
+                drop_arms,
             )?;
         }
         SuspendKind::ChanSelectWait => {
@@ -401,7 +424,7 @@ pub(super) fn emit_suspend_call(
             let fin_lbl = em.next_lbl("nsel_fin");
             let oom_lbl = em.next_lbl("nsel_oom");
             let res_lbl = em.next_lbl("nsel_res");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
             let _ = writeln!(em.out, "  br label %{try_lbl}");
             let _ = writeln!(em.out, "{try_lbl}:");
             let sb = em.next_tmp();
@@ -435,7 +458,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  br i1 {is_oom}, label %{oom_lbl}, label %{res_lbl}");
             let _ = writeln!(em.out, "{oom_lbl}:");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{res_lbl}:");
             emit_store_dst(em, dst, &rc)?;
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
@@ -484,7 +507,7 @@ pub(super) fn emit_suspend_call(
             let free_lbl = em.next_lbl("nw_free");
             let hp_free = em.next_lbl("nw_hpfree");
             let done_lbl = em.next_lbl("nw_done");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
             let _ = writeln!(em.out, "  br label %{try_lbl}");
             let _ = writeln!(em.out, "{try_lbl}:");
             // Re-evaluate live frame-backed operands on resume.
@@ -551,7 +574,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {nw_slot})");
             let _ = writeln!(em.out, "  call void @__slime_nwait_oc(ptr %__slime_task, i32 {nw_slot}, ptr {sb})");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{have_rb}:");
             let rbuf = em.next_tmp();
             let rcnt_p = em.next_tmp();
@@ -592,7 +615,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  call void @free(ptr {rbuf})");
             let _ = writeln!(em.out, "  br label %{cret}");
             let _ = writeln!(em.out, "{cret}:");
-            let _ = writeln!(em.out, "  ret i32 3");
+            emit_fail_cleanup_and_ret(em, drops, 3)?;
             let _ = writeln!(em.out, "{oom_lbl}:");
             let is_err = em.next_tmp();
             let err_lbl = em.next_lbl("nw_err");
@@ -612,7 +635,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  {is_oom} = icmp eq i32 {st}, -4");
             let _ = writeln!(em.out, "  {trap_c} = select i1 {is_oom}, i32 {}, i32 {st}", TrapCode::OutOfMemory as u32);
             let _ = writeln!(em.out, "  store i32 {trap_c}, ptr %worker_failed, align 4");
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{rchk}:");
             let kind = em.next_tmp();
             let is_r = em.next_tmp();
@@ -660,7 +683,7 @@ pub(super) fn emit_suspend_call(
             let chk_oom = em.next_lbl("nsp_chk");
             let oom_lbl = em.next_lbl("nsp_oom");
             let done_lbl = em.next_lbl("nsp_done");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
             let _ = writeln!(em.out, "  br label %{try_lbl}");
             let _ = writeln!(em.out, "{try_lbl}:");
             let (sc_i64, _) = em.eval_operand(&args[0])?;
@@ -695,7 +718,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  br i1 {is_oom}, label %{oom_lbl}, label %{done_lbl}");
             let _ = writeln!(em.out, "{oom_lbl}:");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{done_lbl}:");
             let spawned = em.next_tmp();
             let _ = writeln!(em.out, "  {spawned} = load i64, ptr {out_tid}, align 8");
@@ -721,7 +744,7 @@ pub(super) fn emit_suspend_call(
             let chk1 = em.next_lbl("nj_chk1");
             let oom_lbl = em.next_lbl("nj_oom");
             let done_lbl = em.next_lbl("nj_done");
-            let sid1 = alloc_state(try1.clone(), dispatch_arms);
+            let sid1 = alloc_state(try1.clone(), dispatch_arms, drop_arms);
             let _ = writeln!(em.out, "  br label %{try1}");
             let _ = writeln!(em.out, "{try1}:");
             let ss1 = em.next_tmp();
@@ -747,7 +770,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  br i1 {o1}, label %{oom_lbl}, label %{done_lbl}");
             let _ = writeln!(em.out, "{oom_lbl}:");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{done_lbl}:");
             let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {j_slot})");
             let to = em.next_tmp();
@@ -801,7 +824,7 @@ pub(super) fn emit_suspend_call(
             let fin_lbl = em.next_lbl("nsr_fin");
             let unw_lbl = em.next_lbl("nsr_unw");
             let out_lbl = em.next_lbl("nsr_out");
-            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms, drop_arms);
             let oc_sym = format!("__slime_nsrun_oc_{}_{sid}", em.f.id.0);
             let mut oc_def = format!(
                 "define internal void @{oc_sym}(ptr %tframe, i32 %slot, ptr %fr) nounwind #0 {{\n\
@@ -850,7 +873,7 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  br i1 {is_oom}, label %{oom_lbl}, label %{fin_lbl}");
             let _ = writeln!(em.out, "{oom_lbl}:");
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(em.out, "  ret i32 0");
+            emit_fail_cleanup_and_ret(em, drops, 0)?;
             let _ = writeln!(em.out, "{fin_lbl}:");
             let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {sr_slot})");
             let _ = writeln!(em.out, "  call void @slime_task_scope_destroy(ptr {s1})");
