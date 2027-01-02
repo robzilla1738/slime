@@ -34,7 +34,11 @@ pub fn strip_quotes(src: [u8]) -> [u8] {
 pub fn parse_section(line: [u8]) -> Option<[u8]> {
     let t = trim_ascii(line)
     if t.len() >= 3usize && t[0] == 91u8 && t[t.len() - 1usize] == 93u8 {
-        return Some(trim_ascii(t[1usize..t.len() - 1usize]))
+        let name = trim_ascii(t[1usize..t.len() - 1usize])
+        if name.len() == 0usize {
+            return None
+        }
+        return Some(name)
     }
     None
 }

@@ -590,10 +590,10 @@ pub fn main() -> i32 {
     let _ = log_store_new(4u32)
     let _ = mobile_compute_layout(MobileViewport { width: 390.0f32, height: 844.0f32, safe_top: 47.0f32, safe_bottom: 34.0f32, safe_left: 0.0f32, safe_right: 0.0f32, keyboard_inset: 0.0f32, font_scale: 1.0f32, orientation: 0u32 })
     let uw = ui_words(4u32)
-    let mut ustate: [u32; 64] = [0u32; 64]
-    assert uw <= 64u32
-    assert ui_init(mut ustate[0usize..uw.to_usize()], 4u32) == 0u32
-    assert ui_validate(ustate[0usize..uw.to_usize()]) == 0u32
+    let mut ustate: [u32; 396] = [0u32; 396]
+    assert uw == 396u32
+    assert ui_init(mut ustate, 4u32) == 1u32
+    assert ui_validate(ustate) == 1u32
     assert semantics().transactional_ddl
     let mut mat: [u32; 4] = [0u32; 4]
     let mut stk: [u32; 2] = [0u32; 2]
@@ -636,26 +636,26 @@ pub fn main() -> i32 {
                 )
                 run_slime(self.slime, ["check", ".", "--offline"], root, cache, expected=0)
 
-        # Verify remaining zero-root-fn / nested packages import cleanly offline (read-only).
-        for name, rel, ed, extra in [
-            ("cluster", "cluster", "2026", ""),
-            ("edge_science", "edge_science", "2026", ""),
-            ("ml", "ml", "2026", ""),
-            ("model_import", "model_import", "2026", ""),
-            ("scan", "stream_parser", "0.4", ""),
-            ("tensor", "tensor", "2026", ""),
-            ("web", "web", "2026", ""),
-            ("df_pyhost", "dataframe/examples/pyhost_lib", "2026", ""),
-            ("hal_core", "hal/core", "0.5", ""),
-            ("hal_drivers", "hal/drivers", "0.5", ""),
-            ("hal_sim", "hal/sim", "0.5", ""),
-            ("kernel_core", "kernel/core", "0.5", ""),
+        # Verify remaining re-export/domain & nested packages import a real public symbol cleanly offline (read-only).
+        for name, rel, ed, sym, extra in [
+            ("cluster", "cluster", "2026", "ClusterErrorKind", ""),
+            ("edge_science", "edge_science", "2026", "FixtureSpec", ""),
+            ("ml", "ml", "2026", "MlErrorKind", ""),
+            ("model_import", "model_import", "2026", "ImportErrorKind", ""),
+            ("scan", "stream_parser", "0.4", "count_events", ""),
+            ("tensor", "tensor", "2026", "TensorErrorKind", ""),
+            ("web", "web", "2026", "HtmlChunk", ""),
+            ("df_pyhost", "dataframe/examples/pyhost_lib", "2026", "slime_df_order_revenue_sum", ""),
+            ("hal_core", "hal/core", "0.5", "HalError", ""),
+            ("hal_drivers", "hal/drivers", "0.5", "BME280_ADDR", ""),
+            ("hal_sim", "hal/sim", "0.5", "SimBus", ""),
+            ("kernel_core", "kernel/core", "0.5", "PAGE_SIZE", ""),
         ]:
             with tempfile.TemporaryDirectory(prefix=f"slime-q06-imp-{name}-") as td:
                 root = Path(td)
                 cache = root / "cache"
                 (root / "src").mkdir()
-                (root / "src/main.slime").write_text(f"use {name}\npub fn main() {{}}\n", encoding="utf-8")
+                (root / "src/main.slime").write_text(f"use {name}.{{{sym}}}\npub fn main() {{}}\n", encoding="utf-8")
                 (root / "slime.toml").write_text(
                     f'[package]\nname = "imp_probe"\nversion = "0.1.0"\nedition = "{ed}"\n\n[dependencies]\n{dep_line(name, rel, extra)}\n',
                     encoding="utf-8",
