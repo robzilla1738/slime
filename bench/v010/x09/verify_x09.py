@@ -486,7 +486,7 @@ def run_slime_native_cnn_probe(
     acc = sum(p == lbl for p, lbl in zip(preds, labels))
     assert acc == 32, f"native Slime batch=32 CNN accuracy dropped to {acc}/32"
     dist = error_dist(logits, cnn_ref)
-    assert float(dist["max_abs"]) < 1.0e-4, f"native Slime batch=32 CNN mismatch: {dist}"
+    assert float(dist["max_abs"]) < 1.0e-5, f"native Slime batch=32 CNN mismatch: {dist}"
     dist["accuracy"] = f"{acc}/32"
     return {
         "batch": 32,

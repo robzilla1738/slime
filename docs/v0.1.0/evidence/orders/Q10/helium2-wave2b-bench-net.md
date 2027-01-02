@@ -81,3 +81,18 @@ xcrun swiftc -typecheck -warnings-as-errors -target arm64-apple-ios17.0-simulato
 - **S05 C runtime auto-wiring:** `runtime/slime-rt-io/slime_cap_net.c` was not modified (outside ownership and subject to the `46,397` ratchet); C callers opt into the shared budget via `slime_cap_net_h3_admission_{acquire,release,snapshot}`.
 - **K03 & X04 external environments:** live Linux `kbuild`/kernel headers/KASAN and physical iPhone camera capture + soft-keyboard hardware checks remain open external hardware items.
 - **No `results-macos-arm64.json` change in Q08:** the committed Q08 baseline dataset remains verified by `test_review_aspen_q08_adversarial.py`; re-running a full 30-block quiet-host Q08 campaign remains open.
+
+## Round 2 Fixes (`rev-gamma` Blind Review `b0ec714d`)
+
+- Merged `origin/v0.1.0/review/helium2-wave2b-bench-net` (`b0ec714d20cb564d347286dd1bd8a7dd91ab778c`) verbatim (`bench/v010/q08/tests/test_rev_gamma_blind_bench_net.py` untouched).
+- **`bench/v010/q08/verify_dev_watch.py`:**
+  1. Switched subprocess pipes to unbuffered binary (`bufsize=0`) and replaced `readline()` behind `selectors` with `os.read(fd, 4096)` into a persistent `bytearray` buffer drained before polling (eliminating `BufferedReader` deadlock on coalesced writes).
+  2. Rejected non-finite or `<= 0` `max_reload_ms` explicitly (`ValueError`, exit nonzero) and validated all `init_ms` / `reload_ms` values are finite and `>= 0` before computing `max(reload_ms)`.
+- **Cleanups:** moved `utf8Count < outCap` check ahead of `data.write(to: photoURL, options: .atomic)` in `MobileHostModel.swift` (no orphan `.jpg` on `-ENAMETOOLONG`); tightened `verify_x09.py` CNN logit assertion to `< 1.0e-5` matching `test_native_cnn.py`.
+- **Round 2 verification (all green):**
+  - `python3 -B -W error::ResourceWarning bench/v010/q08/tests/test_rev_gamma_blind_bench_net.py -v`: **14/14 OK** (`75.988s`).
+  - `python3 -B -W error::ResourceWarning bench/v010/q08/tests/test_wave2b_q08.py`: **3/3 OK** (`8.459s`).
+  - `python3 -B bench/v010/q08/tests/test_review_aspen_q08_adversarial.py`: **20/20 OK** (`1.491s`).
+  - `python3 -B bench/v010/x09/test_native_cnn.py`: **1/1 OK** (`1.494s`).
+  - `xcrun swiftc -parse` & `iPhoneSimulator27.3.sdk` `xcrun swiftc -typecheck -warnings-as-errors`: **PASS**.
+

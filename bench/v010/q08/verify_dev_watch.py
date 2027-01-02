@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -46,33 +47,48 @@ def _build_source(scale_95k: bool) -> tuple[str, str, int]:
     return orig, mutated, line_count
 
 
-def _read_event(proc: subprocess.Popen[str], timeout_s: float) -> dict:
+def _parse_event_line(raw: bytes) -> dict | None:
+    stripped = raw.decode("utf-8", errors="replace").strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) and "event" in obj else None
+
+
+def _read_event(proc: subprocess.Popen[bytes], buf: bytearray, timeout_s: float) -> dict:
     assert proc.stdout is not None
+    fd = proc.stdout.fileno()
     sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ)
+    sel.register(fd, selectors.EVENT_READ)
     deadline = time.monotonic() + timeout_s
     try:
         while True:
+            while (nl := buf.find(b"\n")) != -1:
+                line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                obj = _parse_event_line(line)
+                if obj is not None:
+                    return obj
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"timed out waiting for slime dev JSON event after {timeout_s:.1f}s")
-            ready = sel.select(timeout=rem)
-            if not ready:
+            if not sel.select(timeout=rem):
                 raise TimeoutError(f"timed out waiting for slime dev JSON event after {timeout_s:.1f}s")
-            line = proc.stdout.readline()
-            if not line:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if buf:
+                    tail = bytes(buf)
+                    buf.clear()
+                    obj = _parse_event_line(tail)
+                    if obj is not None:
+                        return obj
                 rc = proc.wait(timeout=2)
-                err = proc.stderr.read() if proc.stderr is not None else ""
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr is not None else ""
                 raise RuntimeError(f"slime dev --watch closed stdout early (rc={rc}):\n{err}")
-            stripped = line.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict) and "event" in obj:
-                return obj
+            buf.extend(chunk)
     finally:
         sel.close()
 
@@ -86,6 +102,8 @@ def run_watch_probe(
 ) -> tuple[dict, bool]:
     if not slime.is_file():
         raise SystemExit(f"error: missing slime binary: {slime}")
+    if max_reload_ms is not None and (not math.isfinite(max_reload_ms) or max_reload_ms <= 0.0):
+        raise ValueError(f"max_reload_ms must be finite and > 0, got {max_reload_ms!r}")
 
     orig, mutated, line_count = _build_source(scale_95k)
     with tempfile.TemporaryDirectory(prefix="slime_q08_dev_watch_") as td:
@@ -99,26 +117,26 @@ def run_watch_probe(
             cwd=tmp,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
         events: list[dict] = []
+        buf = bytearray()
         try:
-            ev0 = _read_event(proc, timeout_s)
+            ev0 = _read_event(proc, buf, timeout_s)
             events.append(ev0)
             if ev0.get("event") != "ready":
                 raise RuntimeError(f"expected ready event, got {ev0}")
             src.write_text(mutated, encoding="utf-8")
-            ev1 = _read_event(proc, timeout_s)
+            ev1 = _read_event(proc, buf, timeout_s)
             events.append(ev1)
             if ev1.get("event") != "reload":
                 raise RuntimeError(f"expected first reload event, got {ev1}")
             src.write_text(orig, encoding="utf-8")
-            ev2 = _read_event(proc, timeout_s)
+            ev2 = _read_event(proc, buf, timeout_s)
             events.append(ev2)
             if ev2.get("event") != "reload":
                 raise RuntimeError(f"expected second reload event, got {ev2}")
-            err = proc.stderr.read() if proc.stderr is not None else ""
+            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr is not None else ""
             rc = proc.wait(timeout=10)
         except Exception:
             proc.kill()
@@ -138,7 +156,12 @@ def run_watch_probe(
     if len(results) != 3 or results[0] != "100" or results[1] != "105" or results[2] != "100":
         raise RuntimeError(f"did not observe live 100 -> 105 -> 100 reload sequence; results={results} events={events}")
 
+    init_ms = float(events[0].get("init_ms", 0.0))
     reload_ms = [float(e["reload_ms"]) for e in events[1:]]
+    if not math.isfinite(init_ms) or init_ms < 0.0:
+        raise RuntimeError(f"invalid non-finite/negative init_ms: {init_ms!r}")
+    if not all(math.isfinite(v) and v >= 0.0 for v in reload_ms):
+        raise RuntimeError(f"invalid non-finite/negative reload_ms: {reload_ms!r}")
     worst_reload_ms = max(reload_ms)
     within_budget = max_reload_ms is None or worst_reload_ms <= max_reload_ms
     report = {
@@ -146,7 +169,7 @@ def run_watch_probe(
         "scale_95k": scale_95k,
         "lines": line_count,
         "elapsed_ms": elapsed_ms,
-        "init_ms": float(events[0].get("init_ms", 0.0)),
+        "init_ms": init_ms,
         "reload_ms": reload_ms,
         "worst_reload_ms": worst_reload_ms,
         "max_reload_ms": max_reload_ms,

@@ -333,15 +333,15 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
             return errnoCode
         }
         let photoURL = storageURL.appendingPathComponent("capture-\(UUID().uuidString).jpg")
-        do {
-            try data.write(to: photoURL, options: .atomic)
-        } catch {
-            return -Int32(EIO)
-        }
         let ref = photoURL.absoluteString
         let utf8Count = ref.utf8.count
         guard utf8Count < outCap else {
             return -Int32(ENAMETOOLONG)
+        }
+        do {
+            try data.write(to: photoURL, options: .atomic)
+        } catch {
+            return -Int32(EIO)
         }
         _ = ref.withCString { cstr in
             memcpy(outRef, cstr, utf8Count + 1)
