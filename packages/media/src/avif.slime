@@ -6,7 +6,7 @@
 //! AV1 still image decoding and full- or limited-range color conversion.
 
 pub use super.av1.{Av1Obu, parse_av1_obus}
-use super.av1.{Av1Still, decode_av1_still, decode_av1_still10, decode_av1_track, decode_av1_track10}
+use super.av1.{Av1Still, decode_av1_still, decode_av1_still10, decode_av1_still12, decode_av1_track, decode_av1_track10, decode_av1_track12}
 use super.av1_samples.{sample_size, read_sample}
 use super.mp4.{avif_tracks}
 use super.gpu.{ycbcr_bt601_to_rgba, ycbcr_bt709_to_rgba, ycbcr_bt2020_to_rgba}
@@ -140,7 +140,9 @@ impl Item {
     fn decode(self, data: [u8], limits: MediaLimits, extra: u32) -> Result<Av1Still, MediaError> {
         let bytes = if self.count > 1usize { self.joined.as_slice() }
                     else { data[self.offset..(self.offset + self.length)] }
-        if extra == 0u32 { decode_av1_still(bytes, limits) } else { decode_av1_still10(bytes, limits) }
+        if extra == 0u32 { decode_av1_still(bytes, limits) }
+        else if extra == 2u32 { decode_av1_still10(bytes, limits) }
+        else { decode_av1_still12(bytes, limits) }
     }
 }
 
@@ -358,7 +360,8 @@ fn read_codec(data: [u8], start: usize, mut info: AvifInfo) {
 
 // Colour and auxiliary alpha have their own AV1 configuration records.
 fn depth_extra(data: [u8], codec: usize) -> u32 {
-    if codec != 0usize && (data[codec + 2usize] & 64u8) != 0u8 { 2u32 } else { 0u32 }
+    if codec == 0usize || (data[codec + 2usize] & 64u8) == 0u8 { return 0u32 }
+    if (data[codec + 2usize] & 32u8) != 0u8 { 4u32 } else { 2u32 }
 }
 
 struct Grid {
@@ -433,13 +436,13 @@ struct Resources {
 
 impl Resources {
     fn grid(mut self, data: [u8], id: u32, root: Item, layout: Layout, limits: MediaLimits,
-            mut info: AvifInfo) -> Result<Grid, MediaError> {
+            mut info: AvifInfo, primary_extra: u32) -> Result<Grid, MediaError> {
         let mut grid = Grid { extra: 0u32, cols: 0usize, rows: 0usize, cell_w: 0usize, cell_h: 0usize, cells: Vec.new() }
         let index = locate(self.records.as_slice(), id)
         let primary = id == info.primary_item_id
         if id == 0u32 || index == self.records.len() ||
            !match_fourcc(data, self.records[index].typ, 103u8, 114u8, 105u8, 100u8) {
-            if primary { grid.extra = if info.av1_high_bitdepth { 2u32 } else { 0u32 } }
+            if primary { grid.extra = primary_extra }
             else if index < self.records.len() { grid.extra = depth_extra(data, self.records[index].codec) }
             if primary && root.length > 0usize { root.inspect(data, limits, mut info)? }
             return Ok(grid)
@@ -492,26 +495,32 @@ impl Resources {
     }
 }
 
-fn plane_size(w: usize, h: usize, scale: usize) -> usize {
-    ((w + scale - 1usize) / scale) * ((h + scale - 1usize) / scale)
+fn sub_factors(sub: usize) -> (usize, usize) {
+    if sub == 3usize { (2usize, 1usize) } else { (sub, sub) }
+}
+
+fn plane_size(w: usize, h: usize, sx: usize, sy: usize) -> usize {
+    ((w + sx - 1usize) / sx) * ((h + sy - 1usize) / sy)
 }
 
 fn place(mut frame: Av1Still, tile: Av1Still, x: usize, y: usize, extra: u32) {
     let bytes = sample_size(extra)
     let planes = if frame.mono { 1usize } else { 3usize }
+    let (fsx, fsy) = sub_factors(frame.sub)
     let mut base = 0usize
     let mut source = 0usize
     for p in 0usize..planes {
-        let scale = if p == 0usize { 1usize } else { frame.sub }
-        let stride = (frame.width + scale - 1usize) / scale
-        let height = (frame.height + scale - 1usize) / scale
-        let w = tile.width / scale
-        let h = tile.height / scale
+        let sx = if p == 0usize { 1usize } else { fsx }
+        let sy = if p == 0usize { 1usize } else { fsy }
+        let stride = (frame.width + sx - 1usize) / sx
+        let height = (frame.height + sy - 1usize) / sy
+        let w = tile.width / sx
+        let h = tile.height / sy
         for j in 0usize..h {
-            if y / scale + j >= height { break }
+            if y / sy + j >= height { break }
             for i in 0usize..w {
-                if x / scale + i >= stride { break }
-                let dst = (base + (y / scale + j) * stride + x / scale + i) * bytes
+                if x / sx + i >= stride { break }
+                let dst = (base + (y / sy + j) * stride + x / sx + i) * bytes
                 let src = (source + j * w + i) * bytes
                 for k in 0usize..bytes { frame.pixels[dst + k] = tile.pixels[src + k] }
             }
@@ -547,11 +556,12 @@ impl Grid {
                 frame.sub = if tile.mono { 1usize } else { tile.sub }
                 frame.full = tile.full
                 frame.matrix = tile.matrix
-                if w % frame.sub != 0usize || h % frame.sub != 0usize ||
-                   tile.width % frame.sub != 0usize || tile.height % frame.sub != 0usize {
+                let (sx, sy) = sub_factors(frame.sub)
+                if w % sx != 0usize || h % sy != 0usize ||
+                   tile.width % sx != 0usize || tile.height % sy != 0usize {
                     return Err(media_err(.InvalidDimensions, root.offset, 799u32))
                 }
-                let count = if frame.mono { w * h } else { w * h + 2usize * plane_size(w, h, frame.sub) }
+                let count = if frame.mono { w * h } else { w * h + 2usize * plane_size(w, h, sx, sy) }
                 let bytes = sample_size(self.extra)
                 if count > limits.max_output_bytes / bytes {
                     return Err(media_err(.LimitExceeded, root.offset, 795u32))
@@ -577,6 +587,9 @@ struct Metadata {
     main: Item,
     alpha: Item,
     layout: Layout,
+    colr_present: bool,
+    colr_matrix: usize,
+    colr_full: bool,
     premultiplied: bool,
     unsupported: bool,
 }
@@ -938,6 +951,10 @@ fn parse_avif(data: [u8], limits: MediaLimits) -> Result<Metadata, MediaError> {
         }
     }
     if (auxiliary || alpha != 0u32) && !info.has_alpha_item { unsupported = true }
+    let mut primary_extra = 0u32
+    let mut colr_present = false
+    let mut colr_matrix = 2usize
+    let mut colr_full = false
     for i in 0usize..selected.len() {
         let prop = selected[i]
         let cb = prop.start
@@ -955,6 +972,15 @@ fn parse_avif(data: [u8], limits: MediaLimits) -> Result<Metadata, MediaError> {
             }
         } else if match_fourcc(data, ct, 97u8, 118u8, 49u8, 67u8) && ce.saturating_sub(cb) >= 4usize {
             read_codec(data, cb, mut info)
+            primary_extra = depth_extra(data, cb)
+        } else if match_fourcc(data, ct, 99u8, 111u8, 108u8, 114u8) && ce.saturating_sub(cb) >= 4usize &&
+                  match_fourcc(data, cb, 110u8, 99u8, 108u8, 120u8) {
+            if ce.saturating_sub(cb) < 11usize {
+                return Err(media_err(.InvalidHeader, cb, 749u32))
+            }
+            colr_matrix = read_u16_be(data, cb + 8usize)?.to_usize()
+            colr_full = (data[cb + 10usize] & 0x80u8) != 0u8
+            colr_present = true
         }
     }
     if info.width == 0u32 || info.height == 0u32 {
@@ -979,9 +1005,10 @@ fn parse_avif(data: [u8], limits: MediaLimits) -> Result<Metadata, MediaError> {
     info.item_extent_count = main.count
     let mut resources = Resources { records: records, entries: iloc_entries, refs: refs, idat: idat_off,
                                     end: idat_end, remaining: limits.max_input_bytes - main.length - mask.length }
-    let colour_grid = resources.grid(data, primary, main, layout, limits, mut info)?
-    let alpha_grid = resources.grid(data, alpha, mask, layout, limits, mut info)?
+    let colour_grid = resources.grid(data, primary, main, layout, limits, mut info, primary_extra)?
+    let alpha_grid = resources.grid(data, alpha, mask, layout, limits, mut info, 0u32)?
     Ok(Metadata { colour_grid: colour_grid, alpha_grid: alpha_grid, info: info, main: main, alpha: mask, layout: layout,
+                  colr_present: colr_present, colr_matrix: colr_matrix, colr_full: colr_full,
                   premultiplied: premultiplied, unsupported: unsupported })
 }
 
@@ -1043,14 +1070,19 @@ fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits, use_gp
     }
     let n = validate_image_rgba_bytes(info.width, info.height, limits, offset)?
     let mut pixels: Vec<u8> = Vec.with_capacity(n)
-    let stride = (frame.width + frame.sub - 1usize) / frame.sub
-    let plane = stride * ((frame.height + frame.sub - 1usize) / frame.sub)
+    let (sub_x, sub_y) = sub_factors(frame.sub)
+    let stride = (frame.width + sub_x - 1usize) / sub_x
+    let plane = stride * ((frame.height + sub_y - 1usize) / sub_y)
     let size = frame.width * frame.height
+    let matrix = if frame.matrix == 2usize && meta.colr_present { meta.colr_matrix } else { frame.matrix }
+    let full_range = if frame.matrix == 2usize && meta.colr_present { meta.colr_full } else { frame.full }
     let mut kr = 2990i64
     let mut kb = 1140i64
-    if frame.matrix == 1usize { kr = 2126i64; kb = 722i64 }
-    else if frame.matrix == 9usize { kr = 2627i64; kb = 593i64 }
-    else if !frame.mono && frame.matrix != 0usize && frame.matrix != 2usize && frame.matrix != 5usize && frame.matrix != 6usize {
+    if matrix == 1usize { kr = 2126i64; kb = 722i64 }
+    else if matrix == 4usize { kr = 3000i64; kb = 1100i64 }
+    else if matrix == 7usize { kr = 2120i64; kb = 870i64 }
+    else if matrix == 9usize { kr = 2627i64; kb = 593i64 }
+    else if !frame.mono && matrix != 0usize && matrix != 2usize && matrix != 5usize && matrix != 6usize && matrix != 8usize {
         return Err(media_err(.UnsupportedFeature, offset, 752u32))
     }
     // Express each matrix coefficient in ten-thousandths. Green uses
@@ -1060,9 +1092,9 @@ fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits, use_gp
     let unit = 1i64 << extra
     let full = 256i64 * unit - 1i64
     let center = 128i64 * unit
-    let black = if frame.full { 0i64 } else { 16i64 * unit }
-    let yrange = if frame.full { full } else { 219i64 * unit }
-    let crange = if frame.full { full } else { 224i64 * unit }
+    let black = if full_range { 0i64 } else { 16i64 * unit }
+    let yrange = if full_range { full } else { 219i64 * unit }
+    let crange = if full_range { full } else { 224i64 * unit }
     let range = yrange * crange * 10000i64
     let alpha_extra = meta.alpha_grid.extra
     let alpha_max = (256u32 << alpha_extra) - 1u32
@@ -1074,13 +1106,22 @@ fn rgba(meta: Metadata, frame: Av1Still, mask: [u8], limits: MediaLimits, use_gp
             let gray = channel(y, yrange)
             pixels.push(gray); pixels.push(gray); pixels.push(gray)
         } else {
-            let index = size + (i / frame.width / frame.sub) * stride + i % frame.width / frame.sub
+            let index = size + (i / frame.width / sub_y) * stride + i % frame.width / sub_x
             let u = read_sample(frame.pixels.as_slice(), index, extra).to_i64()
             let v = read_sample(frame.pixels.as_slice(), index + plane, extra).to_i64()
-            if frame.matrix == 0usize {
+            if matrix == 0usize {
                 pixels.push(channel(v, full)); pixels.push(channel(luma, full)); pixels.push(channel(u, full))
-            } else if use_gpu && !frame.full && extra == 0u32 {
-                let (r, g, b) = gpu_ycbcr_rgb(luma.to_u8(), u.to_u8(), v.to_u8(), frame.matrix)
+            } else if matrix == 8usize {
+                // YCgCo: U=Cg, V=Co centered at half scale.
+                let cg = (u - center) * yrange
+                let co = (v - center) * yrange
+                let base = y * crange
+                let denom = yrange * crange
+                pixels.push(channel(base + co - cg, denom))
+                pixels.push(channel(base + cg, denom))
+                pixels.push(channel(base - co - cg, denom))
+            } else if use_gpu && !full_range && extra == 0u32 && (matrix == 1usize || matrix == 2usize || matrix == 5usize || matrix == 6usize || matrix == 9usize) {
+                let (r, g, b) = gpu_ycbcr_rgb(luma.to_u8(), u.to_u8(), v.to_u8(), matrix)
                 pixels.push(r); pixels.push(g); pixels.push(b)
             } else {
                 let base = y * crange * 10000i64
@@ -1134,7 +1175,8 @@ pub fn decode_avif_animation(data: [u8], limits: MediaLimits) -> Result<AvifAnim
         return Err(media_err(.InvalidDimensions, 0usize, 1976u32))
     }
     let colour = if meta.colour_grid.extra == 0u32 { decode_av1_track(data, primary, limits)? }
-                 else { decode_av1_track10(data, primary, limits)? }
+                 else if meta.colour_grid.extra == 2u32 { decode_av1_track10(data, primary, limits)? }
+                 else { decode_av1_track12(data, primary, limits)? }
     let Some(clock) = primary.timing else { return Err(media_err(.InvalidHeader, 0usize, 1977u32)) }
     if colour.len() != clock.durations.len() { return Err(media_err(.InvalidData, 0usize, 1978u32)) }
     let mut alpha: Vec<Av1Still> = Vec.new()
@@ -1143,7 +1185,8 @@ pub fn decode_avif_animation(data: [u8], limits: MediaLimits) -> Result<AvifAnim
             return Err(media_err(.InvalidDimensions, 0usize, 1979u32))
         }
         alpha = if meta.alpha_grid.extra == 0u32 { decode_av1_track(data, mask, limits)? }
-                else { decode_av1_track10(data, mask, limits)? }
+                else if meta.alpha_grid.extra == 2u32 { decode_av1_track10(data, mask, limits)? }
+                else { decode_av1_track12(data, mask, limits)? }
         let Some(time) = mask.timing else { return Err(media_err(.InvalidHeader, 0usize, 1980u32)) }
         let Some(role) = time.auxiliary else { return Err(media_err(.InvalidHeader, 0usize, 1981u32)) }
         if !alpha_property(data, Property { typ: role.start - 4usize, start: role.start, end: role.end }) ||

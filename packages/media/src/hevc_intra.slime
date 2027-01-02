@@ -104,7 +104,8 @@ pub struct Plane {
 
 @copy
 pub struct IntraBounds {
-    pub ctu: usize,
+    pub ctu_w: usize,
+    pub ctu_h: usize,
     pub cx: usize,
     pub cy: usize,
     pub left: bool,
@@ -140,8 +141,8 @@ impl Plane {
 
     fn pixel(self, x: usize, y: usize, bounds: IntraBounds) -> i32 {
         if x >= self.width || y >= self.height { return -1i32 }
-        let tx = x / bounds.ctu
-        let ty = y / bounds.ctu
+        let tx = x / bounds.ctu_w
+        let ty = y / bounds.ctu_h
         if tx != bounds.cx || ty != bounds.cy {
             let ok = if tx + 1usize == bounds.cx && ty == bounds.cy { bounds.left }
                      else if tx == bounds.cx && ty + 1usize == bounds.cy { bounds.above }
@@ -156,7 +157,7 @@ impl Plane {
         self.read(y * self.width + x)
     }
 
-    pub fn reconstruct(mut self, x: usize, y: usize, n: usize, mode: usize, color: bool,
+    pub fn reconstruct(mut self, x: usize, y: usize, n: usize, mode: usize, color: bool, full_chroma: bool,
                        strong: bool, bounds: IntraBounds, mut values: [i32; 1024]) {
         // Walk from bottom-left to top-right. Extend the first available
         // neighbor backwards and repeat the previous sample across gaps.
@@ -175,19 +176,19 @@ impl Plane {
         for i in first..end {
             if p[i] == -1i32 { p[i] = last } else { last = p[i] }
         }
-        if !color { smooth(mut p, n, mode, strong, self.extra) }
+        if !color || full_chroma { smooth(mut p, n, mode, strong, self.extra) }
         predict(p, n, mode, !color && n < 32usize, self.extra, mut values)
         for row in 0usize..n {
             for col in 0usize..n {
                 self.write((y + row) * self.width + x + col, values[row * n + col])
             }
         }
-        self.mark(x, y, n)
+        self.mark(x, y, n, n)
     }
 
-    pub fn mark(mut self, x: usize, y: usize, n: usize) {
-        for row in 0usize..(n / 4usize) {
-            for col in 0usize..(n / 4usize) {
+    pub fn mark(mut self, x: usize, y: usize, w: usize, h: usize) {
+        for row in 0usize..(h / 4usize) {
+            for col in 0usize..(w / 4usize) {
                 self.done[(y / 4usize + row) * (self.width / 4usize) + x / 4usize + col] = 1u8
             }
         }

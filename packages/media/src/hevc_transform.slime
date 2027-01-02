@@ -117,7 +117,8 @@ pub fn read_lists(mut b: Bits, present: bool, mut lists: Vec<Scaling>) -> Result
 fn weight(lists: [Scaling], log: usize, channel: usize, inter: bool, i: usize) -> i64 {
     if lists.len() == 0usize { return 16i64 }
     let cols = if log == 5usize { 1usize } else { 3usize }
-    let index = (log - 2usize) * 6usize + channel + (if inter { cols } else { 0usize })
+    let ch = if log == 5usize { 0usize } else { channel }
+    let index = (log - 2usize) * 6usize + ch + (if inter { cols } else { 0usize })
     if log <= 3usize { return lists[index].weight[i].to_i64() }
     if i == 0usize { return lists[index].dc.to_i64() }
     let shift = (log - 3usize).to_u32()
@@ -188,10 +189,10 @@ fn levels(mut r: Cabac, indices: [usize; 16], count: usize, hidden: bool, set: u
     ctx == 0usize
 }
 
-fn coefficients(mut r: Cabac, log: usize, color: bool, mode: usize, hide: bool,
+fn coefficients(mut r: Cabac, log: usize, color: bool, full_chroma: bool, mode: usize, hide: bool,
                 mut matrix: [i32; 1024]) -> Result<(), MediaError> {
     let size = 1usize << log.to_u32()
-    let direction = if log > 3usize || (color && log == 3usize) { 0usize }
+    let direction = if log > 3usize || (color && !full_chroma && log == 3usize) { 0usize }
                     else if mode >= 6usize && mode <= 14usize { 2usize }
                     else if mode >= 22usize && mode <= 30usize { 1usize }
                     else { 0usize }
@@ -270,11 +271,11 @@ fn clip(value: i32) -> i32 {
     if value < -32768i32 { -32768i32 } else if value > 32767i32 { 32767i32 } else { value }
 }
 
-pub fn residual(mut r: Cabac, lists: [Scaling], log: usize, channel: usize, mode: usize, hide: bool,
+pub fn residual(mut r: Cabac, lists: [Scaling], log: usize, channel: usize, full_chroma: bool, mode: usize, hide: bool,
                 bypass: bool, skip_enabled: bool, inter: bool, qp: usize, extra: u32, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
     let color = channel != 0usize
     let skip = !bypass && skip_enabled && log == 2usize && r.bin(if color { SKIP + 1usize } else { SKIP })
-    coefficients(mut r, log, color, mode, hide && !bypass, mut matrix)?
+    coefficients(mut r, log, color, full_chroma, mode, hide && !bypass, mut matrix)?
     if bypass { return Ok(()) }
     let n = 1usize << log.to_u32()
     let scale = SCALE[qp % 6usize] << (qp / 6usize).to_u32()

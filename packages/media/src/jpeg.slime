@@ -1421,6 +1421,150 @@ pub fn decode_mjpeg_frame(data: [u8], limits: MediaLimits) -> Result<ImageRgba, 
     decode_jpeg_inner(data, limits, false, true)
 }
 
+fn decode_sequential_scan(
+    data: [u8],
+    scan_start: usize,
+    nf: usize,
+    w: usize,
+    h: usize,
+    max_h: usize,
+    max_v: usize,
+    mcus_x: usize,
+    mcus_y: usize,
+    dri: usize,
+    mut comps: Vec<JpegComp>,
+    scan_comps: [usize; 4],
+    ns: usize,
+    dc_huff: [HuffTable; 4],
+    ac_huff: [HuffTable; 4],
+    dqts: [DqtTable; 4],
+    scaled_dqts: [[f32; 64]; 4],
+    scaled_dqts_i64: [[i64; 64]; 4],
+    dqt_i64_safe: [bool; 4],
+    mut planes: Vec<Vec<u8>>,
+) -> Result<(u8, usize), MediaError> {
+    let zz = zigzag_table()
+    let mut br = JpegBitReader.from_bounds(scan_start, data.len())
+    let mut mcu_idx = 0usize
+    let mut rst_num = 0u8
+    let mut rc = 0usize
+    while rc < ns {
+        comps[scan_comps[rc]].dc_pred = 0i32
+        rc += 1usize
+    }
+    let single = ns == 1usize
+    let grid_x = if single {
+        let c = scan_comps[0usize]
+        let hs = comps[c].h_samp.to_usize()
+        let comp_w = (w * hs + max_h - 1usize) / max_h
+        (comp_w + 7usize) / 8usize
+    } else { mcus_x }
+    let grid_y = if single {
+        let c = scan_comps[0usize]
+        let vs = comps[c].v_samp.to_usize()
+        let comp_h = (h * vs + max_v - 1usize) / max_v
+        (comp_h + 7usize) / 8usize
+    } else { mcus_y }
+    let mut my = 0usize
+    while my < grid_y {
+        let mut mx = 0usize
+        while mx < grid_x {
+            if dri > 0usize && mcu_idx > 0usize && (mcu_idx % dri) == 0usize {
+                br.align_and_consume_rst(data, rst_num)?
+                rst_num = (rst_num + 1u8) & 7u8
+                rc = 0usize
+                while rc < ns {
+                    comps[scan_comps[rc]].dc_pred = 0i32
+                    rc += 1usize
+                }
+            }
+            let mut si = 0usize
+            while si < ns {
+                let c = scan_comps[si]
+                let hs = if single { 1usize } else { comps[c].h_samp.to_usize() }
+                let vs = if single { 1usize } else { comps[c].v_samp.to_usize() }
+                let cw = mcus_x * comps[c].h_samp.to_usize() * 8usize
+                let td = comps[c].td.to_usize()
+                let ta = comps[c].ta.to_usize()
+                let tq = comps[c].tq.to_usize()
+                if !dqts[tq].valid {
+                    return Err(media_err(.InvalidHeader, br.pos, 571u32))
+                }
+                let mut by = 0usize
+                while by < vs {
+                    let mut bx = 0usize
+                    while bx < hs {
+                        let mut coeffs: [i32; 64] = [0i32; 64]
+                        let mut dc_cat = 0u32
+                        let mut dc_ok = false
+                        if br.bits < 24u32 { br.refill_fast(data) }
+                        if br.bits > 0u32 {
+                            let peek = if br.bits >= 8u32 { ((br.buf >> (br.bits - 8u32)) & 0xffu64).to_u32() } else { ((br.buf << (8u32 - br.bits)) & 0xffu64).to_u32() }
+                            let entry = dc_huff[td].fast[peek.to_usize()]
+                            if entry != 0u32 {
+                                let elen = entry >> 8u32
+                                if br.bits >= elen {
+                                    br.bits -= elen
+                                    dc_cat = entry & 0xffu32
+                                    dc_ok = true
+                                }
+                            }
+                        }
+                        if !dc_ok { dc_cat = decode_huff_slow(mut br, data, dc_huff[td])?.to_u32() }
+                        if dc_cat > 11u32 {
+                            return Err(media_err(.InvalidData, br.pos, 575u32))
+                        }
+                        let diff = receive_extend(mut br, data, dc_cat)?
+                        comps[c].dc_pred = comps[c].dc_pred.wrapping_add(diff)
+                        coeffs[0usize] = comps[c].dc_pred
+                        let mut k = 1usize
+                        while k < 64usize {
+                            let mut sym = 0u32
+                            let mut ac_ok = false
+                            if br.bits < 24u32 { br.refill_fast(data) }
+                            if br.bits > 0u32 {
+                                let peek = if br.bits >= 8u32 { ((br.buf >> (br.bits - 8u32)) & 0xffu64).to_u32() } else { ((br.buf << (8u32 - br.bits)) & 0xffu64).to_u32() }
+                                let entry = ac_huff[ta].fast[peek.to_usize()]
+                                if entry != 0u32 {
+                                    let elen = entry >> 8u32
+                                    if br.bits >= elen {
+                                        br.bits -= elen
+                                        sym = entry & 0xffu32
+                                        ac_ok = true
+                                    }
+                                }
+                            }
+                            if !ac_ok { sym = decode_huff_slow(mut br, data, ac_huff[ta])?.to_u32() }
+                            if sym == 0u32 { break }
+                            if sym == 0xf0u32 {
+                                k += 16usize
+                                if k > 64usize { return Err(media_err(.InvalidData, br.pos, 576u32)) }
+                            } else {
+                                let run = (sym >> 4u32).to_usize()
+                                let cat = sym & 0x0fu32
+                                if cat == 0u32 || cat > 10u32 { return Err(media_err(.InvalidData, br.pos, 577u32)) }
+                                k += run
+                                if k >= 64usize { return Err(media_err(.InvalidData, br.pos, 578u32)) }
+                                coeffs[zz[k]] = receive_extend(mut br, data, cat)?
+                                k += 1usize
+                            }
+                        }
+                        idct_8x8_aan_i64_write(coeffs, 0usize, scaled_dqts_i64[tq], scaled_dqts[tq], dqt_i64_safe[tq], mut planes[c], (mx * hs + bx) * 8usize, (my * vs + by) * 8usize, cw)
+                        bx += 1usize
+                    }
+                    by += 1usize
+                }
+                si += 1usize
+            }
+            mcu_idx += 1usize
+            mx += 1usize
+        }
+        my += 1usize
+    }
+    let _ = nf
+    br.next_marker(data)
+}
+
 fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool) -> Result<ImageRgba, MediaError> {
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 550u32))
@@ -1452,6 +1596,12 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
     let mut mcus_y = 0usize
     let mut out_bytes = 0usize
     let mut coef_bufs: Vec<Vec<i32>> = Vec.new()
+    let mut seq_planes: Vec<Vec<u8>> = Vec.new()
+    let mut seq_seen: [bool; 4] = [false; 4]
+    let mut seq_multi = false
+    let mut seq_scaled_dqts: [[f32; 64]; 4] = [[0.0f32; 64]; 4]
+    let mut seq_scaled_dqts_i64: [[i64; 64]; 4] = [[0i64; 64]; 4]
+    let mut seq_dqt_i64_safe: [bool; 4] = [false; 4]
     let mut pos = 2usize
     let mut chunks = 0usize
     let mut pending_marker = 0u8
@@ -1479,7 +1629,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
             pos += 1usize
         }
         if marker == 0xd9u8 {
-            if saw_sof && is_progressive && saw_sos {
+            if saw_sof && (is_progressive || seq_multi) && saw_sos {
                 saw_eoi = true
                 break
             }
@@ -1616,7 +1766,7 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
                 return Err(media_err(.InvalidHeader, body, 566u32))
             }
             if !is_progressive && ns != nf {
-                return Err(media_err(.UnsupportedFeature, body, 566u32))
+                seq_multi = true
             }
             let mut seen_scan_ids: [bool; 4] = [false; 4]
             let mut scan_comps: [usize; 4] = [0usize; 4]
@@ -1661,9 +1811,53 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
                 if ss != 0usize || se != 63usize || ah_al != 0u8 {
                     return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
                 }
-                baseline_scan_pos = end
-                baseline_ready = true
-                break
+                if !seq_multi {
+                    baseline_scan_pos = end
+                    baseline_ready = true
+                    break
+                }
+                if seq_planes.is_empty() {
+                    seq_planes = Vec.with_capacity(nf)
+                    let mut c = 0usize
+                    while c < nf {
+                        let cw = mcus_x * comps[c].h_samp.to_usize() * 8usize
+                        let ch = mcus_y * comps[c].v_samp.to_usize() * 8usize
+                        seq_planes.push(alloc_zeroed_bytes(cw * ch))
+                        c += 1usize
+                    }
+                }
+                let mut qt_i = 0usize
+                while qt_i < 4usize {
+                    if dqts[qt_i].valid {
+                        seq_scaled_dqts[qt_i] = build_scaled_dqt(dqts[qt_i])
+                        let (sqi, safe) = build_scaled_dqt_i64(dqts[qt_i])
+                        seq_scaled_dqts_i64[qt_i] = sqi
+                        seq_dqt_i64_safe[qt_i] = safe
+                    }
+                    qt_i += 1usize
+                }
+                let mut si = 0usize
+                while si < ns {
+                    let c = scan_comps[si]
+                    if seq_seen[c] {
+                        return Err(media_err(.InvalidHeader, end, 568u32))
+                    }
+                    if !dc_huff[comps[c].td.to_usize()].valid || !ac_huff[comps[c].ta.to_usize()].valid {
+                        return Err(media_err(.InvalidHeader, end, 572u32))
+                    }
+                    seq_seen[c] = true
+                    si += 1usize
+                }
+                let (next_m, next_p) = decode_sequential_scan(
+                    data, end, nf, width.to_usize(), height.to_usize(), max_h, max_v,
+                    mcus_x, mcus_y, dri, mut comps, scan_comps, ns,
+                    dc_huff, ac_huff, dqts, seq_scaled_dqts, seq_scaled_dqts_i64, seq_dqt_i64_safe,
+                    mut seq_planes,
+                )?
+                saw_sos = true
+                pending_marker = next_m
+                pos = next_p
+                continue
             }
             if ss > 63usize || se > 63usize || ss > se || ah > 13u32 || al > 13u32 {
                 return Err(media_err(.InvalidHeader, body + 1usize + ns * 2usize, 569u32))
@@ -1723,6 +1917,22 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
         }
         qt_i += 1usize
     }
+    let w = width.to_usize()
+    let h = height.to_usize()
+    if seq_multi {
+        if !saw_sos || !saw_eoi {
+            return Err(media_err(.Truncated, pos, 580u32))
+        }
+        c = 0usize
+        while c < nf {
+            if !seq_seen[c] {
+                return Err(media_err(.InvalidData, pos, 570u32))
+            }
+            c += 1usize
+        }
+        let rgba = convert_planes_to_rgba(seq_planes.as_slice(), comps.as_slice(), nf, w, h, mcus_x, max_h, max_v, transform, out_bytes, use_gpu)
+        return Ok(ImageRgba { width: width, height: height, pixels: rgba })
+    }
     let mut planes: Vec<Vec<u8>> = Vec.with_capacity(nf)
     c = 0usize
     while c < nf {
@@ -1731,8 +1941,6 @@ fn decode_jpeg_inner(data: [u8], limits: MediaLimits, use_gpu: bool, mjpeg: bool
         planes.push(alloc_zeroed_bytes(cw * ch))
         c += 1usize
     }
-    let w = width.to_usize()
-    let h = height.to_usize()
     if is_progressive {
         if !saw_sos {
             return Err(media_err(.InvalidHeader, pos, 570u32))

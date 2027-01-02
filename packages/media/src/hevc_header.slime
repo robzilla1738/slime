@@ -8,6 +8,9 @@ use super.hevc_transform.{Scaling, read_lists}
 pub struct Sequence {
     // bit_depth_luma_minus8 equals bit_depth_chroma_minus8.
     pub extra: u32,
+    pub chroma: u32,
+    pub sub_x: usize,
+    pub sub_y: usize,
     pub id: u32,
     pub width: usize,
     pub height: usize,
@@ -526,7 +529,15 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
     b.flag()
     if id != video || !profile(mut b, layers) { return Err(media_err(.InvalidHeader, 0usize, 1941u32)) }
     let sps = b.ue()
-    if sps > 15u32 || b.ue() != 1u32 { return Err(media_err(.UnsupportedFeature, 0usize, 1942u32)) }
+    let chroma = b.ue()
+    if sps > 15u32 || (chroma != 1u32 && chroma != 2u32 && chroma != 3u32) {
+        return Err(media_err(.UnsupportedFeature, 0usize, 1942u32))
+    }
+    if chroma == 3u32 && b.flag() {
+        return Err(media_err(.UnsupportedFeature, 0usize, 1942u32))
+    }
+    let sub_x = if chroma == 3u32 { 1usize } else { 2usize }
+    let sub_y = if chroma == 1u32 { 2usize } else { 1usize }
     let w = b.ue()
     let h = b.ue()
     validate_image_rgba_bytes(w, h, limits, 0usize)?
@@ -535,10 +546,10 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
     let mut top = 0u32
     let mut bottom = 0u32
     if b.flag() {
-        left = 2u32 * b.ue()
-        right = 2u32 * b.ue()
-        top = 2u32 * b.ue()
-        bottom = 2u32 * b.ue()
+        left = sub_x.to_u32() * b.ue()
+        right = sub_x.to_u32() * b.ue()
+        top = sub_y.to_u32() * b.ue()
+        bottom = sub_y.to_u32() * b.ue()
     }
     if left + right >= w || top + bottom >= h { return Err(media_err(.InvalidDimensions, 0usize, 1943u32)) }
     let luma_depth = b.ue()
@@ -590,7 +601,7 @@ pub fn sequence(mut b: Bits, video: u32, limits: MediaLimits, mut sets: Vec<Shor
     if (b.flag() && !vui(mut b)) || b.flag() || !b.finish() {
         return Err(media_err(.UnsupportedFeature, b.pos / 8usize, 1948u32))
     }
-    Ok(Sequence { extra: luma_depth, id: sps, width: w.to_usize(), height: h.to_usize(), left: left.to_usize(), top: top.to_usize(),
+    Ok(Sequence { extra: luma_depth, chroma: chroma, sub_x: sub_x, sub_y: sub_y, id: sps, width: w.to_usize(), height: h.to_usize(), left: left.to_usize(), top: top.to_usize(),
                   visible_w: (w - left - right).to_usize(), visible_h: (h - top - bottom).to_usize(),
                   min_cu: min_cu.to_usize(), ctu: ctu.to_usize(), min_tu: min_tu.to_usize(), max_tu: max_tu.to_usize(),
                   temporal: temporal, long_term_present: long_term_present, poc_bits: poc_bits, amp: amp, inter_depth: inter.to_usize(),

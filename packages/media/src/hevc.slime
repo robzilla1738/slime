@@ -1,6 +1,6 @@
 //! H.265 progressive 8-bit, 10-bit and 12-bit 4:2:0 I/P/B pictures in Annex B and MP4.
 //! ITU-T H.265 (08/2021), clauses 7.3.8, 8.4 and 8.5.
-use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
+use super.common.{MediaError, MediaLimits, media_err, checked_add_usize, read_u16_be}
 use super.mp4.{Span, Track, Mp4Timeline, HVC1, timed_track, hevc_track}
 use super.nal.{cabac_end, Bits, NalStream, rbsp, picture_order, display_order}
 use super.hevc_header.{Sequence, ShortSet, LongSps, Tiles, Params, Lists, video_params, sequence, params, slice_header}
@@ -86,8 +86,20 @@ fn delta_qp(mut r: Cabac, span: i32) -> Result<i32, MediaError> {
     Ok(signed)
 }
 
-fn chroma_qp(qp: i32, offset: i32) -> usize {
+// H.265 Table 8-3: remaps chroma intra prediction mode for 4:2:2 (ChromaArrayType == 2).
+const MAP_422: [usize; 35] = [
+    0usize, 1usize, 2usize, 2usize, 2usize, 2usize, 3usize, 5usize, 7usize, 8usize,
+    10usize, 12usize, 13usize, 15usize, 17usize, 18usize, 19usize, 20usize, 21usize, 22usize,
+    23usize, 23usize, 24usize, 24usize, 25usize, 25usize, 26usize, 27usize, 27usize, 28usize,
+    28usize, 29usize, 29usize, 30usize, 31usize,
+]
+
+fn chroma_qp(qp: i32, offset: i32, chroma: u32) -> usize {
     if qp < -offset { return 0usize }
+    if chroma != 1u32 {
+        let qpc = if qp > 51i32 { 51i32 } else { qp }
+        return (qpc + offset).to_usize()
+    }
     if qp < 30i32 { return (qp + offset).to_usize() }
     mapped_chroma(qp) + offset.to_usize()
 }
@@ -101,15 +113,15 @@ fn mapped_chroma(qp: i32) -> usize {
 }
 
 fn block(mut r: Cabac, mut plane: Plane, x: usize, y: usize, log: usize, mode: usize,
-         scaling: [Scaling], channel: usize, coded: bool, qp: usize, p: Params, strong: bool,
+         scaling: [Scaling], channel: usize, full_chroma: bool, coded: bool, qp: usize, p: Params, strong: bool,
          bypass: bool, inter: bool, bounds: IntraBounds) -> Result<(), MediaError> {
     let mut values = [0i32; 1024]
     if coded {
-        residual(mut r, scaling, log, channel, mode, p.hide, bypass, p.skip, inter, qp, plane.extra, mut values)?
+        residual(mut r, scaling, log, channel, full_chroma, mode, p.hide, bypass, p.skip, inter, qp, plane.extra, mut values)?
     }
     let n = 1usize << log.to_u32()
     if !inter {
-        plane.reconstruct(x, y, n, mode, channel != 0usize, strong, bounds, mut values)
+        plane.reconstruct(x, y, n, mode, channel != 0usize, full_chroma, strong, bounds, mut values)
     } else if coded {
         for j in 0usize..n {
             for i in 0usize..n {
@@ -146,8 +158,9 @@ impl Frame {
             slice_addr.push(total_ctb)
             offsets.push(blank_off)
         }
-        Frame { seq: seq, p: p, y: Plane.create(w, h, seq.extra), u: Plane.create(w / 2usize, h / 2usize, seq.extra),
-                v: Plane.create(w / 2usize, h / 2usize, seq.extra), grid: grid,
+        Frame { seq: seq, p: p, y: Plane.create(w, h, seq.extra),
+                u: Plane.create(w / seq.sub_x, h / seq.sub_y, seq.extra),
+                v: Plane.create(w / seq.sub_x, h / seq.sub_y, seq.extra), grid: grid,
                 filter_cells: filter_cells, slice_addr: slice_addr, offsets: offsets,
                 next_ts: 0usize, slice_id: 0usize, slice_ts: 0usize, cur_tile: 0usize, prev_tile: 0usize,
                 cabac_state: [0u8; 155], cabac_sync: [0u8; 155], qp: p.qp, delta_seen: false }
@@ -166,18 +179,19 @@ impl Frame {
         self.ctb_ok(tiles, x / ctu, y / ctu)
     }
 
-    fn intra_bounds(self, tiles: Tiles, x: usize, y: usize, sub: usize) -> IntraBounds {
-        let ctu_p = (1usize << self.seq.ctu.to_u32()) / sub
-        let cx = x / ctu_p
-        let cy = y / ctu_p
+    fn intra_bounds(self, tiles: Tiles, x: usize, y: usize, sub_x: usize, sub_y: usize) -> IntraBounds {
+        let ctu_w = (1usize << self.seq.ctu.to_u32()) / sub_x
+        let ctu_h = (1usize << self.seq.ctu.to_u32()) / sub_y
+        let cx = x / ctu_w
+        let cy = y / ctu_h
         let left = cx > 0usize && self.ctb_ok(tiles, cx - 1usize, cy)
         let above = cy > 0usize && self.ctb_ok(tiles, cx, cy - 1usize)
         let tl = cx > 0usize && cy > 0usize && self.ctb_ok(tiles, cx - 1usize, cy - 1usize)
         let tr = cy > 0usize && cx + 1usize < tiles.cols && self.ctb_ok(tiles, cx + 1usize, cy - 1usize)
-        IntraBounds { ctu: ctu_p, cx: cx, cy: cy, left: left, above: above, tl: tl, tr: tr }
+        IntraBounds { ctu_w: ctu_w, ctu_h: ctu_h, cx: cx, cy: cy, left: left, above: above, tl: tl, tr: tr }
     }
 
-    fn prediction(mut self, mut r: Cabac, tiles: Tiles, x: usize, y: usize, log: usize, parts: bool, bypass: bool) -> usize {
+    fn prediction(mut self, mut r: Cabac, tiles: Tiles, x: usize, y: usize, log: usize, parts: bool, bypass: bool) -> [usize; 4] {
         let count = if parts { 4usize } else { 1usize }
         let mut flags = [false; 4]
         for i in 0usize..count { flags[i] = r.bin(PREV) }
@@ -199,35 +213,70 @@ impl Frame {
                 }
             }
         }
-        let luma = self.grid[self.at(x, y)].mode.to_usize()
-        if !r.bin(CHROMA) { return luma }
+        let chroma_count = if parts && self.seq.chroma == 3u32 { 4usize } else { 1usize }
         let modes = [0usize, 26usize, 10usize, 1usize]
-        let chosen = modes[r.raw(2usize)]
-        if chosen == luma { 34usize } else { chosen }
+        let mut out = [0usize; 4]
+        for i in 0usize..chroma_count {
+            let px = x + i % 2usize * n
+            let py = y + i / 2usize * n
+            let luma = self.grid[self.at(px, py)].mode.to_usize()
+            let base = if !r.bin(CHROMA) {
+                luma
+            } else {
+                let chosen = modes[r.raw(2usize)]
+                if chosen == luma { 34usize } else { chosen }
+            }
+            let mapped = if self.seq.chroma == 2u32 { MAP_422[base] } else { base }
+            out[i] = mapped
+        }
+        if chroma_count == 1usize {
+            out = [out[0usize]; 4]
+        }
+        out
     }
 
     fn transform(mut self, mut r: Cabac, scaling: [Scaling], tiles: Tiles, x: usize, y: usize, log: usize, depth: usize,
-                 parts: bool, color: usize, parent_u: bool, parent_v: bool, bypass: bool) -> Result<(), MediaError> {
+                 parts: bool, colors: [usize; 4], parent_u: bool, parent_v: bool,
+                 parent_u1: bool, parent_v1: bool, bypass: bool) -> Result<(), MediaError> {
+        let chroma = self.seq.chroma
         let inter = self.grid[self.at(x, y)].mv.available
         let max_depth = if inter { self.seq.inter_depth } else { self.seq.depth + (if parts { 1usize } else { 0usize }) }
         let forced = parts && depth == 0usize && (!inter || max_depth == 0usize)
         let split = log > self.seq.max_tu || forced ||
                     (log > self.seq.min_tu && depth < max_depth && r.bin(SPLIT_TU + 5usize - log))
-        let u = parent_u && (log == 2usize || r.bin(CBF_C + depth))
-        let v = parent_v && (log == 2usize || r.bin(CBF_C + depth))
+        let mut u = parent_u
+        let mut u1 = parent_u1
+        let mut v = parent_v
+        let mut v1 = parent_v1
+        if log > 2usize || chroma == 3u32 {
+            let split_c = chroma == 2u32 && (!split || log == 3usize)
+            if parent_u {
+                u = r.bin(CBF_C + depth)
+                if split_c { u1 = r.bin(CBF_C + depth) }
+            } else {
+                u1 = false
+            }
+            if parent_v {
+                v = r.bin(CBF_C + depth)
+                if split_c { v1 = r.bin(CBF_C + depth) }
+            } else {
+                v1 = false
+            }
+        }
         let n = 1usize << log.to_u32()
         if split {
             for i in 0usize..4usize {
                 self.transform(mut r, scaling, tiles, x + (i % 2usize) * (n / 2usize), y + (i / 2usize) * (n / 2usize),
-                               log - 1usize, depth + 1usize, parts, color, u, v, bypass)?
+                               log - 1usize, depth + 1usize, parts, colors, u, v, u1, v1, bypass)?
             }
             return Ok(())
         }
-        let coded = (inter && depth == 0usize && !u && !v) || r.bin(if depth == 0usize { CBF_Y + 1usize } else { CBF_Y })
+        let any_c = u || v || (chroma == 2u32 && (u1 || v1))
+        let coded = (inter && depth == 0usize && !any_c) || r.bin(if depth == 0usize { CBF_Y + 1usize } else { CBF_Y })
         // QP stays signed for prediction and deblocking. Only inverse
         // quantization uses the bit-depth-adjusted nonnegative index.
         let offset = 6i32 * self.seq.extra.to_i32()
-        if (coded || u || v) && self.p.delta && !self.delta_seen {
+        if (coded || any_c) && self.p.delta && !self.delta_seen {
             let span = 52i32 + offset
             self.qp = (self.qp + offset + delta_qp(mut r, span)? + span) % span - offset
             self.delta_seen = true
@@ -242,15 +291,37 @@ impl Frame {
             for j in 0usize..(n / 4usize) { self.grid[first + i * stride + j].coded = coded }
         }
         let mode = self.grid[first].mode.to_usize()
-        let y_bounds = self.intra_bounds(tiles, x, y, 1usize)
-        block(mut r, mut self.y, x, y, log, mode, scaling, 0usize, coded, (self.qp + offset).to_usize(), self.p, self.seq.strong, bypass, inter, y_bounds)?
-        if log == 2usize && (x % 8usize != 4usize || y % 8usize != 4usize) { return Ok(()) }
-        let cx = x / 8usize * 4usize
-        let cy = y / 8usize * 4usize
+        let y_bounds = self.intra_bounds(tiles, x, y, 1usize, 1usize)
+        let full_c = chroma == 3u32
+        block(mut r, mut self.y, x, y, log, mode, scaling, 0usize, full_c, coded, (self.qp + offset).to_usize(), self.p, self.seq.strong, bypass, inter, y_bounds)?
+        if chroma != 3u32 && log == 2usize && (x % 8usize != 4usize || y % 8usize != 4usize) { return Ok(()) }
+        let color_idx = if chroma == 3u32 && parts && log == 2usize {
+            (y % 8usize / 4usize) * 2usize + (x % 8usize / 4usize)
+        } else { 0usize }
+        let color = colors[color_idx]
+        let qp_cb = chroma_qp(self.qp + self.p.cb, offset, chroma)
+        let qp_cr = chroma_qp(self.qp + self.p.cr, offset, chroma)
+        if chroma == 3u32 {
+            let c_bounds = self.intra_bounds(tiles, x, y, 1usize, 1usize)
+            block(mut r, mut self.u, x, y, log, color, scaling, 1usize, true, u, qp_cb, self.p, false, bypass, inter, c_bounds)?
+            return block(mut r, mut self.v, x, y, log, color, scaling, 2usize, true, v, qp_cr, self.p, false, bypass, inter, c_bounds)
+        }
         let c = if log == 2usize { 2usize } else { log - 1usize }
-        let c_bounds = self.intra_bounds(tiles, cx, cy, 2usize)
-        block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, u, chroma_qp(self.qp + self.p.cb, offset), self.p, false, bypass, inter, c_bounds)?
-        block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, v, chroma_qp(self.qp + self.p.cr, offset), self.p, false, bypass, inter, c_bounds)
+        let cx = if log == 2usize { x / 8usize * 4usize } else { x / 2usize }
+        if chroma == 1u32 {
+            let cy = if log == 2usize { y / 8usize * 4usize } else { y / 2usize }
+            let c_bounds = self.intra_bounds(tiles, cx, cy, 2usize, 2usize)
+            block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, false, u, qp_cb, self.p, false, bypass, inter, c_bounds)?
+            return block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, false, v, qp_cr, self.p, false, bypass, inter, c_bounds)
+        }
+        // 4:2:2 splits each rectangular chroma transform unit into two stacked square blocks.
+        let cy = if log == 2usize { y / 8usize * 8usize } else { y }
+        let step = 1usize << c.to_u32()
+        let c_bounds = self.intra_bounds(tiles, cx, cy, 2usize, 1usize)
+        block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, false, u, qp_cb, self.p, false, bypass, inter, c_bounds)?
+        block(mut r, mut self.u, cx, cy + step, c, color, scaling, 1usize, false, u1, qp_cb, self.p, false, bypass, inter, c_bounds)?
+        block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, false, v, qp_cr, self.p, false, bypass, inter, c_bounds)?
+        block(mut r, mut self.v, cx, cy + step, c, color, scaling, 2usize, false, v1, qp_cr, self.p, false, bypass, inter, c_bounds)
     }
 
     fn coding(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, tiles: Tiles, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
@@ -285,16 +356,19 @@ impl Frame {
             let skip = self.p.table != 0usize && r.bin(context)
             if self.p.table == 0usize || (!skip && r.bin(PRED_MODE)) {
                 let parts = log == self.seq.min_cu && !r.bin(PART)
-                let color = self.prediction(mut r, tiles, x, y, log, parts, bypass)
-                self.transform(mut r, scaling, tiles, x, y, log, 0usize, parts, color, true, true, bypass)?
+                let colors = self.prediction(mut r, tiles, x, y, log, parts, bypass)
+                self.transform(mut r, scaling, tiles, x, y, log, 0usize, parts, colors, true, true, false, false, bypass)?
             } else {
                 let (coded, parts) = motion(mut r, mut self.grid.as_mut_slice(), refs, lists,
                                             self.seq, self.p, self.slice_addr.as_slice(), tiles.tile_id_rs.as_slice(),
                                             self.slice_id, self.cur_tile, x, y, log, skip, bypass)?
-                compensate(mut self.y, refs, lists, self.grid.as_slice(), x, y, n, 0usize)
-                compensate(mut self.u, refs, lists, self.grid.as_slice(), x, y, n, 1usize)
-                compensate(mut self.v, refs, lists, self.grid.as_slice(), x, y, n, 2usize)
-                if coded { self.transform(mut r, scaling, tiles, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
+                compensate(mut self.y, refs, lists, self.grid.as_slice(), x, y, n, 0usize, self.seq.sub_x, self.seq.sub_y)
+                compensate(mut self.u, refs, lists, self.grid.as_slice(), x, y, n, 1usize, self.seq.sub_x, self.seq.sub_y)
+                compensate(mut self.v, refs, lists, self.grid.as_slice(), x, y, n, 2usize, self.seq.sub_x, self.seq.sub_y)
+                if coded {
+                    let inter_colors = [1usize; 4]
+                    self.transform(mut r, scaling, tiles, x, y, log, 0usize, parts, inter_colors, true, true, false, false, bypass)?
+                }
             }
         }
         // A delta first signaled by a later coding unit does not change
@@ -342,11 +416,16 @@ impl Frame {
                 }
                 let tc = qp + fc_q.tc - (if strong { 0i32 } else { 2i32 })
                 deblock(mut self.y, e, tc, qp + fc_q.beta, false)
-                if strong && edge % 16usize == 0usize && x % 8usize == 0usize && y % 8usize == 0usize {
-                    e.x = x / 2usize
-                    e.y = y / 2usize
-                    let u = chroma_qp(qp + self.p.filter_cb, 0i32).to_i32()
-                    let v = chroma_qp(qp + self.p.filter_cr, 0i32).to_i32()
+                let chroma_edge = if vertical {
+                    x % (8usize * self.seq.sub_x) == 0usize && y % (4usize * self.seq.sub_y) == 0usize
+                } else {
+                    y % (8usize * self.seq.sub_y) == 0usize && x % (4usize * self.seq.sub_x) == 0usize
+                }
+                if strong && chroma_edge {
+                    e.x = x / self.seq.sub_x
+                    e.y = y / self.seq.sub_y
+                    let u = chroma_qp(qp + self.p.filter_cb, 0i32, self.seq.chroma).to_i32()
+                    let v = chroma_qp(qp + self.p.filter_cr, 0i32, self.seq.chroma).to_i32()
                     deblock(mut self.u, e, u + fc_q.tc, 0i32, true)
                     deblock(mut self.v, e, v + fc_q.tc, 0i32, true)
                 }
@@ -444,25 +523,26 @@ impl Frame {
         self.filter(tiles, false)
         if self.seq.sao {
             apply_offsets(mut self.y, self.grid.as_slice(), self.offsets.as_slice(),
-                          self.filter_cells.as_slice(), tiles.tile_across, n, 0usize)
+                          self.filter_cells.as_slice(), tiles.tile_across, n, n, 1usize, 1usize, 0usize)
             apply_offsets(mut self.u, self.grid.as_slice(), self.offsets.as_slice(),
-                          self.filter_cells.as_slice(), tiles.tile_across, n / 2usize, 1usize)
+                          self.filter_cells.as_slice(), tiles.tile_across, n / self.seq.sub_x, n / self.seq.sub_y, self.seq.sub_x, self.seq.sub_y, 1usize)
             apply_offsets(mut self.v, self.grid.as_slice(), self.offsets.as_slice(),
-                          self.filter_cells.as_slice(), tiles.tile_across, n / 2usize, 2usize)
+                          self.filter_cells.as_slice(), tiles.tile_across, n / self.seq.sub_x, n / self.seq.sub_y, self.seq.sub_x, self.seq.sub_y, 2usize)
         }
     }
 }
 
-fn crop(plane: Plane, seq: Sequence, sub: usize, mut out: Vec<u8>) {
+fn crop(plane: Plane, seq: Sequence, sub_x: usize, sub_y: usize, mut out: Vec<u8>) {
     let bytes = if seq.extra == 0u32 { 1usize } else { 2usize }
-    for row in 0usize..(seq.visible_h / sub) {
-        let pos = (seq.top / sub + row) * plane.width + seq.left / sub
-        for i in 0usize..(seq.visible_w / sub * bytes) { out.push(plane.pixels[pos * bytes + i]) }
+    for row in 0usize..(seq.visible_h / sub_y) {
+        let pos = (seq.top / sub_y + row) * plane.width + seq.left / sub_x
+        for i in 0usize..(seq.visible_w / sub_x * bytes) { out.push(plane.pixels[pos * bytes + i]) }
     }
 }
 
 struct State {
     extra: u32,
+    config_chroma: u32,
     refs: Vec<Picture>,
     previous: i64,
     poc_bits: u32,
@@ -481,7 +561,7 @@ struct State {
 
 impl State {
     fn create(extra: u32) -> State {
-        State { extra: extra, refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
+        State { extra: extra, config_chroma: 0u32, refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
                 video: None, current: None, sets: Vec.new(), lt_sets: Vec.new(), tiles: Tiles.empty(),
                 sps_scaling: Vec.new(), pps_scaling: Vec.new(), settings: None, pending: false }
     }
@@ -602,6 +682,9 @@ impl State {
             let id = match self.video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
             let header = sequence(mut b, id, limits, mut self.sets, mut self.lt_sets, mut self.sps_scaling)?
             if header.extra != self.extra { return Err(media_err(.UnsupportedFeature, at, 1944u32)) }
+            if self.config_chroma != 0u32 && header.chroma != self.config_chroma {
+                return Err(media_err(.InvalidData, at, 1986u32))
+            }
             self.current = Some(header)
             self.settings = None
             self.pending = true
@@ -640,12 +723,15 @@ impl State {
            (output.width.to_usize() != seq.visible_w || output.height.to_usize() != seq.visible_h) {
             return Err(media_err(.InvalidDimensions, at, 1972u32))
         }
-        let divisor = if self.extra == 0u32 { 2usize } else { 1usize }
-        let frame_bytes = seq.visible_w * seq.visible_h * 3usize / divisor
+        let y_samples = seq.visible_w * seq.visible_h
+        let c_samples = (seq.visible_w / seq.sub_x) * (seq.visible_h / seq.sub_y)
+        let bytes_per_sample = if self.extra == 0u32 { 1usize } else { 2usize }
+        let total_samples = checked_add_usize(y_samples, c_samples * 2usize, at)?
         if output.frame_count >= limits.max_frames ||
-           frame_bytes > limits.max_output_bytes - output.pixels.len() {
+           total_samples > (limits.max_output_bytes - output.pixels.len()) / bytes_per_sample {
             return Err(media_err(.LimitExceeded, at, 1973u32))
         }
+        let frame_bytes = total_samples * bytes_per_sample
         let mut r = Cabac.start(take b, p.qp, p.table)
         let mut frame = Frame.create(seq, p)
         frame.slice_id = first_rs
@@ -698,9 +784,9 @@ impl State {
             }
         }
         frame.finish(self.tiles)
-        crop(frame.y, seq, 1usize, mut output.pixels)
-        crop(frame.u, seq, 2usize, mut output.pixels)
-        crop(frame.v, seq, 2usize, mut output.pixels)
+        crop(frame.y, seq, 1usize, 1usize, mut output.pixels)
+        crop(frame.u, seq, seq.sub_x, seq.sub_y, mut output.pixels)
+        crop(frame.v, seq, seq.sub_x, seq.sub_y, mut output.pixels)
         if !self.indexed {
             display_order(mut output.pixels, mut self.orders, order, frame_bytes)?
         }
@@ -719,10 +805,11 @@ impl State {
         let start = stream.pos
         let bit_depth = 248u8 + self.extra.to_u8()
         if stream.end - start < 23usize || data[start] != 1u8 || data[start + 13usize] < 240u8 ||
-           data[start + 15usize] < 252u8 || data[start + 16usize] != 253u8 ||
+           data[start + 15usize] < 252u8 || data[start + 16usize] < 253u8 ||
            data[start + 17usize] != bit_depth || data[start + 18usize] != bit_depth {
             return Err(media_err(.UnsupportedFeature, start, 1981u32))
         }
+        self.config_chroma = (data[start + 16usize] & 3u8).to_u32()
         let width = (data[start + 21usize] & 3u8).to_usize() + 1usize
         if width == 3usize { return Err(media_err(.InvalidData, start, 1982u32)) }
         let arrays = data[start + 22usize].to_usize()
