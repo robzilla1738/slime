@@ -3307,6 +3307,9 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
                 let mut o = String.from("(-("); o.push_str(inner.as_str()); o.push_str("))"); return o
             }
             if eu32 == 1u32 { let mut o = String.from("(!("); o.push_str(inner.as_str()); o.push_str("))"); return o }
+            if ut == "u8" { let mut o = String.from("((uint8_t)(~("); o.push_str(inner.as_str()); o.push_str(")))"); return o }
+            if ut == "u16" { let mut o = String.from("((uint16_t)(~("); o.push_str(inner.as_str()); o.push_str(")))"); return o }
+            if ut == "u32" { let mut o = String.from("((uint32_t)(~("); o.push_str(inner.as_str()); o.push_str(")))"); return o }
             let mut o = String.from("(~("); o.push_str(inner.as_str()); o.push_str("))"); o
         }
         .Binary => {

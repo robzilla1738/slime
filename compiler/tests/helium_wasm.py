@@ -41,7 +41,8 @@ rawMemory = instance.exports.memory;
 try {
   instance.exports.main();
 } catch (err) {
-  console.error(String(err));
+  const code = typeof err?.code === "number" ? err.code : -1;
+  console.error(`CODE=${code} ${String(err)}`);
   process.exit(4);
 }
 process.stdout.write(chunks.join(""));
@@ -98,7 +99,7 @@ class WasmBackend(unittest.TestCase):
             self.assertEqual(out_wasm.stdout, out_vm.stdout, name)
             self.assertEqual(out_wasm.stdout, out_nat.stdout, name)
 
-    def assert_trap(self, name, src):
+    def assert_trap(self, name, src, expected_code):
         with tempfile.TemporaryDirectory(dir=".") as td:
             root = Path(td)
             p = root / f"{name}.slime"
@@ -111,6 +112,7 @@ class WasmBackend(unittest.TestCase):
             r = self.run_wasm(w, runner)
             self.assertNotEqual(r.returncode, 0, f"{name}: expected wasm trap, got stdout={r.stdout!r}")
             self.assertIn("SlimeTrapError", r.stderr, f"{name}: unexpected error: {r.stderr}")
+            self.assertIn(f"CODE={expected_code} ", r.stderr, f"{name}: wrong trap code: {r.stderr}")
 
     def test_parity_suite(self):
         cases = [
@@ -128,12 +130,14 @@ class WasmBackend(unittest.TestCase):
                 self.assert_four_way_parity(name, src)
 
     def test_traps_and_gating(self):
-        self.assert_trap("i32_add_ov", "pub fn main() { let x: i32 = 2147483647i32; println(x + 1i32) }")
-        self.assert_trap("i32_min_neg", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(-x) }")
-        self.assert_trap("i32_min_div", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(x / -1i32) }")
-        self.assert_trap("i32_min_rem", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(x % -1i32) }")
-        self.assert_trap("u8_ov", "pub fn main() { let x: u8 = 255u8; println(x + 1u8) }")
-        self.assert_trap("i64_add_ov", "pub fn main() { let x: i64 = 9223372036854775807i64; println(x + 1i64) }")
+        self.assert_trap("i32_add_ov", "pub fn main() { let x: i32 = 2147483647i32; println(x + 1i32) }", 1)
+        self.assert_trap("i32_min_neg", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(-x) }", 1)
+        self.assert_trap("i32_min_div", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(x / -1i32) }", 1)
+        self.assert_trap("i32_min_rem", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(x % -1i32) }", 1)
+        self.assert_trap("u8_ov", "pub fn main() { let x: u8 = 255u8; println(x + 1u8) }", 1)
+        self.assert_trap("i64_add_ov", "pub fn main() { let x: i64 = 9223372036854775807i64; println(x + 1i64) }", 1)
+        self.assert_trap("div_zero", "pub fn main() { let x: i32 = 10i32; let d: i32 = 0i32; println(x / d) }", 2)
+        self.assert_trap("assert_fail", "pub fn main() { assert(false) }", 6)
         with tempfile.TemporaryDirectory(dir=".") as td:
             p = Path(td) / "bad.slime"
             p.write_text('pub fn main() { let x: i32 = "oops" }')

@@ -1,9 +1,10 @@
 //! Standalone deterministic WebAssembly (wasm32) binary emitter.
 //! Lowers verified `MirModule` directly to valid WebAssembly binary modules
 //! matching `runtime/slime-rt-web/slime_host.mjs` (`env.__slime_print_str` and
-//! `env.__slime_trap`, exporting `memory` and `main`).
+//! `env.__slime_panic`, exporting `memory` and `main`).
 //! Unsupported MIR constructs return an explicit error (no silent fallbacks).
 
+use crate.check.{generic_inner}
 use crate.token.{IntBase, unsigned_magnitude}
 use crate.mir.{MStmtKind, MirFunc, MirModule, OpKind, RvalKind, TermKind}
 use crate.integer.{bits}
@@ -16,19 +17,27 @@ const WT_F64: u8 = 0x7cu8
 
 // Reserved helper function indices (after 2 imports).
 const FN_PRINT_STR: u32 = 0u32
-const FN_TRAP: u32 = 1u32
+const FN_PANIC: u32 = 1u32
 const FN_PRINT_NL: u32 = 2u32
 const FN_PRINT_BOOL: u32 = 3u32
 const FN_PRINT_U64: u32 = 4u32
 const FN_PRINT_I64: u32 = 5u32
 const FN_STR_EQ: u32 = 6u32
-const USER_FN_BASE: u32 = 7u32
+const FN_PRINT_CHAR: u32 = 7u32
+const USER_FN_BASE: u32 = 8u32
+
+// Trap codes matching `SLIME_TRAP` in `runtime/slime-rt-web/slime_host.mjs`.
+const TRAP_OVERFLOW: i32 = 1i32
+const TRAP_DIV_ZERO: i32 = 2i32
+const TRAP_PANIC: i32 = 5i32
+const TRAP_ASSERT: i32 = 6i32
 
 // Fixed linear-memory offsets.
 const OFF_NL: u32 = 0u32
 const OFF_TRUE: u32 = 1u32
 const OFF_FALSE: u32 = 5u32
 const OFF_MINUS: u32 = 10u32
+const OFF_CHAR: u32 = 16u32
 const SCRATCH_END: u32 = 64u32
 
 struct WasmCtx {
@@ -172,11 +181,26 @@ fn find_mir_fn(m: MirModule, name: str, current: str) -> Option<usize> {
     None
 }
 
-fn emit_trap(mut code: Vec<u8>, msg_ptr: u32, msg_len: u32) {
-    code.push(0x41u8); push_sleb_i32(mut code, msg_ptr.to_i32())
-    code.push(0x41u8); push_sleb_i32(mut code, msg_len.to_i32())
-    code.push(0x10u8); push_uleb(mut code, FN_TRAP.to_u64())
+fn emit_trap(mut code: Vec<u8>, trap_code: i32, msg_ptr: u32, msg_len: u32) {
+    emit_i32_const(mut code, trap_code)
+    emit_i32_const(mut code, msg_ptr.to_i32())
+    emit_i32_const(mut code, msg_len.to_i32())
+    code.push(0x10u8); push_uleb(mut code, FN_PANIC.to_u64())
     code.push(0x00u8)
+}
+
+fn emit_subword_norm(mut code: Vec<u8>, ty: str) {
+    if ty == "u8" {
+        emit_i32_const(mut code, 0xffi32); code.push(0x71u8)
+    } else if ty == "u16" {
+        emit_i32_const(mut code, 0xffffi32); code.push(0x71u8)
+    } else if ty == "i8" {
+        emit_i32_const(mut code, 24i32); code.push(0x74u8)
+        emit_i32_const(mut code, 24i32); code.push(0x75u8)
+    } else if ty == "i16" {
+        emit_i32_const(mut code, 16i32); code.push(0x74u8)
+        emit_i32_const(mut code, 16i32); code.push(0x75u8)
+    }
 }
 
 fn emit_i32_const(mut code: Vec<u8>, v: i32) {
@@ -207,7 +231,7 @@ fn emit_i64_range_trap(mut code: Vec<u8>, mut ctx: WasmCtx, ty: str, lo: i64, hi
     code.push(0x55u8) // i64.gt_s
     code.push(0x72u8) // i32.or
     code.push(0x04u8); code.push(0x40u8) // if void
-    emit_trap(mut code, mp, ml)
+    emit_trap(mut code, TRAP_OVERFLOW, mp, ml)
     code.push(0x0bu8)
     emit_local_get(mut code, tmp)
 }
@@ -348,6 +372,62 @@ fn emit_helpers(mut code_sec: Vec<u8>) {
     b4.push(0x0bu8)
     push_uleb(mut code_sec, b4.len().to_u64())
     i = 0usize; while i < b4.len() { code_sec.push(b4[i]); i += 1usize }
+
+    // FN_PRINT_CHAR: (i32) -> () UTF-8 encodes Unicode scalar into [OFF_CHAR..OFF_CHAR+4).
+    let mut b5: Vec<u8> = Vec.new()
+    b5.push(0u8)
+    emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 0x80i32); b5.push(0x49u8)
+    b5.push(0x04u8); b5.push(0x40u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32()); emit_local_get(mut b5, 0u32)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32()); emit_i32_const(mut b5, 1i32)
+    b5.push(0x10u8); push_uleb(mut b5, FN_PRINT_STR.to_u64())
+    b5.push(0x05u8)
+    emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 0x800i32); b5.push(0x49u8)
+    b5.push(0x04u8); b5.push(0x40u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32())
+    emit_i32_const(mut b5, 0xc0i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 6i32); b5.push(0x76u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, (OFF_CHAR + 1u32).to_i32())
+    emit_i32_const(mut b5, 0x80i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 0x3fi32); b5.push(0x71u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32()); emit_i32_const(mut b5, 2i32)
+    b5.push(0x10u8); push_uleb(mut b5, FN_PRINT_STR.to_u64())
+    b5.push(0x05u8)
+    emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 0x10000i32); b5.push(0x49u8)
+    b5.push(0x04u8); b5.push(0x40u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32())
+    emit_i32_const(mut b5, 0xe0i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 12i32); b5.push(0x76u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, (OFF_CHAR + 1u32).to_i32())
+    emit_i32_const(mut b5, 0x80i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 6i32); b5.push(0x76u8); emit_i32_const(mut b5, 0x3fi32); b5.push(0x71u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, (OFF_CHAR + 2u32).to_i32())
+    emit_i32_const(mut b5, 0x80i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 0x3fi32); b5.push(0x71u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32()); emit_i32_const(mut b5, 3i32)
+    b5.push(0x10u8); push_uleb(mut b5, FN_PRINT_STR.to_u64())
+    b5.push(0x05u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32())
+    emit_i32_const(mut b5, 0xf0i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 18i32); b5.push(0x76u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, (OFF_CHAR + 1u32).to_i32())
+    emit_i32_const(mut b5, 0x80i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 12i32); b5.push(0x76u8); emit_i32_const(mut b5, 0x3fi32); b5.push(0x71u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, (OFF_CHAR + 2u32).to_i32())
+    emit_i32_const(mut b5, 0x80i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 6i32); b5.push(0x76u8); emit_i32_const(mut b5, 0x3fi32); b5.push(0x71u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, (OFF_CHAR + 3u32).to_i32())
+    emit_i32_const(mut b5, 0x80i32); emit_local_get(mut b5, 0u32); emit_i32_const(mut b5, 0x3fi32); b5.push(0x71u8); b5.push(0x72u8)
+    b5.push(0x3au8); b5.push(0u8); b5.push(0u8)
+    emit_i32_const(mut b5, OFF_CHAR.to_i32()); emit_i32_const(mut b5, 4i32)
+    b5.push(0x10u8); push_uleb(mut b5, FN_PRINT_STR.to_u64())
+    b5.push(0x0bu8)
+    b5.push(0x0bu8)
+    b5.push(0x0bu8)
+    b5.push(0x0bu8)
+    push_uleb(mut code_sec, b5.len().to_u64())
+    i = 0usize; while i < b5.len() { code_sec.push(b5[i]); i += 1usize }
 }
 
 fn emit_checked_signed_i32_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, dst_ty: str, tmp64: u32, tmp32: u32) -> Result<(), String> {
@@ -374,11 +454,11 @@ fn emit_checked_signed_i32_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, dst
         // Store rhs in tmp32, lhs in tmp64(extended).
         code.push(0xacu8); emit_local_set(mut code, tmp64)
         emit_local_get(mut code, tmp32); code.push(0x45u8) // eqz
-        code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, dz_p, dz_l); code.push(0x0bu8)
+        code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_DIV_ZERO, dz_p, dz_l); code.push(0x0bu8)
         emit_local_get(mut code, tmp64); code.push(0xa7u8); emit_i32_const(mut code, min32); code.push(0x46u8)
         emit_local_get(mut code, tmp32); emit_i32_const(mut code, -1i32); code.push(0x46u8)
         code.push(0x71u8) // and
-        code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, ov_p, ov_l); code.push(0x0bu8)
+        code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, ov_p, ov_l); code.push(0x0bu8)
         emit_local_get(mut code, tmp64); code.push(0xa7u8)
         emit_local_get(mut code, tmp32)
         code.push(if oc == 16u32 { 0x6du8 } else { 0x6fu8 }) // div_s / rem_s
@@ -404,7 +484,7 @@ fn emit_checked_unsigned_i32_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, d
         let (dz_p, dz_l) = intern_str(mut ctx, if oc == 16u32 { "divide by zero" } else { "remainder by zero" })
         emit_local_set(mut code, tmp32)
         emit_local_get(mut code, tmp32); code.push(0x45u8)
-        code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, dz_p, dz_l); code.push(0x0bu8)
+        code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_DIV_ZERO, dz_p, dz_l); code.push(0x0bu8)
         emit_local_get(mut code, tmp32)
         code.push(if oc == 16u32 { 0x6eu8 } else { 0x70u8 })
         return Ok(())
@@ -421,13 +501,13 @@ fn emit_checked_i64_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, unsigned: 
             let (op, ol) = intern_str(mut ctx, "u64 add overflow")
             emit_local_get(mut code, a64); emit_local_get(mut code, b64); code.push(0x7cu8); emit_local_set(mut code, r64)
             emit_local_get(mut code, r64); emit_local_get(mut code, a64); code.push(0x54u8) // lt_u
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             emit_local_get(mut code, r64); return Ok(())
         }
         if oc == 14u32 {
             let (op, ol) = intern_str(mut ctx, "u64 sub overflow")
             emit_local_get(mut code, a64); emit_local_get(mut code, b64); code.push(0x54u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             emit_local_get(mut code, a64); emit_local_get(mut code, b64); code.push(0x7du8); return Ok(())
         }
         if oc == 15u32 {
@@ -436,14 +516,14 @@ fn emit_checked_i64_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, unsigned: 
             emit_local_get(mut code, b64); emit_i64_const(mut code, 0i64); code.push(0x52u8)
             code.push(0x04u8); code.push(0x40u8)
             emit_local_get(mut code, r64); emit_local_get(mut code, b64); code.push(0x80u8); emit_local_get(mut code, a64); code.push(0x52u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             code.push(0x0bu8)
             emit_local_get(mut code, r64); return Ok(())
         }
         if oc == 16u32 || oc == 17u32 {
             let (op, ol) = intern_str(mut ctx, if oc == 16u32 { "divide by zero" } else { "remainder by zero" })
             emit_local_get(mut code, b64); code.push(0x50u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_DIV_ZERO, op, ol); code.push(0x0bu8)
             emit_local_get(mut code, a64); emit_local_get(mut code, b64)
             code.push(if oc == 16u32 { 0x80u8 } else { 0x82u8 }); return Ok(())
         }
@@ -456,7 +536,7 @@ fn emit_checked_i64_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, unsigned: 
             emit_local_get(mut code, b64); emit_i64_const(mut code, 0i64); code.push(0x53u8)
             emit_local_get(mut code, r64); emit_local_get(mut code, a64); code.push(0x55u8); code.push(0x71u8)
             code.push(0x72u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             emit_local_get(mut code, r64); return Ok(())
         }
         if oc == 14u32 {
@@ -467,7 +547,7 @@ fn emit_checked_i64_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, unsigned: 
             emit_local_get(mut code, b64); emit_i64_const(mut code, 0i64); code.push(0x55u8)
             emit_local_get(mut code, r64); emit_local_get(mut code, a64); code.push(0x55u8); code.push(0x71u8)
             code.push(0x72u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             emit_local_get(mut code, r64); return Ok(())
         }
         if oc == 15u32 {
@@ -475,11 +555,11 @@ fn emit_checked_i64_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, unsigned: 
             emit_local_get(mut code, a64); emit_local_get(mut code, b64); code.push(0x7eu8); emit_local_set(mut code, r64)
             emit_local_get(mut code, a64); emit_i64_const(mut code, i64_min); code.push(0x51u8)
             emit_local_get(mut code, b64); emit_i64_const(mut code, -1i64); code.push(0x51u8); code.push(0x71u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             emit_local_get(mut code, b64); emit_i64_const(mut code, 0i64); code.push(0x52u8)
             code.push(0x04u8); code.push(0x40u8)
             emit_local_get(mut code, r64); emit_local_get(mut code, b64); code.push(0x7fu8); emit_local_get(mut code, a64); code.push(0x52u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, op, ol); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, op, ol); code.push(0x0bu8)
             code.push(0x0bu8)
             emit_local_get(mut code, r64); return Ok(())
         }
@@ -487,10 +567,10 @@ fn emit_checked_i64_bin(mut code: Vec<u8>, mut ctx: WasmCtx, oc: u32, unsigned: 
             let (dz_p, dz_l) = intern_str(mut ctx, if oc == 16u32 { "divide by zero" } else { "remainder by zero" })
             let (ov_p, ov_l) = intern_str(mut ctx, if oc == 16u32 { "i64 div overflow" } else { "i64 rem overflow" })
             emit_local_get(mut code, b64); code.push(0x50u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, dz_p, dz_l); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_DIV_ZERO, dz_p, dz_l); code.push(0x0bu8)
             emit_local_get(mut code, a64); emit_i64_const(mut code, i64_min); code.push(0x51u8)
             emit_local_get(mut code, b64); emit_i64_const(mut code, -1i64); code.push(0x51u8); code.push(0x71u8)
-            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, ov_p, ov_l); code.push(0x0bu8)
+            code.push(0x04u8); code.push(0x40u8); emit_trap(mut code, TRAP_OVERFLOW, ov_p, ov_l); code.push(0x0bu8)
             emit_local_get(mut code, a64); emit_local_get(mut code, b64)
             code.push(if oc == 16u32 { 0x7fu8 } else { 0x81u8 }); return Ok(())
         }
@@ -503,6 +583,12 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
     let lcount = f.locals.len()
     let mut i = 0usize
     while i < lcount {
+        if i < pcount && match f.locals[i].mode { .Mut => true, _ => false } {
+            return Err(String.from("wasm backend does not support `mut` parameters yet"))
+        }
+        if i < pcount && f.locals[i].ty.starts_with("Range<") {
+            return Err(String.from("wasm backend does not support `Range<T>` parameters yet"))
+        }
         if !is_supported_ty(f.locals[i].ty.as_str()) {
             let mut msg = String.from("wasm backend does not support type `")
             msg.push_str(f.locals[i].ty.as_str()); msg.push_str("`")
@@ -510,7 +596,7 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
         }
         i += 1usize
     }
-    if !is_supported_ty(f.ret_ty.as_str()) {
+    if !is_supported_ty(f.ret_ty.as_str()) || f.ret_ty.starts_with("Range<") {
         return Err(String.from("wasm backend does not support return type"))
     }
     // Map Range<T> locals to 4 extra slots (cur: i64, end: i64, incl: i32, active: i32).
@@ -590,8 +676,21 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                     let oc = f.rvals[rvi].op_code
                     match f.rvals[rvi].kind {
                         .Use => {
-                            emit_operand(mut body, mut ctx, f, os, dst_ty)?
-                            if dst_ty != "()" { emit_local_set(mut body, dst.to_u32()) }
+                            if dst_ty.starts_with("Range<") {
+                                if !match f.ops[os.to_usize()].kind { .Local => true, _ => false } {
+                                    return Err(String.from("wasm backend cannot copy non-local Range value"))
+                                }
+                                let src_lid = f.ops[os.to_usize()].u32_val.to_usize()
+                                let d_rb = range_base[dst]
+                                let s_rb = range_base[src_lid]
+                                emit_local_get(mut body, s_rb); emit_local_set(mut body, d_rb)
+                                emit_local_get(mut body, s_rb + 1u32); emit_local_set(mut body, d_rb + 1u32)
+                                emit_local_get(mut body, s_rb + 2u32); emit_local_set(mut body, d_rb + 2u32)
+                                emit_local_get(mut body, s_rb + 3u32); emit_local_set(mut body, d_rb + 3u32)
+                            } else {
+                                emit_operand(mut body, mut ctx, f, os, dst_ty)?
+                                if dst_ty != "()" { emit_local_set(mut body, dst.to_u32()) }
+                            }
                         }
                         .Unary => {
                             if oc == 0u32 {
@@ -611,7 +710,7 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                                         emit_local_get(mut body, tmp_i64)
                                         emit_i64_const(mut body, -9223372036854775807i64 - 1i64)
                                         body.push(0x51u8)
-                                        body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, mp, ml); body.push(0x0bu8)
+                                        body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, TRAP_OVERFLOW, mp, ml); body.push(0x0bu8)
                                         emit_i64_const(mut body, 0i64); emit_local_get(mut body, tmp_i64); body.push(0x7du8)
                                     }
                                 } else if is_lit {
@@ -633,7 +732,10 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                             } else {
                                 emit_operand(mut body, mut ctx, f, os, dst_ty)?
                                 if is_wide_ty(dst_ty) { emit_i64_const(mut body, -1i64); body.push(0x85u8) }
-                                else { emit_i32_const(mut body, -1i32); body.push(0x73u8) }
+                                else {
+                                    emit_i32_const(mut body, -1i32); body.push(0x73u8)
+                                    emit_subword_norm(mut body, dst_ty)
+                                }
                             }
                             emit_local_set(mut body, dst.to_u32())
                         }
@@ -642,30 +744,47 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                             let rt = operand_ty(f, os + 1u32)
                             let is_str = is_str_ty(lt.as_str()) || is_str_ty(rt.as_str())
                             let wide = is_wide_ty(lt.as_str()) || is_wide_ty(rt.as_str())
-                            let uns = is_unsigned_ty(lt.as_str()) || is_unsigned_ty(dst_ty)
-                            if is_str && (oc == 2u32 || oc == 3u32) {
-                                emit_operand(mut body, mut ctx, f, os, "str")?
-                                emit_operand(mut body, mut ctx, f, os + 1u32, "str")?
-                                body.push(0x10u8); push_uleb(mut body, FN_STR_EQ.to_u64())
-                                if oc == 3u32 { body.push(0x45u8) }
+                            if is_str {
+                                if oc == 2u32 || oc == 3u32 {
+                                    emit_operand(mut body, mut ctx, f, os, "str")?
+                                    emit_operand(mut body, mut ctx, f, os + 1u32, "str")?
+                                    body.push(0x10u8); push_uleb(mut body, FN_STR_EQ.to_u64())
+                                    if oc == 3u32 { body.push(0x45u8) }
+                                } else {
+                                    return Err(String.from("wasm backend does not support ordered string comparison"))
+                                }
                             } else if oc == 11u32 || oc == 12u32 {
-                                let w = if wide { 64i32 } else { bits(dst_ty).to_i32() }
+                                let shift_wide = is_wide_ty(dst_ty) || is_wide_ty(lt.as_str())
+                                let shift_uns = is_unsigned_ty(lt.as_str()) || is_unsigned_ty(dst_ty)
+                                let w = if shift_wide { 64i32 } else { bits(dst_ty).to_i32() }
                                 let width = if w > 0i32 { w } else { 32i32 }
                                 let (sp, sl_len) = intern_str(mut ctx, "shift overflow")
                                 emit_operand(mut body, mut ctx, f, os, dst_ty)?
                                 emit_operand(mut body, mut ctx, f, os + 1u32, rt.as_str())?
-                                if is_wide_ty(rt.as_str()) { body.push(0xa7u8) }
-                                emit_local_set(mut body, tmp_i32)
-                                emit_local_get(mut body, tmp_i32); emit_i32_const(mut body, width); body.push(0x4fu8) // ge_u
-                                body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, sp, sl_len); body.push(0x0bu8)
-                                emit_local_get(mut body, tmp_i32)
-                                if wide {
-                                    body.push(0xadu8)
-                                    body.push(if oc == 11u32 { 0x86u8 } else if uns { 0x88u8 } else { 0x87u8 })
+                                if is_wide_ty(rt.as_str()) {
+                                    emit_local_set(mut body, tmp_i64)
+                                    emit_local_get(mut body, tmp_i64)
+                                    emit_i64_const(mut body, width.to_i64())
+                                    body.push(0x5au8) // i64.ge_u before wrapping to i32
+                                    body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, TRAP_OVERFLOW, sp, sl_len); body.push(0x0bu8)
+                                    emit_local_get(mut body, tmp_i64)
+                                    body.push(0xa7u8)
+                                    emit_local_set(mut body, tmp_i32)
                                 } else {
-                                    body.push(if oc == 11u32 { 0x74u8 } else if uns { 0x76u8 } else { 0x75u8 })
+                                    emit_local_set(mut body, tmp_i32)
+                                    emit_local_get(mut body, tmp_i32); emit_i32_const(mut body, width); body.push(0x4fu8)
+                                    body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, TRAP_OVERFLOW, sp, sl_len); body.push(0x0bu8)
+                                }
+                                emit_local_get(mut body, tmp_i32)
+                                if shift_wide {
+                                    body.push(0xadu8)
+                                    body.push(if oc == 11u32 { 0x86u8 } else if shift_uns { 0x88u8 } else { 0x87u8 })
+                                } else {
+                                    body.push(if oc == 11u32 { 0x74u8 } else if shift_uns { 0x76u8 } else { 0x75u8 })
+                                    if oc == 11u32 { emit_subword_norm(mut body, dst_ty) }
                                 }
                             } else {
+                                let uns = is_unsigned_ty(lt.as_str()) || is_unsigned_ty(rt.as_str()) || is_unsigned_ty(dst_ty)
                                 let op_ty = if wide { "i64" } else { dst_ty }
                                 let cmp_or_bit = oc <= 10u32
                                 let use_ty = if cmp_or_bit && wide { "i64" } else if cmp_or_bit { "i32" } else { op_ty }
@@ -692,16 +811,17 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                             let rb = range_base[dst]
                             let ety = operand_ty(f, os)
                             let wide = is_wide_ty(ety.as_str())
+                            let uns_r = is_unsigned_ty(ety.as_str())
                             emit_operand(mut body, mut ctx, f, os, ety.as_str())?
-                            if !wide { body.push(if is_unsigned_ty(ety.as_str()) { 0xadu8 } else { 0xacu8 }) }
+                            if !wide { body.push(if uns_r { 0xadu8 } else { 0xacu8 }) }
                             emit_local_set(mut body, rb) // cur
                             emit_operand(mut body, mut ctx, f, os + 1u32, ety.as_str())?
-                            if !wide { body.push(if is_unsigned_ty(ety.as_str()) { 0xadu8 } else { 0xacu8 }) }
+                            if !wide { body.push(if uns_r { 0xadu8 } else { 0xacu8 }) }
                             emit_local_set(mut body, rb + 1u32) // end
                             emit_i32_const(mut body, if oc == 1u32 { 1i32 } else { 0i32 })
                             emit_local_set(mut body, rb + 2u32) // incl
                             emit_local_get(mut body, rb); emit_local_get(mut body, rb + 1u32)
-                            body.push(if oc == 1u32 { 0x57u8 } else { 0x53u8 }) // le_s / lt_s
+                            body.push(if oc == 1u32 { if uns_r { 0x58u8 } else { 0x57u8 } } else { if uns_r { 0x54u8 } else { 0x53u8 } })
                             emit_local_set(mut body, rb + 3u32) // active
                         }
                         .MethodCall => {
@@ -713,6 +833,8 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                                 emit_local_get(mut body, rb + 3u32)
                                 emit_local_set(mut body, dst.to_u32())
                             } else if mname == "#range_take" {
+                                let rty = f.locals[lid].ty.clone()
+                                let uns_r = is_unsigned_ty(generic_inner(rty.as_str()))
                                 emit_local_get(mut body, rb)
                                 if !is_wide_ty(dst_ty) { body.push(0xa7u8) }
                                 emit_local_set(mut body, dst.to_u32())
@@ -723,9 +845,9 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                                 emit_local_get(mut body, rb); emit_i64_const(mut body, 1i64); body.push(0x7cu8); emit_local_set(mut body, rb)
                                 emit_local_get(mut body, rb + 2u32) // incl
                                 body.push(0x04u8); body.push(0x40u8)
-                                emit_local_get(mut body, rb); emit_local_get(mut body, rb + 1u32); body.push(0x57u8); emit_local_set(mut body, rb + 3u32)
+                                emit_local_get(mut body, rb); emit_local_get(mut body, rb + 1u32); body.push(if uns_r { 0x58u8 } else { 0x57u8 }); emit_local_set(mut body, rb + 3u32)
                                 body.push(0x05u8)
-                                emit_local_get(mut body, rb); emit_local_get(mut body, rb + 1u32); body.push(0x53u8); emit_local_set(mut body, rb + 3u32)
+                                emit_local_get(mut body, rb); emit_local_get(mut body, rb + 1u32); body.push(if uns_r { 0x54u8 } else { 0x53u8 }); emit_local_set(mut body, rb + 3u32)
                                 body.push(0x0bu8)
                                 body.push(0x0bu8)
                             } else {
@@ -748,6 +870,8 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                                         body.push(0x10u8); push_uleb(mut body, FN_PRINT_STR.to_u64())
                                     } else if at == "bool" {
                                         body.push(0x10u8); push_uleb(mut body, FN_PRINT_BOOL.to_u64())
+                                    } else if at == "char" {
+                                        body.push(0x10u8); push_uleb(mut body, FN_PRINT_CHAR.to_u64())
                                     } else if is_wide_ty(at.as_str()) {
                                         body.push(0x10u8); push_uleb(mut body, if is_unsigned_ty(at.as_str()) { FN_PRINT_U64.to_u64() } else { FN_PRINT_I64.to_u64() })
                                     } else if is_unsigned_ty(at.as_str()) {
@@ -762,8 +886,12 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                             } else {
                                 match find_mir_fn(m, cname, f.mod_name.as_str()) {
                                     Some(tfi) => {
+                                        let modes = f.rvals[rvi].modes_start.to_usize()
                                         let mut ai = 0u32
                                         while ai < ol {
+                                            if match f.arg_modes[modes + ai.to_usize()] { .Mut => true, _ => false } {
+                                                return Err(String.from("wasm backend does not support `mut` call arguments yet"))
+                                            }
                                             let pty_s = m.funcs[tfi].locals[ai.to_usize()].ty.clone()
                                             emit_operand(mut body, mut ctx, f, os + ai, pty_s.as_str())?
                                             ai += 1u32
@@ -788,7 +916,7 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                     let (ap, al) = intern_str(mut ctx, "assertion failed")
                     emit_operand(mut body, mut ctx, f, f.stmts[sti].dst, "bool")?
                     body.push(0x45u8)
-                    body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, ap, al); body.push(0x0bu8)
+                    body.push(0x04u8); body.push(0x40u8); emit_trap(mut body, TRAP_ASSERT, ap, al); body.push(0x0bu8)
                 }
                 .Unwind => {}
                 .Drop => {}
@@ -822,7 +950,7 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
             }
             .Trap => {
                 let (tp, tl) = intern_str(mut ctx, f.blocks[bi].term.msg.as_str())
-                emit_trap(mut body, tp, tl)
+                emit_trap(mut body, TRAP_PANIC, tp, tl)
             }
             .Schedule => {
                 emit_i32_const(mut body, f.blocks[bi].term.target_b.to_i32())
@@ -860,7 +988,7 @@ pub fn emit_wasm_module(m: MirModule) -> Result<Vec<u8>, String> {
 
     // Pre-emit user bodies so all string literals and trap messages are interned.
     let mut code_sec: Vec<u8> = Vec.new()
-    push_uleb(mut code_sec, (5usize + m.funcs.len()).to_u64())
+    push_uleb(mut code_sec, (6usize + m.funcs.len()).to_u64())
     emit_helpers(mut code_sec)
     let mut fi = 0usize
     while fi < m.funcs.len() {
@@ -871,19 +999,21 @@ pub fn emit_wasm_module(m: MirModule) -> Result<Vec<u8>, String> {
         fi += 1usize
     }
 
-    // Type section: 2 import/helper sigs + helper sigs + 1 sig per user function.
+    // Type section: 2 import sigs + helper sigs + 1 sig per user function.
     let mut ty_sec: Vec<u8> = Vec.new()
-    push_uleb(mut ty_sec, (5usize + m.funcs.len()).to_u64())
+    push_uleb(mut ty_sec, (6usize + m.funcs.len()).to_u64())
     let p_i32_i32 = [WT_I32, WT_I32]
+    let p_i32_i32_i32 = [WT_I32, WT_I32, WT_I32]
     let p_empty: [u8; 0] = []
     let p_i32 = [WT_I32]
     let p_i64 = [WT_I64]
     let p_i64_i64 = [WT_I64, WT_I64]
     push_helper_type(mut ty_sec, p_i32_i32, 0u8)        // type 0: (i32, i32) -> ()
-    push_helper_type(mut ty_sec, p_empty, 0u8)          // type 1: () -> ()
-    push_helper_type(mut ty_sec, p_i32, 0u8)            // type 2: (i32) -> ()
-    push_helper_type(mut ty_sec, p_i64, 0u8)            // type 3: (i64) -> ()
-    push_helper_type(mut ty_sec, p_i64_i64, WT_I32)     // type 4: (i64, i64) -> i32
+    push_helper_type(mut ty_sec, p_i32_i32_i32, 0u8)    // type 1: (i32, i32, i32) -> ()
+    push_helper_type(mut ty_sec, p_empty, 0u8)          // type 2: () -> ()
+    push_helper_type(mut ty_sec, p_i32, 0u8)            // type 3: (i32) -> ()
+    push_helper_type(mut ty_sec, p_i64, 0u8)            // type 4: (i64) -> ()
+    push_helper_type(mut ty_sec, p_i64_i64, WT_I32)     // type 5: (i64, i64) -> i32
     fi = 0usize
     while fi < m.funcs.len() {
         let mut ps: Vec<u8> = Vec.new()
@@ -897,22 +1027,23 @@ pub fn emit_wasm_module(m: MirModule) -> Result<Vec<u8>, String> {
         fi += 1usize
     }
 
-    // Import section: env.__slime_print_str, env.__slime_trap.
+    // Import section: env.__slime_print_str, env.__slime_panic.
     let mut imp_sec: Vec<u8> = Vec.new()
     push_uleb(mut imp_sec, 2u64)
     push_str_vec(mut imp_sec, "env"); push_str_vec(mut imp_sec, "__slime_print_str"); imp_sec.push(0x00u8); push_uleb(mut imp_sec, 0u64)
-    push_str_vec(mut imp_sec, "env"); push_str_vec(mut imp_sec, "__slime_trap"); imp_sec.push(0x00u8); push_uleb(mut imp_sec, 0u64)
+    push_str_vec(mut imp_sec, "env"); push_str_vec(mut imp_sec, "__slime_panic"); imp_sec.push(0x00u8); push_uleb(mut imp_sec, 1u64)
 
-    // Function section: 5 helpers + user funcs.
+    // Function section: 6 helpers + user funcs.
     let mut fn_sec: Vec<u8> = Vec.new()
-    push_uleb(mut fn_sec, (5usize + m.funcs.len()).to_u64())
-    push_uleb(mut fn_sec, 1u64) // FN_PRINT_NL
-    push_uleb(mut fn_sec, 2u64) // FN_PRINT_BOOL
-    push_uleb(mut fn_sec, 3u64) // FN_PRINT_U64
-    push_uleb(mut fn_sec, 3u64) // FN_PRINT_I64
-    push_uleb(mut fn_sec, 4u64) // FN_STR_EQ
+    push_uleb(mut fn_sec, (6usize + m.funcs.len()).to_u64())
+    push_uleb(mut fn_sec, 2u64) // FN_PRINT_NL
+    push_uleb(mut fn_sec, 3u64) // FN_PRINT_BOOL
+    push_uleb(mut fn_sec, 4u64) // FN_PRINT_U64
+    push_uleb(mut fn_sec, 4u64) // FN_PRINT_I64
+    push_uleb(mut fn_sec, 5u64) // FN_STR_EQ
+    push_uleb(mut fn_sec, 3u64) // FN_PRINT_CHAR
     fi = 0usize
-    while fi < m.funcs.len() { push_uleb(mut fn_sec, (5usize + fi).to_u64()); fi += 1usize }
+    while fi < m.funcs.len() { push_uleb(mut fn_sec, (6usize + fi).to_u64()); fi += 1usize }
 
     // Memory section: enough 64 KiB pages for data segment.
     let pages = (ctx.data.len() + 65535usize) / 65536usize

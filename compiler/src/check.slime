@@ -2599,9 +2599,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Binary => {
+            let is_shift = eu32 == 11u32 || eu32 == 12u32
             let lt = check_expr(prog, ast, mut ctx, ea, expected)
-            let wide_shift = lt == "u128" && (eu32 == 11u32 || eu32 == 12u32)
-            let rt = check_expr(prog, ast, mut ctx, eb, if wide_shift { "u32" } else { lt.as_str() })
+            let rt = check_expr(prog, ast, mut ctx, eb, if is_shift { "u32" } else { lt.as_str() })
             if is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
                 if lt == "float" { set_expr_ty(mut ctx, ea, "f32") }
                 if rt == "float" { set_expr_ty(mut ctx, eb, "f32") }
@@ -2609,16 +2609,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ctx.diags.push(diag_new("E_TYPE_MISMATCH", "vectors do not have an ordering", est, een))
                 }
             }
-            if wide_shift && rt != "unknown" && rt != "u32" {
-                ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
-            }
             if eu32 <= 7u32 { ty = String.from("bool") }
-            else if eu32 == 11u32 || eu32 == 12u32 {
+            else if is_shift {
                 if !is_int_ty(lt.as_str()) && lt.as_str() != "unknown" {
                     ctx.diags.push(diag_new("E0301", "shift left-hand side must be an integer", est, een))
                 }
-                if !is_int_ty(rt.as_str()) && rt.as_str() != "unknown" {
-                    ctx.diags.push(diag_new("E0301", "shift count must be an integer", est, een))
+                if rt.as_str() != "unknown" && rt.as_str() != "u32" && rt.as_str() != "u8" && rt.as_str() != "u16" && rt.as_str() != "usize" && rt.as_str() != "int" {
+                    ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
                 }
                 ty = if lt.as_str() != "unknown" { lt } else { rt }
             }

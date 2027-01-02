@@ -50,7 +50,7 @@
 ### 3. Standalone Deterministic Wasm32 Backend (`compiler/src/backend_wasm.slime`, `compiler/src/main.slime`)
 
 - Emits valid WebAssembly 32-bit binary modules (`\0asm\x01\0\0\0`) directly from verified `MirModule` via `slimec emit-wasm -o <out.wasm> <file>` and `slimec build --target wasm -o <out.wasm> <file>` (gated on `check`, `borrow`, and `verify_mir`).
-- Matches the existing `runtime/slime-rt-web/slime_host.mjs` import ABI (`env.__slime_print_str(ptr, len)` and `env.__slime_trap(ptr, len)`, exporting `memory` and `main`).
+- Matches the existing `runtime/slime-rt-web/slime_host.mjs` import ABI (`env.__slime_print_str(ptr, len)` and `env.__slime_panic(code, ptr, len)` using `SLIME_TRAP.{OVERFLOW=1, DIV_ZERO=2, PANIC=5, ASSERT=6}`, exporting `memory` and `main`).
 - Supports `i8`/`u8`/`i16`/`u16`/`i32`/`u32`/`i64`/`u64`/`usize`/`isize`/`bool`/`char`/`()`/`str`/`String` (strings packed `(ptr << 32) | len` in `i64` with deduplicated data segment), arbitrary CFG basic blocks via `br_table` loop dispatcher, `Range<T>` loops, direct/recursive calls, exact checked arithmetic/div/rem/neg/shift traps (`SlimeTrapError`), and `i64::MIN` decimal formatting.
 - Fails loudly with an explicit error on unsupported types/opcodes/calls (zero silent fallbacks).
 
@@ -118,4 +118,65 @@ done
    - `packages/media/src/lib.slime`: `26/27` pass on VM; `"AV1 keyframe streams enforce frame count and cumulative planar bytes"` still exceeds timeout (native passes `27/27`).
    - `std/crypto/src/lib.slime`: exceeds VM 10M step budget / 10 s timeout (matches Rust VM budget gap being worked separately).
    - The other 4 VM failures are submodule files under `packages/media/src/{av1,mp4,video,vp8}.slime` run without parent module context.
+4. **`backend_c.slime` `println(char)`:** Native C prints integer codepoints (`65`, `233`, `20013`, `129408`) for `char` rather than UTF-8 glyphs (`'A'`, `'é'`, `'中'`, `'🦀'`); Wasm32 (`FN_PRINT_CHAR`), VM, and Rust seed match.
+
+## Round 2 Rework (Review `dd1c0574` from `@rev-port25`)
+
+Fast-forwarded `origin/v0.1.0/review/helium-z03` (`dd1c0574`, `compiler/tests/test_review_helium_z03.py` untouched) onto `v0.1.0/fix/helium-z03` and fixed every reported issue plus two additional parity gaps caught during Round 2 testing:
+
+### Fixes Applied
+
+1. **`compiler/src/backend_wasm.slime`:**
+   - Replaced `env.__slime_trap(ptr, len)` import with `env.__slime_panic(code, ptr, len)` matching `runtime/slime-rt-web/slime_host.mjs`, passing `TRAP_OVERFLOW=1` (add/sub/mul/neg/MIN÷-1/shift overflow), `TRAP_DIV_ZERO=2` (div/rem by zero), `TRAP_PANIC=5` (`.Trap`), and `TRAP_ASSERT=6` (`.Assert`).
+   - Rejected `mut` parameters (`f.locals[i].mode == .Mut`) and `mut` call arguments (`f.arg_modes[modes + ai] == .Mut`) with explicit errors; local `mut` variables remain supported.
+   - Used unsigned `i64.le_u` (`0x58`) / `i64.lt_u` (`0x54`) in `.Range` and `#range_take` (via `is_unsigned_ty(generic_inner(rty))`) for unsigned ranges (`Range<u64>`, `Range<u8>`, etc.), copied all 4 `range_base` slots on `.Use` of `Range<T>` locals (`let r = lo..hi; for i in r`), and explicitly rejected `Range<T>` parameters and return types.
+   - Included `is_unsigned_ty(rt.as_str())` in binary comparison/arithmetic signedness while keeping shift signedness strictly from `lt`/`dst_ty` (`shift_uns`), so `0 < u64::MAX` is unsigned and `(-8i32) >> 1u32` stays arithmetic.
+   - Added `emit_subword_norm` for `~` and `<<` (`u8` `& 0xff`, `u16` `& 0xffff`, `i8`/`i16` sign-extend).
+   - Rejected ordered string comparisons (`<`, `<=`, `>`, `>=`) explicitly instead of falling through into integer opcodes.
+   - Added helper `FN_PRINT_CHAR` (UTF-8 encodes Unicode scalars into linear memory `[16..20)` and calls `__slime_print_str`) for `print`/`println` on `char`.
+   - Checked wide shift counts with `i64.ge_u` (`0x5a`) **before** `i32.wrap_i64`, trapping with `TRAP_OVERFLOW` (`1`) instead of truncating `4294967296u64` to `0`.
+2. **`compiler/src/check.slime`:**
+   - Tightened shift binary typing to pass `"u32"` as expected count type and accept only `u32`/`u8`/`u16`/`usize`/`int`/`unknown`, emitting `E0301: expected u32 shift count` on `u64 << u64` (matching `crates/slime-check/src/numeric/mod.rs:366-374`).
+3. **`compiler/src/backend_vm.slime`:**
+   - Tightened the fused `Field` + `Call(mut)` + `StoreField` check to require `rvals[s_rvi].kind == .Use && rvals[s_rvi].ops_len == 1u32`.
+   - Masked `~` results on `u8` (`& 0xff`), `u16` (`& 0xffff`), and `u32` (`& 0xffffffff`) in the `.Int` branch so `~0u8 == 255`, `~0u16 == 65535`, and `~0u32 == 4294967295`.
+4. **`compiler/src/backend_c.slime`:**
+   - Cast `~` on `u8`/`u16`/`u32` back to `uint8_t`/`uint16_t`/`uint32_t` to avoid C11 integer promotion printing `18446744073709551615` for `println(~0u8)`.
+5. **`compiler/tests/helium_wasm.py`:**
+   - Strengthened `assert_trap` to verify exact `SLIME_TRAP` codes (`1` overflow, `2` div-zero, `6` assert) instead of only checking `"SlimeTrapError"`.
+
+### Round 2 Verification Commands & Results
+
+```sh
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH"
+export SLIMEC_CC="$(command -v clang)"
+cargo build --locked --offline -p slime-cli
+export SLIME="$CARGO_TARGET_DIR/debug/slime"
+export Z03_WORK="target/z03_r2"
+bash compiler/tests/stage_bootstrap.sh
+export Z03_SLIMEC="$PWD/target/z03_r2/s2/slimec"
+export Z03_SLIMEC_S3="$PWD/target/z03_r2/s3/slimec"
+python3 -B compiler/tests/test_review_helium_z03.py
+python3 -B compiler/tests/helium_wasm.py -v
+bash compiler/tests/w4a_selfhost_checks.sh
+bash compiler/tests/w4a2_enums_for_checks.sh
+```
+
+| Check | Round 1 (`f08b486a`) | Round 2 |
+| --- | ---: | ---: |
+| `stage1` binary size | `2,918,232 B` | `2,918,312 B` (`+80 B`) |
+| `stage2` / `stage3` binary size | `1,442,968 B` | `1,443,192 B` (`+224 B`, `+6.24%` vs `63495054`) |
+| `stage2.c` == `stage3.c` size | `4,269,611 B` | `4,296,909 B` |
+| `stage2.c` == `stage3.c` SHA-256 | `45f64a22...2c0f89` | **`8168351cb5fd8f3b4c952b6ef39d8527fff04cc93661d75c0ffd145f64928444`** (identical) |
+| `stage2` == `stage3` SHA-256 | `fa190400...972915` | **`5c39d10105584cfc916f5bff7de8323767658a67deddb1f83de7839d64b3749e`** (identical) |
+| `stage2_self_check` | `{"modules":22,"diags":[]}` | **`{"modules":22,"diags":[]}`** |
+| `test_review_helium_z03.py` | `4/11` (review) | **`11/11 OK`** (`14.018 s`) |
+| `helium_wasm.py` (with exact trap codes) | `3/3` (code unchecked) | **`3/3 OK`** (`11.216 s`, codes `1`/`2`/`6` verified) |
+| `stage_bootstrap.sh` neg / diff / gen | `20/20`, `7/7`, `25/25` | **`20/20`, `7/7`, `25/25`** (`traps=3`) |
+| `w4a_selfhost_checks.sh` / `w4a2_enums_for_checks.sh` | pass | **PASS** |
+| 16 core Python suites (`stage_testing` .. `compound_views`) | `16/16` | **`16/16` suites (`119/119` tests)** |
+| Corpus `check` sweep (`std`/`packages`/`examples` + manifests) | `503/504` | **`514/515`** (only intentional invalid `packages/priority_queue/tests/invalid/src/lib.slime`; 0 regressions) |
+| Extra edge checks (`u8 << 8u32` trap `CODE=1`, `Range<T>` param rejected, `u64 << u64` `E0301`, Unicode `char`/sub-word/`Range<u8>` copy 3-way `wasm==vm==rust`) | — | **PASS** |
+| `packages/mobile_core/src/lib.slime` / `packages/media` `wedge` VM | `0.09 s` / `0.47 s` | **`0.09 s` (`4/4`) / `0.49 s` (`1/1`)** |
+
 4. **Still open from Z03:** full 285k-line Rust compiler replacement, Cranelift/LLVM/GPU/LSP/incremental DB (`A17`) in `compiler/`, Linux/Windows 3-stage bootstraps, and non-`slimec` guarded release binaries.

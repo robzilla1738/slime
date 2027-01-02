@@ -2167,7 +2167,15 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             else if oc == 1u32 { out_v = val_bool(!a.b) }
                             else if match a.kind { .Wide => true, _ => false } { out_v = val_wide(~a.wide) }
                             else if match a.kind { .UInt => true, _ => false } { out_v = val_uint(~unsigned_bits(a.i)) }
-                            else { out_v = val_int(~a.i) }
+                            else {
+                                let dst_ty = m.funcs[fi].locals[dst].ty.clone()
+                                let raw = ~a.i
+                                let masked = if dst_ty == "u8" { raw & 0xffi64 }
+                                    else if dst_ty == "u16" { raw & 0xffffi64 }
+                                    else if dst_ty == "u32" { raw & 0xffffffffi64 }
+                                    else { raw }
+                                out_v = val_int(masked)
+                            }
                         }
                         .Binary => {
                             let a = eval_op(m, fi, os, locals.as_slice())
@@ -2350,6 +2358,8 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 if root_lid < locals.len() &&
                                    match m.funcs[fi].rvals[c_rvi].kind { .Call => true, _ => false } &&
                                    m.funcs[fi].rvals[c_rvi].op_code == 0u32 &&
+                                   match m.funcs[fi].rvals[s_rvi].kind { .Use => true, _ => false } &&
+                                   m.funcs[fi].rvals[s_rvi].ops_len == 1u32 &&
                                    m.funcs[fi].stmts[st_i + 2usize].dst.to_usize() == root_lid &&
                                    m.funcs[fi].stmts[st_i + 2usize].field == field_name &&
                                    op_uses_local(m, fi, m.funcs[fi].rvals[s_rvi].ops_start, dst.to_u32()) &&
