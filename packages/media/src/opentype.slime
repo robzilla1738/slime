@@ -2027,7 +2027,7 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                             if end.saturating_sub(rec_base) < rec_count * 4usize {
                                 return Err(media_err(.Truncated, rec_base, 1056u32))
                             }
-                            let mut shift: i64 = 0i64
+                            let mut cur_len: i64 = input_len.to_i64()
                             for rk in 0usize..rec_count {
                                 let rec = rec_base + rk * 4usize
                                 let seq_idx = read_u16_be(data, rec)?.to_usize()
@@ -2035,9 +2035,8 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                                 if seq_idx >= input_len || lk_idx >= count {
                                     return Err(media_err(.InvalidData, rec, 1056u32))
                                 }
-                                let target_i = pos.to_i64() + seq_idx.to_i64() + shift
-                                if target_i < 0i64 { continue }
-                                let target = target_i.to_usize()
+                                if seq_idx.to_i64() >= cur_len { continue }
+                                let target = pos + seq_idx
                                 if target >= gids.len() { continue }
                                 let child_lk = relative(data, list, list + 2usize + lk_idx * 2usize, end, 6usize)?
                                 let child_kind = read_u16_be(data, child_lk)?
@@ -2061,10 +2060,10 @@ fn substitute(data: [u8], table: SfntTable, mut gids: Vec<u16>, mut clusters: Ve
                                         }
                                     }
                                     splice_gsub(mut gids, mut clusters, mut masks, mut components, mut classes, target, cons, repl.as_slice(), only, capacity)?
-                                    shift = shift + repl.len().to_i64() - cons.to_i64()
+                                    cur_len = cur_len + repl.len().to_i64() - cons.to_i64()
                                 }
                             }
-                            let next_pos = pos.to_i64() + input_len.to_i64() + shift
+                            let next_pos = pos.to_i64() + cur_len
                             pos = if next_pos > pos.to_i64() { next_pos.to_usize() } else { pos + 1usize }
                             matched_ctx = true
                             break

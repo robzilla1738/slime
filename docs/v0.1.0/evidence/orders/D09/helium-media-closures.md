@@ -126,3 +126,9 @@ Fast-forwarded `2f5949af` (`packages/media/tests/test_review_helium_d09.py`, unt
 - `slime test packages/media --offline --no-record --json`: **27/27 PASS** (`19,850.256 ms`)
 - Existing regression suites: **10/10 PASS (`ALL_10_REGRESSIONS_OK`)** (`test_svg_use`, `test_mp4_fragments`, `test_mp4_video`, `test_h264_video`, `test_av1_containers`, `test_font_shaping`, `test_opus_chains`, `closure_d09_tests`, `test_d09_codecs_gpu`, `test_w1f_d09`)
 - Native `media_cli` dev size after rework: `4,724,600 B` -> **`4,724,872 B`** (`+272 B`, `+0.006%` vs `fff852ee`; code `3,699,440 B` -> `3,704,944 B`).
+
+### Round 2 rework (from `origin/v0.1.0/review/helium-d09-media` @ `ad523ac3`)
+
+- Fixed GSUB 5/6 `sequenceIndex` indexing in `packages/media/src/opentype.slime`: track `cur_len: i64 = input_len.to_i64()`, skip records where `seq_idx.to_i64() >= cur_len`, index directly as `target = pos + seq_idx` in the already-modified glyph sequence (no `shift` added inside the loop), update `cur_len = cur_len + repl.len() - cons`, and advance `pos` using `pos + cur_len` (or `pos + 1` if non-positive).
+- Updated `packages/media/tests/cli/slime.lock` (`29dde83909e66ad80c91d3f6e0eaabe4641fdd8b9533c61d8595814fd59380d5`). `test_review_helium_d09_r2.py` untouched.
+- Verification: `test_review_helium_d09_r2.py` **6/6 PASS (`SUMMARY: 0 failure(s)`)**, `test_review_helium_d09.py` **81/81 PASS (`SUMMARY: 0 failure(s)`)**, `test_helium_d09.py` **5/5 PASS**, `test_font_shaping.py` **PASS**, `slime test packages/media --offline --no-record --json` **27/27 PASS** (`27,061.263 ms`), `media_cli` dev size **`4,724,872 B`** (code `3,704,880 B`, `-64 B` vs `dcaaab62`).
