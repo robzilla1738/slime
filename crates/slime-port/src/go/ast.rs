@@ -49,10 +49,23 @@ pub enum Decl {
 pub struct TypeDecl {
     /// Declared name.
     pub name: String,
+    /// Generic type parameter names (`[T any]`).
+    pub type_params: Vec<String>,
     /// Underlying type.
     pub ty: GoType,
     /// 1-based line number.
     pub line: usize,
+}
+
+/// Method signature declared inside a Go interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceMethod {
+    /// Method name.
+    pub name: String,
+    /// Parameter types.
+    pub params: Vec<GoType>,
+    /// Result types.
+    pub results: Vec<GoType>,
 }
 
 /// Go type expression.
@@ -72,8 +85,8 @@ pub enum GoType {
     Chan(Box<GoType>),
     /// Struct type with `(field_name, field_type)`.
     Struct(Vec<(String, GoType)>),
-    /// Interface type.
-    Interface(Vec<String>),
+    /// Interface type (`None` when a method signature could not be fully parsed).
+    Interface(Vec<(String, Option<InterfaceMethod>)>),
     /// Function type `func(...) ...`.
     Func(Vec<GoType>, Vec<GoType>),
     /// Variadic `...T`.
@@ -96,6 +109,8 @@ pub struct FuncDecl {
     pub receiver: Option<Field>,
     /// Function name.
     pub name: String,
+    /// Generic type parameter names (`[T any]`).
+    pub type_params: Vec<String>,
     /// Parameters.
     pub params: Vec<Field>,
     /// Return types (0, 1, or multiple).

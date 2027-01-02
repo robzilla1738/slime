@@ -14,7 +14,47 @@ impl GoCtx {
             }
             Expr::Selector(base, n, line)
                 if self.imported(base, *line, "strings")
-                    && matches!(n.as_str(), "Repeat" | "Replace" | "ReplaceAll") =>
+                    && matches!(
+                        n.as_str(),
+                        "Repeat" | "Replace" | "ReplaceAll" | "ToUpper" | "Join"
+                    ) =>
+            {
+                Some("String".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strings")
+                    && matches!(n.as_str(), "TrimSpace" | "TrimPrefix" | "TrimSuffix") =>
+            {
+                Some("str".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strings")
+                    && matches!(n.as_str(), "HasPrefix" | "HasSuffix" | "Contains") =>
+            {
+                Some("bool".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strings") && n == "Index" =>
+            {
+                Some("i64".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strings") && n == "Split" =>
+            {
+                Some("Vec<str>".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "math")
+                    && matches!(
+                        n.as_str(),
+                        "Abs" | "Floor" | "Ceil" | "Round" | "Trunc" | "Sqrt" | "Pow"
+                        | "Min" | "Max" | "Sin" | "Cos" | "Tan" | "Exp" | "Log" | "Log2" | "Hypot"
+                    ) =>
+            {
+                Some("f64".into())
+            }
+            Expr::Selector(base, n, line)
+                if self.imported(base, *line, "strconv") && n == "Itoa" =>
             {
                 Some("String".into())
             }
@@ -63,6 +103,51 @@ impl GoCtx {
                     self.render_expr(s, Some("str")),
                     self.index_bound(n)
                 )),
+                ("HasPrefix", [s, p]) => Some(format!(
+                    "({}).starts_with({})",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(p, Some("str"))
+                )),
+                ("HasSuffix", [s, p]) => Some(format!(
+                    "({}).ends_with({})",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(p, Some("str"))
+                )),
+                ("Contains", [s, sub]) => Some(format!(
+                    "({}).contains({})",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(sub, Some("str"))
+                )),
+                ("TrimSpace", [s]) => Some(format!("({}).trim()", self.render_expr(s, Some("str")))),
+                ("ToUpper", [s]) => Some(format!("({}).to_uppercase()", self.render_expr(s, Some("str")))),
+                ("Split", [s, sep]) => Some(format!(
+                    "({}).split({})",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(sep, Some("str"))
+                )),
+                ("Index", [s, sub]) => Some(format!(
+                    "match ({}).find({}) {{ Some(_go_idx) => _go_idx.to_i64(), None => -1i64 }}",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(sub, Some("str"))
+                )),
+                ("Join", [xs, sep]) => {
+                    self.helpers.insert(JOIN);
+                    Some(format!(
+                        "_go_join({}, {})",
+                        self.render_expr(xs, None),
+                        self.render_expr(sep, Some("str"))
+                    ))
+                }
+                ("TrimPrefix", [s, p]) => Some(format!(
+                    "{{ let _go_s = {}; let _go_p = {}; if _go_s.starts_with(_go_p) {{ _go_s[_go_p.len().._go_s.len()] }} else {{ _go_s }} }}",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(p, Some("str"))
+                )),
+                ("TrimSuffix", [s, p]) => Some(format!(
+                    "{{ let _go_s = {}; let _go_p = {}; if _go_s.ends_with(_go_p) {{ _go_s[0usize..(_go_s.len() - _go_p.len())] }} else {{ _go_s }} }}",
+                    self.render_expr(s, Some("str")),
+                    self.render_expr(p, Some("str"))
+                )),
                 ("ReplaceAll", [s, a, b]) | ("Replace", [s, a, b, _]) => {
                     self.helpers.insert(REPLACE);
                     let count = args
@@ -75,6 +160,38 @@ impl GoCtx {
                         self.render_expr(a, Some("str")),
                         self.render_expr(b, Some("str"))
                     ))
+                }
+                _ => None,
+            };
+        }
+        if self.imported(base, *line, "math") {
+            return match (name.as_str(), args) {
+                ("Abs" | "Floor" | "Ceil" | "Round" | "Sqrt" | "Sin" | "Cos" | "Tan"
+                | "Exp" | "Log" | "Log2", [x]) => {
+                    let meth = name.to_ascii_lowercase();
+                    Some(format!("({}).{meth}()", self.render_expr(x, Some("f64"))))
+                }
+                ("Trunc", [x]) => Some(format!("({}).trunc_i32().to_f64()", self.render_expr(x, Some("f64")))),
+                ("Pow" | "Min" | "Max" | "Hypot", [a, b]) => {
+                    let meth = name.to_ascii_lowercase();
+                    Some(format!(
+                        "({}).{meth}({})",
+                        self.render_expr(a, Some("f64")),
+                        self.render_expr(b, Some("f64"))
+                    ))
+                }
+                _ => None,
+            };
+        }
+        if self.imported(base, *line, "strconv") {
+            return match (name.as_str(), args) {
+                ("Itoa", [x]) => Some(format!(
+                    "{{ let _go_n = {}; \"{{_go_n}}\" }}",
+                    self.render_expr(x, Some("i64"))
+                )),
+                ("Atoi", [s]) => {
+                    self.helpers.insert(ATOI);
+                    Some(format!("_go_atoi({})", self.render_expr(s, Some("str"))))
                 }
                 _ => None,
             };
@@ -218,5 +335,36 @@ fn _go_diagnostic(b: [u8]) -> String {
         i += width.to_usize()
     }
     msg
+}
+";
+
+const JOIN: &str = "
+fn _go_join(xs: Vec<str>, sep: str) -> String {
+    let mut out = String.new()
+    for i in 0usize..xs.len() {
+        if i > 0usize { out.push_str(sep) }
+        out.push_str(xs[i])
+    }
+    out
+}
+";
+
+const ATOI: &str = "
+fn _go_atoi(s: str) -> Result<i64, str> {
+    let b = s.as_bytes()
+    if b.len() == 0usize { return Err(\"strconv.Atoi: invalid syntax\") }
+    let mut i = 0usize
+    let neg = b[0usize] == 45u8
+    if neg || b[0usize] == 43u8 { i = 1usize }
+    if i >= b.len() { return Err(\"strconv.Atoi: invalid syntax\") }
+    let mut acc = 0i64
+    while i < b.len() {
+        let d = b[i]
+        if d < 48u8 || d > 57u8 { return Err(\"strconv.Atoi: invalid syntax\") }
+        acc = acc.wrapping_mul(10i64).wrapping_add((d - 48u8).to_i64())
+        i += 1usize
+    }
+    if neg { acc = 0i64.wrapping_sub(acc) }
+    Ok(acc)
 }
 ";

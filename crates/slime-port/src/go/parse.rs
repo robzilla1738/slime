@@ -1,6 +1,9 @@
 //! Recursive-descent + Pratt parser for Go source files.
 
-use crate::go::ast::{Decl, Expr, Field, FuncDecl, GoFile, GoType, Stmt, SwitchCase, TypeDecl, VarSpec};
+use crate::go::ast::{
+    Decl, Expr, Field, FuncDecl, GoFile, GoType, InterfaceMethod, Stmt, SwitchCase, TypeDecl,
+    VarSpec,
+};
 use crate::go::lex::{TokKind, Token};
 
 type ParseErr = (usize, String);
@@ -175,40 +178,57 @@ impl<'a> Parser<'a> {
                 }
                 let line = self.line();
                 let name = self.expect_ident()?;
-                self.skip_type_params();
+                let type_params = self.parse_type_params();
                 self.eat_sym("=");
                 let ty = self.parse_type()?;
-                out.push(Decl::Type(TypeDecl { name, ty, line }));
+                out.push(Decl::Type(TypeDecl { name, type_params, ty, line }));
                 self.skip_semis();
             }
             self.expect_sym(")")?;
         } else {
             let line = self.line();
             let name = self.expect_ident()?;
-            self.skip_type_params();
+            let type_params = self.parse_type_params();
             self.eat_sym("=");
             let ty = self.parse_type()?;
-            out.push(Decl::Type(TypeDecl { name, ty, line }));
+            out.push(Decl::Type(TypeDecl { name, type_params, ty, line }));
         }
         Ok(())
     }
 
-    fn skip_type_params(&mut self) {
-        if self.check_sym("[") && self.looks_like_type_params() {
-            let mut depth = 0usize;
-            while !self.is_eof() {
-                if self.eat_sym("[") {
-                    depth += 1;
-                } else if self.eat_sym("]") {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
+    fn parse_type_params(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.check_sym("[") || !self.looks_like_type_params() {
+            return names;
+        }
+        self.pos += 1;
+        let mut depth = 1usize;
+        let mut expecting_name = true;
+        while !self.is_eof() && depth > 0 {
+            if self.eat_sym("[") {
+                depth += 1;
+            } else if self.eat_sym("]") {
+                depth -= 1;
+            } else if depth == 1 && self.eat_sym(",") {
+                if !expecting_name {
+                    expecting_name = true;
+                }
+            } else if depth == 1 && expecting_name {
+                if let TokKind::Ident(n) = &self.cur().kind {
+                    names.push(n.clone());
+                    self.pos += 1;
+                    // Handle grouped params like `[K, V any]`: comma keeps expecting_name.
+                    if !self.check_sym(",") {
+                        expecting_name = false;
                     }
                 } else {
                     self.pos += 1;
                 }
+            } else {
+                self.pos += 1;
             }
         }
+        names
     }
 
     fn looks_like_type_params(&self) -> bool {
@@ -342,7 +362,7 @@ impl<'a> Parser<'a> {
             None
         };
         let name = self.expect_ident()?;
-        self.skip_type_params();
+        let type_params = self.parse_type_params();
         let params = self.parse_field_list()?;
         let results = if self.check_sym("(") {
             self.parse_field_list()?
@@ -362,6 +382,7 @@ impl<'a> Parser<'a> {
         Ok(FuncDecl {
             receiver,
             name,
+            type_params,
             params,
             results,
             body,
@@ -523,23 +544,61 @@ impl<'a> Parser<'a> {
         if self.eat_kw("interface") {
             self.expect_sym("{")?;
             let mut methods = Vec::new();
-            let mut depth = 1usize;
-            while !self.is_eof() && depth > 0 {
-                if self.eat_sym("{") {
-                    depth += 1;
-                } else if self.eat_sym("}") {
-                    depth -= 1;
-                } else {
-                    if depth == 1 {
-                        if let TokKind::Ident(m) = &self.cur().kind {
-                            if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("("))) {
-                                methods.push(m.clone());
+            while !self.is_eof() && !self.check_sym("}") {
+                self.skip_semis();
+                if self.check_sym("}") {
+                    break;
+                }
+                if let TokKind::Ident(m) = &self.cur().kind {
+                    if matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("("))) {
+                        let mname = m.clone();
+                        let saved = self.pos;
+                        self.pos += 1;
+                        let sig = (|| -> Result<InterfaceMethod, ParseErr> {
+                            let params = self.parse_field_list()?.into_iter().map(|f| f.ty).collect();
+                            let results = if self.check_sym("(") {
+                                self.parse_field_list()?.into_iter().map(|f| f.ty).collect()
+                            } else if !self.check_sym(";") && !self.check_sym("}") && !self.is_eof() {
+                                vec![self.parse_type()?]
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(InterfaceMethod {
+                                name: mname.clone(),
+                                params,
+                                results,
+                            })
+                        })();
+                        match sig {
+                            Ok(info) => {
+                                methods.push((mname, Some(info)));
+                                self.skip_semis();
+                                continue;
+                            }
+                            Err(_) => {
+                                self.pos = saved;
+                                methods.push((mname, None));
                             }
                         }
                     }
-                    self.pos += 1;
                 }
+                // Skip embedded interface or unparsed constraint line.
+                let mut depth = 0usize;
+                while !self.is_eof() {
+                    if depth == 0 && (self.check_sym(";") || self.check_sym("}")) {
+                        break;
+                    }
+                    if self.eat_sym("{") || self.eat_sym("(") || self.eat_sym("[") {
+                        depth += 1;
+                    } else if self.eat_sym("}") || self.eat_sym(")") || self.eat_sym("]") {
+                        depth = depth.saturating_sub(1);
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                self.skip_semis();
             }
+            self.expect_sym("}")?;
             return Ok(GoType::Interface(methods));
         }
         if self.eat_kw("func") {
@@ -630,6 +689,20 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("var") {
             return self.parse_var_decl().map(Stmt::Var);
+        }
+        if self.eat_kw("const") {
+            let mut decls = Vec::new();
+            self.parse_const_decl(&mut decls)?;
+            let specs = decls
+                .into_iter()
+                .filter_map(|d| match d {
+                    Decl::Const { name, ty, value, line, .. } => {
+                        Some(VarSpec { names: vec![name], ty, values: vec![value], line })
+                    }
+                    _ => None,
+                })
+                .collect();
+            return Ok(Stmt::Var(specs));
         }
         if self.eat_kw("if") {
             return self.parse_if(line);
@@ -1019,6 +1092,9 @@ impl<'a> Parser<'a> {
                     } else {
                         Some(Box::new(self.parse_expr(true)?))
                     };
+                    if self.eat_sym(":") {
+                        let _ = self.parse_expr(true)?;
+                    }
                     self.expect_sym("]")?;
                     expr = Expr::Slice(Box::new(expr), None, hi, line);
                 } else {
@@ -1164,7 +1240,7 @@ impl<'a> Parser<'a> {
                 if matches!(elem, GoType::Struct(_)) {
                     let name = format!("_GoRecord_{line}_{}", self.records.len());
                     let ty = std::mem::replace(elem, GoType::Named(name.clone()));
-                    self.records.push(Decl::Type(TypeDecl { name, ty, line }));
+                    self.records.push(Decl::Type(TypeDecl { name, type_params: Vec::new(), ty, line }));
                 }
                 let elems = self.parse_comp_lit_elems()?;
                 return Ok(Expr::CompositeLit { ty, elems, line });
@@ -1213,6 +1289,7 @@ impl<'a> Parser<'a> {
 fn expr_as_lit_type(expr: &Expr) -> Option<GoType> {
     match expr {
         Expr::Ident(s, _) => Some(GoType::Named(s.clone())),
+        Expr::Index(base, _, _) => expr_as_lit_type(base),
         Expr::Selector(base, sel, _) => {
             if let Expr::Ident(pkg, _) = base.as_ref() {
                 Some(GoType::Named(format!("{pkg}.{sel}")))

@@ -198,7 +198,7 @@ impl TsCtx {
                     labels.clear();
                 }
             }
-            Stmt::Throw(Expr::New(class, args, _), _)
+            Stmt::Throw(Expr::New(class, _, args, _), _)
                 if matches!(class.as_ref(),Expr::Ident(id,_) if id=="Error") && args.len() == 1 =>
             {
                 let val = self.value(&args[0]);

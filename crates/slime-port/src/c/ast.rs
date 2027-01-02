@@ -30,6 +30,8 @@ pub struct CType {
     pub is_enum: bool,
     /// True when declared as `union` tag.
     pub is_union: bool,
+    /// Typed function-pointer signature `(ret_ty, param_tys)` when fully parsed.
+    pub fn_sig: Option<(Box<CType>, Vec<CType>)>,
 }
 
 impl CType {
@@ -44,6 +46,7 @@ impl CType {
             is_struct: false,
             is_enum: false,
             is_union: false,
+            fn_sig: None,
         }
     }
 }
@@ -143,6 +146,8 @@ pub struct SwitchCase {
 pub enum Stmt {
     /// Local variable declaration(s).
     VarDecl {
+        /// True when declared with `static` storage duration.
+        is_static: bool,
         /// Declared type.
         ty: CType,
         /// Variable name.
