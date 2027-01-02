@@ -23,7 +23,7 @@ Commands:
                [--trace FILE] [--compare AFTER] [--expect-cause CAUSE] [--budget KEY=LIMIT]...
                [--independent-counters FILE] [--artifact FILE] [--run] [--json]
                                                  Explain performance, transfers, readbacks, and slow spots
-  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--verify-contracts] [--gpu-target PROFILE] [--json]
+  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--verify-contracts] [--gpu-target PROFILE] [--bounds] [--json]
       --watch --json --stdin emits startup, then one report per check line. EOF exits.
                                                  Parse, resolve, and type-check source or package
   ci --plan --base REV [--json]                  Report affected jobs and prerequisites in shadow mode
@@ -182,8 +182,10 @@ Commands:
           [--advisories FILE] [--target native|web] [--grant CAP]... [--allow-trusted]
           [--grant-free] [--exclude-trusted] [--exclude-yanked] [--offline] [--json]
                                                  Search, inspect, trust-check & audit offline packages
-  upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
-                                                 Check compiler and slime.lock against a security advisory feed
+  upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N]
+                  [--manifest FILE --manifest-sig FILE --manifest-pubkey HEX] [--artifact FILE]
+                  [--tag TAG] [--current-version VER] [--check] [--json]
+                                                 Check advisories or verify a signed offline release manifest
   lsp                                            Run Slime LSP 3.17 server over stdio
   repl [--use CAP]... [--grant-fs DIR [--grant-fs-ro]] [--grant-net SPEC] [--grant-db PATH]
        [--io-mode os|memory|recorded|failing] [--strict] [--json]

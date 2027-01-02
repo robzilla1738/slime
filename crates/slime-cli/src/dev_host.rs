@@ -125,6 +125,47 @@ impl DevHost {
         })
     }
 
+    /// Advances the active generation when only function bodies changed, reusing the
+    /// verified state struct schema without re-parsing the entire source file.
+    pub(crate) fn apply_body_only_reload(
+        &mut self,
+        hash: u64,
+        pipeline_count: u32,
+    ) -> ReloadOutcome {
+        let to_gen = self.next_gen;
+        self.next_gen += 1;
+        let mut new_schema = self.coordinator.schema.clone();
+        new_schema.generation = to_gen;
+        let outcome = self.coordinator.apply_reload(
+            new_schema,
+            hash,
+            &mut self.session_log,
+            |_h| Ok(pipeline_count),
+            |_snap, _schema| Ok(()),
+        );
+        match &outcome {
+            ReloadOutcome::Committed {
+                from_gen,
+                to_gen,
+                duration_us,
+                state_bytes,
+            } => self.record_trace_event(
+                "commit",
+                &format!("gen={from_gen}->{to_gen},us={duration_us},bytes={state_bytes}"),
+            ),
+            ReloadOutcome::RolledBack {
+                kept_gen,
+                attempted_gen,
+                reason,
+                ..
+            } => self.record_trace_event(
+                "rollback",
+                &format!("kept={kept_gen},attempted={attempted_gen},reason={reason}"),
+            ),
+        }
+        outcome
+    }
+
     /// Migrates state atomically to `new_source` or rolls back on schema/compile failure.
     pub(crate) fn apply_source_reload(
         &mut self,

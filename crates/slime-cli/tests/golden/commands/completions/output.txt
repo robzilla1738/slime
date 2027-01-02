@@ -25,7 +25,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--root --registry --advisories --advisory-sig --advisory-pubkey --min-seq --compile-interfaces --target --version --grant --allow-trusted --allow-host-tools --allow-links --grant-free --exclude-trusted --max-caps --license --edition --exclude-yanked --exclude-blocking-advisories --offline --json" -- "$cur") )
       ;;
     check)
-      COMPREPLY=( $(compgen -W "--locked --offline --watch --stdin --json --grouped --target --target-triple --gpu-target --verify-contracts --features --release" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--locked --offline --watch --stdin --json --grouped --target --target-triple --gpu-target --verify-contracts --bounds --bounds-chip --bounds-entry --max-stack --max-alloc --max-steps --max-time-ns --no-alloc --stack-usage --features --release" -- "$cur") )
       ;;
     ci)
       COMPREPLY=( $(compgen -W "--plan --base --json --shadow-tip --assume-changed" -- "$cur") )
@@ -136,7 +136,7 @@ _slime_completions() {
       COMPREPLY=( $(compgen -W "--sims --watch --plan --reuse --all --fresh --filter --backend --max-steps --jobs --jit-verify --gpu-oracle --fuzz-cases --allow-clock --seed --locked --offline --save-run --no-record --candidate --json" -- "$cur") )
       ;;
     upgrade)
-      COMPREPLY=( $(compgen -W "--advisories --advisory-sig --advisory-pubkey --min-seq --check --json" -- "$cur") )
+      COMPREPLY=( $(compgen -W "--advisories --advisory-sig --advisory-pubkey --min-seq --manifest --manifest-sig --manifest-pubkey --artifact --tag --current-version --check --json" -- "$cur") )
       ;;
     upgrade-diff)
       COMPREPLY=( $(compgen -W "--baseline --consumer --plan --apply --edition --restore --history --repin --json" -- "$cur") )

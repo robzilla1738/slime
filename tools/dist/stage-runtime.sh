@@ -54,7 +54,7 @@ copy_rt_dir() {
   # Keep library sources, headers and the one installed smoke test below.
   local sources=()
   for source in "$dir"/*.{h,c,hpp,m}; do
-    [[ "$source" == */test_*.c ]] || sources+=("$source")
+    [[ "$source" == */test_*.c || "$source" == */bench_*.c ]] || sources+=("$source")
   done
   cp "${sources[@]}" "$data/$dir/"
 }

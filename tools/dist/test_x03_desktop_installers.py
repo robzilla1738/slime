@@ -409,6 +409,66 @@ class X03DesktopInstallersTests(unittest.TestCase):
                 res = di.verify_deb(path, app_id, slug, "0.1.0")
                 self.assertEqual(res["ok"], want_ok, (path.name, res))
 
+    def test_verify_nsis_script_passes_and_rejects_defects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / ".nsis-notes"
+            stage.mkdir()
+            nsi = stage / "notes.nsi"
+            good_script = "\n".join(
+                [
+                    "Unicode True",
+                    '!include "MUI2.nsh"',
+                    "RequestExecutionLevel user",
+                    'VIProductVersion "0.1.0.0"',
+                    'InstallDirRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dev.slime.notes" "InstallLocation"',
+                    'ReadRegStr $0 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dev.slime.notes" "DisplayVersion"',
+                    'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dev.slime.notes" "PreviousVersion" "$0"',
+                    'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dev.slime.notes" "DisplayVersion" "0.1.0-rc.1"',
+                    'File "notes.exe"',
+                    'CreateShortcut "$SMPROGRAMS\\Notes\\Notes.lnk" "$INSTDIR\\notes.exe"',
+                    'WriteUninstaller "$INSTDIR\\Uninstall.exe"',
+                    'RMDir "$INSTDIR"',
+                ]
+            )
+            nsi.write_text(good_script, encoding="utf-8")
+            res = di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")
+            self.assertTrue(res["ok"], res)
+            self.assertIsNone(res["installer_ok"])
+            self.assertTrue(res["warnings"])
+
+            bad_rmdir = good_script.replace('RMDir "$INSTDIR"', 'rmdir /r "$INSTDIR"')
+            nsi.write_text(bad_rmdir, encoding="utf-8")
+            self.assertFalse(di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")["ok"])
+
+            bad_unicode = good_script.replace("Unicode True\n", "")
+            nsi.write_text(bad_unicode, encoding="utf-8")
+            self.assertFalse(di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")["ok"])
+
+            bad_ver = good_script.replace('"DisplayVersion" "0.1.0-rc.1"', '"DisplayVersion" "0.0.9"')
+            nsi.write_text(bad_ver, encoding="utf-8")
+            self.assertFalse(di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")["ok"])
+
+            bad_vi = good_script.replace('VIProductVersion "0.1.0.0"', 'VIProductVersion "9.9.9.9"')
+            nsi.write_text(bad_vi, encoding="utf-8")
+            self.assertFalse(di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")["ok"])
+
+            bad_leak = good_script + "\n; built from /home/dev/slime\n"
+            nsi.write_text(bad_leak, encoding="utf-8")
+            self.assertFalse(di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")["ok"])
+
+            bad_pe = root / "notes-0.1.0-rc.1-x86_64-setup.exe"
+            bad_pe.write_bytes(b"NOTAPE")
+            nsi.write_text(good_script, encoding="utf-8")
+            pe_res = di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")
+            self.assertFalse(pe_res["ok"], pe_res)
+            self.assertFalse(pe_res["installer_ok"])
+
+            bad_pe.write_bytes(b"MZ" + b"\x00" * 62)
+            good_pe_res = di.verify_nsis_script(nsi, "dev.slime.notes", "notes", "0.1.0-rc.1")
+            self.assertTrue(good_pe_res["ok"], good_pe_res)
+            self.assertTrue(good_pe_res["installer_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

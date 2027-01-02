@@ -1067,11 +1067,29 @@ fn build_nsis(
     let nsi_text = render_nsis_script(meta, &exe_name, &ico_name, &extra_files, &rel_out, estimated_kb);
     let nsi_name = format!("{}.nsi", meta.slug);
     let nsi_path = stage.join(&nsi_name);
+    let script_sha256 = slime_pkg::sha256_hex(nsi_text.as_bytes());
     fs::write(&nsi_path, nsi_text)
         .map_err(|e| format!("failed to write `{}`: {e}", nsi_path.display()))?;
+    let extras_json = extra_files
+        .iter()
+        .map(|f| format!("\"{}\"", json_escape(f)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let manifest_json = format!(
+        "{{\n  \"schema_version\": 1,\n  \"format\": \"nsis\",\n  \"app_id\": \"{}\",\n  \"state_id\": \"{}\",\n  \"name\": \"{}\",\n  \"version\": \"{}\",\n  \"arch\": \"{}\",\n  \"estimated_kb\": {estimated_kb},\n  \"script\": \"{nsi_name}\",\n  \"executable\": \"{exe_name}\",\n  \"icon\": \"{ico_name}\",\n  \"installer\": \"{installer_name}\",\n  \"installer_sha256\": null,\n  \"extras\": [{extras_json}],\n  \"executable_sha256\": \"{}\",\n  \"script_sha256\": \"{script_sha256}\"\n}}\n",
+        json_escape(&meta.id),
+        json_escape(&meta.state_id),
+        json_escape(&meta.name),
+        json_escape(&meta.version),
+        json_escape(&meta.arch),
+        slime_pkg::sha256_hex(bin),
+    );
+    let manifest_path = stage.join("manifest.json");
+    fs::write(&manifest_path, manifest_json)
+        .map_err(|e| format!("failed to write `{}`: {e}", manifest_path.display()))?;
 
     let makensis = find_on_path("makensis")
-        .ok_or_else(|| format!("Windows installer requires `makensis` (NSIS); generated `{}`", nsi_path.display()))?;
+        .ok_or_else(|| format!("Windows installer requires `makensis` (NSIS); generated `{}` (manifest `{}`)", nsi_path.display(), manifest_path.display()))?;
     let output = Command::new(makensis)
         .current_dir(&stage)
         .arg(&nsi_name)

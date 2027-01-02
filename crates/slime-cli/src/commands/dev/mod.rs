@@ -24,6 +24,92 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     run,
 };
 
+fn single_fn_body_candidate(
+    db: &SlimeDb,
+    rep: &slime_db::UpdateReport,
+    session: &LiveSession,
+    shaders_active: bool,
+) -> Option<slime_mir::Function> {
+    if shaders_active
+        || rep.config_changed
+        || rep.target_changed
+        || !rep.changed_sigs.is_empty()
+        || !rep.changed_generics.is_empty()
+        || !rep.changed_effects.is_empty()
+        || rep.changed_bodies.len() != 1
+    {
+        return None;
+    }
+    let fn_name = rep.changed_bodies[0].strip_prefix("fn:")?;
+    if fn_name.contains('.') {
+        return None;
+    }
+    let hir = db.hir(rep.file)?;
+    if hir
+        .fns
+        .values()
+        .any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu)
+    {
+        return None;
+    }
+    let mir = db.verified_mir(rep.file)?;
+    let old = session.module();
+    if !mir.embedded_assets.is_empty()
+        || !old.embedded_assets.is_empty()
+        || !mir.extern_fns.is_empty()
+        || !old.extern_fns.is_empty()
+        || mir.functions.len() != old.functions.len()
+        || mir.structs != old.structs
+        || mir.enums != old.enums
+        || mir.globals != old.globals
+        || mir.table_types != old.table_types
+        || mir.tables != old.tables
+        || mir.has_function_budgets() != old.has_function_budgets()
+        || mir.test_step_limits != old.test_step_limits
+        || mir.world_type != old.world_type
+        || mir.func_sigs != old.func_sigs
+        || mir.vtables != old.vtables
+        || mir.fat_ptr_structs != old.fat_ptr_structs
+        || mir.shared_structs != old.shared_structs
+        || mir.owned_structs != old.owned_structs
+        || mir.view_structs != old.view_structs
+        || mir.linear_structs != old.linear_structs
+        || mir.linear_enums != old.linear_enums
+        || mir.narrow_fields != old.narrow_fields
+        || mir.narrow_field_shapes != old.narrow_field_shapes
+        || mir.narrow_buffer_shapes != old.narrow_buffer_shapes
+        || mir.adapted_slice_elements != old.adapted_slice_elements
+    {
+        return None;
+    }
+    let next_fn = mir.func_by_name(fn_name)?;
+    let prev_fn = old.functions.get(next_fn.id.index())?;
+    let sig_same = prev_fn.id == next_fn.id
+        && prev_fn.name == next_fn.name
+        && prev_fn.intrinsic == next_fn.intrinsic
+        && prev_fn.ret_ty == next_fn.ret_ty
+        && prev_fn.param_count == next_fn.param_count
+        && prev_fn.locals.len() >= prev_fn.param_count
+        && next_fn.locals.len() >= next_fn.param_count
+        && prev_fn
+            .locals
+            .iter()
+            .zip(&next_fn.locals)
+            .take(prev_fn.param_count)
+            .all(|(a, b)| a.ty == b.ty && a.mutable == b.mutable)
+        && prev_fn.needs == next_fn.needs
+        && prev_fn.extern_c == next_fn.extern_c
+        && prev_fn.return_loan_shared_mask == next_fn.return_loan_shared_mask
+        && prev_fn.return_loan_mut_mask == next_fn.return_loan_mut_mask;
+    sig_same.then(|| next_fn.clone())
+}
+
+fn fast_hash_u64(hash: blake3::Hash) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
+}
+
 fn dev_revision(
     db: &SlimeDb,
     id: FileId,
@@ -184,12 +270,23 @@ pub fn cmd_dev(
 
     let Some(mut watch) = watch else { return Ok(0) };
 
+    let abs_path = std::path::absolute(file).map_err(|e| e.to_string())?;
+    let mut prev_edition = edition;
+    let mut had_assets = db
+        .check_result(initial.file)
+        .is_some_and(|c| !c.embed_requests.is_empty())
+        || !session.module().embedded_assets.is_empty();
     let mut reloads = 0usize;
     loop {
         inputs.files = watch.wait(&inputs, false).files;
         let t0 = Instant::now();
-        let read = crate::source_watch::read_watched_text(file).and_then(|text|
-            Manifest::source_edition(Path::new(file)).map(|edition| (text, edition)));
+        let read = inputs
+            .read(&abs_path)
+            .ok_or_else(|| format!("failed to read `{file}`"))
+            .and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|e| format!("failed to read `{file}`: {e}"))
+            })
+            .and_then(|text| Manifest::source_edition(&abs_path).map(|edition| (text, edition)));
         let (source, edition) = match read {
             Ok(pair) => pair,
             Err(message) => {
@@ -201,72 +298,108 @@ pub fn cmd_dev(
                 continue;
             }
         };
-        let rep = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
-        let mut observed = match Inputs::single(file, &source, edition, db.verified_mir(rep.file)) {
-            Ok(value) => value,
-            Err(_) => continue, // A concurrent save changed the inputs. Reconcile again.
-        };
-        observed.track_requests(db.check_result(rep.file));
-        if !inputs.files.keys().eq(observed.files.keys()) {
-            watch = Notifications::new(&observed);
+        let rep = db.set_file_for_watch(file, &source, TargetKind::Native, edition);
+        let has_assets = db
+            .check_result(rep.file)
+            .is_some_and(|c| !c.embed_requests.is_empty())
+            || db
+                .verified_mir(rep.file)
+                .is_some_and(|m| !m.embedded_assets.is_empty());
+        let file_hash = blake3::hash(source.as_bytes());
+        if prev_edition != edition || had_assets || has_assets {
+            let mut observed = match Inputs::single(file, &source, edition, db.verified_mir(rep.file)) {
+                Ok(value) => value,
+                Err(_) => continue, // A concurrent save changed the inputs. Reconcile again.
+            };
+            observed.track_requests(db.check_result(rep.file));
+            if !inputs.files.keys().eq(observed.files.keys()) {
+                watch = Notifications::new(&observed);
+            }
+            inputs = observed;
+            prev_edition = edition;
+            had_assets = has_assets;
+        } else {
+            inputs.files.insert(abs_path.clone(), Some(file_hash));
         }
-        inputs = observed;
         if inputs.snapshot() != inputs.files {
             continue;
         }
-        let diags = db.diagnostics(rep.file);
-        if diags
-            .iter()
-            .any(|d| d.severity == slime_diagnostics::Severity::Error)
-        {
-            if json {
-                println!(
-                    "{{\"event\":\"error\",\"diagnostics\":{}}}",
-                    db.diagnostics_json(rep.file)
-                );
-            } else {
-                eprint!("{}", render_diags(file, &source, &diags, false));
+        if db.has_diagnostics(rep.file) {
+            let diags = db.diagnostics(rep.file);
+            if diags
+                .iter()
+                .any(|d| d.severity == slime_diagnostics::Severity::Error)
+            {
+                if json {
+                    println!(
+                        "{{\"event\":\"error\",\"diagnostics\":{}}}",
+                        db.diagnostics_json(rep.file)
+                    );
+                } else {
+                    eprint!("{}", render_diags(file, &source, &diags, false));
+                }
+                continue;
             }
-            continue;
         }
 
-        let staged = dev_revision(&db, rep.file, file, &source).and_then(|(next, next_shaders)| {
-            if let Some(name) = func_opt {
-                if !next.func_by_name(name).is_some_and(|f| f.param_count == 0) {
-                    return Err(format!("watched function {name} must exist and take zero arguments"));
-                }
-            }
-            let hash = source_hash(&crate::program_inputs::identity(&next, source.as_bytes()));
-            let mut outcome = None;
-            let mut accept = || {
-                if inputs.snapshot() != inputs.files {
-                    return false;
-                }
-                let result = dev_host.apply_source_reload(&source, hash, u32::from(next_shaders.is_some()));
-                let accepted = matches!(result, slime_app::ReloadOutcome::Committed { .. });
-                outcome = Some(result);
-                accepted
-            };
-            let (swapped, reset) = if session.can_swap_module(&next) {
-                let count = session.hot_swap_module(next, accept).map_err(|e| e.to_string())?;
-                (count.unwrap_or(0), false)
+        let staged = if let Some(candidate) =
+            single_fn_body_candidate(&db, &rep, &session, shaders.is_some())
+        {
+            if let Some(name) = func_opt.filter(|n| {
+                !session
+                    .module()
+                    .func_by_name(n)
+                    .is_some_and(|f| f.param_count == 0)
+            }) {
+                Err(format!("watched function {name} must exist and take zero arguments"))
+            } else if inputs.snapshot() != inputs.files {
+                Err("inputs changed while staging reload".to_owned())
             } else {
-                if !allow_reset {
-                    return Err("live layout changed, keeping current state. Restart or use --allow-reset to permit a fresh session".into());
-                }
-                let fresh = LiveSession::new(next, options.clone()).map_err(|e| e.to_string())?;
-                let accepted = accept();
-                if accepted {
-                    session = fresh;
-                }
-                (0, accepted)
-            };
-            let result = outcome.ok_or("inputs changed while staging reload")?;
-            if matches!(result, slime_app::ReloadOutcome::Committed { .. }) {
-                shaders = next_shaders;
+                let hash = fast_hash_u64(file_hash);
+                session
+                    .hot_swap_function(candidate)
+                    .map_err(|e| e.to_string())
+                    .map(|_| (1usize, false, dev_host.apply_body_only_reload(hash, 0)))
             }
-            Ok((swapped, reset, result))
-        });
+        } else {
+            dev_revision(&db, rep.file, file, &source).and_then(|(next, next_shaders)| {
+                if let Some(name) = func_opt {
+                    if !next.func_by_name(name).is_some_and(|f| f.param_count == 0) {
+                        return Err(format!("watched function {name} must exist and take zero arguments"));
+                    }
+                }
+                let hash = source_hash(&crate::program_inputs::identity(&next, source.as_bytes()));
+                let mut outcome = None;
+                let mut accept = || {
+                    if inputs.snapshot() != inputs.files {
+                        return false;
+                    }
+                    let result = dev_host.apply_source_reload(&source, hash, u32::from(next_shaders.is_some()));
+                    let accepted = matches!(result, slime_app::ReloadOutcome::Committed { .. });
+                    outcome = Some(result);
+                    accepted
+                };
+                let (swapped, reset) = if session.can_swap_module(&next) {
+                    let count = session.hot_swap_module(next, accept).map_err(|e| e.to_string())?;
+                    (count.unwrap_or(0), false)
+                } else {
+                    if !allow_reset {
+                        return Err("live layout changed, keeping current state. Restart or use --allow-reset to permit a fresh session".into());
+                    }
+                    let fresh = LiveSession::new(next, options.clone()).map_err(|e| e.to_string())?;
+                    let accepted = accept();
+                    if accepted {
+                        session = fresh;
+                    }
+                    (0, accepted)
+                };
+                let result = outcome.ok_or("inputs changed while staging reload")?;
+                if matches!(result, slime_app::ReloadOutcome::Committed { .. }) {
+                    shaders = next_shaders;
+                }
+                Ok((swapped, reset, result))
+            })
+        };
         let (swapped, fallback_reset, reload_outcome) = match staged {
             Ok(reload) => reload,
             Err(err) => {

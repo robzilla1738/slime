@@ -411,7 +411,8 @@ impl LspServer {
             | "slime/lint"
             | "slime/testExplorer"
             | "slime/profile"
-            | "slime/debugConfig" => {
+            | "slime/debugConfig"
+            | "slime/inspectKernel" => {
                 let out = id
                     .map(|rid| match self.unified_query(method, params) {
                         Ok(val) => vec![rpc_ok(rid, val)],
@@ -1232,23 +1233,8 @@ impl LspServer {
                     .collect();
                 Ok(obj([("functions", JsonValue::Array(fns))]))
             }
-            "slime/debugConfig" => {
-                let path = self.db.file_path(fid).unwrap_or(uri);
-                Ok(crate::json::ObjBuilder::new()
-                    .s("type", "slime")
-                    .s("request", "launch")
-                    .str("name", format!("Debug {path}"))
-                    .s("program", "slime")
-                    .val(
-                        "args",
-                        JsonValue::Array(vec![
-                            JsonValue::String("dap".to_owned()),
-                            JsonValue::String("--live".to_owned()),
-                            JsonValue::String(path.to_owned()),
-                        ]),
-                    )
-                    .build())
-            }
+            "slime/debugConfig" => Ok(self.resolve_debug_config(fid, uri, p, offset)),
+            "slime/inspectKernel" => self.inspect_kernel_json(fid, uri, p, offset),
             "slime/typeAtPoint"
             | "slime/expansionOrigin"
             | "slime/legalNextCalls"
@@ -1257,6 +1243,312 @@ impl LspServer {
             | "slime/affectedTests" => unified_query_json(&self.db, fid, method, offset),
             _ => Err(format!("unknown slime query `{method}`")),
         }
+    }
+
+    fn resolve_debug_config(
+        &self,
+        fid: FileId,
+        uri: &str,
+        params: &JsonValue,
+        offset: Option<u32>,
+    ) -> JsonValue {
+        let raw_path = self.db.file_path(fid).unwrap_or(uri);
+        let doc_path = file_uri_to_path(raw_path).unwrap_or_else(|| PathBuf::from(raw_path));
+        let manifest_info = slime_pkg::Manifest::for_source(&doc_path).ok().flatten();
+        let workspace_root = manifest_info
+            .as_ref()
+            .map(|(dir, _)| dir.clone())
+            .or_else(|| doc_path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let target = params
+            .get("target")
+            .and_then(JsonValue::as_str)
+            .filter(|t| matches!(*t, "native" | "web"))
+            .unwrap_or(match self.target {
+                TargetKind::Web => "web",
+                TargetKind::Native => "native",
+            });
+        let doc_canon = doc_path.canonicalize().ok();
+        let (package_name, manifest_path, entry_path, entry_kind, target_name) =
+            if let Some((pkg_dir, manifest)) = &manifest_info {
+                let pkg_name = manifest.package.as_ref().map(|p| p.name.clone());
+                let manifest_file = pkg_dir.join("slime.toml");
+                let matches_doc = |rel: &Path| {
+                    let cand = pkg_dir.join(rel);
+                    cand == doc_path
+                        || (doc_canon.is_some() && cand.canonicalize().ok() == doc_canon)
+                };
+                let requested = params.get("entry").and_then(JsonValue::as_str);
+                let chosen_bin = requested
+                    .and_then(|name| manifest.bins.iter().find(|b| b.name == name))
+                    .or_else(|| manifest.bins.iter().find(|b| matches_doc(&b.path)))
+                    .or_else(|| manifest.bins.first());
+                if let Some(bin) = chosen_bin {
+                    (
+                        pkg_name,
+                        Some(manifest_file),
+                        pkg_dir.join(&bin.path),
+                        "bin",
+                        Some(bin.name.clone()),
+                    )
+                } else if let Some(lib) = manifest.lib.as_ref().filter(|l| matches_doc(&l.path) || manifest.bins.is_empty()) {
+                    (
+                        pkg_name,
+                        Some(manifest_file),
+                        pkg_dir.join(&lib.path),
+                        "lib",
+                        manifest.package.as_ref().map(|p| p.name.clone()),
+                    )
+                } else {
+                    (
+                        pkg_name,
+                        Some(manifest_file),
+                        doc_path.clone(),
+                        "file",
+                        doc_path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+                    )
+                }
+            } else {
+                (
+                    None,
+                    None,
+                    doc_path.clone(),
+                    "file",
+                    doc_path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+                )
+            };
+
+        let bin_stem = target_name
+            .clone()
+            .or_else(|| package_name.clone())
+            .or_else(|| entry_path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "app".to_owned());
+        let exe_name = if cfg!(windows) && target == "native" {
+            format!("{bin_stem}.exe")
+        } else if target == "web" {
+            format!("{bin_stem}.wasm")
+        } else {
+            bin_stem.clone()
+        };
+        let candidates = [
+            workspace_root.join("dist").join(&exe_name),
+            workspace_root.join("target/debug").join(&exe_name),
+            workspace_root.join("target/release").join(&exe_name),
+            workspace_root.join("build").join(&exe_name),
+        ];
+        let found_binary = candidates.iter().find(|p| p.is_file()).cloned();
+        let binary_exists = found_binary.is_some();
+        let binary_path = found_binary.unwrap_or_else(|| candidates[0].clone());
+
+        let requested_fn = params
+            .get("fn")
+            .or_else(|| params.get("function"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        let requested_kernel = params
+            .get("gpuKernel")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        let kernel = self
+            .db
+            .inspect_kernels(fid, requested_kernel.as_deref(), offset)
+            .ok()
+            .and_then(|list| list.into_iter().next());
+        let gpu_kernel = requested_kernel.or_else(|| kernel.as_ref().map(|k| k.name.clone()));
+        let workgroups = params
+            .get("workgroups")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                kernel
+                    .as_ref()
+                    .and_then(|k| k.workgroup_size)
+                    .map(|[x, y, z]| format!("{x},{y},{z}"))
+            });
+
+        let entry_str = entry_path.to_string_lossy().into_owned();
+        let mut args = vec![
+            JsonValue::String("dap".to_owned()),
+            JsonValue::String("--live".to_owned()),
+            JsonValue::String(entry_str.clone()),
+        ];
+        if let Some(ref f) = requested_fn {
+            args.push(JsonValue::String("--fn".to_owned()));
+            args.push(JsonValue::String(f.clone()));
+        }
+        if let Some(ref gk) = gpu_kernel {
+            args.push(JsonValue::String("--gpu-kernel".to_owned()));
+            args.push(JsonValue::String(gk.clone()));
+            if let Some(ref wg) = workgroups {
+                args.push(JsonValue::String("--workgroups".to_owned()));
+                args.push(JsonValue::String(wg.clone()));
+            }
+        }
+        let label = target_name
+            .as_deref()
+            .map(|n| format!("Debug {n} ({entry_kind}, {target})"))
+            .unwrap_or_else(|| format!("Debug {entry_str}"));
+
+        crate::json::ObjBuilder::new()
+            .s("type", "slime")
+            .s("request", "launch")
+            .str("name", label)
+            .s("program", "slime")
+            .str("cwd", workspace_root.to_string_lossy().into_owned())
+            .opt("package", package_name)
+            .opt("manifestPath", manifest_path.map(|p| p.to_string_lossy().into_owned()))
+            .s("target", target)
+            .str("entry", entry_str)
+            .s("entryKind", entry_kind)
+            .opt("targetName", target_name)
+            .str("binaryPath", binary_path.to_string_lossy().into_owned())
+            .b("binaryExists", binary_exists)
+            .opt("fn", requested_fn)
+            .opt("gpuKernel", gpu_kernel)
+            .opt("workgroups", workgroups)
+            .val("args", JsonValue::Array(args))
+            .build()
+    }
+
+    fn inspect_kernel_json(
+        &self,
+        fid: FileId,
+        uri: &str,
+        params: &JsonValue,
+        offset: Option<u32>,
+    ) -> Result<JsonValue, String> {
+        let filter = params
+            .get("kernel")
+            .or_else(|| params.get("name"))
+            .or_else(|| params.get("function"))
+            .and_then(JsonValue::as_str);
+        let src = self.db.source(fid).unwrap_or("");
+        let target = match self.target {
+            TargetKind::Web => "web",
+            TargetKind::Native => "native",
+        };
+        let (kernels, errors) = match self.db.inspect_kernels(fid, filter, offset) {
+            Ok(list) => (list, Vec::new()),
+            Err(errs) => (Vec::new(), errs),
+        };
+        let items: Vec<JsonValue> = kernels
+            .into_iter()
+            .map(|k| {
+                let params_json: Vec<JsonValue> = k
+                    .params
+                    .into_iter()
+                    .map(|p| {
+                        crate::json::ObjBuilder::new()
+                            .str("name", p.name)
+                            .str("type", p.ty)
+                            .b("mutable", p.mutable)
+                            .opt("binding", p.binding)
+                            .build()
+                    })
+                    .collect();
+                let bindings_json: Vec<JsonValue> = k
+                    .bindings
+                    .into_iter()
+                    .map(|b| {
+                        crate::json::ObjBuilder::new()
+                            .str("name", b.name)
+                            .n("group", f64::from(b.group))
+                            .n("binding", f64::from(b.binding))
+                            .str("space", b.space)
+                            .str("type", b.ty)
+                            .opt("sourceTable", b.source_table)
+                            .opt("sourceColumn", b.source_column)
+                            .b("overridden", b.overridden)
+                            .build()
+                    })
+                    .collect();
+                let structs_json: Vec<JsonValue> = k
+                    .structs
+                    .into_iter()
+                    .map(|s| {
+                        let fields_json: Vec<JsonValue> = s
+                            .fields
+                            .into_iter()
+                            .map(|f| {
+                                crate::json::ObjBuilder::new()
+                                    .str("name", f.name)
+                                    .str("type", f.ty)
+                                    .opt("binding", f.binding)
+                                    .build()
+                            })
+                            .collect();
+                        crate::json::ObjBuilder::new()
+                            .str("name", s.name)
+                            .b("isCopy", s.is_copy)
+                            .val("fields", JsonValue::Array(fields_json))
+                            .build()
+                    })
+                    .collect();
+                let soa_json: Vec<JsonValue> = k
+                    .soa_columns
+                    .into_iter()
+                    .map(|c| {
+                        crate::json::ObjBuilder::new()
+                            .str("tableName", c.table_name)
+                            .str("columnName", c.column_name)
+                            .str("elemType", c.elem_ty)
+                            .val(
+                                "vertexLocation",
+                                c.vertex_location
+                                    .map_or(JsonValue::Null, |v| JsonValue::Number(f64::from(v))),
+                            )
+                            .b("referenced", c.referenced)
+                            .build()
+                    })
+                    .collect();
+                let wg_json = k.workgroup_size.map_or(JsonValue::Null, |[x, y, z]| {
+                    JsonValue::Array(vec![
+                        JsonValue::Number(f64::from(x)),
+                        JsonValue::Number(f64::from(y)),
+                        JsonValue::Number(f64::from(z)),
+                    ])
+                });
+                let pw_json = k.pointwise.map_or(JsonValue::Null, |pw| {
+                    crate::json::ObjBuilder::new()
+                        .n("width", f64::from(pw.width))
+                        .strs("inputs", pw.inputs)
+                        .str("output", pw.output)
+                        .str("count", pw.count)
+                        .build()
+                });
+                let range_json = k
+                    .span
+                    .map_or(JsonValue::Null, |sp| self.span_range(fid, src, sp));
+                crate::json::ObjBuilder::new()
+                    .str("name", k.name)
+                    .str("stage", k.stage)
+                    .str("signature", k.signature)
+                    .val("range", range_json)
+                    .val("workgroupSize", wg_json)
+                    .val("params", JsonValue::Array(params_json))
+                    .val(
+                        "return",
+                        crate::json::ObjBuilder::new()
+                            .str("type", k.return_ty)
+                            .opt("binding", k.return_binding)
+                            .build(),
+                    )
+                    .val("bindings", JsonValue::Array(bindings_json))
+                    .val("structs", JsonValue::Array(structs_json))
+                    .val("soaColumns", JsonValue::Array(soa_json))
+                    .n("usedColumns", k.used_columns as f64)
+                    .n("prunedColumns", k.pruned_columns as f64)
+                    .val("pointwise", pw_json)
+                    .build()
+            })
+            .collect();
+        Ok(crate::json::ObjBuilder::new()
+            .n("schema_version", 1.0)
+            .s("uri", uri)
+            .s("target", target)
+            .val("kernels", JsonValue::Array(items))
+            .strs("errors", errors)
+            .build())
     }
 
     fn build_refactor_plan(

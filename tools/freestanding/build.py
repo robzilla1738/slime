@@ -89,6 +89,44 @@ def build(args, work):
     bound = sum(app_frames.values()) + sum(core_frames.values()) + board.interrupt_bytes
     if bound > args.stack:
         raise ValueError(f"static stack bound {bound} exceeds reservation {args.stack}")
+    slime_bin = os.getenv("SLIME_BIN", "slime")
+    app_stack_budget = args.stack - sum(core_frames.values())
+    bounds_cmd = [
+        slime_bin, "check", "--bounds",
+        "--bounds-chip", args.board,
+        "--bounds-entry", "step",
+        "--no-alloc",
+        "--max-stack", str(app_stack_budget),
+        "--json",
+    ]
+    if args.max_steps is not None:
+        bounds_cmd.extend(["--max-steps", str(args.max_steps)])
+    if args.max_time_ns is not None:
+        bounds_cmd.extend(["--max-time-ns", str(args.max_time_ns)])
+    if args.max_alloc is not None:
+        bounds_cmd.extend(["--max-alloc", str(args.max_alloc)])
+    bounds_cmd.append(str(args.source))
+    bounds_proc = subprocess.run(bounds_cmd, capture_output=True, text=True, check=False)
+    if bounds_proc.returncode != 0:
+        detail = bounds_proc.stderr.strip() or bounds_proc.stdout.strip()
+        raise ValueError(f"static bounds verification failed: {detail}")
+    bounds_payload = json.loads(bounds_proc.stdout)
+    reports = bounds_payload.get("bounds") or []
+    step_report = next((r for r in reports if r.get("func") == "step"), None)
+    if step_report is None:
+        raise ValueError("static bounds verification missing report for `step`")
+    call_chain = step_report.get("stack_call_chain") or []
+    missing_su = [fn for fn in call_chain if fn not in app_frames]
+    machine_su = None
+    if not missing_su:
+        su_proc = subprocess.run(
+            [*bounds_cmd[:-1], "--stack-usage", str(work / "program.su"), str(args.source)],
+            capture_output=True, text=True, check=False,
+        )
+        if su_proc.returncode != 0:
+            detail = su_proc.stderr.strip() or su_proc.stdout.strip()
+            raise ValueError(f"machine stack-usage verification failed: {detail}")
+        machine_su = json.loads(su_proc.stdout).get("machine_stack")
     image = work / "device.elf"
     run("ld.lld", "--no-undefined", "--gc-sections", "--no-relax",
         f"--defsym=STACK_BYTES={args.stack}", "-T", DEVICE / f"{args.board}.ld",
@@ -108,6 +146,12 @@ def build(args, work):
         "requires": sorted(imports), "undefined": unresolved, "flash_bytes": flash,
         "panic": args.panic, "allocator": False, "scheduler": False,
         "sha256": {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in (image, binary)},
+        "bounds": {
+            "report": step_report,
+            "machine_stack": machine_su,
+            "machine_stack_su_verified": machine_su is not None,
+            "machine_stack_inlined_omitted": missing_su,
+        },
     }
     # Do not publish a partial image after a compiler, linker or budget failure.
     args.out.mkdir(parents=True, exist_ok=True)
@@ -126,6 +170,9 @@ def main():
     parser.add_argument("--input", choices=["uart", "tick"], default="uart")
     parser.add_argument("--panic", choices=["halt", "break"], default="halt")
     parser.add_argument("--max-flash", type=int)
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--max-time-ns", type=int)
+    parser.add_argument("--max-alloc", type=int)
     args = parser.parse_args()
     if not 0 < args.stack < 2**32 or args.stack % 16:
         parser.error("--stack requires a positive multiple of 16")

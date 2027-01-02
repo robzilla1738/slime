@@ -1,2 +1,4 @@
-slime upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N] [--check] [--json]
-                                                 Check compiler and slime.lock against a security advisory feed
+slime upgrade [<dir>] [--advisories FILE] [--advisory-sig FILE] [--advisory-pubkey HEX] [--min-seq N]
+                  [--manifest FILE --manifest-sig FILE --manifest-pubkey HEX] [--artifact FILE]
+                  [--tag TAG] [--current-version VER] [--check] [--json]
+                                                 Check advisories or verify a signed offline release manifest

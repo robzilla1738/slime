@@ -7,7 +7,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"check"##,
     about: r##"Parse, resolve, and type-check source or package"##,
     help: &[
-        HelpBlock { order: 21, text: r##"  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--verify-contracts] [--gpu-target PROFILE] [--json]
+        HelpBlock { order: 21, text: r##"  check <file|pkg> [--locked] [--offline] [--watch [--stdin]] [--verify-contracts] [--gpu-target PROFILE] [--bounds] [--json]
       --watch --json --stdin emits startup, then one report per check line. EOF exits.
                                                  Parse, resolve, and type-check source or package"## },
     ],
@@ -22,6 +22,15 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--target-triple"##], value: Some(r##"TRIPLE"##), help: r##"Check target conditions against a P08 target id, triple, or alias"## },
         OptionSpec { flags: &[r##"--gpu-target"##], value: Some(r##"PROFILE"##), help: r##"Check @gpu/@cpu_gpu functions against legacy|portable|metal profile"## },
         OptionSpec { flags: &[r##"--verify-contracts"##], value: None, help: r##"Run C05 contract proof ladder on functions after type-checking"## },
+        OptionSpec { flags: &[r##"--bounds"##], value: None, help: r##"Run K02 static WCET, stack, allocation, and step bounds verification"## },
+        OptionSpec { flags: &[r##"--bounds-chip"##], value: Some(r##"CHIP"##), help: r##"Chip model for --bounds (cortex-m4|mps2-an386|fe310|sifive_e)"## },
+        OptionSpec { flags: &[r##"--bounds-entry"##], value: Some(r##"FN"##), help: r##"Root function for --bounds (defaults to step, main, or public roots)"## },
+        OptionSpec { flags: &[r##"--max-stack"##], value: Some(r##"BYTES"##), help: r##"Fail --bounds when worst-case stack exceeds BYTES"## },
+        OptionSpec { flags: &[r##"--max-alloc"##], value: Some(r##"BYTES"##), help: r##"Fail --bounds when worst-case heap allocation exceeds BYTES"## },
+        OptionSpec { flags: &[r##"--max-steps"##], value: Some(r##"N"##), help: r##"Fail --bounds when worst-case MIR steps exceed N"## },
+        OptionSpec { flags: &[r##"--max-time-ns"##], value: Some(r##"NS"##), help: r##"Fail --bounds when worst-case chip time exceeds NS"## },
+        OptionSpec { flags: &[r##"--no-alloc"##], value: None, help: r##"Forbid all reachable heap allocations during --bounds"## },
+        OptionSpec { flags: &[r##"--stack-usage"##], value: Some(r##"FILE"##), help: r##"Validate machine stack frames from a Clang -fstack-usage (.su) file"## },
         OptionSpec { flags: &[r##"--features"##], value: Some(r##"LIST"##), help: r##"Comma-separated additive package features to enable"## },
         OptionSpec { flags: &[r##"--release"##], value: None, help: r##"Enforce release-profile restrictions"## },
     ],
@@ -163,6 +172,182 @@ fn mir_diags_to_diagnostics(diags: Vec<slime_mir::MirDiagnostic>) -> Vec<Diagnos
             diag
         })
         .collect()
+}
+
+fn resolve_bounds_chip(name: Option<&str>) -> Result<slime_mir::bounds::ChipModel, String> {
+    match name.unwrap_or("cortex-m4") {
+        "cortex-m4" | "cortex-m4-25mhz" | "mps2-an386" | "thumbv7em-none-eabihf" => {
+            Ok(slime_mir::bounds::ChipModel::cortex_m4_25mhz())
+        }
+        "fe310" | "fe310-rv32imac-16mhz" | "sifive_e" | "riscv32-unknown-none-elf" => {
+            Ok(slime_mir::bounds::ChipModel::fe310_rv32imac_16mhz())
+        }
+        other => Err(format!(
+            "unknown `--bounds-chip` `{other}` (expected cortex-m4|mps2-an386|fe310|sifive_e)"
+        )),
+    }
+}
+
+type BoundsCheckOutput = (
+    Vec<slime_mir::bounds::BoundReport>,
+    Option<slime_mir::bounds::MachineStackReport>,
+    Vec<Diagnostic>,
+);
+
+fn check_mir_bounds(
+    mir: &slime_mir::Module,
+    args: &CheckArgs,
+) -> Result<BoundsCheckOutput, String> {
+    let chip = resolve_bounds_chip(args.bounds_chip.as_deref())?;
+    let mut cfg = slime_mir::bounds::BoundConfig::for_chip(chip);
+    cfg.alloc_policy = if args.no_alloc {
+        slime_mir::bounds::AllocPolicy::ForbidAll
+    } else {
+        slime_mir::bounds::AllocPolicy::BoundKnown
+    };
+    cfg.stack_limit_bytes = args.max_stack;
+    cfg.alloc_limit_bytes = args.max_alloc;
+    cfg.step_limit = args.max_steps;
+    cfg.time_limit_ns = args.max_time_ns;
+
+    let root = if let Some(entry) = args.bounds_entry.as_deref() {
+        Some(
+            mir.func_by_name(entry)
+                .ok_or_else(|| format!("`--bounds-entry` function `{entry}` not found"))?
+                .id,
+        )
+    } else if let Some(step) = mir.func_by_name("step") {
+        Some(step.id)
+    } else {
+        mir.func_by_name("main").map(|f| f.id)
+    };
+
+    let reports = match root {
+        Some(fid) => match slime_mir::bounds::analyze_function(mir, fid, &cfg) {
+            Ok(r) => vec![r],
+            Err(diags) => return Ok((Vec::new(), None, mir_diags_to_diagnostics(diags))),
+        },
+        None => match slime_mir::bounds::analyze_module(mir, &cfg) {
+            Ok(rs) => rs,
+            Err(diags) => return Ok((Vec::new(), None, mir_diags_to_diagnostics(diags))),
+        },
+    };
+
+    let machine_stack = if let Some(su_path) = args.stack_usage.as_deref() {
+        let su_text = fs::read_to_string(su_path)
+            .map_err(|e| format!("failed to read `--stack-usage` file `{su_path}`: {e}"))?;
+        let fid = root
+            .or_else(|| reports.first().map(|r| r.func))
+            .ok_or_else(|| "`--stack-usage` requires an analyzable root function".to_owned())?;
+        match slime_mir::bounds::verify_machine_stack_su(mir, fid, &su_text, &chip) {
+            Ok(rep) => {
+                if let Some(limit) = args.max_stack {
+                    if rep.stack_bytes > limit {
+                        return Ok((
+                            reports,
+                            Some(rep.clone()),
+                            vec![Diagnostic::error(format!(
+                                "machine stack bound {} B exceeds limit {limit} B",
+                                rep.stack_bytes
+                            ))
+                            .with_code("E_BOUND_LIMIT_EXCEEDED")],
+                        ));
+                    }
+                }
+                Some(rep)
+            }
+            Err(diags) => return Ok((reports, None, mir_diags_to_diagnostics(diags))),
+        }
+    } else {
+        None
+    };
+
+    Ok((reports, machine_stack, Vec::new()))
+}
+
+fn format_bounds_json(
+    mir: &slime_mir::Module,
+    reports: &[slime_mir::bounds::BoundReport],
+    machine_stack: Option<&slime_mir::bounds::MachineStackReport>,
+) -> String {
+    let items: Vec<String> = reports
+        .iter()
+        .map(|r| {
+            let chain: Vec<String> = r
+                .stack_call_chain
+                .iter()
+                .map(|fid| {
+                    let name = mir
+                        .functions
+                        .get(fid.index())
+                        .map_or("?", |f| f.name.as_str());
+                    format!("\"{}\"", json_escape(name))
+                })
+                .collect();
+            format!(
+                "{{\"func\":\"{}\",\"chip\":\"{}\",\"steps\":{},\"stack_bytes\":{},\"self_frame_bytes\":{},\"alloc_bytes\":{},\"is_allocation_free\":{},\"chip_cycles\":{},\"chip_time_ns\":{},\"stack_call_chain\":[{}]}}",
+                json_escape(&r.func_name),
+                json_escape(r.chip_name),
+                r.steps,
+                r.stack_bytes,
+                r.self_frame_bytes,
+                r.alloc_bytes,
+                r.is_allocation_free,
+                r.chip_cycles,
+                r.chip_time_ns,
+                chain.join(","),
+            )
+        })
+        .collect();
+    let su_json = match machine_stack {
+        Some(ms) => {
+            let chain: Vec<String> = ms
+                .call_chain
+                .iter()
+                .map(|n| format!("\"{}\"", json_escape(n)))
+                .collect();
+            format!(
+                "{{\"stack_bytes\":{},\"interrupt_frame_bytes\":{},\"call_chain\":[{}]}}",
+                ms.stack_bytes,
+                ms.interrupt_frame_bytes,
+                chain.join(","),
+            )
+        }
+        None => "null".to_owned(),
+    };
+    format!(
+        "{{\"ok\":true,\"bounds\":[{}],\"machine_stack\":{su_json}}}",
+        items.join(",")
+    )
+}
+
+fn format_bounds_human(
+    reports: &[slime_mir::bounds::BoundReport],
+    machine_stack: Option<&slime_mir::bounds::MachineStackReport>,
+) -> String {
+    let mut out = String::new();
+    for r in reports {
+        out.push_str(&format!(
+            "bounds ok: {} on {} (steps={}, stack={} B, alloc={} B, cycles={}, time={} ns, no_alloc={})\n",
+            r.func_name,
+            r.chip_name,
+            r.steps,
+            r.stack_bytes,
+            r.alloc_bytes,
+            r.chip_cycles,
+            r.chip_time_ns,
+            r.is_allocation_free,
+        ));
+    }
+    if let Some(ms) = machine_stack {
+        out.push_str(&format!(
+            "machine stack ok: {} B (interrupt={} B, chain={})\n",
+            ms.stack_bytes,
+            ms.interrupt_frame_bytes,
+            ms.call_chain.join(" -> "),
+        ));
+    }
+    out
 }
 
 fn verify_file_contracts(path: &str, source: &str) -> Result<Vec<Diagnostic>, String> {
@@ -358,6 +543,26 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
                         return Ok(1);
                     }
                 }
+                if args.bounds {
+                    let (reports, machine_stack, bdiags) = check_mir_bounds(&pkg.mir, args)?;
+                    if !bdiags.is_empty() {
+                        if json && grouped {
+                            let digest = pkg_snapshot_digest(&pkg_dir);
+                            println!("{}", slime_diagnostics::render_diagnostics_grouped_json(&bdiags, &sources, digest.as_deref(), Some("fix bounds violation")));
+                        } else if json {
+                            println!("{}", render_mapped_diags(&sources, &bdiags, true));
+                        } else {
+                            eprint!("{}", render_mapped_diags(&sources, &bdiags, false));
+                        }
+                        return Ok(1);
+                    }
+                    if json {
+                        println!("{}", format_bounds_json(&pkg.mir, &reports, machine_stack.as_ref()));
+                    } else {
+                        print!("{}", format_bounds_human(&reports, machine_stack.as_ref()));
+                    }
+                    return Ok(0);
+                }
                 if !locked {
                     if let Some(warning) = stale_lockfile_warning(&pkg_dir, &pkg.lockfile, opts.target) {
                         check.diagnostics.push(warning);
@@ -435,6 +640,15 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
         if verify_contracts && !diags.iter().any(Diagnostic::is_error) {
             diags.extend(verify_file_contracts(file, &source)?);
         }
+        if args.bounds && !diags.iter().any(Diagnostic::is_error) {
+            let (hir, check) = slime_lower::compile_source_with_edition(&source, edition)
+                .map_err(|ds| render_diags(file, &source, &ds, false))?;
+            let stem = module_stem(file);
+            let mir = slime_lower::lower_to_mir_with_profile(&stem, &hir, &check, profile)
+                .map_err(|ds| render_diags(file, &source, &ds, false))?;
+            let (_, _, bdiags) = check_mir_bounds(&mir, args)?;
+            diags.extend(bdiags);
+        }
         let has_errors = diags
             .iter()
             .any(|d| d.severity == slime_diagnostics::Severity::Error);
@@ -469,6 +683,23 @@ fn cmd_check_with_mode(args: &CheckArgs) -> Result<i32, String> {
     };
     if verify_contracts && !diags.iter().any(Diagnostic::is_error) {
         diags.extend(verify_file_contracts(file, &source)?);
+    }
+    if args.bounds && !diags.iter().any(Diagnostic::is_error) {
+        let (hir, check) = slime_lower::compile_source_with_edition(&source, edition)
+            .map_err(|ds| render_diags(file, &source, &ds, false))?;
+        let stem = module_stem(file);
+        let mir = slime_lower::lower_to_mir_with_profile(&stem, &hir, &check, profile)
+            .map_err(|ds| render_diags(file, &source, &ds, false))?;
+        let (reports, machine_stack, bdiags) = check_mir_bounds(&mir, args)?;
+        if bdiags.is_empty() {
+            if json {
+                println!("{}", format_bounds_json(&mir, &reports, machine_stack.as_ref()));
+            } else {
+                print!("{}", format_bounds_human(&reports, machine_stack.as_ref()));
+            }
+            return Ok(0);
+        }
+        diags.extend(bdiags);
     }
     let has_errors = diags
         .iter()
@@ -508,8 +739,26 @@ struct CheckArgs {
     target_triple: Option<String>,
     gpu_target: Option<String>,
     verify_contracts: bool,
+    bounds: bool,
+    bounds_chip: Option<String>,
+    bounds_entry: Option<String>,
+    max_stack: Option<u64>,
+    max_alloc: Option<u64>,
+    max_steps: Option<u64>,
+    max_time_ns: Option<u64>,
+    no_alloc: bool,
+    stack_usage: Option<String>,
     features: Vec<String>,
     release: bool,
+}
+
+fn parse_u64_opt(args: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    *i += 1;
+    let raw = args
+        .get(*i)
+        .ok_or_else(|| format!("missing value after `{flag}`"))?;
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`"))
 }
 
 fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
@@ -524,6 +773,15 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     let mut target_triple = None;
     let mut gpu_target = None;
     let mut verify_contracts = false;
+    let mut bounds = false;
+    let mut bounds_chip = None;
+    let mut bounds_entry = None;
+    let mut max_stack = None;
+    let mut max_alloc = None;
+    let mut max_steps = None;
+    let mut max_time_ns = None;
+    let mut no_alloc = false;
+    let mut stack_usage = None;
     let mut features = Vec::new();
     let mut release = false;
     let mut i = 0;
@@ -537,6 +795,28 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
             "--grouped" => grouped = true,
             "--release" => release = true,
             "--verify-contracts" => verify_contracts = true,
+            "--bounds" => bounds = true,
+            "--no-alloc" => no_alloc = true,
+            "--bounds-chip" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--bounds-chip`".to_owned())?;
+                let _ = resolve_bounds_chip(Some(val))?;
+                bounds_chip = Some(val.clone());
+            }
+            "--bounds-entry" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--bounds-entry`".to_owned())?;
+                bounds_entry = Some(val.clone());
+            }
+            "--max-stack" => max_stack = Some(parse_u64_opt(args, &mut i, "--max-stack")?),
+            "--max-alloc" => max_alloc = Some(parse_u64_opt(args, &mut i, "--max-alloc")?),
+            "--max-steps" => max_steps = Some(parse_u64_opt(args, &mut i, "--max-steps")?),
+            "--max-time-ns" => max_time_ns = Some(parse_u64_opt(args, &mut i, "--max-time-ns")?),
+            "--stack-usage" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| "missing value after `--stack-usage`".to_owned())?;
+                stack_usage = Some(val.clone());
+            }
             "--gpu-target" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| "missing value after `--gpu-target`".to_owned())?;
@@ -577,7 +857,9 @@ fn parse_check(args: &[String]) -> Result<CheckArgs, String> {
     }
     Ok(CheckArgs {
         file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
-        watch, stdin, locked, offline, json, grouped, target, target_triple, gpu_target, verify_contracts, features, release,
+        watch, stdin, locked, offline, json, grouped, target, target_triple, gpu_target, verify_contracts,
+        bounds, bounds_chip, bounds_entry, max_stack, max_alloc, max_steps, max_time_ns, no_alloc, stack_usage,
+        features, release,
     })
 }
 

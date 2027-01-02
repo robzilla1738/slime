@@ -1157,6 +1157,78 @@ def _rehearse_linux_deb(
     }
 
 
+def verify_nsis_script(
+    nsi_path: Path,
+    expected_id: str,
+    expected_slug: str,
+    expected_version: str,
+) -> dict[str, Any]:
+    """Validate a generated Windows NSIS script for identity, upgrade, and data-safety invariants."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not nsi_path.is_file():
+        return {
+            "ok": False,
+            "format": "nsis",
+            "script": str(nsi_path),
+            "errors": [f"missing NSIS script: {nsi_path}"],
+            "warnings": warnings,
+        }
+    raw = nsi_path.read_bytes()
+    text = raw.decode("utf-8", errors="replace")
+    ver_core = re.split(r"[-+]", expected_version, maxsplit=1)[0]
+    ver_parts = [p for p in ver_core.split(".") if p.isdigit()]
+    while len(ver_parts) < 4:
+        ver_parts.append("0")
+    vi_ver = ".".join(ver_parts[:4])
+    required = [
+        ("Unicode True", "missing Unicode True directive"),
+        ('!include "MUI2.nsh"', "missing MUI2.nsh include"),
+        (f'InstallDirRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{expected_id}"', "missing HKCU InstallDirRegKey"),
+        (f'DisplayVersion" "{expected_version}"', "missing or mismatched DisplayVersion"),
+        (f'VIProductVersion "{vi_ver}"', "missing or mismatched VIProductVersion"),
+        ("PreviousVersion", "missing PreviousVersion upgrade tracking"),
+        ("WriteUninstaller", "missing WriteUninstaller"),
+        ("CreateShortcut", "missing Start Menu CreateShortcut"),
+        (f'"{expected_slug}.exe"', "missing staged executable entry"),
+        ("RequestExecutionLevel user", "missing per-user RequestExecutionLevel"),
+    ]
+    for needle, msg in required:
+        if needle not in text:
+            errors.append(msg)
+    if re.search(r"(?i)\brmdir\s+/r\b", text):
+        errors.append("unsafe recursive RMDir /r in uninstall script (must preserve user documents)")
+    host_leaks = ensure_no_host_paths_bytes(raw)
+    if host_leaks:
+        errors.append(f"host path leak in NSIS script: {host_leaks}")
+    installer_guess = nsi_path.parent.parent
+    setup_exes = sorted(installer_guess.glob(f"{expected_slug}-{expected_version}-*-setup.exe"))
+    installer_ok: bool | None = None
+    installer_sha256: str | None = None
+    installer_path: str | None = None
+    if setup_exes:
+        exe = setup_exes[0]
+        installer_path = str(exe)
+        data = exe.read_bytes()
+        installer_sha256 = sha256_file(exe)
+        installer_ok = len(data) >= 64 and data[:2] == b"MZ"
+        if not installer_ok:
+            errors.append(f"NSIS installer is not a valid PE executable: {exe.name}")
+    else:
+        warnings.append("NSIS setup.exe not built (makensis unavailable or not invoked)")
+    return {
+        "ok": not errors,
+        "format": "nsis",
+        "script": str(nsi_path),
+        "script_sha256": hashlib.sha256(raw).hexdigest(),
+        "installer": installer_path,
+        "installer_ok": installer_ok,
+        "installer_sha256": installer_sha256,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 def cmd_package(args: argparse.Namespace) -> int:
     slime = Path(args.slime).resolve()
     out_dir = Path(args.out).resolve()
@@ -1187,6 +1259,8 @@ def cmd_package(args: argparse.Namespace) -> int:
             built_bin = exe_cands[0]
 
         fmt = args.format
+        fmt_parts = {part.strip().lower() for part in fmt.split(",") if part.strip()}
+        is_nsis = "nsis" in fmt_parts or "windows" in fmt_parts or (sys.platform == "win32" and fmt == "all")
         pkg_cmd = [
             str(slime),
             "package",
@@ -1207,6 +1281,36 @@ def cmd_package(args: argparse.Namespace) -> int:
             str(app_out),
             "--json",
         ]
+        if is_nsis:
+            pkg_proc = subprocess.run(pkg_cmd, check=False, capture_output=True, text=True)
+            nsi_path = app_out / f".nsis-{spec.slug}" / f"{spec.slug}.nsi"
+            nsis_manifest = app_out / f".nsis-{spec.slug}" / "manifest.json"
+            script_check = verify_nsis_script(nsi_path, spec.app_id, spec.slug, args.version)
+            makensis_missing = pkg_proc.returncode != 0 and "makensis" in (pkg_proc.stderr + pkg_proc.stdout)
+            if pkg_proc.returncode != 0 and not makensis_missing:
+                raise RuntimeError(f"slime package --format nsis failed:\n{pkg_proc.stdout}\n{pkg_proc.stderr}")
+            installer_path = Path(script_check["installer"]) if script_check.get("installer") else None
+            if installer_path is not None and installer_path.is_file():
+                produced_files.append(installer_path)
+            origin_ok = bool(script_check["ok"]) and pkg_proc.returncode == 0
+            if makensis_missing:
+                script_check["warnings"].append("makensis missing on host; installer executable not compiled")
+                script_check["makensis_missing"] = True
+            report_apps.append({
+                "app": spec.key,
+                "id": spec.app_id,
+                "version": args.version,
+                "format": "nsis",
+                "script": str(nsi_path),
+                "manifest": str(nsis_manifest) if nsis_manifest.is_file() else None,
+                "installer": str(installer_path) if installer_path else None,
+                "makensis_missing": makensis_missing,
+                "origin": {"ok": origin_ok, "checks": [script_check]},
+                "bytes": None,
+                "symbols_archive": None,
+                "rehearsal": None,
+            })
+            continue
         pkg_proc = subprocess.run(pkg_cmd, check=True, capture_output=True, text=True)
         pkg_json = json.loads(pkg_proc.stdout.strip().splitlines()[-1])
 
@@ -1410,6 +1514,8 @@ def cmd_verify_origin(args: argparse.Namespace) -> int:
     elif args.kind == "app":
         dsym = Path(args.dsym).resolve() if args.dsym else None
         res = verify_macos_app(path, spec.app_id, spec.slug, dsym)
+    elif args.kind == "nsis":
+        res = verify_nsis_script(path, spec.app_id, spec.slug, args.version)
     else:
         raise ValueError(f"unsupported kind: {args.kind}")
     print(json.dumps(res, indent=2))
@@ -1435,7 +1541,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pkg.set_defaults(func=cmd_package)
 
     p_ver = sub.add_parser("verify-origin", help="Verify a single packaged artifact.")
-    p_ver.add_argument("kind", choices=["deb", "appdir", "app"])
+    p_ver.add_argument("kind", choices=["deb", "appdir", "app", "nsis"])
     p_ver.add_argument("artifact")
     p_ver.add_argument("--app", choices=sorted(APPS), required=True)
     p_ver.add_argument("--version", default="0.1.0")

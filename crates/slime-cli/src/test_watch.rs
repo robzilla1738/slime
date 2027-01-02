@@ -455,7 +455,9 @@ fn relocate_suffix(
         }
         let old = f.span;
         let next = shift(old)?;
-        if old != next && !f.relocate_source_spans_in_place(old, next) {
+        if (!old.is_synthetic() && !f.all_spans_within(old))
+            || (old != next && !f.relocate_source_spans_in_place(old, next))
+        {
             return None;
         }
     }

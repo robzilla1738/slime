@@ -2,7 +2,10 @@
 
 use std::fs;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn check_coff(bytes: &[u8]) {
     assert!(bytes.len() >= 20);
@@ -15,7 +18,8 @@ fn check_archive(triple: &str, check_object: fn(&[u8])) {
         .duration_since(UNIX_EPOCH)
         .expect("clock after Unix epoch")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("coff-{}-{nonce}", std::process::id()));
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("coff-{}-{seq}-{nonce}", std::process::id()));
     fs::create_dir(&root).expect("create source directory");
     let src = root.join("math.slime");
     fs::write(&src, "pub fn rem(x: f32, y: f32) -> f32 { x % y }\n").expect("write math fixture");

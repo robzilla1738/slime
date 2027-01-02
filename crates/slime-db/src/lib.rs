@@ -21,7 +21,10 @@ pub mod queries;
 pub mod refactor;
 pub mod workspace;
 
-pub use codelens::CodeLensInfo;
+pub use codelens::{
+    CodeLensInfo, KernelBindingInfo, KernelFieldInfo, KernelInfo, KernelParamInfo,
+    KernelPointwiseInfo, KernelSoaColumnInfo, KernelStructInfo,
+};
 pub use db::{QueryError, SlimeDb, UpdateReport};
 pub use hash::{compute_def_fingerprints, DefFingerprint, FileFingerprints};
 pub use index::{
