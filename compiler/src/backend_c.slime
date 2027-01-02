@@ -143,7 +143,7 @@ fn mangle_ty(t: str) -> String {
     if t == "bool" || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" ||
        t == "i8" || t == "i16" || t == "i32" || t == "i64" ||
        t == "usize" || t == "isize" || t == "f32" || t == "f64" ||
-       t == "char" || t == "str" || t == "String" || t == "IoError" {
+       t == "char" || t == "str" || t == "String" || t == "IoError" || t == "HistoryError" || t == "TapeError" {
         return String.from(t)
     }
     if t.starts_with("Vec<") {
@@ -220,9 +220,13 @@ fn c_ty(t: str) -> String {
     if t == "TableStats" { return String.from("slime_table_stats") }
     if t == "AtomicU64" { return String.from("slime_atomic_u64") }
     if t == "AtomicBool" { return String.from("slime_atomic_bool") }
+    if t.starts_with("Tape<") { return String.from("slime_replay_tape") }
+    if t.starts_with("Run<") { return String.from("slime_replay_run") }
+    if t.starts_with("Branch<") { return String.from("slime_replay_branch") }
     if t.starts_with("table<") { return String.from("slime_table") }
     if t.starts_with("Id<") { return String.from("slime_table_id") }
     if t == "CapacityError" { return String.from("uint8_t") }
+    if t == "HistoryError" || t == "TapeError" { return String.from("uint32_t") }
     if t.starts_with("mut ") {
         let mut pointer = c_ty(t[4usize..t.len()])
         pointer.push_str(" *")
@@ -280,13 +284,18 @@ fn register_ty(mut reg: GenReg, t: str) {
         }
         return
     }
+    if t.starts_with("Tape<") || t.starts_with("Run<") || t.starts_with("Branch<") {
+        let args = split_top_comma(generic_inner(t))
+        for i in 0usize..args.len() { register_ty(mut reg, args[i].as_str()) }
+        return
+    }
     if t.starts_with("table<") || t.starts_with("Id<") {
         register_ty(mut reg, generic_inner(t))
         return
     }
     if t.starts_with("mut ") { register_ty(mut reg, t[4usize..t.len()]); return }
     if t.len() == 0usize || t == "()" || t == "unknown" || t == "never" || t == "bool" ||
-       t == "str" || t == "String" || t == "char" || t == "IoError" ||
+       t == "str" || t == "String" || t == "char" || t == "IoError" || t == "HistoryError" || t == "TapeError" || t == "Tape" ||
        is_int_ty(t) || is_float_ty(t) || t == "Vec<u8>" || t == "[u8]" ||
        t == "Result<f32,FmtError>" || t == "Result<f64,FmtError>" ||
        t == "Option<String>" || t == "Result<Vec<u8>,IoError>" || t == "Result<(),IoError>" ||
@@ -773,6 +782,7 @@ fn c_ty_ready(prog: ResolvedProgram, t: str, done: [String]) -> bool {
         if !c_ty(t).starts_with("sl_g_") { return true }
         return has_str(done, t)
     }
+    if t.starts_with("DiffWitness<") { return has_str(done, t) }
     if is_struct_ty(prog, base_type_head(t)) || (is_enum_ty(prog, t) && enum_has_payload(prog, t)) {
         return has_str(done, t)
     }
@@ -1250,7 +1260,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     None => match constant_at(cg.checked, cg.mod_off + eu) {
                         Some(_) => cg.checked.expr_types[cg.mod_off + eu].clone(),
                         None => {
-                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "Stdio" || nm == "IoError" || nm == "FmtError" || nm == "AtomicU64" || nm == "AtomicBool" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
+                            if nm == "String" || nm == "Vec" || nm == "Fs" || nm == "Process" || nm == "Console" || nm == "Stdio" || nm == "IoError" || nm == "FmtError" || nm == "AtomicU64" || nm == "AtomicBool" || nm == "Tape" || is_enum_ty(prog, type_key(ast, nm).as_str()) || is_struct_ty(prog, type_key(ast, nm).as_str()) {
                                 type_key(ast, nm)
                             } else {
                                 String.from(expected)
@@ -1289,6 +1299,11 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
 
             let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
             if bt == "TableStats" { return String.from("usize") }
+            if bt.starts_with("DiffWitness<") {
+                let f = projection(ast, eu, cg.descriptors.as_slice())
+                if f == "tick" { return String.from("u32") }
+                return unwrap_gen(bt.as_str(), "DiffWitness<")
+            }
             let fnm_s = projection(ast, eu, cg.descriptors.as_slice())
             let fnm = fnm_s.as_str()
             if bt.starts_with("(") && bt.ends_with(")") {
@@ -1339,6 +1354,7 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                     }
                     if fnm == "Ok" || fnm == "Err" { return String.from(expected) }
                     if fnm == "println" || fnm == "print" || fnm == "eprintln" { return String.from("()") }
+                    if fnm == "simulate" { return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str()) }
                     match find_fn_sig(cg, fnm, "") {
                         Some(si) => cg.fns[si].ret_ty.clone(),
                         None => {
@@ -1412,7 +1428,8 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
                 cg.checked.view_sources[cg.mod_off + eu] != NO_NODE {
                 return cg.checked.expr_types[cg.mod_off + eu].clone()
             }
-            let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, "unknown")
+            let m_hint = if (ast.exprs[eu].text == "as_slice" || ast.exprs[eu].text == "as_mut_slice") && expected.starts_with("[") { expected } else { "unknown" }
+            let bt = infer_ty(prog, ast, cg, ast.exprs[eu].a, m_hint)
             let m_s = ast.exprs[eu].text.clone()
             let m = m_s.as_str()
             if bt == "String" && m == "from_utf8" { return String.from("Result<String,str>") }
@@ -1423,8 +1440,11 @@ fn infer_ty(prog: ResolvedProgram, ast: Ast, cg: Cg, eid: u32, expected: str) ->
             }
             if bt == "AtomicBool" {
                 if m == "new" { return String.from("AtomicBool") }
-                if m == "load" || m == "swap" || m == "compare_exchange" { return String.from("bool") }
+                if m == "load" || m == "swap" { return String.from("bool") }
                 if m == "store" { return String.from("()") }
+            }
+            if bt == "Tape" || bt.starts_with("Tape<") || bt.starts_with("Run<") || bt.starts_with("Branch<") {
+                return concrete_type(ast, cg.checked.instances, cg.active, checked.as_str())
             }
             if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") { return String.from("String") }
             if bt == "Vec" && (m == "new" || m == "with_capacity") {
@@ -2444,7 +2464,8 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 let records = cg.reg.records.len()
                 register_ty(mut cg.reg, inf.as_str())
                 if cg.reg.records.len() > records { collect_record_owners(prog, mut cg) }
-                let mut rhs = emit_expr(prog, ast, mut cg, st_ex, inf.as_str())
+                let wild_place = st_else == NO_NODE && match ast.pats[st_pat.to_usize()].kind { .Wild => is_place_expr(ast, st_ex), _ => false }
+                let mut rhs = if wild_place { emit_borrowed(prog, ast, mut cg, st_ex, inf.as_str()) } else { emit_expr(prog, ast, mut cg, st_ex, inf.as_str()) }
                 if inf.starts_with("[") && inf.ends_with("]") {
                     let (_, width) = split_array_ty(inf.as_str())
                     if width.len() == 0usize {
@@ -2484,7 +2505,8 @@ fn emit_block_stmts(prog: ResolvedProgram, ast: Ast, mut cg: Cg, bid: u32, expec
                 } else {
                     match ast.pats[st_pat.to_usize()].kind {
                         .Wild => {
-                            if own {
+                            let discard_place = is_place_expr(ast, st_ex)
+                            if own && !discard_place {
                                 let discarded = save_value(mut cg, inf.as_str(), rhs.as_str())
                                 let mut drop = String.from("  ")
                                 drop.push_str(cleanup_helper(mut cg, inf.as_str(), slot, false).as_str())
@@ -2684,7 +2706,7 @@ fn emit_vector_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: 
 
 fn structured_equality(prog: ResolvedProgram, ty: str) -> bool {
     if ty.starts_with("[") || ty.starts_with("Vec<") || ty.starts_with("Option<") ||
-       ty.starts_with("Result<") || (ty != "()" && ty.starts_with("(")) { return true }
+       ty.starts_with("Result<") || ty.starts_with("DiffWitness<") || (ty != "()" && ty.starts_with("(")) { return true }
     if is_copy_primitive(ty) || ty == "String" { return false }
     is_struct_ty(prog, base_type_head(ty)) || is_enum_ty(prog, ty)
 }
@@ -2747,7 +2769,22 @@ fn order_walkers(prog: ResolvedProgram, mut cg: Cg, mut out: String) {
             }
             compare_members(prog, mut cg.walks, mut bodies, true, ty.as_str())
             if ty.starts_with("Vec<") { bodies.push_str("  if (mode == SL_FREE) free(a->ptr);\n") }
-        } else if is_int_ty(ty.as_str()) || ty == "bool" || ty == "char" || ty == "IoError" {
+        } else if ty == "AtomicU64" {
+            bodies.push_str("  if (mode == SL_DUP) slime_trap(\"atomic identity cannot be cloned\");\n")
+            bodies.push_str("  if (mode == SL_FREE) slime_atomic_u64_drop((void *[]){ a });\n")
+        } else if ty == "AtomicBool" {
+            bodies.push_str("  if (mode == SL_DUP) slime_trap(\"atomic identity cannot be cloned\");\n")
+            bodies.push_str("  if (mode == SL_FREE) slime_atomic_bool_drop((void *[]){ a });\n")
+        } else if ty.starts_with("Tape<") {
+            bodies.push_str("  if (mode == SL_DUP) *a = slime_replay_tape_clone(*a);\n")
+            bodies.push_str("  else if (mode == SL_FREE) slime_replay_tape_drop((void *[]){ a });\n")
+        } else if ty.starts_with("Run<") {
+            bodies.push_str("  if (mode == SL_DUP) *a = slime_replay_run_clone(*a);\n")
+            bodies.push_str("  else if (mode == SL_FREE) slime_replay_run_drop((void *[]){ a });\n")
+        } else if ty.starts_with("Branch<") {
+            bodies.push_str("  if (mode == SL_DUP) slime_trap(\"branch cannot be cloned\");\n")
+            bodies.push_str("  if (mode == SL_FREE) slime_replay_branch_drop((void *[]){ a });\n")
+        } else if is_int_ty(ty.as_str()) || ty == "bool" || ty == "char" || ty == "IoError" || ty == "HistoryError" || ty == "TapeError" {
             bodies.push_str("  h = slime_mix64(h, (uint64_t)*a);\n")
         }
         bodies.push_str("  return h ^ (h >> 16);\n}\n")
@@ -2826,6 +2863,13 @@ fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Stri
             compare_field(prog, mut queue, mut body, walk, fields[0usize].as_str(), "ok")
         }
         body.push_str("  }\n")
+        return
+    }
+    if ty.starts_with("DiffWitness<") {
+        let obs = unwrap_gen(ty, "DiffWitness<")
+        compare_field(prog, mut queue, mut body, walk, "u32", "f_tick")
+        compare_field(prog, mut queue, mut body, walk, obs.as_str(), "f_left")
+        compare_field(prog, mut queue, mut body, walk, obs.as_str(), "f_right")
         return
     }
     if ty.starts_with("(") {
@@ -4144,6 +4188,7 @@ fn emit_fn_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, els: u32
 
 fn print_value(fnm: str, at: str, av: str) -> String {
     let mut line = String.from("  ")
+    let nl = if fnm == "println" { ", true);\n" } else { ", false);\n" }
     if fnm == "eprintln" {
         line.push_str("slime_eprintln_str(")
         line.push_str(if at == "String" { "slime_string_val_as_str(" } else { "(" })
@@ -4162,21 +4207,25 @@ fn print_value(fnm: str, at: str, av: str) -> String {
         line.push_str(av)
         line.push_str(if at == "f32" { ", true, " } else { ", false, " })
         line.push_str(if fnm == "println" { "true);\n" } else { "false);\n" })
-    } else if at == "bool" {
-        line.push_str("slime_println_bool(")
+    } else if at == "char" {
+        line.push_str("slime_print_char((uint32_t)(")
         line.push_str(av)
-        line.push_str(");\n")
+        line.push_str(")"); line.push_str(nl)
+    } else if at == "bool" {
+        line.push_str("slime_print_bool(")
+        line.push_str(av)
+        line.push_str(nl)
     } else if at == "u128" {
         line.push_str("slime_print_u128("); line.push_str(av)
-        line.push_str(if fnm == "println" { ", true);\n" } else { ", false);\n" })
+        line.push_str(nl)
     } else if at.starts_with("u") {
-        line.push_str("slime_println_u64((uint64_t)(")
+        line.push_str("slime_print_u64((uint64_t)(")
         line.push_str(av)
-        line.push_str("));\n")
+        line.push_str(")"); line.push_str(nl)
     } else {
-        line.push_str("slime_println_i64((int64_t)(")
+        line.push_str("slime_print_i64((int64_t)(")
         line.push_str(av)
-        line.push_str("));\n")
+        line.push_str(")"); line.push_str(nl)
     }
     line
 }
@@ -4250,6 +4299,9 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 None => {}
             }
             if is_float_vector(fnm) { return emit_vector_constructor(prog, ast, mut cg, fnm, els, ell) }
+            if fnm == "simulate" && ell >= 2u32 {
+                return emit_replay_simulate(prog, ast, mut cg, els, ell)
+            }
             if fnm == "println" || fnm == "print" || fnm == "eprintln" {
                 if ell == 0u32 {
                     emit_stmt(mut cg, "  fputc('\\n', stdout);\n")
@@ -4271,7 +4323,15 @@ fn emit_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, els: u32, ell
                 }
                 register_ty(mut cg.reg, ot.as_str())
                 let inner = unwrap_gen(ot.as_str(), "Option<")
-                let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, inner.as_str())
+                let aid = ast.call_args[els.to_usize()].value
+                let mut av = if inner.starts_with("[") && inner.ends_with("]") {
+                    let actual = infer_ty(prog, ast, cg, aid, inner.as_str())
+                    let mut v = read_operand(prog, ast, mut cg, aid, actual.as_str())
+                    if actual != inner && slice_type(actual.as_str()) == inner {
+                        v = borrow_view(actual.as_str(), v.as_str(), inner.as_str())
+                    }
+                    v
+                } else { emit_expr(prog, ast, mut cg, aid, inner.as_str()) }
                 let mut o = String.from("((")
                 o.push_str(c_ty(ot.as_str()).as_str())
                 o.push_str("){ .tag = 1, .val = ")
@@ -4609,7 +4669,125 @@ fn requires_drop(owners: [String], ty: str) -> bool {
         }
         return false
     }
-    ty == "String" || ty.starts_with("Vec<") || ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
+    ty == "String" || ty == "AtomicU64" || ty == "AtomicBool" || ty.starts_with("Tape<") || ty.starts_with("Run<") || ty.starts_with("Branch<") || ty.starts_with("Vec<") || ty.starts_with("table<") || is_ordered(ty) || has_str(owners, ty)
+}
+
+fn is_place_expr(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => true,
+        .Field => is_place_expr(ast, ast.exprs[eu].a),
+        .Index => is_place_expr(ast, ast.exprs[eu].a),
+        _ => false,
+    }
+}
+
+fn replay_walk_opt(mut cg: Cg, ty: str) -> String {
+    if requires_drop(cg.owners.as_slice(), ty) { return walker(mut cg.walks, ty) }
+    String.from("NULL")
+}
+
+fn find_step_sig(prog: ResolvedProgram, cg: Cg) -> Option<usize> {
+    for i in 0usize..cg.fns.len() {
+        let mi = cg.fns[i].module_id
+        let it = cg.fns[i].item_id
+        if mi < prog.mods.len() && it < prog.mods[mi].ast.items.len() && prog.mods[mi].ast.items[it].is_step {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn emit_step_wrapper(prog: ResolvedProgram, mut cg: Cg, si: usize) -> String {
+    require_signature(prog, mut cg, si)
+    let id = fresh_tmp(mut cg)
+    let mut name = String.from("sl_step_wrap")
+    name.push_str(id.as_str())
+    let w_ty = cg.fns[si].param_tys[0usize].clone()
+    let i_ty = cg.fns[si].param_tys[1usize].clone()
+    let mut body = String.from("static void ")
+    body.push_str(name.as_str()); body.push_str("(void *vw, const void *vi, const void *vp) {\n  ")
+    body.push_str(c_ty(w_ty.as_str()).as_str()); body.push_str(" *w = (")
+    body.push_str(c_ty(w_ty.as_str()).as_str()); body.push_str(" *)vw;\n  const ")
+    body.push_str(c_ty(i_ty.as_str()).as_str()); body.push_str(" *in = (const ")
+    body.push_str(c_ty(i_ty.as_str()).as_str()); body.push_str(" *)vi;\n  (void)vp;\n  ")
+    let ret = cg.fns[si].ret_ty.clone()
+    let p0_ptr = owner_reference(cg.owners.as_slice(), w_ty.as_str(), cg.fns[si].param_modes[0usize]) ||
+        match cg.fns[si].param_modes[0usize] { .Mut => true, _ => false }
+    if ret != "()" { body.push_str("*w = ") }
+    body.push_str(cg.fns[si].mangled.as_str()); body.push_str("(")
+    body.push_str(if p0_ptr { "w" } else { "*w" }); body.push_str(", ")
+    let p1_ptr = owner_reference(cg.owners.as_slice(), i_ty.as_str(), cg.fns[si].param_modes[1usize]) ||
+        match cg.fns[si].param_modes[1usize] { .Mut => true, _ => false }
+    body.push_str(if p1_ptr { "(" } else { "*in" })
+    if p1_ptr { body.push_str(c_ty(i_ty.as_str()).as_str()); body.push_str(" *)in") }
+    if cg.fns[si].param_tys.len() >= 3usize {
+        let p_ty = cg.fns[si].param_tys[2usize].clone()
+        let p2_ptr = owner_reference(cg.owners.as_slice(), p_ty.as_str(), cg.fns[si].param_modes[2usize]) ||
+            match cg.fns[si].param_modes[2usize] { .Mut => true, _ => false }
+        body.push_str(", ")
+        if p2_ptr { body.push_str("("); body.push_str(c_ty(p_ty.as_str()).as_str()); body.push_str(" *)vp") }
+        else { body.push_str("*(const "); body.push_str(c_ty(p_ty.as_str()).as_str()); body.push_str(" *)vp") }
+    }
+    body.push_str(");\n}\n")
+    cg.handlers.push_str(body.as_str())
+    name
+}
+
+fn emit_replay_simulate(prog: ResolvedProgram, ast: Ast, mut cg: Cg, els: u32, ell: u32) -> String {
+    let Some(si) = find_step_sig(prog, cg) else {
+        emit_stmt(mut cg, "  slime_trap(\"missing @step function for simulate\");\n")
+        return String.from("(slime_replay_run){0}")
+    }
+    let wrap = emit_step_wrapper(prog, mut cg, si)
+    let w_id = ast.call_args[els.to_usize()].value
+    let t_id = ast.call_args[(els + 1u32).to_usize()].value
+    let w_ty = infer_ty(prog, ast, cg, w_id, "unknown")
+    let t_ty = infer_ty(prog, ast, cg, t_id, "unknown")
+    let w_val = emit_expr(prog, ast, mut cg, w_id, w_ty.as_str())
+    let w_tmp = save_value(mut cg, w_ty.as_str(), w_val.as_str())
+    let t_val = read_operand(prog, ast, mut cg, t_id, t_ty.as_str())
+    let mut ticks_id = NO_NODE
+    let mut params_id = NO_NODE
+    let mut k = 2u32
+    while k < ell {
+        let lbl_s = ast.call_args[(els + k).to_usize()].label.clone()
+        let lbl = lbl_s.as_str()
+        if lbl == "ticks" || (lbl.len() == 0usize && k == 2u32) { ticks_id = ast.call_args[(els + k).to_usize()].value }
+        else if lbl == "params" || (lbl.len() == 0usize && k == 3u32) { params_id = ast.call_args[(els + k).to_usize()].value }
+        k += 1u32
+    }
+    let ticks_c = if ticks_id != NO_NODE { emit_expr(prog, ast, mut cg, ticks_id, "u32") } else { String.from("0u") }
+    let mut p_ptr = String.from("NULL")
+    let mut p_sz = String.from("0")
+    let mut p_walk = String.from("NULL")
+    if params_id != NO_NODE {
+        let p_ty = infer_ty(prog, ast, cg, params_id, "unknown")
+        let p_val = emit_expr(prog, ast, mut cg, params_id, p_ty.as_str())
+        let p_tmp = save_value(mut cg, p_ty.as_str(), p_val.as_str())
+        p_ptr = String.from("&"); p_ptr.push_str(p_tmp.as_str())
+        p_sz = String.from("sizeof("); p_sz.push_str(c_ty(p_ty.as_str()).as_str()); p_sz.push_str(")")
+        p_walk = replay_walk_opt(mut cg, p_ty.as_str())
+    }
+    let w_walk = replay_walk_opt(mut cg, w_ty.as_str())
+    let mut r_ty = String.from("Run<")
+    r_ty.push_str(w_ty.as_str()); r_ty.push_str(","); r_ty.push_str(unwrap_gen(t_ty.as_str(), "Tape<").as_str()); r_ty.push_str(">")
+    let res = save_value(mut cg, r_ty.as_str(), "{0}")
+    let mut stmt = String.from("  ")
+    stmt.push_str(res.as_str()); stmt.push_str(" = slime_replay_simulate(&")
+    stmt.push_str(w_tmp.as_str()); stmt.push_str(", "); stmt.push_str(t_val.as_str()); stmt.push_str(", "); stmt.push_str(ticks_c.as_str())
+    stmt.push_str(", "); stmt.push_str(p_ptr.as_str()); stmt.push_str(", sizeof("); stmt.push_str(c_ty(w_ty.as_str()).as_str()); stmt.push_str("), ")
+    stmt.push_str(w_walk.as_str()); stmt.push_str(", "); stmt.push_str(p_sz.as_str()); stmt.push_str(", ")
+    stmt.push_str(p_walk.as_str()); stmt.push_str(", "); stmt.push_str(wrap.as_str()); stmt.push_str(");\n")
+    if w_walk != "NULL" {
+        stmt.push_str("  "); stmt.push_str(w_walk.as_str()); stmt.push_str("(&"); stmt.push_str(w_tmp.as_str()); stmt.push_str(", SL_FREE, 0);\n")
+    }
+    if params_id != NO_NODE && p_walk != "NULL" {
+        stmt.push_str("  "); stmt.push_str(p_walk.as_str()); stmt.push_str("("); stmt.push_str(p_ptr.as_str()); stmt.push_str(", SL_FREE, 0);\n")
+    }
+    emit_stmt(mut cg, stmt.as_str())
+    res
 }
 
 fn owner_helper(ty: str, suffix: str) -> String {
@@ -4629,6 +4807,12 @@ fn collect_record_owners(prog: ResolvedProgram, mut cg: Cg) {
             let item = records[i].1
             let name = records[i].2.clone()
             if requires_drop(cg.owners.as_slice(), name.as_str()) { continue }
+            if name.starts_with("DiffWitness<") {
+                if requires_drop(cg.owners.as_slice(), unwrap_gen(name.as_str(), "DiffWitness<").as_str()) {
+                    cg.owners.push(name.clone())
+                }
+                continue
+            }
             let kind = match prog.mods[mi].ast.items[item].kind { .Enum => 1u32, _ => 0u32 }
             let fields = def_dep_tys(prog, kind, mi, item, name.as_str())
             for j in 0usize..fields.len() {
@@ -5200,7 +5384,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u64")
             let mut o = String.from("slime_atomic_u64_new("); o.push_str(av.as_str()); o.push_str(")"); return o
         }
-        let recv = emit_expr(prog, ast, mut cg, ea, "AtomicU64")
+        let recv = emit_borrowed(prog, ast, mut cg, ea, "AtomicU64")
         if m == "load" && ell == 0u32 {
             let mut o = String.from("slime_atomic_u64_load("); o.push_str(recv.as_str()); o.push_str(")"); return o
         }
@@ -5224,7 +5408,7 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
             let mut o = String.from("slime_atomic_bool_new("); o.push_str(av.as_str()); o.push_str(")"); return o
         }
-        let recv = emit_expr(prog, ast, mut cg, ea, "AtomicBool")
+        let recv = emit_borrowed(prog, ast, mut cg, ea, "AtomicBool")
         if m == "load" && ell == 0u32 {
             let mut o = String.from("slime_atomic_bool_load("); o.push_str(recv.as_str()); o.push_str(")"); return o
         }
@@ -5237,10 +5421,186 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
             let av = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
             let mut o = String.from("slime_atomic_bool_swap("); o.push_str(recv.as_str()); o.push_str(", "); o.push_str(av.as_str()); o.push_str(")"); return o
         }
-        if m == "compare_exchange" && ell == 2u32 {
-            let a0 = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "bool")
-            let a1 = emit_expr(prog, ast, mut cg, ast.call_args[(els + 1u32).to_usize()].value, "bool")
-            let mut o = String.from("slime_atomic_bool_cas("); o.push_str(recv.as_str()); o.push_str(", "); o.push_str(a0.as_str()); o.push_str(", "); o.push_str(a1.as_str()); o.push_str(")"); return o
+    }
+    if bt == "Tape" && m == "generate" && ell == 2u32 {
+        let len_c = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u32")
+        let cb_id = ast.call_args[(els + 1u32).to_usize()].value
+        let cb_ty = infer_ty(prog, ast, cg, cb_id, "unknown")
+        let cb_val = emit_expr(prog, ast, mut cg, cb_id, cb_ty.as_str())
+        let cb_tmp = save_value(mut cg, cb_ty.as_str(), cb_val.as_str())
+        let elem = unwrap_gen(expected, "Tape<")
+        let walk = replay_walk_opt(mut cg, elem.as_str())
+        let wid = fresh_tmp(mut cg)
+        let mut wrap = String.from("static void sl_rgen"); wrap.push_str(wid.as_str())
+        wrap.push_str("(void **env, uint32_t tick, void *out) {\n  ")
+        wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *cb = (")
+        wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *)env;\n  *(")
+        wrap.push_str(c_ty(elem.as_str()).as_str()); wrap.push_str(" *)out = cb->call(cb->env, tick);\n}\n")
+        cg.handlers.push_str(wrap.as_str())
+        let mut o = String.from("slime_replay_tape_generate(")
+        o.push_str(len_c.as_str()); o.push_str(", sizeof("); o.push_str(c_ty(elem.as_str()).as_str()); o.push_str("), ")
+        o.push_str(walk.as_str()); o.push_str(", sl_rgen"); o.push_str(wid.as_str()); o.push_str(", (void **)&")
+        o.push_str(cb_tmp.as_str()); o.push_str(")")
+        return o
+    }
+    if bt.starts_with("Tape<") {
+        let recv = read_operand(prog, ast, mut cg, ea, bt.as_str())
+        if m == "len" { let mut o = String.from("slime_replay_tape_len("); o.push_str(recv.as_str()); o.push_str(")"); return o }
+        if m == "get" && ell == 1u32 {
+            let ti = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u32")
+            let res = save_value(mut cg, expected, "{0}")
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = slime_replay_tape_get(")
+            l.push_str(recv.as_str()); l.push_str(", "); l.push_str(ti.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".val);\n")
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+    }
+    if bt.starts_with("Run<") {
+        let parts = split_top_comma(generic_inner(bt.as_str()))
+        let w_ty = parts[0usize].clone()
+        let recv = read_operand(prog, ast, mut cg, ea, bt.as_str())
+        let w_ptr = requires_drop(cg.owners.as_slice(), w_ty.as_str())
+        if m == "at" && ell == 1u32 {
+            let ti = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u32")
+            let res = save_value(mut cg, expected, "{0}")
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = !slime_replay_run_at(")
+            l.push_str(recv.as_str()); l.push_str(", "); l.push_str(ti.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".ok);\n")
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+        if m == "final_state" {
+            let res = save_value(mut cg, w_ty.as_str(), "{0}")
+            let mut l = String.from("  slime_replay_run_final("); l.push_str(recv.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(");\n")
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+        if (m == "first" || m == "contains") && ell == 1u32 {
+            let cb_id = ast.call_args[els.to_usize()].value
+            let cb_ty = infer_ty(prog, ast, cg, cb_id, "unknown")
+            let cb_val = emit_expr(prog, ast, mut cg, cb_id, cb_ty.as_str())
+            let cb_tmp = save_value(mut cg, cb_ty.as_str(), cb_val.as_str())
+            let wid = fresh_tmp(mut cg)
+            let mut wrap = String.from("static bool sl_rpred"); wrap.push_str(wid.as_str())
+            wrap.push_str("(void **env, const void *vw) {\n  ")
+            wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *cb = (")
+            wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *)env;\n  return cb->call(cb->env, ")
+            if w_ptr { wrap.push_str("("); wrap.push_str(c_ty(w_ty.as_str()).as_str()); wrap.push_str(" *)vw") }
+            else { wrap.push_str("*(const "); wrap.push_str(c_ty(w_ty.as_str()).as_str()); wrap.push_str(" *)vw") }
+            wrap.push_str(");\n}\n")
+            cg.handlers.push_str(wrap.as_str())
+            if m == "contains" {
+                let wt = save_value(mut cg, w_ty.as_str(), "{0}")
+                let tk = fresh_tmp(mut cg)
+                let fn_t = fresh_tmp(mut cg)
+                let mut l = String.from("  uint32_t "); l.push_str(tk.as_str()); l.push_str(" = 0;\n  bool ")
+                l.push_str(fn_t.as_str()); l.push_str(" = slime_replay_run_first("); l.push_str(recv.as_str())
+                l.push_str(", sl_rpred"); l.push_str(wid.as_str()); l.push_str(", (void **)&"); l.push_str(cb_tmp.as_str())
+                l.push_str(", &"); l.push_str(tk.as_str()); l.push_str(", &"); l.push_str(wt.as_str()); l.push_str(");\n")
+                if w_ptr { l.push_str("  if ("); l.push_str(fn_t.as_str()); l.push_str(") "); l.push_str(owner_helper(w_ty.as_str(), "_drop").as_str()); l.push_str("((void *[]){ &"); l.push_str(wt.as_str()); l.push_str(" });\n") }
+                emit_stmt(mut cg, l.as_str()); return fn_t
+            }
+            let res = save_value(mut cg, expected, "{0}")
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = slime_replay_run_first(")
+            l.push_str(recv.as_str()); l.push_str(", sl_rpred"); l.push_str(wid.as_str()); l.push_str(", (void **)&")
+            l.push_str(cb_tmp.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".val.f0, &")
+            l.push_str(res.as_str()); l.push_str(".val.f1);\n")
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+        if m == "branch" && ell == 1u32 {
+            let aft = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u32")
+            let res = save_value(mut cg, expected, "{0}")
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = !slime_replay_run_branch(")
+            l.push_str(recv.as_str()); l.push_str(", "); l.push_str(aft.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".ok);\n")
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+        if m == "replay" {
+            let res = save_value(mut cg, expected, "{0}")
+            let mut p_ptr = String.from("NULL")
+            let mut p_walk = String.from("NULL")
+            if ell >= 1u32 {
+                let p_id = ast.call_args[els.to_usize()].value
+                let p_ty = infer_ty(prog, ast, cg, p_id, "unknown")
+                let p_val = emit_expr(prog, ast, mut cg, p_id, p_ty.as_str())
+                let p_tmp = save_value(mut cg, p_ty.as_str(), p_val.as_str())
+                p_ptr = String.from("&"); p_ptr.push_str(p_tmp.as_str())
+                p_walk = replay_walk_opt(mut cg, p_ty.as_str())
+            }
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = !slime_replay_run_replay(")
+            l.push_str(recv.as_str()); l.push_str(", "); l.push_str(p_ptr.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".ok);\n")
+            if p_walk != "NULL" {
+                l.push_str("  "); l.push_str(p_walk.as_str()); l.push_str("("); l.push_str(p_ptr.as_str()); l.push_str(", SL_FREE, 0);\n")
+            }
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+        if m == "diff" && ell == 2u32 {
+            let other = read_operand(prog, ast, mut cg, ast.call_args[els.to_usize()].value, bt.as_str())
+            let cb_id = ast.call_args[(els + 1u32).to_usize()].value
+            let cb_ty = infer_ty(prog, ast, cg, cb_id, "unknown")
+            let cb_val = emit_expr(prog, ast, mut cg, cb_id, cb_ty.as_str())
+            let cb_tmp = save_value(mut cg, cb_ty.as_str(), cb_val.as_str())
+            let opt_ty = unwrap_gen(expected, "Result<")
+            let opt_parts = split_top_comma(opt_ty.as_str())
+            let dw_ty = unwrap_gen(opt_parts[0usize].as_str(), "Option<")
+            let obs_ty = unwrap_gen(dw_ty.as_str(), "DiffWitness<")
+            let obs_walk = replay_walk_opt(mut cg, obs_ty.as_str())
+            let wid = fresh_tmp(mut cg)
+            let mut obs_eq = String.from("NULL")
+            if structured_equality(prog, obs_ty.as_str()) {
+                push_uniq(mut cg.keys, obs_ty.as_str())
+                obs_eq = String.from("sl_same_"); obs_eq.push_str(mangle_ty(obs_ty.as_str()).as_str())
+            } else {
+                let oct = c_ty(obs_ty.as_str())
+                let mut la = String.from("(*(const "); la.push_str(oct.as_str()); la.push_str(" *)pa)")
+                let mut rb = String.from("(*(const "); rb.push_str(oct.as_str()); rb.push_str(" *)pb)")
+                let mut eq_w = String.from("static bool sl_req"); eq_w.push_str(wid.as_str())
+                eq_w.push_str("(const void *pa, const void *pb) { return ")
+                eq_w.push_str(emit_bin_op_c(2u32, la.as_str(), rb.as_str(), obs_ty.as_str(), obs_ty.as_str()).as_str())
+                eq_w.push_str("; }\n")
+                cg.handlers.push_str(eq_w.as_str())
+                obs_eq = String.from("sl_req"); obs_eq.push_str(wid.as_str())
+            }
+            let mut wrap = String.from("static void sl_robs"); wrap.push_str(wid.as_str())
+            wrap.push_str("(void **env, const void *vw, void *out) {\n  ")
+            wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *cb = (")
+            wrap.push_str(c_ty(cb_ty.as_str()).as_str()); wrap.push_str(" *)env;\n  *(")
+            wrap.push_str(c_ty(obs_ty.as_str()).as_str()); wrap.push_str(" *)out = cb->call(cb->env, ")
+            if w_ptr { wrap.push_str("("); wrap.push_str(c_ty(w_ty.as_str()).as_str()); wrap.push_str(" *)vw") }
+            else { wrap.push_str("*(const "); wrap.push_str(c_ty(w_ty.as_str()).as_str()); wrap.push_str(" *)vw") }
+            wrap.push_str(");\n}\n")
+            cg.handlers.push_str(wrap.as_str())
+            let res = save_value(mut cg, expected, "{0}")
+            let found_v = fresh_tmp(mut cg)
+            let mut l = String.from("  bool "); l.push_str(found_v.as_str()); l.push_str(" = false;\n  ")
+            l.push_str(res.as_str()); l.push_str(".tag = !slime_replay_run_diff("); l.push_str(recv.as_str())
+            l.push_str(", "); l.push_str(other.as_str()); l.push_str(", sl_robs"); l.push_str(wid.as_str())
+            l.push_str(", (void **)&"); l.push_str(cb_tmp.as_str()); l.push_str(", sizeof(")
+            l.push_str(c_ty(obs_ty.as_str()).as_str()); l.push_str("), "); l.push_str(obs_walk.as_str())
+            l.push_str(", "); l.push_str(obs_eq.as_str()); l.push_str(", &"); l.push_str(found_v.as_str())
+            l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".ok.val.f_tick, &")
+            l.push_str(res.as_str()); l.push_str(".ok.val.f_left, &"); l.push_str(res.as_str()); l.push_str(".ok.val.f_right);\n  ")
+            l.push_str(res.as_str()); l.push_str(".ok.tag = "); l.push_str(found_v.as_str()); l.push_str(" ? 1u : 0u;\n")
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+    }
+    if bt.starts_with("Branch<") {
+        let recv = owner_address(prog, ast, mut cg, ea, bt.as_str())
+        if m == "set_params" && ell == 1u32 {
+            let p_id = ast.call_args[els.to_usize()].value
+            let p_ty = infer_ty(prog, ast, cg, p_id, "unknown")
+            let p_val = emit_expr(prog, ast, mut cg, p_id, p_ty.as_str())
+            let p_tmp = save_value(mut cg, p_ty.as_str(), p_val.as_str())
+            let p_walk = replay_walk_opt(mut cg, p_ty.as_str())
+            let res = save_value(mut cg, expected, "{0}")
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = !slime_replay_branch_set_params(")
+            l.push_str(recv.as_str()); l.push_str(", &"); l.push_str(p_tmp.as_str()); l.push_str(");\n")
+            if p_walk != "NULL" {
+                l.push_str("  "); l.push_str(p_walk.as_str()); l.push_str("(&"); l.push_str(p_tmp.as_str()); l.push_str(", SL_FREE, 0);\n")
+            }
+            emit_stmt(mut cg, l.as_str()); return res
+        }
+        if m == "run" && ell == 1u32 {
+            let add = emit_expr(prog, ast, mut cg, ast.call_args[els.to_usize()].value, "u32")
+            let res = save_value(mut cg, expected, "{0}")
+            let mut l = String.from("  "); l.push_str(res.as_str()); l.push_str(".tag = !slime_replay_branch_run(")
+            l.push_str(recv.as_str()); l.push_str(", "); l.push_str(add.as_str()); l.push_str(", &"); l.push_str(res.as_str()); l.push_str(".ok);\n")
+            emit_stmt(mut cg, l.as_str()); return res
         }
     }
     if bt == "String" && (m == "new" || m == "with_capacity" || m == "from") {
@@ -5424,6 +5784,24 @@ fn emit_method_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ea: u32, m: str
         if bt == "String" {
             let mut o = String.from("slime_string_val_clone("); o.push_str(base.as_str()); o.push_str(")"); return o
         }
+        if bt.starts_with("Tape<") {
+            let mut o = String.from("slime_replay_tape_clone("); o.push_str(base.as_str()); o.push_str(")"); return o
+        }
+        if bt.starts_with("Run<") {
+            let mut o = String.from("slime_replay_run_clone("); o.push_str(base.as_str()); o.push_str(")"); return o
+        }
+        if is_ordered(bt.as_str()) {
+            let tmp = save_value(mut cg, bt.as_str(), base.as_str())
+            let mut o = String.from("slime_order_clone(&("); o.push_str(tmp.as_str()); o.push_str("))"); return o
+        }
+        if requires_drop(cg.owners.as_slice(), bt.as_str()) {
+            let tmp = save_value(mut cg, bt.as_str(), base.as_str())
+            let mut l = String.from("  ")
+            l.push_str(walker(mut cg.walks, bt.as_str()).as_str())
+            l.push_str("(&("); l.push_str(tmp.as_str()); l.push_str("), SL_DUP, 0);\n")
+            emit_stmt(mut cg, l.as_str())
+            return tmp
+        }
         return base
     }
     if bt == "String" {
@@ -5566,7 +5944,12 @@ fn emit_receiver(prog: ResolvedProgram, ast: Ast, mut cg: Cg, si: usize, base: s
             }
         }
         let is_mut = match mode { .Mut => true, _ => false }
+        let arg_is_mut = match ast.call_args[(els + i).to_usize()].mode { .Mut => true, _ => false }
         if is_mut {
+            if !arg_is_mut || (pty_s.starts_with("[") && slice_type(pty_s.as_str()) == pty_s &&
+                match ast.exprs[arg_id.to_usize()].kind { .Index => true, .MethodCall => true, _ => false }) {
+                av = save_value(mut cg, pty_s.as_str(), av.as_str())
+            }
             o.push_str("&("); o.push_str(av.as_str()); o.push_str(")")
         } else {
             o.push_str(av.as_str())
@@ -5673,6 +6056,12 @@ fn collect_record_layouts(prog: ResolvedProgram, mut reg: GenReg) -> Vec<(usize,
     let mut index = 0usize
     while index < reg.records.len() {
         let key = reg.records[index].clone()
+        if key.starts_with("DiffWitness<") {
+            layouts.push((0usize, 0usize, key.clone()))
+            register_ty(mut reg, unwrap_gen(key.as_str(), "DiffWitness<").as_str())
+            index += 1usize
+            continue
+        }
         let head = base_type_head(key.as_str())
         mi = 0usize
         while mi < prog.mods.len() {
@@ -5917,7 +6306,8 @@ pub fn emit_c_program(prog: ResolvedProgram, take checked: CheckResult, rt_sourc
 
     li = 0usize
     while li < layouts.len() {
-        let kind = match prog.mods[layouts[li].0].ast.items[layouts[li].1].kind { .Enum => 1u32, _ => 0u32 }
+        let kind = if layouts[li].2.starts_with("DiffWitness<") { 7u32 }
+            else { match prog.mods[layouts[li].0].ast.items[layouts[li].1].kind { .Enum => 1u32, _ => 0u32 } }
         d_kind.push(kind)
         d_key.push(layouts[li].2.clone())
         d_mi.push(layouts[li].0)
@@ -6040,6 +6430,10 @@ fn def_dep_tys(prog: ResolvedProgram, kind: u32, mi: usize, iid: usize, key: str
         return out
     }
     if kind == 6u32 { return split_top_comma(generic_inner(key)) }
+    if kind == 7u32 {
+        out.push(unwrap_gen(key, "DiffWitness<"))
+        return out
+    }
     if kind == 5u32 {
         return split_top_comma(unwrap_gen(key, "Result<").as_str())
     }
@@ -6067,6 +6461,14 @@ fn emit_type_def(prog: ResolvedProgram, cg: Cg, mut out: String, kind: u32, mi: 
             i += 1usize
         }
         out.push_str("); void **env; };\n")
+        return
+    }
+    if kind == 7u32 {
+        let obs = unwrap_gen(key, "DiffWitness<")
+        let sname = mangle_ty(key)
+        out.push_str("struct sl_s_"); out.push_str(sname.as_str()); out.push_str(" { uint32_t f_tick; ")
+        out.push_str(c_ty(obs.as_str()).as_str()); out.push_str(" f_left; ")
+        out.push_str(c_ty(obs.as_str()).as_str()); out.push_str(" f_right; };\n")
         return
     }
     if kind == 5u32 { emit_res_typedef(mut out, cg.reg.ress[mi].as_str()); return }
