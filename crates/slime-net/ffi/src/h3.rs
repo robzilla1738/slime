@@ -3,8 +3,32 @@
 //! reserve their own resources without holding a global lock across I/O.
 use super::slice_from_raw_checked;
 use slime_io::{IoErrorKind, NetGrant};
-use slime_net::secure_h3::Provider;
+use slime_net::secure_h3::{Limits, Provider, DEFAULT_TIMEOUT};
 use std::{io, ptr, sync::OnceLock, time::Duration};
+
+fn parse_deadline_ms(raw: &str) -> io::Result<Duration> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let ms = raw.parse::<u64>().map_err(|_| invalid())?;
+    let duration = Duration::from_millis(ms);
+    let _ = Limits::new(duration, 1, 1)?;
+    Ok(duration)
+}
+
+fn configured_deadline() -> io::Result<Duration> {
+    match std::env::var("SLIME_H3_DEADLINE_MS") {
+        Ok(raw) => parse_deadline_ms(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_TIMEOUT),
+        Err(_) => Err(invalid()),
+    }
+}
+
+fn stream_timeout(timeout_ms: u64) -> io::Result<Duration> {
+    let duration = Duration::from_millis(timeout_ms);
+    let _ = Limits::new(duration, 1, 1)?;
+    Ok(duration)
+}
 
 fn host() -> io::Result<Provider> {
     static HOST: OnceLock<io::Result<Provider>> = OnceLock::new();
@@ -15,7 +39,7 @@ fn host() -> io::Result<Provider> {
             Err(std::env::VarError::NotPresent) => NetGrant::denied(),
             Err(_) => return Err(io::ErrorKind::PermissionDenied.into()),
         };
-        Provider::new(grant, Duration::from_secs(30))
+        Provider::new(grant, configured_deadline()?)
     })
     .as_ref()
     .cloned()
@@ -219,8 +243,56 @@ pub unsafe extern "C" fn slime_cap_net_h3_open(
 /// aligned, writable and disjoint from all other inputs and outputs.
 #[allow(unsafe_code)]
 #[no_mangle]
+pub unsafe extern "C" fn slime_cap_net_h3_open_deadline(
+    connection: u64,
+    method: *const u8,
+    method_len: u64,
+    path: *const u8,
+    path_len: u64,
+    fields: *const u8,
+    fields_len: u64,
+    timeout_ms: u64,
+    out: *mut u64,
+) -> u32 {
+    unsafe {
+        output_handle(out, || {
+            let timeout = stream_timeout(timeout_ms)?;
+            host()?.open_with_deadline(
+                connection,
+                text(method, method_len)?,
+                text(path, path_len)?,
+                bytes(fields, fields_len)?,
+                timeout,
+            )
+        })
+    }
+}
+
+/// # Safety
+/// Each input slice is readable for the call. Output pointers must be
+/// aligned, writable and disjoint from all other inputs and outputs.
+#[allow(unsafe_code)]
+#[no_mangle]
 pub unsafe extern "C" fn slime_cap_net_h3_receive(connection: u64, out: *mut u64) -> u32 {
     unsafe { output_handle(out, || host()?.receive(connection)) }
+}
+
+/// # Safety
+/// Each input slice is readable for the call. Output pointers must be
+/// aligned, writable and disjoint from all other inputs and outputs.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn slime_cap_net_h3_receive_deadline(
+    connection: u64,
+    timeout_ms: u64,
+    out: *mut u64,
+) -> u32 {
+    unsafe {
+        output_handle(out, || {
+            let timeout = stream_timeout(timeout_ms)?;
+            host()?.receive_with_deadline(connection, timeout)
+        })
+    }
 }
 
 /// # Safety

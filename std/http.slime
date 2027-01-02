@@ -2939,6 +2939,51 @@ impl H3Fields {
     }
 }
 
+/// Concatenated X.509 DER certificate chain or trust-anchor bundle (1..=16 DER SEQUENCEs, <= 1 MiB).
+pub struct H3DerBundle {
+    wire: Vec<u8>,
+    count: usize,
+}
+
+impl H3DerBundle {
+    pub fn new() -> H3DerBundle {
+        H3DerBundle { wire: Vec.new(), count: 0usize }
+    }
+
+    pub fn push(mut self, cert_der: [u8]) -> Result<(), IoError> {
+        if cert_der.len() < 2usize || cert_der[0usize] != 0x30u8 {
+            return Err(IoError.InvalidInput)
+        }
+        if self.count >= 16usize || cert_der.len() > 1048576usize - self.wire.len() {
+            return Err(IoError.LimitExceeded)
+        }
+        for i in 0usize..cert_der.len() { self.wire.push(cert_der[i]) }
+        self.count += 1usize
+        Ok(())
+    }
+
+    pub fn len(self) -> usize {
+        self.count
+    }
+
+    pub fn as_slice(self) -> [u8] {
+        self.wire.as_slice()
+    }
+}
+
+test "H3DerBundle validates DER SEQUENCE prefix and chain bounds" {
+    let mut bundle = H3DerBundle.new()
+    assert bundle.push([0x31u8, 0x00u8]).is_err()
+    assert bundle.push([0x30u8]).is_err()
+    assert bundle.push([0x30u8, 0x02u8, 0x01u8, 0x02u8]).is_ok()
+    assert bundle.push([0x30u8, 0x00u8]).is_ok()
+    assert bundle.len() == 2usize && bundle.as_slice().len() == 6usize
+    for _ in 2usize..16usize {
+        assert bundle.push([0x30u8, 0x00u8]).is_ok()
+    }
+    assert bundle.push([0x30u8, 0x00u8]).is_err()
+}
+
 /// A method and absolute URI on requests, or a three-digit status on responses.
 pub struct H3Head {
     pub line: String,
@@ -2951,7 +2996,7 @@ pub struct H3Client { id: u64 }
 pub struct H3Exchange { id: u64 }
 
 impl H3Listener {
-    /// Bind only a granted numeric address. Supply a DER certificate and private key.
+    /// Bind only a granted numeric address. Supply a DER certificate (or concatenated DER chain) and private key.
     pub fn listen(addr: str, certificate: [u8], key: [u8]) -> Result<H3Listener, IoError> uses { Net } {
         let id = Net.h3_listen(addr, certificate, key)?
         Ok(H3Listener { id })
@@ -2987,7 +3032,7 @@ impl H3Server {
 }
 
 impl H3Client {
-    /// Reuse this session for one authenticated HTTPS authority.
+    /// Reuse this session for one authenticated HTTPS authority using one or more concatenated DER trust anchors.
     pub fn connect(authority: str, anchor: [u8]) -> Result<H3Client, IoError> uses { Net } {
         let id = Net.h3_connect(authority, anchor)?
         Ok(H3Client { id })

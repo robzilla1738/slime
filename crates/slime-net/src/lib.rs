@@ -8,6 +8,8 @@ extern crate alloc;
 
 #[cfg(all(feature = "secure-h3", not(target_arch = "wasm32")))]
 pub mod secure_h3;
+#[cfg(feature = "std")]
+pub mod admission;
 pub mod crypto;
 #[cfg(feature = "std")]
 pub mod hpack;
@@ -30,6 +32,10 @@ pub mod tls;
 pub mod unified;
 pub mod ws;
 
+#[cfg(feature = "std")]
+pub use admission::{
+    AdmissionBudget, AdmissionSnapshot, ConnectionLease, TransportKind, WorkerLease,
+};
 pub use crypto::{base64_encode, sha1, sha256, sha256_hex};
 #[cfg(feature = "std")]
 pub use hpack::{HpackDecoder, HpackEncoder, HpackError};

@@ -26,12 +26,80 @@ use std::{
 };
 use tokio::time::{timeout, timeout_at, Instant};
 
+/// Default bounded timeout for HTTP/3 handshakes, streams, and idle connections.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum certificates permitted in one TLS chain or trust-anchor bundle.
+pub const MAX_CERT_CHAIN_LEN: usize = 16;
+
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
 fn expired(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "HTTP/3 deadline elapsed")
+}
+
+pub(crate) fn validate_timeout(duration: Duration) -> io::Result<Duration> {
+    if duration.as_millis() == 0
+        || quinn::IdleTimeout::try_from(duration).is_err()
+        || Instant::now().checked_add(duration).is_none()
+    {
+        return Err(invalid("invalid HTTP/3 deadline"));
+    }
+    Ok(duration)
+}
+
+pub(crate) fn deadline_from_timeout(duration: Duration) -> io::Result<Instant> {
+    let valid = validate_timeout(duration)?;
+    Instant::now()
+        .checked_add(valid)
+        .ok_or_else(|| invalid("invalid HTTP/3 deadline"))
+}
+
+/// Split one or more concatenated X.509 DER `SEQUENCE` certificates strictly.
+pub fn parse_der_cert_sequence(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    if bytes.is_empty() {
+        return Err(invalid("empty DER certificate data"));
+    }
+    let mut certs = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if certs.len() >= MAX_CERT_CHAIN_LEN {
+            return Err(invalid("certificate chain exceeds maximum length"));
+        }
+        if bytes[pos] != 0x30 || pos + 1 >= bytes.len() {
+            return Err(invalid("invalid DER certificate tag"));
+        }
+        let b1 = bytes[pos + 1];
+        let (hdr_len, body_len) = if b1 < 0x80 {
+            (2usize, usize::from(b1))
+        } else {
+            let count = usize::from(b1 & 0x7f);
+            if count == 0 || count > 4 || pos + 2 + count > bytes.len() {
+                return Err(invalid("invalid DER certificate length"));
+            }
+            let len_bytes = &bytes[pos + 2..pos + 2 + count];
+            if len_bytes[0] == 0 {
+                return Err(invalid("non-minimal DER certificate length"));
+            }
+            let mut len = 0usize;
+            for &b in len_bytes {
+                len = (len << 8) | usize::from(b);
+            }
+            if count == 1 && len < 0x80 {
+                return Err(invalid("non-minimal DER certificate length"));
+            }
+            (2 + count, len)
+        };
+        let end = pos
+            .checked_add(hdr_len)
+            .and_then(|s| s.checked_add(body_len))
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| invalid("truncated DER certificate"))?;
+        certs.push(bytes[pos..end].to_vec());
+        pos = end;
+    }
+    Ok(certs)
 }
 
 /// Time and application message budgets. The body cap applies across all DATA frames.
@@ -45,7 +113,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            duration: Duration::from_secs(30),
+            duration: DEFAULT_TIMEOUT,
             headers: 64 * 1024,
             body: 16 * 1024 * 1024,
         }
@@ -55,9 +123,7 @@ impl Default for Limits {
 impl Limits {
     /// Reject zero budgets and values outside QUIC's idle timeout or length domains.
     pub fn new(duration: Duration, headers: usize, body: usize) -> io::Result<Self> {
-        if duration.as_millis() == 0
-            || quinn::IdleTimeout::try_from(duration).is_err()
-            || Instant::now().checked_add(duration).is_none()
+        if validate_timeout(duration).is_err()
             || headers == 0
             || headers as u64 >= 1 << 62
             || body == 0
@@ -70,6 +136,21 @@ impl Limits {
             headers,
             body,
         })
+    }
+
+    /// Configured default timeout for handshakes, streams, and idle connections.
+    pub fn duration(self) -> Duration {
+        self.duration
+    }
+
+    /// Maximum HTTP/3 field section size in bytes.
+    pub fn headers(self) -> usize {
+        self.headers
+    }
+
+    /// Maximum HTTP/3 application body size in bytes.
+    pub fn body(self) -> usize {
+        self.body
     }
 
     fn transport(self) -> io::Result<Arc<quinn::TransportConfig>> {
@@ -102,8 +183,14 @@ impl Client {
         if anchors.is_empty() {
             return Err(invalid("missing trust anchors"));
         }
+        if anchors.len() > MAX_CERT_CHAIN_LEN {
+            return Err(invalid("too many trust anchors"));
+        }
         let mut roots = rustls::RootCertStore::empty();
         for cert in anchors {
+            if cert.is_empty() {
+                return Err(invalid("empty trust anchor"));
+            }
             roots
                 .add(CertificateDer::from(cert.clone()))
                 .map_err(io::Error::other)?;
@@ -443,10 +530,11 @@ impl PendingResponse {
 }
 
 impl ClientSession {
-    /// Send request headers and split the stream for concurrent upload and download.
-    pub async fn open(
+    /// Send request headers with an explicit absolute deadline shared across both directions.
+    pub async fn open_with_deadline(
         &mut self,
         request: Request<()>,
+        deadline: Instant,
     ) -> io::Result<(BodyWriter, PendingResponse)> {
         if request.uri().scheme_str() != Some("https")
             || request.uri().authority() != Some(&self.authority)
@@ -456,7 +544,6 @@ impl ClientSession {
         }
         let budget = Budget::new(request.headers(), self.limits.body, false)?;
         let head = request.method() == http::Method::HEAD;
-        let deadline = Instant::now() + self.limits.duration;
         let stream = before(deadline, async {
             self.sender
                 .send_request(request)
@@ -482,11 +569,26 @@ impl ClientSession {
         ))
     }
 
-    /// Convenience API for bounded binary messages, with one deadline for both directions.
-    pub async fn request(&mut self, request: Request<Bytes>) -> io::Result<Response<Body>> {
+    /// Send request headers and split the stream for concurrent upload and download.
+    pub async fn open(
+        &mut self,
+        request: Request<()>,
+    ) -> io::Result<(BodyWriter, PendingResponse)> {
+        let deadline = deadline_from_timeout(self.limits.duration)?;
+        self.open_with_deadline(request, deadline).await
+    }
+
+    /// Bounded binary message exchange governed by an explicit absolute deadline.
+    pub async fn request_with_deadline(
+        &mut self,
+        request: Request<Bytes>,
+        deadline: Instant,
+    ) -> io::Result<Response<Body>> {
         Budget::new(request.headers(), self.limits.body, false)?.check(request.body().len())?;
         let (parts, data) = request.into_parts();
-        let (mut writer, pending) = self.open(Request::from_parts(parts, ())).await?;
+        let (mut writer, pending) = self
+            .open_with_deadline(Request::from_parts(parts, ()), deadline)
+            .await?;
         let send = async {
             writer.write(data).await?;
             writer.finish(None).await
@@ -497,6 +599,12 @@ impl ClientSession {
         };
         let ((), response) = tokio::try_join!(send, receive)?;
         Ok(response)
+    }
+
+    /// Convenience API for bounded binary messages, with one deadline for both directions.
+    pub async fn request(&mut self, request: Request<Bytes>) -> io::Result<Response<Body>> {
+        let deadline = deadline_from_timeout(self.limits.duration)?;
+        self.request_with_deadline(request, deadline).await
     }
 }
 
@@ -516,6 +624,9 @@ impl Server {
     ) -> io::Result<Self> {
         if chain.is_empty() {
             return Err(invalid("missing server identity"));
+        }
+        if chain.len() > MAX_CERT_CHAIN_LEN {
+            return Err(invalid("certificate chain exceeds maximum length"));
         }
         let key = PrivateKeyDer::try_from(key).map_err(invalid)?;
         let certs = chain.iter().cloned().map(CertificateDer::from).collect();
@@ -579,9 +690,11 @@ pub struct Reply {
 }
 
 impl ServerSession {
-    /// Accept a request without waiting for its body. None indicates a drained connection.
-    pub async fn open(&mut self) -> io::Result<Option<(Request<BodyReader>, Reply)>> {
-        let deadline = Instant::now() + self.limits.duration;
+    /// Accept a request governed by an explicit absolute deadline.
+    pub async fn open_with_deadline(
+        &mut self,
+        deadline: Instant,
+    ) -> io::Result<Option<(Request<BodyReader>, Reply)>> {
         before(deadline, async {
             let Some(resolver) = self.connection.accept().await.map_err(io::Error::other)? else {
                 return Ok(None);
@@ -605,6 +718,12 @@ impl ServerSession {
             )))
         })
         .await
+    }
+
+    /// Accept a request without waiting for its body. None indicates a drained connection.
+    pub async fn open(&mut self) -> io::Result<Option<(Request<BodyReader>, Reply)>> {
+        let deadline = deadline_from_timeout(self.limits.duration)?;
+        self.open_with_deadline(deadline).await
     }
 
     /// Accept and collect one bounded message and any trailers.
