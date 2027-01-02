@@ -438,6 +438,41 @@ def test_mp4_multi_stsd(cli: str, root: Path, failures: list[str]) -> None:
                 else:
                     out += d[bs:be]
             d = bytes(out)
+        old_moofs = [bs for bs, _body, _be, tag in iter_boxes(data) if tag == b"moof"]
+        new_moofs = [bs for bs, _body, _be, tag in iter_boxes(d) if tag == b"moof"]
+        if len(old_moofs) == len(new_moofs) and old_moofs != new_moofs:
+            moof_map = dict(zip(old_moofs, new_moofs))
+            fixed_root = bytearray()
+            for bs, body, be_, tag in iter_boxes(d):
+                if tag == b"mfra":
+                    mfra_out = bytearray()
+                    for mbs, mbody, mbe, mtag in iter_boxes(d[body:be_]):
+                        if mtag == b"tfra" and mbe - mbody >= 16:
+                            tb = bytearray(d[body + mbody : body + mbe])
+                            ver = tb[0]
+                            sizes = struct.unpack_from(">I", tb, 8)[0]
+                            traf_sz = ((sizes >> 4) & 3) + 1
+                            trun_sz = ((sizes >> 2) & 3) + 1
+                            samp_sz = (sizes & 3) + 1
+                            cnt = struct.unpack_from(">I", tb, 12)[0]
+                            pos = 16
+                            step = (16 if ver == 1 else 8) + traf_sz + trun_sz + samp_sz
+                            for _ in range(cnt):
+                                if pos + step > len(tb):
+                                    break
+                                off_pos = pos + (8 if ver == 1 else 4)
+                                fmt = ">Q" if ver == 1 else ">I"
+                                old_off = struct.unpack_from(fmt, tb, off_pos)[0]
+                                if old_off in moof_map:
+                                    struct.pack_into(fmt, tb, off_pos, moof_map[old_off])
+                                pos += step
+                            mfra_out += box(b"tfra", bytes(tb))
+                        else:
+                            mfra_out += d[body + mbs : body + mbe]
+                    fixed_root += box(b"mfra", bytes(mfra_out))
+                else:
+                    fixed_root += d[bs:be_]
+            d = bytes(fixed_root)
         _ = delta_moov
         return d
 

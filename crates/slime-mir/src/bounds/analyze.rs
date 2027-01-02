@@ -295,6 +295,7 @@ pub(super) fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Ve
                 | MirIntrinsic::SharedGet { .. }
                 | MirIntrinsic::SharedRefCount { .. }
                 | MirIntrinsic::SharedDrop { .. }
+                | MirIntrinsic::OnceGet { .. }
                 | MirIntrinsic::WeakDowngrade { .. }
                 | MirIntrinsic::WeakClone { .. }
                 | MirIntrinsic::WeakUpgrade { .. }

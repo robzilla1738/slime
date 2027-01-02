@@ -291,6 +291,11 @@ impl BloodCtx<'_> {
             ty.strip_prefix("Option<")?.strip_suffix('>')?
         };
         let read = self.render_expr(value, None);
+        let read = if ty == "_BloodOptionalText" {
+            format!("{read}.view()")
+        } else {
+            read
+        };
         let missing = self.render_expr(body, Some(element));
         Some(format!(
             "match {read} {{ Some(_blood_value) => _blood_value, None => {missing} }}"

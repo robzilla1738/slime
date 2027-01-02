@@ -84,9 +84,9 @@ pub use native_rt::NativeGpuDriver;
 pub use ptx::emit_ptx;
 pub use race_check::validate_compute_races;
 pub use ray_query::{
-    emit_metal_ray_query_msl, emit_ray_query_shader, emit_vulkan_ray_query_spirv,
-    emit_wgsl_ray_query, trace_ray_cpu, validate_ray_query_spec, RayDesc, RayHit,
-    RayQueryArtifact, RayQueryFlags, RayQueryShaderSpec, RayQueryTarget, Triangle,
+    emit_d3d12_ray_query_hlsl, emit_metal_ray_query_msl, emit_ray_query_shader,
+    emit_vulkan_ray_query_spirv, emit_wgsl_ray_query, trace_ray_cpu, validate_ray_query_spec,
+    RayDesc, RayHit, RayQueryArtifact, RayQueryFlags, RayQueryShaderSpec, RayQueryTarget, Triangle,
 };
 pub use reflection::{
     validate_bundle_reflection, validate_ptx_text, validate_spirv_words, ShaderReflectionRecord,

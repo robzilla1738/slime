@@ -1,14 +1,14 @@
-//! H.265 progressive 8-bit and 10-bit 4:2:0 I/P/B pictures in Annex B and MP4.
+//! H.265 progressive 8-bit, 10-bit and 12-bit 4:2:0 I/P/B pictures in Annex B and MP4.
 //! ITU-T H.265 (08/2021), clauses 7.3.8, 8.4 and 8.5.
 use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
 use super.mp4.{Span, Track, Mp4Timeline, HVC1, timed_track, hevc_track}
 use super.nal.{cabac_end, Bits, NalStream, rbsp, picture_order, display_order}
-use super.hevc_header.{Sequence, ShortSet, Params, Lists, video_params, sequence, params, slice_header}
+use super.hevc_header.{Sequence, ShortSet, LongSps, Tiles, Params, Lists, video_params, sequence, params, slice_header}
 use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
 use super.hevc_cabac.{CU_SKIP, PRED_MODE}
 use super.hevc_motion.{Cell, Motion, Picture, zero, compensate, motion, continuous}
-use super.hevc_filter.{Boundary, FilterRow, Offsets, deblock, read_offsets, apply_offsets}
-use super.hevc_intra.{Plane}
+use super.hevc_filter.{Boundary, FilterCell, Offsets, can_filter, zero_offsets, deblock, read_offsets, apply_offsets}
+use super.hevc_intra.{Plane, IntraBounds}
 use super.hevc_transform.{Scaling, residual}
 
 pub struct HevcVideo {
@@ -25,8 +25,16 @@ struct Frame {
     u: Plane,
     v: Plane,
     grid: Vec<Cell>,
-    rows: Vec<FilterRow>,
+    filter_cells: Vec<FilterCell>,
+    slice_addr: Vec<usize>,
     offsets: Vec<Offsets>,
+    next_ts: usize,
+    slice_id: usize,
+    slice_ts: usize,
+    cur_tile: usize,
+    prev_tile: usize,
+    cabac_state: [u8; 155],
+    cabac_sync: [u8; 155],
     qp: i32,
     delta_seen: bool,
 }
@@ -93,14 +101,15 @@ fn mapped_chroma(qp: i32) -> usize {
 }
 
 fn block(mut r: Cabac, mut plane: Plane, x: usize, y: usize, log: usize, mode: usize,
-         scaling: [Scaling], channel: usize, coded: bool, qp: usize, p: Params, strong: bool, bypass: bool, inter: bool) -> Result<(), MediaError> {
+         scaling: [Scaling], channel: usize, coded: bool, qp: usize, p: Params, strong: bool,
+         bypass: bool, inter: bool, bounds: IntraBounds) -> Result<(), MediaError> {
     let mut values = [0i32; 1024]
     if coded {
         residual(mut r, scaling, log, channel, mode, p.hide, bypass, p.skip, inter, qp, plane.extra, mut values)?
     }
     let n = 1usize << log.to_u32()
     if !inter {
-        plane.reconstruct(x, y, n, mode, channel != 0usize, strong, mut values)
+        plane.reconstruct(x, y, n, mode, channel != 0usize, strong, bounds, mut values)
     } else if coded {
         for j in 0usize..n {
             for i in 0usize..n {
@@ -117,18 +126,58 @@ impl Frame {
     fn create(seq: Sequence, p: Params) -> Frame {
         let w = seq.width
         let h = seq.height
+        let ctu = 1usize << seq.ctu.to_u32()
+        let cols = (w + ctu - 1usize) / ctu
+        let rows = (h + ctu - 1usize) / ctu
+        let total_ctb = cols * rows
         let mut grid: Vec<Cell> = Vec.with_capacity(w * h / 16usize)
         for i in 0usize..(w * h / 16usize) {
             grid.push(Cell { depth: 0u8, mode: 1u8, qp: p.qp, bypass: false, left: false, top: false,
                              skipped: false, mv: zero(false), coded: false, transform_top: false, transform_left: false })
         }
+        let blank_fc = FilterCell { slice_id: total_ctb, slice_ts: 0usize, tile_id: 0usize,
+                                    across: true, deblock: false, tc: 0i32, beta: 0i32 }
+        let mut filter_cells: Vec<FilterCell> = Vec.with_capacity(total_ctb)
+        let mut slice_addr: Vec<usize> = Vec.with_capacity(total_ctb)
+        let mut offsets: Vec<Offsets> = Vec.with_capacity(total_ctb)
+        let blank_off = zero_offsets()
+        for i in 0usize..total_ctb {
+            filter_cells.push(blank_fc)
+            slice_addr.push(total_ctb)
+            offsets.push(blank_off)
+        }
         Frame { seq: seq, p: p, y: Plane.create(w, h, seq.extra), u: Plane.create(w / 2usize, h / 2usize, seq.extra),
-                v: Plane.create(w / 2usize, h / 2usize, seq.extra), grid: grid, rows: Vec.new(), offsets: Vec.new(), qp: p.qp, delta_seen: false }
+                v: Plane.create(w / 2usize, h / 2usize, seq.extra), grid: grid,
+                filter_cells: filter_cells, slice_addr: slice_addr, offsets: offsets,
+                next_ts: 0usize, slice_id: 0usize, slice_ts: 0usize, cur_tile: 0usize, prev_tile: 0usize,
+                cabac_state: [0u8; 155], cabac_sync: [0u8; 155], qp: p.qp, delta_seen: false }
     }
 
     fn at(self, x: usize, y: usize) -> usize { y / 4usize * (self.seq.width / 4usize) + x / 4usize }
 
-    fn prediction(mut self, mut r: Cabac, x: usize, y: usize, log: usize, parts: bool, bypass: bool) -> usize {
+    fn ctb_ok(self, tiles: Tiles, tx: usize, ty: usize) -> bool {
+        let rs = ty * tiles.cols + tx
+        self.slice_addr[rs] == self.slice_id && tiles.tile_of_rs(rs) == self.cur_tile
+    }
+
+    fn avail(self, tiles: Tiles, x: usize, y: usize) -> bool {
+        if x >= self.seq.width || y >= self.seq.height { return false }
+        let ctu = 1usize << self.seq.ctu.to_u32()
+        self.ctb_ok(tiles, x / ctu, y / ctu)
+    }
+
+    fn intra_bounds(self, tiles: Tiles, x: usize, y: usize, sub: usize) -> IntraBounds {
+        let ctu_p = (1usize << self.seq.ctu.to_u32()) / sub
+        let cx = x / ctu_p
+        let cy = y / ctu_p
+        let left = cx > 0usize && self.ctb_ok(tiles, cx - 1usize, cy)
+        let above = cy > 0usize && self.ctb_ok(tiles, cx, cy - 1usize)
+        let tl = cx > 0usize && cy > 0usize && self.ctb_ok(tiles, cx - 1usize, cy - 1usize)
+        let tr = cy > 0usize && cx + 1usize < tiles.cols && self.ctb_ok(tiles, cx + 1usize, cy - 1usize)
+        IntraBounds { ctu: ctu_p, cx: cx, cy: cy, left: left, above: above, tl: tl, tr: tr }
+    }
+
+    fn prediction(mut self, mut r: Cabac, tiles: Tiles, x: usize, y: usize, log: usize, parts: bool, bypass: bool) -> usize {
         let count = if parts { 4usize } else { 1usize }
         let mut flags = [false; 4]
         for i in 0usize..count { flags[i] = r.bin(PREV) }
@@ -137,7 +186,8 @@ impl Frame {
         for i in 0usize..count {
             let px = x + i % 2usize * n
             let py = y + i / 2usize * n
-            let a = if px == 0usize { 1usize } else { self.grid[self.at(px - 1usize, py)].mode.to_usize() }
+            let a = if px == 0usize || !self.avail(tiles, px - 1usize, py) { 1usize }
+                    else { self.grid[self.at(px - 1usize, py)].mode.to_usize() }
             let b = if py % ctu == 0usize { 1usize } else { self.grid[self.at(px, py - 1usize)].mode.to_usize() }
             let mode = luma_mode(mut r, a, b, flags[i])
             for row in 0usize..(n / 4usize) {
@@ -156,7 +206,7 @@ impl Frame {
         if chosen == luma { 34usize } else { chosen }
     }
 
-    fn transform(mut self, mut r: Cabac, scaling: [Scaling], x: usize, y: usize, log: usize, depth: usize,
+    fn transform(mut self, mut r: Cabac, scaling: [Scaling], tiles: Tiles, x: usize, y: usize, log: usize, depth: usize,
                  parts: bool, color: usize, parent_u: bool, parent_v: bool, bypass: bool) -> Result<(), MediaError> {
         let inter = self.grid[self.at(x, y)].mv.available
         let max_depth = if inter { self.seq.inter_depth } else { self.seq.depth + (if parts { 1usize } else { 0usize }) }
@@ -168,7 +218,7 @@ impl Frame {
         let n = 1usize << log.to_u32()
         if split {
             for i in 0usize..4usize {
-                self.transform(mut r, scaling, x + (i % 2usize) * (n / 2usize), y + (i / 2usize) * (n / 2usize),
+                self.transform(mut r, scaling, tiles, x + (i % 2usize) * (n / 2usize), y + (i / 2usize) * (n / 2usize),
                                log - 1usize, depth + 1usize, parts, color, u, v, bypass)?
             }
             return Ok(())
@@ -192,24 +242,26 @@ impl Frame {
             for j in 0usize..(n / 4usize) { self.grid[first + i * stride + j].coded = coded }
         }
         let mode = self.grid[first].mode.to_usize()
-        block(mut r, mut self.y, x, y, log, mode, scaling, 0usize, coded, (self.qp + offset).to_usize(), self.p, self.seq.strong, bypass, inter)?
+        let y_bounds = self.intra_bounds(tiles, x, y, 1usize)
+        block(mut r, mut self.y, x, y, log, mode, scaling, 0usize, coded, (self.qp + offset).to_usize(), self.p, self.seq.strong, bypass, inter, y_bounds)?
         if log == 2usize && (x % 8usize != 4usize || y % 8usize != 4usize) { return Ok(()) }
         let cx = x / 8usize * 4usize
         let cy = y / 8usize * 4usize
         let c = if log == 2usize { 2usize } else { log - 1usize }
-        block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, u, chroma_qp(self.qp + self.p.cb, offset), self.p, false, bypass, inter)?
-        block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, v, chroma_qp(self.qp + self.p.cr, offset), self.p, false, bypass, inter)
+        let c_bounds = self.intra_bounds(tiles, cx, cy, 2usize)
+        block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, u, chroma_qp(self.qp + self.p.cb, offset), self.p, false, bypass, inter, c_bounds)?
+        block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, v, chroma_qp(self.qp + self.p.cr, offset), self.p, false, bypass, inter, c_bounds)
     }
 
-    fn coding(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
+    fn coding(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, tiles: Tiles, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
         if x >= self.seq.width || y >= self.seq.height { return Ok(()) }
         let n = 1usize << log.to_u32()
         let mut split = x + n > self.seq.width || y + n > self.seq.height
         if !split && log > self.seq.min_cu {
             let mut context = SPLIT_CU
             let depth = (self.seq.ctu - log).to_u8()
-            if x > 0usize && self.grid[self.at(x - 1usize, y)].depth > depth { context += 1usize }
-            if y > self.seq.slice_top && self.grid[self.at(x, y - 1usize)].depth > depth { context += 1usize }
+            if x > 0usize && self.avail(tiles, x - 1usize, y) && self.grid[self.at(x - 1usize, y)].depth > depth { context += 1usize }
+            if y > 0usize && self.avail(tiles, x, y - 1usize) && self.grid[self.at(x, y - 1usize)].depth > depth { context += 1usize }
             split = r.bin(context)
         }
         let group = self.p.delta && (log == self.p.group || (log > self.p.group && !split))
@@ -223,25 +275,26 @@ impl Frame {
         if split {
             if log <= self.seq.min_cu { return Err(media_err(.InvalidDimensions, r.bits.pos / 8usize, 1963u32)) }
             for i in 0usize..4usize {
-                self.coding(mut r, scaling, refs, lists, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
+                self.coding(mut r, scaling, refs, lists, tiles, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
             }
         } else {
             let bypass = self.p.bypass && r.bin(BYPASS)
             let mut context = CU_SKIP
-            if x > 0usize && self.grid[self.at(x - 1usize, y)].skipped { context += 1usize }
-            if y > self.seq.slice_top && self.grid[self.at(x, y - 1usize)].skipped { context += 1usize }
+            if x > 0usize && self.avail(tiles, x - 1usize, y) && self.grid[self.at(x - 1usize, y)].skipped { context += 1usize }
+            if y > 0usize && self.avail(tiles, x, y - 1usize) && self.grid[self.at(x, y - 1usize)].skipped { context += 1usize }
             let skip = self.p.table != 0usize && r.bin(context)
             if self.p.table == 0usize || (!skip && r.bin(PRED_MODE)) {
                 let parts = log == self.seq.min_cu && !r.bin(PART)
-                let color = self.prediction(mut r, x, y, log, parts, bypass)
-                self.transform(mut r, scaling, x, y, log, 0usize, parts, color, true, true, bypass)?
+                let color = self.prediction(mut r, tiles, x, y, log, parts, bypass)
+                self.transform(mut r, scaling, tiles, x, y, log, 0usize, parts, color, true, true, bypass)?
             } else {
                 let (coded, parts) = motion(mut r, mut self.grid.as_mut_slice(), refs, lists,
-                                            self.seq, self.p, x, y, log, skip, bypass)?
+                                            self.seq, self.p, self.slice_addr.as_slice(), tiles.tile_id_rs.as_slice(),
+                                            self.slice_id, self.cur_tile, x, y, log, skip, bypass)?
                 compensate(mut self.y, refs, lists, self.grid.as_slice(), x, y, n, 0usize)
                 compensate(mut self.u, refs, lists, self.grid.as_slice(), x, y, n, 1usize)
                 compensate(mut self.v, refs, lists, self.grid.as_slice(), x, y, n, 2usize)
-                if coded { self.transform(mut r, scaling, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
+                if coded { self.transform(mut r, scaling, tiles, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
             }
         }
         // A delta first signaled by a later coding unit does not change
@@ -259,13 +312,11 @@ impl Frame {
         Ok(())
     }
 
-    fn filter(mut self, vertical: bool) {
+    fn filter(mut self, tiles: Tiles, vertical: bool) {
         let step = if vertical { 1usize } else { self.seq.width / 4usize }
+        let n = 1usize << self.seq.ctu.to_u32()
         for row in 0usize..(self.seq.height / 4usize) {
             let y = row * 4usize
-            let n = 1usize << self.seq.ctu.to_u32()
-            let filter = self.rows[y / n]
-            if !filter.deblock || (!vertical && y % n == 0usize && !filter.above) { continue }
             for col in 0usize..(self.seq.width / 4usize) {
                 let x = col * 4usize
                 let edge = if vertical { x } else { y }
@@ -273,6 +324,12 @@ impl Frame {
                 let index = self.at(x, y)
                 let q = self.grid[index]
                 if (vertical && !q.left) || (!vertical && !q.top) { continue }
+                let fc_q = self.filter_cells[(y / n) * tiles.cols + x / n]
+                if !fc_q.deblock { continue }
+                let px = if vertical { x - 4usize } else { x }
+                let py = if vertical { y } else { y - 4usize }
+                let fc_p = self.filter_cells[(py / n) * tiles.cols + px / n]
+                if !can_filter(fc_p, fc_q, tiles.tile_across) { continue }
                 let p = self.grid[index - step]
                 let qp = (p.qp + q.qp + 1i32) >> 1u32
                 let mut e = Boundary { x: x, y: y, vertical: vertical, filter_p: !p.bypass, filter_q: !q.bypass }
@@ -283,64 +340,94 @@ impl Frame {
                         continue
                     }
                 }
-                let tc = qp + filter.tc - (if strong { 0i32 } else { 2i32 })
-                deblock(mut self.y, e, tc, qp + filter.beta, false)
+                let tc = qp + fc_q.tc - (if strong { 0i32 } else { 2i32 })
+                deblock(mut self.y, e, tc, qp + fc_q.beta, false)
                 if strong && edge % 16usize == 0usize && x % 8usize == 0usize && y % 8usize == 0usize {
                     e.x = x / 2usize
                     e.y = y / 2usize
                     let u = chroma_qp(qp + self.p.filter_cb, 0i32).to_i32()
                     let v = chroma_qp(qp + self.p.filter_cr, 0i32).to_i32()
-                    deblock(mut self.u, e, u + filter.tc, 0i32, true)
-                    deblock(mut self.v, e, v + filter.tc, 0i32, true)
+                    deblock(mut self.u, e, u + fc_q.tc, 0i32, true)
+                    deblock(mut self.v, e, v + fc_q.tc, 0i32, true)
                 }
             }
         }
     }
 
-    fn decode(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, entries: [usize]) -> Result<(), MediaError> {
-        let first = self.rows.len()
-        let offset_start = self.offsets.len()
-        self.qp = self.p.qp
-        self.delta_seen = false
+    fn decode(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists,
+              tiles: Tiles, entries: [usize], reset_qp: bool) -> Result<(), MediaError> {
+        if reset_qp {
+            self.qp = self.p.qp
+            self.delta_seen = false
+        }
         let n = 1usize << self.seq.ctu.to_u32()
         let log = self.seq.ctu
-        let cols = (self.seq.width + n - 1usize) / n
-        let rows = (self.seq.height + n - 1usize) / n
+        let cols = tiles.cols
+        let total = cols * tiles.rows
         if r.bits.failed { return Err(media_err(.Truncated, r.bits.pos / 8usize, 1980u32)) }
         let mut start = (r.bits.pos - 9usize) / 8usize
-        self.seq.slice_top = first * n
-        self.y.slice_top = first * n
-        self.u.slice_top = first * n / 2usize
-        self.v.slice_top = first * n / 2usize
-        for i in (first * cols)..(cols * rows) {
+        let mut ep_idx = 0usize
+        while self.next_ts < total {
+            let ts = self.next_ts
+            let rs = tiles.ts_to_rs_at(ts)
+            let rx = rs % cols
+            let ry = rs / cols
+            let cur_tile = tiles.tile_of_rs(rs)
+            self.cur_tile = cur_tile
+            self.slice_addr[rs] = self.slice_id
+            self.filter_cells[rs] = FilterCell { slice_id: self.slice_id, slice_ts: self.slice_ts,
+                                                 tile_id: cur_tile, across: self.p.across,
+                                                 deblock: self.p.deblock, tc: self.p.tc, beta: self.p.beta }
             if self.seq.sao {
-                let prior = self.offsets.as_slice()[offset_start..self.offsets.len()]
-                let item = read_offsets(mut r, prior, cols, self.p.sao_y, self.p.sao_c, self.seq.extra)
-                self.offsets.push(item)
+                let can_left = rx > 0usize && self.ctb_ok(tiles, rx - 1usize, ry)
+                let can_up = ry > 0usize && self.ctb_ok(tiles, rx, ry - 1usize)
+                let item = read_offsets(mut r, self.offsets.as_slice(), rs, cols, can_left, can_up,
+                                        self.p.sao_y, self.p.sao_c, self.seq.extra)
+                self.offsets[rs] = item
             }
-            self.coding(mut r, scaling, refs, lists, (i % cols) * n, (i / cols) * n, log)?
-            if self.p.wavefront && i % cols == 1usize { r.synchronize() }
+            self.coding(mut r, scaling, refs, lists, tiles, rx * n, ry * n, log)?
+            if self.p.wavefront && rx == 1usize { r.synchronize() }
             let last = r.end()
-            if r.bits.failed || (last && (i + 1usize) % cols != 0usize) ||
-               (!last && i + 1usize == cols * rows) {
+            self.next_ts += 1usize
+            self.prev_tile = cur_tile
+            if r.bits.failed || (!last && self.next_ts == total) {
                 return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1965u32))
             }
-            if (i + 1usize) % cols != 0usize { continue }
-            let index = i / cols - first
-            self.rows.push(FilterRow { above: index > 0usize || self.p.across, deblock: self.p.deblock,
-                                       tc: self.p.tc, beta: self.p.beta })
             if last {
-                if self.p.wavefront && index != entries.len() {
+                if self.p.wavefront && (rs + 1usize) % cols != 0usize {
+                    return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1965u32))
+                }
+                if (self.p.wavefront || entries.len() > 0usize) && ep_idx != entries.len() {
                     return Err(media_err(.InvalidHeader, r.bits.pos / 8usize, 1976u32))
                 }
+                self.cabac_state = r.save_state()
+                self.cabac_sync = r.save_sync()
                 break
             }
-            if self.p.wavefront {
-                if index >= entries.len() || !r.restart(start, entries[index]) {
+            let tile_end = tiles.enabled && tiles.tile_of_ts(self.next_ts) != cur_tile
+            let wpp_end = self.p.wavefront && (rs + 1usize) % cols == 0usize
+            if tile_end {
+                let check_len = entries.len() > 0usize
+                if check_len && ep_idx >= entries.len() {
+                    return Err(media_err(.InvalidHeader, r.bits.pos / 8usize, 1976u32))
+                }
+                let expected = if check_len { entries[ep_idx] } else { 0usize }
+                if check_len { ep_idx += 1usize }
+                if !r.restart_subset(start, expected, check_len, true, self.p.qp, self.p.table) {
                     return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1979u32))
                 }
                 start = (r.bits.pos - 9usize) / 8usize
                 self.qp = self.p.qp
+                self.delta_seen = false
+            } else if wpp_end {
+                if ep_idx >= entries.len() ||
+                   !r.restart_subset(start, entries[ep_idx], true, false, 0i32, 0usize) {
+                    return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1979u32))
+                }
+                ep_idx += 1usize
+                start = (r.bits.pos - 9usize) / 8usize
+                self.qp = self.p.qp
+                self.delta_seen = false
             }
         }
         // In 9.3.4.3.5 the last bit shifted into the arithmetic decoder
@@ -351,14 +438,17 @@ impl Frame {
         Ok(())
     }
 
-    fn finish(mut self) {
+    fn finish(mut self, tiles: Tiles) {
         let n = 1usize << self.seq.ctu.to_u32()
-        self.filter(true)
-        self.filter(false)
+        self.filter(tiles, true)
+        self.filter(tiles, false)
         if self.seq.sao {
-            apply_offsets(mut self.y, self.grid.as_slice(), self.offsets.as_slice(), self.rows.as_slice(), n, 0usize)
-            apply_offsets(mut self.u, self.grid.as_slice(), self.offsets.as_slice(), self.rows.as_slice(), n / 2usize, 1usize)
-            apply_offsets(mut self.v, self.grid.as_slice(), self.offsets.as_slice(), self.rows.as_slice(), n / 2usize, 2usize)
+            apply_offsets(mut self.y, self.grid.as_slice(), self.offsets.as_slice(),
+                          self.filter_cells.as_slice(), tiles.tile_across, n, 0usize)
+            apply_offsets(mut self.u, self.grid.as_slice(), self.offsets.as_slice(),
+                          self.filter_cells.as_slice(), tiles.tile_across, n / 2usize, 1usize)
+            apply_offsets(mut self.v, self.grid.as_slice(), self.offsets.as_slice(),
+                          self.filter_cells.as_slice(), tiles.tile_across, n / 2usize, 2usize)
         }
     }
 }
@@ -381,6 +471,8 @@ struct State {
     video: Option<u32>,
     current: Option<Sequence>,
     sets: Vec<ShortSet>,
+    lt_sets: Vec<LongSps>,
+    tiles: Tiles,
     sps_scaling: Vec<Scaling>,
     pps_scaling: Vec<Scaling>,
     settings: Option<Params>,
@@ -390,25 +482,65 @@ struct State {
 impl State {
     fn create(extra: u32) -> State {
         State { extra: extra, refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
-                video: None, current: None, sets: Vec.new(), sps_scaling: Vec.new(), pps_scaling: Vec.new(), settings: None, pending: false }
+                video: None, current: None, sets: Vec.new(), lt_sets: Vec.new(), tiles: Tiles.empty(),
+                sps_scaling: Vec.new(), pps_scaling: Vec.new(), settings: None, pending: false }
     }
 
     fn resolve(mut self, mut lists: Lists, seq: Sequence, order: i64, at: usize) -> Result<(), MediaError> {
-        // A picture absent from the RPS can never be referenced later.
+        // Resolve every long-term RPS entry against the active DPB first.
+        let range = 1i64 << seq.poc_bits
+        let mask = range - 1i64
+        let pic_msb = order - (order & mask)
+        for j in 0usize..lists.lt_total {
+            let entry = lists.lt[j]
+            let mut found = self.refs.len()
+            if entry.has_msb {
+                let target = pic_msb - entry.cycle.to_i64() * range + entry.poc_lsb.to_i64()
+                for i in 0usize..self.refs.len() {
+                    if self.refs[i].active && self.refs[i].order == target {
+                        found = i
+                        break
+                    }
+                }
+            } else {
+                let mut matches = 0usize
+                for i in 0usize..self.refs.len() {
+                    if self.refs[i].active && (self.refs[i].order & mask) == entry.poc_lsb.to_i64() {
+                        found = i
+                        matches += 1usize
+                    }
+                }
+                if matches != 1usize { return Err(media_err(.InvalidData, at, 2083u32)) }
+            }
+            if found == self.refs.len() || self.refs[found].order == order || self.poc_bits != seq.poc_bits {
+                return Err(media_err(.InvalidData, at, 2083u32))
+            }
+            lists.lt[j].poc = self.refs[found].order
+        }
+        // A picture absent from both ST and LT RPS can never be referenced later.
         // Recycle those slots without copying any sample buffers.
         for i in 0usize..self.refs.len() {
             if !self.refs[i].active { continue }
             let dist = order - self.refs[i].order
             if dist == 0i64 { return Err(media_err(.InvalidData, at, 2019u32)) }
-            let mut retain = false
+            let mut st_keep = false
             for j in 0usize..lists.total {
-                if dist == lists.kept[j].to_i64() { retain = true }
+                if dist == lists.kept[j].to_i64() { st_keep = true }
             }
-            self.refs[i].active = retain
+            let mut lt_keep = false
+            for j in 0usize..lists.lt_total {
+                if self.refs[i].order == lists.lt[j].poc { lt_keep = true }
+            }
+            if st_keep && lt_keep { return Err(media_err(.InvalidData, at, 2084u32)) }
+            self.refs[i].active = st_keep || lt_keep
+            if lt_keep { self.refs[i].is_long_term = true }
+            else if st_keep { self.refs[i].is_long_term = false }
         }
         for list in 0usize..2usize {
             for j in 0usize..lists.count[list] {
-                let target = order - lists.distance[list][j].to_i64()
+                let is_lt = lists.sel_is_lt[list][j]
+                let target = if is_lt { lists.lt[lists.sel_idx[list][j]].poc }
+                             else { order - lists.distance[list][j].to_i64() }
                 let mut slot = 0usize
                 while slot < self.refs.len() {
                     if self.refs[slot].active && self.refs[slot].order == target { break }
@@ -418,7 +550,14 @@ impl State {
                    self.refs[slot].y.height != seq.height || self.poc_bits != seq.poc_bits {
                     return Err(media_err(.InvalidData, at, 2019u32))
                 }
+                let diff = order - target
+                if diff == 0i64 || diff < -2147483648i64 || diff > 2147483647i64 {
+                    return Err(media_err(.InvalidData, at, 2084u32))
+                }
                 lists.slots[list][j] = slot
+                lists.is_lt[list][j] = is_lt
+                lists.distance[list][j] = diff.to_i32()
+                if diff < 0i64 { lists.past_only = false }
             }
         }
         Ok(())
@@ -436,7 +575,8 @@ impl State {
         for y in 0usize..height {
             for x in 0usize..width { field.push(frame.grid[y * frame.seq.width + x * 4usize].mv) }
         }
-        let picture = Picture { active: true, order: order, y: frame.y, u: frame.u, v: frame.v, field: field }
+        let picture = Picture { active: true, order: order, is_long_term: false,
+                                y: frame.y, u: frame.u, v: frame.v, field: field }
         if slot == self.refs.len() { self.refs.push(picture) } else { self.refs[slot] = picture }
         Ok(())
     }
@@ -460,7 +600,7 @@ impl State {
         }
         if kind == 33u8 {
             let id = match self.video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
-            let header = sequence(mut b, id, limits, mut self.sets, mut self.sps_scaling)?
+            let header = sequence(mut b, id, limits, mut self.sets, mut self.lt_sets, mut self.sps_scaling)?
             if header.extra != self.extra { return Err(media_err(.UnsupportedFeature, at, 1944u32)) }
             self.current = Some(header)
             self.settings = None
@@ -469,7 +609,7 @@ impl State {
         }
         let seq = match self.current { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1969u32)) }
         if kind == 34u8 {
-            self.settings = Some(params(mut b, seq, self.sps_scaling.len() > 0usize, mut self.pps_scaling)?)
+            self.settings = Some(params(mut b, seq, self.sps_scaling.len() > 0usize, mut self.pps_scaling, mut self.tiles)?)
             self.pending = true
             return Ok(())
         }
@@ -479,14 +619,17 @@ impl State {
             return Err(media_err(.UnsupportedFeature, at, 1970u32))
         }
         let pps = match self.settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
-        let mut lists = Lists.empty()
-        let (p, entries) = slice_header(mut b, seq, pps, idr, cra, 0usize, self.sets.as_slice(), mut lists)?
+        let mut active_lists = Lists.empty()
+        let (p, entries, is_first_dep, first_rs) = slice_header(mut b, seq, pps, idr, cra, 0usize,
+                                                                self.sets.as_slice(), self.lt_sets.as_slice(),
+                                                                self.tiles, mut active_lists)?
+        if is_first_dep { return Err(media_err(.InvalidHeader, at, 1954u32)) }
         let order = if idr { 0i64 } else { picture_order(self.previous, p.poc.to_i32(), seq.poc_bits) }
         if idr {
             self.refs.clear()
             self.orders.clear()
         } else {
-            self.resolve(mut lists, seq, order, at)?
+            self.resolve(mut active_lists, seq, order, at)?
         }
         let retained = idr || cra || kind % 2u8 != 0u8
         if retained && !leading {
@@ -505,14 +648,17 @@ impl State {
         }
         let mut r = Cabac.start(take b, p.qp, p.table)
         let mut frame = Frame.create(seq, p)
+        frame.slice_id = first_rs
+        frame.slice_ts = 0usize
         let scaling = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
                       else { self.pps_scaling.as_slice() }
-        frame.decode(mut r, scaling, self.refs.as_slice(), lists, entries.as_slice())?
-        // Keep prediction state and the loop filter separate. Slices do
-        // not share entropy contexts or spatial predictors. Their edges may
-        // still be deblocked after the last slice of the picture arrives.
-        let n = 1usize << seq.ctu.to_u32()
-        while frame.rows.len() * n < seq.height {
+        frame.decode(mut r, scaling, self.refs.as_slice(), active_lists, self.tiles, entries.as_slice(), true)?
+        // Independent slice segments reset entropy contexts and spatial
+        // predictors; dependent slice segments preserve both unless crossing
+        // a tile boundary (or WPP row start).
+        let cols = self.tiles.cols
+        let total = cols * self.tiles.rows
+        while frame.next_ts < total {
             if stream.pos >= stream.end { return Err(media_err(.Truncated, stream.pos, 2077u32)) }
             let next = stream.unit(data)?
             let pos = next.start
@@ -521,19 +667,37 @@ impl State {
             }
             let mut bits = rbsp(data, pos + 2usize, cabac_end(data, pos + 2usize, next.end))?
             let mut more = Lists.empty()
-            let (params, offsets) = slice_header(mut bits, seq, pps, idr, cra, frame.rows.len(),
-                                                 self.sets.as_slice(), mut more)?
-            if params.poc != p.poc || !more.same_set(lists) {
-                return Err(media_err(.InvalidHeader, pos, 2079u32))
+            let (seg_p, offsets, is_dep, addr_rs) = slice_header(mut bits, seq, pps, idr, cra, frame.next_ts,
+                                                                 self.sets.as_slice(), self.lt_sets.as_slice(),
+                                                                 self.tiles, mut more)?
+            if is_dep {
+                let next_tile = self.tiles.tile_of_ts(frame.next_ts)
+                let new_tile = self.tiles.enabled && next_tile != frame.prev_tile
+                let wpp_row = frame.p.wavefront && addr_rs % cols == 0usize
+                let mut entropy = if new_tile { Cabac.start(take bits, frame.p.qp, frame.p.table) }
+                                  else if wpp_row { Cabac.resume(take bits, frame.cabac_sync, frame.cabac_sync) }
+                                  else { Cabac.resume(take bits, frame.cabac_state, frame.cabac_sync) }
+                let matrices = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
+                               else { self.pps_scaling.as_slice() }
+                frame.decode(mut entropy, matrices, self.refs.as_slice(), active_lists, self.tiles,
+                             offsets.as_slice(), new_tile || wpp_row)?
+            } else {
+                if seg_p.poc != p.poc || !more.same_set(active_lists) {
+                    return Err(media_err(.InvalidHeader, pos, 2079u32))
+                }
+                if !idr { self.resolve(mut more, seq, order, pos)? }
+                active_lists = more
+                frame.p = seg_p
+                frame.slice_id = addr_rs
+                frame.slice_ts = frame.next_ts
+                let mut entropy = Cabac.start(take bits, seg_p.qp, seg_p.table)
+                let matrices = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
+                               else { self.pps_scaling.as_slice() }
+                frame.decode(mut entropy, matrices, self.refs.as_slice(), active_lists, self.tiles,
+                             offsets.as_slice(), true)?
             }
-            if !idr { self.resolve(mut more, seq, order, pos)? }
-            let mut entropy = Cabac.start(take bits, params.qp, params.table)
-            frame.p = params
-            let matrices = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
-                           else { self.pps_scaling.as_slice() }
-            frame.decode(mut entropy, matrices, self.refs.as_slice(), more, offsets.as_slice())?
         }
-        frame.finish()
+        frame.finish(self.tiles)
         crop(frame.y, seq, 1usize, mut output.pixels)
         crop(frame.u, seq, 2usize, mut output.pixels)
         crop(frame.v, seq, 2usize, mut output.pixels)
@@ -605,6 +769,20 @@ pub fn decode_hevc_main10(data: [u8], limits: MediaLimits) -> Result<HevcVideo, 
     annex_b(data, limits, 2u32)
 }
 
+/// Decode progressive Main12 Annex B pictures into planar 4:2:0 in
+/// display order. Each sample is a right-aligned little-endian u16.
+pub fn decode_hevc_main12(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    annex_b(data, limits, 4u32)
+}
+
+/// Decode progressive Annex B HEVC pictures at an explicit bit depth (8, 10 or 12).
+pub fn decode_hevc_depth(data: [u8], depth: u32, limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    if depth != 8u32 && depth != 10u32 && depth != 12u32 {
+        return Err(media_err(.UnsupportedFeature, 0usize, 1944u32))
+    }
+    annex_b(data, limits, depth - 8u32)
+}
+
 fn annex_b(data: [u8], limits: MediaLimits, extra: u32) -> Result<HevcVideo, MediaError> {
     if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1966u32)) }
     let mut stream = NalStream { pos: 0usize, end: data.len(), limit: limits.max_chunks, length_bytes: 0usize,
@@ -628,6 +806,11 @@ pub fn decode_mp4_hevc(data: [u8], limits: MediaLimits) -> Result<HevcVideo, Med
 /// Decode indexed 10-bit hvc1 and hev1 samples in decode order.
 pub fn decode_mp4_hevc_main10(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
     decode_track(data, hevc_track(data, limits)?, limits, 2u32)
+}
+
+/// Decode indexed 12-bit hvc1 and hev1 samples in decode order.
+pub fn decode_mp4_hevc_main12(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    decode_track(data, hevc_track(data, limits)?, limits, 4u32)
 }
 
 /// Return pictures and timestamps in presentation order, on the raw media clock.

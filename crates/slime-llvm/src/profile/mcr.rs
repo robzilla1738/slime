@@ -123,11 +123,11 @@ void __slime_mcr_record_fields(
     void *m, uint32_t core_id, uint64_t resource_seq, uint32_t task_id,
     uint32_t resource_id, uint8_t kind, uint8_t outcome_tag, uint64_t outcome_data,
     uint64_t msg_id, uint64_t value, int has_dep, uint32_t dep_core, uint64_t dep_seq,
-    uint64_t *out_core_seq) {
+    uint32_t trusted_sym_id, uint64_t *out_core_seq) {
     slime_mcr_record(
         (slime_mcr_t *)m, core_id, resource_seq, task_id, resource_id, kind,
         outcome_tag, outcome_data, msg_id, value, has_dep, dep_core, dep_seq,
-        0u, out_core_seq);
+        trusted_sym_id & 0xffffu, out_core_seq);
 }
 
 int __slime_mcr_encode(const void *m, uint8_t **out_buf, size_t *out_len) {
@@ -181,11 +181,12 @@ extern void __slime_mcr_record_fields(
     void *m, uint32_t core_id, uint64_t resource_seq, uint32_t task_id,
     uint32_t resource_id, uint8_t kind, uint8_t outcome_tag, uint64_t outcome_data,
     uint64_t msg_id, uint64_t value, int has_dep, uint32_t dep_core, uint64_t dep_seq,
-    uint64_t *out_core_seq);
+    uint32_t trusted_sym_id, uint64_t *out_core_seq);
 extern int __slime_mcr_encode(const void *m, uint8_t **out_buf, size_t *out_len);
 extern void __slime_mcr_free(void *m);
 
 #define SLIME_MCR_DEFAULT_CAP 65536u
+#define SLIME_MCR_MAX_TRUSTED_SYMS 65535u
 
 typedef struct slime_mcr_node_t {
     slime_task_pool_t *pool;
@@ -195,6 +196,10 @@ typedef struct slime_mcr_node_t {
 } slime_mcr_node_t;
 
 static slime_mcr_node_t *s_mcr_nodes = NULL;
+static char **s_mcr_syms = NULL;
+static size_t s_mcr_sym_count = 0u;
+static size_t s_mcr_sym_cap = 0u;
+static _Atomic uint64_t s_mcr_trusted_rseq = 1u;
 static _Atomic uint64_t s_mcr_tmp_seq = 0u;
 static _Atomic int s_mcr_trap_flushed = 0;
 
@@ -274,11 +279,108 @@ static int slime_mcr_parse_cap(size_t *out_cap) {
     return 1;
 }
 
+static void slime_mcr_write_file(const char *path, const uint8_t *buf, size_t len);
+
 static void slime_mcr_sink(const slime_mcr_event_t *ev, uint64_t *out_core_seq, void *ctx) {
+    /* Runtime primitives from `slime_tasks.h` use trusted_sym_id = 0; external/trusted
+     * call sites pass 1..=65535 through `__slime_mcr_record_trusted`. */
     __slime_mcr_record_fields(
         ctx, ev->core_id, ev->resource_seq, ev->task_id, ev->resource_id,
         ev->kind, ev->outcome_tag, ev->outcome_data, ev->msg_id, ev->value,
-        ev->has_dep, ev->dep_core, ev->dep_seq, out_core_seq);
+        ev->has_dep, ev->dep_core, ev->dep_seq, 0u, out_core_seq);
+}
+
+static void slime_mcr_write_syms_if_any(const char *base_path) {
+    if (!base_path || !base_path[0]) return;
+    slime_mcr_lock();
+    size_t count = s_mcr_sym_count;
+    if (count == 0u) {
+        slime_mcr_unlock();
+        return;
+    }
+    size_t total = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        total += strlen(s_mcr_syms[i]) + 1u;
+    }
+    char *buf = (char *)malloc(total);
+    if (!buf) {
+        slime_mcr_unlock();
+        fprintf(stderr, "slime: mcr out of memory writing %s.syms\n", base_path);
+        return;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        size_t slen = strlen(s_mcr_syms[i]);
+        memcpy(buf + pos, s_mcr_syms[i], slen);
+        pos += slen;
+        buf[pos++] = '\n';
+    }
+    slime_mcr_unlock();
+    size_t path_cap = strlen(base_path) + 6u;
+    char *sym_path = (char *)malloc(path_cap);
+    if (!sym_path) {
+        free(buf);
+        return;
+    }
+    snprintf(sym_path, path_cap, "%s.syms", base_path);
+    slime_mcr_write_file(sym_path, (const uint8_t *)buf, pos);
+    free(sym_path);
+    free(buf);
+}
+
+uint32_t __slime_mcr_register_trusted_sym(const char *sym) {
+    if (!sym || !sym[0]) return 0u;
+    for (const char *p = sym; *p; p++) {
+        if (*p == '\n' || *p == '\r') return 0u;
+    }
+    slime_mcr_lock();
+    for (size_t i = 0u; i < s_mcr_sym_count; i++) {
+        if (strcmp(s_mcr_syms[i], sym) == 0) {
+            slime_mcr_unlock();
+            return (uint32_t)(i + 1u);
+        }
+    }
+    if (s_mcr_sym_count >= SLIME_MCR_MAX_TRUSTED_SYMS) {
+        slime_mcr_unlock();
+        return 0u;
+    }
+    if (s_mcr_sym_count == s_mcr_sym_cap) {
+        size_t ncap = s_mcr_sym_cap == 0u ? 16u : s_mcr_sym_cap * 2u;
+        if (ncap > SLIME_MCR_MAX_TRUSTED_SYMS) ncap = SLIME_MCR_MAX_TRUSTED_SYMS;
+        char **grown = (char **)realloc(s_mcr_syms, ncap * sizeof(char *));
+        if (!grown) {
+            slime_mcr_unlock();
+            return 0u;
+        }
+        s_mcr_syms = grown;
+        s_mcr_sym_cap = ncap;
+    }
+    size_t slen = strlen(sym);
+    char *copy = (char *)malloc(slen + 1u);
+    if (!copy) {
+        slime_mcr_unlock();
+        return 0u;
+    }
+    memcpy(copy, sym, slen + 1u);
+    s_mcr_syms[s_mcr_sym_count++] = copy;
+    uint32_t id = (uint32_t)s_mcr_sym_count;
+    slime_mcr_unlock();
+    return id;
+}
+
+void __slime_mcr_record_trusted(
+    uint32_t task_id, uint32_t resource_id, uint8_t kind, uint8_t outcome_tag,
+    uint64_t outcome_data, uint64_t msg_id, uint64_t value, uint32_t trusted_sym_id) {
+    if (trusted_sym_id == 0u || trusted_sym_id > SLIME_MCR_MAX_TRUSTED_SYMS) return;
+    uint64_t rseq = atomic_fetch_add_explicit(&s_mcr_trusted_rseq, 1u, memory_order_relaxed);
+    uint64_t core_seq = 0u;
+    slime_mcr_lock();
+    if (s_mcr_nodes && s_mcr_nodes->mcr) {
+        __slime_mcr_record_fields(
+            s_mcr_nodes->mcr, 0u, rseq, task_id, resource_id, kind, outcome_tag, outcome_data,
+            msg_id, value, 0, 0u, 0u, trusted_sym_id, &core_seq);
+    }
+    slime_mcr_unlock();
 }
 
 static slime_mcr_node_t *slime_mcr_pop_node(slime_task_pool_t *pool) {
@@ -426,6 +528,7 @@ void __slime_mcr_pool_destroy(slime_task_pool_t *pool) {
     if (__slime_mcr_encode(node->mcr, &raw, &raw_len) == 1) {
         slime_mcr_write_file(node->out_path, raw, raw_len);
         free(raw);
+        slime_mcr_write_syms_if_any(node->out_path);
     } else {
         fprintf(stderr, "slime: mcr encode failed for %s\n", node->out_path);
     }
@@ -446,6 +549,7 @@ void __slime_mcr_flush_all(void) {
         if (__slime_mcr_encode(head->mcr, &raw, &raw_len) == 1) {
             slime_mcr_write_file(head->out_path, raw, raw_len);
             free(raw);
+            slime_mcr_write_syms_if_any(head->out_path);
         } else {
             fprintf(stderr, "slime: mcr encode failed for %s\n", head->out_path);
         }

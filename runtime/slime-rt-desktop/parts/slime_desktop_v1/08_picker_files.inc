@@ -106,15 +106,17 @@ static void cleanup_orphan_save_temps_in_dir(const char *dir) {
 }
 #endif
 
-static void sync_parent_dir(const char *path) {
+static slime_io_err_t sync_parent_dir(const char *path) {
 #if !defined(_WIN32)
     char *dir = parent_dir_dup(path);
-    if (!dir) return;
-    int dfd = open(dir, O_RDONLY);
-    if (dfd >= 0) { (void)fsync(dfd); (void)close(dfd); }
-    free(dir);
+    if (!dir) return SLIME_IO_ERR_NO_SPACE;
+    int dfd = open(dir, O_RDONLY), open_err = errno; free(dir);
+    if (dfd < 0) return errno_to_io(open_err);
+    int rc = fsync(dfd), saved = errno;
+    if (close(dfd) != 0 && rc == 0) { rc = -1; saved = errno; }
+    return (rc != 0 && saved != EINVAL && saved != ENOTSUP) ? errno_to_io(saved) : SLIME_IO_OK;
 #else
-    (void)path;
+    (void)path; return SLIME_IO_OK;
 #endif
 }
 
@@ -244,10 +246,9 @@ static slime_io_err_t commit_real_save(file_slot_t *f) {
 #if defined(SLIME_DESKTOP_TEST_HOOKS)
     test_hook_crash("after_rename");
 #endif
-    sync_parent_dir(f->path);
-    free(f->tmp_path);
-    f->tmp_path = NULL;
-    return SLIME_IO_OK;
+    slime_io_err_t sync_err = sync_parent_dir(f->path);
+    free(f->tmp_path); f->tmp_path = NULL;
+    return sync_err;
 }
 
 static slime_io_err_t pending_append(file_slot_t *f, const uint8_t *src, size_t len) {
@@ -386,8 +387,8 @@ static slime_io_err_t write_file_atomic(slime_desktop_v1_t *ctx, const char *tar
         return errno_to_io(!f_ok ? f_err : c_err);
     }
     if (replace_file_atomic(tmp.tmp_path, target) != 0) { e = errno_to_io(errno); save_temp_discard(&tmp); return e; }
-    sync_parent_dir(target); free(tmp.tmp_path);
-    return SLIME_IO_OK;
+    slime_io_err_t sync_err = sync_parent_dir(target); free(tmp.tmp_path);
+    return sync_err;
 }
 
 static void sanitize_display(char *s, size_t n) {
@@ -614,7 +615,7 @@ static slime_io_err_t recovery_save(slime_desktop_v1_t *ctx, const char *name, c
 
 static void recovery_clear(slime_desktop_v1_t *ctx) {
     char *path = join_state_path(ctx, "recovery.slmr");
-    if (path) { (void)SLIME_UNLINK(path); sync_parent_dir(path); free(path); }
+    if (path) { (void)SLIME_UNLINK(path); (void)sync_parent_dir(path); free(path); }
     free(ctx->recovery_name); free(ctx->recovery_data);
     ctx->recovery_name = NULL; ctx->recovery_data = NULL; ctx->recovery_len = 0u; ctx->has_recovery = 0;
 }

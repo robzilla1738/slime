@@ -99,6 +99,35 @@ static inline int slime_gpu_read_cmd(char *line, size_t cap, char cmd[64]) {
     }
     return 0;
 }
+static inline int slime_gpu_parse_math_mode(const char *m, int *out) {
+    if (!m) return 0;
+    if (strcmp(m, "default") == 0) { *out = 0; return 1; }
+    if (strcmp(m, "strict") == 0) { *out = 1; return 1; }
+    if (strcmp(m, "safe") == 0) { *out = 2; return 1; }
+    if (strcmp(m, "fast") == 0) { *out = 3; return 1; }
+    return 0;
+}
+static inline int slime_gpu_parse_tex_fmt_code(const char *s, uint32_t *bpp) {
+    if (!s) return -1;
+    if (strcmp(s, "r32uint") == 0) { if (bpp) *bpp = 4; return 0; }
+    if (strcmp(s, "r32sint") == 0) { if (bpp) *bpp = 4; return 1; }
+    if (strcmp(s, "r32float") == 0) { if (bpp) *bpp = 4; return 2; }
+    if (strcmp(s, "rgba8unorm") == 0) { if (bpp) *bpp = 4; return 3; }
+    if (strcmp(s, "rgba32float") == 0) { if (bpp) *bpp = 16; return 4; }
+    return -1;
+}
+static inline int slime_gpu_check_tex_bytes(uint32_t w, uint32_t h, uint32_t bpp, uint64_t *out) {
+    uint64_t px = (uint64_t)w * (uint64_t)h;
+    if (!w || !h || !bpp || px > UINT64_MAX / (uint64_t)bpp) return 0;
+    if (out) *out = px * (uint64_t)bpp;
+    return 1;
+}
+static inline int slime_gpu_check_out_buf(uint64_t total, uint8_t *dst, uint64_t cap, uint64_t *out_len) {
+    if (!g_rt_inproc) return 1;
+    if (out_len) *out_len = total;
+    if (cap < total || (total > 0 && !dst)) { slime_gpu_reply_err(SLIME_GPU_ERR_SHADER, "output buffer too small or null"); return 0; }
+    return 1;
+}
 static inline void slime_gpu_apply_fault(const char *mode, int *inject_fault, int *device_lost) {
     if (!mode) return;
     if (inject_fault && strcmp(mode, "queue_fault") == 0) *inject_fault = 1;
@@ -183,5 +212,8 @@ static inline int slime_gpu_stub_main(const char *unsupported_msg) {
     SLIME_GPU_EXPORT int slime_gpu_inproc_dispatch(const SlimeGpuInprocDispatch *d, uint64_t *f, uint64_t *n, char *e, size_t ec) { (void)d; (void)f; (void)n; return slime_gpu_stub_err(msg, e, ec); } \
     SLIME_GPU_EXPORT int slime_gpu_inproc_copy(uint32_t q, int a, uint32_t di, uint64_t doff, uint32_t si, uint64_t soff, uint64_t l, const uint64_t *w, uint32_t nw, uint64_t *f, uint64_t *n, char *e, size_t ec) { (void)q; (void)a; (void)di; (void)doff; (void)si; (void)soff; (void)l; (void)w; (void)nw; (void)f; (void)n; return slime_gpu_stub_err(msg, e, ec); } \
     SLIME_GPU_EXPORT int slime_gpu_inproc_poll(uint64_t f, int *dn, uint64_t *n, char *e, size_t ec) { (void)f; (void)dn; (void)n; return slime_gpu_stub_err(msg, e, ec); } \
-    SLIME_GPU_EXPORT int slime_gpu_inproc_wait(uint64_t f, uint64_t *n, char *e, size_t ec) { (void)f; (void)n; return slime_gpu_stub_err(msg, e, ec); }
+    SLIME_GPU_EXPORT int slime_gpu_inproc_wait(uint64_t f, uint64_t *n, char *e, size_t ec) { (void)f; (void)n; return slime_gpu_stub_err(msg, e, ec); } \
+    SLIME_GPU_EXPORT int slime_gpu_inproc_create_tex(uint32_t id, uint32_t w, uint32_t h, const char *fmt, char *e, size_t ec) { (void)id; (void)w; (void)h; (void)fmt; return slime_gpu_stub_err(msg, e, ec); } \
+    SLIME_GPU_EXPORT int slime_gpu_inproc_read_tex(uint32_t id, uint8_t *dst, uint64_t cap, uint64_t *ol, char *e, size_t ec) { (void)id; (void)dst; (void)cap; (void)ol; return slime_gpu_stub_err(msg, e, ec); } \
+    SLIME_GPU_EXPORT int slime_gpu_inproc_render_quad(uint32_t w, uint32_t h, const char *vs, const char *fs, const uint8_t *s, uint32_t sl, uint8_t *dst, uint64_t cap, uint64_t *ol, char *e, size_t ec) { (void)w; (void)h; (void)vs; (void)fs; (void)s; (void)sl; (void)dst; (void)cap; (void)ol; return slime_gpu_stub_err(msg, e, ec); }
 #endif /* SLIME_GPU_RPC_COMMON_H */

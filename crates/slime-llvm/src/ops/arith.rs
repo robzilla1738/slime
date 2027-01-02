@@ -39,6 +39,23 @@ impl<'a> FnEmitter<'a> {
         val
     }
 
+    pub(crate) fn is_canonical_float_value(&self, val: &str, ty: &Type) -> bool {
+        if !matches!(ty, Type::F32 | Type::F64) {
+            return false;
+        }
+        if self.canonical_float_regs.contains(val) {
+            return true;
+        }
+        if let Some(hex) = val.strip_prefix("0x") {
+            let Ok(bits) = u64::from_str_radix(hex, 16) else {
+                return false;
+            };
+            let v = f64::from_bits(bits);
+            return !v.is_nan() || bits == 0x7ff8_0000_0000_0000u64;
+        }
+        val.parse::<f64>().is_ok_and(|v| !v.is_nan())
+    }
+
     pub(crate) fn emit_canon_nan_arith(&mut self, lty: &str, is_f32: bool, val: &str) -> String {
         let is_nan = self.next_tmp();
         let qf = self.next_tmp();
@@ -51,6 +68,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {is_nan} = fcmp uno {lty} {val}, {val}");
         let _ = writeln!(self.out, "  {qf} = bitcast {ity} {canon_val} to {lty}");
         let _ = writeln!(self.out, "  {canon} = select i1 {is_nan}, {lty} {qf}, {lty} {val}");
+        self.canonical_float_regs.insert(canon.clone());
         canon
     }
 
@@ -73,6 +91,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {is_nan} = icmp ugt {ity} {abs_bits}, {inf_bits}");
         let _ = writeln!(self.out, "  {canon_bits} = select i1 {is_nan}, {ity} {canon_val}, {ity} {bits}");
         let _ = writeln!(self.out, "  {canon} = bitcast {ity} {canon_bits} to {lty}");
+        self.canonical_float_regs.insert(canon.clone());
         canon
     }
 

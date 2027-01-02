@@ -52,6 +52,8 @@ struct CCtx {
     in_test_file: bool,
     /// Stack of `for`-loop step expressions injected before `continue`.
     for_steps: Vec<Option<String>>,
+    /// Counter for temporary variables emitted by safe postfix `++`/`--`.
+    tmp_id: usize,
 }
 
 /// Emits a parsed `CUnit` into a `PortModule`.
@@ -101,6 +103,7 @@ pub(super) fn emit_linked(
         cur_ret_ty: "()".to_owned(),
         in_test_file: is_test_file,
         for_steps: Vec::new(),
+        tmp_id: 0,
     };
 
     for item in &unit.items {
@@ -255,6 +258,15 @@ fn classify_define_const(body: &str) -> Option<(&'static str, String)> {
 }
 
 pub(super) fn map_c_type(ty: &CType) -> String {
+    if let Some((ret, params)) = &ty.fn_sig {
+        let ps = params.iter().map(map_c_type).collect::<Vec<_>>().join(", ");
+        let rt = map_c_type(ret);
+        return if rt == "()" {
+            format!("fn({ps})")
+        } else {
+            format!("fn({ps}) -> {rt}")
+        };
+    }
     let base = match ty.base.as_str() {
         "void" => "()".to_owned(),
         "bool" | "_Bool" => "bool".to_owned(),
@@ -282,7 +294,7 @@ pub(super) fn map_c_type(ty: &CType) -> String {
     if !ty.array_dims.is_empty() {
         format!("[{base}]")
     } else if ty.ptr_depth > 0 {
-        if base == "u8" && ty.ptr_depth == 1 && ty.is_const {
+        if ty.base == "char" && ty.ptr_depth == 1 && ty.is_const {
             "str".to_owned()
         } else {
             format!("[{base}]")
@@ -395,6 +407,25 @@ impl CCtx {
         ty.is_union || self.union_types.contains(&ctype_base_ident(ty))
     }
 
+    fn safe_fn_sig(&self, ty: &CType) -> Option<(Box<CType>, Vec<CType>)> {
+        let sig = ty.fn_sig.clone().or_else(|| {
+            self.typedef_ctypes
+                .get(&safe_ident(&ty.base))
+                .and_then(|t| t.fn_sig.clone())
+        })?;
+        let is_safe = |t: &CType| {
+            !self.is_union_ctype(t)
+                && t.ptr_depth <= 1
+                && !(t.ptr_depth == 1 && t.base == "void")
+                && (t.base != "fn_ptr" || t.fn_sig.is_some())
+        };
+        if is_safe(&sig.0) && sig.1.iter().all(is_safe) {
+            Some(sig)
+        } else {
+            None
+        }
+    }
+
     fn flag_union_use(&mut self, line: usize, detail: impl Into<String>) {
         self.em.diag("M_C_UNION", line, detail.into());
     }
@@ -443,10 +474,15 @@ impl CCtx {
 
     fn render_init_value(&mut self, value: &Expr, fty: &CType) -> String {
         if let Expr::InitList(elems, _) = value {
-            if let Some((elem_ty, n)) = self.array(fty) {
+            if let Some((elem_ty, dims)) = self.array_dims_eval(fty) {
+                let n = dims[0];
+                let mut sub_ty = elem_ty;
+                if dims.len() > 1 {
+                    sub_ty.array_dims = dims[1..].iter().map(|d| Some(d.to_string())).collect();
+                }
                 let mut parts: Vec<String> = elems
                     .iter()
-                    .map(|e| self.render_init_value(e, &elem_ty))
+                    .map(|e| self.render_init_value(e, &sub_ty))
                     .collect();
                 if parts.len() == 1 && n > 1 && matches!(elems.first(), Some(Expr::Int(s, _)) if s == "0") {
                     return format!("[{}; {n}]", parts[0]);
@@ -455,7 +491,7 @@ impl CCtx {
                     self.em.diag("M_C_INIT", value.line(), "too many array initializer elements");
                 }
                 while parts.len() < n {
-                    parts.push(self.zero(&elem_ty, &mut BTreeSet::new()));
+                    parts.push(self.zero(&sub_ty, &mut BTreeSet::new()));
                 }
                 return format!("[{}]", parts.join(", "));
             }
@@ -660,7 +696,11 @@ impl CCtx {
             // Pointer/array parameters written inside the body become `mut` slice params;
             // scalar parameters are pass-by-value in C, so shadow them with `let mut` locally.
             let is_slice_ptr = p.ty.ptr_depth > 0 || !p.ty.array_dims.is_empty();
-            if p.ty.ptr_depth > 1 || (p.ty.ptr_depth == 1 && p.ty.base == "void") || p.ty.base == "fn_ptr" {
+            let is_safe_fn_ptr = self.safe_fn_sig(&p.ty).is_some();
+            if p.ty.ptr_depth > 1
+                || (p.ty.ptr_depth == 1 && p.ty.base == "void")
+                || (p.ty.base == "fn_ptr" && !is_safe_fn_ptr)
+            {
                 self.em.diag(
                     "M_C_RAW_PTR",
                     f.line,
@@ -794,12 +834,20 @@ impl CCtx {
                 }
             }
             Stmt::VarDecl {
+                is_static,
                 ty,
                 name,
                 init,
                 line,
             } => {
                 self.em.flush_comments_before(*line);
+                if *is_static && !ty.is_const {
+                    self.em.diag(
+                        "M_C_MUT_GLOBAL",
+                        *line,
+                        format!("mutable static C local `{name}` requires explicit state passing"),
+                    );
+                }
                 let sname = safe_ident(name);
                 let mut concrete = ty.clone();
                 if concrete.array_dims == [None] {
@@ -809,7 +857,7 @@ impl CCtx {
                 }
                 let ty = &concrete;
                 let sty = self.storage_type(ty);
-                if !ty.array_dims.is_empty() && self.array(ty).is_none() {
+                if !ty.array_dims.is_empty() && self.array_dims_eval(ty).is_none() {
                     self.em.diag("M_C_ARRAY", *line, format!("unresolved dimensions of {name}"));
                 }
                 if self.is_union_ctype(ty) {
@@ -826,32 +874,40 @@ impl CCtx {
                     );
                 }
                 let init_s = match init {
-                    Some(Expr::InitList(elems, _)) if !ty.array_dims.is_empty() => {
-                        let mut base = ty.clone();
-                        base.array_dims.clear();
-                        let ety = map_c_type(&base);
-                        let parts: Vec<String> = elems
-                            .iter()
-                            .map(|e| self.render_expr(e, Some(&ety)))
-                            .collect();
-                        if let Some((_, n)) = self.array(ty) {
-                            if parts.len() < n {
-                                let zero = self.zero(ty, &mut BTreeSet::new());
-                                self.bind_local(&sname, sty.clone());
-                                if let Some(cs) = self.local_ctypes.last_mut() {
-                                    cs.insert(name.clone(), ty.clone());
+                    Some(init_expr @ Expr::InitList(elems, _)) if !ty.array_dims.is_empty() => {
+                        if let Some((_, dims)) = self.array_dims_eval(ty) {
+                            if dims.len() == 1 {
+                                let n = dims[0];
+                                let mut base = ty.clone();
+                                base.array_dims.clear();
+                                let ety = map_c_type(&base);
+                                let parts: Vec<String> = elems
+                                    .iter()
+                                    .map(|e| self.render_expr(e, Some(&ety)))
+                                    .collect();
+                                if parts.len() < n {
+                                    let zero = self.zero(ty, &mut BTreeSet::new());
+                                    self.bind_local(&sname, sty.clone());
+                                    if let Some(cs) = self.local_ctypes.last_mut() {
+                                        cs.insert(name.clone(), ty.clone());
+                                    }
+                                    self.em.writeln(&format!("let mut {sname}: {sty} = {zero}"));
+                                    for (i, value) in parts.iter().enumerate() {
+                                        self.em.writeln(&format!("{sname}[{i}usize] = {value}"));
+                                    }
+                                    return;
                                 }
-                                self.em.writeln(&format!("let mut {sname}: {sty} = {zero}"));
-                                for (i, value) in parts.iter().enumerate() {
-                                    self.em.writeln(&format!("{sname}[{i}usize] = {value}"));
+                                if parts.len() > n {
+                                    self.em.diag("M_C_INIT", *line, "too many array initializer elements");
                                 }
-                                return;
+                                format!("[{}]", parts.join(", "))
+                            } else {
+                                self.render_init_value(init_expr, ty)
                             }
-                            if parts.len() > n {
-                                self.em.diag("M_C_INIT", *line, "too many array initializer elements");
-                            }
+                        } else {
+                            let parts: Vec<String> = elems.iter().map(|e| self.render_expr(e, None)).collect();
+                            format!("[{}]", parts.join(", "))
                         }
-                        format!("[{}]", parts.join(", "))
                     }
                     Some(Expr::InitList(elems, _)) if self.record(ty).is_some() => {
                         let sty = self.record(ty).expect("checked record");
@@ -864,7 +920,8 @@ impl CCtx {
                 if let Some(cs) = self.local_ctypes.last_mut() {
                     cs.insert(name.clone(), ty.clone());
                 }
-                self.em.writeln(&format!("let mut {sname}: {sty} = {init_s}"));
+                let kw = if *is_static && ty.is_const { "let" } else { "let mut" };
+                self.em.writeln(&format!("{kw} {sname}: {sty} = {init_s}"));
             }
             Stmt::Block(stmts, _) => {
                 self.em.writeln("{");
@@ -968,8 +1025,9 @@ impl CCtx {
                 self.em.writeln(&format!("match {s} {{"));
                 self.em.indent += 1;
                 let mut has_default = false;
-                for case in cases {
-                    if case.falls_through && cases.last().is_some_and(|last| !std::ptr::eq(case, last)) {
+                for (ci, case) in cases.iter().enumerate() {
+                    let is_last = ci + 1 == cases.len();
+                    if case.falls_through && !is_last {
                         self.em.diag(
                             "M_C_FALLTHROUGH",
                             *line,
@@ -995,11 +1053,25 @@ impl CCtx {
                     };
                     self.em.writeln(&format!("{pat_str} => {{"));
                     self.em.indent += 1;
-                    for cs in &case.body {
-                        if matches!(cs, Stmt::Break(_)) {
-                            continue;
+                    let mut idx = ci;
+                    loop {
+                        let cur_case = &cases[idx];
+                        let mut stopped = false;
+                        for cs in &cur_case.body {
+                            if matches!(cs, Stmt::Break(_)) {
+                                stopped = true;
+                                break;
+                            }
+                            self.emit_stmt(cs);
+                            if matches!(cs, Stmt::Return(..) | Stmt::Continue(_) | Stmt::Goto(..)) {
+                                stopped = true;
+                                break;
+                            }
                         }
-                        self.emit_stmt(cs);
+                        if stopped || !cur_case.falls_through || idx + 1 >= cases.len() {
+                            break;
+                        }
+                        idx += 1;
                     }
                     self.em.indent -= 1;
                     self.em.writeln("},");
@@ -1114,28 +1186,77 @@ impl CCtx {
                     format!("{s} -= {one}")
                 }
             }
+            Expr::Binary(",", lhs, rhs, _) => {
+                format!("{}\n{}", self.render_stmt_expr(lhs), self.render_stmt_expr(rhs))
+            }
             Expr::Binary(op, lhs, rhs, _)
-                if matches!(*op, "+=" | "-=" | "*=" | "<<=" | ">>=") =>
+                if matches!(*op, "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") =>
             {
                 let lt = self.infer_expr_type(lhs);
-                let l = self.render_expr(lhs, None);
                 let r_exp = if matches!(*op, "<<=" | ">>=") {
                     Some("u32")
                 } else {
                     lt.as_deref()
                 };
-                let r = self.render_expr(rhs, r_exp);
-                if lt.as_deref().is_some_and(is_unsigned_type) {
-                    match *op {
-                        "+=" => return format!("{l} = {l}.wrapping_add({r})"),
-                        "-=" => return format!("{l} = {l}.wrapping_sub({r})"),
-                        "*=" => return format!("{l} = {l}.wrapping_mul({r})"),
-                        "<<=" => return format!("{l} = {l}.wrapping_shl({r})"),
-                        ">>=" => return format!("{l} = {l}.wrapping_shr({r})"),
-                        _ => {}
+                // Stabilize all nested LHS array indices (e.g. `m[i++][j++] &= 3`) once before RMW.
+                let (prefix, l) = if matches!(lhs.as_ref(), Expr::Index(..)) {
+                    let mut indices = Vec::new();
+                    let mut cur = lhs.as_ref();
+                    while let Expr::Index(base, idx, _) = cur {
+                        indices.push(idx.as_ref());
+                        cur = base.as_ref();
                     }
+                    indices.reverse();
+                    if !matches!(cur, Expr::Ident(..) | Expr::Member { .. }) {
+                        self.em.diag(
+                            "M_C_INC_DEC_EXPR",
+                            lhs.line(),
+                            "compound assignment base expression may be evaluated multiple times",
+                        );
+                    }
+                    let mut pre = String::new();
+                    let mut place = self.render_expr(cur, None);
+                    for idx in indices {
+                        let idx_ty = self.infer_expr_type(idx);
+                        let idx_s = self.render_expr(idx, Some("usize"));
+                        let idx_expr = if idx_ty.as_deref() == Some("usize") {
+                            idx_s
+                        } else {
+                            format!("({idx_s}).to_usize()")
+                        };
+                        let itmp = format!("_c_idx_{}", self.tmp_id);
+                        self.tmp_id += 1;
+                        pre.push_str(&format!("let {itmp}: usize = {idx_expr}\n"));
+                        place.push_str(&format!("[{itmp}]"));
+                    }
+                    (Some(pre), place)
+                } else {
+                    (None, self.render_expr(lhs, None))
+                };
+                let r = self.render_expr(rhs, r_exp);
+                let body = if lt.as_deref().is_some_and(is_unsigned_type) {
+                    match *op {
+                        "+=" => format!("{l} = {l}.wrapping_add({r})"),
+                        "-=" => format!("{l} = {l}.wrapping_sub({r})"),
+                        "*=" => format!("{l} = {l}.wrapping_mul({r})"),
+                        "<<=" => format!("{l} = {l}.wrapping_shl({r})"),
+                        ">>=" => format!("{l} = {l}.wrapping_shr({r})"),
+                        _ if matches!(*op, "&=" | "|=" | "^=" | "/=" | "%=") => {
+                            let bin = &op[..1];
+                            format!("{l} = {l} {bin} ({r})")
+                        }
+                        _ => format!("{l} {op} {r}"),
+                    }
+                } else if matches!(*op, "&=" | "|=" | "^=" | "/=" | "%=") {
+                    let bin = &op[..1];
+                    format!("{l} = {l} {bin} ({r})")
+                } else {
+                    format!("{l} {op} {r}")
+                };
+                match prefix {
+                    Some(pre) => format!("{pre}{body}"),
+                    None => body,
                 }
-                format!("{l} {op} {r}")
             }
             Expr::Call(callee, args, line) => {
                 if let Expr::Ident(name, _) = callee.as_ref() {
@@ -1168,6 +1289,7 @@ impl CCtx {
             }
             Expr::Ident(n, _) => self
                 .lookup_type(&safe_ident(n))
+                .or_else(|| process::std_const(n).map(|(t, _)| t.to_owned()))
                 .or_else(|| self.enum_consts.contains_key(n).then(|| "i32".to_owned())),
             Expr::Int(s, _) => {
                 let lower = s.to_ascii_lowercase();
@@ -1194,16 +1316,26 @@ impl CCtx {
             Expr::Index(base, _, _) => self
                 .infer_expr_type(base)
                 .and_then(|t| {
+                    if t == "str" {
+                        return Some("u8".to_owned());
+                    }
                     let elem = t.strip_prefix('[')?.strip_suffix(']')?;
-                    Some(elem.split_once(';').map_or(elem, |(ty, _)| ty).trim().to_owned())
+                    if let Some(pos) = elem.rfind(';') {
+                        if elem[pos + 1..].trim().bytes().all(|b| b.is_ascii_digit()) {
+                            return Some(elem[..pos].trim().to_owned());
+                        }
+                    }
+                    Some(elem.trim().to_owned())
                 }),
             Expr::Call(callee, _, _) => {
                 if let Expr::Ident(n, _) = callee.as_ref() {
-                    self.fn_ret_types.get(&safe_ident(n)).cloned().or_else(|| match n.as_str() {
-                        "time" => Some("i64".to_owned()),
-                        "atoi" | "strcmp" => Some("i32".to_owned()),
-                        _ => None,
-                    })
+                    if let Some(sig) = self.local_ctype(n).and_then(|t| self.safe_fn_sig(t)) {
+                        return Some(map_c_type(&sig.0));
+                    }
+                    self.fn_ret_types
+                        .get(&safe_ident(n))
+                        .cloned()
+                        .or_else(|| process::std_fn_ret_type(n).map(str::to_owned))
                 } else {
                     None
                 }
@@ -1284,6 +1416,11 @@ impl CCtx {
                         return state.slot.clone();
                     }
                     let s = safe_ident(other);
+                    if self.lookup_type(&s).is_none() && !self.global_ctypes.contains_key(&s) {
+                        if let Some((_, lit)) = process::std_const(other) {
+                            return lit.to_owned();
+                        }
+                    }
                     if self.record_ref(expr).is_some() {
                         self.em.diag("M_C_RAW_PTR", *line, "struct pointer escapes its single-object borrow");
                     }
@@ -1334,6 +1471,12 @@ impl CCtx {
                     format!("({s}).wrapping_to_{dst}()")
                 } else if dst == "i32" && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
                     format!("({s}).trunc_i32()")
+                } else if dst == "i64" && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
+                    format!("({s}).trunc_i64()")
+                } else if dst == "u64" && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
+                    format!("({s}).to_u64()")
+                } else if is_int_type(&dst) && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
+                    format!("({s}).trunc_i64().wrapping_to_{dst}()")
                 } else if is_int_type(&dst) || matches!(dst.as_str(), "f32" | "f64") {
                     format!("({s}).to_{dst}()")
                 } else {
@@ -1375,6 +1518,27 @@ impl CCtx {
                 _ => self.render_stmt_expr(expr),
             },
             Expr::Postfix(op, inner, line) => {
+                if let Expr::Ident(name, _) = inner.as_ref() {
+                    if let Some(ty) = self.lookup_type(&safe_ident(name)) {
+                        if is_int_type(&ty) {
+                            let s = safe_ident(name);
+                            let tmp = format!("_c_post_{}", self.tmp_id);
+                            self.tmp_id += 1;
+                            let step = if *op == "++post" {
+                                if is_unsigned_type(&ty) {
+                                    format!("{s} = {s}.wrapping_add(1{ty})")
+                                } else {
+                                    format!("{s} += 1{ty}")
+                                }
+                            } else if is_unsigned_type(&ty) {
+                                format!("{s} = {s}.wrapping_sub(1{ty})")
+                            } else {
+                                format!("{s} -= 1{ty}")
+                            };
+                            return format!("{{ let {tmp} = {s}; {step}; {tmp} }}");
+                        }
+                    }
+                }
                 self.em
                     .diag("M_C_INC_DEC_EXPR", *line, format!("postfix `{op}` used in expression context"));
                 self.render_expr(inner, expected_ty)
@@ -1388,7 +1552,11 @@ impl CCtx {
             }
             Expr::Call(callee, args, line) => self.render_call(callee, args, *line),
             Expr::Index(base, idx, _) => {
-                let b = self.render_expr(base, None);
+                let bty = self.infer_expr_type(base);
+                let mut b = self.render_expr(base, None);
+                if bty.as_deref() == Some("str") {
+                    b.push_str(".as_bytes()");
+                }
                 let i = self.render_expr(idx, Some("usize"));
                 if matches!(base.as_ref(), Expr::Ident(n, _) if self.argv.as_ref() == Some(n)) {
                     return format!("c_args[{b} + {i}].as_str()");
@@ -1430,6 +1598,11 @@ impl CCtx {
         expected_ty: Option<&str>,
         _line: usize,
     ) -> String {
+        if matches!(op, "&&" | "||") {
+            let l = self.render_cond(lhs);
+            let r = self.render_cond(rhs);
+            return format!("({l}) {op} ({r})");
+        }
         let lt = self.infer_expr_type(lhs);
         let rt = self.infer_expr_type(rhs);
         let wide = !matches!(op, "<<" | ">>" | "=")
@@ -1491,12 +1664,30 @@ impl CCtx {
                     .diag("M_C_PRINTF", line, format!("verify `{name}` format string conversion"));
             }
             self.referenced.insert(safe_ident(name));
-            let ptypes = self.fn_param_types.get(&safe_ident(name)).cloned().unwrap_or_default();
+            let ptypes = self
+                .local_ctype(name)
+                .and_then(|t| self.safe_fn_sig(t))
+                .map(|(_, ps)| ps)
+                .or_else(|| self.fn_param_types.get(&safe_ident(name)).cloned())
+                .unwrap_or_default();
             let mut borrows = BTreeMap::new();
             let mut rendered: Vec<String> = args
                 .iter()
                 .enumerate()
-                .map(|(i, a)| self.render_argument(a, ptypes.get(i), &mut borrows))
+                .map(|(i, a)| {
+                    if let Some(p) = ptypes.get(i) {
+                        if !p.array_dims.is_empty() && p.ptr_depth == 1 {
+                            if let Expr::Binary("+", base, off, _) = a {
+                                if self.infer_expr_type(base).as_deref().is_some_and(|t| t.starts_with('[')) {
+                                    let b = self.render_expr(base, None);
+                                    let o = self.render_expr(off, Some("usize"));
+                                    return format!("{b}[{o}..{b}.len()]");
+                                }
+                            }
+                        }
+                    }
+                    self.render_argument(a, ptypes.get(i), &mut borrows)
+                })
                 .collect();
             if let Some(slots) = self.state.functions.get(name) {
                 rendered.extend(slots.iter().map(|slot| format!("mut {slot}")));
@@ -1789,6 +1980,7 @@ fn parse_sizeof_ctype(raw: &str) -> Option<CType> {
         is_struct,
         is_enum,
         is_union,
+        fn_sig: None,
     })
 }
 
@@ -1800,6 +1992,13 @@ fn c_char_to_u8(raw: &str) -> String {
         "\\0" => 0,
         "\\\\" => b'\\',
         "\\'" => b'\'',
+        "\\\"" => b'"',
+        s if s.starts_with("\\x") && s.len() > 2 => {
+            u8::from_str_radix(&s[2..], 16).unwrap_or(0)
+        }
+        s if s.starts_with('\\') && s.len() > 1 && s[1..].bytes().all(|b| matches!(b, b'0'..=b'7')) => {
+            u8::from_str_radix(&s[1..], 8).unwrap_or(0)
+        }
         s if s.len() == 1 => s.as_bytes()[0],
         _ => return "0u8".to_owned(),
     };

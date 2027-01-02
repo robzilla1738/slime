@@ -70,6 +70,65 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::OnceGet { id, init_fn, elem_ty, .. } => {
+            let elem_sz = type_size_abi(self.mir_module, elem_ty)?;
+            let out_len = if matches!(self.mir_func.ret_ty, Type::Ref { .. }) {
+                u32::MAX
+            } else {
+                elem_sz
+            };
+            let id_v = self.fb.ins().iconst(types::I32, i64::from(*id));
+            let out_len_v = self.fb.ins().iconst(types::I32, i64::from(out_len));
+            let st = self.call_helper(Helper::OnceBegin, &[self.ctx_ptr, id_v, self.ret_ptr, out_len_v])?;
+            let need_init = self.fb.ins().icmp_imm_u(IntCC::Equal, st, i64::from(u32::MAX));
+            let init_b = self.fb.create_block();
+            let check_b = self.fb.create_block();
+            let abort_b = self.fb.create_block();
+            let done_b = self.fb.create_block();
+            self.fb.ins().brif(need_init, init_b, &[], check_b, &[]);
+            self.fb.switch_to_block(check_b);
+            self.fb.seal_block(check_b);
+            emit_stub_check_status(self.fb, st);
+            self.fb.ins().jump(done_b, &[]);
+
+            self.fb.switch_to_block(init_b);
+            self.fb.seal_block(init_b);
+            let val_slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                elem_sz.max(8),
+                3,
+            ));
+            let val_ptr = self.fb.ins().stack_addr(self.ptr_ty, val_slot, 0);
+            let null_args = self.fb.ins().iconst(self.ptr_ty, 0);
+            if self.verify_memory {
+                let al8 = self.fb.ins().iconst(types::I32, 8);
+                let m_uninit = self.fb.ins().iconst(types::I32, 0);
+                let v_sz = self.fb.ins().iconst(types::I32, i64::from(elem_sz.max(8)));
+                let _ = self.call_helper(Helper::ShadowRegisterSlot, &[self.ctx_ptr, val_ptr, v_sz, al8, m_uninit])?;
+            }
+            let sig_ref = self.fb.import_signature(self.sig.clone());
+            let dst_st = emit_stub_dispatch_fid(self.fb, self.ptr_ty, sig_ref, self.ctx_ptr, *init_fn, null_args, val_ptr);
+            let ok_init = self.fb.ins().icmp_imm_s(IntCC::Equal, dst_st, 0);
+            let commit_b = self.fb.create_block();
+            self.fb.ins().brif(ok_init, commit_b, &[], abort_b, &[]);
+
+            self.fb.switch_to_block(abort_b);
+            self.fb.seal_block(abort_b);
+            let _ = self.call_helper(Helper::OnceAbort, &[self.ctx_ptr, id_v])?;
+            emit_stub_check_status(self.fb, dst_st);
+            self.fb.ins().jump(done_b, &[]);
+
+            self.fb.switch_to_block(commit_b);
+            self.fb.seal_block(commit_b);
+            let esz_v = self.fb.ins().iconst(types::I32, i64::from(elem_sz));
+            let cst = self.call_helper(Helper::OnceCommit, &[self.ctx_ptr, id_v, val_ptr, esz_v, self.ret_ptr, out_len_v])?;
+            emit_stub_check_status(self.fb, cst);
+            self.fb.ins().jump(done_b, &[]);
+
+            self.fb.switch_to_block(done_b);
+            self.fb.seal_block(done_b);
+        }
+
         MirIntrinsic::VmSteps => {
             let zero = self.fb.ins().iconst(types::I64, 0);
             self.fb.ins().store(MemFlagsData::new(), zero, self.ret_ptr, 0);

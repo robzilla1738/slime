@@ -92,6 +92,8 @@ impl<'a> FnEmitter<'a> {
             pgo_gen: None,
             pgo_use: None,
             coro_mode: None,
+            canonical_float_regs: std::collections::HashSet::new(),
+            canonical_float_locals: std::collections::HashSet::new(),
         }
     }
 

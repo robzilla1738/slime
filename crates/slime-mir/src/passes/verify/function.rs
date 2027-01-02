@@ -484,6 +484,21 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
                     ));
                 }
             }
+            crate::ir::MirIntrinsic::OnceGet { init_fn, elem_ty, drop_fn, .. } => {
+                let valid_init = module.functions.get(init_fn.index()).is_some_and(|f| {
+                    f.param_count == 0 && f.ret_ty == *elem_ty
+                });
+                let valid_drop = drop_fn.is_none_or(|df| module.functions.get(df.index()).is_some());
+                let valid_ret = func.ret_ty == *elem_ty
+                    || matches!(&func.ret_ty, Type::Ref { mutable: false, inner } if inner.as_ref() == elem_ty);
+                if func.param_count != 0 || !valid_init || !valid_drop || !valid_ret {
+                    diags.push(err(
+                        "E_BAD_INTRINSIC",
+                        format!("invalid OnceGet intrinsic signature in `{}`", func.name),
+                        func.span,
+                    ));
+                }
+            }
             crate::ir::MirIntrinsic::SharedNew { shared_struct, .. }
             | crate::ir::MirIntrinsic::SharedClone { shared_struct }
             | crate::ir::MirIntrinsic::SharedGet { shared_struct, .. }

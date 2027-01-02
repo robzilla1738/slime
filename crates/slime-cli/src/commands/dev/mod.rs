@@ -7,7 +7,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     name: r##"dev"##,
     about: r##"Live Cranelift hot-swap + Naga shader reload"##,
     help: &[
-        HelpBlock { order: 94, text: r##"  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--json]
+        HelpBlock { order: 94, text: r##"  dev <file|pkg> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--record-gpu PATH] [--json]
                                                  Live Cranelift hot-swap + Naga shader reload"## },
     ],
     options: &[
@@ -29,24 +29,37 @@ fn dev_revision(
     id: FileId,
     file: &str,
     source: &str,
-) -> Result<(MirModule, Option<slime_gpu::CompiledGpuBundle>), String> {
+) -> Result<(MirModule, Option<(slime_gpu::GpuModule, slime_gpu::CompiledGpuBundle)>), String> {
     let (Some(mir), Some(hir), Some(check)) = (db.verified_mir(id), db.hir(id), db.check_result(id)) else {
-        return Ok((compile_verified_mir(file, source)?, try_compile_shaders(file, source, &CompileOptions::default(), false).map_err(CompileError::into_message)?));
+        let gpu_mod = compile_gpu_source(file, source, false)?;
+        let gpu = if gpu_mod.functions.iter().any(|f| f.stage.is_some()) {
+            let bundle = compile_gpu_module(&gpu_mod, &BackendLimits::default(), &CompileOptions::default())
+                .map_err(|e| format!("shader compile failed: {e}"))?;
+            Some((gpu_mod, bundle))
+        } else {
+            None
+        };
+        return Ok((compile_verified_mir(file, source)?, gpu));
     };
     let gpu = if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu) {
         slime_lower::check_gpu_mir_for_target(mir, slime_mir::GpuTargetProfile::portable_emulated_64())
             .map_err(|diags| render_diags(file, source, &diags, false))?;
         let module = slime_lower::lower_to_gpu(&module_stem(file), hir, check)
             .map_err(|diags| render_diags(file, source, &diags, false))?;
-        Some(compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
-            .map_err(|e| format!("shader compile failed: {e}"))?)
+        if module.functions.iter().any(|f| f.stage.is_some()) {
+            let bundle = compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
+                .map_err(|e| format!("shader compile failed: {e}"))?;
+            Some((module, bundle))
+        } else {
+            None
+        }
     } else {
         None
     };
     Ok((mir.clone(), gpu))
 }
 
-/// `slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--record-gpu PATH] [--json]`
+/// `slime dev <file|pkg> [--fn F] [--once|--watch] [--max-reloads N] [--allow-reset] [--record-gpu PATH] [--json]`
 pub fn cmd_dev(
     file: &str,
     func_opt: Option<&str>,
@@ -59,6 +72,60 @@ pub fn cmd_dev(
     let init_t = Instant::now();
     use crate::source_watch::{Inputs, Notifications};
     use crate::dev_host::source_hash;
+    if let Some(pkg_dir) = resolve_package_dir(file) {
+        let mut sources = SourceMap::new();
+        let pkg = compile_package_with_sources(
+            &pkg_dir,
+            &CompilePkgOptions {
+                target: TargetKind::Native,
+                profile: BuildProfile::Dev,
+                locked: false,
+                offline: false,
+                ..Default::default()
+            },
+            &mut sources,
+        )
+        .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
+        let gpu = if let Some(gpu_mod) = pkg.gpu.as_ref().filter(|m| m.functions.iter().any(|f| f.stage.is_some())) {
+            let bundle = compile_gpu_module(gpu_mod, &BackendLimits::default(), &CompileOptions::default())
+                .map_err(|e| format!("shader compile failed: {e}"))?;
+            Some((gpu_mod, bundle))
+        } else {
+            None
+        };
+        if let Some(gpu_out) = record_gpu {
+            let Some((gpu_mod, ref bundle)) = gpu else {
+                return Err(format!("`--record-gpu` requires `@gpu` or `@cpu_gpu` functions in `{file}`"));
+            };
+            let lock_bytes = pkg.lockfile.to_toml().into_bytes();
+            let _ = write_gpu_replay_envelope(gpu_out, file, &lock_bytes, &pkg.mir, gpu_mod, bundle)?;
+        }
+        let options = JitOptions { verify_mode: VerifyMode::Full, ..JitOptions::default() };
+        let mut session = LiveSession::new(pkg.mir, options).map_err(|e| e.to_string())?;
+        let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
+        let gpu_ok = gpu.is_some();
+        let initial_val = if let Some(fn_name) = func_opt {
+            Some(session.call_by_name(fn_name, Vec::new()).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        if json {
+            let v_json = initial_val.as_ref().map(value_to_json).unwrap_or_else(|| "null".to_owned());
+            println!(
+                "{{\"event\":\"ready\",\"file\":\"{}\",\"init_ms\":{init_ms:.3},\"gpu_shaders\":{gpu_ok},\"result\":{v_json}}}",
+                json_escape(file)
+            );
+        } else {
+            println!(
+                "slime dev ready: {file} ({init_ms:.2} ms, gpu_shaders={gpu_ok}{})",
+                initial_val.as_ref().map(|v| format!(", result={}", format_value(v))).unwrap_or_default()
+            );
+        }
+        if !once {
+            return Err("`slime dev` watch mode on package directories requires `--once`".to_owned());
+        }
+        return Ok(0);
+    }
     let mut db = SlimeDb::new();
     let source = if once {
         read_source(file)?
@@ -69,10 +136,10 @@ pub fn cmd_dev(
     let initial = db.set_file_with_edition(file, &source, TargetKind::Native, edition);
     let (mir, mut shaders) = dev_revision(&db, initial.file, file, &source)?;
     if let Some(gpu_out) = record_gpu {
-        let Some(ref bundle) = shaders else {
+        let Some((ref gpu_mod, ref bundle)) = shaders else {
             return Err(format!("`--record-gpu` requires `@gpu` or `@cpu_gpu` functions in `{file}`"));
         };
-        let _ = write_gpu_replay_envelope(gpu_out, file, source.as_bytes(), &mir, bundle)?;
+        let _ = write_gpu_replay_envelope(gpu_out, file, source.as_bytes(), &mir, gpu_mod, bundle)?;
     }
     let hash = source_hash(&crate::program_inputs::identity(&mir, source.as_bytes()));
     let mut dev_host = crate::dev_host::DevHost::new(file, &source, hash)?;

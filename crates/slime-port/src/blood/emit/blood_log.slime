@@ -1,0 +1,348 @@
+// Faithful pure-Slime representations of Blood's `std.log` value types and
+// `std.sys` / `std.os` IO error descriptors (no host stubs).
+
+@copy
+pub enum _BloodLogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl _BloodLogLevel {
+    pub fn severity(self) -> u8 {
+        match self {
+            .Trace => 0u8,
+            .Debug => 1u8,
+            .Info => 2u8,
+            .Warn => 3u8,
+            .Error => 4u8,
+        }
+    }
+    pub fn as_str(self) -> str {
+        match self {
+            .Trace => "trace",
+            .Debug => "debug",
+            .Info => "info",
+            .Warn => "warn",
+            .Error => "error",
+        }
+    }
+}
+
+@copy
+pub enum _BloodLogRecordKind {
+    Event,
+    SpanBegin,
+    SpanEnd,
+}
+
+@copy
+pub enum _BloodSpanStatus {
+    Unset,
+    Ok,
+    Error,
+}
+
+@copy
+pub struct _BloodTraceId {
+    pub hi_v: u64,
+    pub lo_v: u64,
+}
+
+impl _BloodTraceId {
+    pub fn from_u64s(hi: u64, lo: u64) -> Option<_BloodTraceId> {
+        if hi == 0u64 && lo == 0u64 { return None }
+        Some(_BloodTraceId { hi_v: hi, lo_v: lo })
+    }
+    pub fn hi(self) -> u64 { self.hi_v }
+    pub fn lo(self) -> u64 { self.lo_v }
+}
+
+@copy
+pub struct _BloodSpanId {
+    pub raw: u64,
+}
+
+impl _BloodSpanId {
+    pub fn from_u64(v: u64) -> Option<_BloodSpanId> {
+        if v == 0u64 { return None }
+        Some(_BloodSpanId { raw: v })
+    }
+    pub fn as_u64(self) -> u64 { self.raw }
+}
+
+@copy
+pub struct _BloodSpanContext {
+    pub trace_id: _BloodTraceId,
+    pub span_id: _BloodSpanId,
+    pub flags: u8,
+    pub is_remote: bool,
+}
+
+@copy
+pub struct _BloodSpanOpen {
+    pub ctx: _BloodSpanContext,
+    pub parent_id: Option<_BloodSpanId>,
+    pub start_ns: u64,
+}
+
+impl _BloodSpanOpen {
+    pub fn new(ctx: _BloodSpanContext, parent_id: Option<_BloodSpanId>, start_ns: u64) -> _BloodSpanOpen {
+        _BloodSpanOpen { ctx: ctx, parent_id: parent_id, start_ns: start_ns }
+    }
+    pub fn into_parts(self) -> (_BloodSpanContext, Option<_BloodSpanId>, u64) {
+        (self.ctx, self.parent_id, self.start_ns)
+    }
+}
+
+pub enum _BloodLogValue {
+    Str(String),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Bool(bool),
+}
+
+pub enum _BloodLogField {
+    Str(String, String),
+    Int(String, i64),
+    Uint(String, u64),
+    Float(String, f64),
+    Bool(String, bool),
+}
+
+impl _BloodLogField {
+    pub fn key(self) -> str from self {
+        match self {
+            .Str(k, _) => k.as_str(),
+            .Int(k, _) => k.as_str(),
+            .Uint(k, _) => k.as_str(),
+            .Float(k, _) => k.as_str(),
+            .Bool(k, _) => k.as_str(),
+        }
+    }
+}
+
+pub struct _BloodOwnedField {
+    pub key: String,
+    pub value: _BloodLogValue,
+}
+
+pub struct _BloodLogRecord {
+    pub kind: _BloodLogRecordKind,
+    pub level: _BloodLogLevel,
+    pub target: String,
+    pub ts_ns: i64,
+    pub ctx: Option<_BloodSpanContext>,
+    pub parent_id: Option<_BloodSpanId>,
+    pub msg: String,
+    pub fields: Vec<_BloodOwnedField>,
+    pub duration_ns: u64,
+    pub status: _BloodSpanStatus,
+}
+
+fn _blood_log_own_fields(fields: [_BloodLogField]) -> Vec<_BloodOwnedField> {
+    let mut out: Vec<_BloodOwnedField> = Vec.with_capacity(fields.len())
+    for i in 0usize..fields.len() {
+        match fields[i] {
+            .Str(k, s) => out.push(_BloodOwnedField { key: k.clone(), value: _BloodLogValue.Str(s.clone()) }),
+            .Int(k, x) => out.push(_BloodOwnedField { key: k.clone(), value: _BloodLogValue.Int(x) }),
+            .Uint(k, x) => out.push(_BloodOwnedField { key: k.clone(), value: _BloodLogValue.Uint(x) }),
+            .Float(k, x) => out.push(_BloodOwnedField { key: k.clone(), value: _BloodLogValue.Float(x) }),
+            .Bool(k, b) => out.push(_BloodOwnedField { key: k.clone(), value: _BloodLogValue.Bool(b) }),
+        }
+    }
+    out
+}
+
+pub const _BLOOD_OS_EIO: i32 = 5i32
+pub const _BLOOD_OS_EBADF: i32 = 9i32
+pub const _BLOOD_OS_ENOSYS: i32 = 38i32
+
+@copy
+pub enum _BloodIoKind {
+    NotFound,
+    Denied,
+    Exists,
+    BrokenPipe,
+    Invalid,
+    NotDir,
+    IsDir,
+    WouldBlock,
+    Other { code: i32 },
+}
+
+pub struct _BloodIoError {
+    pub kind: _BloodIoKind,
+    pub path: String,
+}
+
+fn _blood_sys_io(kind: _BloodIoKind, path: str) -> _BloodIoError {
+    _BloodIoError { kind: kind, path: String.from(path) }
+}
+
+fn _blood_sys_io_of(code: i32, path: str) -> _BloodIoError {
+    let kind = match code {
+        2i32 => _BloodIoKind.NotFound,
+        13i32 => _BloodIoKind.Denied,
+        17i32 => _BloodIoKind.Exists,
+        20i32 => _BloodIoKind.NotDir,
+        21i32 => _BloodIoKind.IsDir,
+        22i32 => _BloodIoKind.Invalid,
+        32i32 => _BloodIoKind.BrokenPipe,
+        _ => _BloodIoKind.Other { code: code },
+    }
+    _BloodIoError { kind: kind, path: String.from(path) }
+}
+
+@copy
+pub enum _BloodFileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+@copy
+pub enum _BloodOpenHow {
+    Read,
+    ReadWrite,
+    Append,
+    ReadNonBlock,
+    ReadNonBlockNoFollow,
+    ReadWriteNoFollow,
+    ReadWriteCreateNoFollow,
+}
+
+@copy
+pub struct _BloodStat {
+    pub kind: _BloodFileKind,
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+}
+
+@copy
+pub struct _BloodFd {
+    pub raw: i32,
+}
+
+impl _BloodFd {
+    pub fn raw_fd(self) -> i32 { self.raw }
+}
+
+@copy
+pub struct _BloodWall {
+    pub ns: i64,
+}
+
+@copy
+pub struct _BloodTimestamp {
+    pub ns: i64,
+}
+
+@copy
+pub enum _BloodCase {
+    Lower,
+    Upper,
+}
+
+fn _blood_push_digits_pad(mut out: String, val: u64, width: usize) {
+    let mut digits: [u8; 20] = [48u8; 20]
+    let mut n = val
+    let mut i = width
+    while i > 0usize {
+        i -= 1usize
+        digits[i] = 48u8 + (n % 10u64).to_u8()
+        n /= 10u64
+    }
+    for j in 0usize..width { out.push(digits[j].to_char()) }
+}
+
+fn _blood_format_rfc3339(ts: _BloodTimestamp) -> String {
+    let mut sec = ts.ns / 1_000_000_000i64
+    let mut rem = ts.ns % 1_000_000_000i64
+    if rem < 0i64 {
+        rem += 1_000_000_000i64
+        sec -= 1i64
+    }
+    let mut days = sec / 86_400i64
+    let mut sod = sec % 86_400i64
+    if sod < 0i64 {
+        sod += 86_400i64
+        days -= 1i64
+    }
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if month <= 2u64 { y + 1i64 } else { y }
+    let hh = (sod / 3600i64).to_u64()
+    let mm = ((sod % 3600i64) / 60i64).to_u64()
+    let ss = (sod % 60i64).to_u64()
+    let mut out = String.from("")
+    if year < 0i64 {
+        out.push('-')
+        _blood_push_digits_pad(mut out, (-year).to_u64(), 4usize)
+    } else {
+        _blood_push_digits_pad(mut out, year.to_u64(), 4usize)
+    }
+    out.push('-')
+    _blood_push_digits_pad(mut out, month, 2usize)
+    out.push('-')
+    _blood_push_digits_pad(mut out, day, 2usize)
+    out.push('T')
+    _blood_push_digits_pad(mut out, hh, 2usize)
+    out.push(':')
+    _blood_push_digits_pad(mut out, mm, 2usize)
+    out.push(':')
+    _blood_push_digits_pad(mut out, ss, 2usize)
+    if rem != 0i64 {
+        out.push('.')
+        let mut frac: [u8; 9] = [48u8; 9]
+        let mut f = rem.to_u64()
+        let mut i = 9usize
+        while i > 0usize {
+            i -= 1usize
+            frac[i] = 48u8 + (f % 10u64).to_u8()
+            f /= 10u64
+        }
+        let mut end = 9usize
+        while end > 1usize && frac[end - 1usize] == 48u8 { end -= 1usize }
+        for j in 0usize..end { out.push(frac[j].to_char()) }
+    }
+    out.push('Z')
+    out
+}
+
+fn _blood_push_hex_u64(mut out: Vec<u8>, value: u64, width: u64, case: _BloodCase) {
+    let base: u8 = match case { .Lower => 87u8, .Upper => 55u8 }
+    let mut w = width.to_usize()
+    if w > 16usize { w = 16usize }
+    if w == 0usize {
+        if value == 0u64 { out.push(48u8); return }
+        let mut tmp = value
+        while tmp > 0u64 { tmp >>= 4u32; w += 1usize }
+    }
+    let mut i = w
+    while i > 0usize {
+        i -= 1usize
+        let nib = ((value >> (i.to_u32() * 4u32)) & 0xfu64).to_u8()
+        out.push(if nib < 10u8 { 48u8 + nib } else { base + nib })
+    }
+}
+
+fn _blood_text_into_bytes(s: str) -> Vec<u8> {
+    let bs = s.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0usize..bs.len() { out.push(bs[i]) }
+    out
+}

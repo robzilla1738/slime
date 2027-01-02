@@ -1,0 +1,248 @@
+// Pure-Slime CSS/SVG hex, rgb/rgba, and 148-entry named color parser matching Blood's `color` package.
+fn _blood_color_is_ws(b: u8) -> bool {
+    b <= 32u8 && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8)
+}
+
+fn _blood_color_skip_ws(bytes: [u8], pos: usize, end: usize) -> usize {
+    let mut i = pos
+    while i < end && _blood_color_is_ws(bytes[i]) { i += 1usize }
+    i
+}
+
+fn _blood_color_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn _blood_color_eq_lower(bytes: [u8], start: usize, end: usize, lower: str) -> bool {
+    let want = lower.as_bytes()
+    if end - start != want.len() { return false }
+    for i in 0usize..want.len() {
+        if _blood_color_lower(bytes[start + i]) != want[i] { return false }
+    }
+    true
+}
+
+fn _blood_color_cmp_lower(bytes: [u8], lower: str) -> i32 {
+    let want = lower.as_bytes()
+    let m = if bytes.len() < want.len() { bytes.len() } else { want.len() }
+    for i in 0usize..m {
+        let lc = _blood_color_lower(bytes[i])
+        let rc = want[i]
+        if lc < rc { return -1 }
+        if lc > rc { return 1 }
+    }
+    if bytes.len() < want.len() { -1 } else if bytes.len() > want.len() { 1 } else { 0 }
+}
+
+fn _blood_color_hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+    else { 16u32 }
+}
+
+fn _blood_color_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+fn _blood_color_parse_hex(bytes: [u8]) -> Option<u32> {
+    let len = bytes.len()
+    if len == 0usize || bytes[0usize] != 35u8 { return None }
+    let n = len - 1usize
+    if n == 3usize || n == 4usize {
+        let r = _blood_color_hex_digit(bytes[1usize])
+        let g = _blood_color_hex_digit(bytes[2usize])
+        let b = _blood_color_hex_digit(bytes[3usize])
+        let a = if n == 4usize { _blood_color_hex_digit(bytes[4usize]) } else { 15u32 }
+        if (r | g | b | a) > 15u32 { return None }
+        return Some(((r * 17u32) << 24u32) | ((g * 17u32) << 16u32) | ((b * 17u32) << 8u32) | (a * 17u32))
+    }
+    if n == 6usize || n == 8usize {
+        let r0 = _blood_color_hex_digit(bytes[1usize])
+        let r1 = _blood_color_hex_digit(bytes[2usize])
+        let g0 = _blood_color_hex_digit(bytes[3usize])
+        let g1 = _blood_color_hex_digit(bytes[4usize])
+        let b0 = _blood_color_hex_digit(bytes[5usize])
+        let b1 = _blood_color_hex_digit(bytes[6usize])
+        let a0 = if n == 8usize { _blood_color_hex_digit(bytes[7usize]) } else { 15u32 }
+        let a1 = if n == 8usize { _blood_color_hex_digit(bytes[8usize]) } else { 15u32 }
+        if (r0 | r1 | g0 | g1 | b0 | b1 | a0 | a1) > 15u32 { return None }
+        let r = (r0 << 4u32) | r1
+        let g = (g0 << 4u32) | g1
+        let b = (b0 << 4u32) | b1
+        let a = (a0 << 4u32) | a1
+        return Some((r << 24u32) | (g << 16u32) | (b << 8u32) | a)
+    }
+    None
+}
+
+fn _blood_color_is_none_tok(bytes: [u8], pos: usize, end: usize) -> bool {
+    if end - pos < 4usize || !_blood_color_eq_lower(bytes, pos, pos + 4usize, "none") { return false }
+    let j = pos + 4usize
+    j == end || _blood_color_is_ws(bytes[j]) || bytes[j] == 47u8
+}
+
+fn _blood_color_scan_float(bytes: [u8], start: usize, end: usize) -> Option<(f64, usize)> {
+    if start >= end { return None }
+    let mut i = start
+    if i < end && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1usize }
+    let int_start = i
+    while i < end && bytes[i] >= 48u8 && bytes[i] <= 57u8 { i += 1usize }
+    let mut has_digits = i > int_start
+    if end - i >= 2usize && bytes[i] == 46u8 && bytes[i + 1usize] >= 48u8 && bytes[i + 1usize] <= 57u8 {
+        i += 2usize
+        while i < end && bytes[i] >= 48u8 && bytes[i] <= 57u8 { i += 1usize }
+        has_digits = true
+    }
+    if !has_digits { return None }
+    if i < end && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+        let save = i
+        i += 1usize
+        if i < end && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1usize }
+        let e_start = i
+        while i < end && bytes[i] >= 48u8 && bytes[i] <= 57u8 { i += 1usize }
+        if i == e_start { i = save }
+    }
+    let Some(slice) = str.view_utf8(bytes[start..i]) else { return None }
+    let Ok(v) = _blood_parse_f64_tok(slice.as_bytes(), 0usize, slice.as_bytes().len()) else { return None }
+    if v != v || (v - v) != 0.0f64 { return None }
+    Some((v, i))
+}
+
+fn _blood_color_rgb_chan(bytes: [u8], pos: usize, end: usize, allow_none: bool) -> Option<(u8, usize)> {
+    let i = _blood_color_skip_ws(bytes, pos, end)
+    if allow_none && _blood_color_is_none_tok(bytes, i, end) { return Some((0u8, i + 4usize)) }
+    let Some((v, j)) = _blood_color_scan_float(bytes, i, end) else { return None }
+    if j < end && bytes[j] == 37u8 {
+        let p = _blood_color_clamp(v, 0.0f64, 100.0f64)
+        return Some(((p * 255.0f64 / 100.0f64 + 0.5f64).trunc_i32().to_u8(), j + 1usize))
+    }
+    Some(((_blood_color_clamp(v, 0.0f64, 255.0f64) + 0.5f64).trunc_i32().to_u8(), j))
+}
+
+fn _blood_color_parse_rgb(bytes: [u8]) -> Option<u32> {
+    let n = bytes.len()
+    let open = if n >= 5usize && _blood_color_eq_lower(bytes, 0usize, 5usize, "rgba(") {
+        4usize
+    } else if n >= 4usize && _blood_color_eq_lower(bytes, 0usize, 4usize, "rgb(") {
+        3usize
+    } else {
+        return None
+    }
+    let mut close = n
+    let mut k = open + 1usize
+    while k < n {
+        if bytes[k] == 41u8 { close = k; break }
+        k += 1usize
+    }
+    if close >= n || close + 1usize != n { return None }
+    let r0 = _blood_color_skip_ws(bytes, open + 1usize, close)
+    let r_none = _blood_color_is_none_tok(bytes, r0, close)
+    let (r, i1): (u8, usize) = if r_none {
+        (0u8, r0 + 4usize)
+    } else {
+        match _blood_color_rgb_chan(bytes, r0, close, false) { Some(p) => p, None => return None }
+    }
+    let w1 = _blood_color_skip_ws(bytes, i1, close)
+    let legacy = w1 < close && bytes[w1] == 44u8
+    if legacy && r_none { return None }
+    let s1 = if legacy { w1 + 1usize } else if w1 > i1 { w1 } else { return None }
+    let Some((g, i2)) = _blood_color_rgb_chan(bytes, s1, close, !legacy) else { return None }
+    let w2 = _blood_color_skip_ws(bytes, i2, close)
+    let s2 = if legacy {
+        if w2 >= close || bytes[w2] != 44u8 { return None }
+        w2 + 1usize
+    } else if w2 > i2 {
+        w2
+    } else {
+        return None
+    }
+    let Some((b, i3)) = _blood_color_rgb_chan(bytes, s2, close, !legacy) else { return None }
+    let i = _blood_color_skip_ws(bytes, i3, close)
+    let mut a: u8 = 255u8
+    if i < close {
+        let sep: u8 = if legacy { 44u8 } else { 47u8 }
+        if bytes[i] != sep { return None }
+        let a0 = _blood_color_skip_ws(bytes, i + 1usize, close)
+        if !legacy && _blood_color_is_none_tok(bytes, a0, close) {
+            if _blood_color_skip_ws(bytes, a0 + 4usize, close) != close { return None }
+            a = 0u8
+        } else {
+            let Some((av, j0)) = _blood_color_scan_float(bytes, a0, close) else { return None }
+            let mut j = j0
+            let scaled = if j < close && bytes[j] == 37u8 {
+                j += 1usize
+                _blood_color_clamp(av, 0.0f64, 100.0f64) * 0.01f64
+            } else {
+                _blood_color_clamp(av, 0.0f64, 1.0f64)
+            }
+            if _blood_color_skip_ws(bytes, j, close) != close { return None }
+            a = (scaled * 255.0f64 + 0.5f64).trunc_i32().to_u8()
+        }
+    }
+    Some((r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32())
+}
+
+const _BLOOD_COLOR_OFFSETS: [u8; 27] = [
+    0u8, 5u8, 13u8, 21u8, 45u8, 45u8, 49u8, 57u8, 59u8, 62u8, 62u8, 63u8, 85u8, 100u8,
+    102u8, 108u8, 119u8, 119u8, 123u8, 137u8, 142u8, 142u8, 143u8, 146u8, 146u8, 148u8, 148u8,
+]
+const _BLOOD_COLOR_NAMES: [str; 148] = [
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque", "black",
+    "blanchedalmond", "blue", "blueviolet", "brown", "burlywood", "cadetblue", "chartreuse", "chocolate",
+    "coral", "cornflowerblue", "cornsilk", "crimson", "cyan", "darkblue", "darkcyan", "darkgoldenrod",
+    "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen", "darkorange", "darkorchid",
+    "darkred", "darksalmon", "darkseagreen", "darkslateblue", "darkslategray", "darkslategrey", "darkturquoise", "darkviolet",
+    "deeppink", "deepskyblue", "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen",
+    "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray", "green", "greenyellow",
+    "grey", "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki", "lavender",
+    "lavenderblush", "lawngreen", "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray",
+    "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen", "lightskyblue", "lightslategray", "lightslategrey",
+    "lightsteelblue", "lightyellow", "lime", "limegreen", "linen", "magenta", "maroon", "mediumaquamarine",
+    "mediumblue", "mediumorchid", "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise", "mediumvioletred",
+    "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy", "oldlace", "olive",
+    "olivedrab", "orange", "orangered", "orchid", "palegoldenrod", "palegreen", "paleturquoise", "palevioletred",
+    "papayawhip", "peachpuff", "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+    "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen", "seashell",
+    "sienna", "silver", "skyblue", "slateblue", "slategray", "slategrey", "snow", "springgreen",
+    "steelblue", "tan", "teal", "thistle", "tomato", "turquoise", "violet", "wheat",
+    "white", "whitesmoke", "yellow", "yellowgreen",
+]
+const _BLOOD_COLOR_RGB: [u32; 148] = [
+    0xF0F8FFu32, 0xFAEBD7u32, 0x00FFFFu32, 0x7FFFD4u32, 0xF0FFFFu32, 0xF5F5DCu32, 0xFFE4C4u32, 0x000000u32,
+    0xFFEBCDu32, 0x0000FFu32, 0x8A2BE2u32, 0xA52A2Au32, 0xDEB887u32, 0x5F9EA0u32, 0x7FFF00u32, 0xD2691Eu32,
+    0xFF7F50u32, 0x6495EDu32, 0xFFF8DCu32, 0xDC143Cu32, 0x00FFFFu32, 0x00008Bu32, 0x008B8Bu32, 0xB8860Bu32,
+    0xA9A9A9u32, 0x006400u32, 0xA9A9A9u32, 0xBDB76Bu32, 0x8B008Bu32, 0x556B2Fu32, 0xFF8C00u32, 0x9932CCu32,
+    0x8B0000u32, 0xE9967Au32, 0x8FBC8Fu32, 0x483D8Bu32, 0x2F4F4Fu32, 0x2F4F4Fu32, 0x00CED1u32, 0x9400D3u32,
+    0xFF1493u32, 0x00BFFFu32, 0x696969u32, 0x696969u32, 0x1E90FFu32, 0xB22222u32, 0xFFFAF0u32, 0x228B22u32,
+    0xFF00FFu32, 0xDCDCDCu32, 0xF8F8FFu32, 0xFFD700u32, 0xDAA520u32, 0x808080u32, 0x008000u32, 0xADFF2Fu32,
+    0x808080u32, 0xF0FFF0u32, 0xFF69B4u32, 0xCD5C5Cu32, 0x4B0082u32, 0xFFFFF0u32, 0xF0E68Cu32, 0xE6E6FAu32,
+    0xFFF0F5u32, 0x7CFC00u32, 0xFFFACDu32, 0xADD8E6u32, 0xF08080u32, 0xE0FFFFu32, 0xFAFAD2u32, 0xD3D3D3u32,
+    0x90EE90u32, 0xD3D3D3u32, 0xFFB6C1u32, 0xFFA07Au32, 0x20B2AAu32, 0x87CEFAu32, 0x778899u32, 0x778899u32,
+    0xB0C4DEu32, 0xFFFFE0u32, 0x00FF00u32, 0x32CD32u32, 0xFAF0E6u32, 0xFF00FFu32, 0x800000u32, 0x66CDAAu32,
+    0x0000CDu32, 0xBA55D3u32, 0x9370DBu32, 0x3CB371u32, 0x7B68EEu32, 0x00FA9Au32, 0x48D1CCu32, 0xC71585u32,
+    0x191970u32, 0xF5FFFAu32, 0xFFE4E1u32, 0xFFE4B5u32, 0xFFDEADu32, 0x000080u32, 0xFDF5E6u32, 0x808000u32,
+    0x6B8E23u32, 0xFFA500u32, 0xFF4500u32, 0xDA70D6u32, 0xEEE8AAu32, 0x98FB98u32, 0xAFEEEEu32, 0xDB7093u32,
+    0xFFEFD5u32, 0xFFDAB9u32, 0xCD853Fu32, 0xFFC0CBu32, 0xDDA0DDu32, 0xB0E0E6u32, 0x800080u32, 0x663399u32,
+    0xFF0000u32, 0xBC8F8Fu32, 0x4169E1u32, 0x8B4513u32, 0xFA8072u32, 0xF4A460u32, 0x2E8B57u32, 0xFFF5EEu32,
+    0xA0522Du32, 0xC0C0C0u32, 0x87CEEBu32, 0x6A5ACDu32, 0x708090u32, 0x708090u32, 0xFFFAFAu32, 0x00FF7Fu32,
+    0x4682B4u32, 0xD2B48Cu32, 0x008080u32, 0xD8BFD8u32, 0xFF6347u32, 0x40E0D0u32, 0xEE82EEu32, 0xF5DEB3u32,
+    0xFFFFFFu32, 0xF5F5F5u32, 0xFFFF00u32, 0x9ACD32u32,
+]
+
+fn _blood_color_lookup_named(bytes: [u8]) -> Option<u32> {
+    let len = bytes.len()
+    if len < 3usize || len > 20usize { return None }
+    let first = _blood_color_lower(bytes[0usize])
+    if first < 97u8 || first > 122u8 { return None }
+    let bucket = (first - 97u8).to_usize()
+    let mut lo = _BLOOD_COLOR_OFFSETS[bucket].to_usize()
+    let mut hi = _BLOOD_COLOR_OFFSETS[bucket + 1usize].to_usize()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u32)
+        let cmp = _blood_color_cmp_lower(bytes, _BLOOD_COLOR_NAMES[mid])
+        if cmp == 0 { return Some((_BLOOD_COLOR_RGB[mid] << 8u32) | 0xFFu32) }
+        if cmp < 0 { hi = mid } else { lo = mid + 1usize }
+    }
+    None
+}

@@ -487,6 +487,7 @@ pub fn relower_module(
         has_secrets: false,
         defs: new_defs_vec.unwrap_or_else(|| std::mem::take(&mut hir.defs)),
         symbols,
+        extern_fn_symbols: HashMap::new(),
         tuple_structs,
         cond_groups: std::mem::take(&mut hir.cond_groups),
         item_def_ids: HashMap::new(),

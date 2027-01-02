@@ -38,6 +38,12 @@ pub fn parse_section(line: [u8]) -> Option<[u8]> {
         if name.len() == 0usize {
             return None
         }
+        for i in 0usize..name.len() {
+            let b = name[i]
+            if b == 91u8 || b == 93u8 || b == 10u8 || b == 13u8 || b == 0u8 {
+                return None
+            }
+        }
         return Some(name)
     }
     None
@@ -73,6 +79,18 @@ test "ini_env parses sections, skips comments, trims and unquotes" {
 
     let comment = [35u8, 65u8, 61u8, 66u8]
     match parse_kv(comment) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    match parse_section("[a] [b]".as_bytes()) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    match parse_section("[a[b]]".as_bytes()) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    match parse_section("[]".as_bytes()) {
         None => { assert true },
         Some(_) => { assert false },
     }

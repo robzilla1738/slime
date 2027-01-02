@@ -1,4 +1,5 @@
 import {vertices} from "./geometry.mjs";
+import {mat4ExtractScale, mat4ExtractTranslation, mat4IsValid} from "./transforms.mjs";
 
 const dot = (a,b) => a.reduce((s,x,i) => s+x*b[i],0);
 const unit = v => v.map(x => x/Math.hypot(...v));
@@ -27,8 +28,11 @@ export function batch(items) {
   return [...groups].map(([mesh, group]) => {
     const data = new Float32Array(group.length*10);
     for (const [i,item] of group.entries()) {
-      data.set(item.position,10*i);
-      data.set(item.scale,10*i+3);
+      const pos = item.position ?? (mat4IsValid(item.matrix) ? mat4ExtractTranslation(item.matrix) : null);
+      const scl = item.scale ?? (mat4IsValid(item.matrix) ? mat4ExtractScale(item.matrix) : null);
+      if (!pos || !scl) throw TypeError("invalid item transform");
+      data.set(pos,10*i);
+      data.set(scl,10*i+3);
       data.set(item.material,10*i+6);
     }
     return {mesh, data};

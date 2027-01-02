@@ -206,12 +206,15 @@ impl Warp {
                a: 0i64, b: 0i64, c: 0i64, d: 0i64 }
     }
 
-    pub fn block(self, src: [u8], extra: u32, offset: usize, w: usize, h: usize, x: usize, y: usize, sub: usize) -> [i32; 64] {
-        let mid_x = ((x + 4usize) * sub).to_i64()
-        let mid_y = ((y + 4usize) * sub).to_i64()
-        let shift = (sub - 1usize).to_u32()
-        let dx = (self.xx * mid_x + self.xy * mid_y + self.tx) >> shift
-        let dy = (self.yx * mid_x + self.yy * mid_y + self.ty) >> shift
+    pub fn block(self, src: [u8], extra: u32, offset: usize, w: usize, h: usize, x: usize, y: usize, sub_x: usize, sub_y: usize) -> [i32; 64] {
+        let mid_x = ((x + 4usize) * sub_x).to_i64()
+        let mid_y = ((y + 4usize) * sub_y).to_i64()
+        let shift_x = (sub_x - 1usize).to_u32()
+        let shift_y = (sub_y - 1usize).to_u32()
+        let dx = (self.xx * mid_x + self.xy * mid_y + self.tx) >> shift_x
+        let dy = (self.yx * mid_x + self.yy * mid_y + self.ty) >> shift_y
+        let r0 = if extra == 4u32 { 5u32 } else { 3u32 }
+        let round0 = 1i32 << (r0 - 1u32)
         let mut rows = [0i32; 120]
         for j in 0usize..15usize {
             let v = j.to_i64() - 7i64
@@ -224,7 +227,7 @@ impl Warp {
                     let col = clamp((dx >> 16u32) + u - 3i64 + k.to_i64(), 0i64, w.to_i64() - 1i64).to_usize()
                     sum += WARP[base + k] * read_sample(src, offset + row * w + col, extra)
                 }
-                rows[j * 8usize + i] = (sum + 4i32) >> 3u32
+                rows[j * 8usize + i] = (sum + round0) >> r0
             }
         }
         let mut pixels = [0i32; 64]

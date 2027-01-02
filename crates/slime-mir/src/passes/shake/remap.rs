@@ -332,6 +332,12 @@ pub(super) fn rebuild_module(
                     shared_struct: struct_map[shared_struct],
                     drop_fn: drop_fn.map(|df| func_map[&df]),
                 },
+                MirIntrinsic::OnceGet { id, init_fn, elem_ty, drop_fn } => MirIntrinsic::OnceGet {
+                    id: *id,
+                    init_fn: func_map[init_fn],
+                    elem_ty: remap_ty(elem_ty),
+                    drop_fn: drop_fn.map(|df| func_map[&df]),
+                },
                 MirIntrinsic::WeakDowngrade { shared_struct, weak_struct } => MirIntrinsic::WeakDowngrade {
                     shared_struct: struct_map[shared_struct],
                     weak_struct: struct_map[weak_struct],

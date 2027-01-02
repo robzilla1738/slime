@@ -281,19 +281,151 @@ pub(crate) fn mir_has_effects(mir: &MirModule) -> bool {
     })
 }
 
+fn populate_oracle_value(
+    module: &slime_gpu::GpuModule,
+    ty: &slime_gpu::GpuType,
+    array_len: usize,
+    seed: &mut u32,
+) -> slime_vm::gpu_oracle::OracleValue {
+    use slime_gpu::{GpuScalar, GpuType};
+    use slime_vm::gpu_oracle::OracleValue;
+    let next_u32 = |s: &mut u32| -> u32 {
+        let v = *s;
+        *s = s.wrapping_add(1);
+        v
+    };
+    match ty {
+        GpuType::Unit => OracleValue::Unit,
+        GpuType::Scalar(GpuScalar::Bool) => OracleValue::Bool(next_u32(seed) % 2 == 0),
+        GpuType::Scalar(GpuScalar::I32) => OracleValue::I32((next_u32(seed) % 17) as i32 + 1),
+        GpuType::Scalar(GpuScalar::U32) => OracleValue::U32((next_u32(seed) % 17) + 1),
+        GpuType::Scalar(GpuScalar::F32) => {
+            OracleValue::F32(((next_u32(seed) % 17) as f32) * 0.25 + 1.0)
+        }
+        GpuType::Atomic(GpuScalar::I32) => OracleValue::I32(0),
+        GpuType::Atomic(GpuScalar::U32) => OracleValue::U32(0),
+        GpuType::Atomic(s) => OracleValue::zero_for(module, &GpuType::Scalar(*s)),
+        GpuType::Vector { scalar, size } => {
+            let n = size.count() as usize;
+            match scalar {
+                GpuScalar::F16 | GpuScalar::F32 => {
+                    let lanes: Vec<f32> = (0..n)
+                        .map(|_| ((next_u32(seed) % 17) as f32) * 0.25 + 1.0)
+                        .collect();
+                    OracleValue::vec_f32(&lanes)
+                }
+                GpuScalar::U32 => {
+                    let lanes: Vec<u32> = (0..n).map(|_| (next_u32(seed) % 17) + 1).collect();
+                    OracleValue::vec_u32(&lanes)
+                }
+                GpuScalar::I32 => {
+                    let lanes: Vec<i32> =
+                        (0..n).map(|_| (next_u32(seed) % 17) as i32 + 1).collect();
+                    OracleValue::vec_i32(&lanes)
+                }
+                GpuScalar::Bool => {
+                    let lanes: Vec<bool> = (0..n).map(|_| next_u32(seed) % 2 == 0).collect();
+                    OracleValue::vec_bool(&lanes)
+                }
+            }
+        }
+        GpuType::Matrix { cols, rows } => {
+            let c = cols.count() as usize;
+            let r = rows.count() as usize;
+            let mut data = vec![0.0f32; c * r];
+            for k in 0..c.min(r) {
+                data[k * r + k] = 1.0;
+            }
+            OracleValue::Mat { cols: c, rows: r, data }
+        }
+        GpuType::Array { elem, len } => {
+            let elems = (0..*len)
+                .map(|_| populate_oracle_value(module, elem, array_len, seed))
+                .collect();
+            OracleValue::Array(elems)
+        }
+        GpuType::RuntimeArray { elem } => {
+            let elems = (0..array_len)
+                .map(|_| populate_oracle_value(module, elem, array_len, seed))
+                .collect();
+            OracleValue::Array(elems)
+        }
+        GpuType::Struct(sid) => {
+            let fields = module
+                .structs
+                .get(sid.0 as usize)
+                .map(|def| {
+                    def.fields
+                        .iter()
+                        .map(|f| populate_oracle_value(module, &f.ty, array_len, seed))
+                        .collect()
+                })
+                .unwrap_or_default();
+            OracleValue::Struct { id: *sid, fields }
+        }
+        _ => OracleValue::zero_for(module, ty),
+    }
+}
+
+fn encode_oracle_value_le(val: &slime_vm::gpu_oracle::OracleValue, out: &mut Vec<u8>) {
+    use slime_vm::gpu_oracle::OracleValue;
+    match val {
+        OracleValue::Unit => {}
+        OracleValue::Bool(b) => out.extend_from_slice(&u32::from(*b).to_le_bytes()),
+        OracleValue::I32(v) => out.extend_from_slice(&v.to_le_bytes()),
+        OracleValue::U32(v) => out.extend_from_slice(&v.to_le_bytes()),
+        OracleValue::F32(v) => out.extend_from_slice(&v.to_le_bytes()),
+        OracleValue::Vec { bits, .. } => {
+            for b in bits {
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+        OracleValue::Mat { data, .. } => {
+            for f in data {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        OracleValue::Array(items) => {
+            for item in items {
+                encode_oracle_value_le(item, out);
+            }
+        }
+        OracleValue::Struct { fields, .. } => {
+            for f in fields {
+                encode_oracle_value_le(f, out);
+            }
+        }
+    }
+}
+
+fn lane_elem_kind_for(ty: &slime_gpu::GpuType) -> slime_gpu::device_replay::LaneElemKind {
+    use slime_gpu::device_replay::LaneElemKind;
+    use slime_gpu::{GpuScalar, GpuType};
+    match ty {
+        GpuType::RuntimeArray { elem } | GpuType::Array { elem, .. } => lane_elem_kind_for(elem),
+        GpuType::Scalar(GpuScalar::I32) | GpuType::Atomic(GpuScalar::I32) | GpuType::Vector { scalar: GpuScalar::I32, .. } => LaneElemKind::I32,
+        GpuType::Scalar(GpuScalar::U32) | GpuType::Atomic(GpuScalar::U32) | GpuType::Vector { scalar: GpuScalar::U32, .. } | GpuType::Scalar(GpuScalar::Bool) => LaneElemKind::U32,
+        _ => LaneElemKind::F32,
+    }
+}
+
 pub(crate) fn write_gpu_replay_envelope(
     out_path: &str,
     file: &str,
     source_bytes: &[u8],
-    mir: &MirModule,
+    _mir: &MirModule,
+    gpu_mod: &slime_gpu::GpuModule,
     bundle: &slime_gpu::CompiledGpuBundle,
 ) -> Result<String, String> {
     use slime_gpu::capabilities::{GpuBackendKind, GpuDeviceClass, GpuDeviceInfo};
     use slime_gpu::device_replay::{
-        CaptureOverhead, DeviceReplayRecord, DispatchShape, ExecutionPlan, FenceOutcome,
-        FenceOutcomeRecord, PlanStage, PlannedBuffer, PrecisionMode, RecordedDispatchMode,
+        CaptureOverhead, DeviceReplayRecord, DiagnosticCheckpoint, DispatchShape, ExecutionPlan,
+        FenceOutcome, FenceOutcomeRecord, LaneElemKind, PlanStage, PlannedBuffer, PrecisionMode,
         RecordedInput, ReplayBackend, ReplayPrecision,
     };
+    use slime_gpu::{GpuAddressSpace, GpuStage, GpuType};
+    use std::collections::BTreeMap;
+
     let shader_sha = slime_pkg::sha256_hex(bundle.shaders.wgsl.as_bytes());
     let graph_sha = slime_pkg::sha256_hex(source_bytes);
     let dev_info = GpuDeviceInfo {
@@ -309,12 +441,16 @@ pub(crate) fn write_gpu_replay_envelope(
         features: slime_gpu::capabilities::GpuFeatureFlags::NONE,
     };
     let dev_fp = slime_gpu::exact::precision::device_fingerprint(&dev_info);
-    let kernel_name = bundle
-        .manifest
-        .entry_points
-        .first()
-        .map(|ep| ep.shader_name.clone())
-        .unwrap_or_else(|| module_stem(file));
+    let entry_funcs: Vec<(usize, &slime_gpu::GpuFunction)> = gpu_mod
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.stage.is_some())
+        .collect();
+    if entry_funcs.is_empty() {
+        return Err(format!("`--record-gpu` requires `@gpu` or `@cpu_gpu` functions in `{file}`"));
+    }
+    let kernel_name = entry_funcs[0].1.name.clone();
     // Validate matching M01 `GPUM` metadata record through `slime-replay`.
     let mut archive = slime_replay::SlimerunArchive::new(slime_replay::SlimerunHeader::default());
     archive
@@ -328,34 +464,277 @@ pub(crate) fn write_gpu_replay_envelope(
             proof_sha256: None,
         })
         .map_err(|e| format!("invalid GPU math mode record: {e}"))?;
-    let stages: Vec<PlanStage> = if bundle.manifest.entry_points.is_empty() {
-        vec![PlanStage {
-            index: 0,
-            name: kernel_name.clone(),
-            entry_name: kernel_name.clone(),
-            shader_sha256: shader_sha.clone(),
-            workgroup_size: [1, 1, 1],
-            buffer_bindings: Vec::new(),
-        }]
-    } else {
-        bundle
+
+    let host_bindings: Vec<(u32, &slime_gpu::GpuGlobalVar)> = gpu_mod
+        .globals
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.space != GpuAddressSpace::WorkGroup)
+        .map(|(i, g)| (i as u32, g))
+        .collect();
+    let binding_labels: Vec<String> = host_bindings.iter().map(|(_, g)| g.name.clone()).collect();
+
+    // Determine real dispatch geometry from the first compute entry (or render entry).
+    let primary_compute = entry_funcs
+        .iter()
+        .find(|(_, f)| f.stage == Some(GpuStage::Compute))
+        .copied();
+    let (primary_wg, primary_logical_dims, primary_count) =
+        if let Some((fid, f)) = primary_compute {
+            let wg = f.workgroup_size.unwrap_or([1, 1, 1]);
+            if let Some(pw) = gpu_mod.pointwise.get(&(fid as u32)) {
+                let count = pw.width.max(1) + 1;
+                (wg, [count, wg[1].max(1), wg[2].max(1)], count as usize)
+            } else {
+                let lanes = wg[0].max(1).saturating_mul(wg[1].max(1)).saturating_mul(wg[2].max(1));
+                (wg, [wg[0].max(1), wg[1].max(1), wg[2].max(1)], lanes as usize)
+            }
+        } else {
+            let wg = entry_funcs[0].1.workgroup_size.unwrap_or([1, 1, 1]);
+            (wg, [wg[0].max(1), wg[1].max(1), wg[2].max(1)], 1usize)
+        };
+
+    let mut globals_init: BTreeMap<u32, slime_vm::gpu_oracle::OracleValue> = BTreeMap::new();
+    let mut seed = 0u32;
+    let pw_out_name = primary_compute.and_then(|(fid, _)| gpu_mod.pointwise.get(&(fid as u32)).map(|p| p.output.as_str()));
+    let pw_count_name = primary_compute.and_then(|(fid, _)| gpu_mod.pointwise.get(&(fid as u32)).map(|p| p.count.as_str()));
+    for &(gid, g) in &host_bindings {
+        if pw_count_name == Some(g.name.as_str()) {
+            globals_init.insert(gid, slime_vm::gpu_oracle::OracleValue::U32(primary_count as u32));
+        } else if pw_out_name == Some(g.name.as_str()) {
+            let cap = primary_wg[0].max(1) as usize * 2;
+            let elem_ty = match &g.ty {
+                GpuType::RuntimeArray { elem } => elem.as_ref(),
+                other => other,
+            };
+            globals_init.insert(
+                gid,
+                slime_vm::gpu_oracle::OracleValue::Array(vec![
+                    slime_vm::gpu_oracle::OracleValue::zero_for(gpu_mod, elem_ty);
+                    cap
+                ]),
+            );
+        } else {
+            globals_init.insert(gid, populate_oracle_value(gpu_mod, &g.ty, primary_count, &mut seed));
+        }
+    }
+
+    let mut inputs = Vec::new();
+    let mut resident_buffers = Vec::new();
+    for &(gid, g) in &host_bindings {
+        let mut raw = Vec::new();
+        encode_oracle_value_le(&globals_init[&gid], &mut raw);
+        let byte_size = raw.len() as u64;
+        if byte_size > 0 {
+            resident_buffers.push(PlannedBuffer {
+                label: g.name.clone(),
+                byte_size,
+                resident_only: g.space == GpuAddressSpace::StorageReadWrite,
+            });
+            inputs.push(
+                RecordedInput::inline(&g.name, &raw)
+                    .map_err(|e| format!("failed to record input `{}`: {e}", g.name))?,
+            );
+        }
+    }
+    if inputs.is_empty() {
+        inputs.push(
+            RecordedInput::inline("source", source_bytes)
+                .map_err(|e| format!("failed to record source input: {e}"))?,
+        );
+    }
+
+    // Execute every stage on the deterministic `slime-vm` CPU oracle and capture real outputs.
+    let mut stages = Vec::with_capacity(entry_funcs.len());
+    let mut fence_outcomes = Vec::with_capacity(entry_funcs.len());
+    let mut checkpoints = Vec::new();
+    let mut total_ckpt_bytes = 0u64;
+    let mut submission_id = 0u64;
+
+    for (idx, (fid, f)) in entry_funcs.iter().enumerate() {
+        let wg = f.workgroup_size.unwrap_or([1, 1, 1]);
+        let shader_entry = bundle
             .manifest
             .entry_points
-            .iter()
-            .enumerate()
-            .map(|(idx, ep)| PlanStage {
-                index: idx as u32,
-                name: ep.shader_name.clone(),
-                entry_name: ep.shader_name.clone(),
-                shader_sha256: shader_sha.clone(),
-                workgroup_size: [1, 1, 1],
-                buffer_bindings: Vec::new(),
-            })
-            .collect()
-    };
+            .get(idx)
+            .map(|ep| ep.shader_name.clone())
+            .unwrap_or_else(|| f.name.clone());
+        stages.push(PlanStage {
+            index: idx as u32,
+            name: f.name.clone(),
+            entry_name: shader_entry,
+            shader_sha256: shader_sha.clone(),
+            workgroup_size: wg,
+            buffer_bindings: binding_labels.clone(),
+        });
+
+        submission_id += 1;
+        match f.stage {
+            Some(GpuStage::Compute) => {
+                let (dispatch_wgs, stage_count) = if let Some(pw) = gpu_mod.pointwise.get(&(*fid as u32)) {
+                    ([2, 1, 1], (pw.width.max(1) + 1) as usize)
+                } else {
+                    ([1, 1, 1], wg[0].max(1).saturating_mul(wg[1].max(1)).saturating_mul(wg[2].max(1)) as usize)
+                };
+                let mut stage_globals = globals_init.clone();
+                if let Some(pw) = gpu_mod.pointwise.get(&(*fid as u32)) {
+                    if let Some(cid) = host_bindings.iter().find(|(_, g)| g.name == pw.count).map(|(id, _)| *id) {
+                        stage_globals.insert(cid, slime_vm::gpu_oracle::OracleValue::U32(stage_count as u32));
+                    }
+                    if let Some((oid, og)) = host_bindings.iter().find(|(_, g)| g.name == pw.output) {
+                        let cap = wg[0].max(1) as usize * 2;
+                        let elem_ty = match &og.ty {
+                            GpuType::RuntimeArray { elem } => elem.as_ref(),
+                            other => other,
+                        };
+                        stage_globals.insert(
+                            *oid,
+                            slime_vm::gpu_oracle::OracleValue::Array(vec![
+                                slime_vm::gpu_oracle::OracleValue::zero_for(gpu_mod, elem_ty);
+                                cap
+                            ]),
+                        );
+                    }
+                }
+                let stats = slime_vm::gpu_oracle::run_compute(
+                    gpu_mod,
+                    &f.name,
+                    dispatch_wgs,
+                    &mut stage_globals,
+                )
+                .map_err(|e| format!("GPU oracle compute execution failed for `{}`: {e}", f.name))?;
+                let mut captured_any = false;
+                for &(gid, g) in &host_bindings {
+                    if g.space != GpuAddressSpace::StorageReadWrite {
+                        continue;
+                    }
+                    let Some(val) = stage_globals.get(&gid) else { continue };
+                    let mut out_bytes = Vec::new();
+                    encode_oracle_value_le(val, &mut out_bytes);
+                    if !out_bytes.is_empty() && out_bytes.len() % 4 == 0 {
+                        let ckpt_label = format!("stage_{idx}_{}", g.name);
+                        let ckpt = DiagnosticCheckpoint::completed_with_bytes(
+                            idx as u32,
+                            ckpt_label,
+                            &g.name,
+                            0,
+                            lane_elem_kind_for(&g.ty),
+                            &out_bytes,
+                            true,
+                            submission_id,
+                        )
+                        .map_err(|e| format!("failed to record checkpoint `{}`: {e}", g.name))?;
+                        total_ckpt_bytes = total_ckpt_bytes.saturating_add(out_bytes.len() as u64);
+                        checkpoints.push(ckpt);
+                        captured_any = true;
+                    }
+                }
+                fence_outcomes.push(FenceOutcomeRecord {
+                    submission_id,
+                    queue_id: 0,
+                    epoch: 1,
+                    fence_value: submission_id,
+                    outcome: FenceOutcome::Completed,
+                    gpu_ns: None,
+                    sync_barrier_inserted: captured_any,
+                    detail: format!(
+                        "cpu_oracle compute dispatch {:?} wg={:?} invocations={} barriers={} steps={}",
+                        dispatch_wgs, wg, stats.invocations, stats.barriers, stats.steps
+                    ),
+                });
+            }
+            Some(GpuStage::Vertex) => {
+                let mut pseed = 101u32;
+                let params: Vec<_> = f
+                    .params
+                    .iter()
+                    .map(|p| populate_oracle_value(gpu_mod, &p.ty, 1, &mut pseed))
+                    .collect();
+                let out_val = slime_vm::gpu_oracle::run_vertex(gpu_mod, &f.name, params, &globals_init)
+                    .map_err(|e| format!("GPU oracle vertex execution failed for `{}`: {e}", f.name))?;
+                let mut out_bytes = Vec::new();
+                encode_oracle_value_le(&out_val, &mut out_bytes);
+                let captured = !out_bytes.is_empty() && out_bytes.len() % 4 == 0;
+                if captured {
+                    let ckpt = DiagnosticCheckpoint::completed_with_bytes(
+                        idx as u32,
+                        format!("stage_{idx}_vertex_out"),
+                        "vertex_out",
+                        0,
+                        LaneElemKind::F32,
+                        &out_bytes,
+                        true,
+                        submission_id,
+                    )
+                    .map_err(|e| format!("failed to record vertex checkpoint: {e}"))?;
+                    total_ckpt_bytes = total_ckpt_bytes.saturating_add(out_bytes.len() as u64);
+                    checkpoints.push(ckpt);
+                }
+                fence_outcomes.push(FenceOutcomeRecord {
+                    submission_id,
+                    queue_id: 0,
+                    epoch: 1,
+                    fence_value: submission_id,
+                    outcome: FenceOutcome::Completed,
+                    gpu_ns: None,
+                    sync_barrier_inserted: captured,
+                    detail: format!("cpu_oracle vertex execution ({} output bytes)", out_bytes.len()),
+                });
+            }
+            Some(GpuStage::Fragment) => {
+                let mut pseed = 202u32;
+                let params: Vec<_> = f
+                    .params
+                    .iter()
+                    .map(|p| populate_oracle_value(gpu_mod, &p.ty, 1, &mut pseed))
+                    .collect();
+                let out_opt = slime_vm::gpu_oracle::run_fragment(gpu_mod, &f.name, params, &globals_init)
+                    .map_err(|e| format!("GPU oracle fragment execution failed for `{}`: {e}", f.name))?;
+                let mut out_bytes = Vec::new();
+                if let Some(val) = &out_opt {
+                    encode_oracle_value_le(val, &mut out_bytes);
+                }
+                let captured = !out_bytes.is_empty() && out_bytes.len() % 4 == 0;
+                if captured {
+                    let ckpt = DiagnosticCheckpoint::completed_with_bytes(
+                        idx as u32,
+                        format!("stage_{idx}_fragment_out"),
+                        "fragment_out",
+                        0,
+                        LaneElemKind::F32,
+                        &out_bytes,
+                        true,
+                        submission_id,
+                    )
+                    .map_err(|e| format!("failed to record fragment checkpoint: {e}"))?;
+                    total_ckpt_bytes = total_ckpt_bytes.saturating_add(out_bytes.len() as u64);
+                    checkpoints.push(ckpt);
+                }
+                fence_outcomes.push(FenceOutcomeRecord {
+                    submission_id,
+                    queue_id: 0,
+                    epoch: 1,
+                    fence_value: submission_id,
+                    outcome: FenceOutcome::Completed,
+                    gpu_ns: None,
+                    sync_barrier_inserted: captured,
+                    detail: format!(
+                        "cpu_oracle fragment execution (discarded={}, {} output bytes)",
+                        out_opt.is_none(),
+                        out_bytes.len()
+                    ),
+                });
+            }
+            None => {}
+        }
+    }
+
+    let shape = DispatchShape::direct(primary_wg, primary_logical_dims)
+        .map_err(|e| format!("invalid dispatch shape: {e}"))?;
+    let sync_barriers = checkpoints.len() as u64;
     let rec = DeviceReplayRecord {
         graph_name: module_stem(file),
-        graph_sha256: graph_sha.clone(),
+        graph_sha256: graph_sha,
         build_id: env!("CARGO_PKG_VERSION").to_owned(),
         backend: ReplayBackend {
             kind: GpuBackendKind::CpuOracle,
@@ -377,50 +756,26 @@ pub(crate) fn write_gpu_replay_envelope(
             ftz_risk: false,
             proof_sha256: None,
         },
-        shape: DispatchShape {
-            dispatch_mode: RecordedDispatchMode::Direct([1, 1, 1]),
-            workgroup_size: [1, 1, 1],
-            logical_dims: [1, 1, 1],
-            total_lanes: 1,
-            odd_tile_tail: 0,
-        },
+        shape,
         plan: ExecutionPlan {
             stages,
-            resident_buffers: vec![PlannedBuffer {
-                label: "state".to_owned(),
-                byte_size: (mir.functions.len().max(1) as u64) * 4,
-                resident_only: true,
-            }],
+            resident_buffers,
             normal_readback_bytes: 0,
             normal_sync_points: 0,
         },
-        inputs: vec![RecordedInput::Inline {
-            name: "source".to_owned(),
-            byte_len: source_bytes.len() as u64,
-            sha256: graph_sha,
-            bytes_hex: source_bytes.iter().map(|b| format!("{b:02x}")).collect(),
-        }],
-        fence_outcomes: vec![FenceOutcomeRecord {
-            submission_id: 0,
-            queue_id: 0,
-            epoch: 0,
-            fence_value: 1,
-            outcome: FenceOutcome::Completed,
-            gpu_ns: None,
-            sync_barrier_inserted: false,
-            detail: "compile-time shader capture".to_owned(),
-        }],
-        checkpoints: Vec::new(),
+        inputs,
+        fence_outcomes,
+        checkpoints,
         capture_overhead: CaptureOverhead {
-            capture_enabled: false,
+            capture_enabled: sync_barriers > 0,
             normal_readback_bytes: 0,
             normal_sync_points: 0,
-            capture_readback_bytes: 0,
-            capture_staging_bytes: 0,
-            capture_sync_barriers: 0,
-            extra_readback_bytes: 0,
-            extra_staging_bytes: 0,
-            extra_sync_barriers: 0,
+            capture_readback_bytes: total_ckpt_bytes,
+            capture_staging_bytes: total_ckpt_bytes,
+            capture_sync_barriers: sync_barriers,
+            extra_readback_bytes: total_ckpt_bytes,
+            extra_staging_bytes: total_ckpt_bytes,
+            extra_sync_barriers: sync_barriers,
             restored_readback_bytes: Some(0),
             restored_sync_points: Some(0),
             no_readback_restored: true,

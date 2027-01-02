@@ -357,9 +357,10 @@ class _Parser:
         if self.at("KW", "use"):
             self.eat()
             path_parts: list[str] = []
+            use_items: list[Token] = []
             while not self.at("EOF") and not self.at("OP", ";"):
                 if self.cur().kind == "OP" and self.cur().text == "{":
-                    self.skip_balanced("{", "}")
+                    use_items = self.skip_balanced("{", "}")
                     break
                 nxt = self.cur()
                 # Stop when next top-level item starts (newline-terminated use)
@@ -368,7 +369,7 @@ class _Parser:
                 path_parts.append(self.eat().text)
             if self.at("OP", ";"):
                 self.eat()
-            return AstItem("use", "".join(path_parts), is_pub, attrs, set(), False, t.line, t.col)
+            return AstItem("use", "".join(path_parts), is_pub, attrs, set(), False, t.line, t.col, use_items)
 
         if self.at("KW", "const") or self.at("KW", "type"):
             kind = self.eat().text

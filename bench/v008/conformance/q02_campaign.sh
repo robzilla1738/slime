@@ -58,6 +58,15 @@ stage float_audit python3 -B bench/v008/conformance/float_audit.py "$slime" "$ou
 stage text node bench/v008/conformance/text.mjs "$slime" "$out/text"
 stage text_audit python3 -B bench/v008/conformance/text_audit.py "$out/text"
 stage v007_cross_backend node bench/v06/conformance/v007-cross-backend.mjs "$slime" 4
+stage slime_gpu_tests cargo test --locked --offline -p slime-gpu --no-fail-fast
+if [ "$mode" = "--full" ]; then
+  stage runtime_sanitizers python3 -B runtime/contracts/run_sanitizers.py --sanitizers address,thread,undefined --json-out "$out/runtime-sanitizers.json"
+  if [ "$(uname -s)" = "Linux" ] && [ -r /proc/self/maps ]; then
+    stage jit_asan bash tools/check_jit_asan.sh
+  fi
+else
+  stage runtime_sanitizers python3 -B runtime/contracts/run_sanitizers.py --sanitizers address,undefined --json-out "$out/runtime-sanitizers.json"
+fi
 
 echo "summary: $summary"
 exit "$failed"

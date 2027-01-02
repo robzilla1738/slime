@@ -1,0 +1,3192 @@
+//! Incremental compilation database (`db.slime`) for the self-hosted compiler.
+//! Provides FIPS 180-4 SHA-256 content hashing, FNV-1a 64-bit fast indexing,
+//! canonical exported-interface hashing, skeleton ASTs for skipping unchanged
+//! module bodies during type/borrow checking, reverse-dependency invalidation,
+//! UTF-16 LSP line/column mapping, and atomic disk cache persistence.
+
+use crate.token.{Diag, Edition, IntBase, Token, diag_new, push_json_str}
+use crate.ast.{
+    Ast, BlockNode, CallArg, ExprKind, ExprNode, FieldDef, FieldInit,
+    ItemKind, ItemNode, MatchArm, NO_NODE, Param, ParamMode, PatNode,
+    StmtNode, TyKind, TyNode, VariantDef, ast_new,
+}
+use crate.parser.{parse_bytes}
+use crate.manifest.{Dependency, SourceLibrary, dependencies, dir_of, join_path}
+use crate.resolve.{
+    BlockConstant, IntegerBinding, LoadedMod, ResolvedProgram, SymEntry, SymKind,
+    array_width, evaluate, expand_use_paths, generic_dimension, integer_binding, integer_type,
+    module_target, resolve_type, visible_module,
+}
+use crate.integer.{failed, ready}
+use crate.specialize.{check_program}
+use crate.borrow.{borrow_check_program}
+use crate.check.{CheckResult, ty_to_str}
+
+pub struct ItemBodyHash {
+    pub kind: String,
+    pub name: String,
+    pub owner: String,
+    pub start: u32,
+    pub end: u32,
+    pub body_hash: String,
+}
+
+pub struct FileDiag {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct IncStats {
+    pub cache_hit: bool,
+    pub iface_changed: bool,
+    pub reparsed: u64,
+    pub rechecked: u64,
+    pub skipped_parse: u64,
+    pub skipped_check: u64,
+    pub changed_items: Vec<String>,
+    pub invalidated_mods: Vec<String>,
+}
+
+pub struct DbModule {
+    pub path: String,
+    pub mod_name: String,
+    pub package: String,
+    pub parent: String,
+    pub content: Vec<u8>,
+    pub content_hash: String,
+    pub iface_hash: String,
+    pub deps_hash: String,
+    pub has_parse_err: bool,
+    pub ast: Ast,
+    pub skeleton: Ast,
+    pub has_ast: bool,
+    pub tokens: Vec<Token>,
+    pub parse_diags: Vec<Diag>,
+    pub deps: Vec<String>,
+    pub item_hashes: Vec<ItemBodyHash>,
+    pub line_starts: Vec<u32>,
+    pub mod_diags: Vec<Diag>,
+    pub expr_types: Vec<String>,
+    pub checked_valid: bool,
+    pub overlay: bool,
+    pub last_iface_hash: String,
+    pub last_deps_hash: String,
+    pub last_has_parse_err: bool,
+    pub last_content_hash: String,
+    pub has_prev_state: bool,
+}
+
+pub struct CompilerDb {
+    pub edition: Edition,
+    pub mods: Vec<DbModule>,
+    pub root_dir: String,
+    pub entry_path: String,
+    pub libs: Vec<SourceLibrary>,
+    pub resolve_diags: Vec<Diag>,
+    pub stats: IncStats,
+    pub dirty_publish: Vec<String>,
+}
+
+pub fn inc_stats_new() -> IncStats {
+    IncStats {
+        cache_hit: false,
+        iface_changed: false,
+        reparsed: 0u64,
+        rechecked: 0u64,
+        skipped_parse: 0u64,
+        skipped_check: 0u64,
+        changed_items: Vec.new(),
+        invalidated_mods: Vec.new(),
+    }
+}
+
+pub fn db_new(edition: Edition) -> CompilerDb {
+    CompilerDb {
+        edition: edition,
+        mods: Vec.new(),
+        root_dir: String.new(),
+        entry_path: String.new(),
+        libs: Vec.new(),
+        resolve_diags: Vec.new(),
+        stats: inc_stats_new(),
+        dirty_publish: Vec.new(),
+    }
+}
+
+// ---------- Wrapping Arithmetic & Hashing (FNV-1a 64-bit + SHA-256) ----------
+
+fn add_u64_wrap(a: u64, b: u64) -> u64 {
+    let m = 0xffffffffu64
+    let lo = (a & m) + (b & m)
+    let hi = ((a >> 32u32) + (b >> 32u32) + (lo >> 32u32)) & m
+    (hi << 32u32) | (lo & m)
+}
+
+fn mul_u64_fnv_prime(h: u64) -> u64 {
+    // 0x00000100000001b3 == (1 << 40) + 0x1b3
+    let m = 0xffffffffu64
+    let lo = h & m
+    let hi = h >> 32u32
+    let p_lo = 0x1b3u64
+    let t0 = lo * p_lo
+    let t1 = ((hi * p_lo) & m) << 32u32
+    let t2 = (h & 0xffffffu64) << 40u32
+    add_u64_wrap(add_u64_wrap(t0, t1), t2)
+}
+
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64
+    let mut i = 0usize
+    while i < bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = mul_u64_fnv_prime(h)
+        i += 1usize
+    }
+    h
+}
+
+fn rotr32(x: u64, n: u32) -> u64 {
+    let v = x & 0xffffffffu64
+    ((v >> n) | (v << (32u32 - n))) & 0xffffffffu64
+}
+
+fn sha256_k(i: usize) -> u64 {
+    if i == 0usize { return 0x428a2f98u64 }
+    if i == 1usize { return 0x71374491u64 }
+    if i == 2usize { return 0xb5c0fbcfu64 }
+    if i == 3usize { return 0xe9b5dba5u64 }
+    if i == 4usize { return 0x3956c25bu64 }
+    if i == 5usize { return 0x59f111f1u64 }
+    if i == 6usize { return 0x923f82a4u64 }
+    if i == 7usize { return 0xab1c5ed5u64 }
+    if i == 8usize { return 0xd807aa98u64 }
+    if i == 9usize { return 0x12835b01u64 }
+    if i == 10usize { return 0x243185beu64 }
+    if i == 11usize { return 0x550c7dc3u64 }
+    if i == 12usize { return 0x72be5d74u64 }
+    if i == 13usize { return 0x80deb1feu64 }
+    if i == 14usize { return 0x9bdc06a7u64 }
+    if i == 15usize { return 0xc19bf174u64 }
+    if i == 16usize { return 0xe49b69c1u64 }
+    if i == 17usize { return 0xefbe4786u64 }
+    if i == 18usize { return 0x0fc19dc6u64 }
+    if i == 19usize { return 0x240ca1ccu64 }
+    if i == 20usize { return 0x2de92c6fu64 }
+    if i == 21usize { return 0x4a7484aau64 }
+    if i == 22usize { return 0x5cb0a9dcu64 }
+    if i == 23usize { return 0x76f988dau64 }
+    if i == 24usize { return 0x983e5152u64 }
+    if i == 25usize { return 0xa831c66du64 }
+    if i == 26usize { return 0xb00327c8u64 }
+    if i == 27usize { return 0xbf597fc7u64 }
+    if i == 28usize { return 0xc6e00bf3u64 }
+    if i == 29usize { return 0xd5a79147u64 }
+    if i == 30usize { return 0x06ca6351u64 }
+    if i == 31usize { return 0x14292967u64 }
+    if i == 32usize { return 0x27b70a85u64 }
+    if i == 33usize { return 0x2e1b2138u64 }
+    if i == 34usize { return 0x4d2c6dfcu64 }
+    if i == 35usize { return 0x53380d13u64 }
+    if i == 36usize { return 0x650a7354u64 }
+    if i == 37usize { return 0x766a0abbu64 }
+    if i == 38usize { return 0x81c2c92eu64 }
+    if i == 39usize { return 0x92722c85u64 }
+    if i == 40usize { return 0xa2bfe8a1u64 }
+    if i == 41usize { return 0xa81a664bu64 }
+    if i == 42usize { return 0xc24b8b70u64 }
+    if i == 43usize { return 0xc76c51a3u64 }
+    if i == 44usize { return 0xd192e819u64 }
+    if i == 45usize { return 0xd6990624u64 }
+    if i == 46usize { return 0xf40e3585u64 }
+    if i == 47usize { return 0x106aa070u64 }
+    if i == 48usize { return 0x19a4c116u64 }
+    if i == 49usize { return 0x1e376c08u64 }
+    if i == 50usize { return 0x2748774cu64 }
+    if i == 51usize { return 0x34b0bcb5u64 }
+    if i == 52usize { return 0x391c0cb3u64 }
+    if i == 53usize { return 0x4ed8aa4au64 }
+    if i == 54usize { return 0x5b9cca4fu64 }
+    if i == 55usize { return 0x682e6ff3u64 }
+    if i == 56usize { return 0x748f82eeu64 }
+    if i == 57usize { return 0x78a5636fu64 }
+    if i == 58usize { return 0x84c87814u64 }
+    if i == 59usize { return 0x8cc70208u64 }
+    if i == 60usize { return 0x90befffau64 }
+    if i == 61usize { return 0xa4506cebu64 }
+    if i == 62usize { return 0xbef9a3f7u64 }
+    0xc67178f2u64
+}
+
+fn push_hex_u32(mut out: String, v: u64) {
+    let mut s = 28u32
+    loop {
+        let nib = ((v >> s) & 0xfu64).to_u32()
+        let ch = if nib < 10u32 { 48u32 + nib } else { 87u32 + nib }
+        let _ = out.push_scalar(ch)
+        if s == 0u32 { break }
+        s -= 4u32
+    }
+}
+
+/// Pure-Slime FIPS 180-4 SHA-256 returning lowercase 64-character hex digest.
+/// Uses 64-bit limbs masked to 32 bits so checked arithmetic never overflows.
+pub fn sha256_hex(data: [u8]) -> String {
+    let mask = 0xffffffffu64
+    let mut h0 = 0x6a09e667u64
+    let mut h1 = 0xbb67ae85u64
+    let mut h2 = 0x3c6ef372u64
+    let mut h3 = 0xa54ff53au64
+    let mut h4 = 0x510e527fu64
+    let mut h5 = 0x9b05688cu64
+    let mut h6 = 0x1f83d9abu64
+    let mut h7 = 0x5be0cd19u64
+
+    let bit_len = data.len().to_u64() * 8u64
+    let mut rem = (data.len() + 9usize) % 64usize
+    let pad_len = data.len() + 9usize + (if rem == 0usize { 0usize } else { 64usize - rem })
+    let mut msg: Vec<u8> = Vec.with_capacity(pad_len)
+    let mut i = 0usize
+    while i < data.len() { msg.push(data[i]); i += 1usize }
+    msg.push(0x80u8)
+    while msg.len() + 8usize < pad_len { msg.push(0u8) }
+    let mut sh = 56u32
+    loop {
+        msg.push(((bit_len >> sh) & 0xffu64).to_u8())
+        if sh == 0u32 { break }
+        sh -= 8u32
+    }
+
+    let mut w: Vec<u64> = Vec.with_capacity(64usize)
+    let mut k = 0usize
+    while k < 64usize { w.push(0u64); k += 1usize }
+
+    let mut off = 0usize
+    while off < msg.len() {
+        let mut t = 0usize
+        while t < 16usize {
+            let p = off + t * 4usize
+            w[t] = (msg[p].to_u64() << 24u32) |
+                   (msg[p + 1usize].to_u64() << 16u32) |
+                   (msg[p + 2usize].to_u64() << 8u32) |
+                   msg[p + 3usize].to_u64()
+            t += 1usize
+        }
+        while t < 64usize {
+            let wm15 = w[t - 15usize]
+            let s0 = rotr32(wm15, 7u32) ^ rotr32(wm15, 18u32) ^ (wm15 >> 3u32)
+            let wm2 = w[t - 2usize]
+            let s1 = rotr32(wm2, 17u32) ^ rotr32(wm2, 19u32) ^ (wm2 >> 10u32)
+            w[t] = (w[t - 16usize] + s0 + w[t - 7usize] + s1) & mask
+            t += 1usize
+        }
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut hh = h7
+        t = 0usize
+        while t < 64usize {
+            let big_s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ mask) & g)
+            let temp1 = (hh + big_s1 + ch + sha256_k(t) + w[t]) & mask
+            let big_s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = (big_s0 + maj) & mask
+            hh = g
+            g = f
+            f = e
+            e = (d + temp1) & mask
+            d = c
+            c = b
+            b = a
+            a = (temp1 + temp2) & mask
+            t += 1usize
+        }
+        h0 = (h0 + a) & mask
+        h1 = (h1 + b) & mask
+        h2 = (h2 + c) & mask
+        h3 = (h3 + d) & mask
+        h4 = (h4 + e) & mask
+        h5 = (h5 + f) & mask
+        h6 = (h6 + g) & mask
+        h7 = (h7 + hh) & mask
+        off += 64usize
+    }
+
+    let mut out = String.with_capacity(64usize)
+    push_hex_u32(mut out, h0)
+    push_hex_u32(mut out, h1)
+    push_hex_u32(mut out, h2)
+    push_hex_u32(mut out, h3)
+    push_hex_u32(mut out, h4)
+    push_hex_u32(mut out, h5)
+    push_hex_u32(mut out, h6)
+    push_hex_u32(mut out, h7)
+    out
+}
+
+pub fn sha256_str(s: str) -> String {
+    sha256_hex(s.as_bytes())
+}
+
+// ---------- Path & URI Helpers ----------
+
+pub fn normalize_path(raw: str) -> String {
+    let is_abs = raw.starts_with("/")
+    let b = raw.as_bytes()
+    let mut parts: Vec<String> = Vec.new()
+    let mut start = 0usize
+    let mut i = 0usize
+    while i <= b.len() {
+        if i == b.len() || b[i] == 47u8 {
+            if i > start {
+                let seg = raw[start..i]
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if parts.len() > 0usize && parts[parts.len() - 1usize].as_str() != ".." {
+                        let _ = parts.pop()
+                    } else if !is_abs {
+                        parts.push(String.from(".."))
+                    }
+                } else {
+                    parts.push(String.from(seg))
+                }
+            }
+            start = i + 1usize
+        }
+        i += 1usize
+    }
+    let mut out = String.new()
+    if is_abs { out.push_str("/") }
+    let mut j = 0usize
+    while j < parts.len() {
+        if j > 0usize { out.push_str("/") }
+        out.push_str(parts[j].as_str())
+        j += 1usize
+    }
+    if out.len() == 0usize { return String.from(".") }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8) }
+    None
+}
+
+pub fn uri_to_path(uri: str) -> String {
+    let body = if uri.starts_with("file://") {
+        let rest = uri[7usize..uri.len()]
+        if rest.starts_with("localhost/") { rest[9usize..rest.len()] } else { rest }
+    } else {
+        uri
+    }
+    let b = body.as_bytes()
+    let mut out: Vec<u8> = Vec.with_capacity(b.len())
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2usize < b.len() {
+            match hex_val(b[i + 1usize]) {
+                Some(hi) => match hex_val(b[i + 2usize]) {
+                    Some(lo) => {
+                        out.push((hi << 4u32) | lo)
+                        i += 3usize
+                        continue
+                    }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        out.push(b[i])
+        i += 1usize
+    }
+    let s = match str.view_utf8(out.as_slice()) {
+        Some(v) => String.from(v),
+        None => String.from(body),
+    }
+    normalize_path(s.as_str())
+}
+
+pub fn path_to_uri(path: str) -> String {
+    let norm = normalize_path(path)
+    let mut out = String.from("file://")
+    if !norm.starts_with("/") { out.push_str("/") }
+    let b = norm.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        let safe = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                   (c >= 48u8 && c <= 57u8) || c == 47u8 || c == 45u8 ||
+                   c == 95u8 || c == 46u8 || c == 126u8 || c == 58u8
+        if safe {
+            let _ = out.push_scalar(c.to_u32())
+        } else {
+            out.push_str("%")
+            let hi = ((c >> 4u32) & 0xfu8).to_u32()
+            let lo = (c & 0xfu8).to_u32()
+            let _ = out.push_scalar(if hi < 10u32 { 48u32 + hi } else { 55u32 + hi })
+            let _ = out.push_scalar(if lo < 10u32 { 48u32 + lo } else { 55u32 + lo })
+        }
+        i += 1usize
+    }
+    out
+}
+
+// ---------- UTF-16 Line Index ----------
+
+pub fn build_line_starts(src: [u8]) -> Vec<u32> {
+    let mut starts: Vec<u32> = Vec.new()
+    starts.push(0u32)
+    let mut i = 0usize
+    while i < src.len() {
+        if src[i] == 10u8 {
+            starts.push((i + 1usize).to_u32())
+        }
+        i += 1usize
+    }
+    starts
+}
+
+fn utf8_seq_len(b: u8) -> usize {
+    if b < 0x80u8 { return 1usize }
+    if (b & 0xe0u8) == 0xc0u8 { return 2usize }
+    if (b & 0xf0u8) == 0xe0u8 { return 3usize }
+    if (b & 0xf8u8) == 0xf0u8 { return 4usize }
+    1usize
+}
+
+pub fn byte_to_pos(src: [u8], starts: [u32], byte_off: u32) -> (u32, u32) {
+    let off = if byte_off.to_usize() > src.len() { src.len().to_u32() } else { byte_off }
+    if starts.len() == 0usize { return (0u32, 0u32) }
+    let mut lo = 0usize
+    let mut hi = starts.len() - 1usize
+    while lo < hi {
+        let mid = lo + (hi - lo + 1usize) / 2usize
+        if starts[mid] <= off { lo = mid } else { hi = mid - 1usize }
+    }
+    let line_start = starts[lo].to_usize()
+    let target = off.to_usize()
+    let mut i = line_start
+    let mut col = 0u32
+    while i < target && i < src.len() {
+        let step = utf8_seq_len(src[i])
+        col += if step == 4usize { 2u32 } else { 1u32 }
+        i += step
+    }
+    (lo.to_u32(), col)
+}
+
+pub fn pos_to_byte(src: [u8], starts: [u32], line: u32, col_u16: u32) -> u32 {
+    if starts.len() == 0usize { return 0u32 }
+    let li = if line.to_usize() >= starts.len() { starts.len() - 1usize } else { line.to_usize() }
+    let mut i = starts[li].to_usize()
+    let line_end = if li + 1usize < starts.len() {
+        let next = starts[li + 1usize].to_usize()
+        if next > i { next - 1usize } else { next }
+    } else {
+        src.len()
+    }
+    let mut col = 0u32
+    while i < line_end && i < src.len() && col < col_u16 {
+        if src[i] == 13u8 { break }
+        let step = utf8_seq_len(src[i])
+        let w = if step == 4usize { 2u32 } else { 1u32 }
+        if col + w > col_u16 { break }
+        col += w
+        i += step
+    }
+    i.to_u32()
+}
+
+pub fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+// ---------- AST / Diagnostic / Token Cloning & Skeleton ----------
+
+pub fn clone_diags(diags: [Diag]) -> Vec<Diag> {
+    let mut out: Vec<Diag> = Vec.with_capacity(diags.len())
+    let mut i = 0usize
+    while i < diags.len() {
+        out.push(Diag {
+            code: diags[i].code.clone(),
+            message: diags[i].message.clone(),
+            start: diags[i].start,
+            end: diags[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+pub fn clone_tokens(toks: [Token]) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec.with_capacity(toks.len())
+    let mut i = 0usize
+    while i < toks.len() {
+        out.push(Token {
+            kind: toks[i].kind,
+            start: toks[i].start,
+            end: toks[i].end,
+            text: toks[i].text.clone(),
+            suffix: toks[i].suffix.clone(),
+            base: toks[i].base,
+            raw_hashes: toks[i].raw_hashes,
+            char_code: toks[i].char_code,
+            trivia_start: toks[i].trivia_start,
+            trivia_end: toks[i].trivia_end,
+            has_newline_before: toks[i].has_newline_before,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_items(src: [ItemNode]) -> Vec<ItemNode> {
+    let mut out: Vec<ItemNode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(ItemNode {
+            kind: src[i].kind,
+            is_pub: src[i].is_pub,
+            is_copy: src[i].is_copy,
+            is_no_alloc: src[i].is_no_alloc,
+            is_trusted: src[i].is_trusted,
+            is_step: src[i].is_step,
+            name: src[i].name.clone(),
+            extra: src[i].extra.clone(),
+            impl_trait: src[i].impl_trait,
+            impl_ty: src[i].impl_ty,
+            impl_params: src[i].impl_params,
+            ty_params_start: src[i].ty_params_start,
+            ty_params_len: src[i].ty_params_len,
+            params_start: src[i].params_start,
+            params_len: src[i].params_len,
+            fields_start: src[i].fields_start,
+            fields_len: src[i].fields_len,
+            items_start: src[i].items_start,
+            items_len: src[i].items_len,
+            uses_start: src[i].uses_start,
+            uses_len: src[i].uses_len,
+            ret_ty: src[i].ret_ty,
+            body: src[i].body,
+            from_hint: src[i].from_hint.clone(),
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_params(src: [Param]) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(Param {
+            mode: src[i].mode,
+            name: src[i].name.clone(),
+            ty: src[i].ty,
+            is_self: src[i].is_self,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_fields(src: [FieldDef]) -> Vec<FieldDef> {
+    let mut out: Vec<FieldDef> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(FieldDef {
+            is_pub: src[i].is_pub,
+            name: src[i].name.clone(),
+            ty: src[i].ty,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_variants(src: [VariantDef]) -> Vec<VariantDef> {
+    let mut out: Vec<VariantDef> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(VariantDef {
+            name: src[i].name.clone(),
+            fields_start: src[i].fields_start,
+            fields_len: src[i].fields_len,
+            is_struct: src[i].is_struct,
+            is_tuple: src[i].is_tuple,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_tys(src: [TyNode]) -> Vec<TyNode> {
+    let mut out: Vec<TyNode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(TyNode {
+            kind: src[i].kind,
+            name: src[i].name.clone(),
+            args_start: src[i].args_start,
+            args_len: src[i].args_len,
+            inner: src[i].inner,
+            array_expr: src[i].array_expr,
+            array_len: src[i].array_len.clone(),
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_u32s(src: [u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() { out.push(src[i]); i += 1usize }
+    out
+}
+
+fn clone_strs(src: [String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() { out.push(src[i].clone()); i += 1usize }
+    out
+}
+
+fn clone_str_pairs(src: [(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() { out.push((src[i].0.clone(), src[i].1.clone())); i += 1usize }
+    out
+}
+
+fn clone_bounds(src: [(u32, String)]) -> Vec<(u32, String)> {
+    let mut out: Vec<(u32, String)> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() { out.push((src[i].0, src[i].1.clone())); i += 1usize }
+    out
+}
+
+fn clone_blocks(src: [BlockNode]) -> Vec<BlockNode> {
+    let mut out: Vec<BlockNode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(BlockNode {
+            stmts_start: src[i].stmts_start,
+            stmts_len: src[i].stmts_len,
+            tail: src[i].tail,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_stmts(src: [StmtNode]) -> Vec<StmtNode> {
+    let mut out: Vec<StmtNode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(StmtNode {
+            kind: src[i].kind,
+            is_mut: src[i].is_mut,
+            has_semi: src[i].has_semi,
+            op: src[i].op,
+            pat: src[i].pat,
+            ty: src[i].ty,
+            expr: src[i].expr,
+            value: src[i].value,
+            else_blk: src[i].else_blk,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_exprs(src: [ExprNode]) -> Vec<ExprNode> {
+    let mut out: Vec<ExprNode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(ExprNode {
+            kind: src[i].kind,
+            text: src[i].text.clone(),
+            suffix: src[i].suffix.clone(),
+            base: src[i].base,
+            bool_val: src[i].bool_val,
+            u32_val: src[i].u32_val,
+            a: src[i].a,
+            b: src[i].b,
+            c: src[i].c,
+            list_start: src[i].list_start,
+            list_len: src[i].list_len,
+            ty_start: src[i].ty_start,
+            ty_len: src[i].ty_len,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_pats(src: [PatNode]) -> Vec<PatNode> {
+    let mut out: Vec<PatNode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(PatNode {
+            kind: src[i].kind,
+            int_suffix: src[i].int_suffix.clone(),
+            name: src[i].name.clone(),
+            is_mut: src[i].is_mut,
+            kids_start: src[i].kids_start,
+            kids_len: src[i].kids_len,
+            field_names_start: src[i].field_names_start,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_call_args(src: [CallArg]) -> Vec<CallArg> {
+    let mut out: Vec<CallArg> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(CallArg {
+            label: src[i].label.clone(),
+            mode: src[i].mode,
+            value: src[i].value,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_arms(src: [MatchArm]) -> Vec<MatchArm> {
+    let mut out: Vec<MatchArm> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(MatchArm {
+            pat: src[i].pat,
+            guard: src[i].guard,
+            body: src[i].body,
+            start: src[i].start,
+            end: src[i].end,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_field_inits(src: [FieldInit]) -> Vec<FieldInit> {
+    let mut out: Vec<FieldInit> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(FieldInit { name: src[i].name.clone(), value: src[i].value })
+        i += 1usize
+    }
+    out
+}
+
+fn clone_modes(src: [ParamMode]) -> Vec<ParamMode> {
+    let mut out: Vec<ParamMode> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() { out.push(src[i]); i += 1usize }
+    out
+}
+
+pub fn clone_ast(ast: Ast) -> Ast {
+    Ast {
+        type_keys: clone_str_pairs(ast.type_keys.as_slice()),
+        items: clone_items(ast.items.as_slice()),
+        top_items: clone_u32s(ast.top_items.as_slice()),
+        params: clone_params(ast.params.as_slice()),
+        fields: clone_fields(ast.fields.as_slice()),
+        variants: clone_variants(ast.variants.as_slice()),
+        blocks: clone_blocks(ast.blocks.as_slice()),
+        stmts: clone_stmts(ast.stmts.as_slice()),
+        exprs: clone_exprs(ast.exprs.as_slice()),
+        pats: clone_pats(ast.pats.as_slice()),
+        tys: clone_tys(ast.tys.as_slice()),
+        call_args: clone_call_args(ast.call_args.as_slice()),
+        match_arms: clone_arms(ast.match_arms.as_slice()),
+        field_inits: clone_field_inits(ast.field_inits.as_slice()),
+        expr_ids: clone_u32s(ast.expr_ids.as_slice()),
+        stmt_ids: clone_u32s(ast.stmt_ids.as_slice()),
+        pat_ids: clone_u32s(ast.pat_ids.as_slice()),
+        ty_ids: clone_u32s(ast.ty_ids.as_slice()),
+        closure_modes: clone_modes(ast.closure_modes.as_slice()),
+        item_ids: clone_u32s(ast.item_ids.as_slice()),
+        strs: clone_strs(ast.strs.as_slice()),
+        copy_params: clone_u32s(ast.copy_params.as_slice()),
+        trait_bounds: clone_bounds(ast.trait_bounds.as_slice()),
+        is_v05: ast.is_v05,
+    }
+}
+
+fn has_storage_param(ast: Ast, item: usize) -> bool {
+    let mut pi = ast.items[item].params_start.to_usize()
+    let pe = pi + ast.items[item].params_len.to_usize()
+    while pi < pe {
+        let t = ty_to_str(ast, ast.params[pi].ty)
+        let ts = t.as_str()
+        if ts.starts_with("table<") || ts.starts_with("Map<") || ts.starts_with("Set<") {
+            return true
+        }
+        pi += 1usize
+    }
+    false
+}
+
+/// Builds a signature-only skeleton AST so unchanged dependency modules skip
+/// ordinary function/method/test body type-checking and borrow-checking while
+/// keeping types, constants, array lengths, generic repeat/trait-bound checks,
+/// and table-transfer analyses 100% sound.
+pub fn make_skeleton_ast(ast: Ast) -> Ast {
+    let mut items = clone_items(ast.items.as_slice())
+    let mut top_items: Vec<u32> = Vec.with_capacity(ast.top_items.len())
+    let mut need_exprs = false
+
+    let mut ti = 0usize
+    while ti < ast.tys.len() {
+        if ast.tys[ti].array_expr != NO_NODE { need_exprs = true; break }
+        ti += 1usize
+    }
+
+    let mut i = 0usize
+    while i < ast.top_items.len() {
+        let iid = ast.top_items[i]
+        let iu = iid.to_usize()
+        match items[iu].kind {
+            .Test => {
+                // Tests are invisible to dependents; omit from skeleton.
+            }
+            .Const => {
+                need_exprs = true
+                top_items.push(iid)
+            }
+            .Fn => {
+                if items[iu].ty_params_len > 0u32 || has_storage_param(ast, iu) {
+                    need_exprs = true
+                } else {
+                    items[iu].body = NO_NODE
+                }
+                top_items.push(iid)
+            }
+            .Impl => {
+                let impl_generic = items[iu].ty_params_len > 0u32
+                let mut ii = items[iu].items_start.to_usize()
+                let ie = ii + items[iu].items_len.to_usize()
+                while ii < ie {
+                    let mu = ast.item_ids[ii].to_usize()
+                    if match items[mu].kind { .Fn => true, _ => false } {
+                        if impl_generic || items[mu].ty_params_len > 0u32 || has_storage_param(ast, mu) {
+                            need_exprs = true
+                        } else {
+                            items[mu].body = NO_NODE
+                        }
+                    }
+                    ii += 1usize
+                }
+                top_items.push(iid)
+            }
+            _ => {
+                top_items.push(iid)
+            }
+        }
+        i += 1usize
+    }
+
+    // Also keep const expressions inside block scopes only when full exprs are kept.
+    if !need_exprs {
+        return Ast {
+            type_keys: clone_str_pairs(ast.type_keys.as_slice()),
+            items: items,
+            top_items: top_items,
+            params: clone_params(ast.params.as_slice()),
+            fields: clone_fields(ast.fields.as_slice()),
+            variants: clone_variants(ast.variants.as_slice()),
+            blocks: Vec.new(),
+            stmts: Vec.new(),
+            exprs: Vec.new(),
+            pats: Vec.new(),
+            tys: clone_tys(ast.tys.as_slice()),
+            call_args: Vec.new(),
+            match_arms: Vec.new(),
+            field_inits: Vec.new(),
+            expr_ids: Vec.new(),
+            stmt_ids: Vec.new(),
+            pat_ids: Vec.new(),
+            ty_ids: clone_u32s(ast.ty_ids.as_slice()),
+            closure_modes: clone_modes(ast.closure_modes.as_slice()),
+            item_ids: clone_u32s(ast.item_ids.as_slice()),
+            strs: clone_strs(ast.strs.as_slice()),
+            copy_params: clone_u32s(ast.copy_params.as_slice()),
+            trait_bounds: clone_bounds(ast.trait_bounds.as_slice()),
+            is_v05: ast.is_v05,
+        }
+    }
+    Ast {
+        type_keys: clone_str_pairs(ast.type_keys.as_slice()),
+        items: items,
+        top_items: top_items,
+        params: clone_params(ast.params.as_slice()),
+        fields: clone_fields(ast.fields.as_slice()),
+        variants: clone_variants(ast.variants.as_slice()),
+        blocks: clone_blocks(ast.blocks.as_slice()),
+        stmts: clone_stmts(ast.stmts.as_slice()),
+        exprs: clone_exprs(ast.exprs.as_slice()),
+        pats: clone_pats(ast.pats.as_slice()),
+        tys: clone_tys(ast.tys.as_slice()),
+        call_args: clone_call_args(ast.call_args.as_slice()),
+        match_arms: clone_arms(ast.match_arms.as_slice()),
+        field_inits: clone_field_inits(ast.field_inits.as_slice()),
+        expr_ids: clone_u32s(ast.expr_ids.as_slice()),
+        stmt_ids: clone_u32s(ast.stmt_ids.as_slice()),
+        pat_ids: clone_u32s(ast.pat_ids.as_slice()),
+        ty_ids: clone_u32s(ast.ty_ids.as_slice()),
+        closure_modes: clone_modes(ast.closure_modes.as_slice()),
+        item_ids: clone_u32s(ast.item_ids.as_slice()),
+        strs: clone_strs(ast.strs.as_slice()),
+        copy_params: clone_u32s(ast.copy_params.as_slice()),
+        trait_bounds: clone_bounds(ast.trait_bounds.as_slice()),
+        is_v05: ast.is_v05,
+    }
+}
+
+// ---------- Canonical Interface Hashing & Per-Item Body Hashing ----------
+
+fn push_len_str(mut out: String, s: str) {
+    out.push_u64_dec(s.len().to_u64())
+    out.push_str(":")
+    out.push_str(s)
+    out.push_str(";")
+}
+
+fn hash_ty_node(ast: Ast, src: [u8], tid: u32, mut out: String) {
+    if tid == NO_NODE || tid.to_usize() >= ast.tys.len() {
+        out.push_str("_")
+        return
+    }
+    let tu = tid.to_usize()
+    match ast.tys[tu].kind {
+        .Named => {
+            out.push_str("N(")
+            push_len_str(mut out, ast.tys[tu].name.as_str())
+        }
+        .Slice => { out.push_str("S(") }
+        .Array => {
+            out.push_str("A(")
+            push_len_str(mut out, ast.tys[tu].array_len.as_str())
+            if ast.tys[tu].array_expr != NO_NODE {
+                hash_expr_canon(ast, src, ast.tys[tu].array_expr, mut out, 0u32)
+            }
+        }
+        .Tuple => { out.push_str("T(") }
+        .View => { out.push_str("V(") }
+        .MutView => { out.push_str("MV(") }
+        .FnTy => { out.push_str("F(") }
+        .Infer => { out.push_str("I(") }
+        .Error => { out.push_str("E(") }
+    }
+    let mut i = ast.tys[tu].args_start.to_usize()
+    let end = i + ast.tys[tu].args_len.to_usize()
+    while i < end {
+        hash_ty_node(ast, src, ast.ty_ids[i], mut out)
+        out.push_str(",")
+        i += 1usize
+    }
+    out.push_str("->")
+    hash_ty_node(ast, src, ast.tys[tu].inner, mut out)
+    out.push_str(")")
+}
+
+fn hash_expr_raw_slice(ast: Ast, src: [u8], e: usize, mut out: String) {
+    let s = ast.exprs[e].start.to_usize()
+    let en = if ast.exprs[e].end.to_usize() > src.len() { src.len() } else { ast.exprs[e].end.to_usize() }
+    out.push_str("RAW:")
+    if en > s {
+        push_len_str(mut out, sha256_hex(src[s..en]).as_str())
+    } else {
+        push_len_str(mut out, ast.exprs[e].text.as_str())
+        out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
+    }
+}
+
+fn hash_expr_canon(ast: Ast, src: [u8], eid: u32, mut out: String, depth: u32) {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() {
+        out.push_str("_")
+        return
+    }
+    let e = eid.to_usize()
+    if depth > 32u32 {
+        hash_expr_raw_slice(ast, src, e, mut out)
+        return
+    }
+    let k = ast.exprs[e].kind
+    match k {
+        .Int => {
+            out.push_str("int:")
+            out.push_str(ast.exprs[e].base.name())
+            out.push_str(":")
+            push_len_str(mut out, ast.exprs[e].text.as_str())
+            push_len_str(mut out, ast.exprs[e].suffix.as_str())
+        }
+        .Float => { out.push_str("flt:"); push_len_str(mut out, ast.exprs[e].text.as_str()); push_len_str(mut out, ast.exprs[e].suffix.as_str()) }
+        .Str => { out.push_str("str:"); push_len_str(mut out, ast.exprs[e].text.as_str()) }
+        .RawStr => { out.push_str("rstr:"); push_len_str(mut out, ast.exprs[e].text.as_str()) }
+        .Char => { out.push_str("chr:"); out.push_u64_dec(ast.exprs[e].u32_val.to_u64()) }
+        .Bool => { out.push_str(if ast.exprs[e].bool_val { "true" } else { "false" }) }
+        .Path => { out.push_str("path:"); push_len_str(mut out, ast.exprs[e].text.as_str()) }
+        .EnumShort => { out.push_str("esh:"); push_len_str(mut out, ast.exprs[e].text.as_str()) }
+        .Unary => {
+            out.push_str("u(")
+            out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
+            out.push_str(",")
+            hash_expr_canon(ast, src, ast.exprs[e].a, mut out, depth + 1u32)
+            out.push_str(")")
+        }
+        .Binary => {
+            out.push_str("b(")
+            out.push_u64_dec(ast.exprs[e].u32_val.to_u64())
+            out.push_str(",")
+            hash_expr_canon(ast, src, ast.exprs[e].a, mut out, depth + 1u32)
+            out.push_str(",")
+            hash_expr_canon(ast, src, ast.exprs[e].b, mut out, depth + 1u32)
+            out.push_str(")")
+        }
+        .Field => {
+            out.push_str("fld(")
+            hash_expr_canon(ast, src, ast.exprs[e].a, mut out, depth + 1u32)
+            out.push_str(".")
+            push_len_str(mut out, ast.exprs[e].text.as_str())
+            out.push_str(")")
+        }
+        .Array => {
+            out.push_str("arr(")
+            out.push_str(if ast.exprs[e].bool_val { "rep:" } else { "lst:" })
+            let mut i = ast.exprs[e].list_start.to_usize()
+            let end = i + ast.exprs[e].list_len.to_usize()
+            while i < end {
+                hash_expr_canon(ast, src, ast.expr_ids[i], mut out, depth + 1u32)
+                out.push_str(",")
+                i += 1usize
+            }
+            out.push_str(")")
+        }
+        .Tuple => {
+            out.push_str("tup(")
+            let mut i = ast.exprs[e].list_start.to_usize()
+            let end = i + ast.exprs[e].list_len.to_usize()
+            while i < end {
+                hash_expr_canon(ast, src, ast.expr_ids[i], mut out, depth + 1u32)
+                out.push_str(",")
+                i += 1usize
+            }
+            out.push_str(")")
+        }
+        .StructLit => {
+            out.push_str("sl(")
+            push_len_str(mut out, ast.exprs[e].text.as_str())
+            let mut i = ast.exprs[e].list_start.to_usize()
+            let end = i + ast.exprs[e].list_len.to_usize()
+            while i < end {
+                push_len_str(mut out, ast.field_inits[i].name.as_str())
+                hash_expr_canon(ast, src, ast.field_inits[i].value, mut out, depth + 1u32)
+                i += 1usize
+            }
+            out.push_str(")")
+        }
+        _ => {
+            hash_expr_raw_slice(ast, src, e, mut out)
+        }
+    }
+}
+
+fn hash_item_ty_params(ast: Ast, iu: usize, mut out: String) {
+    let ts = ast.items[iu].ty_params_start.to_usize()
+    let te = ts + ast.items[iu].ty_params_len.to_usize()
+    out.push_str("<")
+    let mut i = ts
+    while i < te {
+        push_len_str(mut out, ast.strs[i].as_str())
+        let mut ci = 0usize
+        while ci < ast.copy_params.len() {
+            if ast.copy_params[ci].to_usize() == i { out.push_str("C") }
+            ci += 1usize
+        }
+        let mut bi = 0usize
+        while bi < ast.trait_bounds.len() {
+            if ast.trait_bounds[bi].0.to_usize() == i {
+                out.push_str("B:")
+                push_len_str(mut out, ast.trait_bounds[bi].1.as_str())
+            }
+            bi += 1usize
+        }
+        i += 1usize
+    }
+    out.push_str(">")
+}
+
+fn hash_item_fn_sig(ast: Ast, src: [u8], iu: usize, mut out: String) {
+    out.push_str(if ast.items[iu].is_pub { "P" } else { "p" })
+    out.push_str(if ast.items[iu].is_copy { "C" } else { "_" })
+    out.push_str(if ast.items[iu].is_no_alloc { "N" } else { "_" })
+    out.push_str(if ast.items[iu].is_trusted { "T" } else { "_" })
+    out.push_str(if ast.items[iu].is_step { "S" } else { "_" })
+    push_len_str(mut out, ast.items[iu].name.as_str())
+    push_len_str(mut out, ast.items[iu].extra.as_str())
+    push_len_str(mut out, ast.items[iu].from_hint.as_str())
+    hash_item_ty_params(ast, iu, mut out)
+    out.push_str("(")
+    let mut pi = ast.items[iu].params_start.to_usize()
+    let pe = pi + ast.items[iu].params_len.to_usize()
+    while pi < pe {
+        out.push_str(ast.params[pi].mode.name())
+        out.push_str(if ast.params[pi].is_self { ":self:" } else { ":" })
+        push_len_str(mut out, ast.params[pi].name.as_str())
+        hash_ty_node(ast, src, ast.params[pi].ty, mut out)
+        out.push_str(",")
+        pi += 1usize
+    }
+    out.push_str(")->")
+    hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
+    out.push_str("uses{")
+    let mut ui = ast.items[iu].uses_start.to_usize()
+    let ue = ui + ast.items[iu].uses_len.to_usize()
+    while ui < ue {
+        push_len_str(mut out, ast.strs[ui].as_str())
+        ui += 1usize
+    }
+    out.push_str("}")
+    // Conservatively include body hash if a pub fn accepts owning storage
+    // (table/Map/Set) because borrow_check_program propagates transfers_table.
+    if ast.items[iu].is_pub && has_storage_param(ast, iu) {
+        let s = ast.items[iu].start.to_usize()
+        let e = if ast.items[iu].end.to_usize() > src.len() { src.len() } else { ast.items[iu].end.to_usize() }
+        if e > s {
+            out.push_str("XFER:")
+            push_len_str(mut out, sha256_hex(src[s..e]).as_str())
+        }
+    }
+    // Generic function bodies can fail E0407 ([T; 2] repeat) for callers.
+    if ast.items[iu].ty_params_len > 0u32 {
+        let s = ast.items[iu].start.to_usize()
+        let e = if ast.items[iu].end.to_usize() > src.len() { src.len() } else { ast.items[iu].end.to_usize() }
+        if e > s {
+            out.push_str("GENBODY:")
+            push_len_str(mut out, sha256_hex(src[s..e]).as_str())
+        }
+    }
+}
+
+fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
+    match ast.items[iu].kind {
+        .Test => {}
+        .Use => {
+            // Non-pub `use` imports also determine which nominal types exported
+            // signatures refer to (e.g. swapping `use crate.a.Foo` -> `use crate.b.Foo`).
+            out.push_str(if ast.items[iu].is_pub { "PUBUSE:" } else { "USE:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+        }
+        .Mod => {
+            out.push_str(if ast.items[iu].is_pub { "PMOD:" } else { "MOD:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+            if ast.items[iu].items_len > 0u32 {
+                let mut ii = ast.items[iu].items_start.to_usize()
+                let ie = ii + ast.items[iu].items_len.to_usize()
+                while ii < ie {
+                    hash_item_iface(ast, src, ast.item_ids[ii].to_usize(), mut out)
+                    ii += 1usize
+                }
+            }
+        }
+        .Struct => {
+            out.push_str(if ast.items[iu].is_pub { "PSTRUCT:" } else { "STRUCT:" })
+            out.push_str(if ast.items[iu].is_copy { "C:" } else { "_:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+            hash_item_ty_params(ast, iu, mut out)
+            let mut fi = ast.items[iu].fields_start.to_usize()
+            let fe = fi + ast.items[iu].fields_len.to_usize()
+            while fi < fe {
+                out.push_str(if ast.fields[fi].is_pub { "P:" } else { "p:" })
+                push_len_str(mut out, ast.fields[fi].name.as_str())
+                hash_ty_node(ast, src, ast.fields[fi].ty, mut out)
+                out.push_str(",")
+                fi += 1usize
+            }
+        }
+        .Enum => {
+            out.push_str(if ast.items[iu].is_pub { "PENUM:" } else { "ENUM:" })
+            out.push_str(if ast.items[iu].is_copy { "C:" } else { "_:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+            hash_item_ty_params(ast, iu, mut out)
+            let mut vi = ast.items[iu].fields_start.to_usize()
+            let ve = vi + ast.items[iu].fields_len.to_usize()
+            while vi < ve {
+                push_len_str(mut out, ast.variants[vi].name.as_str())
+                out.push_str(if ast.variants[vi].is_struct { "{" } else if ast.variants[vi].is_tuple { "(" } else { "!" })
+                let mut fi = ast.variants[vi].fields_start.to_usize()
+                let fe = fi + ast.variants[vi].fields_len.to_usize()
+                while fi < fe {
+                    push_len_str(mut out, ast.fields[fi].name.as_str())
+                    hash_ty_node(ast, src, ast.fields[fi].ty, mut out)
+                    out.push_str(",")
+                    fi += 1usize
+                }
+                out.push_str(";")
+                vi += 1usize
+            }
+        }
+        .Trait => {
+            out.push_str(if ast.items[iu].is_pub { "PTRAIT:" } else { "TRAIT:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+            hash_item_ty_params(ast, iu, mut out)
+            let mut ii = ast.items[iu].items_start.to_usize()
+            let ie = ii + ast.items[iu].items_len.to_usize()
+            while ii < ie {
+                hash_item_fn_sig(ast, src, ast.item_ids[ii].to_usize(), mut out)
+                ii += 1usize
+            }
+        }
+        .Impl => {
+            out.push_str("IMPL:")
+            push_len_str(mut out, ast.items[iu].extra.as_str())
+            hash_ty_node(ast, src, ast.items[iu].impl_trait, mut out)
+            hash_ty_node(ast, src, ast.items[iu].impl_ty, mut out)
+            hash_item_ty_params(ast, iu, mut out)
+            let mut ii = ast.items[iu].items_start.to_usize()
+            let ie = ii + ast.items[iu].items_len.to_usize()
+            while ii < ie {
+                let mu = ast.item_ids[ii].to_usize()
+                out.push_str("M:")
+                hash_item_fn_sig(ast, src, mu, mut out)
+                if ast.items[iu].ty_params_len > 0u32 {
+                    let s = ast.items[mu].start.to_usize()
+                    let e = if ast.items[mu].end.to_usize() > src.len() { src.len() } else { ast.items[mu].end.to_usize() }
+                    if e > s { push_len_str(mut out, sha256_hex(src[s..e]).as_str()) }
+                }
+                ii += 1usize
+            }
+        }
+        .Fn => {
+            // Private function bodies AND signatures cannot affect dependents
+            // (resolve.slime checks `is_pub` for cross-module visibility).
+            if ast.items[iu].is_pub {
+                out.push_str("FN:")
+                hash_item_fn_sig(ast, src, iu, mut out)
+            }
+        }
+        .ExternFn => {
+            out.push_str("EXTFN:")
+            hash_item_fn_sig(ast, src, iu, mut out)
+        }
+        .TypeAlias => {
+            out.push_str(if ast.items[iu].is_pub { "PTYPE:" } else { "TYPE:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+            hash_item_ty_params(ast, iu, mut out)
+            hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
+        }
+        .Const => {
+            out.push_str(if ast.items[iu].is_pub { "PCONST:" } else { "CONST:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+            hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
+            out.push_str("=")
+            hash_expr_canon(ast, src, ast.items[iu].body, mut out, 0u32)
+        }
+        .Capability => {
+            out.push_str(if ast.items[iu].is_pub { "PCAP:" } else { "CAP:" })
+            push_len_str(mut out, ast.items[iu].name.as_str())
+        }
+        .Error => {
+            out.push_str("ERR")
+        }
+    }
+}
+
+pub fn compute_iface_hash(ast: Ast, src: [u8], parse_diags: [Diag]) -> String {
+    let mut out = String.new()
+    out.push_str(if ast.is_v05 { "v05|" } else { "v04|" })
+    if parse_diags.len() > 0usize {
+        out.push_str("PERR:")
+        let mut d = 0usize
+        while d < parse_diags.len() {
+            push_len_str(mut out, parse_diags[d].code.as_str())
+            push_len_str(mut out, parse_diags[d].message.as_str())
+            d += 1usize
+        }
+    }
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        hash_item_iface(ast, src, ast.top_items[ti].to_usize(), mut out)
+        ti += 1usize
+    }
+    sha256_str(out.as_str())
+}
+
+pub fn compute_item_hashes(ast: Ast, src: [u8]) -> Vec<ItemBodyHash> {
+    let mut out: Vec<ItemBodyHash> = Vec.new()
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        let s = ast.items[iu].start.to_usize()
+        let e = if ast.items[iu].end.to_usize() > src.len() { src.len() } else { ast.items[iu].end.to_usize() }
+        match ast.items[iu].kind {
+            .Fn => {
+                let bh = if e > s { sha256_hex(src[s..e]) } else { String.new() }
+                out.push(ItemBodyHash {
+                    kind: String.from("Fn"),
+                    name: ast.items[iu].name.clone(),
+                    owner: String.new(),
+                    start: ast.items[iu].start,
+                    end: ast.items[iu].end,
+                    body_hash: bh,
+                })
+            }
+            .Test => {
+                let bh = if e > s { sha256_hex(src[s..e]) } else { String.new() }
+                out.push(ItemBodyHash {
+                    kind: String.from("Test"),
+                    name: ast.items[iu].name.clone(),
+                    owner: String.new(),
+                    start: ast.items[iu].start,
+                    end: ast.items[iu].end,
+                    body_hash: bh,
+                })
+            }
+            .Const => {
+                let bh = if e > s { sha256_hex(src[s..e]) } else { String.new() }
+                out.push(ItemBodyHash {
+                    kind: String.from("Const"),
+                    name: ast.items[iu].name.clone(),
+                    owner: String.new(),
+                    start: ast.items[iu].start,
+                    end: ast.items[iu].end,
+                    body_hash: bh,
+                })
+            }
+            .Impl => {
+                let owner = ty_to_str(ast, ast.items[iu].impl_ty)
+                let mut ii = ast.items[iu].items_start.to_usize()
+                let ie = ii + ast.items[iu].items_len.to_usize()
+                while ii < ie {
+                    let mu = ast.item_ids[ii].to_usize()
+                    let ms = ast.items[mu].start.to_usize()
+                    let me = if ast.items[mu].end.to_usize() > src.len() { src.len() } else { ast.items[mu].end.to_usize() }
+                    let bh = if me > ms { sha256_hex(src[ms..me]) } else { String.new() }
+                    out.push(ItemBodyHash {
+                        kind: String.from("Method"),
+                        name: ast.items[mu].name.clone(),
+                        owner: owner.clone(),
+                        start: ast.items[mu].start,
+                        end: ast.items[mu].end,
+                        body_hash: bh,
+                    })
+                    ii += 1usize
+                }
+            }
+            _ => {}
+        }
+        ti += 1usize
+    }
+    out
+}
+
+fn diff_item_hashes(old_items: [ItemBodyHash], new_items: [ItemBodyHash]) -> Vec<String> {
+    let mut changed: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < new_items.len() {
+        let mut found = false
+        let mut same = false
+        let mut j = 0usize
+        while j < old_items.len() {
+            if old_items[j].kind == new_items[i].kind &&
+               old_items[j].owner == new_items[i].owner &&
+               old_items[j].name == new_items[i].name {
+                found = true
+                if old_items[j].body_hash == new_items[i].body_hash { same = true }
+                break
+            }
+            j += 1usize
+        }
+        if !found || !same {
+            let mut label = String.new()
+            if new_items[i].owner.len() > 0usize {
+                label.push_str(new_items[i].owner.as_str())
+                label.push_str(".")
+            }
+            label.push_str(new_items[i].name.as_str())
+            changed.push(label)
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < old_items.len() {
+        let mut found = false
+        let mut j = 0usize
+        while j < new_items.len() {
+            if new_items[j].kind == old_items[i].kind &&
+               new_items[j].owner == old_items[i].owner &&
+               new_items[j].name == old_items[i].name {
+                found = true; break
+            }
+            j += 1usize
+        }
+        if !found {
+            let mut label = String.new()
+            if old_items[i].owner.len() > 0usize {
+                label.push_str(old_items[i].owner.as_str())
+                label.push_str(".")
+            }
+            label.push_str(old_items[i].name.as_str())
+            changed.push(label)
+        }
+        i += 1usize
+    }
+    changed
+}
+
+// ---------- Module Graph & Cached Resolution ----------
+
+fn contains_str(list: [String], target: str) -> bool {
+    let mut i = 0usize
+    while i < list.len() {
+        if list[i].as_str() == target { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn find_mod_idx(db: CompilerDb, norm_path: str) -> Option<usize> {
+    let mut i = 0usize
+    while i < db.mods.len() {
+        if db.mods[i].path.as_str() == norm_path { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+pub fn find_mod_idx_pub(db: CompilerDb, norm_path: str) -> Option<usize> {
+    find_mod_idx(db, norm_path)
+}
+
+fn path_exists_in_db_or_fs(db: CompilerDb, norm_path: str) -> bool uses { Fs } {
+    match find_mod_idx(db, norm_path) {
+        Some(mi) => {
+            if db.mods[mi].overlay { return true }
+        }
+        None => {}
+    }
+    match Fs.exists(norm_path) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+fn std_dep_path(cur_dir: str, mod_leaf: str) -> Option<String> uses { Fs } {
+    let mut leaf = String.from(mod_leaf)
+    leaf.push_str(".slime")
+    let base = if cur_dir == "std" || cur_dir.ends_with("/std") { cur_dir } else { "std" }
+    let p = normalize_path(join_path(base, leaf.as_str()).as_str())
+    match Fs.exists(p.as_str()) {
+        Ok(true) => Some(p),
+        _ => None,
+    }
+}
+
+fn module_child_name(package: str, parent: str, child: str) -> String {
+    if package == "crate" || package == "std" { return String.from(child) }
+    let mut res = String.from(parent)
+    res.push_str(".")
+    res.push_str(child)
+    res
+}
+
+struct DepEdge {
+    pub mod_name: String,
+    pub parent: String,
+    pub package: String,
+    pub path: String,
+}
+
+fn extract_dep_edges(db: CompilerDb, ast: Ast, file_path: str, mod_name: str, package: str) -> Vec<DepEdge> uses { Fs } {
+    let cur_dir = dir_of(file_path)
+    let mut edges: Vec<DepEdge> = Vec.new()
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iid = ast.top_items[ti].to_usize()
+        match ast.items[iid].kind {
+            .Use => {
+                let use_name = ast.items[iid].name.clone()
+                let path = use_name.as_str()
+                if path.starts_with("std.") {
+                    let b = path.as_bytes()
+                    let mut end = 4usize
+                    while end < b.len() && b[end] != 46u8 { end += 1usize }
+                    if end > 4usize {
+                        match std_dep_path(cur_dir.as_str(), path[4usize..end]) {
+                            Some(src) => edges.push(DepEdge {
+                                mod_name: String.from(path[0usize..end]),
+                                parent: String.from("std"),
+                                package: String.from("std"),
+                                path: src,
+                            }),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            .Mod => {
+                if ast.items[iid].items_len == 0u32 {
+                    let mut rel = ast.items[iid].name.clone()
+                    rel.push_str(".slime")
+                    let direct = normalize_path(join_path(cur_dir.as_str(), rel.as_str()).as_str())
+                    let chosen = if path_exists_in_db_or_fs(db, direct.as_str()) {
+                        direct
+                    } else {
+                        let mut alt = ast.items[iid].name.clone()
+                        alt.push_str("/mod.slime")
+                        normalize_path(join_path(cur_dir.as_str(), alt.as_str()).as_str())
+                    }
+                    let child = module_child_name(package, mod_name, ast.items[iid].name.as_str())
+                    edges.push(DepEdge {
+                        mod_name: child,
+                        parent: String.from(mod_name),
+                        package: String.from(package),
+                        path: chosen,
+                    })
+                }
+            }
+            _ => {}
+        }
+        ti += 1usize
+    }
+    edges
+}
+
+fn empty_mod(path: str, mod_name: str, package: str, parent: str) -> DbModule {
+    DbModule {
+        path: String.from(path),
+        mod_name: String.from(mod_name),
+        package: String.from(package),
+        parent: String.from(parent),
+        content: Vec.new(),
+        content_hash: String.new(),
+        iface_hash: String.new(),
+        deps_hash: String.new(),
+        has_parse_err: false,
+        ast: ast_new(false),
+        skeleton: ast_new(false),
+        has_ast: false,
+        tokens: Vec.new(),
+        parse_diags: Vec.new(),
+        deps: Vec.new(),
+        item_hashes: Vec.new(),
+        line_starts: Vec.new(),
+        mod_diags: Vec.new(),
+        expr_types: Vec.new(),
+        checked_valid: false,
+        overlay: false,
+        last_iface_hash: String.new(),
+        last_deps_hash: String.new(),
+        last_has_parse_err: false,
+        last_content_hash: String.new(),
+        has_prev_state: false,
+    }
+}
+
+fn compute_deps_hash_str(deps: [String]) -> String {
+    let mut s = String.new()
+    let mut i = 0usize
+    while i < deps.len() {
+        push_len_str(mut s, deps[i].as_str())
+        i += 1usize
+    }
+    sha256_str(s.as_str())
+}
+
+fn parse_into_mod(mut m: DbModule, bytes: [u8], edition: Edition) {
+    let mut c: Vec<u8> = Vec.with_capacity(bytes.len())
+    let mut i = 0usize
+    while i < bytes.len() { c.push(bytes[i]); i += 1usize }
+    m.content_hash = sha256_hex(bytes)
+    m.line_starts = build_line_starts(bytes)
+    let parsed = parse_bytes(bytes, edition)
+    m.has_parse_err = parsed.diags.len() > 0usize
+    m.iface_hash = compute_iface_hash(parsed.ast, bytes, parsed.diags.as_slice())
+    m.item_hashes = compute_item_hashes(parsed.ast, bytes)
+    m.skeleton = make_skeleton_ast(parsed.ast)
+    m.ast = parsed.ast
+    m.tokens = parsed.tokens
+    m.parse_diags = parsed.diags
+    m.content = c
+    m.has_ast = true
+}
+
+fn ensure_mod_loaded(
+    mut db: CompilerDb,
+    norm_path: str,
+    mod_name: str,
+    package: str,
+    parent: str,
+    mut dirty_mods: Vec<String>,
+    force_disk_check: bool,
+) -> Option<usize> uses { Fs } {
+    match find_mod_idx(db, norm_path) {
+        Some(idx) => {
+            if !db.mods[idx].overlay && (force_disk_check || !db.mods[idx].has_ast) {
+                match Fs.read_bytes(norm_path) {
+                    Ok(bytes) => {
+                        let disk_hash = sha256_hex(bytes.as_slice())
+                        if !db.mods[idx].has_ast && db.mods[idx].checked_valid && disk_hash == db.mods[idx].content_hash {
+                            // Hydrate AST/skeleton from unchanged cached file without marking dirty.
+                            parse_into_mod(mut db.mods[idx], bytes.as_slice(), db.edition)
+                            db.mods[idx].mod_name = String.from(mod_name)
+                            db.mods[idx].package = String.from(package)
+                            db.mods[idx].parent = String.from(parent)
+                            db.stats.skipped_parse += 1u64
+                        } else if !db.mods[idx].has_ast || disk_hash != db.mods[idx].content_hash {
+                            let prev_items = clone_item_hashes(db.mods[idx].item_hashes.as_slice())
+                            if !db.mods[idx].has_prev_state && db.mods[idx].content_hash.len() > 0usize {
+                                db.mods[idx].last_content_hash = db.mods[idx].content_hash.clone()
+                                db.mods[idx].last_iface_hash = db.mods[idx].iface_hash.clone()
+                                db.mods[idx].last_deps_hash = db.mods[idx].deps_hash.clone()
+                                db.mods[idx].last_has_parse_err = db.mods[idx].has_parse_err
+                                db.mods[idx].has_prev_state = true
+                            }
+                            parse_into_mod(mut db.mods[idx], bytes.as_slice(), db.edition)
+                            db.mods[idx].mod_name = String.from(mod_name)
+                            db.mods[idx].package = String.from(package)
+                            db.mods[idx].parent = String.from(parent)
+                            db.mods[idx].checked_valid = false
+                            db.stats.reparsed += 1u64
+                            let ci = diff_item_hashes(prev_items.as_slice(), db.mods[idx].item_hashes.as_slice())
+                            let mut k = 0usize
+                            while k < ci.len() { db.stats.changed_items.push(ci[k].clone()); k += 1usize }
+                            if !contains_str(dirty_mods.as_slice(), norm_path) {
+                                dirty_mods.push(String.from(norm_path))
+                            }
+                        } else {
+                            db.mods[idx].mod_name = String.from(mod_name)
+                            db.mods[idx].package = String.from(package)
+                            db.mods[idx].parent = String.from(parent)
+                            db.stats.skipped_parse += 1u64
+                        }
+                    }
+                    Err(_) => {
+                        return None
+                    }
+                }
+            } else {
+                db.mods[idx].mod_name = String.from(mod_name)
+                db.mods[idx].package = String.from(package)
+                db.mods[idx].parent = String.from(parent)
+                db.stats.skipped_parse += 1u64
+            }
+            return Some(idx)
+        }
+        None => {}
+    }
+    match Fs.read_bytes(norm_path) {
+        Ok(bytes) => {
+            let mut m = empty_mod(norm_path, mod_name, package, parent)
+            parse_into_mod(mut m, bytes.as_slice(), db.edition)
+            let idx = db.mods.len()
+            db.mods.push(m)
+            db.stats.reparsed += 1u64
+            if !contains_str(dirty_mods.as_slice(), norm_path) {
+                dirty_mods.push(String.from(norm_path))
+            }
+            Some(idx)
+        }
+        Err(_) => None,
+    }
+}
+
+fn clone_item_hashes(src: [ItemBodyHash]) -> Vec<ItemBodyHash> {
+    let mut out: Vec<ItemBodyHash> = Vec.with_capacity(src.len())
+    let mut i = 0usize
+    while i < src.len() {
+        out.push(ItemBodyHash {
+            kind: src[i].kind.clone(),
+            name: src[i].name.clone(),
+            owner: src[i].owner.clone(),
+            start: src[i].start,
+            end: src[i].end,
+            body_hash: src[i].body_hash.clone(),
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn collect_graph_rec(
+    mut db: CompilerDb,
+    norm_path: str,
+    mod_name: str,
+    package: str,
+    parent: str,
+    mut stack: Vec<String>,
+    mut visited: Vec<String>,
+    mut order: Vec<String>,
+    mut dirty_mods: Vec<String>,
+    mut resolve_diags: Vec<FileDiag>,
+    force_disk_check: bool,
+) uses { Fs } {
+    if contains_str(stack.as_slice(), mod_name) {
+        let mut msg = String.from("cyclic module import involving `")
+        msg.push_str(mod_name)
+        msg.push_str("`")
+        resolve_diags.push(FileDiag {
+            path: String.from(norm_path),
+            code: String.from("E0212"),
+            message: msg,
+            start: 0u32,
+            end: 0u32,
+        })
+        return
+    }
+    if contains_str(visited.as_slice(), norm_path) { return }
+    let idx = match ensure_mod_loaded(mut db, norm_path, mod_name, package, parent, mut dirty_mods, force_disk_check) {
+        Some(i) => i,
+        None => {
+            let mut msg = String.from("cannot read module file `")
+            msg.push_str(norm_path)
+            msg.push_str("`")
+            resolve_diags.push(FileDiag {
+                path: String.from(norm_path),
+                code: String.from("E0202"),
+                message: msg,
+                start: 0u32,
+                end: 0u32,
+            })
+            return
+        }
+    }
+    stack.push(String.from(mod_name))
+    visited.push(String.from(norm_path))
+    let edges = extract_dep_edges(db, db.mods[idx].ast, norm_path, mod_name, package)
+    let mut dep_paths: Vec<String> = Vec.with_capacity(edges.len())
+    let mut ei = 0usize
+    while ei < edges.len() {
+        dep_paths.push(edges[ei].path.clone())
+        collect_graph_rec(
+            mut db,
+            edges[ei].path.as_str(),
+            edges[ei].mod_name.as_str(),
+            edges[ei].package.as_str(),
+            edges[ei].parent.as_str(),
+            mut stack,
+            mut visited,
+            mut order,
+            mut dirty_mods,
+            mut resolve_diags,
+            force_disk_check,
+        )
+        ei += 1usize
+    }
+    let _ = stack.pop()
+    db.mods[idx].deps_hash = compute_deps_hash_str(dep_paths.as_slice())
+    db.mods[idx].deps = dep_paths
+    order.push(String.from(norm_path))
+}
+
+fn sym_ns_tag(kind: SymKind) -> u8 {
+    match kind {
+        .Struct => 1u8, .Enum => 1u8, .TypeAlias => 1u8,
+        .Fn => 2u8, .ExternFn => 2u8,
+        .Method => 3u8,
+        .Const => 4u8,
+        .Trait => 5u8,
+        .Mod => 6u8,
+    }
+}
+
+fn sym_key_hash(mod_name: str, owner: str, name: str, ns: u8) -> u64 {
+    let mut h = 0xcbf29ce484222325u64
+    let mb = mod_name.as_bytes()
+    let mut i = 0usize
+    while i < mb.len() { h = mul_u64_fnv_prime(h ^ mb[i].to_u64()); i += 1usize }
+    h = mul_u64_fnv_prime(h ^ 0u64)
+    let ob = owner.as_bytes()
+    i = 0usize
+    while i < ob.len() { h = mul_u64_fnv_prime(h ^ ob[i].to_u64()); i += 1usize }
+    h = mul_u64_fnv_prime(h ^ 0u64)
+    let nb = name.as_bytes()
+    i = 0usize
+    while i < nb.len() { h = mul_u64_fnv_prime(h ^ nb[i].to_u64()); i += 1usize }
+    h = mul_u64_fnv_prime(h ^ ns.to_u64())
+    h
+}
+
+fn sym_set_grow(syms: [SymEntry], mut buckets: Vec<u32>) {
+    let next_cap = if buckets.len() == 0usize { 64usize } else { buckets.len() * 2usize }
+    let mut nb: Vec<u32> = Vec.with_capacity(next_cap)
+    let mut i = 0usize
+    while i < next_cap { nb.push(0u32); i += 1usize }
+    let mask = next_cap - 1usize
+    i = 0usize
+    while i < syms.len() {
+        let h = sym_key_hash(syms[i].mod_name.as_str(), syms[i].owner.as_str(), syms[i].name.as_str(), sym_ns_tag(syms[i].kind))
+        let mut slot = h.to_usize() & mask
+        while nb[slot] != 0u32 { slot = (slot + 1usize) & mask }
+        nb[slot] = (i + 1usize).to_u32()
+        i += 1usize
+    }
+    buckets = nb
+}
+
+fn sym_set_contains_or_insert(syms: [SymEntry], mut buckets: Vec<u32>, mod_name: str, owner: str, name: str, kind: SymKind) -> bool {
+    if (syms.len() + 1usize) * 2usize >= buckets.len() {
+        sym_set_grow(syms, mut buckets)
+    }
+    let mask = buckets.len() - 1usize
+    let ns = sym_ns_tag(kind)
+    let h = sym_key_hash(mod_name, owner, name, ns)
+    let mut slot = h.to_usize() & mask
+    while buckets[slot] != 0u32 {
+        let idx = (buckets[slot] - 1u32).to_usize()
+        if sym_ns_tag(syms[idx].kind) == ns &&
+           syms[idx].mod_name.as_str() == mod_name &&
+           syms[idx].owner.as_str() == owner &&
+           syms[idx].name.as_str() == name {
+            return true
+        }
+        slot = (slot + 1usize) & mask
+    }
+    buckets[slot] = (syms.len() + 1usize).to_u32()
+    false
+}
+
+fn db_build_resolved(take mods: Vec<LoadedMod>, take libs: Vec<SourceLibrary>, init_diags: [Diag]) -> ResolvedProgram {
+    let mut syms: Vec<SymEntry> = Vec.new()
+    let mut sym_buckets: Vec<u32> = Vec.new()
+    let mut imports: Vec<String> = Vec.new()
+    let mut diags = clone_diags(init_diags)
+    let mut mi = 0usize
+    while mi < mods.len() {
+        let mut ti = 0usize
+        while ti < mods[mi].ast.top_items.len() {
+            let iid = mods[mi].ast.top_items[ti]
+            let iu = iid.to_usize()
+            let s_kind_opt: Option<SymKind> = match mods[mi].ast.items[iu].kind {
+                .Fn => Some(.Fn),
+                .Struct => Some(.Struct),
+                .Enum => Some(.Enum),
+                .Trait => Some(.Trait),
+                .Const => Some(.Const),
+                .TypeAlias => Some(.TypeAlias),
+                .ExternFn => Some(.ExternFn),
+                .Mod => Some(.Mod),
+                _ => None,
+            }
+            match s_kind_opt {
+                Some(sk) => {
+                    if mods[mi].ast.items[iu].name.len() > 0usize {
+                        if sym_set_contains_or_insert(syms.as_slice(), mut sym_buckets, mods[mi].name.as_str(), "", mods[mi].ast.items[iu].name.as_str(), sk) {
+                            let mut msg = String.from("duplicate definition `")
+                            msg.push_str(mods[mi].ast.items[iu].name.as_str())
+                            msg.push_str("` in module `")
+                            msg.push_str(mods[mi].name.as_str())
+                            msg.push_str("`")
+                            diags.push(diag_new("E0204", msg.as_str(), mods[mi].ast.items[iu].start, mods[mi].ast.items[iu].end))
+                        } else {
+                            syms.push(SymEntry {
+                                kind: sk,
+                                name: mods[mi].ast.items[iu].name.clone(),
+                                owner: String.new(),
+                                mod_name: mods[mi].name.clone(),
+                                item_id: iid,
+                                is_pub: mods[mi].ast.items[iu].is_pub,
+                            })
+                        }
+                    }
+                }
+                None => {}
+            }
+            match mods[mi].ast.items[iu].kind {
+                .Use => { imports.push(mods[mi].ast.items[iu].name.clone()) }
+                .Impl => {
+                    let mut ii = mods[mi].ast.items[iu].items_start.to_usize()
+                    let ie = ii + mods[mi].ast.items[iu].items_len.to_usize()
+                    while ii < ie {
+                        let mid = mods[mi].ast.item_ids[ii]
+                        let mu = mid.to_usize()
+                        if match mods[mi].ast.items[mu].kind { .Fn => true, _ => false } {
+                            syms.push(SymEntry {
+                                kind: .Method,
+                                name: mods[mi].ast.items[mu].name.clone(),
+                                owner: mods[mi].ast.items[iu].name.clone(),
+                                mod_name: mods[mi].name.clone(),
+                                item_id: mid,
+                                is_pub: mods[mi].ast.items[mu].is_pub,
+                            })
+                        }
+                        ii += 1usize
+                    }
+                }
+                _ => {}
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
+
+    let mut prog = ResolvedProgram {
+        libraries: libs,
+        block_constants: Vec.new(),
+        integers: Vec.new(),
+        mods: mods,
+        syms: syms,
+        imports: imports,
+        diags: diags,
+    }
+    db_check_dep_scopes(mut prog)
+    db_resolve_nominal_keys(mut prog)
+    db_resolve_integers(mut prog)
+    db_resolve_array_lengths(mut prog)
+    prog
+}
+
+fn db_check_dep_scopes(mut prog: ResolvedProgram) {
+    if prog.libraries.len() <= 1usize { return }
+    for i in 0usize..prog.mods.len() {
+        for prev in 0usize..i {
+            if prog.mods[i].name == prog.mods[prev].name && prog.mods[i].package != prog.mods[prev].package {
+                prog.diags.push(diag_new("E0204", "conflicting cross-package module names", 0u32, 0u32))
+            }
+        }
+        for t in 0usize..prog.mods[i].ast.top_items.len() {
+            let item = prog.mods[i].ast.top_items[t].to_usize()
+            if !match prog.mods[i].ast.items[item].kind { .Use => true, _ => false } { continue }
+            let path = prog.mods[i].ast.items[item].name.clone()
+            let mut end = 0usize
+            while end < path.len() && path.as_str().as_bytes()[end] != 46u8 { end += 1usize }
+            let first = module_target(prog, i, path.as_str()[0usize..end])
+            if !visible_module(prog, i, first.as_str()) {
+                let start = prog.mods[i].ast.items[item].start
+                let stop = prog.mods[i].ast.items[item].end
+                prog.diags.push(diag_new("E0201", "package is not a direct dependency", start, stop))
+            }
+        }
+    }
+}
+
+fn db_resolve_nominal_keys(mut prog: ResolvedProgram) {
+    let mut names: Vec<String> = Vec.new()
+    names.push(String.from("FmtError"))
+    names.push(String.from("IoError"))
+    let mut repeated: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < prog.syms.len() {
+        if match prog.syms[i].kind { .Struct => true, .Enum => true, _ => false } {
+            let name = prog.syms[i].name.clone()
+            if !contains_str(names.as_slice(), name.as_str()) { names.push(name) }
+            else if !contains_str(repeated.as_slice(), name.as_str()) { repeated.push(name) }
+        }
+        i += 1usize
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        i = 0usize
+        while i < repeated.len() {
+            match resolve_type(prog, mi, repeated[i].as_str()) {
+                Some((owner, item)) => {
+                    let mut key = prog.mods[owner].name.clone()
+                    key.push_str(".")
+                    key.push_str(prog.mods[owner].ast.items[item].name.as_str())
+                    prog.mods[mi].ast.type_keys.push((repeated[i].clone(), key))
+                }
+                None => {}
+            }
+            i += 1usize
+        }
+        mi += 1usize
+    }
+}
+
+fn int_bits(ty: str) -> u32 {
+    if ty == "i8" || ty == "u8" { return 8u32 }
+    if ty == "i16" || ty == "u16" { return 16u32 }
+    if ty == "i32" || ty == "u32" { return 32u32 }
+    if ty == "i64" || ty == "u64" || ty == "isize" || ty == "usize" { return 64u32 }
+    if ty == "i128" || ty == "u128" { return 128u32 }
+    0u32
+}
+
+fn db_register_int(mut prog: ResolvedProgram, mi: usize, item: usize) {
+    let t = prog.mods[mi].ast.items[item].ret_ty
+    if t == NO_NODE { return }
+    let ty = prog.mods[mi].ast.tys[t.to_usize()].name.clone()
+    if int_bits(ty.as_str()) > 0u32 {
+        prog.integers.push(IntegerBinding {
+            owner: mi,
+            item: item,
+            ty: ty,
+            value: failed(.Waiting),
+        })
+    }
+}
+
+fn db_register_block_consts(mut prog: ResolvedProgram, mi: usize, b: usize) {
+    let mut i = prog.mods[mi].ast.blocks[b].stmts_start.to_usize()
+    let end = i + prog.mods[mi].ast.blocks[b].stmts_len.to_usize()
+    let first = prog.block_constants.len()
+    while i < end {
+        let stmt = prog.mods[mi].ast.stmt_ids[i].to_usize()
+        i += 1usize
+        if !match prog.mods[mi].ast.stmts[stmt].kind { .Item => true, _ => false } { continue }
+        let item = prog.mods[mi].ast.stmts[stmt].expr.to_usize()
+        if !match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } { continue }
+        let mut j = first
+        while j < prog.block_constants.len() {
+            let other = prog.block_constants[j].item
+            if prog.mods[mi].ast.items[item].name.as_str() == prog.mods[mi].ast.items[other].name.as_str() {
+                prog.diags.push(diag_new("E0210", "duplicate block constant",
+                    prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
+                break
+            }
+            j += 1usize
+        }
+        prog.block_constants.push(BlockConstant { owner: mi, item: item, block: b })
+        db_register_int(mut prog, mi, item)
+    }
+}
+
+fn db_resolve_integers(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut n = 0usize
+        while n < prog.mods[mi].ast.top_items.len() {
+            let item = prog.mods[mi].ast.top_items[n].to_usize()
+            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } {
+                db_register_int(mut prog, mi, item)
+            }
+            n += 1usize
+        }
+        let mut b = 0usize
+        while b < prog.mods[mi].ast.blocks.len() {
+            db_register_block_consts(mut prog, mi, b)
+            b += 1usize
+        }
+        mi += 1usize
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut i = 0usize
+        while i < prog.integers.len() {
+            if match prog.integers[i].value.status { .Waiting => true, _ => false } {
+                let owner = prog.integers[i].owner
+                let item = prog.integers[i].item
+                let body = prog.mods[owner].ast.items[item].body
+                let value = evaluate(prog, owner, body, prog.integers[i].ty.as_str())
+                if !match value.status { .Waiting => true, _ => false } {
+                    prog.integers[i].value = value
+                    changed = true
+                }
+            }
+            i += 1usize
+        }
+    }
+    let mut i = 0usize
+    while i < prog.integers.len() {
+        let value = prog.integers[i].value
+        if !ready(value) {
+            let owner = prog.integers[i].owner
+            let item = prog.integers[i].item
+            let code = match value.status { .Mismatch => "E0301", _ => "E0321" }
+            let reason = match value.status {
+                .Mismatch => "constant type mismatch",
+                .Waiting => "cyclic constant definition",
+                .Overflow => "integer overflow in constant expression",
+                .ZeroDivisor => "division by zero in constant expression",
+                _ => "expected a compile-time integer",
+            }
+            prog.diags.push(diag_new(code, reason, prog.mods[owner].ast.items[item].start, prog.mods[owner].ast.items[item].end))
+        }
+        i += 1usize
+    }
+}
+
+fn db_resolve_array_lengths(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let mut t = 0usize
+        while t < prog.mods[mi].ast.tys.len() {
+            let count = prog.mods[mi].ast.tys[t].array_expr
+            if count == NO_NODE || generic_dimension(prog.mods[mi].ast, prog.mods[mi].ast.tys[t].start,
+                prog.mods[mi].ast.tys[t].array_len.as_str()) { t += 1usize; continue }
+            match array_width(prog, mi, count) {
+                Some(width) => {
+                    let mut size = String.new()
+                    size.push_u64_dec(width)
+                    prog.mods[mi].ast.tys[t].array_len = size
+                }
+                None => prog.diags.push(diag_new("E0320", "invalid array length", prog.mods[mi].ast.tys[t].start, prog.mods[mi].ast.tys[t].end)),
+            }
+            t += 1usize
+        }
+        mi += 1usize
+    }
+}
+
+fn clone_libs(libs: [SourceLibrary]) -> Vec<SourceLibrary> {
+    let mut out: Vec<SourceLibrary> = Vec.with_capacity(libs.len())
+    let mut i = 0usize
+    while i < libs.len() {
+        let mut deps: Vec<Dependency> = Vec.with_capacity(libs[i].deps.len())
+        let mut j = 0usize
+        while j < libs[i].deps.len() {
+            deps.push(Dependency {
+                name: libs[i].deps[j].name.clone(),
+                path: libs[i].deps[j].path.clone(),
+            })
+            j += 1usize
+        }
+        out.push(SourceLibrary {
+            name: libs[i].name.clone(),
+            path: libs[i].path.clone(),
+            deps: deps,
+        })
+        i += 1usize
+    }
+    out
+}
+
+fn find_effective_entry(db: CompilerDb, file_path: str) -> String uses { Fs } {
+    let norm = normalize_path(file_path)
+    // If another already-loaded root module lists `norm` as a dependency, use it.
+    let mut i = 0usize
+    while i < db.mods.len() {
+        let p = db.mods[i].path.clone()
+        if p.as_str() != norm.as_str() && contains_str(db.mods[i].deps.as_slice(), norm.as_str()) {
+            return find_effective_entry(db, p.as_str())
+        }
+        i += 1usize
+    }
+    // Check `super.` / `crate.` parent entry files in the same directory (mirrors resolve_check).
+    let needs_parent = match find_mod_idx(db, norm.as_str()) {
+        Some(mi) => {
+            let mut found = false
+            let mut ti = 0usize
+            while ti < db.mods[mi].ast.top_items.len() {
+                let iu = db.mods[mi].ast.top_items[ti].to_usize()
+                if match db.mods[mi].ast.items[iu].kind { .Use => true, _ => false } {
+                    let un = db.mods[mi].ast.items[iu].name.clone()
+                    if un.as_str().starts_with("super.") || un.as_str().starts_with("crate.") {
+                        found = true; break
+                    }
+                }
+                ti += 1usize
+            }
+            found
+        }
+        None => false,
+    }
+    if needs_parent {
+        let dir = dir_of(norm.as_str())
+        let mut k = 0usize
+        while k < 3usize {
+            let nm = if k == 0usize { "mod.slime" } else if k == 1usize { "lib.slime" } else { "main.slime" }
+            let cand = normalize_path(join_path(dir.as_str(), nm).as_str())
+            if cand.as_str() != norm.as_str() && path_exists_in_db_or_fs(db, cand.as_str()) {
+                return cand
+            }
+            k += 1usize
+        }
+    }
+    norm
+}
+
+fn collect_target_closure(db: CompilerDb, order: [String], target_path: str) -> Vec<String> {
+    let mut need: Vec<String> = Vec.new()
+    let mut q: Vec<String> = Vec.new()
+    q.push(String.from(target_path))
+    let mut head = 0usize
+    while head < q.len() {
+        let cur = q[head].clone()
+        head += 1usize
+        if contains_str(need.as_slice(), cur.as_str()) { continue }
+        need.push(cur.clone())
+        match find_mod_idx(db, cur.as_str()) {
+            Some(mi) => {
+                let mut di = 0usize
+                while di < db.mods[mi].deps.len() {
+                    let dp = db.mods[mi].deps[di].clone()
+                    if !contains_str(need.as_slice(), dp.as_str()) { q.push(dp) }
+                    di += 1usize
+                }
+            }
+            None => {}
+        }
+    }
+    // Preserve topological order from `order` (deps before target).
+    let mut filtered: Vec<String> = Vec.with_capacity(need.len())
+    let mut oi = 0usize
+    while oi < order.len() {
+        if contains_str(need.as_slice(), order[oi].as_str()) {
+            filtered.push(order[oi].clone())
+        }
+        oi += 1usize
+    }
+    filtered
+}
+
+/// Checks a single module `target_path` using full AST for `target_path` and
+/// signature-only `skeleton` ASTs ONLY for `target_path`'s transitive dependencies.
+fn check_one_module(
+    mut db: CompilerDb,
+    order: [String],
+    target_path: str,
+    libs: [SourceLibrary],
+    extra_resolve_diags: [Diag],
+) -> (Vec<Diag>, Vec<Diag>) {
+    let sub_order = collect_target_closure(db, order, target_path)
+    let mut loaded: Vec<LoadedMod> = Vec.with_capacity(sub_order.len())
+    let mut target_mi = 0usize
+    let mut i = 0usize
+    while i < sub_order.len() {
+        let opt = find_mod_idx(db, sub_order[i].as_str())
+        match opt {
+            Some(di) => {
+                let is_target = sub_order[i].as_str() == target_path
+                if is_target { target_mi = loaded.len() }
+                let ast_copy = if is_target { clone_ast(db.mods[di].ast) } else { clone_ast(db.mods[di].skeleton) }
+                loaded.push(LoadedMod {
+                    package: db.mods[di].package.clone(),
+                    name: db.mods[di].mod_name.clone(),
+                    parent: db.mods[di].parent.clone(),
+                    path: db.mods[di].path.clone(),
+                    ast: ast_copy,
+                    diags: if is_target { clone_diags(db.mods[di].parse_diags.as_slice()) } else { Vec.new() },
+                })
+            }
+            None => {}
+        }
+        i += 1usize
+    }
+    let prog = db_build_resolved(take loaded, clone_libs(libs), extra_resolve_diags)
+    let mut checked = check_program(prog)
+    let bdiags = borrow_check_program(prog, mut checked)
+
+    // Cache target module's resolved expression types for instant hover/definition/completion.
+    match find_mod_idx(db, target_path) {
+        Some(di) => {
+            if target_mi < checked.mod_type_offsets.len() {
+                let start = checked.mod_type_offsets[target_mi].to_usize()
+                let end = if target_mi + 1usize < checked.mod_type_offsets.len() {
+                    checked.mod_type_offsets[target_mi + 1usize].to_usize()
+                } else {
+                    checked.expr_types.len()
+                }
+                let mut et: Vec<String> = Vec.with_capacity(end - start)
+                let mut k = start
+                while k < end { et.push(checked.expr_types[k].clone()); k += 1usize }
+                db.mods[di].expr_types = et
+            }
+        }
+        None => {}
+    }
+
+    let mut target_diags: Vec<Diag> = Vec.new()
+    match find_mod_idx(db, target_path) {
+        Some(di) => {
+            let mut k = 0usize
+            while k < db.mods[di].parse_diags.len() {
+                target_diags.push(Diag {
+                    code: db.mods[di].parse_diags[k].code.clone(),
+                    message: db.mods[di].parse_diags[k].message.clone(),
+                    start: db.mods[di].parse_diags[k].start,
+                    end: db.mods[di].parse_diags[k].end,
+                })
+                k += 1usize
+            }
+        }
+        None => {}
+    }
+    let mut k = 0usize
+    while k < checked.diags.len() {
+        target_diags.push(Diag {
+            code: checked.diags[k].code.clone(),
+            message: checked.diags[k].message.clone(),
+            start: checked.diags[k].start,
+            end: checked.diags[k].end,
+        })
+        k += 1usize
+    }
+    k = 0usize
+    while k < bdiags.len() {
+        target_diags.push(Diag {
+            code: bdiags[k].code.clone(),
+            message: bdiags[k].message.clone(),
+            start: bdiags[k].start,
+            end: bdiags[k].end,
+        })
+        k += 1usize
+    }
+    (prog.diags, target_diags)
+}
+
+fn compute_invalidated_closure(db: CompilerDb, order: [String], seeds: [String]) -> Vec<String> {
+    let mut dirty: Vec<String> = Vec.new()
+    let mut q: Vec<String> = Vec.new()
+    let mut i = 0usize
+    while i < seeds.len() {
+        if !contains_str(dirty.as_slice(), seeds[i].as_str()) {
+            dirty.push(seeds[i].clone())
+            q.push(seeds[i].clone())
+        }
+        i += 1usize
+    }
+    let mut head = 0usize
+    while head < q.len() {
+        let cur = q[head].clone()
+        head += 1usize
+        let mut oi = 0usize
+        while oi < order.len() {
+            match find_mod_idx(db, order[oi].as_str()) {
+                Some(mi) => {
+                    if contains_str(db.mods[mi].deps.as_slice(), cur.as_str()) {
+                        if !contains_str(dirty.as_slice(), order[oi].as_str()) {
+                            dirty.push(order[oi].clone())
+                            q.push(order[oi].clone())
+                        }
+                    }
+                }
+                None => {}
+            }
+            oi += 1usize
+        }
+    }
+    dirty
+}
+
+fn find_mod_path_by_name(db: CompilerDb, order: [String], mod_name: str) -> Option<String> {
+    let mut i = 0usize
+    while i < order.len() {
+        match find_mod_idx(db, order[i].as_str()) {
+            Some(mi) => {
+                if db.mods[mi].mod_name.as_str() == mod_name {
+                    return Some(db.mods[mi].path.clone())
+                }
+            }
+            None => {}
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn resolve_use_dep_module(db: CompilerDb, order: [String], cur_mi: usize, expanded_path: str) -> Option<String> {
+    let b = expanded_path.as_bytes()
+    let mut last_dot = b.len()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 46u8 { last_dot = i }
+        i += 1usize
+    }
+    if last_dot == 0usize || last_dot == b.len() { return None }
+    let prefix = expanded_path[0usize..last_dot]
+    // Direct match (`std.foo`, `a.b`, etc.).
+    match find_mod_path_by_name(db, order, prefix) {
+        Some(p) => return Some(p),
+        None => {}
+    }
+    // Strip leading `crate.` -> look up submodule name (`crate.leaf` -> `crate`, `crate.sub.x` -> `sub`).
+    if prefix == "crate" {
+        return find_mod_path_by_name(db, order, db.mods[cur_mi].package.as_str())
+    }
+    if prefix.starts_with("crate.") {
+        let rest = prefix[6usize..prefix.len()]
+        match find_mod_path_by_name(db, order, rest) {
+            Some(p) => return Some(p),
+            None => {}
+        }
+    }
+    if prefix == "super" {
+        if db.mods[cur_mi].parent.len() > 0usize {
+            return find_mod_path_by_name(db, order, db.mods[cur_mi].parent.as_str())
+        }
+    }
+    if prefix.starts_with("super.") {
+        let rest = prefix[6usize..prefix.len()]
+        match find_mod_path_by_name(db, order, rest) {
+            Some(p) => return Some(p),
+            None => {}
+        }
+    }
+    // Fallback: match the first segment (e.g. `use leaf.Foo` or `use crate.leaf.Struct.Variant`).
+    let mut seg_start = 0usize
+    if prefix.starts_with("crate.") { seg_start = 6usize }
+    else if prefix.starts_with("super.") { seg_start = 6usize }
+    let mut seg_end = seg_start
+    while seg_end < prefix.len() && prefix.as_bytes()[seg_end] != 46u8 { seg_end += 1usize }
+    if seg_end > seg_start {
+        return find_mod_path_by_name(db, order, prefix[seg_start..seg_end])
+    }
+    None
+}
+
+/// Adds cross-module `use` import edges into `db.mods[mi].deps` so interface
+/// edits invalidate every module importing the changed module via `use`,
+/// not only the parent module declaring `mod child`.
+fn populate_use_deps(mut db: CompilerDb, order: [String]) {
+    let mut oi = 0usize
+    while oi < order.len() {
+        let opt = find_mod_idx(db, order[oi].as_str())
+        match opt {
+            Some(mi) => {
+                let self_path = db.mods[mi].path.clone()
+                let mut ti = 0usize
+                while ti < db.mods[mi].ast.top_items.len() {
+                    let iu = db.mods[mi].ast.top_items[ti].to_usize()
+                    if match db.mods[mi].ast.items[iu].kind { .Use => true, _ => false } {
+                        let raw_use = db.mods[mi].ast.items[iu].name.clone()
+                        let expanded = expand_use_paths(raw_use.as_str())
+                        let mut ei = 0usize
+                        while ei < expanded.len() {
+                            match resolve_use_dep_module(db, order, mi, expanded[ei].as_str()) {
+                                Some(target_path) => {
+                                    if target_path.as_str() != self_path.as_str() &&
+                                       !contains_str(db.mods[mi].deps.as_slice(), target_path.as_str()) {
+                                        db.mods[mi].deps.push(target_path)
+                                    }
+                                }
+                                None => {}
+                            }
+                            ei += 1usize
+                        }
+                    }
+                    ti += 1usize
+                }
+                db.mods[mi].deps_hash = compute_deps_hash_str(db.mods[mi].deps.as_slice())
+            }
+            None => {}
+        }
+        oi += 1usize
+    }
+}
+
+/// Runs incremental parse + resolve + check + borrow on `entry_path` using all
+/// in-memory overlays and cached ASTs/skeletons/hashes.
+pub fn db_update_entry(mut db: CompilerDb, raw_entry: str, force_disk_check: bool) -> (usize, Vec<FileDiag>, Vec<Diag>) uses { Fs } {
+    db.stats = inc_stats_new()
+    db.dirty_publish.clear()
+    let entry = normalize_path(raw_entry)
+    db.entry_path = entry.clone()
+
+    let mut stack: Vec<String> = Vec.new()
+    let mut visited: Vec<String> = Vec.new()
+    let mut order: Vec<String> = Vec.new()
+    let mut dirty_parse: Vec<String> = Vec.new()
+    let mut graph_diags: Vec<FileDiag> = Vec.new()
+
+    let mut lib_diags: Vec<Diag> = Vec.new()
+    let libs = match dependencies(entry.as_str()) {
+        Ok(ls) => ls,
+        Err(e) => { lib_diags.push(e); Vec.new() }
+    }
+    let mut li = 0usize
+    while li < libs.len() {
+        if libs[li].name != "crate" {
+            collect_graph_rec(
+                mut db,
+                normalize_path(libs[li].path.as_str()).as_str(),
+                libs[li].name.as_str(),
+                libs[li].name.as_str(),
+                "",
+                mut stack,
+                mut visited,
+                mut order,
+                mut dirty_parse,
+                mut graph_diags,
+                force_disk_check,
+            )
+        }
+        li += 1usize
+    }
+    collect_graph_rec(
+        mut db,
+        entry.as_str(),
+        "crate",
+        "crate",
+        "",
+        mut stack,
+        mut visited,
+        mut order,
+        mut dirty_parse,
+        mut graph_diags,
+        force_disk_check,
+    )
+    db.libs = clone_libs(libs.as_slice())
+    populate_use_deps(mut db, order.as_slice())
+
+    // Determine which modules changed their exported interface vs body only.
+    let mut iface_seeds: Vec<String> = Vec.new()
+    let mut check_seeds: Vec<String> = Vec.new()
+    let mut any_iface_changed = false
+    let mut oi = 0usize
+    while oi < order.len() {
+        match find_mod_idx(db, order[oi].as_str()) {
+            Some(mi) => {
+                let p = db.mods[mi].path.clone()
+                let is_dirty_parse = contains_str(dirty_parse.as_slice(), p.as_str())
+                if !db.mods[mi].checked_valid || is_dirty_parse {
+                    if !contains_str(check_seeds.as_slice(), p.as_str()) {
+                        check_seeds.push(p.clone())
+                    }
+                    let iface_diff = !db.mods[mi].has_prev_state ||
+                                     db.mods[mi].iface_hash != db.mods[mi].last_iface_hash ||
+                                     db.mods[mi].deps_hash != db.mods[mi].last_deps_hash ||
+                                     db.mods[mi].has_parse_err != db.mods[mi].last_has_parse_err ||
+                                     db.mods[mi].has_parse_err
+                    if iface_diff {
+                        any_iface_changed = true
+                        if !contains_str(iface_seeds.as_slice(), p.as_str()) {
+                            iface_seeds.push(p.clone())
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        oi += 1usize
+    }
+    db.stats.iface_changed = any_iface_changed
+
+    let mut invalid_set = compute_invalidated_closure(db, order.as_slice(), iface_seeds.as_slice())
+    oi = 0usize
+    while oi < check_seeds.len() {
+        if !contains_str(invalid_set.as_slice(), check_seeds[oi].as_str()) {
+            invalid_set.push(check_seeds[oi].clone())
+        }
+        oi += 1usize
+    }
+    // Check if any module in `order` had a fresh change or invalidation.
+    if invalid_set.len() == 0usize && graph_diags.len() == 0usize && lib_diags.len() == 0usize {
+        db.stats.cache_hit = true
+        db.stats.skipped_check = order.len().to_u64()
+        let mut all_f: Vec<FileDiag> = Vec.new()
+        let mut rdi = 0usize
+        while rdi < db.resolve_diags.len() {
+            all_f.push(FileDiag {
+                path: entry.clone(),
+                code: db.resolve_diags[rdi].code.clone(),
+                message: db.resolve_diags[rdi].message.clone(),
+                start: db.resolve_diags[rdi].start,
+                end: db.resolve_diags[rdi].end,
+            })
+            rdi += 1usize
+        }
+        let mut i = 0usize
+        while i < order.len() {
+            match find_mod_idx(db, order[i].as_str()) {
+                Some(mi) => {
+                    let mut k = 0usize
+                    while k < db.mods[mi].mod_diags.len() {
+                        all_f.push(FileDiag {
+                            path: db.mods[mi].path.clone(),
+                            code: db.mods[mi].mod_diags[k].code.clone(),
+                            message: db.mods[mi].mod_diags[k].message.clone(),
+                            start: db.mods[mi].mod_diags[k].start,
+                            end: db.mods[mi].mod_diags[k].end,
+                        })
+                        k += 1usize
+                    }
+                }
+                None => {}
+            }
+            i += 1usize
+        }
+        return (order.len(), all_f, clone_diags(db.resolve_diags.as_slice()))
+    }
+
+    let mut extra_res: Vec<Diag> = clone_diags(lib_diags.as_slice())
+    let mut gi = 0usize
+    while gi < graph_diags.len() {
+        extra_res.push(diag_new(graph_diags[gi].code.as_str(), graph_diags[gi].message.as_str(),
+            graph_diags[gi].start, graph_diags[gi].end))
+        gi += 1usize
+    }
+
+    // On body-only edits (no interface/dep change, no graph errors), reuse the
+    // cached global resolve diagnostics so unchanged modules are never re-scanned.
+    let mut resolve_diags: Vec<Diag> = Vec.new()
+    let mut got_resolve = false
+    if !any_iface_changed && graph_diags.len() == 0usize && lib_diags.len() == 0usize {
+        resolve_diags = clone_diags(db.resolve_diags.as_slice())
+        got_resolve = true
+    }
+    oi = 0usize
+    while oi < order.len() {
+        let p = order[oi].clone()
+        if contains_str(invalid_set.as_slice(), p.as_str()) {
+            let (r_diags, m_diags) = check_one_module(mut db, order.as_slice(), p.as_str(), libs.as_slice(), extra_res.as_slice())
+            if !got_resolve && p.as_str() == entry.as_str() {
+                resolve_diags = r_diags
+                got_resolve = true
+            }
+            match find_mod_idx(db, p.as_str()) {
+                Some(mi) => {
+                    db.mods[mi].mod_diags = m_diags
+                    db.mods[mi].checked_valid = true
+                    db.mods[mi].last_content_hash = db.mods[mi].content_hash.clone()
+                    db.mods[mi].last_iface_hash = db.mods[mi].iface_hash.clone()
+                    db.mods[mi].last_deps_hash = db.mods[mi].deps_hash.clone()
+                    db.mods[mi].last_has_parse_err = db.mods[mi].has_parse_err
+                    db.mods[mi].has_prev_state = true
+                }
+                None => {}
+            }
+            db.stats.rechecked += 1u64
+            db.stats.invalidated_mods.push(p.clone())
+            db.dirty_publish.push(p)
+        } else {
+            db.stats.skipped_check += 1u64
+        }
+        oi += 1usize
+    }
+    if !got_resolve {
+        let mut loaded_r: Vec<LoadedMod> = Vec.with_capacity(order.len())
+        oi = 0usize
+        while oi < order.len() {
+            match find_mod_idx(db, order[oi].as_str()) {
+                Some(di) => {
+                    loaded_r.push(LoadedMod {
+                        package: db.mods[di].package.clone(),
+                        name: db.mods[di].mod_name.clone(),
+                        parent: db.mods[di].parent.clone(),
+                        path: db.mods[di].path.clone(),
+                        ast: clone_ast(db.mods[di].skeleton),
+                        diags: Vec.new(),
+                    })
+                }
+                None => {}
+            }
+            oi += 1usize
+        }
+        let pr = db_build_resolved(take loaded_r, clone_libs(libs.as_slice()), extra_res.as_slice())
+        resolve_diags = pr.diags
+    }
+    db.resolve_diags = clone_diags(resolve_diags.as_slice())
+
+    // Collect combined diagnostics (resolve + per-module).
+    let mut all_f: Vec<FileDiag> = Vec.new()
+    let mut i = 0usize
+    while i < resolve_diags.len() {
+        all_f.push(FileDiag {
+            path: entry.clone(),
+            code: resolve_diags[i].code.clone(),
+            message: resolve_diags[i].message.clone(),
+            start: resolve_diags[i].start,
+            end: resolve_diags[i].end,
+        })
+        i += 1usize
+    }
+    i = 0usize
+    while i < order.len() {
+        match find_mod_idx(db, order[i].as_str()) {
+            Some(mi) => {
+                let mut k = 0usize
+                while k < db.mods[mi].mod_diags.len() {
+                    all_f.push(FileDiag {
+                        path: db.mods[mi].path.clone(),
+                        code: db.mods[mi].mod_diags[k].code.clone(),
+                        message: db.mods[mi].mod_diags[k].message.clone(),
+                        start: db.mods[mi].mod_diags[k].start,
+                        end: db.mods[mi].mod_diags[k].end,
+                    })
+                    k += 1usize
+                }
+            }
+            None => {}
+        }
+        i += 1usize
+    }
+    (order.len(), all_f, resolve_diags)
+}
+
+/// Updates an open LSP document overlay in memory and runs incremental checking.
+pub fn db_set_overlay(mut db: CompilerDb, raw_path: str, bytes: [u8]) -> (usize, Vec<FileDiag>, Vec<Diag>) uses { Fs } {
+    let norm = normalize_path(raw_path)
+    match find_mod_idx(db, norm.as_str()) {
+        Some(mi) => {
+            let new_hash = sha256_hex(bytes)
+            if db.mods[mi].has_ast && db.mods[mi].content_hash == new_hash && db.mods[mi].checked_valid {
+                db.mods[mi].overlay = true
+                db.stats = inc_stats_new()
+                db.stats.cache_hit = true
+                db.stats.skipped_parse = 1u64
+                db.stats.skipped_check = 1u64
+                db.dirty_publish.clear()
+                db.dirty_publish.push(norm.clone())
+                return (1usize, Vec.new(), clone_diags(db.resolve_diags.as_slice()))
+            }
+            let prev_items = clone_item_hashes(db.mods[mi].item_hashes.as_slice())
+            db.mods[mi].last_content_hash = db.mods[mi].content_hash.clone()
+            db.mods[mi].last_iface_hash = db.mods[mi].iface_hash.clone()
+            db.mods[mi].last_deps_hash = db.mods[mi].deps_hash.clone()
+            db.mods[mi].last_has_parse_err = db.mods[mi].has_parse_err
+            db.mods[mi].has_prev_state = db.mods[mi].has_ast
+            parse_into_mod(mut db.mods[mi], bytes, db.edition)
+            db.mods[mi].overlay = true
+            db.mods[mi].checked_valid = false
+            let ci = diff_item_hashes(prev_items.as_slice(), db.mods[mi].item_hashes.as_slice())
+            let effective = find_effective_entry(db, norm.as_str())
+            let res = db_update_entry(mut db, effective.as_str(), false)
+            // Restore reparsed count & changed items from overlay parse.
+            db.stats.reparsed += 1u64
+            let mut k = 0usize
+            while k < ci.len() { db.stats.changed_items.push(ci[k].clone()); k += 1usize }
+            return res
+        }
+        None => {
+            let mut m = empty_mod(norm.as_str(), "crate", "crate", "")
+            parse_into_mod(mut m, bytes, db.edition)
+            m.overlay = true
+            db.mods.push(m)
+            let effective = find_effective_entry(db, norm.as_str())
+            let res = db_update_entry(mut db, effective.as_str(), false)
+            db.stats.reparsed += 1u64
+            return res
+        }
+    }
+}
+
+pub fn db_close_overlay(mut db: CompilerDb, raw_path: str) uses { Fs } {
+    let norm = normalize_path(raw_path)
+    match find_mod_idx(db, norm.as_str()) {
+        Some(mi) => {
+            db.mods[mi].overlay = false
+            match Fs.read_bytes(norm.as_str()) {
+                Ok(disk_bytes) => {
+                    let disk_hash = sha256_hex(disk_bytes.as_slice())
+                    if !db.mods[mi].has_ast || disk_hash != db.mods[mi].content_hash {
+                        db.mods[mi].last_content_hash = db.mods[mi].content_hash.clone()
+                        db.mods[mi].last_iface_hash = db.mods[mi].iface_hash.clone()
+                        db.mods[mi].last_deps_hash = db.mods[mi].deps_hash.clone()
+                        db.mods[mi].last_has_parse_err = db.mods[mi].has_parse_err
+                        db.mods[mi].has_prev_state = db.mods[mi].has_ast
+                        parse_into_mod(mut db.mods[mi], disk_bytes.as_slice(), db.edition)
+                        db.mods[mi].checked_valid = false
+                        let effective = find_effective_entry(db, norm.as_str())
+                        let _ = db_update_entry(mut db, effective.as_str(), false)
+                    }
+                }
+                Err(_) => {
+                    db.mods[mi].checked_valid = false
+                    db.mods[mi].has_ast = false
+                    db.mods[mi].mod_diags.clear()
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// Builds a `ResolvedProgram` from cached full ASTs for LSP hover/definition/completion/rename.
+pub fn db_resolved_for_doc(db: CompilerDb, raw_path: str) -> (ResolvedProgram, Option<usize>) {
+    let norm = normalize_path(raw_path)
+    let mut loaded: Vec<LoadedMod> = Vec.new()
+    let mut target: Option<usize> = None
+    let mut i = 0usize
+    while i < db.mods.len() {
+        if db.mods[i].has_ast {
+            if db.mods[i].path.as_str() == norm.as_str() { target = Some(loaded.len()) }
+            loaded.push(LoadedMod {
+                package: db.mods[i].package.clone(),
+                name: db.mods[i].mod_name.clone(),
+                parent: db.mods[i].parent.clone(),
+                path: db.mods[i].path.clone(),
+                ast: clone_ast(db.mods[i].ast),
+                diags: clone_diags(db.mods[i].parse_diags.as_slice()),
+            })
+        }
+        i += 1usize
+    }
+    let empty_diags: Vec<Diag> = Vec.new()
+    let prog = db_build_resolved(take loaded, clone_libs(db.libs.as_slice()), empty_diags.as_slice())
+    (prog, target)
+}
+
+// ---------- Disk Cache Persistence (`slimec check --incremental`) ----------
+
+fn push_hex_escaped(mut out: String, bytes: [u8]) {
+    let mut i = 0usize
+    while i < bytes.len() {
+        let c = bytes[i]
+        let hi = ((c >> 4u32) & 0xfu8).to_u32()
+        let lo = (c & 0xfu8).to_u32()
+        let _ = out.push_scalar(if hi < 10u32 { 48u32 + hi } else { 87u32 + hi })
+        let _ = out.push_scalar(if lo < 10u32 { 48u32 + lo } else { 87u32 + lo })
+        i += 1usize
+    }
+}
+
+fn decode_hex_str(hex: str) -> Option<String> {
+    let b = hex.as_bytes()
+    if b.len() % 2usize != 0usize { return None }
+    let mut out: Vec<u8> = Vec.with_capacity(b.len() / 2usize)
+    let mut i = 0usize
+    while i < b.len() {
+        match hex_val(b[i]) {
+            Some(hi) => match hex_val(b[i + 1usize]) {
+                Some(lo) => out.push((hi << 4u32) | lo),
+                None => return None,
+            },
+            None => return None,
+        }
+        i += 2usize
+    }
+    match str.view_utf8(out.as_slice()) {
+        Some(s) => Some(String.from(s)),
+        None => None,
+    }
+}
+
+fn split_tab(line: str) -> Vec<String> {
+    let mut cols: Vec<String> = Vec.new()
+    let b = line.as_bytes()
+    let mut start = 0usize
+    let mut i = 0usize
+    while i <= b.len() {
+        if i == b.len() || b[i] == 9u8 {
+            cols.push(String.from(line[start..i]))
+            start = i + 1usize
+        }
+        i += 1usize
+    }
+    cols
+}
+
+fn parse_u32_dec(s: str) -> Option<u32> {
+    if s.len() == 0usize { return None }
+    let b = s.as_bytes()
+    let mut n = 0u64
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return None }
+        n = n * 10u64 + (b[i] - 48u8).to_u64()
+        if n > 4294967295u64 { return None }
+        i += 1usize
+    }
+    Some(n.to_u32())
+}
+
+pub fn db_save_cache(db: CompilerDb, cache_path: str) -> bool uses { Fs } {
+    let mut out = String.from("SLIMEC_INC_V1\t")
+    out.push_str(db.edition.as_str())
+    out.push_str("\n")
+    let mut i = 0usize
+    while i < db.resolve_diags.len() {
+        out.push_str("R\t")
+        push_hex_escaped(mut out, db.resolve_diags[i].code.as_bytes())
+        out.push_str("\t")
+        push_hex_escaped(mut out, db.resolve_diags[i].message.as_bytes())
+        out.push_str("\t")
+        out.push_u64_dec(db.resolve_diags[i].start.to_u64())
+        out.push_str("\t")
+        out.push_u64_dec(db.resolve_diags[i].end.to_u64())
+        out.push_str("\n")
+        i += 1usize
+    }
+    i = 0usize
+    while i < db.mods.len() {
+        let m = db.mods[i].path.clone()
+        out.push_str("M\t")
+        push_hex_escaped(mut out, m.as_bytes())
+        out.push_str("\t")
+        push_hex_escaped(mut out, db.mods[i].mod_name.as_bytes())
+        out.push_str("\t")
+        push_hex_escaped(mut out, db.mods[i].package.as_bytes())
+        out.push_str("\t")
+        push_hex_escaped(mut out, db.mods[i].parent.as_bytes())
+        out.push_str("\t")
+        out.push_str(db.mods[i].content_hash.as_str())
+        out.push_str("\t")
+        out.push_str(db.mods[i].iface_hash.as_str())
+        out.push_str("\t")
+        out.push_str(db.mods[i].deps_hash.as_str())
+        out.push_str("\t")
+        out.push_str(if db.mods[i].has_parse_err { "1" } else { "0" })
+        out.push_str("\t")
+        out.push_str(if db.mods[i].checked_valid { "1" } else { "0" })
+        out.push_str("\n")
+        let mut j = 0usize
+        while j < db.mods[i].deps.len() {
+            out.push_str("D\t")
+            push_hex_escaped(mut out, db.mods[i].deps[j].as_bytes())
+            out.push_str("\n")
+            j += 1usize
+        }
+        j = 0usize
+        while j < db.mods[i].parse_diags.len() {
+            out.push_str("P\t")
+            push_hex_escaped(mut out, db.mods[i].parse_diags[j].code.as_bytes())
+            out.push_str("\t")
+            push_hex_escaped(mut out, db.mods[i].parse_diags[j].message.as_bytes())
+            out.push_str("\t")
+            out.push_u64_dec(db.mods[i].parse_diags[j].start.to_u64())
+            out.push_str("\t")
+            out.push_u64_dec(db.mods[i].parse_diags[j].end.to_u64())
+            out.push_str("\n")
+            j += 1usize
+        }
+        j = 0usize
+        while j < db.mods[i].mod_diags.len() {
+            out.push_str("E\t")
+            push_hex_escaped(mut out, db.mods[i].mod_diags[j].code.as_bytes())
+            out.push_str("\t")
+            push_hex_escaped(mut out, db.mods[i].mod_diags[j].message.as_bytes())
+            out.push_str("\t")
+            out.push_u64_dec(db.mods[i].mod_diags[j].start.to_u64())
+            out.push_str("\t")
+            out.push_u64_dec(db.mods[i].mod_diags[j].end.to_u64())
+            out.push_str("\n")
+            j += 1usize
+        }
+        i += 1usize
+    }
+    match Fs.write_atomic(cache_path, out.as_bytes()) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_sha256_hex(s: str) -> bool {
+    let b = s.as_bytes()
+    if b.len() != 64usize { return false }
+    let mut i = 0usize
+    while i < b.len() {
+        match hex_val(b[i]) { Some(_) => {}, None => return false }
+        i += 1usize
+    }
+    true
+}
+
+pub fn db_load_cache(mut db: CompilerDb, cache_path: str) -> bool uses { Fs } {
+    let bytes = match Fs.read_bytes(cache_path) {
+        Ok(b) => b,
+        Err(_) => return false,
+    }
+    let text = match str.view_utf8(bytes.as_slice()) {
+        Some(s) => String.from(s),
+        None => return false,
+    }
+    let ts = text.as_str()
+    let b = ts.as_bytes()
+    let mut start = 0usize
+    let mut line_no = 0usize
+    let mut cur_idx: Option<usize> = None
+    let mut i = 0usize
+    while i <= b.len() {
+        if i == b.len() || b[i] == 10u8 {
+            if i > start {
+                let line = ts[start..i]
+                let cols = split_tab(line)
+                if line_no == 0usize {
+                    if cols.len() != 2usize || cols[0usize].as_str() != "SLIMEC_INC_V1" ||
+                       cols[1usize].as_str() != db.edition.as_str() {
+                        return false
+                    }
+                } else if cols.len() >= 1usize {
+                    let tag = cols[0usize].clone()
+                    if tag.as_str() == "M" {
+                        if cols.len() != 10usize { return false }
+                        let path = match decode_hex_str(cols[1usize].as_str()) { Some(s) => s, None => return false }
+                        let mname = match decode_hex_str(cols[2usize].as_str()) { Some(s) => s, None => return false }
+                        let pkg = match decode_hex_str(cols[3usize].as_str()) { Some(s) => s, None => return false }
+                        let par = match decode_hex_str(cols[4usize].as_str()) { Some(s) => s, None => return false }
+                        let mut m = empty_mod(path.as_str(), mname.as_str(), pkg.as_str(), par.as_str())
+                        if !is_sha256_hex(cols[5usize].as_str()) || !is_sha256_hex(cols[6usize].as_str()) ||
+                           !is_sha256_hex(cols[7usize].as_str()) { return false }
+                        if (cols[8usize].as_str() != "0" && cols[8usize].as_str() != "1") ||
+                           (cols[9usize].as_str() != "0" && cols[9usize].as_str() != "1") { return false }
+                        if match find_mod_idx(db, path.as_str()) { Some(_) => true, None => false } { return false }
+                        m.content_hash = cols[5usize].clone()
+                        m.iface_hash = cols[6usize].clone()
+                        m.deps_hash = cols[7usize].clone()
+                        m.has_parse_err = cols[8usize].as_str() == "1"
+                        m.checked_valid = cols[9usize].as_str() == "1"
+                        m.last_content_hash = m.content_hash.clone()
+                        m.last_iface_hash = m.iface_hash.clone()
+                        m.last_deps_hash = m.deps_hash.clone()
+                        m.last_has_parse_err = m.has_parse_err
+                        m.has_prev_state = true
+                        cur_idx = Some(db.mods.len())
+                        db.mods.push(m)
+                    } else if tag == "D" {
+                        if cols.len() != 2usize { return false }
+                        match cur_idx {
+                            Some(ci) => {
+                                let dep = match decode_hex_str(cols[1usize].as_str()) { Some(s) => s, None => return false }
+                                db.mods[ci].deps.push(dep)
+                            }
+                            None => return false,
+                        }
+                    } else if tag == "R" {
+                        if cols.len() != 5usize { return false }
+                        let code = match decode_hex_str(cols[1usize].as_str()) { Some(s) => s, None => return false }
+                        let msg = match decode_hex_str(cols[2usize].as_str()) { Some(s) => s, None => return false }
+                        let st = match parse_u32_dec(cols[3usize].as_str()) { Some(v) => v, None => return false }
+                        let en = match parse_u32_dec(cols[4usize].as_str()) { Some(v) => v, None => return false }
+                        db.resolve_diags.push(Diag { code: code, message: msg, start: st, end: en })
+                    } else if tag == "P" || tag == "E" {
+                        if cols.len() != 5usize { return false }
+                        match cur_idx {
+                            Some(ci) => {
+                                let code = match decode_hex_str(cols[1usize].as_str()) { Some(s) => s, None => return false }
+                                let msg = match decode_hex_str(cols[2usize].as_str()) { Some(s) => s, None => return false }
+                                let st = match parse_u32_dec(cols[3usize].as_str()) { Some(v) => v, None => return false }
+                                let en = match parse_u32_dec(cols[4usize].as_str()) { Some(v) => v, None => return false }
+                                let d = Diag { code: code, message: msg, start: st, end: en }
+                                if tag == "P" { db.mods[ci].parse_diags.push(d) } else { db.mods[ci].mod_diags.push(d) }
+                            }
+                            None => return false,
+                        }
+                    } else {
+                        return false
+                    }
+                }
+                line_no += 1usize
+            }
+            start = i + 1usize
+        }
+        i += 1usize
+    }
+    line_no > 0usize
+}
+
+/// Fast-path CLI check with disk cache: if every file in the cached dependency
+/// graph has an identical SHA-256 hash on disk, returns cached diagnostics with
+/// 0 parses and 0 checks. Otherwise parses/re-checks only what changed (and
+/// transitive dependents if any interface hash changed).
+pub fn db_check_entry_incremental(entry_path: str, cache_path: str, edition: Edition) -> (usize, Vec<Diag>, IncStats) uses { Fs } {
+    let mut db = db_new(edition)
+    let entry = normalize_path(entry_path)
+    let loaded_cache = db_load_cache(mut db, cache_path)
+    if loaded_cache {
+        // Verify fast-path: entry exists in cache, and all reachable cached files
+        // have identical SHA-256 on disk with zero missing/corrupt entries.
+        match find_mod_idx(db, entry.as_str()) {
+            Some(_) => {
+                let mut order: Vec<String> = Vec.new()
+                let mut q: Vec<String> = Vec.new()
+                q.push(entry.clone())
+                let mut head = 0usize
+                let mut all_match = true
+                while head < q.len() && all_match {
+                    let cur = q[head].clone()
+                    head += 1usize
+                    if contains_str(order.as_slice(), cur.as_str()) { continue }
+                    order.push(cur.clone())
+                    match find_mod_idx(db, cur.as_str()) {
+                        Some(mi) => {
+                            match Fs.read_bytes(cur.as_str()) {
+                                Ok(bytes) => {
+                                    let h = sha256_hex(bytes.as_slice())
+                                    if h != db.mods[mi].content_hash || !db.mods[mi].checked_valid {
+                                        all_match = false
+                                    } else {
+                                        let mut di = 0usize
+                                        while di < db.mods[mi].deps.len() {
+                                            q.push(db.mods[mi].deps[di].clone())
+                                            di += 1usize
+                                        }
+                                    }
+                                }
+                                Err(_) => { all_match = false }
+                            }
+                        }
+                        None => { all_match = false }
+                    }
+                }
+                if all_match && order.len() > 0usize {
+                    let mut st = inc_stats_new()
+                    st.cache_hit = true
+                    st.skipped_parse = order.len().to_u64()
+                    st.skipped_check = order.len().to_u64()
+                    let mut all_d: Vec<Diag> = clone_diags(db.resolve_diags.as_slice())
+                    let mut oi = 0usize
+                    while oi < order.len() {
+                        match find_mod_idx(db, order[oi].as_str()) {
+                            Some(mi) => {
+                                let mut k = 0usize
+                                while k < db.mods[mi].mod_diags.len() {
+                                    all_d.push(Diag {
+                                        code: db.mods[mi].mod_diags[k].code.clone(),
+                                        message: db.mods[mi].mod_diags[k].message.clone(),
+                                        start: db.mods[mi].mod_diags[k].start,
+                                        end: db.mods[mi].mod_diags[k].end,
+                                    })
+                                    k += 1usize
+                                }
+                            }
+                            None => {}
+                        }
+                        oi += 1usize
+                    }
+                    return (order.len(), all_d, st)
+                }
+            }
+            None => {}
+        }
+    }
+    let (mod_count, file_diags, _res_diags) = db_update_entry(mut db, entry.as_str(), true)
+    let _ = db_save_cache(db, cache_path)
+    let mut out_d: Vec<Diag> = Vec.with_capacity(file_diags.len())
+    let mut i = 0usize
+    while i < file_diags.len() {
+        out_d.push(Diag {
+            code: file_diags[i].code.clone(),
+            message: file_diags[i].message.clone(),
+            start: file_diags[i].start,
+            end: file_diags[i].end,
+        })
+        i += 1usize
+    }
+    (mod_count, out_d, db.stats)
+}
+
+pub fn format_inc_stats_json(st: IncStats) -> String {
+    let mut out = String.from("{\"cache_hit\":")
+    out.push_str(if st.cache_hit { "true" } else { "false" })
+    out.push_str(",\"iface_changed\":")
+    out.push_str(if st.iface_changed { "true" } else { "false" })
+    out.push_str(",\"reparsed\":")
+    out.push_u64_dec(st.reparsed)
+    out.push_str(",\"rechecked\":")
+    out.push_u64_dec(st.rechecked)
+    out.push_str(",\"skipped_parse\":")
+    out.push_u64_dec(st.skipped_parse)
+    out.push_str(",\"skipped_check\":")
+    out.push_u64_dec(st.skipped_check)
+    out.push_str("}")
+    out
+}

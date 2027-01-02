@@ -328,3 +328,47 @@ fn leading_comment_insert_preserves_std_mir_spans() {
     assert_eq!(wr.file, cr.file);
     compare(&warm, &fresh, wr.file, "decimal leading comment", 14158);
 }
+
+#[test]
+fn const_array_shift_before_unchanged_fn_relocates_or_relowers() {
+    // Regression for r13_repo_attack (`std/hash.slime` step 2): shifting a const
+    // array initializer before a referencing function whose own span stayed
+    // unchanged (or moved independently) must never reuse stale const spans.
+    let rel = "std/hash.slime";
+    let orig = include_str!("../../../std/hash.slime");
+    let mut warm = SlimeDb::new();
+    let wr = warm.set_file(rel, orig);
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    let mut current = orig.to_owned();
+    for step in 0..100usize {
+        let next = apply_random_edit(&current, &mut rng, step);
+        let next = if next == current {
+            format!("// edit {step}\n{current}")
+        } else {
+            next
+        };
+        let _ = warm.set_file(rel, &next);
+        let mut fresh = SlimeDb::new();
+        let _ = fresh.set_file(rel, &next);
+        compare(&warm, &fresh, wr.file, &format!("hash_probe step {step}"), step);
+        current = next;
+    }
+
+    // Deterministic case: shrink the header before `B3_IV` by 401 bytes while
+    // adding 401 bytes between `B3_IV` and `b3_chunk` so `b3_chunk`'s own span
+    // is unchanged while `B3_IV` shifts by -401 bytes.
+    let anchor = orig.find("const B3_IV").expect("B3_IV");
+    let fn_anchor = orig.find("fn b3_chunk").expect("b3_chunk");
+    let tail = &orig[anchor..fn_anchor];
+    let fn_tail = &orig[fn_anchor..];
+    let pad = format!("// {}\n", "x".repeat(397)); // 401 bytes
+    assert_eq!(pad.len(), 401);
+    let step1 = format!("{pad}{}{tail}{fn_tail}", &orig[..anchor]);
+    let step2 = format!("{}{tail}{pad}{fn_tail}", &orig[..anchor]);
+    let mut det_warm = SlimeDb::new();
+    let dw = det_warm.set_file(rel, &step1);
+    let _ = det_warm.set_file(rel, &step2);
+    let mut det_fresh = SlimeDb::new();
+    let _ = det_fresh.set_file(rel, &step2);
+    compare(&det_warm, &det_fresh, dw.file, "hash_det_const_shift", 2);
+}

@@ -203,7 +203,17 @@ destroy:
   call void @slime_task_pool_destroy(ptr %pool)
   br label %done
 done:
-  ret void
+"#,
+    );
+    if options.target == Target::Native
+        && m.functions
+            .iter()
+            .any(|f| matches!(f.intrinsic, Some(MirIntrinsic::OnceGet { drop_fn: Some(_), .. })))
+    {
+        out.push_str("  call void @__slime_once_destroy()\n");
+    }
+    out.push_str(
+        r#"  ret void
 }
 
 define internal ptr @__slime_default_pool() nounwind #0 {

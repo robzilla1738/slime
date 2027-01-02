@@ -1,0 +1,140 @@
+// Standard 64-bit xxHash (XXH64) — one-shot and streaming.
+const _XXH_P1: u64 = 0x9E3779B185EBCA87u64
+const _XXH_P2: u64 = 0xC2B2AE3D27D4EB4Fu64
+const _XXH_P3: u64 = 0x165667B19E3779F9u64
+const _XXH_P4: u64 = 0x85EBCA77C2B2AE63u64
+const _XXH_P5: u64 = 0x27D4EB2F165667C5u64
+
+fn _xxh_rotl(x: u64, r: u32) -> u64 { (x << r) | (x >> (64u32 - r)) }
+
+fn _xxh_read64(data: [u8], pos: usize) -> u64 {
+    data[pos].to_u64() |
+        (data[pos + 1usize].to_u64() << 8u32) |
+        (data[pos + 2usize].to_u64() << 16u32) |
+        (data[pos + 3usize].to_u64() << 24u32) |
+        (data[pos + 4usize].to_u64() << 32u32) |
+        (data[pos + 5usize].to_u64() << 40u32) |
+        (data[pos + 6usize].to_u64() << 48u32) |
+        (data[pos + 7usize].to_u64() << 56u32)
+}
+
+fn _xxh_read32(data: [u8], pos: usize) -> u64 {
+    data[pos].to_u64() |
+        (data[pos + 1usize].to_u64() << 8u32) |
+        (data[pos + 2usize].to_u64() << 16u32) |
+        (data[pos + 3usize].to_u64() << 24u32)
+}
+
+fn _xxh_round(acc: u64, input: u64) -> u64 {
+    _xxh_rotl(acc.wrapping_add(input.wrapping_mul(_XXH_P2)), 31u32).wrapping_mul(_XXH_P1)
+}
+
+fn _xxh_merge(acc: u64, val: u64) -> u64 {
+    (acc ^ _xxh_round(0u64, val)).wrapping_mul(_XXH_P1).wrapping_add(_XXH_P4)
+}
+
+fn _xxh_avalanche(h0: u64) -> u64 {
+    let mut h = (h0 ^ (h0 >> 33u32)).wrapping_mul(_XXH_P2)
+    h = (h ^ (h >> 29u32)).wrapping_mul(_XXH_P3)
+    h ^ (h >> 32u32)
+}
+
+@copy
+pub struct _BloodXxh64 {
+    seed: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    total_len: u64,
+    mem: [u8; 32],
+    mem_len: usize,
+}
+
+impl _BloodXxh64 {
+    pub fn new(seed: u64) -> _BloodXxh64 {
+        _BloodXxh64 {
+            seed: seed,
+            v1: seed.wrapping_add(_XXH_P1).wrapping_add(_XXH_P2),
+            v2: seed.wrapping_add(_XXH_P2),
+            v3: seed,
+            v4: seed.wrapping_sub(_XXH_P1),
+            total_len: 0u64,
+            mem: [0u8; 32],
+            mem_len: 0usize,
+        }
+    }
+
+    pub fn update(mut self, data: [u8]) {
+        let n = data.len()
+        self.total_len = self.total_len.wrapping_add(n.to_u64())
+        let mut p = 0usize
+        if self.mem_len + n < 32usize {
+            for i in 0usize..n { self.mem[self.mem_len + i] = data[i] }
+            self.mem_len += n
+            return
+        }
+        if self.mem_len > 0usize {
+            let fill = 32usize - self.mem_len
+            for i in 0usize..fill { self.mem[self.mem_len + i] = data[i] }
+            self.v1 = _xxh_round(self.v1, _xxh_read64(self.mem.as_slice(), 0usize))
+            self.v2 = _xxh_round(self.v2, _xxh_read64(self.mem.as_slice(), 8usize))
+            self.v3 = _xxh_round(self.v3, _xxh_read64(self.mem.as_slice(), 16usize))
+            self.v4 = _xxh_round(self.v4, _xxh_read64(self.mem.as_slice(), 24usize))
+            self.mem_len = 0usize
+            p = fill
+        }
+        while p + 32usize <= n {
+            self.v1 = _xxh_round(self.v1, _xxh_read64(data, p))
+            self.v2 = _xxh_round(self.v2, _xxh_read64(data, p + 8usize))
+            self.v3 = _xxh_round(self.v3, _xxh_read64(data, p + 16usize))
+            self.v4 = _xxh_round(self.v4, _xxh_read64(data, p + 24usize))
+            p += 32usize
+        }
+        while p < n {
+            self.mem[self.mem_len] = data[p]
+            self.mem_len += 1usize
+            p += 1usize
+        }
+    }
+
+    pub fn finish(self) -> u64 {
+        let mut h = if self.total_len >= 32u64 {
+            let mut acc = _xxh_rotl(self.v1, 1u32)
+                .wrapping_add(_xxh_rotl(self.v2, 7u32))
+                .wrapping_add(_xxh_rotl(self.v3, 12u32))
+                .wrapping_add(_xxh_rotl(self.v4, 18u32))
+            acc = _xxh_merge(acc, self.v1)
+            acc = _xxh_merge(acc, self.v2)
+            acc = _xxh_merge(acc, self.v3)
+            _xxh_merge(acc, self.v4)
+        } else {
+            self.seed.wrapping_add(_XXH_P5)
+        }
+        h = h.wrapping_add(self.total_len)
+        let mut p = 0usize
+        let tail = self.mem.as_slice()
+        while p + 8usize <= self.mem_len {
+            let k1 = _xxh_round(0u64, _xxh_read64(tail, p))
+            h = _xxh_rotl(h ^ k1, 27u32).wrapping_mul(_XXH_P1).wrapping_add(_XXH_P4)
+            p += 8usize
+        }
+        if p + 4usize <= self.mem_len {
+            h = _xxh_rotl(h ^ _xxh_read32(tail, p).wrapping_mul(_XXH_P1), 23u32)
+                .wrapping_mul(_XXH_P2)
+                .wrapping_add(_XXH_P3)
+            p += 4usize
+        }
+        while p < self.mem_len {
+            h = _xxh_rotl(h ^ tail[p].to_u64().wrapping_mul(_XXH_P5), 11u32).wrapping_mul(_XXH_P1)
+            p += 1usize
+        }
+        _xxh_avalanche(h)
+    }
+}
+
+fn _blood_xxh64(data: [u8], seed: u64) -> u64 {
+    let mut h = _BloodXxh64.new(seed)
+    h.update(data)
+    h.finish()
+}

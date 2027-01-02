@@ -111,17 +111,45 @@ struct SvgFilter {
     saturate: f32,
 }
 
+struct AttrSelector {
+    name_lower: String,
+    // 0=[attr], 1==, 2=~=, 3=|=, 4=^=, 5=$=, 6=*=
+    op: u8,
+    value: String,
+}
+
+struct CompoundSelector {
+    tag_lower: String,
+    ids: Vec<String>,
+    classes: Vec<String>,
+    attrs: Vec<AttrSelector>,
+    first_child: bool,
+    last_child: bool,
+}
+
 struct CssRule {
-    sel: String,
+    parts: Vec<CompoundSelector>,
+    // combs[k] connects parts[k] to parts[k + 1]: ' '=32, '>'=62, '+'=43, '~'=126
+    combs: Vec<u8>,
     specificity: u32,
     order: usize,
     decls: String,
 }
 
+@copy
+struct MatchFrame {
+    pi: usize,
+    lvl: usize,
+    pos: usize,
+}
+
 struct AncestorNode {
+    ev_idx: usize,
     tag: String,
     id: String,
     classes: String,
+    sib_pos: usize,
+    is_last: bool,
 }
 
 @copy
@@ -134,12 +162,16 @@ struct StyleState {
     stroke: RgbaColor,
     stroke_current: bool,
     stroke_width: f32,
+    stroke_linecap: u8,
+    stroke_linejoin: u8,
     opacity: f32,
     fill_opacity: f32,
     stroke_opacity: f32,
     even_odd: bool,
+    font_family: u8,
     font_size: f32,
     text_anchor: u8,
+    visibility: u8,
     clip_idx: i32,
     filter_idx: i32,
 }
@@ -154,15 +186,30 @@ fn default_style() -> StyleState {
         stroke: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: true },
         stroke_current: false,
         stroke_width: 1.0f32,
+        stroke_linecap: 0u8,
+        stroke_linejoin: 0u8,
         opacity: 1.0f32,
         fill_opacity: 1.0f32,
         stroke_opacity: 1.0f32,
         even_odd: false,
+        font_family: 0u8,
         font_size: 16.0f32,
         text_anchor: 0u8,
+        visibility: 0u8,
         clip_idx: -1i32,
         filter_idx: -1i32,
     }
+}
+
+@copy
+struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+struct Subpath {
+    pts: Vec<Vec2>,
+    closed: bool,
 }
 
 @copy
@@ -226,26 +273,25 @@ fn parse_float_at(b: [u8], start: usize) -> Result<(f32, usize), MediaError> {
         return Err(media_err(.InvalidData, i, 801u32))
     }
     if i < n && (b[i] == 101u8 || b[i] == 69u8) {
-        i += 1usize
-        let mut esign = 1i32
-        if i < n && b[i] == 45u8 { esign = -1i32; i += 1usize }
-        else if i < n && b[i] == 43u8 { i += 1usize }
-        let mut exp = 0i32
-        let mut edigits = 0usize
-        while i < n && is_digit(b[i]) {
-            if exp < 1000i32 {
-                exp = exp * 10i32 + (b[i] - 48u8).to_i32()
-            }
+        let mut ej = i + 1usize
+        if ej < n && (b[ej] == 45u8 || b[ej] == 43u8) { ej += 1usize }
+        if ej < n && is_digit(b[ej]) {
             i += 1usize
-            edigits += 1usize
+            let mut esign = 1i32
+            if i < n && b[i] == 45u8 { esign = -1i32; i += 1usize }
+            else if i < n && b[i] == 43u8 { i += 1usize }
+            let mut exp = 0i32
+            while i < n && is_digit(b[i]) {
+                if exp < 1000i32 {
+                    exp = exp * 10i32 + (b[i] - 48u8).to_i32()
+                }
+                i += 1usize
+            }
+            let e_signed = exp * esign
+            if e_signed > 38i32 { return Err(media_err(.InvalidData, i, 803u32)) }
+            if e_signed < -38i32 { val = 0.0f64 }
+            else { val *= pow(10.0f64, e_signed.to_f64()) }
         }
-        if edigits == 0usize {
-            return Err(media_err(.InvalidData, i, 802u32))
-        }
-        let e_signed = exp * esign
-        if e_signed > 38i32 { return Err(media_err(.InvalidData, i, 803u32)) }
-        if e_signed < -38i32 { val = 0.0f64 }
-        else { val *= pow(10.0f64, e_signed.to_f64()) }
     }
     Ok(((sign * val).to_f32(), i))
 }
@@ -718,51 +764,196 @@ fn is_current_color(val: str) -> bool {
     low.as_str() == "currentcolor"
 }
 
-fn parse_color_or_current(val: str, current: RgbaColor) -> Result<RgbaColor, MediaError> {
-    if is_current_color(val) {
-        return Ok(current)
+fn is_inherit(val: str) -> bool {
+    let low = normalize_tag_local_lower(trim_ascii_ws(val))
+    low.as_str() == "inherit"
+}
+
+fn parse_color_or_current(val: str, parent_color: RgbaColor) -> Result<RgbaColor, MediaError> {
+    if is_inherit(val) || is_current_color(val) {
+        return Ok(parent_color)
     }
     parse_svg_color(val)
 }
 
-fn apply_style_decl(key: str, val: str, base: StyleState) -> Result<StyleState, MediaError> {
-    let mut st = base
-    if key == "color" {
-        st.color = parse_color_or_current(val, st.color)?
-    } else if key == "fill" {
-        if is_current_color(val) {
-            st.fill_current = true
-        } else {
-            st.fill = parse_svg_color(val)?
-            st.fill_current = false
+fn parse_font_size(val: str, parent_fs: f32) -> Result<f32, MediaError> {
+    let t = trim_ascii_ws(val)
+    let b = t.as_bytes()
+    let (v, i) = parse_float_at(b, 0usize)?
+    let rest_s = normalize_tag_local_lower(trim_ascii_ws(t[i..b.len()]))
+    let rest = rest_s.as_str()
+    if rest == "em" {
+        Ok(v * parent_fs)
+    } else if rest == "%" {
+        Ok(v * parent_fs / 100.0f32)
+    } else {
+        parse_length(t)
+    }
+}
+
+fn parse_font_family(val: str) -> u8 {
+    let b = val.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        let mut quote = 0u8
+        let mut e = i
+        while e < b.len() {
+            let c = b[e]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 44u8 {
+                break
+            }
+            e += 1usize
         }
-        st.fill_grad = -1i32
+        let mut item = trim_ascii_ws(val[i..e])
+        let ib = item.as_bytes()
+        if ib.len() >= 2usize &&
+            ((ib[0usize] == 34u8 && ib[ib.len() - 1usize] == 34u8) ||
+             (ib[0usize] == 39u8 && ib[ib.len() - 1usize] == 39u8))
+        {
+            item = trim_ascii_ws(item[1usize..(ib.len() - 1usize)])
+        }
+        let mut low = String.new()
+        let jb = item.as_bytes()
+        let mut j = 0usize
+        while j < jb.len() {
+            let _ = low.push_scalar(to_lower_ascii_byte(jb[j]).to_u32())
+            j += 1usize
+        }
+        let fam = low.as_str()
+        if fam == "sans-serif" || fam == "arial" || fam == "helvetica" || fam == "helvetica neue" || fam == "verdana" || fam == "inter" {
+            return 0u8
+        }
+        if fam == "serif" || fam == "times" || fam == "times new roman" || fam == "georgia" || fam == "garamond" || fam == "palatino" {
+            return 1u8
+        }
+        if fam == "monospace" || fam == "courier" || fam == "courier new" || fam == "consolas" || fam == "menlo" || fam == "monaco" {
+            return 2u8
+        }
+        i = e + 1usize
+    }
+    0u8
+}
+
+fn apply_style_decl(key: str, val: str, base: StyleState, parent: StyleState) -> Result<StyleState, MediaError> {
+    let mut st = base
+    let v = trim_ascii_ws(val)
+    let vlow_s = normalize_tag_local_lower(v)
+    let vlow = vlow_s.as_str()
+    let inh = vlow == "inherit"
+    if key == "color" {
+        st.color = if inh || vlow == "currentcolor" { parent.color } else { parse_svg_color(v)? }
+    } else if key == "fill" {
+        if inh {
+            st.fill = parent.fill
+            st.fill_grad = parent.fill_grad
+            st.fill_current = false
+        } else if vlow == "currentcolor" {
+            st.fill_current = true
+            st.fill_grad = -1i32
+        } else {
+            st.fill = parse_svg_color(v)?
+            st.fill_current = false
+            st.fill_grad = -1i32
+        }
     } else if key == "stroke" {
-        if is_current_color(val) {
+        if inh {
+            st.stroke = parent.stroke
+            st.stroke_current = false
+        } else if vlow == "currentcolor" {
             st.stroke_current = true
         } else {
-            st.stroke = parse_svg_color(val)?
+            st.stroke = parse_svg_color(v)?
             st.stroke_current = false
         }
     } else if key == "stroke-width" {
-        let w = parse_length(val)?
-        if w >= 0.0f32 { st.stroke_width = w }
+        if inh {
+            st.stroke_width = parent.stroke_width
+        } else {
+            let w = parse_length(v)?
+            if w >= 0.0f32 { st.stroke_width = w }
+        }
+    } else if key == "stroke-linecap" {
+        if inh {
+            st.stroke_linecap = parent.stroke_linecap
+        } else if vlow == "round" {
+            st.stroke_linecap = 1u8
+        } else if vlow == "square" {
+            st.stroke_linecap = 2u8
+        } else if vlow == "butt" {
+            st.stroke_linecap = 0u8
+        }
+    } else if key == "stroke-linejoin" {
+        if inh {
+            st.stroke_linejoin = parent.stroke_linejoin
+        } else if vlow == "round" {
+            st.stroke_linejoin = 1u8
+        } else if vlow == "bevel" {
+            st.stroke_linejoin = 2u8
+        } else if vlow == "miter" {
+            st.stroke_linejoin = 0u8
+        }
     } else if key == "opacity" {
-        let (o, _) = parse_float_at(val.as_bytes(), 0usize)?
-        st.opacity = clamp(st.opacity * clamp(o, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+        if inh {
+            st.opacity = parent.opacity
+        } else {
+            let (o, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.opacity = clamp(parent.opacity * clamp(o, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+        }
     } else if key == "fill-opacity" {
-        let (o, _) = parse_float_at(val.as_bytes(), 0usize)?
-        st.fill_opacity = clamp(o, 0.0f32, 1.0f32)
+        if inh {
+            st.fill_opacity = parent.fill_opacity
+        } else {
+            let (o, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.fill_opacity = clamp(o, 0.0f32, 1.0f32)
+        }
     } else if key == "stroke-opacity" {
-        let (o, _) = parse_float_at(val.as_bytes(), 0usize)?
-        st.stroke_opacity = clamp(o, 0.0f32, 1.0f32)
+        if inh {
+            st.stroke_opacity = parent.stroke_opacity
+        } else {
+            let (o, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.stroke_opacity = clamp(o, 0.0f32, 1.0f32)
+        }
     } else if key == "fill-rule" {
-        st.even_odd = val == "evenodd"
+        if inh {
+            st.even_odd = parent.even_odd
+        } else if vlow == "evenodd" {
+            st.even_odd = true
+        } else if vlow == "nonzero" {
+            st.even_odd = false
+        }
+    } else if key == "font-family" {
+        st.font_family = if inh { parent.font_family } else { parse_font_family(v) }
     } else if key == "font-size" {
-        let fs = parse_length(val)?
-        if fs > 0.0f32 { st.font_size = fs }
+        if inh {
+            st.font_size = parent.font_size
+        } else {
+            let fs = parse_font_size(v, parent.font_size)?
+            if fs > 0.0f32 { st.font_size = fs }
+        }
     } else if key == "text-anchor" {
-        st.text_anchor = if val == "middle" { 1u8 } else if val == "end" { 2u8 } else { 0u8 }
+        if inh {
+            st.text_anchor = parent.text_anchor
+        } else if vlow == "middle" {
+            st.text_anchor = 1u8
+        } else if vlow == "end" {
+            st.text_anchor = 2u8
+        } else if vlow == "start" {
+            st.text_anchor = 0u8
+        }
+    } else if key == "visibility" {
+        if inh {
+            st.visibility = parent.visibility
+        } else if vlow == "hidden" {
+            st.visibility = 1u8
+        } else if vlow == "collapse" {
+            st.visibility = 2u8
+        } else if vlow == "visible" {
+            st.visibility = 0u8
+        }
     }
     Ok(st)
 }
@@ -787,7 +978,7 @@ fn split_important(raw: str) -> (str, bool) {
     (raw, false)
 }
 
-fn parse_decl_pass(style_str: str, base: StyleState, want_important: bool) -> Result<StyleState, MediaError> {
+fn parse_decl_pass(style_str: str, base: StyleState, parent: StyleState, want_important: bool) -> Result<StyleState, MediaError> {
     if has_forbidden_css(style_str) {
         return Err(media_err(.SecurityViolation, 0usize, 831u32))
     }
@@ -796,8 +987,20 @@ fn parse_decl_pass(style_str: str, base: StyleState, want_important: bool) -> Re
     let mut start = 0usize
     while start < b.len() {
         let mut end = start
-        while end < b.len() && b[end] != 59u8 {
+        let mut quote = 0u8
+        while end < b.len() {
+            let c = b[end]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 59u8 {
+                break
+            }
             end += 1usize
+        }
+        if quote != 0u8 {
+            return Err(media_err(.InvalidData, start, 834u32))
         }
         let decl = trim_ascii_ws(style_str[start..end])
         let db = decl.as_bytes()
@@ -817,7 +1020,7 @@ fn parse_decl_pass(style_str: str, base: StyleState, want_important: bool) -> Re
                 let (v, is_imp) = split_important(v_raw)
                 if is_imp == want_important {
                     let k_low = normalize_tag_local_lower(k_raw)
-                    st = apply_style_decl(k_low.as_str(), v, st)?
+                    st = apply_style_decl(k_low.as_str(), v, st, parent)?
                 }
             }
         }
@@ -845,66 +1048,280 @@ fn find_filter_idx(filters: [SvgFilter], id: str) -> i32 {
 }
 
 fn is_sel_ws(c: u8) -> bool {
-    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 12u8 || c == 13u8
 }
 
-// Compute CSS3 specificity (ids << 16 | classes << 8 | tags) across descendant parts.
-fn selector_specificity(sel: str) -> u32 {
+fn is_css_ident_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) ||
+        (c >= 48u8 && c <= 57u8) ||
+        c == 45u8 || c == 95u8 || c >= 128u8
+}
+
+fn is_css_combinator(c: u8) -> bool {
+    c == 62u8 || c == 43u8 || c == 126u8
+}
+
+fn parse_attr_selector(sel: str, b: [u8], start: usize) -> Result<(AttrSelector, usize), MediaError> {
+    let mut i = start + 1usize
+    while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+    let name_start = i
+    while i < b.len() && (is_css_ident_byte(b[i]) || b[i] == 58u8) { i += 1usize }
+    if i == name_start {
+        return Err(media_err(.InvalidData, i, 834u32))
+    }
+    let name_lower = normalize_tag_local_lower(sel[name_start..i])
+    while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+    if i >= b.len() {
+        return Err(media_err(.InvalidData, start, 834u32))
+    }
+    if b[i] == 93u8 {
+        return Ok((AttrSelector { name_lower, op: 0u8, value: String.new() }, i + 1usize))
+    }
+    let mut op = 0u8
+    if b[i] == 61u8 {
+        op = 1u8
+        i += 1usize
+    } else if i + 1usize < b.len() && b[i + 1usize] == 61u8 {
+        let c = b[i]
+        if c == 126u8 { op = 2u8 }
+        else if c == 124u8 { op = 3u8 }
+        else if c == 94u8 { op = 4u8 }
+        else if c == 36u8 { op = 5u8 }
+        else if c == 42u8 { op = 6u8 }
+        else { return Err(media_err(.InvalidData, i, 834u32)) }
+        i += 2usize
+    } else {
+        return Err(media_err(.InvalidData, i, 834u32))
+    }
+    while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+    if i >= b.len() {
+        return Err(media_err(.InvalidData, start, 834u32))
+    }
+    let mut val = String.new()
+    if b[i] == 34u8 || b[i] == 39u8 {
+        let q = b[i]
+        i += 1usize
+        let vs = i
+        while i < b.len() && b[i] != q { i += 1usize }
+        if i >= b.len() {
+            return Err(media_err(.InvalidData, vs, 834u32))
+        }
+        val = String.from(sel[vs..i])
+        i += 1usize
+    } else {
+        let vs = i
+        while i < b.len() && !is_sel_ws(b[i]) && b[i] != 93u8 {
+            if b[i] == 34u8 || b[i] == 39u8 || b[i] == 91u8 || b[i] == 61u8 {
+                return Err(media_err(.InvalidData, i, 834u32))
+            }
+            i += 1usize
+        }
+        if i == vs {
+            return Err(media_err(.InvalidData, i, 834u32))
+        }
+        val = String.from(sel[vs..i])
+    }
+    while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+    if i >= b.len() || b[i] != 93u8 {
+        return Err(media_err(.InvalidData, start, 834u32))
+    }
+    Ok((AttrSelector { name_lower, op, value: val }, i + 1usize))
+}
+
+fn parse_css_selector(sel: str, order: usize, decls: str) -> Result<CssRule, MediaError> {
     let b = sel.as_bytes()
-    let mut ids = 0u32
-    let mut classes = 0u32
-    let mut tags = 0u32
     let mut i = 0usize
+    while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+    if i >= b.len() {
+        return Err(media_err(.InvalidData, 0usize, 834u32))
+    }
+    let mut parts: Vec<CompoundSelector> = Vec.new()
+    let mut combs: Vec<u8> = Vec.new()
+    let mut ids_spec = 0u32
+    let mut cls_spec = 0u32
+    let mut tag_spec = 0u32
     while i < b.len() {
-        while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
-        let start = i
-        while i < b.len() && !is_sel_ws(b[i]) { i += 1usize }
-        let mut p = start
-        while p < i {
-            let c = b[p]
-            if c == 35u8 {
-                p += 1usize
-                while p < i && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
-                if ids < 255u32 { ids += 1u32 }
-            } else if c == 46u8 {
-                p += 1usize
-                while p < i && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
-                if classes < 255u32 { classes += 1u32 }
-            } else if c == 42u8 {
-                p += 1usize
+        if parts.len() > 0usize {
+            let mut saw_ws = false
+            while i < b.len() && is_sel_ws(b[i]) {
+                saw_ws = true
+                i += 1usize
+            }
+            if i >= b.len() { break }
+            let mut comb = 0u8
+            if is_css_combinator(b[i]) {
+                comb = b[i]
+                i += 1usize
+                while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
+                if i >= b.len() || is_css_combinator(b[i]) {
+                    return Err(media_err(.InvalidData, i, 834u32))
+                }
+            } else if saw_ws {
+                comb = 32u8
             } else {
-                while p < i && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
-                if tags < 255u32 { tags += 1u32 }
+                return Err(media_err(.InvalidData, i, 834u32))
+            }
+            if combs.len() >= 64usize {
+                return Err(media_err(.LimitExceeded, i, 836u32))
+            }
+            combs.push(comb)
+        } else if is_css_combinator(b[i]) {
+            return Err(media_err(.InvalidData, i, 834u32))
+        }
+        let mut comp = CompoundSelector {
+            tag_lower: String.new(),
+            ids: Vec.new(),
+            classes: Vec.new(),
+            attrs: Vec.new(),
+            first_child: false,
+            last_child: false,
+        }
+        let mut seen_type = false
+        let mut count_simple = 0usize
+        while i < b.len() && !is_sel_ws(b[i]) && !is_css_combinator(b[i]) {
+            let c = b[i]
+            if c == 42u8 {
+                if seen_type || count_simple > 0usize {
+                    return Err(media_err(.InvalidData, i, 834u32))
+                }
+                seen_type = true
+                count_simple += 1usize
+                i += 1usize
+            } else if c == 35u8 {
+                i += 1usize
+                let s = i
+                while i < b.len() && is_css_ident_byte(b[i]) { i += 1usize }
+                if i == s { return Err(media_err(.InvalidData, i, 834u32)) }
+                comp.ids.push(String.from(sel[s..i]))
+                if ids_spec < 255u32 { ids_spec += 1u32 }
+                count_simple += 1usize
+            } else if c == 46u8 {
+                i += 1usize
+                let s = i
+                while i < b.len() && is_css_ident_byte(b[i]) { i += 1usize }
+                if i == s { return Err(media_err(.InvalidData, i, 834u32)) }
+                comp.classes.push(String.from(sel[s..i]))
+                if cls_spec < 255u32 { cls_spec += 1u32 }
+                count_simple += 1usize
+            } else if c == 91u8 {
+                let (attr_sel, next_i) = parse_attr_selector(sel, b, i)?
+                comp.attrs.push(attr_sel)
+                if cls_spec < 255u32 { cls_spec += 1u32 }
+                count_simple += 1usize
+                i = next_i
+            } else if c == 58u8 {
+                i += 1usize
+                if i >= b.len() || b[i] == 58u8 {
+                    return Err(media_err(.InvalidData, i, 834u32))
+                }
+                let s = i
+                while i < b.len() && is_css_ident_byte(b[i]) { i += 1usize }
+                if i == s { return Err(media_err(.InvalidData, i, 834u32)) }
+                let pseudo = normalize_tag_local_lower(sel[s..i])
+                if pseudo.as_str() == "first-child" {
+                    comp.first_child = true
+                } else if pseudo.as_str() == "last-child" {
+                    comp.last_child = true
+                } else {
+                    return Err(media_err(.InvalidData, s, 834u32))
+                }
+                if cls_spec < 255u32 { cls_spec += 1u32 }
+                count_simple += 1usize
+            } else if is_css_ident_byte(c) {
+                if seen_type || count_simple > 0usize {
+                    return Err(media_err(.InvalidData, i, 834u32))
+                }
+                let s = i
+                while i < b.len() && is_css_ident_byte(b[i]) { i += 1usize }
+                comp.tag_lower = normalize_tag_local_lower(sel[s..i])
+                if tag_spec < 255u32 { tag_spec += 1u32 }
+                seen_type = true
+                count_simple += 1usize
+            } else {
+                return Err(media_err(.InvalidData, i, 834u32))
             }
         }
+        if count_simple == 0usize {
+            return Err(media_err(.InvalidData, i, 834u32))
+        }
+        parts.push(comp)
     }
-    (ids << 16u32) | (classes << 8u32) | tags
+    if parts.len() == 0usize {
+        return Err(media_err(.InvalidData, 0usize, 834u32))
+    }
+    let specificity = (ids_spec << 16u32) | (cls_spec << 8u32) | tag_spec
+    Ok(CssRule {
+        parts: parts,
+        combs: combs,
+        specificity: specificity,
+        order: order,
+        decls: String.from(decls),
+    })
 }
 
-fn compound_matches(part: str, tag: str, id_str: str, cls_str: str) -> bool {
-    let b = part.as_bytes()
-    if b.len() == 0usize { return false }
-    let mut p = 0usize
-    while p < b.len() {
-        let c = b[p]
-        if c == 35u8 {
-            p += 1usize
-            let s = p
-            while p < b.len() && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
-            if p == s || id_str != part[s..p] { return false }
-        } else if c == 46u8 {
-            p += 1usize
-            let s = p
-            while p < b.len() && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
-            if p == s || !class_attr_contains(cls_str, part[s..p]) { return false }
-        } else if c == 42u8 {
-            p += 1usize
-        } else {
-            let s = p
-            while p < b.len() && b[p] != 46u8 && b[p] != 35u8 { p += 1usize }
-            let want = normalize_tag_local_lower(part[s..p])
-            if want.as_str() != tag { return false }
+fn attr_selector_matches(asel: AttrSelector, attrs: [(String, String)]) -> bool {
+    let val_opt = find_attr_ci(attrs, asel.name_lower.as_str())
+    let av_s = match val_opt {
+        Some(v) => v,
+        None => { return false }
+    }
+    let av = av_s.as_str()
+    let want = asel.value.as_str()
+    if asel.op == 0u8 {
+        true
+    } else if asel.op == 1u8 {
+        av == want
+    } else if asel.op == 2u8 {
+        let wb = want.as_bytes()
+        if wb.len() == 0usize { return false }
+        let mut wi = 0usize
+        while wi < wb.len() {
+            if is_sel_ws(wb[wi]) { return false }
+            wi += 1usize
         }
+        class_attr_contains(av, want)
+    } else if asel.op == 3u8 {
+        av == want || (av.len() > want.len() && av.starts_with(want) && av.as_bytes()[want.len()] == 45u8)
+    } else if asel.op == 4u8 {
+        want.len() > 0usize && av.starts_with(want)
+    } else if asel.op == 5u8 {
+        want.len() > 0usize && av.ends_with(want)
+    } else if asel.op == 6u8 {
+        want.len() > 0usize && bytes_contain(av.as_bytes(), want)
+    } else {
+        false
+    }
+}
+
+fn compound_matches(
+    part: CompoundSelector,
+    tag: str,
+    id_str: str,
+    cls_str: str,
+    attrs: [(String, String)],
+    is_first: bool,
+    is_last: bool,
+) -> bool {
+    if part.tag_lower.as_str().len() > 0usize && part.tag_lower.as_str() != tag {
+        return false
+    }
+    if part.first_child && !is_first { return false }
+    if part.last_child && !is_last { return false }
+    let mut i = 0usize
+    while i < part.ids.len() {
+        if id_str != part.ids[i].as_str() { return false }
+        i += 1usize
+    }
+    i = 0usize
+    while i < part.classes.len() {
+        if !class_attr_contains(cls_str, part.classes[i].as_str()) { return false }
+        i += 1usize
+    }
+    i = 0usize
+    while i < part.attrs.len() {
+        if !attr_selector_matches(part.attrs[i], attrs) { return false }
+        i += 1usize
     }
     true
 }
@@ -917,7 +1334,30 @@ fn parse_stylesheet_rules(css: str, mut rules: Vec<CssRule>) -> Result<(), Media
     let mut pos = 0usize
     while pos < b.len() {
         let mut lb = pos
-        while lb < b.len() && b[lb] != 123u8 { lb += 1usize }
+        let mut quote = 0u8
+        let mut brackets = 0usize
+        while lb < b.len() {
+            let c = b[lb]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 91u8 {
+                if brackets > 0usize { return Err(media_err(.InvalidData, lb, 834u32)) }
+                brackets = 1usize
+            } else if c == 93u8 {
+                if brackets == 0usize { return Err(media_err(.InvalidData, lb, 834u32)) }
+                brackets = 0usize
+            } else if c == 123u8 {
+                break
+            } else if c == 125u8 {
+                return Err(media_err(.InvalidData, lb, 834u32))
+            }
+            lb += 1usize
+        }
+        if quote != 0u8 || brackets != 0usize {
+            return Err(media_err(.InvalidData, pos, 834u32))
+        }
         let sel_all = trim_ascii_ws(css[pos..lb])
         if lb >= b.len() {
             if sel_all.len() > 0usize {
@@ -926,29 +1366,52 @@ fn parse_stylesheet_rules(css: str, mut rules: Vec<CssRule>) -> Result<(), Media
             break
         }
         let mut rb = lb + 1usize
-        while rb < b.len() && b[rb] != 125u8 {
-            if b[rb] == 123u8 { return Err(media_err(.InvalidData, rb, 834u32)) }
+        let mut dquote = 0u8
+        while rb < b.len() {
+            let c = b[rb]
+            if dquote != 0u8 {
+                if c == dquote { dquote = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                dquote = c
+            } else if c == 123u8 {
+                return Err(media_err(.InvalidData, rb, 834u32))
+            } else if c == 125u8 {
+                break
+            }
             rb += 1usize
         }
-        if rb >= b.len() {
+        if dquote != 0u8 || rb >= b.len() {
             return Err(media_err(.InvalidData, lb, 834u32))
         }
         let decls = trim_ascii_ws(css[(lb + 1usize)..rb])
         let sb = sel_all.as_bytes()
+        if sb.len() == 0usize {
+            return Err(media_err(.InvalidData, pos, 834u32))
+        }
         let mut sp = 0usize
-        while sp < sb.len() {
+        while sp <= sb.len() {
             let mut se = sp
-            while se < sb.len() && sb[se] != 44u8 { se += 1usize }
-            let one = trim_ascii_ws(sel_all[sp..se])
-            if one.len() > 0usize {
-                let ord = rules.len()
-                rules.push(CssRule {
-                    sel: String.from(one),
-                    specificity: selector_specificity(one),
-                    order: ord,
-                    decls: String.from(decls),
-                })
+            let mut sq = 0u8
+            let mut br = 0usize
+            while se < sb.len() {
+                let c = sb[se]
+                if sq != 0u8 {
+                    if c == sq { sq = 0u8 }
+                } else if c == 34u8 || c == 39u8 {
+                    sq = c
+                } else if c == 91u8 {
+                    br = 1usize
+                } else if c == 93u8 {
+                    br = 0usize
+                } else if c == 44u8 && br == 0usize {
+                    break
+                }
+                se += 1usize
             }
+            let one = trim_ascii_ws(sel_all[sp..se])
+            let rule = parse_css_selector(one, rules.len(), decls)?
+            rules.push(rule)
+            if se >= sb.len() { break }
             sp = se + 1usize
         }
         pos = rb + 1usize
@@ -968,50 +1431,199 @@ fn class_attr_contains(cls: str, want: str) -> bool {
     false
 }
 
-fn rule_matches(sel: str, ancestors: [AncestorNode], tag: str, id_str: str, cls_str: str) -> bool {
-    let b = sel.as_bytes()
-    let mut starts: Vec<usize> = Vec.new()
-    let mut ends: Vec<usize> = Vec.new()
-    let mut i = 0usize
-    while i < b.len() {
-        while i < b.len() && is_sel_ws(b[i]) { i += 1usize }
-        let s = i
-        while i < b.len() && !is_sel_ws(b[i]) { i += 1usize }
-        if i > s {
-            starts.push(s)
-            ends.push(i)
+fn is_last_element_sibling(events: [XmlEvent], ends: [usize], ev_idx: usize) -> bool {
+    if ev_idx >= ends.len() { return true }
+    let mut j = ends[ev_idx]
+    while j < events.len() {
+        match events[j] {
+            .Text(_) => { j += 1usize }
+            .StartElem { name: _, attrs: _, self_closing: _ } => { return false }
+            .EndElem { name: _ } => { return true }
         }
-    }
-    if starts.len() == 0usize { return false }
-    let last = starts.len() - 1usize
-    if !compound_matches(sel[starts[last]..ends[last]], tag, id_str, cls_str) {
-        return false
-    }
-    let mut anc_idx = ancestors.len()
-    let mut pi = last
-    while pi > 0usize {
-        pi -= 1usize
-        let part = sel[starts[pi]..ends[pi]]
-        let mut found = false
-        while anc_idx > 0usize {
-            anc_idx -= 1usize
-            if compound_matches(part, ancestors[anc_idx].tag.as_str(), ancestors[anc_idx].id.as_str(), ancestors[anc_idx].classes.as_str()) {
-                found = true
-                break
-            }
-        }
-        if !found { return false }
     }
     true
 }
 
-fn collect_matched_rules(rules: [CssRule], ancestors: [AncestorNode], tag: str, attrs: [(String, String)]) -> Vec<usize> {
+fn node_matches_compound(
+    part: CompoundSelector,
+    events: [XmlEvent],
+    ancestors: [AncestorNode],
+    sibling_stack: [Vec<usize>],
+    cur_depth: usize,
+    cur_ev_idx: usize,
+    cur_tag: str,
+    cur_id: str,
+    cur_cls: str,
+    cur_is_last: bool,
+    lvl: usize,
+    pos: usize,
+) -> bool {
+    let cur_sib_len = sibling_stack[cur_depth].len()
+    if lvl == cur_depth && pos == cur_sib_len {
+        return match events[cur_ev_idx] {
+            .StartElem { name: _, attrs, self_closing: _ } => {
+                compound_matches(part, cur_tag, cur_id, cur_cls, attrs.as_slice(), pos == 0usize, cur_is_last)
+            }
+            _ => false,
+        }
+    }
+    if lvl < cur_depth && pos == ancestors[lvl].sib_pos {
+        let ev_idx = ancestors[lvl].ev_idx
+        return match events[ev_idx] {
+            .StartElem { name: _, attrs, self_closing: _ } => {
+                compound_matches(
+                    part,
+                    ancestors[lvl].tag.as_str(),
+                    ancestors[lvl].id.as_str(),
+                    ancestors[lvl].classes.as_str(),
+                    attrs.as_slice(),
+                    pos == 0usize,
+                    ancestors[lvl].is_last,
+                )
+            }
+            _ => false,
+        }
+    }
+    let ev_idx = sibling_stack[lvl][pos]
+    match events[ev_idx] {
+        .StartElem { name, attrs, self_closing: _ } => {
+            let tag_s = normalize_tag_local_lower(name.as_str())
+            let id_s = match find_attr_ci(attrs.as_slice(), "id") { Some(v) => v, None => String.new() }
+            let cls_s = match find_attr_ci(attrs.as_slice(), "class") { Some(v) => v, None => String.new() }
+            compound_matches(part, tag_s.as_str(), id_s.as_str(), cls_s.as_str(), attrs.as_slice(), pos == 0usize, false)
+        }
+        _ => false,
+    }
+}
+
+fn rule_matches(
+    rule: CssRule,
+    events: [XmlEvent],
+    ancestors: [AncestorNode],
+    sibling_stack: [Vec<usize>],
+    cur_ev_idx: usize,
+    cur_tag: str,
+    cur_id: str,
+    cur_cls: str,
+    cur_is_last: bool,
+) -> bool {
+    if rule.parts.len() == 0usize { return false }
+    let d = ancestors.len()
+    let cur_sib_pos = sibling_stack[d].len()
+    let last = rule.parts.len() - 1usize
+    if !node_matches_compound(
+        rule.parts[last], events, ancestors, sibling_stack, d,
+        cur_ev_idx, cur_tag, cur_id, cur_cls, cur_is_last, d, cur_sib_pos,
+    ) {
+        return false
+    }
+    if last == 0usize { return true }
+    let mut frames: Vec<MatchFrame> = Vec.new()
+    let mut steps = 0usize
+    let mut pi = last
+    let mut lvl = d
+    let mut pos = cur_sib_pos
+    while true {
+        if pi == 0usize { return true }
+        steps += 1usize
+        if steps > 64usize { return false }
+        let comb = rule.combs[pi - 1usize]
+        let mut advanced = false
+        if comb == 62u8 {
+            if lvl > 0usize {
+                let nl = lvl - 1usize
+                let np = ancestors[nl].sib_pos
+                if node_matches_compound(
+                    rule.parts[pi - 1usize], events, ancestors, sibling_stack, d,
+                    cur_ev_idx, cur_tag, cur_id, cur_cls, cur_is_last, nl, np,
+                ) {
+                    pi -= 1usize
+                    lvl = nl
+                    pos = np
+                    advanced = true
+                }
+            }
+        } else if comb == 43u8 {
+            if pos > 0usize {
+                let np = pos - 1usize
+                if node_matches_compound(
+                    rule.parts[pi - 1usize], events, ancestors, sibling_stack, d,
+                    cur_ev_idx, cur_tag, cur_id, cur_cls, cur_is_last, lvl, np,
+                ) {
+                    pi -= 1usize
+                    pos = np
+                    advanced = true
+                }
+            }
+        } else if comb == 32u8 {
+            let mut nl = lvl
+            while nl > 0usize {
+                nl -= 1usize
+                let np = ancestors[nl].sib_pos
+                if node_matches_compound(
+                    rule.parts[pi - 1usize], events, ancestors, sibling_stack, d,
+                    cur_ev_idx, cur_tag, cur_id, cur_cls, cur_is_last, nl, np,
+                ) {
+                    if nl > 0usize {
+                        frames.push(MatchFrame { pi: pi, lvl: nl, pos: 0usize })
+                    }
+                    pi -= 1usize
+                    lvl = nl
+                    pos = np
+                    advanced = true
+                    break
+                }
+            }
+        } else if comb == 126u8 {
+            let mut np = pos
+            while np > 0usize {
+                np -= 1usize
+                if node_matches_compound(
+                    rule.parts[pi - 1usize], events, ancestors, sibling_stack, d,
+                    cur_ev_idx, cur_tag, cur_id, cur_cls, cur_is_last, lvl, np,
+                ) {
+                    if np > 0usize {
+                        frames.push(MatchFrame { pi: pi, lvl: lvl, pos: np })
+                    }
+                    pi -= 1usize
+                    pos = np
+                    advanced = true
+                    break
+                }
+            }
+        }
+        if advanced { continue }
+        match frames.pop() {
+            Some(fr) => {
+                pi = fr.pi
+                lvl = fr.lvl
+                pos = fr.pos
+            }
+            None => { return false }
+        }
+    }
+    false
+}
+
+fn collect_matched_rules(
+    rules: [CssRule],
+    events: [XmlEvent],
+    ancestors: [AncestorNode],
+    sibling_stack: [Vec<usize>],
+    cur_ev_idx: usize,
+    tag: str,
+    attrs: [(String, String)],
+    cur_is_last: bool,
+) -> Vec<usize> {
     let cls_str = match find_attr_ci(attrs, "class") { Some(cs) => cs, None => String.new() }
     let id_str = match find_attr_ci(attrs, "id") { Some(idv) => idv, None => String.new() }
     let mut matched: Vec<usize> = Vec.new()
     let mut ri = 0usize
     while ri < rules.len() {
-        if rule_matches(rules[ri].sel.as_str(), ancestors, tag, id_str.as_str(), cls_str.as_str()) {
+        if rule_matches(
+            rules[ri], events, ancestors, sibling_stack,
+            cur_ev_idx, tag, id_str.as_str(), cls_str.as_str(), cur_is_last,
+        ) {
             matched.push(ri)
         }
         ri += 1usize
@@ -1327,22 +1939,26 @@ fn flush_layer(
 
 fn apply_style_attrs(
     attrs: [(String, String)],
-    base: StyleState,
+    parent: StyleState,
     grads: [SvgGradient],
     clips: [SvgClip],
     filters: [SvgFilter],
     rules: [CssRule],
+    events: [XmlEvent],
     ancestors: [AncestorNode],
+    sibling_stack: [Vec<usize>],
+    cur_ev_idx: usize,
     tag: str,
+    cur_is_last: bool,
 ) -> Result<StyleState, MediaError> {
-    let mut st = base
+    let mut st = parent
     // Inherited fill/stroke carry the parent's computed color, not `currentColor`.
     st.fill_current = false
     st.stroke_current = false
     let mut style_attrs: Vec<String> = Vec.new()
     // Apply `color` first; `currentColor` references resolve after all cascade passes.
     if let Some(cv) = find_attr_ci(attrs, "color") {
-        st.color = parse_color_or_current(cv.as_str(), st.color)?
+        st.color = parse_color_or_current(cv.as_str(), parent.color)?
     }
     let mut i = 0usize
     while i < attrs.len() {
@@ -1363,7 +1979,11 @@ fn apply_style_attrs(
         } else if k == "transform" {
             st.transform = parse_transform(v, st.transform)?
         } else if k == "fill" {
-            if let Some(gid) = parse_local_url_id(v)? {
+            if is_inherit(v) {
+                st.fill = parent.fill
+                st.fill_grad = parent.fill_grad
+                st.fill_current = false
+            } else if let Some(gid) = parse_local_url_id(v)? {
                 let gidx = find_gradient_idx(grads, gid.as_str())
                 st.fill_grad = gidx
                 st.fill_current = false
@@ -1380,7 +2000,10 @@ fn apply_style_attrs(
                 st.fill_grad = -1i32
             }
         } else if k == "stroke" {
-            if let Some(_gid) = parse_local_url_id(v)? {
+            if is_inherit(v) {
+                st.stroke = parent.stroke
+                st.stroke_current = false
+            } else if let Some(_gid) = parse_local_url_id(v)? {
                 st.stroke = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
                 st.stroke_current = false
             } else if is_current_color(v) {
@@ -1406,30 +2029,30 @@ fn apply_style_attrs(
                 return Err(media_err(.SecurityViolation, 0usize, 832u32))
             }
         } else {
-            st = apply_style_decl(k, v, st)?
+            st = apply_style_decl(k, v, st, parent)?
         }
         i += 1usize
     }
     // CSS3 cascade order: normal stylesheet -> normal inline -> !important stylesheet -> !important inline.
-    let matched = collect_matched_rules(rules, ancestors, tag, attrs)
+    let matched = collect_matched_rules(rules, events, ancestors, sibling_stack, cur_ev_idx, tag, attrs, cur_is_last)
     let mut mi = 0usize
     while mi < matched.len() {
-        st = parse_decl_pass(rules[matched[mi]].decls.as_str(), st, false)?
+        st = parse_decl_pass(rules[matched[mi]].decls.as_str(), st, parent, false)?
         mi += 1usize
     }
     let mut si = 0usize
     while si < style_attrs.len() {
-        st = parse_decl_pass(style_attrs[si].as_str(), st, false)?
+        st = parse_decl_pass(style_attrs[si].as_str(), st, parent, false)?
         si += 1usize
     }
     mi = 0usize
     while mi < matched.len() {
-        st = parse_decl_pass(rules[matched[mi]].decls.as_str(), st, true)?
+        st = parse_decl_pass(rules[matched[mi]].decls.as_str(), st, parent, true)?
         mi += 1usize
     }
     si = 0usize
     while si < style_attrs.len() {
-        st = parse_decl_pass(style_attrs[si].as_str(), st, true)?
+        st = parse_decl_pass(style_attrs[si].as_str(), st, parent, true)?
         si += 1usize
     }
     if st.fill_current {
@@ -1477,28 +2100,217 @@ fn push_edge(
     Ok(())
 }
 
-fn push_stroke_segment(
+// Emit triangles with uniform CW winding (cross < 0) so overlapping caps/joins
+// never cancel under nonzero fill.
+fn push_tri_cw(
     mut edges: Vec<Edge>,
     xf: Affine2d,
-    x0: f32, y0: f32,
-    x1: f32, y1: f32,
-    half_w: f32,
+    ax: f32, ay: f32,
+    bx: f32, by: f32,
+    cx: f32, cy: f32,
     max_segs: usize,
 ) -> Result<(), MediaError> {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let len = sqrt(dx * dx + dy * dy)
-    if len <= 0.00001f32 { return Ok(()) }
-    let nx = (0.0f32 - dy) / len * half_w
-    let ny = dx / len * half_w
-    let ax = x0 + nx; let ay = y0 + ny
-    let bx = x1 + nx; let by = y1 + ny
-    let cx = x1 - nx; let cy = y1 - ny
-    let dxp = x0 - nx; let dyp = y0 - ny
-    push_edge(mut edges, xf, ax, ay, bx, by, max_segs)?
-    push_edge(mut edges, xf, bx, by, cx, cy, max_segs)?
-    push_edge(mut edges, xf, cx, cy, dxp, dyp, max_segs)?
-    push_edge(mut edges, xf, dxp, dyp, ax, ay, max_segs)?
+    let cross = (bx.to_f64() - ax.to_f64()) * (cy.to_f64() - ay.to_f64()) -
+        (by.to_f64() - ay.to_f64()) * (cx.to_f64() - ax.to_f64())
+    if cross == 0.0f64 { return Ok(()) }
+    if cross < 0.0f64 {
+        push_edge(mut edges, xf, ax, ay, bx, by, max_segs)?
+        push_edge(mut edges, xf, bx, by, cx, cy, max_segs)?
+        push_edge(mut edges, xf, cx, cy, ax, ay, max_segs)?
+    } else {
+        push_edge(mut edges, xf, ax, ay, cx, cy, max_segs)?
+        push_edge(mut edges, xf, cx, cy, bx, by, max_segs)?
+        push_edge(mut edges, xf, bx, by, ax, ay, max_segs)?
+    }
+    Ok(())
+}
+
+fn push_arc_fan(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    cx: f64, cy: f64,
+    half_w: f64,
+    ang1: f64, dang: f64,
+    steps: usize,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    let mut k = 0usize
+    while k < steps {
+        let a0 = ang1 + dang * (k.to_f64() / steps.to_f64())
+        let a1 = ang1 + dang * ((k + 1usize).to_f64() / steps.to_f64())
+        push_tri_cw(
+            mut edges, xf,
+            cx.to_f32(), cy.to_f32(),
+            (cx + cos(a0) * half_w).to_f32(), (cy + sin(a0) * half_w).to_f32(),
+            (cx + cos(a1) * half_w).to_f32(), (cy + sin(a1) * half_w).to_f32(),
+            max_segs,
+        )?
+        k += 1usize
+    }
+    Ok(())
+}
+
+fn push_stroke_cap(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    px: f64, py: f64,
+    dx: f64, dy: f64,
+    half_w: f64,
+    linecap: u8,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    if linecap == 1u8 {
+        let pi = 3.141592653589793f64
+        let ang = atan2_f64(dy, dx) - pi * 0.5f64
+        push_arc_fan(mut edges, xf, px, py, half_w, ang, pi, 16usize, max_segs)?
+    } else if linecap == 2u8 {
+        let ex = dx * half_w
+        let ey = dy * half_w
+        let nx = (0.0f64 - dy) * half_w
+        let ny = dx * half_w
+        let ax = (px + nx).to_f32(); let ay = (py + ny).to_f32()
+        let bx = (px + ex + nx).to_f32(); let by = (py + ey + ny).to_f32()
+        let cx = (px + ex - nx).to_f32(); let cy = (py + ey - ny).to_f32()
+        let qx = (px - nx).to_f32(); let qy = (py - ny).to_f32()
+        push_tri_cw(mut edges, xf, ax, ay, bx, by, cx, cy, max_segs)?
+        push_tri_cw(mut edges, xf, ax, ay, cx, cy, qx, qy, max_segs)?
+    }
+    Ok(())
+}
+
+fn push_stroke_polyline(
+    mut edges: Vec<Edge>,
+    xf: Affine2d,
+    pts: [Vec2],
+    closed: bool,
+    half_w_f32: f32,
+    linecap: u8,
+    linejoin: u8,
+    max_segs: usize,
+) -> Result<(), MediaError> {
+    if !(half_w_f32 > 0.0f32) || pts.len() < 2usize { return Ok(()) }
+    let hw = half_w_f32.to_f64()
+    let mut clean: Vec<Vec2> = Vec.with_capacity(pts.len())
+    let mut i = 0usize
+    while i < pts.len() {
+        let p = pts[i]
+        if clean.len() == 0usize {
+            clean.push(p)
+        } else {
+            let prev = clean[clean.len() - 1usize]
+            let dx = p.x.to_f64() - prev.x.to_f64()
+            let dy = p.y.to_f64() - prev.y.to_f64()
+            if sqrt(dx * dx + dy * dy) > 0.00001f64 {
+                clean.push(p)
+            }
+        }
+        i += 1usize
+    }
+    if closed && clean.len() >= 2usize {
+        let first = clean[0usize]
+        let last = clean[clean.len() - 1usize]
+        let dx = last.x.to_f64() - first.x.to_f64()
+        let dy = last.y.to_f64() - first.y.to_f64()
+        if !(sqrt(dx * dx + dy * dy) > 0.00001f64) {
+            let _ = clean.pop()
+        }
+    }
+    let n = clean.len()
+    if n < 2usize { return Ok(()) }
+    let is_closed = closed && n >= 3usize
+    let seg_count = if is_closed { n } else { n - 1usize }
+    let mut txs: Vec<f64> = Vec.with_capacity(seg_count)
+    let mut tys: Vec<f64> = Vec.with_capacity(seg_count)
+    i = 0usize
+    while i < seg_count {
+        let p0 = clean[i]
+        let p1 = clean[(i + 1usize) % n]
+        let dx = p1.x.to_f64() - p0.x.to_f64()
+        let dy = p1.y.to_f64() - p0.y.to_f64()
+        let len = sqrt(dx * dx + dy * dy)
+        if !(len > 0.00001f64) {
+            txs.push(0.0f64)
+            tys.push(0.0f64)
+        } else {
+            let tx = dx / len
+            let ty = dy / len
+            txs.push(tx)
+            tys.push(ty)
+            let nx = (0.0f64 - ty) * hw
+            let ny = tx * hw
+            let ax = (p0.x.to_f64() + nx).to_f32(); let ay = (p0.y.to_f64() + ny).to_f32()
+            let bx = (p1.x.to_f64() + nx).to_f32(); let by = (p1.y.to_f64() + ny).to_f32()
+            let cx = (p1.x.to_f64() - nx).to_f32(); let cy = (p1.y.to_f64() - ny).to_f32()
+            let dxp = (p0.x.to_f64() - nx).to_f32(); let dyp = (p0.y.to_f64() - ny).to_f32()
+            push_edge(mut edges, xf, ax, ay, bx, by, max_segs)?
+            push_edge(mut edges, xf, bx, by, cx, cy, max_segs)?
+            push_edge(mut edges, xf, cx, cy, dxp, dyp, max_segs)?
+            push_edge(mut edges, xf, dxp, dyp, ax, ay, max_segs)?
+        }
+        i += 1usize
+    }
+    if !is_closed {
+        if abs(txs[0usize]) + abs(tys[0usize]) > 0.5f64 {
+            let p = clean[0usize]
+            push_stroke_cap(mut edges, xf, p.x.to_f64(), p.y.to_f64(), 0.0f64 - txs[0usize], 0.0f64 - tys[0usize], hw, linecap, max_segs)?
+        }
+        let ls = seg_count - 1usize
+        if abs(txs[ls]) + abs(tys[ls]) > 0.5f64 {
+            let p = clean[n - 1usize]
+            push_stroke_cap(mut edges, xf, p.x.to_f64(), p.y.to_f64(), txs[ls], tys[ls], hw, linecap, max_segs)?
+        }
+    }
+    let pi = 3.141592653589793f64
+    let join_count = if is_closed { n } else { n - 2usize }
+    let mut ji = 0usize
+    while ji < join_count {
+        let s_in = if is_closed { (ji + n - 1usize) % n } else { ji }
+        let s_out = if is_closed { ji } else { ji + 1usize }
+        let v = clean[if is_closed { ji } else { ji + 1usize }]
+        let tix = txs[s_in]; let tiy = tys[s_in]
+        let tox = txs[s_out]; let toy = tys[s_out]
+        if abs(tix) + abs(tiy) > 0.5f64 && abs(tox) + abs(toy) > 0.5f64 {
+            let vx = v.x.to_f64()
+            let vy = v.y.to_f64()
+            let turn = tix * toy - tiy * tox
+            let dot = tix * tox + tiy * toy
+            if abs(turn) <= 0.000001f64 {
+                if dot < 0.0f64 && linejoin == 1u8 {
+                    let ang = atan2_f64(tiy, tix) - pi * 0.5f64
+                    push_arc_fan(mut edges, xf, vx, vy, hw, ang, pi, 16usize, max_segs)?
+                }
+            } else {
+                let sign = if turn > 0.0f64 { -1.0f64 } else { 1.0f64 }
+                let o1x = (0.0f64 - tiy) * sign
+                let o1y = tix * sign
+                let o2x = (0.0f64 - toy) * sign
+                let o2y = tox * sign
+                let ax = vx + o1x * hw
+                let ay = vy + o1y * hw
+                let bx = vx + o2x * hw
+                let by = vy + o2y * hw
+                if linejoin == 1u8 {
+                    let ang1 = atan2_f64(o1y, o1x)
+                    let mut dang = atan2_f64(o2y, o2x) - ang1
+                    while dang > pi { dang -= 2.0f64 * pi }
+                    while dang <= 0.0f64 - pi { dang += 2.0f64 * pi }
+                    let raw = (abs(dang) / (pi / 16.0f64)).ceil()
+                    let steps = if !(raw >= 2.0f64) { 2usize } else if raw >= 16.0f64 { 16usize } else { raw.trunc_i32().to_usize() }
+                    push_arc_fan(mut edges, xf, vx, vy, hw, ang1, dang, steps, max_segs)?
+                } else if linejoin == 0u8 && (1.0f64 + dot) >= 0.125f64 {
+                    // Default SVG stroke-miterlimit is 4.0: sqrt(2 / (1 + dot)) <= 4 <=> 1 + dot >= 0.125.
+                    let s = ((bx - ax) * toy - (by - ay) * tox) / turn
+                    let mx = (ax + s * tix).to_f32()
+                    let my = (ay + s * tiy).to_f32()
+                    push_tri_cw(mut edges, xf, vx.to_f32(), vy.to_f32(), ax.to_f32(), ay.to_f32(), mx, my, max_segs)?
+                    push_tri_cw(mut edges, xf, vx.to_f32(), vy.to_f32(), mx, my, bx.to_f32(), by.to_f32(), max_segs)?
+                } else {
+                    push_tri_cw(mut edges, xf, vx.to_f32(), vy.to_f32(), ax.to_f32(), ay.to_f32(), bx.to_f32(), by.to_f32(), max_segs)?
+                }
+            }
+        }
+        ji += 1usize
+    }
     Ok(())
 }
 
@@ -1896,6 +2708,18 @@ fn glyph_5x7(ch: u8) -> u64 {
     }
 }
 
+@no_alloc
+fn glyph_bit(bits: u64, gx: i32, gy: i32) -> bool {
+    if gx < 0i32 || gx >= 5i32 || gy < 0i32 || gy >= 7i32 { return false }
+    let shift = ((6i32 - gy) * 5i32 + (4i32 - gx)).to_u32()
+    ((bits >> shift) & 1u64) != 0u64
+}
+
+fn text_advance(font_family: u8, font_size: f32) -> f32 {
+    let scale = font_size / 7.0f32
+    if font_family == 2u8 { 7.0f32 * scale } else { 6.0f32 * scale }
+}
+
 fn render_svg_text(
     text: str,
     x_origin: f32,
@@ -1912,7 +2736,8 @@ fn render_svg_text(
         return x_origin
     }
     let scale = st.font_size / 7.0f32
-    let advance = 6.0f32 * scale
+    let advance = text_advance(st.font_family, st.font_size)
+    let gx_off = if st.font_family == 2u8 { 1.0f32 } else { 0.0f32 }
     let total_w = b.len().to_f32() * advance
     if !use_grad && st.fill.none {
         return x_origin + total_w
@@ -1961,12 +2786,22 @@ fn render_svg_text(
             if lx >= 0.0f32 && lx < total_w && ly >= 0.0f32 && ly < st.font_size {
                 let ci = (lx / advance).trunc_i32().to_usize()
                 if ci < b.len() {
-                    let gx = ((lx - ci.to_f32() * advance) / scale).trunc_i32()
-                    let gy = (ly / scale).trunc_i32()
-                    if gx >= 0i32 && gx < 5i32 && gy >= 0i32 && gy < 7i32 {
+                    let gx_f = (lx - ci.to_f32() * advance) / scale - gx_off
+                    let gy_f = ly / scale
+                    if gx_f >= 0.0f32 && gx_f < 5.0f32 && gy_f >= 0.0f32 && gy_f < 7.0f32 {
+                        let gx = gx_f.trunc_i32()
+                        let gy = gy_f.trunc_i32()
                         let bits = glyph_5x7(b[ci])
-                        let shift = ((6i32 - gy) * 5i32 + (4i32 - gx)).to_u32()
-                        if ((bits >> shift) & 1u64) != 0u64 {
+                        let mut on = glyph_bit(bits, gx, gy)
+                        if st.font_family == 1u8 && !on && (gy == 0i32 || gy == 6i32) {
+                            let mid_y = if gy == 0i32 { 1i32 } else { 5i32 }
+                            if (glyph_bit(bits, gx - 1i32, gy) && glyph_bit(bits, gx - 1i32, mid_y)) ||
+                               (glyph_bit(bits, gx + 1i32, gy) && glyph_bit(bits, gx + 1i32, mid_y))
+                            {
+                                on = true
+                            }
+                        }
+                        if on {
                             let dst_i = (py * width + px) * 4usize
                             if use_grad {
                                 let gc = sample_gradient(grads[st.fill_grad.to_usize()], ox, oy, start_x, top_y, total_w, st.font_size)
@@ -1987,10 +2822,21 @@ fn render_svg_text(
     x_origin + total_w
 }
 
-fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, MediaError> {
+fn push_edges_to_subpath(edges: [Edge], start_ei: usize, mut cur_pts: Vec<Vec2>) {
+    let mut k = start_ei
+    while k < edges.len() {
+        cur_pts.push(Vec2 { x: edges[k].x1, y: edges[k].y1 })
+        k += 1usize
+    }
+}
+
+fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<(Vec<Edge>, Vec<Subpath>), MediaError> {
     let b = d.as_bytes()
     let mut i = 0usize
     let mut edges: Vec<Edge> = Vec.new()
+    let mut subpaths: Vec<Subpath> = Vec.new()
+    let mut cur_pts: Vec<Vec2> = Vec.new()
+    let mut has_subpath = false
     let mut cmd = 0u8
     let mut cx = 0.0f32; let mut cy = 0.0f32
     let mut sx = 0.0f32; let mut sy = 0.0f32
@@ -2012,6 +2858,14 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let (y, p2) = parse_float_at(b, p1)?
             i = p2
             if cmd == 109u8 { cx += x; cy += y } else { cx = x; cy = y }
+            if has_subpath {
+                if cur_pts.len() >= 2usize {
+                    subpaths.push(Subpath { pts: cur_pts, closed: false })
+                }
+                cur_pts = Vec.new()
+            }
+            cur_pts.push(Vec2 { x: cx, y: cy })
+            has_subpath = true
             sx = cx; sy = cy
             prev_cmd = cmd
             cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
@@ -2019,23 +2873,38 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let (x, p1) = parse_float_at(b, i)?
             let (y, p2) = parse_float_at(b, p1)?
             i = p2
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let nx = if cmd == 108u8 { cx + x } else { x }
             let ny = if cmd == 108u8 { cy + y } else { y }
             push_edge_raw(mut edges, xf, cx, cy, nx, ny, max_segs)?
+            cur_pts.push(Vec2 { x: nx, y: ny })
             cx = nx; cy = ny
             prev_cmd = cmd
         } else if cmd == 72u8 || cmd == 104u8 {
             let (x, p1) = parse_float_at(b, i)?
             i = p1
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let nx = if cmd == 104u8 { cx + x } else { x }
             push_edge_raw(mut edges, xf, cx, cy, nx, cy, max_segs)?
+            cur_pts.push(Vec2 { x: nx, y: cy })
             cx = nx
             prev_cmd = cmd
         } else if cmd == 86u8 || cmd == 118u8 {
             let (y, p1) = parse_float_at(b, i)?
             i = p1
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let ny = if cmd == 118u8 { cy + y } else { y }
             push_edge_raw(mut edges, xf, cx, cy, cx, ny, max_segs)?
+            cur_pts.push(Vec2 { x: cx, y: ny })
             cy = ny
             prev_cmd = cmd
         } else if cmd == 67u8 || cmd == 99u8 {
@@ -2046,13 +2915,19 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let (x3, p5) = parse_float_at(b, p4)?
             let (y3, p6) = parse_float_at(b, p5)?
             i = p6
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let ax1 = if cmd == 99u8 { cx + x1 } else { x1 }
             let ay1 = if cmd == 99u8 { cy + y1 } else { y1 }
             let ax2 = if cmd == 99u8 { cx + x2 } else { x2 }
             let ay2 = if cmd == 99u8 { cy + y2 } else { y2 }
             let ax3 = if cmd == 99u8 { cx + x3 } else { x3 }
             let ay3 = if cmd == 99u8 { cy + y3 } else { y3 }
+            let start_ei = edges.len()
             flatten_cubic(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, ax3, ay3, max_segs)?
+            push_edges_to_subpath(edges.as_slice(), start_ei, mut cur_pts)
             lcx = ax2; lcy = ay2; cx = ax3; cy = ay3
             prev_cmd = cmd
         } else if cmd == 83u8 || cmd == 115u8 {
@@ -2061,6 +2936,10 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let (x3, p3) = parse_float_at(b, p2)?
             let (y3, p4) = parse_float_at(b, p3)?
             i = p4
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let was_c = prev_cmd == 67u8 || prev_cmd == 99u8 || prev_cmd == 83u8 || prev_cmd == 115u8
             let ax1 = if was_c { 2.0f32 * cx - lcx } else { cx }
             let ay1 = if was_c { 2.0f32 * cy - lcy } else { cy }
@@ -2068,7 +2947,9 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let ay2 = if cmd == 115u8 { cy + y2 } else { y2 }
             let ax3 = if cmd == 115u8 { cx + x3 } else { x3 }
             let ay3 = if cmd == 115u8 { cy + y3 } else { y3 }
+            let start_ei = edges.len()
             flatten_cubic(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, ax3, ay3, max_segs)?
+            push_edges_to_subpath(edges.as_slice(), start_ei, mut cur_pts)
             lcx = ax2; lcy = ay2; cx = ax3; cy = ay3
             prev_cmd = cmd
         } else if cmd == 81u8 || cmd == 113u8 {
@@ -2077,23 +2958,35 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let (x2, p3) = parse_float_at(b, p2)?
             let (y2, p4) = parse_float_at(b, p3)?
             i = p4
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let ax1 = if cmd == 113u8 { cx + x1 } else { x1 }
             let ay1 = if cmd == 113u8 { cy + y1 } else { y1 }
             let ax2 = if cmd == 113u8 { cx + x2 } else { x2 }
             let ay2 = if cmd == 113u8 { cy + y2 } else { y2 }
+            let start_ei = edges.len()
             flatten_quad(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, max_segs)?
+            push_edges_to_subpath(edges.as_slice(), start_ei, mut cur_pts)
             lcx = ax1; lcy = ay1; cx = ax2; cy = ay2
             prev_cmd = cmd
         } else if cmd == 84u8 || cmd == 116u8 {
             let (x2, p1) = parse_float_at(b, i)?
             let (y2, p2) = parse_float_at(b, p1)?
             i = p2
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let was_q = prev_cmd == 81u8 || prev_cmd == 113u8 || prev_cmd == 84u8 || prev_cmd == 116u8
             let ax1 = if was_q { 2.0f32 * cx - lcx } else { cx }
             let ay1 = if was_q { 2.0f32 * cy - lcy } else { cy }
             let ax2 = if cmd == 116u8 { cx + x2 } else { x2 }
             let ay2 = if cmd == 116u8 { cy + y2 } else { y2 }
+            let start_ei = edges.len()
             flatten_quad(mut edges, xf, cx, cy, ax1, ay1, ax2, ay2, max_segs)?
+            push_edges_to_subpath(edges.as_slice(), start_ei, mut cur_pts)
             lcx = ax1; lcy = ay1; cx = ax2; cy = ay2
             prev_cmd = cmd
         } else if cmd == 65u8 || cmd == 97u8 {
@@ -2105,13 +2998,26 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             let (x, p6) = parse_float_at(b, p5)?
             let (y, p7) = parse_float_at(b, p6)?
             i = p7
+            if !has_subpath {
+                cur_pts.push(Vec2 { x: cx, y: cy })
+                has_subpath = true
+            }
             let nx = if cmd == 97u8 { cx + x } else { x }
             let ny = if cmd == 97u8 { cy + y } else { y }
+            let start_ei = edges.len()
             flatten_arc(mut edges, xf, cx, cy, rx, ry, rot, large_arc, sweep, nx, ny, max_segs)?
+            push_edges_to_subpath(edges.as_slice(), start_ei, mut cur_pts)
             cx = nx; cy = ny
             prev_cmd = cmd
         } else if cmd == 90u8 || cmd == 122u8 {
             push_edge_raw(mut edges, xf, cx, cy, sx, sy, max_segs)?
+            if has_subpath {
+                if cur_pts.len() >= 2usize {
+                    subpaths.push(Subpath { pts: cur_pts, closed: true })
+                }
+                cur_pts = Vec.new()
+                has_subpath = false
+            }
             cx = sx; cy = sy
             prev_cmd = cmd
             cmd = 0u8
@@ -2119,7 +3025,10 @@ fn parse_path_edges(d: str, xf: Affine2d, max_segs: usize) -> Result<Vec<Edge>, 
             return Err(media_err(.UnsupportedFeature, i, 841u32))
         }
     }
-    Ok(edges)
+    if has_subpath && cur_pts.len() >= 2usize {
+        subpaths.push(Subpath { pts: cur_pts, closed: false })
+    }
+    Ok((edges, subpaths))
 }
 
 fn push_ellipse_edges(mut edges: Vec<Edge>, xf: Affine2d, cx: f32, cy: f32, rx: f32, ry: f32, max_segs: usize) -> Result<(), MediaError> {
@@ -2167,6 +3076,8 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
     let mut stack: Vec<StyleState> = Vec.new()
     let mut tag_stack: Vec<u8> = Vec.new()
     let mut ancestors: Vec<AncestorNode> = Vec.new()
+    let mut sibling_stack: Vec<Vec<usize>> = Vec.new()
+    sibling_stack.push(Vec.new())
     let mut grads: Vec<SvgGradient> = Vec.new()
     let mut clips: Vec<SvgClip> = Vec.new()
     let mut filters: Vec<SvgFilter> = Vec.new()
@@ -2203,6 +3114,9 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     let _ = stack.pop()
                     let _ = tag_stack.pop()
                     let _ = ancestors.pop()
+                    if sibling_stack.len() > 1usize {
+                        let _ = sibling_stack.pop()
+                    }
                 } else {
                     defs_depth += 1usize
                 }
@@ -2228,8 +3142,15 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 if (!self_closing || expand) && stack.len() >= limits.max_depth {
                     return Err(media_err(.DepthExceeded, i, 878u32))
                 }
+                let cur_depth = ancestors.len()
+                let cur_sib_pos = sibling_stack[cur_depth].len()
+                let cur_is_last = if instance_root { true } else { is_last_element_sibling(events.as_slice(), index.ends.as_slice(), i) }
                 let parent = if stack.len() > 0usize { stack[stack.len() - 1usize] } else { default_style() }
-                let mut st = apply_style_attrs(attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(), rules.as_slice(), ancestors.as_slice(), tag)?
+                let mut st = apply_style_attrs(
+                    attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(),
+                    rules.as_slice(), events.as_slice(), ancestors.as_slice(), sibling_stack.as_slice(),
+                    i, tag, cur_is_last,
+                )?
                 let mut tag_kind: u8 = 0u8
                 if !saw_svg {
                     if tag != "svg" {
@@ -2306,11 +3227,13 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                             height: requested_height, parent_height: user_height,
                             viewport: false, inverse: affine_identity(),
                         })
+                        sibling_stack[cur_depth].push(i)
                         stack.push(st)
                         tag_stack.push(1u8)
                         let aid = match find_attr_ci(attrs.as_slice(), "id") { Some(v) => v, None => String.new() }
                         let acls = match find_attr_ci(attrs.as_slice(), "class") { Some(v) => v, None => String.new() }
-                        ancestors.push(AncestorNode { tag: String.from(tag), id: aid, classes: acls })
+                        ancestors.push(AncestorNode { ev_idx: i, tag: String.from(tag), id: aid, classes: acls, sib_pos: cur_sib_pos, is_last: cur_is_last })
+                        sibling_stack.push(Vec.new())
                         i = target
                         continue
                     }
@@ -2337,6 +3260,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                             tag == "filter" || tag == "lineargradient" || tag == "radialgradient" || tag == "symbol") {
                     // Definitions and rules are parsed once in document order, never duplicated by a shadow tree.
                     if instance_root { return Err(media_err(.InvalidData, i, 877u32)) }
+                    sibling_stack[cur_depth].push(i)
                     i = index.ends[i]
                     continue
                 } else if tag == "defs" || tag == "symbol" {
@@ -2511,7 +3435,8 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 } else if defs_depth == 0usize && st.clip_idx != -2i32 {
                     let w = width.to_usize()
                     let h = height.to_usize()
-                    let use_layer = tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize)
+                    let visible = st.visibility == 0u8
+                    let use_layer = visible && tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize)
                     let mut saved_rgba: Vec<u8> = Vec.new()
                     if use_layer {
                         saved_rgba = rgba
@@ -2524,7 +3449,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                             text_depth += 1usize
                             tag_kind = 3u8
                         }
-                    } else if tag == "rect" {
+                    } else if visible && tag == "rect" {
                         let x = if let Some(v) = find_attr(attrs.as_slice(), "x") { parse_length(v.as_str())? } else { 0.0f32 }
                         let y = if let Some(v) = find_attr(attrs.as_slice(), "y") { parse_length(v.as_str())? } else { 0.0f32 }
                         let rw = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
@@ -2576,19 +3501,20 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                 fi += 1usize
                             }
                             rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, x, y, rw, rh, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
-                            if !st.stroke.none && st.stroke_width > 0.0f32 {
-                                let mut se: Vec<Edge> = Vec.new()
-                                let hw = st.stroke_width * 0.5f32
+                            if !st.stroke.none && st.stroke_width > 0.0f32 && raw_edges.len() > 0usize {
+                                let mut pts: Vec<Vec2> = Vec.with_capacity(raw_edges.len() + 1usize)
+                                pts.push(Vec2 { x: raw_edges[0usize].x0, y: raw_edges[0usize].y0 })
                                 let mut ei = 0usize
                                 while ei < raw_edges.len() {
-                                    let e = raw_edges[ei]
-                                    push_stroke_segment(mut se, st.transform, e.x0, e.y0, e.x1, e.y1, hw, limits.max_svg_segments)?
+                                    pts.push(Vec2 { x: raw_edges[ei].x1, y: raw_edges[ei].y1 })
                                     ei += 1usize
                                 }
+                                let mut se: Vec<Edge> = Vec.new()
+                                push_stroke_polyline(mut se, st.transform, pts.as_slice(), true, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
                                 rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
                             }
                         }
-                    } else if tag == "circle" {
+                    } else if visible && tag == "circle" {
                         let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
                         let cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
                         let r = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
@@ -2596,23 +3522,19 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         push_ellipse_edges(mut edges, st.transform, cx, cy, r, r, limits.max_svg_segments)?
                         rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, cx - r, cy - r, r * 2.0f32, r * 2.0f32, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
                         if !st.stroke.none && st.stroke_width > 0.0f32 && r > 0.0f32 {
-                            let mut se: Vec<Edge> = Vec.new()
-                            let hw = st.stroke_width * 0.5f32
                             let segs = 32usize
-                            let mut px = cx + r
-                            let mut py = cy
-                            let mut si = 1usize
-                            while si <= segs {
+                            let mut pts: Vec<Vec2> = Vec.with_capacity(segs)
+                            let mut si = 0usize
+                            while si < segs {
                                 let a = si.to_f32() * 6.283185307179586f32 / segs.to_f32()
-                                let nx = cx + cos(a) * r
-                                let ny = cy + sin(a) * r
-                                push_stroke_segment(mut se, st.transform, px, py, nx, ny, hw, limits.max_svg_segments)?
-                                px = nx; py = ny
+                                pts.push(Vec2 { x: cx + cos(a) * r, y: cy + sin(a) * r })
                                 si += 1usize
                             }
+                            let mut se: Vec<Edge> = Vec.new()
+                            push_stroke_polyline(mut se, st.transform, pts.as_slice(), true, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
                             rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
                         }
-                    } else if tag == "ellipse" {
+                    } else if visible && tag == "ellipse" {
                         let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
                         let cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
                         let rx = if let Some(v) = find_attr(attrs.as_slice(), "rx") { parse_length(v.as_str())? } else { 0.0f32 }
@@ -2621,79 +3543,71 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         push_ellipse_edges(mut edges, st.transform, cx, cy, rx, ry, limits.max_svg_segments)?
                         rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, cx - rx, cy - ry, rx * 2.0f32, ry * 2.0f32, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
                         if !st.stroke.none && st.stroke_width > 0.0f32 && rx > 0.0f32 && ry > 0.0f32 {
-                            let mut se: Vec<Edge> = Vec.new()
-                            let hw = st.stroke_width * 0.5f32
                             let segs = 32usize
-                            let mut px = cx + rx
-                            let mut py = cy
-                            let mut si = 1usize
-                            while si <= segs {
+                            let mut pts: Vec<Vec2> = Vec.with_capacity(segs)
+                            let mut si = 0usize
+                            while si < segs {
                                 let a = si.to_f32() * 6.283185307179586f32 / segs.to_f32()
-                                let nx = cx + cos(a) * rx
-                                let ny = cy + sin(a) * ry
-                                push_stroke_segment(mut se, st.transform, px, py, nx, ny, hw, limits.max_svg_segments)?
-                                px = nx; py = ny
+                                pts.push(Vec2 { x: cx + cos(a) * rx, y: cy + sin(a) * ry })
                                 si += 1usize
                             }
+                            let mut se: Vec<Edge> = Vec.new()
+                            push_stroke_polyline(mut se, st.transform, pts.as_slice(), true, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
                             rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
                         }
-                    } else if tag == "line" {
+                    } else if visible && tag == "line" {
                         let x1 = if let Some(v) = find_attr(attrs.as_slice(), "x1") { parse_length(v.as_str())? } else { 0.0f32 }
                         let y1 = if let Some(v) = find_attr(attrs.as_slice(), "y1") { parse_length(v.as_str())? } else { 0.0f32 }
                         let x2 = if let Some(v) = find_attr(attrs.as_slice(), "x2") { parse_length(v.as_str())? } else { 0.0f32 }
                         let y2 = if let Some(v) = find_attr(attrs.as_slice(), "y2") { parse_length(v.as_str())? } else { 0.0f32 }
                         if !st.stroke.none && st.stroke_width > 0.0f32 {
+                            let mut pts: Vec<Vec2> = Vec.with_capacity(2usize)
+                            pts.push(Vec2 { x: x1, y: y1 })
+                            pts.push(Vec2 { x: x2, y: y2 })
                             let mut se: Vec<Edge> = Vec.new()
-                            push_stroke_segment(mut se, st.transform, x1, y1, x2, y2, st.stroke_width * 0.5f32, limits.max_svg_segments)?
+                            push_stroke_polyline(mut se, st.transform, pts.as_slice(), false, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
                             rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
                         }
-                    } else if tag == "polygon" || tag == "polyline" {
-                        if let Some(pts) = find_attr(attrs.as_slice(), "points") {
-                            let pb = pts.as_str().as_bytes()
+                    } else if visible && (tag == "polygon" || tag == "polyline") {
+                        if let Some(pts_attr) = find_attr(attrs.as_slice(), "points") {
+                            let pb = pts_attr.as_str().as_bytes()
                             let mut pi = 0usize
-                            let mut xs: Vec<f32> = Vec.new()
-                            let mut ys: Vec<f32> = Vec.new()
+                            let mut pts: Vec<Vec2> = Vec.new()
                             while pi < pb.len() {
                                 pi = skip_ws(pb, pi)
                                 if pi >= pb.len() { break }
                                 let (px, p1) = parse_float_at(pb, pi)?
                                 let (py, p2) = parse_float_at(pb, p1)?
-                                xs.push(px); ys.push(py)
+                                pts.push(Vec2 { x: px, y: py })
                                 pi = p2
                             }
-                            if xs.len() >= 2usize {
+                            if pts.len() >= 2usize {
                                 let mut raw_edges: Vec<Edge> = Vec.new()
                                 let mut edges: Vec<Edge> = Vec.new()
                                 let mut k = 0usize
-                                while k + 1usize < xs.len() {
-                                    push_edge_raw(mut raw_edges, affine_identity(), xs[k], ys[k], xs[k + 1usize], ys[k + 1usize], limits.max_svg_segments)?
-                                    push_edge(mut edges, st.transform, xs[k], ys[k], xs[k + 1usize], ys[k + 1usize], limits.max_svg_segments)?
+                                while k + 1usize < pts.len() {
+                                    push_edge_raw(mut raw_edges, affine_identity(), pts[k].x, pts[k].y, pts[k + 1usize].x, pts[k + 1usize].y, limits.max_svg_segments)?
+                                    push_edge(mut edges, st.transform, pts[k].x, pts[k].y, pts[k + 1usize].x, pts[k + 1usize].y, limits.max_svg_segments)?
                                     k += 1usize
                                 }
-                                if tag == "polygon" && xs.len() >= 3usize {
-                                    push_edge_raw(mut raw_edges, affine_identity(), xs[xs.len() - 1usize], ys[ys.len() - 1usize], xs[0usize], ys[0usize], limits.max_svg_segments)?
-                                    push_edge(mut edges, st.transform, xs[xs.len() - 1usize], ys[ys.len() - 1usize], xs[0usize], ys[0usize], limits.max_svg_segments)?
+                                let is_poly = tag == "polygon" && pts.len() >= 3usize
+                                if is_poly {
+                                    let lp = pts[pts.len() - 1usize]
+                                    push_edge_raw(mut raw_edges, affine_identity(), lp.x, lp.y, pts[0usize].x, pts[0usize].y, limits.max_svg_segments)?
+                                    push_edge(mut edges, st.transform, lp.x, lp.y, pts[0usize].x, pts[0usize].y, limits.max_svg_segments)?
                                     let (bx, by, bw, bh) = edges_bounds(raw_edges.as_slice())
                                     rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, bx, by, bw, bh, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
                                 }
                                 if !st.stroke.none && st.stroke_width > 0.0f32 {
                                     let mut se: Vec<Edge> = Vec.new()
-                                    let hw = st.stroke_width * 0.5f32
-                                    k = 0usize
-                                    while k + 1usize < xs.len() {
-                                        push_stroke_segment(mut se, st.transform, xs[k], ys[k], xs[k + 1usize], ys[k + 1usize], hw, limits.max_svg_segments)?
-                                        k += 1usize
-                                    }
-                                    if tag == "polygon" && xs.len() >= 3usize {
-                                        push_stroke_segment(mut se, st.transform, xs[xs.len() - 1usize], ys[ys.len() - 1usize], xs[0usize], ys[0usize], hw, limits.max_svg_segments)?
-                                    }
+                                    push_stroke_polyline(mut se, st.transform, pts.as_slice(), is_poly, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
                                     rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
                                 }
                             }
                         }
-                    } else if tag == "path" {
+                    } else if visible && tag == "path" {
                         if let Some(d) = find_attr(attrs.as_slice(), "d") {
-                            let raw_edges = parse_path_edges(d.as_str(), affine_identity(), limits.max_svg_segments)?
+                            let (raw_edges, subpaths) = parse_path_edges(d.as_str(), affine_identity(), limits.max_svg_segments)?
                             let mut fill_edges: Vec<Edge> = Vec.new()
                             let mut fi = 0usize
                             while fi < raw_edges.len() {
@@ -2706,11 +3620,10 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                             if !st.stroke.none && st.stroke_width > 0.0f32 {
                                 let mut se: Vec<Edge> = Vec.new()
                                 let hw = st.stroke_width * 0.5f32
-                                let mut ei = 0usize
-                                while ei < raw_edges.len() {
-                                    let e = raw_edges[ei]
-                                    push_stroke_segment(mut se, st.transform, e.x0, e.y0, e.x1, e.y1, hw, limits.max_svg_segments)?
-                                    ei += 1usize
+                                let mut spi = 0usize
+                                while spi < subpaths.len() {
+                                    push_stroke_polyline(mut se, st.transform, subpaths[spi].pts.as_slice(), subpaths[spi].closed, hw, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
+                                    spi += 1usize
                                 }
                                 rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
                             }
@@ -2722,12 +3635,14 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
                     }
                 }
+                sibling_stack[cur_depth].push(i)
                 if !self_closing {
                     stack.push(st)
                     tag_stack.push(tag_kind)
                     let aid = match find_attr_ci(attrs.as_slice(), "id") { Some(v) => v, None => String.new() }
                     let acls = match find_attr_ci(attrs.as_slice(), "class") { Some(v) => v, None => String.new() }
-                    ancestors.push(AncestorNode { tag: String.from(tag), id: aid, classes: acls })
+                    ancestors.push(AncestorNode { ev_idx: i, tag: String.from(tag), id: aid, classes: acls, sib_pos: cur_sib_pos, is_last: cur_is_last })
+                    sibling_stack.push(Vec.new())
                 }
             }
             .EndElem { name: _ } => {
@@ -2736,6 +3651,9 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 }
                 if ancestors.len() > 0usize {
                     let _ = ancestors.pop()
+                }
+                if sibling_stack.len() > 1usize {
+                    let _ = sibling_stack.pop()
                 }
                 if tag_stack.len() > 0usize {
                     match tag_stack.pop() {
@@ -2776,15 +3694,19 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 } else if saw_svg && defs_depth == 0usize && text_depth > 0usize && stack.len() > 0usize {
                     let st = stack[stack.len() - 1usize]
                     if st.clip_idx != -2i32 {
-                        let w = width.to_usize()
-                        let h = height.to_usize()
-                        let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize
-                        if use_layer {
-                            let mut layer = alloc_zeroed_bytes(rgba.len())
-                            text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut layer)
-                            flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
+                        if st.visibility != 0u8 {
+                            text_x += t.as_str().as_bytes().len().to_f32() * text_advance(st.font_family, st.font_size)
                         } else {
-                            text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut rgba)
+                            let w = width.to_usize()
+                            let h = height.to_usize()
+                            let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize
+                            if use_layer {
+                                let mut layer = alloc_zeroed_bytes(rgba.len())
+                                text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut layer)
+                                flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
+                            } else {
+                                text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut rgba)
+                            }
                         }
                     }
                 }

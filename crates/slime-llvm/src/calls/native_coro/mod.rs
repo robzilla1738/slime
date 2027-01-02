@@ -182,12 +182,19 @@ pub(crate) fn emit_native_coro(
             em.alloc_bytes[lid.index()] = Some(slot);
         }
         let mut drop_body = String::new();
+        // `__slime_ncoro_drop_<fid>` returns `void` and takes no `%worker_failed`
+        // or `%__slime_task`, so drop glue must emit direct traps rather than
+        // coroutine/worker `ret i32 0` returns.
+        let saved_coro = em.coro_mode.take();
+        let saved_worker = em.worker.take();
         for (sid, bid, locals) in &drop_arms {
             em.cur_block = Some(bid.0);
             let _ = writeln!(em.out, "d{sid}:");
             em.emit_call_failure_drops(locals)?;
             let _ = writeln!(em.out, "  br label %done");
         }
+        em.coro_mode = saved_coro;
+        em.worker = saved_worker;
         drop_body.push_str(&std::mem::take(&mut em.out));
         let drop_scratch = std::mem::take(&mut em.scratch);
         let mut d = String::new();

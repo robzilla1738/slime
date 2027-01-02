@@ -95,7 +95,39 @@ def _parse_peak_rss_bytes(stderr: str) -> int | None:
     return None
 
 
+def _run_with_wait4(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str, float, int]:
+    """Run one subprocess and measure its own peak RSS (plus waited descendants) via os.wait4."""
+    import threading
+
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(pipe: object, chunks: list[str]) -> None:
+        if pipe is not None:
+            chunks.append(pipe.read())  # type: ignore[union-attr]
+            pipe.close()  # type: ignore[union-attr]
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks))
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks))
+    t_out.start()
+    t_err.start()
+    _, status, usage = os.wait4(proc.pid, 0)
+    t_out.join()
+    t_err.join()
+    ms = (time.perf_counter() - t0) * 1000.0
+    rc = os.waitstatus_to_exitcode(status)
+    proc.returncode = rc
+    rss = int(usage.ru_maxrss)
+    if sys.platform != "darwin":
+        rss *= 1024
+    return rc, "".join(out_chunks), "".join(err_chunks), ms, rss
+
+
 def run_timed(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str, str, float, int]:
+    if hasattr(os, "wait4") and hasattr(os, "waitstatus_to_exitcode"):
+        return _run_with_wait4(cmd, cwd, env)
     time_bin = "/usr/bin/time"
     if os.path.isfile(time_bin) and os.access(time_bin, os.X_OK):
         time_flag = "-l" if sys.platform == "darwin" else "-v"
@@ -105,15 +137,7 @@ def run_timed(cmd: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str,
         parsed_rss = _parse_peak_rss_bytes(proc.stderr)
         if parsed_rss is not None:
             return proc.returncode, proc.stdout, proc.stderr, ms, parsed_rss
-    r0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
-    ms = (time.perf_counter() - t0) * 1000.0
-    r1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    rss = int(max(r0.ru_maxrss, r1.ru_maxrss))
-    if sys.platform != "darwin":
-        rss *= 1024
-    return proc.returncode, proc.stdout, proc.stderr, ms, rss
+    raise RuntimeError("per-child peak RSS measurement unavailable (neither os.wait4 nor /usr/bin/time succeeded)")
 
 
 def percentile(vals: list[float], p: float) -> float:

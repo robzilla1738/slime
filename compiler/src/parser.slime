@@ -290,6 +290,7 @@ pub fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
         is_copy: false,
         is_no_alloc: false,
         is_trusted: false,
+        is_step: false,
         name: String.new(),
         extra: String.new(),
         impl_ty: NO_NODE, impl_trait: NO_NODE, impl_params: 0u32,
@@ -478,10 +479,11 @@ struct AttrFlags {
     is_no_alloc: bool,
     is_trusted: bool,
     is_storage_rw: bool,
+    is_step: bool,
 }
 
 fn parse_attrs(toks: [Token], mut p: Parser) -> AttrFlags {
-    let mut flags = AttrFlags { is_copy: false, is_no_alloc: false, is_trusted: false, is_storage_rw: false }
+    let mut flags = AttrFlags { is_copy: false, is_no_alloc: false, is_trusted: false, is_storage_rw: false, is_step: false }
     while check(toks, p, .At) {
         let _ = bump_idx(toks, mut p)
         let name = expect_ident_str(toks, mut p, " after `@`")
@@ -489,6 +491,7 @@ fn parse_attrs(toks: [Token], mut p: Parser) -> AttrFlags {
         if ns == "copy" { flags.is_copy = true }
         else if ns == "no_alloc" { flags.is_no_alloc = true }
         else if ns == "trusted" { flags.is_trusted = true }
+        else if ns == "step" { flags.is_step = true }
         if ns == "storage" && check(toks, p, .LParen) {
             let mut k = p.pos + 1usize
             while k < toks.len() {
@@ -1789,9 +1792,11 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
                 p.ast.closure_modes.push(modes[i])
                 i += 1usize
             }
+            let ret_ty = if eat(toks, mut p, .Arrow) { parse_type(toks, mut p) } else { NO_NODE }
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
+            node.c = ret_ty
             node.list_start = ps0
             node.list_len = plen
             node.ty_start = ts0
@@ -1801,9 +1806,11 @@ fn parse_prefix_expr(toks: [Token], mut p: Parser, allow_struct_lit: bool) -> u3
         }
         .PipePipe => {
             let _ = bump_idx(toks, mut p)
+            let ret_ty = if eat(toks, mut p, .Arrow) { parse_type(toks, mut p) } else { NO_NODE }
             let body = parse_expr(toks, mut p, true)
             let mut node = make_expr(.Closure, start, prev_end(toks, p))
             node.a = body
+            node.c = ret_ty
             push_expr(mut p, node)
         }
         _ => parse_primary_expr(toks, mut p, allow_struct_lit),
@@ -2090,6 +2097,7 @@ fn parse_fn_item(toks: [Token], mut p: Parser, is_pub: bool, flags: AttrFlags, s
     it.is_copy = flags.is_copy
     it.is_no_alloc = flags.is_no_alloc
     it.is_trusted = flags.is_trusted
+    it.is_step = flags.is_step
     it.name = name
     it.extra = abi.clone()
     it.ty_params_start = tp0

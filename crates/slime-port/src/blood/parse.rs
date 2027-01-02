@@ -316,10 +316,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_item(&mut self) -> Result<Item, (usize, String)> {
-        let attrs = self.parse_attrs()?;
+        let mut attrs = self.parse_attrs()?;
         let line = self.line();
         let is_pub = self.eat_visibility();
 
+        if self.eat_kw("linear") && self.eat_kw("struct") {
+            attrs.push(Attr { name: "linear".into(), args: Vec::new() });
+            return Ok(Item::Struct(self.parse_struct(attrs, is_pub, line)?));
+        }
         if self.eat_kw("struct") {
             return Ok(Item::Struct(self.parse_struct(attrs, is_pub, line)?));
         }
@@ -421,6 +425,28 @@ impl<'a> Parser<'a> {
             }));
         }
 
+        if self.eat_kw("layer") {
+            return Ok(Item::Layer(self.parse_layer(attrs, is_pub, line)?));
+        }
+        let is_shareable = self.eat_kw("shareable");
+        if self.eat_kw("service") {
+            let name = self.parse_dotted_name()?;
+            let methods = self.parse_service_methods()?;
+            return Ok(Item::Service(crate::blood::ast::ServiceDecl {
+                is_pub,
+                is_shareable,
+                name,
+                methods,
+                line,
+            }));
+        }
+        if is_shareable {
+            let kind = "shareable".to_owned();
+            let name = if let TokKind::Ident(s) = &self.cur().kind { s.clone() } else { String::new() };
+            let raw = self.skip_item_tail();
+            return Ok(Item::Unsupported { kind, name, raw, line, is_trusted: false });
+        }
+
         // Preserve unsupported items (`extern`, `handler`, `unsafe`, `comptime`, `type`) honestly.
         let kind = match &self.cur().kind {
             TokKind::Ident(s) => {
@@ -448,6 +474,93 @@ impl<'a> Parser<'a> {
             raw,
             line,
             is_trusted,
+        })
+    }
+
+    fn parse_service_methods(&mut self) -> Result<Vec<FnDecl>, ParseErr> {
+        self.expect_sym("{")?;
+        let mut methods = Vec::new();
+        while !self.is_eof() && !self.check_sym("}") {
+            if self.eat_sym(";") {
+                continue;
+            }
+            let mattrs = self.parse_attrs()?;
+            let mline = self.line();
+            let mpub = self.eat_visibility();
+            if self.eat_kw("fn") {
+                methods.push(self.parse_fn(mattrs, mpub, mline)?);
+            } else {
+                return Err((mline, "expected service method".into()));
+            }
+        }
+        self.expect_sym("}")?;
+        Ok(methods)
+    }
+
+    fn parse_layer(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        line: usize,
+    ) -> Result<crate::blood::ast::LayerDecl, ParseErr> {
+        let name = self.parse_dotted_name()?;
+        let params = if self.check_sym("(") {
+            let mut dummy_generics = Vec::new();
+            self.parse_params(line, &mut dummy_generics)?
+        } else {
+            Vec::new()
+        };
+        let mut provides = Vec::new();
+        if self.eat_sym(":") {
+            while !self.is_eof() && !self.check_sym("{") && !self.check_kw("needs") && !self.check_kw("fails") {
+                provides.push(self.parse_dotted_name()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let needs = self.parse_cap_clause("needs")?;
+        let fails = self.parse_cap_clause("fails")?;
+        self.expect_sym("{")?;
+        let mut setup = Vec::new();
+        let mut methods = Vec::new();
+        let mut has_rest = false;
+        while !self.is_eof() && !self.check_sym("}") {
+            if self.eat_sym(";") {
+                continue;
+            }
+            if self.eat_sym("..") {
+                has_rest = true;
+                self.eat_sym(",");
+                self.eat_sym(";");
+                continue;
+            }
+            if self.check_kw("let") || self.check_kw("defer") || self.check_kw("errdefer") {
+                setup.push(self.parse_stmt()?);
+                continue;
+            }
+            let mattrs = self.parse_attrs()?;
+            let mline = self.line();
+            let mpub = self.eat_visibility();
+            if self.eat_kw("fn") {
+                methods.push(self.parse_fn(mattrs, mpub, mline)?);
+            } else {
+                return Err((mline, "expected layer method or `..`".into()));
+            }
+        }
+        self.expect_sym("}")?;
+        Ok(crate::blood::ast::LayerDecl {
+            attrs,
+            is_pub,
+            name,
+            params,
+            provides,
+            needs,
+            fails,
+            setup,
+            methods,
+            has_rest,
+            line,
         })
     }
 
@@ -680,18 +793,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fn(
+    fn parse_params(
         &mut self,
-        attrs: Vec<Attr>,
-        is_pub: bool,
         line: usize,
-    ) -> Result<FnDecl, (usize, String)> {
-        let mut name = self.expect_ident()?;
-        while self.eat_sym(".") {
-            name.push('.');
-            name.push_str(&self.expect_ident()?);
-        }
-        let mut generics = self.parse_generics()?;
+        generics: &mut Vec<String>,
+    ) -> Result<Vec<Param>, (usize, String)> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
         while !self.is_eof() && !self.check_sym(")") {
@@ -761,6 +867,22 @@ impl<'a> Parser<'a> {
             self.eat_sym(",");
         }
         self.expect_sym(")")?;
+        Ok(params)
+    }
+
+    fn parse_fn(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        line: usize,
+    ) -> Result<FnDecl, (usize, String)> {
+        let mut name = self.expect_ident()?;
+        while self.eat_sym(".") {
+            name.push('.');
+            name.push_str(&self.expect_ident()?);
+        }
+        let mut generics = self.parse_generics()?;
+        let params = self.parse_params(line, &mut generics)?;
         let mut ret_view = false;
         let ret_ty = if self.eat_sym("->") {
             ret_view = self.eat_kw("view");
@@ -1319,6 +1441,23 @@ impl<'a> Parser<'a> {
                     })
                 } else {
                     Ok(Pattern::Ident(segs.into_iter().next().unwrap_or_default()))
+                }
+            }
+            TokKind::Sym("-") => {
+                let l = self.line();
+                self.pos += 1;
+                match &self.cur().kind {
+                    TokKind::Int(s) => {
+                        let s = s.clone();
+                        self.pos += 1;
+                        Ok(Pattern::Lit(Expr::Unary("-", Box::new(Expr::Int(s, l)), l)))
+                    }
+                    TokKind::Float(s) => {
+                        let s = s.clone();
+                        self.pos += 1;
+                        Ok(Pattern::Lit(Expr::Unary("-", Box::new(Expr::Float(s, l)), l)))
+                    }
+                    other => Err((l, format!("expected numeric literal after `-` in pattern, got {other:?}"))),
                 }
             }
             TokKind::Int(s) => {
@@ -1889,6 +2028,32 @@ impl<'a> Parser<'a> {
             self.loop_params=outer;
             return Ok(Expr::Block(vec![Stmt::While{cond:Expr::Bool(true,line),body:body?,line}],line));
         }
+        if self.eat_kw("for") {
+            let line = self.line();
+            let var = self.parse_pattern()?;
+            let ty = if self.eat_sym(":") { Some(self.parse_type()?) } else { None };
+            if !self.eat_kw("in") {
+                return Err((self.line(), "expected `in` after `for` variable".to_owned()));
+            }
+            let is_mut = self.eat_kw("mut");
+            let consuming = !is_mut && self.eat_kw("move");
+            let iter = self.parse_expr(false)?;
+            let body = self.parse_block()?;
+            let exhausted = if self.eat_kw("else") { Some(self.parse_block()?) } else { None };
+            return Ok(Expr::Block(
+                vec![Stmt::For {
+                    exhausted,
+                    consuming,
+                    ty,
+                    is_mut,
+                    var,
+                    iter,
+                    body,
+                    line,
+                }],
+                line,
+            ));
+        }
         if self.check_kw("provide")
             && self
                 .peek(1)
@@ -1897,7 +2062,7 @@ impl<'a> Parser<'a> {
             let saved = self.pos;
             let line = self.line();
             self.pos += 2;
-            let mut kinds = Vec::new();
+            let mut providers = Vec::new();
             let mut ok = true;
             while !self.is_eof() && !self.check_sym("}") {
                 let mut segs = Vec::new();
@@ -1926,31 +2091,33 @@ impl<'a> Parser<'a> {
                 if !ok {
                     break;
                 }
+                let mut args = Vec::new();
                 if self.eat_sym("(") {
-                    let mut pdepth = 1usize;
-                    while !self.is_eof() && pdepth > 0 {
-                        if self.eat_sym("(") {
-                            pdepth += 1;
-                        } else if self.eat_sym(")") {
-                            pdepth -= 1;
-                        } else {
-                            self.pos += 1;
+                    while !self.is_eof() && !self.check_sym(")") {
+                        match self.parse_expr(true) {
+                            Ok(arg) => args.push(arg),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !self.eat_sym(",") {
+                            break;
                         }
                     }
+                    if !ok || !self.eat_sym(")") {
+                        ok = false;
+                        break;
+                    }
                 }
-                kinds.push(segs.join("."));
+                providers.push((segs.join("."), args));
                 if !self.eat_sym(",") {
                     break;
                 }
             }
-            if ok && !kinds.is_empty() && self.eat_sym("}") && self.check_sym("{") {
-                let kind = if kinds.as_slice() == ["std.tasks.PoolTasks"] {
-                    "std.tasks.PoolTasks".into()
-                } else {
-                    format!("provide({})", kinds.join(","))
-                };
-                return Ok(Expr::SpecialBlock {
-                    kind,
+            if ok && !providers.is_empty() && self.eat_sym("}") && self.check_sym("{") {
+                return Ok(Expr::Provide {
+                    providers,
                     body: self.parse_block()?,
                     line,
                 });

@@ -1,3 +1,5 @@
+import {mat4Invert, mat4IsValid, mat4TransformDirection, mat4TransformPoint} from "./transforms.mjs";
+
 // Mesh identity is the immutable import, never an array index or GPU handle.
 export const vector = (p, n = 3) => Array.isArray(p) && p.length === n &&
   Array.from(p).every(x => typeof x === "number" && Number.isFinite(Math.fround(x)));
@@ -85,20 +87,42 @@ export function compile(part, index, issues) {
   for (const triangle of bad) {
     issues.push({...source, kind: "winding", triangle, indices: indices.slice(3*triangle, 3*triangle+3)});
   }
-  const mesh = Object.freeze({...source, slot, min: Object.freeze(min), max: Object.freeze(max),
+  const mesh = Object.freeze({...source, slot, closed, min: Object.freeze(min), max: Object.freeze(max),
     count: indices.length});
   buffers.set(mesh, packed);
   return mesh;
 }
 
+export function worldTriangles(mesh, matrix) {
+  const b = buffers.get(mesh);
+  const tris = [];
+  for (let i = 0; i < b.length; i += 18) {
+    const a = b.subarray(i, i + 3);
+    const c = b.subarray(i + 6, i + 9);
+    const d = b.subarray(i + 12, i + 15);
+    tris.push(matrix
+      ? [mat4TransformPoint(matrix, a), mat4TransformPoint(matrix, c), mat4TransformPoint(matrix, d)]
+      : [[a[0], a[1], a[2]], [c[0], c[1], c[2]], [d[0], d[1], d[2]]]);
+  }
+  return tris;
+}
+
 // Closest two-sided triangle hit. The inverse instance transform preserves
-// ray parameter t even with non-uniform scale.
+// ray parameter t even with rotation and non-uniform scale.
 export function trace(items, origin, direction) {
   if (!vector(origin) || !vector(direction) || !Math.hypot(...direction)) throw TypeError("invalid ray");
   let hit;
-  for (const {mesh, position, scale, id, room} of items) {
-    const p = sub(origin, position).map((x,i) => x / scale[i]);
-    const d = direction.map((x,i) => x / scale[i]);
+  for (const {mesh, position, scale, matrix, id, room} of items) {
+    let p, d;
+    if (matrix !== undefined && mat4IsValid(matrix)) {
+      const inv = mat4Invert(matrix);
+      if (!inv) continue;
+      p = mat4TransformPoint(inv, origin);
+      d = mat4TransformDirection(inv, direction);
+    } else {
+      p = sub(origin, position).map((x,i) => x / scale[i]);
+      d = direction.map((x,i) => x / scale[i]);
+    }
     const b = buffers.get(mesh);
     for (let i = 0; i < b.length; i += 18) {
       const a = b.subarray(i, i+3);

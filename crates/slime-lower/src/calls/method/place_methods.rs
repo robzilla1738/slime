@@ -218,6 +218,9 @@ impl<'a> MirLowerCtx<'a> {
                     PointerWidth::W64 => emit_cast(bc, CastKind::U32ToU64, value, Type::U64, span),
                 });
             }
+            if method == "project" && matches!(bty, Type::ColumnsView { .. }) {
+                return Some(self.lower_columns_project(bc, base, args, false, span));
+            }
             if let Type::Table(etid) = bty {
                 match method {
                     "stats" => return self.table_stats(bc, place, etid, span),

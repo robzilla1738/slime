@@ -266,6 +266,7 @@ pub fn verify_pure_closure(
                 | MirIntrinsic::FAsinF64
                 | MirIntrinsic::FAcosF64 => None,
                 MirIntrinsic::SecretMarkBuf => Some("secret buffer mark"),
+                MirIntrinsic::OnceGet { .. } => Some("lazy `@once` initialization"),
                 MirIntrinsic::ExternCall { .. } => Some("extern FFI call"),
                 MirIntrinsic::NetWait { .. } => Some("network wait"),
                 MirIntrinsic::TaskScopeRun { .. }

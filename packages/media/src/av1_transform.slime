@@ -1,6 +1,6 @@
-//! Integer inverse transforms for 8-bit and 10-bit AV1 blocks, section 7.13.
-//! Each butterfly rounds separately. Rows use 16 or 18 bits and columns use 16.
-use super.av1_tables.{AC_Q, DC_Q, AC_Q10, DC_Q10, COSINE, weight}
+//! Integer inverse transforms for 8-bit, 10-bit and 12-bit AV1 blocks, section 7.13.
+//! Each butterfly rounds separately. Rows use 16/18/20 bits and columns use 16/16/18.
+use super.av1_tables.{AC_Q, DC_Q, AC_Q10, DC_Q10, AC_Q12, DC_Q12, COSINE, weight}
 
 fn clamp(value: i32, extra: u32) -> i32 {
     let limit = 32768i32 << extra
@@ -14,11 +14,12 @@ fn index(value: i32) -> usize {
 pub fn dequantize(value: i32, position: usize, width: usize, height: usize, quant: i32, matrix: usize, chroma: bool, extra: u32) -> i32 {
     let key = index(quant)
     let mut q = if extra == 0u32 { if position == 0usize { DC_Q[key] } else { AC_Q[key] } }
-                else { if position == 0usize { DC_Q10[key] } else { AC_Q10[key] } }
+                else if extra == 2u32 { if position == 0usize { DC_Q10[key] } else { AC_Q10[key] } }
+                else { if position == 0usize { DC_Q12[key] } else { AC_Q12[key] } }
     if matrix < 15usize {
         let w = if width > 32usize { 32usize } else { width }
         let h = if height > 32usize { 32usize } else { height }
-        q = (q * weight(matrix, chroma, w, h, position) + 16i32) >> 5u32
+        q = ((q.to_i64() * weight(matrix, chroma, w, h, position).to_i64() + 16i64) >> 5u32).to_i32()
     }
     let area = width * height
     let divisor = if area > 1024usize { 4i32 } else if area > 256usize { 2i32 } else { 1i32 }
@@ -45,13 +46,15 @@ fn cosine(angle: usize) -> i32 {
     else { COSINE[256usize - v] }
 }
 
-fn round12(x: i32) -> i32 { (x + 2048i32) >> 12u32 }
+fn round12(x: i64) -> i32 { ((x + 2048i64) >> 12u32).to_i32() }
 
 fn rotate(mut t: [i32; 64], a: usize, b: usize, angle: usize, flip: bool) {
-    let c = cosine(angle)
-    let s = cosine(angle + 192usize)
-    let x = round12(t[a] * c - t[b] * s)
-    let y = round12(t[a] * s + t[b] * c)
+    let c = cosine(angle).to_i64()
+    let s = cosine(angle + 192usize).to_i64()
+    let ta = t[a].to_i64()
+    let tb = t[b].to_i64()
+    let x = round12(ta * c - tb * s)
+    let y = round12(ta * s + tb * c)
     t[a] = if flip { y } else { x }
     t[b] = if flip { x } else { y }
 }
@@ -130,10 +133,14 @@ fn dct(mut t: [i32; 64], n: usize, extra: u32) {
 
 fn adst(mut t: [i32; 64], n: usize, extra: u32) {
     if n == 2usize {
-        let a = 1321i32 * t[0usize] + 3803i32 * t[2usize] + 2482i32 * t[3usize]
-        let b = 2482i32 * t[0usize] - 1321i32 * t[2usize] - 3803i32 * t[3usize]
-        let c = 3344i32 * t[1usize]
-        let d = 3344i32 * (t[0usize] - t[2usize] + t[3usize])
+        let t0 = t[0usize].to_i64()
+        let t1 = t[1usize].to_i64()
+        let t2 = t[2usize].to_i64()
+        let t3 = t[3usize].to_i64()
+        let a = 1321i64 * t0 + 3803i64 * t2 + 2482i64 * t3
+        let b = 2482i64 * t0 - 1321i64 * t2 - 3803i64 * t3
+        let c = 3344i64 * t1
+        let d = 3344i64 * (t0 - t2 + t3)
         t[0usize] = round12(a + c)
         t[1usize] = round12(b + c)
         t[2usize] = round12(d)
@@ -182,8 +189,8 @@ fn transform(mut t: [i32; 64], n: usize, kind: usize, extra: u32) {
     else if kind == 1usize { adst(mut t, n, extra) }
     else {
         let factors = [5793i32,8192i32,11586i32,16384i32]
-        let scale = factors[n - 2usize]
-        for i in 0usize..(1usize << n.to_u32()) { t[i] = round12(t[i] * scale) }
+        let scale = factors[n - 2usize].to_i64()
+        for i in 0usize..(1usize << n.to_u32()) { t[i] = round12(t[i].to_i64() * scale) }
     }
 }
 
@@ -199,21 +206,22 @@ pub fn inverse(mut block: [i32; 4096], logw: usize, logh: usize, kind: usize, ex
     let rectangular = width == 2usize * height || height == 2usize * width
     let area = width * height
     let shift = if area <= 32usize { 0u32 } else if area == 128usize || area == 64usize || rectangular { 1u32 } else { 2u32 }
+    let col_extra = if extra == 4u32 { 2u32 } else { 0u32 }
     let mut line = [0i32; 64]
     for y in 0usize..height {
         for x in 0usize..width {
             let v = block[y * width + x]
-            line[x] = if rectangular { round12(v * 2896i32) } else { v }
+            line[x] = if rectangular { round12(v.to_i64() * 2896i64) } else { v }
         }
         transform(mut line, logw, rows, extra)
         for x in 0usize..width {
             let col = if flip_x { width - 1usize - x } else { x }
-            block[y * width + col] = clamp((line[x] + ((1i32 << shift) >> 1u32)) >> shift, 0u32)
+            block[y * width + col] = clamp((line[x] + ((1i32 << shift) >> 1u32)) >> shift, col_extra)
         }
     }
     for x in 0usize..width {
         for y in 0usize..height { line[y] = block[y * width + x] }
-        transform(mut line, logh, cols, 0u32)
+        transform(mut line, logh, cols, col_extra)
         for y in 0usize..height {
             let row = if flip_y { height - 1usize - y } else { y }
             block[row * width + x] = (line[y] + 8i32) >> 4u32

@@ -153,6 +153,7 @@ impl BloodCtx<'_> {
                                 | "remove_copy"
                                 | "push_u64"
                                 | "push_i64"
+                                | "push_hex"
                                 | "remove"
                                 | "swap"
                                 | "reverse"
@@ -168,6 +169,8 @@ impl BloodCtx<'_> {
                                 | "read_str_raw"
                                 | "read_raw"
                                 | "read_i64"
+                                | "read_f64"
+                                | "read_str_bytes"
                                 | "read_null"
                                 | "enter_object"
                                 | "enter_array"
@@ -175,8 +178,14 @@ impl BloodCtx<'_> {
                                 | "next_elem_kind"
                                 | "push_u16_le"
                                 | "push_u32_le"
+                                | "put_u16_le"
+                                | "put_u32_le"
                                 | "put_u64_le"
                                 | "push_u64_le"
+                                | "put_u16_be"
+                                | "put_u32_be"
+                                | "put_u64_be"
+                                | "append_move"
                                 | "reserve"
                                 | "resize"
                                 | "set"
@@ -236,6 +245,7 @@ impl BloodCtx<'_> {
             }
             Expr::Block(stmts, _)
             | Expr::Closure { body: stmts, .. }
+            | Expr::Provide { body: stmts, .. }
             | Expr::SpecialBlock { body: stmts, .. } => {
                 for s in stmts {
                     self.scan_stmt_mut(s, out);

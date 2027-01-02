@@ -137,6 +137,18 @@ impl Checker<'_> {
                     return ty;
                 }
                 if let Some(cty) = self.const_types.get(def_id) {
+                    if self.hir.consts.get(def_id).is_some_and(|c| c.is_once) {
+                        if self.current_gpu_stage.is_some() {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot read `@once const` inside a `@gpu` function")
+                                    .with_code("E0510")
+                                    .with_primary(span, "`@once` storage is CPU-only"),
+                            );
+                        }
+                        if !cty.is_copy(self.hir) {
+                            return Ty::View(Box::new(cty.clone()));
+                        }
+                    }
                     return cty.clone();
                 }
                 if self.hir.structs.contains_key(def_id) || self.hir.enums.contains_key(def_id) {

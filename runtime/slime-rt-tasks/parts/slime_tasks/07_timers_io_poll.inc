@@ -943,7 +943,8 @@ static st_thread_ret_t ST_THREAD_CALL io_poller_main(void *arg) {
         struct epoll_event evs[128];
         uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
         int timeout = deadline == UINT64_MAX ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms;
-        int nf = epoll_wait(pool->io_fd, evs, 128, timeout);
+        int nf = timeout != 0 ? epoll_wait(pool->io_fd, evs, 128, 0) : 0;
+        if (nf == 0) nf = epoll_wait(pool->io_fd, evs, 128, timeout);
 #endif
         if (nf <= 0) continue;
         st_wakes_t ready = {0};

@@ -1025,6 +1025,7 @@ fn compile_native_inner(
     let needs_libm = ir_needs_libm(&staged_ir, &ir_syms, &cr_objs, harness_c)
         || uses_cap_db
         || uses_cap_desktop;
+    let needs_dl = !is_win && !is_apple && ir_syms.contains("dlopen");
     let has_cap_c = !cap_c_srcs.is_empty();
     let release_merge = options.profile == slime_mir::BuildProfile::Release
         && !debug
@@ -1124,6 +1125,9 @@ fn compile_native_inner(
         cmd.arg("-o").arg(out_path);
         if !is_win && needs_libm {
             cmd.arg("-lm");
+        }
+        if needs_dl {
+            cmd.arg("-ldl");
         }
         if let Some(desc) = target_desc {
             cmd.args(repro_link_flags(desc, link_mode, release, debug));
@@ -1332,6 +1336,9 @@ fn compile_native_inner(
         cmd.arg("-o").arg(out_path);
         if !is_msvc && needs_libm {
             cmd.arg("-lm");
+        }
+        if needs_dl {
+            cmd.arg("-ldl");
         }
         if let Some(desc) = target_desc {
             cmd.args(repro_link_flags(desc, link_mode, release, debug));

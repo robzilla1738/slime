@@ -569,6 +569,7 @@ complex_ops!(
         (61, MirIntrinsic::VmSteps, "intrinsic.vm_steps", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe interpreter steps in program order or zero in compiled code.", BackendSupportMatrix::ALL, "vm_steps"),
         (62, MirIntrinsic::BufferCopies, "intrinsic.buffer_copies", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe independent buffer copies in program order.", BackendSupportMatrix::ALL, "buffer_copies"),
         (63, MirIntrinsic::HandleSlot { .. }, "intrinsic.handle_slot", "(U64, mut Option<T>) -> U64", &[], EFF_ALLOC, "Transfer a typed owned value through a checked, exclusive slot.", BackendSupportMatrix::ALL, "typed_handles"),
+        (64, MirIntrinsic::OnceGet { .. }, "intrinsic.once_get", "() -> T | &T", &[TrapCode::OutOfMemory, TrapCode::Panic], EFF_CAP, "Thread-safe lazy once-initialized constant storage.", BackendSupportMatrix::ALL, "helium2_z01_once"),
     ]
 );
 

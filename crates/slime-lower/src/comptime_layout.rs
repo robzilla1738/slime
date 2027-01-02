@@ -653,6 +653,12 @@ fn hash_pure_intrinsic(h: &mut Sha256, module: &Module, intr: Option<&MirIntrins
         MirIntrinsic::FAsinF64 => (17, None),
         MirIntrinsic::FAcosF64 => (18, None),
         MirIntrinsic::SecretMarkBuf => (19, None),
+        MirIntrinsic::OnceGet { id, elem_ty, .. } => {
+            h.update_u64(20);
+            h.update_u64(u64::from(*id));
+            hash_type_key(h, module, elem_ty);
+            return;
+        }
         _ => (255, None),
     };
     h.update_u64(tag);

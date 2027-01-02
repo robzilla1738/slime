@@ -302,6 +302,12 @@ fn compute_normal_live(
             Some(MirIntrinsic::SharedDrop { drop_fn: Some(df), .. }) => {
                 mark(&mut live, &mut work, *df);
             }
+            Some(MirIntrinsic::OnceGet { init_fn, drop_fn, .. }) => {
+                mark(&mut live, &mut work, *init_fn);
+                if let Some(df) = drop_fn {
+                    mark(&mut live, &mut work, *df);
+                }
+            }
             _ => {}
         }
     }
@@ -317,6 +323,12 @@ fn compute_normal_live(
             }
             Some(MirIntrinsic::LockWith { callback, .. }) => {
                 mark(&mut live, &mut work, *callback);
+            }
+            Some(MirIntrinsic::OnceGet { init_fn, drop_fn, .. }) => {
+                mark(&mut live, &mut work, *init_fn);
+                if let Some(df) = drop_fn {
+                    mark(&mut live, &mut work, *df);
+                }
             }
             Some(
                 MirIntrinsic::TaskSpawn { .. }

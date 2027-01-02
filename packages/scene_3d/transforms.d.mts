@@ -23,3 +23,23 @@ export function skinLinearBlend(
   weights: number[],
   indices: number[],
 ): [number, number, number];
+export type Mat4 = [
+  number, number, number, number,
+  number, number, number, number,
+  number, number, number, number,
+  number, number, number, number,
+];
+export function mat4Identity(): Mat4;
+export function mat4IsValid(m: number[]): boolean;
+export function quatToMat4(
+  qIn?: [number, number, number, number],
+  pos?: [number, number, number],
+  scale?: [number, number, number],
+): Mat4;
+export function mat4Mul(a: Mat4, b: Mat4): Mat4;
+export function mat4Invert(m: Mat4): Mat4 | null;
+export function mat4TransformPoint(m: Mat4, p: [number, number, number]): [number, number, number];
+export function mat4TransformDirection(m: Mat4, d: [number, number, number]): [number, number, number];
+export function mat4ExtractTranslation(m: Mat4): [number, number, number];
+export function mat4ExtractScale(m: Mat4): [number, number, number];
+export function mat4ExtractRotationQuat(m: Mat4): [number, number, number, number];

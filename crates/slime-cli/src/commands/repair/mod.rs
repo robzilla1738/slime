@@ -5,6 +5,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use slime_diagnostics::{Diagnostic, Severity};
+use slime_gpu::device_replay::{DeviceReplayRecord, FenceOutcome};
+use slime_replay::compact_ring::{recover_ring, SLMRNG01_MAGIC};
+use slime_replay::multicore::{
+    decode_multicore_bin, decode_native_mcr_from_paths, CoverageState, MulticoreHeader,
+    RunOutcome, SLMMCR01_MAGIC, SLMMCR01_VERSION, SLMMCRR1_MAGIC,
+};
+use slime_replay::{
+    decode_tape_bin, ReplayFidelity, RequestArchive, SLMRUN02_MAGIC, SLMRUN_MAGIC,
+};
 
 use super::check::{file_diagnostics, PackageCheck};
 use super::shared::{json_escape, read_source, resolve_package_dir};
@@ -199,19 +208,311 @@ fn first_diag_summary(diags: &[Diagnostic], errors: usize, warnings: usize) -> S
     }
 }
 
-fn build_fix_args(args: &RepairArgs, plan: bool) -> Vec<String> {
-    let mut out = vec![args.path.clone()];
-    if plan {
-        out.push("--plan".to_owned());
+#[derive(Clone, Debug)]
+struct RecordingFindings {
+    format: &'static str,
+    detail: String,
+    is_failure: bool,
+    trap_code: Option<String>,
+    message: Option<String>,
+    site_file: Option<String>,
+    site_func: Option<String>,
+    line: Option<u32>,
+    col: Option<u32>,
+    event_count: usize,
+    hint: String,
+}
+
+impl RecordingFindings {
+    fn to_json(&self) -> String {
+        let opt_s = |v: &Option<String>| match v {
+            Some(s) => format!("\"{}\"", json_escape(s)),
+            None => "null".to_owned(),
+        };
+        let opt_u = |v: Option<u32>| match v {
+            Some(n) => n.to_string(),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\"format\":\"{}\",\"is_failure\":{},\"event_count\":{},\"trap_code\":{},\"message\":{},\"site_file\":{},\"site_func\":{},\"line\":{},\"col\":{},\"hint\":\"{}\"}}",
+            self.format,
+            self.is_failure,
+            self.event_count,
+            opt_s(&self.trap_code),
+            opt_s(&self.message),
+            opt_s(&self.site_file),
+            opt_s(&self.site_func),
+            opt_u(self.line),
+            opt_u(self.col),
+            json_escape(&self.hint),
+        )
     }
-    if let Some(ed) = &args.edition {
-        out.push("--edition".to_owned());
-        out.push(ed.clone());
+
+    fn summary_tag(&self) -> String {
+        let code = self.trap_code.as_deref().unwrap_or("EVENT");
+        match (&self.site_file, self.line, self.col) {
+            (Some(f), Some(l), Some(c)) => format!("[{code}] at {f}:{l}:{c}"),
+            (Some(f), Some(l), None) => format!("[{code}] at {f}:{l}"),
+            _ => format!("[{code}]"),
+        }
     }
-    if args.json {
-        out.push("--json".to_owned());
+}
+
+fn inspect_recording(rec_path: &str, rec_bytes: &[u8]) -> Result<RecordingFindings, String> {
+    if rec_bytes.is_empty() {
+        return Err(format!("recording `{rec_path}` is empty"));
     }
-    out
+    let len = rec_bytes.len();
+    if crate::portable_case::device_case::is_device_replay(rec_bytes) {
+        let text = std::str::from_utf8(rec_bytes)
+            .map_err(|_| format!("invalid UTF-8 in SLMDEVR1 recording `{rec_path}`"))?;
+        let rec = DeviceReplayRecord::decode_json(text)
+            .map_err(|e| format!("invalid SLMDEVR1 recording `{rec_path}`: {e}"))?;
+        let failed = rec
+            .fence_outcomes
+            .iter()
+            .find(|f| f.outcome != FenceOutcome::Completed);
+        let is_failure = failed.is_some();
+        let (trap_code, message, hint) = if let Some(f) = failed {
+            (
+                Some(format!("GPU_{:?}", f.outcome).to_uppercase()),
+                Some(f.detail.clone()),
+                format!("slime open {rec_path}"),
+            )
+        } else {
+            (None, None, "ok".to_owned())
+        };
+        return Ok(RecordingFindings {
+            format: "SLMDEVR1",
+            detail: format!(
+                "verified SLMDEVR1 ({len} bytes, backend={}, lanes={}, stages={}, checkpoints={}, fences={})",
+                rec.backend.kind.as_str(),
+                rec.shape.total_lanes,
+                rec.plan.stages.len(),
+                rec.checkpoints.len(),
+                rec.fence_outcomes.len()
+            ),
+            is_failure,
+            trap_code,
+            message,
+            site_file: Some(rec.graph_name),
+            site_func: rec.plan.stages.first().map(|s| s.name.clone()),
+            line: None,
+            col: None,
+            event_count: rec.fence_outcomes.len(),
+            hint,
+        });
+    }
+    if rec_bytes.starts_with(SLMRUN_MAGIC) {
+        let (archive, _session, meta) = crate::v05_cli::decode_session(rec_path, rec_bytes)
+            .map_err(|e| format!("invalid SLMRUN01 recording `{rec_path}`: {e}"))?;
+        let Some(meta) = meta else {
+            return Err(format!(
+                "invalid SLMRUN01 recording `{rec_path}`: missing or corrupt metadata payload"
+            ));
+        };
+        let trace_len = meta.events.as_ref().map_or(archive.events.len(), Vec::len);
+        let site_file = meta.site_file.clone().or_else(|| {
+            (!meta.file.is_empty()).then_some(meta.file.clone())
+        });
+        let site_func = meta.site_func.clone().or_else(|| Some(meta.func.clone()));
+        let hint = if meta.is_trap {
+            format!("slime query {rec_path} last-write --at crash")
+        } else {
+            format!("slime open {rec_path}")
+        };
+        return Ok(RecordingFindings {
+            format: "SLMRUN01",
+            detail: format!(
+                "verified SLMRUN01 ({len} bytes, coverage={}, trace_events={trace_len}, caps={}, is_trap={})",
+                meta.coverage,
+                meta.caps.len(),
+                meta.is_trap
+            ),
+            is_failure: meta.is_trap,
+            trap_code: meta.is_trap.then_some(meta.code),
+            message: meta.is_trap.then_some(meta.message),
+            site_file,
+            site_func,
+            line: meta.is_trap.then_some(meta.line),
+            col: meta.is_trap.then_some(meta.col),
+            event_count: trace_len,
+            hint,
+        });
+    }
+    if rec_bytes.starts_with(SLMRUN02_MAGIC) {
+        let archive = RequestArchive::decode(rec_bytes)
+            .map_err(|e| format!("invalid SLMRUN02 recording `{rec_path}`: {e}"))?;
+        let report = archive.reconcile();
+        let bad_req = report
+            .per_request
+            .iter()
+            .find(|(_, st)| st.as_str() != "committed");
+        let is_failure = !report.complete || bad_req.is_some();
+        let (trap_code, message) = if !report.complete {
+            (
+                Some("SLMRUN02_INCOMPLETE".to_owned()),
+                Some(format!("gaps={}", report.gaps.len())),
+            )
+        } else if let Some((req_id, st)) = bad_req {
+            (Some(st.to_uppercase()), Some(format!("request {req_id} status={st}")))
+        } else {
+            (None, None)
+        };
+        return Ok(RecordingFindings {
+            format: "SLMRUN02",
+            detail: format!(
+                "verified SLMRUN02 ({len} bytes, events={}, complete={}, requests={})",
+                archive.events.len(),
+                report.complete,
+                report.per_request.len()
+            ),
+            is_failure,
+            trap_code,
+            message,
+            site_file: Some(archive.header.handler_fn.clone()),
+            site_func: None,
+            line: None,
+            col: None,
+            event_count: archive.events.len(),
+            hint: format!("slime rewind {rec_path} --at commit"),
+        });
+    }
+    if rec_bytes.starts_with(SLMRNG01_MAGIC) {
+        let ring = recover_ring(rec_bytes)
+            .map_err(|e| format!("invalid SLMRNG01 recording `{rec_path}`: {e}"))?;
+        if !ring.complete || ring.corrupt_tail_bytes > 0 {
+            return Err(format!(
+                "corrupt or incomplete SLMRNG01 ring `{rec_path}` (complete={}, corrupt_tail_bytes={})",
+                ring.complete, ring.corrupt_tail_bytes
+            ));
+        }
+        let archive = ring.to_request_archive();
+        let event_count = archive.events.len();
+        let report = archive.reconcile();
+        let (is_failure, trap_code, message) =
+            if !report.complete || report.per_request.values().any(|s| s != "committed") {
+                (
+                    true,
+                    Some("RING_FAILURE".to_owned()),
+                    Some(format!("ring archive complete={}", report.complete)),
+                )
+            } else {
+                (false, None, None)
+            };
+        return Ok(RecordingFindings {
+            format: "SLMRNG01",
+            detail: format!(
+                "verified SLMRNG01 ({len} bytes, complete={}, events={event_count})",
+                ring.complete
+            ),
+            is_failure,
+            trap_code,
+            message,
+            site_file: None,
+            site_func: None,
+            line: None,
+            col: None,
+            event_count,
+            hint: format!("slime open {rec_path}"),
+        });
+    }
+    if rec_bytes.starts_with(b"SLMTAPE1") {
+        let tape = decode_tape_bin(rec_bytes)
+            .map_err(|e| format!("invalid SLMTAPE1 recording `{rec_path}`: {e}"))?;
+        return Ok(RecordingFindings {
+            format: "SLMTAPE1",
+            detail: format!(
+                "verified SLMTAPE1 ({len} bytes, inputs={}, assertions={})",
+                tape.inputs.len(),
+                tape.assertions.len()
+            ),
+            is_failure: false,
+            trap_code: None,
+            message: None,
+            site_file: None,
+            site_func: None,
+            line: None,
+            col: None,
+            event_count: tape.inputs.len(),
+            hint: format!("slime replay {rec_path}"),
+        });
+    }
+    if rec_bytes.starts_with(SLMMCR01_MAGIC) {
+        let archive = decode_multicore_bin(rec_bytes)
+            .map_err(|e| format!("invalid SLMMCR01 recording `{rec_path}`: {e}"))?;
+        let total_events = archive.total_events();
+        let drops = archive.total_dropped_events();
+        let trap = archive.expected_outcome.trap.as_ref();
+        let is_failure = trap.is_some() || drops > 0;
+        let (trap_code, message) = if let Some(t) = trap {
+            (Some(format!("{:?}", t.code)), Some(t.message.clone()))
+        } else if drops > 0 {
+            (
+                Some("MCR_DROPPED".to_owned()),
+                Some(format!("{drops} dropped sync events")),
+            )
+        } else {
+            (None, None)
+        };
+        return Ok(RecordingFindings {
+            format: "SLMMCR01",
+            detail: format!(
+                "verified SLMMCR01 ({len} bytes, cores={}, events={total_events}, drops={drops})",
+                archive.header.recorded_cores
+            ),
+            is_failure,
+            trap_code,
+            message,
+            site_file: None,
+            site_func: None,
+            line: None,
+            col: None,
+            event_count: total_events,
+            hint: format!("slime open {rec_path}"),
+        });
+    }
+    if rec_bytes.starts_with(SLMMCRR1_MAGIC) {
+        let header = MulticoreHeader {
+            version: SLMMCR01_VERSION,
+            build_sha256: [0; 32],
+            iface_sha256: [0; 32],
+            target_triple: std::env::consts::ARCH.to_owned(),
+            seed: 0,
+            recorded_cores: 1,
+            fidelity: ReplayFidelity::Exact,
+            coverage: CoverageState::Complete,
+        };
+        let archive = decode_native_mcr_from_paths(
+            Path::new(rec_path),
+            header,
+            RunOutcome::new(Vec::new(), Vec::new(), None),
+        )
+        .map_err(|e| format!("invalid SLMMCRR1 recording `{rec_path}`: {e}"))?;
+        let total_events = archive.total_events();
+        let drops = archive.total_dropped_events();
+        return Ok(RecordingFindings {
+            format: "SLMMCRR1",
+            detail: format!(
+                "verified SLMMCRR1 ({len} bytes, cores={}, events={total_events}, drops={drops})",
+                archive.header.recorded_cores
+            ),
+            is_failure: drops > 0,
+            trap_code: (drops > 0).then(|| "MCR_DROPPED".to_owned()),
+            message: (drops > 0).then(|| format!("{drops} dropped sync events")),
+            site_file: None,
+            site_func: None,
+            line: None,
+            col: None,
+            event_count: total_events,
+            hint: format!("slime open {rec_path}"),
+        });
+    }
+    Err(format!("unrecognized recording format at `{rec_path}`"))
+}
+
+fn parse_edition_opt(ed: Option<&str>) -> Result<Option<slime_syntax::Edition>, String> {
+    ed.map(slime_syntax::Edition::parse).transpose()
 }
 
 pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
@@ -220,6 +521,7 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     if !target.exists() {
         return Err(CliError::runtime(format!("missing target `{}`", args.path)));
     }
+    let edition = parse_edition_opt(args.edition.as_deref()).map_err(CliError::usage)?;
     let t_total = Instant::now();
     let mut steps = Vec::new();
 
@@ -236,76 +538,75 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
         detail: init_detail,
     });
 
-    // Step 2: optional recording inspection
+    // Step 2: optional strict recording validation + trace decoding
+    let mut rec_findings: Option<RecordingFindings> = None;
     if let Some(rec_path) = &args.recording {
         let tr = Instant::now();
         let rec_bytes = fs::read(rec_path).map_err(|e| {
             CliError::runtime(format!("failed to read recording `{rec_path}`: {e}"))
         })?;
-        if rec_bytes.is_empty() {
-            return Err(CliError::runtime(format!("recording `{rec_path}` is empty")));
-        }
-        let kind = if rec_bytes.starts_with(b"SLMDEVR1")
-            || rec_bytes.windows(18).any(|w| w == b"\"magic\":\"SLMDEVR1\"")
-        {
-            "SLMDEVR1"
-        } else if rec_bytes.starts_with(b"SLMRUN") {
-            "SLMRUN"
-        } else if rec_bytes.starts_with(b"SLMTAPE") {
-            "SLMTAPE"
-        } else if rec_bytes.starts_with(b"SLMRNG") {
-            "SLMRNG"
-        } else {
-            return Err(CliError::runtime(format!(
-                "unrecognized recording format at `{rec_path}`"
-            )));
-        };
+        let findings = inspect_recording(rec_path, &rec_bytes).map_err(CliError::runtime)?;
         let len = rec_bytes.len() as u64;
         steps.push(StepRecord {
             step: "inspect_recording",
-            status: "ok",
+            status: if findings.is_failure { "failure" } else { "ok" },
             elapsed_ms: tr.elapsed().as_secs_f64() * 1000.0,
             bytes_read: len,
             est_tokens: len.div_ceil(4),
-            detail: format!("verified {kind} artifact ({len} bytes)"),
+            detail: findings.detail.clone(),
         });
+        rec_findings = Some(findings);
     }
 
     let mut final_errors = initial_errors;
     let mut ran_apply = false;
+    let mut fix_plan_json: Option<String> = None;
+    let has_rec_failure = rec_findings.as_ref().is_some_and(|f| f.is_failure);
 
-    if initial_errors > 0 || args.edition.is_some() {
-        // Step 3: dry-run fix plan (no writes)
+    if initial_errors > 0 || args.edition.is_some() || has_rec_failure {
+        // Step 3: dry-run fix plan (no writes, no stray stdout JSON!)
         let tp = Instant::now();
-        let plan_rc = crate::fix::FixArgs::parse(&build_fix_args(&args, true))
-            .map_err(CliError::usage)?
-            .run()
-            .map_err(CliError::runtime)?;
+        let plan_reports =
+            crate::fix::fix_path_checked(&args.path, true, edition, None)
+                .map_err(CliError::runtime)?;
+        let planned_edits: usize = plan_reports.iter().map(|r| r.applied.len()).sum();
+        let plan_remaining: usize = plan_reports.iter().map(|r| r.errors_after).sum();
+        fix_plan_json = Some(crate::fix::render_json(&plan_reports, true, edition));
+        let mut detail = format!(
+            "planned {planned_edits} edit(s), remaining_errors={plan_remaining}"
+        );
+        if let Some(rf) = &rec_findings {
+            if rf.is_failure {
+                let msg = rf.message.as_deref().unwrap_or("");
+                detail.push_str(&format!("; recording={} {msg}", rf.summary_tag()));
+            }
+        }
         steps.push(StepRecord {
             step: "plan_fixes",
-            status: if plan_rc == 0 { "ok" } else { "partial" },
+            status: if plan_remaining == 0 && !has_rec_failure { "ok" } else { "partial" },
             elapsed_ms: tp.elapsed().as_secs_f64() * 1000.0,
             bytes_read: init_bytes,
             est_tokens: init_bytes.div_ceil(4),
-            detail: format!("fix planner exit={plan_rc}"),
+            detail,
         });
 
-        // Step 4: apply + verify loop (skipped under --dry-run)
-        if !args.dry_run {
+        // Step 4: apply + verify loop (skipped under --dry-run or when only runtime findings exist)
+        if !args.dry_run && (initial_errors > 0 || args.edition.is_some()) {
             for iter in 0..args.max_steps {
                 let ta = Instant::now();
-                let fix_rc = crate::fix::FixArgs::parse(&build_fix_args(&args, false))
-                    .map_err(CliError::usage)?
-                    .run()
-                    .map_err(CliError::runtime)?;
+                let fix_reports =
+                    crate::fix::fix_path_checked(&args.path, false, edition, None)
+                        .map_err(CliError::runtime)?;
+                let applied_n: usize = fix_reports.iter().map(|r| r.applied.len()).sum();
+                let fix_rem: usize = fix_reports.iter().map(|r| r.errors_after).sum();
                 ran_apply = true;
                 steps.push(StepRecord {
                     step: "apply_fixes",
-                    status: if fix_rc == 0 { "ok" } else { "partial" },
+                    status: if fix_rem == 0 { "ok" } else { "partial" },
                     elapsed_ms: ta.elapsed().as_secs_f64() * 1000.0,
                     bytes_read: init_bytes,
                     est_tokens: init_bytes.div_ceil(4),
-                    detail: format!("iteration {} fix exit={fix_rc}", iter + 1),
+                    detail: format!("iteration {} applied {applied_n} edit(s), remaining={fix_rem}", iter + 1),
                 });
 
                 let tv = Instant::now();
@@ -331,8 +632,13 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     let repaired = final_errors == 0 && (initial_errors == 0 || ran_apply);
     let total_elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let total_est_tokens: u64 = steps.iter().map(|s| s.est_tokens).sum();
-    let next_step = if repaired {
+    let next_step = if repaired && !has_rec_failure {
         "ok".to_owned()
+    } else if has_rec_failure && final_errors == 0 {
+        rec_findings
+            .as_ref()
+            .map(|r| r.hint.clone())
+            .unwrap_or_else(|| "ok".to_owned())
     } else if args.dry_run && initial_errors > 0 {
         format!("slime repair {}", args.path)
     } else {
@@ -345,8 +651,16 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
             .map(StepRecord::to_json)
             .collect::<Vec<_>>()
             .join(",");
+        let rec_json = rec_findings
+            .as_ref()
+            .map(|r| format!(",\"recording_findings\":{}", r.to_json()))
+            .unwrap_or_default();
+        let plan_json = fix_plan_json
+            .as_ref()
+            .map(|p| format!(",\"fix_plan\":{p}"))
+            .unwrap_or_default();
         println!(
-            "{{\"schema_version\":1,\"path\":\"{}\",\"dry_run\":{},\"repaired\":{},\"initial_errors\":{initial_errors},\"final_errors\":{final_errors},\"total_elapsed_ms\":{total_elapsed_ms:.3},\"total_est_tokens\":{total_est_tokens},\"next_step\":\"{}\",\"steps\":[{steps_json}]}}",
+            "{{\"schema_version\":1,\"path\":\"{}\",\"dry_run\":{},\"repaired\":{},\"initial_errors\":{initial_errors},\"final_errors\":{final_errors},\"total_elapsed_ms\":{total_elapsed_ms:.3},\"total_est_tokens\":{total_est_tokens},\"next_step\":\"{}\",\"steps\":[{steps_json}]{rec_json}{plan_json}}}",
             json_escape(&args.path),
             args.dry_run,
             repaired,

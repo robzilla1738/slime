@@ -6,15 +6,22 @@ use std::fs;
 use std::path::Path;
 
 use slime_cluster::{
-    auth::fresh_session_challenge,
+    auth::generate_session_key,
+    collectives::f64_to_fixed,
     mir_bridge::{place_mir_compute_graph, ClusterTopology, MirPurityTag},
-    sha256::sha256_hex,
-    worker::{run_on_live_workers, run_worker_listen, verify_multi_process_with_faults},
+    sha256::{sha256_f32_le, sha256_hex},
+    worker::{
+        run_ml_batch_on_live_workers, run_on_live_workers, run_worker_listen_with_ml,
+        verify_multi_process_with_faults,
+    },
     ClusterNode, DeviceKind, NodeId, SessionKey, TrainClusterConfig,
 };
 use slime_lower::compute_graph::compile_pipeline_from_source;
 
-use super::shared::{json_escape, read_source};
+use super::shared::{
+    compile_gpu_source, compile_package_with_sources, compile_verified_mir, json_escape,
+    read_source, resolve_package_dir,
+};
 use crate::cli::*;
 
 pub(crate) const COMMAND: CommandSpec = CommandSpec {
@@ -22,8 +29,8 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
     about: "Plan, run, and verify deterministic multi-process cluster execution",
     help: &[HelpBlock {
         order: 27,
-        text: r#"  cluster <plan|worker|run|verify> [options] [--json]
-                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault recovery"#,
+        text: r#"  cluster <plan|worker|run|verify|run-ml|verify-ml> [options] [--json]
+                                                 Plan MIR graphs, run SLMCLST2 workers, or verify fault/ML recovery"#,
     }],
     options: &[
         OptionSpec { flags: &["--pipeline"], value: Some("FN"), help: "Pipeline function name for `plan` (default: pipeline)" },
@@ -32,7 +39,12 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &["--listen"], value: Some("ADDR"), help: "TCP bind address for `worker` (e.g. 127.0.0.1:0)" },
         OptionSpec { flags: &["--rank"], value: Some("N"), help: "Worker rank for `worker`" },
         OptionSpec { flags: &["--world-size"], value: Some("N"), help: "Cluster world size for `worker` (default: rank + 1)" },
-        OptionSpec { flags: &["--workers"], value: Some("ADDRS"), help: "Comma-separated worker addresses for `run`" },
+        OptionSpec { flags: &["--ml-source"], value: Some("PATH"), help: "Compile real Slime/packages/ml source or pkg inside `worker`" },
+        OptionSpec { flags: &["--gpu-oracle"], value: None, help: "Execute @gpu/@cpu_gpu kernels on the deterministic GPU oracle" },
+        OptionSpec { flags: &["--fn"], value: Some("NAME"), help: "Slime/ML kernel function name for `run-ml`/`verify-ml`" },
+        OptionSpec { flags: &["--uniforms"], value: Some("CSV"), help: "Comma-separated f32 uniform arguments for `run-ml`/`verify-ml`" },
+        OptionSpec { flags: &["--inputs"], value: Some("CSV"), help: "Comma-separated f32 input batch samples for `run-ml`/`verify-ml`" },
+        OptionSpec { flags: &["--workers"], value: Some("ADDRS|N"), help: "Comma-separated worker addresses (`run`/`run-ml`) or count (`verify`/`verify-ml`)" },
         OptionSpec { flags: &["--secret"], value: Some("HEX|env:VAR"), help: "64-hex SLMCLST2 master secret or env:VAR" },
         OptionSpec { flags: &["--steps"], value: Some("N"), help: "Training step count for `run`/`verify`" },
         OptionSpec { flags: &["--batch"], value: Some("N"), help: "Global batch size divisible by worker count" },
@@ -421,11 +433,169 @@ fn cmd_plan(args: &[String]) -> Result<i32, CliError> {
     Ok(0)
 }
 
+struct CompiledMlBackend {
+    mir: slime_mir::Module,
+    gpu: Option<slime_gpu::GpuModule>,
+    use_gpu_oracle: bool,
+}
+
+fn load_ml_backend(path: &str, use_gpu_oracle: bool) -> Result<CompiledMlBackend, String> {
+    if let Some(pkg_dir) = resolve_package_dir(path) {
+        let mut sources = slime_diagnostics::SourceMap::new();
+        let pkg = compile_package_with_sources(
+            &pkg_dir,
+            &slime_pkg::CompilePkgOptions {
+                target: slime_pkg::TargetKind::Native,
+                profile: slime_lower::BuildProfile::Dev,
+                locked: false,
+                offline: false,
+                ..Default::default()
+            },
+            &mut sources,
+        )
+        .map_err(|diags| super::shared::render_mapped_diags(&sources, &diags, false))?;
+        Ok(CompiledMlBackend {
+            mir: pkg.mir,
+            gpu: pkg.gpu,
+            use_gpu_oracle,
+        })
+    } else {
+        let source = read_source(path)?;
+        let mir = compile_verified_mir(path, &source)?;
+        let gpu = if use_gpu_oracle {
+            Some(compile_gpu_source(path, &source, false)?)
+        } else {
+            None
+        };
+        Ok(CompiledMlBackend {
+            mir,
+            gpu,
+            use_gpu_oracle,
+        })
+    }
+}
+
+fn exec_ml_batch(
+    backend: &CompiledMlBackend,
+    kernel_name: &str,
+    _step: u64,
+    uniforms: &[f32],
+    samples: &[f32],
+) -> Result<(Vec<f32>, i128), String> {
+    let outputs = if backend.use_gpu_oracle {
+        let gpu_mod = backend
+            .gpu
+            .as_ref()
+            .ok_or_else(|| "E_ML_NO_GPU: no @gpu/@cpu_gpu module in --ml-source".to_owned())?;
+        let (fid, func) = gpu_mod
+            .functions
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name == kernel_name && f.stage == Some(slime_gpu::GpuStage::Compute))
+            .ok_or_else(|| format!("E_ML_KERNEL_MISSING: compute kernel `{kernel_name}` not found"))?;
+        let pw = gpu_mod
+            .pointwise
+            .get(&(fid as u32))
+            .ok_or_else(|| format!("E_ML_UNSUPPORTED_KERNEL: `{kernel_name}` is not a pointwise @cpu_gpu kernel"))?;
+        let width = pw.width.max(1);
+        let num_groups = (samples.len() as u32).div_ceil(width).max(1);
+        let capacity = (num_groups * width) as usize;
+        let find_global = |name: &str| -> Result<u32, String> {
+            gpu_mod
+                .globals
+                .iter()
+                .position(|g| g.name == name)
+                .map(|i| i as u32)
+                .ok_or_else(|| format!("E_ML_BINDING_MISSING: `{name}`"))
+        };
+        if pw.inputs.len() != 1 + uniforms.len() {
+            return Err(format!(
+                "E_ML_ARG_COUNT: kernel `{kernel_name}` expects {} input(s) (1 sample + {} uniform(s)), got {}",
+                pw.inputs.len(),
+                uniforms.len(),
+                1 + uniforms.len()
+            ));
+        }
+        let mut globals = std::collections::BTreeMap::new();
+        let mut padded_samples = samples.to_vec();
+        padded_samples.resize(capacity, 0.0f32);
+        globals.insert(find_global(&pw.inputs[0])?, slime_vm::gpu_oracle::buf_f32(&padded_samples));
+        for (idx, &u) in uniforms.iter().enumerate() {
+            globals.insert(find_global(&pw.inputs[1 + idx])?, slime_vm::gpu_oracle::OracleValue::F32(u));
+        }
+        let out_id = find_global(&pw.output)?;
+        globals.insert(
+            out_id,
+            slime_vm::gpu_oracle::OracleValue::Array(vec![slime_vm::gpu_oracle::OracleValue::F32(0.0); capacity]),
+        );
+        globals.insert(
+            find_global(&pw.count)?,
+            slime_vm::gpu_oracle::OracleValue::U32(samples.len() as u32),
+        );
+        slime_vm::gpu_oracle::run_compute(gpu_mod, &func.name, [num_groups, 1, 1], &mut globals)
+            .map_err(|e| format!("GPU oracle error in `{kernel_name}`: {e}"))?;
+        let out_arr = globals
+            .get(&out_id)
+            .ok_or_else(|| "E_ML_OUTPUT_MISSING: missing output buffer".to_owned())?;
+        let mut out_vals = slime_vm::gpu_oracle::extract_f32_buf(out_arr)
+            .map_err(|e| format!("GPU oracle readback error: {e}"))?;
+        out_vals.truncate(samples.len());
+        out_vals
+    } else {
+        let mut vm = slime_vm::Vm::new(&backend.mir);
+        vm.config.max_steps = u64::MAX;
+        let mut out_vals = Vec::with_capacity(samples.len());
+        for &x in samples {
+            let mut args = Vec::with_capacity(1 + uniforms.len());
+            args.push(slime_vm::Value::F32(x));
+            for &u in uniforms {
+                args.push(slime_vm::Value::F32(u));
+            }
+            let val = vm
+                .call_by_name(kernel_name, args)
+                .map_err(|e| format!("VM ML error in `{kernel_name}`: {e}"))?;
+            let slime_vm::Value::F32(y) = val else {
+                return Err(format!("E_ML_RETURN_TYPE: `{kernel_name}` must return f32"));
+            };
+            out_vals.push(y);
+        }
+        out_vals
+    };
+    let mut sum_i128 = 0i128;
+    for &y in &outputs {
+        let q = f64_to_fixed(f64::from(y))?;
+        sum_i128 = sum_i128
+            .checked_add(q)
+            .ok_or_else(|| "E_FIXED_OVERFLOW: ML shard sum overflow".to_owned())?;
+    }
+    Ok((outputs, sum_i128))
+}
+
+fn parse_f32_csv(raw: &str, flag: &str) -> Result<Vec<f32>, CliError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for seg in raw.split(',') {
+        let v = seg
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| CliError::usage(format!("invalid f32 `{seg}` in {flag}")))?;
+        if !v.is_finite() {
+            return Err(CliError::usage(format!("non-finite f32 `{seg}` in {flag}")));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
 fn cmd_worker(args: &[String]) -> Result<i32, CliError> {
     let mut listen: Option<String> = None;
     let mut rank: Option<u32> = None;
     let mut world_size: Option<u32> = None;
     let mut secret: Option<String> = None;
+    let mut ml_source: Option<String> = None;
+    let mut gpu_oracle = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -439,6 +609,8 @@ fn cmd_worker(args: &[String]) -> Result<i32, CliError> {
                 world_size = Some(raw.parse::<u32>().map_err(|_| CliError::usage("invalid --world-size"))?);
             }
             "--secret" => secret = Some(next_arg(args, &mut i, "--secret").map_err(CliError::usage)?.to_owned()),
+            "--ml-source" => ml_source = Some(next_arg(args, &mut i, "--ml-source").map_err(CliError::usage)?.to_owned()),
+            "--gpu-oracle" => gpu_oracle = true,
             f => return Err(CliError::usage(format!("unknown flag `{f}` for `slime cluster worker`"))),
         }
         i += 1;
@@ -449,7 +621,22 @@ fn cmd_worker(args: &[String]) -> Result<i32, CliError> {
         .map_err(CliError::usage)?;
     let key = SessionKey::from_hex(&secret).map_err(CliError::usage)?;
     let ws = world_size.unwrap_or(rank.saturating_add(1));
-    run_worker_listen(&listen, rank, ws, &key).map_err(CliError::runtime)?;
+    if let Some(src_path) = ml_source {
+        let backend = load_ml_backend(&src_path, gpu_oracle).map_err(CliError::runtime)?;
+        run_worker_listen_with_ml(
+            &listen,
+            rank,
+            ws,
+            &key,
+            Some(|kernel: &str, step: u64, uniforms: &[f32], samples: &[f32]| {
+                exec_ml_batch(&backend, kernel, step, uniforms, samples)
+            }),
+        )
+        .map_err(CliError::runtime)?;
+    } else {
+        let none_fn: Option<slime_cluster::worker::MlExecFn> = None;
+        run_worker_listen_with_ml(&listen, rank, ws, &key, none_fn).map_err(CliError::runtime)?;
+    }
     Ok(0)
 }
 
@@ -555,10 +742,7 @@ fn cmd_verify(args: &[String]) -> Result<i32, CliError> {
         )));
     }
     let slime_bin = std::env::current_exe().map_err(|e| CliError::runtime(e.to_string()))?;
-    let mut key_bytes = [0u8; 32];
-    key_bytes[0..16].copy_from_slice(&fresh_session_challenge(0, seed));
-    key_bytes[16..32].copy_from_slice(&fresh_session_challenge(1, seed.wrapping_add(1)));
-    let secret = sha256_hex(&key_bytes);
+    let secret = sha256_hex(&generate_session_key().map_err(CliError::runtime)?.0);
     let total_batch = batch.unwrap_or(world_size * 4);
     let snap_path = std::env::temp_dir().join(format!("slime-cluster-verify-{}.slmsnap", std::process::id()));
     let cfg = TrainClusterConfig { seed, steps, total_batch, world_size, lr, extra_iters: 1, kill_steps: vec![kill_step] };
@@ -582,15 +766,218 @@ fn cmd_verify(args: &[String]) -> Result<i32, CliError> {
     Ok(0)
 }
 
+fn cmd_run_ml(args: &[String]) -> Result<i32, CliError> {
+    let mut workers: Vec<String> = Vec::new();
+    let mut secret: Option<String> = None;
+    let mut fn_name: Option<String> = None;
+    let mut uniforms = Vec::new();
+    let mut inputs = vec![-2.0f32, -1.0, 0.5, 1.5, 2.0, 3.0, 4.0, 5.0];
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workers" => {
+                let raw = next_arg(args, &mut i, "--workers").map_err(CliError::usage)?;
+                let mut parsed = Vec::new();
+                for seg in raw.split(',') {
+                    let addr = seg.trim();
+                    if addr.is_empty() {
+                        return Err(CliError::usage("empty worker address entry in --workers"));
+                    }
+                    parsed.push(addr.to_owned());
+                }
+                workers = parsed;
+            }
+            "--secret" => secret = Some(next_arg(args, &mut i, "--secret").map_err(CliError::usage)?.to_owned()),
+            "--fn" => fn_name = Some(next_arg(args, &mut i, "--fn").map_err(CliError::usage)?.to_owned()),
+            "--uniforms" => uniforms = parse_f32_csv(next_arg(args, &mut i, "--uniforms").map_err(CliError::usage)?, "--uniforms")?,
+            "--inputs" => inputs = parse_f32_csv(next_arg(args, &mut i, "--inputs").map_err(CliError::usage)?, "--inputs")?,
+            "--json" => json = true,
+            f => return Err(CliError::usage(format!("unknown flag `{f}` for `slime cluster run-ml`"))),
+        }
+        i += 1;
+    }
+    if workers.is_empty() {
+        return Err(CliError::usage("missing --workers for `slime cluster run-ml`"));
+    }
+    let fn_name = fn_name.ok_or_else(|| CliError::usage("missing --fn for `slime cluster run-ml`"))?;
+    let secret = resolve_secret(secret.as_deref().ok_or_else(|| CliError::usage("missing --secret for `slime cluster run-ml`"))?)
+        .map_err(CliError::usage)?;
+    let res = run_ml_batch_on_live_workers(&workers, &secret, &fn_name, &uniforms, &inputs)
+        .map_err(CliError::runtime)?;
+    if json {
+        let outs: Vec<String> = res.outputs.iter().map(|v| format!("{v:.7}")).collect();
+        println!(
+            "{{\"schema_version\":1,\"subcommand\":\"run-ml\",\"kernel\":\"{}\",\"world_size\":{},\"outputs\":[{}],\"outputs_sha256\":\"{}\",\"exact_sum_i128\":\"{}\",\"bytes_tx\":{},\"bytes_rx\":{},\"elapsed_ms\":{:.3}}}",
+            json_escape(&fn_name),
+            workers.len(),
+            outs.join(","),
+            res.outputs_sha256,
+            res.exact_sum_i128,
+            res.bytes_tx,
+            res.bytes_rx,
+            res.elapsed_ms
+        );
+    } else {
+        println!(
+            "cluster run-ml ok: kernel={fn_name} world={} n={} sha256={} tx={} rx={}",
+            workers.len(),
+            res.outputs.len(),
+            res.outputs_sha256,
+            res.bytes_tx,
+            res.bytes_rx
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_verify_ml(args: &[String]) -> Result<i32, CliError> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let mut source: Option<String> = None;
+    let mut fn_name: Option<String> = None;
+    let mut world_size = 2usize;
+    let mut uniforms = vec![1.0f32];
+    let mut inputs = vec![-2.0f32, -1.0, 0.5, 1.5, 2.0, 3.0, 4.0, 5.0];
+    let mut gpu_oracle = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fn" => fn_name = Some(next_arg(args, &mut i, "--fn").map_err(CliError::usage)?.to_owned()),
+            "--workers" => {
+                let raw = next_arg(args, &mut i, "--workers").map_err(CliError::usage)?;
+                world_size = raw.parse().map_err(|_| CliError::usage("invalid --workers"))?;
+            }
+            "--uniforms" => uniforms = parse_f32_csv(next_arg(args, &mut i, "--uniforms").map_err(CliError::usage)?, "--uniforms")?,
+            "--inputs" => inputs = parse_f32_csv(next_arg(args, &mut i, "--inputs").map_err(CliError::usage)?, "--inputs")?,
+            "--gpu-oracle" => gpu_oracle = true,
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(CliError::usage(format!("unknown flag `{f}` for `slime cluster verify-ml`"))),
+            p if source.is_none() => source = Some(p.to_owned()),
+            extra => return Err(CliError::usage(format!("unexpected argument `{extra}`"))),
+        }
+        i += 1;
+    }
+    let source = source.ok_or_else(|| CliError::usage("missing <file|pkg> for `slime cluster verify-ml`"))?;
+    let fn_name = fn_name.ok_or_else(|| CliError::usage("missing --fn for `slime cluster verify-ml`"))?;
+    if world_size == 0 {
+        return Err(CliError::usage("--workers must be > 0"));
+    }
+    let backend = load_ml_backend(&source, gpu_oracle).map_err(CliError::runtime)?;
+    let (ref_out, ref_sum) = exec_ml_batch(&backend, &fn_name, 0, &uniforms, &inputs)
+        .map_err(CliError::runtime)?;
+    let ref_sha = sha256_hex(&sha256_f32_le(&ref_out));
+
+    let slime_bin = std::env::current_exe().map_err(|e| CliError::runtime(e.to_string()))?;
+    let secret = sha256_hex(&generate_session_key().map_err(CliError::runtime)?.0);
+    struct WorkerGuard(Vec<std::process::Child>);
+    impl WorkerGuard {
+        fn wait_all(mut self) {
+            for mut c in self.0.drain(..) {
+                let _ = c.wait();
+            }
+        }
+    }
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            for mut c in self.0.drain(..) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut children = WorkerGuard(Vec::with_capacity(world_size));
+    let mut addrs = Vec::with_capacity(world_size);
+    for rank in 0..world_size {
+        let mut cmd = Command::new(&slime_bin);
+        cmd.args([
+            "cluster",
+            "worker",
+            "--listen",
+            "127.0.0.1:0",
+            "--rank",
+            &rank.to_string(),
+            "--world-size",
+            &world_size.to_string(),
+            "--secret",
+            "env:SLIME_CLUSTER_SECRET",
+            "--ml-source",
+            &source,
+        ]);
+        if gpu_oracle {
+            cmd.arg("--gpu-oracle");
+        }
+        let mut child = cmd
+            .env("SLIME_CLUSTER_SECRET", &secret)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| CliError::runtime(format!("spawn ML worker {rank}: {e}")))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError::runtime("missing worker stdout"));
+        };
+        let mut line = String::new();
+        if let Err(e) = BufReader::new(stdout).read_line(&mut line) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError::runtime(format!("read READY from ML worker {rank}: {e}")));
+        }
+        let Some(addr) = line.trim().strip_prefix("READY ") else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError::runtime(format!("ML worker {rank} failed READY: `{}`", line.trim())));
+        };
+        addrs.push(addr.to_owned());
+        children.0.push(child);
+    }
+    let dist_res = run_ml_batch_on_live_workers(&addrs, &secret, &fn_name, &uniforms, &inputs);
+    if dist_res.is_ok() {
+        children.wait_all();
+    } else {
+        drop(children);
+    }
+    let dist = dist_res.map_err(CliError::runtime)?;
+    let parity_exact = dist.outputs_sha256 == ref_sha && dist.exact_sum_i128 == ref_sum;
+    if !parity_exact {
+        return Err(CliError::runtime(format!(
+            "E_PARITY_MISMATCH: cluster ML sha256={} sum={} != single-node sha256={ref_sha} sum={ref_sum}",
+            dist.outputs_sha256, dist.exact_sum_i128
+        )));
+    }
+    if json {
+        println!(
+            "{{\"schema_version\":1,\"subcommand\":\"verify-ml\",\"kernel\":\"{}\",\"gpu_oracle\":{gpu_oracle},\"world_size\":{world_size},\"outputs_sha256\":\"{}\",\"single_node_sha256\":\"{ref_sha}\",\"exact_sum_i128\":\"{}\",\"parity_exact\":true,\"bytes_tx\":{},\"bytes_rx\":{},\"elapsed_ms\":{:.3}}}",
+            json_escape(&fn_name),
+            dist.outputs_sha256,
+            dist.exact_sum_i128,
+            dist.bytes_tx,
+            dist.bytes_rx,
+            dist.elapsed_ms
+        );
+    } else {
+        println!(
+            "cluster verify-ml ok: kernel={fn_name} gpu_oracle={gpu_oracle} world={world_size} sha256={} parity_exact=true tx={} rx={}",
+            dist.outputs_sha256, dist.bytes_tx, dist.bytes_rx
+        );
+    }
+    Ok(0)
+}
+
 fn run(raw: &[String]) -> Result<i32, CliError> {
     let Some((sub, rest)) = raw.split_first() else {
-        return Err(CliError::usage("usage: slime cluster <plan|worker|run|verify> [options]"));
+        return Err(CliError::usage("usage: slime cluster <plan|worker|run|verify|run-ml|verify-ml> [options]"));
     };
     match sub.as_str() {
         "plan" => cmd_plan(rest),
         "worker" => cmd_worker(rest),
         "run" => cmd_run(rest),
         "verify" => cmd_verify(rest),
+        "run-ml" => cmd_run_ml(rest),
+        "verify-ml" => cmd_verify_ml(rest),
         other => Err(CliError::usage(format!("unknown `slime cluster` subcommand `{other}`"))),
     }
 }

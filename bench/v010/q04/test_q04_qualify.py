@@ -252,6 +252,66 @@ class Q04QualificationTests(unittest.TestCase):
             self.assertEqual(res["external_requests"], [])
             self.assertEqual(inv_mod.scan_for_leaks(res), [])
 
+    def test_skip_slow_and_missing_dep_inspector_fail_closed(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="q04-skip-") as td:
+            out = Path(td) / "out"
+            fake_bin = Path(td) / "slime"
+            fake_bin.write_text("#!/bin/sh\necho slime 0.0.10\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            fake_ok = {"ok": True}
+            fake_blocked = {"ok": True, "android_blocked": True, "ios_sim_blocked": True}
+            fake_wasm = {
+                "ok": True,
+                "wasm_bytes": 100,
+                "wasm_magic_ok": True,
+                "docker_linux_arm64_offline_ok": False,
+                "docker_linux_x86_64_offline_ok": False,
+                "docker_note": "skipped",
+            }
+            with (
+                mock.patch.object(qualify, "_check_dist_tests", return_value=fake_ok),
+                mock.patch.object(qualify, "_check_failed_install_and_repair", return_value=fake_ok),
+                mock.patch.object(qualify, "_check_disconnected_launch", return_value=fake_ok),
+                mock.patch.object(qualify, "_check_missing_devices_blocked", return_value=fake_blocked),
+                mock.patch.object(qualify, "_check_wasm_and_docker", return_value=fake_wasm),
+                mock.patch.object(qualify, "_check_cross_clang_freestanding", return_value={}),
+            ):
+                summary = qualify.run_qualification(out, fake_bin, skip_slow=True)
+            self.assertFalse(summary["core_checks_ok"], "skip_slow=True must not mark core_checks_ok=True")
+            wasm_rec = json.loads((out / "receipts/wasm32-browser.json").read_text(encoding="utf-8"))
+            self.assertEqual(wasm_rec["status"], "cross_compiled_only")
+            host_rec = json.loads((out / f"receipts/{summary['host_target_id']}.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(host_rec["status"], "passed_on_hardware")
+
+        # Missing dependency inspector must fail closed in _check_disconnected_launch.
+        with tempfile.TemporaryDirectory(prefix="q04-nodep-") as td:
+            fake_exe = Path(td) / "hello_q04"
+            def fake_run(args, **kwargs):
+                if len(args) > 1 and args[1] == "build":
+                    out_dir = Path(args[args.index("--out") + 1])
+                    p = out_dir / "hello_q04"
+                    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    p.chmod(0o755)
+                class R:
+                    returncode = 0
+                    stdout = ""
+                    stderr = ""
+                return R()
+            with (
+                mock.patch.object(qualify, "_run", side_effect=fake_run),
+                mock.patch.object(qualify.shutil, "which", return_value=None),
+            ):
+                res = qualify._check_disconnected_launch(fake_exe)
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["dep_tool_ok"])
+
+        # Windows inventory reports ntdll.dll.
+        with mock.patch.object(inv_mod.platform, "system", return_value="Windows"):
+            win_inv = inv_mod.collect_inventory(repo_root=REPO)
+        self.assertEqual(win_inv["loader"]["dynamic_loader"], "ntdll.dll")
+
 
 if __name__ == "__main__":
     unittest.main()

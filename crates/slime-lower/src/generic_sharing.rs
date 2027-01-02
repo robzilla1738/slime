@@ -400,6 +400,15 @@ fn hash_intrinsic(
                 hash_fid(*fid, self_id, remap, h);
             }
         }
+        Some(MirIntrinsic::OnceGet { id, init_fn, elem_ty, drop_fn }) => {
+            9u8.hash(h);
+            id.hash(h);
+            elem_ty.hash(h);
+            hash_fid(*init_fn, self_id, remap, h);
+            if let Some(fid) = drop_fn {
+                hash_fid(*fid, self_id, remap, h);
+            }
+        }
         Some(MirIntrinsic::LockWith { elem_ty, callback }) => {
             2u8.hash(h);
             elem_ty.hash(h);
@@ -656,6 +665,7 @@ fn remap_intrinsic_structs(intr: &mut MirIntrinsic, map: &HashMap<StructId, Stru
         MirIntrinsic::SharedNew { inner_ty, .. }
         | MirIntrinsic::SharedGet { inner_ty, .. }
         | MirIntrinsic::SharedDrop { inner_ty, .. }
+        | MirIntrinsic::OnceGet { elem_ty: inner_ty, .. }
         | MirIntrinsic::FatPtrMake { data_ty: inner_ty, .. }
         | MirIntrinsic::ChanNew { elem_ty: inner_ty }
         | MirIntrinsic::ChanNewRendezvous { elem_ty: inner_ty }
@@ -776,6 +786,12 @@ fn remap_func_ids_in_module(module: &mut Module, map: &HashMap<FuncId, FuncId>) 
         if let Some(intr) = &mut func.intrinsic {
             match intr {
                 MirIntrinsic::SharedDrop { drop_fn: Some(fid), .. } => remap(fid),
+                MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
+                    remap(init_fn);
+                    if let Some(fid) = drop_fn {
+                        remap(fid);
+                    }
+                }
                 MirIntrinsic::LockWith { callback, .. } => remap(callback),
                 MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
                     for fid in tasks {

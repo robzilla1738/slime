@@ -1,4 +1,5 @@
 import {Scene, trace} from "./scene.mjs";
+import {skinLinearBlend, stepRigidBody} from "./transforms.mjs";
 
 // Rooms can unload every mesh and draw resource. The only data kept for
 // dormant actors is four 32-bit words per stable (room, node) identity.
@@ -53,6 +54,8 @@ export class World {
     return result;
   }
   ray(origin,direction) { return trace(this.items(), origin, direction); }
+  stepBody(body, dt) { return stepRigidBody(body, dt); }
+  skinPoint(point, joints, weights, indices) { return skinLinearBlend(point, joints, weights, indices); }
 
   // A room is a collision domain. Resolve simultaneous requests in authored
   // actor order. Each swept interval sees the previous actor's final pose.

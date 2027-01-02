@@ -445,7 +445,7 @@ pub fn is_copy_primitive(t: str) -> bool {
     if t.starts_with("Id<") { return true }
     if t.starts_with("fn<") { return true }
     is_num_ty(t) || t == "int" || t == "float" || t == "bool" || t == "char" || t == "str" || t == "()" ||
-    t == "IoError" || t.starts_with("[") || is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4"
+    t == "IoError" || t == "HistoryError" || t == "TapeError" || t.starts_with("[") || is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4"
 }
 
 fn unwrap_generic_arg(t: str, prefix: str) -> String {
@@ -1066,6 +1066,65 @@ fn projected_argument(ast: Ast, ctx: CheckCtx, eu: usize, offset: u32) -> (u32, 
     (NO_NODE, NO_NODE)
 }
 
+fn refine_call_local(ast: Ast, mut ctx: CheckCtx, arg: u32, formal: str) {
+    if arg == NO_NODE || arg.to_usize() >= ast.exprs.len() { return }
+    let au = arg.to_usize()
+    if !match ast.exprs[au].kind { .Path => true, _ => false } { return }
+    let name = ast.exprs[au].text.clone()
+    let mut vi = ctx.vars.len()
+    while vi > 0usize {
+        vi -= 1usize
+        if ctx.vars[vi].name.as_str() == name {
+            let vt = ctx.vars[vi].ty.clone()
+            let decl = ctx.vars[vi].initializer
+            if vt == "Vec<unknown>" && formal.starts_with("Vec<") && !formal.contains("unknown") {
+                if decl != NO_NODE { set_expr_ty(mut ctx, decl, formal) }
+                set_expr_ty(mut ctx, arg, formal)
+                ctx.vars[vi].ty = String.from(formal)
+                return
+            }
+            if vt.starts_with("[") && vt.ends_with("]") && formal.starts_with("[") && formal.ends_with("]") {
+                let fe = array_elem_ty(formal)
+                let ve = array_elem_ty(vt.as_str())
+                if (ve == "float" && is_float_ty(fe.as_str())) || (ve == "int" && is_int_ty(fe.as_str())) {
+                    let mut suffix = String.new()
+                    let inner = vt.as_str()[1usize..vt.len() - 1usize]
+                    let bs = inner.as_bytes()
+                    let mut depth = 0u32
+                    let mut k = 0usize
+                    while k < bs.len() {
+                        let ch = bs[k]
+                        if ch == 91u8 || ch == 60u8 || ch == 40u8 { depth += 1u32 }
+                        else if (ch == 93u8 || ch == 62u8 || ch == 41u8) && depth > 0u32 { depth -= 1u32 }
+                        else if ch == 59u8 && depth == 0u32 { suffix = String.from(inner[k..inner.len()]); break }
+                        k += 1usize
+                    }
+                    let mut refined = String.from("[")
+                    refined.push_str(fe.as_str()); refined.push_str(suffix.as_str()); refined.push_str("]")
+                    if decl != NO_NODE {
+                        set_expr_ty(mut ctx, decl, refined.as_str())
+                        let du = decl.to_usize()
+                        if match ast.exprs[du].kind { .Array => true, _ => false } {
+                            if ast.exprs[du].bool_val {
+                                set_expr_ty(mut ctx, ast.exprs[du].a, fe.as_str())
+                            } else {
+                                let mut ei = 0u32
+                                while ei < ast.exprs[du].list_len {
+                                    set_expr_ty(mut ctx, ast.expr_ids[(ast.exprs[du].list_start + ei).to_usize()], fe.as_str())
+                                    ei += 1u32
+                                }
+                            }
+                        }
+                    }
+                    set_expr_ty(mut ctx, arg, refined.as_str())
+                    ctx.vars[vi].ty = refined
+                }
+            }
+            return
+        }
+    }
+}
+
 fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, actuals: [String], expected: str) -> Option<(String, u32)> {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m,
@@ -1095,8 +1154,12 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
     // scalars. Mutable arguments must address storage of the declared type.
     let mut index = 0usize
     while index < actuals.len() && index < prog.mods[mi].ast.items[item].params_len.to_usize() {
+        let param = formal_type(prog.mods[mi].ast, item, index)
+        if index >= offset.to_usize() && index - offset.to_usize() < ast.exprs[eu].list_len.to_usize() {
+            let arg_id = ast.call_args[(ast.exprs[eu].list_start + (index - offset.to_usize()).to_u32()).to_usize()].value
+            refine_call_local(ast, mut ctx, arg_id, param.as_str())
+        }
         if is_num_ty(actuals[index].as_str()) {
-            let param = formal_type(prog.mods[mi].ast, item, index)
             if is_num_ty(param.as_str()) && (is_float_ty(param.as_str()) || is_float_ty(actuals[index].as_str())) &&
                param != actuals[index] {
                 ctx.diags.push(diag_new("E0301", "argument has incompatible numeric type", ast.exprs[eu].start, ast.exprs[eu].end))
@@ -1915,6 +1978,9 @@ pub fn mutates_receiver(recv: str, method: str) -> bool {
             method == "with_mut" || method == "for_each_pair_id_mut" ||
             method == "for_each_pair_mut" || method == "retain_mut" || method == "retain_id_mut" || method == "pair_mut"
     }
+    if recv.starts_with("Branch<") {
+        return method == "set_params" || method == "set_step"
+    }
     if recv.starts_with("Map<") || recv.starts_with("Set<") {
         return method == "insert" || method == "remove" || method == "swap_remove" || method == "clear" || method == "reserve"
     }
@@ -2049,6 +2115,11 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
         return Some(String.from("Result<(),IoError>"))
     }
     if cap == "Console" && method == "eprintln" { return Some(String.from("()")) }
+    // Z03-IDE Stdio seam
+    if cap == "Stdio" {
+        if method == "read_bytes" { return Some(String.from("Result<Vec<u8>,IoError>")) }
+        if method == "write_bytes" || method == "flush" { return Some(String.from("Result<(),IoError>")) }
+    }
     if cap == "String" && (method == "new" || method == "with_capacity" || method == "from") {
         return Some(String.from("String"))
     }
@@ -2414,9 +2485,22 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
                 }
             }
             .Assign => {
-                let lt = check_expr(prog, ast, mut ctx, s_ex, "unknown")
+                let mut lt = check_expr(prog, ast, mut ctx, s_ex, "unknown")
                 mark_write(ast, mut ctx, s_ex)
                 let rt = check_expr(prog, ast, mut ctx, s_val, lt.as_str())
+                if lt == "Vec<unknown>" && rt.starts_with("Vec<") && !rt.contains("unknown") {
+                    refine_call_local(ast, mut ctx, s_ex, rt.as_str())
+                    lt = rt.clone()
+                } else if lt.starts_with("[") && lt.ends_with("]") && rt.starts_with("[") && rt.ends_with("]") {
+                    let le = array_elem_ty(lt.as_str())
+                    let re = array_elem_ty(rt.as_str())
+                    if ((le == "float" && is_float_ty(re.as_str())) || (le == "int" && is_int_ty(re.as_str()))) &&
+                       lt.len() > le.len() + 2usize && rt.len() > re.len() + 2usize &&
+                       lt.as_str()[le.len() + 1usize..lt.len() - 1usize] == rt.as_str()[re.len() + 1usize..rt.len() - 1usize] {
+                        refine_call_local(ast, mut ctx, s_ex, rt.as_str())
+                        lt = rt.clone()
+                    }
+                }
                 check_lifetime(ast, mut ctx, s_val)
                 if !tys_compatible(prog, lt.as_str(), rt.as_str()) {
                     let mut msg = String.from("type mismatch in assignment: expected `")
@@ -2798,6 +2882,18 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 let arity = math_arity(fn_name)
                                 if fn_name == "swap" || fn_name == "replace" {
                                     ty = check_exchange(prog, ast, mut ctx, eu, fn_name == "replace", arg_tys.as_slice())
+                                } else if fn_name == "simulate" {
+                                    if ell < 2u32 {
+                                        ctx.diags.push(diag_new("E0309", "simulate expects at least (init, tape)", est, een))
+                                    } else {
+                                        let w_ty = arg_tys[0usize].clone()
+                                        let i_ty = if arg_tys[1usize].starts_with("Tape<") {
+                                            unwrap_generic_arg(arg_tys[1usize].as_str(), "Tape<")
+                                        } else { String.from("unknown") }
+                                        let mut rty = String.from("Run<")
+                                        rty.push_str(w_ty.as_str()); rty.push_str(","); rty.push_str(i_ty.as_str()); rty.push_str(">")
+                                        ty = rty
+                                    }
                                 } else if fn_name == "dot" {
                                     ty = check_dot(mut ctx, arg_tys.as_slice(), est, een)
                                 } else if fn_name == "length" || fn_name == "normalize" || fn_name == "cross" {
@@ -2973,13 +3069,23 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 set_expr_ty(mut ctx, eid, "Option<str>")
                                 return String.from("Option<str>")
                             }
-                            if ns == "AtomicU64" && m == "new" && ell == 1u32 {
-                                set_expr_ty(mut ctx, eid, "AtomicU64")
-                                return String.from("AtomicU64")
+                            if ns == "AtomicU64" {
+                                if m == "new" && ell == 1u32 {
+                                    set_expr_ty(mut ctx, eid, "AtomicU64")
+                                    return String.from("AtomicU64")
+                                }
+                                ctx.diags.push(diag_new("E0310", "no method named on type `AtomicU64`", est, een))
+                                set_expr_ty(mut ctx, eid, "unknown")
+                                return String.from("unknown")
                             }
-                            if ns == "AtomicBool" && m == "new" && ell == 1u32 {
-                                set_expr_ty(mut ctx, eid, "AtomicBool")
-                                return String.from("AtomicBool")
+                            if ns == "AtomicBool" {
+                                if m == "new" && ell == 1u32 {
+                                    set_expr_ty(mut ctx, eid, "AtomicBool")
+                                    return String.from("AtomicBool")
+                                }
+                                ctx.diags.push(diag_new("E0310", "no method named on type `AtomicBool`", est, een))
+                                set_expr_ty(mut ctx, eid, "unknown")
+                                return String.from("unknown")
                             }
                             if ns == "Secret" && ell == 1u32 {
                                 if m == "new" {
@@ -3057,18 +3163,37 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 let owner = if base_type_head(expected) == key.as_str() { expected } else { key.as_str() }
                 fields = variant_field_tys(prog, owner, etext.as_str())
             }
+            let mut replay_cb_ret = String.from("unknown")
+            let replay_run = base_ty.starts_with("Run<")
+            let replay_run_parts = if replay_run { split_top_comma(generic_inner(base_ty.as_str())) } else { Vec.new() }
             while ai < ae {
                 let i = ai - els.to_usize()
                 let arg = ast.call_args[ai].value
                 let mut contextual = String.new()
                 if match ast.exprs[arg.to_usize()].kind { .Closure => true, _ => false } {
-                    if let Some(symbol) = method_site {
+                    if base_ty == "Tape" && etext == "generate" && i == 1usize {
+                        contextual = String.from("fn<unknown,u32>")
+                    } else if replay_run && replay_run_parts.len() == 2usize && (etext == "first" || etext == "contains") && i == 0usize {
+                        contextual = String.from("fn<bool,")
+                        contextual.push_str(replay_run_parts[0usize].as_str()); contextual.push_str(">")
+                    } else if replay_run && replay_run_parts.len() == 2usize && etext == "diff" && i == 1usize {
+                        contextual = String.from("fn<unknown,")
+                        contextual.push_str(replay_run_parts[0usize].as_str()); contextual.push_str(">")
+                    } else if let Some(symbol) = method_site {
                         contextual = method_argument_hint(prog, ast, ctx, symbol, eu, i, base_ty.as_str())
                     }
                 }
-                let param = if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() }
+                let tick_hint = if (base_ty == "Tape" && (etext == "generate" || etext == "get") && i == 0usize) ||
+                    (replay_run && (etext == "at" || etext == "branch") && i == 0usize) ||
+                    (base_ty.starts_with("Branch<") && etext == "run" && i == 0usize) { "u32" } else { "" }
+                let param = if tick_hint.len() > 0usize { tick_hint }
+                    else if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() }
                     else if contextual.starts_with("fn<") { contextual.as_str() } else { hint }
                 let actual = check_expr(prog, ast, mut ctx, arg, param)
+                if actual.starts_with("fn<") && ((base_ty == "Tape" && etext == "generate" && i == 1usize) || (replay_run && etext == "diff" && i == 1usize)) {
+                    let fparts = split_top_comma(generic_inner(actual.as_str()))
+                    if fparts.len() > 0usize { replay_cb_ret = fparts[0usize].clone() }
+                }
                 if (numeric || arithmetic) && !tys_compatible(prog, hint, actual.as_str()) {
                     ctx.diags.push(diag_new("E0301", "wrong operand type for numeric method", ast.call_args[ai].start, ast.call_args[ai].end))
                 }
@@ -3262,6 +3387,83 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
             }
             check_package_effect(prog, mut ctx, base_ty.as_str(), est, een)
+            if base_ty == "AtomicU64" {
+                if m == "load" && ell == 0u32 { set_expr_ty(mut ctx, eid, "u64"); return String.from("u64") }
+                if m == "store" && ell == 1u32 { set_expr_ty(mut ctx, eid, "()"); return String.from("()") }
+                if m == "fetch_add" && ell == 1u32 { set_expr_ty(mut ctx, eid, "u64"); return String.from("u64") }
+                if m == "compare_exchange" && ell == 2u32 { set_expr_ty(mut ctx, eid, "u64"); return String.from("u64") }
+                let mut msg = String.from("no method named `"); msg.push_str(m); msg.push_str("` found for type `AtomicU64`")
+                ctx.diags.push(diag_new("E0310", msg.as_str(), est, een))
+                set_expr_ty(mut ctx, eid, "unknown")
+                return String.from("unknown")
+            }
+            if base_ty == "AtomicBool" {
+                if m == "load" && ell == 0u32 { set_expr_ty(mut ctx, eid, "bool"); return String.from("bool") }
+                if m == "store" && ell == 1u32 { set_expr_ty(mut ctx, eid, "()"); return String.from("()") }
+                if m == "swap" && ell == 1u32 { set_expr_ty(mut ctx, eid, "bool"); return String.from("bool") }
+                let mut msg = String.from("no method named `"); msg.push_str(m); msg.push_str("` found for type `AtomicBool`")
+                ctx.diags.push(diag_new("E0310", msg.as_str(), est, een))
+                set_expr_ty(mut ctx, eid, "unknown")
+                return String.from("unknown")
+            }
+            if base_ty == "Tape" && m == "generate" {
+                if ell != 2u32 { ctx.diags.push(diag_new("E0309", "Tape.generate expects (len, closure)", est, een)) }
+                let mut tt = String.from("Tape<")
+                tt.push_str(replay_cb_ret.as_str()); tt.push_str(">")
+                set_expr_ty(mut ctx, eid, tt.as_str())
+                return tt
+            }
+            if base_ty.starts_with("Tape<") {
+                let elem = unwrap_generic_arg(base_ty.as_str(), "Tape<")
+                if m == "len" { set_expr_ty(mut ctx, eid, "usize"); return String.from("usize") }
+                if m == "get" {
+                    let mut ot = String.from("Option<"); ot.push_str(elem.as_str()); ot.push_str(">")
+                    set_expr_ty(mut ctx, eid, ot.as_str()); return ot
+                }
+                if m == "shift" {
+                    let mut rt = String.from("Result<"); rt.push_str(base_ty.as_str()); rt.push_str(",TapeError>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+            }
+            if replay_run && replay_run_parts.len() == 2usize {
+                let w_ty = replay_run_parts[0usize].clone()
+                let i_ty = replay_run_parts[1usize].clone()
+                if m == "at" {
+                    let mut rt = String.from("Result<"); rt.push_str(w_ty.as_str()); rt.push_str(",HistoryError>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+                if m == "final_state" {
+                    set_expr_ty(mut ctx, eid, w_ty.as_str()); return w_ty
+                }
+                if m == "first" {
+                    let mut rt = String.from("Option<(u32,"); rt.push_str(w_ty.as_str()); rt.push_str(")>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+                if m == "contains" { set_expr_ty(mut ctx, eid, "bool"); return String.from("bool") }
+                if m == "branch" {
+                    let mut rt = String.from("Result<Branch<"); rt.push_str(w_ty.as_str()); rt.push_str(","); rt.push_str(i_ty.as_str()); rt.push_str(",unknown>,HistoryError>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+                if m == "replay" {
+                    let mut rt = String.from("Result<"); rt.push_str(base_ty.as_str()); rt.push_str(",HistoryError>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+                if m == "diff" {
+                    let mut rt = String.from("Result<Option<DiffWitness<"); rt.push_str(replay_cb_ret.as_str()); rt.push_str(">>,HistoryError>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+            }
+            if base_ty.starts_with("Branch<") {
+                let bparts = split_top_comma(generic_inner(base_ty.as_str()))
+                if m == "set_params" || m == "set_step" {
+                    set_expr_ty(mut ctx, eid, "Result<(),HistoryError>")
+                    return String.from("Result<(),HistoryError>")
+                }
+                if m == "run" && bparts.len() >= 2usize {
+                    let mut rt = String.from("Result<Run<"); rt.push_str(bparts[0usize].as_str()); rt.push_str(","); rt.push_str(bparts[1usize].as_str()); rt.push_str(">,HistoryError>")
+                    set_expr_ty(mut ctx, eid, rt.as_str()); return rt
+                }
+            }
             if base_ty == "String" && m == "from_utf8" { check_owned_text(mut ctx, ell, first.as_str(), est, een) }
             if base_ty == "Console" { check_console(mut ctx, m, ell, first.as_str(), est, een) }
             match cap_call_ret(base_ty.as_str(), m) {
@@ -3309,6 +3511,14 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
                 set_expr_ty(mut ctx, eid, "usize")
                 return String.from("usize")
+            }
+            if bt.starts_with("DiffWitness<") {
+                let obs = unwrap_generic_arg(bt.as_str(), "DiffWitness<")
+                if fnm == "tick" { set_expr_ty(mut ctx, eid, "u32"); return String.from("u32") }
+                if fnm == "left" || fnm == "right" { set_expr_ty(mut ctx, eid, obs.as_str()); return obs }
+                ctx.diags.push(diag_new("E0306", "unknown DiffWitness field", est, een))
+                set_expr_ty(mut ctx, eid, "unknown")
+                return String.from("unknown")
             }
             if is_vec_ty(bt.as_str()) {
                 let swizzle = match swizzle_type(bt.as_str(), fnm) {
@@ -3643,7 +3853,12 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             if fields.len() > 0usize && fields.len() != ell.to_usize() + 1usize {
                 ctx.diags.push(diag_new("E0301", "closure parameter count does not match", est, een))
             }
-            let ret = if fields.len() > 0usize { fields[0usize].clone() } else { String.from("unknown") }
+            let expected_ret = if fields.len() > 0usize { fields[0usize].clone() } else { String.from("unknown") }
+            let ann_ret = if ec != NO_NODE { ty_to_str(ast, ec) } else { String.from("unknown") }
+            if expected_ret != "unknown" && ann_ret != "unknown" && !tys_compatible(prog, expected_ret.as_str(), ann_ret.as_str()) {
+                ctx.diags.push(diag_new("E_TYPE_MISMATCH", "closure return annotation does not match expected type", est, een))
+            }
+            let ret = if ann_ret != "unknown" { ann_ret } else { expected_ret }
             let old = ctx.cur_ret_ty.clone()
             ctx.cur_ret_ty = ret.clone()
             push_scope(mut ctx)
@@ -3732,7 +3947,7 @@ fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32)
         Some(_) => { return 0u32 }
         None => {}
     }
-    if matrix_width(nm) > 0usize || is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" { return 1u32 }
+    if matrix_width(nm) > 0usize || is_int_ty(nm) || is_float_ty(nm) || nm == "bool" || nm == "char" || nm == "str" || nm == "AtomicBool" || nm == "AtomicU64" { return 1u32 }
     if is_struct_name(prog, nm) || is_enum_name(prog, nm) { return 0u32 }
     match constant_reference(prog, ctx.caller_mod, eu) {
         Some(_) => { return 0u32 }

@@ -66,7 +66,7 @@ fn hex_nibble(c: u8) -> Result<u8, String> {
 #[inline]
 fn default_dir(ft: FrameType) -> u8 {
     match ft {
-        FrameType::GradFixedI128 => DIR_W2C,
+        FrameType::GradFixedI128 | FrameType::MlBatchResult => DIR_W2C,
         _ => DIR_C2W,
     }
 }
@@ -132,26 +132,43 @@ pub fn verify_peer_auth_proof(
     Ok(())
 }
 
-/// Generates a fresh 16-byte per-session challenge using OS-seeded RandomState + time + pid + rank.
-pub fn fresh_session_challenge(rank: u32, extra_salt: u64) -> [u8; 16] {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let rs1 = RandomState::new().build_hasher().finish();
-    let rs2 = RandomState::new().build_hasher().finish();
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut material = [0u8; 44];
-    material[0..8].copy_from_slice(&rs1.to_le_bytes());
-    material[8..16].copy_from_slice(&rs2.to_le_bytes());
-    material[16..32].copy_from_slice(&ns.to_le_bytes());
-    material[32..36].copy_from_slice(&std::process::id().to_le_bytes());
-    material[36..40].copy_from_slice(&rank.to_le_bytes());
-    material[40..44].copy_from_slice(&(extra_salt as u32).to_le_bytes());
+/// Reads `N` cryptographically strong random bytes from the OS CSPRNG without `unsafe`.
+#[cfg(unix)]
+pub fn os_random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("OS CSPRNG unavailable (/dev/urandom): {e}"))?;
+    let mut out = [0u8; N];
+    file.read_exact(&mut out)
+        .map_err(|e| format!("OS CSPRNG unavailable (read /dev/urandom): {e}"))?;
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+pub fn os_random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    Err("OS CSPRNG source not configured for this platform without platform bindings".to_owned())
+}
+
+/// Generates a fresh 256-bit `SessionKey` from the OS CSPRNG.
+pub fn generate_session_key() -> Result<SessionKey, String> {
+    Ok(SessionKey(os_random_bytes::<32>()?))
+}
+
+/// Generates a fresh 16-byte per-session challenge from the OS CSPRNG mixed with
+/// domain separation (`rank`, `extra_salt`) via SHA-256. Fails closed if OS entropy fails.
+pub fn try_fresh_session_challenge(rank: u32, extra_salt: u64) -> Result<[u8; 16], String> {
+    let entropy = os_random_bytes::<32>()?;
+    let mut material = [0u8; 32 + 26 + 4 + 8];
+    material[0..32].copy_from_slice(&entropy);
+    material[32..58].copy_from_slice(b"slime-cluster-v2-challenge");
+    material[58..62].copy_from_slice(&rank.to_le_bytes());
+    material[62..70].copy_from_slice(&extra_salt.to_le_bytes());
     let h = sha256_bytes(&material);
-    h[0..16].try_into().expect("16-byte nonce")
+    Ok(h[0..16].try_into().expect("16-byte nonce"))
+}
+
+/// Generates a fresh 16-byte per-session challenge from the OS CSPRNG (panics if unavailable).
+pub fn fresh_session_challenge(rank: u32, extra_salt: u64) -> [u8; 16] {
+    try_fresh_session_challenge(rank, extra_salt).expect("OS CSPRNG unavailable")
 }
 
 fn xor_sha256_ctr(

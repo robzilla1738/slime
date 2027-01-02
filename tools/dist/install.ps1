@@ -28,7 +28,12 @@ try {
     Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$archive" -OutFile $zipPath
     Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$archive.sha256" -OutFile $shaPath
 
-    $expected = ((Get-Content $shaPath -Raw).Trim().Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries))[0].ToLowerInvariant()
+    $parts = (Get-Content $shaPath -Raw).Trim() -split "\s+", 2
+    $expected = $parts[0].ToLowerInvariant()
+    $sidecarName = if ($parts.Count -ge 2) { $parts[1].TrimStart("*") } else { "" }
+    if ($sidecarName -ne $archive) {
+        throw "SHA-256 sidecar mismatch: expected entry for $archive, got '$sidecarName'"
+    }
     $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
         throw "SHA-256 mismatch: expected $expected, got $actual"

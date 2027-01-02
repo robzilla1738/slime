@@ -303,10 +303,177 @@ for (const count of [1_000, 10_000, 100_000, 1_000_000]) {
   ib.destroy();
 }
 
+// 4. text3d/msdf & rayquery/bvh verification (Wasm exports + GPU MSDF atlas upload/readback)
+function allocSlice(api, Typed, len) {
+  const bytes = len * Typed.BYTES_PER_ELEMENT;
+  const page = 65536;
+  const cur = api.memory.buffer.byteLength;
+  const growPages = Math.ceil((bytes + 8) / page);
+  api.memory.grow(growPages);
+  const desc = cur;
+  const ptr = cur + 8;
+  new Uint32Array(api.memory.buffer, desc, 2).set([ptr, len]);
+  return {desc, ptr, len, view: () => new Typed(api.memory.buffer, ptr, len)};
+}
+
+function writeSlice(api, slice, values) {
+  slice.view().set(values);
+  return slice.desc;
+}
+
+const api = world.api;
+for (const sym of [
+  'game_msdf_generate',
+  'game_sdf_generate',
+  'game_msdf_sample',
+  'game_bvh_build',
+  'game_bvh_trace',
+  'game_bvh_brute_closest',
+]) {
+  assert.equal(typeof api[sym], 'function', `missing export ${sym}`);
+}
+
+const squareEdges = new Float32Array([
+  0.25, 0.25, 0.75, 0.25, 3.0,
+  0.75, 0.25, 0.75, 0.75, 6.0,
+  0.75, 0.75, 0.25, 0.75, 5.0,
+  0.25, 0.75, 0.25, 0.25, 3.0,
+]);
+const edgesS = allocSlice(api, Float32Array, squareEdges.length);
+const atlasW = 8, atlasH = 8;
+const msdfS = allocSlice(api, Float32Array, atlasW * atlasH * 3);
+const sdfS = allocSlice(api, Float32Array, atlasW * atlasH);
+const tinyS = allocSlice(api, Float32Array, 4);
+writeSlice(api, edgesS, squareEdges);
+
+// Negative controls fail closed (0). Read-only slices use (ptr, len); mut slices use descriptor ptr.
+assert.equal(api.game_msdf_generate(edgesS.ptr, edgesS.len, 4, 0, atlasH, 0.5, msdfS.desc), 0);
+assert.equal(api.game_msdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, 0.0, msdfS.desc), 0);
+assert.equal(api.game_msdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, Number.NaN, msdfS.desc), 0);
+assert.equal(api.game_msdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, Number.POSITIVE_INFINITY, msdfS.desc), 0);
+assert.equal(api.game_msdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, 0.5, tinyS.desc), 0);
+assert.equal(api.game_sdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, 0.5, tinyS.desc), 0);
+
+assert.equal(api.game_msdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, 0.5, msdfS.desc), 1);
+assert.equal(api.game_sdf_generate(edgesS.ptr, edgesS.len, 4, atlasW, atlasH, 0.5, sdfS.desc), 1);
+const msdfCenter = api.game_msdf_sample(msdfS.ptr, msdfS.len, atlasW, atlasH, 0.5, 0.5, 8.0);
+const msdfCorner = api.game_msdf_sample(msdfS.ptr, msdfS.len, atlasW, atlasH, 0.0, 0.0, 8.0);
+assert.ok(msdfCenter > 0.9, `expected MSDF center > 0.9, got ${msdfCenter}`);
+assert.ok(msdfCorner < 0.1, `expected MSDF corner < 0.1, got ${msdfCorner}`);
+const sdfView = sdfS.view();
+assert.ok(sdfView[3 * atlasW + 3] > 0.5, 'expected interior SDF > 0.5');
+assert.ok(sdfView[0] < 0.5, 'expected exterior SDF < 0.5');
+
+// Upload generated MSDF atlas to the real WebGPU device and verify copy/readback parity.
+const msdfRgba = new Uint8Array(atlasW * atlasH * 4);
+const msdfData = msdfS.view();
+for (let i = 0; i < atlasW * atlasH; i++) {
+  for (let c = 0; c < 3; c++) {
+    msdfRgba[i * 4 + c] = Math.min(255, Math.max(0, Math.round(msdfData[i * 3 + c] * 255)));
+  }
+  msdfRgba[i * 4 + 3] = 255;
+}
+const msdfTex = device.createTexture({
+  size: [atlasW, atlasH],
+  format: 'rgba8unorm',
+  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+});
+device.queue.writeTexture({texture: msdfTex}, msdfRgba, {bytesPerRow: atlasW * 4}, [atlasW, atlasH]);
+const msdfReadBuf = device.createBuffer({size: 256 * atlasH, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+const msdfEnc = device.createCommandEncoder();
+msdfEnc.copyTextureToBuffer({texture: msdfTex}, {buffer: msdfReadBuf, bytesPerRow: 256}, [atlasW, atlasH]);
+device.queue.submit([msdfEnc.finish()]);
+await msdfReadBuf.mapAsync(GPUMapMode.READ);
+const mappedMsdf = new Uint8Array(msdfReadBuf.getMappedRange());
+for (let y = 0; y < atlasH; y++) {
+  const rowStart = y * 256;
+  const srcStart = y * atlasW * 4;
+  assert.deepEqual(
+    mappedMsdf.subarray(rowStart, rowStart + atlasW * 4),
+    msdfRgba.subarray(srcStart, srcStart + atlasW * 4),
+    `MSDF GPU texture readback mismatch at row ${y}`,
+  );
+}
+msdfReadBuf.unmap();
+msdfReadBuf.destroy();
+msdfTex.destroy();
+
+// BVH rayquery parity vs brute oracle, shadow any_hit, backface cull, and tie-break.
+const tris = new Float32Array([
+  -1.0, -1.0, 2.0,  0.0,  1.0, 2.0,  1.0, -1.0, 2.0,
+  -1.0, -1.0, 2.0,  0.0,  1.0, 2.0,  1.0, -1.0, 2.0,
+   2.0, -1.0, 1.0,  3.0,  1.0, 1.0,  4.0, -1.0, 1.0,
+  -1.0, -1.0, 3.0,  1.0, -1.0, 3.0,  0.0,  1.0, 3.0,
+]);
+const trisS = allocSlice(api, Float32Array, tris.length);
+const aabbS = allocSlice(api, Float32Array, 96);
+const metaS = allocSlice(api, Uint32Array, 32);
+const orderS = allocSlice(api, Uint32Array, 4);
+const tinyMetaS = allocSlice(api, Uint32Array, 1);
+const hitBvhS = allocSlice(api, Uint32Array, 5);
+const hitBruteS = allocSlice(api, Uint32Array, 5);
+writeSlice(api, trisS, tris);
+
+assert.equal(api.game_bvh_build(trisS.ptr, trisS.len, 0, aabbS.desc, metaS.desc, 16, orderS.desc), 0);
+assert.equal(api.game_bvh_build(trisS.ptr, trisS.len, 4, aabbS.desc, tinyMetaS.desc, 16, orderS.desc), 0);
+const nodeCount = api.game_bvh_build(trisS.ptr, trisS.len, 4, aabbS.desc, metaS.desc, 16, orderS.desc);
+assert.ok(nodeCount >= 1, `expected >=1 BVH node, got ${nodeCount}`);
+
+assert.equal(api.game_bvh_trace(trisS.ptr, trisS.len, aabbS.ptr, aabbS.len, metaS.ptr, metaS.len, nodeCount, orderS.ptr, orderS.len, 0, 0, 0, 0, 0, 1, 0, 20, 0, 0, hitBvhS.desc), 1);
+assert.equal(api.game_bvh_brute_closest(trisS.ptr, trisS.len, 4, 0, 0, 0, 0, 0, 1, 0, 20, 0, hitBruteS.desc), 1);
+assert.equal(hitBvhS.view()[1], 0);
+assert.deepEqual(Array.from(hitBvhS.view().slice(0, 3)), Array.from(hitBruteS.view().slice(0, 3)));
+
+assert.equal(api.game_bvh_trace(trisS.ptr, trisS.len, aabbS.ptr, aabbS.len, metaS.ptr, metaS.len, nodeCount, orderS.ptr, orderS.len, 3, 0, 0, 0, 0, 1, 0, 20, 0, 0, hitBvhS.desc), 1);
+assert.equal(api.game_bvh_brute_closest(trisS.ptr, trisS.len, 4, 3, 0, 0, 0, 0, 1, 0, 20, 0, hitBruteS.desc), 1);
+assert.equal(hitBvhS.view()[1], 2);
+assert.equal(hitBvhS.view()[2], hitBruteS.view()[2]);
+
+assert.equal(api.game_bvh_trace(trisS.ptr, trisS.len, aabbS.ptr, aabbS.len, metaS.ptr, metaS.len, nodeCount, orderS.ptr, orderS.len, 3, 0, 0, 0, 0, 1, 0, 1.5, 0, 1, hitBvhS.desc), 1);
+assert.equal(api.game_bvh_trace(trisS.ptr, trisS.len, aabbS.ptr, aabbS.len, metaS.ptr, metaS.len, nodeCount, orderS.ptr, orderS.len, 0, 0, 0, 0, 0, 1, 0, 1.5, 0, 1, hitBvhS.desc), 0);
+assert.equal(api.game_bvh_trace(trisS.ptr, trisS.len, aabbS.ptr, aabbS.len, metaS.ptr, metaS.len, nodeCount, orderS.ptr, orderS.len, 10, 10, 0, 0, 0, 1, 0, 20, 0, 0, hitBvhS.desc), 0);
+
+// Order-independent tie-break within eps=1e-6.
+const tieTris = new Float32Array([
+  -1.0, -1.0, 1.0,       0.0, 1.0, 1.0,       1.0, -1.0, 1.0,
+  -1.0, -1.0, 0.9999995, 0.0, 1.0, 0.9999995, 1.0, -1.0, 0.9999995,
+]);
+const tieTrisS = allocSlice(api, Float32Array, tieTris.length);
+const tieAabbS = allocSlice(api, Float32Array, 48);
+const tieMetaS = allocSlice(api, Uint32Array, 16);
+const tieOrdS = allocSlice(api, Uint32Array, 2);
+writeSlice(api, tieTrisS, tieTris);
+const tieNodes = api.game_bvh_build(tieTrisS.ptr, tieTrisS.len, 2, tieAabbS.desc, tieMetaS.desc, 8, tieOrdS.desc);
+assert.ok(tieNodes >= 1);
+writeSlice(api, tieOrdS, new Uint32Array([0, 1]));
+assert.equal(api.game_bvh_trace(tieTrisS.ptr, tieTrisS.len, tieAabbS.ptr, tieAabbS.len, tieMetaS.ptr, tieMetaS.len, tieNodes, tieOrdS.ptr, tieOrdS.len, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0, hitBvhS.desc), 1);
+const tieFwd = Array.from(hitBvhS.view().slice(0, 3));
+writeSlice(api, tieOrdS, new Uint32Array([1, 0]));
+assert.equal(api.game_bvh_trace(tieTrisS.ptr, tieTrisS.len, tieAabbS.ptr, tieAabbS.len, tieMetaS.ptr, tieMetaS.len, tieNodes, tieOrdS.ptr, tieOrdS.len, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0, hitBvhS.desc), 1);
+const tieRev = Array.from(hitBvhS.view().slice(0, 3));
+assert.equal(api.game_bvh_brute_closest(tieTrisS.ptr, tieTrisS.len, 2, 0, 0, 0, 0, 0, 1, 0, 10, 0, hitBruteS.desc), 1);
+assert.equal(tieFwd[1], 0);
+assert.deepEqual(tieFwd, tieRev);
+assert.deepEqual(tieFwd, Array.from(hitBruteS.view().slice(0, 3)));
+
 assert.deepEqual(errors, []);
 const report = {
   device: {vendor: adapter.info.vendor, architecture: adapter.info.architecture, device: adapter.info.device, description: adapter.info.description},
   materialParityMaxDiffByte: maxDiffByte,
+  text3dMsdf: {
+    atlasSize: [atlasW, atlasH],
+    centerCoverage: Number(msdfCenter.toFixed(6)),
+    cornerCoverage: Number(msdfCorner.toFixed(6)),
+    gpuTextureReadbackMatched: true,
+    negativeControls: 'pass',
+  },
+  rayqueryBvh: {
+    nodeCount,
+    tieBreakPrimId: tieFwd[1],
+    bruteOracleParity: true,
+    shadowAnyHit: true,
+    negativeControls: 'pass',
+  },
   scenes,
   scaling,
 };

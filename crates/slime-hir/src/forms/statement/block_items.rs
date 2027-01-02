@@ -19,7 +19,7 @@ impl<'a> LowerCtx<'a> {
         let attrs = if kind == DefKind::Fn {
             crate::attrs::validate_fn_attrs(&item.attrs, &mut self.diagnostics)
         } else {
-            validate_attrs(&item.attrs, false, &mut self.diagnostics)
+            crate::attrs::validate_const_attrs(&item.attrs, &mut self.diagnostics)
         };
         if item.vis.is_pub() || attrs.export.is_some() {
             self.diagnostics.push(
@@ -45,7 +45,9 @@ impl<'a> LowerCtx<'a> {
             key.push('_');
         }
         if let ItemKind::Const(c) = &item.kind {
-            self.constants.register_local(block, key.clone(), c);
+            if !attrs.is_once {
+                self.constants.register_local(block, key.clone(), c);
+            }
         }
         let did = self.alloc_def(key, kind, item.vis, attrs, item.span, hash_item(item));
         self.scopes

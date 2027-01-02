@@ -25,12 +25,14 @@ pub enum Item {
         /// Source line.
         line: usize,
     },
-    /// `interface Name { fields }`.
+    /// Interface name.
     Interface {
         /// Exported flag.
         is_export: bool,
         /// Interface name.
         name: String,
+        /// Generic type parameter names.
+        type_params: Vec<String>,
         /// Fields `(name, optional, type)`.
         fields: Vec<(String, bool, String)>,
         /// 1-based line number.
@@ -42,10 +44,14 @@ pub enum Item {
         is_export: bool,
         /// Alias name.
         name: String,
+        /// Generic type parameter names.
+        type_params: Vec<String>,
         /// Raw type string.
         rhs: String,
         /// Parsed discriminated union variants when `rhs` is `{ kind: "a"; ... } | ...`.
         union_variants: Vec<(String, Vec<(String, String)>)>,
+        /// Discriminant field name (e.g. `"kind"`, `"tag"`, `"type"`).
+        union_tag: Option<String>,
         /// 1-based line number.
         line: usize,
     },
@@ -66,6 +72,10 @@ pub enum Item {
         is_export: bool,
         /// Class name.
         name: String,
+        /// Generic type parameter names.
+        type_params: Vec<String>,
+        /// Optional parent class name from `extends`.
+        extends: Option<String>,
         /// Fields `(name, type)`.
         fields: Vec<(String, String)>,
         /// Methods (including `constructor`).
@@ -90,6 +100,8 @@ pub struct Param {
     pub ty: Option<String>,
     /// True if optional (`?`).
     pub optional: bool,
+    /// True if rest parameter (`...args`).
+    pub is_rest: bool,
     /// Optional default expression.
     pub default: Option<Expr>,
 }
@@ -103,6 +115,10 @@ pub struct FnDecl {
     pub is_async: bool,
     /// Static method flag.
     pub is_static: bool,
+    /// True for ES class getter `get prop()`.
+    pub is_getter: bool,
+    /// Generic type parameter names.
+    pub type_params: Vec<String>,
     /// Name (`constructor` for class constructor).
     pub name: String,
     /// Signature without a body, e.g. an overload declaration.
@@ -222,6 +238,8 @@ pub enum Stmt {
         catch_var: Option<String>,
         /// Catch body.
         catch_body: Vec<Stmt>,
+        /// Optional `finally` body.
+        finally_body: Vec<Stmt>,
         /// Line number.
         line: usize,
     },
@@ -285,8 +303,8 @@ pub enum Expr {
     As(Box<Expr>, String, usize),
     /// Function call.
     Call(Box<Expr>, Vec<Expr>, usize),
-    /// `new Ctor(args)`.
-    New(Box<Expr>, Vec<Expr>, usize),
+    /// `new Ctor<T...>(args)`.
+    New(Box<Expr>, Vec<String>, Vec<Expr>, usize),
     /// Index access `base[idx]`.
     Index(Box<Expr>, Box<Expr>, usize),
     /// Member access `base.field` (or `base?.field`).
@@ -323,7 +341,7 @@ impl Expr {
             | Self::Ternary(_, _, _, l)
             | Self::As(_, _, l)
             | Self::Call(_, _, l)
-            | Self::New(_, _, l)
+            | Self::New(_, _, _, l)
             | Self::Index(_, _, l)
             | Self::Member { line: l, .. } => *l,
         }

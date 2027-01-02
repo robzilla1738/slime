@@ -1,11 +1,59 @@
+#if canImport(AVFoundation)
 import AVFoundation
+#endif
 import BackgroundTasks
 import CoreLocation
 import Darwin
 import Foundation
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 import UserNotifications
+
+#if canImport(AVFoundation)
+private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDelegate {
+    private let semaphore = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var capturedData: Data?
+    private var capturedError: Error?
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        lock.lock()
+        if let error {
+            capturedError = error
+        } else {
+            capturedData = photo.fileDataRepresentation()
+        }
+        lock.unlock()
+        semaphore.signal()
+    }
+
+    enum CaptureResult {
+        case success(Data)
+        case failure(Int32)
+    }
+
+    func wait(timeout: DispatchTimeInterval) -> CaptureResult {
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            return .failure(-Int32(ETIMEDOUT))
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if capturedError != nil {
+            return .failure(-Int32(EIO))
+        }
+        guard let data = capturedData, !data.isEmpty else {
+            return .failure(-Int32(EIO))
+        }
+        return .success(data)
+    }
+}
+#endif
 
 /// Thread-safe owner box preventing UAF between `runJobWorker`,
 /// `performBackgroundCheckpoint`, and `deinit`.
@@ -91,15 +139,13 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
                 UNUserNotificationCenter.current().add(req)
                 return 0
             },
-            set_keyboard_visible: nil,
-            capture_camera: { _, outRef, outCap in
-                guard let outRef, outCap > 0 else { return -1 }
-                guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
-                    return -Int32(EACCES)
-                }
-                let msg = "avcapture://authorized-ready"
-                _ = msg.withCString { strncpy(outRef, $0, outCap - 1) }
-                return 0
+            set_keyboard_visible: { _, visible in
+                MobileHostModel.applyKeyboardVisible(visible != 0)
+            },
+            capture_camera: { ctx, outRef, outCap in
+                guard let ctx, let outRef, outCap > 0 else { return -Int32(EINVAL) }
+                let me = Unmanaged<MobileHostModel>.fromOpaque(ctx).takeUnretainedValue()
+                return me.captureCameraPhoto(outRef: outRef, outCap: outCap)
             },
             read_location: { ctx, outLat, outLon in
                 guard let ctx, let outLat, let outLon else { return -1 }
@@ -199,7 +245,117 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         return box.withHost { h in mobile_host_save_snapshot(h) == 0 } ?? false
     }
 
+    nonisolated private static func applyKeyboardVisible(_ visible: Bool) {
+#if canImport(UIKit)
+        DispatchQueue.main.async {
+            if !visible {
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+                return
+            }
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene else { continue }
+                for window in windowScene.windows {
+                    if let editor = findEditorView(in: window) {
+                        _ = editor.becomeFirstResponder()
+                        return
+                    }
+                }
+            }
+        }
+#else
+        _ = visible
+#endif
+    }
+
+#if canImport(UIKit)
+    @MainActor
+    private static func findEditorView(in view: UIView) -> UITextView? {
+        if let textView = view as? UITextView, textView.accessibilityIdentifier == "slime.editor" {
+            return textView
+        }
+        for subview in view.subviews {
+            if let found = findEditorView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+#endif
+
+    nonisolated private func captureCameraPhoto(
+        outRef: UnsafeMutablePointer<CChar>,
+        outCap: Int
+    ) -> Int32 {
+#if canImport(AVFoundation)
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            return -Int32(EACCES)
+        }
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            return -Int32(ENODEV)
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device) else {
+            return -Int32(EIO)
+        }
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        if session.canSetSessionPreset(.photo) {
+            session.sessionPreset = .photo
+        }
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            return -Int32(EBUSY)
+        }
+        session.addInput(input)
+        let output = AVCapturePhotoOutput()
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            return -Int32(EBUSY)
+        }
+        session.addOutput(output)
+        session.commitConfiguration()
+        session.startRunning()
+        defer { session.stopRunning() }
+        guard session.isRunning else {
+            return -Int32(EIO)
+        }
+        let delegate = PhotoCaptureCoordinator()
+        output.capturePhoto(with: AVCapturePhotoSettings(), delegate: delegate)
+        let data: Data
+        switch delegate.wait(timeout: .seconds(10)) {
+        case .success(let bytes):
+            data = bytes
+        case .failure(let errnoCode):
+            return errnoCode
+        }
+        let photoURL = storageURL.appendingPathComponent("capture-\(UUID().uuidString).jpg")
+        let ref = photoURL.absoluteString
+        let utf8Count = ref.utf8.count
+        guard utf8Count < outCap else {
+            return -Int32(ENAMETOOLONG)
+        }
+        do {
+            try data.write(to: photoURL, options: .atomic)
+        } catch {
+            return -Int32(EIO)
+        }
+        _ = ref.withCString { cstr in
+            memcpy(outRef, cstr, utf8Count + 1)
+        }
+        return 0
+#else
+        _ = outRef
+        _ = outCap
+        return -Int32(ENOSYS)
+#endif
+    }
+
     private func registerSystemObservers() {
+#if canImport(UIKit)
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
@@ -228,6 +384,7 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         observers.append(nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.keyboardInset = 0 }
         })
+#endif
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -291,7 +448,11 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
 
     func updateViewport(size: CGSize, safeArea: EdgeInsets, keyboardInset: CGFloat) {
         let orient: UInt32 = size.width > size.height ? 1 : 0
+#if canImport(UIKit)
         let fscale = Float(UIFontMetrics.default.scaledValue(for: 16.0) / 16.0)
+#else
+        let fscale: Float = 1.0
+#endif
         withHost { h in
             mobile_host_on_rotation(h, Float(size.width), Float(size.height), orient)
             focusId = mobile_host_focus_get(h)
@@ -455,6 +616,7 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
     func requestCapability(_ capId: UInt32) {
         switch capId {
         case MOBILE_CAP_CAMERA:
+#if canImport(AVFoundation)
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 Task { @MainActor in
                     self?.withHost { h in
@@ -463,6 +625,9 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
                     self?.refreshFromCore()
                 }
             }
+#else
+            withHost { h in _ = mobile_host_cap_set(h, capId, MOBILE_CAP_UNAVAILABLE) }
+#endif
         case MOBILE_CAP_LOCATION:
             // Actual grant arrives asynchronously in locationManagerDidChangeAuthorization.
             locationManager.requestWhenInUseAuthorization()
@@ -496,6 +661,7 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
         case MOBILE_CAP_FILES, MOBILE_CAP_KEYBOARD, MOBILE_CAP_BACKGROUND_WORK:
             return MOBILE_CAP_GRANTED
         case MOBILE_CAP_CAMERA:
+#if canImport(AVFoundation)
             switch AVCaptureDevice.authorizationStatus(for: .video) {
             case .authorized: return MOBILE_CAP_GRANTED
             case .denied: return MOBILE_CAP_DENIED
@@ -503,6 +669,9 @@ final class MobileHostModel: NSObject, ObservableObject, CLLocationManagerDelega
             case .notDetermined: return MOBILE_CAP_UNKNOWN
             @unknown default: return MOBILE_CAP_UNAVAILABLE
             }
+#else
+            return MOBILE_CAP_UNAVAILABLE
+#endif
         case MOBILE_CAP_LOCATION:
             switch locationManager.authorizationStatus {
             case .authorizedWhenInUse, .authorizedAlways: return MOBILE_CAP_GRANTED

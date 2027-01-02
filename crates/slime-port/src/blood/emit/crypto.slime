@@ -1,0 +1,276 @@
+// Real FIPS 180-4 SHA-384 + RFC 2104 arbitrary-key HMAC-{256,384,512} + RFC 8032 Ed25519
+// delegating SHA-256, SHA-512, constant-time equality, and Ed25519 directly to Slime `std.crypto`.
+@copy
+pub enum _BloodCryptoError {
+    InvalidKey,
+    InvalidSignature,
+    Backend,
+    Unsupported,
+}
+
+fn _blood_rotr64(x: u64, n: u32) -> u64 {
+    (x >> n) | (x << (64u32 - n))
+}
+
+fn _blood_load_be64(src: [u8], off: usize) -> u64 {
+    let mut v = 0u64
+    for i in 0usize..8usize {
+        v = (v << 8u32) | src[off + i].to_u64()
+    }
+    v
+}
+
+fn _blood_store_be64(mut dst: [u8], off: usize, v: u64) {
+    for i in 0usize..8usize {
+        dst[off + i] = ((v >> ((7usize - i).to_u32() * 8u32)) & 255u64).to_u8()
+    }
+}
+
+const _BLOOD_SHA384_K: [u64; 80] = [
+    0x428a2f98d728ae22u64, 0x7137449123ef65cdu64, 0xb5c0fbcfec4d3b2fu64, 0xe9b5dba58189dbbcu64,
+    0x3956c25bf348b538u64, 0x59f111f1b605d019u64, 0x923f82a4af194f9bu64, 0xab1c5ed5da6d8118u64,
+    0xd807aa98a3030242u64, 0x12835b0145706fbeu64, 0x243185be4ee4b28cu64, 0x550c7dc3d5ffb4e2u64,
+    0x72be5d74f27b896fu64, 0x80deb1fe3b1696b1u64, 0x9bdc06a725c71235u64, 0xc19bf174cf692694u64,
+    0xe49b69c19ef14ad2u64, 0xefbe4786384f25e3u64, 0x0fc19dc68b8cd5b5u64, 0x240ca1cc77ac9c65u64,
+    0x2de92c6f592b0275u64, 0x4a7484aa6ea6e483u64, 0x5cb0a9dcbd41fbd4u64, 0x76f988da831153b5u64,
+    0x983e5152ee66dfabu64, 0xa831c66d2db43210u64, 0xb00327c898fb213fu64, 0xbf597fc7beef0ee4u64,
+    0xc6e00bf33da88fc2u64, 0xd5a79147930aa725u64, 0x06ca6351e003826fu64, 0x142929670a0e6e70u64,
+    0x27b70a8546d22ffcu64, 0x2e1b21385c26c926u64, 0x4d2c6dfc5ac42aedu64, 0x53380d139d95b3dfu64,
+    0x650a73548baf63deu64, 0x766a0abb3c77b2a8u64, 0x81c2c92e47edaee6u64, 0x92722c851482353bu64,
+    0xa2bfe8a14cf10364u64, 0xa81a664bbc423001u64, 0xc24b8b70d0f89791u64, 0xc76c51a30654be30u64,
+    0xd192e819d6ef5218u64, 0xd69906245565a910u64, 0xf40e35855771202au64, 0x106aa07032bbd1b8u64,
+    0x19a4c116b8d2d0c8u64, 0x1e376c085141ab53u64, 0x2748774cdf8eeb99u64, 0x34b0bcb5e19b48a8u64,
+    0x391c0cb3c5c95a63u64, 0x4ed8aa4ae3418acbu64, 0x5b9cca4f7763e373u64, 0x682e6ff3d6b2b8a3u64,
+    0x748f82ee5defb2fcu64, 0x78a5636f43172f60u64, 0x84c87814a1f0ab72u64, 0x8cc702081a6439ecu64,
+    0x90befffa23631e28u64, 0xa4506cebde82bde9u64, 0xbef9a3f7b2c67915u64, 0xc67178f2e372532bu64,
+    0xca273eceea26619cu64, 0xd186b8c721c0c207u64, 0xeada7dd6cde0eb1eu64, 0xf57d4f7fee6ed178u64,
+    0x06f067aa72176fbau64, 0x0a637dc5a2c898a6u64, 0x113f9804bef90daeu64, 0x1b710b35131c471bu64,
+    0x28db77f523047d84u64, 0x32caab7b40c72493u64, 0x3c9ebe0a15c9bebcu64, 0x431d67c49c100d4cu64,
+    0x4cc5d4becb3e42b6u64, 0x597f299cfc657e2au64, 0x5fcb6fab3ad6faecu64, 0x6c44198c4a475817u64,
+]
+
+struct _BloodSha384 {
+    h: [u64; 8],
+    buf: [u8; 128],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl _BloodSha384 {
+    fn new() -> _BloodSha384 {
+        _BloodSha384 {
+            h: [
+                0xcbbb9d5dc1059ed8u64, 0x629a292a367cd507u64,
+                0x9159015a3070dd17u64, 0x152fecd8f70e5939u64,
+                0x67332667ffc00b31u64, 0x8eb44a8768581511u64,
+                0xdb0c2e0d64f98fa7u64, 0x47b5481dbefa4fa4u64,
+            ],
+            buf: [0u8; 128],
+            buf_len: 0usize,
+            total_len: 0u64,
+        }
+    }
+
+    fn compress(mut self, block: [u8]) {
+        let mut w: [u64; 80] = [0u64; 80]
+        for i in 0usize..16usize { w[i] = _blood_load_be64(block, i * 8usize) }
+        for i in 16usize..80usize {
+            let s0 = _blood_rotr64(w[i - 15usize], 1u32) ^ _blood_rotr64(w[i - 15usize], 8u32) ^ (w[i - 15usize] >> 7u32)
+            let s1 = _blood_rotr64(w[i - 2usize], 19u32) ^ _blood_rotr64(w[i - 2usize], 61u32) ^ (w[i - 2usize] >> 6u32)
+            w[i] = w[i - 16usize].wrapping_add(s0).wrapping_add(w[i - 7usize]).wrapping_add(s1)
+        }
+        let mut a = self.h[0usize]
+        let mut b = self.h[1usize]
+        let mut c = self.h[2usize]
+        let mut d = self.h[3usize]
+        let mut e = self.h[4usize]
+        let mut f = self.h[5usize]
+        let mut g = self.h[6usize]
+        let mut hh = self.h[7usize]
+        for i in 0usize..80usize {
+            let s1 = _blood_rotr64(e, 14u32) ^ _blood_rotr64(e, 18u32) ^ _blood_rotr64(e, 41u32)
+            let ch = (e & f) ^ ((e ^ 0xffffffffffffffffu64) & g)
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(_BLOOD_SHA384_K[i]).wrapping_add(w[i])
+            let s0 = _blood_rotr64(a, 28u32) ^ _blood_rotr64(a, 34u32) ^ _blood_rotr64(a, 39u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0.wrapping_add(maj)
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2)
+        }
+        self.h[0usize] = self.h[0usize].wrapping_add(a)
+        self.h[1usize] = self.h[1usize].wrapping_add(b)
+        self.h[2usize] = self.h[2usize].wrapping_add(c)
+        self.h[3usize] = self.h[3usize].wrapping_add(d)
+        self.h[4usize] = self.h[4usize].wrapping_add(e)
+        self.h[5usize] = self.h[5usize].wrapping_add(f)
+        self.h[6usize] = self.h[6usize].wrapping_add(g)
+        self.h[7usize] = self.h[7usize].wrapping_add(hh)
+    }
+
+    fn update(mut self, data: [u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len().to_u64())
+        for i in 0usize..data.len() {
+            self.buf[self.buf_len] = data[i]
+            self.buf_len += 1usize
+            if self.buf_len == 128usize {
+                let blk = self.buf
+                self.compress(blk.as_slice())
+                self.buf_len = 0usize
+            }
+        }
+    }
+
+    fn finish(mut self) -> [u8; 48] {
+        let bits_lo = self.total_len << 3u32
+        let bits_hi = self.total_len >> 61u32
+        self.buf[self.buf_len] = 0x80u8
+        self.buf_len += 1usize
+        if self.buf_len > 112usize {
+            while self.buf_len < 128usize { self.buf[self.buf_len] = 0u8; self.buf_len += 1usize }
+            let blk = self.buf
+            self.compress(blk.as_slice())
+            self.buf_len = 0usize
+        }
+        while self.buf_len < 112usize { self.buf[self.buf_len] = 0u8; self.buf_len += 1usize }
+        _blood_store_be64(mut self.buf[0usize..128usize], 112usize, bits_hi)
+        _blood_store_be64(mut self.buf[0usize..128usize], 120usize, bits_lo)
+        let blk = self.buf
+        self.compress(blk.as_slice())
+        let mut out: [u8; 48] = [0u8; 48]
+        for i in 0usize..6usize {
+            _blood_store_be64(mut out[0usize..48usize], i * 8usize, self.h[i])
+        }
+        out
+    }
+}
+
+fn _blood_sha384(data: [u8]) -> [u8; 48] {
+    let mut h = _BloodSha384.new()
+    h.update(data)
+    h.finish()
+}
+
+fn _blood_hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    let mut kbuf: [u8; 64] = [0u8; 64]
+    if key.len() > 64usize {
+        let d = _blood_std_sha256(key).bytes
+        for i in 0usize..32usize { kbuf[i] = d[i] }
+    } else {
+        for i in 0usize..key.len() { kbuf[i] = key[i] }
+    }
+    let mut ipad: [u8; 64] = [0u8; 64]
+    let mut opad: [u8; 64] = [0u8; 64]
+    for i in 0usize..64usize {
+        ipad[i] = kbuf[i] ^ 0x36u8
+        opad[i] = kbuf[i] ^ 0x5cu8
+    }
+    let mut inner = _BloodStdSha256.new()
+    inner.update(ipad.as_slice())
+    inner.update(data)
+    let id = inner.finish().bytes
+    let mut outer = _BloodStdSha256.new()
+    outer.update(opad.as_slice())
+    outer.update(id.as_slice())
+    let res = outer.finish().bytes
+    for i in 0usize..64usize { kbuf[i] = 0u8; ipad[i] = 0u8; opad[i] = 0u8 }
+    res
+}
+
+fn _blood_hmac_sha384(key: [u8], data: [u8]) -> [u8; 48] {
+    let mut kbuf: [u8; 128] = [0u8; 128]
+    if key.len() > 128usize {
+        let d = _blood_sha384(key)
+        for i in 0usize..48usize { kbuf[i] = d[i] }
+    } else {
+        for i in 0usize..key.len() { kbuf[i] = key[i] }
+    }
+    let mut ipad: [u8; 128] = [0u8; 128]
+    let mut opad: [u8; 128] = [0u8; 128]
+    for i in 0usize..128usize {
+        ipad[i] = kbuf[i] ^ 0x36u8
+        opad[i] = kbuf[i] ^ 0x5cu8
+    }
+    let mut inner = _BloodSha384.new()
+    inner.update(ipad.as_slice())
+    inner.update(data)
+    let id = inner.finish()
+    let mut outer = _BloodSha384.new()
+    outer.update(opad.as_slice())
+    outer.update(id.as_slice())
+    let res = outer.finish()
+    for i in 0usize..128usize { kbuf[i] = 0u8; ipad[i] = 0u8; opad[i] = 0u8 }
+    res
+}
+
+fn _blood_hmac_sha512(key: [u8], data: [u8]) -> [u8; 64] {
+    let mut kbuf: [u8; 128] = [0u8; 128]
+    if key.len() > 128usize {
+        let d = _blood_std_sha512(key).bytes
+        for i in 0usize..64usize { kbuf[i] = d[i] }
+    } else {
+        for i in 0usize..key.len() { kbuf[i] = key[i] }
+    }
+    let mut ipad: [u8; 128] = [0u8; 128]
+    let mut opad: [u8; 128] = [0u8; 128]
+    for i in 0usize..128usize {
+        ipad[i] = kbuf[i] ^ 0x36u8
+        opad[i] = kbuf[i] ^ 0x5cu8
+    }
+    let mut inner = _BloodStdSha512.new()
+    inner.update(ipad.as_slice())
+    inner.update(data)
+    let id = inner.finish().bytes
+    let mut outer = _BloodStdSha512.new()
+    outer.update(opad.as_slice())
+    outer.update(id.as_slice())
+    let res = outer.finish().bytes
+    for i in 0usize..128usize { kbuf[i] = 0u8; ipad[i] = 0u8; opad[i] = 0u8 }
+    res
+}
+
+fn _blood_ed25519_public_key(seed: [u8]) -> Result<[u8; 32], _BloodCryptoError> {
+    if seed.len() != 32usize { return Err(.InvalidKey) }
+    let mut raw: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize { raw[i] = seed[i] }
+    let pk = _blood_std_ed25519_pk(raw).bytes
+    for i in 0usize..32usize { raw[i] = 0u8 }
+    Ok(pk)
+}
+
+fn _blood_ed25519_sign(seed: [u8], msg: [u8]) -> Result<[u8; 64], _BloodCryptoError> {
+    if seed.len() != 32usize { return Err(.InvalidKey) }
+    let mut raw: [u8; 32] = [0u8; 32]
+    for i in 0usize..32usize { raw[i] = seed[i] }
+    let sig = _blood_std_ed25519_sign(raw, msg).bytes
+    for i in 0usize..32usize { raw[i] = 0u8 }
+    Ok(sig)
+}
+
+fn _blood_ed25519_verify(pk: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
+    _blood_std_ed25519_verify(_BloodStdPublicKey32 { bytes: pk }, msg, _BloodStdSignature64 { bytes: sig })
+}
+
+fn _blood_volatile_zero_slice(mut buf: [u8]) {
+    for i in 0usize..buf.len() { buf[i] = 0u8 }
+}
+
+fn _blood_volatile_zero_vec(mut buf: Vec<u8>) {
+    for i in 0usize..buf.len() { buf[i] = 0u8 }
+    buf.clear()
+}
+
+fn _blood_wipe_transfer_vec(mut src: Vec<u8>, mut dst: Vec<u8>) {
+    _blood_volatile_zero_vec(mut dst)
+    for i in 0usize..src.len() { dst.push(src[i]) }
+    _blood_volatile_zero_vec(mut src)
+}
+
+fn _blood_wipe_transfer_32(mut src: [u8; 32], mut dst: [u8; 32]) {
+    for i in 0usize..32usize {
+        dst[i] = src[i]
+        src[i] = 0u8
+    }
+}
+
+fn _blood_ct_eq_bytes(a: [u8], b: [u8]) -> bool {
+    _blood_std_ct_eq(a, b)
+}

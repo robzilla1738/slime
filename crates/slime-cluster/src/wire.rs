@@ -20,6 +20,8 @@ pub enum FrameType {
     Ack = 3,
     CollectivePayload = 4,
     Shutdown = 5,
+    AssignMlBatch = 6,
+    MlBatchResult = 7,
 }
 
 impl FrameType {
@@ -30,6 +32,8 @@ impl FrameType {
             3 => Ok(Self::Ack),
             4 => Ok(Self::CollectivePayload),
             5 => Ok(Self::Shutdown),
+            6 => Ok(Self::AssignMlBatch),
+            7 => Ok(Self::MlBatchResult),
             _ => Err(WireError::InvalidFrameType(v)),
         }
     }

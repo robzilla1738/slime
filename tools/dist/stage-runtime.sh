@@ -154,9 +154,11 @@ if (( stage_http )); then
     export CARGO_ENCODED_RUSTFLAGS
     export CFLAGS="${CFLAGS:-} -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
     cargo build --offline --locked --release --features secure-h3 --manifest-path "$ffi/Cargo.toml" --target-dir "$target/h3"
-    # The Darwin system strip rewrites assembler relocations in this archive.
-    # Preserve local symbols used by the linker and normalize member metadata.
-    llvm-strip --strip-debug --enable-deterministic-archives \
+    # Darwin strip rewrites assembler relocations in this archive; keep local
+    # symbols on macOS, and discard compiler-local labels on Linux.
+    strip_flags=(--strip-debug --enable-deterministic-archives)
+    [[ "$(uname -s)" == Darwin ]] || strip_flags+=(--discard-locals)
+    llvm-strip "${strip_flags[@]}" \
       -o "$data/lib/libslime_net_h3_ffi.a" "$target/h3/release/libslime_net_ffi.a"
   )
 fi

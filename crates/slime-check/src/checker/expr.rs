@@ -631,7 +631,8 @@ impl Checker<'_> {
                 Ty::Unit
             }
             HirExprKind::Closure { params, ret, body } => {
-                self.check_closure(params, ret.as_deref(), body, expected)
+                let borrowed_caps = self.borrowed_place_exprs.contains(&expr.id);
+                self.check_closure(params, ret.as_deref(), body, expected, borrowed_caps)
             }
             HirExprKind::Provide { providers, body } => {
                 let prev_caps = self.active_caps.clone();
