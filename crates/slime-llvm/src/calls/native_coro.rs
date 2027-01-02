@@ -46,7 +46,7 @@ pub(crate) fn emit_native_coro_decls(
     if plan.native_roots.is_empty() {
         return;
     }
-    if (plan.uses_chan_recv_wait || plan.uses_chan_send_wait || plan.uses_chan_select)
+    if (plan.uses_chan_recv_wait || plan.uses_chan_send_wait || plan.uses_chan_select || plan.uses_net_wait)
         && !already_declared_now
     {
         let _ = writeln!(out, "declare i64 @slime_monotonic_now_ns()");
@@ -67,12 +67,20 @@ pub(crate) fn emit_native_coro_decls(
             "declare i32 @slime_chan_take_send_wait_result(ptr, i64, ptr)"
         );
     }
-    if plan.uses_chan_select {
+    if plan.uses_chan_select || plan.uses_net_wait {
         let _ = writeln!(
             out,
             "declare i32 @slime_chan_poll_select(ptr, i64, i64, i1, i64, i64, i1)"
         );
         let _ = writeln!(out, "declare void @slime_chan_select_disarm(ptr, i64, i64)");
+    }
+    if plan.uses_net_wait {
+        let _ = writeln!(out, "declare i32 @slime_task_poll_fds(i64, ptr, ptr, ptr, i64, i64)");
+        let _ = writeln!(out, "declare void @slime_task_poll_fds_cancel(i64)");
+        let _ = writeln!(out, "declare i32 @slime_cap_net_wait_probe(i64, ptr, i64, ptr, ptr, ptr, i64, ptr, ptr, ptr, i64, ptr, ptr) nounwind");
+    }
+    if plan.uses_task_spawn {
+        let _ = writeln!(out, "declare i32 @slime_task_scope_poll_spawn(ptr, i64, i32, ptr, ptr, ptr, ptr, i1, ptr)");
     }
     if plan.uses_scope_join || plan.uses_task_scope_run {
         let _ = writeln!(out, "declare i32 @slime_task_scope_poll_join(ptr, i64, ptr, ptr)");
@@ -80,7 +88,7 @@ pub(crate) fn emit_native_coro_decls(
     if plan.uses_lock_poll {
         let _ = writeln!(out, "declare i1 @slime_lock_poll_acquire(ptr, i64)");
     }
-    if plan.uses_lock_with_coro || plan.uses_chan_select || plan.uses_scope_join || plan.uses_task_scope_run {
+    if plan.uses_lock_with_coro || plan.uses_chan_select || plan.uses_net_wait || plan.uses_scope_join || plan.uses_task_scope_run {
         let _ = writeln!(out, "declare i1 @slime_frame_disarm_on_cancel(ptr, i32)");
     }
 }
@@ -141,38 +149,199 @@ pub(crate) fn emit_native_coro_helpers(out: &mut String, m: &Module, plan: &Coro
              }\n\n",
         );
     }
-    if plan.uses_scope_join && !plan.uses_scope_dl_join {
+    if plan.uses_net_wait {
+        out.push_str(
+            r#"define internal void @__slime_nwait_oc(ptr %tframe, i32 %slot, ptr %sel_blk) nounwind #0 {
+  %tid = load i64, ptr %tframe, align 8
+  %np = getelementptr i8, ptr %sel_blk, i64 8
+  %n = load i64, ptr %np, align 8
+  %has_ch = icmp ne i64 %n, 0
+  br i1 %has_ch, label %dc, label %df
+dc:
+  call void @slime_chan_select_disarm(ptr %sel_blk, i64 %n, i64 %tid)
+  br label %df
+df:
+  call void @slime_task_poll_fds_cancel(i64 %tid)
+  ret void
+}
+
+define internal i32 @__slime_nwait_poll(i64 %tid, i1 %cn, i64 %lst, ptr %conns_p, i64 %conns_len, ptr %sel_blk, i64 %dl, ptr %out_stream, ptr %rbuf, ptr %rcnt_p, ptr %out_msg, ptr %out_kind) nounwind #0 {
+entry:
+  %np = getelementptr i8, ptr %sel_blk, i64 8
+  %need = add i64 %conns_len, 1
+  %stk_fds = alloca [128 x i32], align 4
+  %stk_evs = alloca [128 x i16], align 2
+  %stk_revs = alloca [128 x i16], align 2
+  %use_hp = icmp ugt i64 %need, 128
+  br i1 %use_hp, label %alloc_hp, label %ready_buf
+alloc_hp:
+  %fb = mul i64 %need, 4
+  %eb = mul i64 %need, 2
+  %h_fds = call ptr @malloc(i64 %fb)
+  %h_evs = call ptr @malloc(i64 %eb)
+  %h_revs = call ptr @malloc(i64 %eb)
+  %ok1 = icmp ne ptr %h_fds, null
+  %ok2 = icmp ne ptr %h_evs, null
+  %ok3 = icmp ne ptr %h_revs, null
+  %ok12 = and i1 %ok1, %ok2
+  %ok_all = and i1 %ok12, %ok3
+  br i1 %ok_all, label %ready_buf, label %oom_hp
+oom_hp:
+  call void @free(ptr %h_fds)
+  call void @free(ptr %h_evs)
+  call void @free(ptr %h_revs)
+  call void @slime_task_poll_fds_cancel(i64 %tid)
+  %no_oom = load i64, ptr %np, align 8
+  %hc_oom = icmp ne i64 %no_oom, 0
+  br i1 %hc_oom, label %oom_dc, label %oom_ret
+oom_dc:
+  call void @slime_chan_select_disarm(ptr %sel_blk, i64 %no_oom, i64 %tid)
+  br label %oom_ret
+oom_ret:
+  ret i32 -4
+ready_buf:
+  %fds = phi ptr [ %stk_fds, %entry ], [ %h_fds, %alloc_hp ]
+  %evs = phi ptr [ %stk_evs, %entry ], [ %h_evs, %alloc_hp ]
+  %revs = phi ptr [ %stk_revs, %entry ], [ %h_revs, %alloc_hp ]
+  %fd_cnt_p = alloca i64, align 8
+  %rdy_p = alloca i32, align 4
+  br i1 %cn, label %disarm_cancel, label %loop
+loop:
+  %nch = load i64, ptr %np, align 8
+  %ch_on = icmp ne i64 %nch, 0
+  br i1 %ch_on, label %chk_ch, label %probe_net
+chk_ch:
+  %crc = call i32 @slime_chan_poll_select(ptr %sel_blk, i64 1, i64 %tid, i1 false, i64 0, i64 0, i1 %cn)
+  switch i32 %crc, label %probe_net [
+    i32 0, label %ch_rdy
+    i32 -1, label %ch_close
+    i32 -3, label %disarm_cancel
+    i32 -4, label %disarm_oom
+  ]
+ch_rdy:
+  %chp = load ptr, ptr %sel_blk, align 8
+  %rv = call i32 @slime_chan_recv_state(ptr %chp, ptr %out_msg)
+  %got = icmp eq i32 %rv, 1
+  br i1 %got, label %ret_msg, label %ch_miss
+ch_miss:
+  %cl = icmp eq i32 %rv, -1
+  br i1 %cl, label %ch_close, label %loop
+ch_close:
+  store i64 0, ptr %np, align 8
+  br label %probe_net
+ret_msg:
+  store i32 2, ptr %out_kind, align 4
+  br label %disarm_ret0
+probe_net:
+  %prc_net = call i32 @slime_cap_net_wait_probe(i64 %lst, ptr %conns_p, i64 %conns_len, ptr %out_kind, ptr %out_stream, ptr %rbuf, i64 %conns_len, ptr %rcnt_p, ptr %fds, ptr %evs, i64 %need, ptr %fd_cnt_p, ptr %rdy_p)
+  %is_perm = icmp eq i32 %prc_net, 3
+  br i1 %is_perm, label %disarm_perm, label %chk_stale
+chk_stale:
+  %is_stale = icmp eq i32 %prc_net, 16
+  br i1 %is_stale, label %disarm_stale, label %chk_closed
+chk_closed:
+  %is_cl = icmp eq i32 %prc_net, 15
+  br i1 %is_cl, label %ret_to, label %chk_rdy
+chk_rdy:
+  %rf = load i32, ptr %rdy_p, align 4
+  %has_rdy = icmp ne i32 %rf, 0
+  br i1 %has_rdy, label %disarm_ret0, label %chk_dl
+chk_dl:
+  %dl_z = icmp eq i64 %dl, 0
+  br i1 %dl_z, label %ret_to, label %chk_dl_fin
+chk_dl_fin:
+  %has_dl = icmp ne i64 %dl, -1
+  br i1 %has_dl, label %chk_now, label %chk_empty
+chk_now:
+  %now = call i64 @slime_monotonic_now_ns()
+  %exp = icmp uge i64 %now, %dl
+  br i1 %exp, label %ret_to, label %chk_empty
+chk_empty:
+  %fc = load i64, ptr %fd_cnt_p, align 8
+  %fc0 = icmp eq i64 %fc, 0
+  %nc2 = load i64, ptr %np, align 8
+  %nc0 = icmp eq i64 %nc2, 0
+  %lst0 = icmp eq i64 %lst, 0
+  %has_c = icmp ne i64 %conns_len, 0
+  %e1 = and i1 %fc0, %nc0
+  %e2 = and i1 %lst0, %has_c
+  %all_dead = and i1 %e1, %e2
+  br i1 %all_dead, label %ret_to, label %do_poll_fds
+do_poll_fds:
+  %wrc = call i32 @slime_task_poll_fds(i64 %tid, ptr %fds, ptr %evs, ptr %revs, i64 %fc, i64 %dl)
+  switch i32 %wrc, label %ret_to [
+    i32 -5, label %post_reprobe
+    i32 0, label %loop
+    i32 -3, label %reprobe_once
+  ]
+post_reprobe:
+  %prc2 = call i32 @slime_cap_net_wait_probe(i64 %lst, ptr %conns_p, i64 %conns_len, ptr %out_kind, ptr %out_stream, ptr %rbuf, i64 %conns_len, ptr %rcnt_p, ptr null, ptr null, i64 0, ptr null, ptr %rdy_p)
+  %p2 = icmp eq i32 %prc2, 3
+  br i1 %p2, label %disarm_perm, label %chk_s2
+chk_s2:
+  %s2 = icmp eq i32 %prc2, 16
+  br i1 %s2, label %disarm_stale, label %chk_c2
+chk_c2:
+  %c2 = icmp eq i32 %prc2, 15
+  br i1 %c2, label %ret_to, label %chk_r2
+chk_r2:
+  %rf2 = load i32, ptr %rdy_p, align 4
+  %hr2 = icmp ne i32 %rf2, 0
+  br i1 %hr2, label %disarm_ret0, label %ret_pending
+reprobe_once:
+  %prc3 = call i32 @slime_cap_net_wait_probe(i64 %lst, ptr %conns_p, i64 %conns_len, ptr %out_kind, ptr %out_stream, ptr %rbuf, i64 %conns_len, ptr %rcnt_p, ptr null, ptr null, i64 0, ptr null, ptr %rdy_p)
+  %p3 = icmp eq i32 %prc3, 3
+  br i1 %p3, label %disarm_perm, label %chk_s3
+chk_s3:
+  %s3 = icmp eq i32 %prc3, 16
+  br i1 %s3, label %disarm_stale, label %chk_r3
+chk_r3:
+  %rf3 = load i32, ptr %rdy_p, align 4
+  %hr3 = icmp ne i32 %rf3, 0
+  br i1 %hr3, label %disarm_ret0, label %ret_to
+ret_to:
+  store i32 3, ptr %out_kind, align 4
+  br label %disarm_ret0
+disarm_ret0:
+  br label %disarm_common
+disarm_cancel:
+  br label %disarm_common
+disarm_oom:
+  br label %disarm_common
+disarm_perm:
+  br label %disarm_common
+disarm_stale:
+  br label %disarm_common
+ret_pending:
+  br label %cleanup
+disarm_common:
+  %res_dc = phi i32 [ 0, %disarm_ret0 ], [ 3, %disarm_cancel ], [ -4, %disarm_oom ], [ 14, %disarm_perm ], [ 4, %disarm_stale ]
+  call void @slime_task_poll_fds_cancel(i64 %tid)
+  %nd = load i64, ptr %np, align 8
+  %hd = icmp ne i64 %nd, 0
+  br i1 %hd, label %do_dc, label %cleanup
+do_dc:
+  call void @slime_chan_select_disarm(ptr %sel_blk, i64 %nd, i64 %tid)
+  br label %cleanup
+cleanup:
+  %rv_out = phi i32 [ -5, %ret_pending ], [ %res_dc, %disarm_common ], [ %res_dc, %do_dc ]
+  br i1 %use_hp, label %free_hp, label %exit
+free_hp:
+  call void @free(ptr %fds)
+  call void @free(ptr %evs)
+  call void @free(ptr %revs)
+  br label %exit
+exit:
+  ret i32 %rv_out
+}
+
+"#,
+        );
+    }
+    if plan.uses_scope_join {
         out.push_str(
             "define internal void @__slime_njoin_oc(ptr %tframe, i32 %slot, ptr %sc) nounwind #0 {\n\
              \x20 call void @slime_task_scope_destroy(ptr %sc)\n\
-             \x20 ret void\n\
-             }\n\n",
-        );
-    }
-    if plan.uses_scope_dl_join {
-        out.push_str(
-            "define internal void @__slime_njoin_dl_oc(ptr %tframe, i32 %slot, ptr %wrap) nounwind #0 {\n\
-             \x20 %raw = load ptr, ptr %wrap, align 8\n\
-             \x20 %ws_p = getelementptr i8, ptr %wrap, i64 16\n\
-             \x20 %ws = load ptr, ptr %ws_p, align 8\n\
-             \x20 %has_ws = icmp ne ptr %ws, null\n\
-             \x20 br i1 %has_ws, label %jw, label %fin\n\
-             jw:\n\
-             \x20 %ch_p = getelementptr i8, ptr %wrap, i64 8\n\
-             \x20 %ch = load ptr, ptr %ch_p, align 8\n\
-             \x20 call void @slime_chan_close(ptr %ch, i64 0)\n\
-             \x20 %wtt = alloca i64, align 8\n\
-             \x20 %wtm = alloca ptr, align 8\n\
-             \x20 call i32 @slime_task_scope_join_all(ptr %ws, ptr %wtt, ptr %wtm, ptr null)\n\
-             \x20 call void @slime_task_scope_destroy(ptr %ws)\n\
-             \x20 call void @slime_chan_destroy(ptr %ch)\n\
-             \x20 %wc_p = getelementptr i8, ptr %wrap, i64 24\n\
-             \x20 %wc = load ptr, ptr %wc_p, align 8\n\
-             \x20 call void @__slime_free(ptr %wc)\n\
-             \x20 br label %fin\n\
-             fin:\n\
-             \x20 call void @slime_task_scope_destroy(ptr %raw)\n\
-             \x20 call void @__slime_free(ptr %wrap)\n\
              \x20 ret void\n\
              }\n\n",
         );
@@ -1088,10 +1257,257 @@ fn emit_suspend_call(
             emit_store_dst(em, dst, &rc)?;
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
         }
+        SuspendKind::NetWait { ready_etid } => {
+            let (lst_v, _) = em.eval_operand(&args[0])?;
+            let (conns_ptr, _) = em.eval_operand(&args[1])?;
+            let (ch_i64, _) = em.eval_operand(&args[2])?;
+            let (dl_i64, _) = em.eval_operand(&args[3])?;
+            let (out_stream, _) = em.eval_operand(&args[4])?;
+            let (out_ready, _) = em.eval_operand(&args[5])?;
+            let (out_msg, _) = em.eval_operand(&args[6])?;
+            let ch_off = layout.wait_chan_off.ok_or_else(|| CodegenError::new("missing wait_chan slot"))?;
+            let cnt_off = layout.wait_out_off.ok_or_else(|| CodegenError::new("missing wait_out slot"))?;
+            let dl_off = layout.wait_dl_off.ok_or_else(|| CodegenError::new("missing wait_dl slot"))?;
+            let sel_blk = em.next_tmp();
+            let ch_p = em.next_tmp();
+            let has_ch = em.next_tmp();
+            let ch_n = em.next_tmp();
+            let cnt_slot = em.next_tmp();
+            let dl_slot = em.next_tmp();
+            let _ = writeln!(em.out, "  {sel_blk} = getelementptr i8, ptr %__slime_frame, i32 {ch_off}");
+            let _ = writeln!(em.out, "  {ch_p} = inttoptr i64 {ch_i64} to ptr");
+            let _ = writeln!(em.out, "  store ptr {ch_p}, ptr {sel_blk}, align 8");
+            let _ = writeln!(em.out, "  {has_ch} = icmp ne ptr {ch_p}, null");
+            let _ = writeln!(em.out, "  {ch_n} = zext i1 {has_ch} to i64");
+            let _ = writeln!(em.out, "  {cnt_slot} = getelementptr i8, ptr %__slime_frame, i32 {cnt_off}");
+            let _ = writeln!(em.out, "  store i64 {ch_n}, ptr {cnt_slot}, align 8");
+            let _ = writeln!(em.out, "  {dl_slot} = getelementptr i8, ptr %__slime_frame, i32 {dl_off}");
+            let _ = writeln!(em.out, "  store i64 {dl_i64}, ptr {dl_slot}, align 8");
+            let nw_slot = *next_lock_slot;
+            *next_lock_slot += 1;
+            let _ = writeln!(
+                em.out,
+                "  call i1 @slime_frame_register_on_cancel(ptr %__slime_task, i32 {nw_slot}, ptr @__slime_tlabel, ptr @__slime_nwait_oc, ptr {sel_blk})"
+            );
+            let try_lbl = em.next_lbl("nw_try");
+            let alloc_rb = em.next_lbl("nw_alloc_rb");
+            let have_rb = em.next_lbl("nw_have_rb");
+            let park_lbl = em.next_lbl("nw_park");
+            let fin_lbl = em.next_lbl("nw_fin");
+            let cn_lbl = em.next_lbl("nw_cn");
+            let oom_lbl = em.next_lbl("nw_oom");
+            let fill_res = em.next_lbl("nw_fres");
+            let fill_loop = em.next_lbl("nw_floop");
+            let free_lbl = em.next_lbl("nw_free");
+            let hp_free = em.next_lbl("nw_hpfree");
+            let done_lbl = em.next_lbl("nw_done");
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let _ = writeln!(em.out, "  br label %{try_lbl}");
+            let _ = writeln!(em.out, "{try_lbl}:");
+            // Re-evaluate live frame-backed operands on resume.
+            let (lst_r, _) = em.eval_operand(&args[0])?;
+            let (cp_r, _) = em.eval_operand(&args[1])?;
+            let (os_r, _) = em.eval_operand(&args[4])?;
+            let (or_r, _) = em.eval_operand(&args[5])?;
+            let (om_r, _) = em.eval_operand(&args[6])?;
+            let sb = em.next_tmp();
+            let ds = em.next_tmp();
+            let dl = em.next_tmp();
+            let cols = em.next_tmp();
+            let cols_ok = em.next_tmp();
+            let load_c0 = em.next_lbl("nw_c0");
+            let have_c0 = em.next_lbl("nw_hc0");
+            let cdata = em.next_tmp();
+            let clen_p = em.next_tmp();
+            let clen32 = em.next_tmp();
+            let clen = em.next_tmp();
+            let stk_rb = em.next_tmp();
+            let use_hp = em.next_tmp();
+            let _ = writeln!(em.out, "  {sb} = getelementptr i8, ptr %__slime_frame, i32 {ch_off}");
+            let _ = writeln!(em.out, "  {ds} = getelementptr i8, ptr %__slime_frame, i32 {dl_off}");
+            let _ = writeln!(em.out, "  {dl} = load i64, ptr {ds}, align 8");
+            let _ = writeln!(em.out, "  {cols} = load ptr, ptr {cp_r}, align 8");
+            let _ = writeln!(em.out, "  {cols_ok} = icmp ne ptr {cols}, null");
+            let _ = writeln!(em.out, "  br i1 {cols_ok}, label %{load_c0}, label %{have_c0}");
+            let _ = writeln!(em.out, "{load_c0}:");
+            let c0_val = em.next_tmp();
+            let _ = writeln!(em.out, "  {c0_val} = load ptr, ptr {cols}, align 8");
+            let _ = writeln!(em.out, "  br label %{have_c0}");
+            let _ = writeln!(em.out, "{have_c0}:");
+            let _ = writeln!(em.out, "  {cdata} = phi ptr [ null, %{try_lbl} ], [ {c0_val}, %{load_c0} ]");
+            let _ = writeln!(em.out, "  {clen_p} = getelementptr %slime.Table, ptr {cp_r}, i32 0, i32 1");
+            let _ = writeln!(em.out, "  {clen32} = load i32, ptr {clen_p}, align 4");
+            let _ = writeln!(em.out, "  {clen} = zext i32 {clen32} to i64");
+            let _ = writeln!(em.out, "  {stk_rb} = alloca [128 x i64], align 8");
+            let _ = writeln!(em.out, "  {use_hp} = icmp ugt i64 {clen}, 128");
+            let _ = writeln!(em.out, "  br i1 {use_hp}, label %{alloc_rb}, label %{have_rb}");
+            let _ = writeln!(em.out, "{alloc_rb}:");
+            let rbytes = em.next_tmp();
+            let hp_rb = em.next_tmp();
+            let rb_null = em.next_tmp();
+            let rb_oom = em.next_lbl("nw_rb_oom");
+            let _ = writeln!(em.out, "  {rbytes} = mul i64 {clen}, 8");
+            let _ = writeln!(em.out, "  {hp_rb} = call ptr @malloc(i64 {rbytes})");
+            let _ = writeln!(em.out, "  {rb_null} = icmp eq ptr {hp_rb}, null");
+            let _ = writeln!(em.out, "  br i1 {rb_null}, label %{rb_oom}, label %{have_rb}");
+            let _ = writeln!(em.out, "{rb_oom}:");
+            let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {nw_slot})");
+            let _ = writeln!(em.out, "  call void @__slime_nwait_oc(ptr %__slime_task, i32 {nw_slot}, ptr {sb})");
+            let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
+            let _ = writeln!(em.out, "  ret i32 0");
+            let _ = writeln!(em.out, "{have_rb}:");
+            let rbuf = em.next_tmp();
+            let rcnt_p = em.next_tmp();
+            let kind_p = em.next_tmp();
+            let _ = writeln!(em.out, "  {rbuf} = phi ptr [ {stk_rb}, %{have_c0} ], [ {hp_rb}, %{alloc_rb} ]");
+            let _ = writeln!(em.out, "  {rcnt_p} = alloca i64, align 8");
+            let _ = writeln!(em.out, "  store i64 0, ptr {rcnt_p}, align 8");
+            let _ = writeln!(em.out, "  {kind_p} = alloca i32, align 4");
+            let _ = writeln!(em.out, "  store i32 3, ptr {kind_p}, align 4");
+            let (tid, cn) = emit_load_tid_and_cancelled(em);
+            let st = em.next_tmp();
+            let _ = writeln!(
+                em.out,
+                "  {st} = call i32 @__slime_nwait_poll(i64 {tid}, i1 {cn}, i64 {lst_r}, ptr {cdata}, i64 {clen}, ptr {sb}, i64 {dl}, ptr {os_r}, ptr {rbuf}, ptr {rcnt_p}, ptr {om_r}, ptr {kind_p})"
+            );
+            let is_p = em.next_tmp();
+            let _ = writeln!(em.out, "  {is_p} = icmp eq i32 {st}, -5");
+            let _ = writeln!(em.out, "  br i1 {is_p}, label %{park_lbl}, label %{fin_lbl}");
+            let _ = writeln!(em.out, "{park_lbl}:");
+            let pfree = em.next_lbl("nw_pfree");
+            let pret = em.next_lbl("nw_pret");
+            let _ = writeln!(em.out, "  br i1 {use_hp}, label %{pfree}, label %{pret}");
+            let _ = writeln!(em.out, "{pfree}:");
+            let _ = writeln!(em.out, "  call void @free(ptr {rbuf})");
+            let _ = writeln!(em.out, "  br label %{pret}");
+            let _ = writeln!(em.out, "{pret}:");
+            emit_park(em, sid);
+            let _ = writeln!(em.out, "{fin_lbl}:");
+            let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {nw_slot})");
+            let is_cn = em.next_tmp();
+            let _ = writeln!(em.out, "  {is_cn} = icmp eq i32 {st}, 3");
+            let _ = writeln!(em.out, "  br i1 {is_cn}, label %{cn_lbl}, label %{oom_lbl}");
+            let _ = writeln!(em.out, "{cn_lbl}:");
+            let cfree = em.next_lbl("nw_cfree");
+            let cret = em.next_lbl("nw_cret");
+            let _ = writeln!(em.out, "  br i1 {use_hp}, label %{cfree}, label %{cret}");
+            let _ = writeln!(em.out, "{cfree}:");
+            let _ = writeln!(em.out, "  call void @free(ptr {rbuf})");
+            let _ = writeln!(em.out, "  br label %{cret}");
+            let _ = writeln!(em.out, "{cret}:");
+            let _ = writeln!(em.out, "  ret i32 3");
+            let _ = writeln!(em.out, "{oom_lbl}:");
+            let is_err = em.next_tmp();
+            let err_lbl = em.next_lbl("nw_err");
+            let rchk = em.next_lbl("nw_rchk");
+            let _ = writeln!(em.out, "  {is_err} = icmp ne i32 {st}, 0");
+            let _ = writeln!(em.out, "  br i1 {is_err}, label %{err_lbl}, label %{rchk}");
+            let _ = writeln!(em.out, "{err_lbl}:");
+            let efree = em.next_lbl("nw_efree");
+            let eret = em.next_lbl("nw_eret");
+            let _ = writeln!(em.out, "  br i1 {use_hp}, label %{efree}, label %{eret}");
+            let _ = writeln!(em.out, "{efree}:");
+            let _ = writeln!(em.out, "  call void @free(ptr {rbuf})");
+            let _ = writeln!(em.out, "  br label %{eret}");
+            let _ = writeln!(em.out, "{eret}:");
+            let is_oom = em.next_tmp();
+            let trap_c = em.next_tmp();
+            let _ = writeln!(em.out, "  {is_oom} = icmp eq i32 {st}, -4");
+            let _ = writeln!(em.out, "  {trap_c} = select i1 {is_oom}, i32 {}, i32 {st}", TrapCode::OutOfMemory as u32);
+            let _ = writeln!(em.out, "  store i32 {trap_c}, ptr %worker_failed, align 4");
+            let _ = writeln!(em.out, "  ret i32 0");
+            let _ = writeln!(em.out, "{rchk}:");
+            let kind = em.next_tmp();
+            let is_r = em.next_tmp();
+            let rcnt = em.next_tmp();
+            let has_a = em.next_tmp();
+            let do_fill = em.next_tmp();
+            let _ = writeln!(em.out, "  {kind} = load i32, ptr {kind_p}, align 4");
+            let _ = writeln!(em.out, "  {is_r} = icmp eq i32 {kind}, 1");
+            let _ = writeln!(em.out, "  {rcnt} = load i64, ptr {rcnt_p}, align 8");
+            let _ = writeln!(em.out, "  {has_a} = icmp ugt i64 {rcnt}, 0");
+            let _ = writeln!(em.out, "  {do_fill} = and i1 {is_r}, {has_a}");
+            let _ = writeln!(em.out, "  br i1 {do_fill}, label %{fill_res}, label %{free_lbl}");
+            let _ = writeln!(em.out, "{fill_res}:");
+            let rcnt32 = em.next_tmp();
+            let _ = writeln!(em.out, "  {rcnt32} = trunc i64 {rcnt} to i32");
+            let _ = writeln!(em.out, "  call void @__slime_tbl{ready_etid}_reserve(ptr {or_r}, i32 {rcnt32})");
+            let _ = writeln!(em.out, "  br label %{fill_loop}");
+            let _ = writeln!(em.out, "{fill_loop}:");
+            let idx_i = em.next_tmp();
+            let next_i = em.next_tmp();
+            let ep = em.next_tmp();
+            let idx_v = em.next_tmp();
+            let ins_h = em.next_tmp();
+            let more = em.next_tmp();
+            let _ = writeln!(em.out, "  {idx_i} = phi i64 [ 0, %{fill_res} ], [ {next_i}, %{fill_loop} ]");
+            let _ = writeln!(em.out, "  {ep} = getelementptr i64, ptr {rbuf}, i64 {idx_i}");
+            let _ = writeln!(em.out, "  {idx_v} = load i64, ptr {ep}, align 8");
+            let _ = writeln!(em.out, "  {ins_h} = call %slime.Handle @__slime_tbl{ready_etid}_insert(ptr {or_r}, i64 {idx_v})");
+            let _ = writeln!(em.out, "  {next_i} = add i64 {idx_i}, 1");
+            let _ = writeln!(em.out, "  {more} = icmp ult i64 {next_i}, {rcnt}");
+            let _ = writeln!(em.out, "  br i1 {more}, label %{fill_loop}, label %{free_lbl}");
+            let _ = writeln!(em.out, "{free_lbl}:");
+            let _ = writeln!(em.out, "  br i1 {use_hp}, label %{hp_free}, label %{done_lbl}");
+            let _ = writeln!(em.out, "{hp_free}:");
+            let _ = writeln!(em.out, "  call void @free(ptr {rbuf})");
+            let _ = writeln!(em.out, "  br label %{done_lbl}");
+            let _ = writeln!(em.out, "{done_lbl}:");
+            emit_store_dst(em, dst, &kind)?;
+            let _ = writeln!(em.out, "  br label %bb{next_bb}");
+            let _ = (lst_v, conns_ptr, out_stream, out_ready, out_msg);
+        }
+        SuspendKind::TaskSpawn { intr_fid, task_fn, discard, .. } => {
+            let try_lbl = em.next_lbl("nsp_try");
+            let park_lbl = em.next_lbl("nsp_park");
+            let chk_oom = em.next_lbl("nsp_chk");
+            let oom_lbl = em.next_lbl("nsp_oom");
+            let done_lbl = em.next_lbl("nsp_done");
+            let sid = alloc_state(try_lbl.clone(), dispatch_arms);
+            let _ = writeln!(em.out, "  br label %{try_lbl}");
+            let _ = writeln!(em.out, "{try_lbl}:");
+            let (sc_i64, _) = em.eval_operand(&args[0])?;
+            let (ctx_i64, _) = em.eval_operand(&args[1])?;
+            let sc_p = em.next_tmp();
+            let ctx_p = em.next_tmp();
+            let tid = em.next_tmp();
+            let out_tid = em.next_tmp();
+            let rc = em.next_tmp();
+            let is_p = em.next_tmp();
+            let _ = writeln!(em.out, "  {sc_p} = inttoptr i64 {sc_i64} to ptr");
+            let _ = writeln!(em.out, "  {ctx_p} = inttoptr i64 {ctx_i64} to ptr");
+            let _ = writeln!(em.out, "  {tid} = load i64, ptr %__slime_task, align 8");
+            let _ = writeln!(em.out, "  {out_tid} = alloca i64, align 8");
+            let _ = writeln!(em.out, "  store i64 0, ptr {out_tid}, align 8");
+            let guard = discard.map_or_else(|| "null".to_string(), |_| format!("@__slime_discard_{}", intr_fid.0));
+            let (fb, wrap, use_fib) = match plan.root_frame_bytes(task_fn) {
+                Some(b) => (b, format!("@__slime_ntask_wrap_{}", intr_fid.0), "false"),
+                None => (0, format!("@__slime_task_wrap_{}", intr_fid.0), "true"),
+            };
+            let _ = writeln!(
+                em.out,
+                "  {rc} = call i32 @slime_task_scope_poll_spawn(ptr {sc_p}, i64 {tid}, i32 {fb}, ptr @__slime_tlabel, ptr {wrap}, ptr {ctx_p}, ptr {guard}, i1 {use_fib}, ptr {out_tid})"
+            );
+            let _ = writeln!(em.out, "  {is_p} = icmp eq i32 {rc}, -1");
+            let _ = writeln!(em.out, "  br i1 {is_p}, label %{park_lbl}, label %{chk_oom}");
+            let _ = writeln!(em.out, "{park_lbl}:");
+            emit_park(em, sid);
+            let _ = writeln!(em.out, "{chk_oom}:");
+            let is_oom = em.next_tmp();
+            let _ = writeln!(em.out, "  {is_oom} = icmp eq i32 {rc}, -4");
+            let _ = writeln!(em.out, "  br i1 {is_oom}, label %{oom_lbl}, label %{done_lbl}");
+            let _ = writeln!(em.out, "{oom_lbl}:");
+            let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
+            let _ = writeln!(em.out, "  ret i32 0");
+            let _ = writeln!(em.out, "{done_lbl}:");
+            let spawned = em.next_tmp();
+            let _ = writeln!(em.out, "  {spawned} = load i64, ptr {out_tid}, align 8");
+            emit_store_dst(em, dst, &spawned)?;
+            let _ = writeln!(em.out, "  br label %bb{next_bb}");
+        }
         SuspendKind::TaskScopeJoin => {
             let (sc_i64, _) = em.eval_operand(&args[0])?;
             let sc_off = layout.wait_chan_off.ok_or_else(|| CodegenError::new("missing wait_chan slot"))?;
-            let st_off = layout.wait_out_off.ok_or_else(|| CodegenError::new("missing wait_out slot"))?;
             let sc_p = em.next_tmp();
             let sc_slot = em.next_tmp();
             let _ = writeln!(em.out, "  {sc_p} = inttoptr i64 {sc_i64} to ptr");
@@ -1099,10 +1515,9 @@ fn emit_suspend_call(
             let _ = writeln!(em.out, "  store ptr {sc_p}, ptr {sc_slot}, align 8");
             let j_slot = *next_lock_slot;
             *next_lock_slot += 1;
-            let oc_sym = if plan.uses_scope_dl_join { "@__slime_njoin_dl_oc" } else { "@__slime_njoin_oc" };
             let _ = writeln!(
                 em.out,
-                "  call i1 @slime_frame_register_on_cancel(ptr %__slime_task, i32 {j_slot}, ptr @__slime_tlabel, ptr {oc_sym}, ptr {sc_p})"
+                "  call i1 @slime_frame_register_on_cancel(ptr %__slime_task, i32 {j_slot}, ptr @__slime_tlabel, ptr @__slime_njoin_oc, ptr {sc_p})"
             );
             let try1 = em.next_lbl("nj_try1");
             let park1 = em.next_lbl("nj_park1");
@@ -1113,23 +1528,14 @@ fn emit_suspend_call(
             let _ = writeln!(em.out, "  br label %{try1}");
             let _ = writeln!(em.out, "{try1}:");
             let ss1 = em.next_tmp();
-            let hv1 = em.next_tmp();
-            let raw1 = if plan.uses_scope_dl_join {
-                let r = em.next_tmp();
-                let _ = writeln!(em.out, "  {ss1} = getelementptr i8, ptr %__slime_frame, i32 {sc_off}");
-                let _ = writeln!(em.out, "  {hv1} = load ptr, ptr {ss1}, align 8");
-                let _ = writeln!(em.out, "  {r} = load ptr, ptr {hv1}, align 8");
-                r
-            } else {
-                let _ = writeln!(em.out, "  {ss1} = getelementptr i8, ptr %__slime_frame, i32 {sc_off}");
-                let _ = writeln!(em.out, "  {hv1} = load ptr, ptr {ss1}, align 8");
-                hv1.clone()
-            };
+            let raw1 = em.next_tmp();
             let tid1 = em.next_tmp();
             let tt1 = em.next_tmp();
             let tm1 = em.next_tmp();
             let st1 = em.next_tmp();
             let p1 = em.next_tmp();
+            let _ = writeln!(em.out, "  {ss1} = getelementptr i8, ptr %__slime_frame, i32 {sc_off}");
+            let _ = writeln!(em.out, "  {raw1} = load ptr, ptr {ss1}, align 8");
             let _ = writeln!(em.out, "  {tid1} = load i64, ptr %__slime_task, align 8");
             let _ = writeln!(em.out, "  {tt1} = alloca i64, align 8");
             let _ = writeln!(em.out, "  {tm1} = alloca ptr, align 8");
@@ -1146,108 +1552,20 @@ fn emit_suspend_call(
             let _ = writeln!(em.out, "  store i32 {}, ptr %worker_failed, align 4", TrapCode::OutOfMemory as u32);
             let _ = writeln!(em.out, "  ret i32 0");
             let _ = writeln!(em.out, "{done_lbl}:");
-            if plan.uses_scope_dl_join {
-                let st_slot = em.next_tmp();
-                let st64 = em.next_tmp();
-                let ws_p = em.next_tmp();
-                let ws = em.next_tmp();
-                let has_ws = em.next_tmp();
-                let jw = em.next_lbl("nj_jw");
-                let try2 = em.next_lbl("nj_try2");
-                let park2 = em.next_lbl("nj_park2");
-                let chk2 = em.next_lbl("nj_chk2");
-                let jw_fin = em.next_lbl("nj_jwfin");
-                let fin_lbl = em.next_lbl("nj_fin");
-                let sid2 = alloc_state(try2.clone(), dispatch_arms);
-                let _ = writeln!(em.out, "  {st_slot} = getelementptr i8, ptr %__slime_frame, i32 {st_off}");
-                let _ = writeln!(em.out, "  {st64} = sext i32 {st1} to i64");
-                let _ = writeln!(em.out, "  store i64 {st64}, ptr {st_slot}, align 8");
-                let _ = writeln!(em.out, "  {ws_p} = getelementptr i8, ptr {hv1}, i64 16");
-                let _ = writeln!(em.out, "  {ws} = load ptr, ptr {ws_p}, align 8");
-                let _ = writeln!(em.out, "  {has_ws} = icmp ne ptr {ws}, null");
-                let _ = writeln!(em.out, "  br i1 {has_ws}, label %{jw}, label %{fin_lbl}");
-                let _ = writeln!(em.out, "{jw}:");
-                let ch_p = em.next_tmp();
-                let ch = em.next_tmp();
-                let _ = writeln!(em.out, "  {ch_p} = getelementptr i8, ptr {hv1}, i64 8");
-                let _ = writeln!(em.out, "  {ch} = load ptr, ptr {ch_p}, align 8");
-                let _ = writeln!(em.out, "  call void @slime_chan_close(ptr {ch}, i64 0)");
-                let _ = writeln!(em.out, "  br label %{try2}");
-                let _ = writeln!(em.out, "{try2}:");
-                let ss2 = em.next_tmp();
-                let w2 = em.next_tmp();
-                let wsp2 = em.next_tmp();
-                let ws2 = em.next_tmp();
-                let tid2 = em.next_tmp();
-                let tt2 = em.next_tmp();
-                let tm2 = em.next_tmp();
-                let st2 = em.next_tmp();
-                let p2 = em.next_tmp();
-                let _ = writeln!(em.out, "  {ss2} = getelementptr i8, ptr %__slime_frame, i32 {sc_off}");
-                let _ = writeln!(em.out, "  {w2} = load ptr, ptr {ss2}, align 8");
-                let _ = writeln!(em.out, "  {wsp2} = getelementptr i8, ptr {w2}, i64 16");
-                let _ = writeln!(em.out, "  {ws2} = load ptr, ptr {wsp2}, align 8");
-                let _ = writeln!(em.out, "  {tid2} = load i64, ptr %__slime_task, align 8");
-                let _ = writeln!(em.out, "  {tt2} = alloca i64, align 8");
-                let _ = writeln!(em.out, "  {tm2} = alloca ptr, align 8");
-                let _ = writeln!(em.out, "  {st2} = call i32 @slime_task_scope_poll_join(ptr {ws2}, i64 {tid2}, ptr {tt2}, ptr {tm2})");
-                let _ = writeln!(em.out, "  {p2} = icmp eq i32 {st2}, -1");
-                let _ = writeln!(em.out, "  br i1 {p2}, label %{park2}, label %{chk2}");
-                let _ = writeln!(em.out, "{park2}:");
-                emit_park(em, sid2);
-                let _ = writeln!(em.out, "{chk2}:");
-                let o2 = em.next_tmp();
-                let _ = writeln!(em.out, "  {o2} = icmp eq i32 {st2}, -4");
-                let _ = writeln!(em.out, "  br i1 {o2}, label %{oom_lbl}, label %{jw_fin}");
-                let _ = writeln!(em.out, "{jw_fin}:");
-                let chp2 = em.next_tmp();
-                let ch2 = em.next_tmp();
-                let wcp = em.next_tmp();
-                let wc = em.next_tmp();
-                let _ = writeln!(em.out, "  {chp2} = getelementptr i8, ptr {w2}, i64 8");
-                let _ = writeln!(em.out, "  {ch2} = load ptr, ptr {chp2}, align 8");
-                let _ = writeln!(em.out, "  call void @slime_task_scope_destroy(ptr {ws2})");
-                let _ = writeln!(em.out, "  call void @slime_chan_destroy(ptr {ch2})");
-                let _ = writeln!(em.out, "  {wcp} = getelementptr i8, ptr {w2}, i64 24");
-                let _ = writeln!(em.out, "  {wc} = load ptr, ptr {wcp}, align 8");
-                let _ = writeln!(em.out, "  call void @__slime_free(ptr {wc})");
-                let _ = writeln!(em.out, "  br label %{fin_lbl}");
-                let _ = writeln!(em.out, "{fin_lbl}:");
-                let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {j_slot})");
-                let sf = em.next_tmp();
-                let wf = em.next_tmp();
-                let rf = em.next_tmp();
-                let spf = em.next_tmp();
-                let sv64 = em.next_tmp();
-                let sv = em.next_tmp();
-                let top = em.next_tmp();
-                let tov = em.next_tmp();
-                let snz = em.next_tmp();
-                let tob = em.next_tmp();
-                let tor = em.next_tmp();
-                let out_rc = em.next_tmp();
-                let _ = writeln!(em.out, "  {sf} = getelementptr i8, ptr %__slime_frame, i32 {sc_off}");
-                let _ = writeln!(em.out, "  {wf} = load ptr, ptr {sf}, align 8");
-                let _ = writeln!(em.out, "  {rf} = load ptr, ptr {wf}, align 8");
-                let _ = writeln!(em.out, "  {spf} = getelementptr i8, ptr %__slime_frame, i32 {st_off}");
-                let _ = writeln!(em.out, "  {sv64} = load i64, ptr {spf}, align 8");
-                let _ = writeln!(em.out, "  {sv} = trunc i64 {sv64} to i32");
-                let _ = writeln!(em.out, "  {top} = getelementptr i8, ptr {wf}, i64 32");
-                let _ = writeln!(em.out, "  {tov} = load atomic i64, ptr {top} acquire, align 8");
-                let _ = writeln!(em.out, "  call void @slime_task_scope_destroy(ptr {rf})");
-                let _ = writeln!(em.out, "  call void @__slime_free(ptr {wf})");
-                let _ = writeln!(em.out, "  {snz} = icmp ne i32 {sv}, 0");
-                let _ = writeln!(em.out, "  {tob} = icmp ne i64 {tov}, 0");
-                let _ = writeln!(em.out, "  {tor} = select i1 {tob}, i32 3, i32 0");
-                let _ = writeln!(em.out, "  {out_rc} = select i1 {snz}, i32 {sv}, i32 {tor}");
-                emit_store_dst(em, dst, &out_rc)?;
-                let _ = writeln!(em.out, "  br label %bb{next_bb}");
-            } else {
-                let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {j_slot})");
-                let _ = writeln!(em.out, "  call void @slime_task_scope_destroy(ptr {raw1})");
-                emit_store_dst(em, dst, &st1)?;
-                let _ = writeln!(em.out, "  br label %bb{next_bb}");
-            }
+            let _ = writeln!(em.out, "  call i1 @slime_frame_disarm_on_cancel(ptr %__slime_task, i32 {j_slot})");
+            let to = em.next_tmp();
+            let st_z = em.next_tmp();
+            let to_b = em.next_tmp();
+            let ret_to = em.next_tmp();
+            let out_rc = em.next_tmp();
+            let _ = writeln!(em.out, "  {to} = call i64 @slime_task_scope_stat(ptr {raw1}, i64 5)");
+            let _ = writeln!(em.out, "  call void @slime_task_scope_destroy(ptr {raw1})");
+            let _ = writeln!(em.out, "  {st_z} = icmp eq i32 {st1}, 0");
+            let _ = writeln!(em.out, "  {to_b} = icmp ne i64 {to}, 0");
+            let _ = writeln!(em.out, "  {ret_to} = and i1 {st_z}, {to_b}");
+            let _ = writeln!(em.out, "  {out_rc} = select i1 {ret_to}, i32 3, i32 {st1}");
+            emit_store_dst(em, dst, &out_rc)?;
+            let _ = writeln!(em.out, "  br label %bb{next_bb}");
         }
         SuspendKind::TaskScopeRun { intr_fid, tasks, on_cancel } => {
             let (arg_i64, _) = em.eval_operand(&args[0])?;

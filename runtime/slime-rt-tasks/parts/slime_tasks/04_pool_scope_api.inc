@@ -493,80 +493,41 @@ void slime_task_scope_set_limit(slime_task_scope_t *scope, size_t max_in_flight)
     st_mutex_unlock(&scope->pool->mu);
 }
 
+static bool io_wake_for_deadline(slime_task_pool_t *pool, bool earlier);
+static void scope_free_heap_waiters(st_scope_waiter_t *w) {
+    while (w) { st_scope_waiter_t *n = w->next; if (w->heap) free(w); w = n; }
+}
 void slime_task_scope_destroy(slime_task_scope_t *scope) {
     if (!scope) return;
+    if (scope->pool) {
+        st_mutex_lock(&scope->pool->mu);
+        scope_dl_unlink_locked(scope);
+        st_scope_waiter_t *jw = scope->joiners, *sw = scope->submitters;
+        scope->joiners = scope->submitters = NULL;
+        st_mutex_unlock(&scope->pool->mu);
+        scope_free_heap_waiters(jw);
+        scope_free_heap_waiters(sw);
+    }
     free(scope->trap_bytes);
     free(scope);
 }
-
-static slime_task_id_t task_scope_spawn_internal(
-    slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site,
-    slime_task_step_fn step, void *task_ctx, bool use_fiber, void (*discard)(void *)) {
-    if (!scope || !scope->pool) return 0;
-    slime_task_pool_t *pool = scope->pool;
+static st_task_entry_t *task_entry_new(
+    uint32_t frame_bytes, const char *call_site, slime_task_step_fn step,
+    void *task_ctx, bool use_fiber, void (*discard)(void *)) {
     st_task_entry_t *e = (st_task_entry_t *)calloc(1, sizeof(st_task_entry_t));
-    if (!e) {
-        return 0;
-    }
-    if (frame_bytes > 0) {
-        e->frame.bytes = (uint8_t *)calloc(frame_bytes, 1);
-        if (!e->frame.bytes) {
-            free(e);
-            return 0;
-        }
-        e->frame.byte_len = frame_bytes;
-    }
+    if (!e) return NULL;
+    if (frame_bytes > 0 && !(e->frame.bytes = (uint8_t *)calloc(frame_bytes, 1))) { free(e); return NULL; }
+    e->frame.byte_len = frame_bytes;
     e->frame.call_site = call_site ? call_site : "";
     atomic_init(&e->frame.cancelled, 0);
-    e->scope = scope;
     atomic_init(&e->status, ST_READY);
-    e->wait_idx = UINT32_MAX;
-    e->use_fiber = use_fiber;
-    e->step = step;
-    e->task_ctx = task_ctx;
-    e->discard = discard;
-
-    size_t qidx;
-    st_mutex_lock(&pool->mu);
-    /* Enforce bounded concurrency (`tasks(max: N)`) before admitting another task. */
-    while (scope->max_in_flight > 0 && scope->remaining >= scope->max_in_flight && !scope->cancelled) {
-        if (pool->deterministic) {
-            st_mutex_unlock(&pool->mu);
-            slime_task_id_t pumped = 0;
-            if (queue_pop_front(&pool->queues[0], &pumped)) {
-                (void)run_one_task(pool, pumped, 0);
-            } else {
-                /* Only the deterministic driver can supply the missing wake. */
-                task_free(e);
-                return 0;
-            }
-            st_mutex_lock(&pool->mu);
-        } else {
-            scope_wait_locked(scope, &scope->submitters);
-        }
-    }
-    if (scope->cancelled || !task_admit_locked(pool, e)) {
-        st_mutex_unlock(&pool->mu);
-        task_free(e);
-        return 0;
-    }
-    slime_task_id_t id = e->id;
-    mcr_emit(pool, &pool->mcr_task_seq, &pool->mcr_task_lc, &pool->mcr_task_ls,
-        (uint32_t)id, 0u, 18u, 1u, 0u, 0u, 0u);
-    scope->remaining++;
-    atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
-    qidx = pool->next_worker++ % pool->num_workers;
-    st_mutex_unlock(&pool->mu);
-
-    slime_runtime_event_t ev;
-    ev.kind = SLIME_EV_TASK_SPAWN;
-    ev.task_id = id;
-    ev.sync_id = 0;
-    ev.resource_slot = 0;
-    ev.seq = 0;
-    ev.label = e->frame.call_site;
+    e->wait_idx = UINT32_MAX; e->use_fiber = use_fiber;
+    e->step = step; e->task_ctx = task_ctx; e->discard = discard;
+    return e;
+}
+static void task_publish_admitted(slime_task_pool_t *pool, st_task_entry_t *e, size_t qidx) {
+    slime_runtime_event_t ev = { .kind = SLIME_EV_TASK_SPAWN, .task_id = e->id, .label = e->frame.call_site };
     emit_event(pool, ev);
-
     e->last_worker = qidx;
     queue_push(&pool->queues[qidx], e);
     atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
@@ -579,13 +540,95 @@ static slime_task_id_t task_scope_spawn_internal(
             int wi = pool_claim_one_wake_locked(pool, qidx);
             st_mutex_unlock(&pool->mu);
             if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
-            return id;
+            return;
         }
 #endif
         if (pool->waiting_workers) st_cond_signal(&pool->cv);
         st_mutex_unlock(&pool->mu);
     }
+}
+static slime_task_id_t task_admit_scope_locked(slime_task_pool_t *pool, slime_task_scope_t *scope, st_task_entry_t *e, size_t *out_qidx) {
+    e->scope = scope;
+    if (scope->cancelled || !task_admit_locked(pool, e)) return 0;
+    slime_task_id_t id = e->id;
+    mcr_emit(pool, &pool->mcr_task_seq, &pool->mcr_task_lc, &pool->mcr_task_ls, (uint32_t)id, 0u, 18u, 1u, 0u, 0u, 0u);
+    scope->remaining++;
+    atomic_fetch_add_explicit(&pool->ready_count, 1, memory_order_relaxed);
+    *out_qidx = pool->next_worker++ % pool->num_workers;
     return id;
+}
+static slime_task_id_t task_scope_spawn_internal(
+    slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site,
+    slime_task_step_fn step, void *task_ctx, bool use_fiber, void (*discard)(void *)) {
+    if (!scope || !scope->pool) return 0;
+    slime_task_pool_t *pool = scope->pool;
+    st_task_entry_t *e = task_entry_new(frame_bytes, call_site, step, task_ctx, use_fiber, discard);
+    if (!e) return 0;
+    size_t qidx = 0;
+    st_mutex_lock(&pool->mu);
+    while (scope->max_in_flight > 0 && scope->remaining >= scope->max_in_flight && !scope->cancelled) {
+        if (pool->deterministic) {
+            st_mutex_unlock(&pool->mu);
+            slime_task_id_t pumped = 0;
+            if (!queue_pop_front(&pool->queues[0], &pumped)) { task_free(e); return 0; }
+            (void)run_one_task(pool, pumped, 0);
+            st_mutex_lock(&pool->mu);
+        } else {
+            scope_wait_locked(scope, &scope->submitters);
+        }
+    }
+    slime_task_id_t id = task_admit_scope_locked(pool, scope, e, &qidx);
+    st_mutex_unlock(&pool->mu);
+    if (!id) { task_free(e); return 0; }
+    task_publish_admitted(pool, e, qidx);
+    return id;
+}
+int slime_task_scope_poll_spawn(
+    slime_task_scope_t *scope, slime_task_id_t waiter_tid, uint32_t frame_bytes,
+    const char *call_site, slime_task_step_fn step, void *task_ctx,
+    void (*discard)(void *), bool use_fiber, slime_task_id_t *out_tid) {
+    if (out_tid) *out_tid = 0;
+    if (!scope || !scope->pool) return 0;
+    slime_task_pool_t *pool = scope->pool;
+    st_mutex_lock(&pool->mu);
+    st_task_entry_t *we = waiter_tid ? slot_get_locked(pool, waiter_tid) : NULL;
+    if (we && we->frame.cancelled) {
+        if (we->waiting_scope == scope && we->waiting_submit) { we->waiting_scope = NULL; we->waiting_submit = false; }
+        if (!scope->cancelled) cancel_scope_tasks_locked(pool, scope);
+        st_mutex_unlock(&pool->mu);
+        return 0;
+    }
+    if (scope->cancelled) {
+        if (we && we->waiting_scope == scope && we->waiting_submit) { we->waiting_scope = NULL; we->waiting_submit = false; }
+        st_mutex_unlock(&pool->mu);
+        return 0;
+    }
+    if (scope->max_in_flight > 0 && scope->remaining >= scope->max_in_flight) {
+        if (!scope_add_heap_waiter_locked(&scope->submitters, waiter_tid)) { st_mutex_unlock(&pool->mu); return -4; }
+        if (we) { we->waiting_scope = scope; we->waiting_submit = true; }
+        st_mutex_unlock(&pool->mu);
+        return SLIME_SCOPE_PENDING;
+    }
+    if (we && we->waiting_scope == scope && we->waiting_submit) { we->waiting_scope = NULL; we->waiting_submit = false; }
+    st_mutex_unlock(&pool->mu);
+    st_task_entry_t *e = task_entry_new(frame_bytes, call_site, step, task_ctx, use_fiber, discard);
+    if (!e) return -4;
+    size_t qidx = 0;
+    st_mutex_lock(&pool->mu);
+    we = waiter_tid ? slot_get_locked(pool, waiter_tid) : NULL;
+    if (we && we->frame.cancelled) { if (!scope->cancelled) cancel_scope_tasks_locked(pool, scope); st_mutex_unlock(&pool->mu); task_free(e); return 0; }
+    if (scope->max_in_flight > 0 && scope->remaining >= scope->max_in_flight && !scope->cancelled) {
+        bool ok = scope_add_heap_waiter_locked(&scope->submitters, waiter_tid);
+        if (ok && we) { we->waiting_scope = scope; we->waiting_submit = true; }
+        st_mutex_unlock(&pool->mu); task_free(e);
+        return ok ? SLIME_SCOPE_PENDING : -4;
+    }
+    slime_task_id_t id = task_admit_scope_locked(pool, scope, e, &qidx);
+    st_mutex_unlock(&pool->mu);
+    if (!id) { task_free(e); return 0; }
+    task_publish_admitted(pool, e, qidx);
+    if (out_tid) *out_tid = id;
+    return 1;
 }
 
 slime_task_id_t slime_task_scope_spawn(slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site, slime_task_step_fn step, void *task_ctx) {
@@ -606,6 +649,36 @@ void slime_task_scope_cancel_all(slime_task_scope_t *scope) {
 
 void slime_task_scope_set_dl(slime_task_scope_t *s, uint64_t dl, bool to) {
     if (s && s->pool) { st_mutex_lock(&s->pool->mu); if (dl) s->deadline_ns = dl; if (to) s->timed_out = true; st_mutex_unlock(&s->pool->mu); }
+}
+bool slime_task_scope_arm_deadline(slime_task_scope_t *s, uint64_t dl) {
+    if (!s || !s->pool || !dl) return false;
+    slime_task_pool_t *pool = s->pool;
+    st_mutex_lock(&pool->mu);
+    if (s->deadline_ns || s->timed_out) { st_mutex_unlock(&pool->mu); return false; }
+    s->deadline_ns = dl;
+    if (dl <= slime_monotonic_now_ns()) {
+        s->timed_out = true;
+        cancel_scope_tasks_locked(pool, s);
+        st_mutex_unlock(&pool->mu);
+        return true;
+    }
+    s->dl_prev = NULL; s->dl_next = pool->dl_scopes;
+    if (s->dl_next) s->dl_next->dl_prev = s;
+    pool->dl_scopes = s; s->dl_active = true;
+    bool earlier = dl < pool->earliest_timer_ns;
+    if (earlier) {
+        pool->earliest_timer_ns = dl;
+        atomic_store_explicit(&pool->earliest_timer_atomic, dl, memory_order_seq_cst);
+        pool->timer_epoch++;
+    }
+    st_mutex_unlock(&pool->mu);
+    if (!pool->deterministic && !io_wake_for_deadline(pool, earlier)) {
+        st_mutex_lock(&pool->mu);
+        scope_dl_unlink_locked(s); s->deadline_ns = 0;
+        st_mutex_unlock(&pool->mu);
+        return false;
+    }
+    return true;
 }
 uint64_t slime_task_scope_stat(slime_task_scope_t *scope, uint64_t field) {
     if (!scope) scope = st_cur_scope;

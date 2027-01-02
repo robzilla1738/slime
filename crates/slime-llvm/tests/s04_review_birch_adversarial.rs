@@ -495,20 +495,32 @@ fn non_pollable_roots_stay_on_fibers() {
     let etid = m.add_table_type("T", Type::U64);
     let tbl_tid = m.add_table("ts", etid);
     let tbl_ref = Type::Ref { inner: Box::new(Type::Table(etid)), mutable: true };
-    let net_wait = add_intr(
-        &mut m,
-        "net_wait",
-        vec![
-            ("net", Type::U64),
-            ("conns", tbl_ref.clone()),
-            ("lst", tbl_ref.clone()),
-            ("dl", Type::U64),
-            ("ch", Type::U64),
-            ("ready", tbl_ref),
+    let eid = m.add_extern_fn(slime_mir::ExternFnDef {
+        id: slime_mir::ExternFnId(0),
+        symbol: "non_poll_ext".into(),
+        library: None,
+        params: vec![
+            Type::U64,
+            tbl_ref.clone(),
+            tbl_ref.clone(),
+            Type::U64,
+            Type::U64,
+            tbl_ref.clone(),
         ],
-        Type::I32,
-        MirIntrinsic::NetWait { elem_ty: Type::U64 },
-    );
+        param_is_mut_ptr: vec![false, true, true, false, false, true],
+        ret: Type::I32,
+    });
+    let net_wait = {
+        let mut f = Function::new("non_poll_ext", Type::I32, sp());
+        f.add_param("net", Type::U64, false, sp());
+        f.add_param("conns", tbl_ref.clone(), false, sp());
+        f.add_param("lst", tbl_ref.clone(), false, sp());
+        f.add_param("dl", Type::U64, false, sp());
+        f.add_param("ch", Type::U64, false, sp());
+        f.add_param("ready", tbl_ref, false, sp());
+        f.extern_c = Some(eid);
+        m.add_function(f)
+    };
     let task_net = {
         let mut f = Function::new("task_net", Type::Unit, sp());
         let h = f.add_param("h", Type::U64, false, sp());
@@ -557,6 +569,6 @@ fn non_pollable_roots_stay_on_fibers() {
 
     let ir = emit_module(&m, &CodegenOptions { target: Target::Native, opt_level: OptLevel::O2, ..CodegenOptions::default() })
         .expect("emit fallback").llvm_ir;
-    assert!(!ir.contains("@__slime_ncoro_"), "NetWait root must stay on fiber:\n{ir}");
+    assert!(!ir.contains("@__slime_ncoro_"), "extern_c root must stay on fiber:\n{ir}");
     assert!(ir.contains("slime_task_scope_spawn_fiber"), "expected fiber fallback");
 }

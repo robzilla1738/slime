@@ -252,6 +252,13 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
  * slime_task_cancel_fd cannot miss waking this waiter. */
 int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
                                 size_t count, uint64_t deadline_ns, const void *closing);
+/* Non-blocking descriptor polling for compact tasks (macOS/Linux; returns 1 on
+ * unsupported platforms/deterministic pools). Returns 0 ready, -5 pending,
+ * -2 timed out/cancelled, -3 closed/cancelled via slime_task_cancel_fd, -1 error. */
+#define SLIME_IO_PENDING (-5)
+int slime_task_poll_fds(slime_task_id_t tid, const int *fds, const short *events,
+                        short *out_revents, size_t count, uint64_t deadline_ns);
+void slime_task_poll_fds_cancel(slime_task_id_t tid);
 slime_task_id_t slime_task_scope_spawn(
     slime_task_scope_t *scope,
     uint32_t frame_bytes,
@@ -280,6 +287,14 @@ slime_task_id_t slime_task_scope_spawn_guarded(
     slime_task_step_fn step, void *task_ctx, void (*discard)(void *));
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
 void slime_task_scope_set_dl(slime_task_scope_t *scope, uint64_t dl, bool to);
+/* Arm a fiber-free monotonic deadline on `scope` via the pool's timer loop. */
+bool slime_task_scope_arm_deadline(slime_task_scope_t *scope, uint64_t deadline_ns);
+/* Non-blocking bounded spawn for compact tasks: 1 admitted (*out_tid set),
+ * 0 rejected/cancelled (*out_tid=0), -1 pending (waiting on submitters), -4 OOM. */
+int slime_task_scope_poll_spawn(
+    slime_task_scope_t *scope, slime_task_id_t waiter_tid, uint32_t frame_bytes,
+    const char *call_site, slime_task_step_fn step, void *task_ctx,
+    void (*discard)(void *), bool use_fiber, slime_task_id_t *out_tid);
 uint64_t slime_task_scope_stat(slime_task_scope_t *scope, uint64_t field);
 /* Non-blocking scope join poll for compact tasks: returns SLIME_SCOPE_* (0..3),
  * SLIME_SCOPE_PENDING (-1) after registering waiter_tid, or -4 on OOM. */

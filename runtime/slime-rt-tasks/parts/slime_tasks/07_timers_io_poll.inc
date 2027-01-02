@@ -1202,172 +1202,72 @@ void slime_task_cancel_fd(int fd) {
     st_io_pools_unlock();
 }
 
-int slime_task_wait_fd_closing(
-    int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing_ptr) {
-    const _Atomic uint8_t *closing = (const _Atomic uint8_t *)closing_ptr;
-    st_fiber_t *fib = st_get_cur_fiber();
-    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
-    if (deadline_ns == 0) return 1;
-    if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
-    if (fib->frame->cancelled || slime_monotonic_now_ns() >= deadline_ns) return -2;
-    if (fd < 0 || !(events & (POLLIN | POLLOUT))) {
-        errno = fd < 0 ? EBADF : EINVAL;
-        return -1;
-    }
-    slime_task_pool_t *pool = fib->pool;
-    st_io_arm_t arm = {
-        .fd = fd, .events = events & (POLLIN | POLLOUT), .revents = 0,
-        .prev = NULL, .next = NULL, .owner = NULL
-    };
-    st_io_wait_t node = {
-        .arm_base = &arm, .arm_count = 1, .deadline_ns = deadline_ns,
-        .wake_enqueued_ns = 0, .timer = SIZE_MAX, .tid = fib->tid, .result = 1, .revents = 0
-    };
-    st_mutex_lock(&pool->io_mu);
-    if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
-        st_mutex_unlock(&pool->io_mu);
-        return -3;
-    }
-    if (!io_reserve_fd(pool, fd) || !io_reserve_timer(pool, deadline_ns) || !ensure_io_poller_locked(pool)) {
-        st_mutex_unlock(&pool->io_mu);
-        return -1;
-    }
-    st_io_slot_t *slot = &pool->io_slots[fd];
-    short before = io_interest(slot);
-    if (!before) {
-        slot->generation = io_next_gen(slot->generation);
-    }
-    if (io_update(pool, fd, before, before | arm.events) < 0) {
-        int error = errno;
+static bool io_attach_wait_locked(slime_task_pool_t *pool, st_io_wait_t *w, bool *need_wake) {
+    bool ok = io_reserve_timer(pool, w->deadline_ns);
+    for (size_t i = 0; ok && i < w->arm_count; i++) ok = io_reserve_fd(pool, w->arm_base[i].fd);
+    if (ok && !ensure_io_poller_locked(pool)) ok = false;
+    size_t attached = 0;
+    for (size_t i = 0; ok && i < w->arm_count; i++) {
+        st_io_arm_t *a = &w->arm_base[i];
+        st_io_slot_t *slot = &pool->io_slots[a->fd];
+        short before = io_interest(slot);
+        if (!before) { slot->generation = io_next_gen(slot->generation); if (pool->io_driver == SLIME_IO_DRIVER_POLL) *need_wake = true; }
+        if (io_update(pool, a->fd, before, before | a->events) < 0) {
 #if defined(__APPLE__)
-        /* kqueue may have installed one filter before rejecting the other. */
-        (void)io_update(pool, fd, before | arm.events, before);
+            (void)io_update(pool, a->fd, before | a->events, before);
 #endif
-        st_mutex_unlock(&pool->io_mu);
-        errno = error;
-        return -1;
-    }
-    arm.owner = &node;
-    io_arm_attach_locked(pool, &arm);
-    if (pool->io_driver == SLIME_IO_DRIVER_POLL && !before) {
-        io_interrupt(pool->io_wake_wr);
-    }
-    if (deadline_ns != UINT64_MAX) {
-        bool earlier = !pool->io_timers_len || deadline_ns < pool->io_timers[0]->deadline_ns;
-        io_timer_fix(pool, pool->io_timers_len++, &node);
-        if (earlier) io_interrupt(pool->io_wake_wr);
-    }
-    while (node.result == 1) {
-        if (fib->frame->cancelled) {
-            io_finish_locked(pool, NULL, &node, -2, 0);
-            break;
+            ok = false; break;
         }
-        st_mutex_unlock(&pool->io_mu);
-        SLIME_REC_TLS_FLUSH();
-#if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
-        st_fiber_yield(fib);
-#else
-        st_fiber_swap(&fib->ctx, &fib->worker_ctx);
-#endif
-        st_mutex_lock(&pool->io_mu);
+        a->owner = w; io_arm_attach_locked(pool, a); attached++;
     }
-    uint64_t enq_ns = node.wake_enqueued_ns;
-    st_mutex_unlock(&pool->io_mu);
-    io_record_wake_latency(pool, enq_ns);
-    if (out_revents) *out_revents = node.revents;
-    return node.result;
+    if (!ok) {
+        for (size_t i = 0; i < attached; i++) io_arm_detach_locked(pool, &w->arm_base[i]);
+        return false;
+    }
+    if (w->deadline_ns != UINT64_MAX) {
+        if (!pool->io_timers_len || w->deadline_ns < pool->io_timers[0]->deadline_ns) *need_wake = true;
+        io_timer_fix(pool, pool->io_timers_len++, w);
+    }
+    return true;
 }
-
-int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
-    return slime_task_wait_fd_closing(fd, events, deadline_ns, out_revents, NULL);
+int slime_task_wait_fd_closing(int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing_ptr) {
+    short rev = 0; int rc = slime_task_wait_fds_closing(&fd, &events, &rev, 1, deadline_ns, closing_ptr);
+    if (out_revents) *out_revents = rev; return rc;
 }
-
+int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) { return slime_task_wait_fd_closing(fd, events, deadline_ns, out_revents, NULL); }
 int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
                                 size_t count, uint64_t deadline_ns, const void *closing_ptr) {
     const _Atomic uint8_t *closing = (const _Atomic uint8_t *)closing_ptr;
     st_fiber_t *fib = st_get_cur_fiber();
-    if (!fib || !fib->pool || fib->pool->deterministic) return 1;
-    if (deadline_ns == 0) return 1;
+    if (!fib || !fib->pool || fib->pool->deterministic || deadline_ns == 0) return 1;
     if (closing && atomic_load_explicit(closing, memory_order_acquire)) return -3;
     if (fib->frame->cancelled || slime_monotonic_now_ns() >= deadline_ns) return -2;
-    if (count && (!fds || !events || !out_revents)) {
-        errno = EINVAL;
-        return -1;
-    }
+    if (count && (!fds || !events || !out_revents)) { errno = EINVAL; return -1; }
     enum { ST_IO_INLINE_ARMS = 128 };
     st_io_arm_t inline_arms[ST_IO_INLINE_ARMS];
-    st_io_arm_t *arms = inline_arms;
-    if (count > (size_t)ST_IO_INLINE_ARMS) {
-        arms = (st_io_arm_t *)calloc(count, sizeof(st_io_arm_t));
-        if (!arms) return -1;
-    }
+    st_io_arm_t *arms = count <= (size_t)ST_IO_INLINE_ARMS ? inline_arms : (st_io_arm_t *)calloc(count, sizeof(*arms));
+    if (!arms) return -1;
     for (size_t i = 0; i < count; i++) {
         out_revents[i] = 0;
-        int fd = fds[i];
-        if (fd < 0 || !(events[i] & (POLLIN | POLLOUT))) {
+        if (fds[i] < 0 || !(events[i] & (POLLIN | POLLOUT))) {
             if (arms != inline_arms) free(arms);
-            errno = fd < 0 ? EBADF : EINVAL;
-            return -1;
+            errno = fds[i] < 0 ? EBADF : EINVAL; return -1;
         }
-        arms[i].fd = fd;
-        arms[i].events = (short)(events[i] & (POLLIN | POLLOUT));
-        arms[i].revents = 0;
-        arms[i].prev = NULL;
-        arms[i].next = NULL;
-        arms[i].owner = NULL;
+        arms[i] = (st_io_arm_t){ .fd = fds[i], .events = (short)(events[i] & (POLLIN | POLLOUT)) };
     }
     slime_task_pool_t *pool = fib->pool;
-    st_io_wait_t node = {
-        .arm_base = arms, .arm_count = count, .deadline_ns = deadline_ns,
-        .wake_enqueued_ns = 0, .timer = SIZE_MAX, .tid = fib->tid, .result = 1, .revents = 0
-    };
+    st_io_wait_t node = { .arm_base = arms, .arm_count = count, .deadline_ns = deadline_ns, .timer = SIZE_MAX, .tid = fib->tid, .result = 1 };
     bool need_wake = false;
     st_mutex_lock(&pool->io_mu);
     if (closing && atomic_load_explicit(closing, memory_order_acquire)) {
-        st_mutex_unlock(&pool->io_mu);
-        if (arms != inline_arms) free(arms);
-        return -3;
+        st_mutex_unlock(&pool->io_mu); if (arms != inline_arms) free(arms); return -3;
     }
-    bool ready_ok = io_reserve_timer(pool, deadline_ns);
-    for (size_t i = 0; ready_ok && i < count; i++) ready_ok = io_reserve_fd(pool, arms[i].fd);
-    if (ready_ok && !ensure_io_poller_locked(pool)) ready_ok = false;
-    size_t attached = 0;
-    if (ready_ok) {
-        for (size_t i = 0; i < count; i++) {
-            st_io_slot_t *slot = &pool->io_slots[arms[i].fd];
-            short before = io_interest(slot);
-            if (!before) {
-                slot->generation = io_next_gen(slot->generation);
-                if (pool->io_driver == SLIME_IO_DRIVER_POLL) need_wake = true;
-            }
-            if (io_update(pool, arms[i].fd, before, before | arms[i].events) < 0) {
-#if defined(__APPLE__)
-                (void)io_update(pool, arms[i].fd, before | arms[i].events, before);
-#endif
-                ready_ok = false;
-                break;
-            }
-            arms[i].owner = &node;
-            io_arm_attach_locked(pool, &arms[i]);
-            attached++;
-        }
-    }
-    if (!ready_ok) {
-        for (size_t i = 0; i < attached; i++) io_arm_detach_locked(pool, &arms[i]);
-        st_mutex_unlock(&pool->io_mu);
-        if (arms != inline_arms) free(arms);
-        return -1;
-    }
-    if (deadline_ns != UINT64_MAX) {
-        if (!pool->io_timers_len || deadline_ns < pool->io_timers[0]->deadline_ns) need_wake = true;
-        io_timer_fix(pool, pool->io_timers_len++, &node);
+    if (!io_attach_wait_locked(pool, &node, &need_wake)) {
+        st_mutex_unlock(&pool->io_mu); if (arms != inline_arms) free(arms); return -1;
     }
     if (need_wake) io_interrupt(pool->io_wake_wr);
     while (node.result == 1) {
-        if (fib->frame->cancelled) {
-            io_finish_locked(pool, NULL, &node, -2, 0);
-            break;
-        }
+        if (fib->frame->cancelled) { io_finish_locked(pool, NULL, &node, -2, 0); break; }
         st_mutex_unlock(&pool->io_mu);
         SLIME_REC_TLS_FLUSH();
 #if defined(ST_SANITIZER_TSAN) || defined(ST_SANITIZER_ASAN)
@@ -1384,10 +1284,77 @@ int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_
     if (arms != inline_arms) free(arms);
     return node.result;
 }
-
-int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
-                        size_t count, uint64_t deadline_ns) {
+int slime_task_wait_fds(const int *fds, const short *events, short *out_revents, size_t count, uint64_t deadline_ns) {
     return slime_task_wait_fds_closing(fds, events, out_revents, count, deadline_ns, NULL);
+}
+static bool io_wake_for_deadline(slime_task_pool_t *pool, bool earlier) {
+    st_mutex_lock(&pool->io_mu);
+    bool ok = ensure_io_poller_locked(pool);
+    if (ok && earlier) io_interrupt(pool->io_wake_wr);
+    st_mutex_unlock(&pool->io_mu);
+    return ok;
+}
+static void io_wait_dispose_locked(slime_task_pool_t *pool, st_io_wait_t *w) {
+    if (w->result == 1) io_finish_locked(pool, NULL, w, -2, 0);
+    free(w->arm_base); free(w);
+}
+static void task_io_wait_cancel(slime_task_pool_t *pool, st_task_entry_t *e) {
+    st_mutex_lock(&pool->io_mu);
+    st_io_wait_t *w = e->io_wait; e->io_wait = NULL;
+    if (w) io_wait_dispose_locked(pool, w);
+    st_mutex_unlock(&pool->io_mu);
+}
+void slime_task_poll_fds_cancel(slime_task_id_t tid) {
+    slime_task_pool_t *pool = st_cur_scope ? st_cur_scope->pool : NULL;
+    if (!pool || !tid) return;
+    st_mutex_lock(&pool->mu); st_task_entry_t *e = slot_get_locked(pool, tid); st_mutex_unlock(&pool->mu);
+    if (e) task_io_wait_cancel(pool, e);
+}
+int slime_task_poll_fds(slime_task_id_t tid, const int *fds, const short *events,
+                        short *out_revents, size_t count, uint64_t deadline_ns) {
+    slime_task_pool_t *pool = st_cur_scope ? st_cur_scope->pool : NULL;
+    if (!pool || pool->deterministic) return 1;
+    if (count && (!fds || !events)) { errno = EINVAL; return -1; }
+    st_mutex_lock(&pool->mu);
+    st_task_entry_t *e = tid ? slot_get_locked(pool, tid) : NULL;
+    bool cancelled = !e || e->frame.cancelled != 0;
+    st_mutex_unlock(&pool->mu);
+    if (!e) return -2;
+    st_mutex_lock(&pool->io_mu);
+    st_io_wait_t *w = e->io_wait;
+    if (w) {
+        if (w->result != 1) {
+            int rc = w->result;
+            if (out_revents) for (size_t i = 0; i < count && i < w->arm_count; i++) out_revents[i] = w->arm_base[i].revents;
+            e->io_wait = NULL; free(w->arm_base); free(w);
+            st_mutex_unlock(&pool->io_mu); return rc;
+        }
+        if (cancelled || (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) {
+            e->io_wait = NULL; io_wait_dispose_locked(pool, w);
+            st_mutex_unlock(&pool->io_mu); return -2;
+        }
+        st_mutex_unlock(&pool->io_mu); return SLIME_IO_PENDING;
+    }
+    if (cancelled || deadline_ns == 0 || (deadline_ns != UINT64_MAX && slime_monotonic_now_ns() >= deadline_ns)) {
+        st_mutex_unlock(&pool->io_mu); return -2;
+    }
+    st_io_arm_t *arms = count ? (st_io_arm_t *)calloc(count, sizeof(*arms)) : NULL;
+    w = (st_io_wait_t *)calloc(1, sizeof(*w));
+    if (!w || (count && !arms)) { free(arms); free(w); st_mutex_unlock(&pool->io_mu); return -1; }
+    for (size_t i = 0; i < count; i++) {
+        if (out_revents) out_revents[i] = 0;
+        if (fds[i] < 0 || !(events[i] & (POLLIN | POLLOUT))) {
+            free(arms); free(w); st_mutex_unlock(&pool->io_mu); errno = fds[i] < 0 ? EBADF : EINVAL; return -1;
+        }
+        arms[i] = (st_io_arm_t){ .fd = fds[i], .events = (short)(events[i] & (POLLIN | POLLOUT)) };
+    }
+    *w = (st_io_wait_t){ .arm_base = arms, .arm_count = count, .deadline_ns = deadline_ns, .timer = SIZE_MAX, .tid = tid, .result = 1 };
+    bool need_wake = false;
+    if (!io_attach_wait_locked(pool, w, &need_wake)) { free(arms); free(w); st_mutex_unlock(&pool->io_mu); return -1; }
+    e->io_wait = w;
+    if (need_wake) io_interrupt(pool->io_wake_wr);
+    st_mutex_unlock(&pool->io_mu);
+    return SLIME_IO_PENDING;
 }
 
 static int io_owned_rw_fallback(
@@ -2596,6 +2563,20 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
                         size_t count, uint64_t deadline_ns) {
     return slime_task_wait_fds_closing(fds, events, out_revents, count, deadline_ns, NULL);
 }
+static bool io_wake_for_deadline(slime_task_pool_t *pool, bool earlier) {
+    st_mutex_lock(&pool->io_mu);
+    bool ok = ensure_win_io_poller_locked(pool);
+    if (ok && earlier) win_io_interrupt_locked(pool);
+    st_mutex_unlock(&pool->io_mu);
+    return ok;
+}
+static void task_io_wait_cancel(slime_task_pool_t *pool, st_task_entry_t *e) { (void)pool; (void)e; }
+void slime_task_poll_fds_cancel(slime_task_id_t tid) { (void)tid; }
+int slime_task_poll_fds(slime_task_id_t tid, const int *fds, const short *events,
+                        short *out_revents, size_t count, uint64_t deadline_ns) {
+    (void)tid; (void)fds; (void)events; (void)out_revents; (void)count; (void)deadline_ns;
+    return 1;
+}
 
 static int win_io_owned_rw_fallback(
     SOCKET sock, bool is_write, uint8_t *op_buf, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
@@ -2773,42 +2754,16 @@ bool slime_task_pool_set_io_driver(slime_task_pool_t *pool, slime_io_driver_t dr
     return false;
 }
 void slime_task_cancel_fd(int fd) { (void)fd; }
-int slime_task_io_read_owned(
-    int fd, uint8_t *dst, size_t cap, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
-    (void)fd; (void)dst; (void)cap; (void)deadline_ns; (void)out_n; (void)out_errno;
-    return 1;
-}
-int slime_task_io_write_owned(
-    int fd, const uint8_t *src, size_t len, uint64_t deadline_ns, size_t *out_n, int *out_errno) {
-    (void)fd; (void)src; (void)len; (void)deadline_ns; (void)out_n; (void)out_errno;
-    return 1;
-}
-int slime_task_wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents) {
-    (void)fd;
-    (void)events;
-    (void)deadline_ns;
-    (void)out_revents;
-    return 1;
-}
-int slime_task_wait_fd_closing(
-    int fd, short events, uint64_t deadline_ns, short *out_revents, const void *closing) {
-    (void)fd; (void)events; (void)deadline_ns; (void)out_revents; (void)closing;
-    return 1;
-}
-int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
-                        size_t count, uint64_t deadline_ns) {
-    (void)fds;
-    (void)events;
-    (void)out_revents;
-    (void)count;
-    (void)deadline_ns;
-    return 1;
-}
-int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
-                                size_t count, uint64_t deadline_ns, const void *closing) {
-    (void)fds; (void)events; (void)out_revents; (void)count; (void)deadline_ns; (void)closing;
-    return 1;
-}
+int slime_task_io_read_owned(int fd, uint8_t *dst, size_t cap, uint64_t dl, size_t *out_n, int *out_e) { (void)fd; (void)dst; (void)cap; (void)dl; (void)out_n; (void)out_e; return 1; }
+int slime_task_io_write_owned(int fd, const uint8_t *src, size_t len, uint64_t dl, size_t *out_n, int *out_e) { (void)fd; (void)src; (void)len; (void)dl; (void)out_n; (void)out_e; return 1; }
+int slime_task_wait_fd(int fd, short ev, uint64_t dl, short *rev) { (void)fd; (void)ev; (void)dl; (void)rev; return 1; }
+int slime_task_wait_fd_closing(int fd, short ev, uint64_t dl, short *rev, const void *cl) { (void)fd; (void)ev; (void)dl; (void)rev; (void)cl; return 1; }
+int slime_task_wait_fds(const int *fds, const short *ev, short *rev, size_t n, uint64_t dl) { (void)fds; (void)ev; (void)rev; (void)n; (void)dl; return 1; }
+int slime_task_wait_fds_closing(const int *fds, const short *ev, short *rev, size_t n, uint64_t dl, const void *cl) { (void)fds; (void)ev; (void)rev; (void)n; (void)dl; (void)cl; return 1; }
+static bool io_wake_for_deadline(slime_task_pool_t *pool, bool earlier) { (void)pool; (void)earlier; return false; }
+static void task_io_wait_cancel(slime_task_pool_t *pool, st_task_entry_t *e) { (void)pool; (void)e; }
+void slime_task_poll_fds_cancel(slime_task_id_t tid) { (void)tid; }
+int slime_task_poll_fds(slime_task_id_t tid, const int *fds, const short *events, short *out_revents, size_t count, uint64_t deadline_ns) { (void)tid; (void)fds; (void)events; (void)out_revents; (void)count; (void)deadline_ns; return 1; }
 #endif
 #endif
 

@@ -148,7 +148,7 @@ declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber_guarded(ptr, i32, ptr, ptr, ptr, ptr)
 declare void @slime_task_scope_cancel_all(ptr)
 declare i64 @slime_task_scope_stat(ptr, i64)
-declare void @slime_task_scope_set_dl(ptr, i64, i1)
+declare i1 @slime_task_scope_arm_deadline(ptr, i64)
 declare i32 @slime_task_scope_join_all(ptr, ptr, ptr, ptr)
 declare i1 @slime_frame_register_on_cancel(ptr, i32, ptr, ptr, ptr)
 declare ptr @slime_chan_create(ptr, i64, i64, ptr)
@@ -258,31 +258,6 @@ pub(crate) fn emit_conc_helpers(
 ) {
     let target = options.target;
     let is_wasm = target == Target::Wasm32;
-    if !is_wasm && module_uses_task_deadlines(m) {
-        out.push_str(
-            r#"define internal i32 @__slime_scope_dl_watch(ptr %frame, ptr %ctx_p) nounwind #0 {
-  %wrap = load ptr, ptr %ctx_p, align 8
-  %dl_p = getelementptr i8, ptr %ctx_p, i64 8
-  %dl = load i64, ptr %dl_p, align 8
-  %ch_p = getelementptr i8, ptr %wrap, i64 8
-  %ch = load ptr, ptr %ch_p, align 8
-  %tmp = alloca i64, align 8
-  %rc = call i32 @slime_chan_recv_wait_blocking(ptr %ch, i64 %dl, ptr %tmp)
-  %to = icmp eq i32 %rc, -2
-  br i1 %to, label %expired, label %done
-expired:
-  %to_p = getelementptr i8, ptr %wrap, i64 32
-  store atomic i64 1, ptr %to_p release, align 8
-  %raw = load ptr, ptr %wrap, align 8
-  call void @slime_task_scope_set_dl(ptr %raw, i64 0, i1 true)
-  call void @slime_task_scope_cancel_all(ptr %raw)
-  br label %done
-done:
-  ret i32 2
-}
-"#,
-        );
-    }
     for f in &m.functions {
         let Some(intr) = &f.intrinsic else { continue };
         match intr {
@@ -1080,7 +1055,14 @@ pub(crate) fn emit_conc_intrinsic(
                 };
                 let _ = writeln!(out, "  br label %nw_entry");
                 let _ = writeln!(out, "nw_entry:");
-                let _ = writeln!(out, "  %conns_ptr = load ptr, ptr %p1");
+                let _ = writeln!(out, "  %conns_cols = load ptr, ptr %p1");
+                let _ = writeln!(out, "  %cols_ok = icmp ne ptr %conns_cols, null");
+                let _ = writeln!(out, "  br i1 %cols_ok, label %nw_c0, label %nw_hc0");
+                let _ = writeln!(out, "nw_c0:");
+                let _ = writeln!(out, "  %conns_c0 = load ptr, ptr %conns_cols");
+                let _ = writeln!(out, "  br label %nw_hc0");
+                let _ = writeln!(out, "nw_hc0:");
+                let _ = writeln!(out, "  %conns_ptr = phi ptr [ null, %nw_entry ], [ %conns_c0, %nw_c0 ]");
                 let _ = writeln!(out, "  %conns_len_p = getelementptr %slime.Table, ptr %p1, i32 0, i32 1");
                 let _ = writeln!(out, "  %conns_len32 = load i32, ptr %conns_len_p");
                 let _ = writeln!(out, "  %conns_len = zext i32 %conns_len32 to i64");
@@ -1092,7 +1074,7 @@ pub(crate) fn emit_conc_intrinsic(
                 let _ = writeln!(out, "  %hp_buf = call ptr @malloc(i64 %rbytes)");
                 let _ = writeln!(out, "  br label %have_rb");
                 let _ = writeln!(out, "have_rb:");
-                let _ = writeln!(out, "  %rbuf = phi ptr [ %stk_buf, %nw_entry ], [ %hp_buf, %alloc_rb ]");
+                let _ = writeln!(out, "  %rbuf = phi ptr [ %stk_buf, %nw_hc0 ], [ %hp_buf, %alloc_rb ]");
                 let _ = writeln!(out, "  %kind_p = alloca i32, align 4");
                 let _ = writeln!(out, "  %rcnt_p = alloca i64, align 8");
                 let _ = writeln!(out, "  %ch = inttoptr i64 %p2 to ptr");

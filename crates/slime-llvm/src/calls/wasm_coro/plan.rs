@@ -43,8 +43,9 @@ pub(crate) struct CoroPlan {
     pub(crate) uses_chan_recv_wait: bool,
     pub(crate) uses_chan_send_wait: bool,
     pub(crate) uses_chan_select: bool,
+    pub(crate) uses_net_wait: bool,
+    pub(crate) uses_task_spawn: bool,
     pub(crate) uses_scope_join: bool,
-    pub(crate) uses_scope_dl_join: bool,
     pub(crate) uses_task_scope_run: bool,
     pub(crate) uses_lock_poll: bool,
     pub(crate) uses_lock_with_coro: bool,
@@ -60,10 +61,12 @@ pub(crate) enum SuspendKind {
     ChanRecvWait { elem_ty: Type },
     ChanSendWait { elem_ty: Type },
     ChanSelectWait,
+    NetWait { ready_etid: u32 },
     LockAcquire,
     LockWith { elem_ty: Type, callback: FuncId },
     TaskScopeJoin,
     TaskScopeRun { intr_fid: FuncId, tasks: Vec<FuncId>, on_cancel: Vec<FuncId> },
+    TaskSpawn { intr_fid: FuncId, task_fn: FuncId, discard: Option<FuncId> },
     CoroCall(FuncId),
     IndirectCall(FuncSigId),
 }
@@ -256,7 +259,15 @@ impl CoroPlan {
                         | MirIntrinsic::ChanSelectWait
                         | MirIntrinsic::TaskScopeJoin
                         | MirIntrinsic::TaskScopeRun { .. }
+                        | MirIntrinsic::TaskSpawn { .. }
                         | MirIntrinsic::LockAcquire => {
+                            has_suspend = true;
+                            local_seeds.push(fid);
+                        }
+                        MirIntrinsic::NetWait { .. }
+                            if !options.native_triple.contains("windows")
+                                && f.param_locals().len() == 7 =>
+                        {
                             has_suspend = true;
                             local_seeds.push(fid);
                         }
@@ -267,7 +278,6 @@ impl CoroPlan {
                             stack.push(*callback);
                         }
                         MirIntrinsic::NetWait { .. }
-                        | MirIntrinsic::TaskSpawn { .. }
                         | MirIntrinsic::ParForReduce { .. }
                         | MirIntrinsic::FatPtrCall { .. } => {
                             pollable = false;
@@ -369,6 +379,8 @@ impl CoroPlan {
                 Some(MirIntrinsic::ChanRecvWait { .. }) => plan.uses_chan_recv_wait = true,
                 Some(MirIntrinsic::ChanSendWait { .. }) => plan.uses_chan_send_wait = true,
                 Some(MirIntrinsic::ChanSelectWait) => plan.uses_chan_select = true,
+                Some(MirIntrinsic::NetWait { .. }) => plan.uses_net_wait = true,
+                Some(MirIntrinsic::TaskSpawn { .. }) => plan.uses_task_spawn = true,
                 Some(MirIntrinsic::TaskScopeJoin) => plan.uses_scope_join = true,
                 Some(MirIntrinsic::TaskScopeRun { .. }) => {
                     plan.uses_scope_join = true;
@@ -384,7 +396,6 @@ impl CoroPlan {
                 _ => {}
             }
         }
-        plan.uses_scope_dl_join = plan.uses_scope_join && crate::emit::conc::module_uses_task_deadlines(m);
         for (&root, sub) in &root_subgraphs {
             let needs_free = sub.iter().any(|&fid| {
                 let f = &m.functions[fid.index()];
@@ -448,6 +459,25 @@ impl CoroPlan {
                         Some(SuspendKind::ChanSendWait { elem_ty: elem_ty.clone() })
                     }
                     Some(MirIntrinsic::ChanSelectWait) => Some(SuspendKind::ChanSelectWait),
+                    Some(MirIntrinsic::NetWait { .. })
+                        if !self.native_roots.is_empty() && target.param_locals().len() == 7 =>
+                    {
+                        let ready_etid = match target.param_locals().get(5).map(|p| &p.ty) {
+                            Some(Type::Ref { inner, .. }) => match inner.as_ref() {
+                                Type::Table(etid) => etid.0,
+                                _ => return None,
+                            },
+                            _ => return None,
+                        };
+                        Some(SuspendKind::NetWait { ready_etid })
+                    }
+                    Some(MirIntrinsic::TaskSpawn { task_fn, discard, .. }) if !self.native_roots.is_empty() => {
+                        Some(SuspendKind::TaskSpawn {
+                            intr_fid: *fid,
+                            task_fn: *task_fn,
+                            discard: *discard,
+                        })
+                    }
                     Some(MirIntrinsic::LockAcquire) => Some(SuspendKind::LockAcquire),
                     Some(MirIntrinsic::LockWith { elem_ty, callback }) => Some(SuspendKind::LockWith {
                         elem_ty: elem_ty.clone(),
@@ -889,6 +919,19 @@ fn compute_frame_layout(
                         }
                     }
                     match kind {
+                        SuspendKind::NetWait { .. } => {
+                            // Resume block re-evaluates live operand addresses (listener, conns ref, out refs).
+                            for a in args {
+                                collect_operand_uses(a, &mut spilled);
+                            }
+                            let (sz, al) = llvm_type_size_align(m, &Type::I32, target);
+                            bump_max(&mut max_child_ret, sz, al);
+                            if target == Target::Native {
+                                need_wait_chan = true;
+                                need_wait_out = true;
+                                need_wait_dl = true;
+                            }
+                        }
                         SuspendKind::ChanRecvWait { .. } | SuspendKind::ChanSelectWait => {
                             let (sz, al) = llvm_type_size_align(m, &Type::I32, target);
                             bump_max(&mut max_child_ret, sz, al);
@@ -936,6 +979,12 @@ fn compute_frame_layout(
                             if target == Target::Native {
                                 need_wait_chan = true;
                                 need_wait_out = true;
+                            }
+                        }
+                        SuspendKind::TaskSpawn { .. } => {
+                            // Resume block re-evaluates scope and context operands on retry after parking.
+                            for a in args {
+                                collect_operand_uses(a, &mut spilled);
                             }
                         }
                         SuspendKind::TaskScopeRun { .. } => {
