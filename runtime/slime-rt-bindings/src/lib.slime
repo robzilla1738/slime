@@ -430,6 +430,14 @@ extern "c" {
     // errors: returns 1 ok/available, 0 pending/empty/full, -1 closed, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking; invalid args return negative; never unwinds
     // threads: any thread (channel internal mutex); channel lifetime managed by caller
     pub fn slime_chan_poll_recv(chan: MutPtr<slime_chan_t>, task_id: u64, out_item: MutPtr<u8>) -> i32
+    // ownership: chans=borrowed_in (read-only array of caller-owned channel pointers valid for this call; callee does not free)
+    // errors: returns ready index (>=0), -1 all closed/empty, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking, or SLIME_CHAN_PENDING(-5); never unwinds
+    // threads: any thread (channel internal mutex); channel lifetimes managed by caller
+    pub fn slime_chan_poll_select(chans: Ptr<MutPtr<slime_chan_t>>, count: usize, task_id: u64, has_deadline: bool, deadline_ns: u64, now_ns: u64, cancelled: bool) -> i32
+    // ownership: chans=borrowed_in (read-only array of caller-owned channel pointers valid for this call; callee does not free)
+    // errors: no error return; removes any select registrations for task_id; never unwinds
+    // threads: any thread (channel internal mutex); channel lifetimes managed by caller
+    pub fn slime_chan_select_disarm(chans: Ptr<MutPtr<slime_chan_t>>, count: usize, task_id: u64)
     // ownership: chan=borrowed_opaque (caller-owned channel/wait context borrowed for this call; callee does not free; channel operations lock internally); out_item=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns 1 ok/available, 0 pending/empty/full, -1 closed, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking; invalid args return negative; never unwinds
     // threads: any thread (channel internal mutex); channel lifetime managed by caller
@@ -602,6 +610,10 @@ extern "c" {
     // errors: no error return; invalid arguments are ignored or handled per header; never unwinds
     // threads: owner thread only after join_all; no concurrent calls on scope
     pub fn slime_task_scope_destroy(scope: MutPtr<slime_task_scope_t>)
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); out_trap_task=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_trap_msg=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)
+    // errors: returns slime_scope_status_t (0..3), SLIME_SCOPE_PENDING(-1) while waiting, or -4 on allocation failure; never unwinds
+    // threads: any thread (pool mutex); destroy scope only after status >= 0
+    pub fn slime_task_scope_poll_join(scope: MutPtr<slime_task_scope_t>, waiter_tid: u64, out_trap_task: MutPtr<u64>, out_trap_msg: MutPtr<Ptr<u8>>) -> i32
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); out_trap_task=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_trap_msg=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_deadlock=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns slime_scope_status_t: OK(0), TRAPPED(1 with out_trap_task/out_trap_msg), DEADLOCK(2 with out_deadlock), ERR(3 pending external input); never unwinds
     // threads: owner thread/driver thread only; joins all scope tasks before return
@@ -626,6 +638,10 @@ extern "c" {
     // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
     pub fn slime_task_scope_spawn(scope: MutPtr<slime_task_scope_t>, frame_bytes: u32, call_site: Ptr<u8>, step: Ptr<u8>, task_ctx: MutPtr<u8>) -> u64
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=owned_to_callback_on_admission (on rejection ownership stays with submitter; once admitted step or discard owns task_ctx exactly once); discard=callback/context retained until task completes or is discarded; guarded spawn transfers task_ctx ownership on admission
+    // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
+    // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
+    pub fn slime_task_scope_spawn_guarded(scope: MutPtr<slime_task_scope_t>, frame_bytes: u32, call_site: Ptr<u8>, step: Ptr<u8>, task_ctx: MutPtr<u8>, arg5: Ptr<u8>) -> u64
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees)
     // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls

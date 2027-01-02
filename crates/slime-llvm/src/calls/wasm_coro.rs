@@ -612,7 +612,7 @@ fn emit_coro_suspend_call(
             }
             let _ = writeln!(em.out, "  br label %bb{next_bb}");
         }
-        SuspendKind::TaskScopeRun { tasks, on_cancel } => {
+        SuspendKind::TaskScopeRun { tasks, on_cancel, .. } => {
             let (ctx_i64, _) = em.eval_operand(&args[0])?;
             let sc_p = em.next_tmp();
             let _ = writeln!(em.out, "  {sc_p} = call ptr @__slime_ws_scope_new()");

@@ -143,6 +143,7 @@ declare void @slime_task_scope_set_limit(ptr, i64)
 declare i1 @slime_task_scope_set_running_limit(ptr, i64)
 declare void @slime_task_scope_destroy(ptr)
 declare i64 @slime_task_scope_spawn(ptr, i32, ptr, ptr, ptr)
+declare i64 @slime_task_scope_spawn_guarded(ptr, i32, ptr, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber(ptr, i32, ptr, ptr, ptr)
 declare i64 @slime_task_scope_spawn_fiber_guarded(ptr, i32, ptr, ptr, ptr, ptr)
 declare void @slime_task_scope_cancel_all(ptr)
@@ -287,8 +288,7 @@ done:
         match intr {
             MirIntrinsic::TaskSpawn { task_fn, on_cancel, discard } => {
                 if !is_wasm {
-                    let is_ncoro = discard.is_none()
-                        && native_coro.is_some_and(|p| p.is_native_root(*task_fn));
+                    let is_ncoro = native_coro.is_some_and(|p| p.is_native_root(*task_fn));
                     if !is_ncoro {
                         let _ = writeln!(
                             out,

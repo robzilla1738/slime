@@ -327,7 +327,7 @@ int main(void) {{
         assert(atomic_load(&ctr) == 1);
         slime_task_pool_stats_t st = {{0}};
         slime_task_pool_get_stats(det, &st);
-        assert(st.reserved_bytes == 0);
+        assert(st.reserved_bytes == st.approx_bytes && st.fiber_cache_count == 0);
         slime_chan_destroy(ch);
         slime_task_scope_destroy(sc);
         slime_task_pool_destroy(det);
@@ -359,7 +359,7 @@ int main(void) {{
         assert(get_rc() == 1 && get_val() == payload);
         slime_task_pool_stats_t st = {{0}};
         slime_task_pool_get_stats(pool, &st);
-        assert(st.reserved_bytes == 0);
+        assert(st.reserved_bytes == st.approx_bytes && st.fiber_cache_count == 0);
         slime_task_scope_destroy(sc2);
         slime_chan_destroy(ch);
         slime_task_pool_destroy(pool);
@@ -372,7 +372,7 @@ int main(void) {{
 
     let (ir, stdout) = compile_and_run_native(&m, &harness);
     assert!(ir.contains("call i64 @slime_task_scope_spawn_guarded("), "must use compact guarded spawn:\n{ir}");
-    assert!(!ir.contains("slime_task_scope_spawn_fiber_guarded("), "must not fall back to fiber:\n{ir}");
+    assert!(!ir.contains("call i64 @slime_task_scope_spawn_fiber_guarded("), "must not fall back to fiber:\n{ir}");
     assert!(stdout.contains("DISCARD_PARITY_OK"), "stdout: {stdout}");
 }
 
@@ -1139,7 +1139,7 @@ int main(void) {{
 
     slime_task_pool_stats_t st = {{0}};
     slime_task_pool_get_stats(pool, &st);
-    assert(st.reserved_bytes == 0);
+    assert(st.reserved_bytes == st.approx_bytes && st.fiber_cache_count == 0);
     slime_task_pool_destroy(pool);
     puts("SCOPE_PARITY_OK");
     return 0;
@@ -1149,7 +1149,7 @@ int main(void) {{
 
     let (ir, stdout) = compile_and_run_native(&m, &harness);
     assert!(ir.contains("@slime_task_scope_poll_join("), "scope join/run must use compact poller:\n{ir}");
-    assert!(!ir.contains("slime_task_scope_spawn_fiber"), "pollable scope tasks must not use fibers:\n{ir}");
+    assert!(!ir.contains("call i64 @slime_task_scope_spawn_fiber("), "pollable scope tasks must not use fibers:\n{ir}");
     assert!(stdout.contains("SCOPE_PARITY_OK"), "stdout: {stdout}");
 }
 
@@ -1221,4 +1221,200 @@ fn native_net_wait_control_stays_on_fiber() {
     .expect("emit net fallback IR");
     assert!(!emitted.llvm_ir.contains("@__slime_ncoro_"), "NetWait remains fiber-only pending slime-rt-io poll API");
     assert!(emitted.llvm_ir.contains("call i64 @slime_task_scope_spawn_fiber_guarded("));
+}
+
+#[test]
+fn native_deadline_wrapped_scope_join_uses_compact_frames() {
+    let mut m = Module::new("s04_parity_dl_join");
+    let g_ch = {
+        let id = slime_mir::GlobalId(0);
+        m.globals.push(slime_mir::GlobalDef { id, name: "g_ch".into(), ty: Type::U64, init: ConstValue::U64(0), is_param: false, is_mut: true, span: sp() });
+        id
+    };
+    let g_rc = {
+        let id = slime_mir::GlobalId(1);
+        m.globals.push(slime_mir::GlobalDef { id, name: "g_rc".into(), ty: Type::I32, init: ConstValue::I32(-99), is_param: false, is_mut: true, span: sp() });
+        id
+    };
+    let ch_recv = add_intr(
+        &mut m,
+        "__ch_recv",
+        vec![
+            ("ch", Type::U64),
+            ("dl", Type::U64),
+            ("out", Type::Ref { inner: Box::new(Type::U64), mutable: true }),
+        ],
+        Type::I32,
+        MirIntrinsic::ChanRecvWait { elem_ty: Type::U64 },
+    );
+    let sc_new = add_intr(&mut m, "__sc_new", vec![], Type::U64, MirIntrinsic::TaskScopeNew);
+    let sc_set_dl = add_intr(&mut m, "__sc_set_dl", vec![("s", Type::U64), ("dl", Type::U64)], Type::Unit, MirIntrinsic::TaskScopeSetDeadline);
+    let sc_join = add_intr(&mut m, "__sc_join", vec![("s", Type::U64)], Type::I32, MirIntrinsic::TaskScopeJoin);
+
+    let child = {
+        let mut f = Function::new("dl_child", Type::I32, sp());
+        let _p = f.add_param("ctx", Type::U64, false, sp());
+        let ch = f.add_local("ch", Type::U64, false, sp());
+        let slot = f.add_local("slot", Type::U64, true, sp());
+        let sr = f.add_local("sr", Type::Ref { inner: Box::new(Type::U64), mutable: true }, false, sp());
+        let rc = f.add_local("rc", Type::I32, false, sp());
+        let bb0 = f.add_block();
+        let bb1 = f.add_block();
+        f.entry_block = bb0;
+        let b0 = f.block_mut(bb0);
+        b0.push(Statement::Assign { place: Place::local(ch), rvalue: Rvalue::ReadGlobal(g_ch), span: sp() });
+        b0.push(Statement::Assign { place: Place::local(slot), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+        b0.push(Statement::Assign { place: Place::local(sr), rvalue: Rvalue::Borrow { place: Place::local(slot), mutable: true }, span: sp() });
+        b0.set_term(Terminator::Call {
+            callee: Operand::FuncRef(ch_recv),
+            args: vec![Operand::copy_local(ch), Operand::Const(ConstValue::U64(u64::MAX)), Operand::copy_local(sr)],
+            dst: Some(Place::local(rc)),
+            next: bb1,
+            span: sp(),
+        });
+        f.block_mut(bb1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+        m.add_function(f)
+    };
+    let parent = {
+        let mut f = Function::new("dl_parent", Type::I32, sp());
+        let inner = f.add_param("inner", Type::U64, false, sp());
+        let rc = f.add_local("rc", Type::I32, false, sp());
+        let bb0 = f.add_block();
+        let bb1 = f.add_block();
+        f.entry_block = bb0;
+        f.block_mut(bb0).set_term(Terminator::Call {
+            callee: Operand::FuncRef(sc_join),
+            args: vec![Operand::copy_local(inner)],
+            dst: Some(Place::local(rc)),
+            next: bb1,
+            span: sp(),
+        });
+        f.block_mut(bb1).push(Statement::WriteGlobal { global: g_rc, value: Operand::copy_local(rc), span: sp() });
+        f.block_mut(bb1).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp() });
+        m.add_function(f)
+    };
+    let sp_child = add_intr(&mut m, "__sp_child", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: child, on_cancel: None, discard: None });
+    let sp_parent = add_intr(&mut m, "__sp_parent", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: parent, on_cancel: None, discard: None });
+    let mut entry = Vec::new();
+    for (name, fdef) in [
+        ("mk_scope", {
+            let mut f = Function::new("mk_scope", Type::U64, sp());
+            f.is_pub = true;
+            let s = f.add_local("s", Type::U64, false, sp());
+            let bb0 = f.add_block();
+            let bb1 = f.add_block();
+            f.entry_block = bb0;
+            f.block_mut(bb0).set_term(Terminator::Call { callee: Operand::FuncRef(sc_new), args: vec![], dst: Some(Place::local(s)), next: bb1, span: sp() });
+            f.block_mut(bb1).set_term(Terminator::Return { value: Operand::copy_local(s), span: sp() });
+            f
+        }),
+        ("arm_dl", {
+            let mut f = Function::new("arm_dl", Type::Unit, sp());
+            f.is_pub = true;
+            let s = f.add_param("s", Type::U64, false, sp());
+            let dl = f.add_param("dl", Type::U64, false, sp());
+            let bb0 = f.add_block();
+            let bb1 = f.add_block();
+            f.entry_block = bb0;
+            f.block_mut(bb0).set_term(Terminator::Call { callee: Operand::FuncRef(sc_set_dl), args: vec![Operand::copy_local(s), Operand::copy_local(dl)], dst: None, next: bb1, span: sp() });
+            f.block_mut(bb1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+            f
+        }),
+        ("set_ch", {
+            let mut f = Function::new("set_ch", Type::Unit, sp());
+            f.is_pub = true;
+            let ch = f.add_param("ch", Type::U64, false, sp());
+            let bb0 = f.add_block();
+            f.entry_block = bb0;
+            f.block_mut(bb0).push(Statement::WriteGlobal { global: g_ch, value: Operand::copy_local(ch), span: sp() });
+            f.block_mut(bb0).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp() });
+            f
+        }),
+    ] {
+        let _ = name;
+        entry.push(m.add_function(fdef));
+    }
+    for (name, intr) in [("spawn_dl_child", sp_child), ("spawn_dl_parent", sp_parent)] {
+        let mut f = Function::new(name, Type::U64, sp());
+        f.is_pub = true;
+        let a = f.add_param("a", Type::U64, false, sp());
+        let b = f.add_param("b", Type::U64, false, sp());
+        let tid = f.add_local("tid", Type::U64, false, sp());
+        let bb0 = f.add_block();
+        let bb1 = f.add_block();
+        f.entry_block = bb0;
+        f.block_mut(bb0).set_term(Terminator::Call { callee: Operand::FuncRef(intr), args: vec![Operand::copy_local(a), Operand::copy_local(b)], dst: Some(Place::local(tid)), next: bb1, span: sp() });
+        f.block_mut(bb1).set_term(Terminator::Return { value: Operand::copy_local(tid), span: sp() });
+        entry.push(m.add_function(f));
+    }
+    let get_rc = {
+        let mut f = Function::new("get_rc", Type::I32, sp());
+        f.is_pub = true;
+        let v = f.add_local("v", Type::I32, false, sp());
+        let bb0 = f.add_block();
+        f.entry_block = bb0;
+        f.block_mut(bb0).push(Statement::Assign { place: Place::local(v), rvalue: Rvalue::ReadGlobal(g_rc), span: sp() });
+        f.block_mut(bb0).set_term(Terminator::Return { value: Operand::copy_local(v), span: sp() });
+        m.add_function(f)
+    };
+    entry.push(get_rc);
+    m.entry_points = entry;
+
+    let harness = format!(
+        r#"{ABI_HEADER}
+extern uint64_t mk_scope(void);
+extern void arm_dl(uint64_t s, uint64_t dl);
+extern void set_ch(uint64_t ch);
+extern uint64_t spawn_dl_child(uint64_t s, uint64_t ctx);
+extern uint64_t spawn_dl_parent(uint64_t s, uint64_t inner);
+extern int32_t get_rc(void);
+int main(void) {{
+    // 1. Deadline expires -> watcher cancels child -> compact parent resumes with rc=3 (timed out)
+    {{
+        uint64_t outer = mk_scope();
+        uint64_t inner = mk_scope();
+        slime_task_scope_t *raw_outer = *(slime_task_scope_t **)(uintptr_t)outer;
+        // Borrow the pool owned by __slime_default_pool() via raw_outer.
+        slime_task_pool_t *pool = *(slime_task_pool_t **)((char *)raw_outer + 16);
+        slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "dl1");
+        set_ch((uint64_t)(uintptr_t)ch);
+        arm_dl(inner, slime_monotonic_now_ns() + 25000000ULL);
+        assert(spawn_dl_child(inner, 0) != 0);
+        assert(spawn_dl_parent(outer, inner) != 0);
+        assert(slime_task_scope_join_all(raw_outer, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(get_rc() == 3);
+        slime_task_scope_destroy(raw_outer);
+        free((void *)(uintptr_t)outer);
+        slime_chan_destroy(ch);
+    }}
+    // 2. Normal completion before deadline -> watcher closed and joined compactly, rc=0
+    {{
+        uint64_t outer = mk_scope();
+        uint64_t inner = mk_scope();
+        slime_task_scope_t *raw_outer = *(slime_task_scope_t **)(uintptr_t)outer;
+        slime_task_scope_t *raw_inner = *(slime_task_scope_t **)(uintptr_t)inner;
+        slime_task_pool_t *pool = *(slime_task_pool_t **)((char *)raw_outer + 16);
+        slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "dl2");
+        set_ch((uint64_t)(uintptr_t)ch);
+        arm_dl(inner, slime_monotonic_now_ns() + 5000000000ULL);
+        assert(spawn_dl_child(inner, 0) != 0);
+        assert(spawn_dl_parent(outer, inner) != 0);
+        while (slime_task_scope_stat(raw_inner, 1) < 1 || slime_task_scope_stat(raw_outer, 1) < 1) {{}}
+        uint64_t v = 7;
+        assert(slime_chan_try_send(ch, &v) == 1);
+        assert(slime_task_scope_join_all(raw_outer, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+        assert(get_rc() == 0);
+        slime_task_scope_destroy(raw_outer);
+        free((void *)(uintptr_t)outer);
+        slime_chan_destroy(ch);
+    }}
+    puts("DL_JOIN_PARITY_OK");
+    return 0;
+}}
+"#
+    );
+    let (ir, stdout) = compile_and_run_native(&m, &harness);
+    assert!(ir.contains("@__slime_njoin_dl_oc"), "must emit deadline join cleanup helper:\n{ir}");
+    assert!(ir.contains("@slime_task_scope_poll_join("), "must poll both inner and watcher compactly:\n{ir}");
+    assert!(stdout.contains("DL_JOIN_PARITY_OK"), "stdout: {stdout}");
 }

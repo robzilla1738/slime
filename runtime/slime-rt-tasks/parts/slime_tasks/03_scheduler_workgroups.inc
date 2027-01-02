@@ -448,100 +448,58 @@ static void pool_flush_wakes(slime_task_pool_t *pool, const size_t *ids, size_t 
 }
 #endif
 
-static void pool_notify_locked(slime_task_pool_t *pool, size_t n_woken) {
+static void pool_notify_pref_locked(slime_task_pool_t *pool, size_t n_woken, size_t pref) {
     pool->ready_gen++;
     atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
-    if (pool->waiting_workers == 0) {
-        return;
-    }
-#if defined(__linux__)
-    if (!pool->deterministic) {
-        if (n_woken == 1) {
-            int wi = pool_claim_one_wake_locked(pool, pool->num_workers);
-            if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
-        } else {
-            size_t ids[64];
-            size_t nw = pool_claim_all_wakes_locked(pool, ids, 64);
-            pool_flush_wakes(pool, ids, nw);
-        }
-        return;
-    }
-#endif
-    if (n_woken == 1) {
-        st_cond_signal(&pool->cv);
-    } else {
-        st_cond_broadcast(&pool->cv);
-    }
-}
-
-static void publish_wakes_locked(st_wakes_t *wakes, slime_task_pool_t *pool) {
-    if (!wakes->first) return;
-    size_t n_woken = 0;
-    size_t pref = pool->num_workers;
-    for (st_task_entry_t *e = wakes->first; e;) {
-        st_task_entry_t *next = e->ready_next;
-        size_t target = (e->last_worker < pool->num_workers)
-            ? e->last_worker
-            : (pool->next_worker++ % pool->num_workers);
-        if (n_woken == 0) pref = target;
-        queue_push(&pool->queues[target], e);
-        n_woken++;
-        e = next;
-    }
-    pool->ready_gen++;
-    atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
-    if (pool->waiting_workers == 0) {
-        return;
-    }
+    if (pool->waiting_workers == 0) return;
 #if defined(__linux__)
     if (!pool->deterministic) {
         if (n_woken == 1) {
             int wi = pool_claim_one_wake_locked(pool, pref);
             if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
         } else {
-            size_t ids[64];
-            size_t nw = pool_claim_all_wakes_locked(pool, ids, 64);
+            size_t ids[64], nw = pool_claim_all_wakes_locked(pool, ids, 64);
             pool_flush_wakes(pool, ids, nw);
         }
         return;
     }
 #endif
     (void)pref;
-    if (n_woken == 1) {
-        st_cond_signal(&pool->cv);
-    } else {
-        st_cond_broadcast(&pool->cv);
-    }
+    if (n_woken == 1) st_cond_signal(&pool->cv); else st_cond_broadcast(&pool->cv);
 }
-
+static void pool_notify_locked(slime_task_pool_t *pool, size_t n_woken) {
+    pool_notify_pref_locked(pool, n_woken, pool->num_workers);
+}
+static size_t publish_wakes_queue_locked(st_wakes_t *wakes, slime_task_pool_t *pool, size_t *out_pref) {
+    size_t n_woken = 0, pref = pool->num_workers;
+    for (st_task_entry_t *e = wakes->first; e;) {
+        st_task_entry_t *next = e->ready_next;
+        size_t target = (e->last_worker < pool->num_workers) ? e->last_worker : (pool->next_worker++ % pool->num_workers);
+        if (n_woken == 0) pref = target;
+        queue_push(&pool->queues[target], e);
+        n_woken++;
+        e = next;
+    }
+    *out_pref = pref;
+    return n_woken;
+}
+static void publish_wakes_locked(st_wakes_t *wakes, slime_task_pool_t *pool) {
+    if (!wakes->first) return;
+    size_t pref = pool->num_workers, n_woken = publish_wakes_queue_locked(wakes, pool, &pref);
+    pool_notify_pref_locked(pool, n_woken, pref);
+}
 static void publish_wakes(st_wakes_t *wakes, slime_task_pool_t *pool) {
     if (!wakes->first) return;
+    st_mutex_lock(&pool->mu);
 #if defined(__linux__)
     if (!pool->deterministic) {
-        size_t ids[64];
-        size_t nw = 0;
+        size_t pref = pool->num_workers, n_woken = publish_wakes_queue_locked(wakes, pool, &pref), ids[64], nw = 0;
         int single_wi = -1;
-        st_mutex_lock(&pool->mu);
-        size_t n_woken = 0;
-        size_t pref = pool->num_workers;
-        for (st_task_entry_t *e = wakes->first; e;) {
-            st_task_entry_t *next = e->ready_next;
-            size_t target = (e->last_worker < pool->num_workers)
-                ? e->last_worker
-                : (pool->next_worker++ % pool->num_workers);
-            if (n_woken == 0) pref = target;
-            queue_push(&pool->queues[target], e);
-            n_woken++;
-            e = next;
-        }
         pool->ready_gen++;
         atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
         if (pool->waiting_workers > 0) {
-            if (n_woken == 1) {
-                single_wi = pool_claim_one_wake_locked(pool, pref);
-            } else {
-                nw = pool_claim_all_wakes_locked(pool, ids, 64);
-            }
+            if (n_woken == 1) single_wi = pool_claim_one_wake_locked(pool, pref);
+            else nw = pool_claim_all_wakes_locked(pool, ids, 64);
         }
         st_mutex_unlock(&pool->mu);
         if (single_wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[single_wi].park_word);
@@ -549,37 +507,28 @@ static void publish_wakes(st_wakes_t *wakes, slime_task_pool_t *pool) {
         return;
     }
 #endif
-    st_mutex_lock(&pool->mu);
     publish_wakes_locked(wakes, pool);
     st_mutex_unlock(&pool->mu);
 }
-
 static void wake_task(slime_task_pool_t *pool, slime_task_id_t tid) {
     st_wakes_t wakes = {0};
+    st_mutex_lock(&pool->mu);
+    stage_wake_locked(&wakes, pool, tid);
 #if defined(__linux__)
     if (!pool->deterministic) {
-        int single_wi = -1;
-        st_mutex_lock(&pool->mu);
-        stage_wake_locked(&wakes, pool, tid);
+        int wi = -1;
         if (wakes.first) {
-            st_task_entry_t *e = wakes.first;
-            size_t target = (e->last_worker < pool->num_workers)
-                ? e->last_worker
-                : (pool->next_worker++ % pool->num_workers);
-            queue_push(&pool->queues[target], e);
+            size_t pref = pool->num_workers;
+            (void)publish_wakes_queue_locked(&wakes, pool, &pref);
             pool->ready_gen++;
             atomic_fetch_add_explicit(&pool->ready_gen_atomic, 1, memory_order_seq_cst);
-            single_wi = pool_claim_one_wake_locked(pool, target);
+            if (pool->waiting_workers > 0) wi = pool_claim_one_wake_locked(pool, pref);
         }
         st_mutex_unlock(&pool->mu);
-        if (single_wi >= 0) {
-            st_futex_wake_one((uint32_t *)&pool->queues[single_wi].park_word);
-        }
+        if (wi >= 0) st_futex_wake_one((uint32_t *)&pool->queues[wi].park_word);
         return;
     }
 #endif
-    st_mutex_lock(&pool->mu);
-    stage_wake_locked(&wakes, pool, tid);
     publish_wakes_locked(&wakes, pool);
     st_mutex_unlock(&pool->mu);
 }
@@ -589,13 +538,22 @@ static void chan_remove_waiter(slime_chan_t *chan, slime_task_id_t tid);
 
 /* A child can finish between registration and the parent's context switch.
  * stage_wake_locked preserves this early wake on the running parent. */
+static bool scope_add_heap_waiter_locked(st_scope_waiter_t **list, slime_task_id_t tid) {
+    for (st_scope_waiter_t *w = *list; w; w = w->next) if (w->tid == tid) return true;
+    st_scope_waiter_t *w = (st_scope_waiter_t *)calloc(1, sizeof(*w));
+    if (!w) return false;
+    w->tid = tid; w->next = *list; w->heap = true; *list = w;
+    return true;
+}
 static void scope_wake_list_locked(slime_task_pool_t *pool, st_scope_waiter_t **list) {
     st_wakes_t wakes = {0};
     while (*list) {
         st_scope_waiter_t *waiter = *list;
+        bool heap = waiter->heap;
         *list = waiter->next;
         waiter->notified = true;
         stage_wake_locked(&wakes, pool, waiter->tid);
+        if (heap) free(waiter);
     }
     publish_wakes_locked(&wakes, pool);
 }
@@ -659,7 +617,7 @@ static void scope_wait_locked(slime_task_scope_t *scope, st_scope_waiter_t **lis
 #if ST_HAS_FIBERS
     st_fiber_t *fib = st_get_cur_fiber();
     if (fib && fib->pool == pool) {
-        st_scope_waiter_t waiter = {fib->tid, *list, false};
+        st_scope_waiter_t waiter = {fib->tid, *list, false, false};
         *list = &waiter;
         while (!waiter.notified) {
             bool cancel_children = fib->frame->cancelled && !scope->cancelled;
@@ -860,7 +818,24 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
     } else
 #endif
     if (cancelled) {
-        poll = SLIME_POLL_CANCELLED;
+        st_mutex_lock(&pool->mu);
+        slime_task_scope_t *ws = e->waiting_scope;
+        bool need_cancel = ws && !ws->cancelled;
+        st_mutex_unlock(&pool->mu);
+        if (ws) {
+            if (need_cancel) cancel_scope_tasks(pool, ws);
+            st_mutex_lock(&pool->mu);
+            if (ws->remaining > 0) {
+                (void)scope_add_heap_waiter_locked(&ws->joiners, tid);
+                poll = SLIME_POLL_PENDING;
+            } else {
+                e->waiting_scope = NULL;
+                poll = SLIME_POLL_CANCELLED;
+            }
+            st_mutex_unlock(&pool->mu);
+        } else {
+            poll = SLIME_POLL_CANCELLED;
+        }
     } else if (step) {
         e->discard = NULL;
         slime_task_scope_t *psc = st_cur_scope; st_cur_scope = scope; poll = step(&e->frame, task_ctx); st_cur_scope = psc;
