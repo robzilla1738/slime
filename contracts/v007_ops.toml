@@ -6489,6 +6489,18 @@ doc = "Open a request on a reusable client session. Fields are pairs of NUL-term
 
 [[builtins]]
 receiver = "Net"
+method = "h3_open_deadline"
+kind = "cap"
+cap = "Net"
+signature = "Net.h3_open_deadline(connection: u64, method: str, path: str, fields: [u8], timeout_ms: u64) -> Result<u64, IoError>"
+params = ["U64","Str","Str","[u8]","U64"]
+returns = "Result<U64, IoError>"
+example = "pub fn main() uses { Net } { if false { let _ = Net.h3_open_deadline(0u64, \"\", \"\", \"\".as_bytes(), 5000u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Open a request on a reusable client session with an explicit per-stream deadline in milliseconds."
+
+[[builtins]]
+receiver = "Net"
 method = "h3_receive"
 kind = "cap"
 cap = "Net"
@@ -6498,6 +6510,18 @@ returns = "Result<U64, IoError>"
 example = "pub fn main() uses { Net } { if false { let _ = Net.h3_receive(0u64) } }"
 targets = ["vm", "jit", "native"]
 doc = "Receive a request on a server connection before reading the body."
+
+[[builtins]]
+receiver = "Net"
+method = "h3_receive_deadline"
+kind = "cap"
+cap = "Net"
+signature = "Net.h3_receive_deadline(connection: u64, timeout_ms: u64) -> Result<u64, IoError>"
+params = ["U64","U64"]
+returns = "Result<U64, IoError>"
+example = "pub fn main() uses { Net } { if false { let _ = Net.h3_receive_deadline(0u64, 5000u64) } }"
+targets = ["vm", "jit", "native"]
+doc = "Receive a request on a server connection with an explicit per-stream deadline in milliseconds."
 
 [[builtins]]
 receiver = "Net"

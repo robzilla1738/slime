@@ -18,9 +18,9 @@ use slime_io::memory::{CaptureConsole, FixedClock, LoopbackNet, MemArgs, MemEnv,
 use slime_io::os::{OsArgs, OsClock, OsEnv, OsNet, RootedOsFs};
 use slime_io::random::{OsRandom, SeededRandom};
 use slime_io::{
-    ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap, FileHandle, FsCap, FsGrant,
-    FsHandleCap, HandleId, IoErrorKind, ListenerHandle, ListenerId, NetCap, NetGrant, NetHandleCap,
-    OpenMode, RandomCap, SocketAddr, StreamHandle, StreamId,
+    AdmissionBudget, ArgsCap, CancelToken, ClockCap, ConsoleCap, Deadline, EnvCap, FileHandle,
+    FsCap, FsGrant, FsHandleCap, HandleId, IoErrorKind, ListenerHandle, ListenerId, NetCap,
+    NetGrant, NetHandleCap, OpenMode, RandomCap, SocketAddr, StreamHandle, StreamId,
 };
 use slime_mir::{EnumId, TrapCode};
 use slime_net::http1::{Http1Config, Http1Error, Http1Request, Http1Response};
@@ -735,7 +735,8 @@ impl HostCapabilities {
                     None => RootedOsFs::denied(),
                 };
                 let grant = cfg.net_grant()?;
-                let net = OsNet::with_grant(grant.clone());
+                let budget = AdmissionBudget::new(grant.max_connections, grant.max_connections.min(4));
+                let net = OsNet::with_grant_and_budget(grant.clone(), budget.clone());
                 let db = match &cfg.db_grant {
                     Some(g) => DbRpcClient::with_grant(g.clone()),
                     None => DbRpcClient::denied(),
@@ -749,7 +750,7 @@ impl HostCapabilities {
                     providers: Box::new(OsProviders {
                         fs,
                         net,
-                        h3: h3::Http3::new(grant),
+                        h3: h3::Http3::with_budget(grant, budget),
                         clock: OsClock::new(),
                         rng: OsRandom::open().ok(),
                         env: OsEnv,

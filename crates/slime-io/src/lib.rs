@@ -4,6 +4,7 @@
 //! Pure safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies.
 //! IDs, error codes, handle encoding, and trace op codes match `contracts/v007_ops.toml`.
 
+pub mod admission;
 pub mod grant;
 pub mod handle;
 pub mod lifecycle;
@@ -16,6 +17,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub use admission::{
+    AdmissionBudget, AdmissionSnapshot, ConnectionLease, TransportKind, WorkerLease,
+};
 pub use grant::{
     is_forbidden_resolved_ip, normalize_hostname, parse_host_ip_literal, parse_ip_port,
     resolve_os_rooted_path, validate_rooted_relative, FsGrant, HostPattern, NetGrant, NetRule,
