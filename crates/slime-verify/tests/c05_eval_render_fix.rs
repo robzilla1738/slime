@@ -200,3 +200,97 @@ fn bad_pair(p: Pair, xs: [u64]) -> u64
     assert!(!fallback.contains("test \""), "{fallback}");
     assert!(fallback.contains("cannot be rendered"), "{fallback}");
 }
+
+#[test]
+fn tuple_fieldset_and_hoisted_while_cond_render_runnable_assertions() {
+    let src = "\
+fn bad_tuple(t: (u64, u64)) -> u64
+    ensures |out| out == t.0
+{
+    0u64
+}
+";
+    let mut prog = lower_source(src, "bad_tuple", PointerBits::W64, None).expect("lowers");
+    let t_ty = Ty::Tuple(vec![Ty::uint(64), Ty::uint(64)]);
+    let t_var = VExpr::new(VExprKind::Var("t".to_owned()), t_ty.clone());
+    let nine = VExpr::new(
+        VExprKind::Lit(Value::int(false, 64, 9, false).expect("v")),
+        Ty::uint(64),
+    );
+    let out_var = VExpr::new(VExprKind::Var("out".to_owned()), Ty::uint(64));
+    let tup_set = VExpr::new(
+        VExprKind::FieldSet {
+            base: Box::new(t_var),
+            name: "0".to_owned(),
+            value: Box::new(nine),
+        },
+        t_ty,
+    );
+    let blk = VExpr::new(
+        VExprKind::Block {
+            stmts: vec![VStmt::While {
+                cond: VExpr::new(
+                    VExprKind::Binary {
+                        op: slime_verify::ir::VBinOp::Lt,
+                        lhs: Box::new(VExpr::new(
+                            VExprKind::Len(Box::new(VExpr::new(
+                                VExprKind::VecPush {
+                                    base: Box::new(VExpr::new(VExprKind::VecNew, Ty::Slice(Box::new(Ty::uint(64))))),
+                                    value: Box::new(VExpr::new(
+                                        VExprKind::Lit(Value::int(false, 64, 1, false).expect("v")),
+                                        Ty::uint(64),
+                                    )),
+                                },
+                                Ty::Slice(Box::new(Ty::uint(64))),
+                            ))),
+                            Ty::uint(64),
+                        )),
+                        rhs: Box::new(VExpr::new(
+                            VExprKind::Lit(Value::int(false, 64, 0, false).expect("v")),
+                            Ty::uint(64),
+                        )),
+                    },
+                    Ty::Bool,
+                ),
+                body: vec![],
+                invariants: vec![],
+                decreases: None,
+            }],
+            tail: Some(Box::new(VExpr::new(
+                VExprKind::Binary {
+                    op: slime_verify::ir::VBinOp::Eq,
+                    lhs: Box::new(out_var),
+                    rhs: Box::new(VExpr::new(
+                        VExprKind::Field {
+                            base: Box::new(tup_set),
+                            name: "0".to_owned(),
+                        },
+                        Ty::uint(64),
+                    )),
+                },
+                Ty::Bool,
+            ))),
+        },
+        Ty::Bool,
+    );
+    prog.target.contract.ensures = vec![blk];
+    prog.target.contract.ensures_binders = vec!["out".to_owned()];
+    let witness = [(
+        "t".to_owned(),
+        Value::Tuple(vec![
+            Value::int(false, 64, 0, false).expect("v"),
+            Value::int(false, 64, 5, false).expect("v"),
+        ]),
+    )];
+    let emitted = render_slime_test(
+        &prog,
+        &witness,
+        FailureKind::PostconditionViolated,
+        "mismatch",
+        PointerBits::W64,
+    );
+    assert!(!emitted.contains("cannot be rendered"), "{emitted}");
+    assert!(emitted.contains("while true"), "{emitted}");
+    assert!(emitted.contains(".1"), "{emitted}");
+    assert!(emitted.contains("assert "), "{emitted}");
+}
