@@ -13,6 +13,7 @@ use syn::{
 pub(super) struct Symbols {
     enums: BTreeMap<String, BTreeSet<String>>,
     functions: BTreeSet<String>,
+    items: BTreeSet<String>,
     aliases: BTreeMap<String, String>,
     globs: BTreeMap<String, Vec<String>>,
 }
@@ -64,6 +65,7 @@ impl Symbols {
             match item {
                 Item::Enum(e) => {
                     let name = escape_ident(&e.ident.to_string());
+                    self.items.insert(format!("{module}.{name}"));
                     self.enums.insert(
                         format!("{module}.{name}"),
                         e.variants
@@ -72,11 +74,40 @@ impl Symbols {
                             .collect(),
                     );
                 }
-                Item::Fn(f) => {
-                    self.functions.insert(format!(
+                Item::Struct(s) => {
+                    self.items.insert(format!(
                         "{module}.{}",
-                        escape_ident(&f.sig.ident.to_string())
+                        escape_ident(&s.ident.to_string())
                     ));
+                }
+                Item::Type(t) => {
+                    self.items.insert(format!(
+                        "{module}.{}",
+                        escape_ident(&t.ident.to_string())
+                    ));
+                }
+                Item::Trait(t) => {
+                    self.items.insert(format!(
+                        "{module}.{}",
+                        escape_ident(&t.ident.to_string())
+                    ));
+                }
+                Item::Const(c) => {
+                    let name = escape_ident(&c.ident.to_string());
+                    if name != "_" {
+                        self.items.insert(format!("{module}.{name}"));
+                    }
+                }
+                Item::Static(s) => {
+                    self.items.insert(format!(
+                        "{module}.{}",
+                        escape_ident(&s.ident.to_string())
+                    ));
+                }
+                Item::Fn(f) => {
+                    let full = format!("{module}.{}", escape_ident(&f.sig.ident.to_string()));
+                    self.items.insert(full.clone());
+                    self.functions.insert(full);
                 }
                 Item::Mod(m) => {
                     if let Some((_, items)) = &m.content {
@@ -127,6 +158,45 @@ impl Symbols {
             .filter_map(|base| self.variants(&format!("{base}.{name}"), seen));
         let first = candidates.next()?;
         candidates.next().is_none().then_some(first)
+    }
+
+    fn resolve_item(&self, path: &str, seen: &mut BTreeSet<String>) -> Option<String> {
+        if self.items.contains(path) || self.functions.contains(path) || self.enums.contains_key(path) {
+            return Some(path.to_owned());
+        }
+        let (module, name) = path.rsplit_once('.')?;
+        if !seen.insert(path.to_owned()) || seen.len() > 16 {
+            return None;
+        }
+        if let Some(target) = self.aliases.get(path) {
+            if let Some(res) = self
+                .resolve_item(&qualify(module, target), seen)
+                .or_else(|| self.resolve_item(target, seen))
+            {
+                return Some(res);
+            }
+            if target.starts_with("crate.")
+                || target.starts_with("std.")
+                || target.starts_with("core.")
+                || target.starts_with("alloc.")
+                || self.items.contains(target)
+            {
+                return Some(target.to_owned());
+            }
+            return None;
+        }
+        let mut found: Option<String> = None;
+        if let Some(globs) = self.globs.get(module) {
+            for base in globs {
+                if let Some(res) = self.resolve_item(&format!("{base}.{name}"), seen) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(res);
+                }
+            }
+        }
+        found
     }
 
     pub(super) fn lower(&self, rel: &str, source: &str, file: &mut syn::File) {
@@ -200,12 +270,47 @@ impl Lower<'_> {
             .chain(lines.iter().filter(|line| !line.ends_with(".*")))
         {
             let (path, local) = binding(line);
-            let (owner, name) = path.rsplit_once('.')?;
+            let Some((owner, name)) = path.rsplit_once('.') else {
+                // Single-segment rename like `use HirPatternKind as Pat;` refers to a module-scope alias or item.
+                if path != "*" && local != "_" {
+                    let resolved = self
+                        .symbols
+                        .resolve_item(&qualify(self.module, path), &mut BTreeSet::new())
+                        .or_else(|| self.symbols.resolve_item(path, &mut BTreeSet::new()))?;
+                    let target = self.target(&resolved)?;
+                    ambiguous.remove(local);
+                    bindings.insert(local.to_owned(), target.into());
+                    continue;
+                }
+                return None;
+            };
             if self.symbols.functions.contains(&qualify(self.module, path)) {
                 let target = self.target(path)?;
                 ambiguous.remove(local);
                 bindings.insert(local.to_owned(), target.into());
                 continue;
+            }
+            if name != "*" {
+                if let Some(resolved) = self
+                    .symbols
+                    .resolve_item(&qualify(self.module, path), &mut BTreeSet::new())
+                    .or_else(|| self.symbols.resolve_item(path, &mut BTreeSet::new()))
+                {
+                    let target_path = if resolved.starts_with("crate.")
+                        || path.starts_with("crate.")
+                        || path.starts_with("super.")
+                        || path.starts_with("self.")
+                        || self.symbols.items.contains(&resolved)
+                    {
+                        resolved
+                    } else {
+                        path.to_owned()
+                    };
+                    let target = self.target(&target_path)?;
+                    ambiguous.remove(local);
+                    bindings.insert(local.to_owned(), target.into());
+                    continue;
+                }
             }
             let variants = self
                 .symbols
@@ -232,14 +337,21 @@ impl Lower<'_> {
     }
 
     fn rewrite(&self, path: &mut Path) {
-        if path.leading_colon.is_none() && path.segments.len() == 1 {
-            let seg = &mut path.segments[0];
-            if let Some(target) = self.scope.get(&escape_ident(&seg.ident.to_string())) {
-                let args = std::mem::take(&mut seg.arguments);
+        if path.leading_colon.is_some() || path.segments.is_empty() {
+            return;
+        }
+        let first_key = escape_ident(&path.segments[0].ident.to_string());
+        if path.segments.len() == 1 {
+            if let Some(target) = self.scope.get(&first_key) {
+                let args = std::mem::take(&mut path.segments[0].arguments);
                 *path = target.clone();
                 if let Some(last) = path.segments.last_mut() {
                     last.arguments = args;
                 }
+            }
+        } else if let Some(target) = self.scope.get(&first_key) {
+            if target.segments.len() == 1 {
+                path.segments[0].ident = target.segments[0].ident.clone();
             }
         }
     }
@@ -320,6 +432,13 @@ impl VisitMut for Lower<'_> {
             _ => {}
         }
         visit_mut::visit_pat_mut(self, pat);
+    }
+
+    fn visit_type_path_mut(&mut self, ty: &mut syn::TypePath) {
+        if ty.qself.is_none() {
+            self.rewrite(&mut ty.path);
+        }
+        visit_mut::visit_type_path_mut(self, ty);
     }
 
     fn visit_expr_path_mut(&mut self, expr: &mut syn::ExprPath) {
