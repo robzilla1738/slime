@@ -123,6 +123,200 @@ def _load_net_methods() -> frozenset[str]:
     return frozenset(methods)
 
 
+@lru_cache(maxsize=1)
+def _load_handle_methods() -> dict[str, dict[str, tuple[int, int]]]:
+    """Load declared builtin handle method arities from contracts/v007_ops.toml."""
+    cfg = ROOT / "contracts" / "v007_ops.toml"
+    if not cfg.exists():
+        return {}
+    data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    handles: dict[str, dict[str, tuple[int, int]]] = {}
+    for entry in data.get("builtins", ()):
+        if not isinstance(entry, dict) or entry.get("kind") != "handle":
+            continue
+        receiver = entry.get("receiver")
+        method = entry.get("method")
+        if not isinstance(receiver, str) or not isinstance(method, str):
+            continue
+        params = entry.get("params", ())
+        n_params = len(params) if isinstance(params, list) else 0
+        min_a = entry.get("min_args", n_params)
+        max_a = entry.get("max_args", n_params)
+        handles.setdefault(receiver, {})[method] = (int(min_a), int(max_a))
+    return handles
+
+
+def _count_call_args(toks: list[Token], open_paren: int) -> int:
+    n = len(toks)
+    j = open_paren + 1
+    if j < n and toks[j].text == ")":
+        return 0
+    depth = 1
+    count = 1
+    has_item = False
+    while j < n and depth > 0:
+        tx = toks[j].text
+        if tx in ("(", "[", "{"):
+            depth += 1
+            has_item = True
+        elif tx in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                return count if has_item else max(0, count - 1)
+        elif depth == 1 and tx == ",":
+            count += 1
+            has_item = False
+        else:
+            has_item = True
+        j += 1
+    return count if has_item else 0
+
+
+def _skip_balanced(toks: list[Token], open_idx: int) -> int:
+    """Return index of the matching closing delimiter for toks[open_idx], or len(toks)."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    open_tx = toks[open_idx].text
+    close_tx = pairs[open_tx]
+    depth = 1
+    j = open_idx + 1
+    while j < len(toks) and depth > 0:
+        if toks[j].text == open_tx:
+            depth += 1
+        elif toks[j].text == close_tx:
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(toks)
+
+
+def _is_desktop_open_at(toks: list[Token], idx: int) -> bool:
+    return (
+        idx + 3 < len(toks)
+        and toks[idx].kind == "IDENT"
+        and toks[idx].text == "Desktop"
+        and toks[idx + 1].text == "."
+        and toks[idx + 2].text == "open"
+        and toks[idx + 3].text == "("
+    )
+
+
+def _is_unwrapped_desktop_open(toks: list[Token], idx: int) -> bool:
+    if not _is_desktop_open_at(toks, idx):
+        return False
+    close_idx = _skip_balanced(toks, idx + 3)
+    return close_idx + 1 < len(toks) and toks[close_idx + 1].text == "?"
+
+
+def _find_match_arm_arrow(toks: list[Token], idx: int) -> int | None:
+    n = len(toks)
+    if idx >= n or toks[idx].text in (",", "}", ";", "=>"):
+        return None
+    if idx > 0 and toks[idx - 1].text not in ("{", ",", ";", "}") and toks[idx].line == toks[idx - 1].line:
+        return None
+    start_line = toks[idx].line
+    depth = 0
+    j = idx
+    while j < n:
+        tx = toks[j].text
+        if tx in ("(", "[", "{"):
+            depth += 1
+        elif tx in (")", "]", "}"):
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            if tx == "=>":
+                return j
+            if tx in (",", ";") or toks[j].line > start_line:
+                return None
+        j += 1
+    return None
+
+
+def _ok_single_binding(toks: list[Token], start: int, arrow_idx: int) -> str | None:
+    if (
+        start + 3 <= arrow_idx
+        and toks[start].kind == "IDENT"
+        and toks[start].text == "Ok"
+        and toks[start + 1].text == "("
+    ):
+        vi = start + 2 + (1 if toks[start + 2].kind == "KW" and toks[start + 2].text == "mut" else 0)
+        if vi + 1 == arrow_idx - 1 and toks[vi].kind == "IDENT" and toks[vi + 1].text == ")":
+            return toks[vi].text
+    return None
+
+
+def _pattern_bound_names(toks: list[Token], start: int, arrow_idx: int) -> dict[str, str | None]:
+    names: dict[str, str | None] = {}
+    j = start
+    while j < arrow_idx:
+        tk = toks[j]
+        if tk.kind == "KW" and tk.text == "if":
+            break
+        nxt = toks[j + 1].text if j + 1 < arrow_idx else ""
+        if tk.kind == "IDENT" and tk.text != "_" and nxt not in ("(", "{", ":", "."):
+            names[tk.text] = None
+        j += 1
+    return names
+
+
+def _match_desktop_open_returns_handle(toks: list[Token], match_idx: int) -> bool:
+    """Return True iff `match Desktop.open(...) { ... }` has Ok(v) arms yielding bare `v`."""
+    if not _is_desktop_open_at(toks, match_idx + 1):
+        return False
+    close_call = _skip_balanced(toks, match_idx + 4)
+    open_brace = close_call + 1
+    if open_brace >= len(toks) or toks[open_brace].text != "{":
+        return False
+    close_brace = _skip_balanced(toks, open_brace)
+    saw_ok = False
+    j = open_brace + 1
+    while j < close_brace:
+        if toks[j].text == "{":
+            j = _skip_balanced(toks, j) + 1
+            continue
+        if toks[j].text == "(":
+            j = _skip_balanced(toks, j) + 1
+            continue
+        arrow = _find_match_arm_arrow(toks, j)
+        if arrow is None:
+            j += 1
+            continue
+        ok_var = _ok_single_binding(toks, j, arrow)
+        if ok_var is not None:
+            saw_ok = True
+            body_start = arrow + 1
+            if body_start >= close_brace:
+                return False
+            if toks[body_start].text == "{":
+                body_end = _skip_balanced(toks, body_start)
+                inner = [tk for tk in toks[body_start + 1:body_end] if tk.text != ";"]
+                if len(inner) != 1 or inner[0].kind != "IDENT" or inner[0].text != ok_var:
+                    return False
+                j = body_end + 1
+                continue
+            after = body_start + 1
+            is_bare_var = (
+                toks[body_start].kind == "IDENT"
+                and toks[body_start].text == ok_var
+                and (
+                    after >= close_brace
+                    or toks[after].text in (",", ";", "}")
+                    or (
+                        toks[after].line > toks[body_start].line
+                        and toks[after].text not in (".", "(", "[", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "as", "?")
+                    )
+                )
+            )
+            if not is_bare_var:
+                return False
+            j = after
+            continue
+        j = arrow + 1
+    return saw_ok
+
+
 def _norm_base_ty(ty: str) -> str:
     t = ty.strip()
     if t.startswith("(") and t.endswith(")"):
@@ -295,6 +489,13 @@ def _check_body_semantics(
     view_loans: dict[str, list[str]] = {}  # loan_var -> list of parent paths (e.g. ["stock", "stock.product"])
     int_lit_vals: dict[str, int] = {}
     local_tys: dict[str, str] = {}
+    handle_locals: dict[str, str] = {}
+    handle_scopes: list[tuple[dict[str, str], tuple[int, int, dict[str, str | None]] | None]] = []
+    pending_arm_bindings: dict[str, str | None] | None = None
+    arm_expr_bindings: tuple[int, int, dict[str, str | None]] | None = None
+    match_delim_depths: list[int] = []
+    delim_depth = 0
+    handle_methods = _load_handle_methods()
     str_view_params: set[str] = set()
     declared_locals: set[str] = set(all_items.keys()) | set(BUILTIN_VALUES) | set(_load_v007_builtin_names())
     for st in structs.values():
@@ -432,9 +633,16 @@ def _check_body_semantics(
     while i < n:
         t = toks[i]
 
+        if t.kind == "OP" and t.text in ("(", "["):
+            delim_depth += 1
+        elif t.kind == "OP" and t.text in (")", "]"):
+            delim_depth = max(0, delim_depth - 1)
+
         # Track conditional depth for GPU divergent barrier & early-return linear checks
         if t.kind == "KW" and t.text == "if":
             brace_stack.append("if")
+        elif t.kind == "KW" and t.text == "match":
+            brace_stack.append("desktop_match" if _is_desktop_open_at(toks, i + 1) else "match")
         elif t.text == "spawn" and i + 1 < n and toks[i + 1].text == "{":
             brace_stack.append("spawn")
         elif t.kind == "KW" and t.text == "with" and i + 1 < n and toks[i + 1].text == "{":
@@ -445,9 +653,24 @@ def _check_body_semantics(
                 j += 1
             brace_stack.append("with_hdr")
         elif t.kind == "OP" and t.text == "{":
+            handle_scopes.append((handle_locals.copy(), arm_expr_bindings))
+            if pending_arm_bindings is not None:
+                for bname, bkind in pending_arm_bindings.items():
+                    if bkind is None:
+                        handle_locals.pop(bname, None)
+                    else:
+                        handle_locals[bname] = bkind
+                pending_arm_bindings = None
+                arm_expr_bindings = None
             if brace_stack and brace_stack[-1] == "if":
                 if_depth += 1
                 brace_stack[-1] = "if_body"
+            elif brace_stack and brace_stack[-1] == "desktop_match":
+                brace_stack[-1] = "desktop_match_body"
+                match_delim_depths.append(delim_depth)
+            elif brace_stack and brace_stack[-1] == "match":
+                brace_stack[-1] = "match_body"
+                match_delim_depths.append(delim_depth)
             elif brace_stack and brace_stack[-1] == "spawn":
                 spawn_depth += 1
                 brace_stack[-1] = "spawn_body"
@@ -458,10 +681,14 @@ def _check_body_semantics(
             else:
                 brace_stack.append("{")
         elif t.kind == "OP" and t.text == "}":
+            if handle_scopes:
+                handle_locals, arm_expr_bindings = handle_scopes.pop()
             if brace_stack:
                 top = brace_stack.pop()
                 if top == "if_body":
                     if_depth = max(0, if_depth - 1)
+                elif top in ("desktop_match_body", "match_body") and match_delim_depths:
+                    match_delim_depths.pop()
                 elif top == "spawn_body":
                     spawn_depth = max(0, spawn_depth - 1)
                 elif top == "with_spec":
@@ -551,6 +778,66 @@ def _check_body_semantics(
             if net_methods and meth not in net_methods and not meth.startswith("_"):
                 diags.append(Diagnostic("E0310", f"unknown method `Net.{meth}`", toks[i + 2].line, toks[i + 2].col))
 
+        # Match arm bindings & shadowing (only at the match body's paren/bracket depth)
+        if (
+            brace_stack
+            and brace_stack[-1] in ("desktop_match_body", "match_body")
+            and match_delim_depths
+            and delim_depth == match_delim_depths[-1]
+        ):
+            arrow_idx = _find_match_arm_arrow(toks, i)
+            if arrow_idx is not None:
+                if arm_expr_bindings is not None and len(brace_stack) == arm_expr_bindings[0]:
+                    arm_expr_bindings = None
+                ok_var = _ok_single_binding(toks, i, arrow_idx) if brace_stack[-1] == "desktop_match_body" else None
+                bindings: dict[str, str | None] = (
+                    {ok_var: "DesktopWindow"}
+                    if ok_var is not None
+                    else _pattern_bound_names(toks, i, arrow_idx)
+                )
+                if arrow_idx + 1 < n and toks[arrow_idx + 1].text == "{":
+                    pending_arm_bindings = bindings
+                else:
+                    arm_expr_bindings = (len(brace_stack), delim_depth, bindings)
+
+        if (
+            t.kind == "OP"
+            and t.text == ","
+            and arm_expr_bindings is not None
+            and len(brace_stack) == arm_expr_bindings[0]
+            and delim_depth == arm_expr_bindings[1]
+        ):
+            arm_expr_bindings = None
+
+        # Known builtin handle method name & arity check (from contracts/v007_ops.toml)
+        active_hk: str | None = None
+        if t.kind == "IDENT":
+            if arm_expr_bindings is not None and t.text in arm_expr_bindings[2]:
+                active_hk = arm_expr_bindings[2][t.text]
+            else:
+                active_hk = handle_locals.get(t.text)
+        if (
+            active_hk is not None
+            and i + 3 < n
+            and toks[i + 1].text == "."
+            and toks[i + 2].kind == "IDENT"
+            and toks[i + 3].text == "("
+            and (i == 0 or toks[i - 1].text != ".")
+        ):
+            meth = toks[i + 2].text
+            table = handle_methods.get(active_hk, {})
+            argc = _count_call_args(toks, i + 3)
+            bounds = table.get(meth)
+            if table and (bounds is None or argc < bounds[0] or argc > bounds[1]):
+                diags.append(
+                    Diagnostic(
+                        "E0310",
+                        f"unknown method `{meth}` (or wrong argument count {argc}) on handle `{active_hk}`",
+                        toks[i + 2].line,
+                        toks[i + 2].col,
+                    )
+                )
+
         # Direct effect checks inside pub fn
         if item.kind == "fn" and item.is_pub and t.kind == "IDENT" and t.text in EFFECT_CALLS:
             if i == 0 or toks[i - 1].text != ".":
@@ -620,6 +907,18 @@ def _check_body_semantics(
                     eq_i += 1
                 if eq_i + 1 < n and toks[eq_i].text == "=":
                     rhs = toks[eq_i + 1]
+                    if _is_unwrapped_desktop_open(toks, eq_i + 1) or (
+                        rhs.kind == "KW"
+                        and rhs.text == "match"
+                        and _match_desktop_open_returns_handle(toks, eq_i + 1)
+                    ):
+                        handle_locals[vname] = "DesktopWindow"
+                    elif rhs.kind == "IDENT" and rhs.text in handle_locals and (
+                        eq_i + 2 >= n or toks[eq_i + 2].text != "."
+                    ):
+                        handle_locals[vname] = handle_locals[rhs.text]
+                    else:
+                        handle_locals.pop(vname, None)
                     # Track struct construction `let a = Owned { ... }`
                     if rhs.kind == "IDENT" and rhs.text in structs:
                         if structs[rhs.text].is_linear:

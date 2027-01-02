@@ -161,6 +161,18 @@ class Q09RehearsalTests(unittest.TestCase):
         self.assertEqual(inv["slime_packages"]["count"], len(discovered))
         self.assertEqual(inv["slime_packages"]["missing_license_count"], 0)
 
+    def test_all_workspace_members_declare_license(self) -> None:
+        import tomllib
+
+        root_manifest = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        missing: list[str] = []
+        for member in root_manifest["workspace"]["members"]:
+            manifest_path = REPO_ROOT / member / "Cargo.toml"
+            pkg = tomllib.loads(manifest_path.read_text(encoding="utf-8")).get("package", {})
+            if "license" not in pkg and "license-file" not in pkg:
+                missing.append(f"{member}/Cargo.toml")
+        self.assertEqual(missing, [], f"workspace members missing license: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()
