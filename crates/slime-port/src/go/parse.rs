@@ -474,9 +474,28 @@ impl<'a> Parser<'a> {
                 if self.check_sym("}") {
                     break;
                 }
-                let mut names = vec![self.expect_ident()?];
-                while self.eat_sym(",") {
-                    names.push(self.expect_ident()?);
+                let (mut names, embedded_ty) = if self.eat_sym("*") {
+                    let embedded = self.parse_type()?;
+                    let ename = match &embedded {
+                        GoType::Named(n) => n.rsplit('.').next().unwrap_or(n).to_owned(),
+                        _ => String::new(),
+                    };
+                    (vec![ename], Some(GoType::Ptr(Box::new(embedded))))
+                } else {
+                    let mut names = vec![self.expect_ident()?];
+                    while self.eat_sym(",") {
+                        names.push(self.expect_ident()?);
+                    }
+                    (names, None)
+                };
+                if let Some(ety) = embedded_ty {
+                    let n = names.pop().unwrap_or_default();
+                    fields.push((n, ety));
+                    if matches!(self.cur().kind, TokKind::Str(_)) {
+                        self.pos += 1;
+                    }
+                    self.skip_semis();
+                    continue;
                 }
                 let fty = if self.check_sym(";") || self.check_sym("}") || matches!(self.cur().kind, TokKind::Str(_)) {
                     // Embedded field.
@@ -1131,7 +1150,11 @@ impl<'a> Parser<'a> {
                 line,
             });
         }
-        if self.check_sym("[") || self.check_kw("map") || self.check_kw("struct") {
+        if self.check_sym("[")
+            || self.check_kw("map")
+            || self.check_kw("struct")
+            || self.check_kw("interface")
+        {
             let mut ty = self.parse_type()?;
             if self.check_sym("{") {
                 let elem = match &mut ty {
