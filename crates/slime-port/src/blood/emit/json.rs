@@ -406,7 +406,7 @@ fn _blood_json_from_f64(bytes: [u8], mut at: u64) -> Result<f64, _BloodJsonBad> 
                             format!("self.{id} == rhs.{id}")
                         });
                         format!(
-                            "{{ let _ws = _blood_json_skip_ws(bytes, at)\n    if _ws < bytes.len().to_u64() && bytes[_ws.to_usize()] == 110u8 {{ let _ = _blood_json_lex(bytes, mut at)\n        None }} else {{ Some({decode_inner}) }} }}"
+                            "{{ let _ws = _blood_json_skip_ws(bytes, at)\n    if _ws < bytes.len().to_u64() && bytes[_ws.to_usize()] == 110u8 {{ let _tok = _blood_json_lex(bytes, mut at)\n        if _tok != .Null {{ return Err(_blood_bad(_ws, _tok)) }}\n        None }} else {{ Some({decode_inner}) }} }}"
                         )
                     }
                     "Vec<String>" | "Vec<_BloodText>" => {
@@ -420,7 +420,7 @@ fn _blood_json_from_f64(bytes: [u8], mut at: u64) -> Result<f64, _BloodJsonBad> 
                         put.push_str(&format!(
                             "_blood_json_put(mut out, mut at, 91u8)\nfor _i in 0usize..self.{id}.len() {{ if _i > 0usize {{ _blood_json_put(mut out, mut at, 44u8) }}\n_blood_json_string(mut out, mut at, self.{id}[_i].as_str()) }}\n_blood_json_put(mut out, mut at, 93u8)\n"
                         ));
-                        eq.push(format!("self.{id} == rhs.{id}"));
+                        eq.push(self.eq_field_expr(&ft, &format!("self.{id}"), &format!("rhs.{id}")));
                         format!(
                             "{{ if _blood_json_lex(bytes, mut at) != .OpenList {{ return Err(_blood_bad(at, .Other)) }}\n    let mut _arr: {ft} = Vec.with_capacity(0usize)\n    at = _blood_json_skip_ws(bytes, at)\n    if at < bytes.len().to_u64() && bytes[at.to_usize()] == 93u8 {{ at += 1u64 }} else {{ loop {{ _arr.push({wrap})\n        let _nx = _blood_json_lex(bytes, mut at)\n        if _nx == .CloseList {{ break }}\n        if _nx != .Comma {{ return Err(_blood_bad(at, _nx)) }} }} }}\n    _arr }}"
                         )

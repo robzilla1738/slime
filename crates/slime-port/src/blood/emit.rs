@@ -1000,13 +1000,18 @@ impl BloodCtx<'_> {
             .strip_prefix("Vec<")
             .and_then(|s| s.strip_suffix('>'))
             .filter(|elem| {
-                self.equality.contains(*elem)
+                matches!(*elem, "_BloodText" | "_BloodOptionalText")
+                    || self.equality.contains(*elem)
                     || self.view_eq.contains(*elem)
                     || self.eq_structs.contains(*elem)
                     || self.aggregates.get(*elem).is_some_and(|e| derives_eq(&e.attrs))
             })
         {
-            let elem_cmp = if self.equality.contains(elem) {
+            let elem_cmp = if elem == "_BloodText" {
+                "a[i].as_str() == b[i].as_str()".to_owned()
+            } else if elem == "_BloodOptionalText" {
+                "a[i].view() == b[i].view()".to_owned()
+            } else if self.equality.contains(elem) {
                 "a[i].eq(b[i])".to_owned()
             } else if self.view_eq.contains(elem) || self.eq_structs.contains(elem) {
                 let h = self.declare_struct_eq(elem);
@@ -1021,7 +1026,7 @@ impl BloodCtx<'_> {
                 &format!(
                     "fn {id}(a: Vec<{elem}>, b: Vec<{elem}>) -> bool {{
     if a.len() != b.len() {{ return false }}
-    for i in 0usize..a.len() {{ if !{elem_cmp} {{ return false }} }}
+    for i in 0usize..a.len() {{ if !({elem_cmp}) {{ return false }} }}
     true
 }}"
                 ),

@@ -2176,7 +2176,7 @@ impl BloodCtx<'_> {
             ("acos", 1) => "acos(x)".into(),
             ("atan2", 2) => "atan2(x, y)".into(),
             ("hypot", 2) => format!(
-                "let ax = x.abs()\n    let ay = y.abs()\n    let m = ax.max(ay)\n    if m == 0.0{ty} || (m - m) != 0.0{ty} {{ ax + ay }} else {{ let sx = ax / m\n        let sy = ay / m\n        m * (sx * sx + sy * sy).sqrt() }}"
+                "let ax = x.abs()\n    let ay = y.abs()\n    let inf = {ty}.from_bits({exponent})\n    if ax == inf || ay == inf {{ return inf }}\n    if ax != ax || ay != ay {{ return ax + ay }}\n    let m = ax.max(ay)\n    if m == 0.0{ty} {{ 0.0{ty} }} else {{ let sx = ax / m\n        let sy = ay / m\n        m * (sx * sx + sy * sy).sqrt() }}"
             ),
             ("lerp", 3) => format!(
                 "if x != x || y != y || z != z {{ return x + y + z }}\n    if (x <= 0.0{ty} && y >= 0.0{ty}) || (x >= 0.0{ty} && y <= 0.0{ty}) {{ return z * y + (1.0{ty} - z) * x }}\n    if z == 1.0{ty} {{ return y }}\n    let r = x + z * (y - x)\n    if r != r {{ return r }}\n    if (z > 1.0{ty}) == (y > x) {{ r.max(y) }} else {{ r.min(y) }}"
