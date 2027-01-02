@@ -14,7 +14,7 @@ use crate.parser.{parse_bytes}
 use crate.manifest.{Dependency, SourceLibrary, dependencies, dir_of, join_path}
 use crate.resolve.{
     BlockConstant, IntegerBinding, LoadedMod, ResolvedProgram, SymEntry, SymKind,
-    array_width, evaluate, expand_use_paths, generic_dimension, integer_binding, integer_type,
+    array_width, build_resolve_index, check_use_visibility, empty_resolve_index, evaluate, expand_use_paths, generic_dimension, integer_binding, integer_type,
     module_target, resolve_type, visible_module,
 }
 use crate.integer.{failed, ready}
@@ -562,6 +562,10 @@ fn clone_items(src: [ItemNode]) -> Vec<ItemNode> {
             is_no_alloc: src[i].is_no_alloc,
             is_trusted: src[i].is_trusted,
             is_step: src[i].is_step,
+            is_once: src[i].is_once,
+            once_bad_attr: src[i].once_bad_attr,
+            is_gpu: src[i].is_gpu,
+            is_linear: src[i].is_linear,
             name: src[i].name.clone(),
             extra: src[i].extra.clone(),
             impl_trait: src[i].impl_trait,
@@ -710,6 +714,7 @@ fn clone_stmts(src: [StmtNode]) -> Vec<StmtNode> {
         out.push(StmtNode {
             kind: src[i].kind,
             is_mut: src[i].is_mut,
+            is_workgroup_var: src[i].is_workgroup_var,
             has_semi: src[i].has_semi,
             op: src[i].op,
             pat: src[i].pat,
@@ -1313,7 +1318,9 @@ fn hash_item_iface(ast: Ast, src: [u8], iu: usize, mut out: String) {
             hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
         }
         .Const => {
-            out.push_str(if ast.items[iu].is_pub { "PCONST:" } else { "CONST:" })
+            out.push_str(if ast.items[iu].is_once { if ast.items[iu].is_pub { "POCONST:" } else { "OCONST:" } }
+                else if ast.items[iu].is_pub { "PCONST:" } else { "CONST:" })
+            if ast.items[iu].once_bad_attr { out.push_str("BAD:") }
             push_len_str(mut out, ast.items[iu].name.as_str())
             hash_ty_node(ast, src, ast.items[iu].ret_ty, mut out)
             out.push_str("=")
@@ -1965,9 +1972,12 @@ fn db_build_resolved(take mods: Vec<LoadedMod>, take libs: Vec<SourceLibrary>, i
         syms: syms,
         imports: imports,
         diags: diags,
+        idx: empty_resolve_index(),
     }
     db_check_dep_scopes(mut prog)
     db_resolve_nominal_keys(mut prog)
+    build_resolve_index(mut prog)
+    check_use_visibility(mut prog)
     db_resolve_integers(mut prog)
     db_resolve_array_lengths(mut prog)
     prog
@@ -2074,7 +2084,9 @@ fn db_register_block_consts(mut prog: ResolvedProgram, mi: usize, b: usize) {
             j += 1usize
         }
         prog.block_constants.push(BlockConstant { owner: mi, item: item, block: b })
-        db_register_int(mut prog, mi, item)
+        if !prog.mods[mi].ast.items[item].is_once {
+            db_register_int(mut prog, mi, item)
+        }
     }
 }
 
@@ -2084,7 +2096,8 @@ fn db_resolve_integers(mut prog: ResolvedProgram) {
         let mut n = 0usize
         while n < prog.mods[mi].ast.top_items.len() {
             let item = prog.mods[mi].ast.top_items[n].to_usize()
-            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } {
+            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } &&
+               !prog.mods[mi].ast.items[item].is_once {
                 db_register_int(mut prog, mi, item)
             }
             n += 1usize

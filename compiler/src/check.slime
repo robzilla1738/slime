@@ -12,7 +12,7 @@ use crate.ast.{
 use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
-use crate.resolve.{evaluate, module_target, visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
+use crate.resolve.{evaluate, find_mod_index, module_target, name_bucket_head, sym_bucket_head, visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_constant, resolve_function, resolve_trait, resolve_type}
 
 pub struct VarBinding {
     pub initializer: u32,
@@ -21,7 +21,17 @@ pub struct VarBinding {
     pub name: String,
     pub ty: String,
     pub is_mut: bool,
+    pub untyped_int_arr: bool,
     pub scope_depth: u32,
+}
+
+pub struct OnceConstDef {
+    pub id: u32,
+    pub mod_idx: usize,
+    pub item_idx: usize,
+    pub name: String,
+    pub ty: String,
+    pub is_copy: bool,
 }
 
 @copy
@@ -84,6 +94,8 @@ pub struct CheckResult {
     pub closure_ids: Vec<u32>,
     pub constants: Vec<LiteralConstant>,
     pub constant_sites: Vec<(usize, usize)>,
+    pub once_consts: Vec<OnceConstDef>,
+    pub once_sites: Vec<(usize, u32)>,
     pub receivers: Vec<ReceiverCall>,
     pub instances: Instances,
     pub imported_calls: Vec<(usize, String)>,
@@ -205,6 +217,12 @@ struct CheckCtx {
     constants: Vec<LiteralConstant>,
     constant_sites: Vec<(usize, usize)>,
     constant_origins: Vec<(usize, usize)>,
+    once_consts: Vec<OnceConstDef>,
+    once_sites: Vec<(usize, u32)>,
+    once_origins: Vec<(usize, usize)>,
+    in_gpu: bool,
+    in_no_alloc: bool,
+    cur_ret_owns_closure: bool,
     receivers: Vec<ReceiverCall>,
     generic_calls: Vec<GenericCall>,
     imported_calls: Vec<(usize, String)>,
@@ -311,8 +329,8 @@ pub fn is_float_ty(t: str) -> bool {
 // Floating intrinsics common to Slime and the C11 math library. Resolve
 // ordinary function declarations first so local and imported names still win.
 pub fn math_arity(name: str) -> u32 {
-    if name == "clamp" { return 3u32 }
-    if name == "min" || name == "max" || name == "atan2" || name == "hypot" || name == "pow" { return 2u32 }
+    if name == "clamp" || name == "fma" { return 3u32 }
+    if name == "min" || name == "max" || name == "atan2" || name == "hypot" || name == "pow" || name == "div_rn" { return 2u32 }
     if name == "abs" || name == "sin" || name == "cos" || name == "tan" ||
        name == "asin" || name == "acos" || name == "atan" ||
        name == "log" || name == "log2" || name == "exp" || name == "exp2" ||
@@ -670,7 +688,7 @@ fn bind_var(mut ctx: CheckCtx, name: str, ty: str, is_mut: bool) {
     ctx.vars.push(VarBinding {
         initializer: NO_NODE,
         closure: NO_NODE, origin: NO_NODE,
-        name: String.from(name), ty: String.from(ty), is_mut: is_mut, scope_depth: ctx.scope_depth,
+        name: String.from(name), ty: String.from(ty), is_mut: is_mut, untyped_int_arr: false, scope_depth: ctx.scope_depth,
     })
 }
 
@@ -684,12 +702,7 @@ fn lookup_var(ctx: CheckCtx, name: str) -> Option<String> {
 }
 
 fn find_mod_idx(prog: ResolvedProgram, mname: str) -> Option<usize> {
-    let mut i = 0usize
-    while i < prog.mods.len() {
-        if prog.mods[i].name.as_str() == mname { return Some(i) }
-        i += 1usize
-    }
-    None
+    find_mod_index(prog, mname)
 }
 
 fn strip_generics(t: str) -> String {
@@ -727,13 +740,14 @@ fn subst_fn_ret_ty(ast: Ast, iu: usize, ret: str, arg_tys: [String]) -> String {
 }
 
 fn function_symbol(prog: ResolvedProgram, name: str, module_name: str) -> Option<usize> {
-    let mut i = 0usize
-    while i < prog.syms.len() {
+    let mut i1 = if module_name.len() > 0usize { sym_bucket_head(prog, module_name, name) } else { name_bucket_head(prog, name) }
+    while i1 != 0u32 {
+        let i = i1.to_usize() - 1usize
         if prog.syms[i].name.as_str() == name && (module_name.len() == 0usize || prog.syms[i].mod_name.as_str() == module_name) {
             let is_fn = match prog.syms[i].kind { .Fn => true, .ExternFn => true, _ => false }
             if is_fn { return Some(i) }
         }
-        i += 1usize
+        i1 = if module_name.len() > 0usize { prog.idx.sym_next[i] } else { prog.idx.name_next[i] }
     }
     None
 }
@@ -1177,6 +1191,50 @@ fn checked_signature(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usi
                 if actuals[i] != "fn" && !tys_compatible(prog, formal.as_str(), actuals[i].as_str()) {
                     ctx.diags.push(diag_new("E0301", "incompatible callback signature", ast.exprs[eu].start, ast.exprs[eu].end))
                 }
+                if i >= offset.to_usize() && i - offset.to_usize() < ast.exprs[eu].list_len.to_usize() {
+                    let arg_id = ast.call_args[(ast.exprs[eu].list_start + (i - offset.to_usize()).to_u32()).to_usize()].value
+                    let cid = ctx.closure_ids[ctx.ty_off + arg_id.to_usize()]
+                    if cid != NO_NODE {
+                        let cu = cid.to_usize()
+                        if ctx.lambdas[cu].module_id == ctx.caller_mod {
+                            let cslot = ctx.ty_off + ctx.lambdas[cu].expr
+                            if ctx.expr_tys[cslot].contains("unknown") && !formal.contains("unknown") {
+                                ctx.expr_tys[cslot] = formal.clone()
+                                ctx.expr_tys[ctx.ty_off + arg_id.to_usize()] = formal.clone()
+                                if match ast.exprs[arg_id.to_usize()].kind { .Path => true, _ => false } {
+                                    let anm = ast.exprs[arg_id.to_usize()].text.clone()
+                                    let mut vi = ctx.vars.len()
+                                    while vi > 0usize {
+                                        vi -= 1usize
+                                        if ctx.vars[vi].name.as_str() == anm.as_str() {
+                                            if ctx.vars[vi].ty.contains("unknown") {
+                                                ctx.vars[vi].ty = formal.clone()
+                                            }
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut has_mut_cap = false
+                        let mut has_noncopy_cap = false
+                        let mut ci = 0usize
+                        while ci < ctx.lambdas[cu].captures.len() {
+                            if ctx.lambdas[cu].captures[ci].writable { has_mut_cap = true }
+                            if !ctx.lambdas[cu].captures[ci].copyable { has_noncopy_cap = true }
+                            ci += 1usize
+                        }
+                        if prog.mods[mi].ast.tys[param.to_usize()].name.as_str() == "Fn" && has_mut_cap {
+                            ctx.diags.push(diag_new("E0405", "cannot pass mutably-capturing closure to `Fn` parameter",
+                                ast.exprs[arg_id.to_usize()].start, ast.exprs[arg_id.to_usize()].end))
+                        }
+                        let is_take = match prog.mods[mi].ast.params[pi].mode { .Take => true, _ => false }
+                        if is_take && (has_mut_cap || has_noncopy_cap) {
+                            ctx.diags.push(diag_new("E0323", "capturing closure borrowing local state cannot be passed by `take`",
+                                ast.exprs[arg_id.to_usize()].start, ast.exprs[arg_id.to_usize()].end))
+                        }
+                    }
+                }
             }
             i += 1usize
         }
@@ -1561,7 +1619,27 @@ fn check_record(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, e
         }
         let want = specialize_type(prog.mods[mi].ast, item, args.as_slice(), formal.as_str())
         let actual = check_expr(prog, ast, mut ctx, ast.field_inits[fi].value, want.as_str())
-        check_lifetime(ast, mut ctx, ast.field_inits[fi].value)
+        let mut field_owns_cb = false
+        if !is_enum {
+            let mut fdi = prog.mods[mi].ast.items[item].fields_start.to_usize()
+            let fde = fdi + prog.mods[mi].ast.items[item].fields_len.to_usize()
+            while fdi < fde {
+                if prog.mods[mi].ast.fields[fdi].name.as_str() == field.as_str() {
+                    let ftid = prog.mods[mi].ast.fields[fdi].ty
+                    if ftid != NO_NODE && match prog.mods[mi].ast.tys[ftid.to_usize()].kind { .FnTy => true, _ => false } {
+                        let fn_nm = prog.mods[mi].ast.tys[ftid.to_usize()].name.clone()
+                        if fn_nm.as_str() == "Fn" || fn_nm.as_str() == "FnMut" || fn_nm.as_str() == "FnOnce" {
+                            field_owns_cb = true
+                        }
+                    }
+                    break
+                }
+                fdi += 1usize
+            }
+        }
+        if !(field_owns_cb && copyable_lambda(ctx, ast.field_inits[fi].value)) {
+            check_lifetime(ast, mut ctx, ast.field_inits[fi].value)
+        }
         if !infer_generic(prog.mods[mi].ast, item, formal.as_str(), actual.as_str(), mut args) {
             ctx.diags.push(diag_new("E0301", "conflicting record type arguments", ast.exprs[eu].start, ast.exprs[eu].end))
         } else {
@@ -1672,8 +1750,9 @@ fn known_record(prog: ResolvedProgram, current: usize, key: str) -> Option<(usiz
     match resolve_type(prog, current, key) {
         Some(pair) => return Some(pair), None => {}
     }
-    let mut i = 0usize
-    while i < prog.syms.len() {
+    let mut i1 = name_bucket_head(prog, key)
+    while i1 != 0u32 {
+        let i = i1.to_usize() - 1usize
         if prog.syms[i].is_pub && prog.syms[i].name.as_str() == key &&
             match prog.syms[i].kind { .Struct => true, _ => false } {
             match find_mod_idx(prog, prog.syms[i].mod_name.as_str()) {
@@ -1684,7 +1763,7 @@ fn known_record(prog: ResolvedProgram, current: usize, key: str) -> Option<(usiz
                 None => {}
             }
         }
-        i += 1usize
+        i1 = prog.idx.name_next[i]
     }
     None
 }
@@ -1710,21 +1789,23 @@ fn lookup_struct_field(prog: ResolvedProgram, current: str, owner: str, field: s
 }
 
 fn is_enum_name(prog: ResolvedProgram, name: str) -> bool {
-    let mut i = 0usize
-    while i < prog.syms.len() {
+    let mut i1 = name_bucket_head(prog, name)
+    while i1 != 0u32 {
+        let i = i1.to_usize() - 1usize
         let is_en = match prog.syms[i].kind { .Enum => true, _ => false }
         if is_en && prog.syms[i].name.as_str() == name { return true }
-        i += 1usize
+        i1 = prog.idx.name_next[i]
     }
     false
 }
 
 fn is_struct_name(prog: ResolvedProgram, name: str) -> bool {
-    let mut i = 0usize
-    while i < prog.syms.len() {
+    let mut i1 = name_bucket_head(prog, name)
+    while i1 != 0u32 {
+        let i = i1.to_usize() - 1usize
         let is_st = match prog.syms[i].kind { .Struct => true, _ => false }
         if is_st && prog.syms[i].name.as_str() == name { return true }
-        i += 1usize
+        i1 = prog.idx.name_next[i]
     }
     false
 }
@@ -1762,18 +1843,6 @@ fn intern_literal(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckC
     ctx.constant_origins.push((mi, item))
     ctx.constants.push(take literal)
     Some(index)
-}
-
-fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
-    let ty = match integer_binding(prog, mi, item) {
-        Some(index) => prog.integers[index].ty.clone(),
-        None => ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty),
-    }
-    match intern_literal(prog, mi, item, mut ctx, ty.as_str()) {
-        Some(index) => ctx.constant_sites.push((ctx.ty_off + eu, index)),
-        None => {}
-    }
-    ty
 }
 
 fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str) -> Option<LiteralConstant> {
@@ -1860,6 +1929,271 @@ pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
         if checked.constant_sites[i].0 == site { return Some(checked.constant_sites[i].1) }
     }
     None
+}
+
+pub fn once_at(checked: CheckResult, site: usize) -> Option<u32> {
+    let mut i = checked.once_sites.len()
+    while i > 0usize {
+        i -= 1usize
+        if checked.once_sites[i].0 == site { return Some(checked.once_sites[i].1) }
+    }
+    None
+}
+
+fn once_storage_rejection(prog: ResolvedProgram, cur_mod: usize, ty: str, mut visited: Vec<String>, depth: u32) -> Option<String> {
+    if depth > 64u32 { return Some(String.from("deeply nested recursive type")) }
+    let t = ty
+    if t == "unknown" || t.len() == 0usize { return Some(String.from("non-concrete type")) }
+    if t == "str" || t.starts_with("view ") || t.starts_with("mut ") || t.starts_with("dyn ") {
+        return Some(String.from("borrowed view or trait object"))
+    }
+    if t.starts_with("fn<") || t.starts_with("Fn(") || t.starts_with("FnMut(") || t.starts_with("FnOnce(") {
+        return Some(String.from("closure or function value"))
+    }
+    if t.starts_with("Secret<") { return Some(String.from("Secret value")) }
+    if t == "AtomicU64" || t == "AtomicBool" || t.starts_with("Chan<") || t.starts_with("Lock<") {
+        return Some(String.from("synchronization primitive"))
+    }
+    if t == "File" || t == "TcpListener" || t == "TcpStream" || t == "UdpSocket" ||
+       t.starts_with("Ptr<") || t.starts_with("MutPtr<") {
+        return Some(String.from("raw pointer or OS handle"))
+    }
+    if is_num_ty(t) || t == "bool" || t == "char" || t == "()" || t == "String" ||
+       is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4" ||
+       t == "IoError" || t == "FmtError" || t == "HistoryError" || t == "TapeError" || t == "CapacityError" {
+        return None
+    }
+    if t.starts_with("[") && t.ends_with("]") {
+        let inner = t[1usize..t.len() - 1usize]
+        if !inner.contains(";") { return Some(String.from("borrowed slice")) }
+        let et = array_elem_ty(t)
+        return once_storage_rejection(prog, cur_mod, et.as_str(), mut visited, depth + 1u32)
+    }
+    if t.starts_with("(") && t.ends_with(")") {
+        let parts = split_top_comma(t[1usize..t.len() - 1usize])
+        let mut i = 0usize
+        while i < parts.len() {
+            match once_storage_rejection(prog, cur_mod, parts[i].as_str(), mut visited, depth + 1u32) {
+                Some(r) => return Some(r),
+                None => {}
+            }
+            i += 1usize
+        }
+        return None
+    }
+    if t.starts_with("Vec<") || t.starts_with("Option<") || t.starts_with("Set<") ||
+       t.starts_with("Box<") || t.starts_with("Shared<") || t.starts_with("Weak<") ||
+       t.starts_with("Wrapping<") || t.starts_with("Saturating<") || t.starts_with("Owned<") {
+        let arg = generic_inner(t)
+        return once_storage_rejection(prog, cur_mod, arg, mut visited, depth + 1u32)
+    }
+    if t.starts_with("Result<") || t.starts_with("Map<") {
+        let parts = split_top_comma(generic_inner(t))
+        let mut i = 0usize
+        while i < parts.len() {
+            match once_storage_rejection(prog, cur_mod, parts[i].as_str(), mut visited, depth + 1u32) {
+                Some(r) => return Some(r),
+                None => {}
+            }
+            i += 1usize
+        }
+        return None
+    }
+    if has_str_in(visited.as_slice(), t) { return None }
+    visited.push(String.from(t))
+    let head = base_type_head(t)
+    let args = if t.contains("<") { split_top_comma(generic_inner(t)) } else { Vec.new() }
+    let mut ai = 0usize
+    while ai < args.len() {
+        match once_storage_rejection(prog, cur_mod, args[ai].as_str(), mut visited, depth + 1u32) {
+            Some(r) => return Some(r),
+            None => {}
+        }
+        ai += 1usize
+    }
+    match resolve_type(prog, cur_mod, head) {
+        Some((smi, sii)) => {
+            if prog.mods[smi].ast.items[sii].is_linear {
+                return Some(String.from("@linear type"))
+            }
+            match prog.mods[smi].ast.items[sii].kind {
+                .Struct => {
+                    let fs = prog.mods[smi].ast.items[sii].fields_start.to_usize()
+                    let fl = prog.mods[smi].ast.items[sii].fields_len.to_usize()
+                    let mut fi = 0usize
+                    while fi < fl {
+                        let fty = specialize_type(prog.mods[smi].ast, sii, args.as_slice(), ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[fs + fi].ty).as_str())
+                        match once_storage_rejection(prog, smi, fty.as_str(), mut visited, depth + 1u32) {
+                            Some(r) => return Some(r),
+                            None => {}
+                        }
+                        fi += 1usize
+                    }
+                    None
+                }
+                .Enum => {
+                    let vs = prog.mods[smi].ast.items[sii].fields_start.to_usize()
+                    let vl = prog.mods[smi].ast.items[sii].fields_len.to_usize()
+                    let mut vi = 0usize
+                    while vi < vl {
+                        let f0 = prog.mods[smi].ast.variants[vs + vi].fields_start.to_usize()
+                        let fl = prog.mods[smi].ast.variants[vs + vi].fields_len.to_usize()
+                        let mut fi = 0usize
+                        while fi < fl {
+                            let fty = specialize_type(prog.mods[smi].ast, sii, args.as_slice(), ty_to_str(prog.mods[smi].ast, prog.mods[smi].ast.fields[f0 + fi].ty).as_str())
+                            match once_storage_rejection(prog, smi, fty.as_str(), mut visited, depth + 1u32) {
+                                Some(r) => return Some(r),
+                                None => {}
+                            }
+                            fi += 1usize
+                        }
+                        vi += 1usize
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    }
+}
+
+fn ensure_once_const(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx) -> Option<u32> {
+    let mut i = 0usize
+    while i < ctx.once_origins.len() {
+        if ctx.once_origins[i].0 == mi && ctx.once_origins[i].1 == item {
+            return Some(i.to_u32())
+        }
+        i += 1usize
+    }
+    let ret_tid = prog.mods[mi].ast.items[item].ret_ty
+    let body = prog.mods[mi].ast.items[item].body
+    let cname = prog.mods[mi].ast.items[item].name.clone()
+    let ist = prog.mods[mi].ast.items[item].start
+    let ien = prog.mods[mi].ast.items[item].end
+    if body == NO_NODE {
+        ctx.diags.push(diag_new("E0321", "`@once const` requires an initializer", ist, ien))
+        return None
+    }
+    let mut declared = if ret_tid != NO_NODE { ty_to_str(prog.mods[mi].ast, ret_tid) } else { String.from("unknown") }
+    if declared != "unknown" {
+        let mut seen: Vec<String> = Vec.new()
+        match once_storage_rejection(prog, mi, declared.as_str(), mut seen, 0u32) {
+            Some(reason) => {
+                let mut msg = String.from("`@once const "); msg.push_str(cname.as_str())
+                msg.push_str("` cannot store "); msg.push_str(reason.as_str())
+                ctx.diags.push(diag_new("E0330", msg.as_str(), ist, ien))
+            }
+            None => {}
+        }
+    }
+    let id = ctx.once_consts.len().to_u32()
+    let placeholder_copy = declared != "unknown" && check_copy_argument(prog, ctx, declared.as_str())
+    ctx.once_origins.push((mi, item))
+    ctx.once_consts.push(OnceConstDef {
+        id: id, mod_idx: mi, item_idx: item, name: cname.clone(),
+        ty: declared.clone(), is_copy: placeholder_copy,
+    })
+    // Save caller context while checking the `@once const` initializer in an isolated scope.
+    let mut saved_vars: Vec<VarBinding> = Vec.new()
+    swap(mut ctx.vars, mut saved_vars)
+    let saved_depth = ctx.scope_depth
+    let mut saved_ret = declared.clone()
+    swap(mut ctx.cur_ret_ty, mut saved_ret)
+    let mut saved_self = String.new()
+    swap(mut ctx.cur_self_ty, mut saved_self)
+    let mut saved_mod = prog.mods[mi].name.clone()
+    swap(mut ctx.cur_mod, mut saved_mod)
+    let saved_cmod = ctx.caller_mod
+    let saved_citem = ctx.caller_item
+    let saved_off = ctx.ty_off
+    let saved_gpu = ctx.in_gpu
+    let saved_no_alloc = ctx.in_no_alloc
+    let saved_ret_cb = ctx.cur_ret_owns_closure
+    let mut saved_closures: Vec<usize> = Vec.new()
+    swap(mut ctx.active_closures, mut saved_closures)
+    let mut saved_tp: Vec<String> = Vec.new()
+    swap(mut ctx.ty_params, mut saved_tp)
+    let mut saved_cp: Vec<String> = Vec.new()
+    swap(mut ctx.copy_params, mut saved_cp)
+    ctx.scope_depth = 0u32
+    ctx.caller_mod = mi
+    ctx.caller_item = item
+    // Compute exact offset of module `mi` in `ctx.expr_tys`.
+    let mut off = 0usize
+    let mut k = 0usize
+    while k < mi {
+        off += prog.mods[k].ast.exprs.len()
+        k += 1usize
+    }
+    ctx.ty_off = off
+    ctx.in_gpu = false
+    ctx.in_no_alloc = false
+    ctx.cur_ret_owns_closure = false
+    let got = check_expr(prog, prog.mods[mi].ast, mut ctx, body, declared.as_str())
+    if declared != "unknown" && !tys_compatible(prog, declared.as_str(), got.as_str()) {
+        let mut msg = String.from("type mismatch in `@once const`: expected `")
+        msg.push_str(declared.as_str()); msg.push_str("`, found `"); msg.push_str(got.as_str()); msg.push_str("`")
+        ctx.diags.push(diag_new("E0301", msg.as_str(), ist, ien))
+    }
+    if declared == "unknown" {
+        declared = got.clone()
+        let mut seen2: Vec<String> = Vec.new()
+        match once_storage_rejection(prog, mi, declared.as_str(), mut seen2, 0u32) {
+            Some(reason) => {
+                let mut msg = String.from("`@once const "); msg.push_str(cname.as_str())
+                msg.push_str("` cannot store "); msg.push_str(reason.as_str())
+                ctx.diags.push(diag_new("E0330", msg.as_str(), ist, ien))
+            }
+            None => {}
+        }
+    }
+    ctx.once_consts[id.to_usize()].ty = declared.clone()
+    ctx.once_consts[id.to_usize()].is_copy = declared != "unknown" && check_copy_argument(prog, ctx, declared.as_str())
+    swap(mut ctx.vars, mut saved_vars)
+    ctx.scope_depth = saved_depth
+    swap(mut ctx.cur_ret_ty, mut saved_ret)
+    swap(mut ctx.cur_self_ty, mut saved_self)
+    swap(mut ctx.cur_mod, mut saved_mod)
+    ctx.caller_mod = saved_cmod
+    ctx.caller_item = saved_citem
+    ctx.ty_off = saved_off
+    ctx.in_gpu = saved_gpu
+    ctx.in_no_alloc = saved_no_alloc
+    ctx.cur_ret_owns_closure = saved_ret_cb
+    swap(mut ctx.active_closures, mut saved_closures)
+    swap(mut ctx.ty_params, mut saved_tp)
+    swap(mut ctx.copy_params, mut saved_cp)
+    Some(id)
+}
+
+fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+    if prog.mods[mi].ast.items[item].is_once {
+        if ctx.in_gpu {
+            ctx.diags.push(diag_new("E0510", "cannot read `@once const` inside a `@gpu` function",
+                prog.mods[ctx.caller_mod].ast.exprs[eu].start, prog.mods[ctx.caller_mod].ast.exprs[eu].end))
+        }
+        if ctx.in_no_alloc {
+            ctx.diags.push(diag_new("E_ALLOC_IN_NO_ALLOC", "cannot read `@once const` inside a `@no_alloc` function",
+                prog.mods[ctx.caller_mod].ast.exprs[eu].start, prog.mods[ctx.caller_mod].ast.exprs[eu].end))
+        }
+        match ensure_once_const(prog, mi, item, mut ctx) {
+            Some(id) => {
+                ctx.once_sites.push((ctx.ty_off + eu, id))
+                return ctx.once_consts[id.to_usize()].ty.clone()
+            }
+            None => return ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty),
+        }
+    }
+    let ty = match integer_binding(prog, mi, item) {
+        Some(index) => prog.integers[index].ty.clone(),
+        None => ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty),
+    }
+    match intern_literal(prog, mi, item, mut ctx, ty.as_str()) {
+        Some(index) => ctx.constant_sites.push((ctx.ty_off + eu, index)),
+        None => {}
+    }
+    ty
 }
 
 fn uses_local(ast: Ast, ctx: CheckCtx, eid: u32) -> bool {
@@ -2115,6 +2449,35 @@ fn cap_call_ret(cap: str, method: str) -> Option<String> {
         return Some(String.from("Result<(),IoError>"))
     }
     if cap == "Console" && method == "eprintln" { return Some(String.from("()")) }
+    if cap == "Clock" {
+        if method == "delta_secs" { return Some(String.from("f32")) }
+        if method == "is_expired" { return Some(String.from("bool")) }
+        if method == "sleep_ms" { return Some(String.from("()")) }
+        if method == "now_ns" || method == "unix_ms" || method == "sleep_until_ns" ||
+           method == "poll_ready_timers" || method == "deadline_after_ns" ||
+           method == "now_ms" || method == "monotonic_ns" {
+            return Some(String.from("u64"))
+        }
+    }
+    if cap == "Env" {
+        if method == "get" || method == "var" { return Some(String.from("Option<String>")) }
+        if method == "args" { return Some(String.from("Vec<String>")) }
+        if method == "current_dir" { return Some(String.from("Result<String,IoError>")) }
+    }
+    if cap == "Random" {
+        if method == "u32" { return Some(String.from("u32")) }
+        if method == "u64" { return Some(String.from("u64")) }
+        if method == "f32" { return Some(String.from("f32")) }
+        if method == "f64" { return Some(String.from("f64")) }
+        if method == "bytes" { return Some(String.from("Result<Vec<u8>,IoError>")) }
+    }
+    if cap == "Net" {
+        if method == "tcp_listen" { return Some(String.from("Result<TcpListener,IoError>")) }
+        if method == "tcp_connect" { return Some(String.from("Result<TcpStream,IoError>")) }
+    }
+    if cap == "Gpu" && (method == "workgroup_barrier" || method == "storage_barrier") {
+        return Some(String.from("()"))
+    }
     // Z03-IDE Stdio seam
     if cap == "Stdio" {
         if method == "read_bytes" { return Some(String.from("Result<Vec<u8>,IoError>")) }
@@ -2211,8 +2574,29 @@ fn bind_pat(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, pid: u32, ty: st
         }
         .Ident => {
             let nm = ast.pats[pu].name.clone()
+            match resolve_constant(prog, ctx.caller_mod, nm.as_str()) {
+                Some((cmi, citem)) => {
+                    if prog.mods[cmi].ast.items[citem].is_once {
+                        ctx.diags.push(diag_new("E0301", "`@once const` cannot be used as a match pattern",
+                            ast.pats[pu].start, ast.pats[pu].end))
+                    }
+                }
+                None => {}
+            }
             let pm = is_mut || ast.pats[pu].is_mut
             bind_var(mut ctx, nm.as_str(), ty, pm)
+        }
+        .Path => {
+            let nm = ast.pats[pu].name.clone()
+            match resolve_constant(prog, ctx.caller_mod, nm.as_str()) {
+                Some((cmi, citem)) => {
+                    if prog.mods[cmi].ast.items[citem].is_once {
+                        ctx.diags.push(diag_new("E0301", "`@once const` cannot be used as a match pattern",
+                            ast.pats[pu].start, ast.pats[pu].end))
+                    }
+                }
+                None => {}
+            }
         }
         .Variant => {
             if kl > 0u32 {
@@ -2337,11 +2721,26 @@ fn borrowed_lambda(ctx: CheckCtx, expr: u32) -> bool {
     id != NO_NODE && ctx.lambdas[id.to_usize()].captures.len() > 0usize
 }
 
+fn copyable_lambda(ctx: CheckCtx, expr: u32) -> bool {
+    if expr == NO_NODE { return false }
+    let id = ctx.closure_ids[ctx.ty_off + expr.to_usize()]
+    if id == NO_NODE { return false }
+    let cu = id.to_usize()
+    let mut i = 0usize
+    while i < ctx.lambdas[cu].captures.len() {
+        if ctx.lambdas[cu].captures[i].writable || !ctx.lambdas[cu].captures[i].copyable {
+            return false
+        }
+        i += 1usize
+    }
+    true
+}
+
 fn check_lifetime(ast: Ast, mut ctx: CheckCtx, expr: u32) {
     if expr == NO_NODE { return }
     let origin = ctx.origins[ctx.ty_off + expr.to_usize()]
     if origin != NO_NODE { ctx.escaped.push((ctx.caller_mod, origin)) }
-    if borrowed_lambda(ctx, expr) {
+    if borrowed_lambda(ctx, expr) && !(ctx.cur_ret_owns_closure && copyable_lambda(ctx, expr)) {
         let e = expr.to_usize()
         ctx.diags.push(diag_new("E0409", "capturing closure cannot escape its enclosing scope", ast.exprs[e].start, ast.exprs[e].end))
     }
@@ -2442,6 +2841,84 @@ fn record_binding(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, name: str
     }
 }
 
+fn is_untyped_int_elem(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Int => ast.exprs[eu].suffix.len() == 0usize,
+        .Unary => ast.exprs[eu].u32_val == 0u32 && is_untyped_int_elem(ast, ast.exprs[eu].a),
+        _ => false,
+    }
+}
+
+fn is_untyped_int_array(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
+    let eu = eid.to_usize()
+    if !match ast.exprs[eu].kind { .Array => true, _ => false } { return false }
+    if ast.exprs[eu].bool_val { return is_untyped_int_elem(ast, ast.exprs[eu].a) }
+    if ast.exprs[eu].list_len == 0u32 { return false }
+    let mut i = 0u32
+    while i < ast.exprs[eu].list_len {
+        if !is_untyped_int_elem(ast, ast.expr_ids[(ast.exprs[eu].list_start + i).to_usize()]) { return false }
+        i += 1u32
+    }
+    true
+}
+
+fn untyped_int_elem_fits(ast: Ast, eid: u32, ty: str) -> bool {
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Int => integer_fits(ty, ast.exprs[eu].base, ast.exprs[eu].text.as_str(), false),
+        .Unary => {
+            let a = ast.exprs[eu].a.to_usize()
+            integer_fits(ty, ast.exprs[a].base, ast.exprs[a].text.as_str(), true)
+        }
+        _ => false,
+    }
+}
+
+fn untyped_int_array_fits(ast: Ast, eid: u32, ty: str) -> bool {
+    let eu = eid.to_usize()
+    if ast.exprs[eu].bool_val { return untyped_int_elem_fits(ast, ast.exprs[eu].a, ty) }
+    let mut i = 0u32
+    while i < ast.exprs[eu].list_len {
+        if !untyped_int_elem_fits(ast, ast.expr_ids[(ast.exprs[eu].list_start + i).to_usize()], ty) { return false }
+        i += 1u32
+    }
+    true
+}
+
+fn refine_int_array_local(ast: Ast, mut ctx: CheckCtx, arg: u32, rt: str, re: str) -> bool {
+    if arg == NO_NODE || arg.to_usize() >= ast.exprs.len() { return false }
+    if !match ast.exprs[arg.to_usize()].kind { .Path => true, _ => false } { return false }
+    let name = ast.exprs[arg.to_usize()].text.clone()
+    let mut vi = ctx.vars.len()
+    while vi > 0usize {
+        vi -= 1usize
+        if ctx.vars[vi].name.as_str() == name.as_str() {
+            if !ctx.vars[vi].untyped_int_arr { return false }
+            let decl = ctx.vars[vi].initializer
+            if decl == NO_NODE || !untyped_int_array_fits(ast, decl, re) { return false }
+            let du = decl.to_usize()
+            set_expr_ty(mut ctx, decl, rt)
+            if ast.exprs[du].bool_val {
+                set_expr_ty(mut ctx, ast.exprs[du].a, re)
+            } else {
+                let mut ei = 0u32
+                while ei < ast.exprs[du].list_len {
+                    set_expr_ty(mut ctx, ast.expr_ids[(ast.exprs[du].list_start + ei).to_usize()], re)
+                    ei += 1u32
+                }
+            }
+            set_expr_ty(mut ctx, arg, rt)
+            ctx.vars[vi].ty = String.from(rt)
+            ctx.vars[vi].untyped_int_arr = false
+            return true
+        }
+    }
+    false
+}
+
 fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, expected: str) -> String {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return String.from("()") }
     push_scope(mut ctx)
@@ -2462,25 +2939,32 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
         let s_en = ast.stmts[su].end
         match sk {
             .Let => {
-                check_dimension_scope(ast, mut ctx, s_ty)
-                let ann = if s_ty != NO_NODE { ty_to_str(ast, s_ty) } else { String.from("unknown") }
-                let got = check_expr(prog, ast, mut ctx, s_ex, ann.as_str())
-                let bound = if s_ty != NO_NODE {
-                    if !tys_compatible(prog, ann.as_str(), got.as_str()) {
-                        let mut msg = String.from("type mismatch in `let`: expected `")
-                        msg.push_str(ann.as_str()); msg.push_str("`, found `"); msg.push_str(got.as_str()); msg.push_str("`")
-                        ctx.diags.push(diag_new("E0301", msg.as_str(), s_st, s_en))
-                    }
-                    ann
-                } else { got }
-                if s_else != NO_NODE { let _ = check_block(prog, ast, mut ctx, s_else, "never") }
-                bind_pat(prog, ast, mut ctx, s_pat, bound.as_str(), s_mut)
-                if s_ex != NO_NODE && ctx.vars.len() > 0usize && match ast.pats[s_pat.to_usize()].kind { .Ident => true, _ => false } {
-                    let last = ctx.vars.len() - 1usize
-                    if ctx.vars[last].name == ast.pats[s_pat.to_usize()].name {
-                        ctx.vars[last].initializer = s_ex
-                        ctx.vars[last].closure = ctx.closure_ids[ctx.ty_off + s_ex.to_usize()]
-                        ctx.vars[last].origin = ctx.origins[ctx.ty_off + s_ex.to_usize()]
+                if ast.stmts[su].is_workgroup_var {
+                    check_dimension_scope(ast, mut ctx, s_ty)
+                    let ann = if s_ty != NO_NODE { ty_to_str(ast, s_ty) } else { String.from("unknown") }
+                    bind_pat(prog, ast, mut ctx, s_pat, ann.as_str(), true)
+                } else {
+                    check_dimension_scope(ast, mut ctx, s_ty)
+                    let ann = if s_ty != NO_NODE { ty_to_str(ast, s_ty) } else { String.from("unknown") }
+                    let got = check_expr(prog, ast, mut ctx, s_ex, ann.as_str())
+                    let bound = if s_ty != NO_NODE {
+                        if !tys_compatible(prog, ann.as_str(), got.as_str()) {
+                            let mut msg = String.from("type mismatch in `let`: expected `")
+                            msg.push_str(ann.as_str()); msg.push_str("`, found `"); msg.push_str(got.as_str()); msg.push_str("`")
+                            ctx.diags.push(diag_new("E0301", msg.as_str(), s_st, s_en))
+                        }
+                        ann
+                    } else { got }
+                    if s_else != NO_NODE { let _ = check_block(prog, ast, mut ctx, s_else, "never") }
+                    bind_pat(prog, ast, mut ctx, s_pat, bound.as_str(), s_mut)
+                    if s_ex != NO_NODE && ctx.vars.len() > 0usize && match ast.pats[s_pat.to_usize()].kind { .Ident => true, _ => false } {
+                        let last = ctx.vars.len() - 1usize
+                        if ctx.vars[last].name == ast.pats[s_pat.to_usize()].name {
+                            ctx.vars[last].initializer = s_ex
+                            ctx.vars[last].untyped_int_arr = s_ty == NO_NODE && is_untyped_int_array(ast, s_ex)
+                            ctx.vars[last].closure = ctx.closure_ids[ctx.ty_off + s_ex.to_usize()]
+                            ctx.vars[last].origin = ctx.origins[ctx.ty_off + s_ex.to_usize()]
+                        }
                     }
                 }
             }
@@ -2494,10 +2978,13 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
                 } else if lt.starts_with("[") && lt.ends_with("]") && rt.starts_with("[") && rt.ends_with("]") {
                     let le = array_elem_ty(lt.as_str())
                     let re = array_elem_ty(rt.as_str())
-                    if ((le == "float" && is_float_ty(re.as_str())) || (le == "int" && is_int_ty(re.as_str()))) &&
-                       lt.len() > le.len() + 2usize && rt.len() > re.len() + 2usize &&
-                       lt.as_str()[le.len() + 1usize..lt.len() - 1usize] == rt.as_str()[re.len() + 1usize..rt.len() - 1usize] {
+                    let same_len = lt.len() > le.len() + 2usize && rt.len() > re.len() + 2usize &&
+                        lt.as_str()[le.len() + 1usize..lt.len() - 1usize] == rt.as_str()[re.len() + 1usize..rt.len() - 1usize]
+                    if same_len && ((le == "float" && is_float_ty(re.as_str())) || (le == "int" && is_int_ty(re.as_str()))) {
                         refine_call_local(ast, mut ctx, s_ex, rt.as_str())
+                        lt = rt.clone()
+                    } else if same_len && le == "i32" && is_int_ty(re.as_str()) &&
+                              refine_int_array_local(ast, mut ctx, s_ex, rt.as_str(), re.as_str()) {
                         lt = rt.clone()
                     }
                 }
@@ -2506,6 +2993,13 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
                     let mut msg = String.from("type mismatch in assignment: expected `")
                     msg.push_str(lt.as_str()); msg.push_str("`, found `"); msg.push_str(rt.as_str()); msg.push_str("`")
                     ctx.diags.push(diag_new("E0301", msg.as_str(), s_st, s_en))
+                }
+            }
+            .Item => {
+                if s_ex != NO_NODE && s_ex.to_usize() < ast.items.len() &&
+                   match ast.items[s_ex.to_usize()].kind { .Const => true, _ => false } &&
+                   ast.items[s_ex.to_usize()].is_once {
+                    let _ = ensure_once_const(prog, ctx.caller_mod, s_ex.to_usize(), mut ctx)
                 }
             }
             .Expr => { let _ = check_expr(prog, ast, mut ctx, s_ex, "unknown") }
@@ -2682,7 +3176,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     None => match constant_reference(prog, ctx.caller_mod, eu) {
                         Some((mi, item)) => { ty = bind_constant(prog, mi, item, mut ctx, eu) }
                         None => {
-                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "AtomicU64" || ns == "Secret" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
+                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Env" || ns == "Random" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "AtomicU64" || ns == "Secret" || ns == "OnceLock" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
                             } else {
                                 match resolve_function(prog, ctx.caller_mod, ns) {
@@ -2914,6 +3408,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                         ty = if is_int_ty(expected) { String.from(expected) } else { String.from("i32") }
                                         set_expr_ty(mut ctx, ast.call_args[els.to_usize()].value, ty.as_str())
                                     }
+                                } else if fn_name == "workgroup_barrier" || fn_name == "storage_barrier" {
+                                    ty = String.from("()")
+                                } else if fn_name == "atomicAdd" || fn_name == "atomicMin" || fn_name == "atomicMax" || fn_name == "atomicExchange" {
+                                    ty = if arg_tys.len() >= 2usize { arg_tys[1usize].clone() } else { String.from("u32") }
                                 } else if arity > 0u32 {
                                     ty = check_math(ast, mut ctx, eu, arg_tys.as_slice(), arity, expected)
                                 }
@@ -3173,6 +3671,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 if match ast.exprs[arg.to_usize()].kind { .Closure => true, _ => false } {
                     if base_ty == "Tape" && etext == "generate" && i == 1usize {
                         contextual = String.from("fn<unknown,u32>")
+                    } else if base_ty.starts_with("Tape<") && etext == "shift" && ell == 4u32 && (i == 0usize || i == 1usize) {
+                        let telem = unwrap_generic_arg(base_ty.as_str(), "Tape<")
+                        contextual = String.from("fn<bool,")
+                        contextual.push_str(telem.as_str()); contextual.push_str(">")
                     } else if replay_run && replay_run_parts.len() == 2usize && (etext == "first" || etext == "contains") && i == 0usize {
                         contextual = String.from("fn<bool,")
                         contextual.push_str(replay_run_parts[0usize].as_str()); contextual.push_str(">")
@@ -3185,7 +3687,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
                 let tick_hint = if (base_ty == "Tape" && (etext == "generate" || etext == "get") && i == 0usize) ||
                     (replay_run && (etext == "at" || etext == "branch") && i == 0usize) ||
-                    (base_ty.starts_with("Branch<") && etext == "run" && i == 0usize) { "u32" } else { "" }
+                    (base_ty.starts_with("Branch<") && etext == "run" && i == 0usize) { "u32" }
+                    else if base_ty.starts_with("Tape<") && etext == "shift" && ((ell == 1u32 && i == 0usize) || (ell == 4u32 && i == 3usize)) { "i64" }
+                    else { "" }
                 let param = if tick_hint.len() > 0usize { tick_hint }
                     else if i < fields.len() { fields[i].as_str() } else if i < storage.len() { storage[i].as_str() }
                     else if contextual.starts_with("fn<") { contextual.as_str() } else { hint }
@@ -3473,8 +3977,25 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     None => match lookup_method_sig(prog, base_ty.as_str(), m) {
                         Some(rt) => { ty = rt }
                         None => {
-                        if is_enum_name(prog, base_ty.as_str()) {
-                            ty = enum_constructor(prog, ast, mut ctx, eu, base_ty.as_str(), expected)
+                        match lookup_struct_field(prog, ctx.cur_mod.as_str(), base_ty.as_str(), m) {
+                            Some(ft) => {
+                                if ft.starts_with("fn<") {
+                                    let fparts = split_top_comma(generic_inner(ft.as_str()))
+                                    if fparts.len() > 0usize {
+                                        if ell.to_usize() + 1usize != fparts.len() {
+                                            ctx.diags.push(diag_new("E0309", "wrong callback argument count", est, een))
+                                        }
+                                        ty = fparts[0usize].clone()
+                                    }
+                                } else if is_enum_name(prog, base_ty.as_str()) {
+                                    ty = enum_constructor(prog, ast, mut ctx, eu, base_ty.as_str(), expected)
+                                }
+                            }
+                            None => {
+                                if is_enum_name(prog, base_ty.as_str()) {
+                                    ty = enum_constructor(prog, ast, mut ctx, eu, base_ty.as_str(), expected)
+                                }
+                            }
                         }
                     }
                     }
@@ -4229,6 +4750,16 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     push_scope(mut ctx)
     ctx.caller_item = iu
     ctx.cur_self_ty = String.from(self_ty)
+    let saved_gpu = ctx.in_gpu
+    let saved_no_alloc = ctx.in_no_alloc
+    let saved_ret_cb = ctx.cur_ret_owns_closure
+    ctx.in_gpu = ast.items[iu].is_gpu
+    ctx.in_no_alloc = ast.items[iu].is_no_alloc
+    let rtid = ast.items[iu].ret_ty
+    ctx.cur_ret_owns_closure = rtid != NO_NODE && match ast.tys[rtid.to_usize()].kind { .FnTy => {
+        let rnm = ast.tys[rtid.to_usize()].name.clone()
+        rnm.as_str() == "Fn" || rnm.as_str() == "FnMut" || rnm.as_str() == "FnOnce"
+    }, _ => false }
     let ret = ty_to_str(ast, ast.items[iu].ret_ty)
     ctx.cur_ret_ty = ret.clone()
     ctx.ty_params = Vec.new()
@@ -4259,6 +4790,9 @@ fn check_fn(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, iu: usize, self_
     }
     ctx.ty_params = Vec.new()
     ctx.copy_params = Vec.new()
+    ctx.in_gpu = saved_gpu
+    ctx.in_no_alloc = saved_no_alloc
+    ctx.cur_ret_owns_closure = saved_ret_cb
     pop_scope(mut ctx)
 }
 
@@ -4364,7 +4898,9 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),
         lambdas: Vec.new(), closure_ids: Vec.new(), active_closures: Vec.new(),
-        constants: Vec.new(), constant_sites: Vec.new(), constant_origins: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        constants: Vec.new(), constant_sites: Vec.new(), constant_origins: Vec.new(),
+        once_consts: Vec.new(), once_sites: Vec.new(), once_origins: Vec.new(), in_gpu: false, in_no_alloc: false, cur_ret_owns_closure: false,
+        receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         in_cleanup: false, cleanup_loops: Vec.new(),
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
@@ -4372,29 +4908,38 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
     }
     let mut links: Vec<GenericCall> = Vec.new()
     let mut offsets: Vec<u32> = Vec.new()
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        ctx.caller_mod = mi
-        ctx.cur_mod = prog.mods[mi].name.clone()
-        ctx.ty_off = ctx.expr_tys.len()
+    let mut mi0 = 0usize
+    while mi0 < prog.mods.len() {
         offsets.push(ctx.expr_tys.len().to_u32())
-        let mut ei = 0usize
-        while ei < prog.mods[mi].ast.exprs.len() {
+        let mut ei0 = 0usize
+        let elen = prog.mods[mi0].ast.exprs.len()
+        while ei0 < elen {
             ctx.closure_ids.push(NO_NODE)
             ctx.origins.push(NO_NODE)
             ctx.expr_tys.push(String.from("unknown"))
             ctx.view_sources.push(NO_NODE)
             ctx.module_calls.push(false)
-            ei += 1usize
+            ei0 += 1usize
         }
+        mi0 += 1usize
+    }
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        ctx.caller_mod = mi
+        ctx.cur_mod = prog.mods[mi].name.clone()
+        ctx.ty_off = offsets[mi].to_usize()
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
             let iu = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iu].kind {
                 .Const => {
-                    let ty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
-                    if ty.starts_with("[") {
-                        let _ = intern_literal(prog, mi, iu, mut ctx, ty.as_str())
+                    if prog.mods[mi].ast.items[iu].is_once {
+                        let _ = ensure_once_const(prog, mi, iu, mut ctx)
+                    } else {
+                        let ty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                        if ty.starts_with("[") {
+                            let _ = intern_literal(prog, mi, iu, mut ctx, ty.as_str())
+                        }
                     }
                 }
                 .Enum => {
@@ -4469,5 +5014,5 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         li += 1usize
     }
     let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, payload_views: Vec.new(), module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
+    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, once_consts: ctx.once_consts, once_sites: ctx.once_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, payload_views: Vec.new(), module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }

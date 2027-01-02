@@ -1671,9 +1671,57 @@ struct Environment {
     changed: Vec<bool>,
 }
 
+fn is_imm_copy_scalar(v: Val) -> bool {
+    match v.kind {
+        .Int => true,
+        .UInt => true,
+        .F32 => true,
+        .F64 => true,
+        .Bool => true,
+        .Char => true,
+        .Unit => true,
+        _ => false,
+    }
+}
+
 fn bind_environment(m: MirModule, fi: usize, rvi: usize, depth: u32, locals: [Val], mut env: Vec<Environment>) -> (bool, Val, String) {
     let start = m.funcs[fi].rvals[rvi].ops_start.to_usize()
     let count = m.funcs[fi].rvals[rvi].ops_len.to_usize()
+    let cname = m.funcs[fi].rvals[rvi].name.clone()
+    let mut all_imm_copy = count > 0usize
+    match find_func(m, cname.as_str(), m.funcs[fi].mod_name.as_str()) {
+        Some(tfi) => {
+            let pc = m.funcs[tfi].param_count.to_usize()
+            if pc < count { all_imm_copy = false }
+            else {
+                let mut k = 0usize
+                while k < count {
+                    let lid = m.funcs[fi].ops[start + k].u32_val.to_usize()
+                    if !match m.funcs[fi].ops[start + k].kind { .Local => true, _ => false } || lid >= locals.len() ||
+                       m.funcs[tfi].locals[pc - count + k].is_mut ||
+                       match m.funcs[tfi].locals[pc - count + k].mode { .Mut => true, _ => false } ||
+                       !is_imm_copy_scalar(locals[lid]) {
+                        all_imm_copy = false; break
+                    }
+                    k += 1usize
+                }
+            }
+        }
+        None => { all_imm_copy = false }
+    }
+    if all_imm_copy {
+        let mut value = val_unit()
+        value.kind = .Function
+        value.s = cname
+        value.c = 0u32
+        let mut i = 0usize
+        while i < count {
+            let lid = m.funcs[fi].ops[start + i].u32_val.to_usize()
+            value.kids.push(clone_val(locals[lid]))
+            i += 1usize
+        }
+        return (true, value, String.new())
+    }
     let mut record = Environment { depth: depth, site: rvi, local_ids: Vec.new(), values: Vec.new(), changed: Vec.new() }
     let mut i = 0usize
     while i < count {
@@ -1816,7 +1864,8 @@ fn replay_step_once(m: MirModule, step_fi: usize, world: Val, input: Val, has_pa
     if has_params && m.funcs[step_fi].param_count >= 3u32 { sargs.push(clone_val(params)) }
     let first_mut = m.funcs[step_fi].locals.len() > 0usize &&
         (m.funcs[step_fi].locals[0usize].is_mut || match m.funcs[step_fi].locals[0usize].mode { .Mut => true, _ => false })
-    let (ok, rv, err) = invoke(m, step_fi, 0u32, mut sargs, mut stdout, depth, mut runtime)
+    let empty_caps: Vec<Val> = Vec.new()
+    let (ok, rv, err) = invoke(m, step_fi, 0u32, empty_caps.as_slice(), mut sargs, mut stdout, depth, mut runtime)
     if !ok { return (false, val_unit(), err) }
     if first_mut { return (true, clone_val(sargs[0usize]), String.new()) }
     (true, rv, String.new())
@@ -1877,6 +1926,8 @@ struct Runtime {
     tapes: Vec<ReplayTape>,
     runs: Vec<ReplayRun>,
     branches: Vec<ReplayBranch>,
+    once_states: Vec<u8>,
+    once_vals: Vec<Val>,
 }
 
 fn unwind(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
@@ -1935,7 +1986,7 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
     (true, rv, String.new())
 }
 
-fn invoke(m: MirModule, tfi: usize, handle: u32, mut cargs: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
+fn invoke(m: MirModule, tfi: usize, handle: u32, inline_caps: [Val], mut cargs: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime) -> (bool, Val, String) {
     let explicit = cargs.len()
     if handle != 0u32 {
         let id = (handle - 1u32).to_usize()
@@ -1943,6 +1994,12 @@ fn invoke(m: MirModule, tfi: usize, handle: u32, mut cargs: Vec<Val>, mut stdout
         let mut i = 0usize
         while i < runtime.env[id].values.len() {
             cargs.push(clone_val(runtime.env[id].values[i]))
+            i += 1usize
+        }
+    } else if inline_caps.len() > 0usize {
+        let mut i = 0usize
+        while i < inline_caps.len() {
+            cargs.push(clone_val(inline_caps[i]))
             i += 1usize
         }
     }
@@ -2000,7 +2057,7 @@ fn visit_table(m: MirModule, fi: usize, os: u32, ol: u32, name: str, mut locals:
         if ids { args.push(row_handle(locals[lid], j)) }
         let second = args.len()
         if paired { args.push(clone_val(locals[lid].kids[j])) }
-        let (ok, result, error) = invoke(m, tfi, callback.c, mut args, mut stdout, depth, mut runtime)
+        let (ok, result, error) = invoke(m, tfi, callback.c, callback.kids.as_slice(), mut args, mut stdout, depth, mut runtime)
         locals[lid].kids[i] = clone_val(args[first])
         if paired { locals[lid].kids[j] = clone_val(args[second]) }
         if !ok { return (false, val_unit(), error) }
@@ -2824,6 +2881,47 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             if !ok { return (false, val_unit(), error) }
                             out_v = value
                         }
+                        .OnceGet => {
+                            let oid = m.funcs[fi].rvals[rvi].op_code.to_usize()
+                            while runtime.once_states.len() <= oid {
+                                runtime.once_states.push(0u8)
+                                runtime.once_vals.push(val_unit())
+                            }
+                            let st = runtime.once_states[oid]
+                            if st == 2u8 {
+                                out_v = clone_val(runtime.once_vals[oid])
+                            } else if st == 1u8 {
+                                return (false, val_unit(), String.from("slime trap: cyclic @once const initialization"))
+                            } else {
+                                runtime.once_states[oid] = 1u8
+                                let oname = m.funcs[fi].rvals[rvi].name.clone()
+                                let mut found_ofi: Option<usize> = None
+                                if oid < m.once_consts.len() {
+                                    let oc_mod = m.once_consts[oid].mod_name.clone()
+                                    found_ofi = find_func(m, m.once_consts[oid].init_fn.as_str(), oc_mod.as_str())
+                                }
+                                if match found_ofi { Some(_) => false, None => true } {
+                                    found_ofi = find_func(m, oname.as_str(), m.funcs[fi].mod_name.as_str())
+                                }
+                                match found_ofi {
+                                    Some(ofi) => {
+                                        let mut empty_args: Vec<Val> = Vec.new()
+                                        let (ok, iv, err) = exec_func(m, ofi, mut empty_args, mut stdout, depth + 1u32, mut runtime)
+                                        if !ok {
+                                            runtime.once_states[oid] = 0u8
+                                            return (false, val_unit(), err)
+                                        }
+                                        runtime.once_vals[oid] = clone_val(iv)
+                                        runtime.once_states[oid] = 2u8
+                                        out_v = iv
+                                    }
+                                    None => {
+                                        runtime.once_states[oid] = 0u8
+                                        return (false, val_unit(), String.from("missing @once const initializer"))
+                                    }
+                                }
+                            }
+                        }
                         .MethodCall => {
                             let method = m.funcs[fi].rvals[rvi].name.clone()
                             let callback = method == "with_mut" || method == "for_each_pair_id_mut" ||
@@ -2833,7 +2931,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             let mut rt_ok = true
                             let mut rt_rv = val_unit()
                             let mut rt_err = String.new()
-                            if ol > 0u32 && (method == "new" || method == "draw_instanced" || method == "dispatch" || method == "load" || method == "store" || method == "fetch_add" || method == "swap" || method == "compare_exchange" || method == "at" || method == "final_state" || method == "first" || method == "contains" || method == "branch" || method == "replay" || method == "diff" || method == "set_params" || method == "run" || method == "len" || method == "get") {
+                            if ol > 0u32 && (method == "new" || method == "draw_instanced" || method == "dispatch" || method == "load" || method == "store" || method == "fetch_add" || method == "swap" || method == "compare_exchange" || method == "at" || method == "final_state" || method == "first" || method == "contains" || method == "branch" || method == "replay" || method == "diff" || method == "set_params" || method == "run" || method == "len" || method == "get" || method == "shift") {
                                 let recv_kind_ok = match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false }
                                 let recv_name = if recv_kind_ok { locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].s.clone() } else { String.new() }
                                 let recv_id = if recv_kind_ok { locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].i.to_usize() } else { 0usize }
@@ -2877,6 +2975,150 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                             let mut s = val_agg("Some"); s.kids.push(clone_val(runtime.tapes[recv_id].inputs[ti.to_usize()])); rt_rv = s
                                         } else { rt_rv = val_agg("None") }
                                         handled_rt = true
+                                    } else if method == "shift" && (ol == 2u32 || ol == 5u32) {
+                                        let mut inputs: Vec<Val> = Vec.new()
+                                        let src_len = runtime.tapes[recv_id].inputs.len()
+                                        let mut ki = 0usize
+                                        while ki < src_len {
+                                            inputs.push(clone_val(runtime.tapes[recv_id].inputs[ki]))
+                                            ki += 1usize
+                                        }
+                                        let mut out_buf: Vec<Val> = Vec.new()
+                                        ki = 0usize
+                                        while ki < src_len { out_buf.push(clone_val(inputs[ki])); ki += 1usize }
+                                        let is_four = ol == 5u32
+                                        let delta = eval_op(m, fi, os + (if is_four { 4u32 } else { 1u32 }), locals.as_slice()).i
+                                        let mut ok_shift = true
+                                        let mut bad_cb = false
+                                        let mut neutral_val = val_bool(false)
+                                        let mut tgt_cb = val_unit()
+                                        let mut neu_cb = val_unit()
+                                        let mut tgt_fi = 0usize
+                                        let mut neu_fi = 0usize
+                                        if is_four {
+                                            tgt_cb = eval_op(m, fi, os + 1u32, locals.as_slice())
+                                            neu_cb = eval_op(m, fi, os + 2u32, locals.as_slice())
+                                            neutral_val = eval_op(m, fi, os + 3u32, locals.as_slice())
+                                            match find_func(m, tgt_cb.s.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                                Some(idx) => { tgt_fi = idx }
+                                                None => { rt_ok = false; rt_err = String.from("tape shift target predicate not found"); bad_cb = true }
+                                            }
+                                            if !bad_cb {
+                                                match find_func(m, neu_cb.s.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                                    Some(idx) => { neu_fi = idx }
+                                                    None => { rt_ok = false; rt_err = String.from("tape shift neutral predicate not found"); bad_cb = true }
+                                                }
+                                            }
+                                        }
+                                        let mut single_bool_idx = -1i32
+                                        if !is_four && src_len > 0usize && match inputs[0usize].kind { .Agg => true, _ => false } {
+                                            let sname = inputs[0usize].s.clone()
+                                            let mut smi = 0usize
+                                            while smi < m.structs.len() {
+                                                if m.structs[smi].name.as_str() == sname.as_str() {
+                                                    let mut bcnt = 0usize
+                                                    let mut bpos = 0usize
+                                                    let mut fki = 0usize
+                                                    while fki < m.structs[smi].field_tys.len() {
+                                                        if m.structs[smi].field_tys[fki].as_str() == "bool" {
+                                                            bcnt += 1usize; bpos = fki
+                                                        }
+                                                        fki += 1usize
+                                                    }
+                                                    if bcnt == 1usize { single_bool_idx = bpos.to_i32() }
+                                                    break
+                                                }
+                                                smi += 1usize
+                                            }
+                                            if single_bool_idx >= 0i32 {
+                                                let mut nv = val_agg(sname.as_str())
+                                                let mut fki = 0usize
+                                                while fki < inputs[0usize].kids.len() {
+                                                    match inputs[0usize].kids[fki].kind {
+                                                        .Bool => nv.kids.push(val_bool(false)),
+                                                        .UInt => nv.kids.push(val_uint(0u64)),
+                                                        .F32 => nv.kids.push(val_f32(0.0f32)),
+                                                        .F64 => nv.kids.push(val_f64(0.0)),
+                                                        _ => nv.kids.push(val_int(0i64)),
+                                                    }
+                                                    fki += 1usize
+                                                }
+                                                neutral_val = nv
+                                            } else if inputs[0usize].kids.len() == 1usize && match inputs[0usize].kids[0usize].kind { .Bool => true, _ => false } {
+                                                let mut nv = val_agg(sname.as_str())
+                                                nv.kids.push(val_bool(false))
+                                                neutral_val = nv
+                                                single_bool_idx = 0i32
+                                            }
+                                        }
+                                        if !bad_cb {
+                                            let mut moved_dst: Vec<usize> = Vec.new()
+                                            let mut moved_val: Vec<Val> = Vec.new()
+                                            let mut si = 0usize
+                                            while si < src_len && ok_shift && rt_ok {
+                                                let mut is_t = false
+                                                if is_four {
+                                                    let mut cargs: Vec<Val> = Vec.new()
+                                                    cargs.push(clone_val(inputs[si]))
+                                                    let (okp, pv, errp) = invoke(m, tgt_fi, tgt_cb.c, tgt_cb.kids.as_slice(), mut cargs, mut stdout, depth, mut runtime)
+                                                    if !okp { rt_ok = false; rt_err = errp; break }
+                                                    is_t = pv.b
+                                                } else if match inputs[si].kind { .Bool => true, _ => false } {
+                                                    is_t = inputs[si].b
+                                                } else if single_bool_idx >= 0i32 && match inputs[si].kind { .Agg => true, _ => false } && single_bool_idx.to_usize() < inputs[si].kids.len() {
+                                                    is_t = inputs[si].kids[single_bool_idx.to_usize()].b
+                                                }
+                                                if is_t {
+                                                    let si_i = si.to_i64()
+                                                    let len_i = src_len.to_i64()
+                                                    if (delta > 0i64 && si_i > 9223372036854775807i64 - delta) ||
+                                                       (delta < 0i64 && si_i < -9223372036854775807i64 - 1i64 - delta) {
+                                                        ok_shift = false; break
+                                                    }
+                                                    let dst = si_i + delta
+                                                    if dst < 0i64 || dst >= len_i { ok_shift = false; break }
+                                                    moved_dst.push(dst.to_usize())
+                                                    moved_val.push(clone_val(inputs[si]))
+                                                    out_buf[si] = clone_val(neutral_val)
+                                                }
+                                                si += 1usize
+                                            }
+                                            let mut mi = 0usize
+                                            while mi < moved_dst.len() && ok_shift && rt_ok {
+                                                let dst = moved_dst[mi]
+                                                let mut is_n = false
+                                                if is_four {
+                                                    let mut cargs: Vec<Val> = Vec.new()
+                                                    cargs.push(clone_val(out_buf[dst]))
+                                                    let (okp, pv, errp) = invoke(m, neu_fi, neu_cb.c, neu_cb.kids.as_slice(), mut cargs, mut stdout, depth, mut runtime)
+                                                    if !okp { rt_ok = false; rt_err = errp; break }
+                                                    is_n = pv.b
+                                                } else if match out_buf[dst].kind { .Bool => true, _ => false } {
+                                                    is_n = !out_buf[dst].b
+                                                } else if single_bool_idx >= 0i32 && match out_buf[dst].kind { .Agg => true, _ => false } && single_bool_idx.to_usize() < out_buf[dst].kids.len() {
+                                                    is_n = !out_buf[dst].kids[single_bool_idx.to_usize()].b
+                                                } else {
+                                                    is_n = true
+                                                }
+                                                if !is_n { ok_shift = false; break }
+                                                out_buf[dst] = clone_val(moved_val[mi])
+                                                mi += 1usize
+                                            }
+                                            if rt_ok {
+                                                if ok_shift {
+                                                    let tid = runtime.tapes.len()
+                                                    runtime.tapes.push(ReplayTape { inputs: out_buf })
+                                                    let mut tv = val_agg("Tape"); tv.i = tid.to_i64()
+                                                    let mut okv = val_agg("Ok"); okv.kids.push(tv)
+                                                    rt_rv = okv
+                                                } else {
+                                                    let mut ev = val_agg("TapeError.InvalidShift")
+                                                    let mut errv = val_agg("Err"); errv.kids.push(ev)
+                                                    rt_rv = errv
+                                                }
+                                            }
+                                        }
+                                        handled_rt = true
                                     }
                                 } else if recv_name == "Run" && recv_id < runtime.runs.len() {
                                     if method == "at" && ol == 2u32 {
@@ -2909,7 +3151,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                                     let mut t = 0u32
                                                     loop {
                                                         let mut pargs: Vec<Val> = Vec.new(); pargs.push(clone_val(cur))
-                                                        let (okp, pval, errp) = invoke(m, pfi, cb.c, mut pargs, mut stdout, depth, mut runtime)
+                                                        let (okp, pval, errp) = invoke(m, pfi, cb.c, cb.kids.as_slice(), mut pargs, mut stdout, depth, mut runtime)
                                                         if !okp { rt_ok = false; rt_err = errp; break }
                                                         if pval.b { found = true; found_t = t; break }
                                                         if t >= rcopy.ticks { break }
@@ -2996,10 +3238,10 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                                     let mut t = 0u32
                                                     loop {
                                                         let mut oa_args: Vec<Val> = Vec.new(); oa_args.push(clone_val(ca))
-                                                        let (ok1, va, err1) = invoke(m, ofi, cb.c, mut oa_args, mut stdout, depth, mut runtime)
+                                                        let (ok1, va, err1) = invoke(m, ofi, cb.c, cb.kids.as_slice(), mut oa_args, mut stdout, depth, mut runtime)
                                                         if !ok1 { rt_ok = false; rt_err = err1; break }
                                                         let mut ob_args: Vec<Val> = Vec.new(); ob_args.push(clone_val(cbv))
-                                                        let (ok2, vb, err2) = invoke(m, ofi, cb.c, mut ob_args, mut stdout, depth, mut runtime)
+                                                        let (ok2, vb, err2) = invoke(m, ofi, cb.c, cb.kids.as_slice(), mut ob_args, mut stdout, depth, mut runtime)
                                                         if !ok2 { rt_ok = false; rt_err = err2; break }
                                                         if !equal_value(va, vb) { found = true; dt = t; lo = va; ro = vb; break }
                                                         if t >= common { break }
@@ -3069,7 +3311,52 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                     }
                                 }
                             }
-                            let (ok, rv, err) = if handled_rt { (rt_ok, rt_rv, rt_err) } else if callback && ol > 1u32 &&
+                            let mut cb_field_handled = false
+                            if !handled_rt && ol > 0u32 && match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+                                let recv_lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+                                if recv_lid < locals.len() && match locals[recv_lid].kind { .Agg => true, _ => false } {
+                                    let rname = locals[recv_lid].s.clone()
+                                    let mut smi = 0usize
+                                    while smi < m.structs.len() {
+                                        if m.structs[smi].name.as_str() == rname.as_str() {
+                                            let mut fki = 0usize
+                                            while fki < m.structs[smi].field_names.len() {
+                                                if m.structs[smi].field_names[fki].as_str() == method.as_str() &&
+                                                   fki < locals[recv_lid].kids.len() &&
+                                                   match locals[recv_lid].kids[fki].kind { .Function => true, _ => false } {
+                                                    let fval_name = locals[recv_lid].kids[fki].s.clone()
+                                                    let fval_cap = locals[recv_lid].kids[fki].c
+                                                    let mut fval_kids: Vec<Val> = Vec.new()
+                                                    let mut kci = 0usize
+                                                    while kci < locals[recv_lid].kids[fki].kids.len() {
+                                                        fval_kids.push(clone_val(locals[recv_lid].kids[fki].kids[kci]))
+                                                        kci += 1usize
+                                                    }
+                                                    match find_func(m, fval_name.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                                        Some(tfi) => {
+                                                            let mut cargs: Vec<Val> = Vec.with_capacity(ol.to_usize() - 1usize)
+                                                            let mut ai = 1u32
+                                                            while ai < ol {
+                                                                cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                                                ai += 1u32
+                                                            }
+                                                            let (okc, rvc, errc) = invoke(m, tfi, fval_cap, fval_kids.as_slice(), mut cargs, mut stdout, depth, mut runtime)
+                                                            rt_ok = okc; rt_rv = rvc; rt_err = errc
+                                                            cb_field_handled = true
+                                                        }
+                                                        None => {}
+                                                    }
+                                                    break
+                                                }
+                                                fki += 1usize
+                                            }
+                                            break
+                                        }
+                                        smi += 1usize
+                                    }
+                                }
+                            }
+                            let (ok, rv, err) = if handled_rt || cb_field_handled { (rt_ok, rt_rv, rt_err) } else if callback && ol > 1u32 &&
                                 match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } &&
                                 is_table(locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()]) {
                                 let result = visit_table(m, fi, os, ol, method.as_str(), mut locals, mut stdout, depth, mut runtime)
@@ -3097,7 +3384,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" ||
                                 cname == "Set.with_capacity" || cname == "Vec.new" || cname == "Vec.with_capacity" ||
                                 cname == "AtomicU64.new" || cname == "AtomicBool.new" ||
-                                cname == "Tape.generate" || cname == "simulate"
+                                cname == "Tape.generate" || cname == "simulate" ||
+                                cname == "Gpu.draw_instanced" || cname == "Gpu.dispatch" ||
+                                cname.ends_with(".Gpu.draw_instanced") || cname.ends_with(".Gpu.dispatch")
                             let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
                             let target_fn = if builtin_call { None } else { find_func(m, cname, m.funcs[fi].mod_name.as_str()) }
                             let mut moved_args: Vec<bool> = Vec.new()
@@ -3139,6 +3428,9 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             }
                             if cname == "Console.eprintln" {
                                 runtime.diagnostics.push(cargs[0usize].s.clone())
+                            } else if cname == "Gpu.draw_instanced" || cname == "Gpu.dispatch" ||
+                                      cname.ends_with(".Gpu.draw_instanced") || cname.ends_with(".Gpu.dispatch") {
+                                out_v = val_unit()
                             } else if cname == "println" {
                                 if cargs.len() > 0usize {
                                     let line = val_to_string(clone_val(cargs[0usize]))
@@ -3201,7 +3493,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                         let mut t = 0u32
                                         while t < len.to_u32() {
                                             let mut gargs: Vec<Val> = Vec.new(); gargs.push(val_uint(t.to_u64()))
-                                            let (ok, iv, err) = invoke(m, gfi, cb.c, mut gargs, mut stdout, depth, mut runtime)
+                                            let (ok, iv, err) = invoke(m, gfi, cb.c, cb.kids.as_slice(), mut gargs, mut stdout, depth, mut runtime)
                                             if !ok { return (false, val_unit(), err) }
                                             inputs.push(iv)
                                             t += 1u32
@@ -3232,8 +3524,17 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 match target_fn {
                                     Some(tfi) => {
                                         let handle = if oc == 0u32 { 0u32 } else { locals[(oc - 1u32).to_usize()].c }
+                                        let mut icaps: Vec<Val> = Vec.new()
+                                        if oc != 0u32 && handle == 0u32 {
+                                            let flid = (oc - 1u32).to_usize()
+                                            let mut kci = 0usize
+                                            while kci < locals[flid].kids.len() {
+                                                icaps.push(clone_val(locals[flid].kids[kci]))
+                                                kci += 1usize
+                                            }
+                                        }
                                         let explicit = cargs.len()
-                                        let (ok, rv, err) = invoke(m, tfi, handle, mut cargs, mut stdout, depth, mut runtime)
+                                        let (ok, rv, err) = invoke(m, tfi, handle, icaps.as_slice(), mut cargs, mut stdout, depth, mut runtime)
                                         if runtime.env.len() > 0usize { sync_environments(depth, mut locals, mut runtime.env) }
                                         let mut arg = explicit
                                         while arg > 0usize {
@@ -3368,7 +3669,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
 
 pub fn run_test(m: MirModule, fi: usize, mut args: Vec<Val>) -> VmResult {
     let mut stdout = String.new()
-    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new(), tapes: Vec.new(), runs: Vec.new(), branches: Vec.new() }
+    let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new(), tapes: Vec.new(), runs: Vec.new(), branches: Vec.new(), once_states: Vec.new(), once_vals: Vec.new() }
     let (ok, _, error) = exec_func(m, fi, mut args, mut stdout, 0u32, mut runtime)
     VmResult { ok: ok, ret: 0i64, stdout: stdout, error: error }
 }
@@ -3378,7 +3679,7 @@ pub fn run_mir_main(m: MirModule) -> VmResult uses { Console } {
         Some(fi) => {
             let mut stdout = String.new()
             let mut empty: Vec<Val> = Vec.new()
-            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new(), tapes: Vec.new(), runs: Vec.new(), branches: Vec.new() }
+            let mut runtime = Runtime { diagnostics: Vec.new(), env: Vec.new(), last_arena: 0u32, atomics: Vec.new(), tapes: Vec.new(), runs: Vec.new(), branches: Vec.new(), once_states: Vec.new(), once_vals: Vec.new() }
             let (ok, rv, err) = exec_func(m, fi, mut empty, mut stdout, 0u32, mut runtime)
             for i in 0usize..runtime.diagnostics.len() {
                 Console.eprintln(runtime.diagnostics[i].as_str())

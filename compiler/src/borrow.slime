@@ -13,7 +13,7 @@ use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram, resolve_function, resolve_type, expand_use_paths, split_use_leaf}
-use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, is_exchange, mutates_receiver, receiver_call, split_top_comma, ty_to_str, wrapped_method}
+use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, is_exchange, mutates_receiver, once_at, receiver_call, split_top_comma, ty_to_str, wrapped_method}
 
 @copy
 enum MoveReason { Ordinary, Taken, Extracted }
@@ -22,6 +22,7 @@ struct LocalState {
     name: String,
     is_mut: bool,
     is_mut_view: bool,
+    is_read_param: bool,
     is_copy: bool,
     moved: bool,
     move_reason: MoveReason,
@@ -545,7 +546,7 @@ fn bind_view_pattern(ast: Ast, checked: CheckResult, off: usize, mut ctx: Borrow
     let loans = view_owners(ctx, eid)
     let name = ast.pats[pu].name.clone()
     ctx.locals.push(LocalState {
-        name: name.clone(), is_mut: ast.pats[pu].is_mut, is_mut_view: false, is_copy: shape.len() == 0usize,
+        name: name.clone(), is_mut: ast.pats[pu].is_mut, is_mut_view: false, is_read_param: false, is_copy: shape.len() == 0usize,
         moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
         copied_array: false, payload_view: String.from(shape),
         view_owners: loans, view_of: owner, last_use_pos: lookup_last_use(use_map, name.as_str()),
@@ -969,38 +970,52 @@ fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
         }
         match am {
-            .Mut => match root_ident_of_expr(ast, av) {
-                Some(rn) => {
-                    let start = projections.len()
-                    append_place_path(ast, av, mut projections)
-                    starts.push(start)
-                    let mut di = 0usize
-                    while di + 1usize < starts.len() {
-                        if places_overlap(ast, projections[start..], projections[starts[di]..starts[di + 1usize]]) {
-                            let mut msg = String.from("cannot pass `")
-                            msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
-                            let code = if is_exchange(checked, mod_off + eu) { "E0404" } else { "E0405" }
-                            ctx.diags.push(diag_new(code, msg.as_str(), ast_s, ast_e))
-                        }
-                        di += 1usize
+            .Mut => match once_at(checked, mod_off + av.to_usize()) {
+                Some(oid) => {
+                    if oid.to_usize() < checked.once_consts.len() && !checked.once_consts[oid.to_usize()].is_copy {
+                        ctx.diags.push(diag_new("E0301", "cannot pass non-Copy `@once const` by `mut`", ast_s, ast_e))
                     }
-                    match find_local(ctx, rn.as_str()) {
-                        Some(li) => {
-                            if !ctx.locals[li].is_mut {
-                                let mut msg = String.from("cannot borrow immutable binding `")
-                                msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
-                                ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
-                            }
-                        }
-                        None => {}
-                    }
-                    check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
                 }
-                None => {}
+                None => match root_ident_of_expr(ast, av) {
+                    Some(rn) => {
+                        let start = projections.len()
+                        append_place_path(ast, av, mut projections)
+                        starts.push(start)
+                        let mut di = 0usize
+                        while di + 1usize < starts.len() {
+                            if places_overlap(ast, projections[start..], projections[starts[di]..starts[di + 1usize]]) {
+                                let mut msg = String.from("cannot pass `")
+                                msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
+                                let code = if is_exchange(checked, mod_off + eu) { "E0404" } else { "E0405" }
+                                ctx.diags.push(diag_new(code, msg.as_str(), ast_s, ast_e))
+                            }
+                            di += 1usize
+                        }
+                        match find_local(ctx, rn.as_str()) {
+                            Some(li) => {
+                                if !ctx.locals[li].is_mut {
+                                    let mut msg = String.from("cannot borrow immutable binding `")
+                                    msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
+                                    ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
+                                }
+                            }
+                            None => {}
+                        }
+                        check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
+                    }
+                    None => {}
+                },
             },
-            .Take => match root_ident_of_expr(ast, av) {
-                Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
-                None => {}
+            .Take => match once_at(checked, mod_off + av.to_usize()) {
+                Some(oid) => {
+                    if oid.to_usize() < checked.once_consts.len() && !checked.once_consts[oid.to_usize()].is_copy {
+                        ctx.diags.push(diag_new("E0301", "cannot pass non-Copy `@once const` by `take`", ast_s, ast_e))
+                    }
+                }
+                None => match root_ident_of_expr(ast, av) {
+                    Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
+                    None => {}
+                },
             },
             .Read => {
                 let requires_mut = match site {
@@ -1231,7 +1246,7 @@ fn borrow_closure(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: 
         let ty = params[i + 1usize].clone()
         let copy = is_copy_type_name(prog, ctx, ty.as_str())
         ctx.locals.push(LocalState {
-            name: name, is_mut: ty.starts_with("mut "), is_mut_view: false, is_copy: copy,
+            name: name, is_mut: ty.starts_with("mut "), is_mut_view: false, is_read_param: false, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
             copied_array: false,
             payload_view: String.new(), view_owners: Vec.new(), view_of: String.new(), last_use_pos: end,
@@ -1430,7 +1445,52 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
                 }
             } else {
                 let mut i = 0u32
-                while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
+                while i < ell {
+                    let el = ast.expr_ids[(els + i).to_usize()]
+                    borrow_expr(prog, checked, mod_off, ast, mut ctx, el, use_pos)
+                    if match ast.exprs[el.to_usize()].kind { .Path => true, _ => false } {
+                        let enm = ast.exprs[el.to_usize()].text.clone()
+                        match find_local(ctx, enm.as_str()) {
+                            Some(li) => {
+                                if !ctx.locals[li].is_copy && !ctx.locals[li].moved {
+                                    let is_unconstrained_tp = if ctx.locals[li].is_read_param {
+                                        let mut found_tp = false
+                                        let mut tpi = 0usize
+                                        let pty_local = ctx.locals[li].name.clone()
+                                        let mut p_idx = ast.items[ctx.item].params_start.to_usize()
+                                        let p_end = p_idx + ast.items[ctx.item].params_len.to_usize()
+                                        while p_idx < p_end {
+                                            if ast.params[p_idx].name.as_str() == pty_local.as_str() {
+                                                let pty_s = ty_to_str(ast, ast.params[p_idx].ty)
+                                                while tpi < ctx.type_params.len() {
+                                                    if ctx.type_params[tpi].0.as_str() == pty_s.as_str() && !ctx.type_params[tpi].1 {
+                                                        found_tp = true; break
+                                                    }
+                                                    tpi += 1usize
+                                                }
+                                                break
+                                            }
+                                            p_idx += 1usize
+                                        }
+                                        found_tp
+                                    } else { false }
+                                    if !is_unconstrained_tp {
+                                        if ctx.locals[li].is_read_param {
+                                            let mut msg = String.from("cannot move out of borrowed place `")
+                                            msg.push_str(enm.as_str()); msg.push_str("`")
+                                            ctx.diags.push(diag_new("E_MOVE_OUT_OF_BORROW", msg.as_str(), ast.exprs[el.to_usize()].start, ast.exprs[el.to_usize()].end))
+                                        } else {
+                                            ctx.locals[li].moved = true
+                                            ctx.locals[li].move_reason = MoveReason.Extracted
+                                        }
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    i += 1u32
+                }
             }
         }
         .StructLit => {
@@ -1526,7 +1586,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                         let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
-                            name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
+                            name: pnm, is_mut: s_mut, is_mut_view: false, is_read_param: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
                             scope_depth: ctx.scope_depth,
                             copied_array: false,
                             payload_view: projection_layout(ctx, mod_off, s_ex), view_owners: owners,
@@ -1646,8 +1706,9 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         let tid = ast.params[pi].ty
         let writable = tid != NO_NODE && match ast.tys[tid.to_usize()].kind { .MutView => true, _ => false }
         let copy = is_copy_type_name(prog, ctx, ty_name.as_str())
+        let is_read_p = match ast.params[pi].mode { .Read => true, _ => false }
         ctx.locals.push(LocalState {
-            name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
+            name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_read_param: is_read_p, is_copy: copy,
             moved: false, move_reason: .Ordinary, scope_depth: 1u32,
             copied_array: !is_mut && ty_name.starts_with("[") && ty_name.contains(";"),
             payload_view: String.new(), view_owners: Vec.new(), view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
@@ -1668,8 +1729,94 @@ pub fn borrow_check_program(prog: ResolvedProgram, mut checked: CheckResult) -> 
         borrow_modules(prog, checked, mut ctx)
         if previous == ctx.transfers.len() { break }
     }
+    check_generic_dup_array_elems(prog, checked, mut ctx)
     checked.payload_views = ctx.payload_views
     ctx.diags
+}
+
+fn check_generic_dup_array_elems(prog: ResolvedProgram, checked: CheckResult, mut ctx: BorrowCtx) {
+    let mut bi = 0usize
+    while bi < checked.instances.bodies.len() {
+        let mi = checked.instances.bodies[bi].module_id
+        let item = checked.instances.bodies[bi].item_id
+        if mi < prog.mods.len() && item < prog.mods[mi].ast.items.len() {
+            let tpl = prog.mods[mi].ast.items[item].ty_params_len.to_usize()
+            let tp0 = prog.mods[mi].ast.items[item].ty_params_start.to_usize()
+            let p0 = prog.mods[mi].ast.items[item].params_start.to_usize()
+            let pl = prog.mods[mi].ast.items[item].params_len.to_usize()
+            let mut noncopy_params: Vec<String> = Vec.new()
+            let mut pi = 0usize
+            while pi < pl {
+                let pty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.params[p0 + pi].ty)
+                let mut ti = 0usize
+                while ti < tpl && ti < checked.instances.bodies[bi].args.len() {
+                    if prog.mods[mi].ast.strs[tp0 + ti].as_str() == pty.as_str() {
+                        let conc = checked.instances.bodies[bi].args[ti].clone()
+                        ctx.mod_index = mi
+                        ctx.cur_mod = prog.mods[mi].name.clone()
+                        ctx.type_params.clear()
+                        if !is_copy_type_name(prog, ctx, conc.as_str()) {
+                            noncopy_params.push(prog.mods[mi].ast.params[p0 + pi].name.clone())
+                        }
+                        break
+                    }
+                    ti += 1usize
+                }
+                pi += 1usize
+            }
+            if noncopy_params.len() > 0usize {
+                let mut ei = 0usize
+                let body = prog.mods[mi].ast.items[item].body
+                if body != NO_NODE {
+                    let b_s = prog.mods[mi].ast.blocks[body.to_usize()].start
+                    let b_e = prog.mods[mi].ast.blocks[body.to_usize()].end
+                    while ei < prog.mods[mi].ast.exprs.len() {
+                        let ex_s = prog.mods[mi].ast.exprs[ei].start
+                        let ex_e = prog.mods[mi].ast.exprs[ei].end
+                        if ex_s >= b_s && ex_e <= b_e &&
+                           match prog.mods[mi].ast.exprs[ei].kind { .Array => true, _ => false } &&
+                           !prog.mods[mi].ast.exprs[ei].bool_val {
+                            let els = prog.mods[mi].ast.exprs[ei].list_start.to_usize()
+                            let ell = prog.mods[mi].ast.exprs[ei].list_len.to_usize()
+                            let mut seen: Vec<String> = Vec.new()
+                            let mut j = 0usize
+                            while j < ell {
+                                let child = prog.mods[mi].ast.expr_ids[els + j].to_usize()
+                                if match prog.mods[mi].ast.exprs[child].kind { .Path => true, _ => false } {
+                                    let nm = prog.mods[mi].ast.exprs[child].text.clone()
+                                    let mut is_nc = false
+                                    let mut nk = 0usize
+                                    while nk < noncopy_params.len() {
+                                        if noncopy_params[nk].as_str() == nm.as_str() { is_nc = true; break }
+                                        nk += 1usize
+                                    }
+                                    if is_nc {
+                                        let mut dup = false
+                                        let mut sk = 0usize
+                                        while sk < seen.len() {
+                                            if seen[sk].as_str() == nm.as_str() { dup = true; break }
+                                            sk += 1usize
+                                        }
+                                        if dup {
+                                            let mut msg = String.from("cannot move out of borrowed place `")
+                                            msg.push_str(nm.as_str()); msg.push_str("`")
+                                            ctx.diags.push(diag_new("E_MOVE_OUT_OF_BORROW", msg.as_str(),
+                                                prog.mods[mi].ast.exprs[child].start, prog.mods[mi].ast.exprs[child].end))
+                                        } else {
+                                            seen.push(nm)
+                                        }
+                                    }
+                                }
+                                j += 1usize
+                            }
+                        }
+                        ei += 1usize
+                    }
+                }
+            }
+        }
+        bi += 1usize
+    }
 }
 
 fn borrow_modules(prog: ResolvedProgram, checked: CheckResult, mut ctx: BorrowCtx) {

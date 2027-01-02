@@ -291,6 +291,10 @@ pub fn make_item(kind: ItemKind, is_pub: bool, start: u32) -> ItemNode {
         is_no_alloc: false,
         is_trusted: false,
         is_step: false,
+        is_once: false,
+        once_bad_attr: false,
+        is_gpu: false,
+        is_linear: false,
         name: String.new(),
         extra: String.new(),
         impl_ty: NO_NODE, impl_trait: NO_NODE, impl_params: 0u32,
@@ -480,10 +484,17 @@ struct AttrFlags {
     is_trusted: bool,
     is_storage_rw: bool,
     is_step: bool,
+    is_once: bool,
+    once_bad_attr: bool,
+    is_gpu: bool,
+    is_linear: bool,
 }
 
 fn parse_attrs(toks: [Token], mut p: Parser) -> AttrFlags {
-    let mut flags = AttrFlags { is_copy: false, is_no_alloc: false, is_trusted: false, is_storage_rw: false, is_step: false }
+    let mut flags = AttrFlags {
+        is_copy: false, is_no_alloc: false, is_trusted: false,
+        is_storage_rw: false, is_step: false, is_once: false, once_bad_attr: false, is_gpu: false, is_linear: false,
+    }
     while check(toks, p, .At) {
         let _ = bump_idx(toks, mut p)
         let name = expect_ident_str(toks, mut p, " after `@`")
@@ -492,6 +503,12 @@ fn parse_attrs(toks: [Token], mut p: Parser) -> AttrFlags {
         else if ns == "no_alloc" { flags.is_no_alloc = true }
         else if ns == "trusted" { flags.is_trusted = true }
         else if ns == "step" { flags.is_step = true }
+        else if ns == "gpu" || ns == "cpu_gpu" { flags.is_gpu = true }
+        else if ns == "linear" { flags.is_linear = true }
+        else if ns == "once" {
+            flags.is_once = true
+            if check(toks, p, .LParen) { flags.once_bad_attr = true }
+        }
         if ns == "storage" && check(toks, p, .LParen) {
             let mut k = p.pos + 1usize
             while k < toks.len() {
@@ -699,12 +716,31 @@ fn parse_type(toks: [Token], mut p: Parser) -> u32 {
         })
     } else if is_ident_like(cur_kind(toks, p)) {
         let path = parse_dotted_path(toks, mut p)
-        let (as0, alen) = if check(toks, p, .Lt) { parse_type_args(toks, mut p) } else { (0u32, 0u32) }
-        let _pe = prev_end(toks, p)
-        result = push_ty(mut p, TyNode {
-            kind: .Named, name: path, args_start: as0, args_len: alen,
-            inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
-        })
+        if (path == "Fn" || path == "FnMut" || path == "FnOnce") && check(toks, p, .LParen) {
+            let _ = bump_idx(toks, mut p)
+            let mut params: Vec<u32> = Vec.new()
+            while !check(toks, p, .RParen) && !at_eof(toks, p) {
+                params.push(parse_type(toks, mut p))
+                if !eat(toks, mut p, .Comma) { break }
+            }
+            let _ = expect(toks, mut p, .RParen, " in closure type")
+            let ret = if eat(toks, mut p, .Arrow) { parse_type(toks, mut p) } else { NO_NODE }
+            let as0 = p.ast.ty_ids.len().to_u32()
+            let mut i = 0usize
+            while i < params.len() { p.ast.ty_ids.push(params[i]); i += 1usize }
+            let _pe = prev_end(toks, p)
+            result = push_ty(mut p, TyNode {
+                kind: .FnTy, name: path, args_start: as0, args_len: params.len().to_u32(),
+                inner: ret, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            })
+        } else {
+            let (as0, alen) = if check(toks, p, .Lt) { parse_type_args(toks, mut p) } else { (0u32, 0u32) }
+            let _pe = prev_end(toks, p)
+            result = push_ty(mut p, TyNode {
+                kind: .Named, name: path, args_start: as0, args_len: alen,
+                inner: NO_NODE, array_expr: NO_NODE, array_len: String.new(), start: start, end: _pe,
+            })
+        }
     } else {
         err_expected(toks, mut p, "type")
         let _ce = cur_end(toks, p)
@@ -1115,7 +1151,7 @@ fn parse_assignment(toks: [Token], mut p: Parser, start: u32, lhs: u32, op: Assi
     let semi = !arm && eat(toks, mut p, .Semi)
     let end = prev_end(toks, p)
     push_stmt(mut p, StmtNode {
-        kind: .Assign, is_mut: false, has_semi: semi, op: op,
+        kind: .Assign, is_mut: false, is_workgroup_var: false, has_semi: semi, op: op,
         pat: NO_NODE, ty: NO_NODE, expr: lhs, value: rhs, else_blk: NO_NODE,
         start: start, end: end,
     })
@@ -1184,7 +1220,7 @@ fn parse_block(toks: [Token], mut p: Parser) -> u32 {
             let has_semi = eat(toks, mut p, .Semi)
             let _pe = prev_end(toks, p)
             sids.push(push_stmt(mut p, StmtNode {
-                kind: .Let, is_mut: is_mut, has_semi: has_semi, op: .Assign,
+                kind: .Let, is_mut: is_mut, is_workgroup_var: false, has_semi: has_semi, op: .Assign,
                 pat: pat, ty: ty, expr: init, value: NO_NODE, else_blk: else_blk,
                 start: ls, end: _pe,
             }))
@@ -1197,16 +1233,46 @@ fn parse_block(toks: [Token], mut p: Parser) -> u32 {
             let _pe = prev_end(toks, p)
             sids.push(push_stmt(mut p, StmtNode {
                 kind: if is_err { .ErrDefer } else { .Defer },
-                is_mut: false, has_semi: has_semi, op: .Assign,
+                is_mut: false, is_workgroup_var: false, has_semi: has_semi, op: .Assign,
                 pat: NO_NODE, ty: NO_NODE, expr: ex, value: NO_NODE, else_blk: NO_NODE,
                 start: ds, end: _pe,
+            }))
+        } else if check(toks, p, .At) &&
+                  match peek_kind(toks, p, 1usize) { .Ident => true, _ => false } &&
+                  (toks[cur_idx(p, toks.len()) + 1usize].text.as_str() == "workgroup_var" ||
+                   toks[cur_idx(p, toks.len()) + 1usize].text.as_str() == "shared") {
+            let ws = cur_start(toks, p)
+            let _ = bump_idx(toks, mut p) // @
+            let _ = bump_idx(toks, mut p) // workgroup_var | shared
+            if check(toks, p, .Ident) && toks[cur_idx(p, toks.len())].text.as_str() == "var" {
+                let _ = bump_idx(toks, mut p)
+            } else {
+                err_expected(toks, mut p, "`var` after `@workgroup_var`")
+            }
+            let wn_s = cur_start(toks, p)
+            let wname = expect_ident_str(toks, mut p, " for workgroup variable name")
+            let wn_e = prev_end(toks, p)
+            let wpat = push_pat(mut p, PatNode {
+                int_suffix: String.new(), kind: .Ident, name: wname, is_mut: true,
+                kids_start: 0u32, kids_len: 0u32, field_names_start: 0u32,
+                start: wn_s, end: wn_e,
+            })
+            let wty = if expect(toks, mut p, .Colon, " after workgroup variable name") {
+                parse_type(toks, mut p)
+            } else { NO_NODE }
+            let has_semi = eat(toks, mut p, .Semi)
+            let _pe = prev_end(toks, p)
+            sids.push(push_stmt(mut p, StmtNode {
+                kind: .Let, is_mut: true, is_workgroup_var: true, has_semi: has_semi, op: .Assign,
+                pat: wpat, ty: wty, expr: NO_NODE, value: NO_NODE, else_blk: NO_NODE,
+                start: ws, end: _pe,
             }))
         } else if is_item_start(toks, p) {
             let it_id = parse_item(toks, mut p)
             let it_start = p.ast.items[it_id.to_usize()].start
             let it_end = p.ast.items[it_id.to_usize()].end
             sids.push(push_stmt(mut p, StmtNode {
-                kind: .Item, is_mut: false, has_semi: false, op: .Assign,
+                kind: .Item, is_mut: false, is_workgroup_var: false, has_semi: false, op: .Assign,
                 pat: NO_NODE, ty: NO_NODE, expr: it_id, value: NO_NODE, else_blk: NO_NODE,
                 start: it_start, end: it_end,
             }))
@@ -1219,7 +1285,7 @@ fn parse_block(toks: [Token], mut p: Parser) -> u32 {
                     if eat(toks, mut p, .Semi) {
                         let _pe = prev_end(toks, p)
                         sids.push(push_stmt(mut p, StmtNode {
-                            kind: .Expr, is_mut: false, has_semi: true, op: .Assign,
+                            kind: .Expr, is_mut: false, is_workgroup_var: false, has_semi: true, op: .Assign,
                             pat: NO_NODE, ty: NO_NODE, expr: ex, value: NO_NODE, else_blk: NO_NODE,
                             start: es, end: _pe,
                         }))
@@ -1235,7 +1301,7 @@ fn parse_block(toks: [Token], mut p: Parser) -> u32 {
                         }
                         let _pe = prev_end(toks, p)
                         sids.push(push_stmt(mut p, StmtNode {
-                            kind: .Expr, is_mut: false, has_semi: false, op: .Assign,
+                            kind: .Expr, is_mut: false, is_workgroup_var: false, has_semi: false, op: .Assign,
                             pat: NO_NODE, ty: NO_NODE, expr: ex, value: NO_NODE, else_blk: NO_NODE,
                             start: es, end: _pe,
                         }))
@@ -2098,6 +2164,10 @@ fn parse_fn_item(toks: [Token], mut p: Parser, is_pub: bool, flags: AttrFlags, s
     it.is_no_alloc = flags.is_no_alloc
     it.is_trusted = flags.is_trusted
     it.is_step = flags.is_step
+    it.is_once = flags.is_once
+    it.once_bad_attr = flags.once_bad_attr
+    it.is_gpu = flags.is_gpu
+    it.is_linear = flags.is_linear
     it.name = name
     it.extra = abi.clone()
     it.ty_params_start = tp0
@@ -2186,6 +2256,10 @@ fn parse_struct_item(toks: [Token], mut p: Parser, is_pub: bool, flags: AttrFlag
     let mut it = make_item(.Struct, is_pub, start)
     it.is_copy = flags.is_copy
     it.is_trusted = flags.is_trusted
+    it.is_once = flags.is_once
+    it.once_bad_attr = flags.once_bad_attr
+    it.is_gpu = flags.is_gpu
+    it.is_linear = flags.is_linear
     it.name = name
     it.ty_params_start = tp0
     it.ty_params_len = tpl
@@ -2270,6 +2344,10 @@ fn parse_enum_item(toks: [Token], mut p: Parser, is_pub: bool, flags: AttrFlags,
     }
     let mut it = make_item(.Enum, is_pub, start)
     it.is_copy = flags.is_copy
+    it.is_once = flags.is_once
+    it.once_bad_attr = flags.once_bad_attr
+    it.is_gpu = flags.is_gpu
+    it.is_linear = flags.is_linear
     it.name = name
     it.ty_params_start = tp0
     it.ty_params_len = tpl
@@ -2375,6 +2453,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let mut i = 0usize
             while i < kids.len() { p.ast.item_ids.push(kids[i]); i += 1usize }
             let mut it = make_item(.Mod, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = name
             it.items_start = i0
             it.items_len = kids.len().to_u32()
@@ -2388,6 +2468,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let path = parse_use_tail(toks, mut p)
             let _ = eat(toks, mut p, .Semi)
             let mut it = make_item(.Use, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = path
             it.end = prev_end(toks, p)
             let id = p.ast.items.len().to_u32()
@@ -2420,6 +2502,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let mut i = 0usize
             while i < kids.len() { p.ast.item_ids.push(kids[i]); i += 1usize }
             let mut it = make_item(.Impl, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.impl_ty = target
             i = 0usize
             while i < kids.len() {
@@ -2459,6 +2543,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let mut i = 0usize
             while i < kids.len() { p.ast.item_ids.push(kids[i]); i += 1usize }
             let mut it = make_item(.Trait, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = name
             it.ty_params_start = tp0
             it.ty_params_len = tpl
@@ -2480,6 +2566,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             }
             let _ = eat(toks, mut p, .Semi)
             let mut it = make_item(.Const, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = name
             it.ret_ty = ty
             it.body = val
@@ -2495,6 +2583,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             let ty = if eat(toks, mut p, .Eq) { parse_type(toks, mut p) } else { NO_NODE }
             let _ = eat(toks, mut p, .Semi)
             let mut it = make_item(.TypeAlias, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = name
             it.ty_params_start = tp0
             it.ty_params_len = tpl
@@ -2534,6 +2624,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
                 let mut i = 0usize
                 while i < kids.len() { p.ast.item_ids.push(kids[i]); i += 1usize }
                 let mut it = make_item(.ExternFn, is_pub, start)
+                it.is_once = flags.is_once
+                it.once_bad_attr = flags.once_bad_attr
                 it.extra = abi
                 it.items_start = i0
                 it.items_len = kids.len().to_u32()
@@ -2563,6 +2655,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
                 }
             }
             let mut it = make_item(.Capability, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = name
             it.end = prev_end(toks, p)
             let id = p.ast.items.len().to_u32()
@@ -2618,6 +2712,8 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
             }
             let body = parse_block(toks, mut p)
             let mut it = make_item(.Test, is_pub, start)
+            it.is_once = flags.is_once
+            it.once_bad_attr = flags.once_bad_attr
             it.name = name
             it.params_start = tp0
             it.params_len = tpl
@@ -2640,7 +2736,7 @@ fn parse_item(toks: [Token], mut p: Parser) -> u32 {
 }
 
 pub fn parse_bytes(src: [u8], edition: Edition) -> ParseResult {
-    let lexed = lex_bytes(src, edition, false)
+    let lexed = lex_bytes(src, edition, true)
     let mut p = Parser {
         indents: line_indents(src),
         pos: 0usize,

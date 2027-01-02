@@ -299,6 +299,7 @@ pub enum StmtKind {
 pub struct StmtNode {
     pub kind: StmtKind,
     pub is_mut: bool,
+    pub is_workgroup_var: bool,
     pub has_semi: bool,
     pub op: AssignOp,
     pub pat: u32,     // PatId for Let
@@ -369,6 +370,10 @@ pub struct ItemNode {
     pub is_no_alloc: bool,
     pub is_trusted: bool,
     pub is_step: bool,
+    pub is_once: bool,
+    pub once_bad_attr: bool,
+    pub is_gpu: bool,
+    pub is_linear: bool,
     pub name: String,
     pub extra: String,       // trait name for impl Trait for T; abi for extern; use path; test name
     pub impl_trait: u32,     // full trait application attached to a method

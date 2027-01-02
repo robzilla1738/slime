@@ -52,6 +52,242 @@ pub struct BlockConstant {
     pub item: usize,
 }
 
+pub struct UseEntry {
+    pub src_mod: String,
+    pub leaf: String,
+    pub is_pub: bool,
+}
+
+pub struct ResolveIndex {
+    pub mod_keys: Vec<u64>,
+    pub mod_vals: Vec<u32>,
+    pub sym_keys: Vec<u64>,
+    pub sym_heads: Vec<u32>,
+    pub sym_next: Vec<u32>,
+    pub name_keys: Vec<u64>,
+    pub name_heads: Vec<u32>,
+    pub name_next: Vec<u32>,
+    pub use_start: Vec<u32>,
+    pub use_len: Vec<u32>,
+    pub use_entries: Vec<UseEntry>,
+}
+
+pub fn empty_resolve_index() -> ResolveIndex {
+    ResolveIndex {
+        mod_keys: Vec.new(), mod_vals: Vec.new(),
+        sym_keys: Vec.new(), sym_heads: Vec.new(), sym_next: Vec.new(),
+        name_keys: Vec.new(), name_heads: Vec.new(), name_next: Vec.new(),
+        use_start: Vec.new(), use_len: Vec.new(), use_entries: Vec.new(),
+    }
+}
+
+fn add_u64_wrap_r(a: u64, b: u64) -> u64 {
+    let m = 0xffffffffu64
+    let lo = (a & m) + (b & m)
+    let hi = ((a >> 32u32) + (b >> 32u32) + (lo >> 32u32)) & m
+    (hi << 32u32) | (lo & m)
+}
+
+fn mul_fnv_prime_r(h: u64) -> u64 {
+    let m = 0xffffffffu64
+    let lo = h & m
+    let hi = h >> 32u32
+    let t0 = lo * 0x1b3u64
+    let t1 = ((hi * 0x1b3u64) & m) << 32u32
+    let t2 = (h & 0xffffffu64) << 40u32
+    add_u64_wrap_r(add_u64_wrap_r(t0, t1), t2)
+}
+
+pub fn fnv1a_str(s: str) -> u64 {
+    let b = s.as_bytes()
+    let mut h = 0xcbf29ce484222325u64
+    let mut i = 0usize
+    while i < b.len() {
+        h = mul_fnv_prime_r(h ^ b[i].to_u64())
+        i += 1usize
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn fnv1a_pair(a: str, b: str) -> u64 {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let mut h = 0xcbf29ce484222325u64
+    let mut i = 0usize
+    while i < ab.len() {
+        h = mul_fnv_prime_r(h ^ ab[i].to_u64())
+        i += 1usize
+    }
+    h = mul_fnv_prime_r(h ^ 0xffu64)
+    i = 0usize
+    while i < bb.len() {
+        h = mul_fnv_prime_r(h ^ bb[i].to_u64())
+        i += 1usize
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+fn next_pow2_min16(n: usize) -> usize {
+    let mut cap = 16usize
+    let need = n * 2usize
+    while cap < need { cap = cap * 2usize }
+    cap
+}
+
+pub fn find_mod_index(prog: ResolvedProgram, name: str) -> Option<usize> {
+    let cap = prog.idx.mod_keys.len()
+    if cap > 0usize {
+        let h = fnv1a_str(name)
+        let mask = cap - 1usize
+        let mut slot = h.to_usize() & mask
+        loop {
+            let k = prog.idx.mod_keys[slot]
+            if k == 0u64 { return None }
+            if k == h {
+                let mi = prog.idx.mod_vals[slot].to_usize()
+                if prog.mods[mi].name.as_str() == name { return Some(mi) }
+            }
+            slot = (slot + 1usize) & mask
+        }
+    }
+    let mut i = 0usize
+    while i < prog.mods.len() {
+        if prog.mods[i].name.as_str() == name { return Some(i) }
+        i += 1usize
+    }
+    None
+}
+
+pub fn sym_bucket_head(prog: ResolvedProgram, mod_name: str, name: str) -> u32 {
+    let cap = prog.idx.sym_keys.len()
+    if cap == 0usize { return 0u32 }
+    let h = fnv1a_pair(mod_name, name)
+    let mask = cap - 1usize
+    let mut slot = h.to_usize() & mask
+    loop {
+        let k = prog.idx.sym_keys[slot]
+        if k == 0u64 { return 0u32 }
+        if k == h { return prog.idx.sym_heads[slot] }
+        slot = (slot + 1usize) & mask
+    }
+}
+
+pub fn name_bucket_head(prog: ResolvedProgram, name: str) -> u32 {
+    let cap = prog.idx.name_keys.len()
+    if cap == 0usize { return 0u32 }
+    let h = fnv1a_str(name)
+    let mask = cap - 1usize
+    let mut slot = h.to_usize() & mask
+    loop {
+        let k = prog.idx.name_keys[slot]
+        if k == 0u64 { return 0u32 }
+        if k == h { return prog.idx.name_heads[slot] }
+        slot = (slot + 1usize) & mask
+    }
+}
+
+pub fn build_resolve_index(mut prog: ResolvedProgram) {
+    let mcap = next_pow2_min16(prog.mods.len())
+    let mut mod_keys: Vec<u64> = Vec.with_capacity(mcap)
+    let mut mod_vals: Vec<u32> = Vec.with_capacity(mcap)
+    let mut zi = 0usize
+    while zi < mcap { mod_keys.push(0u64); mod_vals.push(0u32); zi += 1usize }
+    let mmask = mcap - 1usize
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let h = fnv1a_str(prog.mods[mi].name.as_str())
+        let mut slot = h.to_usize() & mmask
+        while mod_keys[slot] != 0u64 { slot = (slot + 1usize) & mmask }
+        mod_keys[slot] = h
+        mod_vals[slot] = mi.to_u32()
+        mi += 1usize
+    }
+
+    let scap = next_pow2_min16(prog.syms.len())
+    let smask = scap - 1usize
+    let mut sym_keys: Vec<u64> = Vec.with_capacity(scap)
+    let mut sym_heads: Vec<u32> = Vec.with_capacity(scap)
+    let mut sym_tails: Vec<u32> = Vec.with_capacity(scap)
+    let mut name_keys: Vec<u64> = Vec.with_capacity(scap)
+    let mut name_heads: Vec<u32> = Vec.with_capacity(scap)
+    let mut name_tails: Vec<u32> = Vec.with_capacity(scap)
+    zi = 0usize
+    while zi < scap {
+        sym_keys.push(0u64); sym_heads.push(0u32); sym_tails.push(0u32)
+        name_keys.push(0u64); name_heads.push(0u32); name_tails.push(0u32)
+        zi += 1usize
+    }
+    let mut sym_next: Vec<u32> = Vec.with_capacity(prog.syms.len())
+    let mut name_next: Vec<u32> = Vec.with_capacity(prog.syms.len())
+    let mut si = 0usize
+    while si < prog.syms.len() {
+        sym_next.push(0u32)
+        name_next.push(0u32)
+        let sh = fnv1a_pair(prog.syms[si].mod_name.as_str(), prog.syms[si].name.as_str())
+        let mut sslot = sh.to_usize() & smask
+        while sym_keys[sslot] != 0u64 && sym_keys[sslot] != sh { sslot = (sslot + 1usize) & smask }
+        let idx1 = (si + 1usize).to_u32()
+        if sym_keys[sslot] == 0u64 {
+            sym_keys[sslot] = sh
+            sym_heads[sslot] = idx1
+            sym_tails[sslot] = idx1
+        } else {
+            let prev = sym_tails[sslot].to_usize() - 1usize
+            sym_next[prev] = idx1
+            sym_tails[sslot] = idx1
+        }
+        let nh = fnv1a_str(prog.syms[si].name.as_str())
+        let mut nslot = nh.to_usize() & smask
+        while name_keys[nslot] != 0u64 && name_keys[nslot] != nh { nslot = (nslot + 1usize) & smask }
+        if name_keys[nslot] == 0u64 {
+            name_keys[nslot] = nh
+            name_heads[nslot] = idx1
+            name_tails[nslot] = idx1
+        } else {
+            let prev = name_tails[nslot].to_usize() - 1usize
+            name_next[prev] = idx1
+            name_tails[nslot] = idx1
+        }
+        si += 1usize
+    }
+
+    prog.idx = ResolveIndex {
+        mod_keys: mod_keys, mod_vals: mod_vals,
+        sym_keys: sym_keys, sym_heads: sym_heads, sym_next: sym_next,
+        name_keys: name_keys, name_heads: name_heads, name_next: name_next,
+        use_start: Vec.new(), use_len: Vec.new(), use_entries: Vec.new(),
+    }
+    let mut use_start: Vec<u32> = Vec.with_capacity(prog.mods.len())
+    let mut use_len: Vec<u32> = Vec.with_capacity(prog.mods.len())
+    let mut use_entries: Vec<UseEntry> = Vec.new()
+    mi = 0usize
+    while mi < prog.mods.len() {
+        let s0 = use_entries.len().to_u32()
+        let cur_m = prog.mods[mi].name.clone()
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iu = prog.mods[mi].ast.top_items[ti].to_usize()
+            if match prog.mods[mi].ast.items[iu].kind { .Use => true, _ => false } {
+                let is_p = prog.mods[mi].ast.items[iu].is_pub
+                let paths = expand_use_paths(prog.mods[mi].ast.items[iu].name.as_str())
+                let mut pi = 0usize
+                while pi < paths.len() {
+                    let (src, leaf) = split_use_leaf(prog, paths[pi].as_str(), cur_m.as_str())
+                    use_entries.push(UseEntry { src_mod: src, leaf: leaf, is_pub: is_p })
+                    pi += 1usize
+                }
+            }
+            ti += 1usize
+        }
+        use_start.push(s0)
+        use_len.push((use_entries.len().to_u32()) - s0)
+        mi += 1usize
+    }
+    prog.idx.use_start = use_start
+    prog.idx.use_len = use_len
+    prog.idx.use_entries = use_entries
+}
+
 pub struct ResolvedProgram {
     pub libraries: Vec<SourceLibrary>,
     pub block_constants: Vec<BlockConstant>,
@@ -60,6 +296,7 @@ pub struct ResolvedProgram {
     pub syms: Vec<SymEntry>,
     pub imports: Vec<String>,
     pub diags: Vec<Diag>,
+    pub idx: ResolveIndex,
 }
 
 fn contains_str(list: [String], target: str) -> bool {
@@ -96,10 +333,7 @@ fn module_child(package: str, parent: str, child: str) -> String {
 }
 
 fn module_exists(prog: ResolvedProgram, name: str) -> bool {
-    for i in 0usize..prog.mods.len() {
-        if prog.mods[i].name.as_str() == name { return true }
-    }
-    false
+    match find_mod_index(prog, name) { Some(_) => true, None => false }
 }
 
 pub fn module_target(prog: ResolvedProgram, current: usize, name: str) -> String {
@@ -280,6 +514,12 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
 
     let mut syms: Vec<SymEntry> = Vec.new()
     let mut imports: Vec<String> = Vec.new()
+    let mut dcap = 64usize
+    let mut dkeys: Vec<u64> = Vec.with_capacity(dcap)
+    let mut dheads: Vec<u32> = Vec.with_capacity(dcap)
+    let mut dnext: Vec<u32> = Vec.new()
+    let mut zi = 0usize
+    while zi < dcap { dkeys.push(0u64); dheads.push(0u32); zi += 1usize }
     let mut mi = 0usize
     while mi < mods.len() {
         let mut ti = 0usize
@@ -300,14 +540,44 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
             match s_kind_opt {
                 Some(sk) => {
                     if mods[mi].ast.items[iu].name.len() > 0usize {
-                        if has_dup_sym(syms.as_slice(), mods[mi].name.as_str(), "", mods[mi].ast.items[iu].name.as_str(), sk) {
+                        let nm_s = mods[mi].ast.items[iu].name.clone()
+                        let h = fnv1a_pair(mods[mi].name.as_str(), nm_s.as_str())
+                        let dmask = dcap - 1usize
+                        let mut slot = h.to_usize() & dmask
+                        let mut dup = false
+                        while dkeys[slot] != 0u64 && dkeys[slot] != h { slot = (slot + 1usize) & dmask }
+                        if dkeys[slot] == h {
+                            let mut cur1 = dheads[slot]
+                            while cur1 != 0u32 {
+                                let idx0 = cur1.to_usize() - 1usize
+                                if syms[idx0].mod_name.as_str() == mods[mi].name.as_str() &&
+                                   syms[idx0].owner.len() == 0usize &&
+                                   syms[idx0].name.as_str() == nm_s.as_str() {
+                                    let same_ns = match sk {
+                                        .Struct => match syms[idx0].kind { .Struct => true, .Enum => true, .TypeAlias => true, _ => false },
+                                        .Enum => match syms[idx0].kind { .Struct => true, .Enum => true, .TypeAlias => true, _ => false },
+                                        .TypeAlias => match syms[idx0].kind { .Struct => true, .Enum => true, .TypeAlias => true, _ => false },
+                                        .Fn => match syms[idx0].kind { .Fn => true, .ExternFn => true, _ => false },
+                                        .ExternFn => match syms[idx0].kind { .Fn => true, .ExternFn => true, _ => false },
+                                        .Method => match syms[idx0].kind { .Method => true, _ => false },
+                                        .Const => match syms[idx0].kind { .Const => true, _ => false },
+                                        .Trait => match syms[idx0].kind { .Trait => true, _ => false },
+                                        .Mod => match syms[idx0].kind { .Mod => true, _ => false },
+                                    }
+                                    if same_ns { dup = true; break }
+                                }
+                                cur1 = dnext[idx0]
+                            }
+                        }
+                        if dup {
                             let mut msg = String.from("duplicate definition `")
-                            msg.push_str(mods[mi].ast.items[iu].name.as_str())
+                            msg.push_str(nm_s.as_str())
                             msg.push_str("` in module `")
                             msg.push_str(mods[mi].name.as_str())
                             msg.push_str("`")
                             diags.push(diag_new("E0204", msg.as_str(), mods[mi].ast.items[iu].start, mods[mi].ast.items[iu].end))
                         } else {
+                            let sid = syms.len()
                             syms.push(SymEntry {
                                 kind: sk,
                                 name: mods[mi].ast.items[iu].name.clone(),
@@ -316,6 +586,31 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
                                 item_id: iid,
                                 is_pub: mods[mi].ast.items[iu].is_pub,
                             })
+                            if (sid + 1usize) * 2usize >= dcap {
+                                let ncap = dcap * 2usize
+                                let mut nk: Vec<u64> = Vec.with_capacity(ncap)
+                                let mut nh: Vec<u32> = Vec.with_capacity(ncap)
+                                zi = 0usize
+                                while zi < ncap { nk.push(0u64); nh.push(0u32); zi += 1usize }
+                                let nmask = ncap - 1usize
+                                zi = 0usize
+                                while zi < dcap {
+                                    if dkeys[zi] != 0u64 {
+                                        let mut ns2 = dkeys[zi].to_usize() & nmask
+                                        while nk[ns2] != 0u64 { ns2 = (ns2 + 1usize) & nmask }
+                                        nk[ns2] = dkeys[zi]
+                                        nh[ns2] = dheads[zi]
+                                    }
+                                    zi += 1usize
+                                }
+                                dcap = ncap; dkeys = nk; dheads = nh
+                                slot = h.to_usize() & nmask
+                                while dkeys[slot] != 0u64 && dkeys[slot] != h { slot = (slot + 1usize) & nmask }
+                            }
+                            let prev_h = if dkeys[slot] == h { dheads[slot] } else { 0u32 }
+                            dnext.push(prev_h)
+                            dkeys[slot] = h
+                            dheads[slot] = (sid + 1usize).to_u32()
                         }
                     }
                 }
@@ -343,6 +638,7 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
                                     item_id: mid,
                                     is_pub: mods[mi].ast.items[mu].is_pub,
                                 })
+                                dnext.push(0u32)
                             }
                             _ => {}
                         }
@@ -363,12 +659,61 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
         syms: syms,
         imports: imports,
         diags: diags,
+        idx: empty_resolve_index(),
     }
     check_dependency_scopes(mut program)
     resolve_nominal_keys(mut program)
+    build_resolve_index(mut program)
+    check_use_visibility(mut program)
     resolve_integers(mut program)
     resolve_array_lengths(mut program)
     program
+}
+
+pub fn check_use_visibility(mut prog: ResolvedProgram) {
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        let cur = prog.mods[mi].name.clone()
+        let mut ti = 0usize
+        while ti < prog.mods[mi].ast.top_items.len() {
+            let iu = prog.mods[mi].ast.top_items[ti].to_usize()
+            if match prog.mods[mi].ast.items[iu].kind { .Use => true, _ => false } {
+                let raw_path = prog.mods[mi].ast.items[iu].name.clone()
+                if !raw_path.starts_with("std.") {
+                    let paths = expand_use_paths(raw_path.as_str())
+                    let mut pi = 0usize
+                    while pi < paths.len() {
+                        let (src, leaf) = split_use_leaf(prog, paths[pi].as_str(), cur.as_str())
+                        if leaf != "*" && leaf.len() > 0usize && src.len() > 0usize && module_exists(prog, src.as_str()) && !module_exists(prog, paths[pi].as_str()) {
+                            let ok = match declared_item(prog, src.as_str(), leaf.as_str(), cur.as_str(), .Nominal) {
+                                Some(_) => true,
+                                None => match declared_item(prog, src.as_str(), leaf.as_str(), cur.as_str(), .Function) {
+                                    Some(_) => true,
+                                    None => match declared_item(prog, src.as_str(), leaf.as_str(), cur.as_str(), .Constant) {
+                                        Some(_) => true,
+                                        None => match declared_item(prog, src.as_str(), leaf.as_str(), cur.as_str(), .Trait) {
+                                            Some(_) => true,
+                                            None => false,
+                                        },
+                                    },
+                                },
+                            }
+                            if !ok {
+                                let mut msg = String.from("cannot find value or private item `")
+                                msg.push_str(leaf.as_str()); msg.push_str("` in module `")
+                                msg.push_str(src.as_str()); msg.push_str("`")
+                                prog.diags.push(diag_new("E0211", msg.as_str(),
+                                    prog.mods[mi].ast.items[iu].start, prog.mods[mi].ast.items[iu].end))
+                            }
+                        }
+                        pi += 1usize
+                    }
+                }
+            }
+            ti += 1usize
+        }
+        mi += 1usize
+    }
 }
 
 // Dependencies are resolved before their consumers but never become
@@ -542,6 +887,7 @@ fn bound_number(prog: ResolvedProgram, mi: usize, e: usize, ty: str) -> Number {
 }
 
 fn register_integer(mut prog: ResolvedProgram, mi: usize, item: usize) {
+    if prog.mods[mi].ast.items[item].is_once { return }
     let t = prog.mods[mi].ast.items[item].ret_ty
     if t == NO_NODE { return }
     let ty = prog.mods[mi].ast.tys[t.to_usize()].name.clone()
@@ -571,7 +917,9 @@ fn register_block_constants(mut prog: ResolvedProgram, mi: usize, b: usize) {
             j += 1usize
         }
         prog.block_constants.push(BlockConstant { owner: mi, item: item, block: b })
-        register_integer(mut prog, mi, item)
+        if !prog.mods[mi].ast.items[item].is_once {
+            register_integer(mut prog, mi, item)
+        }
     }
 }
 
@@ -580,10 +928,25 @@ fn register_block_constants(mut prog: ResolvedProgram, mi: usize, b: usize) {
 fn resolve_integers(mut prog: ResolvedProgram) {
     let mut mi = 0usize
     while mi < prog.mods.len() {
+        let mut ii = 0usize
+        while ii < prog.mods[mi].ast.items.len() {
+            if prog.mods[mi].ast.items[ii].is_once {
+                let is_c = match prog.mods[mi].ast.items[ii].kind { .Const => true, _ => false }
+                if !is_c {
+                    prog.diags.push(diag_new("E0200", "`@once` is only valid on `const` items",
+                        prog.mods[mi].ast.items[ii].start, prog.mods[mi].ast.items[ii].end))
+                } else if prog.mods[mi].ast.items[ii].once_bad_attr {
+                    prog.diags.push(diag_new("E0200", "`@once` takes no arguments",
+                        prog.mods[mi].ast.items[ii].start, prog.mods[mi].ast.items[ii].end))
+                }
+            }
+            ii += 1usize
+        }
         let mut n = 0usize
         while n < prog.mods[mi].ast.top_items.len() {
             let item = prog.mods[mi].ast.top_items[n].to_usize()
-            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } {
+            if match prog.mods[mi].ast.items[item].kind { .Const => true, _ => false } &&
+               !prog.mods[mi].ast.items[item].is_once {
                 register_integer(mut prog, mi, item)
             }
             n += 1usize
@@ -731,33 +1094,71 @@ fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: 
 }
 
 fn declared_item_rec(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace, mut visited: Vec<String>) -> Option<(usize, usize)> {
-    let mut si = 0usize
-    while si < prog.syms.len() {
-        if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
-            let kind = prog.syms[si].kind
-            let matches = match namespace {
-                .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
-                .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
-                .Constant => match kind { .Const => true, _ => false },
-                .Trait => match kind { .Trait => true, _ => false },
-            }
-            if matches && (module_name == requester || prog.syms[si].is_pub) {
-                let mut mi = 0usize
-                while mi < prog.mods.len() {
-                    if prog.mods[mi].name.as_str() == module_name {
-                        return Some((mi, prog.syms[si].item_id.to_usize()))
+    let mut si1 = sym_bucket_head(prog, module_name, name)
+    if prog.idx.sym_keys.len() > 0usize {
+        while si1 != 0u32 {
+            let si = si1.to_usize() - 1usize
+            if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
+                let kind = prog.syms[si].kind
+                let matches = match namespace {
+                    .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
+                    .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
+                    .Constant => match kind { .Const => true, _ => false },
+                    .Trait => match kind { .Trait => true, _ => false },
+                }
+                if matches && (module_name == requester || prog.syms[si].is_pub) {
+                    match find_mod_index(prog, module_name) {
+                        Some(mi) => return Some((mi, prog.syms[si].item_id.to_usize())),
+                        None => {}
                     }
-                    mi += 1usize
                 }
             }
+            si1 = prog.idx.sym_next[si]
         }
-        si += 1usize
+    } else {
+        let mut si = 0usize
+        while si < prog.syms.len() {
+            if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
+                let kind = prog.syms[si].kind
+                let matches = match namespace {
+                    .Nominal => match kind { .Struct => true, .Enum => true, _ => false },
+                    .Function => match kind { .Fn => true, .ExternFn => true, _ => false },
+                    .Constant => match kind { .Const => true, _ => false },
+                    .Trait => match kind { .Trait => true, _ => false },
+                }
+                if matches && (module_name == requester || prog.syms[si].is_pub) {
+                    match find_mod_index(prog, module_name) {
+                        Some(mi) => return Some((mi, prog.syms[si].item_id.to_usize())),
+                        None => {}
+                    }
+                }
+            }
+            si += 1usize
+        }
     }
     if contains_str(visited.as_slice(), module_name) || visited.len() >= 16usize { return None }
     visited.push(String.from(module_name))
-    let mut mi = 0usize
-    while mi < prog.mods.len() {
-        if prog.mods[mi].name.as_str() == module_name {
+    match find_mod_index(prog, module_name) {
+        Some(mi) => {
+            if mi < prog.idx.use_start.len() {
+                let u0 = prog.idx.use_start[mi].to_usize()
+                let ue = u0 + prog.idx.use_len[mi].to_usize()
+                let mut ui = u0
+                while ui < ue {
+                    if prog.idx.use_entries[ui].is_pub {
+                        let imp = prog.idx.use_entries[ui].leaf.clone()
+                        if imp.as_str() == name || imp.as_str() == "*" {
+                            let src = prog.idx.use_entries[ui].src_mod.clone()
+                            match declared_item_rec(prog, src.as_str(), name, module_name, namespace, mut visited) {
+                                Some(hit) => return Some(hit),
+                                None => {}
+                            }
+                        }
+                    }
+                    ui += 1usize
+                }
+                return None
+            }
             let mut ti = 0usize
             while ti < prog.mods[mi].ast.top_items.len() {
                 let iu = prog.mods[mi].ast.top_items[ti].to_usize()
@@ -779,9 +1180,8 @@ fn declared_item_rec(prog: ResolvedProgram, module_name: str, name: str, request
             }
             return None
         }
-        mi += 1usize
+        None => None,
     }
-    None
 }
 
 pub fn resolve_trait(prog: ResolvedProgram, mod_index: usize, name: str) -> Option<(usize, usize)> {
@@ -809,6 +1209,32 @@ fn resolve_item(prog: ResolvedProgram, mod_index: usize, name: str, namespace: N
     let mut found: Option<(usize, usize)> = None
     let mut named = false
     let mut ambiguous = false
+    if mod_index < prog.idx.use_start.len() {
+        let u0 = prog.idx.use_start[mod_index].to_usize()
+        let ue = u0 + prog.idx.use_len[mod_index].to_usize()
+        let mut ui = u0
+        while ui < ue {
+            let imported = prog.idx.use_entries[ui].leaf.clone()
+            let explicit = imported.as_str() == name
+            if explicit || (!named && imported.as_str() == "*") {
+                let src = prog.idx.use_entries[ui].src_mod.clone()
+                match declared_item(prog, src.as_str(), name, current, namespace) {
+                    Some((mi, item)) => {
+                        if explicit && !named { found = None; ambiguous = false; named = true }
+                        match found {
+                            Some((prev_m, prev_item)) => {
+                                if mi != prev_m || item != prev_item { ambiguous = true }
+                            }
+                            None => { found = Some((mi, item)) }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            ui += 1usize
+        }
+        return if ambiguous { None } else { found }
+    }
     let mut ti = 0usize
     while ti < prog.mods[mod_index].ast.top_items.len() {
         let iu = prog.mods[mod_index].ast.top_items[ti].to_usize()
@@ -915,25 +1341,26 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
             let mut end = start
             while end < last && b[end] != 46u8 { end += 1usize }
             if path[start..end] != "super" { return (String.new(), leaf) }
-            let mut mi = 0usize
-            while mi < prog.mods.len() && prog.mods[mi].name != owner { mi += 1usize }
-            if mi == prog.mods.len() { return (String.new(), leaf) }
-            owner = prog.mods[mi].parent.clone()
+            match find_mod_index(prog, owner.as_str()) {
+                Some(mi) => { owner = prog.mods[mi].parent.clone() }
+                None => return (String.new(), leaf),
+            }
             start = end + 1usize
         }
         return (owner, leaf)
     }
-    for i in 0usize..prog.mods.len() {
-        if prog.mods[i].name.as_str() != cur_mod { continue }
-        if path.starts_with("super.") && prev != b.len() {
-            let parent = prog.mods[i].parent.clone()
-            let child = module_child(prog.mods[i].package.as_str(), parent.as_str(), m)
-            if module_exists(prog, child.as_str()) { return (child, leaf) }
+    match find_mod_index(prog, cur_mod) {
+        Some(i) => {
+            if path.starts_with("super.") && prev != b.len() {
+                let parent = prog.mods[i].parent.clone()
+                let child = module_child(prog.mods[i].package.as_str(), parent.as_str(), m)
+                if module_exists(prog, child.as_str()) { return (child, leaf) }
+            }
+            if module_exists(prog, owner_path) && prev != b.len() { return (String.from(owner_path), leaf) }
+            return (module_target(prog, i, m), leaf)
         }
-        if module_exists(prog, owner_path) && prev != b.len() { return (String.from(owner_path), leaf) }
-        return (module_target(prog, i, m), leaf)
+        None => (String.from(m), leaf),
     }
-    (String.from(m), leaf)
 }
 
 /// A check of a child source using super must see the parent declaration.

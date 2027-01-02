@@ -2668,6 +2668,26 @@ fn emit_stmt_ref(m: MirModule, mut ctx: LlvmCtx, f: MirFunc, st_kind: MStmtKind,
                     ctx.body_buf.push_str("  "); ctx.body_buf.push_str(r2.as_str()); ctx.body_buf.push_str(" = insertvalue { ptr, i64 } "); ctx.body_buf.push_str(r1.as_str()); ctx.body_buf.push_str(", i64 "); ctx.body_buf.push_str(nlen.as_str()); ctx.body_buf.push_str(", 1\n")
                     emit_store_local(m, mut ctx, f, dst, dst_ty, r2.as_str())
                 }
+                .OnceGet => {
+                    let oid = f.rvals[rvi].op_code.to_usize()
+                    let mut gcall = String.from("call ")
+                    if dst_ty == "()" {
+                        ctx.body_buf.push_str("  call void @__sl_once_get_")
+                        ctx.body_buf.push_u64_dec(oid.to_u64())
+                        ctx.body_buf.push_str("()\n")
+                    } else {
+                        let res = fresh(mut ctx)
+                        gcall = String.from(llvm_ty(m, dst_ty))
+                        ctx.body_buf.push_str("  ")
+                        ctx.body_buf.push_str(res.as_str())
+                        ctx.body_buf.push_str(" = call ")
+                        ctx.body_buf.push_str(gcall.as_str())
+                        ctx.body_buf.push_str(" @__sl_once_get_")
+                        ctx.body_buf.push_u64_dec(oid.to_u64())
+                        ctx.body_buf.push_str("()\n")
+                        emit_store_local(m, mut ctx, f, dst, dst_ty, res.as_str())
+                    }
+                }
                 .MethodCall => {
                     emit_method_call(m, mut ctx, f, dst, dst_ty, rv_name_s.as_str(), os, ol, rv_modes_start)?
                 }
@@ -3636,6 +3656,100 @@ pub fn emit_llvm_module(m: MirModule, test_mode: bool) -> Result<String, String>
     }
     out.push_str("\n")
     emit_runtime_preamble(mut out)
+    if m.once_consts.len() > 0usize {
+        out.push_str("declare i32 @sched_yield()\n")
+        out.push_str("@__slime_once_next_tid = internal global i64 1\n")
+        out.push_str("@__slime_once_tid = internal thread_local global i64 0\n")
+        out.push_str("@.rt.once_cyc = private unnamed_addr constant [33 x i8] c\"cyclic @once const initialization\"\n")
+        out.push_str("define i64 @__slime_once_self_tid() {\nentry:\n")
+        out.push_str("  %t0 = load i64, ptr @__slime_once_tid\n")
+        out.push_str("  %z = icmp eq i64 %t0, 0\n")
+        out.push_str("  br i1 %z, label %init, label %done\ninit:\n")
+        out.push_str("  %t1 = atomicrmw add ptr @__slime_once_next_tid, i64 1 monotonic\n")
+        out.push_str("  store i64 %t1, ptr @__slime_once_tid\n  ret i64 %t1\ndone:\n")
+        out.push_str("  ret i64 %t0\n}\n\n")
+        let mut oci = 0usize
+        while oci < m.once_consts.len() {
+            let oid = m.once_consts[oci].id
+            let oty = m.once_consts[oci].ty.clone()
+            let lty = if oty == "()" { String.from("void") } else { llvm_ty(m, oty.as_str()) }
+            out.push_str("@__sl_once_st_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" = internal global i8 0\n@__sl_once_tid_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" = internal global i64 0\n")
+            if oty != "()" {
+                out.push_str("@__sl_once_val_")
+                out.push_u64_dec(oid.to_u64())
+                out.push_str(" = internal global ")
+                out.push_str(lty.as_str())
+                out.push_str(" zeroinitializer\n")
+            }
+            out.push_str("define ")
+            out.push_str(lty.as_str())
+            out.push_str(" @__sl_once_get_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str("() {\nentry:\n  %me = call i64 @__slime_once_self_tid()\n  br label %spin\nspin:\n")
+            out.push_str("  %s = load atomic i8, ptr @__sl_once_st_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" acquire, align 1\n  %done = icmp eq i8 %s, 2\n  br i1 %done, label %ready, label %chk0\nready:\n")
+            if oty == "()" {
+                out.push_str("  ret void\n")
+            } else {
+                out.push_str("  %rv = load ")
+                out.push_str(lty.as_str())
+                out.push_str(", ptr @__sl_once_val_")
+                out.push_u64_dec(oid.to_u64())
+                out.push_str("\n  ret ")
+                out.push_str(lty.as_str())
+                out.push_str(" %rv\n")
+            }
+            out.push_str("chk0:\n  %is0 = icmp eq i8 %s, 0\n  br i1 %is0, label %try_claim, label %chk1\ntry_claim:\n")
+            out.push_str("  %cx = cmpxchg ptr @__sl_once_st_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(", i8 0, i8 1 acq_rel acquire, align 1\n  %won = extractvalue { i8, i1 } %cx, 1\n  br i1 %won, label %init, label %spin\ninit:\n")
+            out.push_str("  store atomic i64 %me, ptr @__sl_once_tid_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" release, align 8\n")
+            let init_sym = match find_mir_fn(m, m.once_consts[oci].init_fn.as_str(), m.once_consts[oci].mod_name.as_str()) {
+                Some(ifi) => llvm_fn_sym(m.funcs[ifi]),
+                None => String.from("@__sl_missing_once_init"),
+            }
+            if oty == "()" {
+                out.push_str("  call void ")
+                out.push_str(init_sym.as_str())
+                out.push_str("()\n")
+            } else {
+                out.push_str("  %iv = call ")
+                out.push_str(lty.as_str())
+                out.push_str(" ")
+                out.push_str(init_sym.as_str())
+                out.push_str("()\n  store ")
+                out.push_str(lty.as_str())
+                out.push_str(" %iv, ptr @__sl_once_val_")
+                out.push_u64_dec(oid.to_u64())
+                out.push_str("\n")
+            }
+            out.push_str("  store atomic i64 0, ptr @__sl_once_tid_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" release, align 8\n  store atomic i8 2, ptr @__sl_once_st_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" release, align 1\n")
+            if oty == "()" {
+                out.push_str("  ret void\n")
+            } else {
+                out.push_str("  ret ")
+                out.push_str(lty.as_str())
+                out.push_str(" %iv\n")
+            }
+            out.push_str("chk1:\n  %ot = load atomic i64, ptr @__sl_once_tid_")
+            out.push_u64_dec(oid.to_u64())
+            out.push_str(" acquire, align 8\n  %cyc = icmp eq i64 %ot, %me\n  br i1 %cyc, label %trap, label %yld\ntrap:\n")
+            out.push_str("  call void @__slime_trap(i32 5, ptr @.rt.once_cyc, i64 33)\n  unreachable\nyld:\n")
+            out.push_str("  %yr = call i32 @sched_yield()\n  br label %spin\n}\n\n")
+            oci += 1usize
+        }
+    }
     out.push_str(fn_ir.as_str())
     if test_mode {
         emit_test_main(mut out, m)

@@ -11,7 +11,7 @@ use crate.ast.{
     ParamMode, PatKind, StmtKind,
 }
 use crate.resolve.{ResolvedProgram}
-use crate.check.{array_elem_ty, generic_inner, CheckResult, LiteralConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, receiver_call, instance_receiver, ty_to_str, wrapped_method}
+use crate.check.{array_elem_ty, generic_inner, CheckResult, LiteralConstant, base_type_head, constant_at, imported_module, is_exchange, matrix_width, method_leaf, mutates_receiver, once_at, receiver_call, instance_receiver, ty_to_str, wrapped_method}
 
 @copy
 pub enum OpKind {
@@ -49,6 +49,7 @@ pub enum RvalKind {
     Call,
     Closure,
     MethodCall,
+    OnceGet,
 }
 
 pub struct MirRval {
@@ -157,6 +158,15 @@ pub struct MirConst {
     pub is_char: bool,
 }
 
+pub struct MirOnce {
+    pub id: u32,
+    pub name: String,
+    pub mod_name: String,
+    pub ty: String,
+    pub init_fn: String,
+    pub is_copy: bool,
+}
+
 pub struct TestEntry {
     pub name: String,
     pub function: usize,
@@ -167,6 +177,7 @@ pub struct MirModule {
     pub structs: Vec<MirStruct>,
     pub enums: Vec<MirEnum>,
     pub consts: Vec<MirConst>,
+    pub once_consts: Vec<MirOnce>,
     pub funcs: Vec<MirFunc>,
 }
 
@@ -1139,12 +1150,22 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
                     Some(value) => push_op(mut c, MirOp {
                         kind: .IntLit, text: value, suffix: ety, bool_val: false, u32_val: 0u32,
                     }),
-                    None => match constant_at(checked, off + eu) {
-                        Some(i) => lower_constant(mut c, checked.constants[i], ety.as_str()),
-                        None => emit_assign_rval(mut c, ety.as_str(), MirRval {
-                            kind: .EnumLit, op_code: 0u32, name: etext,
-                            ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
-                        }),
+                    None => match once_at(checked, off + eu) {
+                        Some(oid) => {
+                            let mut init_name = String.from("#once_init#")
+                            init_name.push_u64_dec(oid.to_u64())
+                            emit_assign_rval(mut c, ety.as_str(), MirRval {
+                                kind: .OnceGet, op_code: oid, name: init_name,
+                                ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
+                            })
+                        }
+                        None => match constant_at(checked, off + eu) {
+                            Some(i) => lower_constant(mut c, checked.constants[i], ety.as_str()),
+                            None => emit_assign_rval(mut c, ety.as_str(), MirRval {
+                                kind: .EnumLit, op_code: 0u32, name: etext,
+                                ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
+                            }),
+                        },
                     },
                 },
             }
@@ -1379,7 +1400,7 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             if ns_path || table_ctor {
                 let ns = if table_ctor { String.from("table") } else { ast.exprs[ea.to_usize()].text.clone() }
                 let shadowed = match lookup_local(c, ns.as_str()) { Some(_) => true, None => false }
-                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (table_ctor || (ns == "Console" && etext == "eprintln") || ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || ns.as_str() == "Tape" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
+                if checked.module_calls[off + eu] || (!shadowed && match receiver_call(checked, off + eu) { None => true, _ => false } && (table_ctor || (ns == "Console" && etext == "eprintln") || ns == "Clock" || ns == "Env" || ns == "Random" || ns == "Net" || ns == "Gpu" || ns.as_str() == "Map" || ns.as_str() == "Set" || ns.as_str() == "String" || ns.as_str() == "Vec" || ns.as_str() == "Tape" || (ns == "str" && etext == "view_utf8") || ((ns == "f32" || ns == "f64") && etext == "from_bits") || (matrix_width(ns.as_str()) > 0usize && (etext == "identity" || etext == "from_cols")))) {
                     // Module functions and static constructors have no receiver argument.
                     let mut stores: Vec<MirStmt> = Vec.new()
                     let mut arg_ops: Vec<u32> = Vec.new()
@@ -1476,6 +1497,17 @@ fn lower_expr(ast: Ast, checked: CheckResult, off: usize, mut c: LowerCtx, eid: 
             result
         }
         .Field => {
+            match once_at(checked, off + eu) {
+                Some(oid) => {
+                    let mut init_name = String.from("#once_init#")
+                    init_name.push_u64_dec(oid.to_u64())
+                    return emit_assign_rval(mut c, ety.as_str(), MirRval {
+                        kind: .OnceGet, op_code: oid, name: init_name,
+                        ops_start: 0u32, ops_len: 0u32, modes_start: 0u32, names_start: 0u32,
+                    })
+                }
+                None => {}
+            }
             match constant_at(checked, off + eu) {
                 Some(i) => return lower_constant(mut c, checked.constants[i], ety.as_str()),
                 None => {}
@@ -2475,7 +2507,51 @@ pub fn lower_program(prog: ResolvedProgram, checked: CheckResult, tests_enabled:
             item, "", enum_names.as_slice(), id.to_u32()))
         id += 1usize
     }
-    MirModule { tests: tests, structs: structs, enums: enums, consts: consts, funcs: funcs }
+    let mut once_consts: Vec<MirOnce> = Vec.new()
+    let mut oci = 0usize
+    while oci < checked.once_consts.len() {
+        let oid = checked.once_consts[oci].id
+        let omi = checked.once_consts[oci].mod_idx
+        let oitem = checked.once_consts[oci].item_idx
+        let oname = checked.once_consts[oci].name.clone()
+        let oty = checked.once_consts[oci].ty.clone()
+        let ocopy = checked.once_consts[oci].is_copy
+        let ooff = checked.mod_type_offsets[omi].to_usize()
+        let omname = prog.mods[omi].name.clone()
+        let mut init_name = String.from("#once_init#")
+        init_name.push_u64_dec(oid.to_u64())
+        let mut qualified = omname.clone()
+        qualified.push_str("."); qualified.push_str(init_name.as_str())
+        once_consts.push(MirOnce {
+            id: oid, name: oname, mod_name: omname.clone(),
+            ty: oty.clone(), init_fn: qualified, is_copy: ocopy,
+        })
+        let mut oc = LowerCtx {
+            testing: false, active: NO_NODE, descriptors: Vec.new(),
+            f: new_func(init_name.as_str(), init_name.as_str(), "", omname.as_str(), oty.as_str()),
+            cur_bb: 0u32, cleanup_count: 0u32, loop_cleanups: Vec.new(),
+            loop_breaks: Vec.new(), loop_conts: Vec.new(), loop_labels: Vec.new(),
+            tmp_count: 0u32, scope_marks: Vec.new(),
+            var_names: Vec.new(), var_locals: Vec.new(), var_tys: Vec.new(), enum_names: Vec.new(),
+        }
+        let mut en_j = 0usize
+        while en_j < enum_names.len() {
+            oc.enum_names.push(enum_names[en_j].clone())
+            en_j += 1usize
+        }
+        oc.cur_bb = new_block(mut oc)
+        let obody = prog.mods[omi].ast.items[oitem].body
+        let res_op = lower_expr(prog.mods[omi].ast, checked, ooff, mut oc, obody)
+        let end_bb = oc.cur_bb
+        if !bb_terminated(oc, end_bb) {
+            set_term(mut oc, end_bb, MirTerm {
+                kind: .Return, cond_op: res_op, target_a: 0u32, target_b: 0u32, msg: String.new(),
+            })
+        }
+        funcs.push(oc.f)
+        oci += 1usize
+    }
+    MirModule { tests: tests, structs: structs, enums: enums, consts: consts, once_consts: once_consts, funcs: funcs }
 }
 
 /// Independent CFG verifier over lowered MIR (`E0501`..`E0503`).
@@ -2639,5 +2715,6 @@ fn push_rval_fmt(mut out: String, k: RvalKind, name: str) {
         .Call => { out.push_str("call "); out.push_str(name) }
         .Closure => { out.push_str("closure "); out.push_str(name) }
         .MethodCall => { out.push_str("method "); out.push_str(name) }
+        .OnceGet => { out.push_str("once "); out.push_str(name) }
     }
 }

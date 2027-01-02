@@ -107,6 +107,14 @@ fn push_bytes_as_string(mut out: String, src: [u8], start: usize, end: usize) {
 }
 
 fn bytes_to_string(src: [u8], start: usize, end: usize) -> String {
+    let mut i = start
+    while i < end && src[i] < 0x80u8 { i += 1usize }
+    if i == end {
+        match str.view_utf8(src[start..end]) {
+            Some(s) => return String.from(s),
+            None => {}
+        }
+    }
     let mut out = String.with_capacity(end - start)
     push_bytes_as_string(mut out, src, start, end)
     out
@@ -826,7 +834,7 @@ pub fn lex_bytes(src: [u8], edition: Edition, docs_only: bool) -> LexResult {
         trivia: Vec.new(),
         diags: Vec.new(),
     }
-    let mut tokens: Vec<Token> = Vec.new()
+    let mut tokens: Vec<Token> = Vec.with_capacity(src.len() / 6usize + 8usize)
     loop {
         let (t0, t1, nl) = scan_trivia(src, mut st, docs_only)
         let start = st.pos

@@ -1710,6 +1710,163 @@ fn in_any_span(spans: [(u32, u32)], s: u32, e: u32) -> bool {
     false
 }
 
+fn collect_field_lit_and_pat_sites(db: CompilerDb, target_head: str, old_name: str, new_name: str, mut edits: Vec<TextEdit>) {
+    let mut mi = 0usize
+    while mi < db.mods.len() {
+        if db.mods[mi].has_ast {
+            // Struct literal field labels: `Target { old_name: ... }` or shorthand `Target { old_name }`
+            let mut ei = 0usize
+            while ei < db.mods[mi].ast.exprs.len() {
+                if match db.mods[mi].ast.exprs[ei].kind { .StructLit => true, _ => false } {
+                    let ety = expr_type_at(db.mods[mi].expr_types.as_slice(), ei.to_u32())
+                    let en = db.mods[mi].ast.exprs[ei].text.clone()
+                    let match_head = base_type_head(ety.as_str()) == target_head || base_type_head(en.as_str()) == target_head
+                    if match_head {
+                        let es = db.mods[mi].ast.exprs[ei].start
+                        let ee = db.mods[mi].ast.exprs[ei].end
+                        let mut depth = 0i32
+                        let mut k = 0usize
+                        while k < db.mods[mi].tokens.len() {
+                            let ts = db.mods[mi].tokens[k].start
+                            let te = db.mods[mi].tokens[k].end
+                            if ts >= es && te <= ee {
+                                let tk = db.mods[mi].tokens[k].kind
+                                if match tk { .LBrace => true, _ => false } { depth += 1i32 }
+                                else if match tk { .RBrace => true, _ => false } { depth -= 1i32 }
+                                else if depth == 1i32 && match tk { .Ident => true, _ => false } &&
+                                        db.mods[mi].tokens[k].text.as_str() == old_name && k > 0usize &&
+                                        match db.mods[mi].tokens[k - 1usize].kind { .LBrace => true, .Comma => true, _ => false } {
+                                    let is_shorthand = k + 1usize < db.mods[mi].tokens.len() &&
+                                        match db.mods[mi].tokens[k + 1usize].kind { .Comma => true, .RBrace => true, _ => false }
+                                    let is_labeled = k + 1usize < db.mods[mi].tokens.len() &&
+                                        match db.mods[mi].tokens[k + 1usize].kind { .Colon => true, _ => false }
+                                    if is_labeled {
+                                        push_edit(mut edits, db.mods[mi].path.as_str(), ts, te, new_name)
+                                    } else if is_shorthand {
+                                        let mut rep = String.from(new_name)
+                                        rep.push_str(": "); rep.push_str(old_name)
+                                        push_edit(mut edits, db.mods[mi].path.as_str(), ts, te, rep.as_str())
+                                    }
+                                }
+                            }
+                            k += 1usize
+                        }
+                    }
+                }
+                ei += 1usize
+            }
+            // Struct pattern field labels: `Target { old_name: ... }` or shorthand `Target { old_name }`
+            let mut pi = 0usize
+            while pi < db.mods[mi].ast.pats.len() {
+                if match db.mods[mi].ast.pats[pi].kind { .StructPat => true, _ => false } {
+                    let pn = db.mods[mi].ast.pats[pi].name.clone()
+                    if base_type_head(pn.as_str()) == target_head {
+                        let ps = db.mods[mi].ast.pats[pi].start
+                        let pe = db.mods[mi].ast.pats[pi].end
+                        let mut depth = 0i32
+                        let mut k = 0usize
+                        while k < db.mods[mi].tokens.len() {
+                            let ts = db.mods[mi].tokens[k].start
+                            let te = db.mods[mi].tokens[k].end
+                            if ts >= ps && te <= pe {
+                                let tk = db.mods[mi].tokens[k].kind
+                                if match tk { .LBrace => true, _ => false } { depth += 1i32 }
+                                else if match tk { .RBrace => true, _ => false } { depth -= 1i32 }
+                                else if depth == 1i32 && match tk { .Ident => true, _ => false } &&
+                                        db.mods[mi].tokens[k].text.as_str() == old_name && k > 0usize &&
+                                        match db.mods[mi].tokens[k - 1usize].kind { .LBrace => true, .Comma => true, _ => false } {
+                                    let is_shorthand = k + 1usize < db.mods[mi].tokens.len() &&
+                                        match db.mods[mi].tokens[k + 1usize].kind { .Comma => true, .RBrace => true, _ => false }
+                                    let is_labeled = k + 1usize < db.mods[mi].tokens.len() &&
+                                        match db.mods[mi].tokens[k + 1usize].kind { .Colon => true, _ => false }
+                                    if is_labeled {
+                                        push_edit(mut edits, db.mods[mi].path.as_str(), ts, te, new_name)
+                                    } else if is_shorthand {
+                                        let mut rep = String.from(new_name)
+                                        rep.push_str(": "); rep.push_str(old_name)
+                                        push_edit(mut edits, db.mods[mi].path.as_str(), ts, te, rep.as_str())
+                                    }
+                                }
+                            }
+                            k += 1usize
+                        }
+                    }
+                }
+                pi += 1usize
+            }
+        }
+        mi += 1usize
+    }
+}
+
+fn find_struct_field_rename_target(db: CompilerDb, prog: ResolvedProgram, cur: usize, di: usize, ti: usize, old_name: str, tok_s: u32, tok_e: u32) -> Option<(String, usize, usize)> {
+    // (a) Declaration site inside `struct Owner { old_name: ... }`
+    let mut item_i = 0usize
+    while item_i < db.mods[di].ast.top_items.len() {
+        let iu = db.mods[di].ast.top_items[item_i].to_usize()
+        if match db.mods[di].ast.items[iu].kind { .Struct => true, _ => false } {
+            let mut fi = db.mods[di].ast.items[iu].fields_start.to_usize()
+            let fe = fi + db.mods[di].ast.items[iu].fields_len.to_usize()
+            while fi < fe {
+                let fs = db.mods[di].ast.fields[fi].start
+                let fend = db.mods[di].ast.fields[fi].end
+                if tok_s >= fs && tok_e <= fend && db.mods[di].ast.fields[fi].name.as_str() == old_name {
+                    let after_colon = ti > 0usize && match db.mods[di].tokens[ti - 1usize].kind { .Colon => true, _ => false }
+                    if !after_colon {
+                        let owner = base_type_head(db.mods[di].ast.items[iu].name.as_str())
+                        match find_field_def(prog, cur, owner, old_name) {
+                            Some((fm, _ti2, ffi)) => return Some((String.from(owner), fm, ffi)),
+                            None => return Some((String.from(owner), cur, fi)),
+                        }
+                    }
+                }
+                fi += 1usize
+            }
+        }
+        item_i += 1usize
+    }
+    // (b) Struct literal label `Owner { old_name: ... }` or shorthand `Owner { old_name }`
+    let mut ei = 0usize
+    while ei < db.mods[di].ast.exprs.len() {
+        if match db.mods[di].ast.exprs[ei].kind { .StructLit => true, _ => false } &&
+           tok_s >= db.mods[di].ast.exprs[ei].start && tok_e <= db.mods[di].ast.exprs[ei].end {
+            let is_prev_delim = ti > 0usize && match db.mods[di].tokens[ti - 1usize].kind { .LBrace => true, .Comma => true, _ => false }
+            let is_next_delim = ti + 1usize < db.mods[di].tokens.len() &&
+                match db.mods[di].tokens[ti + 1usize].kind { .Colon => true, .Comma => true, .RBrace => true, _ => false }
+            if is_prev_delim && is_next_delim {
+                let ety = expr_type_at(db.mods[di].expr_types.as_slice(), ei.to_u32())
+                let en = db.mods[di].ast.exprs[ei].text.clone()
+                let owner = if ety != "unknown" { String.from(base_type_head(ety.as_str())) } else { String.from(base_type_head(en.as_str())) }
+                match find_field_def(prog, cur, owner.as_str(), old_name) {
+                    Some((fm, _ti2, ffi)) => return Some((owner, fm, ffi)),
+                    None => {}
+                }
+            }
+        }
+        ei += 1usize
+    }
+    // (c) Struct pattern label `Owner { old_name: ... }` or shorthand `Owner { old_name }`
+    let mut pi = 0usize
+    while pi < db.mods[di].ast.pats.len() {
+        if match db.mods[di].ast.pats[pi].kind { .StructPat => true, _ => false } &&
+           tok_s >= db.mods[di].ast.pats[pi].start && tok_e <= db.mods[di].ast.pats[pi].end {
+            let is_prev_delim = ti > 0usize && match db.mods[di].tokens[ti - 1usize].kind { .LBrace => true, .Comma => true, _ => false }
+            let is_next_delim = ti + 1usize < db.mods[di].tokens.len() &&
+                match db.mods[di].tokens[ti + 1usize].kind { .Colon => true, .Comma => true, .RBrace => true, _ => false }
+            if is_prev_delim && is_next_delim {
+                let pn = db.mods[di].ast.pats[pi].name.clone()
+                let owner = String.from(base_type_head(pn.as_str()))
+                match find_field_def(prog, cur, owner.as_str(), old_name) {
+                    Some((fm, _ti2, ffi)) => return Some((owner, fm, ffi)),
+                    None => {}
+                }
+            }
+        }
+        pi += 1usize
+    }
+    None
+}
+
 fn handle_rename(db: CompilerDb, path: str, line: u32, col: u32, new_name: str) -> (bool, String) {
     if !is_valid_ident_name(new_name) {
         return (false, String.from("invalid identifier name for rename"))
@@ -1835,8 +1992,80 @@ fn handle_rename(db: CompilerDb, path: str, line: u32, col: u32, new_name: str) 
                     mi += 1usize
                 }
             }
+            if is_field {
+                collect_field_lit_and_pat_sites(db, base_type_head(lookup_ty.as_str()), old_name.as_str(), new_name, mut edits)
+            }
         }
         None => {}
+    }
+
+    // Case 1b: struct-field rename triggered from field declaration, struct literal label, or struct pattern label.
+    if edits.len() == 0usize {
+        match find_struct_field_rename_target(db, prog, cur, di, ti, old_name.as_str(), tok_s, db.mods[di].tokens[ti].end) {
+            Some((owner_head, fm, ffi)) => {
+                match find_mod_idx_pub(db, prog.mods[fm].path.as_str()) {
+                    Some(fd) => {
+                        let fstart = prog.mods[fm].ast.fields[ffi].start
+                        let fend = prog.mods[fm].ast.fields[ffi].end
+                        let mut k = 0usize
+                        while k < db.mods[fd].tokens.len() {
+                            if db.mods[fd].tokens[k].start >= fstart &&
+                               db.mods[fd].tokens[k].end <= fend &&
+                               match db.mods[fd].tokens[k].kind { .Ident => true, _ => false } &&
+                               db.mods[fd].tokens[k].text.as_str() == old_name.as_str() {
+                                push_edit(mut edits, prog.mods[fm].path.as_str(), db.mods[fd].tokens[k].start, db.mods[fd].tokens[k].end, new_name)
+                                break
+                            }
+                            k += 1usize
+                        }
+                    }
+                    None => {}
+                }
+                let mut mi = 0usize
+                while mi < db.mods.len() {
+                    if db.mods[mi].has_ast {
+                        let mut k = 1usize
+                        while k < db.mods[mi].tokens.len() {
+                            if match db.mods[mi].tokens[k].kind { .Ident => true, _ => false } &&
+                               db.mods[mi].tokens[k].text.as_str() == old_name.as_str() &&
+                               match db.mods[mi].tokens[k - 1usize].kind { .Dot => true, _ => false } {
+                                let mut matches_owner = false
+                                if k >= 2usize && match db.mods[mi].tokens[k - 2usize].kind { .Ident => true, .SelfLower => true, .SelfUpper => true, _ => false } {
+                                    let recv_nm = db.mods[mi].tokens[k - 2usize].text.clone()
+                                    let r_locals = locals_in_scope(db.mods[mi].ast, db.mods[mi].expr_types.as_slice(), db.mods[mi].tokens[k - 2usize].start)
+                                    match find_local_by_name(r_locals.as_slice(), recv_nm.as_str()) {
+                                        Some(rli) => {
+                                            if base_type_head(r_locals[rli].ty.as_str()) == owner_head.as_str() { matches_owner = true }
+                                        }
+                                        None => {
+                                            if base_type_head(recv_nm.as_str()) == owner_head.as_str() { matches_owner = true }
+                                        }
+                                    }
+                                } else {
+                                    match find_expr_at(db.mods[mi].ast, db.mods[mi].tokens[k - 1usize].start) {
+                                        Some(ei) => {
+                                            let base_e = db.mods[mi].ast.exprs[ei].a
+                                            let bt = expr_type_at(db.mods[mi].expr_types.as_slice(), base_e)
+                                            if bt != "unknown" && base_type_head(bt.as_str()) == owner_head.as_str() {
+                                                matches_owner = true
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                if matches_owner {
+                                    push_edit(mut edits, db.mods[mi].path.as_str(), db.mods[mi].tokens[k].start, db.mods[mi].tokens[k].end, new_name)
+                                }
+                            }
+                            k += 1usize
+                        }
+                    }
+                    mi += 1usize
+                }
+                collect_field_lit_and_pat_sites(db, owner_head.as_str(), old_name.as_str(), new_name, mut edits)
+            }
+            None => {}
+        }
     }
 
     // Case 2: local variable or parameter rename (strictly within declaring scope, AST-aware pattern/tuple shadowing).

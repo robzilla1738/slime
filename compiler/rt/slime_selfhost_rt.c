@@ -2192,6 +2192,81 @@ static inline bool slime_replay_tape_get(slime_replay_tape t, uint32_t tick, voi
     if (t.p->visit) t.p->visit(out, SL_DUP, 0);
     return true;
 }
+typedef bool (*slime_replay_shift_pred_fn)(void **env, const void *elem);
+static inline bool slime_replay_tape_shift(
+    slime_replay_tape src,
+    int64_t delta,
+    slime_replay_shift_pred_fn is_target, void **target_env,
+    slime_replay_shift_pred_fn is_neutral, void **neutral_env,
+    const void *neutral,
+    slime_replay_tape *out
+) {
+    if (!src.p) return false;
+    int64_t len = (int64_t)src.p->len;
+    size_t es = src.p->elem_size;
+    slime_walk visit = src.p->visit;
+    uint8_t *buf = src.p->len ? (uint8_t *)slime_xmalloc(src.p->len * es) : NULL;
+    for (size_t i = 0; i < src.p->len; ++i) {
+        memcpy(buf + i * es, src.p->data + i * es, es);
+        if (visit) visit(buf + i * es, SL_DUP, 0);
+    }
+    size_t *dsts = src.p->len ? (size_t *)slime_xmalloc(src.p->len * sizeof(size_t)) : NULL;
+    uint8_t **vals = src.p->len ? (uint8_t **)slime_xmalloc(src.p->len * sizeof(uint8_t *)) : NULL;
+    size_t moved = 0u;
+    for (size_t i = 0; i < src.p->len; ++i) {
+        const uint8_t *item = src.p->data + i * es;
+        if (is_target(target_env, item)) {
+            if ((delta > 0 && (int64_t)i > INT64_MAX - delta) ||
+                (delta < 0 && (int64_t)i < INT64_MIN - delta)) {
+                goto fail;
+            }
+            int64_t dst = (int64_t)i + delta;
+            if (dst < 0 || dst >= len) goto fail;
+            dsts[moved] = (size_t)dst;
+            vals[moved] = (uint8_t *)slime_xmalloc(es);
+            memcpy(vals[moved], item, es);
+            if (visit) visit(vals[moved], SL_DUP, 0);
+            moved++;
+            if (visit) visit(buf + i * es, SL_FREE, 0);
+            memcpy(buf + i * es, neutral, es);
+            if (visit) visit(buf + i * es, SL_DUP, 0);
+        }
+    }
+    for (size_t m = 0; m < moved; ++m) {
+        size_t dst = dsts[m];
+        if (!is_neutral(neutral_env, buf + dst * es)) goto fail;
+        if (visit) visit(buf + dst * es, SL_FREE, 0);
+        memcpy(buf + dst * es, vals[m], es);
+        free(vals[m]);
+        vals[m] = NULL;
+    }
+    free(dsts);
+    free(vals);
+    slime_replay_tape_obj *o = (slime_replay_tape_obj *)slime_xmalloc(sizeof(*o));
+    atomic_init(&o->rc, 1u);
+    o->len = src.p->len;
+    o->elem_size = es;
+    o->visit = visit;
+    o->data = buf;
+    *out = (slime_replay_tape){ o };
+    return true;
+fail:
+    for (size_t m = 0; m < moved; ++m) {
+        if (vals[m]) {
+            if (visit) visit(vals[m], SL_FREE, 0);
+            free(vals[m]);
+        }
+    }
+    free(dsts);
+    free(vals);
+    if (buf) {
+        for (size_t i = 0; i < src.p->len; ++i) {
+            if (visit) visit(buf + i * es, SL_FREE, 0);
+        }
+        free(buf);
+    }
+    return false;
+}
 
 static inline void slime_replay_run_push_ckpt(slime_replay_run_obj *r, uint32_t tick, const void *state) {
     if (r->ckpts_len == r->ckpts_cap) {
@@ -2528,4 +2603,45 @@ static slime_res_unit slime_stdio_flush(void) {
     slime_res_unit r = { 0, 0 };
     if (fflush(stdout) != 0) { r.tag = 1; r.err = 8; }
     return r;
+}
+
+/* Lazy thread-safe @once const helpers (exit code 5 = SLIME_TRAP_PANIC on cycle). */
+#if defined(_WIN32)
+#include <windows.h>
+static inline void slime_once_yield(void) { Sleep(0); }
+#else
+#include <sched.h>
+static inline void slime_once_yield(void) { sched_yield(); }
+#endif
+static inline uint64_t slime_once_self_tid(void) {
+    static _Atomic uint64_t next_tid = 1u;
+    static _Thread_local uint64_t my_tid = 0u;
+    if (my_tid == 0u) my_tid = atomic_fetch_add_explicit(&next_tid, 1u, memory_order_relaxed);
+    return my_tid;
+}
+static inline bool slime_once_begin(_Atomic uint8_t *state, _Atomic uint64_t *owner_tid) {
+    uint64_t me = slime_once_self_tid();
+    for (;;) {
+        uint8_t s = atomic_load_explicit(state, memory_order_acquire);
+        if (s == 2u) return false;
+        uint8_t expected = 0u;
+        if (s == 0u && atomic_compare_exchange_strong_explicit(
+                state, &expected, 1u, memory_order_acq_rel, memory_order_acquire)) {
+            atomic_store_explicit(owner_tid, me, memory_order_release);
+            return true;
+        }
+        if (s == 1u && atomic_load_explicit(owner_tid, memory_order_acquire) == me) {
+            fprintf(stderr, "slime trap: cyclic @once const initialization\n");
+            exit(5);
+        }
+        slime_once_yield();
+    }
+}
+static inline void slime_once_commit(_Atomic uint8_t *state, _Atomic uint64_t *owner_tid) {
+    atomic_store_explicit(owner_tid, 0u, memory_order_release);
+    atomic_store_explicit(state, 2u, memory_order_release);
+}
+static inline void slime_once_abort(_Atomic uint8_t *state, _Atomic uint64_t *owner_tid) {
+    atomic_store_explicit(owner_tid, 0u, memory_order_release);
+    atomic_store_explicit(state, 0u, memory_order_release);
 }
