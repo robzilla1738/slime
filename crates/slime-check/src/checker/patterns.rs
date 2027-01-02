@@ -303,6 +303,13 @@ impl Checker<'_> {
                 }
             }
             HirPatternKind::Path(Resolution::Def(did), _) if self.const_types.contains_key(did) => {
+                if self.hir.consts.get(did).is_some_and(|c| c.is_once) {
+                    self.diagnostics.push(
+                        Diagnostic::error("`@once const` cannot be used as a pattern")
+                            .with_code("E0301")
+                            .with_primary(pat.span, "lazy runtime storage is not a compile-time constant"),
+                    );
+                }
                 let ty = self.const_types[did].clone();
                 if !matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool) {
                     self.diagnostics.push(Diagnostic::error("constant patterns require a scalar value")

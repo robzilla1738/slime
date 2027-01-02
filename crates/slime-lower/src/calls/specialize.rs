@@ -709,6 +709,12 @@ fn visit_intrinsic_func_ids_mut(
                 visit(fid);
             }
         }
+        MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
+            visit(init_fn);
+            if let Some(fid) = drop_fn {
+                visit(fid);
+            }
+        }
         MirIntrinsic::LockWith { callback, .. } => visit(callback),
         MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
             for fid in tasks.iter_mut().chain(on_cancel.iter_mut()) {

@@ -192,6 +192,7 @@ pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath>
             Some(MirIntrinsic::SharedGet { .. }) => Some("SharedGet"),
             Some(MirIntrinsic::SharedRefCount { .. }) => Some("SharedRefCount"),
             Some(MirIntrinsic::SharedDrop { .. }) => Some("SharedDrop"),
+            Some(MirIntrinsic::OnceGet { .. }) => Some("OnceInit"),
             Some(MirIntrinsic::WeakDowngrade { .. }) => Some("WeakDowngrade"),
             Some(MirIntrinsic::WeakClone { .. }) => Some("WeakClone"),
             Some(MirIntrinsic::WeakUpgrade { .. }) => Some("WeakUpgrade"),
@@ -407,6 +408,15 @@ pub fn ownership_cost_sites(module: &Module, func: &Function) -> Vec<OwnershipCo
             allocates: false,
             atomic: true,
             note: "Atomic fetch_sub refcount decrement; frees control block at zero.",
+            span: func.span,
+        }),
+        Some(MirIntrinsic::OnceGet { .. }) => sites.push(OwnershipCostSite {
+            kind: OwnershipCostKind::SharedAtomic,
+            op: "OnceInit",
+            estimated_bytes: None,
+            allocates: true,
+            atomic: true,
+            note: "Thread-safe lazy once-initialization of `@once const` storage.",
             span: func.span,
         }),
         Some(MirIntrinsic::WeakDowngrade { .. })

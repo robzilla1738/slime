@@ -129,7 +129,7 @@ pub(crate) extern "C" fn rt_table_metric(ctx: *mut JitContext, handle: u64, metr
         if let Err(st) = host.shadow_check_write(out, 4) {
             return st;
         }
-        let Some(table) = host.tables.get(&handle) else {
+        let Some(table) = host.read_table(handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         if write_raw_u32(out, table.instance.metric(metric)) { ok() } else { err_code(TrapCode::Panic) }
@@ -148,7 +148,7 @@ pub(crate) extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
+        let Some(tbl) = host.read_table(tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         if !write_raw_u32(out_len, tbl.instance.len()) {
@@ -501,7 +501,7 @@ pub(crate) extern "C" fn rt_table_get(
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
+        let Some(tbl) = host.read_table(tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         let val = match tbl.instance.get(h) {
@@ -607,7 +607,7 @@ pub(crate) extern "C" fn rt_table_get_at(
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
+        let Some(tbl) = host.read_table(tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         let val = match tbl.instance.get_at(dense_idx) {
@@ -642,7 +642,7 @@ pub(crate) extern "C" fn rt_table_handle_at(
         if let Some(buf) = host.read_buffer(tbl_handle) {
             return buf.handle(dense_idx, out_h_ptr).map_or_else(err_code, |()| ok());
         }
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
+        let Some(tbl) = host.read_table(tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         match tbl.instance.handle_at(dense_idx) {

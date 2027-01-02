@@ -8,6 +8,7 @@ use slime_syntax::token::IntBase;
 enum AttrSite {
     Module,
     Fn,
+    Const,
     Param,
     Test,
     Other,
@@ -51,6 +52,8 @@ pub struct BudgetAttr {
 pub struct ValidatedAttrs {
     /// `@copy` opt-in POD marker.
     pub is_copy: bool,
+    /// `@once` lazy thread-safe once-initialized constant storage.
+    pub is_once: bool,
     /// Test step override (zero disables) or function step cap (zero traps).
     pub max_steps: Option<u64>,
     /// `@linear` opt-in must-consume resource marker.
@@ -134,6 +137,13 @@ pub(crate) fn validate_fn_attrs(
     validate_for_site(attrs, AttrSite::Fn, diagnostics)
 }
 
+pub(crate) fn validate_const_attrs(
+    attrs: &[Attribute],
+    diagnostics: &mut DiagnosticBag,
+) -> ValidatedAttrs {
+    validate_for_site(attrs, AttrSite::Const, diagnostics)
+}
+
 pub(crate) fn validate_test_attrs(attrs: &[Attribute], diagnostics: &mut DiagnosticBag) -> ValidatedAttrs {
     validate_for_site(attrs, AttrSite::Test, diagnostics)
 }
@@ -176,6 +186,18 @@ fn validate_for_site(
             "copy" => {
                 require_no_args(attr, diagnostics);
                 out.is_copy = true;
+            }
+            "once" => {
+                require_no_args(attr, diagnostics);
+                if site != AttrSite::Const {
+                    diagnostics.push(
+                        Diagnostic::error("`@once` may only be applied to a `const` item")
+                            .with_code("E0200")
+                            .with_primary(attr.span, "move `@once` to a `const` declaration"),
+                    );
+                } else {
+                    out.is_once = true;
+                }
             }
             "linear" => {
                 require_no_args(attr, diagnostics);

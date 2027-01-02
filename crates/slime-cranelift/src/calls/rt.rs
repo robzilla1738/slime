@@ -781,6 +781,158 @@ pub(crate) extern "C" fn rt_extern_unpack_slice(
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
+fn register_once_view(
+    host: &mut crate::runtime::JitHostState,
+    cell_id: u32,
+    reg_outer: Option<(usize, usize)>,
+    layer: Option<std::sync::Arc<crate::conc::OnceReadLayer>>,
+) {
+    if let Some((base, len)) = reg_outer {
+        host.shadow.register_heap(None, base, len, RegionKind::StaticLiteral, false, true);
+    }
+    if let Some(layer) = layer {
+        if host.once_views.insert(cell_id, std::sync::Arc::clone(&layer)).is_none() {
+            for buf in layer.buffers.values() {
+                let used = buf.len as usize * buf.stride;
+                if used > 0 {
+                    host.shadow.register_heap(
+                        None,
+                        buf.data.as_bytes().as_ptr() as usize,
+                        used,
+                        RegionKind::StaticLiteral,
+                        false,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) extern "C" fn rt_once_begin(
+    ctx: *mut JitContext,
+    cell_id: u32,
+    out_ptr: *mut u8,
+    byte_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let me = std::thread::current().id();
+        let mut cells = host.sync.once_cells.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match cells.get(&cell_id) {
+                Some(crate::conc::OnceEntry::Ready(buf, layer)) => {
+                    let reg_outer = (byte_len == u32::MAX && !buf.as_bytes().is_empty())
+                        .then(|| (buf.as_bytes().as_ptr() as usize, buf.as_bytes().len()));
+                    let layer = layer.clone();
+                    let status = write_once_out(buf, out_ptr, byte_len);
+                    drop(cells);
+                    register_once_view(host, cell_id, reg_outer, layer);
+                    return status;
+                }
+                Some(crate::conc::OnceEntry::Initializing(tid)) => {
+                    if *tid == me {
+                        return TrapCode::Panic as u32;
+                    }
+                    cells = host.sync.once_cv.wait(cells).unwrap_or_else(|e| e.into_inner());
+                }
+                None => {
+                    cells.insert(cell_id, crate::conc::OnceEntry::Initializing(me));
+                    return u32::MAX;
+                }
+            }
+        }
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_once_commit(
+    ctx: *mut JitContext,
+    cell_id: u32,
+    src_ptr: *const u8,
+    src_len: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let n = src_len as usize;
+        let mut raw = vec![0u8; n];
+        if n > 0 {
+            let copied = with_bytes(src_ptr, n, |src| {
+                raw[..n].copy_from_slice(src);
+            });
+            if copied.is_none() {
+                let mut cells = host.sync.once_cells.lock().unwrap_or_else(|e| e.into_inner());
+                cells.remove(&cell_id);
+                host.sync.once_cv.notify_all();
+                return TrapCode::Panic as u32;
+            }
+        }
+        let elem_ty = host.module.functions.iter().find_map(|f| match f.intrinsic.as_ref()? {
+            slime_mir::MirIntrinsic::OnceGet { id, elem_ty, .. } if *id == cell_id => Some(elem_ty.clone()),
+            _ => None,
+        });
+        let (final_bytes, layer) = if let Some(elem_ty) = elem_ty {
+            match crate::conc::snapshot_once_value(host, elem_ty, raw) {
+                Ok(v) => v,
+                Err(code) => {
+                    let mut cells = host.sync.once_cells.lock().unwrap_or_else(|e| e.into_inner());
+                    cells.remove(&cell_id);
+                    host.sync.once_cv.notify_all();
+                    return code;
+                }
+            }
+        } else {
+            (raw, None)
+        };
+        let mut buf = AlignedBuf::new_zeroed(final_bytes.len());
+        if !final_bytes.is_empty() {
+            buf.as_bytes_mut()[..final_bytes.len()].copy_from_slice(&final_bytes);
+        }
+        let reg_outer = (out_len == u32::MAX && !buf.as_bytes().is_empty())
+            .then(|| (buf.as_bytes().as_ptr() as usize, buf.as_bytes().len()));
+        let status = write_once_out(&buf, out_ptr, out_len);
+        let mut cells = host.sync.once_cells.lock().unwrap_or_else(|e| e.into_inner());
+        cells.insert(cell_id, crate::conc::OnceEntry::Ready(buf, layer.clone()));
+        host.sync.once_cv.notify_all();
+        drop(cells);
+        register_once_view(host, cell_id, reg_outer, layer);
+        status
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+pub(crate) extern "C" fn rt_once_abort(ctx: *mut JitContext, cell_id: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        let mut cells = host.sync.once_cells.lock().unwrap_or_else(|e| e.into_inner());
+        cells.remove(&cell_id);
+        host.sync.once_cv.notify_all();
+        0
+    })
+    .unwrap_or(TrapCode::Panic as u32)
+}
+
+fn write_once_out(buf: &AlignedBuf, out_ptr: *mut u8, byte_len: u32) -> u32 {
+    if byte_len == u32::MAX {
+        return if write_raw_u64(out_ptr, buf.as_bytes().as_ptr() as u64) {
+            0
+        } else {
+            TrapCode::Panic as u32
+        };
+    }
+    let n = byte_len as usize;
+    if n == 0 {
+        return 0;
+    }
+    if n > buf.as_bytes().len() {
+        return TrapCode::OutOfBounds as u32;
+    }
+    if with_bytes_mut(out_ptr, n, |dst| dst.copy_from_slice(&buf.as_bytes()[..n])).is_some() {
+        0
+    } else {
+        TrapCode::Panic as u32
+    }
+}
+
 pub(crate) fn read_slice_header(slice_hdr: *const u8) -> Option<(usize, usize)> {
     with_bytes(slice_hdr, crate::NATIVE_SLICE_SIZE as usize, |raw| {
         let p_off = crate::NATIVE_SLICE_PTR_OFF as usize;

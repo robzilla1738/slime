@@ -304,10 +304,26 @@ struct ScopeRuntime {
     types: Arc<Vec<slime_mir::Type>>,
 }
 
+pub(crate) const ONCE_HANDLE_BIT: u64 = 1u64 << 62;
+
+pub(crate) struct OnceReadLayer {
+    pub(crate) buffers: HashMap<u64, crate::iter::buffer::Buffer>,
+    pub(crate) tables: HashMap<u64, crate::runtime::HostTable>,
+    pub(crate) columns: HashMap<u64, crate::iter::columns::HostColumns>,
+}
+
 impl JitHostState {
     pub(crate) fn read_buffer(&self, id: u64) -> Option<&crate::iter::buffer::Buffer> {
         if let Some(buf) = self.buffers.get(&id) {
             return Some(buf);
+        }
+        if id & ONCE_HANDLE_BIT != 0 {
+            for layer in self.once_views.values() {
+                if let Some(buf) = layer.buffers.get(&id) {
+                    return Some(buf);
+                }
+            }
+            return None;
         }
         let mut scope = self.parent_inputs.as_deref();
         while let Some(layer) = scope {
@@ -315,6 +331,34 @@ impl JitHostState {
                 return Some(buf);
             }
             scope = layer.parent.as_deref();
+        }
+        None
+    }
+
+    pub(crate) fn read_table(&self, id: u64) -> Option<&crate::runtime::HostTable> {
+        if let Some(tbl) = self.tables.get(&id) {
+            return Some(tbl);
+        }
+        if id & ONCE_HANDLE_BIT != 0 {
+            for layer in self.once_views.values() {
+                if let Some(tbl) = layer.tables.get(&id) {
+                    return Some(tbl);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn read_columns(&self, id: u64) -> Option<&crate::iter::columns::HostColumns> {
+        if let Some(cols) = self.columns.get(&id) {
+            return Some(cols);
+        }
+        if id & ONCE_HANDLE_BIT != 0 {
+            for layer in self.once_views.values() {
+                if let Some(cols) = layer.columns.get(&id) {
+                    return Some(cols);
+                }
+            }
         }
         None
     }
@@ -364,10 +408,84 @@ pub(crate) struct JitSyncState {
     pub(crate) poisoned_lock_spans: Mutex<HashMap<u64, slime_mir::Span>>,
     pub(crate) next_shared_id: AtomicU64,
     pub(crate) shared_cells: Mutex<HashMap<u64, SharedCell>>,
+    pub(crate) once_cells: Mutex<HashMap<u32, OnceEntry>>,
+    pub(crate) once_cv: Condvar,
     pub(crate) idle_hosts: Mutex<Vec<JitHostState>>,
     pub(crate) coro_spawned: AtomicU64,
     pub(crate) coro_live_frame_bytes: Arc<AtomicU64>,
     pub(crate) fiber_spawned: AtomicU64,
+}
+
+pub(crate) enum OnceEntry {
+    Initializing(std::thread::ThreadId),
+    Ready(crate::trampoline::AlignedBuf, Option<Arc<OnceReadLayer>>),
+}
+
+pub(crate) fn snapshot_once_value(
+    host: &mut JitHostState,
+    elem_ty: slime_mir::Type,
+    bytes: Vec<u8>,
+) -> Result<(Vec<u8>, Option<Arc<OnceReadLayer>>), u32> {
+    use crate::layout::{collection_slots, type_contains_table};
+    use crate::runtime::RowHandles;
+    if !type_contains_table(&host.module, &elem_ty) {
+        return Ok((bytes, None));
+    }
+    let mut item = channels::detach_owned_item(host, elem_ty, bytes, false)?;
+    let Some(tr) = item.transfer.take() else {
+        return Ok((item.bytes, None));
+    };
+    let mut remap = HashMap::with_capacity(tr.entries.len());
+    for &key in tr.entries.keys() {
+        let new_id = ONCE_HANDLE_BIT | host.sync.next_id.fetch_add(1, Ordering::Relaxed);
+        remap.insert(key, new_id);
+    }
+    let mut root_slots = Vec::new();
+    collection_slots(&host.module, &tr.elem_ty, 0, &mut root_slots);
+    for slot in &root_slots {
+        slot.rewrite(&mut item.bytes, &remap).map_err(|c| c as u32)?;
+    }
+    let mut buffers = HashMap::new();
+    let mut tables = HashMap::new();
+    let mut columns = HashMap::new();
+    for (old_key, entry) in tr.entries {
+        let new_id = remap[&old_key];
+        match entry {
+            DetachedCollection::Buffer(mut buf) => {
+                if buf.len > 0 && type_contains_table(&host.module, &buf.elem) {
+                    let mut slots = Vec::new();
+                    collection_slots(&host.module, &buf.elem, 0, &mut slots);
+                    let stride = buf.stride;
+                    let count = buf.len as usize;
+                    let data = buf.data.as_bytes_mut();
+                    for i in 0..count {
+                        let row = &mut data[i * stride..(i + 1) * stride];
+                        for slot in &slots {
+                            slot.rewrite(row, &remap).map_err(|c| c as u32)?;
+                        }
+                    }
+                }
+                buffers.insert(new_id, buf);
+            }
+            DetachedCollection::Table(mut tbl) => {
+                tbl.remap_handles(&host.module, &remap).map_err(|c| c as u32)?;
+                tables.insert(new_id, tbl);
+            }
+            DetachedCollection::Columns(mut cols) => {
+                cols.flush_dirty(&host.module).map_err(|c| c as u32)?;
+                cols.remap_handles(&host.module, &remap).map_err(|c| c as u32)?;
+                columns.insert(new_id, cols);
+            }
+        }
+    }
+    Ok((
+        item.bytes,
+        Some(Arc::new(OnceReadLayer {
+            buffers,
+            tables,
+            columns,
+        })),
+    ))
 }
 
 impl JitSyncState {
@@ -414,6 +532,8 @@ impl JitSyncState {
             poisoned_lock_spans: Mutex::new(HashMap::new()),
             next_shared_id: AtomicU64::new(1),
             shared_cells: Mutex::new(HashMap::new()),
+            once_cells: Mutex::new(HashMap::new()),
+            once_cv: Condvar::new(),
             idle_hosts: Mutex::new(Vec::new()),
             coro_spawned: AtomicU64::new(0),
             coro_live_frame_bytes: Arc::new(AtomicU64::new(0)),
@@ -620,6 +740,7 @@ impl JitHostState {
 
     pub(crate) fn reset_for_coro_recycle(&mut self) {
         self.parent_inputs = None;
+        self.once_views.clear();
         self.scope_failure = None;
         self.current_scope_id = 0;
         self.fiber = None;

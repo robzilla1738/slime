@@ -72,7 +72,9 @@ pub fn verify_module_reusing(
             } else if is_view_struct {
                 let allowed_par_slice = matches!(&f.ty, Type::Slice { mutable: true, elem } if !contains_borrow(module, elem))
                     && is_par_disjoint_env(module, s.id);
-                if contains_mut_borrow(module, &f.ty) && !allowed_par_slice {
+                let allowed_closure_ref = matches!(&f.ty, Type::Ref { inner, .. } if !contains_borrow(module, inner))
+                    && is_borrowed_closure_env(module, s.id);
+                if contains_mut_borrow(module, &f.ty) && !allowed_par_slice && !allowed_closure_ref {
                     diags.push(MirDiagnostic::error(
                         "E_BORROW_ESCAPE",
                         format!(
@@ -604,6 +606,120 @@ fn is_par_disjoint_env(module: &Module, sid: StructId) -> bool {
             };
             if bad_term {
                 return false;
+            }
+        }
+    }
+    true
+}
+
+/// Verifies that a compiler-synthesized `__Env_*` struct holding borrowed closure
+/// captures only flows through a `FatPtrMake` with `drop_fn: None` into a temporary
+/// local that is never returned or stored in any aggregate or global.
+fn is_borrowed_closure_env(module: &Module, sid: StructId) -> bool {
+    use crate::ir::MirIntrinsic;
+    if !module.structs.get(sid.index()).is_some_and(|s| s.name.starts_with("__Env_")) {
+        return false;
+    }
+    let mentions_sid = |ty: &Type| match ty {
+        Type::Struct(id) => *id == sid,
+        Type::Ref { inner, .. } => matches!(inner.as_ref(), Type::Struct(id) if *id == sid),
+        _ => false,
+    };
+    if module.structs.iter().any(|s| s.id != sid && s.fields.iter().any(|f| mentions_sid(&f.ty)))
+        || module.enums.iter().any(|e| e.variants.iter().any(|v| v.payload.iter().any(mentions_sid)))
+        || module.table_types.iter().any(|t| mentions_sid(&t.elem_ty))
+        || module.globals.iter().any(|g| mentions_sid(&g.ty))
+    {
+        return false;
+    }
+    let mut make_fids = HashSet::new();
+    let mut vtable_methods = HashSet::new();
+    for f in &module.functions {
+        if let Some(MirIntrinsic::FatPtrMake { vtable, data_ty: Type::Struct(id), owned: true, .. }) =
+            f.intrinsic
+        {
+            if id == sid {
+                let Some(vt) = module.vtables.get(vtable.index()) else { return false };
+                if vt.drop_fn.is_some() {
+                    return false;
+                }
+                vtable_methods.extend(vt.methods.iter().copied());
+                make_fids.insert(f.id);
+            }
+        }
+    }
+    if make_fids.is_empty() {
+        return false;
+    }
+    for f in &module.functions {
+        if mentions_sid(&f.ret_ty) {
+            return false;
+        }
+        let is_vt_method = vtable_methods.contains(&f.id);
+        let is_make = make_fids.contains(&f.id);
+        if is_vt_method && (f.is_pub || module.entry_points.contains(&f.id)) {
+            return false;
+        }
+        if !is_vt_method && !is_make && f.locals.iter().take(f.param_count).any(|l| mentions_sid(&l.ty)) {
+            return false;
+        }
+        if is_vt_method {
+            for (i, l) in f.locals.iter().take(f.param_count).enumerate() {
+                if i > 0 && mentions_sid(&l.ty) {
+                    return false;
+                }
+            }
+        }
+    }
+    // Every `FatPtrMake` result must stay in a temporary local and only be borrowed or dropped.
+    for f in &module.functions {
+        let mut fat_temps = HashSet::new();
+        for b in &f.blocks {
+            if let Terminator::Call { callee: Operand::FuncRef(cid), dst: Some(dst), .. } = &b.terminator {
+                if make_fids.contains(cid) {
+                    if !dst.is_plain_local() || !f.locals[dst.local.index()].is_temporary {
+                        return false;
+                    }
+                    fat_temps.insert(dst.local);
+                }
+            }
+        }
+        for b in &f.blocks {
+            for s in &b.stmts {
+                if let Statement::Assign { rvalue: Rvalue::Use(Operand::Copy(p) | Operand::Move(p)), place, .. } = s {
+                    if p.is_plain_local() && fat_temps.contains(&p.local) {
+                        if !place.is_plain_local() || !f.locals[place.local.index()].is_temporary {
+                            return false;
+                        }
+                        fat_temps.insert(place.local);
+                    }
+                }
+            }
+        }
+        for b in &f.blocks {
+            if let Terminator::Return { value: Operand::Copy(p) | Operand::Move(p), .. } = &b.terminator {
+                if fat_temps.contains(&p.local) {
+                    return false;
+                }
+            }
+            if let Terminator::Call { callee, args, .. } = &b.terminator {
+                let is_drop = matches!(
+                    callee,
+                    Operand::FuncRef(cid)
+                        if matches!(
+                            module.functions.get(cid.index()).and_then(|cf| cf.intrinsic.as_ref()),
+                            Some(MirIntrinsic::FatPtrDrop { .. })
+                        )
+                );
+                if !is_drop {
+                    for a in args {
+                        if let Operand::Copy(p) | Operand::Move(p) = a {
+                            if fat_temps.contains(&p.local) {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

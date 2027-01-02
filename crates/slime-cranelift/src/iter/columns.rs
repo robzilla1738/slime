@@ -281,7 +281,7 @@ pub(crate) extern "C" fn rt_columns_len(
         if let Err(st) = host.shadow_check_write(out_ptr, 4) {
             return st;
         }
-        let Some(cols) = host.columns.get(&handle) else {
+        let Some(cols) = host.read_columns(handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         if write_raw_u32(out_ptr, cols.instance.len()) { ok() } else { err_code(TrapCode::Panic) }
@@ -298,7 +298,7 @@ pub(crate) extern "C" fn rt_columns_cap(
         if let Err(st) = host.shadow_check_write(out_ptr, 4) {
             return st;
         }
-        let Some(cols) = host.columns.get(&handle) else {
+        let Some(cols) = host.read_columns(handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         if write_raw_u32(out_ptr, cols.instance.capacity) { ok() } else { err_code(TrapCode::Panic) }
@@ -546,15 +546,23 @@ pub(crate) extern "C" fn rt_columns_get_at(
             return st;
         }
         let module = Arc::clone(&host.module);
-        let Some(mut cols) = host.columns.remove(&handle) else {
-            return err_code(TrapCode::StaleHandle);
+        let (elem_ty, len, res) = if handle & crate::conc::ONCE_HANDLE_BIT != 0 {
+            let Some(cols) = host.read_columns(handle) else {
+                return err_code(TrapCode::StaleHandle);
+            };
+            (cols.elem_ty.clone(), cols.instance.len(), cols.instance.get_at(idx))
+        } else {
+            let Some(mut cols) = host.columns.remove(&handle) else {
+                return err_code(TrapCode::StaleHandle);
+            };
+            let res = cols
+                .flush_dirty(&module)
+                .and_then(|()| cols.instance.get_at(idx));
+            let elem_ty = cols.elem_ty.clone();
+            let len = cols.instance.len();
+            host.columns.insert(handle, cols);
+            (elem_ty, len, res)
         };
-        let res = cols
-            .flush_dirty(&module)
-            .and_then(|()| cols.instance.get_at(idx));
-        let elem_ty = cols.elem_ty.clone();
-        let len = cols.instance.len();
-        host.columns.insert(handle, cols);
         let val = match res {
             Ok(v) => v,
             Err(code) => {

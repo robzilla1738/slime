@@ -551,6 +551,90 @@ pub(crate) fn emit_module_inner(
         let _ = writeln!(out);
     }
 
+    // Emit `@once const` storage cells and optional exit-time teardown.
+    let mut once_cells: std::collections::BTreeMap<u32, (&Type, Option<slime_mir::FuncId>)> =
+        std::collections::BTreeMap::new();
+    for f in &m.functions {
+        if let Some(slime_mir::MirIntrinsic::OnceGet { id, elem_ty, drop_fn, .. }) = &f.intrinsic {
+            once_cells.entry(*id).or_insert((elem_ty, *drop_fn));
+        }
+    }
+    if !once_cells.is_empty() {
+        if options.target == Target::Native {
+            let _ = writeln!(out, "@__slime_once_tid = internal thread_local global i8 0, align 4");
+            if !options.native_triple.contains("windows") {
+                let _ = writeln!(out, "declare i32 @sched_yield()");
+            }
+        }
+        let mut once_drops: Vec<(u32, &Type, slime_mir::FuncId)> = Vec::new();
+        for (&id, &(elem_ty, drop_fn)) in &once_cells {
+            let lty = llvm_type(m, elem_ty);
+            let (_, al) = llvm_type_size_align(m, elem_ty, options.target);
+            let _ = writeln!(out, "@__slime_once_state_{id} = internal global i64 0, align 8");
+            if lty != "{}" {
+                let _ = writeln!(
+                    out,
+                    "@__slime_once_val_{id} = internal global {lty} zeroinitializer, align {}",
+                    al.max(1)
+                );
+            }
+            if options.target == Target::Native {
+                if let Some(df) = drop_fn {
+                    once_drops.push((id, elem_ty, df));
+                }
+            }
+        }
+        if !once_drops.is_empty() {
+            if !conc::module_uses_tasks(m) {
+                let _ = writeln!(
+                    out,
+                    "@llvm.global_dtors = appending global [1 x {{ i32, ptr, ptr }}] [ {{ i32, ptr, ptr }} {{ i32 65535, ptr @__slime_once_destroy, ptr null }} ]"
+                );
+            }
+            let _ = writeln!(out, "define internal void @__slime_once_destroy() nounwind #0 {{");
+            let _ = writeln!(out, "entry:");
+            let _ = writeln!(out, "  br label %once_drop_0");
+            for (idx, &(id, elem_ty, df)) in once_drops.iter().enumerate() {
+                let next_lbl = if idx + 1 < once_drops.len() {
+                    format!("once_drop_{}", idx + 1)
+                } else {
+                    "once_drop_done".to_owned()
+                };
+                let _ = writeln!(out, "once_drop_{idx}:");
+                let _ = writeln!(
+                    out,
+                    "  %os_{idx} = atomicrmw xchg ptr @__slime_once_state_{id}, i64 0 acq_rel, align 8"
+                );
+                let _ = writeln!(out, "  %or_{idx} = icmp eq i64 %os_{idx}, 2");
+                let _ = writeln!(out, "  br i1 %or_{idx}, label %once_run_{idx}, label %{next_lbl}");
+                let _ = writeln!(out, "once_run_{idx}:");
+                let df_fn = &m.functions[df.index()];
+                let df_ref = matches!(df_fn.locals.first().map(|l| &l.ty), Some(Type::Ref { .. }));
+                let c_lty = llvm_type(m, elem_ty);
+                let (_, c_al) = llvm_type_size_align(m, elem_ty, options.target);
+                if df_ref || abi::indirect(m, elem_ty, options).is_some() {
+                    let _ = writeln!(out, "  call void @{}(ptr @__slime_once_val_{id})", df_fn.name);
+                } else if let Some(cty) = abi::coerced_param(m, elem_ty, options) {
+                    let cal = abi::coerced_align(cty, c_al);
+                    let _ = writeln!(out, "  %odcs_{idx} = alloca {cty}, align {cal}");
+                    let _ = writeln!(out, "  store {cty} zeroinitializer, ptr %odcs_{idx}, align {cal}");
+                    let _ = writeln!(out, "  %odv_{idx} = load {c_lty}, ptr @__slime_once_val_{id}, align {}", c_al.max(1));
+                    let _ = writeln!(out, "  store {c_lty} %odv_{idx}, ptr %odcs_{idx}, align {}", c_al.max(1));
+                    let _ = writeln!(out, "  %odc_{idx} = load {cty}, ptr %odcs_{idx}, align {cal}");
+                    let _ = writeln!(out, "  call void @{}({cty} %odc_{idx})", df_fn.name);
+                } else {
+                    let _ = writeln!(out, "  %odv_{idx} = load {c_lty}, ptr @__slime_once_val_{id}, align {}", c_al.max(1));
+                    let _ = writeln!(out, "  call void @{}({c_lty} %odv_{idx})", df_fn.name);
+                }
+                let _ = writeln!(out, "  br label %{next_lbl}");
+            }
+            let _ = writeln!(out, "once_drop_done:");
+            let _ = writeln!(out, "  ret void");
+            let _ = writeln!(out, "}}");
+        }
+        let _ = writeln!(out);
+    }
+
     // Emit SoA table runtime helpers ONLY if used.
     let mut table_conv_types = Vec::new();
     let mut layouts = SoaLayouts::default();

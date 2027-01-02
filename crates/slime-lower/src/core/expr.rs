@@ -72,16 +72,72 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     return bc.value(target_ty.clone(), Rvalue::Use(Operand::FuncRef(fid)), span);
                 }
-                if let Some(Ty::Closure { kind, params: p_chk, ret: r_chk, .. }) =
-                    self.check.expr_types.get(&expr.id).cloned()
-                {
-                    return self.lower_closure_value(
-                        bc,
-                        params,
-                        body,
-                        t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
-                        span,
-                    );
+                match self.check.expr_types.get(&expr.id).cloned() {
+                    Some(Ty::Closure { kind, params: p_chk, ret: r_chk, .. }) => {
+                        return self.lower_closure_value(
+                            bc,
+                            params,
+                            body,
+                            t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                            span,
+                        );
+                    }
+                    Some(Ty::Fn { params: p_chk, ret: r_chk, .. })
+                        if matches!(target_ty, Type::Struct(sid) if self.closure_sig_for_struct(*sid).is_some()) =>
+                    {
+                        return self.lower_closure_value(
+                            bc,
+                            params,
+                            body,
+                            t10::ClosureSig { kind: slime_check::ClosureKind::Fn, params: &p_chk, ret: &r_chk },
+                            span,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            HirExprKind::Path { res: Resolution::Local(hl), .. }
+                if matches!(target_ty, Type::Struct(sid) if self.closure_sig_for_struct(*sid).is_some()) =>
+            {
+                if let Type::Struct(sid) = target_ty {
+                    if let Some((slot_params, slot_ret)) = self.closure_sig_for_struct(*sid) {
+                        if let Some((cb_fid, extra_args)) = bc.callbacks.get(hl).cloned() {
+                            return self.wrap_callback_as_closure(
+                                bc,
+                                cb_fid,
+                                extra_args,
+                                slot_params,
+                                slot_ret,
+                                true,
+                                false,
+                                span,
+                            );
+                        }
+                        if let Some(&ml) = bc.locals.get(hl) {
+                            let lty = self.place_ty(&bc.func, &Place::local(ml));
+                            if matches!(lty, Type::Func(_)) {
+                                let fn_op = self.read_place_op(&bc.func, Place::local(ml));
+                                return self.wrap_func_value_as_closure(
+                                    bc, fn_op, slot_params, slot_ret, span,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            HirExprKind::Path { res: Resolution::Def(did), .. }
+                if matches!(target_ty, Type::Struct(sid) if self.closure_sig_for_struct(*sid).is_some())
+                    && matches!(self.check.expr_types.get(&expr.id), Some(Ty::Fn { .. })) =>
+            {
+                if let Type::Struct(sid) = target_ty {
+                    if let (Some((slot_params, slot_ret)), Some(cb_fid)) = (
+                        self.closure_sig_for_struct(*sid),
+                        self.named_function_value(expr, *did),
+                    ) {
+                        return self.wrap_callback_as_closure(
+                            bc, cb_fid, Vec::new(), slot_params, slot_ret, false, false, span,
+                        );
+                    }
                 }
             }
             HirExprKind::Block(b) => {
@@ -1106,6 +1162,11 @@ impl<'a> MirLowerCtx<'a> {
 
     pub(crate) fn lower_constant(&mut self, bc: &mut BodyCtx, did: DefId) -> Operand {
         let did = self.resolve_active_def(did);
+        if self.hir.consts.get(&did).is_some_and(|c| c.is_once) {
+            let getter = self.ensure_once_getter(did);
+            let span = Self::mir_span(self.hir.consts[&did].span);
+            return self.emit_direct_call(bc, getter, Vec::new(), span);
+        }
         if let Some(value) = self.integer_constant(did) {
             return Operand::Const(value);
         }
@@ -1137,7 +1198,11 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Path { res: Resolution::Def(did), .. } => self.integer_constant(*did)
                 .or_else(|| {
                     let active = self.resolve_active_def(*did);
-                    self.eval_const_value(self.hir.consts.get(&active)?.value.as_ref()?)
+                    let c = self.hir.consts.get(&active)?;
+                    if c.is_once {
+                        return None;
+                    }
+                    self.eval_const_value(c.value.as_ref()?)
                 }),
             HirExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
                 if let HirExprKind::Literal(l @ Literal::Int { .. }) = &inner.kind {

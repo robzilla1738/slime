@@ -103,6 +103,83 @@ impl Checker<'_> {
         has_defaults
     }
 
+    fn once_storage_rejection(
+        hir: &HirModule,
+        ty: &Ty,
+        visited: &mut HashSet<DefId>,
+    ) -> Option<&'static str> {
+        match ty {
+            Ty::Unit | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::String
+            | Ty::Decimal | Ty::BigInt | Ty::IoError | Ty::DbError | Ty::FmtError
+            | Ty::CheckError | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
+            | Ty::TableStats | Ty::FsMeta | Ty::SockAddr | Ty::ConstVal(_)
+            | Ty::Vec(..) | Ty::Mat(_) | Ty::Error | Ty::Never => None,
+            Ty::Wrapping(t) | Ty::Saturating(t) | Ty::Option(t) | Ty::VecList(t)
+            | Ty::Set(t) | Ty::Array(t, _) | Ty::Box(t) | Ty::Shared(t) | Ty::Weak(t)
+            | Ty::Owned(t) => Self::once_storage_rejection(hir, t, visited),
+            Ty::Result(a, b) | Ty::Map(a, b) => Self::once_storage_rejection(hir, a, visited)
+                .or_else(|| Self::once_storage_rejection(hir, b, visited)),
+            Ty::Tuple(ts) => ts.iter().find_map(|t| Self::once_storage_rejection(hir, t, visited)),
+            Ty::Named(did, args) => {
+                if !visited.insert(*did) {
+                    return None;
+                }
+                if let Some(s) = hir.structs.get(did) {
+                    if s.attrs.is_linear {
+                        return Some("a `@linear` resource");
+                    }
+                    for f in &s.fields {
+                        let fty = crate::ty::subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                        if let Some(r) = Self::once_storage_rejection(hir, &fty, visited) {
+                            return Some(r);
+                        }
+                    }
+                } else if let Some(e) = hir.enums.get(did) {
+                    if e.attrs.is_linear {
+                        return Some("a `@linear` resource");
+                    }
+                    for v in &e.variants {
+                        match &v.kind {
+                            slime_hir::HirVariantKind::Unit => {}
+                            slime_hir::HirVariantKind::Tuple(ts) => {
+                                for t in ts {
+                                    let pty = crate::ty::subst_ty(&resolve_hir_type(hir, t), args);
+                                    if let Some(r) = Self::once_storage_rejection(hir, &pty, visited) {
+                                        return Some(r);
+                                    }
+                                }
+                            }
+                            slime_hir::HirVariantKind::Struct(fs) => {
+                                for f in fs {
+                                    let pty = crate::ty::subst_ty(&resolve_hir_type(hir, &f.ty), args);
+                                    if let Some(r) = Self::once_storage_rejection(hir, &pty, visited) {
+                                        return Some(r);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                args.iter().find_map(|a| Self::once_storage_rejection(hir, a, visited))
+            }
+            Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::StrSpan
+            | Ty::ByteSpan | Ty::StrSpan64 | Ty::ColumnsView { .. } | Ty::Iter(_) => {
+                Some("a borrowed view or slice")
+            }
+            Ty::Ptr(_) | Ty::MutPtr(_) => Some("a raw pointer"),
+            Ty::Secret(_) => Some("a `Secret<T>` value"),
+            Ty::DynTrait(_) | Ty::BoxDyn(_) => Some("a trait object"),
+            Ty::Closure { .. } | Ty::Fn { .. } => Some("a closure or function value"),
+            Ty::TypeParam(..) | Ty::Infer(_) | Ty::ComptimeProj | Ty::TypeRef(_) => {
+                Some("a non-concrete type")
+            }
+            Ty::AtomicU64 | Ty::AtomicBool | Ty::Chan(_) | Ty::Lock(_) => {
+                Some("a concurrency primitive")
+            }
+            _ => Some("a non-static handle or resource"),
+        }
+    }
+
     pub(crate) fn check_all_items(&mut self, reused: &HashSet<DefId>) {
         // Keep HIR access independent of mutable checker state. A full
         // recheck must inspect every body, but need not clone their syntax.
@@ -113,20 +190,44 @@ impl Checker<'_> {
         if !self.hir.consts.is_empty() {
             let consts: Vec<_> = self.hir.consts.values().cloned().collect();
             for c in &consts {
+                let prev_when = std::mem::replace(
+                    &mut self.active_when_cond,
+                    hir.def(c.def_id)
+                        .and_then(|d| d.attrs.when_cond.clone())
+                        .unwrap_or(slime_syntax::targets::TargetCond::Bool(true)),
+                );
+                let expected = self.const_types.get(&c.def_id).cloned().unwrap_or(Ty::Error);
+                if c.is_once {
+                    if c.value.is_none() {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("`@once const {}` requires an initializer", c.name))
+                                .with_code("E0321")
+                                .with_primary(c.span, "provide an initializer expression"),
+                        );
+                    }
+                    let mut seen = HashSet::new();
+                    if let Some(reason) = Self::once_storage_rejection(hir, &expected, &mut seen) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@once const {}` cannot store {reason}",
+                                c.name
+                            ))
+                            .with_code("E0330")
+                            .with_primary(c.ty.span, "type is not allowed in `@once` storage"),
+                        );
+                    }
+                }
                 if let Some(ref val) = c.value {
-                    let prev_when = std::mem::replace(
-                        &mut self.active_when_cond,
-                        hir.def(c.def_id)
-                            .and_then(|d| d.attrs.when_cond.clone())
-                            .unwrap_or(slime_syntax::targets::TargetCond::Bool(true)),
-                    );
-                    let expected = self.const_types.get(&c.def_id).cloned().unwrap_or(Ty::Error);
+                    let prev_caps = std::mem::take(&mut self.active_caps);
+                    let prev_ret = self.cur_ret_ty.take();
                     let got = self.check_expr(val, Some(&expected));
                     if !self.tctx.unify_coerce(&got, &expected) {
                         self.type_mismatch(val.span, &expected, &got);
                     }
-                    self.active_when_cond = prev_when;
+                    self.cur_ret_ty = prev_ret;
+                    self.active_caps = prev_caps;
                 }
+                self.active_when_cond = prev_when;
             }
         }
 

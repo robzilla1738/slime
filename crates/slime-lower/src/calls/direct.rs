@@ -481,7 +481,15 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             let (_, op, _) = self.lower_call_operand(
-                bc, &a.value, mode, expected, None, &mut window_views, Some(&mut pending_borrows), span,
+                bc,
+                &a.value,
+                mode,
+                expected,
+                None,
+                &mut window_views,
+                Some(&mut pending_borrows),
+                None,
+                span,
             );
             values.push(op);
         }
@@ -583,6 +591,7 @@ impl<'a> MirLowerCtx<'a> {
         hir_ty: Option<&HirType>,
         window_views: &mut HashMap<Place, (bool, Option<LocalId>)>,
         pending_borrows: Option<&mut Vec<Statement>>,
+        temp_closure_drops: Option<&mut Vec<(LocalId, StructId)>>,
         span: MirSpan,
     ) -> (Type, Operand, bool) {
         if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
@@ -595,6 +604,112 @@ impl<'a> MirLowerCtx<'a> {
         }
         if let Some(Type::Ref { mutable, inner }) = expected_pty {
             if let Type::Struct(sid) = inner.as_ref() {
+                if let Some((slot_params, slot_ret)) = self.closure_sig_for_struct(*sid) {
+                    let expr_chk = self
+                        .check
+                        .expr_types
+                        .get(&expr.id)
+                        .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                    let is_stored_closure = !matches!(expr.kind, HirExprKind::Closure { .. })
+                        && matches!(expr_chk, Some(Ty::Closure { .. } | Ty::View(_) | Ty::MutView(_)));
+                    if !is_stored_closure {
+                        let fat_opt = match &expr.kind {
+                            HirExprKind::Closure { params, body, .. } => {
+                                let (kind, p_chk, r_chk) = match expr_chk {
+                                    Some(Ty::Closure { kind, params, ret, .. }) => (kind, params, *ret),
+                                    Some(Ty::Fn { params, ret, .. }) => {
+                                        let kind = if *mutable {
+                                            slime_check::ClosureKind::FnMut
+                                        } else {
+                                            slime_check::ClosureKind::Fn
+                                        };
+                                        (kind, params, *ret)
+                                    }
+                                    _ => return (
+                                        Type::Ref { mutable: *mutable, inner: Box::new(Type::Struct(*sid)) },
+                                        self.unsupported_value(span, "expected a closure expression"),
+                                        false,
+                                    ),
+                                };
+                                Some(self.lower_closure_value_inner(
+                                    bc,
+                                    params,
+                                    body,
+                                    t10::ClosureSig { kind, params: &p_chk, ret: &r_chk },
+                                    true,
+                                    span,
+                                ))
+                            }
+                            HirExprKind::Path { res: Resolution::Local(hl), .. } => {
+                                if let Some((cb_fid, extra_args)) = bc.callbacks.get(hl).cloned() {
+                                    Some(self.wrap_callback_as_closure(
+                                        bc,
+                                        cb_fid,
+                                        extra_args,
+                                        slot_params,
+                                        slot_ret,
+                                        *mutable,
+                                        true,
+                                        span,
+                                    ))
+                                } else if let Some(&ml) = bc.locals.get(hl) {
+                                    if matches!(self.place_ty(&bc.func, &Place::local(ml)), Type::Func(_)) {
+                                        let fn_op = self.read_place_op(&bc.func, Place::local(ml));
+                                        Some(self.wrap_func_value_as_closure(
+                                            bc, fn_op, slot_params, slot_ret, span,
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            HirExprKind::Path { res: Resolution::Def(did), .. }
+                                if matches!(expr_chk, Some(Ty::Fn { .. })) =>
+                            {
+                                self.named_function_value(expr, *did).map(|cb_fid| {
+                                    self.wrap_callback_as_closure(
+                                        bc, cb_fid, Vec::new(), slot_params, slot_ret, false, true, span,
+                                    )
+                                })
+                            }
+                            _ => None,
+                        };
+                        if let Some(fat_op) = fat_opt {
+                            let tmp = bc.new_temp(Type::Struct(*sid), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Use(fat_op),
+                                span,
+                            });
+                            if let Some(drops) = temp_closure_drops {
+                                drops.push((tmp, *sid));
+                            } else {
+                                t10::track_owned_local(&self.module, bc, tmp);
+                            }
+                            let ref_ty = Type::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(Type::Struct(*sid)),
+                            };
+                            let ref_op = bc.new_temp(ref_ty.clone(), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(ref_op),
+                                rvalue: Rvalue::Borrow {
+                                    mutable: *mutable,
+                                    place: Place::local(tmp),
+                                },
+                                span,
+                            });
+                            let op = if *mutable {
+                                Operand::Move(Place::local(ref_op))
+                            } else {
+                                Operand::Copy(Place::local(ref_op))
+                            };
+                            return (ref_ty, op, false);
+                        }
+                    }
+                }
                 if let Some(def) = self.module.fat_ptr_structs.get(sid).cloned() {
                     let expr_mir_ty = self
                         .check
@@ -962,6 +1077,7 @@ impl<'a> MirLowerCtx<'a> {
         );
         let mut evaluated: Vec<Option<(Type, Vec<Operand>)>> = vec![None; hfn.params.len()];
         let mut pending_borrows = Vec::new();
+        let mut temp_closure_drops = Vec::new();
         let mut secret_temps = Vec::new();
         // Evaluate explicit arguments in source order. Parameter order only
         // determines where the already evaluated values are passed.
@@ -1081,6 +1197,7 @@ impl<'a> MirLowerCtx<'a> {
                 p.ty.as_ref(),
                 &mut window_views,
                 Some(&mut pending_borrows),
+                Some(&mut temp_closure_drops),
                 span,
             );
             self.note_secret_arg_temp(bc, &arg_op, a.value.id, &mut secret_temps);
@@ -1129,6 +1246,7 @@ impl<'a> MirLowerCtx<'a> {
                     p.ty.as_ref(),
                     &mut def_windows,
                     None,
+                    Some(&mut temp_closure_drops),
                     span,
                 );
                 self.active_defaults.pop();
@@ -1224,6 +1342,9 @@ impl<'a> MirLowerCtx<'a> {
             self.dynamic_clock = true;
         }
         let out = self.emit_direct_call(bc, target_fid, call_args, span);
+        for (tmp, sid) in temp_closure_drops.into_iter().rev() {
+            self.emit_t10_drop_place(bc, Place::local(tmp), &Type::Struct(sid), span);
+        }
         Self::emit_secret_temp_dead(bc, secret_temps, span);
         out
     }

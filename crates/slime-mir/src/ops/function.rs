@@ -124,6 +124,13 @@ pub enum MirIntrinsic {
     FatPtrDrop { fat_struct: StructId },
     /// T12b: Allocate an atomic `u64` cell (`(init: u64) -> u64`).
     AtomicU64New,
+    /// Thread-safe lazy once-initialized module storage (`@once const`).
+    OnceGet {
+        id: u32,
+        init_fn: FuncId,
+        elem_ty: Type,
+        drop_fn: Option<FuncId>,
+    },
     /// T12b: Sequentially-consistent load (`(h: u64) -> u64`).
     AtomicU64Load,
     /// T12b: Sequentially-consistent store (`(h: u64, val: u64) -> ()`).
@@ -290,6 +297,12 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
                 visit(*fid);
             }
         }
+        MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
+            visit(*init_fn);
+            if let Some(fid) = drop_fn {
+                visit(*fid);
+            }
+        }
         MirIntrinsic::LockWith { callback, .. } => visit(*callback),
         MirIntrinsic::TaskScopeRun { tasks, on_cancel } => {
             for fid in tasks.iter().chain(on_cancel.iter()) {
@@ -375,6 +388,12 @@ fn visit_intrinsic_func_ids_mut(
 ) -> Option<()> {
     match intr {
         MirIntrinsic::SharedDrop { drop_fn, .. } => {
+            if let Some(fid) = drop_fn {
+                *fid = map(fid)?;
+            }
+        }
+        MirIntrinsic::OnceGet { init_fn, drop_fn, .. } => {
+            *init_fn = map(init_fn)?;
             if let Some(fid) = drop_fn {
                 *fid = map(fid)?;
             }
