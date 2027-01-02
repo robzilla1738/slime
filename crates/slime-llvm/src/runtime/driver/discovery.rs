@@ -101,9 +101,16 @@ pub fn find_sqlite_dir() -> Option<PathBuf> {
 
 pub(super) fn source_net_ffi_root(exe: &Path, build_root: &Path) -> Option<PathBuf> {
     // A compiler built in a temporary worktree can outlive that worktree.
-    // Prefer the checkout that contains the executable before the path baked
-    // into the build, so shared target directories remain usable after a move.
+    // Prefer a checkout whose Cargo `target` directory directly contains the
+    // running executable before the path baked into the build, without
+    // latching onto an unrelated outer checkout via nested external target dirs.
     exe.ancestors()
+        .filter(|ancestor| {
+            exe.strip_prefix(ancestor)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .is_some_and(|first| first.as_os_str() == "target")
+        })
         .map(|ancestor| ancestor.join("crates/slime-net/ffi"))
         .chain(std::iter::once(build_root.join("../slime-net/ffi")))
         .find(|root| root.join("Cargo.toml").is_file())
