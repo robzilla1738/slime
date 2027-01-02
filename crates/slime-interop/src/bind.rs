@@ -76,7 +76,8 @@ pub struct BindOptions {
     /// Optional fixed-arity C11 trampoline specifications emitted for variadic declarations.
     pub variadic_trampolines: Vec<VariadicWrapperSpec>,
     /// Confine `clang` bindgen subprocesses with OS network/write sandboxing (defaults to `true`
-    /// on macOS via `sandbox-exec`, and fails closed when explicitly enabled on unsupported hosts).
+    /// on macOS via `sandbox-exec`; on Linux uses `slime-bindgen-sandbox` via
+    /// `SLIME_BINDGEN_SANDBOX` or sibling `bin/slime-bindgen-sandbox`, failing closed if absent).
     pub sandbox_bindgen: bool,
 }
 
@@ -2074,11 +2075,21 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
     out
 }
 
+fn bindgen_sandbox_paths(opts: &BindOptions) -> crate::c_sandbox::BindgenSandboxPaths {
+    crate::c_sandbox::BindgenSandboxPaths::for_header(
+        &opts.header,
+        &opts.include_dirs,
+        opts.sysroot.as_deref(),
+        Some(opts.out_dir.as_path()),
+    )
+}
+
 fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
     let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-Xclang", "-ast-dump=json", "-fsyntax-only"])
         .arg(&opts.header);
-    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen)
+    let sandbox_paths = bindgen_sandbox_paths(opts);
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen, &sandbox_paths)
         .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(
@@ -2091,7 +2102,8 @@ fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
 fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
     let mut cmd = clang_base_cmd(opts)?;
     cmd.args(["-std=c11", "-dM", "-E"]).arg(&opts.header);
-    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen)
+    let sandbox_paths = bindgen_sandbox_paths(opts);
+    let output = crate::c_sandbox::run_confined_command(&mut cmd, opts.sandbox_bindgen, &sandbox_paths)
         .map_err(BindError::ToolIo)?;
     if !output.status.success() {
         return Err(BindError::ClangFailed(
