@@ -1,7 +1,7 @@
 //! Resolve integer dimensions before array types are constructed. Declarations are
 //! indexed first so a dimension can reference a later constant or an imported alias.
 use slime_diagnostics::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use slime_syntax::ast::{
@@ -51,6 +51,7 @@ type Value = Result<i128, &'static str>;
 
 pub(crate) struct Constants<'a> {
     names: &'a crate::ModuleScopes,
+    tuple_structs: HashSet<&'a str>,
     enums: HashMap<&'a str, &'a slime_syntax::ast::EnumItem>,
     declarations: HashMap<&'a str, &'a ConstItem>,
     local_declarations: HashMap<String, Rc<ConstItem>>,
@@ -63,6 +64,7 @@ impl<'a> Constants<'a> {
     pub fn empty(names: &'a crate::ModuleScopes, pointer_bits: u32) -> Self {
         Self {
             names,
+            tuple_structs: HashSet::new(),
             enums: HashMap::new(),
             declarations: HashMap::new(),
             local_declarations: HashMap::new(),
@@ -83,6 +85,12 @@ impl<'a> Constants<'a> {
             .collect();
         Self {
             names,
+            tuple_structs: module.items.iter().filter_map(|item| match &item.kind {
+                ItemKind::Struct(s) if matches!(s.body, slime_syntax::ast::StructBody::Tuple(_)) => {
+                    Some(s.name.name.as_str())
+                }
+                _ => None,
+            }).collect(),
             enums: module.items.iter().filter_map(|item| match &item.kind {
                 ItemKind::Enum(e) => Some((e.name.name.as_str(), e)),
                 _ => None,
@@ -192,7 +200,10 @@ impl<'a> Constants<'a> {
             }
             ExprKind::Field { base, field } if self.variant(base, &field.name, expr.span) => {}
             ExprKind::MethodCall { base, method, args, .. }
-                if self.variant(base, &method.name, expr.span) =>
+                if self.variant(base, &method.name, expr.span)
+                    || crate::lower::expr_segments_with_field(base, &method.name)
+                        .and_then(|path| self.names.qualified(expr.span, &path))
+                        .is_some_and(|symbol| self.tuple_structs.contains(symbol.as_str())) =>
             {
                 for arg in args {
                     self.validate(&arg.value)?;
@@ -235,8 +246,10 @@ impl<'a> Constants<'a> {
             }
             ExprKind::Call { callee, args, .. }
                 if matches!(&callee.kind,
-                ExprKind::Path(path) if path.segments.len() == 1 && matches!(
-                    path.segments[0].ident.name.as_str(), "vec2" | "vec3" | "vec4" | "mat4"
+                ExprKind::Path(path) if path.segments.len() == 1 && (
+                    matches!(path.segments[0].ident.name.as_str(), "vec2" | "vec3" | "vec4" | "mat4")
+                    || self.symbol(path.span, &path.segments[0].ident.name)
+                        .is_some_and(|symbol| self.tuple_structs.contains(symbol))
                 )) =>
             {
                 for arg in args {

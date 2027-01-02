@@ -167,11 +167,7 @@ impl<'a> LowerCtx<'a> {
                             };
                             return HirExpr {
                                 id,
-                                kind: HirExprKind::Call {
-                                    callee: Box::new(callee),
-                                    type_args,
-                                    args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
-                                },
+                                kind: self.lower_call_or_constructor(callee, type_args, args),
                                 span: expr.span,
                             };
                         }
@@ -193,11 +189,11 @@ impl<'a> LowerCtx<'a> {
                 callee,
                 turbofish,
                 args,
-            } => HirExprKind::Call {
-                callee: Box::new(self.lower_expr(callee)),
-                type_args: self.lower_generic_args(turbofish, false),
-                args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
-            },
+            } => {
+                let callee = self.lower_expr(callee);
+                let type_args = self.lower_generic_args(turbofish, false);
+                self.lower_call_or_constructor(callee, type_args, args)
+            }
             ExprKind::Index { base, index } => HirExprKind::Index {
                 base: Box::new(self.lower_expr(base)),
                 index: Box::new(self.lower_expr(index)),
@@ -490,6 +486,35 @@ impl<'a> LowerCtx<'a> {
             id,
             kind,
             span: expr.span,
+        }
+    }
+
+    // Normalize only resolved tuple constructors. Ordinary functions, enum
+    // variants and shadowing locals retain their normal call semantics.
+    fn lower_call_or_constructor(
+        &mut self,
+        callee: HirExpr,
+        type_args: Vec<HirType>,
+        args: &[CallArg],
+    ) -> HirExprKind {
+        if let HirExprKind::Path { segments, res } = &callee.kind {
+            if let Some((owner, _)) = self.tuple_owner(res) {
+                if type_args.is_empty() && args.iter().all(|a| a.label.is_none() && a.mode == ArgMode::Normal) {
+                    return HirExprKind::StructLit {
+                        res: Resolution::Def(owner),
+                        name: segments.join("."),
+                        fields: args.iter().enumerate().map(|(i, arg)| {
+                            (i.to_string(), self.lower_expr(&arg.value), arg.span)
+                        }).collect(),
+                        rest: None,
+                    };
+                }
+            }
+        }
+        HirExprKind::Call {
+            callee: Box::new(callee),
+            type_args,
+            args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
         }
     }
 

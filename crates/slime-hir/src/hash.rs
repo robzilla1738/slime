@@ -44,11 +44,23 @@ pub(crate) fn hash_item(item: &Item) -> DefHash {
         ItemKind::Struct(s) => {
             h.write_str("struct");
             h.write_str(&s.name.name);
-            if let StructBody::Named(fs) = &s.body {
-                for f in fs {
-                    h.write_str(&f.name.name);
-                    hash_type(&mut h, &f.ty);
+            match &s.body {
+                StructBody::Named(fields) => {
+                    for field in fields {
+                        h.write_str(&field.name.name);
+                        hash_type(&mut h, &field.ty);
+                    }
                 }
+                StructBody::Tuple(fields) => {
+                    h.write_str("tuple-struct");
+                    h.write_u64(fields.len() as u64);
+                    for field in fields {
+                        h.write_bool(field.vis.is_pub());
+                        hash_attrs(&mut h, &field.attrs);
+                        hash_type(&mut h, &field.ty);
+                    }
+                }
+                StructBody::Unit => {}
             }
         }
         ItemKind::Enum(e) => {
@@ -97,6 +109,16 @@ pub(crate) fn hash_type(h: &mut Hasher, ty: &TypeExpr) {
             h.write_str("path");
             for s in &p.segments {
                 h.write_str(&s.ident.name);
+                if !s.generics.is_empty() {
+                    h.write_str("type-arguments");
+                    h.write_u64(s.generics.len() as u64);
+                    for arg in &s.generics {
+                        match arg {
+                            GenericArg::Type(ty) => hash_type(h, ty),
+                            GenericArg::Const(expr) => hash_expr(h, expr),
+                        }
+                    }
+                }
             }
         }
         TypeKind::Tuple(ts) => {
