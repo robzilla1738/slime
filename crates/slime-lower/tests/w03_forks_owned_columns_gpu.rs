@@ -629,4 +629,3 @@ pub fn run_string_results() -> i32 {
     assert_eq!(jit.alloc_count(), jit.free_count(), "JIT string alloc/free mismatch");
     support::run_4_backends_i32("fork_str_ret", str_src, &[("run_string_results", 40)], true);
 }
-
