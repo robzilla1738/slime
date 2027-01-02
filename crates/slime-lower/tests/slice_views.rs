@@ -110,7 +110,10 @@ fn disjoint_writes_and_checked_views() {
 #[test]
 fn reject_aliases_and_illegal_writes() {
     for (body, code) in [
-        ("a[0usize..1usize].fill(2u32)", "E0405"),
+        // Direct `a[0usize..1usize].fill(2u32)` on `mut a: [u32]` is a legal scoped
+        // exclusive reborrow (`slime-check/src/calls/methods.rs:315-321`), whereas
+        // filling an already-bound range view must still fail with E0405.
+        ("let b = a[0usize..1usize]; b.fill(2u32)", "E0405"),
         ("let mut b = a[0usize..1usize]; b[0] = 3u32", "E0405"),
         (
             "match a.split_at_mut(1usize) { Some((x,y)) => a[0], None => 0u32 }",
