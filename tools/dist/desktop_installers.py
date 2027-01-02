@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import plistlib
 import re
@@ -258,10 +259,50 @@ def parse_ar_members(deb_path: Path) -> list[tuple[str, bytes]]:
     return members
 
 
+ALLOWED_CONTROL_MEMBERS = frozenset({"control.tar.gz", "control.tar.xz", "control.tar.zst"})
+ALLOWED_DATA_MEMBERS = frozenset({"data.tar.gz", "data.tar.xz", "data.tar.zst"})
+
+
 def _open_deb_tar(name: str, data: bytes) -> tarfile.TarFile:
     if name.endswith(".gz"):
         return tarfile.open(fileobj=io.BytesIO(gzip.decompress(data)), mode="r:")
-    return tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+    if name.endswith(".xz"):
+        return tarfile.open(fileobj=io.BytesIO(lzma.decompress(data)), mode="r:")
+    if name.endswith(".zst"):
+        try:
+            from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            _stdlib_zstd = None
+        if _stdlib_zstd is not None:
+            raw = _stdlib_zstd.decompress(data)
+        elif shutil.which("zstd"):
+            proc = subprocess.run(["zstd", "-dc"], input=data, capture_output=True)
+            if proc.returncode != 0:
+                msg = proc.stderr.decode("utf-8", "replace").strip()
+                raise tarfile.ReadError(f"zstd decompression failed for {name}: {msg}")
+            raw = proc.stdout
+        else:
+            raise tarfile.ReadError(f"cannot decompress {name}: neither Python compression.zstd nor zstd CLI is available")
+        return tarfile.open(fileobj=io.BytesIO(raw), mode="r:")
+    raise tarfile.ReadError(f"unsupported .deb tar member compression: {name}")
+
+
+def _open_deb_member_tar(
+    deb_path: Path, name: str, data: bytes, *, is_control: bool
+) -> tarfile.TarFile:
+    if name.endswith(".zst") and not shutil.which("zstd"):
+        try:
+            from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            _stdlib_zstd = None
+        if _stdlib_zstd is None and shutil.which("dpkg-deb"):
+            flag = "--ctrl-tarfile" if is_control else "--fsys-tarfile"
+            proc = subprocess.run(["dpkg-deb", flag, str(deb_path)], capture_output=True)
+            if proc.returncode != 0:
+                msg = proc.stderr.decode("utf-8", "replace").strip()
+                raise tarfile.ReadError(f"dpkg-deb {flag} failed for {deb_path}: {msg}")
+            return tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:")
+    return _open_deb_tar(name, data)
 
 
 def classify_installed_tree(root: Path, slug: str, app_rel_exe: str | None = None) -> dict[str, int]:
@@ -396,7 +437,12 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     errors: list[str] = []
     members = parse_ar_members(deb_path)
     names = [m[0] for m in members]
-    if names[:3] != ["debian-binary", "control.tar.gz", "data.tar.gz"]:
+    if (
+        len(names) < 3
+        or names[0] != "debian-binary"
+        or names[1] not in ALLOWED_CONTROL_MEMBERS
+        or names[2] not in ALLOWED_DATA_MEMBERS
+    ):
         errors.append(f"unexpected ar members: {names}")
     if not members or members[0][1] != b"2.0\n":
         errors.append("invalid debian-binary version")
@@ -408,58 +454,60 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     exe_mode: int | None = None
     launcher_text = ""
     needed_by_lib: dict[str, list[str]] = {}
-    with _open_deb_tar(members[1][0], members[1][1]) as ct:
-        member = ct.extractfile("./control") or ct.extractfile("control")
-        if member is None:
-            errors.append("missing control file in control.tar.gz")
-        else:
-            control_text = member.read().decode("utf-8", errors="replace")
+    if len(names) >= 2 and names[1] in ALLOWED_CONTROL_MEMBERS:
+        with _open_deb_member_tar(deb_path, members[1][0], members[1][1], is_control=True) as ct:
+            member = ct.extractfile("./control") or ct.extractfile("control")
+            if member is None:
+                errors.append(f"missing control file in {members[1][0]}")
+            else:
+                control_text = member.read().decode("utf-8", errors="replace")
     with tempfile.TemporaryDirectory(prefix="slime_vdeb_") as td:
         tmp = Path(td)
-        with _open_deb_tar(members[2][0], members[2][1]) as dt:
-            for info in dt.getmembers():
-                norm = info.name.lstrip("./")
-                data_names.add(norm)
-                lower = Path(norm).name.lower()
-                if any(lower.endswith(sfx) for sfx in DEBUG_SUFFIXES):
-                    errors.append(f"debug payload leaked into .deb: {norm}")
-                if norm == f"usr/bin/{expected_slug}":
-                    exe_mode = info.mode
-                    if info.isfile():
-                        extracted_bin = dt.extractfile(info)
-                        if extracted_bin is not None:
-                            raw_exe = extracted_bin.read()
-                            if raw_exe.startswith(b"#!"):
-                                launcher_text = raw_exe.decode("utf-8", errors="replace")
-                if info.isfile() and (
-                    norm in {f"usr/bin/{expected_slug}", f"usr/lib/{expected_slug}/{expected_slug}"}
-                    or norm.startswith(f"usr/lib/{expected_slug}/lib")
-                ):
-                    extracted = dt.extractfile(info)
-                    if extracted is not None:
-                        blob = extracted.read()
-                        if _elf_has_debug_sections(blob):
-                            errors.append(f"unstripped DWARF .debug_* section leaked in {norm}")
-                        host_hits = ensure_no_host_paths_bytes(blob)
-                        if host_hits:
-                            errors.append(f"host path leak {host_hits} in {norm}")
-                        dest = tmp / Path(norm).name
-                        dest.write_bytes(blob)
-                        deps = _elf_needed(dest)
-                        if deps:
-                            needed_by_lib[Path(norm).name] = deps
-            for cand in (f"usr/share/doc/{expected_slug}/copyright", f"./usr/share/doc/{expected_slug}/copyright"):
-                if cand in dt.getnames():
-                    f = dt.extractfile(cand)
-                    if f is not None:
-                        copyright_bytes = f.read()
-                    break
-            for cand in (f"usr/share/applications/{expected_id}.desktop", f"./usr/share/applications/{expected_id}.desktop"):
-                if cand in dt.getnames():
-                    f = dt.extractfile(cand)
-                    if f is not None:
-                        desktop_text = f.read().decode("utf-8", errors="replace")
-                    break
+        if len(names) >= 3 and names[2] in ALLOWED_DATA_MEMBERS:
+            with _open_deb_member_tar(deb_path, members[2][0], members[2][1], is_control=False) as dt:
+                for info in dt.getmembers():
+                    norm = info.name.lstrip("./")
+                    data_names.add(norm)
+                    lower = Path(norm).name.lower()
+                    if any(lower.endswith(sfx) for sfx in DEBUG_SUFFIXES):
+                        errors.append(f"debug payload leaked into .deb: {norm}")
+                    if norm == f"usr/bin/{expected_slug}":
+                        exe_mode = info.mode
+                        if info.isfile():
+                            extracted_bin = dt.extractfile(info)
+                            if extracted_bin is not None:
+                                raw_exe = extracted_bin.read()
+                                if raw_exe.startswith(b"#!"):
+                                    launcher_text = raw_exe.decode("utf-8", errors="replace")
+                    if info.isfile() and (
+                        norm in {f"usr/bin/{expected_slug}", f"usr/lib/{expected_slug}/{expected_slug}"}
+                        or norm.startswith(f"usr/lib/{expected_slug}/lib")
+                    ):
+                        extracted = dt.extractfile(info)
+                        if extracted is not None:
+                            blob = extracted.read()
+                            if _elf_has_debug_sections(blob):
+                                errors.append(f"unstripped DWARF .debug_* section leaked in {norm}")
+                            host_hits = ensure_no_host_paths_bytes(blob)
+                            if host_hits:
+                                errors.append(f"host path leak {host_hits} in {norm}")
+                            dest = tmp / Path(norm).name
+                            dest.write_bytes(blob)
+                            deps = _elf_needed(dest)
+                            if deps:
+                                needed_by_lib[Path(norm).name] = deps
+                for cand in (f"usr/share/doc/{expected_slug}/copyright", f"./usr/share/doc/{expected_slug}/copyright"):
+                    if cand in dt.getnames():
+                        f = dt.extractfile(cand)
+                        if f is not None:
+                            copyright_bytes = f.read()
+                        break
+                for cand in (f"usr/share/applications/{expected_id}.desktop", f"./usr/share/applications/{expected_id}.desktop"):
+                    if cand in dt.getnames():
+                        f = dt.extractfile(cand)
+                        if f is not None:
+                            desktop_text = f.read().decode("utf-8", errors="replace")
+                        break
 
     if f"Package: {expected_slug}\n" not in control_text:
         errors.append(f"control missing Package: {expected_slug}")
@@ -744,13 +792,11 @@ def check_update_transition(
     return True, f"upgrade {installed_version} -> {candidate_version}"
 
 
-def _write_deterministic_tar_gz(src: Path, out_tar_gz: Path) -> tuple[int, Path]:
+def _write_deterministic_tar_gz_entries(entries: list[tuple[str, Path]], out_tar_gz: Path) -> tuple[int, Path]:
     out_tar_gz.parent.mkdir(parents=True, exist_ok=True)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:") as tf:
-        items = sorted([src] + list(src.rglob("*"))) if src.is_dir() else [src]
-        for item in items:
-            rel = src.name if item == src else f"{src.name}/{item.relative_to(src).as_posix()}"
+        for rel, item in sorted(entries, key=lambda pair: pair[0]):
             info = tarfile.TarInfo(name=rel)
             info.uid = 0
             info.gid = 0
@@ -771,6 +817,15 @@ def _write_deterministic_tar_gz(src: Path, out_tar_gz: Path) -> tuple[int, Path]
     sha_path = Path(f"{out_tar_gz}.sha256")
     sha_path.write_text(f"{hashlib.sha256(gz_bytes).hexdigest()}  {out_tar_gz.name}\n", encoding="utf-8")
     return len(gz_bytes), sha_path
+
+
+def _write_deterministic_tar_gz(src: Path, out_tar_gz: Path) -> tuple[int, Path]:
+    items = sorted([src] + list(src.rglob("*"))) if src.is_dir() else [src]
+    entries = [
+        (src.name if item == src else f"{src.name}/{item.relative_to(src).as_posix()}", item)
+        for item in items
+    ]
+    return _write_deterministic_tar_gz_entries(entries, out_tar_gz)
 
 
 def _openssl_sign_and_verify_ed25519(manifest_path: Path, key_path: Path) -> tuple[Path, bool]:
@@ -1016,8 +1071,8 @@ def _rehearse_linux_deb(
     for d in (install_root, state_dir, docs_dir):
         d.mkdir(parents=True, exist_ok=True)
     members = parse_ar_members(deb_path)
-    with _open_deb_tar(members[2][0], members[2][1]) as dt:
-        dt.extractall(install_root)
+    with _open_deb_member_tar(deb_path, members[2][0], members[2][1], is_control=False) as dt:
+        dt.extractall(install_root, filter="data")
     real_exe = install_root / f"usr/lib/{spec.slug}/{spec.slug}"
     if not real_exe.is_file():
         real_exe = install_root / f"usr/bin/{spec.slug}"
@@ -1055,12 +1110,21 @@ def _rehearse_linux_deb(
         else:
             try:
                 up_members = parse_ar_members(upgrade_deb_path)
-                with _open_deb_tar(up_members[2][0], up_members[2][1]) as udt:
+                with _open_deb_member_tar(upgrade_deb_path, up_members[2][0], up_members[2][1], is_control=False) as udt:
                     udt.extractall(upgrade_root, filter="data")
                 up_exe = upgrade_root / f"usr/lib/{spec.slug}/{spec.slug}"
                 if not up_exe.is_file():
                     up_exe = upgrade_root / f"usr/bin/{spec.slug}"
-                up_run = subprocess.run([str(up_exe), "--window-test"], env=offline_env, capture_output=True, text=True)
+                up_lib_dir = upgrade_root / f"usr/lib/{spec.slug}"
+                up_env = {**offline_env}
+                prev_ld = [p for p in up_env.get("LD_LIBRARY_PATH", "").split(":") if p and p != str(lib_dir)]
+                if up_lib_dir.is_dir():
+                    up_env["LD_LIBRARY_PATH"] = ":".join([str(up_lib_dir), *prev_ld])
+                elif prev_ld:
+                    up_env["LD_LIBRARY_PATH"] = ":".join(prev_ld)
+                else:
+                    up_env.pop("LD_LIBRARY_PATH", None)
+                up_run = subprocess.run([str(up_exe), "--window-test"], env=up_env, capture_output=True, text=True)
                 upgrade_ok = ok_up and up_run.returncode == 0 and user_doc.read_bytes() == user_doc_bytes
             except Exception as exc:
                 upgrade_ok = False
@@ -1248,11 +1312,11 @@ def cmd_package(args: argparse.Namespace) -> int:
                     )
                     if so_syms:
                         tar_out = symbols_dir / f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"
-                        with tarfile.open(tar_out, "w:gz") as tf:
-                            for sp in so_syms:
-                                tf.add(sp, arcname=sp.name)
+                        sz, _ = _write_deterministic_tar_gz_entries(
+                            [(sp.name, sp) for sp in so_syms], tar_out
+                        )
                         sym_archives.append(tar_out)
-                        debug_bytes += tar_out.stat().st_size
+                        debug_bytes += sz
                         produced_files.append(tar_out)
             sym_archive = next(
                 (p for p in sym_archives if p.name == f"{spec.slug}-{args.version}-{deb_arch}-symbols.tar.gz"),
