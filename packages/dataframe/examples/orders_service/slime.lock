@@ -28,8 +28,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "dataframe"
 version = "0.1.0"
-source = "sha256:6db7bd4b65536598c59a01f87d0892168d656f7a7c824e227962ab17fa043864"
-sha256 = "6db7bd4b65536598c59a01f87d0892168d656f7a7c824e227962ab17fa043864"
+source = "sha256:bc9fff20d9db14fa1a0a0d52726d275e2d11904defe153d615361ba926c91e47"
+sha256 = "bc9fff20d9db14fa1a0a0d52726d275e2d11904defe153d615361ba926c91e47"
 dependencies = ["csv_table", "ring_stats"]
 origin = "path"
 slime = ">=0.0.10"
@@ -38,8 +38,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "orders_pkg"
 version = "0.1.0"
-source = "sha256:a4e68cb7fbfd623e94cce3bff28ed1596f913a0b91a5a2c55e4847cb7cd8ed53"
-sha256 = "a4e68cb7fbfd623e94cce3bff28ed1596f913a0b91a5a2c55e4847cb7cd8ed53"
+source = "sha256:8d534277ac0f7f58e5362df676a7b16b2faeef69ef66e6cc6e7fc572cce0d159"
+sha256 = "8d534277ac0f7f58e5362df676a7b16b2faeef69ef66e6cc6e7fc572cce0d159"
 dependencies = ["dataframe"]
 origin = "path"
 slime = ">=0.0.10"
@@ -48,8 +48,8 @@ license = "MIT OR Apache-2.0"
 [[package]]
 name = "orders_service"
 version = "0.1.0"
-source = "sha256:8962463fbfea2fbbeacb7d493b1283e690db01f854af49eba45977707ef6f1c2"
-sha256 = "8962463fbfea2fbbeacb7d493b1283e690db01f854af49eba45977707ef6f1c2"
+source = "sha256:a8a84a600ec110a6715a79686cb9749cb0e8f67c47b6d9d2a611567dbefd12d0"
+sha256 = "a8a84a600ec110a6715a79686cb9749cb0e8f67c47b6d9d2a611567dbefd12d0"
 dependencies = ["dataframe", "orders_pkg"]
 capabilities = ["Console", "Fs", "Process"]
 origin = "path"

@@ -58,6 +58,7 @@ BUILTIN_VALUES: frozenset[str] = (
             "Table", "Columns", "Task", "Chan", "Atomic", "Mutex", "RwLock", "Duration", "Instant",
             "SockAddr", "TcpListener", "TcpStream", "UdpSocket", "IoError", "DesktopError",
             "Color", "Path", "Json", "Math", "Bits", "Simd", "Tensor", "Ordering", "Layout",
+            "StrSpan", "ByteSpan", "StrSpan64", "Owned",
             "vec2", "vec3", "vec4", "mat2", "mat3", "mat4", "ivec2", "ivec3", "ivec4",
             "uvec2", "uvec3", "uvec4", "fvec2", "fvec3", "fvec4",
             "print", "println", "eprintln", "dbg", "assert", "assert_eq", "panic", "todo",
@@ -65,6 +66,7 @@ BUILTIN_VALUES: frozenset[str] = (
             "min", "max", "abs", "clamp", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan",
             "atan2", "floor", "ceil", "round", "trunc", "fract", "exp", "exp2", "ln", "log2",
             "log10", "pow", "fma", "mix", "step", "smoothstep", "dot", "cross", "normalize",
+            "sign", "div_rn",
             "length", "distance", "reflect", "refract", "select", "size_of", "align_of",
             "len", "range", "spawn", "join", "await", "sleep", "now", "fence", "barrier",
             "workgroup_barrier", "storage_barrier", "black_box", "require", "requires", "ensures",
@@ -484,6 +486,7 @@ def _check_body_semantics(
     linear_locals: set[str] = set()
     consumed_linear: set[str] = set()
     moved_locals: dict[str, int] = {}
+    skip_move_check_idx = -1
     mut_borrowed: set[str] = set()
     non_copy_locals: set[str] = set()
     view_loans: dict[str, list[str]] = {}  # loan_var -> list of parent paths (e.g. ["stock", "stock.product"])
@@ -965,8 +968,9 @@ def _check_body_semantics(
                     # Move tracking: `let b = a` where `a` is non-@copy
                     if rhs.kind == "IDENT" and rhs.text in non_copy_locals:
                         after_rhs = toks[eq_i + 2].text if eq_i + 2 < n else ""
-                        if after_rhs != ".":
+                        if after_rhs != "." and rhs.text not in moved_locals:
                             moved_locals[rhs.text] = rhs.line
+                            skip_move_check_idx = eq_i + 1
                     elif rhs.kind == "KW" and rhs.text == "take" and eq_i + 2 < n and toks[eq_i + 2].kind == "IDENT":
                         moved_locals[toks[eq_i + 2].text] = rhs.line
                         consumed_linear.add(toks[eq_i + 2].text)
@@ -1022,7 +1026,7 @@ def _check_body_semantics(
                 diags.append(Diagnostic("E0405", f"cannot assign to immutable local `{t.text}`", t.line, t.col))
 
         # Use-after-move check (now includes `a.s` field access, ignoring only `let`/`mut` declarations)
-        if t.kind == "IDENT" and t.text in moved_locals and (i == 0 or toks[i - 1].text not in ("let", "mut", ".")):
+        if t.kind == "IDENT" and t.text in moved_locals and i != skip_move_check_idx and (i == 0 or toks[i - 1].text not in ("let", "mut", ".")):
             diags.append(Diagnostic("E0407", f"use of moved value `{t.text}`", t.line, t.col))
 
         # Track `mut` borrow exclusivity

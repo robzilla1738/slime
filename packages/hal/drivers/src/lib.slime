@@ -249,18 +249,35 @@ pub fn ina219_calibrate<B: I2cBus>(mut bus: B, addr: u8, cal: u16) -> Result<(),
 }
 
 @no_alloc
+pub fn ina219_read_shunt_uv<B: I2cBus>(mut bus: B, addr: u8) -> Result<i32, HalError> {
+    let mut s_buf: [u8; 2] = [0u8; 2]
+    bus.i2c_read_reg(addr, INA219_REG_SHUNT, mut s_buf)?
+    Ok(be_i16(s_buf[0usize], s_buf[1usize]).to_i32() * 10i32)
+}
+
+@no_alloc
 pub fn ina219_read<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
+    let mut s_buf: [u8; 2] = [0u8; 2]
     let mut b_buf: [u8; 2] = [0u8; 2]
     let mut c_buf: [u8; 2] = [0u8; 2]
     let mut p_buf: [u8; 2] = [0u8; 2]
-    let mut _s_buf: [u8; 2] = [0u8; 2]
-    bus.i2c_read_reg(addr, INA219_REG_SHUNT, mut _s_buf)?
+    bus.i2c_read_reg(addr, INA219_REG_SHUNT, mut s_buf)?
     bus.i2c_read_reg(addr, INA219_REG_BUS, mut b_buf)?
     bus.i2c_read_reg(addr, INA219_REG_CURRENT, mut c_buf)?
     bus.i2c_read_reg(addr, INA219_REG_POWER, mut p_buf)?
+    if (b_buf[1usize] & 0x01u8) != 0u8 { return Err(.RangeError) }
+    let shunt_uv = be_i16(s_buf[0usize], s_buf[1usize]).to_i32() * 10i32
     let bus_mv = (be_u16(b_buf[0usize], b_buf[1usize]) >> 3u32).to_i32() * 4i32
-    let current_ma = be_i16(c_buf[0usize], c_buf[1usize]).to_i32()
-    let power_mw = be_u16(p_buf[0usize], p_buf[1usize]).to_i32() * 2i32
+    let mut current_ma = be_i16(c_buf[0usize], c_buf[1usize]).to_i32()
+    let mut power_mw = be_u16(p_buf[0usize], p_buf[1usize]).to_i32() * 2i32
+    // When calibration registers are zeroed, derive current/power from SHUNT (100 mOhm nominal).
+    if current_ma == 0i32 && shunt_uv != 0i32 {
+        current_ma = shunt_uv / 100i32
+    }
+    if power_mw == 0i32 && current_ma != 0i32 {
+        let abs_ma = if current_ma < 0i32 { 0i32 - current_ma } else { current_ma }
+        power_mw = (bus_mv * abs_ma) / 1000i32
+    }
     Ok(SensorSample { primary: bus_mv, secondary: current_ma, tertiary: power_mw })
 }
 
@@ -307,14 +324,23 @@ pub fn vl53l0x_init<B: I2cBus>(mut bus: B, addr: u8) -> Result<(), HalError> {
     Ok(())
 }
 
+const VL53L0X_POLL_MAX: u32 = 16u32
+
 @no_alloc
 pub fn vl53l0x_read_mm<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
     let start: [u8; 2] = [VL53L0X_REG_SYSRANGE_START, 0x01u8]
     bus.i2c_write(addr, start)?
     let mut res: [u8; 12] = [0u8; 12]
-    bus.i2c_read_reg(addr, VL53L0X_REG_RESULT_STATUS, mut res)?
-    let status = (res[0usize] & 0x78u8) >> 3u32
-    if status != 11u8 && status != 0u8 { return Err(.RangeError) }
+    let mut status = 0u8
+    let mut tries = 0u32
+    while tries < VL53L0X_POLL_MAX {
+        bus.i2c_read_reg(addr, VL53L0X_REG_RESULT_STATUS, mut res)?
+        status = (res[0usize] & 0x78u8) >> 3u32
+        if status != 0u8 { break }
+        tries = tries + 1u32
+    }
+    if status == 0u8 { return Err(.Timeout) }
+    if status != 11u8 { return Err(.RangeError) }
     let dist_mm = be_u16(res[10usize], res[11usize]).to_i32()
     Ok(SensorSample { primary: dist_mm, secondary: status.to_i32(), tertiary: 0i32 })
 }
@@ -327,14 +353,25 @@ pub const ADS1115_ADDR: u8 = 0x48u8
 const ADS1115_REG_CONV: u8 = 0x00u8
 const ADS1115_REG_CONFIG: u8 = 0x01u8
 
+const ADS1115_POLL_MAX: u32 = 32u32
+
 @no_alloc
 pub fn ads1115_read_ch0_uv<B: I2cBus>(mut bus: B, addr: u8) -> Result<SensorSample, HalError> {
     // OS=1 (single-shot), MUX=100 (AIN0 vs GND), PGA=001 (+/-4.096 V, 125 uV/LSB), MODE=1, DR=100.
     let cfg: [u8; 3] = [ADS1115_REG_CONFIG, 0xC3u8, 0x83u8]
     bus.i2c_write(addr, cfg)?
     let mut st: [u8; 2] = [0u8; 2]
-    bus.i2c_read_reg(addr, ADS1115_REG_CONFIG, mut st)?
-    if (st[0usize] & 0x80u8) == 0u8 { return Err(.NotReady) }
+    let mut ready = false
+    let mut tries = 0u32
+    while tries < ADS1115_POLL_MAX {
+        bus.i2c_read_reg(addr, ADS1115_REG_CONFIG, mut st)?
+        if (st[0usize] & 0x80u8) != 0u8 {
+            ready = true
+            break
+        }
+        tries = tries + 1u32
+    }
+    if !ready { return Err(.NotReady) }
     let mut raw: [u8; 2] = [0u8; 2]
     bus.i2c_read_reg(addr, ADS1115_REG_CONV, mut raw)?
     let counts = be_i16(raw[0usize], raw[1usize]).to_i32()
@@ -358,6 +395,73 @@ pub fn ds18b20_decode_scratchpad(pad: [u8]) -> Result<SensorSample, HalError> {
     // 12-bit resolution: 0.0625 C/LSB -> 6.25 cdegC/LSB = (raw * 100) / 16.
     let temp_cdeg = (raw * 100i32) / 16i32
     Ok(SensorSample { primary: temp_cdeg, secondary: raw, tertiary: 0i32 })
+}
+
+@no_alloc
+pub fn ds18b20_reset<O: GpioOutput, I: GpioInput, D: DelayUs>(
+    mut out_pin: O,
+    in_pin: I,
+    mut delay: D,
+    pin: u8,
+) -> Result<bool, HalError> {
+    out_pin.set_high(pin, false)?
+    delay.delay_us(480u32)
+    out_pin.set_high(pin, true)?
+    delay.delay_us(70u32)
+    let presence_low = !in_pin.read_high(pin)?
+    delay.delay_us(410u32)
+    Ok(presence_low)
+}
+
+@no_alloc
+pub fn ds18b20_write_byte<O: GpioOutput, D: DelayUs>(
+    mut out_pin: O,
+    mut delay: D,
+    pin: u8,
+    byte: u8,
+) -> Result<(), HalError> {
+    for bit in 0u32..8u32 {
+        out_pin.set_high(pin, false)?
+        if ((byte >> bit) & 1u8) != 0u8 {
+            delay.delay_us(6u32)
+            out_pin.set_high(pin, true)?
+            delay.delay_us(64u32)
+        } else {
+            delay.delay_us(60u32)
+            out_pin.set_high(pin, true)?
+            delay.delay_us(10u32)
+        }
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn ds18b20_start_conversion<O: GpioOutput, I: GpioInput, D: DelayUs>(
+    mut out_pin: O,
+    in_pin: I,
+    mut delay: D,
+    pin: u8,
+) -> Result<(), HalError> {
+    if !ds18b20_reset(mut out_pin, in_pin, mut delay, pin)? { return Err(.Nack) }
+    ds18b20_write_byte(mut out_pin, mut delay, pin, 0xCCu8)? // Skip ROM
+    ds18b20_write_byte(mut out_pin, mut delay, pin, 0x44u8)  // Convert T
+}
+
+@no_alloc
+pub fn ds18b20_read_scratchpad<O: GpioOutput, I: GpioInput, D: DelayUs>(
+    mut out_pin: O,
+    in_pin: I,
+    mut delay: D,
+    pin: u8,
+) -> Result<SensorSample, HalError> {
+    if !ds18b20_reset(mut out_pin, in_pin, mut delay, pin)? { return Err(.Nack) }
+    ds18b20_write_byte(mut out_pin, mut delay, pin, 0xCCu8)? // Skip ROM
+    ds18b20_write_byte(mut out_pin, mut delay, pin, 0xBEu8)? // Read Scratchpad
+    let mut pad: [u8; 9] = [0u8; 9]
+    for i in 0usize..9usize {
+        pad[i] = ds18b20_read_byte(mut out_pin, in_pin, mut delay, pin)?
+    }
+    ds18b20_decode_scratchpad(pad)
 }
 
 @no_alloc
@@ -433,6 +537,8 @@ pub fn sx1276_init<B: SpiBus>(mut bus: B, cs: u8, freq_hz: u64) -> Result<(), Ha
     sx1276_write_reg(mut bus, cs, SX1276_REG_OP_MODE, 0x81u8) // LoRa standby
 }
 
+const SX1276_POLL_MAX: u32 = 64u32
+
 @no_alloc
 pub fn sx1276_tx_packet<B: SpiBus>(mut bus: B, cs: u8, payload: [u8]) -> Result<(), HalError> {
     if payload.len() == 0usize || payload.len() > 255usize { return Err(.InvalidArg) }
@@ -442,8 +548,17 @@ pub fn sx1276_tx_packet<B: SpiBus>(mut bus: B, cs: u8, payload: [u8]) -> Result<
     }
     sx1276_write_reg(mut bus, cs, SX1276_REG_PAYLOAD_LEN, payload.len().to_u8())?
     sx1276_write_reg(mut bus, cs, SX1276_REG_OP_MODE, 0x83u8)? // LoRa TX
-    let flags = sx1276_read_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS)?
-    if (flags & 0x08u8) == 0u8 { return Err(.Timeout) }
+    let mut done = false
+    let mut tries = 0u32
+    while tries < SX1276_POLL_MAX {
+        let flags = sx1276_read_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS)?
+        if (flags & 0x08u8) != 0u8 {
+            done = true
+            break
+        }
+        tries = tries + 1u32
+    }
+    if !done { return Err(.Timeout) }
     sx1276_write_reg(mut bus, cs, SX1276_REG_IRQ_FLAGS, 0x08u8) // W1C TxDone
 }
 
@@ -477,6 +592,7 @@ const NRF24_REG_CONFIG: u8 = 0x00u8
 const NRF24_REG_RF_CH: u8 = 0x05u8
 const NRF24_REG_RF_SETUP: u8 = 0x06u8
 const NRF24_REG_STATUS: u8 = 0x07u8
+const NRF24_REG_RPD: u8 = 0x09u8
 
 @no_alloc
 pub fn nrf24_init<B: SpiBus>(mut bus: B, cs: u8, channel: u8) -> Result<(), HalError> {
@@ -520,7 +636,14 @@ pub fn nrf24_rx_payload<B: SpiBus>(mut bus: B, cs: u8, mut out: [u8]) -> Result<
     let st_tx: [u8; 2] = [NRF24_CMD_R_REG | NRF24_REG_STATUS, 0xFFu8]
     let mut st_rx: [u8; 2] = [0u8; 2]
     bus.spi_transfer(cs, st_tx, mut st_rx)?
-    if (st_rx[1usize] & 0x40u8) == 0u8 { return Err(.NotReady) }
+    let st = st_rx[1usize]
+    if (st & 0x40u8) == 0u8 || (st & 0x0Eu8) == 0x0Eu8 { return Err(.NotReady) }
+    let cfg_tx: [u8; 2] = [NRF24_CMD_R_REG | NRF24_REG_CONFIG, 0xFFu8]
+    let mut cfg_rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs, cfg_tx, mut cfg_rx)?
+    let rpd_tx: [u8; 2] = [NRF24_CMD_R_REG | NRF24_REG_RPD, 0xFFu8]
+    let mut rpd_rx: [u8; 2] = [0u8; 2]
+    bus.spi_transfer(cs, rpd_tx, mut rpd_rx)?
     let mut tx: [u8; 33] = [0u8; 33]
     let mut rx: [u8; 33] = [0u8; 33]
     tx[0usize] = NRF24_CMD_R_RX_PAYLOAD
@@ -530,7 +653,11 @@ pub fn nrf24_rx_payload<B: SpiBus>(mut bus: B, cs: u8, mut out: [u8]) -> Result<
     }
     let clr: [u8; 2] = [NRF24_CMD_W_REG | NRF24_REG_STATUS, 0x40u8]
     bus.spi_transfer(cs, clr, mut st_rx)?
-    Ok(RadioRxFrame { len: out.len().to_u8(), rssi_dbm: -50i16, snr_q4: 0i8, crc_ok: true })
+    // nRF24L01+ exposes a 1-bit RPD threshold (-64 dBm) and hardware CRC gating (CONFIG.EN_CRC=bit 3);
+    // no linear RSSI or SNR register exists on this radio.
+    let rssi_dbm = if (rpd_rx[1usize] & 0x01u8) != 0u8 { -64i16 } else { -85i16 }
+    let crc_ok = (cfg_rx[1usize] & 0x08u8) != 0u8
+    Ok(RadioRxFrame { len: out.len().to_u8(), rssi_dbm, snr_q4: 0i8, crc_ok })
 }
 
 // ============================================================================
@@ -685,4 +812,200 @@ test "bme280 compensation, ds18b20 crc, sx1276 frf, and display helpers" {
     assert match ssd1306_set_pixel(mut fb, 5u8, 10u8, false) { Ok(_) => true, Err(_) => false }
     assert fb[133usize] == 0u8
     assert match ssd1306_set_pixel(mut fb, 128u8, 0u8, true) { Err(.InvalidArg) => true, _ => false }
+}
+
+struct MockBus {
+    polls: u32,
+    ready_at: u32,
+    ina_ovf: bool,
+    ina_uncal: bool,
+    nrf_rpd: u8,
+    nrf_cfg: u8,
+    nrf_status: u8,
+    ow_present: bool,
+    ow_tx_bytes: [u8; 4],
+    ow_tx_count: usize,
+    ow_cur_byte: u8,
+    ow_cur_bits: u32,
+    ow_last_low_us: u32,
+}
+
+impl MockBus {
+    fn new() -> MockBus {
+        MockBus {
+            polls: 0u32, ready_at: 3u32, ina_ovf: false, ina_uncal: false,
+            nrf_rpd: 0x01u8, nrf_cfg: 0x0Eu8, nrf_status: 0x40u8,
+            ow_present: true, ow_tx_bytes: [0u8; 4], ow_tx_count: 0usize,
+            ow_cur_byte: 0u8, ow_cur_bits: 0u32, ow_last_low_us: 0u32,
+        }
+    }
+}
+
+impl I2cBus for MockBus {
+    @no_alloc
+    fn i2c_write(mut self, _addr: u8, _src: [u8]) -> Result<(), HalError> { Ok(()) }
+    @no_alloc
+    fn i2c_read_reg(mut self, addr: u8, reg: u8, mut dst: [u8]) -> Result<(), HalError> {
+        if addr == INA219_ADDR && dst.len() == 2usize {
+            if reg == INA219_REG_SHUNT { dst[0usize] = 0x03u8; dst[1usize] = 0xE8u8; return Ok(()) } // 10 mV
+            if reg == INA219_REG_BUS {
+                dst[0usize] = 0x27u8; dst[1usize] = if self.ina_ovf { 0x11u8 } else { 0x10u8 }
+                return Ok(())
+            }
+            if reg == INA219_REG_CURRENT {
+                if self.ina_uncal { dst[0usize] = 0u8; dst[1usize] = 0u8 }
+                else { dst[0usize] = 0x01u8; dst[1usize] = 0x2Cu8 }
+                return Ok(())
+            }
+            if reg == INA219_REG_POWER {
+                if self.ina_uncal { dst[0usize] = 0u8; dst[1usize] = 0u8 }
+                else { dst[0usize] = 0x02u8; dst[1usize] = 0xEEu8 }
+                return Ok(())
+            }
+        }
+        if addr == VL53L0X_ADDR && reg == VL53L0X_REG_RESULT_STATUS && dst.len() == 12usize {
+            self.polls = self.polls + 1u32
+            if self.polls >= self.ready_at {
+                dst[0usize] = 11u8 << 3u32
+                dst[10usize] = 0x01u8; dst[11usize] = 0xF4u8 // 500 mm
+            } else {
+                dst[0usize] = 0u8
+            }
+            return Ok(())
+        }
+        if addr == ADS1115_ADDR && dst.len() == 2usize {
+            if reg == ADS1115_REG_CONFIG {
+                self.polls = self.polls + 1u32
+                dst[0usize] = if self.polls >= self.ready_at { 0x83u8 } else { 0x03u8 }
+                dst[1usize] = 0x83u8
+                return Ok(())
+            }
+            if reg == ADS1115_REG_CONV { dst[0usize] = 0x00u8; dst[1usize] = 0x10u8; return Ok(()) }
+        }
+        Err(.BusError)
+    }
+    @no_alloc
+    fn i2c_write_read(mut self, _addr: u8, _cmd: [u8], mut _dst: [u8]) -> Result<(), HalError> { Err(.BusError) }
+}
+
+impl SpiBus for MockBus {
+    @no_alloc
+    fn spi_transfer(mut self, cs_pin: u8, tx: [u8], mut rx: [u8]) -> Result<(), HalError> {
+        let cmd = tx[0usize]
+        if cs_pin == 2u8 && (cmd & 0x80u8) == 0u8 && (cmd & 0x7Fu8) == SX1276_REG_IRQ_FLAGS {
+            self.polls = self.polls + 1u32
+            rx[1usize] = if self.polls >= self.ready_at { 0x08u8 } else { 0x00u8 }
+            return Ok(())
+        }
+        if cs_pin == 3u8 {
+            if cmd == (NRF24_CMD_R_REG | NRF24_REG_STATUS) { rx[1usize] = self.nrf_status; return Ok(()) }
+            if cmd == (NRF24_CMD_R_REG | NRF24_REG_CONFIG) { rx[1usize] = self.nrf_cfg; return Ok(()) }
+            if cmd == (NRF24_CMD_R_REG | NRF24_REG_RPD) { rx[1usize] = self.nrf_rpd; return Ok(()) }
+            if cmd == NRF24_CMD_R_RX_PAYLOAD {
+                for i in 1usize..rx.len() { rx[i] = i.to_u8() }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GpioOutput for MockBus {
+    @no_alloc
+    fn set_high(mut self, _pin: u8, _high: bool) -> Result<(), HalError> { Ok(()) }
+}
+
+impl GpioInput for MockBus {
+    @no_alloc
+    fn read_high(self, _pin: u8) -> Result<bool, HalError> {
+        Ok(!self.ow_present)
+    }
+}
+
+impl DelayUs for MockBus {
+    @no_alloc
+    fn delay_us(mut self, us: u32) {
+        if us == 6u32 || us == 60u32 {
+            self.ow_last_low_us = us
+        } else if (us == 64u32 && self.ow_last_low_us == 6u32) || (us == 10u32 && self.ow_last_low_us == 60u32) {
+            if us == 64u32 {
+                self.ow_cur_byte = self.ow_cur_byte | (1u8 << self.ow_cur_bits)
+            }
+            self.ow_cur_bits = self.ow_cur_bits + 1u32
+            self.ow_last_low_us = 0u32
+            if self.ow_cur_bits == 8u32 {
+                if self.ow_tx_count < 4usize {
+                    self.ow_tx_bytes[self.ow_tx_count] = self.ow_cur_byte
+                }
+                self.ow_tx_count = self.ow_tx_count + 1usize
+                self.ow_cur_byte = 0u8
+                self.ow_cur_bits = 0u32
+            }
+        }
+    }
+}
+
+test "k01 drivers derive nrf24 status/rpd/crc, ina219 shunt/ovf, poll loops, and 1-wire" {
+    let mut b = MockBus.new()
+    assert match ina219_read_shunt_uv(mut b, INA219_ADDR) { Ok(v) => v == 10000i32, Err(_) => false }
+    b.ina_uncal = true
+    assert match ina219_read(mut b, INA219_ADDR) {
+        Ok(s) => s.primary == 5000i32 && s.secondary == 100i32 && s.tertiary == 500i32,
+        Err(_) => false,
+    }
+    b.ina_ovf = true
+    assert match ina219_read(mut b, INA219_ADDR) { Err(.RangeError) => true, _ => false }
+
+    let mut vl = MockBus.new()
+    assert match vl53l0x_read_mm(mut vl, VL53L0X_ADDR) { Ok(s) => s.primary == 500i32, Err(_) => false }
+    assert vl.polls == 3u32
+    let mut vl_to = MockBus.new()
+    vl_to.ready_at = 999u32
+    assert match vl53l0x_read_mm(mut vl_to, VL53L0X_ADDR) { Err(.Timeout) => true, _ => false }
+
+    let mut adc = MockBus.new()
+    assert match ads1115_read_ch0_uv(mut adc, ADS1115_ADDR) { Ok(s) => s.primary == 2000i32, Err(_) => false }
+    assert adc.polls == 3u32
+    let mut adc_nr = MockBus.new()
+    adc_nr.ready_at = 999u32
+    assert match ads1115_read_ch0_uv(mut adc_nr, ADS1115_ADDR) { Err(.NotReady) => true, _ => false }
+
+    let mut sx = MockBus.new()
+    let pkt: [u8; 2] = [1u8, 2u8]
+    assert match sx1276_tx_packet(mut sx, 2u8, pkt) { Ok(_) => true, Err(_) => false }
+    assert sx.polls == 3u32
+    let mut sx_to = MockBus.new()
+    sx_to.ready_at = 999u32
+    assert match sx1276_tx_packet(mut sx_to, 2u8, pkt) { Err(.Timeout) => true, _ => false }
+
+    let mut nrf = MockBus.new()
+    let mut rx: [u8; 4] = [0u8; 4]
+    assert match nrf24_rx_payload(mut nrf, 3u8, mut rx) {
+        Ok(f) => f.rssi_dbm == -64i16 && f.crc_ok && f.snr_q4 == 0i8,
+        Err(_) => false,
+    }
+    nrf.nrf_rpd = 0x00u8
+    nrf.nrf_cfg = 0x02u8 // EN_CRC=0
+    assert match nrf24_rx_payload(mut nrf, 3u8, mut rx) {
+        Ok(f) => f.rssi_dbm == -85i16 && !f.crc_ok,
+        Err(_) => false,
+    }
+    nrf.nrf_status = 0x4Eu8 // RX_DR set but RX_P_NO=111 empty
+    assert match nrf24_rx_payload(mut nrf, 3u8, mut rx) { Err(.NotReady) => true, _ => false }
+
+    let mut ow_no = MockBus.new()
+    ow_no.ow_present = false
+    let ow_yes = MockBus.new()
+    let mut ow_out = MockBus.new()
+    let mut ow_delay = MockBus.new()
+    assert match ds18b20_reset(mut ow_out, ow_no, mut ow_delay, 5u8) { Ok(false) => true, _ => false }
+    assert match ds18b20_reset(mut ow_out, ow_yes, mut ow_delay, 5u8) { Ok(true) => true, _ => false }
+    assert match ds18b20_start_conversion(mut ow_out, ow_no, mut ow_delay, 5u8) { Err(.Nack) => true, _ => false }
+    assert match ds18b20_start_conversion(mut ow_out, ow_yes, mut ow_delay, 5u8) { Ok(_) => true, Err(_) => false }
+    assert ow_delay.ow_tx_count == 2usize && ow_delay.ow_tx_bytes[0usize] == 0xCCu8 && ow_delay.ow_tx_bytes[1usize] == 0x44u8
+    let mut ow_delay2 = MockBus.new()
+    assert match ds18b20_read_scratchpad(mut ow_out, ow_yes, mut ow_delay2, 5u8) {
+        Ok(s) => s.primary == 0i32 && s.secondary == 0i32,
+        Err(_) => false,
+    }
+    assert ow_delay2.ow_tx_count == 2usize && ow_delay2.ow_tx_bytes[0usize] == 0xCCu8 && ow_delay2.ow_tx_bytes[1usize] == 0xBEu8
 }

@@ -7,6 +7,7 @@ pub mod frame
 pub mod ops
 pub mod plan
 pub mod io
+pub mod zstd
 pub mod chart
 
 pub use frame.{

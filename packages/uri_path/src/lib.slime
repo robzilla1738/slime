@@ -42,6 +42,12 @@ pub fn is_safe_relative_path(path: [u8]) -> bool {
     if path.len() == 0usize || path[0] == 47u8 {
         return false
     }
+    if path.len() >= 2usize && path[1] == 58u8 {
+        let drive = path[0]
+        if (drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8) {
+            return false
+        }
+    }
     let mut seg_start = 0usize
     for i in 0usize..path.len() + 1usize {
         if i < path.len() && (path[i] == 0u8 || path[i] == 92u8) {
@@ -98,4 +104,8 @@ test "uri_path splits path/query, finds param, rejects traversal" {
     assert is_safe_relative_path([97u8, 47u8, 98u8])
     assert !is_safe_relative_path([46u8, 46u8, 47u8, 97u8])
     assert !is_safe_relative_path([47u8, 97u8])
+    assert !is_safe_relative_path("C:/foo".as_bytes())
+    assert !is_safe_relative_path("c:foo".as_bytes())
+    assert !is_safe_relative_path("a\\b".as_bytes())
+    assert is_safe_relative_path("dir/file:1".as_bytes())
 }

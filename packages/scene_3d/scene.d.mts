@@ -1,4 +1,7 @@
 export type XYZ = [number,number,number];
+export type Quat = [number,number,number,number];
+export type Mat4 = [number,number,number,number,number,number,number,number,number,number,number,number,number,number,number,number];
+export type ColliderKind = "box" | "aabb" | "sphere" | "capsule" | "mesh";
 export type Material = readonly [number,number,number,number];
 export interface Part {
   id: string;
@@ -17,13 +20,22 @@ export interface Asset {
   frame_count: number;
   parts: Part[];
 }
+export interface NodeTransform {
+  position?: XYZ;
+  rotation?: Quat;
+  scale?: XYZ;
+  matrix?: Mat4;
+}
 export interface Node {
   id: string;
   mesh: string;
   parent?: string;
   position?: XYZ;
+  rotation?: Quat;
   scale?: XYZ;
-  collider?: "box";
+  matrix?: Mat4;
+  transform?: NodeTransform;
+  collider?: ColliderKind;
   material?: number;
   drive?: boolean;
   period?: number;
@@ -56,10 +68,12 @@ export interface Item {
   mesh:Mesh;
   position:XYZ;
   scale:XYZ;
+  rotation?:Quat;
+  matrix?:Mat4;
   min:XYZ;
   max:XYZ;
   material:Material;
-  collider?: "box";
+  collider?: ColliderKind;
 }
 export interface Hit {
   id:string;
