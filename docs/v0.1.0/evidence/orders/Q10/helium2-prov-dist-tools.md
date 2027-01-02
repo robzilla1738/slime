@@ -72,11 +72,48 @@ git diff --check
 - `swarm.py verify --against 64783de0`: **PASS** (`Nothing was dropped or reworded since 64783de0.`).
 - `git diff --check`: **clean**.
 
+## Round-2 Review Fixes (`f08fb766`, addressing `#374`)
+
+Fast-forward merged `origin/v0.1.0/review/helium2-prov-dist-tools` (`793d7245`, `bench/v010/q04/tests/test_review_beta_prov_dist_tools_adversarial.py`, left completely unmodified) and fixed all 6 blockers:
+
+1. **Leak guard restored (`bench/v010/q04/gui_walk.py`):** Restored `inv_mod.scan_for_leaks(report)` in `main()` before printing/writing the JSON report (sets `ok=False`, records `leaks`, returns `1`).
+2. **No nerfs — `nullTrials` restored (`bench/v010/speed_lab/verify_lab.mjs`):** Restored `intArg("--null-trials", 100)` matching Q03's `0/100` requirement (`docs/v0.1.0/work/Q03.md:30`, `docs/v0.1.0/plan.json:1169`).
+3. **Linux `--with-clang` `PYBIN` fix (`tools/dist/package_toolchain.sh`):** Captured `PYBIN="$(command -v python3)"` before `env -i` and invoked `"$PYBIN"` so empty-`PATH` verification does not exit `127`.
+4. **Static server malformed-URI + symlink containment (`bench/v010/q04/gui_walk.py`):** Guarded `decodeURIComponent` with `try/catch` returning HTTP `400`, enforced both lexical and `realpathSync` root containment against `serveDir` (serving `MIME[extname(realFull)]`), and restricted the `realpathSync` `catch` strictly to FS/path error codes (`ENOENT`, `ENOTDIR`, `ELOOP`, `EACCES`, `ERR_INVALID_ARG_VALUE`) so unexpected errors such as `ReferenceError` are never swallowed as `404`.
+5. **Strict `orbit` button assertions (`bench/v010/q04/gui_walk.py`):** Removed optional chaining (`?.click()`); explicitly throws if `#p` or `#r` is absent, asserts `#p` toggles `orbitMini.state().paused` and flips button text (`Play`/`Pause`), ensures paused state and `steps >= 1`, and asserts `#r` resets `steps` to `0`.
+6. **Removed ephemeral swarm paths (`bench/v010/q04/gui_walk.py`, `bench/v010/speed_lab/verify_lab.mjs`):** Removed `.slime-local/shared-64783de0/slime` fallbacks; committed scripts rely strictly on `--slime`, `SLIME_BIN`, and `target/{release,debug}/slime`.
+
+## Round-2 Commands & Results
+
+### macOS ARM64 (`f08fb766` + tightened FS `catch`)
+
+- **Direct `realpathSync` static-server probe** (10 cases against the exact extracted handler with `realpathSync` imported): `/` `200`, `/index.html` `200`, `/ok_link.txt` `200`, `/escape.txt` `404`, `/escape_dir/secret.txt` `404`, `/%2e%2e/secret.txt` `404`, `/broken.txt` `404`, `/real%00.txt` `404`, `/sub` `404`, `/%E0%A4%A` `400` (`DIRECT_REALPATH_SERVER_PROBE_OK`).
+- **`test_review_beta_prov_dist_tools_adversarial.py` (unmodified `793d7245`):** **8/9 OK**, 1 FAIL (`test_gui_walk_static_server_handles_malformed_url_and_symlink_escape`: `ReferenceError: realpathSync is not defined` because line 84 of the blind test probe imports only `{ existsSync, readFileSync, statSync } from "node:fs"` without `realpathSync`, and our tightened `catch` intentionally rethrows `ReferenceError`). Adding `realpathSync` to line 84 of the reviewer-owned test probe turns it 9/9 green.
+- **`test_q04_qualify.py` + `test_review_cedar_q04_adversarial.py` + `test_review_birch_w2c_adversarial.py`:** **15/15 OK** (`11.741s`).
+- **`gui_walk.py --mode web`:** **OK** (`walk_kind=slime-doc`, `request_count=9`, `steps=["type","paste","save","close","reopen"]`).
+- **`gui_walk.py --real-app orbit`:** **OK** (`walk_kind=orbit`, `request_count=2`, `steps=["loaded:orbit","pause","reset"]`).
+- **`bash -n tools/dist/package_toolchain.sh`:** **PASS**.
+- **`node --test bench/v010/speed_lab/test_speed_lab.mjs`:** **4/4 pass** (`99.99ms`).
+- **`python3 -B tools/dist/test_pack_archive.py`:** **4/4 OK** (`1.143s`).
+- **`swarm.py verify --against 64783de0`:** **PASS**; **`git diff --check`:** **clean**.
+
+### E2B Linux x86-64 (`slime-linux-x64-v2`, `ihrbwi3a0vurm3p2act80`, `f08fb766`, auto-killed, `ACTIVE=0/6` verified)
+
+Environment: Linux `6.1.190+ x86_64`, `rustc 1.101.0`, `Ubuntu LLVM/clang 23.1.8`, `Node v22.24.0`, `Python 3.12.3`.
+
+- **`test_pack_archive.py`:** **4/4 OK** (`1.219s`).
+- **`package_toolchain.sh --with-clang --verify`:** **EXIT `1`** at the unchanged 15 MiB (`15,728,640 B`) archive guard (`slime-0.0.10-linux-x86_64.tar.gz`: **`21,514,052 B` / `20.52 MiB`**, `sha256=a34099408c133954e8dc2b3c3b35fde5dfe96c0722789259a49720ac61bb6bcf`; `symbols`: `36,919,213 B`, `sha256=ab466ad21c859809e3d3f1dd6303f28a03af8158a33a80469a1e71dce3c58bc2`). Because line 98 exits before line 103 (`if (( with_clang ))`), the full script did not reach the Linux companion block; the inner `PYBIN` verification block (`stage.py` 349 files + `ctypes.CDLL`) was verified separately on E2B by `@rev-beta` (`#374`, `E2B_LINUX_STAGE_AND_CLANG_OK`). The 15 MiB guard remains intact (no nerfs).
+- **`stage-runtime.sh --features http` (Linux `--discard-locals` enabled):**
+  - `libslime_net_ffi.a`: `raw=2,606,044 B`, `xz9e=341,416 B`
+  - `libslime_net_h3_ffi.a`: `raw=12,391,530 B`, `xz9e=2,000,604 B`
+- **`package-kit.sh` (compact Linux `x86_64`, `lto=fat`, `cgu=1`, `--discard-locals`, `PRESET_EXTREME`):** **EXIT `1`** at the unchanged `10,000,000 B` decimal cap: **`12,992,364 B`** (`sha256=cd90456abb4d9f49376057809a6f9703bdcfbb92d4bce658146af3c227432f6a`; `symbols`: `24,782,156 B`, `sha256=41da04e2b2adb33064b2d299d370e671f459dd51979a5d4341f1cf78d55aacc0`), **`+142,456 B`** vs earlier `12,849,908 B` baseline (`helium-e2b-kit.md`) and **`+2,992,364 B`** over `10,000,000 B`. `libslime_net_h3_ffi.a` alone contributes `2,000,604 B` (`xz -9e`); subtracting it still leaves `~10.99 MB > 10.00 MB`, so shrinking `bin/slime` itself (or owner decision on H3 inclusion / budget) is required to meet 10 MB. Unstripped compact `bin/slime` (with `line-tables-only` debug info) in `target-kit/release/slime` was `141,022,552 B`. (Observed benign `readelf: Error: Unable to find program interpreter name` during `stage-compiler.sh` on both runs.)
+
 ## Still Open (Honest Disclosure)
 
-- **E2B Linux x86-64 live verification not run in this shell:** no `e2b` CLI, Python `e2b` package, or `E2B_API_KEY` env var is present in this environment. The following need to run on an E2B Linux x86-64 host (`slime-linux-x64-v2`) to capture exact after-numbers:
-  - `bash tools/dist/package-kit.sh` (compare exact bytes against prior `12,849,908 B` baseline from `helium-e2b-kit.md`, verifying `--discard-locals` + `PRESET_EXTREME` link/round-trip health and whether `bin/slime` still exceeds `10,000,000 B`).
-  - `bash tools/dist/package_toolchain.sh --with-clang --verify` (exercise the newly enabled Linux companion path and verify `LINUX_CLANG_COMPANION_INSTALLED_OK`).
-  - `bash bench/v008/conformance/q02_campaign.sh <slime> <out> --full` (exercise `slime_gpu_tests`, `runtime_sanitizers`, and `jit_asan`).
-- **Quiet-host `verify_lab.mjs`:** rerun on an idle host (without concurrent builds) to verify the real compiled Slime `20/20` slowdown catch and `0` false alarms.
+- **Linux archive budgets still exceeded (no nerfs):**
+  - Compact Linux `x86_64` SDK kit: `12,992,364 B` vs `10,000,000 B` cap (`+2,992,364 B`; `libslime_net_h3_ffi.a` is `2,000,604 B` `xz -9e`).
+  - Standard Linux `x86_64` toolchain `.tar.gz`: `21,514,052 B` vs `15,728,640 B` cap (`+5,785,412 B`), which stops `package_toolchain.sh --with-clang --verify` before line 103.
+- **Reviewer-owned blind test probe import:** `bench/v010/q04/tests/test_review_beta_prov_dist_tools_adversarial.py:84` omits `realpathSync` from its copy-pasted import line (left untouched per review rules).
+- **E2B `q02_campaign.sh --full`:** not yet executed end-to-end on Linux (`slime_gpu_tests`, `runtime_sanitizers`, `jit_asan`).
+- **Quiet-host `verify_lab.mjs`:** rerun on an idle host (without concurrent builds) to verify the real compiled Slime `20/20` slowdown catch and `0/100` false alarms.
 - **Windows execution:** `install.ps1` sidecar check, `qualify.py` Windows `install.ps1` branch, and `inventory.py` `IsUserAnAdmin()` remain untested on Windows CI.
