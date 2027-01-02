@@ -18,26 +18,46 @@ impl CCtx {
             .or_else(|| self.define_ints.get(key).copied())
     }
 
-    pub(super) fn array(&self, ty: &CType) -> Option<(CType, usize)> {
-        let [Some(dim)] = ty.array_dims.as_slice() else {
+    pub(super) fn array_dims_eval(&self, ty: &CType) -> Option<(CType, Vec<usize>)> {
+        if ty.array_dims.is_empty() {
             return None;
-        };
+        }
+        let mut dims = Vec::with_capacity(ty.array_dims.len());
+        for dim in &ty.array_dims {
+            dims.push(self.dimension(dim.as_deref()?)?);
+        }
         let mut elem = ty.clone();
         elem.array_dims.clear();
-        Some((elem, self.dimension(dim)?))
+        Some((elem, dims))
+    }
+
+    pub(super) fn array(&self, ty: &CType) -> Option<(CType, usize)> {
+        let (elem, dims) = self.array_dims_eval(ty)?;
+        let [n] = dims.as_slice() else {
+            return None;
+        };
+        Some((elem, *n))
     }
 
     pub(super) fn storage_type(&self, ty: &CType) -> String {
-        if let Some((elem, n)) = self.array(ty) {
-            format!("[{}; {n}]", map_c_type(&elem))
+        if let Some((elem, dims)) = self.array_dims_eval(ty) {
+            let mut out = map_c_type(&elem);
+            for n in dims.iter().rev() {
+                out = format!("[{out}; {n}]");
+            }
+            out
         } else {
             map_c_type(ty)
         }
     }
 
     pub(super) fn zero(&self, ty: &CType, visiting: &mut BTreeSet<String>) -> String {
-        if let Some((elem, n)) = self.array(ty) {
-            return format!("[{}; {n}]", self.zero(&elem, visiting));
+        if let Some((elem, dims)) = self.array_dims_eval(ty) {
+            let mut out = self.zero(&elem, visiting);
+            for n in dims.iter().rev() {
+                out = format!("[{out}; {n}]");
+            }
+            return out;
         }
         if ty.ptr_depth == 0 {
             if let Some(record) = self.record(ty) {

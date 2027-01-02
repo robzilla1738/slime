@@ -11,6 +11,7 @@ struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     typedef_names: BTreeSet<String>,
+    pending_items: Vec<Item>,
 }
 
 /// Parses a C token stream and `#define` list into a `CUnit`.
@@ -28,6 +29,7 @@ pub fn parse(toks: &[Token], defines: Vec<CDefine>) -> Result<CUnit, (usize, Str
         toks,
         pos: 0,
         typedef_names,
+        pending_items: Vec::new(),
     };
     let mut items = Vec::new();
     while !p.is_eof() {
@@ -41,6 +43,7 @@ pub fn parse(toks: &[Token], defines: Vec<CDefine>) -> Result<CUnit, (usize, Str
             if p.eat_sym("{") {
                 while !p.is_eof() && !p.check_sym("}") {
                     if let Some(it) = p.parse_top_item()? {
+                        items.append(&mut p.pending_items);
                         items.push(it);
                     }
                 }
@@ -49,7 +52,10 @@ pub fn parse(toks: &[Token], defines: Vec<CDefine>) -> Result<CUnit, (usize, Str
             }
         }
         if let Some(it) = p.parse_top_item()? {
+            items.append(&mut p.pending_items);
             items.push(it);
+        } else {
+            items.append(&mut p.pending_items);
         }
     }
     Ok(CUnit { defines, items })
@@ -196,6 +202,7 @@ impl<'a> Parser<'a> {
                             is_struct: !is_union,
                             is_enum: false,
                             is_union,
+                            fn_sig: None,
                         },
                         line,
                     }));
@@ -209,6 +216,7 @@ impl<'a> Parser<'a> {
                     is_struct: !is_union,
                     is_enum: false,
                     is_union,
+                    fn_sig: None,
                 };
                 let alias = self.parse_typedef_name();
                 if let Some(a) = alias {
@@ -250,16 +258,41 @@ impl<'a> Parser<'a> {
                 }));
             }
             let (mut ty, _, _) = self.parse_decl_specs()?;
-            // Skip function-pointer typedef `typedef ret (*name)(args);`.
+            // Parse typed function-pointer typedef `typedef ret (*name)(args);`.
             if self.check_sym("(") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("*"))) {
-                let name = self.peek(2).and_then(|t| match &t.kind {
-                    TokKind::Ident(s) => Some(s.clone()),
-                    _ => None,
-                });
-                if let Some(n) = name {
-                    self.typedef_names.insert(n);
+                let ret_ty = ty;
+                self.pos += 2;
+                let name = self.expect_ident().unwrap_or_default();
+                self.eat_sym(")");
+                let mut fn_sig = None;
+                if self.check_sym("(") {
+                    if let Ok((ps, is_var)) = self.parse_param_list() {
+                        if !is_var {
+                            fn_sig = Some((Box::new(ret_ty), ps.into_iter().map(|p| p.ty).collect()));
+                        }
+                    }
+                }
+                if !name.is_empty() {
+                    self.typedef_names.insert(name.clone());
                 }
                 self.skip_to_semi();
+                if let Some(sig) = fn_sig {
+                    return Ok(Some(Item::Typedef {
+                        name,
+                        ty: CType {
+                            base: "fn_ptr".to_owned(),
+                            ptr_depth: 0,
+                            is_const: false,
+                            is_unsigned: false,
+                            array_dims: Vec::new(),
+                            is_struct: false,
+                            is_enum: false,
+                            is_union: false,
+                            fn_sig: Some(sig),
+                        },
+                        line,
+                    }));
+                }
                 return Ok(None);
             }
             ty.ptr_depth += self.parse_ptr_stars();
@@ -507,6 +540,7 @@ impl<'a> Parser<'a> {
                 is_struct,
                 is_enum,
                 is_union,
+                fn_sig: None,
             },
             is_static,
             is_inline,
@@ -550,12 +584,26 @@ impl<'a> Parser<'a> {
             }
             let (base_ty, _, _) = self.parse_decl_specs()?;
             if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
+                let nested_line = self.line();
                 let nested = self.parse_struct_body()?;
                 let ptr_depth = self.parse_ptr_stars();
                 if let TokKind::Ident(fname) = &self.cur().kind {
                     let fname = fname.clone();
                     self.pos += 1;
                     let mut fty = base_ty;
+                    if fty.base.is_empty() {
+                        fty.base = if fty.is_union {
+                            format!("AnonUnion{nested_line}")
+                        } else {
+                            format!("AnonStruct{nested_line}")
+                        };
+                    }
+                    self.pending_items.push(Item::Struct {
+                        is_union: fty.is_union,
+                        name: fty.base.clone(),
+                        fields: nested,
+                        line: nested_line,
+                    });
                     fty.ptr_depth += ptr_depth;
                     fty.array_dims = self.parse_array_dims();
                     fields.push((fname, fty));
@@ -633,13 +681,21 @@ impl<'a> Parser<'a> {
             ty.ptr_depth += self.parse_ptr_stars();
             // Function pointer parameter `ret (*fn)(args)`.
             if self.check_sym("(") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("*"))) {
+                let ret_ty = ty.clone();
                 self.pos += 2;
                 let fname = self.expect_ident().unwrap_or_else(|_| "cb".to_owned());
                 self.eat_sym(")");
-                if self.check_sym("(") {
-                    self.skip_balanced("(", ")");
-                }
+                let fn_sig = if self.check_sym("(") {
+                    self.parse_param_list()
+                        .ok()
+                        .filter(|(_, is_var)| !*is_var)
+                        .map(|(ps, _)| (Box::new(ret_ty), ps.into_iter().map(|p| p.ty).collect()))
+                } else {
+                    None
+                };
                 ty.base = "fn_ptr".to_owned();
+                ty.ptr_depth = 0;
+                ty.fn_sig = fn_sig;
                 params.push(Param { name: fname, ty });
             } else {
                 let name = if let TokKind::Ident(s) = &self.cur().kind {
@@ -824,14 +880,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_local_decl(&mut self, line: usize) -> Result<Stmt, (usize, String)> {
-        let (mut base_ty, _, _) = self.parse_decl_specs()?;
+        let (mut base_ty, is_static, _) = self.parse_decl_specs()?;
         if base_ty.is_enum && self.check_sym("{") {
             let variants = self.parse_enum_body()?;
             self.expect_sym(";")?;
             return Ok(Stmt::Enum(variants, line));
         }
         if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
-            let _fields = self.parse_struct_body()?;
+            let fields = self.parse_struct_body()?;
             if base_ty.base.is_empty() {
                 base_ty.base = if base_ty.is_union {
                     format!("AnonUnion{line}")
@@ -839,9 +895,18 @@ impl<'a> Parser<'a> {
                     format!("AnonStruct{line}")
                 };
             }
+            if !base_ty.is_union {
+                self.pending_items.push(Item::Struct {
+                    is_union: false,
+                    name: base_ty.base.clone(),
+                    fields,
+                    line,
+                });
+            }
             if self.eat_sym(";") {
                 return if base_ty.is_union {
                     Ok(Stmt::VarDecl {
+                        is_static,
                         ty: base_ty,
                         name: "_anon_union".to_owned(),
                         init: None,
@@ -864,6 +929,7 @@ impl<'a> Parser<'a> {
                 None
             };
             decls.push(Stmt::VarDecl {
+                is_static,
                 ty,
                 name,
                 init,
@@ -1043,8 +1109,8 @@ impl<'a> Parser<'a> {
         };
         let is_ty = matches!(
             w.as_str(),
-            "const" | "unsigned" | "signed" | "void" | "char" | "short" | "int" | "long"
-                | "float" | "double" | "_Bool" | "struct" | "enum" | "union"
+            "const" | "volatile" | "restrict" | "unsigned" | "signed" | "void" | "char" | "short"
+                | "int" | "long" | "float" | "double" | "_Bool" | "struct" | "enum" | "union"
         ) || self.typedef_names.contains(w);
         if !is_ty {
             return false;
@@ -1194,7 +1260,7 @@ impl<'a> Parser<'a> {
 /// Parse a complete brace macro as an initializer, never a source file.
 pub(super) fn initializer(body: &str) -> Option<Vec<Expr>> {
     let lexed = super::lex::tokenize(body).ok()?;
-    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new() };
+    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new(), pending_items: Vec::new() };
     let Expr::InitList(values, _) = parser.parse_assign_expr().ok()? else { return None };
     parser.is_eof().then_some(values)
 }
@@ -1202,7 +1268,7 @@ pub(super) fn initializer(body: &str) -> Option<Vec<Expr>> {
 /// Parse a `sizeof(...)` operand as a C expression for LP64 layout evaluation.
 pub(super) fn parse_sizeof_expr(raw: &str) -> Option<Expr> {
     let lexed = super::lex::tokenize(raw).ok()?;
-    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new() };
+    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new(), pending_items: Vec::new() };
     let expr = parser.parse_unary().ok()?;
     parser.is_eof().then_some(expr)
 }

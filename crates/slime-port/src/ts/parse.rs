@@ -127,7 +127,7 @@ impl<'a> Parser<'a> {
                     || self.check_sym("}")
                     || self.check_sym(";")
                     || (!allow_top_brace && self.check_sym("{"))
-                    || self.check_sym("=>"))
+                    || (self.check_sym("=>") && !out.trim_start().starts_with('(')))
             {
                 break;
             }
@@ -347,11 +347,86 @@ impl<'a> Parser<'a> {
         Ok(Item::Stmt(self.parse_stmt()?))
     }
 
+    fn parse_type_params(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.eat_sym("<") {
+            return names;
+        }
+        let mut depth = 1usize;
+        let mut expecting_name = true;
+        while !self.is_eof() && depth > 0 {
+            if self.eat_sym("<") || self.eat_sym("(") || self.eat_sym("[") || self.eat_sym("{") {
+                depth += 1;
+            } else if self.eat_sym(">") || self.eat_sym(")") || self.eat_sym("]") || self.eat_sym("}") {
+                depth -= 1;
+            } else if depth == 1 && self.eat_sym(",") {
+                expecting_name = true;
+            } else if depth == 1 && expecting_name {
+                if let TokKind::Ident(n) = &self.cur().kind {
+                    names.push(n.clone());
+                    expecting_name = false;
+                }
+                self.pos += 1;
+            } else {
+                self.pos += 1;
+            }
+        }
+        names
+    }
+
+    fn parse_type_args(&mut self) -> Vec<String> {
+        let mut args = Vec::new();
+        if !self.eat_sym("<") {
+            return args;
+        }
+        let mut depth = 1usize;
+        let mut cur = String::new();
+        while !self.is_eof() && depth > 0 {
+            match &self.cur().kind {
+                TokKind::Sym("<") => {
+                    depth += 1;
+                    cur.push('<');
+                }
+                TokKind::Sym(">") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let t = cur.trim();
+                        if !t.is_empty() {
+                            args.push(t.to_owned());
+                        }
+                        self.pos += 1;
+                        break;
+                    }
+                    cur.push('>');
+                }
+                TokKind::Sym(",") if depth == 1 => {
+                    let t = cur.trim();
+                    if !t.is_empty() {
+                        args.push(t.to_owned());
+                    }
+                    cur.clear();
+                }
+                TokKind::Sym(s) => cur.push_str(s),
+                TokKind::Ident(s) | TokKind::Num(s) => {
+                    if cur.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                        cur.push(' ');
+                    }
+                    cur.push_str(s);
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        args
+    }
+
     fn parse_interface(&mut self, is_export: bool, line: usize) -> Result<Item, (usize, String)> {
         let name = self.expect_ident()?;
-        if self.check_sym("<") {
-            self.skip_balanced("<", ">");
-        }
+        let type_params = if self.check_sym("<") {
+            self.parse_type_params()
+        } else {
+            Vec::new()
+        };
         if self.eat_kw("extends") {
             while !self.is_eof() && !self.check_sym("{") {
                 self.pos += 1;
@@ -412,6 +487,7 @@ impl<'a> Parser<'a> {
         Ok(Item::Interface {
             is_export,
             name,
+            type_params,
             fields,
             line,
         })
@@ -419,18 +495,22 @@ impl<'a> Parser<'a> {
 
     fn parse_type_alias(&mut self, is_export: bool, line: usize) -> Result<Item, (usize, String)> {
         let name = self.expect_ident()?;
-        if self.check_sym("<") {
-            self.skip_balanced("<", ">");
-        }
+        let type_params = if self.check_sym("<") {
+            self.parse_type_params()
+        } else {
+            Vec::new()
+        };
         self.expect_sym("=")?;
         let rhs = self.collect_type_text_mode(true);
         self.eat_sym(";");
-        let union_variants = parse_discriminated_union(&rhs);
+        let (union_tag, union_variants) = parse_discriminated_union(&rhs);
         Ok(Item::TypeAlias {
             is_export,
             name,
+            type_params,
             rhs,
             union_variants,
+            union_tag,
             line,
         })
     }
@@ -470,8 +550,20 @@ impl<'a> Parser<'a> {
             Some(n) => n,
             None => self.expect_ident()?,
         };
-        if self.check_sym("<") {
-            self.skip_balanced("<", ">");
+        let type_params = if self.check_sym("<") {
+            self.parse_type_params()
+        } else {
+            Vec::new()
+        };
+        let mut extends = None;
+        if self.eat_kw("extends") {
+            if let TokKind::Ident(parent) = &self.cur().kind {
+                extends = Some(parent.clone());
+                self.pos += 1;
+            }
+            if self.check_sym("<") {
+                self.skip_balanced("<", ">");
+            }
         }
         while !self.is_eof() && !self.check_sym("{") {
             self.pos += 1;
@@ -486,6 +578,7 @@ impl<'a> Parser<'a> {
             let mline = self.line();
             let mut is_static = false;
             let mut is_async = false;
+            let mut is_getter = false;
             while self.eat_kw("public")
                 || self.eat_kw("private")
                 || self.eat_kw("protected")
@@ -503,10 +596,14 @@ impl<'a> Parser<'a> {
                 if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "async") {
                     is_async = true;
                 }
+                if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "get") {
+                    is_getter = true;
+                }
                 // Handle a field/method literally named `get` or `set`.
                 if matches!(self.toks.get(self.pos - 1).map(|t| &t.kind), Some(TokKind::Ident(k)) if k == "get" || k == "set")
                     && (self.check_sym("(") || self.check_sym(":") || self.check_sym("=") || self.check_sym(";"))
                 {
+                    is_getter = false;
                     self.pos -= 1;
                     break;
                 }
@@ -522,7 +619,9 @@ impl<'a> Parser<'a> {
             let mname = self.expect_ident()?;
             let _ = self.eat_sym("?") || self.eat_sym("!");
             if self.check_sym("(") || self.check_sym("<") {
-                methods.push(self.parse_fn_decl(false, is_async, is_static, Some(mname), mline)?);
+                let mut m = self.parse_fn_decl(false, is_async, is_static, Some(mname), mline)?;
+                m.is_getter = is_getter;
+                methods.push(m);
             } else {
                 let fty = if self.eat_sym(":") {
                     self.collect_type_text()
@@ -540,6 +639,8 @@ impl<'a> Parser<'a> {
         Ok(Item::Class {
             is_export,
             name,
+            type_params,
+            extends,
             fields,
             methods,
             line,
@@ -558,9 +659,11 @@ impl<'a> Parser<'a> {
             Some(n) => n,
             None => self.expect_ident()?,
         };
-        if self.check_sym("<") {
-            self.skip_balanced("<", ">");
-        }
+        let type_params = if self.check_sym("<") {
+            self.parse_type_params()
+        } else {
+            Vec::new()
+        };
         let params = self.parse_params()?;
         let ret_ty = if self.eat_sym(":") {
             Some(self.collect_type_text())
@@ -579,6 +682,8 @@ impl<'a> Parser<'a> {
             is_export,
             is_async,
             is_static,
+            is_getter: false,
+            type_params,
             name,
             params,
             ret_ty,
@@ -595,7 +700,7 @@ impl<'a> Parser<'a> {
             self.eat_kw("private");
             self.eat_kw("protected");
             self.eat_kw("readonly");
-            self.eat_sym("...");
+            let is_rest = self.eat_sym("...");
             let pname = if matches!(self.cur().kind, TokKind::Ident(_)) {
                 self.expect_ident()?
             } else {
@@ -625,6 +730,7 @@ impl<'a> Parser<'a> {
                 name: pname,
                 ty,
                 optional,
+                is_rest,
                 default,
             });
             if !self.eat_sym(",") {
@@ -798,13 +904,16 @@ impl<'a> Parser<'a> {
                 }
                 catch_body = self.parse_block()?;
             }
-            if self.eat_kw("finally") {
-                let _ = self.parse_block()?;
-            }
+            let finally_body = if self.eat_kw("finally") {
+                self.parse_block()?
+            } else {
+                Vec::new()
+            };
             return Ok(Stmt::Try {
                 try_body,
                 catch_var,
                 catch_body,
+                finally_body,
                 line,
             });
         }
@@ -1052,6 +1161,7 @@ impl<'a> Parser<'a> {
                 name,
                 ty: None,
                 optional: false,
+                is_rest: false,
                 default: None,
             }]
         };
@@ -1147,15 +1257,18 @@ impl<'a> Parser<'a> {
         let line = self.line();
         if self.eat_kw("new") {
             let callee = self.parse_primary()?;
-            if self.check_sym("<") {
-                self.skip_balanced("<", ">");
-            }
+            let type_args = if self.check_sym("<") {
+                self.parse_type_args()
+            } else {
+                Vec::new()
+            };
             let args = if self.check_sym("(") {
                 self.parse_call_args()?
             } else {
                 Vec::new()
             };
-            return Ok(Expr::New(Box::new(callee), args, line));
+            let expr = Expr::New(Box::new(callee), type_args, args, line);
+            return self.parse_postfix_from(expr);
         }
         for kw in ["typeof", "await", "void", "delete"] {
             if self.eat_kw(kw) {
@@ -1221,7 +1334,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, (usize, String)> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_from(expr)
+    }
+
+    fn parse_postfix_from(&mut self, mut expr: Expr) -> Result<Expr, (usize, String)> {
         loop {
             let line = self.line();
             if self.check_sym("<") && self.looks_like_generic_call() {
@@ -1449,15 +1566,21 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_discriminated_union(rhs: &str) -> Vec<(String, Vec<(String, String)>)> {
+type UnionVariant = (String, Vec<(String, String)>);
+
+fn parse_discriminated_union(rhs: &str) -> (Option<String>, Vec<UnionVariant>) {
     if !rhs.contains('|') || !rhs.contains('{') {
-        return Vec::new();
+        return (None, Vec::new());
     }
     let mut variants = Vec::new();
+    let mut tag_field = None;
     for part in rhs.split('|') {
         let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
         let Some(inner) = p.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         let mut tag = None;
         let mut fields = Vec::new();
@@ -1472,17 +1595,18 @@ fn parse_discriminated_union(rhs: &str) -> Vec<(String, Vec<(String, String)>)> 
             let k = k.trim().trim_end_matches('?').to_owned();
             let v = v.trim();
             if matches!(k.as_str(), "kind" | "tag" | "type") && v.starts_with('"') && v.ends_with('"') {
+                tag_field.get_or_insert_with(|| k.clone());
                 tag = Some(v.trim_matches('"').to_owned());
             } else {
                 fields.push((k, v.to_owned()));
             }
         }
         let Some(t) = tag else {
-            return Vec::new();
+            return (None, Vec::new());
         };
         variants.push((t, fields));
     }
-    variants
+    (tag_field, variants)
 }
 
 /// Parse an interpolation with the same precedence as a normal TS expression.
