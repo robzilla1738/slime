@@ -20,7 +20,8 @@ Exact semantics are preserved across all cases:
 - `<= 256` unique candidates: returns every unique candidate unfiltered in first-seen order.
 - `> 256` unique candidates without prefix: stops immediately at the 256th unique candidate.
 - `> 256` unique candidates with prefix: switches on the 257th unique candidate, filters existing + subsequent candidates ASCII case-insensitively without cloning rejected labels or details, and stops at 256 matches.
-- Dot-member completion and unbounded `completions_at` / `completions_cross_pkg` public APIs stay intact.
+- Dot-member completion stays scoped to the receiver type (no dependency free-function leakage into `p.`); `workspace.rs` doc comment updated to match. Unbounded non-member `completions_at` / `completions_cross_pkg` semantics stay intact.
+- Fixed review finding `eaf5724a`: replaced eager `.then_some(&s[start..end])` in `crates/slime-db/src/queries.rs:1055` with lazy `.then(|| &s[start..end])` and snapped `end` back to a UTF-8 char boundary.
 
 Added regression + 1M-line benchmark test `crates/slime-db/tests/y09_completion_bounded.rs` (small unfiltered, large prefix CI, large no-prefix exact equivalence, cross-package dependency overflow, and 200k-function single file).
 

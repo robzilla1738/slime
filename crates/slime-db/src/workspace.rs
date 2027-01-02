@@ -989,7 +989,8 @@ impl SlimeDb {
         self.hover(file, offset)
     }
 
-    /// Cross-package completions: appends public symbols exported by imported dependency packages.
+    /// Cross-package completions: appends public symbols exported by imported dependency packages
+    /// (for non-member positions; dot-member completion stays scoped to the receiver type).
     pub fn completions_cross_pkg(&self, file: FileId, offset: u32) -> Vec<CompletionItem> {
         self.collect_completions_cross_pkg(file, offset, None, None)
     }
