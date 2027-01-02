@@ -49,10 +49,10 @@ impl BloodCtx<'_> {
             ("put_str" | "put", [], [out, at, s]) => {
                 let op = if method == "put_str" { "string" } else { "raw" };
                 Some(format!(
-                    "_blood_json_{op}({}, mut {}, mut {})",
-                    self.render_expr(&s.2, Some("str")),
+                    "_blood_json_{op}(mut {}, mut {}, {})",
                     self.render_expr(&out.2, None),
-                    self.render_expr(&at.2, Some("u64"))
+                    self.render_expr(&at.2, Some("u64")),
+                    self.render_expr(&s.2, Some("str"))
                 ))
             }
             ("skip_value_at", [], [src, at, depth]) => Some(format!(
@@ -160,10 +160,10 @@ impl BloodCtx<'_> {
             if i > 0 {
                 put.push_str("_blood_json_put(mut out, mut at, 44u8)\n");
             }
-            put.push_str(&format!("_blood_json_string(\"{key}\", mut out, mut at)\n_blood_json_put(mut out, mut at, 58u8)\n"));
+            put.push_str(&format!("_blood_json_string(mut out, mut at, \"{key}\")\n_blood_json_put(mut out, mut at, 58u8)\n"));
             let get = if str_field {
                 put.push_str(&format!(
-                    "_blood_json_string(self.{id}.as_str(), mut out, mut at)\n"
+                    "_blood_json_string(mut out, mut at, self.{id}.as_str())\n"
                 ));
                 eq.push(format!("self.{id}.as_str() == rhs.{id}.as_str()"));
                 if ft == "String" {

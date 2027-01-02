@@ -3461,19 +3461,26 @@ impl BloodCtx<'_> {
         if let Some(call) = self.render_builtin(callee, args) { return call; }
         let resolved = self.namespace_value(callee).map(|name| Expr::Ident(name, _line));
         let callee = resolved.as_ref().unwrap_or(callee);
-        // Rewrite `Vec.with_capacity<T>(n)` -> `Vec.<T>.with_capacity(n.to_usize())`.
+        // Rewrite `Vec.with_capacity<T>(n)` and `Map.with_capacity<K, V>(n)` to take `usize`.
         if let Expr::Field(owner, meth, _) = callee {
-            if matches!(owner.as_ref(), Expr::Ident(n, _) if n == "Vec") && meth == "with_capacity" {
-                let ta = if let Some(t) = type_args.first() {
-                    format!(".<{}>", self.fmt_type(t))
-                } else {
-                    String::new()
-                };
-                let arg = args
-                    .first()
-                    .map(|(_, _, e)| self.render_as_usize(e))
-                    .unwrap_or_default();
-                return format!("Vec{ta}.with_capacity({arg})");
+            if let Expr::Ident(n, _) = owner.as_ref() {
+                if matches!(n.as_str(), "Vec" | "Map") && meth == "with_capacity" {
+                    let ta = if type_args.is_empty() {
+                        String::new()
+                    } else {
+                        let mut ts: Vec<String> =
+                            type_args.iter().map(|t| self.type_argument(t)).collect();
+                        if n == "Map" && ts.first().is_some_and(|t| t == "str") {
+                            ts[0] = "String".into();
+                        }
+                        format!(".<{}>", ts.join(", "))
+                    };
+                    let arg = args
+                        .first()
+                        .map(|(_, _, e)| self.render_as_usize(e))
+                        .unwrap_or_default();
+                    return format!("{n}{ta}.with_capacity({arg})");
+                }
             }
             // Rewrite `Particle.SoA.with_capacity(n)` -> `ParticleSoA.with_capacity(n.to_usize())`.
             if let Expr::Field(st_id, soa, _) = owner.as_ref() {

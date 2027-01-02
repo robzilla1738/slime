@@ -106,10 +106,10 @@ fn _blood_json_push_str(mut out: Vec<u8>, text: str) {
     }
     out.push(34u8)
 }
-fn _blood_json_raw(text: str, mut out: [u8], mut at: u64) {
+fn _blood_json_raw(mut out: [u8], mut at: u64, text: str) {
     for b in text.as_bytes() { _blood_json_put(mut out, mut at, b) }
 }
-fn _blood_json_string(text: str, mut out: [u8], mut at: u64) {
+fn _blood_json_string(mut out: [u8], mut at: u64, text: str) {
     let mut tmp = [0u8; 6]
     _blood_json_put(mut out, mut at, 34u8)
     for b in text.as_bytes() {

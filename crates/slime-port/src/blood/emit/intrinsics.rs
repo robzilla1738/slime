@@ -792,7 +792,11 @@ pub enum Ordering { Less, Equal, Greater }",
                     return match (method, args) {
                         ("contains_bytes", [key]) => {
                             let bytes = self.render_expr(&key.2, Some("[u8]"));
-                            Some(format!("(match str.view_utf8({bytes}) {{ .Some(_blood_key) => {map}.contains_key(_blood_key), .None => false }})"))
+                            let mut local = "_blood_key".to_owned();
+                            while self.lookup_type(&local).is_some() {
+                                local.push('_');
+                            }
+                            Some(format!("(match str.view_utf8({bytes}) {{ .Some({local}) => {map}.contains_key({local}), .None => false }})"))
                         }
                         ("contains" | "contains_str" | "get" | "remove", [key]) => {
                             let op = if method.starts_with("contains") {
