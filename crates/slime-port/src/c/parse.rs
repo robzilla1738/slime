@@ -167,7 +167,7 @@ impl<'a> Parser<'a> {
                     String::new()
                 };
                 if self.check_sym("{") {
-                    let fields = self.parse_struct_body()?;
+                    let fields = self.parse_struct_body(&tag)?;
                     let alias = if let TokKind::Ident(_) = &self.cur().kind {
                         self.expect_ident()?
                     } else {
@@ -258,6 +258,7 @@ impl<'a> Parser<'a> {
                 }));
             }
             let (mut ty, _, _) = self.parse_decl_specs()?;
+            ty.ptr_depth += self.parse_ptr_stars();
             // Parse typed function-pointer typedef `typedef ret (*name)(args);`.
             if self.check_sym("(") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("*"))) {
                 let ret_ty = ty;
@@ -300,7 +301,7 @@ impl<'a> Parser<'a> {
             if !alias.is_empty() {
                 self.typedef_names.insert(alias.clone());
             }
-            let _ = self.parse_array_dims();
+            ty.array_dims = self.parse_array_dims();
             self.skip_to_semi();
             return Ok(Some(Item::Typedef {
                 name: alias,
@@ -314,7 +315,7 @@ impl<'a> Parser<'a> {
 
         // Bare `struct Foo { ... };` or `enum E { ... };`.
         if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
-            let fields = self.parse_struct_body()?;
+            let fields = self.parse_struct_body(&base_ty.base)?;
             if self.eat_sym(";") {
                 return Ok(Some(Item::Struct {
                     is_union: base_ty.is_union,
@@ -575,9 +576,10 @@ impl<'a> Parser<'a> {
         dims
     }
 
-    fn parse_struct_body(&mut self) -> Result<Vec<(String, CType)>, (usize, String)> {
+    fn parse_struct_body(&mut self, parent: &str) -> Result<Vec<(String, CType)>, (usize, String)> {
         self.expect_sym("{")?;
         let mut fields = Vec::new();
+        let mut anon_idx = 0usize;
         while !self.is_eof() && !self.check_sym("}") {
             if self.eat_sym(";") {
                 continue;
@@ -585,17 +587,24 @@ impl<'a> Parser<'a> {
             let (base_ty, _, _) = self.parse_decl_specs()?;
             if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
                 let nested_line = self.line();
-                let nested = self.parse_struct_body()?;
+                let nested_parent = if base_ty.base.is_empty() {
+                    anon_idx += 1;
+                    format!("{parent}_{anon_idx}")
+                } else {
+                    base_ty.base.clone()
+                };
+                let nested = self.parse_struct_body(&nested_parent)?;
                 let ptr_depth = self.parse_ptr_stars();
                 if let TokKind::Ident(fname) = &self.cur().kind {
                     let fname = fname.clone();
                     self.pos += 1;
                     let mut fty = base_ty;
                     if fty.base.is_empty() {
-                        fty.base = if fty.is_union {
-                            format!("AnonUnion{nested_line}")
+                        let prefix = if fty.is_union { "AnonUnion" } else { "AnonStruct" };
+                        fty.base = if parent.is_empty() {
+                            format!("{prefix}_{fname}_{anon_idx}")
                         } else {
-                            format!("AnonStruct{nested_line}")
+                            format!("{prefix}_{parent}_{fname}")
                         };
                     }
                     self.pending_items.push(Item::Struct {
@@ -619,6 +628,40 @@ impl<'a> Parser<'a> {
             loop {
                 let mut fty = base_ty.clone();
                 fty.ptr_depth += self.parse_ptr_stars();
+                if self.check_sym("(") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("*"))) {
+                    let ret_ty = fty;
+                    self.pos += 2;
+                    let fname = self.expect_ident().unwrap_or_default();
+                    self.eat_sym(")");
+                    let fn_sig = if self.check_sym("(") {
+                        self.parse_param_list()
+                            .ok()
+                            .filter(|(_, is_var)| !*is_var)
+                            .map(|(ps, _)| (Box::new(ret_ty), ps.into_iter().map(|p| p.ty).collect()))
+                    } else {
+                        None
+                    };
+                    if !fname.is_empty() {
+                        fields.push((
+                            fname,
+                            CType {
+                                base: "fn_ptr".to_owned(),
+                                ptr_depth: 0,
+                                is_const: false,
+                                is_unsigned: false,
+                                array_dims: Vec::new(),
+                                is_struct: false,
+                                is_enum: false,
+                                is_union: false,
+                                fn_sig,
+                            },
+                        ));
+                    }
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                    continue;
+                }
                 let fname = match &self.cur().kind {
                     TokKind::Ident(s) => {
                         let s = s.clone();
@@ -669,7 +712,8 @@ impl<'a> Parser<'a> {
         self.expect_sym("(")?;
         let mut params = Vec::new();
         let mut is_variadic = false;
-        if self.eat_kw("void") && self.eat_sym(")") {
+        if self.check_kw("void") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym(")"))) {
+            self.pos += 2;
             return Ok((params, false));
         }
         while !self.is_eof() && !self.check_sym(")") {
@@ -883,11 +927,38 @@ impl<'a> Parser<'a> {
         let (mut base_ty, is_static, _) = self.parse_decl_specs()?;
         if base_ty.is_enum && self.check_sym("{") {
             let variants = self.parse_enum_body()?;
-            self.expect_sym(";")?;
-            return Ok(Stmt::Enum(variants, line));
+            if self.eat_sym(";") {
+                return Ok(Stmt::Enum(variants, line));
+            }
+            let mut decls = vec![Stmt::Enum(variants, line)];
+            base_ty.base = "int".to_owned();
+            base_ty.is_enum = false;
+            loop {
+                let mut ty = base_ty.clone();
+                ty.ptr_depth += self.parse_ptr_stars();
+                let name = self.expect_ident()?;
+                ty.array_dims = self.parse_array_dims();
+                let init = if self.eat_sym("=") {
+                    Some(self.parse_assign_expr()?)
+                } else {
+                    None
+                };
+                decls.push(Stmt::VarDecl {
+                    is_static,
+                    ty,
+                    name,
+                    init,
+                    line,
+                });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.eat_sym(";");
+            return Ok(Stmt::Declarations(decls));
         }
         if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
-            let fields = self.parse_struct_body()?;
+            let fields = self.parse_struct_body(&base_ty.base)?;
             if base_ty.base.is_empty() {
                 base_ty.base = if base_ty.is_union {
                     format!("AnonUnion{line}")
@@ -1112,11 +1183,9 @@ impl<'a> Parser<'a> {
             "const" | "volatile" | "restrict" | "unsigned" | "signed" | "void" | "char" | "short"
                 | "int" | "long" | "float" | "double" | "_Bool" | "struct" | "enum" | "union"
         ) || self.typedef_names.contains(w);
-        if !is_ty {
-            return false;
-        }
         // Scan to matching `)` and ensure the token after is not a binary terminator (`;`, `,`, `)`).
         let mut depth = 0usize;
+        let mut saw_ptr_before_close = false;
         let mut i = self.pos;
         while i < self.toks.len() {
             match &self.toks[i].kind {
@@ -1124,6 +1193,9 @@ impl<'a> Parser<'a> {
                 TokKind::Sym(")") => {
                     depth -= 1;
                     if depth == 0 {
+                        if !is_ty && !saw_ptr_before_close {
+                            return false;
+                        }
                         let after = self.toks.get(i + 1).map(|t| &t.kind);
                         return matches!(
                             after,
@@ -1136,6 +1208,15 @@ impl<'a> Parser<'a> {
                                     | TokKind::Sym("(" | "{" | "-" | "+" | "!" | "~" | "*" | "&")
                             )
                         );
+                    }
+                }
+                TokKind::Sym("*") if depth == 1 && i > self.pos + 1 => {
+                    let prev = &self.toks[i - 1].kind;
+                    let next = self.toks.get(i + 1).map(|t| &t.kind);
+                    if matches!(prev, TokKind::Ident(_) | TokKind::Sym("*"))
+                        && matches!(next, Some(TokKind::Sym(")" | "*")))
+                    {
+                        saw_ptr_before_close = true;
                     }
                 }
                 TokKind::Eof => return false,
@@ -1151,8 +1232,20 @@ impl<'a> Parser<'a> {
         loop {
             let line = self.line();
             if self.eat_sym("(") {
+                let is_va_arg = matches!(expr, Expr::Ident(ref n, _) if n == "va_arg");
                 let mut args = Vec::new();
                 while !self.is_eof() && !self.check_sym(")") {
+                    if is_va_arg && args.len() == 1 {
+                        let start = self.pos;
+                        let mut depth = 0usize;
+                        while !self.is_eof() && !(depth == 0 && self.check_sym(")")) {
+                            if self.check_sym("(") { depth += 1; }
+                            else if self.check_sym(")") { depth -= 1; }
+                            self.pos += 1;
+                        }
+                        args.push(Expr::Sizeof(format_sizeof_tokens(&self.toks[start..self.pos]), line));
+                        break;
+                    }
                     args.push(self.parse_assign_expr()?);
                     if !self.eat_sym(",") {
                         break;
@@ -1216,6 +1309,16 @@ impl<'a> Parser<'a> {
                     let name = self.expect_ident()?;
                     self.expect_sym("=")?;
                     elems.push(Expr::Designated(name, Box::new(self.parse_assign_expr()?), line));
+                } else if self.eat_sym("[") {
+                    let line = self.line();
+                    let idx = self.parse_expr()?;
+                    self.expect_sym("]")?;
+                    self.expect_sym("=")?;
+                    elems.push(Expr::ArrayDesignated(
+                        Box::new(idx),
+                        Box::new(self.parse_assign_expr()?),
+                        line,
+                    ));
                 } else {
                     elems.push(self.parse_assign_expr()?);
                 }

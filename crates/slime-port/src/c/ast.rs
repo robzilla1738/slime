@@ -249,6 +249,8 @@ pub enum Expr {
     InitList(Vec<Expr>, usize),
     /// Struct initializer with an explicit field designator.
     Designated(String, Box<Expr>, usize),
+    /// Array initializer with an explicit index designator `[idx] = val`.
+    ArrayDesignated(Box<Expr>, Box<Expr>, usize),
     /// C cast `(T)expr`.
     Cast(CType, Box<Expr>, usize),
     /// `sizeof(T)` or `sizeof expr`.
@@ -289,6 +291,7 @@ impl Expr {
             | Self::Ident(_, l)
             | Self::InitList(_, l)
             | Self::Designated(_, _, l)
+            | Self::ArrayDesignated(_, _, l)
             | Self::Cast(_, _, l)
             | Self::Sizeof(_, l)
             | Self::Unary(_, _, l)

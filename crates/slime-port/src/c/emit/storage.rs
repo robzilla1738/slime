@@ -78,7 +78,7 @@ impl CCtx {
         default_value_for(&map_c_type(ty))
     }
 
-    /// Lower `&s.field`, `&p->field`, or bounded `p->arr_field[+ offset]` borrows.
+    /// Lower `&s.field`, `&p->field`, `&arr[i]`, or bounded `p->arr_field[+ offset]` borrows.
     pub(super) fn field_borrow(
         &mut self,
         arg: &Expr,
@@ -87,6 +87,22 @@ impl CCtx {
         borrows: &mut BTreeMap<String, bool>,
     ) -> Option<String> {
         if let Expr::Unary("&", inner, _) = arg {
+            if let Expr::Index(base, idx, _) = inner.as_ref() {
+                let (root_name, root_const) = self.member_root(base)?;
+                let target_ty = self.expr_ctype(inner)?;
+                if target_ty.ptr_depth != 0
+                    || !target_ty.array_dims.is_empty()
+                    || self.record(&target_ty)? != record
+                    || (!param.is_const && (root_const || target_ty.is_const))
+                {
+                    return None;
+                }
+                self.record_borrow(&root_name, param, arg.line(), borrows);
+                let mode = if param.is_const { "" } else { "mut " };
+                let b = self.render_expr(base, None);
+                let i = self.render_expr(idx, Some("usize"));
+                return Some(format!("{mode}{b}[{i}]"));
+            }
             if let Expr::Member { base, field, is_arrow, .. } = inner.as_ref() {
                 let (root_name, root_const) = self.member_root(base)?;
                 let target_ty = self.expr_ctype(inner)?;
@@ -98,17 +114,13 @@ impl CCtx {
                     return None;
                 }
                 let owner = self.local_ctype(&root_name)?;
-                if *is_arrow != (owner.ptr_depth == 1) && !matches!(base.as_ref(), Expr::Member { .. }) {
+                if *is_arrow != (owner.ptr_depth == 1) && !matches!(base.as_ref(), Expr::Member { .. } | Expr::Index(..)) {
                     return None;
                 }
                 self.record_borrow(&root_name, param, arg.line(), borrows);
                 let mode = if param.is_const { "" } else { "mut " };
                 let rendered_base = if *is_arrow {
-                    if let Expr::Ident(n, _) = base.as_ref() {
-                        safe_ident(n)
-                    } else {
-                        return None;
-                    }
+                    self.render_place_base(base)?
                 } else {
                     self.render_expr(base, None)
                 };
@@ -159,10 +171,90 @@ impl CCtx {
         ))
     }
 
+    /// Lower `&x`, `&s.field`, `&p->field`, `&p->as.field`, or `&arr[i]` for a single-scalar `T *` param.
+    pub(super) fn scalar_borrow_arg(
+        &mut self,
+        arg: &Expr,
+        param: &CType,
+        borrows: &mut BTreeMap<String, bool>,
+    ) -> Option<String> {
+        let want_ty = super::map_c_type(&CType {
+            ptr_depth: 0,
+            ..param.clone()
+        });
+        let (target_expr, is_addr_of) = match arg {
+            Expr::Unary("&", inner, _) => (inner.as_ref(), true),
+            other => (other, false),
+        };
+        if is_addr_of {
+            let (root_name, root_const) = self.member_root(target_expr)?;
+            let cty = self.expr_ctype(target_expr)?;
+            if cty.ptr_depth != 0 || !cty.array_dims.is_empty() {
+                return None;
+            }
+            if super::map_c_type(&cty) != want_ty {
+                return None;
+            }
+            if !param.is_const && (root_const || cty.is_const) {
+                return None;
+            }
+            let rendered = match target_expr {
+                Expr::Ident(n, _) => self
+                    .state
+                    .globals
+                    .get(n)
+                    .map(|s| s.slot.clone())
+                    .unwrap_or_else(|| safe_ident(n)),
+                Expr::Member { base, field, .. } => {
+                    let b = self.render_place_base(base)?;
+                    format!("{b}.{}", safe_ident(field))
+                }
+                Expr::Index(base, idx, _) => {
+                    let b = self.render_expr(base, None);
+                    let i = self.render_expr(idx, Some("usize"));
+                    format!("{b}[{i}]")
+                }
+                _ => return None,
+            };
+            self.record_borrow(&root_name, param, arg.line(), borrows);
+            let mode = if param.is_const { "" } else { "mut " };
+            return Some(format!("{mode}{rendered}"));
+        }
+        if let Expr::Ident(n, _) = target_expr {
+            if self.scalar_borrow_params.contains(&safe_ident(n)) {
+                let cty = self.local_ctype(n)?;
+                if super::map_c_type(&CType { ptr_depth: 0, ..cty.clone() }) == want_ty
+                    && (param.is_const || !cty.is_const)
+                {
+                    self.record_borrow(n, param, arg.line(), borrows);
+                    let mode = if param.is_const { "" } else { "mut " };
+                    return Some(format!("{mode}{}", safe_ident(n)));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn render_place_base(&mut self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Ident(n, _) => Some(safe_ident(n)),
+            Expr::Member { base, field, .. } => {
+                let b = self.render_place_base(base)?;
+                Some(format!("{b}.{}", safe_ident(field)))
+            }
+            Expr::Index(base, idx, _) => {
+                let b = self.render_place_base(base)?;
+                let i = self.render_expr(idx, Some("usize"));
+                Some(format!("{b}[{i}]"))
+            }
+            _ => None,
+        }
+    }
+
     fn member_root(&self, expr: &Expr) -> Option<(String, bool)> {
         match expr {
             Expr::Ident(name, _) => Some((name.clone(), self.local_ctype(name)?.is_const)),
-            Expr::Member { base, .. } => self.member_root(base),
+            Expr::Member { base, .. } | Expr::Index(base, _, _) => self.member_root(base),
             _ => None,
         }
     }

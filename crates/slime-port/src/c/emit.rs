@@ -42,10 +42,26 @@ struct CCtx {
     fn_ret_types: BTreeMap<String, String>,
     /// Struct field names for lowering C brace initializers `{ a, b }` cleanly.
     struct_fields: BTreeMap<String, Vec<(String, String)>>,
-    /// Union tag names, typedef aliases, and structs containing unions transitively.
+    /// Union tag names, typedef aliases, and structs containing untagged unions transitively.
     union_types: BTreeSet<String>,
-    /// Global variable names whose type touches a union.
+    /// Unions that appear solely inside tagged structs (with a scalar/enum/fn_ptr tag) and never standalone.
+    tagged_union_types: BTreeSet<String>,
+    /// Global variable names whose type touches an untagged union.
     union_globals: BTreeSet<String>,
+    /// Function parameters lowered from single-scalar `T *` to `mut T` / `T` borrows.
+    scalar_borrow_params: BTreeSet<String>,
+    /// Function parameter names that are single-object scalar borrows across known functions.
+    fn_scalar_borrows: BTreeMap<String, BTreeSet<usize>>,
+    /// Function parameter indices that take mutable slice/array/struct borrows.
+    fn_mut_params: BTreeMap<String, BTreeSet<usize>>,
+    /// Function parameters lowered from byte-cast-only `void *` to `[u8]` / `mut [u8]`.
+    byte_void_params: BTreeSet<String>,
+    /// Function parameters lowered from typedef fixed-array pointers `T (*p)` to `[[u8; M]; N]`.
+    array_ptr_params: BTreeSet<String>,
+    /// Slice parameters lowered with an explicit cursor offset for `p += n` / `p -= n`.
+    slice_cursor_params: BTreeMap<String, String>,
+    /// Active structured cleanup `goto` label (jumps rewrite to `break` inside `loop { ... break }`).
+    active_cleanup_label: Option<String>,
     /// Active function return type.
     cur_ret_ty: String,
     /// True when translating inside a test file.
@@ -99,7 +115,15 @@ pub(super) fn emit_linked(
         fn_ret_types: BTreeMap::new(),
         struct_fields: BTreeMap::new(),
         union_types: BTreeSet::new(),
+        tagged_union_types: BTreeSet::new(),
         union_globals: BTreeSet::new(),
+        scalar_borrow_params: BTreeSet::new(),
+        fn_scalar_borrows: BTreeMap::new(),
+        fn_mut_params: BTreeMap::new(),
+        byte_void_params: BTreeSet::new(),
+        array_ptr_params: BTreeSet::new(),
+        slice_cursor_params: BTreeMap::new(),
+        active_cleanup_label: None,
         cur_ret_ty: "()".to_owned(),
         in_test_file: is_test_file,
         for_steps: Vec::new(),
@@ -129,7 +153,11 @@ pub(super) fn emit_linked(
                 );
             }
             Item::Typedef { name, ty, .. } => {
-                ctx.typedef_ctypes.insert(safe_ident(name), ty.clone());
+                let sname = safe_ident(name);
+                // Skip self-typedef forward decls (`typedef struct Foo Foo;`) so they never shadow `struct_ctypes`.
+                if !(ty.ptr_depth == 0 && ty.array_dims.is_empty() && ctype_base_ident(ty) == sname) {
+                    ctx.typedef_ctypes.insert(sname, ty.clone());
+                }
             }
             Item::Global { name, ty, .. } => {
                 ctx.global_ctypes.insert(safe_ident(name), ty.clone());
@@ -146,13 +174,112 @@ pub(super) fn emit_linked(
                     }
                     ty
                 }).collect();
-                ctx.fn_param_types.insert(fname, params);
+                ctx.fn_param_types.insert(fname.clone(), params);
+                if let Some(sb) = ctx.state.scalar_borrows.get(&f.name) {
+                    ctx.fn_scalar_borrows.insert(fname.clone(), sb.clone());
+                }
+                if let Some(body) = &f.body {
+                    let mut written = BTreeSet::new();
+                    collect_written_locals(body, &mut written);
+                    let mp: BTreeSet<usize> = f
+                        .params
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| {
+                            (p.ty.ptr_depth > 0 || !p.ty.array_dims.is_empty())
+                                && !p.ty.is_const
+                                && written.contains(&safe_ident(&p.name))
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    ctx.fn_mut_params.insert(fname, mp);
+                }
             }
             _ => {}
         }
     }
 
-    // Propagate union taint through typedef aliases and enclosing structs.
+    // Classify unions: standalone or untagged unions stay strictly in `union_types`
+    // (preserving `M_C_UNION`), while unions embedded strictly inside a struct that
+    // carries a discriminant field (`tagged_union_types`) lower as product structs.
+    let mut raw_unions: BTreeSet<String> = ctx.union_types.clone();
+    let mut ru_changed = true;
+    while ru_changed {
+        ru_changed = false;
+        for item in &unit.items {
+            if let Item::Typedef { name, ty, .. } = item {
+                if ty.is_union || raw_unions.contains(&ctype_base_ident(ty)) {
+                    ru_changed |= raw_unions.insert(safe_ident(name));
+                }
+            }
+        }
+    }
+    let mut standalone_unions = BTreeSet::new();
+    let mark_standalone = |ty: &CType, out: &mut BTreeSet<String>| {
+        let id = ctype_base_ident(ty);
+        if ty.is_union || raw_unions.contains(&id) {
+            out.insert(id);
+        }
+    };
+    let mut in_tagged_struct = BTreeSet::new();
+    for item in &unit.items {
+        match item {
+            Item::Global { ty, .. } => mark_standalone(ty, &mut standalone_unions),
+            Item::Fn(f) => {
+                mark_standalone(&f.ret_ty, &mut standalone_unions);
+                for p in &f.params {
+                    mark_standalone(&p.ty, &mut standalone_unions);
+                }
+                if let Some(body) = &f.body {
+                    scan_standalone_unions_stmts(body, &raw_unions, &mut standalone_unions);
+                }
+            }
+            Item::Struct { is_union: false, fields, .. } => {
+                let has_tag = fields.len() >= 2
+                    && fields.iter().any(|(_, fty)| {
+                        fty.ptr_depth == 0
+                            && fty.array_dims.is_empty()
+                            && !fty.is_union
+                            && !raw_unions.contains(&ctype_base_ident(fty))
+                            && !ctx.struct_fields.contains_key(&ctype_base_ident(fty))
+                    });
+                for (_, fty) in fields {
+                    let id = ctype_base_ident(fty);
+                    if fty.is_union || raw_unions.contains(&id) {
+                        if has_tag && fty.ptr_depth == 0 && fty.array_dims.is_empty() {
+                            in_tagged_struct.insert(id);
+                        } else {
+                            standalone_unions.insert(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Propagate standalone taint through typedef chains.
+    let mut st_changed = true;
+    while st_changed {
+        st_changed = false;
+        for item in &unit.items {
+            if let Item::Typedef { name, ty, .. } = item {
+                let sname = safe_ident(name);
+                let base = ctype_base_ident(ty);
+                if standalone_unions.contains(&base) {
+                    st_changed |= standalone_unions.insert(sname);
+                } else if standalone_unions.contains(&sname) && raw_unions.contains(&base) {
+                    st_changed |= standalone_unions.insert(base);
+                }
+            }
+        }
+    }
+    for u in in_tagged_struct {
+        if !standalone_unions.contains(&u) {
+            ctx.tagged_union_types.insert(u.clone());
+            ctx.union_types.remove(&u);
+        }
+    }
+    // Propagate remaining untagged union taint through typedef aliases and enclosing structs.
     let mut changed = true;
     while changed {
         changed = false;
@@ -182,6 +309,39 @@ pub(super) fn emit_linked(
         }
     }
 
+    // Also propagate `fn_mut_params` across calls (e.g. `Cipher` forwarding `state` to `AddRoundKey`).
+    let mut mp_changed = true;
+    while mp_changed {
+        mp_changed = false;
+        for item in &unit.items {
+            let Item::Fn(f) = item else { continue };
+            let Some(body) = &f.body else { continue };
+            let fname = safe_ident(&f.name);
+            let mut calls = Vec::new();
+            collect_call_args_stmts(body, &mut calls);
+            for (callee, args) in calls {
+                let Some(callee_mp) = ctx.fn_mut_params.get(&safe_ident(callee)).cloned() else {
+                    continue;
+                };
+                for (idx, arg) in args.iter().enumerate() {
+                    if !callee_mp.contains(&idx) {
+                        continue;
+                    }
+                    let target = match arg {
+                        Expr::Cast(_, inner, _) => inner.as_ref(),
+                        other => other,
+                    };
+                    if let Some(root) = expr_root_ident(target) {
+                        let sroot = safe_ident(&root);
+                        if let Some(pidx) = f.params.iter().position(|p| safe_ident(&p.name) == sroot && !p.ty.is_const && (p.ty.ptr_depth > 0 || !p.ty.array_dims.is_empty())) {
+                            mp_changed |= ctx.fn_mut_params.entry(fname.clone()).or_default().insert(pidx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Emit simple numeric/string object-like `#define` constants.
     for def in &unit.defines {
         if def.params.is_none() && !def.body.is_empty() {
@@ -197,7 +357,12 @@ pub(super) fn emit_linked(
     }
 
     for import in &ctx.state.imports { ctx.em.out.push_str(import); }
-    for import in imports.values() { ctx.em.out.push_str(import); }
+    let mut emitted_imports = BTreeSet::new();
+    for import in imports.values() {
+        if emitted_imports.insert(import.as_str()) {
+            ctx.em.out.push_str(import);
+        }
+    }
     for (index, item) in unit.items.iter().enumerate() {
         if !imports.contains_key(&index) {
             ctx.emit_item(item);
@@ -294,7 +459,7 @@ pub(super) fn map_c_type(ty: &CType) -> String {
     if !ty.array_dims.is_empty() {
         format!("[{base}]")
     } else if ty.ptr_depth > 0 {
-        if ty.base == "char" && ty.ptr_depth == 1 && ty.is_const {
+        if ty.base == "char" && !ty.is_unsigned && ty.ptr_depth == 1 && ty.is_const {
             "str".to_owned()
         } else {
             format!("[{base}]")
@@ -351,20 +516,50 @@ impl CCtx {
     }
 
     fn record_ref(&self, e: &Expr) -> Option<String> {
-        let Expr::Ident(name, _) = e else { return None };
-        if self.lookup_type(&safe_ident(name))?.starts_with('[') {
-            return None;
+        match e {
+            Expr::Ident(name, _) => {
+                if self.lookup_type(&safe_ident(name))?.starts_with('[') {
+                    return None;
+                }
+                self.borrowed_record(self.local_ctype(name)?)
+            }
+            Expr::Member { .. } | Expr::Index(..) => {
+                let cty = self.expr_ctype(e)?;
+                self.borrowed_record(&cty)
+            }
+            Expr::Unary("&", inner, _) => {
+                let cty = self.value_record_ctype(inner)?;
+                self.record(&cty)
+            }
+            _ => None,
         }
-        self.borrowed_record(self.local_ctype(name)?)
     }
 
     fn render_argument(
         &mut self,
         arg: &Expr,
         param: Option<&CType>,
+        is_scalar_borrow: bool,
         borrows: &mut BTreeMap<String, bool>,
     ) -> String {
         let Some(param) = param else { return self.render_expr(arg, None) };
+        if is_scalar_borrow {
+            if let Some(s_arg) = self.scalar_borrow_arg(arg, param, borrows) {
+                return s_arg;
+            }
+            self.em.diag("M_C_RAW_PTR", arg.line(), "expected a borrow of one compatible scalar");
+        }
+        // Typedef fixed-array pointer `state_t *` passed `(state_t *)buf` or `state`!
+        if param.ptr_depth == 1
+            && self.typedef_ctypes.get(&ctype_base_ident(param)).is_some_and(|t| !t.array_dims.is_empty())
+        {
+            let target = match arg {
+                Expr::Cast(_, inner, _) => inner.as_ref(),
+                other => other,
+            };
+            let mode = if param.is_const { "" } else { "mut " };
+            return format!("{mode}{}", self.render_expr(target, None));
+        }
         if let Some(record) = self.borrowed_record(param) {
             if let Some(borrow) = self.field_borrow(arg, param, &record, borrows) {
                 return borrow;
@@ -394,6 +589,20 @@ impl CCtx {
                     return format!("{mode}{binding}");
                 }
             }
+            // C idiom: `T s[1]; helper(s);` passes the single element as `T *`.
+            if let Expr::Ident(name, _) = arg {
+                if let Some(ty) = self.local_ctype(name) {
+                    if ty.ptr_depth == 0
+                        && ty.array_dims.len() == 1
+                        && ty.array_dims[0].as_deref() == Some("1")
+                        && self.record(&CType { array_dims: Vec::new(), ..ty.clone() }).as_ref() == Some(&record)
+                        && (param.is_const || !ty.is_const)
+                    {
+                        let mode = if param.is_const { "" } else { "mut " };
+                        return format!("{mode}{}[0usize]", safe_ident(name));
+                    }
+                }
+            }
             self.em.diag("M_C_RAW_PTR", arg.line(), "expected a borrow of one compatible struct");
         }
         let ty = map_c_type(param);
@@ -404,15 +613,23 @@ impl CCtx {
     }
 
     fn is_union_ctype(&self, ty: &CType) -> bool {
-        ty.is_union || self.union_types.contains(&ctype_base_ident(ty))
+        let id = ctype_base_ident(ty);
+        if self.tagged_union_types.contains(&id) {
+            return false;
+        }
+        ty.is_union || self.union_types.contains(&id)
     }
 
-    fn safe_fn_sig(&self, ty: &CType) -> Option<(Box<CType>, Vec<CType>)> {
-        let sig = ty.fn_sig.clone().or_else(|| {
+    fn raw_fn_sig(&self, ty: &CType) -> Option<(Box<CType>, Vec<CType>)> {
+        ty.fn_sig.clone().or_else(|| {
             self.typedef_ctypes
                 .get(&safe_ident(&ty.base))
                 .and_then(|t| t.fn_sig.clone())
-        })?;
+        })
+    }
+
+    fn safe_fn_sig(&self, ty: &CType) -> Option<(Box<CType>, Vec<CType>)> {
+        let sig = self.raw_fn_sig(ty)?;
         let is_safe = |t: &CType| {
             !self.is_union_ctype(t)
                 && t.ptr_depth <= 1
@@ -513,8 +730,13 @@ impl CCtx {
                 fields,
                 line,
             } => {
+                let sname = if name.is_empty() {
+                    format!("AnonStruct{line}")
+                } else {
+                    safe_ident(name)
+                };
                 self.em.flush_comments_before(*line);
-                if *is_union {
+                if *is_union && !self.tagged_union_types.contains(&sname) {
                     self.em.diag(
                         "M_C_UNION",
                         *line,
@@ -527,13 +749,19 @@ impl CCtx {
                         &format!("union {name}"),
                         "Verify active union member discipline and byte layout.",
                     );
+                } else if *is_union {
+                    self.em.writeln(&format!("// C tagged union payload `{name}` (guarded by enclosing tag field)"));
                 }
-                let sname = if name.is_empty() {
-                    format!("AnonStruct{line}")
-                } else {
-                    safe_ident(name)
-                };
-                self.em.writeln("@copy");
+                let has_non_copy = fields.iter().any(|(_, fty)| {
+                    fty.fn_sig.is_some()
+                        || self
+                            .typedef_ctypes
+                            .get(&ctype_base_ident(fty))
+                            .is_some_and(|t| t.fn_sig.is_some())
+                });
+                if !has_non_copy {
+                    self.em.writeln("@copy");
+                }
                 self.em.writeln(&format!("pub struct {sname} {{"));
                 self.em.indent += 1;
                 for (fname, fty) in fields {
@@ -652,6 +880,10 @@ impl CCtx {
         let mut scope = BTreeMap::new();
         let mut cscope = BTreeMap::new();
         let prev_param_arrays = std::mem::take(&mut self.cparam_arrays);
+        let prev_scalar_borrows = std::mem::take(&mut self.scalar_borrow_params);
+        let prev_byte_void = std::mem::take(&mut self.byte_void_params);
+        let prev_array_ptrs = std::mem::take(&mut self.array_ptr_params);
+        let prev_slice_cursors = std::mem::take(&mut self.slice_cursor_params);
         let mut params_out = Vec::new();
         let mut shadow_mut_params: Vec<(String, String)> = Vec::new();
         let mut mut_written = BTreeSet::new();
@@ -673,6 +905,8 @@ impl CCtx {
             }
         }
         self.em.capabilities.extend(caps.iter().cloned());
+        let fn_sb = self.state.scalar_borrows.get(&f.name).cloned().unwrap_or_default();
+        let fn_bv = self.state.byte_void_params.get(&f.name).cloned().unwrap_or_default();
         for (i, p) in f.params.iter().enumerate() {
             let pname = if p.name.is_empty() {
                 format!("arg{i}")
@@ -685,8 +919,33 @@ impl CCtx {
                 continue;
             }
             let param_ty = self.fn_param_types[&fname].get(i).unwrap_or(&p.ty).clone();
-            let record = self.borrowed_record(&param_ty);
-            let ty = record.clone().unwrap_or_else(|| map_c_type(&p.ty));
+            let is_scalar_borrow = fn_sb.contains(&i);
+            let is_byte_void = fn_bv.contains(&i);
+            let typedef_array_ty = if p.ty.ptr_depth == 1 && p.ty.array_dims.is_empty() {
+                self.typedef_ctypes
+                    .get(&ctype_base_ident(&p.ty))
+                    .filter(|t| !t.array_dims.is_empty() && self.array_dims_eval(t).is_some())
+                    .cloned()
+            } else {
+                None
+            };
+            let record = if is_scalar_borrow || is_byte_void || typedef_array_ty.is_some() {
+                None
+            } else {
+                self.borrowed_record(&param_ty)
+            };
+            let ty = if is_scalar_borrow {
+                self.scalar_borrow_params.insert(pname.clone());
+                map_c_type(&CType { ptr_depth: 0, ..p.ty.clone() })
+            } else if is_byte_void {
+                self.byte_void_params.insert(pname.clone());
+                "[u8]".to_owned()
+            } else if let Some(ref arr_ty) = typedef_array_ty {
+                self.array_ptr_params.insert(pname.clone());
+                self.storage_type(arr_ty)
+            } else {
+                record.clone().unwrap_or_else(|| map_c_type(&p.ty))
+            };
             if self.is_union_ctype(&p.ty) {
                 self.flag_union_use(
                     f.line,
@@ -695,10 +954,10 @@ impl CCtx {
             }
             // Pointer/array parameters written inside the body become `mut` slice params;
             // scalar parameters are pass-by-value in C, so shadow them with `let mut` locally.
-            let is_slice_ptr = p.ty.ptr_depth > 0 || !p.ty.array_dims.is_empty();
+            let is_slice_ptr = !is_scalar_borrow && (p.ty.ptr_depth > 0 || !p.ty.array_dims.is_empty());
             let is_safe_fn_ptr = self.safe_fn_sig(&p.ty).is_some();
             if p.ty.ptr_depth > 1
-                || (p.ty.ptr_depth == 1 && p.ty.base == "void")
+                || (p.ty.ptr_depth == 1 && p.ty.base == "void" && !is_byte_void)
                 || (p.ty.base == "fn_ptr" && !is_safe_fn_ptr)
             {
                 self.em.diag(
@@ -714,8 +973,13 @@ impl CCtx {
                     "Validate pointer provenance, bounds, and aliasing at the boundary.",
                 );
             }
-            let pmut = is_slice_ptr && !p.ty.is_const && (record.is_some() || mut_written.contains(&pname));
-            if !is_slice_ptr && mut_written.contains(&pname) {
+            let pmut = (is_scalar_borrow && !p.ty.is_const)
+                || (is_slice_ptr
+                    && !p.ty.is_const
+                    && (record.is_some()
+                        || mut_written.contains(&pname)
+                        || self.fn_mut_params.get(&fname).is_some_and(|s| s.contains(&i))));
+            if !is_slice_ptr && !is_scalar_borrow && mut_written.contains(&pname) {
                 shadow_mut_params.push((pname.clone(), ty.clone()));
             }
             scope.insert(pname.clone(), ty.clone());
@@ -770,11 +1034,91 @@ impl CCtx {
         for (sp, st) in shadow_mut_params {
             self.em.writeln(&format!("let mut {sp}: {st} = {sp}"));
         }
-        for st in body {
-            if is_test && matches!(st, Stmt::Return(Some(_), _)) {
-                continue;
+        let slice_candidates: BTreeSet<String> = if process {
+            BTreeSet::new()
+        } else {
+            f.params
+                .iter()
+                .filter_map(|p| {
+                    let sname = safe_ident(&p.name);
+                    if !p.name.is_empty()
+                        && !self.scalar_borrow_params.contains(&sname)
+                        && !self.array_ptr_params.contains(&sname)
+                        && (p.ty.ptr_depth == 1 || !p.ty.array_dims.is_empty())
+                        && self.local_types.last().and_then(|sc| sc.get(&sname)).is_some_and(|t| t.starts_with('[') && !t.contains(';'))
+                    {
+                        Some(p.name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for raw_name in collect_slice_cursor_params(body, &slice_candidates) {
+            let sname = safe_ident(&raw_name);
+            let off = format!("_c_off_{sname}");
+            self.em.writeln(&format!("let mut {off}: usize = 0usize"));
+            self.slice_cursor_params.insert(sname, off);
+        }
+        // Structured forward cleanup `goto cleanup;` where the label sits at the
+        // tail of the body and normal flow falls into it.
+        if let Some((prefix, label, cleanup)) = split_cleanup_goto(body) {
+            let hoisted: Vec<(CType, String, Option<Expr>)> = prefix
+                .iter()
+                .filter_map(|st| match st {
+                    Stmt::VarDecl { is_static: false, ty, name, init, .. } => {
+                        Some((ty.clone(), name.clone(), init.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut hoisted_names = BTreeSet::new();
+            for (ty, name, _) in &hoisted {
+                let sname = safe_ident(name);
+                let sty = self.storage_type(ty);
+                let zero = self.zero(ty, &mut BTreeSet::new());
+                self.bind_local(&sname, sty.clone());
+                if let Some(cs) = self.local_ctypes.last_mut() {
+                    cs.insert(name.clone(), ty.clone());
+                }
+                self.em.writeln(&format!("let mut {sname}: {sty} = {zero}"));
+                hoisted_names.insert(name.clone());
             }
-            self.emit_stmt(st);
+            let prev_lbl = self.active_cleanup_label.replace(label);
+            self.em.writeln("loop {");
+            self.em.indent += 1;
+            for st in prefix {
+                if let Stmt::VarDecl { is_static: false, name, init, line, ty } = st {
+                    if hoisted_names.contains(name) {
+                        if let Some(e) = init {
+                            let sname = safe_ident(name);
+                            let sty = self.storage_type(ty);
+                            let val = self.render_expr(e, Some(&sty));
+                            self.em.writeln(&format!("{sname} = {val}"));
+                        }
+                        let _ = line;
+                        continue;
+                    }
+                }
+                self.emit_stmt(st);
+            }
+            self.em.writeln("break");
+            self.em.indent -= 1;
+            self.em.writeln("}");
+            self.active_cleanup_label = prev_lbl;
+            for st in &cleanup {
+                if is_test && matches!(st, Stmt::Return(Some(_), _)) {
+                    continue;
+                }
+                self.emit_stmt(st);
+            }
+        } else {
+            for st in body {
+                if is_test && matches!(st, Stmt::Return(Some(_), _)) {
+                    continue;
+                }
+                self.emit_stmt(st);
+            }
         }
         if executable && ret_ty == "i32" && !matches!(body.last(), Some(Stmt::Return(..))) {
             self.em.writeln("0i32");
@@ -783,6 +1127,10 @@ impl CCtx {
         self.local_ctypes.pop();
         self.local_types.pop();
         self.cparam_arrays = prev_param_arrays;
+        self.scalar_borrow_params = prev_scalar_borrows;
+        self.byte_void_params = prev_byte_void;
+        self.array_ptr_params = prev_array_ptrs;
+        self.slice_cursor_params = prev_slice_cursors;
         self.cur_ret_ty = prev_ret;
         self.em.indent -= 1;
         self.em.writeln("}");
@@ -851,8 +1199,14 @@ impl CCtx {
                 let sname = safe_ident(name);
                 let mut concrete = ty.clone();
                 if concrete.array_dims == [None] {
-                    if let Some(Expr::InitList(elems, _)) = init {
-                        concrete.array_dims[0] = Some(elems.len().to_string());
+                    match init {
+                        Some(Expr::InitList(elems, _)) => {
+                            concrete.array_dims[0] = Some(elems.len().to_string());
+                        }
+                        Some(Expr::Str(s, _)) if concrete.base == "char" => {
+                            concrete.array_dims[0] = Some((s.len() + 1).to_string());
+                        }
+                        _ => {}
                     }
                 }
                 let ty = &concrete;
@@ -867,6 +1221,66 @@ impl CCtx {
                     );
                 }
                 if ty.ptr_depth > 0 && ty.array_dims.is_empty() && !matches!(sty.as_str(), "str") {
+                    // A local read-only slice alias (`const uint8_t *b = (const uint8_t *)p;`)
+                    // over an already-safe `[u8]` slice parameter avoids raw-pointer emission.
+                    let ro_byte_slice = ty.ptr_depth == 1
+                        && ty.is_const
+                        && matches!(ty.base.as_str(), "uint8_t" | "unsigned char" | "char")
+                        && init.as_ref().is_some_and(|e| {
+                            let inner = match e {
+                                Expr::Cast(_, x, _) => x.as_ref(),
+                                other => other,
+                            };
+                            matches!(self.infer_expr_type(inner).as_deref(), Some("[u8]"))
+                                || self.infer_expr_type(inner).as_deref().is_some_and(|t| t.starts_with("[u8;"))
+                        });
+                    if ro_byte_slice {
+                        let rhs_raw = init.as_ref().expect("checked");
+                        let inner = match rhs_raw {
+                            Expr::Cast(_, x, _) => x.as_ref(),
+                            other => other,
+                        };
+                        let ity = self.infer_expr_type(inner).unwrap_or_default();
+                        let mut rhs = self.render_expr(inner, None);
+                        if ity.starts_with("[u8;") {
+                            rhs.push_str(".as_slice()");
+                        }
+                        self.bind_local(&sname, "[u8]".to_owned());
+                        if let Some(cs) = self.local_ctypes.last_mut() {
+                            cs.insert(name.clone(), ty.clone());
+                        }
+                        self.em.writeln(&format!("let {sname}: [u8] = {rhs}"));
+                        return;
+                    }
+                    // A local read-only struct borrow (`const T *p = &x;` or `const T *p = q;`)
+                    // is safe to copy into an immutable local `T` when `T` is a `@copy` record.
+                    let ro_record = if ty.ptr_depth == 1 && ty.is_const {
+                        self.record(ty).filter(|_| match init {
+                            Some(Expr::Unary("&", inner, _)) => {
+                                self.value_record_ctype(inner)
+                                    .is_some_and(|t| self.record(&t) == self.record(ty))
+                            }
+                            Some(e @ Expr::Ident(..)) => self.record_ref(e) == self.record(ty),
+                            _ => false,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(rec) = ro_record {
+                        let rhs = match init {
+                            Some(Expr::Unary("&", inner, _)) => self.render_expr(inner, None),
+                            Some(e) => self.render_expr(e, None),
+                            None => unreachable!(),
+                        };
+                        self.bind_local(&sname, rec.clone());
+                        if let Some(cs) = self.local_ctypes.last_mut() {
+                            let mut val_ty = ty.clone();
+                            val_ty.ptr_depth = 0;
+                            cs.insert(name.clone(), val_ty);
+                        }
+                        self.em.writeln(&format!("let {sname}: {rec} = {rhs}"));
+                        return;
+                    }
                     self.em.diag(
                         "M_C_RAW_PTR",
                         *line,
@@ -874,6 +1288,16 @@ impl CCtx {
                     );
                 }
                 let init_s = match init {
+                    Some(Expr::Str(s, _)) if !ty.array_dims.is_empty() && ty.base == "char" => {
+                        let bytes: Vec<String> = s
+                            .as_bytes()
+                            .iter()
+                            .copied()
+                            .chain(std::iter::once(0u8))
+                            .map(|b| format!("{b}u8"))
+                            .collect();
+                        format!("[{}]", bytes.join(", "))
+                    }
                     Some(init_expr @ Expr::InitList(elems, _)) if !ty.array_dims.is_empty() => {
                         if let Some((_, dims)) = self.array_dims_eval(ty) {
                             if dims.len() == 1 {
@@ -881,6 +1305,40 @@ impl CCtx {
                                 let mut base = ty.clone();
                                 base.array_dims.clear();
                                 let ety = map_c_type(&base);
+                                let has_designators = elems.iter().any(|e| matches!(e, Expr::ArrayDesignated(..)));
+                                if has_designators {
+                                    let zero = self.zero(ty, &mut BTreeSet::new());
+                                    self.bind_local(&sname, sty.clone());
+                                    if let Some(cs) = self.local_ctypes.last_mut() {
+                                        cs.insert(name.clone(), ty.clone());
+                                    }
+                                    self.em.writeln(&format!("let mut {sname}: {sty} = {zero}"));
+                                    let mut cursor = 0usize;
+                                    for elem in elems {
+                                        let (idx, val) = match elem {
+                                            Expr::ArrayDesignated(ix, v, l) => {
+                                                if let Some(k) = eval_simple_int_with(ix, &self.enum_consts)
+                                                    .and_then(|v| usize::try_from(v).ok())
+                                                {
+                                                    cursor = k;
+                                                    (k, v.as_ref())
+                                                } else {
+                                                    self.em.diag("M_C_INIT", *l, "non-constant array designator");
+                                                    continue;
+                                                }
+                                            }
+                                            v => (cursor, v),
+                                        };
+                                        if idx >= n {
+                                            self.em.diag("M_C_INIT", elem.line(), "array designator out of bounds");
+                                            continue;
+                                        }
+                                        let rendered = self.render_expr(val, Some(&ety));
+                                        self.em.writeln(&format!("{sname}[{idx}usize] = {rendered}"));
+                                        cursor = idx + 1;
+                                    }
+                                    return;
+                                }
                                 let parts: Vec<String> = elems
                                     .iter()
                                     .map(|e| self.render_expr(e, Some(&ety)))
@@ -1106,9 +1564,13 @@ impl CCtx {
             }
             Stmt::Goto(lbl, line) => {
                 self.em.flush_comments_before(*line);
-                self.em
-                    .diag("M_C_GOTO", *line, format!("C `goto {lbl}` has no direct Slime equivalent"));
-                self.em.writeln(&format!("/* goto {lbl}; */"));
+                if self.active_cleanup_label.as_deref() == Some(lbl.as_str()) {
+                    self.em.writeln("break");
+                } else {
+                    self.em
+                        .diag("M_C_GOTO", *line, format!("C `goto {lbl}` has no direct Slime equivalent"));
+                    self.em.writeln(&format!("/* goto {lbl}; */"));
+                }
             }
             Stmt::Label(lbl, inner, line) => {
                 self.em.flush_comments_before(*line);
@@ -1155,6 +1617,16 @@ impl CCtx {
     }
 
     fn render_cond(&mut self, expr: &Expr) -> String {
+        if let Expr::Int(raw, _) = expr {
+            let digits = raw.trim_end_matches(['u', 'U', 'l', 'L']).replace('\'', "");
+            if let Ok(v) = if let Some(h) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+                i128::from_str_radix(h, 16)
+            } else {
+                digits.parse::<i128>()
+            } {
+                return if v != 0 { "true".to_owned() } else { "false".to_owned() };
+            }
+        }
         let ty = self.infer_expr_type(expr);
         let s = self.render_expr(expr, None);
         if ty.as_deref().is_some_and(is_int_type) {
@@ -1189,9 +1661,26 @@ impl CCtx {
             Expr::Binary(",", lhs, rhs, _) => {
                 format!("{}\n{}", self.render_stmt_expr(lhs), self.render_stmt_expr(rhs))
             }
-            Expr::Binary(op, lhs, rhs, _)
+            Expr::Binary(op, lhs, rhs, line)
                 if matches!(*op, "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") =>
             {
+                if matches!(*op, "+=" | "-=") {
+                    if let Expr::Ident(n, _) = lhs.as_ref() {
+                        let sname = safe_ident(n);
+                        if let Some(off) = self.slice_cursor_params.get(&sname).cloned() {
+                            let r_s = self.render_expr(rhs, Some("usize"));
+                            let method = if *op == "+=" { "wrapping_add" } else { "wrapping_sub" };
+                            return format!("{off} = {off}.{method}(({r_s}).to_usize())");
+                        }
+                        if self.lookup_type(&sname).is_some_and(|t| t.starts_with('[') && !t.contains(';')) {
+                            self.em.diag(
+                                "M_C_RAW_PTR",
+                                *line,
+                                format!("pointer cursor update `{n} {op} ...` requires slice offset conversion"),
+                            );
+                        }
+                    }
+                }
                 let lt = self.infer_expr_type(lhs);
                 let r_exp = if matches!(*op, "<<=" | ">>=") {
                     Some("u32")
@@ -1207,7 +1696,9 @@ impl CCtx {
                         cur = base.as_ref();
                     }
                     indices.reverse();
-                    if !matches!(cur, Expr::Ident(..) | Expr::Member { .. }) {
+                    if !matches!(cur, Expr::Ident(..) | Expr::Member { .. })
+                        && !matches!(cur, Expr::Unary("*", p, _) if matches!(p.as_ref(), Expr::Ident(n, _) if self.array_ptr_params.contains(&safe_ident(n))))
+                    {
                         self.em.diag(
                             "M_C_INC_DEC_EXPR",
                             lhs.line(),
@@ -1260,6 +1751,14 @@ impl CCtx {
             }
             Expr::Call(callee, args, line) => {
                 if let Expr::Ident(name, _) = callee.as_ref() {
+                    if name == "fprintf"
+                        && !self.fn_param_types.contains_key(name)
+                        && matches!(args.first(), Some(Expr::Ident(s, _)) if s == "stdout")
+                    {
+                        if let Some(output) = self.printf(&args[1..]) {
+                            return output;
+                        }
+                    }
                     if name == "printf" && !self.fn_param_types.contains_key(name) {
                         if let Some(output) = self.printf(args) { return output; }
                     }
@@ -1281,7 +1780,8 @@ impl CCtx {
             Expr::Member { base, field, .. } => {
                 let record = match base.as_ref() {
                     Expr::Ident(name, _) => self.record(self.local_ctype(name)?)?,
-                    _ => self.infer_expr_type(base)?,
+                    _ => self.expr_ctype(base).and_then(|t| self.record(&t))
+                        .or_else(|| self.infer_expr_type(base))?,
                 };
                 self.struct_fields.get(&record)?.iter()
                     .find(|(name, _)| *name == safe_ident(field))
@@ -1289,6 +1789,7 @@ impl CCtx {
             }
             Expr::Ident(n, _) => self
                 .lookup_type(&safe_ident(n))
+                .or_else(|| self.global_ctypes.get(&safe_ident(n)).map(|t| self.storage_type(t)))
                 .or_else(|| process::std_const(n).map(|(t, _)| t.to_owned()))
                 .or_else(|| self.enum_consts.contains_key(n).then(|| "i32".to_owned())),
             Expr::Int(s, _) => {
@@ -1348,7 +1849,9 @@ impl CCtx {
                     let rt = self.infer_expr_type(rhs);
                     if matches!(*op, "<<" | ">>" | "=") {
                         lt
-                    } else if matches!(lt.as_deref(), Some("u8" | "i8" | "u16" | "i16")) {
+                    } else if matches!(lt.as_deref(), Some("u8" | "i8" | "u16" | "i16"))
+                        || matches!(rt.as_deref(), Some("u8" | "i8" | "u16" | "i16"))
+                    {
                         Some("i32".into())
                     } else if matches!((lt.as_deref(), rt.as_deref()), (Some("u32"), Some("u64"))) {
                         rt
@@ -1357,7 +1860,15 @@ impl CCtx {
                     }
                 }
             }
-            Expr::Unary("!", _, _) => Some("bool".to_owned()),
+                Expr::Unary("!", _, _) => Some("bool".to_owned()),
+            Expr::Unary("*", inner, _) => {
+                if let Expr::Ident(name, _) = inner.as_ref() {
+                    if self.array_ptr_params.contains(&safe_ident(name)) {
+                        return self.lookup_type(&safe_ident(name));
+                    }
+                }
+                self.expr_ctype(expr).map(|t| self.storage_type(&t))
+            }
             Expr::Unary("-" | "~", inner, _) => self.infer_expr_type(inner),
             _ => None,
         }
@@ -1383,6 +1894,11 @@ impl CCtx {
                 self.em.diag("M_C_INIT", *line, format!("unresolved field designator `{name}`"));
                 self.render_expr(value, expected_ty)
             }
+            Expr::ArrayDesignated(idx, value, line) => {
+                let rendered_idx = self.render_expr(idx, None);
+                self.em.diag("M_C_INIT", *line, format!("array designator `[{rendered_idx}]` requires positional expansion"));
+                self.render_expr(value, expected_ty)
+            }
             Expr::Int(raw, _) => {
                 let lower = raw.to_ascii_lowercase();
                 let digits = raw.trim_end_matches(['u', 'U', 'l', 'L']).replace('\'', "");
@@ -1398,9 +1914,21 @@ impl CCtx {
                 format!("{digits}{suf}")
             }
             Expr::Float(raw, _) => {
-                let clean = raw.trim_end_matches(['f', 'F', 'l', 'L']);
+                let mut clean = raw.trim_end_matches(['f', 'F', 'l', 'L']).to_owned();
+                if clean.starts_with('.') {
+                    clean.insert(0, '0');
+                }
+                if clean.ends_with('.') {
+                    clean.push('0');
+                } else if !clean.contains('.') && !clean.contains(['e', 'E', 'p', 'P']) {
+                    clean.push_str(".0");
+                }
                 let suf = if raw.ends_with('f') || raw.ends_with('F') {
                     "f32"
+                } else if raw.ends_with('l') || raw.ends_with('L') {
+                    "f64"
+                } else if matches!(expected_ty, Some("f32" | "f64")) {
+                    expected_ty.expect("matched")
                 } else {
                     "f64"
                 };
@@ -1463,6 +1991,17 @@ impl CCtx {
                         }
                     }
                 }
+                if let Expr::Ident(name, _) = inner.as_ref() {
+                    if self.byte_void_params.contains(&safe_ident(name))
+                        && ty.ptr_depth == 1
+                        && matches!(ty.base.as_str(), "uint8_t" | "unsigned char" | "char")
+                    {
+                        return safe_ident(name);
+                    }
+                    if ty.ptr_depth == 1 && self.typedef_ctypes.get(&ctype_base_ident(ty)).is_some_and(|t| !t.array_dims.is_empty()) {
+                        return self.render_expr(inner, None);
+                    }
+                }
                 let src_ty = self.infer_expr_type(inner);
                 let s = self.render_expr(inner, None);
                 if src_ty.as_deref() == Some(dst.as_str()) {
@@ -1477,6 +2016,12 @@ impl CCtx {
                     format!("({s}).to_u64()")
                 } else if is_int_type(&dst) && matches!(src_ty.as_deref(), Some("f32" | "f64")) {
                     format!("({s}).trunc_i64().wrapping_to_{dst}()")
+                } else if is_int_type(&dst) && src_ty.as_deref() == Some("bool") {
+                    if dst == "i32" {
+                        format!("if {s} {{ 1i32 }} else {{ 0i32 }}")
+                    } else {
+                        format!("if {s} {{ 1{dst} }} else {{ 0{dst} }}")
+                    }
                 } else if is_int_type(&dst) || matches!(dst.as_str(), "f32" | "f64") {
                     format!("({s}).to_{dst}()")
                 } else {
@@ -1494,10 +2039,58 @@ impl CCtx {
             }
             Expr::Unary(op, inner, line) => match *op {
                 "*" => {
+                    if let Expr::Ident(name, _) = inner.as_ref() {
+                        let sname = safe_ident(name);
+                        if self.scalar_borrow_params.contains(&sname) || self.array_ptr_params.contains(&sname) {
+                            return sname;
+                        }
+                        if self.lookup_type(&sname).as_deref() == Some("str") {
+                            return format!("{sname}.as_bytes()[0usize]");
+                        }
+                        if self.lookup_type(&sname).is_some_and(|t| t.starts_with('[') && !t.contains(';')) {
+                            return format!("{sname}[0usize]");
+                        }
+                    }
+                    if let Expr::Binary("+", base, off, _) = inner.as_ref() {
+                        if let Some(bt) = self.infer_expr_type(base) {
+                            if bt == "str" || bt.starts_with('[') {
+                                let mut b = self.render_expr(base, None);
+                                if bt == "str" {
+                                    b.push_str(".as_bytes()");
+                                }
+                                let o = self.render_expr(off, Some("usize"));
+                                return format!("{b}[{o}]");
+                            }
+                        }
+                    }
                     self.em
                         .diag("M_C_RAW_PTR", *line, "pointer dereference requires slice/ref migration");
                     self.em.uses_trusted = true;
                     format!("(*{})", self.render_expr(inner, None))
+                }
+                "++pre" | "--pre" => {
+                    if let Expr::Ident(name, _) = inner.as_ref() {
+                        let s = safe_ident(name);
+                        if let Some(ty) = self.lookup_type(&s) {
+                            if is_int_type(&ty) {
+                                let step = if *op == "++pre" {
+                                    if is_unsigned_type(&ty) {
+                                        format!("{s} = {s}.wrapping_add(1{ty})")
+                                    } else {
+                                        format!("{s} += 1{ty}")
+                                    }
+                                } else if is_unsigned_type(&ty) {
+                                    format!("{s} = {s}.wrapping_sub(1{ty})")
+                                } else {
+                                    format!("{s} -= 1{ty}")
+                                };
+                                return format!("{{ {step}; {s} }}");
+                            }
+                        }
+                    }
+                    self.em
+                        .diag("M_C_INC_DEC_EXPR", *line, format!("prefix `{op}` used in expression context"));
+                    self.render_expr(inner, expected_ty)
                 }
                 "&" => {
                     self.em
@@ -1539,6 +2132,79 @@ impl CCtx {
                         }
                     }
                 }
+                if let Expr::Unary("*", ptr, _) = inner.as_ref() {
+                    if let Expr::Ident(name, _) = ptr.as_ref() {
+                        let s = safe_ident(name);
+                        if self.scalar_borrow_params.contains(&s) {
+                            if let Some(ty) = self.lookup_type(&s) {
+                                if is_int_type(&ty) {
+                                    let tmp = format!("_c_post_{}", self.tmp_id);
+                                    self.tmp_id += 1;
+                                    let step = if *op == "++post" {
+                                        if is_unsigned_type(&ty) {
+                                            format!("{s} = {s}.wrapping_add(1{ty})")
+                                        } else {
+                                            format!("{s} += 1{ty}")
+                                        }
+                                    } else if is_unsigned_type(&ty) {
+                                        format!("{s} = {s}.wrapping_sub(1{ty})")
+                                    } else {
+                                        format!("{s} -= 1{ty}")
+                                    };
+                                    return format!("{{ let {tmp} = {s}; {step}; {tmp} }}");
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Expr::Index(base, idx, _) = inner.as_ref() {
+                    if matches!(base.as_ref(), Expr::Ident(..) | Expr::Member { .. }) {
+                        if let Some(ty) = self.infer_expr_type(inner) {
+                            if is_int_type(&ty) {
+                                let b = self.render_expr(base, None);
+                                let ix = self.render_expr(idx, Some("usize"));
+                                let itmp = format!("_c_idx_{}", self.tmp_id);
+                                self.tmp_id += 1;
+                                let tmp = format!("_c_post_{}", self.tmp_id);
+                                self.tmp_id += 1;
+                                let step = if *op == "++post" {
+                                    if is_unsigned_type(&ty) {
+                                        format!("{b}[{itmp}] = {b}[{itmp}].wrapping_add(1{ty})")
+                                    } else {
+                                        format!("{b}[{itmp}] += 1{ty}")
+                                    }
+                                } else if is_unsigned_type(&ty) {
+                                    format!("{b}[{itmp}] = {b}[{itmp}].wrapping_sub(1{ty})")
+                                } else {
+                                    format!("{b}[{itmp}] -= 1{ty}")
+                                };
+                                return format!("{{ let {itmp}: usize = {ix}; let {tmp} = {b}[{itmp}]; {step}; {tmp} }}");
+                            }
+                        }
+                    }
+                }
+                if let Expr::Member { .. } = inner.as_ref() {
+                    if let Some(ty) = self.infer_expr_type(inner) {
+                        if is_int_type(&ty) {
+                            if let Some(place) = self.render_place_base(inner) {
+                                let tmp = format!("_c_post_{}", self.tmp_id);
+                                self.tmp_id += 1;
+                                let step = if *op == "++post" {
+                                    if is_unsigned_type(&ty) {
+                                        format!("{place} = {place}.wrapping_add(1{ty})")
+                                    } else {
+                                        format!("{place} += 1{ty}")
+                                    }
+                                } else if is_unsigned_type(&ty) {
+                                    format!("{place} = {place}.wrapping_sub(1{ty})")
+                                } else {
+                                    format!("{place} -= 1{ty}")
+                                };
+                                return format!("{{ let {tmp} = {place}; {step}; {tmp} }}");
+                            }
+                        }
+                    }
+                }
                 self.em
                     .diag("M_C_INC_DEC_EXPR", *line, format!("postfix `{op}` used in expression context"));
                 self.render_expr(inner, expected_ty)
@@ -1552,6 +2218,19 @@ impl CCtx {
             }
             Expr::Call(callee, args, line) => self.render_call(callee, args, *line),
             Expr::Index(base, idx, _) => {
+                if let Expr::Binary("+", ptr, off, _) = base.as_ref() {
+                    if let Some(pty) = self.infer_expr_type(ptr) {
+                        if pty == "str" || pty.starts_with('[') {
+                            let mut b = self.render_expr(ptr, None);
+                            if pty == "str" {
+                                b.push_str(".as_bytes()");
+                            }
+                            let o = self.render_expr(off, Some("usize"));
+                            let i = self.render_expr(idx, Some("usize"));
+                            return format!("{b}[({o}) + ({i})]");
+                        }
+                    }
+                }
                 let bty = self.infer_expr_type(base);
                 let mut b = self.render_expr(base, None);
                 if bty.as_deref() == Some("str") {
@@ -1560,6 +2239,11 @@ impl CCtx {
                 let i = self.render_expr(idx, Some("usize"));
                 if matches!(base.as_ref(), Expr::Ident(n, _) if self.argv.as_ref() == Some(n)) {
                     return format!("c_args[{b} + {i}].as_str()");
+                }
+                if let Expr::Ident(n, _) = base.as_ref() {
+                    if let Some(off) = self.slice_cursor_params.get(&safe_ident(n)) {
+                        return format!("{b}[({off}) + ({i})]");
+                    }
                 }
                 format!("{b}[{i}]")
             }
@@ -1571,14 +2255,25 @@ impl CCtx {
             } => {
                 if *is_arrow {
                     if let Expr::Ident(name, _) = base.as_ref() {
-                        if self.record_ref(base).is_some() {
-                            return format!("{}.{}", safe_ident(name), safe_ident(field));
+                        if let Some(ty) = self.local_ctype(name) {
+                            if ty.ptr_depth == 0
+                                && ty.array_dims.len() == 1
+                                && ty.array_dims[0].as_deref() == Some("1")
+                                && self.record(&CType { array_dims: Vec::new(), ..ty.clone() }).is_some()
+                            {
+                                return format!("{}[0usize].{}", safe_ident(name), safe_ident(field));
+                            }
                         }
                     }
-                    if let Expr::Unary("&", inner, _) = base.as_ref() {
-                        if self.value_record_ctype(inner).is_some() {
-                            let b = self.render_expr(inner, None);
+                    if self.record_ref(base).is_some() {
+                        if let Some(b) = self.render_place_base(base) {
                             return format!("{b}.{}", safe_ident(field));
+                        }
+                        if let Expr::Unary("&", inner, _) = base.as_ref() {
+                            if self.value_record_ctype(inner).is_some() {
+                                let b = self.render_expr(inner, None);
+                                return format!("{b}.{}", safe_ident(field));
+                            }
                         }
                     }
                     self.em
@@ -1607,7 +2302,9 @@ impl CCtx {
         let rt = self.infer_expr_type(rhs);
         let wide = !matches!(op, "<<" | ">>" | "=")
             && matches!((lt.as_deref(), rt.as_deref()), (Some("u32"), Some("u64")));
-        let promote = op != "=" && matches!(lt.as_deref(), Some("u8" | "i8" | "u16" | "i16"));
+        let promote = op != "="
+            && (matches!(lt.as_deref(), Some("u8" | "i8" | "u16" | "i16"))
+                || matches!(rt.as_deref(), Some("u8" | "i8" | "u16" | "i16")));
         let shared = wide.then_some("u64").or(promote.then_some("i32")).or(expected_ty)
             .filter(|t| is_int_type(t) || matches!(*t, "f32" | "f64"))
             .or_else(|| lt.as_deref().filter(|t| is_int_type(t) || matches!(*t, "f32" | "f64")))
@@ -1642,6 +2339,9 @@ impl CCtx {
     fn render_call(&mut self, callee: &Expr, args: &[Expr], line: usize) -> String {
         if let Expr::Ident(name, _) = callee {
             if let Some(value) = self.process_call(name, args) { return value; }
+            if let Some(mem_lowering) = self.try_lower_mem_intrinsic(name, args) {
+                return mem_lowering;
+            }
             if matches!(name.as_str(), "malloc" | "calloc" | "realloc" | "free" | "memcpy" | "memmove" | "memset") {
                 self.em.diag(
                     "M_C_ALLOC",
@@ -1670,32 +2370,25 @@ impl CCtx {
                 .map(|(_, ps)| ps)
                 .or_else(|| self.fn_param_types.get(&safe_ident(name)).cloned())
                 .unwrap_or_default();
-            let mut borrows = BTreeMap::new();
-            let mut rendered: Vec<String> = args
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    if let Some(p) = ptypes.get(i) {
-                        if !p.array_dims.is_empty() && p.ptr_depth == 1 {
-                            if let Expr::Binary("+", base, off, _) = a {
-                                if self.infer_expr_type(base).as_deref().is_some_and(|t| t.starts_with('[')) {
-                                    let b = self.render_expr(base, None);
-                                    let o = self.render_expr(off, Some("usize"));
-                                    return format!("{b}[{o}..{b}.len()]");
-                                }
-                            }
-                        }
-                    }
-                    self.render_argument(a, ptypes.get(i), &mut borrows)
-                })
-                .collect();
-            if let Some(slots) = self.state.functions.get(name) {
-                rendered.extend(slots.iter().map(|slot| format!("mut {slot}")));
+            let sb_set = self.fn_scalar_borrows.get(&safe_ident(name)).cloned().unwrap_or_default();
+            let mp_set = self.fn_mut_params.get(&safe_ident(name)).cloned().unwrap_or_default();
+            if let Some(arr_cast_call) = self.try_render_array_ptr_cast_call(name, &ptypes, &sb_set, &mp_set, args) {
+                return arr_cast_call;
             }
-            return format!("{}({})", safe_ident(name), rendered.join(", "));
+            return self.render_call_inner(name, args, &ptypes, &sb_set, &mp_set);
         }
         let c = self.render_expr(callee, None);
-        let rendered: Vec<String> = args.iter().map(|a| self.render_expr(a, None)).collect();
+        let member_ptypes = self
+            .expr_ctype(callee)
+            .and_then(|t| self.raw_fn_sig(&t))
+            .map(|(_, ps)| ps)
+            .unwrap_or_default();
+        let mut borrows = BTreeMap::new();
+        let rendered: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| self.render_argument(a, member_ptypes.get(i), false, &mut borrows))
+            .collect();
         format!("{c}({})", rendered.join(", "))
     }
 
@@ -1825,7 +2518,7 @@ impl CCtx {
             let n = self.dimension(d)?;
             total_elems = total_elems.checked_mul(n)?;
         }
-        let elem = if ty.ptr_depth > 0 {
+        let elem = if ty.ptr_depth > 0 || ty.fn_sig.is_some() {
             (8usize, 8usize)
         } else if ty.is_enum {
             (4usize, 4usize)
@@ -1838,11 +2531,32 @@ impl CCtx {
             if !visiting.insert(key.clone()) {
                 return None;
             }
-            let res = if let Some(target) = self.typedef_ctypes.get(&key) {
-                self.layout_of_ctype(target, visiting)
-            } else if let Some((is_union, fields)) = self.struct_ctypes.get(&key) {
-                if *is_union || fields.is_empty() {
+            let res = if let Some((is_union, fields)) = self.struct_ctypes.get(&key) {
+                if fields.is_empty() || (*is_union && !self.tagged_union_types.contains(&key)) {
                     None
+                } else if *is_union {
+                    let mut max_size = 0usize;
+                    let mut max_align = 1usize;
+                    let mut ok = true;
+                    for (_, fty) in fields {
+                        let Some((fsz, fal)) = self.layout_of_ctype(fty, visiting) else {
+                            ok = false;
+                            break;
+                        };
+                        max_size = max_size.max(fsz);
+                        max_align = max_align.max(fal.max(1));
+                    }
+                    if ok {
+                        let rem = max_size % max_align;
+                        let sz = if rem != 0 {
+                            max_size.checked_add(max_align - rem)?
+                        } else {
+                            max_size
+                        };
+                        Some((sz, max_align))
+                    } else {
+                        None
+                    }
                 } else {
                     let mut offset = 0usize;
                     let mut max_align = 1usize;
@@ -1869,6 +2583,12 @@ impl CCtx {
                     } else {
                         None
                     }
+                }
+            } else if let Some(target) = self.typedef_ctypes.get(&key) {
+                if target.fn_sig.is_some() {
+                    Some((8usize, 8usize))
+                } else {
+                    self.layout_of_ctype(target, visiting)
                 }
             } else {
                 None
@@ -2115,7 +2835,737 @@ fn collect_written_expr(expr: &Expr, out: &mut BTreeSet<String>) {
 fn expr_root_ident(e: &Expr) -> Option<String> {
     match e {
         Expr::Ident(s, _) => Some(s.clone()),
-        Expr::Index(b, _, _) | Expr::Member { base: b, .. } => expr_root_ident(b),
+        Expr::Index(b, _, _) | Expr::Member { base: b, .. } | Expr::Unary("*", b, _) => {
+            expr_root_ident(b)
+        }
         _ => None,
     }
+}
+
+impl CCtx {
+    /// Pack/unpack a flat byte slice `[u8]` cast to a 2D byte array typedef
+    /// (e.g. `Cipher((state_t *)buf, rk)` where `typedef uint8_t state_t[4][4]`).
+    fn try_render_array_ptr_cast_call(
+        &mut self,
+        name: &str,
+        ptypes: &[CType],
+        sb_set: &BTreeSet<usize>,
+        mp_set: &BTreeSet<usize>,
+        args: &[Expr],
+    ) -> Option<String> {
+        struct Arr2dPack {
+            idx: usize,
+            buf: String,
+            off: Option<String>,
+            tmp: String,
+            rows: usize,
+            cols: usize,
+            is_mut: bool,
+        }
+        let mut packs: Vec<Arr2dPack> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let p = ptypes.get(i)?;
+            if p.ptr_depth != 1 {
+                continue;
+            }
+            let Some(arr_ty) = self.typedef_ctypes.get(&ctype_base_ident(p)).cloned() else {
+                continue;
+            };
+            let Some((elem, dims)) = self.array_dims_eval(&arr_ty) else {
+                continue;
+            };
+            if dims.len() != 2 || map_c_type(&elem) != "u8" {
+                continue;
+            }
+            let inner = match a {
+                Expr::Cast(_, inner, _) => inner.as_ref(),
+                other => other,
+            };
+            let ity = self.infer_expr_type(inner)?;
+            if ity != "[u8]" && !ity.starts_with("[u8;") {
+                continue;
+            }
+            let buf_expr = self.render_expr(inner, None);
+            let off = match inner {
+                Expr::Ident(n, _) => self.slice_cursor_params.get(&safe_ident(n)).cloned(),
+                _ => None,
+            };
+            let tmp = format!("_c_arr2d_{}", self.tmp_id);
+            self.tmp_id += 1;
+            packs.push(Arr2dPack {
+                idx: i,
+                buf: buf_expr,
+                off,
+                tmp,
+                rows: dims[0],
+                cols: dims[1],
+                is_mut: mp_set.contains(&i),
+            });
+        }
+        if packs.is_empty() {
+            return None;
+        }
+        let mut borrows = BTreeMap::new();
+        let mut rendered = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            if let Some(pack) = packs.iter().find(|x| x.idx == i) {
+                rendered.push(if pack.is_mut {
+                    format!("mut {}", pack.tmp)
+                } else {
+                    pack.tmp.clone()
+                });
+            } else {
+                let mut s = self.render_argument(a, ptypes.get(i), sb_set.contains(&i), &mut borrows);
+                if mp_set.contains(&i)
+                    && !s.starts_with("mut ")
+                    && ptypes.get(i).is_some_and(|p| p.ptr_depth > 0 || !p.array_dims.is_empty())
+                {
+                    s = format!("mut {s}");
+                }
+                rendered.push(s);
+            }
+        }
+        if let Some(slots) = self.state.functions.get(name) {
+            rendered.extend(slots.iter().map(|slot| format!("mut {slot}")));
+        }
+        let mut out = String::from("{\n");
+        for pack in &packs {
+            let kw = if pack.is_mut { "let mut" } else { "let" };
+            let mut row_lits = Vec::with_capacity(pack.rows);
+            for r in 0..pack.rows {
+                let cells: Vec<String> = (0..pack.cols)
+                    .map(|c| match &pack.off {
+                        Some(o) => format!("{}[{o} + {}usize]", pack.buf, r * pack.cols + c),
+                        None => format!("{}[{}usize]", pack.buf, r * pack.cols + c),
+                    })
+                    .collect();
+                row_lits.push(format!("[{}]", cells.join(", ")));
+            }
+            out.push_str(&format!(
+                "    {kw} {}: [[u8; {}]; {}] = [{}]\n",
+                pack.tmp,
+                pack.cols,
+                pack.rows,
+                row_lits.join(", ")
+            ));
+        }
+        out.push_str(&format!("    {}({})\n", safe_ident(name), rendered.join(", ")));
+        for pack in &packs {
+            if pack.is_mut {
+                for r in 0..pack.rows {
+                    for c in 0..pack.cols {
+                        let dst = match &pack.off {
+                            Some(o) => format!("{}[{o} + {}usize]", pack.buf, r * pack.cols + c),
+                            None => format!("{}[{}usize]", pack.buf, r * pack.cols + c),
+                        };
+                        out.push_str(&format!("    {dst} = {}[{r}usize][{c}usize]\n", pack.tmp));
+                    }
+                }
+            }
+        }
+        out.push('}');
+        Some(out)
+    }
+
+    fn render_call_inner(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        ptypes: &[CType],
+        sb_set: &BTreeSet<usize>,
+        mp_set: &BTreeSet<usize>,
+    ) -> String {
+        let mut borrows = BTreeMap::new();
+        let mut rendered: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if let Some(p) = ptypes.get(i) {
+                    if !p.array_dims.is_empty() && p.ptr_depth == 1 {
+                        if let Expr::Binary("+", base, off, _) = a {
+                            if self.infer_expr_type(base).as_deref().is_some_and(|t| t.starts_with('[')) {
+                                let b = self.render_expr(base, None);
+                                let o = self.render_expr(off, Some("usize"));
+                                let kw = if mp_set.contains(&i) { "mut " } else { "" };
+                                return format!("{kw}{b}[{o}..{b}.len()]");
+                            }
+                        }
+                    }
+                }
+            let mut s = self.render_argument(a, ptypes.get(i), sb_set.contains(&i), &mut borrows);
+            if let Some(p) = ptypes.get(i) {
+                let is_array_ptr_typedef = p.ptr_depth == 1
+                    && self
+                        .typedef_ctypes
+                        .get(&ctype_base_ident(p))
+                        .is_some_and(|t| !t.array_dims.is_empty());
+                let param_is_slice = !is_array_ptr_typedef
+                    && (p.ptr_depth > 0 || !p.array_dims.is_empty())
+                    && map_c_type(p).starts_with('[')
+                    && self.borrowed_record(p).is_none();
+                if param_is_slice {
+                    if let Expr::Ident(n, _) = a {
+                        if let Some(off) = self.slice_cursor_params.get(&safe_ident(n)) {
+                            s = format!("{s}[{off}..{s}.len()]");
+                        }
+                    } else if let Expr::Cast(_, inner, _) = a {
+                        if let Expr::Ident(n, _) = inner.as_ref() {
+                            if self.slice_cursor_params.contains_key(&safe_ident(n)) {
+                                self.em.diag(
+                                    "M_C_RAW_PTR",
+                                    a.line(),
+                                    format!("cursor-stepped slice `{n}` cast in call requires explicit slice conversion"),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let inner = match a {
+                        Expr::Cast(_, x, _) => x.as_ref(),
+                        other => other,
+                    };
+                    if let Expr::Ident(n, _) = inner {
+                        if self.slice_cursor_params.contains_key(&safe_ident(n)) {
+                            self.em.diag(
+                                "M_C_RAW_PTR",
+                                a.line(),
+                                format!("cursor-stepped slice `{n}` passed to non-slice parameter"),
+                            );
+                        }
+                    }
+                }
+                if param_is_slice
+                    && self.infer_expr_type(a).as_deref().is_some_and(|t| t.starts_with('[') && t.contains(';'))
+                    && !s.ends_with(".as_slice()")
+                {
+                    s.push_str(".as_slice()");
+                }
+            }
+            if mp_set.contains(&i)
+                && !s.starts_with("mut ")
+                && ptypes.get(i).is_some_and(|p| p.ptr_depth > 0 || !p.array_dims.is_empty())
+                && matches!(a, Expr::Ident(..) | Expr::Member { .. } | Expr::Index(..) | Expr::Cast(..))
+            {
+                s = format!("mut {s}");
+            }
+            s
+            })
+            .collect();
+        if let Some(slots) = self.state.functions.get(name) {
+            rendered.extend(slots.iter().map(|slot| format!("mut {slot}")));
+        }
+        format!("{}({})", safe_ident(name), rendered.join(", "))
+    }
+
+    /// Lower safe, exact `memset(&local, 0, sizeof(local))` and typed byte-slice `memcpy`.
+    fn try_lower_mem_intrinsic(&mut self, name: &str, args: &[Expr]) -> Option<String> {
+        match (name, args) {
+            ("memset", [dst, val, size]) => {
+                let fill = eval_simple_int(val)?;
+                if fill != 0 {
+                    return None;
+                }
+                let target = match dst {
+                    Expr::Unary("&", inner, _) => inner.as_ref(),
+                    other => other,
+                };
+                let cty = self.expr_ctype(target)?;
+                let n = match size {
+                    Expr::Sizeof(what, _) => self.eval_sizeof(what)?,
+                    other => usize::try_from(eval_simple_int(other)?).ok()?,
+                };
+                if cty.ptr_depth == 0 && !self.is_union_ctype(&cty) {
+                    if let Some((sz, _)) = self.layout_of_ctype(&cty, &mut BTreeSet::new()) {
+                        if n == sz {
+                            let place = self.render_place_base(target)?;
+                            let zero = self.zero(&cty, &mut BTreeSet::new());
+                            return Some(format!("{place} = {zero}"));
+                        }
+                    }
+                }
+                None
+            }
+            ("memcpy" | "memmove", [dst, src, len]) => {
+                let d_inner = match dst {
+                    Expr::Cast(_, x, _) => x.as_ref(),
+                    other => other,
+                };
+                let s_inner = match src {
+                    Expr::Cast(_, x, _) => x.as_ref(),
+                    other => other,
+                };
+                let dt = self.infer_expr_type(d_inner)?;
+                let st = self.infer_expr_type(s_inner)?;
+                let dst_is_bytes = dt == "[u8]" || dt.starts_with("[u8;");
+                let src_is_bytes = st == "[u8]" || st.starts_with("[u8;") || st == "str";
+                if !dst_is_bytes || !src_is_bytes {
+                    return None;
+                }
+                let i = format!("_c_mc_{}", self.tmp_id);
+                self.tmp_id += 1;
+                let (d, s) = {
+                    let render_byte_ptr = |ctx: &mut Self, expr: &Expr, idx: &str, is_str: bool| -> String {
+                        if let Expr::Binary("+", ptr, off, _) = expr {
+                            let mut b = ctx.render_expr(ptr, None);
+                            if is_str {
+                                b.push_str(".as_bytes()");
+                            }
+                            let o = ctx.render_expr(off, Some("usize"));
+                            format!("{b}[({o}) + ({idx})]")
+                        } else {
+                            let mut b = ctx.render_expr(expr, None);
+                            if is_str {
+                                b.push_str(".as_bytes()");
+                            }
+                            if let Expr::Ident(n, _) = expr {
+                                if let Some(off) = ctx.slice_cursor_params.get(&safe_ident(n)) {
+                                    return format!("{b}[({off}) + ({idx})]");
+                                }
+                            }
+                            format!("{b}[{idx}]")
+                        }
+                    };
+                    let d_elem = render_byte_ptr(self, d_inner, &i, false);
+                    let s_elem = render_byte_ptr(self, s_inner, &i, st == "str");
+                    (d_elem, s_elem)
+                };
+                let n = self.render_expr(len, Some("usize"));
+                if name == "memmove" {
+                    let s_elem_mv = {
+                        if let Expr::Binary("+", ptr, off, _) = s_inner {
+                            let mut b = self.render_expr(ptr, None);
+                            if st == "str" { b.push_str(".as_bytes()"); }
+                            let o = self.render_expr(off, Some("usize"));
+                            format!("{b}[({o}) + ({i})]")
+                        } else {
+                            let mut b = self.render_expr(s_inner, None);
+                            if st == "str" { b.push_str(".as_bytes()"); }
+                            if let Expr::Ident(n, _) = s_inner {
+                                if let Some(off) = self.slice_cursor_params.get(&safe_ident(n)) {
+                                    format!("{b}[({off}) + ({i})]")
+                                } else {
+                                    format!("{b}[{i}]")
+                                }
+                            } else {
+                                format!("{b}[{i}]")
+                            }
+                        }
+                    };
+                    let tmp = format!("_c_mv_{}", self.tmp_id);
+                    self.tmp_id += 1;
+                    let j = format!("_c_mj_{}", self.tmp_id);
+                    self.tmp_id += 1;
+                    let d_mv = d.replace(&i, &j);
+                    Some(format!(
+                        "{{ let mut {tmp}: Vec<u8> = Vec.new(); for {i} in 0usize..({n}) {{ {tmp}.push({s_elem_mv}) }}; for {j} in 0usize..({n}) {{ {d_mv} = {tmp}[{j}] }} }}"
+                    ))
+                } else {
+                    Some(format!("for {i} in 0usize..({n}) {{ {d} = {s} }}"))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn collect_slice_cursor_params(body: &[Stmt], candidates: &BTreeSet<String>) -> Vec<String> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut stepped = BTreeSet::new();
+    let mut disqualified = BTreeSet::new();
+    for st in body {
+        scan_slice_cursor_stmt(st, candidates, &mut stepped, &mut disqualified);
+    }
+    candidates
+        .iter()
+        .filter(|n| stepped.contains(*n) && !disqualified.contains(*n))
+        .cloned()
+        .collect()
+}
+
+fn scan_slice_cursor_stmt(
+    st: &Stmt,
+    candidates: &BTreeSet<String>,
+    stepped: &mut BTreeSet<String>,
+    disqualified: &mut BTreeSet<String>,
+) {
+    match st {
+        Stmt::VarDecl { name, init, .. } => {
+            if candidates.contains(name) {
+                disqualified.insert(name.clone());
+            }
+            if let Some(e) = init {
+                scan_slice_cursor_expr(e, candidates, stepped, disqualified, false);
+            }
+        }
+        Stmt::Enum(vars, _) => {
+            for (_, init) in vars {
+                if let Some(e) = init {
+                    scan_slice_cursor_expr(e, candidates, stepped, disqualified, false);
+                }
+            }
+        }
+        Stmt::Declarations(body) | Stmt::Block(body, _) => {
+            for s in body {
+                scan_slice_cursor_stmt(s, candidates, stepped, disqualified);
+            }
+        }
+        Stmt::If { cond, then_s, else_s, .. } => {
+            scan_slice_cursor_expr(cond, candidates, stepped, disqualified, false);
+            scan_slice_cursor_stmt(then_s, candidates, stepped, disqualified);
+            if let Some(s) = else_s {
+                scan_slice_cursor_stmt(s, candidates, stepped, disqualified);
+            }
+        }
+        Stmt::While { cond, body, .. } | Stmt::DoWhile { cond, body, .. } => {
+            scan_slice_cursor_expr(cond, candidates, stepped, disqualified, false);
+            scan_slice_cursor_stmt(body, candidates, stepped, disqualified);
+        }
+        Stmt::For { init, cond, step, body, .. } => {
+            if let Some(s) = init {
+                scan_slice_cursor_stmt(s, candidates, stepped, disqualified);
+            }
+            if let Some(e) = cond {
+                scan_slice_cursor_expr(e, candidates, stepped, disqualified, false);
+            }
+            if let Some(e) = step {
+                scan_slice_cursor_expr(e, candidates, stepped, disqualified, false);
+            }
+            scan_slice_cursor_stmt(body, candidates, stepped, disqualified);
+        }
+        Stmt::Switch { expr, cases, .. } => {
+            scan_slice_cursor_expr(expr, candidates, stepped, disqualified, false);
+            for s in cases.iter().flat_map(|c| &c.body) {
+                scan_slice_cursor_stmt(s, candidates, stepped, disqualified);
+            }
+        }
+        Stmt::Label(_, s, _) => scan_slice_cursor_stmt(s, candidates, stepped, disqualified),
+        Stmt::Return(Some(e), _) | Stmt::Expr(e, _) => {
+            scan_slice_cursor_expr(e, candidates, stepped, disqualified, false);
+        }
+        Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Goto(..) | Stmt::Asm(..) | Stmt::Empty(_) => {}
+    }
+}
+
+fn scan_slice_cursor_expr(
+    e: &Expr,
+    candidates: &BTreeSet<String>,
+    stepped: &mut BTreeSet<String>,
+    disqualified: &mut BTreeSet<String>,
+    allow_ident: bool,
+) {
+    match e {
+        Expr::Ident(n, _) if candidates.contains(n) && !allow_ident => {
+            disqualified.insert(n.clone());
+        }
+        Expr::Binary("+=" | "-=", lhs, rhs, _) if matches!(lhs.as_ref(), Expr::Ident(n, _) if candidates.contains(n)) => {
+            if let Expr::Ident(n, _) = lhs.as_ref() {
+                stepped.insert(n.clone());
+            }
+            scan_slice_cursor_expr(rhs, candidates, stepped, disqualified, false);
+        }
+        Expr::Index(base, idx, _) => {
+            scan_slice_cursor_expr(base, candidates, stepped, disqualified, true);
+            scan_slice_cursor_expr(idx, candidates, stepped, disqualified, false);
+        }
+        Expr::Cast(_, inner, _) => {
+            scan_slice_cursor_expr(inner, candidates, stepped, disqualified, allow_ident);
+        }
+        Expr::Call(callee, args, _) => {
+            scan_slice_cursor_expr(callee, candidates, stepped, disqualified, false);
+            for a in args {
+                scan_slice_cursor_expr(a, candidates, stepped, disqualified, true);
+            }
+        }
+        Expr::Binary(_, a, b, _) | Expr::ArrayDesignated(a, b, _) => {
+            scan_slice_cursor_expr(a, candidates, stepped, disqualified, false);
+            scan_slice_cursor_expr(b, candidates, stepped, disqualified, false);
+        }
+        Expr::Ternary(a, b, c, _) => {
+            scan_slice_cursor_expr(a, candidates, stepped, disqualified, false);
+            scan_slice_cursor_expr(b, candidates, stepped, disqualified, false);
+            scan_slice_cursor_expr(c, candidates, stepped, disqualified, false);
+        }
+        Expr::InitList(items, _) => {
+            for x in items {
+                scan_slice_cursor_expr(x, candidates, stepped, disqualified, false);
+            }
+        }
+        Expr::Designated(_, x, _) | Expr::Unary(_, x, _) | Expr::Postfix(_, x, _) | Expr::Member { base: x, .. } => {
+            scan_slice_cursor_expr(x, candidates, stepped, disqualified, false);
+        }
+        Expr::Ident(..) | Expr::Int(..) | Expr::Float(..) | Expr::Char(..) | Expr::Str(..) | Expr::Sizeof(..) => {}
+    }
+}
+
+fn scan_standalone_unions_stmts(
+    stmts: &[Stmt],
+    raw_unions: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::VarDecl { ty, init, .. } => {
+                let id = ctype_base_ident(ty);
+                if ty.is_union || raw_unions.contains(&id) {
+                    out.insert(id);
+                }
+                if let Some(e) = init {
+                    scan_standalone_unions_expr(e, raw_unions, out);
+                }
+            }
+            Stmt::Declarations(ss) | Stmt::Block(ss, _) => {
+                scan_standalone_unions_stmts(ss, raw_unions, out);
+            }
+            Stmt::If { cond, then_s, else_s, .. } => {
+                scan_standalone_unions_expr(cond, raw_unions, out);
+                scan_standalone_unions_stmts(std::slice::from_ref(then_s.as_ref()), raw_unions, out);
+                if let Some(el) = else_s {
+                    scan_standalone_unions_stmts(std::slice::from_ref(el.as_ref()), raw_unions, out);
+                }
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                scan_standalone_unions_expr(cond, raw_unions, out);
+                scan_standalone_unions_stmts(std::slice::from_ref(body.as_ref()), raw_unions, out);
+            }
+            Stmt::For { init, cond, step, body, .. } => {
+                if let Some(i) = init {
+                    scan_standalone_unions_stmts(std::slice::from_ref(i.as_ref()), raw_unions, out);
+                }
+                if let Some(c) = cond {
+                    scan_standalone_unions_expr(c, raw_unions, out);
+                }
+                if let Some(s) = step {
+                    scan_standalone_unions_expr(s, raw_unions, out);
+                }
+                scan_standalone_unions_stmts(std::slice::from_ref(body.as_ref()), raw_unions, out);
+            }
+            Stmt::Switch { expr, cases, .. } => {
+                scan_standalone_unions_expr(expr, raw_unions, out);
+                for c in cases {
+                    scan_standalone_unions_stmts(&c.body, raw_unions, out);
+                }
+            }
+            Stmt::Label(_, inner, _) => {
+                scan_standalone_unions_stmts(std::slice::from_ref(inner.as_ref()), raw_unions, out);
+            }
+            Stmt::Return(Some(e), _) | Stmt::Expr(e, _) => {
+                scan_standalone_unions_expr(e, raw_unions, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_standalone_unions_expr(
+    e: &Expr,
+    raw_unions: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match e {
+        Expr::Cast(ty, inner, _) => {
+            let id = ctype_base_ident(ty);
+            if ty.is_union || raw_unions.contains(&id) {
+                out.insert(id);
+            }
+            scan_standalone_unions_expr(inner, raw_unions, out);
+        }
+        Expr::Sizeof(what, _) => {
+            if let Some(ty) = parse_sizeof_ctype(what) {
+                let id = ctype_base_ident(&ty);
+                if ty.is_union || raw_unions.contains(&id) {
+                    out.insert(id);
+                }
+            }
+        }
+        Expr::InitList(es, _) => {
+            for x in es {
+                scan_standalone_unions_expr(x, raw_unions, out);
+            }
+        }
+        Expr::Call(f, args, _) => {
+            scan_standalone_unions_expr(f, raw_unions, out);
+            for a in args {
+                scan_standalone_unions_expr(a, raw_unions, out);
+            }
+        }
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::ArrayDesignated(a, b, _) => {
+            scan_standalone_unions_expr(a, raw_unions, out);
+            scan_standalone_unions_expr(b, raw_unions, out);
+        }
+        Expr::Ternary(a, b, c, _) => {
+            scan_standalone_unions_expr(a, raw_unions, out);
+            scan_standalone_unions_expr(b, raw_unions, out);
+            scan_standalone_unions_expr(c, raw_unions, out);
+        }
+        Expr::Designated(_, x, _)
+        | Expr::Unary(_, x, _)
+        | Expr::Postfix(_, x, _)
+        | Expr::Member { base: x, .. } => scan_standalone_unions_expr(x, raw_unions, out),
+        _ => {}
+    }
+}
+
+/// Detect a single trailing cleanup label `L:` where every `goto L;` jumps
+/// forward and normal control flow falls through into `L:` (never an
+/// error-only label bypassed by an earlier `return`).
+fn split_cleanup_goto(body: &[Stmt]) -> Option<(&[Stmt], String, Vec<Stmt>)> {
+    let label_pos = body.iter().position(|s| matches!(s, Stmt::Label(..)))?;
+    if label_pos == 0 {
+        return None;
+    }
+    let Stmt::Label(label, first_cleanup, _) = &body[label_pos] else {
+        return None;
+    };
+    let prefix = &body[..label_pos];
+    // Reject if prefix ends with an unconditional return/goto (error-only jump target).
+    if matches!(prefix.last(), Some(Stmt::Return(..))) {
+        return None;
+    }
+    let mut gotos = BTreeSet::new();
+    collect_gotos(prefix, &mut gotos);
+    if gotos.len() != 1 || !gotos.contains(label) || has_goto_in_nested_breakable(prefix, label, false) {
+        return None;
+    }
+    let mut cleanup_gotos = BTreeSet::new();
+    let mut cleanup = Vec::with_capacity(body.len() - label_pos);
+    cleanup.push((**first_cleanup).clone());
+    cleanup.extend(body[label_pos + 1..].iter().cloned());
+    if has_any_label(&cleanup) || has_any_label(prefix) {
+        return None;
+    }
+    collect_gotos(&cleanup, &mut cleanup_gotos);
+    if !cleanup_gotos.is_empty() {
+        return None;
+    }
+    Some((prefix, label.clone(), cleanup))
+}
+
+fn collect_gotos(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for st in stmts {
+        match st {
+            Stmt::Goto(lbl, _) => {
+                out.insert(lbl.clone());
+            }
+            Stmt::Block(ss, _) | Stmt::Declarations(ss) => collect_gotos(ss, out),
+            Stmt::If { then_s, else_s, .. } => {
+                collect_gotos(std::slice::from_ref(then_s.as_ref()), out);
+                if let Some(el) = else_s {
+                    collect_gotos(std::slice::from_ref(el.as_ref()), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+                collect_gotos(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases {
+                    collect_gotos(&c.body, out);
+                }
+            }
+            Stmt::Label(_, inner, _) => collect_gotos(std::slice::from_ref(inner.as_ref()), out),
+            _ => {}
+        }
+    }
+}
+
+fn has_goto_in_nested_breakable(stmts: &[Stmt], label: &str, in_breakable: bool) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Goto(l, _) => in_breakable && l == label,
+        Stmt::Block(ss, _) | Stmt::Declarations(ss) => {
+            has_goto_in_nested_breakable(ss, label, in_breakable)
+        }
+        Stmt::If { then_s, else_s, .. } => {
+            has_goto_in_nested_breakable(std::slice::from_ref(then_s.as_ref()), label, in_breakable)
+                || else_s.as_ref().is_some_and(|e| {
+                    has_goto_in_nested_breakable(std::slice::from_ref(e.as_ref()), label, in_breakable)
+                })
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+            has_goto_in_nested_breakable(std::slice::from_ref(body.as_ref()), label, true)
+        }
+        Stmt::Switch { cases, .. } => cases
+            .iter()
+            .any(|c| has_goto_in_nested_breakable(&c.body, label, true)),
+        _ => false,
+    })
+}
+
+fn collect_call_args_stmts<'a>(stmts: &'a [Stmt], out: &mut Vec<(&'a str, &'a [Expr])>) {
+    for st in stmts {
+        match st {
+            Stmt::VarDecl { init: Some(e), .. } | Stmt::Return(Some(e), _) | Stmt::Expr(e, _) => {
+                collect_call_args_expr(e, out);
+            }
+            Stmt::Block(ss, _) | Stmt::Declarations(ss) => collect_call_args_stmts(ss, out),
+            Stmt::If { cond, then_s, else_s, .. } => {
+                collect_call_args_expr(cond, out);
+                collect_call_args_stmts(std::slice::from_ref(then_s.as_ref()), out);
+                if let Some(el) = else_s {
+                    collect_call_args_stmts(std::slice::from_ref(el.as_ref()), out);
+                }
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                collect_call_args_expr(cond, out);
+                collect_call_args_stmts(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::For { init, cond, step, body, .. } => {
+                if let Some(i) = init { collect_call_args_stmts(std::slice::from_ref(i.as_ref()), out); }
+                if let Some(c) = cond { collect_call_args_expr(c, out); }
+                if let Some(s) = step { collect_call_args_expr(s, out); }
+                collect_call_args_stmts(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::Switch { expr, cases, .. } => {
+                collect_call_args_expr(expr, out);
+                for c in cases { collect_call_args_stmts(&c.body, out); }
+            }
+            Stmt::Label(_, inner, _) => collect_call_args_stmts(std::slice::from_ref(inner.as_ref()), out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_call_args_expr<'a>(e: &'a Expr, out: &mut Vec<(&'a str, &'a [Expr])>) {
+    match e {
+        Expr::Call(callee, args, _) => {
+            if let Expr::Ident(n, _) = callee.as_ref() {
+                out.push((n.as_str(), args.as_slice()));
+            } else {
+                collect_call_args_expr(callee, out);
+            }
+            for a in args { collect_call_args_expr(a, out); }
+        }
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::ArrayDesignated(a, b, _) => {
+            collect_call_args_expr(a, out);
+            collect_call_args_expr(b, out);
+        }
+        Expr::Ternary(a, b, c, _) => {
+            collect_call_args_expr(a, out);
+            collect_call_args_expr(b, out);
+            collect_call_args_expr(c, out);
+        }
+        Expr::Unary(_, x, _) | Expr::Postfix(_, x, _) | Expr::Cast(_, x, _) | Expr::Designated(_, x, _) | Expr::Member { base: x, .. } => {
+            collect_call_args_expr(x, out);
+        }
+        Expr::InitList(es, _) => { for x in es { collect_call_args_expr(x, out); } }
+        _ => {}
+    }
+}
+
+fn has_any_label(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Label(..) => true,
+        Stmt::Block(ss, _) | Stmt::Declarations(ss) => has_any_label(ss),
+        Stmt::If { then_s, else_s, .. } => {
+            has_any_label(std::slice::from_ref(then_s.as_ref()))
+                || else_s
+                    .as_ref()
+                    .is_some_and(|e| has_any_label(std::slice::from_ref(e.as_ref())))
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+            has_any_label(std::slice::from_ref(body.as_ref()))
+        }
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| has_any_label(&c.body)),
+        _ => false,
+    })
 }

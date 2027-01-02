@@ -385,13 +385,19 @@ pub(super) fn std_fn_ret_type(name: &str) -> Option<&'static str> {
 fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
     let bytes = after.as_bytes();
     let mut i = 0usize;
+    let left_align = if bytes.get(i) == Some(&b'-') {
+        i += 1;
+        true
+    } else {
+        false
+    };
     let plus = if bytes.get(i) == Some(&b'+') {
         i += 1;
         true
     } else {
         false
     };
-    let zero_pad = if bytes.get(i) == Some(&b'0') {
+    let zero_pad = if !left_align && bytes.get(i) == Some(&b'0') {
         i += 1;
         true
     } else {
@@ -433,6 +439,12 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
     let len = if after[i..].starts_with("ll") {
         i += 2;
         "ll"
+    } else if after[i..].starts_with("hh") {
+        i += 2;
+        "hh"
+    } else if bytes.get(i) == Some(&b'h') {
+        i += 1;
+        "h"
     } else if bytes.get(i) == Some(&b'l') {
         i += 1;
         "l"
@@ -449,7 +461,7 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
             match len {
                 "ll" | "l" => "i64",
                 "z" => "isize",
-                "" => "i32",
+                "" | "h" | "hh" => "i32",
                 _ => return None,
             },
             "",
@@ -460,7 +472,7 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
             match len {
                 "ll" | "l" => "u64",
                 "z" => "usize",
-                "" => "u32",
+                "" | "h" | "hh" => "u32",
                 _ => return None,
             },
             "",
@@ -471,7 +483,7 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
             match len {
                 "ll" | "l" => "u64",
                 "z" => "usize",
-                "" => "u32",
+                "" | "h" | "hh" => "u32",
                 _ => return None,
             },
             "x",
@@ -482,7 +494,7 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
             match len {
                 "ll" | "l" => "u64",
                 "z" => "usize",
-                "" => "u32",
+                "" | "h" | "hh" => "u32",
                 _ => return None,
             },
             "X",
@@ -491,10 +503,11 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
         ),
         'f' if len.is_empty() || len == "l" => ("f64", "", false, true),
         's' if len.is_empty() && !plus && !zero_pad && precision.is_none() => {
-            let fmt = width.map(|w| format!(">{w}")).unwrap_or_default();
+            let align = if left_align { '<' } else { '>' };
+            let fmt = width.map(|w| format!("{align}{w}")).unwrap_or_default();
             return Some((i, "str", if fmt.is_empty() { fmt } else { format!(":{fmt}") }));
         }
-        'c' if len.is_empty() && !plus && !zero_pad && width.is_none() && precision.is_none() => {
+        'c' if len.is_empty() && !plus && !zero_pad && !left_align && width.is_none() && precision.is_none() => {
             return Some((i, "u8", String::new()));
         }
         _ => return None,
@@ -507,7 +520,7 @@ fn parse_printf_spec(after: &str) -> Option<(usize, &'static str, String)> {
     }
     let mut spec = String::new();
     if width.is_some() && !zero_pad {
-        spec.push('>');
+        spec.push(if left_align { '<' } else { '>' });
     }
     if plus {
         spec.push('+');

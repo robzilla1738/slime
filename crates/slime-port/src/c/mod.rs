@@ -41,6 +41,7 @@ pub(crate) struct Translation {
     label: String,
     is_test: bool,
     imports: std::collections::BTreeMap<usize, String>,
+    skip_fn_counts: std::collections::BTreeSet<usize>,
 }
 
 pub(crate) fn prepare(
@@ -53,6 +54,19 @@ pub(crate) fn prepare(
     let input = includes::expand(root, path_label, src)?;
     let (unit, comments) = parse_source(&input.source, path_label)?;
     let imports = headers.register(&unit, &input)?;
+    // When a file `#include`s another `.c` translation unit (e.g. unity tests
+    // including `../cJSON.c`), do not double-count that unit's functions here.
+    let skip_fn_counts = unit
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Fn(f) if f.body.is_some() => input
+                .header(f.line)
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("c"))
+                .map(|_| f.line),
+            _ => None,
+        })
+        .collect();
     Ok(Translation {
         unit,
         comments,
@@ -60,6 +74,7 @@ pub(crate) fn prepare(
         label: path_label.to_owned(),
         is_test: is_test_file,
         imports,
+        skip_fn_counts,
     })
 }
 
@@ -90,7 +105,7 @@ pub(crate) fn link(
     );
     files.into_iter().zip(plans).map(move |(file, mut plan)| {
         plan.opaque_addresses = opaque_addresses;
-        let (module, referenced) = emit::emit_linked(
+        let (mut module, referenced) = emit::emit_linked(
             &file.unit,
             file.comments,
             file.len,
@@ -99,6 +114,9 @@ pub(crate) fn link(
             &file.imports,
             plan,
         );
+        if !file.skip_fn_counts.is_empty() {
+            module.functions.retain(|f| !file.skip_fn_counts.contains(&f.line));
+        }
         let caps = module.capabilities.clone();
         (
             module,

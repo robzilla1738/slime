@@ -52,8 +52,17 @@ fn compatible(a: &Item, b: &Item) -> bool {
                 is_union: v,
                 ..
             },
-        ) => x == y && u == v,
+        ) => (x == y && u == v) || (u == v && (x.is_empty() || y.is_empty())),
         (Item::Typedef { ty: x, .. }, Item::Typedef { ty: y, .. }) => x == y,
+        // C self-typedef forward declaration (`typedef struct Foo Foo;`) before `struct Foo { ... };`.
+        (Item::Typedef { name, ty, .. }, Item::Struct { name: sname, is_union, .. })
+        | (Item::Struct { name: sname, is_union, .. }, Item::Typedef { name, ty, .. }) => {
+            name == sname
+                && ty.ptr_depth == 0
+                && ty.array_dims.is_empty()
+                && ty.base == *sname
+                && (ty.is_struct != *is_union)
+        }
         _ => false,
     }
 }
@@ -88,6 +97,17 @@ impl Headers {
                     "inconsistent C declaration for {name} in {}",
                     path.display()
                 )));
+            }
+            let upgrade = matches!(
+                (&*stored, item),
+                (Item::Typedef { .. }, Item::Struct { .. })
+            ) || matches!(
+                (&*stored, item),
+                (Item::Struct { fields: x, .. }, Item::Struct { fields: y, .. })
+                    if x.is_empty() && !y.is_empty()
+            );
+            if upgrade {
+                *stored = item.clone();
             }
             let mut depend = |base: &String| {
                 if let Some(&other) = locations.get(base) {
