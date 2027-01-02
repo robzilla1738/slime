@@ -400,13 +400,15 @@ fn interpolate(src: Plane, x: i32, y: i32, fx: usize, fy: usize, taps: usize, fi
     sum >> 6u32
 }
 
-fn sample(src: Plane, px: usize, py: usize, mv: Vector, color: bool) -> i32 {
-    let bits = if color { 3u32 } else { 2u32 }
-    let mask = (1i32 << bits) - 1i32
-    let sx = px.to_i32() + (mv.x >> bits)
-    let sy = py.to_i32() + (mv.y >> bits)
-    let fx = (mv.x & mask).to_usize()
-    let fy = (mv.y & mask).to_usize()
+fn sample(src: Plane, px: usize, py: usize, mv: Vector, color: bool, sub_x: usize, sub_y: usize) -> i32 {
+    let bits_x = if color && sub_x == 2usize { 3u32 } else { 2u32 }
+    let bits_y = if color && sub_y == 2usize { 3u32 } else { 2u32 }
+    let mask_x = (1i32 << bits_x) - 1i32
+    let mask_y = (1i32 << bits_y) - 1i32
+    let sx = px.to_i32() + (mv.x >> bits_x)
+    let sy = py.to_i32() + (mv.y >> bits_y)
+    let fx = ((mv.x & mask_x) << (if bits_x == 2u32 && color { 1u32 } else { 0u32 })).to_usize()
+    let fy = ((mv.y & mask_y) << (if bits_y == 2u32 && color { 1u32 } else { 0u32 })).to_usize()
     if fx == 0usize && fy == 0usize {
         src.read(clamp(sy, src.height) * src.width + clamp(sx, src.width)) << (6u32 - src.extra)
     } else if color { interpolate(src, sx, sy, fx, fy, 4usize, CHROMA) }
@@ -416,14 +418,17 @@ fn sample(src: Plane, px: usize, py: usize, mv: Vector, color: bool) -> i32 {
 // Keep 14 bits of internal precision until both predictors are combined. Rounding
 // each direction individually introduces drift in later reference pictures.
 pub fn compensate(mut plane: Plane, refs: [Picture], lists: Lists, grid: [Cell],
-                  x: usize, y: usize, size: usize, component: usize) {
-    let sub = if component == 0usize { 1usize } else { 2usize }
-    let n = size / sub
-    for j in 0usize..n {
-        for i in 0usize..n {
-            let px = x / sub + i
-            let py = y / sub + j
-            let mv = grid[py * sub / 4usize * (plane.width * sub / 4usize) + px * sub / 4usize].mv
+                  x: usize, y: usize, size: usize, component: usize, sub_x: usize, sub_y: usize) {
+    let sx = if component == 0usize { 1usize } else { sub_x }
+    let sy = if component == 0usize { 1usize } else { sub_y }
+    let nw = size / sx
+    let nh = size / sy
+    let grid_stride = plane.width * sx / 4usize
+    for j in 0usize..nh {
+        for i in 0usize..nw {
+            let px = x / sx + i
+            let py = y / sy + j
+            let mv = grid[py * sy / 4usize * grid_stride + px * sx / 4usize].mv
             let mut value = 0i32
             let mut offset = 0i32
             let mut shift = 0u32
@@ -431,9 +436,9 @@ pub fn compensate(mut plane: Plane, refs: [Picture], lists: Lists, grid: [Cell],
                 let v = mv.lanes[list]
                 if v.dist == 0i32 { continue }
                 let slot = lists.slots[list][v.index]
-                let raw = if component == 0usize { sample(refs[slot].y, px, py, v, false) }
-                          else if component == 1usize { sample(refs[slot].u, px, py, v, true) }
-                          else { sample(refs[slot].v, px, py, v, true) }
+                let raw = if component == 0usize { sample(refs[slot].y, px, py, v, false, 1usize, 1usize) }
+                          else if component == 1usize { sample(refs[slot].u, px, py, v, true, sub_x, sub_y) }
+                          else { sample(refs[slot].v, px, py, v, true, sub_x, sub_y) }
                 let w = lists.weights[list][v.index][component]
                 value += w.factor * raw
                 offset += w.offset << plane.extra
@@ -445,5 +450,5 @@ pub fn compensate(mut plane: Plane, refs: [Picture], lists: Lists, grid: [Cell],
             plane.write(py * plane.width + px, result)
         }
     }
-    plane.mark(x / sub, y / sub, n)
+    plane.mark(x / sx, y / sy, nw, nh)
 }

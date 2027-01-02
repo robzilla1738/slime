@@ -1707,7 +1707,7 @@ fn decode_picture(payload: [u8], mut state: Vp8State) -> Result<usize, MediaErro
         pi += 1usize
     }
 
-    // Loop filter pass (Section 15)
+    // Loop filter pass (Section 15; RFC 6386 §9.1: version does not override header filter settings)
     mby = 0usize
     while mby < mb_rows {
         let mut mbx = 0usize
@@ -1732,10 +1732,14 @@ fn decode_picture(payload: [u8], mut state: Vp8State) -> Result<usize, MediaErro
     let planes = Planes { y: y_plane, u: u_plane, v: v_plane }
     if slot == state.frames.len() { state.frames.push(planes) }
     else { state.frames[slot] = planes }
-    if copy_alt == 1u32 { state.slots[3usize] = state.slots[1usize] }
-    if copy_alt == 2u32 { state.slots[3usize] = state.slots[2usize] }
-    if copy_golden == 1u32 { state.slots[2usize] = state.slots[1usize] }
-    if copy_golden == 2u32 { state.slots[2usize] = state.slots[3usize] }
+    // Snapshot prior reference slots so simultaneous copy_golden/copy_alt swaps read old slots.
+    let prev_last = state.slots[1usize]
+    let prev_golden = state.slots[2usize]
+    let prev_alt = state.slots[3usize]
+    if copy_alt == 1u32 { state.slots[3usize] = prev_last }
+    if copy_alt == 2u32 { state.slots[3usize] = prev_golden }
+    if copy_golden == 1u32 { state.slots[2usize] = prev_last }
+    if copy_golden == 2u32 { state.slots[2usize] = prev_alt }
     if refresh_alt { state.slots[3usize] = slot }
     if refresh_golden { state.slots[2usize] = slot }
     if refresh_last { state.slots[1usize] = slot }

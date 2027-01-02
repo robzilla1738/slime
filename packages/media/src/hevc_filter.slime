@@ -195,12 +195,12 @@ pub fn read_offsets(mut r: Cabac, offsets: [Offsets], rs: usize, cols: usize,
 
 fn sign(v: i32) -> i32 { if v > 0i32 { 1i32 } else if v < 0i32 { -1i32 } else { 0i32 } }
 
-fn sample_ok(cells: [FilterCell], tile_across: bool, cur: FilterCell, cols: usize, n: usize, nx: usize, ny: usize) -> bool {
-    let other = cells[(ny / n) * cols + nx / n]
+fn sample_ok(cells: [FilterCell], tile_across: bool, cur: FilterCell, cols: usize, n_x: usize, n_y: usize, nx: usize, ny: usize) -> bool {
+    let other = cells[(ny / n_y) * cols + nx / n_x]
     can_filter(cur, other, tile_across)
 }
 
-fn adjust(plane: Plane, saved: [i32], cells: [FilterCell], tile_across: bool, cols: usize, n: usize,
+fn adjust(plane: Plane, saved: [i32], cells: [FilterCell], tile_across: bool, cols: usize, n_x: usize, n_y: usize,
           x: usize, y: usize, a: Offset) -> i32 {
     let w = plane.width
     let h = plane.height
@@ -213,19 +213,19 @@ fn adjust(plane: Plane, saved: [i32], cells: [FilterCell], tile_across: bool, co
     } else if a.kind == 2usize {
         if a.start != 1usize && (x == 0usize || x + 1usize == w) { return value }
         if a.start != 0usize && (y == 0usize || y + 1usize == h) { return value }
-        let cur = cells[(y / n) * cols + x / n]
+        let cur = cells[(y / n_y) * cols + x / n_x]
         let mut p = 0i32
         let mut q = 0i32
         if a.start == 0usize {
-            if !sample_ok(cells, tile_across, cur, cols, n, x - 1usize, y) ||
-               !sample_ok(cells, tile_across, cur, cols, n, x + 1usize, y) { return value }
+            if !sample_ok(cells, tile_across, cur, cols, n_x, n_y, x - 1usize, y) ||
+               !sample_ok(cells, tile_across, cur, cols, n_x, n_y, x + 1usize, y) { return value }
             p = saved[row + x - 1usize]
             q = saved[row + x + 1usize]
         } else {
             let left = if a.start == 1usize { x } else if a.start == 2usize { x - 1usize } else { x + 1usize }
             let right = x * 2usize - left
-            if !sample_ok(cells, tile_across, cur, cols, n, left, y - 1usize) ||
-               !sample_ok(cells, tile_across, cur, cols, n, right, y + 1usize) { return value }
+            if !sample_ok(cells, tile_across, cur, cols, n_x, n_y, left, y - 1usize) ||
+               !sample_ok(cells, tile_across, cur, cols, n_x, n_y, right, y + 1usize) { return value }
             p = saved[w - row + left]
             q = plane.read((y + 1usize) * w + right)
         }
@@ -239,20 +239,20 @@ fn adjust(plane: Plane, saved: [i32], cells: [FilterCell], tile_across: bool, co
 // Keep only two rows of pre-offset samples. The row below has not yet
 // been modified. Classifying against filtered neighbors causes visible drift.
 pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], cells: [FilterCell],
-                     tile_across: bool, n: usize, component: usize) {
+                     tile_across: bool, n_x: usize, n_y: usize, sub_x: usize, sub_y: usize, component: usize) {
     let mut saved: Vec<i32> = Vec.new()
     for i in 0usize..(plane.width * 2usize) { saved.push(0i32) }
-    let cols = (plane.width + n - 1usize) / n
-    let step = if component == 0usize { 4usize } else { 2usize }
+    let cols = (plane.width + n_x - 1usize) / n_x
+    let grid_stride = plane.width * sub_x / 4usize
     for y in 0usize..plane.height {
         let pos = y * plane.width
         let row = (y % 2usize) * plane.width
         for x in 0usize..plane.width { saved[row + x] = plane.read(pos + x) }
         for x in 0usize..plane.width {
-            if grid[y / step * (plane.width / step) + x / step].bypass { continue }
-            let set = offsets[y / n * cols + x / n]
+            if grid[(y * sub_y / 4usize) * grid_stride + x * sub_x / 4usize].bypass { continue }
+            let set = offsets[(y / n_y) * cols + x / n_x]
             let item = if component == 0usize { set.y } else if component == 1usize { set.u } else { set.v }
-            let value = adjust(plane, saved.as_slice(), cells, tile_across, cols, n, x, y, item)
+            let value = adjust(plane, saved.as_slice(), cells, tile_across, cols, n_x, n_y, x, y, item)
             plane.write(pos + x, value)
         }
     }
