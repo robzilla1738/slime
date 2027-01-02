@@ -100,6 +100,9 @@ impl<'m> Vm<'m> {
                 };
                 if cap > 0 {
                     self.record_alloc(layout::table_requested_bytes(self.module, table_id.0, owner.capacity));
+                    if self.module.is_buffer_copy(*table_id) {
+                        self.buffer_copies = self.buffer_copies.saturating_add(1);
+                    }
                 }
                 if tt.buffer.is_none() {
                     owner.arena_id = self.next_arena_id;

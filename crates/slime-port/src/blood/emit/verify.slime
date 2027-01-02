@@ -1,0 +1,202 @@
+// Fresh scalar tape campaigns. A proof carries the consumed witness, including
+// its final replay notes, so a wrong failure cannot satisfy a mutation check.
+view struct _BloodTrials { name: str, seed: u64, trials: u64, shrink_replays: u64 }
+struct _BloodProof {
+    suite: String,
+    accepted: u64,
+    rejected: u64,
+    violated: bool,
+    trial_seed: u64,
+    replay: _BloodTape,
+}
+impl _BloodProof {
+    fn assert_ok(self) { assert !self.violated && self.accepted != 0u64 }
+    fn assert_violated(self) { assert self.violated }
+}
+struct _BloodBreak { mutant: String, caught: bool }
+fn _blood_breaks(label: str, proof: _BloodProof, op: Option<str>, kind: Option<str>) -> _BloodBreak {
+    let right_op = match op { .Some(x) => x == "property", .None => true }
+    let right_kind = match kind { .Some(y) => y == "falsified", .None => true }
+    _BloodBreak { mutant: String.from(label), caught: proof.violated && right_op && right_kind }
+}
+fn _blood_all_break(checks: Vec<_BloodBreak>) {
+    assert checks.len() > 0usize
+    for i in 0usize..checks.len() { assert checks[i].caught }
+}
+
+fn _blood_note_bytes(mut t: _BloodTape, data: [u8]) {
+    for i in 0usize..data.len() { t.notes.push(data[i]) }
+}
+fn _blood_note_key(mut t: _BloodTape, key: str) {
+    if t.notes.len() != 0usize { _blood_note_bytes(mut t, ", ".as_bytes()) }
+    _blood_note_bytes(mut t, key.as_bytes())
+    t.notes.push(61u8)
+}
+fn _blood_note_u64(mut t: _BloodTape, key: str, n: u64) {
+    if !t.tracing { return }
+    _blood_note_key(mut t, key)
+    let mut bytes = [0u8; 20]
+    let count = _blood_write_decimal(mut bytes, 0u64, n)
+    _blood_note_bytes(mut t, bytes[..count.to_usize()])
+}
+fn _blood_note_bool(mut t: _BloodTape, key: str, flag: bool) {
+    if !t.tracing { return }
+    _blood_note_key(mut t, key)
+    let word = if flag { "true" } else { "false" }
+    _blood_note_bytes(mut t, word.as_bytes())
+}
+
+fn _blood_trial_base(seed: u64, suite: str) -> _BloodRng {
+    let mut h = seed
+    if h == 0u64 {
+        h = 14695981039346656037u64
+        let bytes = suite.as_bytes()
+        for i in 0usize..bytes.len() {
+            h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        }
+        if h == 0u64 { h = 1u64 }
+    }
+    let mut r = _BloodRng { state: h.wrapping_sub(11400714819323198485u64) }
+    _BloodRng { state: _blood_next(mut r) }
+}
+
+fn _blood_precedes(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return a.len() < b.len() }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+struct _BloodReduction {
+    best: Vec<u64>,
+    left: u64,
+    changed: bool,
+}
+
+// A width drift can repair a nonzero draw to zero. A short input may
+// extend once with zeros only when the resulting tape still precedes best.
+fn _blood_try_draws(mut s: _BloodReduction, take candidate: Vec<u64>, refresh: bool,
+                     body: fn(mut _BloodTape) -> bool) -> bool {
+    let mut extended = false
+    let mut data = candidate
+    while s.left > 0u64 {
+        s.left -= 1u64
+        let mut t = _blood_fresh(0u64, false, false)
+        t.strict = true
+        swap(mut t.draws, mut data)
+        let held = body(mut t)
+        if t.rejected || held || t.at > s.best.len().to_u64() { return false }
+        swap(mut t.draws, mut data)
+        if t.drift {
+            if t.drift_at < data.len() {
+                data[t.drift_at] = 0u64
+            } else {
+                if extended { return false }
+                while data.len().to_u64() < t.at { data.push(0u64) }
+                if !_blood_precedes(data,s.best) { return false }
+                extended = true
+            }
+        } else {
+            data.truncate(t.at.to_usize())
+            if !_blood_precedes(data, s.best) && !refresh { return false }
+            swap(mut s.best, mut data)
+            if !refresh { s.changed = true }
+            return true
+        }
+    }
+    false
+}
+
+fn _blood_set_draw(mut s: _BloodReduction, at: usize, value: u64,
+                   body: fn(mut _BloodTape) -> bool) -> bool {
+    let mut data = s.best.clone()
+    data[at] = value
+    _blood_try_draws(mut s, take data, false, body)
+}
+
+// No collection marks are produced by scalar generators. Their ShortLex
+// passes are contiguous deletion, zero, binary reduction and small-value scan.
+fn _blood_shrink(mut s: _BloodReduction, body: fn(mut _BloodTape) -> bool) {
+    let first = s.best.clone()
+    let _ = _blood_try_draws(mut s, take first, true, body)
+    while s.left > 0u64 {
+        s.changed = false
+        let mut chunk = s.best.len() / 2usize
+        let mut i = 0usize
+        while chunk > 0usize && s.best.len() > 1usize && s.left > 0u64 {
+            if i >= s.best.len() || (i == 0usize && chunk >= s.best.len()) {
+                chunk /= 2usize
+                i = 0usize
+                continue
+            }
+            let mut kept: Vec<u64> = Vec.with_capacity(s.best.len())
+            for j in 0usize..s.best.len() {
+                if j < i || j >= i + chunk { kept.push(s.best[j]) }
+            }
+            if !_blood_try_draws(mut s, take kept, false, body) { i += chunk }
+        }
+        i = 0usize
+        while i < s.best.len() && s.left > 0u64 {
+            if s.best[i] != 0u64 { let _ = _blood_set_draw(mut s, i, 0u64, body) }
+            i += 1usize
+        }
+        i = 0usize
+        while i < s.best.len() && s.left > 0u64 {
+            let mut low = 0u64
+            let mut high = s.best[i]
+            while low < high && s.left > 0u64 {
+                let mid = low + (high - low) / 2u64
+                if _blood_set_draw(mut s, i, mid, body) {
+                    if i >= s.best.len() { break }
+                    high = mid.min(s.best[i])
+                } else { low = mid + 1u64 }
+            }
+            i += 1usize
+        }
+        i = 0usize
+        while i < s.best.len() && s.left > 0u64 {
+            let mut n = 1u64
+            if s.best[i] <= 64u64 {
+                while n < s.best[i] && s.left > 0u64 {
+                    if _blood_set_draw(mut s, i, n, body) { break }
+                    n += 1u64
+                }
+            }
+            i += 1usize
+        }
+        if !s.changed { break }
+    }
+}
+
+fn _blood_verify(opts: _BloodTrials, body: fn(mut _BloodTape) -> bool) -> _BloodProof {
+    let suite = if opts.name.len() == 0usize { "property" } else { opts.name }
+    let mut base = _blood_trial_base(opts.seed, suite)
+    let mut accepted = 0u64
+    let mut rejected = 0u64
+    for i in 0u64..opts.trials {
+        let seed = _blood_next(mut base)
+        let mut t = _blood_fresh(seed, false, false)
+        let held = body(mut t)
+        if t.rejected {
+            rejected += 1u64
+            continue
+        }
+        if !held {
+            let mut s = _BloodReduction { best: Vec.with_capacity(0usize), left: opts.shrink_replays, changed: false }
+            swap(mut s.best, mut t.draws)
+            _blood_shrink(mut s, body)
+            let mut replay = _blood_fresh(0u64, false, false)
+            replay.strict = true
+            replay.tracing = true
+            swap(mut replay.draws, mut s.best)
+            let reproduced = !body(mut replay)
+            if !reproduced || replay.rejected || replay.at != replay.draws.len().to_u64() { replay.drift = true }
+            return _BloodProof { suite: String.from(suite), accepted: accepted, rejected: rejected,
+                violated: true, trial_seed: seed, replay: replay }
+        }
+        accepted += 1u64
+    }
+    _BloodProof { suite: String.from(suite), accepted: accepted, rejected: rejected,
+        violated: false, trial_seed: 0u64, replay: _blood_fresh(0u64,false,false) }
+}

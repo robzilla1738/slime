@@ -2,6 +2,99 @@
 use super::*;
 
 impl Checker<'_> {
+    // Built-ins have no nominal DefId to index in all_trait_impl_methods.
+    // Require a uniquely matching impl using the full concrete receiver.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_direct_builtin_trait(
+        &mut self,
+        base: &HirExpr,
+        resolved: &Ty,
+        method: &str,
+        method_span: Span,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        call_id: HirId,
+        call_span: Span,
+    ) -> Option<Ty> {
+        let (receiver, view) = match resolved {
+            Ty::View(t) => (t.as_ref(), Some(false)),
+            Ty::MutView(t) => (t.as_ref(), Some(true)),
+            _ => (resolved, None),
+        };
+        let mut candidates = Vec::new();
+        for (&tid, definition) in &self.hir.traits {
+            // A bare receiver is insufficient to choose trait arguments.
+            if !definition.generics.is_empty()
+                || !definition.methods.iter().any(|id| {
+                    self.hir.fns.get(id).is_some_and(|f| f.name == method)
+                })
+            {
+                continue;
+            }
+            let Some((implementation, impl_args)) =
+                crate::checker::traits::coherence::find_matching_impl(
+                    self.hir, receiver, tid, &[], &self.active_type_param_bounds,
+                )
+            else {
+                continue;
+            };
+            if let Some(&mid) = implementation.methods.iter().find(|id| {
+                self.hir.fns.get(id).is_some_and(|f| {
+                    f.name == method && f.params.first().is_some_and(|p| p.name == "self")
+                })
+            }) {
+                candidates.push((tid, mid, impl_args));
+            }
+        }
+        if candidates.len() > 1 {
+            let mut diag = Diagnostic::error(format!(
+                "ambiguous trait method `{method}` on type `{}`", receiver.display(self.hir)
+            ))
+            .with_code("E0317")
+            .with_primary(method_span, "multiple trait implementations apply");
+            candidates.sort_by_key(|c| c.0);
+            for (tid, _, _) in candidates {
+                let tr = &self.hir.traits[&tid];
+                diag = diag.with_secondary(tr.span, format!("candidate from trait `{}`", tr.name));
+            }
+            self.diagnostics.push(diag);
+            for arg in args {
+                self.check_expr(&arg.value, None);
+            }
+            return Some(Ty::Error);
+        }
+        let (tid, mid, impl_args) = candidates.pop()?;
+        crate::checker::targets::check_def_guard(self, mid, call_span);
+        let sig = self.fn_sigs.get(&mid)?;
+        let arity = sig.num_generics.saturating_sub(sig.impl_generics_count);
+        if type_args.len() > arity {
+            self.diagnostics.push(
+                Diagnostic::error(format!("method `{method}` accepts at most {arity} type arguments"))
+                    .with_code("E0309")
+                    .with_primary(method_span, "unexpected type arguments"),
+            );
+            return Some(Ty::Error);
+        }
+        if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut)
+            && view.is_none()
+            && self.place_root_local(base).is_some_and(|root| {
+                self.hir.local(root).is_some_and(|l| !l.is_mut)
+                    && !matches!(self.local_types.get(&root), Some(Ty::MutView(_)))
+            })
+        {
+            self.diagnostics.push(
+                Diagnostic::error(format!("method `{method}` requires a mutable receiver"))
+                    .with_code("E0405")
+                    .with_primary(base.span, "cannot mutate a read-only value"),
+            );
+            return Some(Ty::Error);
+        }
+        self.call_trait_ids.insert(call_id, tid);
+        self.check_resolved_inherent_method(
+            base, resolved, view, &impl_args, method, type_args, args, call_id, call_span, mid,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_resolved_inherent_method(
         &mut self,
@@ -130,7 +223,25 @@ impl Checker<'_> {
             self.mark_moved_if_non_copy(base, resolved);
         }
         self.require_capabilities(&sig.needs, call_span);
-        let sig = subst_trait_self_sig(&sig, trait_id, resolved);
+        self.finish_bound_call(
+            call_id, Some(base), resolved, trait_id, mid, method, type_args, args, call_span, &sig,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_bound_call(
+        &mut self,
+        call_id: HirId,
+        base: Option<&HirExpr>,
+        resolved: &Ty,
+        trait_id: DefId,
+        mid: DefId,
+        method: &str,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        call_span: Span,
+        sig: &FnSigInfo,
+    ) -> Ty {
         // Trait arguments belong to the receiver bound. Explicit arguments
         // on the call instantiate only the method's own type parameters.
         let bound_args = match resolved {
@@ -153,13 +264,22 @@ impl Checker<'_> {
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
             })
             .collect();
-        self.check_call_against_sig(method, &sig, &g_vars, args, true, Some(base), call_span);
+        // Self is a caller type and can have the same index as the
+        // callee's first generic argument. Substitute both in a single
+        // pass, reserving the last position for Self in this call only.
+        let self_slot = Ty::TypeParam(sig.num_generics as u32, "Self".into());
+        let instantiated = subst_trait_self_sig(sig, trait_id, &self_slot);
+        let mut substitutions = g_vars.clone();
+        substitutions.push(resolved.clone());
+        self.check_call_against_sig(
+            method, &instantiated, &substitutions, args, base.is_some(), base, call_span,
+        );
         self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
         self.call_trait_ids.insert(call_id, trait_id);
         if !g_vars.is_empty() {
-            self.generic_call(call_id, mid, call_span, g_vars.clone());
+            self.generic_call(call_id, mid, call_span, g_vars);
         }
-        let ret = subst_ty(&sig.ret, &g_vars);
+        let ret = subst_ty(&instantiated.ret, &substitutions);
         self.reject_t10_in_restricted_fn(&ret, call_span);
         ret
     }

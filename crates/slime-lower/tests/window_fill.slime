@@ -1,0 +1,32 @@
+fn mark(mut calls: u32, step: u32, value: usize) -> usize {
+    calls = calls * 10u32 + step
+    value
+}
+
+fn byte(mut calls: u32) -> u8 {
+    calls = calls * 10u32 + 3u32
+    209u8
+}
+
+fn update(mut row: [u8], mut calls: u32) {
+    row[mark(mut calls, 1u32, 1usize)..mark(mut calls, 2u32, 4usize)].fill(byte(mut calls))
+}
+
+pub fn main() -> i32 {
+    let mut row = [20u8, 21u8, 22u8, 23u8, 24u8]
+    let mut calls = 0u32
+    update(mut row, mut calls)
+    if calls != 123u32 { return 1 }
+    if row[0usize] != 20u8 || row[4usize] != 24u8 { return 2 }
+    for i in 1usize..4usize { if row[i] != 209u8 { return 3 } }
+    let mut v: Vec<u64> = Vec.new()
+    for i in 0u64..5u64 { v.push(i) }
+    v[2usize..=3usize].fill(99999999999u64)
+    if v[1usize] != 1u64 || v[4usize] != 4u64 { return 4 }
+    if v[2usize] != 99999999999u64 || v[3usize] != 99999999999u64 { return 5 }
+    let mut full = row.as_mut_slice()
+    full[2usize..2usize].fill(byte(mut calls))
+    full[1usize..2usize].fill(0u8)
+    if calls != 1233u32 || row[1usize] != 0u8 || row[2usize] != 209u8 { return 6 }
+    0
+}

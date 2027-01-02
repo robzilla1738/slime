@@ -1,4 +1,5 @@
 use super::*;
+use crate::mir_lower::core::types::{insert_field_shape, insert_local_shape};
 
 impl<'a> MirLowerCtx<'a> {
 
@@ -57,6 +58,15 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         self.synth_counter += 1;
+        // A slice carries only a pointer and length. Its stride is a MIR
+        // fact, which must cross the environment along with the pointer.
+        for (index, capture) in caps.iter().enumerate() {
+            if let Operand::Copy(place) | Operand::Move(place) = &capture.op {
+                if let Some(shape) = bc.func.place_narrow_shape(&self.module, place) {
+                    insert_field_shape(&mut self.module, env_sid, index, shape);
+                }
+            }
+        }
         if has_view {
             self.module.view_structs.insert(env_sid);
         }
@@ -165,6 +175,9 @@ impl<'a> MirLowerCtx<'a> {
                 _ => self.read_place_op(&bc.func, fp),
             };
             let ml = bc.value_local(op, fty.clone(), span);
+            if let Some(shape) = self.module.field_narrow_shape(env.env_sid, fi) {
+                insert_local_shape(&mut bc.func, ml, shape);
+            }
             if env.clock_field == Some(fi) {
                 bc.fixed_clock = Some(ml);
                 bc.func.needs.caps.remove("Clock");

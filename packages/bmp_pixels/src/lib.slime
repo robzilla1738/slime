@@ -1,0 +1,42 @@
+//! Convert a padded 24-bit BMP pixel array into top-down RGB triples.
+
+@copy
+pub enum BmpPixelsError { InvalidData, Capacity }
+
+@no_alloc
+pub fn decode(src: [u8], width: usize, bottom_up: bool, mut dst: [u8]) -> Result<usize, BmpPixelsError> {
+    if width == 0usize || width > src.len() / 3usize { return Err(.InvalidData) }
+    let row = 3usize * width
+    let padding = (4usize - row % 4usize) % 4usize
+    if padding > src.len() - row { return Err(.InvalidData) }
+    let stride = row + padding
+    if src.len() % stride != 0usize { return Err(.InvalidData) }
+    let height = src.len() / stride
+    if dst.len() < height * row { return Err(.Capacity) }
+    for y in 0usize..height {
+        let line = if bottom_up { height - 1usize - y } else { y }
+        for x in 0usize..width {
+            let a = line * stride + x * 3usize
+            let b = y * row + x * 3usize
+            dst[b] = src[a + 2usize]
+            dst[b + 1usize] = src[a + 1usize]
+            dst[b + 2usize] = src[a]
+        }
+    }
+    Ok(height * row)
+}
+
+test "example" {
+    let mut rgb = [0u8; 6]
+    let data = [1u8,2u8,3u8,0u8,4u8,5u8,6u8,0u8]
+    assert decode(data,1usize,true,mut rgb)? == 6usize
+    assert rgb[0usize] == 6u8 && rgb[5usize] == 1u8
+}
+
+test "boundaries" {
+    let mut dst = [33u8; 3]
+    assert decode([0u8; 3],1usize,false,mut dst).is_err()
+    assert decode([0u8; 4],0usize,true,mut dst).is_err()
+    assert decode([0u8; 8],1usize,true,mut dst).is_err()
+    assert dst[0usize] == 33u8
+}

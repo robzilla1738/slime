@@ -21,6 +21,12 @@ pub(super) fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes:
     let Some(elem_ty) = chan_send_elem_ty(&host.module, elem_ty_fid) else {
         return Err(TrapCode::Panic as u32);
     };
+    detach_owned_item(host, elem_ty, bytes, true)
+}
+
+/// Handle slots keep their memory reservation while idle. A channel, in
+/// contrast, transfers the charge from sender to receiving host.
+pub(super) fn detach_owned_item(host: &mut JitHostState, elem_ty: slime_mir::Type, bytes: Vec<u8>, transfer_charge: bool) -> Result<ChanItem, u32> {
     if let Err(code) = host.flush_table_borrows(None) {
         return Err(code as u32);
     }
@@ -46,12 +52,12 @@ pub(super) fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes:
                     if let Err(code) = buf.owned_handles(&host.module, 0..buf.len, &mut pending) {
                         return Err(code as u32);
                     }
-                    host.memory_budget.release(buf.charged_bytes);
+                    if transfer_charge { host.memory_budget.release(buf.charged_bytes); }
                     host.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
                     host.drop_pending_for(id, None);
                     entries.insert(handle, DetachedCollection::Buffer(buf));
                 } else if let Some(tbl) = host.tables.remove(&id) {
-                    host.memory_budget.release(tbl.charged_bytes);
+                    if transfer_charge { host.memory_budget.release(tbl.charged_bytes); }
                     host.drop_pending_for(id, None);
                     entries.insert(handle, DetachedCollection::Table(tbl));
                 } else {
@@ -62,7 +68,7 @@ pub(super) fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes:
                 let Some(mut cols) = host.columns.remove(&id) else {
                     return Err(TrapCode::StaleHandle as u32);
                 };
-                host.memory_budget.release(cols.charged_bytes);
+                if transfer_charge { host.memory_budget.release(cols.charged_bytes); }
                 let st = cols.invalidate_bufs(&mut host.shadow, &host.module, RetireReason::Freed);
                 if st != 0 {
                     return Err(st);
@@ -82,7 +88,11 @@ pub(super) fn detach_chan_item(host: &mut JitHostState, elem_ty_fid: u32, bytes:
 
 /// Re-attaches detached collections under fresh handles in the receiving host and writes ABI bytes.
 pub(super) fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_ptr: *mut u8, elem_sz: u32) -> u32 {
-    if let Some(tr) = item.transfer {
+    attach_owned_item(host, &mut item, dst_ptr, elem_sz, true)
+}
+
+pub(super) fn attach_owned_item(host: &mut JitHostState, item: &mut ChanItem, dst_ptr: *mut u8, elem_sz: u32, transfer_charge: bool) -> u32 {
+    if let Some(tr) = item.transfer.take() {
         let mut remap = HashMap::with_capacity(tr.entries.len());
         for &key in tr.entries.keys() {
             let new_id = match key {
@@ -126,12 +136,12 @@ pub(super) fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_
                         }
                     }
                     let charged = if host.memory_budget.is_active() { buf.charged_bytes } else { 0 };
-                    if charged > 0 {
+                    if transfer_charge && charged > 0 {
                         if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, charged) {
                             return code as u32;
                         }
                     }
-                    buf.charged_bytes = charged;
+                    if transfer_charge { buf.charged_bytes = charged; }
                     let used = buf.len as usize * buf.stride;
                     let guard_id = buf.data.guard_id();
                     let base = buf.data.as_mut_ptr() as usize;
@@ -149,23 +159,23 @@ pub(super) fn attach_chan_item(host: &mut JitHostState, mut item: ChanItem, dst_
                 }
                 DetachedCollection::Table(mut tbl) => {
                     let charged = if host.memory_budget.is_active() { tbl.charged_bytes } else { 0 };
-                    if charged > 0 {
+                    if transfer_charge && charged > 0 {
                         if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, charged) {
                             return code as u32;
                         }
                     }
-                    tbl.charged_bytes = charged;
+                    if transfer_charge { tbl.charged_bytes = charged; }
                     tbl.instance.arena_id = new_id as u32;
                     host.tables.insert(new_id, tbl);
                 }
                 DetachedCollection::Columns(mut cols) => {
                     let charged = if host.memory_budget.is_active() { cols.charged_bytes } else { 0 };
-                    if charged > 0 {
+                    if transfer_charge && charged > 0 {
                         if let Err(code) = crate::limits::charge_host_memory(&mut host.memory_budget, charged) {
                             return code as u32;
                         }
                     }
-                    cols.charged_bytes = charged;
+                    if transfer_charge { cols.charged_bytes = charged; }
                     host.columns.insert(new_id, cols);
                 }
             }

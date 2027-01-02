@@ -457,10 +457,14 @@ fn compile_body_inner(
     }
 
     let target_mir_block = osr_entry.map_or(mir_func.entry_block, |(header, _)| header);
-    let entry_target = mir_blocks
+    let body_target = mir_blocks
         .get(target_mir_block.index())
         .copied()
         .ok_or_else(|| format!("invalid entry block {:?} in `{}`", target_mir_block, mir_func.name))?;
+    let metered = !mir_module.test_step_limits.is_empty() || mir_module.has_function_budgets();
+    let entry_target = if mir_func.step_budget.is_some() {
+        builder.create_block()
+    } else { body_target };
     if !is_coro && shadow_prologue_blk.is_none() {
         builder.ins().jump(entry_target, &[]);
     }
@@ -527,6 +531,13 @@ fn compile_body_inner(
         lowerer.coro_layout = Some((fp, layout));
     }
 
+    if let Some(limit) = mir_func.step_budget {
+        lowerer.builder.switch_to_block(entry_target);
+        let bound = lowerer.builder.ins().iconst(types::I64, limit as i64);
+        lowerer.runtime_call(Helper::EnterSteps, &[lowerer.ctx_ptr, bound])?;
+        lowerer.builder.ins().jump(body_target, &[]);
+    }
+
     for (bi, bb) in mir_func.blocks.iter().enumerate() {
         let cl_bb = lowerer.mir_blocks[bi];
         lowerer.builder.switch_to_block(cl_bb);
@@ -537,6 +548,9 @@ fn compile_body_inner(
         let mut terminated = false;
         for (si, stmt) in bb.stmts.iter().enumerate() {
             lowerer.scratch_cursor = 0;
+            if metered {
+                lowerer.charge_step(stmt.span())?;
+            }
             if lowerer.lower_stmt(bb, si, stmt)? {
                 terminated = true;
                 break;
@@ -545,6 +559,9 @@ fn compile_body_inner(
         if !terminated {
             let drops = failures.get(&bb.id).map_or(&[][..], Vec::as_slice);
             lowerer.scratch_cursor = 0;
+            if metered {
+                lowerer.charge_step(bb.terminator.span())?;
+            }
             lowerer.lower_terminator(bb, drops)?;
         }
     }
@@ -854,6 +871,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     pub(crate) fn emit_return_code(&mut self, code: ClValue) -> Result<(), String> {
+        if self.func.step_budget.is_some() {
+            self.runtime_call(Helper::LeaveSteps, &[self.ctx_ptr])?;
+        }
         let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 0);
         let cur_depth = self
             .builder
@@ -939,6 +959,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             types::F64 => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
             _ => self.builder.ins().uextend(types::I64, v),
         }
+    }
+
+    fn charge_step(&mut self, span: Span) -> Result<(), String> {
+        let call = self.runtime_call(Helper::ChargeStep, &[self.ctx_ptr])?;
+        let status = self.builder.inst_results(call)[0];
+        self.emit_check_status(status, span)
     }
 
     pub(crate) fn emit_check_status(&mut self, status: ClValue, span: Span) -> Result<(), String> {
@@ -1673,8 +1699,8 @@ fn compile_intrinsic_stub(
             verify_memory,
         };
         match intr {
-            intr @ (MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps | MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => stub.lower_calls_intrinsic(intr)?,
-            intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => stub.lower_conc_intrinsic(intr)?,
+            intr @ (MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps | MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => stub.lower_calls_intrinsic(intr)?,
+            intr @ (MirIntrinsic::HandleSlot { .. } | MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => stub.lower_conc_intrinsic(intr)?,
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::SecretMarkBuf) => stub.lower_numeric_intrinsic(intr)?,
         }
     }

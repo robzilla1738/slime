@@ -36,8 +36,8 @@
     "state": "Implemented"
   },
   "D09": {
-    "commit": "7e1527504e01513cfc554c87b3a0dc479182b40e",
-    "note": "Adaptive AV1 segments, compound and global motion, MP4 presentation, AVC scaling matrices and HEVC references passed focused comparisons. More codec modes, full fuzz targets and performance remain open.",
+    "commit": "35eec71ae765b501519d36e518334b283c4fea7b",
+    "note": "Adobe direct CMYK and YCCK JPEG scans pass independent native codec comparisons. Full media roadmap and hardware GPU checks remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -234,8 +234,8 @@
     "state": "Implemented"
   },
   "Q06": {
-    "commit": "7b409b49baf3aae572584bf19e5ef4d8dd5809d1",
-    "note": "245 top-level packages. The audit covered 253 manifests including 247 grant-free, 252 imports and 517 tests. 55 packages, external project proofs and qualification remain.",
+    "commit": "1c6741bc6cba2c5a0e6ef9b1b2340ade735b0a71",
+    "note": "300 top-level libraries, 296 grant-free, 300 separate offline imports and 618 tests passed. The 308-manifest audit reproduced independently. Older-package review coverage, per-target checks and five external projects remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -252,8 +252,8 @@
     "state": "Implemented"
   },
   "Q10": {
-    "commit": "7b409b49baf3aae572584bf19e5ef4d8dd5809d1",
-    "note": "189 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
+    "commit": "11a4596d77631e4c9ec97376e944b06ea800ad5b",
+    "note": "264 follow-ups staged and independently checked. Hold #609. No final candidate, acceptance or publication.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "In progress"
   },
@@ -282,14 +282,14 @@
     "state": "Implemented"
   },
   "S04": {
-    "commit": "02602cf20a902768a594ad0b3efe1a6d734016ee",
-    "note": "Compact JIT admission, joins, static task scopes and leaf lock callbacks passed focused checks. Network waits, discard paths, other engines and the million-task proof remain open.",
+    "commit": "ef6736b6ff1d4d6644172e0a2c33ead44a123cb6",
+    "note": "Pollable tasks with discard and cancellation hooks use compact JIT frames in dynamic and static scopes. Independent boundary, hook-once and unsupported fiber controls passed; network waits and million-task qualification remain open.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "S05": {
-    "commit": "534c81dc4492c54704cf0b1085fc2c881952e31b",
-    "note": "Native HTTP/3 uses verified QUIC and Net grants. Independent 15 MiB and IPv6 checks pass. Safe Slime bindings, shared accounting, replay and cross-engine parity remain open.",
+    "commit": "7bbf0bc369f131b593dc7810fc55d21538cf5702",
+    "note": "Protected HTTP/3 passes VM, JIT and native Slime checks on macOS arm64, including the installed SDK. Cross-target checks and qualification remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
@@ -480,20 +480,20 @@
     "state": "Implemented"
   },
   "Z01": {
-    "commit": "afcdb4cd7378ec4592ab494255342cd586ff1dda",
-    "note": "Named and anonymous Into<String> plus where clauses passed mixed ownership, UTF-8 and embedded NUL cases. Custom conversions and whole-crate migration are open.",
+    "commit": "ae986d86e9953b59409d52f97952fcbb53cf344e",
+    "note": "Text patterns, inline globs and Option callbacks passed independent Rust and translated Slime checks. UTF-8 boundary and map_or follow-ups remain under review.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z02": {
-    "commit": "42ca5137e2b91c0e26e12e1fe58980aa0f7b2b4f",
-    "note": "Ten of 20 Blood packages passed including Graph. The combined table and column lifetime regressions passed. Bitmap still exceeds an allocation budget. Other packages and language migrations remain.",
+    "commit": "11a4596d77631e4c9ec97376e944b06ea800ad5b",
+    "note": "Fifteen of 20 pinned Blood packages now have linked implementation proof; independent Merkle SHA-256 tree oracle and all 28 native/JIT tests passed. JSON-RPC, JWT, KV, log and math remain open; crypto VM step budget and qualification are unresolved.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },
   "Z03": {
-    "commit": "76987dbf30c47502eaf0c860eec3361170248ed1",
-    "note": "All 131 standard tests passed in VM and native builds. Stage two and three match. Initial VM package scan passed 431 of 480 cases. Package coverage, size and general self-hosting remain open.",
+    "commit": "b4d05802ef54dce23d815c0510add8847867924d",
+    "note": "Self-hosted compiler compound ownership and consuming receiver lifetime passed. Two compiler stages matched at 1,358,376 bytes. More functionality and qualification remain.",
     "proof": "evidence/orders/Q10/january-progress.md",
     "state": "Missing functionality"
   },

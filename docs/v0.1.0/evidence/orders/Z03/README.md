@@ -2768,3 +2768,558 @@ Relative to c2e39e08, binary grew from 1,019,016 to 1,019,224 bytes,
 C from 2,709,787 to 2,722,564 bytes. Signed 128-bit operations,
 manifest dependency loading, remaining package parity and guarded
 performance qualification remain open.
+
+## Indentation-sensitive expressions
+
+Proof 7638f92d, repair eaf57008. Darwin 27.3.1 arm64, Clang 23.1.8,
+Python 3.15.3 and the Rust Slime 0.0.10 release seed. Before repair the
+two self-hosted engines returned 50 and -20 for multiline subtraction
+where the Rust compiler produced 40 and -33. A tab-indented expression
+gave 20 instead of 19. Equal-indent negative tails passed before repair.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/line/$d; done
+root=target/z03/line
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/leading_operators.py
+```
+
+All five checks pass, including eight real test bodies across convex_hull,
+line_reduce, polygon_simple and datetime_tz in VM and native execution.
+The parser indexes indentation changes once per source and compares
+the prospective continuation to the left operand. Tabs advance to the
+next multiple of four. This includes ambiguity between leading minus
+and negation, and between logical OR and a parameterless closure.
+Other parser parity and package dependency loading remain open. Seed,
+stage two and stage three builds took 17.00, 5.99 and 5.56 s, with
+identical last two outputs. Relative to 95b3ae4c the compiler binary
+is unchanged at 1,019,224 bytes and C grew from 2,722,564 to 2,728,483
+bytes. Guarded size and performance qualification remain separate.
+
+## Local path dependencies
+
+Proofs dc5fbb71, 6f542787 and 68460183, implementation 216eb2ec.
+Darwin 27.3.1 arm64, Clang 23.1.8, Python 3.15.3 and Rust Slime
+0.0.10. Use a release Rust seed with str.view_utf8 (tested with
+44fc823d) as SLIME and a current Rust compiler as TABLE_SEED.
+Before repair a standalone client passed but transitive score dispatch
+failed. Cycles and missing manifest paths were accepted. An intermediate
+check revealed invalid UTF-8 still reached MIR translation.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/paths-final/$d; done
+root=target/z03/paths-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/path_packages.py
+python3 -B compiler/tests/module_calls.py
+python3 -B compiler/tests/leading_operators.py
+```
+
+Eight dependency checks, four module checks and five continuation
+checks passed. Path dependencies use the standard TOML parser, an
+iterative postorder walk and each library's own source entry. The
+consumer runs without including dependency test bodies. The graph
+rejects missing paths, name mismatches, cycles, implicit transitive
+imports and ungranted effects. audio_graph, cli_args, csv_table,
+db_postgres, db_sqlite, http_head and wal_frame ran in the VM and
+native backend. Rust, second and third stage builds took 19.90, 8.94
+and 7.09 s. Stages two and three matched byte for byte.
+
+Relative to a9f56950 the binary grew from 1,019,224 to 1,069,928
+bytes (+4.97%) and C from 2,728,483 to 2,842,963 bytes. This is over
+1% locally. Keep size and speed qualification open. This covers
+relative local paths, the manifest directory and its src folder,
+empty capability grants and distinct module names. Registry fetching,
+workspace and lock resolution, alternate dependency names, nonempty
+grants and general package-name disambiguation are outside this proof.
+Native execution of edge_science and parity for remaining consumers
+including dataframe are still open.
+
+## Owned UTF-8, inferred vector elements and slice storage
+
+Proofs 1a7c931c and 4bd17dcd. Repairs 4b570be6 and fa435654.
+Darwin 27.3.1 arm64, Clang 23.1.8, Python 3.15.3, release
+Rust seed 44fc823d as SLIME and current Rust CLI as TABLE_SEED.
+The VM previously could not call String.from_utf8. Native code
+mistook the result for a byte. Unannotated vectors and slice
+bindings of array literals produced incompatible C initializers.
+
+```sh
+"$TABLE_SEED" check compiler/src/main.slime
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/storage/$d; done
+root=target/z03/storage
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/owned_utf8.py
+python3 -B compiler/tests/collection_storage.py
+python3 -B compiler/tests/text_views.py
+```
+
+Five owned conversion checks (including the real cache package),
+three collection storage checks and six borrowed text controls passed.
+Tests distinguish invalid sequences from U+FFFD and confirm that
+mutating the input cannot alter the owned string. Each vector push
+constrains its own lexical initializer. Literal-backed slices have
+separate array storage in the surrounding block.
+
+Seed and stages two and three built in 18.20, 6.77 and 6.06 s. The
+last two stages produced identical binaries and C. Relative to
+b1d39d80 the executable grew from 1,069,928 to 1,070,040 bytes,
+and C grew from 2,842,963 to 2,852,533 bytes. General inference for
+empty collections, duplicate module paths between dependencies,
+parallel reductions in dataframe and guarded qualification remain open.
+
+### Dependency-local child modules
+
+Proof 0db7f50e and implementation 012eaeb1 on macOS 27.3.1 arm64,
+Rust 1.100.1, LLVM Clang 23.1.8, Python 3.15.3. Use the native Slime
+seed from 44fc823d as SLIME and the table-aware test seed as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/scopes-final/$d; done
+root=target/z03/scopes-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/package_scope.py
+python3 -B compiler/tests/module_calls.py
+python3 -B compiler/tests/path_packages.py
+```
+
+The previous stage rejected two unrelated dependencies with their own
+detail module, and the edge_science and tensor pair with separate gpu
+modules, as E0204. Local calls and imports now use the owning dependency
+through checking, MIR and C. The independent consumer gets 11, 13 and 41
+from distinct modules. Module calls (4), package path controls (8) and
+package scopes (3) passed, including native edge_science and the existing
+denial of transitive imports. Stage two and three C and binaries matched
+byte for byte. Local elapsed times were 18.03, 6.65 and 5.88 seconds.
+Stage two was 1,070,136 bytes (+96 relative to 424261bd), generated C
+2,859,063 (+6,530). These runs qualify local path resolution in the
+tested packages only. Registry transport and release timing remain open.
+
+### Parallel expressions and dataframe execution
+
+Proofs 4fc71a9e and 535d4d4a. Implementations 3bec3b43 and f30237b3.
+On macOS 27.3.1 arm64 with Rust 1.100.1, Clang 23.1.8 and Python 3.15.3,
+set SLIME to the release seed from 44fc823d and TABLE_SEED to the
+reference CLI at 0f02d33e. The latter includes the independent
+[narrow-sum and worker-storage repair](reduction-seed.md).
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/parallel-final/$d; done
+root=target/z03/parallel-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/parallel.py
+python3 -B compiler/tests/collection_storage.py
+python3 -B compiler/tests/module_calls.py
+python3 -B compiler/tests/scoped_cleanup.py
+```
+
+The prior compiler discarded contributions (unit on VM, zero in C),
+failed to bind the index and value separately and accepted overlapping
+output accesses. The VM now visits elements deterministically and
+groups floating partials with the midpoint tree. C runs up to four
+workers per outer reduction, joins them and merges sibling results in
+tree order. Nested reductions keep their caller's worker. Signed and
+unsigned sums wrap at their declared width. Field-free disjoint writes
+use the lexical index binding, and captured overlapping slices fail.
+Array-backed views retain the element type even when empty.
+
+Eight parallel cases, three collection storage cases, four module controls
+and eleven cleanup cases passed. The dataframe package test ran on VM
+and native, covering filtering, grouped sums, stable sorting and empty
+inputs. Stage two and three binaries and generated C were byte-identical.
+Build times were 19.57, 6.95 and 6.25 seconds. Stage two was 1,087,416
+bytes (+1.61% since 7bed378d), generated C 2,908,303 bytes (+49,240).
+Track compiler size in qualification. This host proof does not cover
+all worker capabilities, columns projections or other targets. A separate
+parser discrepancy on bare assignment after a match arrow remains open.
+
+### Match arm assignments
+
+Proof e26864b1 and implementation 531dfa08 on arm64 macOS 27.3.1,
+Rust 1.100.1, Clang 23.1.8 and Python 3.15.3. Use the release seed
+44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/arms-final/$d; done
+root=target/z03/arms-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/match_assignments.py
+python3 -B compiler/tests/scoped_cleanup.py
+```
+
+Braced assignments worked before the change. An unbraced arm dropped
+the RHS and operator, left [8, 9] unchanged and accepted a boolean
+assigned to i32. The parser now uses a normal assignment inside a
+single-statement block. VM and native return [13, 36], evaluate the
+selected RHS once and reject a mismatched type with E0301. Four
+assignment tests and eleven cleanup tests passed. Stages two and
+three produced identical binaries and C (19.04, 6.66 and 5.88 s).
+Binary size stayed at 1,087,416 bytes. Generated C grew 2,086 bytes
+to 2,910,389. Other parser forms and release qualification remain open.
+
+### Fixed arrays in constants
+
+Proof ad1543ab and 7ca4cc2d, implementation ad593a3e and fbdc41f3,
+on arm64 macOS 27.3.1, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3.
+Use release seed 44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/constants-final/$d; done
+root=target/z03/constants-final
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/constant_arrays.py
+python3 -B compiler/tests/constant_expressions.py
+python3 -B compiler/tests/constant_widths.py
+"$Z03_SLIMEC" check packages/media/src/lib.slime
+"$Z03_SLIMEC" check packages/mobile_core/src/lib.slime
+```
+
+Scalar constants already worked. Imported literal arrays previously read
+as empty values on the VM and failed C compilation. Incorrect lengths
+and element types in declarations escaped checks. The checker now
+validates declarations, including unused ones, and reuses the same
+typed literal tree for each reference. Both engines executed nested
+arrays and the web, object_store and dispatch_live package tests.
+Seven array cases, eight expression cases and three width cases passed.
+Stage two checked 68 media modules and two mobile_core modules.
+Earlier VM probes of those two packages stopped near 30 seconds due
+to high memory use. Their full execution remains open.
+
+Stages two and three produced identical binaries and generated C.
+Builds took 18.65, 8.20 and 8.23 seconds. Stage two grew from 1,087,416
+to 1,104,088 bytes (+1.53%), with C growing from 2,910,389 to 2,927,126
+bytes. Binary size remains a qualification issue.
+
+### VM indexed places and linear scans
+
+Proof c2bdb262 and d86ece94, implementation 4eced3a5 and 734c2a3e,
+on arm64 macOS 27.3.1, Rust 1.100.1, Clang 23.1.8 and Python 3.15.3.
+Use release seed 44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/indexed/$d; done
+root=target/z03/indexed
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/vm_projection_cost.py
+python3 -B compiler/tests/collection_storage.py
+python3 -B compiler/tests/constant_arrays.py
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/mobile"
+```
+
+Previously a 256-element array update and scan requested 50,552,971
+bytes, the push test 31,513,788 and indexed fields 50,626,456. Each
+doubling of input roughly quadrupled the allocation traffic. Scalar
+copies passed, but the borrow checker rejected a saved fixed array
+and the VM copied entire containers to read one item. The interpreter
+now borrows roots for projections and updates the selected value in
+place. MIR keeps a local field on its index for read and writeback.
+A saved fixed array of Copy elements remains independent, while a live
+slice of the same type prevents mutation. Index side effects run once.
+All three allocation probes passed the linear scaling check. The test
+measures requested bytes, not peak live allocations.
+
+All five projection cases, three collection cases, seven constant
+cases and the four mobile_core tests on both engines passed. Stages
+two and three produced identical C and binaries. Build times were
+20.46, 7.89 and 7.15 s. Binary size rose 368 bytes to 1,104,456,
+generated C grew 15,706 bytes to 2,942,832. Peak VM memory remains
+high on mobile workloads. Full temporary cleanup, deeper projections,
+the media package and release qualification remain open.
+
+### Module-qualified records, methods and branch payloads
+
+Proof 8cc45067, 14f00130, 688b4b81 and bb359c75. Implementation
+cb663197, 1044212f, e1e9b45c and f9400a2d. On arm64 macOS 27.3.1
+with Rust 1.100.1, Clang 23.1.8 and Python 3.15.3, use release seed
+44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/paths/$d; done
+root=target/z03/paths
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/record_paths.py
+python3 -B compiler/tests/generic_receivers.py
+python3 -B compiler/tests/nominal_execution.py
+"$Z03_SLIMEC" test packages/media/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/media"
+```
+
+A named variant worked. A qualified structure was misread as a variant
+by the VM and C emitted undeclared receiver types for sibling structures
+with the same name. Constructors behind a module qualifier were missed,
+and a None-first branch could emit an integer instead of a payload.
+Lowering now uses the declaration's layout, checks the kind before
+adding the variant name, and uses the inferred branch payload. Explicit
+self arguments no longer receive a second hidden receiver. A local
+shadow still calls the value's method. Unknown associated functions
+and incompatible explicit receivers produce E0310 and E0301.
+
+All nine path cases, twelve generic receiver cases and fourteen nominal
+execution cases passed. Native media ran 23/23 tests with zero reuse.
+A separate VM VP8 probe previously failed on the start field. It passed
+that lookup after the fix but the run stopped at the local memory cap.
+No VM media parity or full qualification is claimed. Stages two and
+three produced identical binaries and C in 20.87, 6.91 and 6.18 s
+including the seed step. Stage two grew by 160 bytes to 1,104,616 bytes.
+Generated C grew by 6,689 bytes to 2,949,521.
+
+### Native buffer ownership and temporary views
+
+Proof ce588863, 6b6fb492, 8f85768c, 80893a78 and 9e7455f2. Implementation
+6fde8478, 7bd3f820, 0e4af9ec, a4d19afe and 2d6587ad. On arm64 macOS
+27.3.1 with Rust 1.100.1, Clang 23.1.8 and Python 3.15.3, use release
+seed 44fc823d as SLIME and 0f02d33e as TABLE_SEED.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/buffers/$d; done
+root=target/z03/buffers
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+/usr/bin/time -l "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+for suite in buffer_lifetime native_maps owned_utf8; do
+    echo "$suite"
+    python3 -B "compiler/tests/$suite.py"
+done
+"$Z03_SLIMEC" test packages/media/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/media"
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record
+root=target/z03/buffers
+clang -std=c11 -gline-tables-only -fno-omit-frame-pointer -fsanitize=address -O0 "$root/s2/slimec.c" -lm -pthread -o "$root/check-address" >"$root/address-build.log" 2>&1
+python3 -B -c 'import sys; sys.path.insert(0, "compiler/tests"); from native_order_lifetime import PROGRAM; print(PROGRAM)' >"$root/cache.slime"
+"$root/check-address" build "$root/cache.slime" --rt compiler/rt/slime_selfhost_rt.c -o "$root/cache"
+"$root/cache"
+```
+
+The empty control balanced originally. Early returns and overwrites
+left nine live allocations, the nested record test left nine, and
+the vector call left three. Guards now follow buffer transfers, release
+nested live elements before backing storage, and distinguish borrowed
+reads from moves. Temporary receivers live through their consuming call.
+Views selected in a branch use storage in the enclosing scope.
+A sanitizer caught premature cleanup in a conditional text argument.
+The original ordered collection compiler probe subsequently passed
+under AddressSanitizer. A separate sanitized rebuild hit a local memory
+cap and is not counted as passed.
+
+Twelve lifetime cases (zero remaining allocations each), seven ordered
+collection cases and five owned UTF-8 cases passed. The native media
+suite passed 23/23 and mobile_core VM passed 4/4. An intermediate
+compiler also passed the VM VP8 packet test at about 150 MiB observed
+RSS. This does not establish full media VM coverage. Stage two and three
+were byte-identical including C. Builds took 18.15, 9.22 and 9.23 s.
+The final build step reported 492,896,256 bytes maximum resident size
+including the C compiler. Compiler size grew from 1,104,616 to 1,306,280
+bytes (+18.26%) and C from 2,949,521 to 3,871,614 bytes. This exceeds
+the size gate. Tagged owner lifetimes, corpus parity and performance
+qualification remain open.
+
+Additional checks passed on a4d19afe before the final generic vector
+specialization and text conversion repair. With its stage two set as
+Z03_SLIMEC these cover the earlier ordered owner, table, cleanup,
+storage and optional controls.
+
+```bash
+for suite in native_map_moves native_order_lifetime native_table_lifetime scoped_cleanup collection_storage native_optional_storage; do
+    python3 -B "compiler/tests/$suite.py"
+done
+```
+
+### Cleanup on tail loop exits
+
+Proof 79de50fc, implementation aaae8a7c. At b11b85f9 a break from the last
+loop left one String allocated. The branch case skipped both deferred prints,
+whereas returning an owned value directly from the loop already worked. A
+statement-only tail now has a normal scope epilogue wherever execution can
+reach it. Transfers retain their existing unwind paths.
+
+On macOS 27.3.1 arm64, LLVM Clang 23.1.8, Rust 1.100.1, Python 3.15.3.
+SLIME points to the release seed built from 44fc823d, TABLE_SEED to the Rust
+debug CLI at 0f02d33e.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/loops/$d; done
+root=target/z03/loops
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+python3 -B compiler/tests/loop_lifetime.py
+python3 -B compiler/tests/scoped_cleanup.py
+```
+
+All three lifetime cases and eleven scope cases passed in 1.06 and 2.77 s.
+Builds took 16.48, 7.98 and 7.40 s. Stages two and three matched byte for byte
+in C and executable form. Generated C grew from 3,871,614 to 3,879,777 bytes.
+The binary stayed at 1,306,280 bytes. The earlier size miss remains open.
+
+### Tagged owners, collection views and independent table reads
+
+Proofs f6b83f46, 129fab4f, 1323e7f2, 5e70a231, 3e14512c, 3162d492
+and c4c7c852. Changes 35d211e6, d83740f2, afbd2c28 and 9605909b.
+
+Before the repair, six tagged-value clients leaked two to four allocations
+and map reads leaked two more. A branch returning a view could double free
+the allocation. The checker accepted mutations during live views, owning
+transfers of view payloads and conflicting branch types. The copy, explicit
+clone and scalar table controls already worked. Treating every get as a loan
+also incorrectly blocked a valid retained row snapshot. The full-capacity and
+retain client left four allocations live. A fresh nested arena could have been
+aliased by a shallow copy.
+
+The native backend now visits only the active fields of owned tags and moves
+from guarded payload slots. Both branches of an eager default are evaluated
+once in source order. Loan facts from the checker determine when a projection
+must remain borrowed. Table get clones owned buffers, and removal transfers
+them. Replacement, failed insertion, retaining, clearing and final scope exit
+now release discarded rows. A nested table's arena cannot be duplicated by get.
+
+On macOS 27.3.1 arm64 with Rust 1.100.1, LLVM Clang 23.1.8 and Python 3.15.3,
+SLIME is the 44fc823d release seed and TABLE_SEED the 0f02d33e debug Rust
+oracle. At afbd2c28, 68 focused cases passed in 13.96 s, including the negative
+controls, plus 23 native media and four mobile VM tests.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/tags/$d; done
+root=target/z03/tags
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+for suite in payload_loans payload_lifetime native_optional_storage wrapped_values native_map_moves native_order_lifetime native_table_lifetime native_maps owned_utf8 copy_bounds text_views; do
+    echo "$suite"
+    python3 -B "compiler/tests/$suite.py"
+done
+"$Z03_SLIMEC" test packages/media/src/lib.slime --json --no-record --backend native --rt compiler/rt/slime_selfhost_rt.c -o "$root/media"
+"$Z03_SLIMEC" test packages/mobile_core/src/lib.slime --json --no-record
+```
+
+With the final table changes, run from a new shell with the same seeds.
+
+```bash
+set -e
+export SLIMEC_CC="$(command -v clang)" SLIME_GRANT_FS_ROOT="$PWD"
+for d in seed s2 s3; do mkdir -p target/z03/rows/$d; done
+root=target/z03/rows
+time "$SLIME" build compiler/src/main.slime --target native --release -o "$root/seed" >"$root/build.log" 2>&1
+time "$root/seed/main" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s2/slimec"
+time "$root/s2/slimec" build compiler/src/main.slime --rt compiler/rt/slime_selfhost_rt.c -o "$root/s3/slimec"
+cmp "$root/s2/slimec" "$root/s3/slimec"
+cmp "$root/s2/slimec.c" "$root/s3/slimec.c"
+wc -c "$root/s2/slimec" "$root/s2/slimec.c"
+export Z03_SLIMEC="$PWD/$root/s2/slimec"
+export SLIME="$TABLE_SEED"
+for suite in owning_rows native_tables table_metrics native_table_lifetime payload_loans payload_lifetime buffer_lifetime; do
+    echo "$suite"
+    python3 -B "compiler/tests/$suite.py"
+done
+```
+
+All 49 targeted cases passed in 15.48 s. The allocator traces ended at zero,
+and snapshots retained the original values after mutation and clear. Both
+bootstraps produced byte-identical C and binaries between stages two and three.
+The second bootstrap took 17.11, 9.70 and 8.23 s. Compared with 2ebce7d2,
+generated C changed from 3,879,777 to 3,962,947 bytes. Executable size grew
+from 1,306,280 to 1,341,096 bytes (+2.67%), above the 1% target. Qualification
+remains open. This does not certify tuple and fixed-array ownership, all loan
+paths, cross-platform behavior or the full package corpus.

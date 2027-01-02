@@ -5,6 +5,7 @@
 use crate.token.{Diag, Edition, diag_new, unsigned_magnitude}
 use crate.ast.{Ast, ItemKind, ItemNode, NO_NODE, ast_new}
 use crate.integer.{Number, Status, binary, bits, checked, failed, ready, unary}
+use crate.manifest.{SourceLibrary, dependencies, dir_of, join_path}
 use crate.parser.{ParseResult, parse_bytes}
 
 @copy
@@ -30,6 +31,7 @@ pub struct SymEntry {
 }
 
 pub struct LoadedMod {
+    pub package: String,
     pub name: String,
     pub parent: String,
     pub path: String,
@@ -51,37 +53,13 @@ pub struct BlockConstant {
 }
 
 pub struct ResolvedProgram {
+    pub libraries: Vec<SourceLibrary>,
     pub block_constants: Vec<BlockConstant>,
     pub integers: Vec<IntegerBinding>,
     pub mods: Vec<LoadedMod>,
     pub syms: Vec<SymEntry>,
     pub imports: Vec<String>,
     pub diags: Vec<Diag>,
-}
-
-fn dir_of(path: str) -> String {
-    let b = path.as_bytes()
-    let mut i = b.len()
-    while i > 0usize {
-        i -= 1usize
-        if b[i] == 47u8 { // '/'
-            if i == 0usize { return String.from("/") }
-            return String.from(path[0usize..i])
-        }
-    }
-    String.from(".")
-}
-
-fn join_path(dir: str, rel: str) -> String {
-    let mut out = String.from(dir)
-    if out.len() > 0usize && out.as_str() != "/" {
-        let b = out.as_str().as_bytes()
-        if b[b.len() - 1usize] != 47u8 {
-            out.push_str("/")
-        }
-    }
-    out.push_str(rel)
-    out
 }
 
 fn contains_str(list: [String], target: str) -> bool {
@@ -107,9 +85,40 @@ fn std_path(current_dir: str, module_name: str) -> Option<String> uses { Fs } {
     }
 }
 
+// The entry crate keeps its established short names. Dependencies are
+// prefixed by their origin so two packages can each own a private module.
+fn module_child(package: str, parent: str, child: str) -> String {
+    if package == "crate" || package == "std" { return String.from(child) }
+    let mut result = String.from(parent)
+    result.push_str(".")
+    result.push_str(child)
+    result
+}
+
+fn module_exists(prog: ResolvedProgram, name: str) -> bool {
+    for i in 0usize..prog.mods.len() {
+        if prog.mods[i].name.as_str() == name { return true }
+    }
+    false
+}
+
+pub fn module_target(prog: ResolvedProgram, current: usize, name: str) -> String {
+    let pkg = prog.mods[current].package.clone()
+    if name == "crate" { return pkg }
+    if name == "self" { return prog.mods[current].name.clone() }
+    if name == "super" { return prog.mods[current].parent.clone() }
+    if pkg == "crate" || pkg == "std" { return String.from(name) }
+    let local = module_child(pkg.as_str(), prog.mods[current].name.as_str(), name)
+    if module_exists(prog, local.as_str()) { return local }
+    let top = module_child(pkg.as_str(), pkg.as_str(), name)
+    if module_exists(prog, top.as_str()) { return top }
+    String.from(name)
+}
+
 fn load_module_rec(
     mod_name: str,
     parent: str,
+    package: str,
     file_path: str,
     edition: Edition,
     mut stack: Vec<String>,
@@ -157,6 +166,13 @@ fn load_module_rec(
         })
         di += 1usize
     }
+    if package != "std" && package != "crate" {
+        for item in 0usize..parsed.ast.items.len() {
+            if parsed.ast.items[item].uses_len > 0u32 || match parsed.ast.items[item].kind { .ExternFn => true, _ => false } {
+                diags.push(diag_new("E0202", "local dependency requires ungranted effects", parsed.ast.items[item].start, parsed.ast.items[item].end))
+            }
+        }
+    }
     let cur_dir = dir_of(file_path)
     // Load child `mod foo` items (external file if items_len == 0).
     let mut ti = 0usize
@@ -172,7 +188,7 @@ fn load_module_rec(
                     while end < b.len() && b[end] != 46u8 { end += 1usize }
                     if end > 4usize {
                         match std_path(cur_dir.as_str(), path[4usize..end]) {
-                            Some(src) => load_module_rec(path[0usize..end], "std", src.as_str(), edition,
+                            Some(src) => load_module_rec(path[0usize..end], "std", "std", src.as_str(), edition,
                                 mut stack, mut loaded, mut mods, mut diags),
                             None => {}
                         }
@@ -195,9 +211,11 @@ fn load_module_rec(
                         alt.push_str("/mod.slime")
                         join_path(cur_dir.as_str(), alt.as_str())
                     }
+                    let child = module_child(package, mod_name, parsed.ast.items[iid].name.as_str())
                     load_module_rec(
-                        parsed.ast.items[iid].name.as_str(),
+                        child.as_str(),
                         mod_name,
+                        package,
                         chosen.as_str(),
                         edition,
                         mut stack,
@@ -213,6 +231,7 @@ fn load_module_rec(
     }
     let _ = stack.pop()
     mods.push(LoadedMod {
+        package: String.from(package),
         name: String.from(mod_name),
         parent: String.from(parent),
         path: String.from(file_path),
@@ -248,7 +267,16 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
     let mut loaded: Vec<String> = Vec.new()
     let mut mods: Vec<LoadedMod> = Vec.new()
     let mut diags: Vec<Diag> = Vec.new()
-    load_module_rec("crate", "", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
+    let libs = match dependencies(entry_path) {
+        Ok(resolved) => resolved,
+        Err(e) => { diags.push(e); Vec.new() }
+    }
+    for i in 0usize..libs.len() {
+        if libs[i].name == "crate" { continue }
+        load_module_rec(libs[i].name.as_str(), "", libs[i].name.as_str(), libs[i].path.as_str(), edition,
+            mut stack, mut loaded, mut mods, mut diags)
+    }
+    load_module_rec("crate", "", "crate", entry_path, edition, mut stack, mut loaded, mut mods, mut diags)
 
     let mut syms: Vec<SymEntry> = Vec.new()
     let mut imports: Vec<String> = Vec.new()
@@ -329,16 +357,60 @@ pub fn resolve_entry(entry_path: str, edition: Edition) -> ResolvedProgram uses 
     }
 
     let mut program = ResolvedProgram {
+        libraries: libs,
         block_constants: Vec.new(), integers: Vec.new(),
         mods: mods,
         syms: syms,
         imports: imports,
         diags: diags,
     }
+    check_dependency_scopes(mut program)
     resolve_nominal_keys(mut program)
     resolve_integers(mut program)
     resolve_array_lengths(mut program)
     program
+}
+
+// Dependencies are resolved before their consumers but never become
+// implicit imports of a parent package.
+pub fn visible_module(prog: ResolvedProgram, current: usize, target: str) -> bool {
+    if prog.libraries.len() <= 1usize { return true }
+    for i in 0usize..prog.mods.len() {
+        if prog.mods[i].name.as_str() != target { continue }
+        if prog.mods[i].package == prog.mods[current].package || prog.mods[i].package == "std" { return true }
+        for j in 0usize..prog.libraries.len() {
+            if prog.libraries[j].name != prog.mods[current].package { continue }
+            for k in 0usize..prog.libraries[j].deps.len() {
+                if prog.libraries[j].deps[k].name == prog.mods[i].package { return true }
+            }
+        }
+        return false
+    }
+    true
+}
+
+fn check_dependency_scopes(mut prog: ResolvedProgram) {
+    if prog.libraries.len() <= 1usize { return }
+    for i in 0usize..prog.mods.len() {
+        for prev in 0usize..i {
+            if prog.mods[i].name == prog.mods[prev].name && prog.mods[i].package != prog.mods[prev].package {
+                prog.diags.push(diag_new("E0204", "conflicting cross-package module names", 0u32, 0u32))
+            }
+        }
+        for t in 0usize..prog.mods[i].ast.top_items.len() {
+            let item = prog.mods[i].ast.top_items[t].to_usize()
+            if !match prog.mods[i].ast.items[item].kind { .Use => true, _ => false } { continue }
+            let path = prog.mods[i].ast.items[item].name.clone()
+            let mut end = 0usize
+            while end < path.len() && path.as_str().as_bytes()[end] != 46u8 { end += 1usize }
+            let first = module_target(prog, i, path.as_str()[0usize..end])
+            if !visible_module(prog, i, first.as_str()) {
+                let start = prog.mods[i].ast.items[item].start
+                let stop = prog.mods[i].ast.items[item].end
+                prog.diags.push(diag_new("E0201", "package is not a direct dependency", start, stop))
+            }
+        }
+    }
 }
 
 pub fn integer_binding(prog: ResolvedProgram, owner: usize, item: usize) -> Option<usize> {
@@ -430,7 +502,7 @@ pub fn integer_type(prog: ResolvedProgram, mi: usize, e: usize, fallback: str) -
     String.from(fallback)
 }
 
-fn evaluate(prog: ResolvedProgram, mi: usize, eid: u32, ty: str) -> Number {
+pub fn evaluate(prog: ResolvedProgram, mi: usize, eid: u32, ty: str) -> Number {
     let e = eid.to_usize()
     if e >= prog.mods[mi].ast.exprs.len() || bits(ty) == 0u32 { return failed(.Invalid) }
     let op = prog.mods[mi].ast.exprs[e].u32_val
@@ -801,6 +873,7 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
     }
     let ms = if prev == b.len() { 0usize } else { prev + 1usize }
     let m = path[ms..last]
+    let owner_path = path[0usize..last]
     if m == "self" { return (String.from(cur_mod), leaf) }
     if m == "super" {
         let mut owner = String.from(cur_mod)
@@ -816,6 +889,16 @@ pub fn split_use_leaf(prog: ResolvedProgram, path: str, cur_mod: str) -> (String
             start = end + 1usize
         }
         return (owner, leaf)
+    }
+    for i in 0usize..prog.mods.len() {
+        if prog.mods[i].name.as_str() != cur_mod { continue }
+        if path.starts_with("super.") && prev != b.len() {
+            let parent = prog.mods[i].parent.clone()
+            let child = module_child(prog.mods[i].package.as_str(), parent.as_str(), m)
+            if module_exists(prog, child.as_str()) { return (child, leaf) }
+        }
+        if module_exists(prog, owner_path) && prev != b.len() { return (String.from(owner_path), leaf) }
+        return (module_target(prog, i, m), leaf)
     }
     (String.from(m), leaf)
 }

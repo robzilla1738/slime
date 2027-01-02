@@ -284,6 +284,36 @@ impl Checker<'_> {
         call_span: Span,
     ) -> Option<Ty> {
         match (inner, method) {
+            (Ty::BoxDyn(_), "publish" | "lease" | "restore" | "retire") => {
+                let key = Ty::Int(IntTy::U64);
+                let payload = self.tctx.fresh(InferKind::General);
+                let mut params = Vec::new();
+                if method != "publish" {
+                    params.push(("key".into(), ParamMode::Read, key.clone(), false, None));
+                }
+                params.push(("slot".into(), ParamMode::Mut, Ty::Option(Box::new(payload.clone())), false, None));
+                let sig = crate::checker::FnSigInfo {
+                    has_receiver: false,
+                    params,
+                    ret: if method == "publish" { key } else { Ty::Bool },
+                    return_loans: Default::default(),
+                    needs: Vec::new(),
+                    num_generics: 0,
+                    impl_generics_count: 0,
+                    generic_bounds: Vec::new(),
+                };
+                if args.iter().any(|a| a.label.is_some()) {
+                    self.diagnostics.push(Diagnostic::error("typed handle operations require positional arguments")
+                        .with_code("E0309").with_primary(call_span, "pass the key before the slot"));
+                }
+                self.check_call_against_sig(method, &sig, &[], args, false, None, call_span);
+                let payload = self.tctx.zonk(&payload, true);
+                if let Some(why) = self.check_boundary(&payload, Boundary::Transfer, call_span) {
+                    self.diagnostics.push(Diagnostic::error(format!("typed handle payload is not Send ({why})"))
+                        .with_code("E0425").with_primary(call_span, "a handle requires an owned, transferable value"));
+                }
+                Some(sig.ret)
+            }
             (Ty::AtomicU64, "new") if args.len() == 1 => {
                 let got = self.check_expr(&args[0].value, Some(&Ty::Int(IntTy::U64)));
                 if !self.tctx.unify_coerce(&got, &Ty::Int(IntTy::U64)) {

@@ -1,0 +1,57 @@
+//! Find the closest reduced fraction to numerator / denominator with denominator at most limit. All arguments are u32. Require a positive denominator and limit. Ties favor the smaller denominator then smaller numerator. Return numerator first.
+
+@copy
+pub enum RationalLimitError {
+    InvalidInput,
+}
+
+@no_alloc
+pub fn approximate(numerator: u32, denominator: u32, limit: u32) -> Result<(u32,u32), RationalLimitError> {
+    if denominator == 0u32 || limit == 0u32 { return Err(.InvalidInput) }
+    let mut n = numerator.to_u64()
+    let mut d = denominator.to_u64()
+    let cap = limit.to_u64()
+    let mut a = 0u64
+    let mut b = 1u64
+    let mut p = 1u64
+    let mut q = 0u64
+    while d > 0u64 {
+        let k = n/d
+        let next = b+k*q
+        if next > cap {
+            let count = (cap-b)/q
+            let h = a+count*p
+            let s = b+count*q
+            // The absolute cross errors of consecutive convergents
+            // are the current Euclidean dividend and divisor.
+            let first = (n-count*d)*q
+            let second = d*s
+            if first < second || (first == second && (s < q || (s == q && h < p))) {
+                return Ok((h.to_u32(),s.to_u32()))
+            }
+            break
+        }
+        let top = a+k*p
+        a = p
+        b = q
+        p = top
+        q = next
+        let r = n%d
+        n = d
+        d = r
+    }
+    Ok((p.to_u32(),q.to_u32()))
+}
+
+test "example" {
+    let (a,b) = approximate(355u32,113u32,10u32)?
+    assert a == 22u32 && b == 7u32
+}
+
+test "boundaries" {
+    let (p,q) = approximate(1u32,2u32,1u32)?
+    assert p == 0u32 && q == 1u32
+    let (x,y) = approximate(4294967295u32,4294967295u32,5u32)?
+    assert x == 1u32 && y == 1u32
+    assert approximate(1u32,0u32,2u32).is_err()
+}

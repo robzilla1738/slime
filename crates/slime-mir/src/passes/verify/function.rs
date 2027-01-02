@@ -455,7 +455,23 @@ pub(crate) fn verify_function(module: &Module, func: &Function, diags: &mut Vec<
     }
     if let Some(intr) = &func.intrinsic {
         match intr {
-            crate::ir::MirIntrinsic::VmSteps | crate::ir::MirIntrinsic::HeapAllocs | crate::ir::MirIntrinsic::HeapBytes => {
+            crate::ir::MirIntrinsic::HandleSlot { tag, .. } => {
+                let slot = func.locals.get(1).and_then(|l| match &l.ty {
+                    Type::Ref { mutable: true, inner } => Some(inner.as_ref()),
+                    _ => None,
+                });
+                let valid_option = matches!(slot, Some(Type::Enum(id)) if
+                    module.enums.get(id.index()).is_some_and(|d| d.variants.len() == 2
+                        && d.variants[0].payload.is_empty() && d.variants[1].payload.len() == 1));
+                if *tag == 0 || func.param_count != 2 || func.ret_ty != Type::U64
+                    || !func.locals.first().is_some_and(|l| l.ty == Type::U64)
+                    || slot.is_some_and(|ty| contains_borrow(module, ty) || module.is_type_linear(ty))
+                    || !valid_option
+                {
+                    diags.push(err("E_BAD_INTRINSIC", "handle exchange requires (u64, mut Option<T>) -> u64 and a nonzero type tag".to_owned(), func.span));
+                }
+            }
+            crate::ir::MirIntrinsic::VmSteps | crate::ir::MirIntrinsic::HeapAllocs | crate::ir::MirIntrinsic::HeapBytes | crate::ir::MirIntrinsic::BufferCopies => {
                 if func.param_count != 0 || func.ret_ty != Type::U64 {
                     diags.push(err(
                         "E_BAD_INTRINSIC",

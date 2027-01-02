@@ -1,13 +1,21 @@
 # Slime 0.1.0 handoff · January 1, 2027
 
-Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 189 implementation follow-ups have been staged through 7b409b49. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+Work continues on [jan-progress](https://github.com/robzilla1738/slime/tree/v0.1.0/fix/jan-progress). 264 implementation follow-ups have been staged through 11a4596d. [Draft #609](https://github.com/robzilla1738/slime/pull/609) remains on hold at its previous snapshot. Keep the coordinator on development and use separate worktrees. Do not open another candidate or release.
+
+## Paused transfer point
+
+The coordinator paused after 264 independently checked staging merges. The combined implementation is on `v0.1.0/fix/jan-progress`; no final candidate, formal acceptance, integration merge or release has occurred. The official `v0.1.0/integration` remains the assigned base. Resume through `swarm.py`, keep implementation progress separate from qualification and use focused proof until a major milestone.
+
+- Review before staging: `v0.1.0/fix/jan-tuple-structs` at `14099b42` (tuple HIR, incremental hash and four-engine cases); `v0.1.0/fix/jan-first-item-inference` at `efa06346` (chained text iterator `map_or`; independent failing control preserved on `v0.1.0/review/first-item-map-or` at `9ce6d5a5`); and `v0.1.0/fix/jan-port25` at `3dd7559d` (partial JSON-RPC, 231/235 production functions clean, 130 checker diagnostics). None of these three branches has independent acceptance.
+- Fifteen of 20 pinned Blood packages have linked implementation proof after Merkle. JSON-RPC, JWT, KV, log and math remain open. The bundled crypto package's existing Ed25519/X25519 tests exceed the default VM step budget. S04 network waits and million-task qualification, Rust `OnceLock` storage and static slice lifetime/ownership gaps, cross-platform and release qualification remain open.
+- The ledger had 94 accepted and 82 provisional orders at this pause. Q10 is unfinished. The next coordinator should claim it using the ledger after the current lease is released, review the three branches independently and continue the remaining functionality. No roadmap target was reduced.
 
 ## Current status
 
 The [tracker](FEATURES.md) separates implementation from acceptance. The ledger has 94 accepted, 82 provisional and Q10 active. Nine provisional orders have identified implementation gaps. Further review may find more. No acceptance targets changed.
 
-- Continue D09 media decoding, Q06 packages, Z01 Rust migration, Z02 other migrations and Z03 self-hosting. [January evidence](evidence/orders/Q10/january-progress.md) records staged changes and focused checks.
-- S04 now parks nested JIT scopes. Network waits, discard paths and other backends remain. W03 now isolates steps and dispatches plain worlds and read-only slices in parallel. Owned state, column layout and GPU work remain. S05 has native protected QUIC with Net grants and needs Slime adapters. P07 stages Clang on macOS and still needs other platforms and SDK independence. See the [backlog](QUALIFICATION-BACKLOG.md).
+- Continue D09 media decoding, Q06 external trials and package coverage, Z01 Rust migration, Z02 other migrations and Z03 self-hosting. [January evidence](evidence/orders/Q10/january-progress.md) records staged changes and focused checks.
+- S04 now parks nested JIT scopes. Network waits, discard paths and other backends remain. W03 now isolates steps and dispatches plain worlds and read-only slices in parallel. Owned state, column layout and GPU work remain. D09 now decodes Adobe YCCK JPEG scans with independent codec comparisons. S05 has encrypted HTTP/3 with Net grants on VM, JIT and native Slime. The installed SDK passed on macOS arm64. Other targets and qualification remain open. P07 stages Clang on macOS and still needs other platforms and SDK independence. See the [backlog](QUALIFICATION-BACKLOG.md).
 - Run local equivalents when hosted CI would stall work. [Combined checks](evidence/orders/Q10/combined-checks.md) record which checks ran and on what revision. Recheck the consolidated candidate before qualification.
 - Keep the [roadmap](ROADMAP.md), [scorecard](SCORECARD.md), [briefs](INDEX.md) and [review rules](../../AGENTS.md). Use the [start page](START-HERE.md) and swarm ledger to allocate work. Reserve broad testing for consolidated milestones. Get independent review and CI before landing anything on integration.
 

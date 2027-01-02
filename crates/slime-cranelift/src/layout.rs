@@ -11,7 +11,7 @@
 //! - `Ref`: raw pointer `*mut u8`, size 8, align 8
 //! - `Slice`: `{ ptr: *mut u8, len: u64 }`, size 16, align 8
 //! - `Func(_)`: `u64` holding `FuncId.0`, size 8, align 8
-//! - `Table(_)`: size 48, align 8 (`u64` opaque runtime table ID at offset 0)
+//! - `Table(_)`: size 24 for dense buffers, 72 for generational tables, align 8 (`u64` opaque runtime table ID at offset 0)
 //! - `Struct(id)`: exact `compute_struct_layout(module, id, LayoutRule::Abi)`
 //! - `Enum(id)`: `u32` tag at offset 0, aligned variant payload at `align_up(4, max_align.max(4))`
 

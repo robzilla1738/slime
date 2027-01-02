@@ -1,8 +1,9 @@
 //! Full RIFF/WAVE decoder and PCM16 encoder.
-//! Supports PCM 8/16/24/32-bit integer, IEEE float 32/64-bit, and
+//! Supports G.711, Microsoft and IMA ADPCM, PCM 8/16/24/32-bit integer, IEEE float 32/64-bit, and
 //! `WAVE_FORMAT_EXTENSIBLE` (0xFFFE) with strict GUID, chunk-padding,
 //! sample-rate, channel-count, and integer-overflow bounds.
 
+use super.wav_block.{compand_sample, block_frames, validate_format, ima_block, ms_block}
 use super.common.{
     MediaError, MediaLimits, AudioPcm, media_err,
     checked_add_usize, checked_mul_u64, validate_audio_samples,
@@ -93,6 +94,13 @@ fn clamp_sample(s: f32) -> f32 {
 
 /// Parses and validates RIFF/WAVE headers without allocating sample buffers.
 pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError> {
+    let (info, _) = parse(data, limits)?
+    Ok(info)
+}
+
+fn parse(data: [u8], limits: MediaLimits) -> Result<(WavInfo,usize), MediaError> {
+    let mut format = 0usize
+    let mut fact: Option<u64> = None
     if data.len() == 0usize {
         return Err(media_err(.Empty, 0usize, 300u32))
     }
@@ -173,7 +181,9 @@ pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError>
                     return Err(media_err(.UnsupportedCodec, body_off + 24usize, 309u32))
                 }
             }
-            if eff_fmt != 1u16 && eff_fmt != 3u16 {
+            let adpcm = eff_fmt == 17u16 || eff_fmt == 2u16
+            let law = eff_fmt == 6u16 || eff_fmt == 7u16
+            if eff_fmt != 1u16 && eff_fmt != 3u16 && !law && !adpcm {
                 return Err(media_err(.UnsupportedCodec, body_off, 310u32))
             }
             if channels == 0u16 || channels.to_u32() > limits.max_channels {
@@ -184,14 +194,19 @@ pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError>
             }
             let valid_bits = if eff_fmt == 1u16 {
                 bits == 8u16 || bits == 16u16 || bits == 24u16 || bits == 32u16
-            } else {
+            } else if adpcm { bits == 4u16 }
+            else if law { bits == 8u16 }
+            else {
                 bits == 32u16 || bits == 64u16
             }
             if !valid_bits {
                 return Err(media_err(.UnsupportedFeature, body_off + 14usize, 313u32))
             }
             let expected_align = channels.to_u32() * (bits.to_u32() / 8u32)
-            if block_align.to_u32() != expected_align || expected_align == 0u32 {
+            format = body_off
+            if adpcm {
+                validate_format(data, format, csize, eff_fmt == 17u16, channels.to_usize(), block_align.to_usize())?
+            } else if block_align.to_u32() != expected_align || expected_align == 0u32 {
                 return Err(media_err(.InvalidHeader, body_off + 12usize, 314u32))
             }
             info.audio_format = eff_fmt
@@ -201,6 +216,9 @@ pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError>
             info.block_align = block_align
             info.channel_mask = mask
             saw_fmt = true
+        } else if match_fourcc(data, pos, 102u8, 97u8, 99u8, 116u8) {
+            if csize < 4usize || fact.is_some() { return Err(media_err(.InvalidHeader, pos, 317u32)) }
+            fact = Some(read_u32_le(data, body_off)?.to_u64())
         } else if match_fourcc(data, pos, 100u8, 97u8, 116u8, 97u8) {
             if !saw_data {
                 info.data_offset = body_off
@@ -215,24 +233,60 @@ pub fn probe_wav(data: [u8], limits: MediaLimits) -> Result<WavInfo, MediaError>
         return Err(media_err(.InvalidHeader, pos, 315u32))
     }
     let align = info.block_align.to_usize()
-    if (info.data_bytes % align) != 0usize {
+    let adpcm = info.audio_format == 2u16 || info.audio_format == 17u16
+    let mut frames = (info.data_bytes / align).to_u64()
+    let mut last = 0u64
+    if adpcm && info.data_bytes > 0usize {
+        let ima = info.audio_format == 17u16
+        let channels = info.channels.to_usize()
+        let full = (info.data_bytes - 1usize) / align
+        let remaining = info.data_bytes - full * align
+        last = block_frames(ima, channels, remaining, info.data_offset + full * align)?.to_u64()
+        frames = full.to_u64() * block_frames(ima, channels, align, format)?.to_u64() + last
+    } else if info.data_bytes % align != 0usize {
         return Err(media_err(.InvalidData, info.data_offset, 316u32))
     }
-    let frames = (info.data_bytes / align).to_u64()
+    if adpcm || info.audio_format == 6u16 || info.audio_format == 7u16 {
+        if let Some(count) = fact {
+            if count > frames || (count != frames && count <= frames - last) {
+                return Err(media_err(.InvalidData, info.data_offset, 318u32))
+            }
+            frames = count
+        }
+    }
     validate_audio_samples(info.sample_rate, info.channels.to_u32(), frames, limits, info.data_offset)?
     info.frames = frames
-    Ok(info)
+    Ok((info,format))
 }
 
 /// Decodes a RIFF/WAVE file into interleaved `f32` samples clamped to `[-1.0, 1.0]`.
 pub fn decode_wav(data: [u8], limits: MediaLimits) -> Result<AudioPcm, MediaError> {
-    let info = probe_wav(data, limits)?
+    let (info,format) = parse(data, limits)?
     let total_samples = (info.frames * info.channels.to_u64()).to_usize()
     let mut out: Vec<f32> = Vec.with_capacity(total_samples)
     let mut off = info.data_offset
     let bits = info.bits_per_sample
     let mut i = 0usize
-    if info.audio_format == 1u16 {
+    if info.audio_format == 2u16 || info.audio_format == 17u16 {
+        let channels = info.channels.to_usize()
+        let ima = info.audio_format == 17u16
+        let align = info.block_align.to_usize()
+        let mut left = info.frames.to_usize()
+        let end = off + info.data_bytes
+        while left > 0usize {
+            let size = if end - off < align { end - off } else { align }
+            let capacity = block_frames(ima, channels, size, off)?
+            let frames = if left < capacity { left } else { capacity }
+            if ima { ima_block(data, off, channels, frames, mut out)? }
+            else { ms_block(data, format, off, channels, frames, mut out)? }
+            left -= frames
+            off += size
+        }
+    } else if info.audio_format == 6u16 || info.audio_format == 7u16 {
+        for j in 0usize..total_samples {
+            out.push(compand_sample(data[off + j], info.audio_format == 6u16))
+        }
+    } else if info.audio_format == 1u16 {
         if bits == 8u16 {
             while i < total_samples {
                 let s = (data[off].to_i32() - 128i32).to_f32() / 128.0f32

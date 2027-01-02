@@ -114,6 +114,7 @@ impl<'a> MirLowerCtx<'a> {
         let mut func = Function::new(name, ret_ty.clone(), span);
         func.needs = self.function_needs(hfn);
         func.is_no_alloc = hfn.attrs.is_no_alloc;
+        func.step_budget = hfn.attrs.max_steps;
         func.is_real_time = hfn.attrs.is_real_time;
         func.is_may_park = hfn.attrs.is_may_park;
         func.is_worker_blocking = hfn.attrs.is_worker_blocking;
@@ -764,6 +765,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
@@ -773,7 +775,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
-        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32

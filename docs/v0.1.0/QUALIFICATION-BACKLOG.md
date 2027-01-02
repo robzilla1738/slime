@@ -6,18 +6,44 @@
 
 [Staging evidence and reproduction](evidence/orders/Q10/january-progress.md) · [Current status](HANDOFF.md)
 
-At 7b409b49 the staging branch contains 245 top-level packages. The
-audit includes 253 manifests of which 247 need no grants. Keep the
-55 additional libraries and outside-project checks open. The latest
-bootstrap matched at 1,019,016 bytes, up 1.67% from 1,002,248 bytes.
+At 87b5b845 self-hosted stages two and three matched at 1,306,280
+bytes. Scope cleanup grew the executable by 18.26% compared to
+1,104,616. Tagged payloads, nested rows and full media VM memory and
+timing remain open. A bounded combined media VM probe reached 270 s.
+The Blood reader grew 3.31% to 2,707,552 release bytes. The OpenType
+and SVG native driver changes grew it by 1.11% and 1.10% respectively.
+The HTTP/3 VM and JIT bridge grew the debug CLI from 167,435,504 to
+179,383,328 bytes across development checkpoints. Measure release
+builds against the last qualified result. All size targets still apply.
+
+After cf98d065 the two bootstrap stages match at 1,341,096 bytes,
+2.67% larger than 1,306,280. Tagged payloads and nested table ownership
+now pass the focused lifetime checks. The combined optimized CLI at
+0f6b9d5d was 39,205,632 bytes, up 11.14% from 35,277,328 at 3fc6c340.
+Recheck size against the qualified baseline, including transport archives
+and the installed SDK. These local deltas are for tracking only.
+
+At 49bec038 the self-hosted stage executable was 1,358,376 bytes, 1.29% above the prior 1,341,096 byte checkpoint. This is a local delta and still needs qualified baseline comparison.
+
+The [300-library audit](evidence/orders/Q06/inventory300.md) passed
+locally at 1c001f34, including 296 grant-free libraries. Review older
+packages for independent client coverage and keep per-target growth,
+fuzzing, compatibility, downgrade and five permitted outside projects
+open. The MP4 movie clock driver grew by 49,840 bytes (1.13%) over
+9ba48241. WAV changes added 16,816 bytes to the driver. Recheck
+guarded binaries against the last qualified build.
+
+Self-hosted stages two and three matched at 1,104,456 bytes at
+31570944. Earlier steps grew from 1,069,928 to 1,087,416 bytes
+(1.63%) and then to 1,104,088 (1.53%). Track peak memory and
+temporary cleanup separately from linear allocation scaling.
 Keep the 1% size limit against the last qualified build.
 
-Option transfers, deep removal and nested table snapshots passed their
-focused checks. The repaired JIT now balances 26/26 allocations on the
-compaction case. Check broader resource shapes and compiled allocation
-behavior before review. Bitmap passed 25/26 JIT cases. The remaining
-case used 148 KiB with a 128 KiB limit. The compact layout branch
-reports 52 KiB and 26/26 JIT. Verify it independently before staging.
+The compact buffer case uses 52 KiB against the original 128 KiB limit.
+All 26 Bitmap tests plus the independent flip test passed in Blood and
+Slime JIT. The original 26-allocation compaction leak remains fixed in
+the combined checks. Wider resource shapes and cross-platform coverage
+remain open. Rebuild dependent native code for the changed internal layout.
 
 Earlier observations follow for comparison.
 

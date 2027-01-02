@@ -1,0 +1,45 @@
+//! Round signed integer amounts to the nearest multiple of a positive step, ties to an even multiple. Return output count. Short output and nonpositive step fail before writing. Overflow leaves the earlier rounded prefix.
+
+@copy
+pub enum DecimalRoundError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn round_units(amounts: [i64], step: i64, mut dst: [i64]) -> Result<usize, DecimalRoundError> {
+    if step <= 0i64 { return Err(.InvalidInput) }
+    if dst.len() < amounts.len() { return Err(.Capacity) }
+    for i in 0usize..amounts.len() {
+        let x = amounts[i]
+        let r = x%step
+        let mut rounded = x-r
+        let d = if r < 0i64 { -r } else { r }
+        if d > step-d || (d == step-d && (x/step)%2i64 != 0i64) {
+            if x < 0i64 {
+                if rounded < -9223372036854775808i64+step { return Err(.Overflow) }
+                rounded -= step
+            } else {
+                if rounded > 9223372036854775807i64-step { return Err(.Overflow) }
+                rounded += step
+            }
+        }
+        dst[i] = rounded
+    }
+    Ok(amounts.len())
+}
+
+test "example" {
+    let mut dst = [0i64;2]
+    assert round_units([-15i64,25i64],10i64,mut dst)? == 2usize
+    assert dst[0usize] == -20i64 && dst[1usize] == 20i64
+}
+
+test "boundaries" {
+    let mut dst = [0i64;1]
+    assert round_units([9223372036854775807i64],2i64,mut dst).is_err()
+    assert round_units([-9223372036854775808i64],1i64,mut dst)? == 1usize
+    assert dst[0usize] == -9223372036854775808i64
+    assert round_units([7i64],0i64,mut dst).is_err()
+}

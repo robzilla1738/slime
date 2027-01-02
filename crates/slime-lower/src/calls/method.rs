@@ -804,7 +804,7 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &base.kind
         {
-            if let Some(concrete @ Ty::Named(..)) = self
+            if let Some(concrete) = self
                 .type_args
                 .get(*idx as usize)
                 .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
@@ -817,9 +817,9 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 if let Some((mid, recv_args)) = selected {
                     if let Some(hfn) = self.hir.fns.get(&mid) {
-                        if self.lookup_func(&mid).is_some()
-                            || (callbacks::is_template(hfn) && hfn.body.is_some())
-                        {
+                        // Primitive implementations, like generic templates,
+                        // are lowered from the checked body on first use.
+                        if self.lookup_func(&mid).is_some() || hfn.body.is_some() {
                             return self.lower_known_call_with_recv(
                                 bc,
                                 hfn,

@@ -1,0 +1,51 @@
+//! Find the nearest palette entry for each packed RGB8 pixel.
+
+@copy
+pub enum PaletteError { InvalidShape, Capacity }
+
+@no_alloc
+pub fn indices(src: [u8], palette: [u8], mut dst: [u8]) -> Result<usize, PaletteError> {
+    if src.len() % 3usize != 0usize || palette.len() % 3usize != 0usize ||
+       palette.len() == 0usize || palette.len() > 768usize {
+        return Err(.InvalidShape)
+    }
+    let pixels = src.len() / 3usize
+    if dst.len() < pixels { return Err(.Capacity) }
+    for i in 0usize..pixels {
+        let mut best = 3i32 * 255i32 * 255i32 + 1i32
+        let mut choice = 0u8
+        for j in 0usize..(palette.len() / 3usize) {
+            let mut dist = 0i32
+            for c in 0usize..3usize {
+                let d = src[i * 3usize + c].to_i32() - palette[j * 3usize + c].to_i32()
+                dist += d * d
+            }
+            if dist < best {
+                choice = j.to_u8()
+                best = dist
+                if dist == 0i32 { break }
+            }
+        }
+        dst[i] = choice
+    }
+    Ok(pixels)
+}
+
+test "example" {
+    let mut dst = [0u8; 1]
+    let palette = [0u8,0u8,0u8, 255u8,255u8,255u8]
+    assert indices([160u8; 3], palette, mut dst)? == 1usize && dst[0usize] == 1u8
+}
+
+test "boundaries" {
+    let mut dst = [8u8; 1]
+    assert indices([0u8; 3], [1u8; 771], mut dst).is_err()
+    assert indices([0u8; 3], [1u8; 0], mut dst).is_err()
+    assert dst[0usize] == 8u8
+    indices([1u8; 3], [0u8,0u8,0u8,2u8,2u8,2u8], mut dst)?
+    assert dst[0usize] == 0u8
+    let mut table = [255u8; 768]
+    table[767usize] = 0u8
+    indices([255u8,255u8,0u8], table, mut dst)?
+    assert dst[0usize] == 255u8
+}

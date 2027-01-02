@@ -1,0 +1,10 @@
+namespace ranges
+
+test "signed octet comprehension crosses zero" {
+    let lo = -120i8
+    let hi = 120i8
+    let values = [n for n in lo..hi]
+    assert values.len() == 240
+    assert values[0] == lo
+    assert values[239] == 119i8
+}

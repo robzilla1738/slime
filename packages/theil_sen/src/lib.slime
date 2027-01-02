@@ -1,0 +1,63 @@
+//! Estimate slope per sample for evenly spaced signed measurements using the median of all pair slopes. At least two samples. Provide n times (n minus one) divided by two f64 scratch slots. Uses heap sort. Average the central pair for even counts.
+
+@copy
+pub enum TheilSenError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn sift(mut work: [f64], root: usize, end: usize) {
+    let mut at = root
+    while at < end/2usize {
+        let mut next = 2usize*at+1usize
+        if next+1usize < end && work[next+1usize] > work[next] { next += 1usize }
+        if work[at] >= work[next] { break }
+        let hold = work[at]
+        work[at] = work[next]
+        work[next] = hold
+        at = next
+    }
+}
+
+@no_alloc
+pub fn slope(samples: [i32], mut work: [f64]) -> Result<f64, TheilSenError> {
+    let n = samples.len()
+    if n < 2usize { return Err(.InvalidShape) }
+    let half = n/2usize
+    let factor = if n%2usize == 0usize { n-1usize } else { n }
+    if work.len()/half < factor { return Err(.Capacity) }
+    let mut k = 0usize
+    for j in 1usize..n {
+        for i in 0usize..j {
+            work[k] = (samples[j].to_f64()-samples[i].to_f64())/(j-i).to_f64()
+            k += 1usize
+        }
+    }
+    let mut root = k/2usize
+    while root > 0usize {
+        root -= 1usize
+        sift(mut work,root,k)
+    }
+    let mut end = k
+    while end > 1usize {
+        end -= 1usize
+        let hold = work[0usize]
+        work[0usize] = work[end]
+        work[end] = hold
+        sift(mut work,0usize,end)
+    }
+    Ok((work[(k-1usize)/2usize]+work[k/2usize])/2.0f64)
+}
+
+test "example" {
+    let mut work = [0.0f64;6]
+    assert slope([3i32,5i32,7i32,9i32],mut work)? == 2.0f64
+}
+
+test "boundaries" {
+    let mut work = [0.0f64;1]
+    assert slope([1i32],mut work).is_err()
+    assert slope([2i32;3],mut work).is_err()
+    assert slope([3i32,1i32],mut work)? == -2.0f64
+}

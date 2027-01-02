@@ -3,7 +3,7 @@
 //! padding. Native Slime uses widened MIR words for narrow integers.
 use crate.ast.{Ast, ItemKind, nominal_name}
 use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, split_top_comma, ty_to_str}
-use crate.resolve.{ResolvedProgram}
+use crate.resolve.{ResolvedProgram, resolve_type}
 use crate.instantiate.{specialize_type, concrete_type}
 use crate.token.{IntBase, unsigned_magnitude, diag_new}
 
@@ -124,20 +124,102 @@ fn register_width(prog: ResolvedProgram, mut checked: CheckResult, ty: str, star
     checked.diags.push(diag_new("E0301", "table statistics require a representable row layout", start, start))
 }
 
+pub fn concrete_field(ast: Ast, item: usize, field: usize, record: str) -> String {
+    let ty = ty_to_str(ast, ast.fields[field].ty)
+    if ast.items[item].ty_params_len == 0u32 { return ty }
+    let args = split_top_comma(generic_inner(record))
+    specialize_type(ast, item, args.as_slice(), ty.as_str())
+}
+
+/// Both native walkers and snapshot validation follow these concrete payloads.
+pub fn nominal_fields(prog: ResolvedProgram, mi: usize, iid: usize, key: str) -> Vec<String> {
+    let mut out: Vec<String> = Vec.new()
+    if match prog.mods[mi].ast.items[iid].kind { .Struct => true, _ => false } {
+        let fs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+        let fl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+        let mut fi = 0usize
+        while fi < fl {
+            out.push(concrete_field(prog.mods[mi].ast, iid, fs + fi, key))
+            fi += 1usize
+        }
+        return out
+    }
+    let vs = prog.mods[mi].ast.items[iid].fields_start.to_usize()
+    let vl = prog.mods[mi].ast.items[iid].fields_len.to_usize()
+    let mut vi = 0usize
+    while vi < vl {
+        let f0 = prog.mods[mi].ast.variants[vs + vi].fields_start.to_usize()
+        let fl = prog.mods[mi].ast.variants[vs + vi].fields_len.to_usize()
+        let mut fi = 0usize
+        while fi < fl {
+            out.push(concrete_field(prog.mods[mi].ast, iid, f0 + fi, key))
+            fi += 1usize
+        }
+        vi += 1usize
+    }
+    out
+}
+
+/// A table is an arena with its own identity. It can be transferred by
+/// remove but cannot appear in a value independently cloned by get.
+fn snapshot_supported(prog: ResolvedProgram, module_id: usize, ty: str, mut path: Vec<String>) -> bool {
+    if ty.starts_with("table<") { return false }
+    if ty.starts_with("Id<") { return true }
+    if ty.starts_with("[") {
+        return snapshot_supported(prog, module_id, array_elem_ty(ty).as_str(), mut path)
+    }
+    let mut fields: Vec<String> = Vec.new()
+    let mut owner = module_id
+    if ty.starts_with("(") && ty.ends_with(")") {
+        fields = split_top_comma(ty[1usize..ty.len() - 1usize])
+    } else if ty.starts_with("Option<") || ty.starts_with("Result<") || ty.starts_with("Vec<") ||
+              ty.starts_with("Map<") || ty.starts_with("Set<") {
+        fields = split_top_comma(generic_inner(ty))
+    } else {
+        let Some(decl) = resolve_type(prog, module_id, base_type_head(ty)) else { return true }
+        for i in 0usize..path.len() {
+            if path[i].as_str() == ty { return true }
+        }
+        owner = decl.0
+        fields = nominal_fields(prog, owner, decl.1, ty)
+    }
+    path.push(String.from(ty))
+    let mut supported = true
+    for i in 0usize..fields.len() {
+        if !snapshot_supported(prog, owner, fields[i].as_str(), mut path) {
+            supported = false
+            break
+        }
+    }
+    let _ = path.pop()
+    supported
+}
+
+fn check_table_site(prog: ResolvedProgram, mut checked: CheckResult, index: usize, ty: str) {
+    let start = checked.table_sites[index].4
+    if !checked.table_sites[index].3 {
+        register_width(prog, mut checked, ty, start)
+        return
+    }
+    let mut path: Vec<String> = Vec.new()
+    if !snapshot_supported(prog, checked.table_sites[index].0, generic_inner(ty), mut path) {
+        checked.diags.push(diag_new("E0401", "cannot duplicate a nested table in a row snapshot", start, start))
+    }
+}
+
 pub fn collect_widths(prog: ResolvedProgram, mut checked: CheckResult) {
     if checked.diags.len() != 0usize { return }
     for i in 0usize..checked.table_sites.len() {
         let mi = checked.table_sites[i].0
         let item = checked.table_sites[i].1
-        let start = prog.mods[mi].ast.items[item].start
         let raw = checked.table_sites[i].2.clone()
         if prog.mods[mi].ast.items[item].ty_params_len == 0u32 {
-            register_width(prog, mut checked, raw.as_str(), start)
+            check_table_site(prog, mut checked, i, raw.as_str())
         } else {
             for k in 0usize..checked.instances.bodies.len() {
                 if checked.instances.bodies[k].module_id == mi && checked.instances.bodies[k].item_id == item {
                     let ty = concrete_type(prog.mods[mi].ast, checked.instances, k.to_u32(), raw.as_str())
-                    register_width(prog, mut checked, ty.as_str(), start)
+                    check_table_site(prog, mut checked, i, ty.as_str())
                 }
             }
         }

@@ -217,3 +217,61 @@ cargo clippy --locked --offline --workspace --all-targets -q -- -D warnings
 
 These are local checks. Hardware, other operating systems and full timing
 and size qualification remain separate.
+
+## Compact buffer milestone
+
+At a78460aa the reviewed descriptor layout and observer ran together.
+Six Rust cases passed, including the previous compaction leak, along
+with four clients on VM, JIT, native and Wasm. Debug CLI 167131456 bytes.
+Same macOS arm64 setup as above. This check does not qualify performance.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+export SLIME_BIN="$PWD/target/debug/slime"
+cargo build --locked --offline -q -p slime-cli
+cargo test -q --locked --offline -p slime-lower --test review_count_identity --test review_nested_retain --test row_owners --test review_transfer_compaction
+python3 -B - <<'PY'
+from pathlib import Path
+import runpy
+check = runpy.run_path("crates/slime-cli/tests/vec_capacity.py")["test_capacity"]
+for name in ["slime-cli/tests/buffer_copies","slime-lower/tests/dense_budget","slime-lower/tests/review_compact_relocate","slime-lower/tests/recursive_snapshot"]:
+    check.__globals__["PROGRAM"] = Path(f"crates/{name}.slime").read_text()
+    check()
+PY
+wc -c "$SLIME_BIN"
+```
+
+## Handles and call budgets
+
+At 1c9dd188 the CLI measured 167,435,504 debug bytes. Both typed
+slot clients, deferred return checks and function limits passed.
+Six Rust cases including the independent 257-key registry chain,
+caption owner and reduction tests passed. The two math parity
+tests could not compile until 94ae3f84 supplied the new optional
+field to every existing explicit MIR Function constructor. Both
+then passed in 1.67 s. No test logic or thresholds changed.
+The broader lint also caught ten unlabeled unwraps in the handle
+tests. The author returned c57e9378 and scoped lint passed.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+cargo build --offline --locked -q -p slime-cli
+export SLIME_BIN="${CARGO_TARGET_DIR:-target}/debug/slime"
+wc -c "$SLIME_BIN"
+python3 -B crates/slime-cli/tests/typed_slots.py
+python3 -B crates/slime-cli/tests/function_steps.py
+python3 -B crates/slime-cli/tests/review_deferred_steps.py "$SLIME_BIN"
+cargo test --offline --locked -q -p slime-lower --test function_limits --test review_handle_chain --test review_caption --test review_signed_rows -- --test-threads=1
+cargo test --offline --locked -q -p slime-lower --test math_parity
+cargo clippy --offline --locked --workspace --all-targets -q -- -D warnings
+```
+
+At fd81838d strict local workspace Clippy passed on arm64 macOS,
+including all targets. This covers the workspace lint job on this host.
+The separate Wasm manifest, platform jobs, timing and full qualification
+are outside that result.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4
+cargo clippy --offline --locked --workspace --all-targets --keep-going -q -- -D warnings
+```

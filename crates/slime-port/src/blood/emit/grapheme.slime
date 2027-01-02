@@ -1,0 +1,55 @@
+// UAX #29. A record stores the break class above its two width bits.
+// GB3 through GB5 must take precedence over Prepend and Extend.
+fn _blood_cluster_join(a: u64, b: u64, linked: bool, zwj: bool, odd: bool) -> bool {
+    if (a > 0u64 && a <= 3u64) || (b > 0u64 && b <= 3u64) {
+        return a == 1u64 && b == 2u64
+    }
+    if a == 11u64 && b >= 11u64 && b <= 15u64 && b != 13u64 { return true }
+    if (a == 12u64 || a == 14u64) && (b == 12u64 || b == 13u64) { return true }
+    if (a == 13u64 || a == 15u64) && b == 13u64 { return true }
+    if a == 9u64 || (b >= 4u64 && b <= 7u64) || b == 10u64 { return true }
+    (linked && b == 17u64) || (zwj && b == 16u64) || (odd && b == 8u64)
+}
+
+// Report both byte boundary and display cells in one scan. Never consume
+// malformed bytes as part of a valid cluster or coalesce them with each other.
+fn _blood_cluster(bytes: [u8], at: u64) -> (u64, u64) {
+    if at >= bytes.len().to_u64() { return (bytes.len().to_u64(), 0u64) }
+    let mut it = _BloodUtf8Iter.new(at.to_usize(), bytes.len(), .Strict)
+    let Some(Ok(first)) = it.next_scalar(bytes) else { return (at + 1u64, 1u64) }
+    let record = _blood_grapheme_record(first)
+    let mut prev = record >> 2u32
+    let mut width = record & 3u64
+    let mut odd = prev == 8u64
+    let mut pict = prev == 16u64
+    let mut linked = prev == 6u64 || prev == 18u64
+    let mut zwj = false
+    while it.pos < bytes.len() {
+        let end = it.pos.to_u64()
+        let Some(Ok(cp)) = it.next_scalar(bytes) else { return (end, width) }
+        let row = _blood_grapheme_record(cp)
+        let next = row >> 2u32
+        if !_blood_cluster_join(prev, next, linked, zwj, odd) { return (end, width) }
+        let modifier = cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32
+        if width == 1u64 && (cp == 0xfe0fu32 || (zwj && next == 16u64) ||
+            (pict && modifier) || (prev == 9u64 && (row & 3u64) == 2u64)) {
+            width = 2u64
+        }
+        zwj = pict && next == 7u64
+        pict = next == 16u64 || (pict && next >= 4u64 && next <= 6u64)
+        linked = next == 6u64 || next == 18u64 || (linked && (next == 5u64 || next == 7u64))
+        odd = next == 8u64 && !odd
+        prev = next
+    }
+    (bytes.len().to_u64(), width)
+}
+
+fn _blood_next_grapheme_bytes(bytes: [u8], at: u64) -> u64 {
+    let (end, _width) = _blood_cluster(bytes, at)
+    end
+}
+
+fn _blood_grapheme_width(text: str) -> u64 {
+    let (_end, width) = _blood_cluster(text.as_bytes(), 0u64)
+    width
+}

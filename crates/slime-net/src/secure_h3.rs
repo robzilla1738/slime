@@ -6,6 +6,8 @@
 //! Reuse a client session for requests to the same HTTPS authority.
 
 mod grant;
+mod provider;
+pub use provider::Provider;
 use grant::Lease;
 pub use grant::{Listener, Network};
 
@@ -152,6 +154,7 @@ impl Client {
                 driver.wait_idle().await;
             });
             Ok(ClientSession {
+                endpoint: Arc::new(self.endpoint.clone()),
                 lease: None,
                 sender,
                 authority,
@@ -166,6 +169,7 @@ impl Client {
 /// Clone a session to multiplex requests without another handshake.
 #[derive(Clone)]
 pub struct ClientSession {
+    endpoint: Arc<Endpoint>,
     lease: Lease,
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     authority: Authority,

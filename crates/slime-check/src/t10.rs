@@ -392,7 +392,7 @@ pub(super) enum FromResolution {
 }
 
 /// Returns the leaf declaration name of a possibly `slime-pkg`-mangled symbol.
-fn trait_leaf_name(name: &str) -> &str {
+pub(crate) fn package_leaf_name(name: &str) -> &str {
     if let Some(rest) = name.strip_prefix("__pkg_") {
         if let Some((_, leaf)) = rest.rsplit_once("__") {
             return leaf;
@@ -429,7 +429,7 @@ fn trait_leaf_name(name: &str) -> &str {
 }
 
 fn is_from_trait(hir: &HirModule, tr: &slime_hir::HirTrait) -> bool {
-    trait_leaf_name(&tr.name) == "From"
+    package_leaf_name(&tr.name) == "From"
         && tr.methods.iter().any(|mid| {
             hir.fns
                 .get(mid)

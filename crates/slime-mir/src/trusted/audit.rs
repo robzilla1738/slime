@@ -425,6 +425,11 @@ fn cap_symbol(cap: &str, method: &str) -> Option<&'static str> {
         ("Net", "tcp_listen_addr") => "slime_cap_net_tcp_listen_addr",
         ("Net", "tcp_connect") => "slime_cap_net_tcp_connect",
         ("Net", "tcp_connect_host") => "slime_cap_net_tcp_connect_host",
+        // One Rust FFI trust boundary owns the H3 exports, including
+        // the paired output deallocator. The report retains each caller.
+        ("Net", "h3_listen" | "h3_address" | "h3_connect" | "h3_accept" | "h3_open"
+            | "h3_receive" | "h3_response" | "h3_respond" | "h3_write" | "h3_finish"
+            | "h3_head" | "h3_read" | "h3_trailers" | "h3_close") => "slime_net_ffi_exports",
         ("Net", "tcp_connect_host_phased") => "slime_cap_net_tcp_connect_host_phased",
         ("Net", "resolve_host") => "slime_cap_net_resolve_host",
         ("Net", "tcplistener_local_addr") => "slime_cap_net_tcplistener_local_addr",

@@ -321,8 +321,8 @@ fn run_tests(
     use crate::test_plan::{Mode, Plan};
     let plan_backend_tag = match (backend, effective_verify) {
         (TestBackend::Vm, _) => "vm-v2",
-        (TestBackend::Jit, false) => "jit-v2",
-        (TestBackend::Jit, true) => "jit-verify-v2",
+        (TestBackend::Jit, false) => "jit-v3",
+        (TestBackend::Jit, true) => "jit-verify-v3",
     };
     let can_plan = can_plan(plan, sims, gpu_oracle, filter, save_run);
     // Opening the store invalidates prior verdicts before execution. An

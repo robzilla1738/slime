@@ -1,5 +1,6 @@
 //! AV1 §7.10.4 and §7.11.3.5–8. Estimate an affine model from motion
 //! samples, then resample each 8x8 prediction by two shear filters.
+use super.av1_samples.{read_sample}
 use super.av1_inter_tables.{WARP}
 
 @copy
@@ -205,7 +206,7 @@ impl Warp {
                a: 0i64, b: 0i64, c: 0i64, d: 0i64 }
     }
 
-    pub fn block(self, src: [u8], offset: usize, w: usize, h: usize, x: usize, y: usize, sub: usize) -> [i32; 64] {
+    pub fn block(self, src: [u8], extra: u32, offset: usize, w: usize, h: usize, x: usize, y: usize, sub: usize) -> [i32; 64] {
         let mid_x = ((x + 4usize) * sub).to_i64()
         let mid_y = ((y + 4usize) * sub).to_i64()
         let shift = (sub - 1usize).to_u32()
@@ -221,7 +222,7 @@ impl Warp {
                 let mut sum = 0i32
                 for k in 0usize..8usize {
                     let col = clamp((dx >> 16u32) + u - 3i64 + k.to_i64(), 0i64, w.to_i64() - 1i64).to_usize()
-                    sum += WARP[base + k] * src[offset + row * w + col].to_i32()
+                    sum += WARP[base + k] * read_sample(src, offset + row * w + col, extra)
                 }
                 rows[j * 8usize + i] = (sum + 4i32) >> 3u32
             }

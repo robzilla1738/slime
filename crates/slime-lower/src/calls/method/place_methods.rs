@@ -164,6 +164,9 @@ impl<'a> MirLowerCtx<'a> {
     ) -> Option<Operand> {
         // SoA `table<T>` and array/slice instance methods on places.
         let receiver = match self.check.expr_types.get(&base.id) {
+            Some(Ty::Slice(_)) if method == "fill" => self
+                .range_argument(bc, base, true, &mut HashMap::new())
+                .or_else(|| Some(self.slice_source(bc, base, span))),
             Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => Some(self.slice_source(bc, base, span)),
             _ => self.lower_place(bc, base),
         };

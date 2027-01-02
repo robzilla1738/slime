@@ -89,6 +89,9 @@ pub(crate) extern "C" fn rt_table_new(
         host.next_table_handle += 1;
         if capacity > 0 {
             host.record_alloc(table_requested_bytes(&host.module, table_id, capacity));
+            if host.module.is_buffer_copy(slime_mir::TableId(table_id)) {
+                host.buffer_copies = host.buffer_copies.saturating_add(1);
+            }
         }
         if !write_raw_u64(out_handle, id) {
             return err_code(TrapCode::Panic);

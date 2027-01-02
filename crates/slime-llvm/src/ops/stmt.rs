@@ -201,7 +201,7 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
                         let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
                     }
-                    let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
+                    let _ = writeln!(self.out, "  store %slime.Buffer zeroinitializer, ptr {ptr}");
                     return;
                 }
                 if self.m.type_needs_drop(&def.elem_ty) {
@@ -1089,8 +1089,8 @@ impl<'a> FnEmitter<'a> {
                             Type::Ref { .. } => val,
                             Type::Table(_) => {
                                 let slot = self.next_tmp();
-                                let _ = writeln!(self.out, "  {slot} = alloca %slime.Table, align 8");
-                                let _ = writeln!(self.out, "  store %slime.Table {val}, ptr {slot}");
+                                let _ = writeln!(self.out, "  {slot} = alloca %slime.Buffer, align 8");
+                                let _ = writeln!(self.out, "  store %slime.Buffer {val}, ptr {slot}");
                                 slot
                             }
                             _ => return Err(CodegenError::new("expected String table for print")),
@@ -1098,7 +1098,7 @@ impl<'a> FnEmitter<'a> {
                         let data_ptr = self.next_tmp();
                         let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {tbl_ptr}");
                         let len_slot = self.next_tmp();
-                        let _ = writeln!(self.out, "  {len_slot} = getelementptr %slime.Table, ptr {tbl_ptr}, i32 0, i32 1");
+                        let _ = writeln!(self.out, "  {len_slot} = getelementptr %slime.Buffer, ptr {tbl_ptr}, i32 0, i32 1");
                         let len32 = self.next_tmp();
                         let _ = writeln!(self.out, "  {len32} = load i32, ptr {len_slot}");
                         let len64 = self.next_tmp();

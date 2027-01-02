@@ -1,0 +1,6 @@
+pub fn main() -> i32 uses { Net } {
+    match Net.h3_connect("127.0.0.1:443", "".as_bytes()) {
+        Err(e) => if e == IoError.PermissionDenied { 0i32 } else { 1i32 },
+        Ok(_) => 2i32,
+    }
+}

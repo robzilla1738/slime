@@ -1,0 +1,25 @@
+fn fetch() -> Result<i32, IoError> uses { Fs, Net } {
+    let certificate = Fs.read_bytes("cert.der")?
+    let session = Net.h3_connect("ENDPOINT", certificate.as_slice())?
+    let request = Net.h3_open(session, "POST", "/loop", "".as_bytes())?
+    Net.h3_write(request, "abc".as_bytes())?
+    Net.h3_write(request, "def".as_bytes())?
+    Net.h3_finish(request, "".as_bytes())?
+    Net.h3_response(request)?
+    let status = Net.h3_head(request)?
+    if status.len() < 4usize || status[0usize] != 50u8 || status[1usize] != 48u8 || status[2usize] != 49u8 { return Ok(1i32) }
+    let mut expected: Vec<u8> = Vec.new()
+    loop {
+        let chunk = Net.h3_read(request)?
+        if chunk.len() == 0usize { break }
+        for i in 0usize..chunk.len() { expected.push(chunk[i]) }
+    }
+    if expected.len() != 3usize || expected[0usize] != 0u8 || expected[1usize] != 255u8 || expected[2usize] != 128u8 { return Ok(2i32) }
+    Net.h3_close(request)?
+    Net.h3_close(session)?
+    Ok(0i32)
+}
+
+pub fn main() -> i32 uses { Fs, Net } {
+    match fetch() { Ok(value) => value, Err(_) => 10i32 }
+}

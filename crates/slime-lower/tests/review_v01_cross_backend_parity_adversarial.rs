@@ -57,6 +57,7 @@ fn mk_fn(id: u32, name: &str, locals: Vec<LocalDecl>, param_count: usize, ret_ty
         entry_block: BlockId(0),
         is_pub: true,
         is_no_alloc: true,
+        step_budget: None,
         is_real_time: false,
         is_may_park: false,
         is_worker_blocking: false,

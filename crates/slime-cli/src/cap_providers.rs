@@ -8,6 +8,8 @@
 //! - `IoMode::Memory` uses `MemFs`, `LoopbackNet`, `FixedClock`, and `:memory:` SQLite.
 //! - `IoMode::Recorded` replays a captured JSONL/TSV transcript offline (zero live I/O).
 
+mod h3;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -647,6 +649,7 @@ pub(crate) struct RecordedCaps {
 pub(crate) struct OsProviders {
     fs: RootedOsFs,
     net: OsNet,
+    h3: h3::Http3,
     clock: OsClock,
     rng: Option<OsRandom>,
     env: OsEnv,
@@ -699,6 +702,7 @@ impl HostCapabilities {
             providers: Box::new(OsProviders {
                 fs: RootedOsFs::denied(),
                 net: OsNet::denied(),
+                h3: h3::Http3::new(NetGrant::denied()),
                 clock: OsClock::new(),
                 rng: OsRandom::open().ok(),
                 env: OsEnv,
@@ -730,7 +734,8 @@ impl HostCapabilities {
                         .map_err(|e| format!("invalid `--grant-fs`: {e}"))?,
                     None => RootedOsFs::denied(),
                 };
-                let net = OsNet::with_grant(cfg.net_grant()?);
+                let grant = cfg.net_grant()?;
+                let net = OsNet::with_grant(grant.clone());
                 let db = match &cfg.db_grant {
                     Some(g) => DbRpcClient::with_grant(g.clone()),
                     None => DbRpcClient::denied(),
@@ -744,6 +749,7 @@ impl HostCapabilities {
                     providers: Box::new(OsProviders {
                         fs,
                         net,
+                        h3: h3::Http3::new(grant),
                         clock: OsClock::new(),
                         rng: OsRandom::open().ok(),
                         env: OsEnv,
@@ -1018,6 +1024,7 @@ impl CapabilityProvider for HostCapabilities {
                     "Tls" => net_tls
                         .as_mut()
                         .map_or(Err(TrapCode::MissingCapability), |rpc| call_tls_rpc(rpc, method, args)),
+                    "Net" if method.starts_with("h3_") => providers.h3.call(method, args),
                     "Net" if net_tls.is_some() => call_net_rpc(net_tls.as_mut().expect("checked"), method, args),
                     "Net" if method == "resolve_host" => {
                         let host = val_to_string(args.first())?;
@@ -1053,6 +1060,7 @@ impl CapabilityProvider for HostCapabilities {
                 }
             }
             Self::Memory(m) => match cap {
+                "Net" if method.starts_with("h3_") => Ok(res_err(IoErrorKind::NotSupported)),
                 "Fs" => call_fs_mem(&mut m.fs, method, args),
                 "Desktop" => m.desktop.call(method, args),
                 "Http" => m.http.call(method, args),

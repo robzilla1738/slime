@@ -177,16 +177,27 @@ impl BloodCtx<'_> {
                 );
                 &["u64"]
             }
-            ("std.rand", "splitmix_mix") => {
+            ("std.rand", "splitmix_mix" | "splitmix_word") => {
                 self.declare(
-                    op,
+                    "splitmix_mix",
                     "fn _blood_splitmix_mix(x: u64) -> u64 {
     let a = (x ^ (x >> 30u32)).wrapping_mul(13787848793156543929u64)
     let b = (a ^ (a >> 27u32)).wrapping_mul(10723151780598845931u64)
     b ^ (b >> 31u32)
 }",
                 );
-                &["u64"]
+                if op == "splitmix_word" {
+                    self.declare(
+                        op,
+                        "fn _blood_splitmix_word(seed:u64, index:u64) -> u64 {
+    let pos = index.wrapping_add(1u64).wrapping_mul(11400714819323198485u64)
+    _blood_splitmix_mix(seed.wrapping_add(pos))
+}",
+                    );
+                    &["u64", "u64"]
+                } else {
+                    &["u64"]
+                }
             }
             ("std.u64", "mul_wide") => &["u64", "u64"],
             ("std.u64", "carrying_add" | "borrowing_sub") => &["u64", "u64", "bool"],
@@ -202,7 +213,11 @@ impl BloodCtx<'_> {
 }}"));
                 &["_BloodWide", "u64"]
             }
-            ("std.u32" | "std.u64", "wrapping_sub" | "wrapping_add" | "wrapping_mul") => {
+            (
+                "std.u32" | "std.u64",
+                "wrapping_sub" | "wrapping_add" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul",
+            ) => {
                 let [a, b] = args else { return None };
                 let ty = Some(&owner[4..]);
                 return Some(format!(

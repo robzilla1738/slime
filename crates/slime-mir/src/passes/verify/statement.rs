@@ -443,6 +443,10 @@ pub(crate) fn verify_stmt(
             span,
         } => {
             let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((id, _)) if module.table_types[id.index()].buffer.is_some() => {
+                    diags.push(err("E_TABLE_OP", "handle pairs require a generational table".into(), *span));
+                    return;
+                }
                 Ok((_, et)) => et,
                 Err(m) => {
                     diags.push(err("E_TABLE_OP", m, *span));

@@ -49,15 +49,34 @@ pub struct VtableDef {
     pub methods: Vec<FuncId>,
 }
 
+/// A typed exchange between a caller's Option and one execution's slot registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandleOp {
+    Publish,
+    Lease,
+    Restore,
+    Retire,
+}
+
+impl HandleOp {
+    pub fn deposits(self) -> bool {
+        matches!(self, Self::Publish | Self::Restore)
+    }
+}
+
 /// Backend runtime intrinsic attached to a `Function` stub (preserves existing MIR enums).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MirIntrinsic {
+    /// The tag identifies the source type before carrier widening.
+    HandleSlot { op: HandleOp, tag: u32 },
     /// Successful allocation events since the current execution context was created.
     HeapAllocs,
     /// Cumulative successful heap allocation requests, without subtracting frees.
     HeapBytes,
     /// Steps executed by this interpreter. Compiled code reports zero.
     VmSteps,
+    /// Successful nonempty buffer copies in the current execution context.
+    BufferCopies,
     /// Allocate & freeze `take val: T` into an atomic refcounted `Shared<T>` handle.
     SharedNew { inner_ty: Type, shared_struct: StructId },
     /// Atomic `fetch_add(1)` clone returning the same `Shared<T>` handle.
@@ -327,6 +346,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
@@ -336,7 +356,7 @@ fn visit_intrinsic_func_ids(intr: &MirIntrinsic, visit: &mut impl FnMut(FuncId))
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
-        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
@@ -417,6 +437,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::ChanClose
         | MirIntrinsic::ChanStat
         | MirIntrinsic::ChanDrop
+        | MirIntrinsic::HandleSlot { .. }
         | MirIntrinsic::LockNew { .. }
         | MirIntrinsic::LockAcquire
         | MirIntrinsic::LockRelease
@@ -426,7 +447,7 @@ fn visit_intrinsic_func_ids_mut(
         | MirIntrinsic::TaskScopeSetDeadline
         | MirIntrinsic::TaskScopeCancel
         | MirIntrinsic::TaskScopeStat
-        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
+        | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
         | MirIntrinsic::ChanSelectWait
         | MirIntrinsic::TaskScopeJoin
         | MirIntrinsic::FAsinF32
@@ -445,6 +466,8 @@ pub struct Function {
     pub name: String,
     pub is_pub: bool,
     pub is_no_alloc: bool,
+    /// Inclusive MIR execution limit for each invocation and its callees.
+    pub step_budget: Option<u64>,
     pub is_real_time: bool,
     pub is_may_park: bool,
     pub is_worker_blocking: bool,
@@ -1072,6 +1095,7 @@ impl Function {
             name: name.into(),
             is_pub: false,
             is_no_alloc: false,
+            step_budget: None,
             is_real_time: false,
             is_may_park: false,
             is_worker_blocking: false,

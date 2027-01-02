@@ -925,3 +925,378 @@ SLIME_BIN="$SLIME" python3 -B bench/v008/packages/tests/test_review_packets_edge
 python3 -B docs/v0.1.0/feature_progress.py --check
 python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
 ```
+
+## Through d29cef04
+
+200 reviewed implementation and test changes staged. Counts below describe
+working subsets, not final acceptance. Same macOS arm64 tools as above.
+
+* Live WebM at f0967b23 preserved 13 mixed-width clusters. At bac2490c
+  27 full decoder or shaper selectors accepted 96 mutations and rejected
+  228. 3da51e9d added HEVC matrices and 59417f12 separate slices. The
+  independent cases checked 30 matrix pictures, nine uneven slice frames
+  and four missing slices. [D09 proof and profile limits](../D09/README.md).
+* 973bfa3c and a0ef8635 added numeric methods and continuation handling.
+  54e49460 resolves local package paths. The independent diamond and
+  transitive import denial passed on all three compiler paths. Stage two
+  and three had identical C and executable output. Size grew 4.97% to
+  1069928 bytes. [Self-host evidence](../Z03/README.md).
+* At 43b4b3bd a [compact header](../Z02/buffer-layout.md) preserves the
+  initial reservation while lowering the 1024-row case from 148 to
+  52 KiB. At a78460aa [copy counts](../Z02/buffer-copies.md) survived
+  snapshot round trips and the [combined checks](combined-checks.md)
+  passed. 1a4ec290 adds [Bitmap](../Z02/README.md). Adding the independent
+  cross-container flip case to the pinned package gave 27/27 in Blood
+  and JIT, 3/3 focused VM tests and 62 linked importer tests. JIT took
+  53.61 seconds including compilation.
+* d29cef04 fixes [private forwarding and nested prelude aliases](../Z01/import-forwarding.md).
+  The independent consumer printed 63 in both languages. The complete
+  slime-hir translation still fails to import a parent's private names.
+
+Use MCLI, Z03_SLIMEC and SLIME_BIN as built in the linked proofs. For
+Bitmap set SOURCE to a fresh archive of pkg/bitmap from the pinned
+revision, PORT to the port binary and OUT to a fresh directory.
+
+```sh
+python3 -B packages/media/tests/review_live_vint.py "$MCLI"
+python3 -B packages/media/tests/test_review_pcm_campaign.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_weights.py "$MCLI"
+python3 -B packages/media/tests/review_hevc_holes.py "$MCLI"
+python3 -B compiler/tests/review_shared_library.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_shift_boundaries.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_indent_tabs.py "$SLIME_BIN" "$Z03_SLIMEC"
+cp crates/slime-port/tests/review_bitmap.blood "$SOURCE/"
+(cd "$SOURCE" && "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$SOURCE" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --backend jit --offline --no-record --jobs 2
+"$SLIME_BIN" test "$OUT/translated" --backend vm --offline --no-record --filter 'Flip across containers' --filter 'caps preallocation' --filter 'golden portable byte'
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+cargo clippy --offline --locked -p slime-port --all-targets -- -D warnings
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+## 300 top-level libraries and compiler checks
+
+Through 1c6741bc the [inventory](../Q06/inventory300.md) covers 300
+top-level libraries plus eight nested manifests. Two independent
+runs agreed byte for byte on the strict audit. 1de230ff, f0151ddf,
+9acd50da and 1c001f34 each include two external-client reviews.
+
+- 740ea48f and d28bfea2 cover constant rows and the [Blood
+  reader](../Z02/README.md). Independent review found a signed-byte
+  range overflowing while computing capacity. The repaired translation
+  produced all 240 bytes on VM and JIT. All 77 linked cases passed.
+  [JIT limits](jit-step-budget.md) at 667934cf now cover tests, workers
+  and lock callbacks. Function budgets are separate.
+- [Media](../D09/README.md) at 27c69da1, 4fce9209 and 87935e40 includes
+  paired weights, fractional movie timestamps, empty edits, companded
+  WAV and two ADPCM formats. Independent tests include 25 seeks on
+  30000/1001 video and padded telephony clips with known signed samples.
+- c35a8f4c and 7f1ca47d add UTF-8 backing storage and local module
+  lookup to the self-hosted compiler. cc520426 corrects narrow summation
+  and packed strides. See [reduction proof](../Z03/reduction-seed.md).
+
+Use the engine and media builds from the linked checks, the pinned
+Blood 0.0.27 binary, and a fresh output directory. These local checks
+supplement the earlier combined checks. No hosted platform result
+or candidate qualification is asserted.
+
+```sh
+python3 -B bench/v008/packages/tests/test_review_inventory300_docs.py
+python3 -B packages/media/tests/review_avc_paired.py "$MCLI"
+python3 -B packages/media/tests/review_fractional_movie.py "$MCLI"
+python3 -B packages/media/tests/review_wave_pause.py "$MCLI"
+python3 -B compiler/tests/review_utf8_storage.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_sibling_call.py "$SLIME_BIN" "$Z03_SLIMEC"
+python3 -B crates/slime-cli/tests/review_worker_limits.py "$SLIME_BIN"
+cargo test --offline --locked -p slime-lower --test review_const_groups --test review_signed_rows --test reduction_width --test fork_packed -- --test-threads=1
+cargo test --offline --locked -p slime-port --test z02_linked_packages blood_
+mkdir -p "$OUT/ranges"
+echo 'Package { name:"ranges", src:".", caps:[] }' >"$OUT/ranges/package.blood"
+cp crates/slime-port/tests/review_ranges.blood "$OUT/ranges/"
+(cd "$OUT/ranges" && "$BLOOD_BIN" test --offline)
+"$PORT" pkg blood "$OUT/ranges" -o "$OUT/translated" --json
+"$SLIME_BIN" test "$OUT/translated" --offline --no-record
+"$SLIME_BIN" test "$OUT/translated" --offline --no-record --backend jit
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+## Compiler limits, high-depth decoding and migration
+
+Through 3fc6c340 there are 227 staging merges. See the [combined
+checks](combined-checks.md) for local strict lint and compiler tests.
+
+- 02a2c15d, 204d1b02 and 1c9dd188 cover retained reader paths,
+  [function budgets](../Z02/function-steps.md) and [typed handle
+  storage](../Z02/typed-handles.md). 2590f944 and fd81838d repair
+  lint and old MIR constructors. Tests distinguish a missing limit
+  from zero. Asynchronous accounting remains a separate concern.
+- 1e202081 and b505f67d add 10-bit HEVC and AV1. The [media
+  comparisons](../D09/README.md) cover 2,622,156 and 2,419,956
+  samples respectively, plus independent seven-frame moving ramps.
+- 4b9cec3d, d508ba57, 1ae91aa5 and 31570944 cover [self-hosted
+  compiler](../Z03/README.md) worker ranges, assignment arms, constant
+  tables and indexed updates. Stage two and three executables and C
+  match. Four mobile_core tests passed on the VM and native backend.
+  Mobile memory consumption remains high.
+- 810c4037 adds [Unicode records](../Z02/graphemes.md), with 11 extra
+  cases checked across four engines. 3fc6c340 repairs [Rust imports](
+  ../Z01/import-forwarding.md). The independent client exposed a glob
+  shadowing issue, fixed at cc771c8b. The translated slime-hir package
+  still has trait, constant and block item errors.
+
+Use the builds in the linked proof pages on arm64 macOS. Additional
+review commands follow.
+
+```sh
+cargo test --offline --locked -p slime-mir --test review_fixture_defaults
+python3 -B packages/media/tests/review_hevc_ramp.py "$MCLI"
+python3 -B packages/media/tests/review_av1_ramp.py "$MCLI"
+python3 -B compiler/tests/review_worker_ranges.py "$SLIME" "$Z03_SLIMEC"
+python3 -B compiler/tests/review_nested_arm.py
+python3 -B compiler/tests/review_constant_grid.py
+python3 -B compiler/tests/review_fixed_row_copy.py "$SLIME" "$Z03_SLIMEC"
+OUT=$(mktemp -d)
+cat crates/slime-port/src/blood/emit/grapheme18.slime crates/slime-port/tests/review_gcb.slime >"$OUT/records.slime"
+for engine in vm jit native; do
+    "$SLIME_BIN" run "$OUT/records.slime" --backend "$engine" --no-record
+done
+"$SLIME_BIN" build "$OUT/records.slime" --target wasm -o "$OUT/records-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/records-wasm/records.wasm"
+python3 -B crates/slime-migrate/tests/test_review_shadowed_import.py
+python3 -B docs/v0.1.0/feature_progress.py --check
+python3 -B docs/v0.1.0/swarm.py verify --against origin/v0.1.0/integration
+```
+
+## Slime HTTP/3, Diff and ownership
+
+At 87b5b845 the combined branch has 237 implementation merges. These
+are local checks on macOS arm64. All open hardware, optimization and
+qualification items remain in the [backlog](../../../QUALIFICATION-BACKLOG.md).
+
+- 0f6b9d5d exposes encrypted [HTTP/3](../S05/slime-h3.md) sessions and
+  streaming through Net and std.http. Two simultaneous requests finished
+  in reverse order during independent review. VM and JIT clients and
+  servers exchanged binary fields, body chunks and trailers. Native
+  Slime requires the subsequent archive and code generation changes.
+- e122b530 includes [Diff](../Z02/README.md). The reviewer reproduced
+  150/150 JIT Diff tests and 92/92 MessagePack tests. The translated
+  align module matched SHA-256 in the author proof. The additional
+  interior-window search covered 1,891 UTF-8 byte ranges. dd8e046e
+  adds [fill](../Z02/window-fill.md) on exclusive mutable ranges. Two
+  overlapping writes retained both sentinels across all four engines.
+- a668a3e4 resolves distinct self-hosted layouts behind identical
+  unqualified names. 007cab53 repairs buffer cleanup. 87b5b845 handles
+  a tail loop that exits via break. Independent nested breaks and
+  early returns passed. See [stage comparisons](../Z03/README.md).
+- [Media](../D09/README.md) changes at 4faa2de3 and dc210a9e include
+  AVIF at 10 bits and VP9 at 10 and 12 bits. An exact rational
+  comparison found three wrong half-way green values. Integer matrix
+  conversion fixed all three. 2bd787f5 and d28c0230 cover canonical
+  font composition and local SVG references. UTF-8 clusters and glyph
+  placement matched HarfBuzz on two fonts in NFC and NFD. Forward
+  SVG references preserved both inherited fills.
+
+Use the drivers from each linked proof. The Wasm programs are built
+and run under Node. The CLI run command handles the other three engines.
+
+```sh
+python3 -B crates/slime-cli/tests/h3/review_multiplex.py "$SLIME_BIN"
+python3 -B compiler/tests/review_owner_exit.py
+python3 -B compiler/tests/review_loop_exits.py
+p=compiler/tests/review_paired_types/main.slime
+"$SLIME" run "$p" --no-record
+"$Z03_SLIMEC" run "$p"
+"$Z03_SLIMEC" build "$p" -o target/pairs
+target/pairs
+python3 -B packages/media/tests/review_avif_luma.py "$MCLI"
+python3 -B packages/media/tests/review_vp9_twelve.py "$MCLI"
+fonts=/System/Library/Fonts/Supplemental
+python3 -B packages/media/tests/review_byte_clusters.py "$MCLI" "$fonts/Arial.ttf" "$fonts/Georgia.ttf"
+python3 -B packages/media/tests/review_svg_scope.py "$MCLI"
+OUT=$(mktemp -d)
+cat crates/slime-port/src/blood/emit/scan.slime crates/slime-port/tests/review_multibyte_windows.slime >"$OUT/windows.slime"
+for engine in vm jit native; do
+    "$SLIME_BIN" run "$OUT/windows.slime" --backend "$engine" --no-record
+    "$SLIME_BIN" run crates/slime-cli/tests/review_window_alias.slime --backend "$engine" --no-record
+done
+"$SLIME_BIN" build "$OUT/windows.slime" --target wasm -o "$OUT/windows-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/windows-wasm/windows.wasm"
+"$SLIME_BIN" build crates/slime-cli/tests/review_window_alias.slime --target wasm -o "$OUT/alias-wasm"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/alias-wasm/review_window_alias.wasm"
+```
+
+## Staging merges 238–242
+
+- 2cfa2f9b handles block-scoped Rust imports before use and within sibling
+  blocks. The slime-hir translation went from 15 checker errors to 12.
+- e6c60487 reborrows nested windows, including empty ranges. Conflicting
+  ancestor writes remain errors.
+- cf98d065 moves tagged payloads and nested owners in the bootstrap
+  compiler. The independent repeated-pop and eager-default test balanced
+  live allocations. Stages two and three matched at 1,341,096 bytes.
+- 7bbf0bc3 links native HTTP/3 through the installed SDK. The independent
+  C output checks passed on macOS arm64. See [native checks](../S05/native-h3.md)
+  for trust, grants, install and archive commands.
+- d4ad4cc8 selects concrete trait methods by element type. Independent
+  u32 and u64 vector implementations gave distinct expected results on
+  VM, JIT, native and Wasm.
+
+These were separate focused checks. See the individual order pages for
+toolchain setup and fixtures. No qualification or acceptance is implied.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo build --offline --locked -p slime-cli -p slime-migrate
+export SLIME_BIN="$PWD/target/debug/slime"
+python3 -B crates/slime-migrate/tests/test_review_block_scope.py
+python3 -B crates/slime-lower/tests/review_reborrow_chain.py
+cargo test --offline --locked -p slime-net --test s05_provider_parallel --test s05_h3_provider --test s05_granted_h3
+python3 -B crates/slime-lower/tests/vec_trait_direct.py
+p=crates/slime-cli/tests/review_vec_element_dispatch.slime
+for engine in vm jit native; do "$SLIME_BIN" run "$p" --backend "$engine" --no-record || exit 1; done
+OUT=$(mktemp -d)
+"$SLIME_BIN" build "$p" --target wasm -o "$OUT"
+node -e 'const api=new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports; if(api.main() || new DataView(api.memory.buffer).getUint32(api.__slime_trap_code.value,true)) process.exit(1)' "$OUT/review_vec_element_dispatch.wasm"
+```
+
+## Staging merges 243–251
+
+The Rust translator now handles fixed-width constant powers, scoped block imports, Display branches and FromStr adapters. Its full HIR check decreased from 15 errors to 9 through the reviewed FromStr checkpoint. The Blood CSV translation passed 74/74 JIT cases and 127 linked checks. VM aggregate dereferencing and field projection passed independent four-engine tests. Mutable calls on disjoint non-Copy rows passed independent long-array controls. The self-hosted compiler passed its consuming receiver lifetime tests with byte-identical second and third stages. A generic `Copy` bound now keeps the original local available, with an independent unbounded rejection control.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test -q --offline --locked -p slime-lower --test aggregate_refs --test aggregate_fields --test par_row_calls --test generic_copy_local
+cargo clippy -q --offline --locked -p slime-check -p slime-lower --lib --no-deps -- -D warnings
+cargo test -q --offline --locked -p slime-migrate --test z01_from_str --test z01_display --test review_display_edges
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-migrate/tests/test_review_block_scope.py
+```
+
+The exact worktree, tool versions, measured cost and open limits are in each order's evidence page. These checks target the changed behavior. Qualification and independent package-wide coverage remain open.
+
+## Staging merges 252–254
+
+- cbe2fa26 lets explicitly provided task capabilities reach the test MIR wrapper. An independent nested provider test confirmed calls outside the scope remain denied.
+- 35eec71a decodes Adobe YCCK JPEG scans. Twelve independent codec comparisons and a separate restart challenge passed. The neutral chroma oracle was corrected using JPEG round trips while retaining exact equality. Physical GPU dispatch remains open.
+- a4d79c18 adds streaming BLAKE3. Twenty-one vectors and four invalid-size controls passed across the relevant engines, with 19 independent boundary prefixes against locked Rust. The pinned Blood Merkle checks passed 28/28.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+cargo test -q --offline --locked -p slime-lower --test test_provider_scope
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-cli/tests/review_dynamic_providers.py
+slime build packages/media/tests/cli --out target/media_cli --target native --offline
+python3 -B packages/media/tests/test_jpeg_ycck.py target/media_cli/media_cli
+python3 -B crates/slime-port/tests/hash_vectors/review_prefix.py
+```
+
+The order evidence records exact setup, compiler revisions, checks and remaining limits. These are implementation checks, with formal qualification still open.
+
+## Staging merges 255–256
+
+- 473b5a08 checks package-qualified capability declarations against the local provider scope. The independent reviewer confirmed that an undeclared sibling capability and a call outside the scope remain rejected. The K-means package snapshot no longer reports E0315.
+- 218bf467 advances the Rust translator with owning vector iterators, Hasher trait dispatch, nested item visibility and checked Cargo generated includes. A new independent Cargo crate generated Rust source, text and binary data. Rust and translated Slime each passed its test with zero conversion obligations. Four author suites and strict lint passed. Checked slime-hir translation reported three errors at this checkpoint, all related to remaining static storage.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+SLIME_BIN="$PWD/target/debug/slime" python3 -B crates/slime-cli/tests/review_package_provider.py
+cargo test -q --offline --locked -p slime-migrate --test z01_generated --test z01_block_visibility --test z01_owned_iteration --test z01_from_str
+cargo clippy -q --offline --locked -p slime-migrate --lib --test z01_generated --test z01_block_visibility --test z01_owned_iteration --no-deps -- -D warnings
+```
+
+Package-wide migration, static storage and qualification remain open. The individual order evidence has the local command context and measured results.
+
+## Staging merges 257–260
+
+- cd1f9929 translates Rust text patterns, including UTF-8 character cases.
+  The independent reviewer cases and source commands are in
+  [Z01 text patterns](../Z01/text-patterns.md).
+- e28b06f1 resolves generic static trait methods for concrete receiver types.
+  The independent u32/u64 reviewer case passed VM, JIT, native and Wasm.
+- ae986d86 translates inline Rust glob imports and Option callback patterns.
+  The independent Rust and translated Slime cases passed; see
+  [Z01 Option patterns](../Z01/option-patterns.md).
+- ef6736b6 admits pollable S04 tasks with discard and cancellation hooks to
+  compact JIT frames. A new reviewer case covered zero, one and seven parent
+  scopes and a failed single parent. The existing discard and mixed-route
+  cases passed. See [S04 discard](../S04/discard.md). Network waits and the
+  million-task qualification remain open.
+
+The S04 reviewer used these focused commands on macOS arm64 with Rust 1.100.1
+and LLVM 23.1.8. The other order pages record their exact commands.
+
+```sh
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -p slime-cranelift --test s04_review_discard_boundaries compact_discard_handles_empty_single_and_many_parents -- --nocapture
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-cranelift --test s04_discard
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-cranelift --test s04_review_aspen_jit_coro_adversarial mixed_coro_and_fiber_fallbacks_plus_verify_memory
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo clippy --locked --offline -q -p slime-cranelift --test s04_review_discard_boundaries --no-deps -- -D warnings
+```
+
+All four checks passed. These are staged implementation checks, not formal
+acceptance or final candidate qualification.
+
+## Staging merges 261–263
+
+- 41b17761 shares lexical provider discovery across tests, function lowering
+  and capability checking. Independent array-element providers passed VM and
+  JIT, and the previously failing K-means reviewer case checked and passed.
+  The checker still rejects a sibling call outside the provider body. See
+  [provider expressions](../Z02/provider-expressions.md).
+- 18896034 bundles the existing `std.crypto` source and adds an explicit
+  SHA-256 context wipe/reset lifecycle. A reviewer interleaved two contexts,
+  hashed 1,025 bytes across multiple blocks, and matched independent Python
+  SHA-256 constants on VM, JIT, native and Wasm. The Rust differential and
+  standard module check passed. Existing bundled Ed25519/X25519 cases exceed
+  the default VM step budget; that qualification gap remains open. See
+  [SHA context](../Z02/sha-context.md).
+- 9f87f6cf translates the pinned K-means package with 218 production
+  functions and all 78 tests, including an independent given-centers case.
+  Blood passed 78/78; translated Slime JIT passed 78/78 with zero reuse in
+  42.09 seconds. Six pinned package ports remain incomplete. See
+  [linked package evidence](../Z02/README.md).
+
+The reviewer used these focused commands in clean worktrees. The source
+pages contain build setup and the rest of the author commands.
+
+```sh
+../jan-provider-expr/target/debug/slime test crates/slime-lower/tests/review_provider_array.slime --backend vm --no-record --json
+../jan-provider-expr/target/debug/slime test crates/slime-lower/tests/review_provider_array.slime --backend jit --no-record --json
+../jan-provider-expr/target/debug/slime check target/review-kmeans-slime --json
+../jan-provider-expr/target/debug/slime test target/review-kmeans-slime --backend jit --no-record --json --jobs 2
+../jan-sha-wipe/target/debug/slime check std/crypto/tests/review_interleaved_sha.slime --json
+for b in vm jit native; do ../jan-sha-wipe/target/debug/slime run std/crypto/tests/review_interleaved_sha.slime --backend "$b" --no-record --json; done
+../jan-sha-wipe/target/debug/slime build std/crypto/tests/review_interleaved_sha.slime --target wasm -o target/review-interleaved-wasm
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-pkg --test sha_context
+PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/opt/lld@23/bin:$PATH" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=../jan-dispatch/target cargo test --locked --offline -q -p slime-stdlib --test stdlib_check all_std_modules_parse_format_roundtrip_and_type_check
+```
+
+The Wasm review called `main()` and checked both its result and trap code;
+both were zero. Formal acceptance and cross-platform qualification remain
+open.
+
+## Staging merge 264 and pause
+
+- 11a4596d advances the pinned Merkle port to 83 clean production functions,
+  all 311 source comments and 28 translated tests. The reviewer added a
+  three-leaf tree with UTF-8, an empty leaf and an uneven frontier. Its root
+  matched an independently computed SHA-256/RFC 6962 constant. Blood and
+  translated Slime JIT each passed 28/28 with zero skipped or reused tests.
+  Five pinned package ports and final qualification remain open.
+
+These are the review commands. They ran with the pinned Blood v0.0.27 toolchain
+and the staged SHA-enabled compiler; see [Z02](../Z02/README.md) for the
+immutable source pin and reader setup.
+
+```sh
+BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 $HOME/.blood/toolchains/v0.0.27/blood test --offline
+../../targets/jan-port24/release/slime-port pkg blood target/review-merkle-blood/pkg/merkle -o target/review-merkle-slime --json
+../jan-sha-wipe/target/debug/slime check target/review-merkle-slime --json
+../jan-sha-wipe/target/debug/slime test target/review-merkle-slime --backend jit --no-record --filter 'UTF8 empty and uneven leaves' --json
+../jan-sha-wipe/target/debug/slime test target/review-merkle-slime --backend jit --no-record --json --jobs 2
+```
+
+This is staged implementation, not formal acceptance. The coordinator paused
+here for transfer to another agent. Review of the tuple-struct, first-item
+inference and partial JSON-RPC branches remains open; their hashes and
+remaining work are in [HANDOFF.md](../../../HANDOFF.md).

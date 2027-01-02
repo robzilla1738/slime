@@ -3101,6 +3101,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/adts_frames/slime.toml",
+      "name": "adts_frames",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/ascii85/slime.toml",
       "name": "ascii85",
       "raw_edition": "0.5",
@@ -3179,6 +3192,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/barrier_fill/slime.toml",
+      "name": "barrier_fill",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/base32_rfc4648/slime.toml",
       "name": "base32_rfc4648",
       "raw_edition": "0.5",
@@ -3233,6 +3259,19 @@
       "links": [],
       "manifest": "packages/bilinear_resize/slime.toml",
       "name": "bilinear_resize",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/binomial_row/slime.toml",
+      "name": "binomial_row",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3333,6 +3372,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/bmp_pixels/slime.toml",
+      "name": "bmp_pixels",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/bootstrap_tools/slime.toml",
@@ -3350,6 +3402,19 @@
       "links": [],
       "manifest": "packages/border_chain/slime.toml",
       "name": "border_chain",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/box_blur/slime.toml",
+      "name": "box_blur",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -3608,6 +3673,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/confusion_scores/slime.toml",
+      "name": "confusion_scores",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/convex_hull/slime.toml",
       "name": "convex_hull",
       "raw_edition": "0.5",
@@ -3702,6 +3780,32 @@
       "manifest": "packages/csv_table/slime.toml",
       "name": "csv_table",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/cue_lookup/slime.toml",
+      "name": "cue_lookup",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/cumulative_gain/slime.toml",
+      "name": "cumulative_gain",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -3829,8 +3933,34 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/decimal_round/slime.toml",
+      "name": "decimal_round",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/delta_frame/slime.toml",
       "name": "delta_frame",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/delta_zigzag/slime.toml",
+      "name": "delta_zigzag",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4037,6 +4167,32 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/event_dedup/slime.toml",
+      "name": "event_dedup",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/exif_ifd/slime.toml",
+      "name": "exif_ifd",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/fair_share/slime.toml",
       "name": "fair_share",
       "raw_edition": "0.5",
@@ -4089,8 +4245,47 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/flac_streaminfo/slime.toml",
+      "name": "flac_streaminfo",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/flood_fill/slime.toml",
       "name": "flood_fill",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/frame_table/slime.toml",
+      "name": "frame_table",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/g711_mulaw/slime.toml",
+      "name": "g711_mulaw",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4131,6 +4326,19 @@
       "manifest": "packages/geom_3d/slime.toml",
       "name": "geom_3d",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/gif_blocks/slime.toml",
+      "name": "gif_blocks",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4271,6 +4479,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/histogram_bins/slime.toml",
+      "name": "histogram_bins",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/histogram_equalize/slime.toml",
       "name": "histogram_equalize",
       "raw_edition": "0.5",
@@ -4323,6 +4544,71 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/id3_synchsafe/slime.toml",
+      "name": "id3_synchsafe",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/id3v1_fields/slime.toml",
+      "name": "id3v1_fields",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/iff_chunks/slime.toml",
+      "name": "iff_chunks",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/ima_adpcm/slime.toml",
+      "name": "ima_adpcm",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/image_orientation/slime.toml",
+      "name": "image_orientation",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/increasing_chain/slime.toml",
       "name": "increasing_chain",
       "raw_edition": "0.5",
@@ -4352,6 +4638,19 @@
       "manifest": "packages/ini_env/slime.toml",
       "name": "ini_env",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/integer_root/slime.toml",
+      "name": "integer_root",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -4531,6 +4830,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/kendall_pairs/slime.toml",
+      "name": "kendall_pairs",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/kmp_search/slime.toml",
       "name": "kmp_search",
       "raw_edition": "0.5",
@@ -4648,6 +4960,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/linear_resample/slime.toml",
+      "name": "linear_resample",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/lzss/slime.toml",
       "name": "lzss",
       "raw_edition": "0.5",
@@ -4715,6 +5040,19 @@
       "links": [],
       "manifest": "packages/mid_side/slime.toml",
       "name": "mid_side",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/midi_status/slime.toml",
+      "name": "midi_status",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4817,6 +5155,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/moving_average/slime.toml",
+      "name": "moving_average",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/natural_spline/slime.toml",
       "name": "natural_spline",
       "raw_edition": "0.5",
@@ -4884,6 +5235,19 @@
       "links": [],
       "manifest": "packages/ntp_era/slime.toml",
       "name": "ntp_era",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/nv12_planes/slime.toml",
+      "name": "nv12_planes",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -4986,6 +5350,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/palette_remap/slime.toml",
+      "name": "palette_remap",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/palindrome/slime.toml",
       "name": "palindrome",
       "raw_edition": "0.5",
@@ -5053,6 +5430,19 @@
       "links": [],
       "manifest": "packages/pcm24le/slime.toml",
       "name": "pcm24le",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/pcm_crossfade/slime.toml",
+      "name": "pcm_crossfade",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5155,6 +5545,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/png_chunks/slime.toml",
+      "name": "png_chunks",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/png_filter/slime.toml",
       "name": "png_filter",
       "raw_edition": "0.5",
@@ -5196,6 +5599,19 @@
       "links": [],
       "manifest": "packages/polygon_simple/slime.toml",
       "name": "polygon_simple",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/prefix_balance/slime.toml",
+      "name": "prefix_balance",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5270,6 +5686,19 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/quantile_buckets/slime.toml",
+      "name": "quantile_buckets",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/queue/slime.toml",
@@ -5311,6 +5740,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/range_delta/slime.toml",
+      "name": "range_delta",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/range_join/slime.toml",
       "name": "range_join",
       "raw_edition": "0.5",
@@ -5335,11 +5777,63 @@
       "version": "0.1.0"
     },
     {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/rank_auc/slime.toml",
+      "name": "rank_auc",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/rate_change/slime.toml",
+      "name": "rate_change",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
       "effective_edition": "0.4",
       "links": [],
       "manifest": "packages/rate_limiter/slime.toml",
       "name": "rate_limiter",
       "raw_edition": "2026",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/rational_limit/slime.toml",
+      "name": "rational_limit",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/recent_distinct/slime.toml",
+      "name": "recent_distinct",
+      "raw_edition": "0.5",
       "targets": [
         "native",
         "web"
@@ -5389,6 +5883,32 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/rgb565/slime.toml",
+      "name": "rgb565",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/rgba_over/slime.toml",
+      "name": "rgba_over",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/rice_codes/slime.toml",
       "name": "rice_codes",
       "raw_edition": "0.5",
@@ -5428,6 +5948,32 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/rolling_energy/slime.toml",
+      "name": "rolling_energy",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/roman_numbers/slime.toml",
+      "name": "roman_numbers",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/route_lookup/slime.toml",
       "name": "route_lookup",
       "raw_edition": "0.5",
@@ -5454,6 +6000,32 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/run_median/slime.toml",
+      "name": "run_median",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/runs_test/slime.toml",
+      "name": "runs_test",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/sample_clock/slime.toml",
       "name": "sample_clock",
       "raw_edition": "0.5",
@@ -5469,6 +6041,19 @@
       "links": [],
       "manifest": "packages/sample_debounce/slime.toml",
       "name": "sample_debounce",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/sample_hysteresis/slime.toml",
+      "name": "sample_hysteresis",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5636,6 +6221,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/smpte_bcd/slime.toml",
+      "name": "smpte_bcd",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/sobel_edges/slime.toml",
       "name": "sobel_edges",
       "raw_edition": "0.5",
@@ -5677,6 +6275,19 @@
       "links": [],
       "manifest": "packages/spearman/slime.toml",
       "name": "spearman",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/srt_time/slime.toml",
+      "name": "srt_time",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5896,6 +6507,32 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/theil_sen/slime.toml",
+      "name": "theil_sen",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/threshold_spans/slime.toml",
+      "name": "threshold_spans",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/time_bucket/slime.toml",
       "name": "time_bucket",
       "raw_edition": "0.5",
@@ -5911,6 +6548,19 @@
       "links": [],
       "manifest": "packages/time_warp/slime.toml",
       "name": "time_warp",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/timestamp_gaps/slime.toml",
+      "name": "timestamp_gaps",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -5976,6 +6626,19 @@
       "links": [],
       "manifest": "packages/tridiagonal/slime.toml",
       "name": "tridiagonal",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/trimmed_mean/slime.toml",
+      "name": "trimmed_mean",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -6130,6 +6793,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/wave_format/slime.toml",
+      "name": "wave_format",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/wave_trigger/slime.toml",
       "name": "wave_trigger",
       "raw_edition": "0.5",
@@ -6156,6 +6832,19 @@
     {
       "effective_edition": "0.5",
       "links": [],
+      "manifest": "packages/weighted_median/slime.toml",
+      "name": "weighted_median",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
       "manifest": "packages/weighted_schedule/slime.toml",
       "name": "weighted_schedule",
       "raw_edition": "0.5",
@@ -6171,6 +6860,19 @@
       "links": [],
       "manifest": "packages/window_cardinality/slime.toml",
       "name": "window_cardinality",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/window_mode/slime.toml",
+      "name": "window_mode",
       "raw_edition": "0.5",
       "targets": [
         "native",
@@ -6223,6 +6925,19 @@
       "links": [],
       "manifest": "packages/xml_html/slime.toml",
       "name": "xml_html",
+      "raw_edition": "0.5",
+      "targets": [
+        "native",
+        "web"
+      ],
+      "trusted": false,
+      "version": "0.1.0"
+    },
+    {
+      "effective_edition": "0.5",
+      "links": [],
+      "manifest": "packages/y4m_header/slime.toml",
+      "name": "y4m_header",
       "raw_edition": "0.5",
       "targets": [
         "native",

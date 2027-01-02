@@ -546,6 +546,24 @@ impl<'a> DebugInfo<'a> {
                     self.di_type(m, &tt.elem_ty, bshape.as_ref())
                 });
                 let cols_ptr = self.ptr_to(cols_base);
+                if let Some(tt) = m.table_types.get(etid.index()).filter(|tt| tt.buffer.is_some()) {
+                    let u32_ty = format!("!{u32_id}");
+                    let members = [
+                        self.member_in(id, "cols", &format!("!{cols_ptr}"), ptr_b, 0),
+                        self.member_in(id, "len", &u32_ty, 4, ptr_b),
+                        self.member_in(id, "cap", &u32_ty, 4, ptr_b + 4),
+                        self.member_in(id, "table_id", &u32_ty, 4, ptr_b + 8),
+                        self.member_in(id, "flags", &u32_ty, 4, ptr_b + 12),
+                    ];
+                    let elems = self.node_list(&members);
+                    let name = escape(&format!("Table<{}>",tt.name));
+                    self.nodes[id] = format!(
+                        "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{name}\", size: {}, align: {}, elements: !{elems})",
+                        bits(ptr_b + 16),
+                        bits(ptr_b)
+                    );
+                    return Some(id);
+                }
                 let (o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, total) = match self.target {
                     Target::Native => (0, 8, 12, 16, 20, 24, 32, 40, 48, 56, 60, 64, 72u32),
                     Target::Wasm32 => (0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48u32),

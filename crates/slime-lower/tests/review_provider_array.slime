@@ -1,0 +1,11 @@
+capability Batch {}
+struct Permit {}
+fn increment(x: u64) -> u64 uses { Batch } { x + 1u64 }
+
+test "each array element keeps its own lexical grant" {
+    let first = Permit {}
+    let second = Permit {}
+    let values = [with { Batch:first } { increment(3u64) }, with { Batch:second } { increment(9u64) }]
+    assert values[0usize] == 4u64
+    assert values[1usize] == 10u64
+}

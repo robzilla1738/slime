@@ -1228,7 +1228,9 @@ impl LiveSession {
     /// prepared callback layouts. A structural edit needs a fresh session.
     pub fn can_swap_module(&self, next: &Module) -> bool {
         let old = self.module();
-        old.structs == next.structs
+        old.has_function_budgets() == next.has_function_budgets()
+            && old.test_step_limits == next.test_step_limits
+            && old.structs == next.structs
             && old.enums == next.enums
             && old.globals == next.globals
             && old.table_types == next.table_types
@@ -1773,6 +1775,11 @@ fn invoke_on_host(
     host.pending_trap_ops = None;
     host.last_trap = None;
     host.coro_table = epoch.coro_table.clone();
+    let budget = module.test_step_limits.get(&func.name).copied();
+    if !module.test_step_limits.is_empty() || module.has_function_budgets() {
+        host.step_scopes.clear();
+        host.sync.start_step_budget(budget);
+    }
     let mut caps_slot = std::mem::take(&mut host.caps_slot);
     let (status, trap_capture) = caps_slot.with_caps(caps, |installed| {
         host.caps_slot = std::mem::take(installed);
@@ -1814,6 +1821,16 @@ fn invoke_on_host(
         if let Some(err) = host.shadow.take_error() {
             return Err(CraneliftError::VerifyFault(Box::new(err)));
         }
+    }
+    if host.sync.step_limit_exceeded() {
+        host.release_tables(&arg_table_ids);
+        let message = "JIT step limit exceeded";
+        host.unwind_held_locks_with_poison(TrapCode::Panic, trap_capture.span, message);
+        return Err(CraneliftError::Trap {
+            code: TrapCode::Panic,
+            message: message.into(),
+            span: trap_capture.span,
+        });
     }
     if status != 0 {
         host.release_tables(&arg_table_ids);

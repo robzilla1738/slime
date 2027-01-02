@@ -1,0 +1,35 @@
+//! Compute adjacent relative changes in signed basis points. Divide each difference times 10000 by its preceding value toward zero. Only the final sample may be zero. Return the number of changes. Empty and singleton inputs produce no changes. Check inputs and capacity before writing.
+
+@copy
+pub enum RateChangeError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn changes(rates: [u32], mut dst: [i64]) -> Result<usize, RateChangeError> {
+    if rates.len() < 2usize { return Ok(0usize) }
+    let count = rates.len()-1usize
+    if dst.len() < count { return Err(.Capacity) }
+    for i in 0usize..count {
+        if rates[i] == 0u32 { return Err(.InvalidInput) }
+    }
+    for i in 0usize..count {
+        let base = rates[i].to_i64()
+        dst[i] = ((rates[i+1usize].to_i64()-base)*10000i64)/base
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut dst = [0i64; 2]
+    assert changes([3u32,4u32,0u32],mut dst)? == 2usize
+    assert dst[0usize] == 3333i64 && dst[1usize] == -10000i64
+}
+
+test "boundaries" {
+    let mut dst = [7i64; 2]
+    assert changes([1u32,0u32,2u32],mut dst).is_err()
+    assert dst[0usize] == 7i64
+    assert changes([1u32,4294967295u32],mut dst)? == 1usize && dst[0usize] == 42949672940000i64
+}

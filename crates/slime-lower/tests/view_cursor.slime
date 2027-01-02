@@ -1,0 +1,16 @@
+view struct Reader { patch: [u8], at: usize }
+impl Reader {
+    fn next(mut self) -> u8 {
+        let d = self.patch
+        let i = self.at
+        self.at += 1usize
+        d[i]
+    }
+}
+pub fn check_reader() -> i32 {
+    let bytes = [10u8, 15u8]
+    let mut r = Reader { patch: bytes, at: 0usize }
+    let a = r.next()
+    let b = r.next()
+    if a == 10u8 && b == 15u8 { 0i32 } else { 1i32 }
+}

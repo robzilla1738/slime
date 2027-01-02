@@ -1,0 +1,33 @@
+fn serve() -> Result<i32, IoError> uses { Fs, Net } {
+    let certificate = Fs.read_bytes("cert.der")?
+    let key = Fs.read_bytes("identity.der")?
+    let listener = Net.h3_listen("127.0.0.1:0", certificate.as_slice(), key.as_slice())?
+    let addr = Net.h3_address(listener)?
+    Fs.write_atomic("bound", addr.as_slice())?
+    let session = Net.h3_accept(listener)?
+    let request = Net.h3_receive(session)?
+    let head = Net.h3_head(request)?
+    if head.len() < 5usize || head[0usize] != 80u8 { return Ok(1i32) }
+    let mut size = 0usize
+    loop {
+        let chunk = Net.h3_read(request)?
+        if chunk.len() == 0usize { break }
+        size += chunk.len()
+    }
+    if size != 6usize { return Ok(2i32) }
+    let trailers = Net.h3_trailers(request)?
+    if trailers.len() != 0usize { return Ok(3i32) }
+    Net.h3_respond(request, 201u32, "".as_bytes())?
+    let body: [u8; 3] = [0u8, 255u8, 128u8]
+    Net.h3_write(request, body.as_slice())?
+    Net.h3_finish(request, "".as_bytes())?
+    Net.h3_close(request)?
+    let _ = Net.h3_receive(session)
+    Net.h3_close(session)?
+    Net.h3_close(listener)?
+    Ok(0i32)
+}
+
+pub fn main() -> i32 uses { Fs, Net } {
+    match serve() { Ok(value) => value, Err(_) => 10i32 }
+}

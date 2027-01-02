@@ -1,0 +1,120 @@
+struct _BloodBitSet {
+    cells: Vec<u64>,
+}
+
+enum _BloodBitOp { Union, Both, Exclude, Xor }
+
+impl _BloodBitSet {
+    pub fn new() -> _BloodBitSet {
+        _BloodBitSet { cells: Vec.with_capacity(0usize) }
+    }
+
+    pub fn with_capacity(bits: u64) -> _BloodBitSet {
+        if bits > 1073741824u64 { return _BloodBitSet.new() }
+        let n = ((bits + 63u64) >> 6u32).to_usize()
+        _BloodBitSet { cells: Vec.with_capacity(n) }
+    }
+
+    pub fn from_words(take words: Vec<u64>) -> Option<_BloodBitSet> {
+        let mut cells = words
+        let mut n = cells.len()
+        while n > 0usize && cells[n-1usize] == 0u64 { n -= 1usize }
+        if n > 16777216usize { return None }
+        cells.truncate(n)
+        Some(_BloodBitSet { cells: cells })
+    }
+
+    pub fn words(self) -> [u64] from self { self.cells.as_slice() }
+    pub fn word_len(self) -> u64 { self.cells.len().to_u64() }
+    pub fn is_empty(self) -> bool { self.cells.is_empty() }
+
+    pub fn count_ones(self) -> u64 {
+        let mut total = 0u64
+        for i in 0usize..self.cells.len() {
+            total += self.cells[i].count_ones().to_u64()
+        }
+        total
+    }
+
+    pub fn len(self) -> usize { self.count_ones().to_usize() }
+
+    fn at(self, index: usize) -> u64 {
+        if index < self.cells.len() { self.cells[index] } else { 0u64 }
+    }
+
+    pub fn get(self, bit: u64) -> bool {
+        if bit >= 1073741824u64 { return false }
+        self.at((bit >> 6u32).to_usize()) & (1u64 << (bit & 63u64).to_u32()) != 0u64
+    }
+
+    pub fn set(mut self, bit: u64) -> bool {
+        if bit >= 1073741824u64 { return false }
+        let index = (bit >> 6u32).to_usize()
+        while self.cells.len() <= index { self.cells.push(0u64) }
+        self.cells[index] = self.cells[index] | (1u64 << (bit & 63u64).to_u32())
+        true
+    }
+
+    pub fn eq(self, other: _BloodBitSet) -> bool {
+        if self.cells.len() != other.cells.len() { return false }
+        for i in 0usize..self.cells.len() {
+            if self.cells[i] != other.cells[i] { return false }
+        }
+        true
+    }
+
+    pub fn is_subset(a: _BloodBitSet, b: _BloodBitSet) -> bool {
+        if a.cells.len() > b.cells.len() { return false }
+        for i in 0usize..a.cells.len() {
+            if a.cells[i] & ~b.cells[i] != 0u64 { return false }
+        }
+        true
+    }
+
+    pub fn is_disjoint(a: _BloodBitSet, b: _BloodBitSet) -> bool {
+        let n = if a.cells.len() < b.cells.len() { a.cells.len() } else { b.cells.len() }
+        for i in 0usize..n {
+            if a.cells[i] & b.cells[i] != 0u64 { return false }
+        }
+        true
+    }
+
+    fn combine(a: _BloodBitSet, b: _BloodBitSet, op: _BloodBitOp) -> _BloodBitSet {
+        let na = a.cells.len()
+        let nb = b.cells.len()
+        let n = match op {
+            .Exclude => na,
+            .Both => if na < nb { na } else { nb },
+            _ => if na > nb { na } else { nb },
+        }
+        let mut words: Vec<u64> = Vec.with_capacity(n)
+        for i in 0usize..n {
+            let x = a.at(i)
+            let y = b.at(i)
+            let word = match op {
+                .Union => x | y,
+                .Both => x & y,
+                .Exclude => x & ~y,
+                .Xor => x ^ y,
+            }
+            words.push(word)
+        }
+        _BloodBitSet.from_words(take words).unwrap()
+    }
+
+    pub fn union(a: _BloodBitSet, b: _BloodBitSet) -> _BloodBitSet {
+        _BloodBitSet.combine(a, b, .Union)
+    }
+
+    pub fn intersection(a: _BloodBitSet, b: _BloodBitSet) -> _BloodBitSet {
+        _BloodBitSet.combine(a, b, .Both)
+    }
+
+    pub fn difference(a: _BloodBitSet, b: _BloodBitSet) -> _BloodBitSet {
+        _BloodBitSet.combine(a, b, .Exclude)
+    }
+
+    pub fn symmetric_difference(a: _BloodBitSet, b: _BloodBitSet) -> _BloodBitSet {
+        _BloodBitSet.combine(a, b, .Xor)
+    }
+}

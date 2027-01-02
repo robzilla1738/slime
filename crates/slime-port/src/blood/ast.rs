@@ -7,6 +7,10 @@ pub struct BloodFile {
     pub namespace: Option<Vec<String>>,
     /// Top-level items in source order.
     pub items: Vec<Item>,
+    /// Package may enter asynchronous code while a step bound is active.
+    pub uses_workers: bool,
+    /// Explicit production and test-only Scheduler grants from package.blood.
+    pub scheduler_grant: (bool, bool),
 }
 
 /// An attribute attached to a declaration (e.g. `@derive(Copy, std.SoA)`, `@overflow(wrap)`).
@@ -203,7 +207,9 @@ pub struct ConstDecl {
 pub struct TestDecl {
     /// Test label.
     pub name: String,
-    /// A u64 test seed, run over Blood's default eight cases.
+    /// Generator attributes for `prop` campaigns. Ordinary tests use the seed ring.
+    pub campaign: Option<Vec<Attr>>,
+    /// A u64 test seed, or the first generated input for a property.
     pub seed: Option<String>,
     /// Blood `needs { ... }` capabilities.
     pub needs: Vec<String>,
@@ -394,6 +400,8 @@ pub enum Expr {
     Ident(String, usize),
     /// Leading-dot variant constructor `.Ok(x)` or `.Insert`.
     DotVariant {
+        /// Explicit built-in enum instantiation at the constructor site.
+        owner: Option<TypeExpr>,
         /// Variant name.
         name: String,
         /// Arguments (if called with `(...)`).
@@ -407,6 +415,8 @@ pub enum Expr {
     Array(Vec<Expr>, usize),
     /// Repeated element initialized once.
     Repeat(Box<Expr>, Box<Expr>, usize),
+    /// List comprehension with one scoped input.
+    Comprehension(Box<Expr>, String, Box<Expr>, usize),
     /// Struct literal `Name { field: expr, ... }`.
     StructLit {
         /// Type path segments.
@@ -479,6 +489,8 @@ pub enum Expr {
     Closure {
         /// Parameter patterns.
         params: Vec<Pattern>,
+        /// Written parameter types including mutable slot modes.
+        annotations: Vec<Option<TypeExpr>>,
         /// Closure body statements.
         body: Vec<Stmt>,
         /// Line number.
@@ -510,6 +522,7 @@ impl Expr {
             | Self::Tuple(_, l)
             | Self::Array(_, l)
             | Self::Repeat(_, _, l)
+            | Self::Comprehension(_, _, _, l)
             | Self::StructLit { line: l, .. }
             | Self::Field(_, _, l)
             | Self::Index(_, _, l)

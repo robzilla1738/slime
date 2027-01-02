@@ -52,7 +52,23 @@ impl Package {
         Ok(())
     }
 
-    pub(crate) fn emit(self) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+    pub(crate) fn emit(
+        mut self,
+        source: &std::path::Path,
+    ) -> Result<Vec<(PathBuf, PortModule)>, PortError> {
+        let grants = std::fs::read_to_string(source.join("package.blood"))
+            .ok()
+            .and_then(|src| parse::scheduler_grants(&src))
+            .unwrap_or_default();
+        for module in &mut self.0 {
+            module.file.scheduler_grant = grants;
+        }
+        // Linked callees can cross both file and namespace boundaries.
+        if self.0.iter().any(|m| m.file.uses_workers) {
+            for module in &mut self.0 {
+                module.file.uses_workers = true;
+            }
+        }
         // Blood namespaces share all declarations, including private
         // records, methods, constants and helpers in separate source files.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -120,7 +136,20 @@ impl Package {
         let mut output = Vec::new();
         for files in groups.into_values() {
             if let Some((source, siblings)) = files.split_first() {
-                output.push((source.path.clone(), source.emit(&exports, siblings)));
+                let module = source.emit(&exports, siblings);
+                if let Some(problem) = module
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.code == "M_BLOOD_SCHEDULER")
+                {
+                    return Err(PortError::InvalidInput(format!(
+                        "{}:{} {}",
+                        source.path.display(),
+                        problem.line,
+                        problem.message
+                    )));
+                }
+                output.push((source.path.clone(), module));
             }
         }
         Ok(output)

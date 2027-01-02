@@ -147,6 +147,9 @@ pub struct Module {
     pub enums: Vec<EnumDef>,
     pub table_types: Vec<TableTypeDef>,
     pub tables: Vec<TableDef>,
+    /// A separate construction site distinguishes owned copies from fresh
+    /// storage without changing the element type, stride or buffer ABI.
+    pub buffer_copy_tables: std::collections::BTreeMap<ElemTypeId, TableId>,
     pub func_sigs: Vec<FuncSig>,
     pub globals: Vec<GlobalDef>,
     pub functions: Vec<Function>,
@@ -157,6 +160,8 @@ pub struct Module {
     pub forall_tests: std::collections::BTreeMap<String, Vec<ForallParam>>,
     /// Recorded provider fixtures keyed by generated test symbol.
     pub provider_tests: std::collections::BTreeMap<String, String>,
+    /// Nonzero test step limits keyed by symbol, stable under function renumbering.
+    pub test_step_limits: std::collections::BTreeMap<String, u64>,
     /// Expected collection release histories keyed by generated test symbol.
     pub release_tests: std::collections::BTreeMap<String, String>,
     /// Test roots receive the same implicit Console grant as main. Use IDs because
@@ -187,6 +192,11 @@ pub struct Module {
 }
 
 impl Module {
+    /// Meter ordinary callees too, since their callers may have active limits.
+    pub fn has_function_budgets(&self) -> bool {
+        self.functions.iter().any(|f| f.step_budget.is_some())
+    }
+
     /// Logical paths paired with the actual bytes consumed by each embed site.
     pub fn asset_inputs(&self) -> impl Iterator<Item = (Span, &std::path::Path, &[u8])> {
         self.functions.iter()
@@ -224,12 +234,14 @@ impl Module {
             enums: Vec::new(),
             table_types: Vec::new(),
             tables: Vec::new(),
+            buffer_copy_tables: Default::default(),
             func_sigs: Vec::new(),
             globals: Vec::new(),
             functions: Vec::new(),
             specializations: Default::default(),
             forall_tests: Default::default(),
             provider_tests: Default::default(),
+            test_step_limits: Default::default(),
             release_tests: Default::default(),
             test_roots: Default::default(),
             entry_points: Vec::new(),
@@ -304,6 +316,10 @@ impl Module {
             elem_ty,
         });
         id
+    }
+
+    pub fn is_buffer_copy(&self, id: TableId) -> bool {
+        self.tables.get(id.index()).is_some_and(|t| self.buffer_copy_tables.get(&t.elem_type) == Some(&id))
     }
 
     pub fn add_table(&mut self, name: impl Into<String>, elem_type: ElemTypeId) -> TableId {

@@ -1,0 +1,43 @@
+//! Resample a nonempty sequence of i32 values to a positive output count with endpoint-aligned linear interpolation and exact rational arithmetic. Round toward zero. A single output takes the first input. Limit both lengths to the u32 range. Return samples written. Validate before writing.
+
+@copy
+pub enum LinearResampleError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn resample(values: [i32], count: usize, mut dst: [i32]) -> Result<usize, LinearResampleError> {
+    if values.len() == 0usize || count == 0usize { return Err(.InvalidInput) }
+    if values.len().to_u64() > 4294967295u64 || count.to_u64() > 4294967295u64 { return Err(.Overflow) }
+    if dst.len() < count { return Err(.Capacity) }
+    dst[0usize] = values[0usize]
+    if count == 1usize { return Ok(count) }
+    let span = (count-1usize).to_u64()
+    for j in 1usize..count {
+        let pos = j.to_u64()*(values.len()-1usize).to_u64()
+        let i = (pos/span).to_usize()
+        let frac = pos%span
+        if frac == 0u64 { dst[j] = values[i] }
+        else {
+            let a = values[i].to_i64()*(span-frac).to_i64()
+            let b = values[i+1usize].to_i64()*frac.to_i64()
+            dst[j] = ((a+b)/span.to_i64()).to_i32()
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut dst = [0i32;4]
+    assert resample([-2i32,2i32],4usize,mut dst)? == 4usize
+    assert dst[1usize] == 0i32 && dst[3usize] == 2i32
+}
+
+test "boundaries" {
+    let mut out = [0i32;3]
+    assert resample([1i32],0usize,mut out).is_err()
+    assert resample([-2147483648i32,2147483647i32],3usize,mut out)? == 3usize
+    assert out[1usize] == 0i32 && out[2usize] == 2147483647i32
+}

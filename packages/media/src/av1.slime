@@ -1,4 +1,4 @@
-//! AV1 still pictures, low-delay streams and random-access video with 8-bit reconstruction.
+//! AV1 still pictures, low-delay streams and random-access video with 8-bit and 10-bit reconstruction.
 //! Adaptive CDFs and filter tables from AV1 Specification sections 8-9.
 //! https://aomediacodec.github.io/av1-spec/
 use super.av1_restore.{Restoration, Unit, initial_unit}
@@ -17,6 +17,7 @@ use super.av1_tables.{
     EOB_PT_64, EOB_PT_128, EOB_PT_256, EOB_PT_512, EOB_PT_1024, EOB_EXTRA, DC_SIGN,
     COEFF_BASE_EOB, COEFF_BASE, COEFF_BR, SMOOTH,
 }
+use super.av1_samples.{sample_size, pixel_clip, read_sample, store_sample}
 use super.av1_transform.{dequantize, inverse}
 use super.common.{MediaError, MediaLimits, media_err, validate_image_rgba_bytes}
 
@@ -421,6 +422,7 @@ impl Bits {
 
 @copy
 struct Sequence {
+    extra: u32,
     intra_bit: usize,
     loop_bit: usize,
     profile_level: u8,
@@ -522,7 +524,7 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let loop_bit = r.pos
     let cdef = r.flag(data)
     let restoration = r.flag(data)
-    if r.flag(data) { return Err(media_err(.UnsupportedFeature, 0usize, 1704u32)) }
+    let extra = if r.flag(data) { 2u32 } else { 0u32 }
     let mono = profile != 1usize && r.flag(data)
     let mut matrix = 2usize
     let mut identity = false
@@ -535,13 +537,14 @@ fn sequence(data: [u8], limits: MediaLimits) -> Result<Sequence, MediaError> {
     let full = (!mono && identity) || r.flag(data)
     let sub = if !mono && profile == 0usize { 2usize } else { 1usize }
     let mut flags = if tier { 128u8 } else { 0u8 }
+    if extra != 0u32 { flags = flags | 64u8 }
     if mono { flags = flags | 28u8 }
     if sub == 2usize { flags = flags | 12u8 | r.read(data, 2usize).to_u8() }
     let separate = !mono && r.flag(data)
     let grain = r.flag(data)
     r.align(data, true)?
     if r.pos / 8usize != data.len() { return Err(media_err(.InvalidHeader, 0usize, 1706u32)) }
-    Ok(Sequence { intra_bit: intra_bit, loop_bit: loop_bit,
+    Ok(Sequence { extra: extra, intra_bit: intra_bit, loop_bit: loop_bit,
                   profile_level: (profile * 32usize + level).to_u8(), color_flags: flags,
                   still: still, reduced: reduced, width_bits: wb, height_bits: hb, id_bits: id_bits,
                   force_integer: force_integer, tools: tools, use_mvs: use_mvs,
@@ -1364,7 +1367,7 @@ fn intra_mode(mut r: Entropy, data: [u8], id: usize, size: usize, adjacent: bool
     Mode { id: id, angle: angle, filter: 0usize, smooth: adjacent, alpha: 0i32 }
 }
 
-fn filter_intra(top: [i32; 9], left: [i32; 9], filter: usize) -> [i32; 16] {
+fn filter_intra(top: [i32; 9], left: [i32; 9], filter: usize, extra: u32) -> [i32; 16] {
     let mut pred = [0i32; 16]
     for part in 0usize..2usize {
         let mut input = [0i32; 7]
@@ -1376,7 +1379,7 @@ fn filter_intra(top: [i32; 9], left: [i32; 9], filter: usize) -> [i32; 16] {
         for j in 0usize..8usize {
             let mut sum = 0i32
             for i in 0usize..7usize { sum += input[i] * FILTER_TAPS[(filter - 1usize) * 56usize + 7usize * j + i] }
-            pred[8usize * part + j] = clip((sum + 8i32) >> 4u32)
+            pred[8usize * part + j] = pixel_clip((sum + 8i32) >> 4u32, extra)
         }
     }
     pred
@@ -1389,14 +1392,14 @@ struct Edge {
     last: usize,
 }
 
-fn edge(src: [i32; 9], len: usize, angle: i32, adjacent: bool, enabled: bool, exists: bool) -> Edge {
+fn edge(src: [i32; 9], len: usize, angle: i32, adjacent: bool, enabled: bool, exists: bool, extra: u32) -> Edge {
     let mut values = [0i32; 129]
     let d = abs_i(angle)
     if enabled && d > 0i32 && d < 40i32 {
         values[0usize] = src[0usize]
         for i in 1usize..(len + 1usize) {
             let px = 9i32 * (src[i - 1usize] + src[i]) - src[i.saturating_sub(2usize)] - src[min(len, i + 1usize)]
-            values[2usize * i - 1usize] = clip((px + 8i32) >> 4u32)
+            values[2usize * i - 1usize] = pixel_clip((px + 8i32) >> 4u32, extra)
             values[2usize * i] = src[i]
         }
         return Edge { values: values, factor: 2i32, last: 2usize * len }
@@ -1431,8 +1434,8 @@ fn directional(top: Edge, left: Edge, angle: i32, x: i32, y: i32) -> i32 {
     interpolate(left, 64i32 * y - (x + 1i32) * DERIV[(angle - 90i32).to_usize()])
 }
 
-fn predict(top: [i32; 9], left: [i32; 9], has_top: bool, has_left: bool, mode: Mode, enabled: bool) -> [i32; 16] {
-    if mode.filter != 0usize { return filter_intra(top, left, mode.filter) }
+fn predict(top: [i32; 9], left: [i32; 9], has_top: bool, has_left: bool, mode: Mode, enabled: bool, extra: u32) -> [i32; 16] {
+    if mode.filter != 0usize { return filter_intra(top, left, mode.filter, extra) }
     let mut dc = 0i32
     for k in 1usize..5usize {
         if has_top { dc += top[k] }
@@ -1440,12 +1443,12 @@ fn predict(top: [i32; 9], left: [i32; 9], has_top: bool, has_left: bool, mode: M
     }
     if has_top && has_left { dc = (dc + 4i32) >> 3u32 }
     else if has_top || has_left { dc = (dc + 2i32) >> 2u32 }
-    else { dc = 128i32 }
+    else { dc = 128i32 << extra }
     let mut pred = [dc; 16]
     if mode.id == 0usize || mode.id == 13usize { return pred }
     let weights = [255i32,149i32,85i32,64i32]
-    let a = edge(top, if mode.angle < 90i32 { 8usize } else { 4usize }, mode.angle - 90i32, mode.smooth, enabled, has_top)
-    let b = edge(left, if mode.angle > 180i32 { 8usize } else { 4usize }, mode.angle - 180i32, mode.smooth, enabled, has_left)
+    let a = edge(top, if mode.angle < 90i32 { 8usize } else { 4usize }, mode.angle - 90i32, mode.smooth, enabled, has_top, extra)
+    let b = edge(left, if mode.angle > 180i32 { 8usize } else { 4usize }, mode.angle - 180i32, mode.smooth, enabled, has_left, extra)
     for y in 0usize..4usize {
         for x in 0usize..4usize {
             let u = top[x + 1usize]
@@ -1473,10 +1476,10 @@ fn predict(top: [i32; 9], left: [i32; 9], has_top: bool, has_left: bool, mode: M
 @copy
 struct Palette {
     n: usize,
-    colors: [u8; 8],
+    colors: [u16; 8],
 }
 
-fn no_palette() -> Palette { Palette { n: 0usize, colors: [0u8; 8] } }
+fn no_palette() -> Palette { Palette { n: 0usize, colors: [0u16; 8] } }
 
 impl Entropy {
     fn literals(mut self, data: [u8], bits: usize) -> usize {
@@ -1489,7 +1492,8 @@ impl Entropy {
     }
 
     // Merge and deduplicate cached colors before decoding new deltas.
-    fn palette(mut self, data: [u8], row: usize, top: Palette, left: Palette, chroma: bool) -> Palette {
+    fn palette(mut self, data: [u8], row: usize, top: Palette, left: Palette, chroma: bool, extra: u32) -> Palette {
+        let count = 256usize << extra
         let mut p = no_palette()
         let base = if chroma { PALETTE_U_SIZE } else { PALETTE_Y_SIZE }
         p.n = 2usize + self.symbol(data, base + 8usize * row, 7usize)
@@ -1505,17 +1509,17 @@ impl Entropy {
             if self.literal(data) { p.colors[idx] = v; idx += 1usize }
         }
         if idx < p.n {
-            p.colors[idx] = self.literals(data, 8usize).to_u8()
+            p.colors[idx] = self.literals(data, 8usize + extra.to_usize()).to_u16()
             idx += 1usize
         }
         if idx < p.n {
-            let mut bits = 5usize + self.literals(data, 2usize)
+            let mut bits = 5usize + extra.to_usize() + self.literals(data, 2usize)
             let step = if chroma { 0usize } else { 1usize }
             while idx < p.n {
                 let delta = step + self.literals(data, bits)
-                let value = min(255usize, p.colors[idx - 1usize].to_usize() + delta)
-                p.colors[idx] = value.to_u8()
-                let available = 256usize - value - step
+                let value = min(count - 1usize, p.colors[idx - 1usize].to_usize() + delta)
+                p.colors[idx] = value.to_u16()
+                let available = count - value - step
                 while bits > 0usize && available <= (1usize << (bits - 1usize).to_u32()) { bits -= 1usize }
                 idx += 1usize
             }
@@ -1532,19 +1536,20 @@ impl Entropy {
         p
     }
 
-    fn palette_v(mut self, data: [u8], n: usize) -> Palette {
+    fn palette_v(mut self, data: [u8], n: usize, extra: u32) -> Palette {
+        let count = 256usize << extra
         let mut p = no_palette()
         p.n = n
         let delta = self.literal(data)
-        let bits = if delta { 4usize + self.literals(data, 2usize) } else { 8usize }
-        p.colors[0usize] = self.literals(data, 8usize).to_u8()
+        let bits = if delta { 4usize + extra.to_usize() + self.literals(data, 2usize) } else { 8usize + extra.to_usize() }
+        p.colors[0usize] = self.literals(data, 8usize + extra.to_usize()).to_u16()
         for i in 1usize..n {
             let mut value = self.literals(data, bits)
             if delta {
-                if value > 0usize && self.literal(data) { value = 256usize - value }
-                value = (value + p.colors[i - 1usize].to_usize()) % 256usize
+                if value > 0usize && self.literal(data) { value = count - value }
+                value = (value + p.colors[i - 1usize].to_usize()) % count
             }
-            p.colors[i] = value.to_u8()
+            p.colors[i] = value.to_u16()
         }
         p
     }
@@ -1590,6 +1595,7 @@ impl Entropy {
 }
 
 struct Plane {
+    extra: u32,
     pixels: Vec<u8>,
     width: usize,
     height: usize,
@@ -1598,30 +1604,38 @@ struct Plane {
     seen: Vec<u8>,
     // Chroma from luma reads the full final transform, including samples
     // outside the visible grid. CFL blocks never exceed 32x32 luma samples.
-    edge_samples: [u8; 1024],
+    edge_samples: [i32; 1024],
     max_luma_w: usize,
     max_luma_h: usize,
 }
 
 impl Plane {
-    fn new(w: usize, h: usize) -> Plane {
-        let mut pixels: Vec<u8> = Vec.with_capacity(w * h * 16usize)
+    fn new(w: usize, h: usize, extra: u32) -> Plane {
+        let mut pixels: Vec<u8> = Vec.with_capacity(w * h * 16usize * sample_size(extra))
         let mut seen: Vec<u8> = Vec.with_capacity(w * h)
         let mut top: Vec<Context> = Vec.with_capacity(w)
         let mut left: Vec<Context> = Vec.with_capacity(h)
-        for i in 0usize..(w * h * 16usize) { pixels.push(0u8) }
+        for i in 0usize..(w * h * 16usize * sample_size(extra)) { pixels.push(0u8) }
         for i in 0usize..(w * h) { seen.push(0u8) }
         for i in 0usize..w { top.push(empty()) }
         for i in 0usize..h { left.push(empty()) }
-        Plane { pixels: pixels, width: w, height: h, top: top, left: left, seen: seen,
-                edge_samples: [0u8; 1024], max_luma_w: 0usize, max_luma_h: 0usize }
+        Plane { extra: extra, pixels: pixels, width: w, height: h, top: top, left: left, seen: seen,
+                edge_samples: [0i32; 1024], max_luma_w: 0usize, max_luma_h: 0usize }
+    }
+
+    fn get(self, at: usize) -> i32 {
+        read_sample(self.pixels.as_slice(), at, self.extra)
+    }
+
+    fn put(mut self, at: usize, value: i32) {
+        store_sample(mut self.pixels, at, value, self.extra)
     }
 
     fn paint(mut self, x: usize, y: usize, w: usize, h: usize, map: [u8], palette: Palette) {
         for row in 0usize..h {
             let base = (4usize * y + row) * 4usize * self.width + x * 4usize
             for col in 0usize..w {
-                self.pixels[base + col] = palette.colors[map[row * w + col].to_usize()]
+                self.put(base + col, palette.colors[map[row * w + col].to_usize()].to_i32())
             }
         }
     }
@@ -1629,22 +1643,22 @@ impl Plane {
     fn prediction(self, x: usize, y: usize, mode: Mode, enabled: bool) -> [i32; 16] {
         let stride = self.width * 4usize
         let pos = y * 4usize * stride + x * 4usize
-        let mut above = [127i32; 9]
-        let mut left = [129i32; 9]
+        let mut above = [(128i32 << self.extra) - 1i32; 9]
+        let mut left = [(128i32 << self.extra) + 1i32; 9]
         let right = y > 0usize && x + 1usize < self.width && self.seen[(y - 1usize) * self.width + x + 1usize] != 0u8
         let below = x > 0usize && y + 1usize < self.height && self.seen[(y + 1usize) * self.width + x - 1usize] != 0u8
-        let corner = if x > 0usize && y > 0usize { self.pixels[pos - stride - 1usize].to_i32() }
-            else if y > 0usize { self.pixels[pos - stride].to_i32() }
-            else if x > 0usize { self.pixels[pos - 1usize].to_i32() } else { 128i32 }
+        let corner = if x > 0usize && y > 0usize { self.get(pos - stride - 1usize) }
+            else if y > 0usize { self.get(pos - stride) }
+            else if x > 0usize { self.get(pos - 1usize) } else { 128i32 << self.extra }
         above[0usize] = corner
         left[0usize] = corner
         for i in 0usize..8usize {
-            if y > 0usize { above[1usize + i] = self.pixels[pos - stride + (if right { i } else { min(i, 3usize) })].to_i32() }
+            if y > 0usize { above[1usize + i] = self.get(pos - stride + (if right { i } else { min(i, 3usize) })) }
             else if x > 0usize { above[1usize + i] = corner }
-            if x > 0usize { left[1usize + i] = self.pixels[pos - 1usize + stride * (if below { i } else { min(i, 3usize) })].to_i32() }
+            if x > 0usize { left[1usize + i] = self.get(pos - 1usize + stride * (if below { i } else { min(i, 3usize) })) }
             else if y > 0usize { left[1usize + i] = corner }
         }
-        predict(above, left, y > 0usize, x > 0usize, mode, enabled)
+        predict(above, left, y > 0usize, x > 0usize, mode, enabled, self.extra)
     }
 
     fn luma(self, x: usize, y: usize, sub: usize) -> [i32; 16] {
@@ -1655,7 +1669,7 @@ impl Plane {
             let col = sub * (x * 4usize + k % 4usize)
             for j in 0usize..sub {
                 for i in 0usize..sub {
-                    ac[k] += self.pixels[(row + j) * 4usize * self.width + col + i].to_i32()
+                    ac[k] += self.get((row + j) * 4usize * self.width + col + i)
                 }
             }
             ac[k] *= if sub == 2usize { 2i32 } else { 8i32 }
@@ -1674,7 +1688,7 @@ impl Plane {
         let mut pred = [0i32; 16]
         if painted {
             for k in 0usize..16usize {
-                pred[k] = self.pixels[base + k / 4usize * 4usize * self.width + k % 4usize].to_i32()
+                pred[k] = self.get(base + k / 4usize * 4usize * self.width + k % 4usize)
             }
         } else {
             pred = self.prediction(x, y, mode, enabled)
@@ -1682,7 +1696,9 @@ impl Plane {
         for k in 0usize..16usize {
             let delta = ac[k] * mode.alpha
             let cfl = if delta < 0i32 { -((32i32 - delta) >> 6u32) } else { (delta + 32i32) >> 6u32 }
-            self.pixels[base + k / 4usize * 4usize * self.width + k % 4usize] = clip(clip(pred[k] + cfl) + residual[k]).to_u8()
+            let at = base + k / 4usize * 4usize * self.width + k % 4usize
+            let value = pixel_clip(pred[k] + cfl, self.extra) + residual[k]
+            self.put(at, value)
         }
         ctx.extent = bw
         self.top[x] = ctx
@@ -1839,7 +1855,7 @@ impl Entropy {
         ((2usize + extra) << shift.to_u32()) + 1usize + self.literals(data, shift)
     }
 
-    fn coefficients(mut self, data: [u8], t: Transform, mode: Mode, header: Header, quant: i32,
+    fn coefficients(mut self, data: [u8], t: Transform, mode: Mode, header: Header, quant: i32, extra: u32,
                     skip_ctx: usize, sign: i32, mut ctx: Context, mut block: [i32; 4096]) -> usize {
         let lw = log2_size(t.w)
         let lh = log2_size(t.h)
@@ -1899,9 +1915,9 @@ impl Entropy {
             ctx.level = min(63usize, ctx.level + value.to_usize())
             if negative { value = -value }
             let delta = if pos == 0usize { header.dc[t.plane] } else { header.ac[t.plane] }
-            block[(pos / w) * t.w + pos % w] = dequantize(value, pos, t.w, t.h, quant + delta, matrix, color != 0usize)
+            block[(pos / w) * t.w + pos % w] = dequantize(value, pos, t.w, t.h, quant + delta, matrix, color != 0usize, extra)
         }
-        inverse(mut block, lw, lh, kind)
+        inverse(mut block, lw, lh, kind, extra)
         kind
     }
 }
@@ -1920,7 +1936,7 @@ fn edge_strength(length: usize, d: i32, smooth: bool) -> usize {
 }
 
 fn prepare_edge(samples: [i32; 129], side: usize, ext: usize, visible: usize, total: usize,
-                angle: i32, smooth: bool, enabled: bool, exists: bool) -> Edge {
+                angle: i32, smooth: bool, enabled: bool, exists: bool, extra: u32) -> Edge {
     let d = abs_i(angle)
     let len = side + ext
     let mut values = samples
@@ -1943,7 +1959,7 @@ fn prepare_edge(samples: [i32; 129], side: usize, ext: usize, visible: usize, to
         let src = values
         for i in 1usize..(len + 1usize) {
             let px = 9i32 * (src[i - 1usize] + src[i]) - src[i.saturating_sub(2usize)] - src[min(len, i + 1usize)]
-            values[2usize * i - 1usize] = clip((px + 8i32) >> 4u32)
+            values[2usize * i - 1usize] = pixel_clip((px + 8i32) >> 4u32, extra)
             values[2usize * i] = src[i]
         }
         return Edge { values: values, factor: 2i32, last: 2usize * len }
@@ -1951,7 +1967,7 @@ fn prepare_edge(samples: [i32; 129], side: usize, ext: usize, visible: usize, to
     Edge { values: values, factor: 1i32, last: len }
 }
 
-fn recursive_prediction(mut block: [i32; 4096], above: [i32; 129], left: [i32; 129], t: Transform, filter: usize) {
+fn recursive_prediction(mut block: [i32; 4096], above: [i32; 129], left: [i32; 129], t: Transform, filter: usize, extra: u32) {
     for y in 0usize..(t.h / 2usize) {
         for x in 0usize..(t.w / 4usize) {
             let base = y * 2usize * t.w + x * 4usize
@@ -1968,7 +1984,7 @@ fn recursive_prediction(mut block: [i32; 4096], above: [i32; 129], left: [i32; 1
             for j in 0usize..8usize {
                 let mut sum = 0i32
                 for i in 0usize..7usize { sum += input[i] * FILTER_TAPS[(filter - 1usize) * 56usize + 7usize * j + i] }
-                block[base + j / 4usize * t.w + j % 4usize] = clip((sum + 8i32) >> 4u32)
+                block[base + j / 4usize * t.w + j % 4usize] = pixel_clip((sum + 8i32) >> 4u32, extra)
             }
         }
     }
@@ -1982,19 +1998,19 @@ impl Plane {
         let below_y = t.y + t.h / 4usize
         let right = t.y > 0usize && right_x < self.width && self.seen[(t.y - 1usize) * self.width + right_x] != 0u8
         let below = t.x > 0usize && below_y < self.height && self.seen[below_y * self.width + t.x - 1usize] != 0u8
-        let mut corner = if t.x > 0usize && t.y > 0usize { self.pixels[pos - stride - 1usize].to_i32() }
-            else if t.y > 0usize { self.pixels[pos - stride].to_i32() }
-            else if t.x > 0usize { self.pixels[pos - 1usize].to_i32() } else { 128i32 }
-        let mut top = [127i32; 129]
-        let mut left = [129i32; 129]
+        let mut corner = if t.x > 0usize && t.y > 0usize { self.get(pos - stride - 1usize) }
+            else if t.y > 0usize { self.get(pos - stride) }
+            else if t.x > 0usize { self.get(pos - 1usize) } else { 128i32 << self.extra }
+        let mut top = [(128i32 << self.extra) - 1i32; 129]
+        let mut left = [(128i32 << self.extra) + 1i32; 129]
         let visible_x = (self.width - t.x) * 4usize
         let visible_y = (self.height - t.y) * 4usize
         let top_count = min(visible_x, if right { t.w * 2usize } else { t.w })
         let left_count = min(visible_y, if below { t.h * 2usize } else { t.h })
         for i in 0usize..(t.w + t.h) {
-            if t.y > 0usize { top[i + 1usize] = self.pixels[pos - stride + min(i, top_count - 1usize)].to_i32() }
+            if t.y > 0usize { top[i + 1usize] = self.get(pos - stride + min(i, top_count - 1usize)) }
             else if t.x > 0usize { top[i + 1usize] = corner }
-            if t.x > 0usize { left[i + 1usize] = self.pixels[pos - 1usize + stride * min(i, left_count - 1usize)].to_i32() }
+            if t.x > 0usize { left[i + 1usize] = self.get(pos - 1usize + stride * min(i, left_count - 1usize)) }
             else if t.y > 0usize { left[i + 1usize] = corner }
         }
         if mode.id == 0usize && mode.filter == 0usize || mode.id == 13usize {
@@ -2008,7 +2024,7 @@ impl Plane {
                 for i in 1usize..(t.w + 1usize) { sum += top[i] }
                 count += t.w.to_i32()
             }
-            let dc = if count == 0i32 { 128i32 } else { (sum + count / 2i32) / count }
+            let dc = if count == 0i32 { 128i32 << self.extra } else { (sum + count / 2i32) / count }
             for k in 0usize..(t.w * t.h) { block[k] = dc }
             return
         }
@@ -2018,11 +2034,11 @@ impl Plane {
         }
         top[0usize] = corner
         left[0usize] = corner
-        if mode.filter != 0usize { recursive_prediction(mut block, top, left, t, mode.filter); return }
+        if mode.filter != 0usize { recursive_prediction(mut block, top, left, t, mode.filter, self.extra); return }
         let a = prepare_edge(top, t.w, if mode.angle < 90i32 { t.h } else { 0usize }, visible_x, total,
-                             mode.angle - 90i32, mode.smooth, enabled, t.y > 0usize)
+                             mode.angle - 90i32, mode.smooth, enabled, t.y > 0usize, self.extra)
         let b = prepare_edge(left, t.h, if mode.angle > 180i32 { t.w } else { 0usize }, visible_y, total,
-                             mode.angle - 180i32, mode.smooth, enabled, t.x > 0usize)
+                             mode.angle - 180i32, mode.smooth, enabled, t.x > 0usize, self.extra)
         for y in 0usize..t.h {
             for x in 0usize..t.w {
                 let u = top[x + 1usize]
@@ -2059,7 +2075,7 @@ impl Plane {
                         let px = col + i
                         let py = row + j
                         if px < self.width * 4usize && py < self.height * 4usize {
-                            value += self.pixels[py * self.width * 4usize + px].to_i32()
+                            value += self.get(py * self.width * 4usize + px)
                         } else {
                             value += self.edge_samples[(py % 32usize) * 32usize + px % 32usize].to_i32()
                         }
@@ -2088,7 +2104,7 @@ impl Plane {
         let skip_ctx = zero_context(top, left, t.plane != 0usize, whole)
         let mut residual = [0i32; 4096]
         let mut ctx = context
-        let kind = r.coefficients(data, t, mode, header, quant, skip_ctx, sign, mut ctx, mut residual)
+        let kind = r.coefficients(data, t, mode, header, quant, self.extra, skip_ctx, sign, mut ctx, mut residual)
         let painted = if ctx.copied { true } else if t.plane == 0usize { ctx.palette.n != 0usize } else { ctx.palette_u.n != 0usize }
         let mut pred = [0i32; 4096]
         let stride = self.width * 4usize
@@ -2098,7 +2114,7 @@ impl Plane {
                 let row = min(t.y * 4usize + y, self.height * 4usize - 1usize)
                 for x in 0usize..t.w {
                     let col = min(t.x * 4usize + x, stride - 1usize)
-                    pred[y * t.w + x] = self.pixels[row * stride + col].to_i32()
+                    pred[y * t.w + x] = self.get(row * stride + col)
                 }
             }
         } else { self.predict_block(t, mode, enabled, mut pred) }
@@ -2114,10 +2130,10 @@ impl Plane {
                 let mut value = pred[k]
                 if mode.alpha != 0i32 {
                     let delta = luma[k] * mode.alpha
-                    value = clip(value + (if delta < 0i32 { -((32i32 - delta) >> 6u32) } else { (delta + 32i32) >> 6u32 }))
+                    value = pixel_clip(value + (if delta < 0i32 { -((32i32 - delta) >> 6u32) } else { (delta + 32i32) >> 6u32 }), self.extra)
                 }
-                let sample = clip(value + residual[k]).to_u8()
-                if px < stride && py < self.height * 4usize { self.pixels[py * stride + px] = sample }
+                let sample = pixel_clip(value + residual[k], self.extra)
+                if px < stride && py < self.height * 4usize { self.put(py * stride + px, sample) }
                 else if t.plane == 0usize { self.edge_samples[(py % 32usize) * 32usize + px % 32usize] = sample }
             }
         }
@@ -2524,7 +2540,7 @@ fn filter_offset(filter: u8, size: usize, phase: i32) -> usize {
     index * 128usize + (phase & 15i32).to_usize() * 8usize
 }
 
-fn convolve(src: [u8], base: usize, width: usize, height: usize, x: i32, y: i32, fx: usize, fy: usize) -> i32 {
+fn convolve(src: [u8], extra: u32, base: usize, width: usize, height: usize, x: i32, y: i32, fx: usize, fy: usize) -> i32 {
     let mut sum = 0i32
     for j in 0usize..8usize {
         let vertical = TAPS[fy + j]
@@ -2533,14 +2549,14 @@ fn convolve(src: [u8], base: usize, width: usize, height: usize, x: i32, y: i32,
         let mut total = 0i32
         for i in 0usize..8usize {
             let coeff = TAPS[fx + i]
-            if coeff != 0i32 { total += coeff * src[row + edge_index(x + i.to_i32() - 3i32, width)].to_i32() }
+            if coeff != 0i32 { total += coeff * read_sample(src, row + edge_index(x + i.to_i32() - 3i32, width), extra) }
         }
         sum += vertical * ((total + 4i32) >> 3u32)
     }
     sum
 }
 
-fn predicted(src: Av1Still, p: usize, mv: Motion, second: bool,
+fn predicted(src: Av1Still, extra: u32, p: usize, mv: Motion, second: bool,
              w: usize, h: usize, x: usize, y: usize) -> i32 {
     let sub = if p == 0usize { 1usize } else { src.sub }
     let width = (src.width + sub - 1usize) / sub
@@ -2552,7 +2568,7 @@ fn predicted(src: Av1Still, p: usize, mv: Motion, second: bool,
     let sy = y.to_i32() + (dy >> 4u32)
     let fx = filter_offset(mv.filters[1usize], w, dx)
     let fy = filter_offset(mv.filters[0usize], h, dy)
-    convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy)
+    convolve(src.pixels.as_slice(), extra, base, width, height, sx, sy, fx, fy)
 }
 
 // AV1 §7.11.3.9–10. The masks have lengths 2, 4, 8, 16 and 32.
@@ -2578,11 +2594,11 @@ impl Plane {
             for i in x..min(x + w, stride) {
                 let weight = OVERLAP_WEIGHTS[offset + (if above { j - y } else { i - x })].to_i32()
                 if weight == 64i32 { continue }
-                let pred = predicted(src, p, neighbor, false, w, h, i, j)
-                let sample = clip((pred + 1024i32) >> 11u32)
+                let pred = predicted(src, self.extra, p, neighbor, false, w, h, i, j)
+                let sample = pixel_clip((pred + 1024i32) >> 11u32, self.extra)
                 let at = j * stride + i
-                let sum = weight * self.pixels[at].to_i32() + (64i32 - weight) * sample
-                self.pixels[at] = ((sum + 32i32) >> 6u32).to_u8()
+                let sum = weight * self.get(at) + (64i32 - weight) * sample
+                self.put(at, (sum + 32i32) >> 6u32)
             }
         }
     }
@@ -2632,11 +2648,11 @@ fn subsample_mask(mask: [u8], x: usize, y: usize, w: usize, sub: usize) -> i32 {
 
 // Return the vertical filter sums before final rounding. Single-reference
 // prediction discards eleven bits, compound prediction initially drops seven.
-fn warp_block(src: Av1Still, p: usize, model: Warp, x: usize, y: usize, sub: usize) -> [i32; 64] {
+fn warp_block(src: Av1Still, extra: u32, p: usize, model: Warp, x: usize, y: usize, sub: usize) -> [i32; 64] {
     let width = (src.width + sub - 1usize) / sub
     let height = (src.height + sub - 1usize) / sub
     let base = if p == 0usize { 0usize } else { src.width * src.height + (p - 1usize) * width * height }
-    model.block(src.pixels.as_slice(), base, width, height, x, y, sub)
+    model.block(src.pixels.as_slice(), extra, base, width, height, x, y, sub)
 }
 
 impl Plane {
@@ -2659,26 +2675,26 @@ impl Plane {
             let y1 = y0 + row * 8usize
             for col in 0usize..((min(x0 + w, stride) - x0 + 7usize) / 8usize) {
                 let x1 = x0 + col * 8usize
-                if warp_a { left = warp_block(first, p, model, x1, y1, sub) }
-                if warp_b { right = warp_block(second, p, other, x1, y1, sub) }
+                if warp_a { left = warp_block(first, self.extra, p, model, x1, y1, sub) }
+                if warp_b { right = warp_block(second, self.extra, p, other, x1, y1, sub) }
                 for j in y1..min(y1 + 8usize, min(y0 + h, self.height * 4usize)) {
                     for i in x1..min(x1 + 8usize, min(x0 + w, stride)) {
                         let k = (j - y1) * 8usize + i - x1
-                        let first_sum = if warp_a { left[k] } else { predicted(first, p, mv, false, w, h, i, j) }
-                        let second_sum = if warp_b { right[k] } else { predicted(second, p, mv, true, w, h, i, j) }
+                        let first_sum = if warp_a { left[k] } else { predicted(first, self.extra, p, mv, false, w, h, i, j) }
+                        let second_sum = if warp_b { right[k] } else { predicted(second, self.extra, p, mv, true, w, h, i, j) }
                         let a = (first_sum + 64i32) >> 7u32
                         let b = (second_sum + 64i32) >> 7u32
                         let weight = if !mv.masked { share } else { match wedge {
                             Some(edge) => edge.weight(i - x0, j - y0, sub),
                             None => if p == 0usize {
-                                let diff = (abs_i(a - b) + 8i32) >> 4u32
+                                let diff = (abs_i(a - b) + (8i32 << self.extra)) >> (4u32 + self.extra)
                                 let raw = min(64usize, 38usize + (diff / 16i32).to_usize()).to_i32()
                                 let m = if mv.invert { 64i32 - raw } else { raw }
                                 mask[(j - y0) * w + i - x0] = m.to_u8()
                                 m
                             } else { subsample_mask(mask, i - x0, j - y0, w, sub) },
                         } }
-                        self.pixels[j * stride + i] = clip((weight * a + (64i32 - weight) * b + 512i32) >> 10u32).to_u8()
+                        self.put(j * stride + i, (weight * a + (64i32 - weight) * b + 512i32) >> 10u32)
                     }
                 }
             }
@@ -2711,8 +2727,8 @@ impl Plane {
                     None => intra_weight(kind, i, j, w, h),
                 }
                 let pos = (y0 + j) * stride + x0 + i
-                let mix = weight * block[j * w + i] + (64i32 - weight) * self.pixels[pos].to_i32()
-                self.pixels[pos] = ((mix + 32i32) >> 6u32).to_u8()
+                let mix = weight * block[j * w + i] + (64i32 - weight) * self.get(pos)
+                self.put(pos, (mix + 32i32) >> 6u32)
             }
         }
     }
@@ -2736,10 +2752,10 @@ impl Plane {
             for i in 0usize..(w / 8usize) {
                 let col = x0 + i * 8usize
                 if col >= stride { break }
-                let pixels = warp_block(src, p, model, col, row, scale)
+                let pixels = warp_block(src, self.extra, p, model, col, row, scale)
                 for v in 0usize..min(8usize, self.height * 4usize - row) {
                     for u in 0usize..min(8usize, stride - col) {
-                        self.pixels[(row + v) * stride + col + u] = clip((pixels[v * 8usize + u] + 1024i32) >> 11u32).to_u8()
+                        self.put((row + v) * stride + col + u, (pixels[v * 8usize + u] + 1024i32) >> 11u32)
                     }
                 }
             }
@@ -2761,9 +2777,10 @@ impl Plane {
             for i in x0..min(x0 + w, stride) {
                 let sx = i.to_i32() + (dx >> 4u32)
                 let sy = j.to_i32() + (dy >> 4u32)
-                self.pixels[j * stride + i] = if (dx & 15i32) == 0i32 && (dy & 15i32) == 0i32 {
-                    src.pixels[base + edge_index(sy, height) * width + edge_index(sx, width)]
-                } else { clip((convolve(src.pixels.as_slice(), base, width, height, sx, sy, fx, fy) + 1024i32) >> 11u32).to_u8() }
+                let value = if (dx & 15i32) == 0i32 && (dy & 15i32) == 0i32 {
+                    read_sample(src.pixels.as_slice(), base + edge_index(sy, height) * width + edge_index(sx, width), self.extra)
+                } else { (convolve(src.pixels.as_slice(), self.extra, base, width, height, sx, sy, fx, fy) + 1024i32) >> 11u32 }
+                self.put(j * stride + i, value)
             }
         }
     }
@@ -2784,9 +2801,9 @@ impl Plane {
                 let b = sy / sub + j
                 let right = min(stride - 1usize, a + sx % sub)
                 let bottom = min(self.height * 4usize - 1usize, b + sy % sub)
-                let total = self.pixels[b * stride + a].to_u32() + self.pixels[b * stride + right].to_u32() +
-                            self.pixels[bottom * stride + a].to_u32() + self.pixels[bottom * stride + right].to_u32()
-                self.pixels[(y0 + j) * stride + x0 + i] = ((total + 2u32) / 4u32).to_u8()
+                let total = self.get(b * stride + a) + self.get(b * stride + right) +
+                            self.get(bottom * stride + a) + self.get(bottom * stride + right)
+                self.put((y0 + j) * stride + x0 + i, (total + 2i32) / 4i32)
             }
         }
     }
@@ -3163,12 +3180,12 @@ impl Tile {
             if left.palette.n != 0usize { neighbors += 1usize }
             let upper = if y % 16usize == 0usize { empty() } else { top }
             if ctx.mode == 0usize && self.r.symbol(data, PALETTE_Y + 9usize * row + 3usize * neighbors, 2usize) != 0usize {
-                ctx.palette = self.r.palette(data, row, upper.palette, left.palette, false)
+                ctx.palette = self.r.palette(data, row, upper.palette, left.palette, false, self.seq.extra)
             }
             let uv_base = if ctx.palette.n == 0usize { PALETTE_UV } else { PALETTE_UV + 3usize }
             if chroma && ctx.uv == 0usize && self.r.symbol(data, uv_base, 2usize) != 0usize {
-                ctx.palette_u = self.r.palette(data, row, upper.palette_u, left.palette_u, true)
-                palette_v = self.r.palette_v(data, ctx.palette_u.n)
+                ctx.palette_u = self.r.palette(data, row, upper.palette_u, left.palette_u, true, self.seq.extra)
+                palette_v = self.r.palette_v(data, ctx.palette_u.n, self.seq.extra)
             }
         }
         if self.seq.filter && ctx.mode == 0usize && ctx.palette.n == 0usize && max(bw, bh) <= 8usize &&
@@ -3295,7 +3312,10 @@ pub struct Av1Still {
 
 // Deblocking operates in-place, first across vertical edges, then horizontal.
 // seen packs the log2 transform dimensions and the skip flag per 4x4 cell.
-fn signed_clip(x: i32) -> i32 { clip(x + 128i32) - 128i32 }
+fn signed_clip(x: i32, extra: u32) -> i32 {
+    let mid = 128i32 << extra
+    pixel_clip(x + mid, extra) - mid
+}
 
 // AV1 §7.14.5. The first prediction reference and the coded motion mode
 // each contribute one signed level delta. Intra blocks have no mode delta.
@@ -3323,37 +3343,38 @@ fn filter_strength(channel: usize, header: Header, field: Field, map: [u8], stri
 
 impl Plane {
     fn filter_line(mut self, pos: usize, step: usize, size: usize, chroma: bool, level: i32, limit: i32) {
-        let p0 = self.pixels[pos - step].to_i32()
-        let p1 = self.pixels[pos - step * 2usize].to_i32()
-        let q0 = self.pixels[pos].to_i32()
-        let q1 = self.pixels[pos + step].to_i32()
-        let boundary = 2i32 * (level + 2i32) + limit
+        let p0 = self.get(pos - step)
+        let p1 = self.get(pos - step * 2usize)
+        let q0 = self.get(pos)
+        let q1 = self.get(pos + step)
+        let unit = 1i32 << self.extra
+        let boundary = (2i32 * (level + 2i32) + limit) * unit
         if abs_i(p0 - q0) * 2i32 + abs_i(p1 - q1) / 2i32 > boundary { return }
         let depth = if size == 4usize { 1usize } else if chroma { 2usize } else { 3usize }
         let mut flat = depth > 1usize
         let mut prev_p = p0
         let mut prev_q = q0
         for i in 1usize..(depth + 1usize) {
-            let p = self.pixels[pos - (i + 1usize) * step].to_i32()
-            let q = self.pixels[pos + i * step].to_i32()
-            if abs_i(p - prev_p) > limit || abs_i(q - prev_q) > limit { return }
-            if abs_i(p - p0) > 1i32 || abs_i(q - q0) > 1i32 { flat = false }
+            let p = self.get(pos - (i + 1usize) * step)
+            let q = self.get(pos + i * step)
+            if abs_i(p - prev_p) > limit * unit || abs_i(q - prev_q) > limit * unit { return }
+            if abs_i(p - p0) > unit || abs_i(q - q0) > unit { flat = false }
             prev_p = p
             prev_q = q
         }
         if !flat {
-            let threshold = level >> 4u32
+            let threshold = (level >> 4u32) * unit
             let hev = abs_i(p1 - p0) > threshold || abs_i(q1 - q0) > threshold
-            let outer = if hev { signed_clip(p1 - q1) } else { 0i32 }
-            let f = signed_clip(outer + 3i32 * (q0 - p0))
-            let right = signed_clip(f + 4i32) >> 3u32
-            let left = signed_clip(f + 3i32) >> 3u32
-            self.pixels[pos - step] = clip(p0 + left).to_u8()
-            self.pixels[pos] = clip(q0 - right).to_u8()
+            let outer = if hev { signed_clip(p1 - q1, self.extra) } else { 0i32 }
+            let f = signed_clip(outer + 3i32 * (q0 - p0), self.extra)
+            let right = signed_clip(f + 4i32, self.extra) >> 3u32
+            let left = signed_clip(f + 3i32, self.extra) >> 3u32
+            self.put(pos - step, p0 + left)
+            self.put(pos, q0 - right)
             if !hev {
                 let adjustment = (right + 1i32) >> 1u32
-                self.pixels[pos - 2usize * step] = clip(p1 + adjustment).to_u8()
-                self.pixels[pos + step] = clip(q1 - adjustment).to_u8()
+                self.put(pos - 2usize * step, p1 + adjustment)
+                self.put(pos + step, q1 - adjustment)
             }
             return
         }
@@ -3361,25 +3382,25 @@ impl Plane {
         if !chroma && size >= 16usize {
             radius = 6usize
             for i in 4usize..7usize {
-                let p = self.pixels[pos - (i + 1usize) * step].to_i32()
-                let q = self.pixels[pos + i * step].to_i32()
-                if abs_i(p - p0) > 1i32 || abs_i(q - q0) > 1i32 { radius = 3usize }
+                let p = self.get(pos - (i + 1usize) * step)
+                let q = self.get(pos + i * step)
+                if abs_i(p - p0) > unit || abs_i(q - q0) > unit { radius = 3usize }
             }
         }
         let width = radius * 2usize
         let base = pos - (radius + 1usize) * step
         let denom = if radius == 6usize { 16i32 } else { 8i32 }
-        let mut buffer = [0u8; 12]
+        let mut buffer = [0i32; 12]
         for i in 0usize..width {
             let mut total = denom / 2i32
             for j in 0usize..(width + 1usize) {
                 let index = min(width + 1usize, (i + j + 1usize).saturating_sub(radius))
                 let tap = if j == radius || (radius != 3usize && (j + 1usize == radius || j == radius + 1usize)) { 2i32 } else { 1i32 }
-                total += self.pixels[base + index * step].to_i32() * tap
+                total += self.get(base + index * step) * tap
             }
-            buffer[i] = (total / denom).to_u8()
+            buffer[i] = total / denom
         }
-        for i in 0usize..width { self.pixels[base + (i + 1usize) * step] = buffer[i] }
+        for i in 0usize..width { self.put(base + (i + 1usize) * step, buffer[i]) }
     }
 
     fn deblock(mut self, seq: Sequence, header: Header, plane: usize, field: Field, map: [u8]) {
@@ -3436,12 +3457,12 @@ impl Plane {
 
 // Estimate the least varying direction of each 8x8 luma block. Counting
 // samples on each line gives the exact integer cost scale 840 / length.
-fn direction(samples: [u8], stride: usize, x: usize, y: usize) -> (usize, usize) {
+fn direction(samples: [u8], extra: u32, stride: usize, x: usize, y: usize) -> (usize, usize) {
     let mut sums = [0i32; 120]
     let mut count = [0i32; 120]
     for row in 0usize..8usize {
         for col in 0usize..8usize {
-            let value = samples[(y + row) * stride + x + col].to_i32() - 128i32
+            let value = (read_sample(samples, (y + row) * stride + x + col, extra) >> extra) - 128i32
             let lines = [row + col, row + col / 2usize, row, row + 3usize - col / 2usize,
                          7usize + row - col, 3usize + col - row / 2usize, col, row / 2usize + col]
             for k in 0usize..8usize {
@@ -3475,8 +3496,10 @@ impl Plane {
     fn enhance(mut self, samples: [u8], x0: usize, y0: usize, side: usize, chroma: bool,
                strength: usize, damping: usize, dir: usize, variance: usize) {
         if strength == 0usize { return }
-        let mut primary = strength / 4usize
-        let secondary = if strength % 4usize == 3usize { 4usize } else { strength % 4usize }
+        // Scale before variance adjustment. Rounding the adjusted
+        // primary strength first loses the low two bits for Main10.
+        let mut primary = (strength / 4usize) << self.extra
+        let secondary = (if strength % 4usize == 3usize { 4usize } else { strength % 4usize }) << self.extra
         let orientation = if primary == 0usize { 0usize } else { dir }
         if !chroma {
             let scale = min(log2_size(variance / 64usize), 12usize)
@@ -3488,7 +3511,7 @@ impl Plane {
         for y in y0..(y0 + side) {
             for x in x0..(x0 + side) {
                 let at = y * stride + x
-                let center = samples[at].to_i32()
+                let center = read_sample(samples, at, self.extra)
                 let mut low = center
                 let mut high = center
                 let mut sum = 0i32
@@ -3498,21 +3521,21 @@ impl Plane {
                     let threshold = if axis == 0usize { primary } else { secondary }
                     for k in 0usize..2usize {
                         let tap = if axis != 0usize { 2i32 - k.to_i32() }
-                            else if primary % 2usize == 1usize { 3i32 } else { 4i32 - 2i32 * k.to_i32() }
+                            else if (primary >> self.extra) % 2usize == 1usize { 3i32 } else { 4i32 - 2i32 * k.to_i32() }
                         for i in 0usize..2usize {
                             let sign = if i == 0usize { 1i32 } else { -1i32 }
                             let sx = x.to_i32() + sign * dx[angle * 2usize + k]
                             let sy = y.to_i32() + sign * dy[angle * 2usize + k]
                             if sx < 0i32 || sy < 0i32 || sx.to_usize() >= stride || sy.to_usize() >= self.height * 4usize { continue }
-                            let sample = samples[sy.to_usize() * stride + sx.to_usize()].to_i32()
+                            let sample = read_sample(samples, sy.to_usize() * stride + sx.to_usize(), self.extra)
                             if sample < low { low = sample }
                             if sample > high { high = sample }
-                            sum += tap * constrain(sample - center, threshold, damping)
+                            sum += tap * constrain(sample - center, threshold, damping + self.extra.to_usize())
                         }
                     }
                 }
                 let v = center + ((sum + (if sum < 0i32 { 7i32 } else { 8i32 })) >> 4u32)
-                self.pixels[at] = (if v < low { low } else if v > high { high } else { v }).to_u8()
+                self.put(at, if v < low { low } else if v > high { high } else { v })
             }
         }
     }
@@ -3543,9 +3566,9 @@ impl Tile {
         let v = self.v.snapshot()
         if active { self.cdef_filter(luma.as_slice(), u.as_slice(), v.as_slice()) }
         if grid.units.len() != 0usize {
-            grid.apply(0usize, mut self.y.pixels, luma.as_slice(), self.y.width * 4usize)
-            grid.apply(1usize, mut self.u.pixels, u.as_slice(), self.u.width * 4usize)
-            grid.apply(2usize, mut self.v.pixels, v.as_slice(), self.v.width * 4usize)
+            grid.apply(0usize, mut self.y.pixels, luma.as_slice(), self.y.width * 4usize, self.seq.extra)
+            grid.apply(1usize, mut self.u.pixels, u.as_slice(), self.u.width * 4usize, self.seq.extra)
+            grid.apply(2usize, mut self.v.pixels, v.as_slice(), self.v.width * 4usize, self.seq.extra)
         }
     }
 
@@ -3560,7 +3583,7 @@ impl Tile {
                 let at = y * 2usize * stride + x * 2usize
                 if self.y.seen[at] >= 64u8 && self.y.seen[at + 1usize] >= 64u8 &&
                    self.y.seen[at + stride] >= 64u8 && self.y.seen[at + stride + 1usize] >= 64u8 { continue }
-                let (dir, variance) = direction(luma, stride * 4usize, x * 8usize, y * 8usize)
+                let (dir, variance) = direction(luma, self.seq.extra, stride * 4usize, x * 8usize, y * 8usize)
                 self.y.enhance(luma, x * 8usize, y * 8usize, 8usize, false, self.header.strengths[idx], damping, dir, variance)
                 if !self.seq.mono {
                     let strength = self.header.strengths[idx + 8usize]
@@ -3575,7 +3598,8 @@ impl Tile {
 fn append_plane(mut pixels: Vec<u8>, plane: Plane, w: usize, h: usize) {
     for y in 0usize..h {
         let pos = y * plane.width * 4usize
-        for x in 0usize..w { pixels.push(plane.pixels[pos + x]) }
+        let bytes = sample_size(plane.extra)
+        for x in 0usize..(w * bytes) { pixels.push(plane.pixels[pos * bytes + x]) }
     }
 }
 
@@ -3630,7 +3654,7 @@ fn place_plane(mut dst: Plane, src: Plane, x: usize, y: usize) {
     for row in 0usize..(4usize * src.height) {
         let at = ((row + 4usize * y) * dst.width + x) * 4usize
         for col in 0usize..(4usize * src.width) {
-            dst.pixels[at + col] = src.pixels[row * 4usize * src.width + col]
+            dst.put(at + col, src.get(row * 4usize * src.width + col))
         }
     }
 }
@@ -3684,7 +3708,7 @@ fn init_tile(data: [u8], seq: Sequence, header: Header, w: usize, h: usize, acti
     Tile { map: map, running_q: header.base, coded_lossless: header.lossless,
            motion: Field.new(w, h, seq.sb, active && (header.copy || header.inter)), seq: seq, header: header,
            quant: header.base, cdef: cdef, r: Entropy.new(data, header, seq.still),
-           y: Plane.new(w, h), u: Plane.new(cw, ch), v: Plane.new(cw, ch) }
+           y: Plane.new(w, h, seq.extra), u: Plane.new(cw, ch, seq.extra), v: Plane.new(cw, ch, seq.extra) }
 }
 
 fn picture(data: [u8], seq: Sequence, header: Header, grid: Grid, spans: [Span], frames: [Av1Still], mut slots: Vec<Slot>) -> Result<Av1Still, MediaError> {
@@ -3829,13 +3853,23 @@ fn repeat_picture(src: Av1Still) -> Av1Still {
 /// Decode keyframes and inter pictures in an AV1 low-overhead OBU stream. Fail the
 /// whole stream on an unsupported frame, a missing tile, or an exceeded limit.
 pub fn decode_av1_video(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    decode_depth(data, limits, 0u32)
+}
+
+/// Decode 10-bit AV1 OBUs into display order. Each planar Y, U, V
+/// sample occupies the low ten bits of a little-endian word.
+pub fn decode_av1_main10(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    decode_depth(data, limits, 2u32)
+}
+
+fn decode_depth(data: [u8], limits: MediaLimits, extra: u32) -> Result<Vec<Av1Still>, MediaError> {
     if limits.max_frames == 0usize { return Err(media_err(.LimitExceeded, 0usize, 1724u32)) }
     let obus = parse_av1_obus(data, limits)?
-    decode_obus(data, obus.as_slice(), limits, 0u32, 0u32, None)
+    decode_obus(data, obus.as_slice(), limits, 0u32, 0u32, None, extra)
 }
 
 fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
-               width: u32, height: u32, private: Option<Av1Packet>) -> Result<Vec<Av1Still>, MediaError> {
+               width: u32, height: u32, private: Option<Av1Packet>, extra: u32) -> Result<Vec<Av1Still>, MediaError> {
     let mut frames: Vec<Av1Still> = Vec.new()
     let mut order: Vec<usize> = Vec.new()
     let mut shown = 0usize
@@ -3852,6 +3886,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
         if f.obu_type == 1u8 {
             if pending || still { return Err(media_err(.InvalidData, f.offset, 1725u32)) }
             let parsed = sequence(data[f.offset..(f.offset + f.size)], limits)?
+            if parsed.extra != extra { return Err(media_err(.UnsupportedFeature, f.offset, 1704u32)) }
             if width > 0u32 && (parsed.width != width.to_usize() || parsed.height != height.to_usize()) {
                 return Err(media_err(.InvalidDimensions, f.offset, 1760u32))
             }
@@ -3904,7 +3939,7 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
         let header = frame_header(data[f.offset..(f.offset + f.size)], mut seq, split, mut grid, slots.as_slice())?
         let cw = (seq.width + seq.sub - 1usize) / seq.sub
         let ch = (seq.height + seq.sub - 1usize) / seq.sub
-        let size = seq.width * seq.height + (if seq.mono { 0usize } else { 2usize * cw * ch })
+        let size = sample_size(extra) * (seq.width * seq.height + (if seq.mono { 0usize } else { 2usize * cw * ch }))
         if size > remaining || grid.count() > limits.max_chunks { return Err(media_err(.LimitExceeded, f.offset, 1754u32)) }
         remaining -= size
         let mut spans: Vec<Span> = Vec.new()
@@ -3935,9 +3970,18 @@ fn decode_obus(data: [u8], obus: [Av1Obu], limits: MediaLimits,
 
 /// Return one cropped, planar Y, U, V picture in the coded sampling layout.
 pub fn decode_av1_still(data: [u8], limits: MediaLimits) -> Result<Av1Still, MediaError> {
+    still_depth(data, limits, 0u32)
+}
+
+/// Decode one 10-bit AV1 picture as right-aligned little-endian words.
+pub fn decode_av1_still10(data: [u8], limits: MediaLimits) -> Result<Av1Still, MediaError> {
+    still_depth(data, limits, 2u32)
+}
+
+fn still_depth(data: [u8], limits: MediaLimits, extra: u32) -> Result<Av1Still, MediaError> {
     let mut single = limits
     single.max_frames = min(1usize, limits.max_frames)
-    let mut frames = decode_av1_video(data, single)?
+    let mut frames = decode_depth(data, single, extra)?
     match frames.pop() {
         Some(frame) => Ok(frame),
         None => Err(media_err(.InvalidData, 0usize, 1726u32)),
@@ -3985,6 +4029,16 @@ fn same_sequence(data: [u8], a: Av1Obu, b: Av1Obu, initial: bool,
 // CodecPrivate may supply the only sequence header for the entire track.
 pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: u32,
                           private: Option<Av1Packet>, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    packet_depth(data, packets, width, height, private, limits, 0u32)
+}
+
+pub fn decode_av1_packets10(data: [u8], packets: [Av1Packet], width: u32, height: u32,
+                            private: Option<Av1Packet>, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    packet_depth(data, packets, width, height, private, limits, 2u32)
+}
+
+fn packet_depth(data: [u8], packets: [Av1Packet], width: u32, height: u32,
+                private: Option<Av1Packet>, limits: MediaLimits, extra: u32) -> Result<Vec<Av1Still>, MediaError> {
     if data.len() > limits.max_input_bytes || packets.len() > limits.max_frames || packets.len() > limits.max_chunks {
         return Err(media_err(.LimitExceeded, 0usize, 1762u32))
     }
@@ -4052,18 +4106,26 @@ pub fn decode_av1_packets(data: [u8], packets: [Av1Packet], width: u32, height: 
         }
         if !displayed { return Err(media_err(.Truncated, packet.end, 1770u32)) }
     }
-    decode_obus(data, units.as_slice(), limits, width, height, private)
+    decode_obus(data, units.as_slice(), limits, width, height, private, extra)
 }
 
 /// Decode an AV01 IVF track containing one displayed picture per packet.
 pub fn decode_av1_ivf(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    ivf_depth(data, limits, 0u32)
+}
+
+pub fn decode_av1_ivf10(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    ivf_depth(data, limits, 2u32)
+}
+
+fn ivf_depth(data: [u8], limits: MediaLimits, extra: u32) -> Result<Vec<Av1Still>, MediaError> {
     let mut track = Ivf.open(data, [65u8, 86u8, 48u8, 49u8], limits)?
     let mut packets: Vec<Av1Packet> = Vec.new()
     while let Some(bounds) = track.packet(data)? {
         let (start, end) = bounds
         packets.push(Av1Packet { start: start, end: end })
     }
-    decode_av1_packets(data, packets.as_slice(), track.width, track.height, None, limits)
+    packet_depth(data, packets.as_slice(), track.width, track.height, None, limits, extra)
 }
 
 /// Decode the first self-contained av01 track in sample order.
@@ -4071,10 +4133,22 @@ pub fn decode_mp4_av1(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, 
     decode_av1_track(data, av1_track(data, limits)?, limits)
 }
 
+pub fn decode_mp4_av1_main10(data: [u8], limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    decode_av1_track10(data, av1_track(data, limits)?, limits)
+}
+
 /// One displayed picture per sample, sorted by presentation timestamp.
 pub fn decode_mp4_av1_timed(data: [u8], limits: MediaLimits) -> Result<(Vec<Av1Still>, Mp4Timeline), MediaError> {
+    timed_depth(data, limits, 0u32)
+}
+
+pub fn decode_mp4_av1_main10_timed(data: [u8], limits: MediaLimits) -> Result<(Vec<Av1Still>, Mp4Timeline), MediaError> {
+    timed_depth(data, limits, 2u32)
+}
+
+fn timed_depth(data: [u8], limits: MediaLimits, extra: u32) -> Result<(Vec<Av1Still>, Mp4Timeline), MediaError> {
     let (track, times, budget) = timed_track(data, AV01, limits)?
-    let mut frames = decode_av1_track(data, track, budget)?
+    let mut frames = track_depth(data, track, budget, extra)?
     let count = frames.len()
     let mut order = times.destinations(count)?
     reorder(mut frames, mut order, count)
@@ -4082,13 +4156,21 @@ pub fn decode_mp4_av1_timed(data: [u8], limits: MediaLimits) -> Result<(Vec<Av1S
 }
 
 pub fn decode_av1_track(data: [u8], track: Track, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    track_depth(data, track, limits, 0u32)
+}
+
+pub fn decode_av1_track10(data: [u8], track: Track, limits: MediaLimits) -> Result<Vec<Av1Still>, MediaError> {
+    track_depth(data, track, limits, 2u32)
+}
+
+fn track_depth(data: [u8], track: Track, limits: MediaLimits, extra: u32) -> Result<Vec<Av1Still>, MediaError> {
     let config = Av1Packet { start: track.config.start, end: track.config.end }
     let mut packets: Vec<Av1Packet> = Vec.new()
     for i in 0usize..track.samples.len() {
         let sample = track.samples[i]
         packets.push(Av1Packet { start: sample.start, end: sample.end })
     }
-    decode_av1_packets(data, packets.as_slice(), track.width, track.height, Some(config), limits)
+    packet_depth(data, packets.as_slice(), track.width, track.height, Some(config), limits, extra)
 }
 
 test "AV1 temporal weights switch at the specified distance ratios" {

@@ -12,7 +12,7 @@ use crate.ast.{
 use crate.instantiate.{GenericCall, Instances, expands_recursively, specialize_type, type_parameter}
 use crate.parser.{make_item}
 use crate.integer.{arithmetic_op, bits, checked, ready}
-use crate.resolve.{ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
+use crate.resolve.{evaluate, module_target, visible_module, ResolvedProgram, SymKind, array_width, constant_reference, generic_dimension, integer_binding, integer_type, resolve_function, resolve_trait, resolve_type}
 
 pub struct VarBinding {
     pub initializer: u32,
@@ -45,10 +45,10 @@ pub struct ReceiverCall {
     pub mode: ParamMode,
 }
 
-/// Copy a resolved scalar literal into the typed program. A bare name no
+/// Copy a resolved literal tree into the typed program. A bare name no
 /// longer needs a second, potentially different lookup in either backend.
-pub struct ScalarConstant {
-    pub site: usize,
+pub struct LiteralConstant {
+    pub elements: Vec<LiteralConstant>,
     pub kind: ExprKind,
     pub base: IntBase,
     pub text: String,
@@ -75,18 +75,20 @@ pub struct Lambda {
 }
 
 pub struct CheckResult {
-    pub table_sites: Vec<(usize, usize, String)>,
+    pub table_sites: Vec<(usize, usize, String, bool, u32)>,
     pub table_widths: Vec<(String, u32)>,
     pub exchanges: Vec<usize>,
     pub lambdas: Vec<Lambda>,
     pub closure_ids: Vec<u32>,
-    pub constants: Vec<ScalarConstant>,
+    pub constants: Vec<LiteralConstant>,
+    pub constant_sites: Vec<(usize, usize)>,
     pub receivers: Vec<ReceiverCall>,
     pub instances: Instances,
     pub imported_calls: Vec<(usize, String)>,
     pub diags: Vec<Diag>,
     pub expr_types: Vec<String>,
     pub view_sources: Vec<u32>,
+    pub payload_views: Vec<String>,
     pub module_calls: Vec<bool>,  // one slot per expression, indexed like expr_types
     pub mod_type_offsets: Vec<u32>,
 }
@@ -103,8 +105,94 @@ struct Forward {
     end: u32,
 }
 
+struct ParallelScope {
+    boundary: usize,
+    index: u32,
+    source: u32,
+    accesses: Vec<(usize, usize)>,
+    writes: Vec<(usize, usize)>,
+}
+
+fn last_binding(ctx: CheckCtx, name: str, end: usize) -> u32 {
+    let mut i = end
+    while i > 0usize {
+        i -= 1usize
+        if ctx.vars[i].name == name { return i.to_u32() }
+    }
+    NO_NODE
+}
+
+// Use declaration identity, so a loop-local shadow never grants access
+// to a captured buffer. Follow projected views through their initializer.
+fn parallel_base(ast: Ast, ctx: CheckCtx, expr: u32, end: usize) -> u32 {
+    let mut id = expr
+    while id != NO_NODE {
+        let eu = id.to_usize()
+        match ast.exprs[eu].kind {
+            .Field | .Index | .MethodCall => { id = ast.exprs[eu].a }
+            .Path => return last_binding(ctx, ast.exprs[eu].text.as_str(), end),
+            _ => return NO_NODE,
+        }
+    }
+    NO_NODE
+}
+
+fn parallel_owner(ast: Ast, ctx: CheckCtx, root: u32) -> u32 {
+    let mut id = root
+    while id != NO_NODE {
+        let iu = id.to_usize()
+        if !ctx.vars[iu].ty.starts_with("[") || ctx.vars[iu].ty.contains(";") { break }
+        let base = parallel_base(ast, ctx, ctx.vars[iu].initializer, iu)
+        if base == NO_NODE { break }
+        id = base
+    }
+    id
+}
+
+fn check_worker_writes(ast: Ast, mut ctx: CheckCtx, result: str, start: u32, end: u32) {
+    let scope = ctx.parallel.pop().unwrap()
+    if scope.writes.len() == 0usize { return }
+    if result != "()" {
+        ctx.diags.push(diag_new("E0301", "parallel disjoint writes must return unit", start, end))
+    }
+    for i in 0usize..scope.writes.len() {
+        let (id, _) = scope.writes[i]
+        let owner = parallel_owner(ast, ctx, id.to_u32())
+        let mut conflict = parallel_owner(ast, ctx, scope.source) == owner
+        for j in 0usize..scope.accesses.len() {
+            let (other, expr) = scope.accesses[j]
+            if parallel_owner(ast, ctx, other.to_u32()) != owner { continue }
+            let mut own = false
+            for k in 0usize..scope.writes.len() {
+                if scope.writes[k].0 == id && scope.writes[k].1 == expr { own = true; break }
+            }
+            if !own { conflict = true; break }
+        }
+        if conflict {
+            ctx.diags.push(diag_new("E0421", "parallel output aliases another capture", start, end))
+            return
+        }
+    }
+}
+
+fn worker_write(ast: Ast, mut ctx: CheckCtx, root: usize, index: usize, target: usize) {
+    for i in 0usize..ctx.parallel.len() {
+        if index >= ctx.parallel[i].boundary { continue }
+        let sub = ast.exprs[target].b
+        let direct = match ast.exprs[target].kind { .Index => true, _ => false } &&
+            ast.exprs[target].a.to_usize() == root && sub != NO_NODE &&
+            match ast.exprs[sub.to_usize()].kind { .Path => true, _ => false }
+        if !direct || ctx.parallel[i].index == NO_NODE ||
+            last_binding(ctx, ast.exprs[sub.to_usize()].text.as_str(), ctx.vars.len()) != ctx.parallel[i].index {
+            ctx.diags.push(diag_new("E0421", "parallel writes require the current index",
+                ast.exprs[target].start, ast.exprs[target].end))
+        } else { ctx.parallel[i].writes.push((index, root)) }
+    }
+}
+
 struct CheckCtx {
-    table_sites: Vec<(usize, usize, String)>,
+    parallel: Vec<ParallelScope>,
+    table_sites: Vec<(usize, usize, String, bool, u32)>,
     exchanges: Vec<usize>,
     origins: Vec<u32>,
     forwards: Vec<Forward>,
@@ -112,7 +200,9 @@ struct CheckCtx {
     lambdas: Vec<Lambda>,
     closure_ids: Vec<u32>,
     active_closures: Vec<usize>,
-    constants: Vec<ScalarConstant>,
+    constants: Vec<LiteralConstant>,
+    constant_sites: Vec<(usize, usize)>,
+    constant_origins: Vec<(usize, usize)>,
     receivers: Vec<ReceiverCall>,
     generic_calls: Vec<GenericCall>,
     imported_calls: Vec<(usize, String)>,
@@ -1243,13 +1333,23 @@ fn check_conversion(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, source:
     if !found { ctx.diags.push(diag_new("E0313", "incompatible propagated error type", start, end)) }
 }
 
-fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str, expected: str) -> String {
+fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, symbol: usize, owner: str, expected: str, associated: bool) -> String {
     let mi = match find_mod_idx(prog, prog.syms[symbol].mod_name.as_str()) {
         Some(m) => m, None => return String.from("unknown"),
     }
     let item = prog.syms[symbol].item_id.to_usize()
     let first = prog.mods[mi].ast.items[item].params_start.to_usize()
-    let has_self = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
+    let receiver = prog.mods[mi].ast.items[item].params_len > 0u32 && prog.mods[mi].ast.params[first].is_self
+    // Qualified calls supply self as the first argument. Only method syntax
+    // adds a hidden receiver and shifts the remaining parameter indices.
+    let has_self = receiver && !associated
+    if receiver && associated && ast.exprs[eu].list_len > 0u32 {
+        let arg = ast.call_args[ast.exprs[eu].list_start.to_usize()].value.to_usize()
+        let formal = formal_type(prog.mods[mi].ast, item, 0usize)
+        if !tys_compatible(prog, formal.as_str(), ctx.expr_tys[ctx.ty_off + arg].as_str()) {
+            ctx.diags.push(diag_new("E0301", "incompatible explicit receiver", ast.exprs[arg].start, ast.exprs[arg].end))
+        }
+    }
     let mut actuals: Vec<String> = Vec.new()
     if has_self { actuals.push(String.from(owner)) }
     if has_self && !match ast.exprs[eu].kind { .For => true, _ => false } && match prog.mods[mi].ast.params[first].mode { .Mut => true, _ => false } {
@@ -1275,7 +1375,10 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
             if arity.to_usize() != actuals.len() {
                 ctx.diags.push(diag_new("E0309", "wrong method argument count", ast.exprs[eu].start, ast.exprs[eu].end))
             }
-            if ret == "Self" { return String.from(owner) }
+            if ret == "Self" {
+                if associated { return ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
+                return String.from(owner)
+            }
             ret
         }
         None => String.from("unknown"),
@@ -1524,53 +1627,114 @@ fn is_struct_name(prog: ResolvedProgram, name: str) -> bool {
     false
 }
 
-fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
-    match integer_binding(prog, mi, item) {
+// Record each declaration only once. A large literal table may appear in
+// many use sites, each of which still keeps its own checker identity.
+fn intern_literal(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, ty: str) -> Option<usize> {
+    for i in 0usize..ctx.constant_origins.len() {
+        if ctx.constant_origins[i].0 == mi && ctx.constant_origins[i].1 == item { return Some(i) }
+    }
+    let body = prog.mods[mi].ast.items[item].body
+    let literal = match integer_binding(prog, mi, item) {
         Some(index) => {
             let value = prog.integers[index].value
-            if ready(value) {
-                let mut digits = String.new()
-                digits.push_u64_dec(value.magnitude)
-                ctx.constants.push(ScalarConstant {
-                    site: ctx.ty_off + eu, kind: .Int, base: .Decimal,
-                    text: digits, scalar: 0u32, flag: false, negative: value.negative,
-                })
+            if !ready(value) { return None }
+            let mut digits = String.new()
+            digits.push_u64_dec(value.magnitude)
+            LiteralConstant {
+                elements: Vec.new(), kind: .Int, base: .Decimal,
+                text: digits, scalar: 0u32, flag: false, negative: value.negative,
             }
-            prog.integers[index].ty.clone()
         }
-        None => bind_literal(prog.mods[mi].ast, item, mut ctx, eu),
+        None => match constant_tree(prog, mi, prog.mods[mi].ast, body, ty) {
+            Some(value) => value,
+            None => {
+                if ty.starts_with("[") && body != NO_NODE && match prog.mods[mi].ast.exprs[body.to_usize()].kind { .Array => true, _ => false } {
+                    ctx.diags.push(diag_new("E0301", "invalid constant array elements or length",
+                        prog.mods[mi].ast.items[item].start, prog.mods[mi].ast.items[item].end))
+                }
+                return None
+            }
+        },
     }
+    let index = ctx.constants.len()
+    ctx.constant_origins.push((mi, item))
+    ctx.constants.push(take literal)
+    Some(index)
 }
 
-fn bind_literal(ast: Ast, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
-    let ty = ty_to_str(ast, ast.items[item].ret_ty)
-    let body = ast.items[item].body
-    if body == NO_NODE { return ty }
-    let mut value = body.to_usize()
-    let negative = match ast.exprs[value].kind { .Unary => ast.exprs[value].u32_val == 0u32, _ => false }
-    if negative { value = ast.exprs[value].a.to_usize() }
-    let kind = ast.exprs[value].kind
-    match kind {
-        .Int => {}, .Float => {}, .Bool => {}, .Str => {}, .RawStr => {}, .Char => {},
-        _ => return ty,
+fn bind_constant(prog: ResolvedProgram, mi: usize, item: usize, mut ctx: CheckCtx, eu: usize) -> String {
+    let ty = match integer_binding(prog, mi, item) {
+        Some(index) => prog.integers[index].ty.clone(),
+        None => ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].ret_ty),
     }
-    ctx.constants.push(ScalarConstant {
-        site: ctx.ty_off + eu, kind: kind, base: ast.exprs[value].base,
-        text: ast.exprs[value].text.clone(), scalar: ast.exprs[value].u32_val,
-        flag: ast.exprs[value].bool_val, negative: negative,
-    })
+    match intern_literal(prog, mi, item, mut ctx, ty.as_str()) {
+        Some(index) => ctx.constant_sites.push((ctx.ty_off + eu, index)),
+        None => {}
+    }
     ty
 }
 
-pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
-    constant_position(checked.constants.as_slice(), site)
+fn constant_tree(prog: ResolvedProgram, mi: usize, ast: Ast, body: u32, ty: str) -> Option<LiteralConstant> {
+    if body == NO_NODE { return None }
+    let mut value = body.to_usize()
+    if match ast.exprs[value].kind { .Array => true, _ => false } {
+        if !ty.starts_with("[") || !ty.ends_with("]") { return None }
+        let elem = array_elem_ty(ty)
+        let repeated = ast.exprs[value].bool_val
+        let len = if repeated { array_width(prog, mi, ast.exprs[value].b)? }
+            else { ast.exprs[value].list_len.to_u64() }
+        let mut count = String.new()
+        count.push_u64_dec(len)
+        let mut declared = String.from("[")
+        declared.push_str(elem.as_str()); declared.push_str(";")
+        declared.push_str(count.as_str()); declared.push_str("]")
+        if declared != ty { return None }
+        let mut entries: Vec<LiteralConstant> = Vec.new()
+        let start = ast.exprs[value].list_start.to_usize()
+        let limit = if repeated { 1usize } else { ast.exprs[value].list_len.to_usize() }
+        for i in 0usize..limit {
+            let child = if repeated { ast.exprs[value].a } else { ast.expr_ids[start + i] }
+            entries.push(constant_tree(prog, mi, ast, child, elem.as_str())?)
+        }
+        return Some(LiteralConstant {
+            elements: entries, kind: .Array, base: .Decimal, text: count,
+            scalar: 0u32, flag: repeated, negative: false,
+        })
+    }
+    if bits(ty) > 0u32 {
+        let n = evaluate(prog, mi, body, ty)
+        if !ready(n) { return None }
+        let mut digits = String.new()
+        digits.push_u64_dec(n.magnitude)
+        return Some(LiteralConstant {
+            elements: Vec.new(), kind: .Int, base: .Decimal, text: digits,
+            scalar: 0u32, flag: false, negative: n.negative,
+        })
+    }
+    let negative = match ast.exprs[value].kind { .Unary => ast.exprs[value].u32_val == 0u32, _ => false }
+    if negative { value = ast.exprs[value].a.to_usize() }
+    let kind = ast.exprs[value].kind
+    let compatible = match kind {
+        .Int => is_int_ty(ty),
+        .Float => is_float_ty(ty) && (ast.exprs[value].suffix.len() == 0usize || ast.exprs[value].suffix == ty),
+        .Bool => ty == "bool" && !negative,
+        .Str | .RawStr => ty == "str" && !negative,
+        .Char => ty == "char" && !negative,
+        _ => false,
+    }
+    if !compatible { return None }
+    Some(LiteralConstant {
+        elements: Vec.new(), kind: kind, base: ast.exprs[value].base,
+        text: ast.exprs[value].text.clone(), scalar: ast.exprs[value].u32_val,
+        flag: ast.exprs[value].bool_val, negative: negative,
+    })
 }
 
-fn constant_position(values: [ScalarConstant], site: usize) -> Option<usize> {
-    let mut i = values.len()
+pub fn constant_at(checked: CheckResult, site: usize) -> Option<usize> {
+    let mut i = checked.constant_sites.len()
     while i > 0usize {
         i -= 1usize
-        if values[i].site == site { return Some(i) }
+        if checked.constant_sites[i].0 == site { return Some(checked.constant_sites[i].1) }
     }
     None
 }
@@ -1770,10 +1934,31 @@ fn builtin_method_ret(recv: str, method: str) -> Option<String> {
         return Some(String.from("()"))
     }
     if recv.starts_with("[") {
+        if method == "as_slice" || method == "as_mut_slice" { return Some(slice_type(recv)) }
         if method == "len" { return Some(String.from("usize")) }
         if method == "is_empty" { return Some(String.from("bool")) }
     }
     None
+}
+
+// Path dependencies in this resolver have no ambient capabilities.
+// Check the actual operations as well as explicit uses declarations.
+fn check_package_effect(prog: ResolvedProgram, mut ctx: CheckCtx, cap: str, start: u32, end: u32) {
+    if prog.libraries.len() <= 1usize || prog.mods[ctx.caller_mod].package == "crate" ||
+        prog.mods[ctx.caller_mod].package == "std" { return }
+    if cap == "Fs" || cap == "Process" || cap == "Console" || cap == "Stdio" ||
+        cap == "Clock" || cap == "Net" || cap == "Tls" || cap == "Gpu" || cap == "Audio" ||
+        cap == "Http" || cap == "Db" {
+        ctx.diags.push(diag_new("E0202", "local dependency requires ungranted effects", start, end))
+    }
+}
+
+fn check_owned_text(mut ctx: CheckCtx, count: u32, actual: str, start: u32, end: u32) {
+    if count != 1u32 {
+        ctx.diags.push(diag_new("E0309", "String.from_utf8 expects one byte view", start, end))
+    } else if actual != "unknown" && slice_type(actual) != "[u8]" {
+        ctx.diags.push(diag_new("E0304", "String.from_utf8 expects bytes", start, end))
+    }
 }
 
 fn check_console(mut ctx: CheckCtx, method: str, count: u32, first: str, start: u32, end: u32) {
@@ -2050,7 +2235,7 @@ fn extend_loan(mut ctx: CheckCtx, eu: usize, end: u32) {
 // A mutable local can still be captured by value. Only writes or
 // reborrowing a projection for mutation require exclusive access.
 fn mark_write(ast: Ast, mut ctx: CheckCtx, target: u32) {
-    if ctx.active_closures.len() == 0usize || target == NO_NODE { return }
+    if (ctx.parallel.len() == 0usize && ctx.active_closures.len() == 0usize) || target == NO_NODE { return }
     let mut root = target.to_usize()
     while match ast.exprs[root].kind { .Field => true, .Index => true, _ => false } {
         root = ast.exprs[root].a.to_usize()
@@ -2061,6 +2246,7 @@ fn mark_write(ast: Ast, mut ctx: CheckCtx, target: u32) {
     while index > 0usize {
         index -= 1usize
         if ctx.vars[index].name.as_str() != name { continue }
+        worker_write(ast, mut ctx, root, index, target.to_usize())
         let mut i = 0usize
         while i < ctx.active_closures.len() {
             let id = ctx.active_closures[i]
@@ -2102,6 +2288,9 @@ fn record_binding(prog: ResolvedProgram, mut ctx: CheckCtx, eu: usize, name: str
     while index > 0usize {
         index -= 1usize
         if ctx.vars[index].name.as_str() != name { continue }
+        for p in 0usize..ctx.parallel.len() {
+            if index < ctx.parallel[p].boundary { ctx.parallel[p].accesses.push((index, eu)) }
+        }
         ctx.closure_ids[ctx.ty_off + eu] = ctx.vars[index].closure
         ctx.origins[ctx.ty_off + eu] = ctx.vars[index].origin
         extend_loan(mut ctx, eu, end)
@@ -2502,7 +2691,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         }
                         None => {}
                     }
-                    if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" { ty = String.from("()") }
+                    if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" {
+                        check_package_effect(prog, mut ctx, "Console", est, een)
+                        ty = String.from("()")
+                    }
                     else if is_float_vector(fn_name) {
                         check_constructor(ast, mut ctx, eu, fn_name, arg_tys.as_slice())
                         ty = ct.clone()
@@ -2582,8 +2774,10 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         .Path => {
                             let ns = ast.exprs[bu].text.clone()
                             let m = ct.as_str()
+                            check_package_effect(prog, mut ctx, ns.as_str(), est, een)
+                            let first = if arg_tys.len() > 0usize { arg_tys[0usize].as_str() } else { "" }
+                            if ns == "String" && m == "from_utf8" { check_owned_text(mut ctx, ell, first, est, een) }
                             if ns == "Console" {
-                                let first = if arg_tys.len() > 0usize { arg_tys[0usize].as_str() } else { "" }
                                 check_console(mut ctx, m, ell, first, est, een)
                             }
                             match cap_call_ret(ns.as_str(), m) {
@@ -2627,9 +2821,16 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return result
                 }
             }
-            let ns_kind = static_receiver_kind(prog, ast, ctx, ea)
+            let qualified = qualified_type(prog, ast, ctx, ea)
+            let qualified_path = qualified.is_some()
+            let ns_kind = if qualified_path { 1u32 } else { static_receiver_kind(prog, ast, ctx, ea) }
             if ns_kind != 0u32 {
-                let ns = ast.exprs[ea.to_usize()].text.clone()
+                let ns = match qualified {
+                    Some(path) => path,
+                    None => if ns_kind == 2u32 {
+                        module_target(prog, ctx.caller_mod, ast.exprs[ea.to_usize()].text.as_str())
+                    } else { ast.exprs[ea.to_usize()].text.clone() },
+                }
                 let mut arg_tys: Vec<String> = Vec.new()
                 let mut ai = els.to_usize()
                 let ae = ai + ell.to_usize()
@@ -2659,6 +2860,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ns
                 }
                 if ns_kind == 2u32 {
+                    if !visible_module(prog, ctx.caller_mod, ns.as_str()) {
+                        ctx.diags.push(diag_new("E0201", "package is not a direct dependency", est, een))
+                    }
                     let signature = match function_symbol(prog, m, ns.as_str()) {
                         Some(i) => {
                             if prog.syms[i].is_pub || ns.as_str() == ctx.cur_mod.as_str() {
@@ -2670,6 +2874,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     match signature {
                         Some((ret, arity)) => {
                             ctx.module_calls[ctx.ty_off + eu] = true
+                            set_expr_ty(mut ctx, ea, ns.as_str())
                             if ell != arity {
                                 let mut msg = String.from("function `")
                                 msg.push_str(ns.as_str()); msg.push_str("."); msg.push_str(m); msg.push_str("` expects different argument count")
@@ -2687,11 +2892,15 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     set_expr_ty(mut ctx, ea, ns.as_str())
                     match receiver_symbol(prog, ctx.caller_mod, ns.as_str(), m) {
                         Some(symbol) => {
-                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str(), expected)
+                            ty = check_method(prog, ast, mut ctx, eu, symbol, ns.as_str(), expected, true)
                             set_expr_ty(mut ctx, eid, ty.as_str())
                             return ty
                         }
                         None => {}
+                    }
+                    if qualified_path {
+                        ctx.diags.push(diag_new("E0310", "no associated function found", est, een))
+                        return String.from("unknown")
                     }
                     ty = match lookup_method_sig(prog, ns.as_str(), m) {
                         Some(rt) => rt,
@@ -2722,7 +2931,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 set_expr_ty(mut ctx, eid, ty.as_str())
                 return ty
             }
-            let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" } else { "unknown" }
+            let receiver_hint = if etext == "has_attr" || etext == "matches" || etext == "make_default" || etext == "make_unit" { "<descriptor>" }
+                else if (etext == "as_slice" || etext == "as_mut_slice") && expected.starts_with("[") { expected }
+                else { "unknown" }
             let mut base_ty = check_expr(prog, ast, mut ctx, ea, receiver_hint)
             if base_ty == "float" && float_method("f64", etext.as_str()) {
                 base_ty = if is_float_ty(expected) { String.from(expected) } else { String.from("f64") }
@@ -2808,7 +3019,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             match table_result {
                 Some(result) => {
                     if storage.len() != ell.to_usize() { ctx.diags.push(diag_new("E0309", "wrong table method arity", est, een)) }
-                    if etext == "stats" { ctx.table_sites.push((ctx.caller_mod, ctx.caller_item, base_ty.clone())) }
+                    if etext == "stats" || etext == "get" {
+                        ctx.table_sites.push((ctx.caller_mod, ctx.caller_item, base_ty.clone(), etext == "get", est))
+                    }
                     if (etext == "pair_mut" || etext == "with_mut") && first.starts_with("Option<") {
                         set_expr_ty(mut ctx, eid, first.as_str())
                         return first
@@ -2825,7 +3038,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
             match method_site {
                 Some(symbol) => {
-                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected)
+                    ty = check_method(prog, ast, mut ctx, eu, symbol, base_ty.as_str(), expected, false)
                     set_expr_ty(mut ctx, eid, ty.as_str())
                     return ty
                 }
@@ -2898,8 +3111,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                         i -= 1usize
                         if ctx.vars[i].name == ast.exprs[ea.to_usize()].text {
                             let mut inferred = String.from("Vec<")
-                            inferred.push_str(first.as_str())
+                            inferred.push_str(if first == "int" { "i32" } else if first == "float" { "f64" } else { first.as_str() })
                             inferred.push_str(">")
+                            let declaration = ctx.vars[i].initializer
+                            if declaration != NO_NODE {
+                                set_expr_ty(mut ctx, declaration, inferred.as_str())
+                            }
+                            set_expr_ty(mut ctx, ea, inferred.as_str())
                             ctx.vars[i].ty = inferred
                             break
                         }
@@ -2961,6 +3179,8 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     return ty
                 }
             }
+            check_package_effect(prog, mut ctx, base_ty.as_str(), est, een)
+            if base_ty == "String" && m == "from_utf8" { check_owned_text(mut ctx, ell, first.as_str(), est, een) }
             if base_ty == "Console" { check_console(mut ctx, m, ell, first.as_str(), est, een) }
             match cap_call_ret(base_ty.as_str(), m) {
                 Some(rt) => { ty = rt }
@@ -3174,13 +3394,26 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 Some(desc) => desc,
                 None => check_for_iter(prog, ast, mut ctx, eu, ea),
             }
-            bind_pat(prog, ast, mut ctx, eu32, elem_ty.as_str(), false)
+            let parallel = esuf == "par"
+            let pair = parallel && ast.pats[eu32.to_usize()].kids_len == 2u32
+            let boundary = ctx.vars.len()
+            let binding = if pair { table_type("(usize,", elem_ty.as_str(), ")") } else { elem_ty.clone() }
+            bind_pat(prog, ast, mut ctx, eu32, binding.as_str(), false)
+            if parallel {
+                let range = match ast.exprs[ea.to_usize()].kind { .Range => true, _ => false }
+                let source = if range { NO_NODE } else { parallel_base(ast, ctx, ea, boundary) }
+                let pat = if pair { ast.pat_ids[ast.pats[eu32.to_usize()].kids_start.to_usize()] } else { eu32 }
+                let index = if (pair || range) && boundary < ctx.vars.len() &&
+                    ctx.vars[boundary].name == ast.pats[pat.to_usize()].name { boundary.to_u32() } else { NO_NODE }
+                ctx.parallel.push(ParallelScope { boundary: boundary, index: index, source: source,
+                    accesses: Vec.new(), writes: Vec.new() })
+            }
             if (elem_ty == "ComptimeField" || elem_ty == "ComptimeVariant") && ctx.vars.len() > 0usize {
                 let i = ctx.vars.len() - 1usize
                 if ctx.vars[i].name == ast.pats[eu32.to_usize()].name { ctx.vars[i].initializer = eid }
             }
-            let parallel = esuf == "par"
             let body = check_loop(prog, ast, mut ctx, eb, if parallel { expected } else { "()" }, etext.as_str())
+            if parallel { check_worker_writes(ast, mut ctx, body.as_str(), est, een) }
             pop_scope(mut ctx)
             if parallel && body != "()" && body != "bool" && body != "unknown" && body != "float" && !is_num_ty(body.as_str()) {
                 ctx.diags.push(diag_new("E0301", "parallel reduction must yield a number or bool", est, een))
@@ -3378,6 +3611,34 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
 
 /// 1 when `ea` is a primitive type used as a namespace (`f32.from_bits`),
 /// 2 when it names a loaded module (`loops.analyze(...)`), else 0.
+/// Only unshadowed module paths can denote a qualified constructor.
+/// A variable at the root keeps ordinary field/receiver semantics.
+fn namespace_path(ast: Ast, ctx: CheckCtx, expr: u32) -> Option<String> {
+    if expr == NO_NODE { return None }
+    let eu = expr.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => {
+            if lookup_var(ctx, ast.exprs[eu].text.as_str()).is_some() { return None }
+            Some(ast.exprs[eu].text.clone())
+        }
+        .Field => {
+            let mut name = namespace_path(ast, ctx, ast.exprs[eu].a)?
+            name.push_str(".")
+            name.push_str(ast.exprs[eu].text.as_str())
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+fn qualified_type(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, expr: u32) -> Option<String> {
+    if expr == NO_NODE || !match ast.exprs[expr.to_usize()].kind { .Field => true, _ => false } { return None }
+    let path = namespace_path(ast, ctx, expr)?
+    let (mi, _) = resolve_type(prog, ctx.caller_mod, path.as_str())?
+    if !visible_module(prog, ctx.caller_mod, prog.mods[mi].name.as_str()) { return None }
+    Some(path)
+}
+
 fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32) -> u32 {
     if ea == NO_NODE || ea.to_usize() >= ast.exprs.len() { return 0u32 }
     let eu = ea.to_usize()
@@ -3395,9 +3656,10 @@ fn static_receiver_kind(prog: ResolvedProgram, ast: Ast, ctx: CheckCtx, ea: u32)
         Some(_) => { return 0u32 }
         None => {}
     }
+    let target = module_target(prog, ctx.caller_mod, nm)
     let mut mi = 0usize
     while mi < prog.mods.len() {
-        if prog.mods[mi].name.as_str() == nm && nm != "crate" { return 2u32 }
+        if prog.mods[mi].name == target && nm != "crate" { return 2u32 }
         mi += 1usize
     }
     0u32
@@ -3564,7 +3826,7 @@ fn check_for_iter(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize,
     if it.starts_with("[") && it.ends_with("]") { return array_elem_ty(it.as_str()) }
     match receiver_symbol(prog, ctx.caller_mod, it.as_str(), "next") {
         Some(symbol) => {
-            let next = check_method(prog, ast, mut ctx, eu, symbol, it.as_str(), "unknown")
+            let next = check_method(prog, ast, mut ctx, eu, symbol, it.as_str(), "unknown", false)
             let i = ctx.receivers.len() - 1usize
             ctx.receivers[i].iterator_result = next.clone()
             if !ctx.receivers[i].has_self || !match ctx.receivers[i].mode { .Mut => true, _ => false } ||
@@ -3800,11 +4062,12 @@ pub fn lift_closures(mut prog: ResolvedProgram, checked: CheckResult) {
 
 pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
     let mut ctx = CheckCtx {
+        parallel: Vec.new(),
         table_sites: Vec.new(),
         exchanges: Vec.new(),
         origins: Vec.new(), forwards: Vec.new(), escaped: Vec.new(),
         lambdas: Vec.new(), closure_ids: Vec.new(), active_closures: Vec.new(),
-        constants: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
+        constants: Vec.new(), constant_sites: Vec.new(), constant_origins: Vec.new(), receivers: Vec.new(), generic_calls: Vec.new(), imported_calls: Vec.new(), caller_mod: 0usize, caller_item: 0usize,
         in_cleanup: false, cleanup_loops: Vec.new(),
         vars: Vec.new(), scope_depth: 0u32,
         cur_ret_ty: String.from("()"), cur_self_ty: String.new(), cur_mod: String.new(),
@@ -3831,6 +4094,12 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         while ti < prog.mods[mi].ast.top_items.len() {
             let iu = prog.mods[mi].ast.top_items[ti].to_usize()
             match prog.mods[mi].ast.items[iu].kind {
+                .Const => {
+                    let ty = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].ret_ty)
+                    if ty.starts_with("[") {
+                        let _ = intern_literal(prog, mi, iu, mut ctx, ty.as_str())
+                    }
+                }
                 .Enum => {
                     if prog.mods[mi].ast.items[iu].ty_params_len > 0u32 {
                         let mut vi = prog.mods[mi].ast.items[iu].fields_start.to_usize()
@@ -3903,5 +4172,5 @@ pub fn check_bodies(prog: ResolvedProgram) -> (CheckResult, Vec<GenericCall>) {
         li += 1usize
     }
     let instances = Instances { bodies: Vec.new(), calls: Vec.new() }
-    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
+    (CheckResult { table_sites: ctx.table_sites, table_widths: Vec.new(), exchanges: ctx.exchanges, lambdas: ctx.lambdas, closure_ids: ctx.closure_ids, constants: ctx.constants, constant_sites: ctx.constant_sites, receivers: ctx.receivers, instances: instances, imported_calls: ctx.imported_calls, diags: ctx.diags, expr_types: ctx.expr_tys, view_sources: ctx.view_sources, payload_views: Vec.new(), module_calls: ctx.module_calls, mod_type_offsets: offsets }, ctx.generic_calls)
 }

@@ -15,6 +15,7 @@ mod integer
 mod lexer
 mod ast
 mod parser
+mod manifest
 mod resolve
 mod instantiate
 mod check
@@ -209,8 +210,8 @@ pub fn main() uses { Process, Fs, Console } {
     }
     if cs == "check" {
         let res = resolve_check(file_path.as_str(), edition)
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         let mut all: Vec<Diag> = Vec.new()
         let mut i = 0usize
         while i < res.diags.len() {
@@ -238,8 +239,13 @@ pub fn main() uses { Process, Fs, Console } {
     }
     if cs == "mir" {
         let mut res = resolve_entry(file_path.as_str(), edition)
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        if res.diags.len() > 0usize {
+            Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
+            Process.exit(1)
+            return
+        }
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
             let mut all: Vec<Diag> = Vec.new()
             let mut di = 0usize
@@ -273,8 +279,8 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
             Console.eprintln("type or ownership errors prevent execution")
             Process.exit(1)
@@ -327,8 +333,8 @@ pub fn main() uses { Process, Fs, Console } {
             Process.exit(1)
             return
         }
-        let checked = check_program(res)
-        let bdiags = borrow_check_program(res, checked)
+        let mut checked = check_program(res)
+        let bdiags = borrow_check_program(res, mut checked)
         if checked.diags.len() > 0usize || bdiags.len() > 0usize {
             let mut all: Vec<Diag> = Vec.new()
             let mut di = 0usize
@@ -419,6 +425,7 @@ fn compile_native(c_src: str, out_path: str) uses { Process, Console, Fs } {
     push_arg_nul(mut args_nul, "c")
     push_arg_nul(mut args_nul, c_path.as_str())
     push_arg_nul(mut args_nul, "-lm")
+    push_arg_nul(mut args_nul, "-pthread")
     push_arg_nul(mut args_nul, "-o")
     push_arg_nul(mut args_nul, out_path)
     let cc = match Process.env("SLIMEC_CC") {

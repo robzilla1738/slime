@@ -1,0 +1,39 @@
+//! Compute exact LRU stack distances for a byte-key trace. Return 256 for a cold access and otherwise the distinct key count since its previous occurrence. Supply one output per access. Return the output count or a capacity error without writes.
+
+@copy
+pub enum RecentDistinctError {
+    Capacity,
+}
+
+@no_alloc
+pub fn stack_distance(keys: [u8], mut dst: [usize]) -> Result<usize, RecentDistinctError> {
+    if dst.len() < keys.len() { return Err(.Capacity) }
+    let mut order = [0u8; 256]
+    let mut size = 0usize
+    for i in 0usize..keys.len() {
+        let mut at = 0usize
+        while at < size && order[at] != keys[i] { at += 1usize }
+        if at == size {
+            dst[i] = 256usize
+            size += 1usize
+        } else { dst[i] = at }
+        while at > 0usize {
+            order[at] = order[at-1usize]
+            at -= 1usize
+        }
+        order[0usize] = keys[i]
+    }
+    Ok(keys.len())
+}
+
+test "example" {
+    let mut out = [0usize; 5]
+    assert stack_distance([3u8,2u8,2u8,1u8,3u8],mut out)? == 5usize
+    assert out[0usize] == 256usize && out[2usize] == 0usize && out[4usize] == 2usize
+}
+
+test "boundaries" {
+    let mut dst = [5usize; 1]
+    assert stack_distance([1u8; 2],mut dst).is_err()
+    assert dst[0usize] == 5usize
+}

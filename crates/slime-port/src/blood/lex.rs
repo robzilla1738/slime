@@ -118,6 +118,29 @@ fn scan(src:&str, mut line:usize, depth:usize) -> Result<(LexOutput,usize),(usiz
             });
             continue;
         }
+        // A raw identifier also starts with r#. Only the quote after
+        // the complete hash run commits us to scanning a raw string.
+        if b == b'r' {
+            let mut quote = i + 1;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if bytes.get(quote) == Some(&b'"') {
+                let delimiter = format!("\"{}", &src[i + 1..quote]);
+                let start = quote + 1;
+                let Some(end) = src[start..].find(&delimiter) else {
+                    return Err((line, "unterminated raw string literal".to_owned()));
+                };
+                let text = &src[start..start + end];
+                tokens.push(Token {
+                    kind: TokKind::Str(text.to_owned()),
+                    line,
+                });
+                line += text.bytes().filter(|&byte| byte == b'\n').count();
+                i = start + end + delimiter.len();
+                continue;
+            }
+        }
         let is_bytes = b == b'b' && bytes.get(i + 1) == Some(&b'"');
         if b == b'"' || is_bytes {
             let start_line = line;
@@ -287,6 +310,13 @@ fn scan(src:&str, mut line:usize, depth:usize) -> Result<(LexOutput,usize),(usiz
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
+            // Keep the raw marker until keyword dispatch has finished. A
+            // quoted keyword is an identifier even at the start of a statement.
+            if b == b'r' && bytes.get(i + 1) == Some(&b'#')
+                && bytes.get(i + 2).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                i += 2;
+            }
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }

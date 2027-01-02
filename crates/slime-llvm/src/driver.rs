@@ -271,8 +271,9 @@ fn compile_native_inner(
     let uses_cap_desktop = has_prefix("slime_cap_desktop_");
     let uses_desktop_a11y = has_prefix("slime_cap_desktop_a11y_");
     let uses_desktop_menu = has_prefix("slime_cap_desktop_menu_");
+    let uses_h3 = has_prefix("slime_cap_net_h3_");
     let uses_http_ffi =
-        uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
+        uses_h3 || uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
     // Erase unreachable recording/checkpoint machinery in pure programs that
     // use no recordable effect, task sync primitive, or harness recorder hook.
     let uses_recordable_effect = uses_cap_net
@@ -862,7 +863,11 @@ fn compile_native_inner(
         }
     }
     if uses_http_ffi {
-        let lib_path = ensure_net_ffi_staticlib(&tmp)?;
+        let lib_path = if uses_h3 {
+            discovery::ensure_net_archive(&tmp, true)?
+        } else {
+            ensure_net_ffi_staticlib(&tmp)?
+        };
         cap_link_args.push(lib_path.display().to_string());
         if is_win {
             for lib in ["ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"] {

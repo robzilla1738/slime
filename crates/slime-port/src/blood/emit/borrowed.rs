@@ -4,14 +4,16 @@ use super::{
     is_float_type_name, is_int_type_name, safe_ident, type_components, BloodCtx, Expr, Item,
     TypeExpr,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Methods {
     // Parameter position in the receiver or trait's type argument list.
     parameters: BTreeMap<String, Vec<String>>,
+    associated: BTreeSet<(String, String)>,
     projections: BTreeMap<(String, String), usize>,
     bounds: BTreeMap<String, Vec<String>>,
+    contracts: BTreeMap<(String, String), super::FnDecl>,
 }
 
 fn split_application(name: &str) -> Option<(&str, Vec<&str>)> {
@@ -69,6 +71,28 @@ impl Methods {
         }
     }
 
+    pub(super) fn has_bound(&self, name: &str, bound: &str) -> bool {
+        self.bounds.get(name).is_some_and(|bounds| {
+            bounds
+                .iter()
+                .any(|ty| ty == bound || ty.split_once('<').is_some_and(|(base, _)| base == bound))
+        })
+    }
+
+    // Associated methods have no self parameter. Slime selects them at
+    // the bounded type, with all explicit arguments still in source order.
+    pub(super) fn static_receiver(&self, bound: &str, method: &str) -> Option<String> {
+        if !self
+            .associated
+            .contains(&(bound.to_owned(), method.to_owned()))
+        {
+            return None;
+        }
+        let mut matches = self.bounds.keys().filter(|key| self.has_bound(key, bound));
+        let only = matches.next()?;
+        matches.next().is_none().then(|| only.clone())
+    }
+
     fn projected(&self, owner: &str, method: &str) -> Option<String> {
         let (name, types) = split_application(owner)?;
         let index = self.projections.get(&(name.into(), method.into()))?;
@@ -81,6 +105,18 @@ impl BloodCtx<'_> {
         match item {
             Item::Fn(f) => self.borrowed_methods.bind(&f.name, &f.generics),
             Item::Struct(st) => self.borrowed_methods.bind(&st.name, &st.generics),
+            Item::Trait {
+                name,
+                generics,
+                methods,
+                ..
+            } if generics.is_empty() => {
+                for method in methods {
+                    self.borrowed_methods
+                        .contracts
+                        .insert((name.clone(), method.name.clone()), method.clone());
+                }
+            }
             _ => {}
         }
         let (owner, parameters, methods) = match item {
@@ -111,6 +147,17 @@ impl BloodCtx<'_> {
             _ => return,
         };
         for method in methods {
+            if matches!(item, Item::Trait { .. })
+                && !method
+                    .params
+                    .first()
+                    .and_then(|p| p.ty.as_ref())
+                    .is_some_and(|t| self.fmt_type(t) == "Self")
+            {
+                self.borrowed_methods
+                    .associated
+                    .insert((owner.clone(), method.name.clone()));
+            }
             if !method.ret_view || !method.fails.is_empty() {
                 continue;
             }
@@ -123,6 +170,96 @@ impl BloodCtx<'_> {
                     .projections
                     .insert((owner.clone(), method.name.clone()), index);
             }
+        }
+    }
+
+    // Constrain a qualified call to its named trait. Concrete receiver
+    // syntax alone could choose an inherent method or a built-in on Vec.
+    pub(super) fn qualified_call(
+        &mut self,
+        callee: &Expr,
+        args: &[(bool, bool, Expr)],
+    ) -> Option<String> {
+        let Expr::Field(base, method, _) = callee else {
+            return None;
+        };
+        let Expr::Ident(bound, _) = base.as_ref() else {
+            return None;
+        };
+        let (_, _, receiver) = args.first()?;
+        let decl = self
+            .borrowed_methods
+            .contracts
+            .get(&(bound.clone(), method.clone()))?;
+        if self.lookup_type(bound).is_some()
+            || !decl.generics.is_empty()
+            || !decl.fails.is_empty()
+            || !decl.needs.is_empty()
+            || decl.ret_view
+            || args.len() != decl.params.len()
+        {
+            return None;
+        }
+        let concrete = self.infer_expr_type(receiver)?;
+        if self.borrowed_methods.has_bound(&concrete, bound) {
+            return None;
+        }
+        let id = format!("_blood_slot_{}_{}", safe_ident(bound), safe_ident(method));
+        if self.own.contains(&id) {
+            return None;
+        }
+        let mut params = Vec::new();
+        let mut forwarded = Vec::new();
+        let mut types = Vec::new();
+        let mut modes = Vec::new();
+        for (i, p) in decl.params.iter().enumerate() {
+            let ty = self.fmt_type(p.ty.as_ref()?);
+            let mode = if p.is_mut {
+                "mut "
+            } else if p.is_take {
+                "take "
+            } else {
+                ""
+            };
+            if i == 0 {
+                if ty != "Self" {
+                    return None;
+                }
+                params.push(format!("{mode}a0: _BloodReceiver"));
+                types.push(concrete.clone());
+            } else {
+                if ty.contains("Self") {
+                    return None;
+                }
+                params.push(format!("{mode}a{i}: {ty}"));
+                forwarded.push(format!("{mode}a{i}"));
+                types.push(ty);
+            }
+            modes.push(p.is_mut);
+        }
+        let ret = decl
+            .ret_ty
+            .as_ref()
+            .map(|t| self.fmt_type(t))
+            .unwrap_or_else(|| "()".into());
+        if ret.contains("Self") {
+            return None;
+        }
+        let signature = params.join(", ");
+        let call = format!("a0.{}({})", safe_ident(method), forwarded.join(", "));
+        self.declare(
+            &id,
+            &format!(
+                "fn {id}<_BloodReceiver: {}>({signature}) -> {ret} {{ {call} }}",
+                safe_ident(bound)
+            ),
+        );
+        let (setup, values) = self.call_inputs(callee, args, &types, &modes);
+        let call = format!("{id}({})", values.join(", "));
+        if setup.is_empty() {
+            Some(call)
+        } else {
+            Some(format!("{{ {}\n{call} }}", setup.join("\n")))
         }
     }
 

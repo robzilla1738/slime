@@ -1,5 +1,6 @@
 //! H.265 residual coding (7.3.8.11, 9.3.4.2) and inverse transform (8.6).
 use super.hevc_cabac.{Cabac, LAST_X, LAST_Y, GROUP, SIG, GT1, GT2, SKIP}
+use super.nal.{Bits}
 use super.common.{MediaError, media_err}
 
 fn coord_prefix(mut r: Cabac, base: usize, log: usize, color: bool) -> usize {
@@ -31,6 +32,98 @@ fn scan(i: usize, size: usize, direction: usize) -> (usize, usize) {
         k -= count
         diag += 1usize
     }
+}
+
+// H.265 7.4.5. Keep the compact coded grids. A 16x16 or 32x32
+// transform repeats each entry and has a separately coded DC term.
+@copy
+pub struct Scaling {
+    weight: [u8; 64],
+    dc: u8,
+}
+
+const INTRA: [u8; 64] = [
+    16u8,16u8,16u8,16u8,17u8,18u8,21u8,24u8,
+    16u8,16u8,16u8,16u8,17u8,19u8,22u8,25u8,
+    16u8,16u8,17u8,18u8,20u8,22u8,25u8,29u8,
+    16u8,16u8,18u8,21u8,24u8,27u8,31u8,36u8,
+    17u8,17u8,20u8,24u8,30u8,35u8,41u8,47u8,
+    18u8,19u8,22u8,27u8,35u8,44u8,54u8,65u8,
+    21u8,22u8,25u8,31u8,41u8,54u8,70u8,88u8,
+    24u8,25u8,29u8,36u8,47u8,65u8,88u8,115u8,
+]
+const INTER: [u8; 64] = [
+    16u8,16u8,16u8,16u8,17u8,18u8,20u8,24u8,
+    16u8,16u8,16u8,17u8,18u8,20u8,24u8,25u8,
+    16u8,16u8,17u8,18u8,20u8,24u8,25u8,28u8,
+    16u8,17u8,18u8,20u8,24u8,25u8,28u8,33u8,
+    17u8,18u8,20u8,24u8,25u8,28u8,33u8,41u8,
+    18u8,20u8,24u8,25u8,28u8,33u8,41u8,54u8,
+    20u8,24u8,25u8,28u8,33u8,41u8,54u8,71u8,
+    24u8,25u8,28u8,33u8,41u8,54u8,71u8,91u8,
+]
+
+fn read_matrix(mut b: Bits, log: usize) -> Result<Scaling, MediaError> {
+    let mut list = Scaling { weight: [0u8; 64], dc: 16u8 }
+    let mut next = 8i32
+    if log > 3usize {
+        next += b.se()
+        if next < 1i32 || next > 255i32 {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2072u32))
+        }
+        list.dc = next.to_u8()
+    }
+    let n = if log == 2usize { 4usize } else { 8usize }
+    for i in 0usize..(n * n) {
+        let delta = b.se()
+        if delta < -128i32 || delta > 127i32 || b.failed {
+            return Err(media_err(.InvalidHeader, b.pos / 8usize, 2073u32))
+        }
+        next = (next + delta + 256i32) % 256i32
+        let (x, y) = scan(i, n, 0usize)
+        list.weight[y * n + x] = next.to_u8()
+    }
+    Ok(list)
+}
+
+pub fn read_lists(mut b: Bits, present: bool, mut lists: Vec<Scaling>) -> Result<(), MediaError> {
+    for log in 2usize..6usize {
+        // 4:2:0 has no 32x32 chroma transforms. Use compact indices
+        // for its two luma matrices, including prediction distances.
+        let count = if log == 5usize { 2usize } else { 6usize }
+        for index in 0usize..count {
+            if present && b.flag() {
+                let list = read_matrix(mut b, log)?
+                lists.push(list)
+            } else {
+                let delta = if present { b.ue().to_usize() } else { 0usize }
+                if delta > index || b.failed {
+                    return Err(media_err(.InvalidHeader, b.pos / 8usize, 2074u32))
+                }
+                if delta > 0usize {
+                    let prior = lists[lists.len() - delta]
+                    lists.push(prior)
+                } else {
+                    let grid = if log == 2usize { [16u8; 64] }
+                               else if index < count / 2usize { INTRA } else { INTER }
+                    lists.push(Scaling { weight: grid, dc: 16u8 })
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn weight(lists: [Scaling], log: usize, channel: usize, inter: bool, i: usize) -> i64 {
+    if lists.len() == 0usize { return 16i64 }
+    let cols = if log == 5usize { 1usize } else { 3usize }
+    let index = (log - 2usize) * 6usize + channel + (if inter { cols } else { 0usize })
+    if log <= 3usize { return lists[index].weight[i].to_i64() }
+    if i == 0usize { return lists[index].dc.to_i64() }
+    let shift = (log - 3usize).to_u32()
+    let x = (i >> shift) % 8usize
+    let y = i >> (log.to_u32() + shift)
+    lists[index].weight[y * 8usize + x].to_i64()
 }
 
 const MAP: [usize; 16] = [0usize, 1usize, 4usize, 5usize, 2usize, 3usize, 4usize, 5usize,
@@ -177,17 +270,20 @@ fn clip(value: i32) -> i32 {
     if value < -32768i32 { -32768i32 } else if value > 32767i32 { 32767i32 } else { value }
 }
 
-pub fn residual(mut r: Cabac, log: usize, color: bool, mode: usize, hide: bool,
-                bypass: bool, skip_enabled: bool, inter: bool, qp: usize, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
+pub fn residual(mut r: Cabac, lists: [Scaling], log: usize, channel: usize, mode: usize, hide: bool,
+                bypass: bool, skip_enabled: bool, inter: bool, qp: usize, extra: u32, mut matrix: [i32; 1024]) -> Result<(), MediaError> {
+    let color = channel != 0usize
     let skip = !bypass && skip_enabled && log == 2usize && r.bin(if color { SKIP + 1usize } else { SKIP })
     coefficients(mut r, log, color, mode, hide && !bypass, mut matrix)?
     if bypass { return Ok(()) }
     let n = 1usize << log.to_u32()
     let scale = SCALE[qp % 6usize] << (qp / 6usize).to_u32()
-    let add = 1i32 << (log - 2usize).to_u32()
+    let add = 1i64 << ((log + 2usize).to_u32() + extra)
     for i in 0usize..(n * n) {
-        let d = clip((matrix[i] * scale + add) >> (log - 1usize).to_u32())
-        matrix[i] = if skip { (d + 16i32) >> 5u32 } else { d }
+        let factor = scale.to_i64() * weight(lists, log, channel, inter, i)
+        let value = (matrix[i].to_i64() * factor + add) >> ((log + 3usize).to_u32() + extra)
+        let d = value.clamp(-32768i64, 32767i64).to_i32()
+        matrix[i] = if skip { (d + (16i32 >> extra)) >> (5u32 - extra) } else { d }
     }
     if skip { return Ok(()) }
     let dst = !inter && !color && n == 4usize
@@ -203,9 +299,9 @@ pub fn residual(mut r: Cabac, log: usize, color: bool, mode: usize, hide: bool,
     for i in 0usize..(n * n) { temp[i] = clip((temp[i] + 64i32) >> 7u32) }
     for y in 0usize..n {
         for x in 0usize..n {
-            let mut sum = 2048i32
+            let mut sum = 2048i32 >> extra
             for k in 0usize..n { sum += temp[y * n + k] * transform(k, x, n, dst) }
-            matrix[y * n + x] = sum >> 12u32
+            matrix[y * n + x] = sum >> (12u32 - extra)
         }
     }
     Ok(())

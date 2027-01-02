@@ -158,6 +158,8 @@ pub struct JitHostState {
     /// Set whenever an `extern "c"` call carrying `MutPtr<T>` executes.
     pub boundary_tainted: bool,
     /// Shared T12b concurrency primitives across scoped worker threads.
+    /// A worker inherits only its spawning call chain, never sibling limits.
+    pub(crate) step_scopes: Vec<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) sync: Arc<JitSyncState>,
     /// First failed sibling of this particular synchronous task scope.
     pub(crate) scope_failure: Option<Arc<std::sync::atomic::AtomicI32>>,
@@ -179,6 +181,8 @@ pub struct JitHostState {
     pub alloc_count: u64,
     /// Cumulative bytes requested for Slime payloads by this execution context.
     pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     /// Total table/heap free events observed.
     pub free_count: u64,
     /// Total RAII drop events observed.
@@ -241,6 +245,7 @@ impl JitHostState {
             extern_scratch: HashMap::new(),
             next_extern_scratch_id: 1,
             boundary_tainted: false,
+            step_scopes: Vec::new(),
             sync: Arc::new(JitSyncState::new()),
             scope_failure: None,
             current_scope_id: 0,
@@ -252,6 +257,7 @@ impl JitHostState {
             shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
             alloc_bytes: 0,
+            buffer_copies: 0,
             free_count: 0,
             drop_count: 0,
             stdout: String::new(),
@@ -846,6 +852,10 @@ impl JitHostState {
             ("slime_rt_shared_clone", crate::calls::rt::rt_shared_clone as *const u8),
             ("slime_rt_shared_get", crate::calls::rt::rt_shared_get as *const u8),
             ("slime_rt_heap_allocs", crate::calls::rt::rt_heap_allocs as *const u8),
+            ("slime_rt_enter_steps", crate::calls::rt::rt_enter_steps as *const u8),
+            ("slime_rt_leave_steps", crate::calls::rt::rt_leave_steps as *const u8),
+            ("slime_rt_charge_step", crate::calls::rt::rt_charge_step as *const u8),
+            ("slime_rt_buffer_copies", crate::calls::rt::rt_buffer_copies as *const u8),
             ("slime_rt_heap_bytes", crate::calls::rt::rt_heap_bytes as *const u8),
             ("slime_rt_shared_rc", crate::calls::rt::rt_shared_rc as *const u8),
             ("slime_rt_shared_drop_take", crate::calls::rt::rt_shared_drop_take as *const u8),
@@ -883,6 +893,7 @@ impl JitHostState {
             ("slime_rt_chan_close", crate::conc::rt_chan_close as *const u8),
             ("slime_rt_chan_stat", crate::conc::rt_chan_stat as *const u8),
             ("slime_rt_chan_drop", crate::conc::rt_chan_drop as *const u8),
+            ("slime_rt_handle_slot", crate::conc::rt_handle_slot as *const u8),
             ("slime_rt_lock_new", crate::conc::rt_lock_new as *const u8),
             ("slime_rt_lock_acquire", crate::conc::rt_lock_acquire as *const u8),
             ("slime_rt_lock_release", crate::conc::rt_lock_release as *const u8),

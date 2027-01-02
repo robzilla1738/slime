@@ -1,0 +1,54 @@
+//! Repack one tightly packed 8-bit 4:2:0 frame between I420 and NV12.
+
+@copy
+pub enum PlaneError { InvalidShape, Capacity }
+
+@no_alloc
+fn convert(src: [u8], w: usize, h: usize, interleave: bool, mut dst: [u8]) -> Result<usize, PlaneError> {
+    if w == 0usize || h == 0usize || h > src.len() / w { return Err(.InvalidShape) }
+    let luma = w * h
+    let chroma = (w / 2usize + w % 2usize) * (h / 2usize + h % 2usize)
+    let rest = src.len() - luma
+    if rest % 2usize != 0usize || rest / 2usize != chroma { return Err(.InvalidShape) }
+    if src.len() > dst.len() { return Err(.Capacity) }
+    for i in 0usize..luma { dst[i] = src[i] }
+    for i in 0usize..chroma {
+        let pair = luma + 2usize * i
+        if interleave {
+            dst[pair] = src[luma + i]
+            dst[pair + 1usize] = src[luma + chroma + i]
+        } else {
+            dst[luma + i] = src[pair]
+            dst[luma + chroma + i] = src[pair + 1usize]
+        }
+    }
+    Ok(src.len())
+}
+
+@no_alloc
+pub fn to_nv12(src: [u8], width: usize, height: usize, mut dst: [u8]) -> Result<usize, PlaneError> {
+    convert(src, width, height, true, mut dst)
+}
+
+@no_alloc
+pub fn to_i420(src: [u8], width: usize, height: usize, mut dst: [u8]) -> Result<usize, PlaneError> {
+    convert(src, width, height, false, mut dst)
+}
+
+test "example" {
+    let mut nv12 = [0u8; 7]
+    let mut planar = [0u8; 7]
+    let data = [1u8,2u8,3u8,10u8,11u8,20u8,21u8]
+    assert to_nv12(data, 3usize, 1usize, mut nv12)? == 7usize
+    assert nv12[4usize] == 20u8
+    to_i420(nv12, 3usize, 1usize, mut planar)?
+    assert planar[4usize] == 11u8
+}
+
+test "boundaries" {
+    let mut dst = [42u8; 2]
+    assert to_nv12([1u8; 3], 1usize, 1usize, mut dst).is_err()
+    assert to_i420([1u8; 2], 1usize, 1usize, mut dst).is_err()
+    assert to_nv12([1u8; 2], 4294967295usize, 4294967295usize, mut dst).is_err()
+    assert dst[0usize] == 42u8
+}

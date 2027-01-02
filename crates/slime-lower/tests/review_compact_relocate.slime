@@ -1,0 +1,22 @@
+struct Entry { stamp:u64, data:Vec<u16>, name:String }
+fn build(i:u32) -> Entry {
+    let mut bytes:Vec<u16> = Vec.with_capacity(1usize)
+    bytes.push(i.to_u16())
+    Entry {stamp:i.to_u64(), data:bytes, name:String.from("abcdef")}
+}
+pub fn main() -> i32 {
+    let before = heap_bytes()
+    let mut items: Vec<Entry> = Vec.with_capacity(3usize)
+    let amount = heap_bytes()-before
+    if amount != 168u64 && amount != 144u64 { return 1i32 }
+    for i in 0u32..41u32 { items.push(build(i)) }
+    if items.len()!=41usize { return 2i32 }
+    for i in 0usize..41usize {
+        if items[i].stamp != i.to_u64() { return 3i32 }
+        if items[i].data[0usize] != i.to_u16() { return 4i32 }
+        if items[i].name.len()!=6usize { return 5i32 }
+    }
+    let .Some(last) = items.pop() else { return 6i32 }
+    if last.stamp != 40u64 || last.data[0usize]!=40u16 { return 7i32 }
+    0i32
+}

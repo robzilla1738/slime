@@ -58,8 +58,8 @@ def ref_composite_over(dst: tuple[int, int, int, int], src: tuple[int, int, int,
 
 def ref_jpeg_ycbcr(y: int, cb: int, cr: int, a: int = 255) -> tuple[int, int, int, int]:
     yf = y / 255.0
-    cbf = cb / 255.0 - 0.5
-    crf = cr / 255.0 - 0.5
+    cbf = (cb - 128) / 255.0
+    crf = (cr - 128) / 255.0
     r = clamp01(yf + 1.402 * crf)
     g = clamp01(yf - 0.344136 * cbf - 0.714136 * crf)
     b = clamp01(yf + 1.772 * cbf)

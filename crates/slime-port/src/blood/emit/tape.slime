@@ -1,0 +1,83 @@
+struct _BloodTape {
+    rng: _BloodRng,
+    draws: Vec<u64>,
+    at: u64,
+    rejected: bool,
+    zeros: bool,
+    bias: bool,
+    strict: bool,
+    drift: bool,
+    drift_at: usize,
+    tracing: bool,
+    notes: Vec<u8>,
+}
+
+fn _blood_fresh(seed: u64, zeros: bool, bias: bool) -> _BloodTape {
+    _BloodTape { rng: _BloodRng { state: seed }, draws: Vec.with_capacity(0usize),
+        at: 0u64, rejected: false, zeros: zeros, bias: bias, strict: false, drift: false, drift_at: 0usize,
+        tracing: false, notes: Vec.with_capacity(0usize) }
+}
+
+// Centering, endpoint order and deduplication affect the replay stream.
+fn _blood_tape_edge(mut r: _BloodRng, span: u64) -> u64 {
+    let edges = [0u64, 1u64, 2u64, 127u64, 128u64, 255u64, 256u64,
+        32767u64, 32768u64, 65535u64, 65536u64, 2147483647u64, 2147483648u64,
+        4294967295u64, 9223372036854775806u64, 9223372036854775807u64,
+        9223372036854775808u64, 18446744073709551613u64,
+        18446744073709551614u64, 18446744073709551615u64]
+    if span == 18446744073709551615u64 { return edges[_blood_below(mut r, 20u64).to_usize()] }
+    let mut choices = [0u64; 24]
+    let mut count = 0usize
+    for i in 0usize..20usize {
+        if edges[i] > span { break }
+        choices[count] = edges[i]
+        count += 1usize
+    }
+    let more = [(span + 1u64) / 2u64, span - 2u64, span - 1u64, span]
+    for i in 0usize..4usize {
+        let mut unique = true
+        for j in 0usize..count { if choices[j] == more[i] { unique = false } }
+        if unique {
+            choices[count] = more[i]
+            count += 1usize
+        }
+    }
+    choices[_blood_below(mut r, count.to_u64()).to_usize()]
+}
+
+fn _blood_draw(mut t: _BloodTape, span: u64, edges: bool) -> u64 {
+    let mut x = 0u64
+    if t.at < t.draws.len().to_u64() {
+        let old = t.draws[t.at.to_usize()]
+        if old <= span { x = old } else if t.strict && !t.drift {
+            t.drift = true
+            t.drift_at = t.at.to_usize()
+        }
+    } else if t.strict {
+        if !t.drift { t.drift_at = t.at.to_usize() }
+        t.drift = true
+    } else {
+        if !t.zeros {
+            if t.bias && edges && span >= 2u64 && (_blood_next(mut t.rng) & 7u64) == 0u64 {
+                x = _blood_tape_edge(mut t.rng, span)
+            } else if span == 18446744073709551615u64 {
+                x = _blood_next(mut t.rng)
+            } else {
+                x = _blood_below(mut t.rng, span + 1u64)
+            }
+        }
+        t.draws.push(x)
+    }
+    t.at += 1u64
+    x
+}
+
+fn _blood_pick(mut t: _BloodTape, n: u64) -> u64 {
+    assert n > 0u64
+    _blood_draw(mut t, n - 1u64, false)
+}
+
+fn _blood_uint_span(mut t: _BloodTape, lo: u64, hi: u64) -> u64 {
+    assert lo <= hi
+    lo + _blood_draw(mut t, hi - lo, true)
+}

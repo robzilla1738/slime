@@ -347,12 +347,20 @@ impl Range {
         if self.read(data, pareto(p, 7usize)) { 10usize } else { 9usize }
     }
 
-    fn magnitude(mut self, data: [u8], token: usize) -> i32 {
+    fn magnitude(mut self, data: [u8], token: usize, high: u32) -> i32 {
         if token <= 4usize { return token.to_i32() }
         let cat = token - 4usize
         let at = cat * (cat - 1usize) / 2usize
         let count = if cat == 6usize { 14usize } else { cat }
         let mut extra = 0i32
+        // Category 6 has two or four additional high-order decisions
+        // before its regular fourteen coefficient bits in Profile 2.
+        if cat == 6usize {
+            for i in 0u32..high {
+                extra *= 2i32
+                if self.read(data, 255u8) { extra += 1i32 }
+            }
+        }
         for i in 0usize..count {
             extra *= 2i32
             if self.read(data, CATEGORY[at + i]) { extra += 1i32 }
@@ -361,7 +369,7 @@ impl Range {
     }
 
     pub fn coefficients(mut self, data: [u8], model: Model, chroma: bool, inter: bool, tx: usize, kind: usize,
-                        context: usize, mut values: [i32; 1024]) -> bool {
+                        context: usize, high: u32, mut values: [i32; 1024]) -> bool {
         let base = 396usize * tx + (if inter { 99usize } else { 0usize }) + (if chroma { 198usize } else { 0usize })
         let n = 4usize << tx.to_u32()
         let mut cache = [0u8; 1024]
@@ -377,7 +385,7 @@ impl Range {
                 let tok = self.token(data, model.coef[at + 2usize])
                 self.note(at + 2usize, tok > 1usize)
                 cache[pos] = CLASS[tok]
-                let value = self.magnitude(data, tok)
+                let value = self.magnitude(data, tok, high)
                 values[pos] = if self.read(data, 128u8) { -value } else { value }
             }
             if self.invalid { break }

@@ -1,0 +1,43 @@
+//! Find the earliest longest half-open range with equal numbers of zeros and ones in linear time. Return (0,0) if none. Require binary bytes and at least twice the input length plus one scratch entries. Scratch contents may change on error.
+
+@copy
+pub enum PrefixBalanceError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn longest(bits: [u8], mut scratch: [usize]) -> Result<(usize,usize), PrefixBalanceError> {
+    let n = bits.len()
+    if scratch.len() == 0usize || n > (scratch.len()-1usize)/2usize { return Err(.Capacity) }
+    for i in 0usize..(2usize*n+1usize) { scratch[i] = n+1usize }
+    let mut pos = n
+    scratch[pos] = 0usize
+    let mut start = 0usize
+    let mut width = 0usize
+    for i in 0usize..n {
+        if bits[i] > 1u8 { return Err(.InvalidInput) }
+        if bits[i] == 1u8 { pos += 1usize } else { pos -= 1usize }
+        if scratch[pos] > n { scratch[pos] = i+1usize }
+        let length = i+1usize-scratch[pos]
+        if length > width {
+            width = length
+            start = scratch[pos]
+        }
+    }
+    Ok((start,start+width))
+}
+
+test "example" {
+    let mut scratch = [8usize; 7]
+    let (start,end) = longest([1u8,0u8,1u8],mut scratch)?
+    assert start == 0usize && end == 2usize
+}
+
+test "boundaries" {
+    let mut scratch = [0usize; 5]
+    assert longest([1u8,2u8],mut scratch).is_err()
+    assert longest([0u8; 3],mut scratch).is_err()
+    let (a,b) = longest([0u8; 2],mut scratch)?
+    assert a == 0usize && b == 0usize
+}

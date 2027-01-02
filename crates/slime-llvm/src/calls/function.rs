@@ -200,7 +200,9 @@ pub(crate) fn emit_function(
     em.record_files = record_files;
     em.pgo_gen = pgo_gen;
     em.pgo_use = pgo_use;
-    let loop_plans = if worker.is_none()
+    let metered = m.has_function_budgets();
+    // Outlining introduces a second body. Meter the original MIR only.
+    let loop_plans = if !metered && worker.is_none()
         && debug.is_none()
         && em.pgo_gen.is_none()
         && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3)
@@ -326,6 +328,12 @@ pub(crate) fn emit_function(
         em.saved_depth = saved;
         em.tracked_stack_bytes = tracked;
     }
+    if let Some(limit) = f.step_budget {
+        let _ = writeln!(em.out, "  %step_parent = load i64, ptr @__slime_steps_remaining, align 8");
+        let _ = writeln!(em.out, "  %step_tighter = icmp ult i64 %step_parent, {limit}");
+        let _ = writeln!(em.out, "  %step_start = select i1 %step_tighter, i64 %step_parent, i64 {limit}");
+        let _ = writeln!(em.out, "  store i64 %step_start, ptr @__slime_steps_remaining, align 8");
+    }
     if let Some(pg) = em.pgo_gen {
         let param_tys: Vec<Type> = f.param_locals().iter().map(|l| l.ty.clone()).collect();
         pg.emit_fn_entry(&mut em.out, f.id.0, &param_tys);
@@ -354,11 +362,13 @@ pub(crate) fn emit_function(
             em.cur_stmt = si;
             em.cur_span = stmt.span();
             let start = em.out.len();
+            if metered { em.emit_step_charge(); }
             em.emit_stmt(stmt)?;
             if let Some(info) = &mut debug { info.annotate(&mut em.out, start, stmt.span()); }
         }
         em.cur_span = block.terminator.span();
         let start = em.out.len();
+        if metered { em.emit_step_charge(); }
         em.emit_term(&block.terminator)?;
         if !em.borrow_writes.is_empty() || !em.direct_writes.is_empty() {
             return Err(CodegenError::new("foreign element borrow must end at a call"));

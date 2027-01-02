@@ -1,11 +1,12 @@
 //! Real consumer CLI exercising every `media` decoder, encoder, shaper, and
 //! container demuxer for differential testing, adversarial tests, and fuzzing.
 
+mod corpus
 use media.{MediaLimits, MediaError, MediaErrorKind, MediaFormat, ImageRgba, AudioPcm, sniff_format}
 use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
 use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
-use media.av1.{decode_av1_still, decode_av1_video, decode_av1_ivf}
+use media.av1.{decode_av1_ivf10, decode_mp4_av1_main10, decode_mp4_av1_main10_timed, decode_av1_main10, decode_av1_still, decode_av1_video, decode_av1_ivf}
 use media.avif.{decode_avif, decode_avif_animation, probe_avif}
 use media.svg.{render_svg}
 use media.opentype.{probe_font, shape_text, layout_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
@@ -14,12 +15,12 @@ use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
 use media.mp3.{decode_mp3, decode_mp3_gapless, probe_mp3}
 use media.opus.{decode_opus_ogg, decode_opus_chain, probe_opus_ogg}
-use media.hevc.{decode_hevc_video}
+use media.hevc.{decode_hevc_video, decode_hevc_main10, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
-use media.vp9.{decode_vp9_keyframe, decode_vp9_ivf}
-use media.video.{Mp4Timeline, decode_mp4_h264_timed, decode_mp4_av1_timed, decode_mp4_hevc_timed,
-                 decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9, decode_webm_av1}
+use media.vp9.{decode_vp9_keyframe_depth, decode_vp9_ivf_depth}
+use media.video.{decode_webm_av1_main10, Mp4Timeline, mp4_movie_clock, decode_mp4_h264_timed, decode_mp4_av1_timed, decode_mp4_hevc_timed,
+                 decode_avi_video, decode_webm_opus, decode_mp4_hevc, decode_mp4_av1, decode_mp4_h264, probe_mp4, probe_webm, probe_avi, decode_webm_vp8, decode_webm_vp9_depth, decode_webm_av1}
 use media.deflate.{inflate_zlib_limited}
 
 fn err_name(k: MediaErrorKind) -> str {
@@ -107,7 +108,7 @@ fn write_pcm_f32_le(path: str, pcm: AudioPcm) -> bool uses { Fs } {
     write_all_bytes(path, out.as_slice())
 }
 
-fn xorshift64(mut s: u64) -> u64 {
+pub fn xorshift64(mut s: u64) -> u64 {
     let mut x = s
     if x == 0u64 { x = 0x9e3779b97f4a7c15u64 }
     x = x ^ (x << 13u32)
@@ -318,6 +319,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             return 2i32
         }
     }
+    if cmd == "fuzz-decode" {
+        if Process.arg_count() != 6u32 { return 2i32 }
+        return corpus.exercise(Process.arg(3u32), take data, Process.arg(4u32), Process.arg(5u32))
+    }
     let sl = data.as_slice()
     if cmd == "sniff" {
         println(fmt_name(sniff_format(sl)))
@@ -511,8 +516,11 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "hevc-video" || cmd == "mp4-hevc") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "mp4-hevc" { decode_mp4_hevc(sl, lim) } else { decode_hevc_video(sl, lim) }
+    if (cmd == "hevc-video" || cmd == "mp4-hevc" || cmd == "hevc-main10" || cmd == "mp4-hevc-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "mp4-hevc" { decode_mp4_hevc(sl, lim) }
+                     else if cmd == "mp4-hevc-main10" { decode_mp4_hevc_main10(sl, lim) }
+                     else if cmd == "hevc-main10" { decode_hevc_main10(sl, lim) }
+                     else { decode_hevc_video(sl, lim) }
         match result {
             Ok(video) => {
                 if !write_all_bytes(Process.arg(3u32), video.pixels.as_slice()) { return 2i32 }
@@ -617,10 +625,16 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "vp9-key" || cmd == "vp9-ivf" || cmd == "webm-vp9") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "vp9-key" { decode_vp9_keyframe(sl, lim) }
-                     else if cmd == "webm-vp9" { decode_webm_vp9(sl, lim) }
-                     else { decode_vp9_ivf(sl, lim) }
+    let vp9_key = cmd == "vp9-key" || cmd == "vp9-key-10" || cmd == "vp9-key-12"
+    let vp9_webm = cmd == "webm-vp9" || cmd == "webm-vp9-10" || cmd == "webm-vp9-12"
+    let vp9_ivf = cmd == "vp9-ivf" || cmd == "vp9-ivf-10" || cmd == "vp9-ivf-12"
+    if (vp9_key || vp9_webm || vp9_ivf) && Process.arg_count() >= 4u32 {
+        let depth = if cmd == "vp9-key-10" || cmd == "vp9-ivf-10" || cmd == "webm-vp9-10" { 10u32 }
+                    else if cmd == "vp9-key-12" || cmd == "vp9-ivf-12" || cmd == "webm-vp9-12" { 12u32 }
+                    else { 8u32 }
+        let result = if vp9_key { decode_vp9_keyframe_depth(sl, depth, lim) }
+                     else if vp9_webm { decode_webm_vp9_depth(sl, depth, lim) }
+                     else { decode_vp9_ivf_depth(sl, depth, lim) }
         match result {
             Ok(clip) => {
                 if !write_all_bytes(Process.arg(3u32), clip.pixels.as_slice()) { return 2i32 }
@@ -645,6 +659,34 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
+    if cmd == "movie-h264" && Process.arg_count() >= 4u32 {
+        let movie = match mp4_movie_clock(sl, .H264, lim) {
+            Ok(value) => value,
+            Err(e) => { print_err(e); return 1i32 }
+        }
+        let mut report = String.new()
+        report.push_u64_dec(movie.timescale.to_u64())
+        report.push_str(" ")
+        report.push_u64_dec(movie.edits.len().to_u64())
+        for i in 4u32..Process.arg_count() {
+            let Some(tick) = corpus.decimal(Process.arg(i)) else { return 2i32 }
+            report.push_str(" ")
+            match movie.frame_at(tick) {
+                None => report.push_str("-"),
+                Some(index) => report.push_u64_dec(index.to_u64()),
+            }
+        }
+        match decode_mp4_h264_timed(sl, lim) {
+            Ok(result) => {
+                let (frames, times) = result
+                if times.frames.len() != movie.media.frames.len() { return 1i32 }
+                if !write_all_bytes(Process.arg(3u32), frames.pixels.as_slice()) { return 2i32 }
+                println(report.as_str())
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
     if cmd == "timed-h264" && Process.arg_count() >= 4u32 {
         match decode_mp4_h264_timed(sl, lim) {
             Ok(result) => {
@@ -656,8 +698,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "timed-hevc" && Process.arg_count() >= 4u32 {
-        match decode_mp4_hevc_timed(sl, lim) {
+    if (cmd == "timed-hevc" || cmd == "timed-hevc-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "timed-hevc-main10" { decode_mp4_hevc_main10_timed(sl, lim) }
+                     else { decode_mp4_hevc_timed(sl, lim) }
+        match result {
             Ok(result) => {
                 let (frames, times) = result
                 if !write_all_bytes(Process.arg(3u32), frames.pixels.as_slice()) { return 2i32 }
@@ -667,8 +711,10 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "timed-av1" && Process.arg_count() >= 4u32 {
-        match decode_mp4_av1_timed(sl, lim) {
+    if (cmd == "timed-av1" || cmd == "timed-av1-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "timed-av1-main10" { decode_mp4_av1_main10_timed(sl, lim) }
+                     else { decode_mp4_av1_timed(sl, lim) }
+        match result {
             Ok(result) => {
                 let (frames, times) = result
                 let mut raw: Vec<u8> = Vec.new()
@@ -682,8 +728,13 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if (cmd == "av1-video" || cmd == "av1-ivf" || cmd == "webm-av1" || cmd == "mp4-av1") && Process.arg_count() >= 4u32 {
-        let result = if cmd == "av1-ivf" { decode_av1_ivf(sl, lim) }
+    if (cmd == "av1-video" || cmd == "av1-main10" || cmd == "av1-ivf" || cmd == "webm-av1" || cmd == "mp4-av1" ||
+        cmd == "av1-ivf-main10" || cmd == "webm-av1-main10" || cmd == "mp4-av1-main10") && Process.arg_count() >= 4u32 {
+        let result = if cmd == "av1-main10" { decode_av1_main10(sl, lim) }
+                     else if cmd == "av1-ivf-main10" { decode_av1_ivf10(sl, lim) }
+                     else if cmd == "mp4-av1-main10" { decode_mp4_av1_main10(sl, lim) }
+                     else if cmd == "webm-av1-main10" { decode_webm_av1_main10(sl, lim) }
+                     else if cmd == "av1-ivf" { decode_av1_ivf(sl, lim) }
                      else if cmd == "mp4-av1" { decode_mp4_av1(sl, lim) }
                      else if cmd == "webm-av1" { decode_webm_av1(sl, lim) }
                      else { decode_av1_video(sl, lim) }

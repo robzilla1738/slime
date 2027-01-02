@@ -1133,7 +1133,18 @@ struct Weight {
     factor: i32,
     offset: i32,
     shift: u32,
-    round: i32,
+    prior: i32,
+}
+
+fn identity_weight(shift: u32) -> Weight {
+    Weight { factor: 1i32 << shift, offset: 0i32, shift: shift, prior: 0i32 }
+}
+
+// For a pair, the first pass stores an unweighted reference sample.
+// Scale both samples with one rounding step before applying the mean offset.
+fn blend(first: Weight, second: Weight) -> Weight {
+    Weight { prior: first.factor, factor: second.factor, shift: first.shift + 1u32,
+             offset: (first.offset + second.offset + 1i32) >> 1u32 }
 }
 
 fn read_weight(mut b: Bits, shift: u32) -> Result<Weight, MediaError> {
@@ -1142,7 +1153,7 @@ fn read_weight(mut b: Bits, shift: u32) -> Result<Weight, MediaError> {
     if b.failed || factor < -128i32 || factor > 127i32 || offset < -128i32 || offset > 127i32 {
         return Err(media_err(.InvalidHeader, b.pos / 8usize, 2003u32))
     }
-    Ok(Weight { factor: factor, offset: offset, shift: shift, round: (1i32 << shift) / 2i32 })
+    Ok(Weight { factor: factor, offset: offset, shift: shift, prior: 0i32 })
 }
 
 // List entries are indices into a bounded pool of decoded pictures. Explicit
@@ -1155,7 +1166,7 @@ struct RefList {
 }
 
 fn empty_list() -> RefList {
-    let unity = Weight { factor: 1i32, offset: 0i32, shift: 0u32, round: 0i32 }
+    let unity = identity_weight(0u32)
     RefList { count: 0usize, slots: [16usize; 16], weights: [[unity; 3]; 16] }
 }
 
@@ -1227,11 +1238,11 @@ impl RefList {
         }
     }
 
-    fn weight_table(mut self, mut b: Bits) -> Result<(), MediaError> {
-        let luma = b.ue()
-        let chroma = b.ue()
-        if luma > 7u32 || chroma > 7u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2004u32)) }
+    fn weight_table(mut self, mut b: Bits, luma: u32, chroma: u32) -> Result<(), MediaError> {
+        let y = identity_weight(luma)
+        let c = identity_weight(chroma)
         for i in 0usize..self.count {
+            self.weights[i] = [y, c, c]
             if b.flag() { self.weights[i][0usize] = read_weight(mut b, luma)? }
             if b.flag() {
                 self.weights[i][1usize] = read_weight(mut b, chroma)?
@@ -1242,7 +1253,7 @@ impl RefList {
     }
 }
 
-fn compensate(mut plane: Vec<u8>, src: [u8], stride: usize, x: usize, y: usize, mv: Motion, luma_plane: bool, weight: Weight, ratio: i32) {
+fn compensate(mut plane: Vec<u8>, src: [u8], stride: usize, x: usize, y: usize, mv: Motion, luma_plane: bool, weight: Weight) {
     let size = if luma_plane { 4usize } else { 2usize }
     let shift = if luma_plane { 2u32 } else { 3u32 }
     let mask = (1i32 << shift) - 1i32
@@ -1255,8 +1266,8 @@ fn compensate(mut plane: Vec<u8>, src: [u8], stride: usize, x: usize, y: usize, 
             let value = if luma_plane { quarter(src, stride, sx, sy, fx, fy) }
                         else { eighth(src, stride, sx, sy, fx, fy) }
             let at = (y + j) * stride + x + i
-            let sample = if ratio < -64i32 { ((value * weight.factor + weight.round) >> weight.shift) + weight.offset }
-                         else { (plane[at].to_i32() * (64i32 - ratio) + value * ratio + 32i32) >> 6u32 }
+            let sum = value * weight.factor + plane[at].to_i32() * weight.prior
+            let sample = ((sum + (1i32 << weight.shift) / 2i32) >> weight.shift) + weight.offset
             plane[at] = pixel(sample)
         }
     }
@@ -1444,27 +1455,35 @@ fn predict_inter(mut frame: Frame, refs: [Reference], x: usize, y: usize, stride
         let a = frame.mvs[pos]
         let c = if frame.bi { frame.backward[pos] } else { vector(-1i32) }
         let both = a.reference >= 0i32 && c.reference >= 0i32
-        let mut ratio = 32i32
-        if both && weight_b == 2u32 && refs[a.slot].order != refs[c.slot].order {
-            let factor = motion_scale(frame.order, refs[a.slot].order, refs[c.slot].order) >> 2u32
-            if factor >= -64i32 && factor <= 128i32 { ratio = factor }
-        }
         if a.reference >= 0i32 {
-            let weights = lists[0usize].weights[a.reference.to_usize()]
-            project(mut frame, refs[a.slot], bx, by, stride, a, weights, -65i32)
+            let weights = if both { [identity_weight(0u32); 3] }
+                          else { lists[0usize].weights[a.reference.to_usize()] }
+            project(mut frame, refs[a.slot], bx, by, stride, a, weights)
         }
         if c.reference >= 0i32 {
-            let weights = lists[1usize].weights[c.reference.to_usize()]
-            project(mut frame, refs[c.slot], bx, by, stride, c, weights, if both { ratio } else { -65i32 })
+            let mut weights = lists[1usize].weights[c.reference.to_usize()]
+            if both && weight_b == 1u32 {
+                let first = lists[0usize].weights[a.reference.to_usize()]
+                for i in 0usize..3usize { weights[i] = blend(first[i], weights[i]) }
+            } else if both {
+                let mut ratio = 32i32
+                if weight_b == 2u32 && refs[a.slot].order != refs[c.slot].order {
+                    let factor = motion_scale(frame.order, refs[a.slot].order, refs[c.slot].order) >> 2u32
+                    if factor >= -64i32 && factor <= 128i32 { ratio = factor }
+                }
+                let combined = Weight { prior: 64i32 - ratio, factor: ratio, shift: 6u32, offset: 0i32 }
+                weights = [combined; 3]
+            }
+            project(mut frame, refs[c.slot], bx, by, stride, c, weights)
         }
     }
 }
 
 fn project(mut frame: Frame, src: Reference, bx: usize, by: usize, stride: usize, mv: Motion,
-           weights: [Weight; 3], ratio: i32) {
-    compensate(mut frame.y_plane, src.y.as_slice(), stride, bx, by, mv, true, weights[0usize], ratio)
-    compensate(mut frame.u_plane, src.u.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[1usize], ratio)
-    compensate(mut frame.v_plane, src.v.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[2usize], ratio)
+           weights: [Weight; 3]) {
+    compensate(mut frame.y_plane, src.y.as_slice(), stride, bx, by, mv, true, weights[0usize])
+    compensate(mut frame.u_plane, src.u.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[1usize])
+    compensate(mut frame.v_plane, src.v.as_slice(), stride / 2usize, bx / 2usize, by / 2usize, mv, false, weights[2usize])
 }
 
 fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, refs: [Reference],
@@ -1475,7 +1494,7 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
     let bi = predictive && (slice_type == 1u32 || slice_type == 6u32)
     let expected_type = if bi { 1u32 } else if predictive { 0u32 } else { 2u32 }
     if first != frame.filters.len() || (slice_type != expected_type && slice_type != expected_type + 5u32) ||
-       (bi && (seq.profile == 66u32 || seq.poc_type != 0u32 || !seq.direct8 || pps.weight_b == 1u32)) {
+       (bi && (seq.profile == 66u32 || seq.poc_type != 0u32 || !seq.direct8)) {
         return Err(media_err(.UnsupportedFeature, 0usize, 1420u32))
     }
     let parent = b.ue()
@@ -1520,7 +1539,13 @@ fn read_slice(mut b: Bits, seq: Sequence, pps: PictureParams, mut frame: Frame, 
         for i in 0usize..(if bi { 2usize } else { 1usize }) {
             if b.flag() { lists[i].modify(mut b, refs, frame_num, 1u32 << seq.frame_bits)? }
         }
-        if pps.weighted && !bi { lists[0usize].weight_table(mut b)? }
+        if (pps.weighted && !bi) || (bi && pps.weight_b == 1u32) {
+            let luma = b.ue()
+            let chroma = b.ue()
+            if luma > 7u32 || chroma > 7u32 { return Err(media_err(.InvalidHeader, b.pos / 8usize, 2004u32)) }
+            lists[0usize].weight_table(mut b, luma, chroma)?
+            if bi { lists[1usize].weight_table(mut b, luma, chroma)? }
+        }
     }
     if idr {
         marking = b.read(2u32)
@@ -1872,7 +1897,7 @@ pub fn decode_h264_idr(data: [u8], limits: MediaLimits) -> Result<AvcPicture, Me
 /// Decode an Annex B stream beginning with an IDR. P pictures select from a sliding
 /// short-term reference window with optional list reordering and explicit
 /// weights. Type-0 picture order supports I, P and B pictures with 8x8
-/// direct inference and implicit or default biprediction weights. Output
+/// direct inference and explicit, implicit or default biprediction weights. Output
 /// is tightly packed planar I420 in display order for type 0.
 pub fn decode_h264_video(data: [u8], limits: MediaLimits) -> Result<AvcVideo, MediaError> {
     decode_stream(data, limits, false)

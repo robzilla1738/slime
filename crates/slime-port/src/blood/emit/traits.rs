@@ -68,6 +68,17 @@ impl BloodCtx<'_> {
         );
         name
     }
+    pub(super) fn declare_slice_eq(&mut self) {
+        self.declare(
+            "eq_slice",
+            "fn _blood_eq_slice<T: Copy + Eq>(a: [T], b: [T]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false } }
+    true
+}",
+        );
+    }
+
     pub(super) fn standard_call(
         &mut self,
         callee: &Expr,
@@ -76,6 +87,44 @@ impl BloodCtx<'_> {
     ) -> Option<String> {
         let full = path(callee)?;
         match (full.as_str(), args) {
+            ("std.mem.take", [(true, _, slot)]) => {
+                let ty = self.infer_expr_type(slot)?;
+                self.declare(
+                    "take",
+                    "fn _blood_take<T>(mut slot: T, take initial: T) -> T {
+    let mut old = initial
+    swap(mut slot, mut old)
+    old
+}",
+                );
+                Some(format!(
+                    "_blood_take(mut {}, {ty}.default())",
+                    self.render_expr(slot, None)
+                ))
+            }
+            ("std.slice.copy_from", [(true, _, dst), (_, _, src)]) => {
+                self.declare(
+                    "copy_into",
+                    "fn _blood_copy_into<T: Copy>(mut dst: [T], src: [T]) -> u64 {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    for i in 0usize..n { dst[i] = src[i] }
+    n.to_u64()
+}",
+                );
+                Some(format!(
+                    "_blood_copy_into(mut {}, {})",
+                    self.mutable_argument(dst, None),
+                    self.render_expr(src, None)
+                ))
+            }
+            ("std.slice.eq", [a, b]) => {
+                self.declare_slice_eq();
+                Some(format!(
+                    "_blood_eq_slice({}, {})",
+                    self.render_expr(&a.2, None),
+                    self.render_expr(&b.2, None)
+                ))
+            }
             ("std.mem.size_of", []) if types.len() == 1 => {
                 let ty = self.fmt_type(&types[0]);
                 let width = scalar_width(&ty).or_else(|| self.packed_sizes.get(&ty).copied());

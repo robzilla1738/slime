@@ -3,6 +3,73 @@
 use super::{BloodCtx, Expr};
 
 impl BloodCtx<'_> {
+    // Array tuples can hold text views whose interpolation buffers
+    // outlive a single element expression. Preserve column evaluation order.
+    pub(super) fn bind_tuple_text(
+        &mut self,
+        id: &str,
+        annotation: &super::TypeExpr,
+        cols: &[super::TypeExpr],
+        values: &[Expr],
+    ) -> bool {
+        let types = cols.iter().map(|t| self.fmt_type(t)).collect::<Vec<_>>();
+        let owned = |value: &Expr, ty: &str| {
+            ty == "str"
+                && matches!(
+                    self.infer_expr_type(value).as_deref(),
+                    Some("String" | "_BloodText")
+                )
+        };
+        if !values
+            .iter()
+            .all(|v| matches!(v,Expr::Tuple(row,_) if row.len()==cols.len()))
+            || !values.iter().any(
+                |v| matches!(v,Expr::Tuple(row,_) if row.iter().zip(&types).any(|(v,t)|owned(v,t))),
+            )
+        {
+            return false;
+        }
+        let mut rows = Vec::new();
+        for (i, row) in values.iter().enumerate() {
+            let Expr::Tuple(values, _) = row else {
+                unreachable!()
+            };
+            let mut fields = Vec::new();
+            for (j, (value, ty)) in values.iter().zip(&types).enumerate() {
+                let mut slot = format!("_blood_cell_{id}_{i}_{j}");
+                while self.lookup_type(&slot).is_some() {
+                    slot.push('_')
+                }
+                if ty == "str"
+                    && matches!(
+                        self.infer_expr_type(value).as_deref(),
+                        Some("String" | "_BloodText")
+                    )
+                    && !matches!(value, Expr::Ident(..) | Expr::Field(..) | Expr::Index(..))
+                {
+                    let init = self.render_expr(value, None);
+                    self.em.writeln(&format!("let {slot} = {init}"));
+                    fields.push(format!("{slot}.as_str()"));
+                } else {
+                    let init = self.render_expr(value, Some(ty));
+                    self.em.writeln(&format!("let {slot}: {ty} = {init}"));
+                    fields.push(slot);
+                }
+            }
+            rows.push(format!("({})", fields.join(", ")));
+        }
+        let declared = self.fmt_type(annotation);
+        let kw = if self.mut_locals.contains(id) {
+            "mut "
+        } else {
+            ""
+        };
+        self.em
+            .writeln(&format!("let {kw}{id}: {declared} = [{}]", rows.join(", ")));
+        self.bind_local(id, declared);
+        true
+    }
+
     pub(super) fn render_interpolation(&mut self, items: &[(String, Expr)], tail: &str) -> String {
         let mut text = String::from("\"");
         let mut values = Vec::new();
@@ -94,6 +161,48 @@ impl BloodCtx<'_> {
         method: &str,
         args: &[(bool, bool, Expr)],
     ) -> Option<String> {
+        if let ("std.bytes", "of_str", [src]) = (class, method, args) {
+            self.declare_bytes_to_vec();
+            return Some(format!(
+                "_blood_bytes_to_vec({}.as_bytes())",
+                self.render_expr(&src.2, Some("str"))
+            ));
+        }
+        if method == "concat" {
+            let (a, b) = match (class, args) {
+                ("std.text", [a, b]) => (&a.2, &b.2),
+                (_, [b])
+                    if matches!(
+                        self.infer_expr_type(owner).as_deref(),
+                        Some("str" | "String" | "_BloodText")
+                    ) =>
+                {
+                    (owner, &b.2)
+                }
+                _ => return None,
+            };
+            let output = if self.compact_text {
+                "_BloodText"
+            } else {
+                "String"
+            };
+            self.declare(
+                "concat",
+                &format!(
+                    "fn _blood_concat(a: str, b: str) -> {output} {{
+    let mut joined = {output}.with_capacity(a.as_bytes().len() + b.as_bytes().len())
+    joined.push_str(a)
+    joined.push_str(b)
+    joined
+}}"
+                ),
+            );
+            return Some(format!(
+                "_blood_concat({}, {})",
+                self.render_expr(a, Some("str")),
+                self.render_expr(b, Some("str"))
+            ));
+        }
         if let ("std.text", "show", [arg]) = (class, method, args) {
             if let Some(ty) = self.infer_expr_type(&arg.2) {
                 if let Some(helper) = self.display_helper(&ty) {
@@ -271,6 +380,55 @@ fn _blood_write_i64(mut buf:[u8], start:u64, n:i64) -> u64 {
         }
         if class == "std.bytes" {
             match (method, args) {
+                ("count_byte", [b, val]) => {
+                    self.declare(
+                        "count_byte",
+                        "fn _blood_count_byte(b:[u8], byte:u8) -> u64 {
+    let mut count = 0u64
+    for i in 0usize..b.len() { if b[i] == byte { count += 1u64 } }
+    count
+}",
+                    );
+                    return Some(format!(
+                        "_blood_count_byte({}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&val.2, Some("u8"))
+                    ));
+                }
+                ("rfind_byte", [b, val]) => {
+                    self.declare(
+                        "rfind_byte",
+                        "fn _blood_rfind_byte(b:[u8], byte:u8) -> Option<u64> {
+    let mut i = b.len()
+    while i > 0usize {
+        i -= 1usize
+        if b[i] == byte { return Some(i.to_u64()) }
+    }
+    None
+}",
+                    );
+                    return Some(format!(
+                        "_blood_rfind_byte({}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&val.2, Some("u8"))
+                    ));
+                }
+                ("find_any2", [b, a, z]) => {
+                    self.declare("find", FIND);
+                    self.declare(
+                        "find_any2",
+                        "fn _blood_find_any2(b: [u8], x:u8, y:u8) -> Option<u64> {
+    let at = _blood_find(b, 0u64, b.len().to_u64(), x, true, y)
+    if at < b.len().to_u64() { Some(at) } else { None }
+}",
+                    );
+                    return Some(format!(
+                        "_blood_find_any2({}, {}, {})",
+                        self.render_expr(&b.2, Some("[u8]")),
+                        self.render_expr(&a.2, Some("u8")),
+                        self.render_expr(&z.2, Some("u8"))
+                    ));
+                }
                 ("find_byte", [b, start, end, val]) | ("find_byte2", [b, start, end, val, _]) => {
                     self.declare("find", FIND);
                     let extra = if args.len() == 5 {

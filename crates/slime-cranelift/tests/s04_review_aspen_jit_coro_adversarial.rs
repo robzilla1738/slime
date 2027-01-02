@@ -1665,7 +1665,7 @@ fn mixed_coro_and_fiber_fallbacks_plus_verify_memory() {
             m.add_function(f)
         };
 
-        // Fallback 3: TaskSpawn with discard: Some(...) must fall back to fiber.
+        // A discard hook leaves a pollable worker eligible for a compact frame.
         let discard_fn = {
             let mut f = Function::new("discard_fn", Type::Unit, sp());
             f.add_param("ctx", Type::U64, false, sp());
@@ -1711,7 +1711,7 @@ fn mixed_coro_and_fiber_fallbacks_plus_verify_memory() {
         };
 
         let sp_coro = add_intr(&mut m, "sp_coro", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: coro_ok, on_cancel: None, discard: None });
-        let sp_sel = add_intr(&mut m, "sp_sel", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: fiber_sel, on_cancel: None, discard: None });
+        let sp_sel = add_intr(&mut m, "sp_sel", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: fiber_sel, on_cancel: None, discard: Some(discard_fn) });
         let sp_lock = add_intr(&mut m, "sp_lock", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: fiber_lock, on_cancel: None, discard: discard_lock.then_some(discard_fn) });
         let sp_disc = add_intr(&mut m, "sp_disc", vec![("s", Type::U64), ("c", Type::U64)], Type::U64, MirIntrinsic::TaskSpawn { task_fn: fiber_discard, on_cancel: None, discard: Some(discard_fn) });
 
@@ -1791,12 +1791,13 @@ fn mixed_coro_and_fiber_fallbacks_plus_verify_memory() {
     )
     .expect("compile mixed coro");
     assert_eq!(jit_coro.call_by_name("run_mix", vec![]).expect("run_mix coro"), Value::U64(167));
-    assert_eq!(jit_coro.coro_spawned_count(), 2);
-    assert_eq!(jit_coro.fiber_spawned_count(), 2);
+    assert_eq!(jit_coro.coro_spawned_count(), 3);
+    assert_eq!(jit_coro.fiber_spawned_count(), 1);
     assert_eq!(jit_coro.coro_live_frame_bytes(), 0);
     assert_eq!(jit_coro.alloc_count(), jit_coro.free_count());
 
-    // Exercise the original one-coroutine, three-fiber mix as well.
+    // Both lock and channel workers with discard hooks use compact frames;
+    // the indirect select worker retains its fiber fallback even with a hook.
     let mut with_discard = LiveSession::new(
         build(true),
         JitOptions {
@@ -1807,8 +1808,8 @@ fn mixed_coro_and_fiber_fallbacks_plus_verify_memory() {
     )
     .expect("compile lock with discard");
     assert_eq!(with_discard.call_by_name("run_mix", vec![]).expect("run_mix discard"), Value::U64(167));
-    assert_eq!(with_discard.coro_spawned_count(), 1);
-    assert_eq!(with_discard.fiber_spawned_count(), 3);
+    assert_eq!(with_discard.coro_spawned_count(), 3);
+    assert_eq!(with_discard.fiber_spawned_count(), 1);
     assert_eq!(with_discard.coro_live_frame_bytes(), 0);
     assert_eq!(with_discard.alloc_count(), with_discard.free_count());
 

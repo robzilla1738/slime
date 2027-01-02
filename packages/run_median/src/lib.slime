@@ -1,0 +1,47 @@
+//! Return the lower median of byte values within each consecutive group of equal byte keys. Repeated nonadjacent keys start separate groups. Pass equally long keys and values and space for one byte per group. Return group count. Validate shape and capacity before writing.
+
+@copy
+pub enum RunMedianError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn medians(keys: [u8], values: [u8], mut dst: [u8]) -> Result<usize, RunMedianError> {
+    if keys.len() != values.len() { return Err(.InvalidShape) }
+    let mut count = 0usize
+    for i in 0usize..keys.len() {
+        if i == 0usize || keys[i-1usize] != keys[i] { count += 1usize }
+    }
+    if dst.len() < count { return Err(.Capacity) }
+    let mut i = 0usize
+    for run in 0usize..count {
+        let first = i
+        let mut bins = [0usize; 256]
+        while i < keys.len() && keys[i] == keys[first] {
+            bins[values[i].to_usize()] += 1usize
+            i += 1usize
+        }
+        let mut rank = (i-first-1usize)/2usize
+        let mut k = 0usize
+        while bins[k] <= rank {
+            rank -= bins[k]
+            k += 1usize
+        }
+        dst[run] = k.to_u8()
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0u8; 2]
+    assert medians([4u8,4u8,3u8],[9u8,7u8,8u8],mut out)? == 2usize
+    assert out[0usize] == 7u8 && out[1usize] == 8u8
+}
+
+test "boundaries" {
+    let mut dst = [3u8; 1]
+    assert medians([1u8,2u8],[1u8,2u8],mut dst).is_err()
+    assert dst[0usize] == 3u8
+    assert medians([1u8; 3],[0u8,255u8,255u8],mut dst)? == 1usize && dst[0usize] == 255u8
+}

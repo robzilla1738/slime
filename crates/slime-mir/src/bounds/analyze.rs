@@ -258,7 +258,7 @@ pub(super) fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Ve
                 | MirIntrinsic::AtomicBoolLoad
                 | MirIntrinsic::AtomicBoolStore
                 | MirIntrinsic::AtomicBoolSwap
-                | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::VmSteps
+                | MirIntrinsic::HeapAllocs | MirIntrinsic::HeapBytes | MirIntrinsic::BufferCopies | MirIntrinsic::VmSteps
                 | MirIntrinsic::SecretMarkBuf => {}
                 MirIntrinsic::ExternCall { .. }
                 | MirIntrinsic::TaskScopeRun { .. }
@@ -270,6 +270,7 @@ pub(super) fn collect_reachable_topo(module: &Module, root: FuncId) -> Result<Ve
                 | MirIntrinsic::TaskSpawn { .. }
                 | MirIntrinsic::TaskScopeJoin
                 | MirIntrinsic::ParForReduce { .. }
+                | MirIntrinsic::HandleSlot { .. }
                 | MirIntrinsic::LockNew { .. }
                 | MirIntrinsic::LockAcquire
                 | MirIntrinsic::LockRelease
