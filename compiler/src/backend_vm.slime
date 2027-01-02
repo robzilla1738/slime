@@ -35,7 +35,7 @@ pub enum ValKind {
 }
 
 pub struct Val {
-    pub table: TableIndex,
+    pub table: Vec<TableIndex>,
     pub slots: Vec<IndexSlot>,
     pub kind: ValKind,
     pub i: i64,
@@ -54,12 +54,12 @@ pub struct VmResult {
     pub error: String,
 }
 
-pub fn val_unit() -> Val { Val { table: empty_table(), slots: Vec.new(), wide: 0u128, kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-pub fn val_int(v: i64) -> Val { Val { table: empty_table(), slots: Vec.new(), wide: 0u128, kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
-pub fn val_bool(v: bool) -> Val { Val { table: empty_table(), slots: Vec.new(), wide: 0u128, kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
-fn val_str(v: str) -> Val { Val { table: empty_table(), slots: Vec.new(), wide: 0u128, kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
-fn val_char(v: u32) -> Val { Val { table: empty_table(), slots: Vec.new(), wide: 0u128, kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
-fn val_agg(name: str) -> Val { Val { table: empty_table(), slots: Vec.new(), wide: 0u128, kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
+pub fn val_unit() -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Unit, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_int(v: i64) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Int, i: v, f: 0.0f64, b: false, s: String.new(), c: 0u32, kids: Vec.new() } }
+pub fn val_bool(v: bool) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Bool, i: 0i64, f: 0.0f64, b: v, s: String.new(), c: 0u32, kids: Vec.new() } }
+fn val_str(v: str) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Str, i: 0i64, f: 0.0f64, b: false, s: String.from(v), c: 0u32, kids: Vec.new() } }
+fn val_char(v: u32) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Char, i: 0i64, f: 0.0f64, b: false, s: String.new(), c: v, kids: Vec.new() } }
+fn val_agg(name: str) -> Val { Val { table: Vec.new(), slots: Vec.new(), wide: 0u128, kind: .Agg, i: 0i64, f: 0.0f64, b: false, s: String.from(name), c: 0u32, kids: Vec.new() } }
 
 fn val_f32(value: f32) -> Val {
     let mut v = val_unit()
@@ -93,13 +93,26 @@ fn decimal_value(text: str, single: bool) -> Option<Val> {
 }
 
 pub fn clone_val(v: Val) -> Val {
+    if v.kids.len() == 0usize && v.s.len() == 0usize && v.table.len() == 0usize && v.slots.len() == 0usize {
+        return Val { table: Vec.new(), slots: Vec.new(), wide: v.wide, kind: v.kind, i: v.i, f: v.f, b: v.b, s: String.new(), c: v.c, kids: Vec.new() }
+    }
     let mut ks: Vec<Val> = Vec.with_capacity(v.kids.len())
     let mut k = 0usize
     while k < v.kids.len() {
         ks.push(clone_val(v.kids[k]))
         k += 1usize
     }
-    Val { table: copy_table(v.table), slots: copy_index(v.slots.as_slice()), wide: v.wide, kind: v.kind, i: v.i, f: v.f, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
+    let mut tbl: Vec<TableIndex> = Vec.new()
+    if v.table.len() > 0usize { tbl.push(copy_table(v.table[0usize])) }
+    let slts = if v.slots.len() == 0usize { Vec.new() } else { copy_index(v.slots.as_slice()) }
+    Val { table: tbl, slots: slts, wide: v.wide, kind: v.kind, i: v.i, f: v.f, b: v.b, s: v.s.clone(), c: v.c, kids: ks }
+}
+
+fn take_local(mut locals: Vec<Val>, lid: usize) -> Val {
+    let last = locals.len()
+    locals.push(val_unit())
+    locals.swap(lid, last)
+    locals.pop().unwrap()
 }
 
 // UInt stores all 64 bits in the existing integer slot. High-bit values
@@ -920,23 +933,27 @@ fn parsed_value(text: str, ty: str) -> Option<Val> {
     Some(val_int(number.magnitude.to_i64()))
 }
 
+fn is_table(v: Val) -> bool {
+    v.table.len() > 0usize && v.table[0usize].arena != 0u32
+}
+
 fn row_handle(data: Val, dense: usize) -> Val {
-    let (slot, generation) = table_id(data.table, dense)
+    let (slot, generation) = table_id(data.table[0usize], dense)
     let mut id = val_agg("#id")
-    id.kids.push(val_int(data.table.arena.to_i64()))
+    id.kids.push(val_int(data.table[0usize].arena.to_i64()))
     id.kids.push(val_int(slot.to_i64()))
     id.kids.push(val_int(generation.to_i64()))
     id
 }
 
 fn resolve_row(data: Val, id: Val) -> Option<usize> {
-    if id.s != "#id" || id.kids.len() != 3usize { return None }
-    table_lookup(data.table, id.kids[0usize].i.to_u32(), id.kids[1usize].i.to_u32(), id.kids[2usize].i.to_u32())
+    if id.s != "#id" || id.kids.len() != 3usize || data.table.len() == 0usize { return None }
+    table_lookup(data.table[0usize], id.kids[0usize].i.to_u32(), id.kids[1usize].i.to_u32(), id.kids[2usize].i.to_u32())
 }
 
 fn remove_row(mut data: Val, dense: usize, swap: bool) {
     let count = data.kids.len()
-    table_remove(mut data.table, dense, count, swap)
+    table_remove(mut data.table[0usize], dense, count, swap)
     if swap {
         let last = data.kids.pop().unwrap()
         if dense + 1usize < count { data.kids[dense] = last }
@@ -947,14 +964,14 @@ fn remove_row(mut data: Val, dense: usize, swap: bool) {
 
 fn table_method(mut data: Val, name: str, width: u32, take key: Val, take item: Val) -> (bool, Val, String) {
     let count = data.kids.len()
-    if name == "capacity" { return (true, val_uint(data.table.capacity.to_u64()), String.new()) }
+    if name == "capacity" { return (true, val_uint(data.table[0usize].capacity.to_u64()), String.new()) }
     if name == "stats" {
         let mut stats = val_agg("TableStats")
         stats.kids.push(val_uint(count.to_u64()))
-        stats.kids.push(val_uint(data.table.capacity.to_u64()))
-        stats.kids.push(val_uint(table_holes(data.table, count).to_u64()))
-        stats.kids.push(val_uint(data.table.retired.to_u64()))
-        stats.kids.push(val_uint(data.table.growth.to_u64()))
+        stats.kids.push(val_uint(data.table[0usize].capacity.to_u64()))
+        stats.kids.push(val_uint(table_holes(data.table[0usize], count).to_u64()))
+        stats.kids.push(val_uint(data.table[0usize].retired.to_u64()))
+        stats.kids.push(val_uint(data.table[0usize].growth.to_u64()))
         stats.kids.push(val_uint(width.to_u64() * count.to_u64()))
         return (true, stats, String.new())
     }
@@ -972,7 +989,7 @@ fn table_method(mut data: Val, name: str, width: u32, take key: Val, take item: 
             return (false, val_unit(), String.from("table capacity overflow"))
         }
         let need = count.to_u32() + key.i.to_u32()
-        if !table_reserve(mut data.table, need) { return (false, val_unit(), String.from("table slot overflow")) }
+        if !table_reserve(mut data.table[0usize], need) { return (false, val_unit(), String.from("table slot overflow")) }
         data.kids.reserve(key.i.to_usize())
         return (true, val_unit(), String.new())
     }
@@ -988,7 +1005,7 @@ fn table_method(mut data: Val, name: str, width: u32, take key: Val, take item: 
     }
     if name == "insert" || name == "try_insert" {
         let fixed = name == "try_insert"
-        if !table_insert(mut data.table, count, fixed) {
+        if !table_insert(mut data.table[0usize], count, fixed) {
             if !fixed { return (false, val_unit(), String.from("table capacity overflow")) }
             let mut err = val_agg("Err")
             err.kids.push(val_agg("CapacityError"))
@@ -1138,16 +1155,16 @@ fn exec_method(m: MirModule, fi: usize, rvi: usize, target: str, mut locals: Vec
         if mname == "#range_take" && lid < locals.len() && locals[lid].s == "#range" {
             return advance_range(mut locals[lid])
         }
-        if lid < locals.len() && (collection(locals[lid]) || locals[lid].table.arena != 0u32) {
+        if lid < locals.len() && (collection(locals[lid]) || is_table(locals[lid])) {
             let key = if ol > 1u32 { eval_op(m, fi, os + 1u32, locals.as_slice()) } else { val_unit() }
             let item = if ol > 2u32 { eval_op(m, fi, os + 2u32, locals.as_slice()) } else { val_unit() }
-            if locals[lid].table.arena != 0u32 {
+            if is_table(locals[lid]) {
                 return table_method(mut locals[lid], mname, m.funcs[fi].rvals[rvi].op_code, take key, take item)
             }
             return collection_method(mut locals[lid], mname, ol - 1u32, take key, take item)
         }
         if lid < locals.len() {
-            if reads_receiver(mname) && locals[lid].s != "#range" {
+            if reads_receiver(mname) && locals[lid].s != "#range" && !vector(locals[lid]) {
                 return inspect_receiver(m, fi, os, ol, mname, locals[lid], locals.as_slice())
             }
             if match locals[lid].kind { .Str => true, _ => false } {
@@ -1720,23 +1737,34 @@ fn exec_func(m: MirModule, fi: usize, mut args: Vec<Val>, mut stdout: String, de
     let mut locals: Vec<Val> = Vec.with_capacity(nloc)
     let mut li = 0usize
     while li < nloc {
-        if li < args.len() {
-            locals.push(clone_val(args[li]))
-        } else {
-            locals.push(val_unit())
-        }
+        locals.push(val_unit())
         li += 1usize
+    }
+    let mut ai = args.len()
+    while ai > 0usize {
+        ai -= 1usize
+        if let Some(v) = args.pop() {
+            if ai < nloc { locals[ai] = v }
+        }
     }
     let mut stack = CleanupStack { guards: Vec.new(), steps: 0u64 }
     let base = runtime.env.len()
     let (ok, rv, err) = exec_flow(m, fi, mut locals, mut stdout, depth, mut runtime, mut stack, 0usize)
     let fallible = m.funcs[fi].ret_ty.starts_with("Option<") || m.funcs[fi].ret_ty.starts_with("Result<")
     let failure = unwind(m, fi, mut locals, mut stdout, depth, mut runtime, mut stack, 0usize, !ok || (fallible && is_error_exit(rv)))
-    let mut i = 0usize
     while runtime.env.len() > base { let _ = runtime.env.pop() }
-    while i < args.len() && i < m.funcs[fi].param_count.to_usize() {
-        if m.funcs[fi].locals[i].is_mut { args[i] = clone_val(locals[i]) }
+    let pcount = m.funcs[fi].param_count.to_usize()
+    let mut i = 0usize
+    while i < pcount {
+        args.push(val_unit())
         i += 1usize
+    }
+    let mut lj = locals.len()
+    while lj > 0usize {
+        lj -= 1usize
+        if let Some(v) = locals.pop() {
+            if lj < pcount { args[lj] = v }
+        }
     }
     if !ok { return (false, val_unit(), err) }
     if failure.len() > 0usize { return (false, val_unit(), failure) }
@@ -1948,6 +1976,135 @@ fn store_index(mut base: Val, idx: Val, take v: Val) -> (bool, Val, String) {
         base.kids[idx.i.to_usize()] = v
     }
     (true, val_unit(), String.new())
+}
+
+fn op_uses_local(m: MirModule, fi: usize, oid: u32, lid: u32) -> bool {
+    let oi = oid.to_usize()
+    match m.funcs[fi].ops[oi].kind { .Local => m.funcs[fi].ops[oi].u32_val == lid, _ => false }
+}
+
+fn stmt_reads_local(m: MirModule, fi: usize, st_i: usize, lid: u32) -> bool {
+    let sk = m.funcs[fi].stmts[st_i].kind
+    match sk {
+        .Assign => {
+            let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+            let os = m.funcs[fi].rvals[rvi].ops_start
+            let ol = m.funcs[fi].rvals[rvi].ops_len
+            let mut k = 0u32
+            while k < ol {
+                if op_uses_local(m, fi, os + k, lid) { return true }
+                k += 1u32
+            }
+            false
+        }
+        .StoreField => op_uses_local(m, fi, m.funcs[fi].rvals[m.funcs[fi].stmts[st_i].rval.to_usize()].ops_start, lid) || m.funcs[fi].stmts[st_i].dst == lid,
+        .StoreIndex => m.funcs[fi].stmts[st_i].dst == lid || op_uses_local(m, fi, m.funcs[fi].stmts[st_i].idx_op, lid) ||
+            op_uses_local(m, fi, m.funcs[fi].rvals[m.funcs[fi].stmts[st_i].rval.to_usize()].ops_start, lid),
+        .Assert => op_uses_local(m, fi, m.funcs[fi].stmts[st_i].dst, lid),
+        .Unwind => m.funcs[fi].stmts[st_i].idx_op != NO_NODE && op_uses_local(m, fi, m.funcs[fi].stmts[st_i].idx_op, lid),
+        _ => true,
+    }
+}
+
+fn is_single_block_temp(m: MirModule, fi: usize, s0: usize, sl: usize, start_si: usize, bb: usize, lid: u32) -> bool {
+    if !m.funcs[fi].locals[lid.to_usize()].name.starts_with("_t") { return false }
+    let mut k = start_si
+    while k < sl {
+        let st_i = s0 + k
+        if stmt_reads_local(m, fi, st_i, lid) { return false }
+        if match m.funcs[fi].stmts[st_i].kind { .Assign => true, _ => false } && m.funcs[fi].stmts[st_i].dst == lid {
+            return true
+        }
+        k += 1usize
+    }
+    let tk = m.funcs[fi].blocks[bb].term.kind
+    if match tk { .Branch => true, .Return => true, _ => false } {
+        if op_uses_local(m, fi, m.funcs[fi].blocks[bb].term.cond_op, lid) { return false }
+    }
+    true
+}
+
+fn peek_chain(m: MirModule, fi: usize, s0: usize, sl: usize, si: usize, bb: usize,
+              base: Val, prev_dst: u32, locals: [Val]) -> (bool, usize, u32, Val, String) {
+    if si >= sl { return (true, 0usize, prev_dst, clone_val(base), String.new()) }
+    let st_i = s0 + si
+    if !match m.funcs[fi].stmts[st_i].kind { .Assign => true, _ => false } {
+        return (true, 0usize, prev_dst, clone_val(base), String.new())
+    }
+    let rvi = m.funcs[fi].stmts[st_i].rval.to_usize()
+    let rk = m.funcs[fi].rvals[rvi].kind
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    let ol = m.funcs[fi].rvals[rvi].ops_len
+    if ol == 0u32 || !op_uses_local(m, fi, os, prev_dst) {
+        return (true, 0usize, prev_dst, clone_val(base), String.new())
+    }
+    let next_dst = m.funcs[fi].stmts[st_i].dst
+    if !is_single_block_temp(m, fi, s0, sl, si + 1usize, bb, prev_dst) {
+        return (true, 0usize, prev_dst, clone_val(base), String.new())
+    }
+    match rk {
+        .Field => {
+            if !match base.kind { .Agg => true, _ => false } || vector(base) {
+                return (true, 0usize, prev_dst, clone_val(base), String.new())
+            }
+            let fname = m.funcs[fi].rvals[rvi].name.clone()
+            let slot = match field_index(m, base.s.as_str(), fname.as_str()) {
+                Some(p) => p,
+                None => return (false, 0usize, prev_dst, val_unit(), vm_err("unknown VM field", fname.as_str())),
+            }
+            if slot >= base.kids.len() {
+                return (false, 0usize, prev_dst, val_unit(), vm_err("VM field out of range:", fname.as_str()))
+            }
+            let (ok, more, fd, val, err) = peek_chain(m, fi, s0, sl, si + 1usize, bb, base.kids[slot], next_dst, locals)
+            return (ok, 1usize + more, fd, val, err)
+        }
+        .Index => {
+            let mut k = 1u32
+            while k < ol {
+                if op_uses_local(m, fi, os + k, prev_dst) { return (true, 0usize, prev_dst, clone_val(base), String.new()) }
+                k += 1u32
+            }
+            let (ok, val, err) = if m.funcs[fi].rvals[rvi].name.len() > 0usize {
+                match indexed_field(m, base, m.funcs[fi].rvals[rvi].name.as_str()) {
+                    Some(slot) => project_value(m, fi, rvi, next_dst.to_usize(), locals, base.kids[slot]),
+                    None => (false, val_unit(), vm_err("invalid VM indexed field", m.funcs[fi].rvals[rvi].name.as_str())),
+                }
+            } else {
+                project_value(m, fi, rvi, next_dst.to_usize(), locals, base)
+            }
+            return (ok, 1usize, next_dst, val, err)
+        }
+        .MethodCall => {
+            let mname = m.funcs[fi].rvals[rvi].name.clone()
+            if !reads_receiver(mname.as_str()) || base.s == "#range" || vector(base) || collection(base) || is_table(base) {
+                return (true, 0usize, prev_dst, clone_val(base), String.new())
+            }
+            if ol > 1u32 && op_uses_local(m, fi, os + 1u32, prev_dst) {
+                return (true, 0usize, prev_dst, clone_val(base), String.new())
+            }
+            let (ok, val, err) = inspect_receiver(m, fi, os, ol, mname.as_str(), base, locals)
+            return (ok, 1usize, next_dst, val, err)
+        }
+        _ => (true, 0usize, prev_dst, clone_val(base), String.new()),
+    }
+}
+
+fn read_field_chain(m: MirModule, fi: usize, rvi: usize, dst: usize, s0: usize, sl: usize, si: usize, bb: usize, locals: [Val]) -> (bool, usize, u32, Val, String) {
+    let os = m.funcs[fi].rvals[rvi].ops_start
+    if !match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+    if lid >= locals.len() || !match locals[lid].kind { .Agg => true, _ => false } || vector(locals[lid]) {
+        return (true, 0usize, dst.to_u32(), val_unit(), String.new())
+    }
+    let fname = m.funcs[fi].rvals[rvi].name.clone()
+    let slot = match field_index(m, locals[lid].s.as_str(), fname.as_str()) {
+        Some(p) => p,
+        None => return (true, 0usize, dst.to_u32(), val_unit(), String.new()),
+    }
+    if slot >= locals[lid].kids.len() { return (true, 0usize, dst.to_u32(), val_unit(), String.new()) }
+    peek_chain(m, fi, s0, sl, si + 1usize, bb, locals[lid].kids[slot], dst.to_u32(), locals)
 }
 
 fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, depth: u32, mut runtime: Runtime,
@@ -2180,6 +2337,88 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             out_v = agg
                         }
                         .Field => {
+                            let mut handled = false
+                            if si + 2usize < sl && runtime.env.len() == 0usize &&
+                               m.funcs[fi].locals[dst].name.starts_with("_t") &&
+                               match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } &&
+                               match m.funcs[fi].stmts[st_i + 1usize].kind { .Assign => true, _ => false } &&
+                               match m.funcs[fi].stmts[st_i + 2usize].kind { .StoreField => true, _ => false } {
+                                let root_lid = m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()
+                                let field_name = m.funcs[fi].rvals[rvi].name.clone()
+                                let c_rvi = m.funcs[fi].stmts[st_i + 1usize].rval.to_usize()
+                                let s_rvi = m.funcs[fi].stmts[st_i + 2usize].rval.to_usize()
+                                if root_lid < locals.len() &&
+                                   match m.funcs[fi].rvals[c_rvi].kind { .Call => true, _ => false } &&
+                                   m.funcs[fi].rvals[c_rvi].op_code == 0u32 &&
+                                   m.funcs[fi].stmts[st_i + 2usize].dst.to_usize() == root_lid &&
+                                   m.funcs[fi].stmts[st_i + 2usize].field == field_name &&
+                                   op_uses_local(m, fi, m.funcs[fi].rvals[s_rvi].ops_start, dst.to_u32()) &&
+                                   is_single_block_temp(m, fi, s0, sl, si + 3usize, bb, dst.to_u32()) {
+                                    let c_os = m.funcs[fi].rvals[c_rvi].ops_start
+                                    let c_ol = m.funcs[fi].rvals[c_rvi].ops_len
+                                    let c_modes = m.funcs[fi].rvals[c_rvi].modes_start.to_usize()
+                                    let c_name = m.funcs[fi].rvals[c_rvi].name.clone()
+                                    let mut match_arg = c_ol
+                                    let mut safe = true
+                                    let mut ai = 0u32
+                                    while ai < c_ol {
+                                        let aop = c_os + ai
+                                        if op_uses_local(m, fi, aop, root_lid.to_u32()) { safe = false; break }
+                                        if op_uses_local(m, fi, aop, dst.to_u32()) {
+                                            if match_arg != c_ol { safe = false; break }
+                                            match_arg = ai
+                                        }
+                                        ai += 1u32
+                                    }
+                                    if safe && match_arg < c_ol &&
+                                       match m.funcs[fi].arg_modes[c_modes + match_arg.to_usize()] { .Mut => true, _ => false } {
+                                        if let Some(tfi) = find_func(m, c_name.as_str(), m.funcs[fi].mod_name.as_str()) {
+                                            if let Some(slot) = field_index(m, locals[root_lid].s.as_str(), field_name.as_str()) {
+                                                if slot < locals[root_lid].kids.len() {
+                                                    let mut cargs: Vec<Val> = Vec.with_capacity(c_ol.to_usize())
+                                                    ai = 0u32
+                                                    while ai < c_ol {
+                                                        if ai == match_arg {
+                                                            cargs.push(take_local(mut locals[root_lid].kids, slot))
+                                                        } else {
+                                                            cargs.push(eval_op(m, fi, c_os + ai, locals.as_slice()))
+                                                        }
+                                                        ai += 1u32
+                                                    }
+                                                    let (ok, rv, err) = invoke(m, tfi, 0u32, mut cargs, mut stdout, depth, mut runtime)
+                                                    let mut arg = c_ol.to_usize()
+                                                    while arg > 0usize {
+                                                        arg -= 1usize
+                                                        if let Some(val) = cargs.pop() {
+                                                            if arg == match_arg.to_usize() {
+                                                                locals[root_lid].kids[slot] = val
+                                                            } else if match m.funcs[fi].arg_modes[c_modes + arg] { .Mut => true, _ => false } {
+                                                                let aop = (c_os + arg.to_u32()).to_usize()
+                                                                locals[m.funcs[fi].ops[aop].u32_val.to_usize()] = val
+                                                            }
+                                                        }
+                                                    }
+                                                    if !ok { return (false, val_unit(), err) }
+                                                    let c_dst = m.funcs[fi].stmts[st_i + 1usize].dst.to_usize()
+                                                    if c_dst < locals.len() { locals[c_dst] = rv }
+                                                    si += 3usize
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if si + 1usize < sl && m.funcs[fi].locals[dst].name.starts_with("_t") {
+                                let (ok, extra, final_dst, value, error) = read_field_chain(m, fi, rvi, dst, s0, sl, si, bb, locals.as_slice())
+                                if !ok { return (false, val_unit(), error) }
+                                if extra > 0usize {
+                                    if final_dst.to_usize() < locals.len() { locals[final_dst.to_usize()] = value }
+                                    si += 1usize + extra
+                                    handled = true
+                                }
+                            }
+                            if handled { continue }
                             let (ok, value, error) = read_projection(m, fi, rvi, dst, locals.as_slice())
                             if !ok { return (false, val_unit(), error) }
                             out_v = value
@@ -2206,7 +2445,7 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 method == "retain_mut" || method == "retain_id_mut"
                             let (ok, rv, err) = if callback && ol > 1u32 &&
                                 match m.funcs[fi].ops[os.to_usize()].kind { .Local => true, _ => false } &&
-                                locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()].table.arena != 0u32 {
+                                is_table(locals[m.funcs[fi].ops[os.to_usize()].u32_val.to_usize()]) {
                                 let result = visit_table(m, fi, os, ol, method.as_str(), mut locals, mut stdout, depth, mut runtime)
                                 sync_environments(depth, mut locals, mut runtime.env)
                                 result
@@ -2225,10 +2464,49 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 locals[id].s.clone()
                             }
                             let cname = cname_s.as_str()
-                            let mut cargs: Vec<Val> = Vec.new()
+                            let builtin_call = cname == "Console.eprintln" || cname == "println" || cname == "print" ||
+                                cname == "str.view_utf8" || cname == "String.from_utf8" || cname == "f64.from_bits" ||
+                                cname == "f32.from_bits" || cname == "String.from" || cname == "String.new" ||
+                                cname == "String.with_capacity" || cname == "table.new" || cname == "table.with_capacity" ||
+                                cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" ||
+                                cname == "Set.with_capacity" || cname == "Vec.new" || cname == "Vec.with_capacity"
+                            let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
+                            let target_fn = if builtin_call { None } else { find_func(m, cname, m.funcs[fi].mod_name.as_str()) }
+                            let mut moved_args: Vec<bool> = Vec.new()
+                            let mut cargs: Vec<Val> = Vec.with_capacity(ol.to_usize())
                             let mut ai = 0u32
                             while ai < ol {
-                                cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                let op = os.to_usize() + ai.to_usize()
+                                let mut move_it = match target_fn {
+                                    Some(tfi) => runtime.env.len() == 0usize &&
+                                        match m.funcs[fi].ops[op].kind { .Local => true, _ => false } &&
+                                        (match m.funcs[fi].arg_modes[modes + ai.to_usize()] { .Mut => true, _ => false } ||
+                                         (!match m.funcs[fi].arg_modes[modes + ai.to_usize()] { .Take => true, _ => false } &&
+                                          ai < m.funcs[tfi].param_count && !m.funcs[tfi].locals[ai.to_usize()].is_mut &&
+                                          match m.funcs[tfi].locals[ai.to_usize()].mode { .Mut => false, .Take => false, _ => true })),
+                                    None => false,
+                                }
+                                if move_it {
+                                    let lid = m.funcs[fi].ops[op].u32_val.to_usize()
+                                    if lid >= locals.len() { move_it = false }
+                                    else {
+                                        let mut j = 0u32
+                                        while j < ol {
+                                            if j != ai && match m.funcs[fi].ops[os.to_usize() + j.to_usize()].kind { .Local => true, _ => false } &&
+                                               m.funcs[fi].ops[os.to_usize() + j.to_usize()].u32_val.to_usize() == lid {
+                                                move_it = false
+                                                break
+                                            }
+                                            j += 1u32
+                                        }
+                                    }
+                                }
+                                moved_args.push(move_it)
+                                if move_it {
+                                    cargs.push(take_local(mut locals, m.funcs[fi].ops[op].u32_val.to_usize()))
+                                } else {
+                                    cargs.push(eval_op(m, fi, os + ai, locals.as_slice()))
+                                }
                                 ai += 1u32
                             }
                             if cname == "Console.eprintln" {
@@ -2259,9 +2537,11 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                                 }
                                 runtime.last_arena += 1u32
                                 let mut data = val_agg("#table")
-                                data.table.arena = runtime.last_arena
-                                let _ = table_reserve(mut data.table, limit.to_u32())
-                                data.table.growth = 0u32
+                                let mut tbl = empty_table()
+                                tbl.arena = runtime.last_arena
+                                let _ = table_reserve(mut tbl, limit.to_u32())
+                                tbl.growth = 0u32
+                                data.table.push(tbl)
                                 data.kids.reserve(limit.to_usize())
                                 out_v = data
                             } else if cname == "Map.new" || cname == "Map.with_capacity" || cname == "Set.new" || cname == "Set.with_capacity" {
@@ -2273,31 +2553,42 @@ fn exec_flow(m: MirModule, fi: usize, mut locals: Vec<Val>, mut stdout: String, 
                             } else if cname == "Vec.new" || cname == "Vec.with_capacity" {
                                 out_v = val_agg("")
                             } else {
-                                match find_func(m, cname, m.funcs[fi].mod_name.as_str()) {
+                                match target_fn {
                                     Some(tfi) => {
                                         let handle = if oc == 0u32 { 0u32 } else { locals[(oc - 1u32).to_usize()].c }
                                         let explicit = cargs.len()
                                         let (ok, rv, err) = invoke(m, tfi, handle, mut cargs, mut stdout, depth, mut runtime)
                                         if runtime.env.len() > 0usize { sync_environments(depth, mut locals, mut runtime.env) }
-                                        let modes = m.funcs[fi].rvals[rvi].modes_start.to_usize()
-                                        let mut arg = 0usize
-                                        while arg < explicit {
-                                            if match m.funcs[fi].arg_modes[modes + arg] { .Mut => true, _ => false } {
-                                                let op = os.to_usize() + arg
-                                                let lid = m.funcs[fi].ops[op].u32_val.to_usize()
-                                                let local = match m.funcs[fi].ops[op].kind { .Local => true, _ => false }
-                                                if !local || lid >= locals.len() {
-                                                    return (false, val_unit(), String.from("VM mut argument needs a local"))
+                                        let mut arg = explicit
+                                        while arg > 0usize {
+                                            arg -= 1usize
+                                            let is_mut_arg = match m.funcs[fi].arg_modes[modes + arg] { .Mut => true, _ => false }
+                                            if let Some(val) = cargs.pop() {
+                                                if is_mut_arg || moved_args[arg] {
+                                                    let op = os.to_usize() + arg
+                                                    let lid = m.funcs[fi].ops[op].u32_val.to_usize()
+                                                    let local = match m.funcs[fi].ops[op].kind { .Local => true, _ => false }
+                                                    if !local || lid >= locals.len() {
+                                                        return (false, val_unit(), String.from("VM mut argument needs a local"))
+                                                    }
+                                                    locals[lid] = val
                                                 }
-                                                locals[lid] = clone_val(cargs[arg])
                                             }
-                                            arg += 1usize
                                         }
                                         if !ok { return (false, val_unit(), err) }
                                         out_v = rv
                                     }
                                     None => {
                                         let (ok, result, err) = eval_math(cname, cargs.as_slice(), m.funcs[fi].locals[dst].ty.as_str())
+                                        let mut arg = cargs.len()
+                                        while arg > 0usize {
+                                            arg -= 1usize
+                                            if let Some(val) = cargs.pop() {
+                                                if moved_args[arg] {
+                                                    locals[m.funcs[fi].ops[os.to_usize() + arg].u32_val.to_usize()] = val
+                                                }
+                                            }
+                                        }
                                         if !ok { return (false, val_unit(), err) }
                                         out_v = result
                                     }

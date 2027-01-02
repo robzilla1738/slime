@@ -726,6 +726,11 @@ fn resolve_nominal_keys(mut prog: ResolvedProgram) {
 enum Namespace { Nominal, Function, Constant, Trait }
 
 fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace) -> Option<(usize, usize)> {
+    let mut visited: Vec<String> = Vec.new()
+    declared_item_rec(prog, module_name, name, requester, namespace, mut visited)
+}
+
+fn declared_item_rec(prog: ResolvedProgram, module_name: str, name: str, requester: str, namespace: Namespace, mut visited: Vec<String>) -> Option<(usize, usize)> {
     let mut si = 0usize
     while si < prog.syms.len() {
         if prog.syms[si].name.as_str() == name && prog.syms[si].mod_name.as_str() == module_name {
@@ -747,6 +752,34 @@ fn declared_item(prog: ResolvedProgram, module_name: str, name: str, requester: 
             }
         }
         si += 1usize
+    }
+    if contains_str(visited.as_slice(), module_name) || visited.len() >= 16usize { return None }
+    visited.push(String.from(module_name))
+    let mut mi = 0usize
+    while mi < prog.mods.len() {
+        if prog.mods[mi].name.as_str() == module_name {
+            let mut ti = 0usize
+            while ti < prog.mods[mi].ast.top_items.len() {
+                let iu = prog.mods[mi].ast.top_items[ti].to_usize()
+                if prog.mods[mi].ast.items[iu].is_pub && match prog.mods[mi].ast.items[iu].kind { .Use => true, _ => false } {
+                    let paths = expand_use_paths(prog.mods[mi].ast.items[iu].name.as_str())
+                    let mut pi = 0usize
+                    while pi < paths.len() {
+                        let (src, imported) = split_use_leaf(prog, paths[pi].as_str(), module_name)
+                        if imported.as_str() == name || imported == "*" {
+                            match declared_item_rec(prog, src.as_str(), name, module_name, namespace, mut visited) {
+                                Some(hit) => return Some(hit),
+                                None => {}
+                            }
+                        }
+                        pi += 1usize
+                    }
+                }
+                ti += 1usize
+            }
+            return None
+        }
+        mi += 1usize
     }
     None
 }

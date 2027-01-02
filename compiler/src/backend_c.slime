@@ -3643,6 +3643,42 @@ fn emit_value(prog: ResolvedProgram, ast: Ast, mut cg: Cg, eid: u32, expected: s
             emit_method_call(prog, ast, mut cg, ea, etext.as_str(), els, ell, expected)
         }
         .Array => {
+            if expected.starts_with("Vec<") {
+                register_ty(mut cg.reg, expected)
+                let elem = unwrap_gen(expected, "Vec<")
+                let mut prefix = if expected == "Vec<u8>" { String.from("slime_bytes_vec") } else { String.from("sl_g_vec_") }
+                if expected != "Vec<u8>" { prefix.push_str(mangle_ty(elem.as_str()).as_str()) }
+                let tmp = fresh_tmp(mut cg)
+                let mut s = String.from("  ")
+                s.push_str(c_ty(expected).as_str()); s.push_str(" "); s.push_str(tmp.as_str()); s.push_str(" = ")
+                s.push_str(prefix.as_str()); s.push_str("_with_cap(")
+                if ebool {
+                    let count = emit_expr(prog, ast, mut cg, eb, "usize")
+                    let v = emit_expr(prog, ast, mut cg, ea, elem.as_str())
+                    let vt = fresh_tmp(mut cg)
+                    let n = fresh_tmp(mut cg)
+                    let k = fresh_tmp(mut cg)
+                    let mut setup = String.from("  ")
+                    setup.push_str(c_ty(elem.as_str()).as_str()); setup.push_str(" "); setup.push_str(vt.as_str()); setup.push_str(" = "); setup.push_str(v.as_str()); setup.push_str(";\n  size_t ")
+                    setup.push_str(n.as_str()); setup.push_str(" = "); setup.push_str(count.as_str()); setup.push_str(";\n")
+                    emit_stmt(mut cg, setup.as_str())
+                    s.push_str(n.as_str()); s.push_str(");\n  for (size_t ")
+                    s.push_str(k.as_str()); s.push_str(" = 0; "); s.push_str(k.as_str()); s.push_str(" < "); s.push_str(n.as_str()); s.push_str("; ")
+                    s.push_str(k.as_str()); s.push_str("++) "); s.push_str(prefix.as_str()); s.push_str("_push(&"); s.push_str(tmp.as_str()); s.push_str(", "); s.push_str(vt.as_str()); s.push_str(");\n")
+                    emit_stmt(mut cg, s.as_str())
+                    return tmp
+                }
+                s.push_u64_dec(ell.to_u64()); s.push_str(");\n")
+                emit_stmt(mut cg, s.as_str())
+                let mut i = 0u32
+                while i < ell {
+                    let ev = emit_expr(prog, ast, mut cg, ast.expr_ids[(els + i).to_usize()], elem.as_str())
+                    let mut p = String.from("  "); p.push_str(prefix.as_str()); p.push_str("_push(&"); p.push_str(tmp.as_str()); p.push_str(", "); p.push_str(ev.as_str()); p.push_str(");\n")
+                    emit_stmt(mut cg, p.as_str())
+                    i += 1u32
+                }
+                return tmp
+            }
             let at = infer_ty(prog, ast, cg, eid, expected)
             if !at.starts_with("[") || !at.ends_with("]") { return String.from("SLIME_UNSUPPORTED_ARRAY_LITERAL") }
             let (et, al) = split_array_ty(at.as_str())
