@@ -106,7 +106,7 @@ SLIME_DOC_HTML = """<!doctype html>
 
 WEB_WALK_MJS = r"""
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
@@ -125,16 +125,37 @@ const MIME = {
   ".png": "image/png",
 };
 const server = createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  } catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("bad request");
+    return;
+  }
   const rel = urlPath === "/" ? entryFile : urlPath.replace(/^\/+/, "");
   const full = resolve(serveDir, rel);
-  if (!(full === serveDir || full.startsWith(serveDir + sep)) || !existsSync(full) || !statSync(full).isFile()) {
+  let realRoot, realFull;
+  try {
+    realRoot = realpathSync(serveDir);
+    realFull = realpathSync(full);
+  } catch (err) {
+    if (["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "ERR_INVALID_ARG_VALUE"].includes(err?.code)) {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("not found");
+      return;
+    }
+    throw err;
+  }
+  const inLexicalRoot = full === serveDir || full.startsWith(serveDir + sep);
+  const inRealRoot = realFull === realRoot || realFull.startsWith(realRoot + sep);
+  if (!inLexicalRoot || !inRealRoot || !statSync(realFull).isFile()) {
     res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
     res.end("not found");
     return;
   }
-  res.writeHead(200, { "content-type": MIME[extname(full)] || "application/octet-stream" });
-  res.end(readFileSync(full));
+  res.writeHead(200, { "content-type": MIME[extname(realFull)] || "application/octet-stream" });
+  res.end(readFileSync(realFull));
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const { port } = server.address();
@@ -279,11 +300,41 @@ try {
     }
     steps.push("reopen");
   } else if (mode === "orbit") {
-    await waitLoaded("Boolean(document.querySelector('canvas')) && document.getElementById('s')?.textContent !== 'Loading…'");
+    await waitLoaded("Boolean(document.querySelector('canvas')) && document.getElementById('s')?.textContent !== 'Loading…' && Boolean(globalThis.orbitMini)");
     steps.push("loaded:orbit");
-    await evalJs("document.getElementById('p')?.click()");
+    const toggled = await evalJs(`(() => {
+      const btn = document.getElementById("p");
+      if (!btn) throw new Error("missing #p pause button");
+      const before = globalThis.orbitMini.state().paused;
+      btn.click();
+      const after = globalThis.orbitMini.state().paused;
+      const expectedLabel = after ? "Play" : "Pause";
+      if (after === before || btn.textContent !== expectedLabel) {
+        throw new Error(\`#p toggle failed: before=\${before} after=\${after} label=\${btn.textContent}\`);
+      }
+      if (!after) {
+        btn.click();
+        if (!globalThis.orbitMini.state().paused || btn.textContent !== "Play") {
+          throw new Error("second #p click did not pause orbit");
+        }
+      }
+      return { before, after };
+    })()`);
+    if (typeof toggled.after !== "boolean") throw new Error("invalid orbit pause toggle result");
     steps.push("pause");
-    await evalJs("document.getElementById('r')?.click()");
+    const resetCheck = await evalJs(`(() => {
+      const btn = document.getElementById("r");
+      if (!btn) throw new Error("missing #r reset button");
+      if (globalThis.orbitMini.state().steps === 0) globalThis.orbitMini.stepOnce();
+      const beforeSteps = globalThis.orbitMini.state().steps;
+      btn.click();
+      const afterSteps = globalThis.orbitMini.state().steps;
+      if (beforeSteps < 1 || afterSteps !== 0) {
+        throw new Error(\`#r reset failed: before=\${beforeSteps} after=\${afterSteps}\`);
+      }
+      return { beforeSteps, afterSteps };
+    })()`);
+    if (resetCheck.afterSteps !== 0) throw new Error("orbit reset did not zero steps");
     steps.push("reset");
   } else {
     const title = await evalJs("document.title");
@@ -339,7 +390,7 @@ def find_slime_bin(explicit: Path | None = None) -> Path | None:
     if env_bin:
         p = Path(env_bin)
         return p if p.is_file() else None
-    for rel in ("target/release/slime", "target/debug/slime", ".slime-local/shared-64783de0/slime"):
+    for rel in ("target/release/slime", "target/debug/slime"):
         cand = REPO / rel
         if cand.is_file():
             return cand
@@ -502,6 +553,10 @@ def main() -> int:
             ap.error("--app-binary is required for --mode app")
         report = run_app_walk(args.app_binary, hold_ms=args.hold_ms, expect_exit=args.expect_exit)
 
+    leaks = inv_mod.scan_for_leaks(report)
+    if leaks:
+        report["ok"] = False
+        report["leaks"] = leaks
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

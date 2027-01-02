@@ -26,11 +26,7 @@ function findSlimeBin() {
   const idx = process.argv.indexOf("--slime");
   if (idx >= 0 && process.argv[idx + 1]) return path.resolve(process.argv[idx + 1]);
   if (process.env.SLIME_BIN) return path.resolve(process.env.SLIME_BIN);
-  for (const rel of [
-    "target/release/slime",
-    "target/debug/slime",
-    ".slime-local/shared-64783de0/slime",
-  ]) {
+  for (const rel of ["target/release/slime", "target/debug/slime"]) {
     const cand = path.join(REPO, rel);
     if (fs.existsSync(cand)) return cand;
   }
@@ -239,7 +235,7 @@ function main() {
   const outIdx = process.argv.indexOf("--out");
   const outPath = outIdx >= 0 ? process.argv[outIdx + 1] : null;
   const slowdownTrials = intArg("--slowdown-trials", 20);
-  const nullTrials = intArg("--null-trials", 20);
+  const nullTrials = intArg("--null-trials", 100);
   const blocks = intArg("--blocks", 30);
   const iters = intArg("--iters", 4_000_000);
   const slimeBin = findSlimeBin();

@@ -127,7 +127,8 @@ if [ -n "$mode" ]; then
     if [[ "$target" == macos-* ]]; then
       python3 -B tools/toolchain/tests/installed.py "$iso/$name"
     else
-      env -i HOME="$iso/home" PATH="$iso/$name/bin" python3 - "$iso/$name" <<'PY'
+      PYBIN="$(command -v python3)"
+      env -i HOME="$iso/home" PATH="$iso/$name/bin" "$PYBIN" - "$iso/$name" <<'PY'
 import ctypes, subprocess, sys, tempfile
 from pathlib import Path
 
