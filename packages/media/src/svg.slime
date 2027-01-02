@@ -111,6 +111,62 @@ struct SvgFilter {
     saturate: f32,
 }
 
+struct SvgMask {
+    id: String,
+    start: usize,
+    end: usize,
+    alpha_mode: bool,
+}
+
+struct SvgPattern {
+    id: String,
+    start: usize,
+    end: usize,
+    width: f32,
+    height: f32,
+    user_space: bool,
+}
+
+struct SvgMarker {
+    id: String,
+    start: usize,
+    end: usize,
+    ref_x: f32,
+    ref_y: f32,
+    orient_auto: bool,
+    orient_deg: f32,
+    stroke_units: bool,
+    mw: f32,
+    mh: f32,
+}
+
+fn find_mask_idx(masks: [SvgMask], id: str) -> i32 {
+    let mut i = 0usize
+    while i < masks.len() {
+        if masks[i].id.as_str() == id { return i.to_i32() }
+        i += 1usize
+    }
+    -1i32
+}
+
+fn find_pattern_idx(pats: [SvgPattern], id: str) -> i32 {
+    let mut i = 0usize
+    while i < pats.len() {
+        if pats[i].id.as_str() == id { return i.to_i32() }
+        i += 1usize
+    }
+    -1i32
+}
+
+fn find_marker_idx(markers: [SvgMarker], id: str) -> i32 {
+    let mut i = 0usize
+    while i < markers.len() {
+        if markers[i].id.as_str() == id { return i.to_i32() }
+        i += 1usize
+    }
+    -1i32
+}
+
 struct AttrSelector {
     name_lower: String,
     // 0=[attr], 1==, 2=~=, 3=|=, 4=^=, 5=$=, 6=*=
@@ -159,11 +215,17 @@ struct StyleState {
     fill: RgbaColor,
     fill_current: bool,
     fill_grad: i32,
+    fill_pat: i32,
     stroke: RgbaColor,
     stroke_current: bool,
+    stroke_grad: i32,
     stroke_width: f32,
     stroke_linecap: u8,
     stroke_linejoin: u8,
+    stroke_miterlimit: f32,
+    stroke_dash: [f32; 8],
+    stroke_dash_len: u8,
+    stroke_dashoffset: f32,
     opacity: f32,
     fill_opacity: f32,
     stroke_opacity: f32,
@@ -174,6 +236,10 @@ struct StyleState {
     visibility: u8,
     clip_idx: i32,
     filter_idx: i32,
+    mask_idx: i32,
+    marker_start: i32,
+    marker_mid: i32,
+    marker_end: i32,
 }
 
 fn default_style() -> StyleState {
@@ -183,11 +249,17 @@ fn default_style() -> StyleState {
         fill: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: false },
         fill_current: false,
         fill_grad: -1i32,
+        fill_pat: -1i32,
         stroke: RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32, none: true },
         stroke_current: false,
+        stroke_grad: -1i32,
         stroke_width: 1.0f32,
         stroke_linecap: 0u8,
         stroke_linejoin: 0u8,
+        stroke_miterlimit: 4.0f32,
+        stroke_dash: [0.0f32; 8],
+        stroke_dash_len: 0u8,
+        stroke_dashoffset: 0.0f32,
         opacity: 1.0f32,
         fill_opacity: 1.0f32,
         stroke_opacity: 1.0f32,
@@ -198,6 +270,10 @@ fn default_style() -> StyleState {
         visibility: 0u8,
         clip_idx: -1i32,
         filter_idx: -1i32,
+        mask_idx: -1i32,
+        marker_start: -1i32,
+        marker_mid: -1i32,
+        marker_end: -1i32,
     }
 }
 
@@ -350,17 +426,57 @@ fn parse_svg_color(s: str) -> Result<RgbaColor, MediaError> {
         let is_a = s.starts_with("rgba(")
         let start = if is_a { 5usize } else { 4usize }
         let (r, p1) = parse_float_at(b, start)?
-        let (g, p2) = parse_float_at(b, p1)?
-        let (bl, p3) = parse_float_at(b, p2)?
+        let r_pct = p1 < b.len() && b[p1] == 37u8
+        let (g, p2) = parse_float_at(b, if r_pct { p1 + 1usize } else { p1 })?
+        let g_pct = p2 < b.len() && b[p2] == 37u8
+        let (bl, p3) = parse_float_at(b, if g_pct { p2 + 1usize } else { p2 })?
+        let b_pct = p3 < b.len() && b[p3] == 37u8
         let mut a = 1.0f32
         if is_a {
-            let (av, _p4) = parse_float_at(b, p3)?
-            a = clamp(av, 0.0f32, 1.0f32)
+            let (av, p4) = parse_float_at(b, if b_pct { p3 + 1usize } else { p3 })?
+            a = clamp(if p4 < b.len() && b[p4] == 37u8 { av / 100.0f32 } else { av }, 0.0f32, 1.0f32)
         }
         return Ok(RgbaColor {
-            r: clamp(r / 255.0f32, 0.0f32, 1.0f32),
-            g: clamp(g / 255.0f32, 0.0f32, 1.0f32),
-            b: clamp(bl / 255.0f32, 0.0f32, 1.0f32),
+            r: clamp(if r_pct { r / 100.0f32 } else { r / 255.0f32 }, 0.0f32, 1.0f32),
+            g: clamp(if g_pct { g / 100.0f32 } else { g / 255.0f32 }, 0.0f32, 1.0f32),
+            b: clamp(if b_pct { bl / 100.0f32 } else { bl / 255.0f32 }, 0.0f32, 1.0f32),
+            a: a,
+            none: false,
+        })
+    }
+    if s.starts_with("hsl(") || s.starts_with("hsla(") {
+        let is_a = s.starts_with("hsla(")
+        let start = if is_a { 5usize } else { 4usize }
+        let (h_deg, p1) = parse_float_at(b, start)?
+        let (sat_v, p2) = parse_float_at(b, p1)?
+        let p2s = if p2 < b.len() && b[p2] == 37u8 { p2 + 1usize } else { p2 }
+        let (lit_v, p3) = parse_float_at(b, p2s)?
+        let p3s = if p3 < b.len() && b[p3] == 37u8 { p3 + 1usize } else { p3 }
+        let mut a = 1.0f32
+        if is_a {
+            let (av, p4) = parse_float_at(b, p3s)?
+            a = clamp(if p4 < b.len() && b[p4] == 37u8 { av / 100.0f32 } else { av }, 0.0f32, 1.0f32)
+        }
+        let mut h = h_deg - (h_deg / 360.0f32).floor() * 360.0f32
+        if h < 0.0f32 { h += 360.0f32 }
+        let sat = clamp(sat_v / 100.0f32, 0.0f32, 1.0f32)
+        let lit = clamp(lit_v / 100.0f32, 0.0f32, 1.0f32)
+        let c = (1.0f32 - abs(2.0f32 * lit - 1.0f32)) * sat
+        let hp = h / 60.0f32
+        let m2 = hp - (hp / 2.0f32).floor() * 2.0f32
+        let x = c * (1.0f32 - abs(m2 - 1.0f32))
+        let mut r1 = 0.0f32; let mut g1 = 0.0f32; let mut b1 = 0.0f32
+        if hp < 1.0f32 { r1 = c; g1 = x }
+        else if hp < 2.0f32 { r1 = x; g1 = c }
+        else if hp < 3.0f32 { g1 = c; b1 = x }
+        else if hp < 4.0f32 { g1 = x; b1 = c }
+        else if hp < 5.0f32 { r1 = x; b1 = c }
+        else { r1 = c; b1 = x }
+        let m = lit - c * 0.5f32
+        return Ok(RgbaColor {
+            r: clamp(r1 + m, 0.0f32, 1.0f32),
+            g: clamp(g1 + m, 0.0f32, 1.0f32),
+            b: clamp(b1 + m, 0.0f32, 1.0f32),
             a: a,
             none: false,
         })
@@ -850,24 +966,30 @@ fn apply_style_decl(key: str, val: str, base: StyleState, parent: StyleState) ->
         if inh {
             st.fill = parent.fill
             st.fill_grad = parent.fill_grad
+            st.fill_pat = parent.fill_pat
             st.fill_current = false
         } else if vlow == "currentcolor" {
             st.fill_current = true
             st.fill_grad = -1i32
+            st.fill_pat = -1i32
         } else {
             st.fill = parse_svg_color(v)?
             st.fill_current = false
             st.fill_grad = -1i32
+            st.fill_pat = -1i32
         }
     } else if key == "stroke" {
         if inh {
             st.stroke = parent.stroke
+            st.stroke_grad = parent.stroke_grad
             st.stroke_current = false
         } else if vlow == "currentcolor" {
             st.stroke_current = true
+            st.stroke_grad = -1i32
         } else {
             st.stroke = parse_svg_color(v)?
             st.stroke_current = false
+            st.stroke_grad = -1i32
         }
     } else if key == "stroke-width" {
         if inh {
@@ -875,6 +997,49 @@ fn apply_style_decl(key: str, val: str, base: StyleState, parent: StyleState) ->
         } else {
             let w = parse_length(v)?
             if w >= 0.0f32 { st.stroke_width = w }
+        }
+    } else if key == "stroke-miterlimit" {
+        if inh {
+            st.stroke_miterlimit = parent.stroke_miterlimit
+        } else {
+            let (ml, _) = parse_float_at(v.as_bytes(), 0usize)?
+            if ml >= 1.0f32 { st.stroke_miterlimit = ml }
+        }
+    } else if key == "stroke-dasharray" {
+        if inh {
+            st.stroke_dash = parent.stroke_dash
+            st.stroke_dash_len = parent.stroke_dash_len
+        } else if vlow == "none" {
+            st.stroke_dash_len = 0u8
+        } else {
+            let db = v.as_bytes()
+            let mut dp = 0usize
+            let mut arr = [0.0f32; 8]
+            let mut cnt = 0usize
+            let mut sum = 0.0f32
+            while dp < db.len() && cnt < 8usize {
+                dp = skip_ws(db, dp)
+                if dp >= db.len() { break }
+                let (dv, next_p) = parse_float_at(db, dp)?
+                if dv < 0.0f32 { return Err(media_err(.InvalidData, dp, 882u32)) }
+                arr[cnt] = dv
+                sum += dv
+                cnt += 1usize
+                dp = next_p
+            }
+            if sum > 0.0f32 {
+                st.stroke_dash = arr
+                st.stroke_dash_len = cnt.to_u8()
+            } else {
+                st.stroke_dash_len = 0u8
+            }
+        }
+    } else if key == "stroke-dashoffset" {
+        if inh {
+            st.stroke_dashoffset = parent.stroke_dashoffset
+        } else {
+            let (dv, _) = parse_float_at(v.as_bytes(), 0usize)?
+            st.stroke_dashoffset = dv
         }
     } else if key == "stroke-linecap" {
         if inh {
@@ -1652,9 +1817,20 @@ fn collect_matched_rules(
 
 fn apply_filter_to_layer(mut buf: Vec<u8>, w: usize, h: usize, blur_std: f32, has_saturate: bool, saturate: f32) {
     if blur_std > 0.05f32 && w > 0usize && h > 0usize {
-        let rad_f = clamp((blur_std * 1.5f32).ceil(), 1.0f32, 16.0f32)
+        let rad_f = clamp((blur_std * 3.0f32).ceil(), 1.0f32, 16.0f32)
         let rad = rad_f.trunc_i32().to_usize()
-        let span = (rad * 2usize + 1usize).to_f32()
+        let two_s2 = 2.0f32 * blur_std * blur_std
+        let mut weights = [0.0f32; 33]
+        let mut wsum = 0.0f32
+        let mut wi = 0usize
+        while wi <= rad * 2usize {
+            let kf = wi.to_f32() - rad.to_f32()
+            let wt = exp((0.0f32 - kf * kf) / two_s2)
+            weights[wi] = wt
+            wsum += wt
+            wi += 1usize
+        }
+        let inv_w = if wsum > 0.0000001f32 { 1.0f32 / wsum } else { 1.0f32 }
         let mut prem: Vec<f32> = Vec.with_capacity(w * h * 4usize)
         let mut pi = 0usize
         while pi < w * h * 4usize {
@@ -1676,11 +1852,12 @@ fn apply_filter_to_layer(mut buf: Vec<u8>, w: usize, h: usize, blur_std: f32, ha
                     let sx_i = x.to_i32() + k.to_i32() - rad.to_i32()
                     if sx_i >= 0i32 && sx_i < w.to_i32() {
                         let o = (y * w + sx_i.to_usize()) * 4usize
-                        sr += prem[o]; sg += prem[o + 1usize]; sb += prem[o + 2usize]; sa += prem[o + 3usize]
+                        let wt = weights[k]
+                        sr += prem[o] * wt; sg += prem[o + 1usize] * wt; sb += prem[o + 2usize] * wt; sa += prem[o + 3usize] * wt
                     }
                     k += 1usize
                 }
-                horiz.push(sr / span); horiz.push(sg / span); horiz.push(sb / span); horiz.push(sa / span)
+                horiz.push(sr * inv_w); horiz.push(sg * inv_w); horiz.push(sb * inv_w); horiz.push(sa * inv_w)
                 x += 1usize
             }
             y += 1usize
@@ -1695,18 +1872,19 @@ fn apply_filter_to_layer(mut buf: Vec<u8>, w: usize, h: usize, blur_std: f32, ha
                     let sy_i = y.to_i32() + k.to_i32() - rad.to_i32()
                     if sy_i >= 0i32 && sy_i < h.to_i32() {
                         let o = (sy_i.to_usize() * w + x) * 4usize
-                        sr += horiz[o]; sg += horiz[o + 1usize]; sb += horiz[o + 2usize]; sa += horiz[o + 3usize]
+                        let wt = weights[k]
+                        sr += horiz[o] * wt; sg += horiz[o + 1usize] * wt; sb += horiz[o + 2usize] * wt; sa += horiz[o + 3usize] * wt
                     }
                     k += 1usize
                 }
-                let a = sa / span
+                let a = sa * inv_w
                 let dst = (y * w + x) * 4usize
                 if a <= 0.00001f32 {
                     buf[dst] = 0u8; buf[dst + 1usize] = 0u8; buf[dst + 2usize] = 0u8; buf[dst + 3usize] = 0u8
                 } else {
-                    buf[dst] = clamp((sr / span) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
-                    buf[dst + 1usize] = clamp((sg / span) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
-                    buf[dst + 2usize] = clamp((sb / span) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    buf[dst] = clamp((sr * inv_w) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    buf[dst + 1usize] = clamp((sg * inv_w) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+                    buf[dst + 2usize] = clamp((sb * inv_w) / a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
                     buf[dst + 3usize] = clamp(a * 255.0f32 + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
                 }
                 x += 1usize
@@ -1943,6 +2121,9 @@ fn apply_style_attrs(
     grads: [SvgGradient],
     clips: [SvgClip],
     filters: [SvgFilter],
+    masks: [SvgMask],
+    pats: [SvgPattern],
+    markers: [SvgMarker],
     rules: [CssRule],
     events: [XmlEvent],
     ancestors: [AncestorNode],
@@ -1982,12 +2163,15 @@ fn apply_style_attrs(
             if is_inherit(v) {
                 st.fill = parent.fill
                 st.fill_grad = parent.fill_grad
+                st.fill_pat = parent.fill_pat
                 st.fill_current = false
             } else if let Some(gid) = parse_local_url_id(v)? {
                 let gidx = find_gradient_idx(grads, gid.as_str())
+                let pidx = if gidx < 0i32 { find_pattern_idx(pats, gid.as_str()) } else { -1i32 }
                 st.fill_grad = gidx
+                st.fill_pat = pidx
                 st.fill_current = false
-                if gidx < 0i32 {
+                if gidx < 0i32 && pidx < 0i32 {
                     st.fill = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
                 }
             } else {
@@ -1998,19 +2182,24 @@ fn apply_style_attrs(
                     st.fill_current = false
                 }
                 st.fill_grad = -1i32
+                st.fill_pat = -1i32
             }
         } else if k == "stroke" {
             if is_inherit(v) {
                 st.stroke = parent.stroke
+                st.stroke_grad = parent.stroke_grad
                 st.stroke_current = false
-            } else if let Some(_gid) = parse_local_url_id(v)? {
+            } else if let Some(gid) = parse_local_url_id(v)? {
+                st.stroke_grad = find_gradient_idx(grads, gid.as_str())
                 st.stroke = RgbaColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32, none: true }
                 st.stroke_current = false
             } else if is_current_color(v) {
                 st.stroke_current = true
+                st.stroke_grad = -1i32
             } else {
                 st.stroke = parse_svg_color(v)?
                 st.stroke_current = false
+                st.stroke_grad = -1i32
             }
         } else if k == "clip-path" {
             if v == "none" {
@@ -2028,6 +2217,25 @@ fn apply_style_attrs(
             } else {
                 return Err(media_err(.SecurityViolation, 0usize, 832u32))
             }
+        } else if k == "mask" {
+            if v == "none" {
+                st.mask_idx = -1i32
+            } else if let Some(mid) = parse_local_url_id(v)? {
+                st.mask_idx = find_mask_idx(masks, mid.as_str())
+            } else {
+                return Err(media_err(.SecurityViolation, 0usize, 832u32))
+            }
+        } else if k == "marker-start" || k == "marker-mid" || k == "marker-end" {
+            let idx = if v == "none" {
+                -1i32
+            } else if let Some(mid) = parse_local_url_id(v)? {
+                find_marker_idx(markers, mid.as_str())
+            } else {
+                return Err(media_err(.SecurityViolation, 0usize, 832u32))
+            }
+            if k == "marker-start" { st.marker_start = idx }
+            else if k == "marker-mid" { st.marker_mid = idx }
+            else { st.marker_end = idx }
         } else {
             st = apply_style_decl(k, v, st, parent)?
         }
@@ -2186,6 +2394,7 @@ fn push_stroke_polyline(
     half_w_f32: f32,
     linecap: u8,
     linejoin: u8,
+    miterlimit: f32,
     max_segs: usize,
 ) -> Result<(), MediaError> {
     if !(half_w_f32 > 0.0f32) || pts.len() < 2usize { return Ok(()) }
@@ -2297,7 +2506,7 @@ fn push_stroke_polyline(
                     let raw = (abs(dang) / (pi / 16.0f64)).ceil()
                     let steps = if !(raw >= 2.0f64) { 2usize } else if raw >= 16.0f64 { 16usize } else { raw.trunc_i32().to_usize() }
                     push_arc_fan(mut edges, xf, vx, vy, hw, ang1, dang, steps, max_segs)?
-                } else if linejoin == 0u8 && (1.0f64 + dot) >= 0.125f64 {
+                } else if linejoin == 0u8 && (1.0f64 + dot) >= 2.0f64 / ((if miterlimit > 1.0f32 { miterlimit.to_f64() } else { 1.0f64 }) * (if miterlimit > 1.0f32 { miterlimit.to_f64() } else { 1.0f64 })) {
                     // Default SVG stroke-miterlimit is 4.0: sqrt(2 / (1 + dot)) <= 4 <=> 1 + dot >= 0.125.
                     let s = ((bx - ax) * toy - (by - ay) * tox) / turn
                     let mx = (ax + s * tix).to_f32()
@@ -2640,8 +2849,8 @@ fn rasterize_edges_paint(
             winding += ws[p]
             let inside = if even_odd { (winding & 1i32) != 0i32 } else { winding != 0i32 }
             if inside {
-                let x0 = clamp_coord_to_i32(xs[p], width, true).to_usize()
-                let x1 = clamp_coord_to_i32(xs[p + 1usize], width, true).to_usize()
+                let x0 = clamp_coord_to_i32(xs[p] - 0.5f32, width, true).to_usize()
+                let x1 = clamp_coord_to_i32(xs[p + 1usize] - 0.5f32, width, true).to_usize()
                 let mut x = x0
                 while x < x1 {
                     let dst_i = (y * width + x) * 4usize
@@ -3048,6 +3257,569 @@ fn push_ellipse_edges(mut edges: Vec<Edge>, xf: Affine2d, cx: f32, cy: f32, rx: 
     Ok(())
 }
 
+fn dash_polyline(pts: [Vec2], closed: bool, dash: [f32; 8], dash_len_u8: u8, dash_off: f32) -> Vec<Subpath> {
+    let mut out: Vec<Subpath> = Vec.new()
+    let dl = dash_len_u8.to_usize()
+    if dl == 0usize || pts.len() < 2usize {
+        let mut copy: Vec<Vec2> = Vec.with_capacity(pts.len())
+        for k in 0usize..pts.len() { copy.push(pts[k]) }
+        out.push(Subpath { pts: copy, closed: closed })
+        return out
+    }
+    let pat_len = if (dl & 1usize) == 1usize { dl * 2usize } else { dl }
+    let mut pat = [0.0f32; 16]
+    let mut period = 0.0f32
+    for i in 0usize..pat_len {
+        let v = dash[i % dl]
+        pat[i] = v
+        period += v
+    }
+    if !(period > 0.0001f32) {
+        let mut copy: Vec<Vec2> = Vec.with_capacity(pts.len())
+        for k in 0usize..pts.len() { copy.push(pts[k]) }
+        out.push(Subpath { pts: copy, closed: closed })
+        return out
+    }
+    let mut off = dash_off - (dash_off / period).floor() * period
+    if off < 0.0f32 { off += period }
+    let mut pat_i = 0usize
+    let mut rem = pat[0usize]
+    let mut draw = true
+    while off > 0.0f32 {
+        if off < rem {
+            rem -= off
+            off = 0.0f32
+        } else {
+            off -= rem
+            pat_i = (pat_i + 1usize) % pat_len
+            rem = pat[pat_i]
+            draw = !draw
+        }
+    }
+    let seg_count = if closed { pts.len() } else { pts.len() - 1usize }
+    let mut cur: Vec<Vec2> = Vec.new()
+    for si in 0usize..seg_count {
+        let p0 = pts[si]
+        let p1 = pts[(si + 1usize) % pts.len()]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let seg_len = sqrt(dx * dx + dy * dy)
+        if !(seg_len > 0.00001f32) { continue }
+        let mut t = 0.0f32
+        let mut guard = 0usize
+        while t < seg_len && guard < 4096usize {
+            guard += 1usize
+            let step = if rem < (seg_len - t) { rem } else { seg_len - t }
+            let t1 = t + step
+            let ax = p0.x + dx * (t / seg_len)
+            let ay = p0.y + dy * (t / seg_len)
+            let bx = p0.x + dx * (t1 / seg_len)
+            let by = p0.y + dy * (t1 / seg_len)
+            if draw && step > 0.00001f32 {
+                if cur.len() == 0usize {
+                    cur.push(Vec2 { x: ax, y: ay })
+                }
+                cur.push(Vec2 { x: bx, y: by })
+            }
+            rem -= step
+            t = t1
+            if rem <= 0.00001f32 {
+                if draw && cur.len() >= 2usize {
+                    out.push(Subpath { pts: cur, closed: false })
+                    cur = Vec.new()
+                }
+                pat_i = (pat_i + 1usize) % pat_len
+                rem = pat[pat_i]
+                draw = !draw
+            }
+        }
+    }
+    if draw && cur.len() >= 2usize {
+        out.push(Subpath { pts: cur, closed: false })
+    }
+    out
+}
+
+fn rasterize_edges_pattern(
+    edges: [Edge],
+    width: usize,
+    height: usize,
+    tile: [u8],
+    pw: usize,
+    ph: usize,
+    xf: Affine2d,
+    bmin_x: f32,
+    bmin_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    alpha_mul: f32,
+    even_odd: bool,
+    mut rgba: Vec<u8>,
+) {
+    if edges.len() == 0usize || pw == 0usize || ph == 0usize { return }
+    let (inv_ok, inv_xf) = affine_inverse(xf)
+    if !inv_ok { return }
+    let mut min_y = height.to_f32()
+    let mut max_y = 0.0f32
+    for i in 0usize..edges.len() {
+        let e = edges[i]
+        let lo = if e.y0 < e.y1 { e.y0 } else { e.y1 }
+        let hi = if e.y0 > e.y1 { e.y0 } else { e.y1 }
+        if lo < min_y { min_y = lo }
+        if hi > max_y { max_y = hi }
+    }
+    let y_start = clamp_coord_to_i32(min_y, height, false).to_usize()
+    let y_end_raw = clamp_coord_to_i32(max_y, height, true)
+    let y_end = if y_end_raw < height.to_i32() { (y_end_raw + 1i32).to_usize() } else { height }
+    let pw_f = pw.to_f32()
+    let ph_f = ph.to_f32()
+    let mut y = y_start
+    while y < y_end {
+        let sy = y.to_f32() + 0.5f32
+        let mut xs: Vec<f32> = Vec.new()
+        let mut ws: Vec<i32> = Vec.new()
+        for i in 0usize..edges.len() {
+            let e = edges[i]
+            if (e.y0 <= sy && e.y1 > sy) || (e.y1 <= sy && e.y0 > sy) {
+                let t = (sy - e.y0) / (e.y1 - e.y0)
+                xs.push(e.x0 + t * (e.x1 - e.x0))
+                ws.push(if e.y1 > e.y0 { 1i32 } else { -1i32 })
+            }
+        }
+        let mut k = 1usize
+        while k < xs.len() {
+            let kx = xs[k]; let kw = ws[k]
+            let mut j = k
+            while j > 0usize && xs[j - 1usize] > kx {
+                xs[j] = xs[j - 1usize]; ws[j] = ws[j - 1usize]; j -= 1usize
+            }
+            xs[j] = kx; ws[j] = kw; k += 1usize
+        }
+        let mut winding = 0i32
+        let mut p = 0usize
+        while p + 1usize < xs.len() {
+            winding += ws[p]
+            let inside = if even_odd { (winding & 1i32) != 0i32 } else { winding != 0i32 }
+            if inside {
+                let x0 = clamp_coord_to_i32(xs[p] - 0.5f32, width, true).to_usize()
+                let x1 = clamp_coord_to_i32(xs[p + 1usize] - 0.5f32, width, true).to_usize()
+                let mut x = x0
+                while x < x1 {
+                    let (ox, oy) = affine_apply(inv_xf, x.to_f32() + 0.5f32, sy)
+                    let mut tx = (ox - bmin_x) * scale_x
+                    let mut ty = (oy - bmin_y) * scale_y
+                    tx = tx - (tx / pw_f).floor() * pw_f
+                    ty = ty - (ty / ph_f).floor() * ph_f
+                    let xi = (tx.trunc_i32().to_usize()) % pw
+                    let yi = (ty.trunc_i32().to_usize()) % ph
+                    let ti = (yi * pw + xi) * 4usize
+                    let ta = tile[ti + 3usize].to_f32() / 255.0f32
+                    if ta > 0.0f32 {
+                        let dst_i = (y * width + x) * 4usize
+                        composite_rgba_pixel(
+                            mut rgba, dst_i,
+                            tile[ti].to_f32() / 255.0f32,
+                            tile[ti + 1usize].to_f32() / 255.0f32,
+                            tile[ti + 2usize].to_f32() / 255.0f32,
+                            ta * alpha_mul,
+                        )
+                    }
+                    x += 1usize
+                }
+            }
+            p += 1usize
+        }
+        y += 1usize
+    }
+}
+
+fn paint_edges_styled(
+    edges: [Edge],
+    width: usize,
+    height: usize,
+    st: StyleState,
+    grads: [SvgGradient],
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    masks: [SvgMask],
+    pats: [SvgPattern],
+    markers: [SvgMarker],
+    rules: [CssRule],
+    events: [XmlEvent],
+    bmin_x: f32,
+    bmin_y: f32,
+    bw: f32,
+    bh: f32,
+    limits: MediaLimits,
+    ref_depth: usize,
+    mut rgba: Vec<u8>,
+) -> Result<(), MediaError> {
+    if st.fill_pat >= 0i32 && st.fill_pat.to_usize() < pats.len() {
+        let p_i = st.fill_pat.to_usize()
+        let p_start = pats[p_i].start
+        let p_end = pats[p_i].end
+        let p_w = pats[p_i].width
+        let p_h = pats[p_i].height
+        let p_user = pats[p_i].user_space
+        let pw_f = if p_user { p_w } else { p_w * bw }
+        let ph_f = if p_user { p_h } else { p_h * bh }
+        if !(pw_f > 0.0f32 && ph_f > 0.0f32) { return Ok(()) }
+        let pw = clamp(pw_f.round(), 1.0f32, limits.max_width.to_f32()).trunc_i32().to_usize()
+        let ph = clamp(ph_f.round(), 1.0f32, limits.max_height.to_f32()).trunc_i32().to_usize()
+        let bytes = validate_image_rgba_bytes(pw.to_u32(), ph.to_u32(), limits, p_start)?
+        let mut tile = alloc_zeroed_bytes(bytes)
+        let mut pst = default_style()
+        if !p_user {
+            pst.transform = Affine2d { a: pw.to_f32(), b: 0.0f32, c: 0.0f32, d: ph.to_f32(), e: 0.0f32, f: 0.0f32 }
+        }
+        render_svg_subtree(
+            events, p_start + 1usize, p_end, pst, pw, ph,
+            grads, clips, filters, masks, pats, markers, rules, limits, ref_depth + 1usize, mut tile,
+        )?
+        let ox0 = if p_user { 0.0f32 } else { bmin_x }
+        let oy0 = if p_user { 0.0f32 } else { bmin_y }
+        rasterize_edges_pattern(
+            edges, width, height, tile.as_slice(), pw, ph,
+            st.transform, ox0, oy0, 1.0f32, 1.0f32,
+            st.opacity * st.fill_opacity, st.even_odd, mut rgba,
+        )
+        return Ok(())
+    }
+    rasterize_edges_paint(
+        edges, width, height, st.fill, st.fill_grad, grads,
+        st.transform, bmin_x, bmin_y, bw, bh, st.opacity * st.fill_opacity, st.even_odd, mut rgba,
+    )
+    Ok(())
+}
+
+fn stroke_polyline_styled(
+    pts: [Vec2],
+    closed: bool,
+    width: usize,
+    height: usize,
+    st: StyleState,
+    grads: [SvgGradient],
+    bmin_x: f32,
+    bmin_y: f32,
+    bw: f32,
+    bh: f32,
+    limits: MediaLimits,
+    mut rgba: Vec<u8>,
+) -> Result<(), MediaError> {
+    let has_grad = st.stroke_grad >= 0i32 && st.stroke_grad.to_usize() < grads.len()
+    if (!has_grad && st.stroke.none) || !(st.stroke_width > 0.0f32) || pts.len() < 2usize {
+        return Ok(())
+    }
+    let hw = st.stroke_width * 0.5f32
+    let mut se: Vec<Edge> = Vec.new()
+    if st.stroke_dash_len > 0u8 {
+        let dashes = dash_polyline(pts, closed, st.stroke_dash, st.stroke_dash_len, st.stroke_dashoffset)
+        for di in 0usize..dashes.len() {
+            push_stroke_polyline(
+                mut se, st.transform, dashes[di].pts.as_slice(), dashes[di].closed,
+                hw, st.stroke_linecap, st.stroke_linejoin, st.stroke_miterlimit, limits.max_svg_segments,
+            )?
+        }
+    } else {
+        push_stroke_polyline(
+            mut se, st.transform, pts, closed,
+            hw, st.stroke_linecap, st.stroke_linejoin, st.stroke_miterlimit, limits.max_svg_segments,
+        )?
+    }
+    rasterize_edges_paint(
+        se.as_slice(), width, height, st.stroke, st.stroke_grad, grads,
+        st.transform, bmin_x, bmin_y, bw, bh, st.opacity * st.stroke_opacity, false, mut rgba,
+    )
+    Ok(())
+}
+
+fn apply_marker_at(
+    marker_idx: i32,
+    vx: f32, vy: f32,
+    angle: f32,
+    st: StyleState,
+    width: usize,
+    height: usize,
+    grads: [SvgGradient],
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    masks: [SvgMask],
+    pats: [SvgPattern],
+    markers: [SvgMarker],
+    rules: [CssRule],
+    events: [XmlEvent],
+    limits: MediaLimits,
+    ref_depth: usize,
+    mut rgba: Vec<u8>,
+) -> Result<(), MediaError> {
+    if marker_idx < 0i32 || marker_idx.to_usize() >= markers.len() { return Ok(()) }
+    let mi = marker_idx.to_usize()
+    let m_start = markers[mi].start
+    let m_end = markers[mi].end
+    let m_rx = markers[mi].ref_x
+    let m_ry = markers[mi].ref_y
+    let m_auto = markers[mi].orient_auto
+    let m_deg = markers[mi].orient_deg
+    let m_stroke = markers[mi].stroke_units
+    let ang = if m_auto { angle } else { m_deg * 0.017453292519943295f32 }
+    let sc = if m_stroke { st.stroke_width } else { 1.0f32 }
+    let c = cos(ang) * sc
+    let s = sin(ang) * sc
+    let mxf = Affine2d {
+        a: c, b: s, c: 0.0f32 - s, d: c,
+        e: vx - (c * m_rx - s * m_ry),
+        f: vy - (s * m_rx + c * m_ry),
+    }
+    let mut mst = default_style()
+    mst.transform = affine_mul(st.transform, mxf)
+    mst.opacity = st.opacity
+    mst.color = st.color
+    render_svg_subtree(
+        events, m_start + 1usize, m_end, mst, width, height,
+        grads, clips, filters, masks, pats, markers, rules, limits, ref_depth + 1usize, mut rgba,
+    )
+}
+
+fn apply_markers(
+    pts: [Vec2],
+    closed: bool,
+    st: StyleState,
+    width: usize,
+    height: usize,
+    grads: [SvgGradient],
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    masks: [SvgMask],
+    pats: [SvgPattern],
+    markers: [SvgMarker],
+    rules: [CssRule],
+    events: [XmlEvent],
+    limits: MediaLimits,
+    ref_depth: usize,
+    mut rgba: Vec<u8>,
+) -> Result<(), MediaError> {
+    if pts.len() < 2usize { return Ok(()) }
+    if st.marker_start < 0i32 && st.marker_mid < 0i32 && st.marker_end < 0i32 { return Ok(()) }
+    if st.marker_start >= 0i32 {
+        let a = atan2_f64((pts[1usize].y - pts[0usize].y).to_f64(), (pts[1usize].x - pts[0usize].x).to_f64()).to_f32()
+        apply_marker_at(st.marker_start, pts[0usize].x, pts[0usize].y, a, st, width, height, grads, clips, filters, masks, pats, markers, rules, events, limits, ref_depth, mut rgba)?
+    }
+    if st.marker_mid >= 0i32 && pts.len() >= 3usize {
+        let mut k = 1usize
+        while k + 1usize < pts.len() {
+            let a = atan2_f64((pts[k + 1usize].y - pts[k - 1usize].y).to_f64(), (pts[k + 1usize].x - pts[k - 1usize].x).to_f64()).to_f32()
+            apply_marker_at(st.marker_mid, pts[k].x, pts[k].y, a, st, width, height, grads, clips, filters, masks, pats, markers, rules, events, limits, ref_depth, mut rgba)?
+            k += 1usize
+        }
+    }
+    if st.marker_end >= 0i32 {
+        let last = pts.len() - 1usize
+        let prev = if closed { 0usize } else { last - 1usize }
+        let a = if closed {
+            atan2_f64((pts[0usize].y - pts[last].y).to_f64(), (pts[0usize].x - pts[last].x).to_f64()).to_f32()
+        } else {
+            atan2_f64((pts[last].y - pts[prev].y).to_f64(), (pts[last].x - pts[prev].x).to_f64()).to_f32()
+        }
+        apply_marker_at(st.marker_end, pts[last].x, pts[last].y, a, st, width, height, grads, clips, filters, masks, pats, markers, rules, events, limits, ref_depth, mut rgba)?
+    }
+    Ok(())
+}
+
+fn apply_mask_to_layer(
+    mut layer: Vec<u8>,
+    w: usize,
+    h: usize,
+    mask_idx: i32,
+    grads: [SvgGradient],
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    masks: [SvgMask],
+    pats: [SvgPattern],
+    markers: [SvgMarker],
+    rules: [CssRule],
+    events: [XmlEvent],
+    limits: MediaLimits,
+    ref_depth: usize,
+) -> Result<(), MediaError> {
+    if mask_idx < 0i32 || mask_idx.to_usize() >= masks.len() { return Ok(()) }
+    let mi = mask_idx.to_usize()
+    let m_start = masks[mi].start
+    let m_end = masks[mi].end
+    let m_alpha = masks[mi].alpha_mode
+    let mut mbuf = alloc_zeroed_bytes(layer.len())
+    render_svg_subtree(
+        events, m_start + 1usize, m_end, default_style(), w, h,
+        grads, clips, filters, masks, pats, markers, rules, limits, ref_depth + 1usize, mut mbuf,
+    )?
+    let mut i = 0usize
+    while i < layer.len() {
+        let ma = mbuf[i + 3usize].to_f32() / 255.0f32
+        let mf = if m_alpha {
+            ma
+        } else {
+            let lum = 0.2126f32 * (mbuf[i].to_f32() / 255.0f32) +
+                0.7152f32 * (mbuf[i + 1usize].to_f32() / 255.0f32) +
+                0.0722f32 * (mbuf[i + 2usize].to_f32() / 255.0f32)
+            lum * ma
+        }
+        let na = clamp(layer[i + 3usize].to_f32() * mf + 0.5f32, 0.0f32, 255.0f32).trunc_i32().to_u8()
+        layer[i + 3usize] = na
+        i += 4usize
+    }
+    Ok(())
+}
+
+fn render_svg_subtree(
+    events: [XmlEvent],
+    start_ev: usize,
+    end_ev: usize,
+    init_st: StyleState,
+    w: usize,
+    h: usize,
+    grads: [SvgGradient],
+    clips: [SvgClip],
+    filters: [SvgFilter],
+    masks: [SvgMask],
+    pats: [SvgPattern],
+    markers: [SvgMarker],
+    rules: [CssRule],
+    limits: MediaLimits,
+    ref_depth: usize,
+    mut rgba: Vec<u8>,
+) -> Result<(), MediaError> {
+    if ref_depth > 4usize {
+        return Err(media_err(.DepthExceeded, start_ev, 880u32))
+    }
+    let mut stack: Vec<StyleState> = Vec.new()
+    stack.push(init_st)
+    let mut ancestors: Vec<AncestorNode> = Vec.new()
+    let mut sibling_stack: Vec<Vec<usize>> = Vec.new()
+    sibling_stack.push(Vec.new())
+    let mut i = start_ev
+    while i < end_ev && i < events.len() {
+        match events[i] {
+            .StartElem { name, attrs, self_closing } => {
+                let tag_low = normalize_tag_local_lower(name.as_str())
+                let tag = tag_low.as_str()
+                let parent = stack[stack.len() - 1usize]
+                let cur_depth = ancestors.len()
+                let cur_sib = sibling_stack[cur_depth].len()
+                let st = apply_style_attrs(
+                    attrs.as_slice(), parent, grads, clips, filters, masks, pats, markers,
+                    rules, events, ancestors.as_slice(), sibling_stack.as_slice(), i, tag, false,
+                )?
+                if st.visibility == 0u8 {
+                    if tag == "rect" {
+                        let x = if let Some(v) = find_attr(attrs.as_slice(), "x") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let y = if let Some(v) = find_attr(attrs.as_slice(), "y") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let rw = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let rh = if let Some(v) = find_attr(attrs.as_slice(), "height") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if rw > 0.0f32 && rh > 0.0f32 {
+                            let mut fe: Vec<Edge> = Vec.new()
+                            push_edge(mut fe, st.transform, x, y, x + rw, y, limits.max_svg_segments)?
+                            push_edge(mut fe, st.transform, x + rw, y, x + rw, y + rh, limits.max_svg_segments)?
+                            push_edge(mut fe, st.transform, x + rw, y + rh, x, y + rh, limits.max_svg_segments)?
+                            push_edge(mut fe, st.transform, x, y + rh, x, y, limits.max_svg_segments)?
+                            paint_edges_styled(fe.as_slice(), w, h, st, grads, clips, filters, masks, pats, markers, rules, events, x, y, rw, rh, limits, ref_depth, mut rgba)?
+                            let pts = [Vec2 { x: x, y: y }, Vec2 { x: x + rw, y: y }, Vec2 { x: x + rw, y: y + rh }, Vec2 { x: x, y: y + rh }]
+                            stroke_polyline_styled(pts, true, w, h, st, grads, x, y, rw, rh, limits, mut rgba)?
+                        }
+                    } else if tag == "circle" {
+                        let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let r = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if r > 0.0f32 {
+                            let mut fe: Vec<Edge> = Vec.new()
+                            push_ellipse_edges(mut fe, st.transform, cx, cy, r, r, limits.max_svg_segments)?
+                            paint_edges_styled(fe.as_slice(), w, h, st, grads, clips, filters, masks, pats, markers, rules, events, cx - r, cy - r, r * 2.0f32, r * 2.0f32, limits, ref_depth, mut rgba)?
+                        }
+                    } else if tag == "ellipse" {
+                        let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let cy = if let Some(v) = find_attr(attrs.as_slice(), "cy") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let rx = if let Some(v) = find_attr(attrs.as_slice(), "rx") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let ry = if let Some(v) = find_attr(attrs.as_slice(), "ry") { parse_length(v.as_str())? } else { 0.0f32 }
+                        if rx > 0.0f32 && ry > 0.0f32 {
+                            let mut fe: Vec<Edge> = Vec.new()
+                            push_ellipse_edges(mut fe, st.transform, cx, cy, rx, ry, limits.max_svg_segments)?
+                            paint_edges_styled(fe.as_slice(), w, h, st, grads, clips, filters, masks, pats, markers, rules, events, cx - rx, cy - ry, rx * 2.0f32, ry * 2.0f32, limits, ref_depth, mut rgba)?
+                        }
+                    } else if tag == "line" {
+                        let x1 = if let Some(v) = find_attr(attrs.as_slice(), "x1") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let y1 = if let Some(v) = find_attr(attrs.as_slice(), "y1") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let x2 = if let Some(v) = find_attr(attrs.as_slice(), "x2") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let y2 = if let Some(v) = find_attr(attrs.as_slice(), "y2") { parse_length(v.as_str())? } else { 0.0f32 }
+                        let pts = [Vec2 { x: x1, y: y1 }, Vec2 { x: x2, y: y2 }]
+                        stroke_polyline_styled(pts, false, w, h, st, grads, x1, y1, x2 - x1, y2 - y1, limits, mut rgba)?
+                    } else if tag == "polygon" || tag == "polyline" {
+                        if let Some(pts_attr) = find_attr(attrs.as_slice(), "points") {
+                            let pb = pts_attr.as_str().as_bytes()
+                            let mut pi = 0usize
+                            let mut pts: Vec<Vec2> = Vec.new()
+                            while pi < pb.len() {
+                                pi = skip_ws(pb, pi)
+                                if pi >= pb.len() { break }
+                                let (px, p1) = parse_float_at(pb, pi)?
+                                let (py, p2) = parse_float_at(pb, p1)?
+                                pts.push(Vec2 { x: px, y: py })
+                                pi = p2
+                            }
+                            if pts.len() >= 2usize {
+                                let mut raw: Vec<Edge> = Vec.new()
+                                let mut fe: Vec<Edge> = Vec.new()
+                                for k in 0usize..(pts.len() - 1usize) {
+                                    push_edge_raw(mut raw, affine_identity(), pts[k].x, pts[k].y, pts[k + 1usize].x, pts[k + 1usize].y, limits.max_svg_segments)?
+                                    push_edge(mut fe, st.transform, pts[k].x, pts[k].y, pts[k + 1usize].x, pts[k + 1usize].y, limits.max_svg_segments)?
+                                }
+                                let is_poly = tag == "polygon" && pts.len() >= 3usize
+                                if is_poly {
+                                    let lp = pts[pts.len() - 1usize]
+                                    push_edge_raw(mut raw, affine_identity(), lp.x, lp.y, pts[0usize].x, pts[0usize].y, limits.max_svg_segments)?
+                                    push_edge(mut fe, st.transform, lp.x, lp.y, pts[0usize].x, pts[0usize].y, limits.max_svg_segments)?
+                                }
+                                let (bx, by, bw, bh) = edges_bounds(raw.as_slice())
+                                if is_poly {
+                                    paint_edges_styled(fe.as_slice(), w, h, st, grads, clips, filters, masks, pats, markers, rules, events, bx, by, bw, bh, limits, ref_depth, mut rgba)?
+                                }
+                                stroke_polyline_styled(pts.as_slice(), is_poly, w, h, st, grads, bx, by, bw, bh, limits, mut rgba)?
+                            }
+                        }
+                    } else if tag == "path" {
+                        if let Some(d) = find_attr(attrs.as_slice(), "d") {
+                            let (raw, subpaths) = parse_path_edges(d.as_str(), affine_identity(), limits.max_svg_segments)?
+                            let mut fe: Vec<Edge> = Vec.new()
+                            for fi in 0usize..raw.len() {
+                                let e = raw[fi]
+                                push_edge(mut fe, st.transform, e.x0, e.y0, e.x1, e.y1, limits.max_svg_segments)?
+                            }
+                            let (bx, by, bw, bh) = edges_bounds(raw.as_slice())
+                            paint_edges_styled(fe.as_slice(), w, h, st, grads, clips, filters, masks, pats, markers, rules, events, bx, by, bw, bh, limits, ref_depth, mut rgba)?
+                            for spi in 0usize..subpaths.len() {
+                                stroke_polyline_styled(subpaths[spi].pts.as_slice(), subpaths[spi].closed, w, h, st, grads, bx, by, bw, bh, limits, mut rgba)?
+                            }
+                        }
+                    }
+                }
+                sibling_stack[cur_depth].push(i)
+                if !self_closing {
+                    stack.push(st)
+                    let aid = match find_attr_ci(attrs.as_slice(), "id") { Some(v) => v, None => String.new() }
+                    let acls = match find_attr_ci(attrs.as_slice(), "class") { Some(v) => v, None => String.new() }
+                    ancestors.push(AncestorNode { ev_idx: i, tag: String.from(tag), id: aid, classes: acls, sib_pos: cur_sib, is_last: false })
+                    sibling_stack.push(Vec.new())
+                }
+            }
+            .EndElem { name: _ } => {
+                if stack.len() > 1usize { let _ = stack.pop() }
+                if ancestors.len() > 0usize { let _ = ancestors.pop() }
+                if sibling_stack.len() > 1usize { let _ = sibling_stack.pop() }
+            }
+            .Text(_) => {}
+        }
+        i += 1usize
+    }
+    Ok(())
+}
+
 /// Parses and rasterizes an SVG document to RGBA8 with strict XML, security, and memory limits.
 pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError> {
     if src.len() == 0usize {
@@ -3081,6 +3853,9 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
     let mut grads: Vec<SvgGradient> = Vec.new()
     let mut clips: Vec<SvgClip> = Vec.new()
     let mut filters: Vec<SvgFilter> = Vec.new()
+    let mut masks: Vec<SvgMask> = Vec.new()
+    let mut patterns: Vec<SvgPattern> = Vec.new()
+    let mut markers: Vec<SvgMarker> = Vec.new()
     let mut rules: Vec<CssRule> = Vec.new()
     let mut defs_depth = 0usize
     let mut cur_grad: i32 = -1i32
@@ -3148,6 +3923,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                 let parent = if stack.len() > 0usize { stack[stack.len() - 1usize] } else { default_style() }
                 let mut st = apply_style_attrs(
                     attrs.as_slice(), parent, grads.as_slice(), clips.as_slice(), filters.as_slice(),
+                    masks.as_slice(), patterns.as_slice(), markers.as_slice(),
                     rules.as_slice(), events.as_slice(), ancestors.as_slice(), sibling_stack.as_slice(),
                     i, tag, cur_is_last,
                 )?
@@ -3193,10 +3969,8 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     let out_bytes = validate_image_rgba_bytes(width, height, limits, i)?
                     rgba = alloc_zeroed_bytes(out_bytes)
                     if has_vb {
-                        let sx = width.to_f32() / vb_w
-                        let sy = height.to_f32() / vb_h
-                        let t = Affine2d { a: sx, b: 0.0f32, c: 0.0f32, d: sy, e: (0.0f32 - vb_x) * sx, f: (0.0f32 - vb_y) * sy }
-                        st.transform = affine_mul(st.transform, t)
+                        let view = symbol_viewbox(attrs.as_slice(), width.to_f32(), height.to_f32(), i)?
+                        st.transform = affine_mul(st.transform, view)
                     }
                     user_width = if has_vb { vb_w } else { w_f }
                     user_height = if has_vb { vb_h } else { h_f }
@@ -3257,12 +4031,74 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     user_height = if view.d > 0.0f32 { vp.height / view.d } else { 0.0f32 }
                     st.transform = affine_mul(st.transform, view)
                 } else if instances.len() > 0usize && (tag == "defs" || tag == "style" || tag == "clippath" ||
-                            tag == "filter" || tag == "lineargradient" || tag == "radialgradient" || tag == "symbol") {
+                            tag == "filter" || tag == "mask" || tag == "pattern" || tag == "marker" ||
+                            tag == "lineargradient" || tag == "radialgradient" || tag == "symbol") {
                     // Definitions and rules are parsed once in document order, never duplicated by a shadow tree.
                     if instance_root { return Err(media_err(.InvalidData, i, 877u32)) }
                     sibling_stack[cur_depth].push(i)
                     i = index.ends[i]
                     continue
+                } else if tag == "mask" {
+                    let id = match find_attr_ci(attrs.as_slice(), "id") { Some(s) => s, None => String.new() }
+                    let alpha_mode = match find_attr_ci(attrs.as_slice(), "mask-type") {
+                        Some(m) => normalize_tag_local_lower(m.as_str()).as_str() == "alpha",
+                        None => false,
+                    }
+                    if !self_closing {
+                        defs_depth += 1usize
+                        tag_kind = 1u8
+                        if id.as_str().len() > 0usize {
+                            masks.push(SvgMask { id: id, start: i, end: index.ends[i], alpha_mode: alpha_mode })
+                        }
+                    }
+                } else if tag == "pattern" {
+                    let id = match find_attr_ci(attrs.as_slice(), "id") { Some(s) => s, None => String.new() }
+                    let pw = if let Some(v) = find_attr(attrs.as_slice(), "width") { parse_length(v.as_str())? } else { 0.0f32 }
+                    let ph = if let Some(v) = find_attr(attrs.as_slice(), "height") { parse_length(v.as_str())? } else { 0.0f32 }
+                    let user_space = match find_attr_ci(attrs.as_slice(), "patternunits") {
+                        Some(u) => normalize_tag_local_lower(u.as_str()).as_str() == "userspaceonuse",
+                        None => false,
+                    }
+                    if !self_closing {
+                        defs_depth += 1usize
+                        tag_kind = 1u8
+                        if id.as_str().len() > 0usize && pw > 0.0f32 && ph > 0.0f32 {
+                            patterns.push(SvgPattern { id: id, start: i, end: index.ends[i], width: pw, height: ph, user_space: user_space })
+                        }
+                    }
+                } else if tag == "marker" {
+                    let id = match find_attr_ci(attrs.as_slice(), "id") { Some(s) => s, None => String.new() }
+                    let ref_x = if let Some(v) = find_attr_ci(attrs.as_slice(), "refx") { parse_length(v.as_str())? } else { 0.0f32 }
+                    let ref_y = if let Some(v) = find_attr_ci(attrs.as_slice(), "refy") { parse_length(v.as_str())? } else { 0.0f32 }
+                    let mw = if let Some(v) = find_attr_ci(attrs.as_slice(), "markerwidth") { parse_length(v.as_str())? } else { 3.0f32 }
+                    let mh = if let Some(v) = find_attr_ci(attrs.as_slice(), "markerheight") { parse_length(v.as_str())? } else { 3.0f32 }
+                    let mut orient_auto = false
+                    let mut orient_deg = 0.0f32
+                    if let Some(ov) = find_attr_ci(attrs.as_slice(), "orient") {
+                        let olow = normalize_tag_local_lower(ov.as_str())
+                        if olow.as_str() == "auto" || olow.as_str() == "auto-start-reverse" {
+                            orient_auto = true
+                        } else {
+                            let (ang, _) = parse_float_at(ov.as_str().as_bytes(), 0usize)?
+                            orient_deg = ang
+                        }
+                    }
+                    let stroke_units = match find_attr_ci(attrs.as_slice(), "markerunits") {
+                        Some(u) => normalize_tag_local_lower(u.as_str()).as_str() != "userspaceonuse",
+                        None => true,
+                    }
+                    if !self_closing {
+                        defs_depth += 1usize
+                        tag_kind = 1u8
+                        if id.as_str().len() > 0usize {
+                            markers.push(SvgMarker {
+                                id: id, start: i, end: index.ends[i],
+                                ref_x: ref_x, ref_y: ref_y,
+                                orient_auto: orient_auto, orient_deg: orient_deg,
+                                stroke_units: stroke_units, mw: mw, mh: mh,
+                            })
+                        }
+                    }
                 } else if tag == "defs" || tag == "symbol" {
                     if !self_closing {
                         defs_depth += 1usize
@@ -3436,7 +4272,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                     let w = width.to_usize()
                     let h = height.to_usize()
                     let visible = st.visibility == 0u8
-                    let use_layer = visible && tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize)
+                    let use_layer = visible && tag != "text" && (st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || st.mask_idx >= 0i32 || viewport_depth > 0usize)
                     let mut saved_rgba: Vec<u8> = Vec.new()
                     if use_layer {
                         saved_rgba = rgba
@@ -3500,8 +4336,8 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                 push_edge(mut edges, st.transform, e.x0, e.y0, e.x1, e.y1, limits.max_svg_segments)?
                                 fi += 1usize
                             }
-                            rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, x, y, rw, rh, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
-                            if !st.stroke.none && st.stroke_width > 0.0f32 && raw_edges.len() > 0usize {
+                            paint_edges_styled(edges.as_slice(), w, h, st, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), x, y, rw, rh, limits, 0usize, mut rgba)?
+                            if raw_edges.len() > 0usize {
                                 let mut pts: Vec<Vec2> = Vec.with_capacity(raw_edges.len() + 1usize)
                                 pts.push(Vec2 { x: raw_edges[0usize].x0, y: raw_edges[0usize].y0 })
                                 let mut ei = 0usize
@@ -3509,9 +4345,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                     pts.push(Vec2 { x: raw_edges[ei].x1, y: raw_edges[ei].y1 })
                                     ei += 1usize
                                 }
-                                let mut se: Vec<Edge> = Vec.new()
-                                push_stroke_polyline(mut se, st.transform, pts.as_slice(), true, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
-                                rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                                stroke_polyline_styled(pts.as_slice(), true, w, h, st, grads.as_slice(), x, y, rw, rh, limits, mut rgba)?
                             }
                         }
                     } else if visible && tag == "circle" {
@@ -3520,8 +4354,8 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         let r = if let Some(v) = find_attr(attrs.as_slice(), "r") { parse_length(v.as_str())? } else { 0.0f32 }
                         let mut edges: Vec<Edge> = Vec.new()
                         push_ellipse_edges(mut edges, st.transform, cx, cy, r, r, limits.max_svg_segments)?
-                        rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, cx - r, cy - r, r * 2.0f32, r * 2.0f32, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
-                        if !st.stroke.none && st.stroke_width > 0.0f32 && r > 0.0f32 {
+                        paint_edges_styled(edges.as_slice(), w, h, st, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), cx - r, cy - r, r * 2.0f32, r * 2.0f32, limits, 0usize, mut rgba)?
+                        if (!st.stroke.none || st.stroke_grad >= 0i32) && st.stroke_width > 0.0f32 && r > 0.0f32 {
                             let segs = 32usize
                             let mut pts: Vec<Vec2> = Vec.with_capacity(segs)
                             let mut si = 0usize
@@ -3530,9 +4364,7 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                 pts.push(Vec2 { x: cx + cos(a) * r, y: cy + sin(a) * r })
                                 si += 1usize
                             }
-                            let mut se: Vec<Edge> = Vec.new()
-                            push_stroke_polyline(mut se, st.transform, pts.as_slice(), true, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
-                            rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                            stroke_polyline_styled(pts.as_slice(), true, w, h, st, grads.as_slice(), cx - r, cy - r, r * 2.0f32, r * 2.0f32, limits, mut rgba)?
                         }
                     } else if visible && tag == "ellipse" {
                         let cx = if let Some(v) = find_attr(attrs.as_slice(), "cx") { parse_length(v.as_str())? } else { 0.0f32 }
@@ -3541,8 +4373,8 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         let ry = if let Some(v) = find_attr(attrs.as_slice(), "ry") { parse_length(v.as_str())? } else { 0.0f32 }
                         let mut edges: Vec<Edge> = Vec.new()
                         push_ellipse_edges(mut edges, st.transform, cx, cy, rx, ry, limits.max_svg_segments)?
-                        rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, cx - rx, cy - ry, rx * 2.0f32, ry * 2.0f32, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
-                        if !st.stroke.none && st.stroke_width > 0.0f32 && rx > 0.0f32 && ry > 0.0f32 {
+                        paint_edges_styled(edges.as_slice(), w, h, st, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), cx - rx, cy - ry, rx * 2.0f32, ry * 2.0f32, limits, 0usize, mut rgba)?
+                        if (!st.stroke.none || st.stroke_grad >= 0i32) && st.stroke_width > 0.0f32 && rx > 0.0f32 && ry > 0.0f32 {
                             let segs = 32usize
                             let mut pts: Vec<Vec2> = Vec.with_capacity(segs)
                             let mut si = 0usize
@@ -3551,23 +4383,16 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                 pts.push(Vec2 { x: cx + cos(a) * rx, y: cy + sin(a) * ry })
                                 si += 1usize
                             }
-                            let mut se: Vec<Edge> = Vec.new()
-                            push_stroke_polyline(mut se, st.transform, pts.as_slice(), true, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
-                            rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                            stroke_polyline_styled(pts.as_slice(), true, w, h, st, grads.as_slice(), cx - rx, cy - ry, rx * 2.0f32, ry * 2.0f32, limits, mut rgba)?
                         }
                     } else if visible && tag == "line" {
                         let x1 = if let Some(v) = find_attr(attrs.as_slice(), "x1") { parse_length(v.as_str())? } else { 0.0f32 }
                         let y1 = if let Some(v) = find_attr(attrs.as_slice(), "y1") { parse_length(v.as_str())? } else { 0.0f32 }
                         let x2 = if let Some(v) = find_attr(attrs.as_slice(), "x2") { parse_length(v.as_str())? } else { 0.0f32 }
                         let y2 = if let Some(v) = find_attr(attrs.as_slice(), "y2") { parse_length(v.as_str())? } else { 0.0f32 }
-                        if !st.stroke.none && st.stroke_width > 0.0f32 {
-                            let mut pts: Vec<Vec2> = Vec.with_capacity(2usize)
-                            pts.push(Vec2 { x: x1, y: y1 })
-                            pts.push(Vec2 { x: x2, y: y2 })
-                            let mut se: Vec<Edge> = Vec.new()
-                            push_stroke_polyline(mut se, st.transform, pts.as_slice(), false, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
-                            rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
-                        }
+                        let pts = [Vec2 { x: x1, y: y1 }, Vec2 { x: x2, y: y2 }]
+                        stroke_polyline_styled(pts, false, w, h, st, grads.as_slice(), x1, y1, x2 - x1, y2 - y1, limits, mut rgba)?
+                        apply_markers(pts, false, st, w, h, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), limits, 0usize, mut rgba)?
                     } else if visible && (tag == "polygon" || tag == "polyline") {
                         if let Some(pts_attr) = find_attr(attrs.as_slice(), "points") {
                             let pb = pts_attr.as_str().as_bytes()
@@ -3595,14 +4420,13 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                     let lp = pts[pts.len() - 1usize]
                                     push_edge_raw(mut raw_edges, affine_identity(), lp.x, lp.y, pts[0usize].x, pts[0usize].y, limits.max_svg_segments)?
                                     push_edge(mut edges, st.transform, lp.x, lp.y, pts[0usize].x, pts[0usize].y, limits.max_svg_segments)?
-                                    let (bx, by, bw, bh) = edges_bounds(raw_edges.as_slice())
-                                    rasterize_edges_paint(edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, bx, by, bw, bh, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
                                 }
-                                if !st.stroke.none && st.stroke_width > 0.0f32 {
-                                    let mut se: Vec<Edge> = Vec.new()
-                                    push_stroke_polyline(mut se, st.transform, pts.as_slice(), is_poly, st.stroke_width * 0.5f32, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
-                                    rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                                let (bx, by, bw, bh) = edges_bounds(raw_edges.as_slice())
+                                if is_poly {
+                                    paint_edges_styled(edges.as_slice(), w, h, st, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), bx, by, bw, bh, limits, 0usize, mut rgba)?
                                 }
+                                stroke_polyline_styled(pts.as_slice(), is_poly, w, h, st, grads.as_slice(), bx, by, bw, bh, limits, mut rgba)?
+                                apply_markers(pts.as_slice(), is_poly, st, w, h, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), limits, 0usize, mut rgba)?
                             }
                         }
                     } else if visible && tag == "path" {
@@ -3616,22 +4440,21 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                                 fi += 1usize
                             }
                             let (bx, by, bw, bh) = edges_bounds(raw_edges.as_slice())
-                            rasterize_edges_paint(fill_edges.as_slice(), w, h, st.fill, st.fill_grad, grads.as_slice(), st.transform, bx, by, bw, bh, st.opacity * st.fill_opacity, st.even_odd, mut rgba)
-                            if !st.stroke.none && st.stroke_width > 0.0f32 {
-                                let mut se: Vec<Edge> = Vec.new()
-                                let hw = st.stroke_width * 0.5f32
-                                let mut spi = 0usize
-                                while spi < subpaths.len() {
-                                    push_stroke_polyline(mut se, st.transform, subpaths[spi].pts.as_slice(), subpaths[spi].closed, hw, st.stroke_linecap, st.stroke_linejoin, limits.max_svg_segments)?
-                                    spi += 1usize
-                                }
-                                rasterize_edges(se.as_slice(), w, h, st.stroke, st.opacity * st.stroke_opacity, false, mut rgba)
+                            paint_edges_styled(fill_edges.as_slice(), w, h, st, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), bx, by, bw, bh, limits, 0usize, mut rgba)?
+                            let mut spi = 0usize
+                            while spi < subpaths.len() {
+                                stroke_polyline_styled(subpaths[spi].pts.as_slice(), subpaths[spi].closed, w, h, st, grads.as_slice(), bx, by, bw, bh, limits, mut rgba)?
+                                apply_markers(subpaths[spi].pts.as_slice(), subpaths[spi].closed, st, w, h, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), limits, 0usize, mut rgba)?
+                                spi += 1usize
                             }
                         }
                     }
                     if use_layer {
                         let mut layer = rgba
                         rgba = saved_rgba
+                        if st.mask_idx >= 0i32 {
+                            apply_mask_to_layer(mut layer, w, h, st.mask_idx, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), limits, 0usize)?
+                        }
                         flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
                     }
                 }
@@ -3699,10 +4522,13 @@ pub fn render_svg(src: str, limits: MediaLimits) -> Result<ImageRgba, MediaError
                         } else {
                             let w = width.to_usize()
                             let h = height.to_usize()
-                            let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || viewport_depth > 0usize
+                            let use_layer = st.clip_idx >= 0i32 || st.filter_idx >= 0i32 || st.mask_idx >= 0i32 || viewport_depth > 0usize
                             if use_layer {
                                 let mut layer = alloc_zeroed_bytes(rgba.len())
                                 text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut layer)
+                                if st.mask_idx >= 0i32 {
+                                    apply_mask_to_layer(mut layer, w, h, st.mask_idx, grads.as_slice(), clips.as_slice(), filters.as_slice(), masks.as_slice(), patterns.as_slice(), markers.as_slice(), rules.as_slice(), events.as_slice(), limits, 0usize)?
+                                }
                                 flush_layer(mut layer, w, h, st.clip_idx, st.filter_idx, clips.as_slice(), filters.as_slice(), instances.as_slice(), mut rgba)
                             } else {
                                 text_x = render_svg_text(t.as_str(), text_x, text_y, st, grads.as_slice(), w, h, mut rgba)

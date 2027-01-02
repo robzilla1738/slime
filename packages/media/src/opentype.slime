@@ -6,7 +6,7 @@
 use text.norm.{compose_pair, combining_class, nfd_scalars}
 use super.arabic.{
     block, joining, forms, ISOL, FINA, MEDI, INIT, MARK, HIDDEN,
-    bidi_mirror, is_bidi_explicit_fmt, resolve_bidi,
+    bidi_mirror, is_bidi_explicit_fmt, is_bidi_x9_fmt, resolve_bidi,
 }
 use super.cff.{decode_cff_glyph}
 use super.common.{
@@ -620,8 +620,13 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
         let mut ve = vp + 1usize
         while ve < n {
             let idxe = bidi.order[ve]
-            if is_bidi_explicit_fmt(bidi.orig_classes[idxe]) { break }
-            if bidi.levels[idxe] != lv || run_scripts[idxe] != sc { break }
+            let bc = bidi.orig_classes[idxe]
+            if is_bidi_x9_fmt(bc) {
+                ve += 1usize
+                continue
+            }
+            if is_bidi_explicit_fmt(bc) { break }
+            if (bidi.levels[idxe] & 1u8) != (lv & 1u8) || run_scripts[idxe] != sc { break }
             ve += 1usize
         }
         let run_rtl = (lv & 1u8) != 0u8
@@ -631,11 +636,17 @@ fn shape_run(data: [u8], text: str, limits: MediaLimits, split_kern: bool) -> Re
             let mut k = ve
             while k > vp {
                 k -= 1usize
-                run_src.push(source[bidi.order[k]])
+                let idxk = bidi.order[k]
+                if !is_bidi_x9_fmt(bidi.orig_classes[idxk]) {
+                    run_src.push(source[idxk])
+                }
             }
         } else {
             for k in vp..ve {
-                run_src.push(source[bidi.order[k]])
+                let idxk = bidi.order[k]
+                if !is_bidi_x9_fmt(bidi.orig_classes[idxk]) {
+                    run_src.push(source[idxk])
+                }
             }
         }
         let rem_cap = capacity.saturating_sub(used)

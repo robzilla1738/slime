@@ -149,6 +149,10 @@ pub fn is_bidi_explicit_fmt(bc: u8) -> bool {
     bc >= BC_LRE && bc <= BC_PDI
 }
 
+pub fn is_bidi_x9_fmt(bc: u8) -> bool {
+    bc >= BC_LRE && bc <= BC_PDF
+}
+
 fn is_bidi_isolate_init(bc: u8) -> bool {
     bc == BC_LRI || bc == BC_RLI || bc == BC_FSI
 }

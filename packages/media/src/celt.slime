@@ -1171,6 +1171,12 @@ fn inverse(spectrum: [f64; 1920], base: usize, stride: usize, mut output: [f64; 
     }
 }
 
+fn comb_taps(tap: usize) -> (f64, f64, f64) {
+    if tap == 0usize { (0.306640625f64, 0.217041015625f64, 0.129638671875f64) }
+    else if tap == 1usize { (0.4638671875f64, 0.26806640625f64, 0.0f64) }
+    else { (0.7998046875f64, 0.10009765625f64, 0.0f64) }
+}
+
 impl CeltDecoder {
     pub fn new() -> CeltDecoder {
         CeltDecoder { energy: [0.0f64; 42], last: [-28.0f64; 42], older: [-28.0f64; 42],
@@ -1225,16 +1231,13 @@ impl CeltDecoder {
 
     fn comb(self, filter: Filter, c: usize) -> f64 {
         if filter.gain == 0.0f64 { return 0.0f64 }
-        let taps = [0.306640625f64,0.217041015625f64,0.129638671875f64,
-                    0.4638671875f64,0.26806640625f64,0.0f64,0.7998046875f64,0.10009765625f64,0.0f64]
+        let (t0, t1, t2) = comb_taps(filter.tap)
         let pos = self.cursor + 1024usize - filter.delay
         let start = c * 1024usize
-        let mut sum = 0.0f64
-        for k in 0usize..5usize {
-            let d = if k > 2usize { k - 2usize } else { 2usize - k }
-            sum += self.history[start + (pos + 1022usize + k) % 1024usize] * taps[filter.tap * 3usize + d]
-        }
-        filter.gain * sum
+        let s0 = self.history[start + ((pos + 1024usize) & 1023usize)]
+        let s1 = self.history[start + ((pos + 1023usize) & 1023usize)] + self.history[start + ((pos + 1025usize) & 1023usize)]
+        let s2 = self.history[start + ((pos + 1022usize) & 1023usize)] + self.history[start + ((pos + 1026usize) & 1023usize)]
+        filter.gain * (t0 * s0 + t1 * s1 + t2 * s2)
     }
 
     fn synthesize(mut self, s: Spectrum, f: Frame, channels: usize, mut pcm: Vec<f32>) {
@@ -1269,7 +1272,7 @@ impl CeltDecoder {
                 self.pre[c] = sample
                 pcm.push(sample.to_f32())
             }
-            self.cursor = (self.cursor + 1usize) % 1024usize
+            self.cursor = (self.cursor + 1usize) & 1023usize
         }
         self.before = if f.lm == 0i32 { self.previous } else { f.filter }
         self.previous = f.filter
@@ -1467,7 +1470,7 @@ impl CeltDecoder {
                 self.pre[c] = finite_clamp(out_s, 4.0f64)
                 pcm.push(finite_clamp(out_s, 1.0f64).to_f32())
             }
-            self.cursor = (self.cursor + 1usize) % 1024usize
+            self.cursor = (self.cursor + 1usize) & 1023usize
         }
         self.plc_fade = next_fade
         self.before.gain *= frame_decay

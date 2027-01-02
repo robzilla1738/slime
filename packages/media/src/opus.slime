@@ -453,10 +453,11 @@ impl Decoder {
             }
         }
         if mode == 1u8 {
-            if self.previous == 2u8 && !(prefix && self.primed) {
+            if (self.previous == 2u8 || self.previous == 3u8) && !(prefix && self.primed) {
                 let silent = [255u8,255u8]
                 let mut fade = Range.new(silent)
-                self.celt.decode(mut fade, 0i32, info.stereo, 0usize, end, channels, mut self.samples)?
+                let fade_end = if self.previous == 3u8 { 21usize } else { end }
+                self.celt.decode(mut fade, 0i32, info.stereo, 0usize, fade_end, channels, mut self.samples)?
             }
             while self.samples.len() < start + ms * 48usize * channels { self.samples.push(0.0f32) }
         } else {
