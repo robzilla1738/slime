@@ -65,7 +65,11 @@ fn standard_trait_paths(items: &[Item], module: &str, name: &str) -> BTreeSet<St
     paths
 }
 
-fn collect_shadowed_fn_traits(items: &[Item]) -> BTreeSet<String> {
+fn collect_shadowed_fn_traits(
+    items: &[Item],
+    module_dot: &str,
+    index: Option<&crate::index::CrateIndex>,
+) -> BTreeSet<String> {
     let mut names = crate::collect_file_local_names(items);
     for item in items {
         let Item::Use(import) = item else { continue };
@@ -78,11 +82,25 @@ fn collect_shadowed_fn_traits(items: &[Item]) -> BTreeSet<String> {
             } else {
                 alias
             };
+            if local == "*" {
+                let shadows = match index {
+                    None => true,
+                    Some(idx) => idx.glob_import_may_shadow(
+                        path,
+                        module_dot,
+                        &["Fn", "FnMut", "FnOnce", "std", "core"],
+                    ),
+                };
+                if shadows {
+                    names.insert("*".to_owned());
+                }
+                continue;
+            }
             match (local, path) {
                 ("Fn", "std.ops.Fn" | "core.ops.Fn")
                 | ("FnMut", "std.ops.FnMut" | "core.ops.FnMut")
                 | ("FnOnce", "std.ops.FnOnce" | "core.ops.FnOnce") => {}
-                ("Fn" | "FnMut" | "FnOnce" | "std" | "core" | "*", _) => {
+                ("Fn" | "FnMut" | "FnOnce" | "std" | "core", _) => {
                     names.insert(local.to_owned());
                 }
                 _ => {}
@@ -95,13 +113,19 @@ fn collect_shadowed_fn_traits(items: &[Item]) -> BTreeSet<String> {
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
-        self.inline_scope = crate::parent_imports::InlineScope::new(&file.items);
-        self.text_bound = into_text::TextBound::for_items(&file.items);
-        self.shadowed_fn_traits = collect_shadowed_fn_traits(&file.items);
+        self.index.overlay_local_file(file);
+        let mod_dot = self.file_mod_dot();
+        let idx_ref = (!self.index.mod_exported_names.is_empty()).then_some(&self.index);
+        self.inline_scope = crate::parent_imports::InlineScope::new_in_mod(&file.items, &mod_dot);
+        self.text_bound = into_text::TextBound::for_items_in_module(&file.items, &mod_dot, idx_ref);
+        self.shadowed_fn_traits = collect_shadowed_fn_traits(&file.items, &mod_dot, idx_ref);
         self.display_paths = display::paths(&file.items);
         self.text_parsers = from_str::adapters(&file.items);
         self.hasher = hasher::Hasher::for_items(&file.items);
         self.owned_iter = owned_iter::OwnedIter::for_items(&file.items, &self.index);
+        if !self.index.mod_exported_names.is_empty() {
+            self.dispatch.configure(mod_dot, self.index.clone());
+        }
         syn::visit::Visit::visit_file(&mut self.dispatch, file);
         if let Some(first) = file.items.first() {
             if self.only_items.is_none() {
@@ -205,6 +229,7 @@ impl Emitter {
         }
         self.emit_float_helpers();
         self.emit_text_helpers();
+        self.emit_debug_fmt_helpers();
         self.text_bound.emit(&mut self.out, self.indent);
         self.owned_iter.emit(&mut self.out, self.indent);
         self.hasher.emit(&mut self.out, self.indent);
@@ -264,7 +289,7 @@ impl Emitter {
                 let val = self.render_expr(&ic.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                if !in_block { self.emit_vis(&ic.vis); }
+                if !in_block { self.emit_vis_named(&ic.vis, &name); }
                 self.out.push_str(&format!("const {name}: {} = {val}\n", ty.text));
             }
             Item::Static(ist) => {
@@ -283,7 +308,7 @@ impl Emitter {
                 let val = self.render_expr(&ist.expr);
                 self.flush_pending_obligations();
                 self.write_indent();
-                if !in_block { self.emit_vis(&ist.vis); }
+                if !in_block { self.emit_vis_named(&ist.vis, &name); }
                 self.out.push_str(&format!("const {name}: {ty} = {val}\n"));
             }
             Item::Type(it) => {
@@ -291,8 +316,8 @@ impl Emitter {
                 self.emit_doc_attrs(&it.attrs);
                 self.emit_non_test_cfg(&it.attrs, line);
                 self.write_indent();
-                self.emit_vis(&it.vis);
                 let name = escape_ident(&it.ident.to_string());
+                self.emit_vis_named(&it.vis, &name);
                 let gens = translate_generic_params(&it.generics, self.self_ty_name.as_deref());
                 let ty = translate_type(&it.ty, self.self_ty_name.as_deref());
                 if let Some((code, msg)) = ty.note {
@@ -391,6 +416,21 @@ impl Emitter {
             if !self.is_root_file && line == "super.*" {
                 if let Some(expanded) = self.super_glob_lines.clone() {
                     for exp_line in expanded {
+                        if let Some((alias, target_mod)) = self.match_module_reexport(&exp_line) {
+                            if !self.file_local_names.contains(&alias) {
+                                self.write_indent();
+                                self.emit_vis(&iu.vis);
+                                self.out.push_str(&format!("mod {alias} {{\n"));
+                                self.indent += 1;
+                                self.write_indent();
+                                self.out.push_str(&format!("pub use crate.{target_mod}.*\n"));
+                                self.indent = self.indent.saturating_sub(1);
+                                self.write_indent();
+                                self.out.push_str("}\n");
+                                self.file_local_names.insert(alias);
+                                continue;
+                            }
+                        }
                         self.write_indent();
                         self.emit_vis(&iu.vis);
                         self.out.push_str(&format!("use {exp_line}\n"));
@@ -398,6 +438,78 @@ impl Emitter {
                     continue;
                 }
             }
+            let expanded_priv_lines = {
+                let mut tmp = if !self.is_root_file && !self.parent_private_imports.is_empty() {
+                    if let Some(inner) = line.strip_prefix("super.{").and_then(|s| s.strip_suffix('}')) {
+                        let mut rewritten_priv = Vec::new();
+                        let mut kept_super = Vec::new();
+                        for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            let base_name = part.split_once(" as ").map_or(part, |(p, _)| p.trim());
+                            if let Some(target) = self.parent_private_imports.get(base_name) {
+                                let entry = if let Some((_, alias)) = part.split_once(" as ") {
+                                    let tgt_base = target.split_once(" as ").map_or(target.as_str(), |(p, _)| p.trim());
+                                    format!("{tgt_base} as {}", alias.trim())
+                                } else {
+                                    target.clone()
+                                };
+                                rewritten_priv.push(entry);
+                            } else {
+                                kept_super.push(part.to_owned());
+                            }
+                        }
+                        if !rewritten_priv.is_empty() {
+                            if !kept_super.is_empty() {
+                                rewritten_priv.push(format!("super.{{{}}}", kept_super.join(", ")));
+                            }
+                            rewritten_priv
+                        } else {
+                            vec![line]
+                        }
+                    } else if let Some(name) = line.strip_prefix("super.") {
+                        if !name.contains('.') && name != "*" {
+                            if let Some(target) = self.parent_private_imports.get(name) {
+                                vec![target.clone()]
+                            } else {
+                                vec![line]
+                            }
+                        } else {
+                            vec![line]
+                        }
+                    } else {
+                        vec![line]
+                    }
+                } else {
+                    vec![line]
+                };
+                // Split grouped `use mod.{a, b}` when any member names a known module so Slime gets a `mod` shim.
+                let mut split_out = Vec::new();
+                for entry in tmp.drain(..) {
+                    if let Some((prefix, rest)) = entry.split_once(".{") {
+                        if let Some(inner) = rest.strip_suffix('}') {
+                            let mut mod_entries = Vec::new();
+                            let mut item_entries = Vec::new();
+                            for part in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                let cand = format!("{prefix}.{part}");
+                                if self.match_module_reexport(&cand).is_some() {
+                                    mod_entries.push(cand);
+                                } else {
+                                    item_entries.push(part.to_owned());
+                                }
+                            }
+                            if !mod_entries.is_empty() {
+                                if !item_entries.is_empty() {
+                                    split_out.push(format!("{prefix}.{{{}}}", item_entries.join(", ")));
+                                }
+                                split_out.extend(mod_entries);
+                                continue;
+                            }
+                        }
+                    }
+                    split_out.push(entry);
+                }
+                split_out
+            };
+            for line in expanded_priv_lines {
             // Rewrite root-level `use crate.submod...` to `use submod...` to prevent `crate -> crate` self-cycles.
             let line = if self.is_root_file {
                 if let Some(rest) = line.strip_prefix("crate.") {
@@ -439,13 +551,15 @@ impl Emitter {
                         self.indent = self.indent.saturating_sub(1);
                         self.write_indent();
                         self.out.push_str("}\n");
-                        self.file_local_names.insert(alias);
+                        self.file_local_names.insert(alias.clone());
+                        self.local_mod_aliases.insert(alias, target_mod);
                         continue;
                     }
                 }
                 self.write_indent();
                 self.emit_vis(&iu.vis);
                 self.out.push_str(&format!("use {rewritten}\n"));
+            }
             }
         }
     }
@@ -481,6 +595,8 @@ impl Emitter {
         };
         let resolved = if let Some(rest) = raw_path.strip_prefix("crate.") {
             rest.to_owned()
+        } else if let Some(target) = self.local_mod_aliases.get(raw_path) {
+            target.clone()
         } else if let Some(rest) = raw_path.strip_prefix("super.") {
             let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
             let mut segs: Vec<&str> = if cur.is_empty() {
@@ -501,18 +617,25 @@ impl Emitter {
             }
         } else {
             let first = raw_path.split('.').next().unwrap_or(raw_path);
-            let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
-            if cur.is_empty() {
-                if self.dep_names.contains(first) {
-                    return None;
+            if let Some(target) = self.local_mod_aliases.get(first) {
+                match raw_path.strip_prefix(first).and_then(|t| t.strip_prefix('.')) {
+                    Some(tail) => format!("{target}.{tail}"),
+                    None => target.clone(),
                 }
-                raw_path.to_owned()
             } else {
-                let rel = format!("{}.{raw_path}", cur.replace("::", "."));
-                if self.known_modules.contains(&rel) {
-                    rel
+                let cur = self.module_path.split_once("::").map_or("", |(_, tail)| tail);
+                if cur.is_empty() {
+                    if self.dep_names.contains(first) {
+                        return None;
+                    }
+                    raw_path.to_owned()
                 } else {
-                    return None;
+                    let rel = format!("{}.{raw_path}", cur.replace("::", "."));
+                    if self.known_modules.contains(&rel) {
+                        rel
+                    } else {
+                        return None;
+                    }
                 }
             }
         };
@@ -668,6 +791,8 @@ impl Emitter {
             let inherited = inherited.map(|lines| {
                 lines.into_iter().flat_map(|line| self.rewrite_crate_use(&line)).collect()
             });
+            let parent_priv = self.inline_scope.private.clone();
+            let parent_priv_saved = std::mem::replace(&mut self.parent_private_imports, parent_priv);
             let parent_scope = std::mem::replace(&mut self.inline_scope, scope);
             let parent_glob = std::mem::replace(&mut self.super_glob_lines, inherited);
             let parent_names = std::mem::replace(&mut self.file_local_names, crate::collect_file_local_names(items));
@@ -675,10 +800,19 @@ impl Emitter {
             let parent_iter = std::mem::replace(&mut self.owned_iter, owned_iter::OwnedIter::for_items(items, &self.index));
             let parent_parsers = std::mem::replace(&mut self.text_parsers, from_str::adapters(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
-            let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
-            let parent_fn_shadows = std::mem::replace(&mut self.shadowed_fn_traits, collect_shadowed_fn_traits(items));
+            let child_dot = self.file_mod_dot();
+            let child_idx = (!self.index.mod_exported_names.is_empty()).then_some(&self.index);
+            let parent_text = std::mem::replace(
+                &mut self.text_bound,
+                into_text::TextBound::for_items_in_module(items, &child_dot, child_idx),
+            );
+            let parent_fn_shadows = std::mem::replace(
+                &mut self.shadowed_fn_traits,
+                collect_shadowed_fn_traits(items, &child_dot, child_idx),
+            );
             let parent_casts = std::mem::take(&mut self.float_casts);
             let parent_helpers = std::mem::take(&mut self.text_helpers);
+            let parent_debug_fmt = std::mem::take(&mut self.debug_fmt);
             let prev_test = self.in_test_context;
             if is_cfg_test {
                 self.in_test_context = true;
@@ -694,6 +828,7 @@ impl Emitter {
             }
             self.emit_float_helpers();
             self.emit_text_helpers();
+            self.emit_debug_fmt_helpers();
             self.text_bound.emit(&mut self.out, self.indent);
             self.owned_iter.emit(&mut self.out, self.indent);
             self.hasher.emit(&mut self.out, self.indent);
@@ -703,10 +838,12 @@ impl Emitter {
             self.shadowed_fn_traits = parent_fn_shadows;
             self.float_casts = parent_casts;
             self.text_helpers = parent_helpers;
+            self.debug_fmt = parent_debug_fmt;
             self.display_paths = parent_display;
             self.text_parsers = parent_parsers;
             self.file_local_names = parent_names;
             self.inline_scope = parent_scope;
+            self.parent_private_imports = parent_priv_saved;
             self.super_glob_lines = parent_glob;
             self.module_path.truncate(path_len);
             self.is_root_file = was_root;
@@ -721,7 +858,14 @@ impl Emitter {
             self.in_test_context = prev_test;
         } else {
             self.write_indent();
-            self.emit_vis(&im.vis);
+            if self.indent == 0
+                && !matches!(im.vis, Visibility::Public(_))
+                && self.extra_pub_mods.contains(&name)
+            {
+                self.out.push_str("pub ");
+            } else {
+                self.emit_vis(&im.vis);
+            }
             self.out.push_str(&format!("mod {name}\n"));
         }
     }
@@ -1246,7 +1390,10 @@ impl Emitter {
         }
 
         self.write_indent();
-        if !in_block { self.emit_vis(&func.vis); }
+        if !in_block {
+            let fn_name = escape_ident(&func.sig.ident.to_string());
+            self.emit_vis_named(&func.vis, &fn_name);
+        }
         let specialized = self.text_bound.specialize(&func.sig);
         let prelude = self.emit_fn_sig(specialized.as_ref().unwrap_or(&func.sig), true);
         self.out.push(' ');
@@ -1470,6 +1617,20 @@ impl Emitter {
         let promote = self.only_items.is_some() && !self.in_trait && !self.in_trait_impl;
         if promote || crate::emit_item_is_exported_vis(vis) {
             self.out.push_str("pub ");
+        }
+    }
+
+    fn emit_vis_named(&mut self, vis: &Visibility, name: &str) {
+        let child_promote = self.indent == 0
+            && !self.is_root_file
+            && !self.in_trait
+            && !self.in_trait_impl
+            && matches!(vis, Visibility::Inherited)
+            && self.promote_for_child.contains(name);
+        if child_promote {
+            self.out.push_str("pub ");
+        } else {
+            self.emit_vis(vis);
         }
     }
 

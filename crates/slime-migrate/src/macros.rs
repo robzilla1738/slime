@@ -792,6 +792,14 @@ pub struct FormattedString {
     pub flags: Vec<(&'static str, String)>,
 }
 
+/// Result of rendering a single `{...}` interpolation slot inside a format string.
+#[derive(Clone, Debug)]
+pub(crate) struct FormatSlot {
+    pub prefix: &'static str,
+    pub expr: String,
+    pub spec: Option<String>,
+}
+
 /// Converts a Rust literal string + args into Slime Edition 0.5 interpolated string literal text.
 pub fn render_slime_format_string<F>(
     fmt: &str,
@@ -802,8 +810,10 @@ pub fn render_slime_format_string<F>(
 where
     F: FnMut(&Expr) -> String,
 {
-    render_format_with_spec(fmt, pos_args, named_args, |expr, name, _| {
-        expr.map_or_else(|| crate::keywords::escape_ident(name), &mut render_expr)
+    render_format_with_spec(fmt, pos_args, named_args, |expr, name, _| FormatSlot {
+        prefix: "",
+        expr: expr.map_or_else(|| crate::keywords::escape_ident(name), &mut render_expr),
+        spec: None,
     })
 }
 
@@ -811,7 +821,7 @@ pub(crate) fn render_format_with_spec(
     fmt: &str,
     pos_args: &[Expr],
     named_args: &[(String, Expr)],
-    mut render: impl FnMut(Option<&Expr>, &str, &str) -> String,
+    mut render: impl FnMut(Option<&Expr>, &str, &str) -> FormatSlot,
 ) -> FormattedString {
     let mut out = String::from("\"");
     let mut flags = Vec::new();
@@ -846,13 +856,13 @@ pub(crate) fn render_format_with_spec(
                     Some((n, s)) => (n, Some(s)),
                     None => (spec_body.as_str(), None),
                 };
-                let expr_str = if name_part.is_empty() {
+                let slot = if name_part.is_empty() {
                     if let Some(expr) = pos_args.get(next_pos) {
                         seen_pos.insert(next_pos);
                         next_pos += 1;
                         render(Some(expr), name_part, spec_part.unwrap_or(""))
                     } else {
-                        String::new()
+                        FormatSlot { prefix: "", expr: String::new(), spec: None }
                     }
                 } else if let Ok(idx) = name_part.parse::<usize>() {
                     if let Some(expr) = pos_args.get(idx) {
@@ -864,7 +874,7 @@ pub(crate) fn render_format_with_spec(
                         }
                         render(Some(expr), name_part, spec_part.unwrap_or(""))
                     } else {
-                        String::new()
+                        FormatSlot { prefix: "", expr: String::new(), spec: None }
                     }
                 } else if let Some((_, expr)) = named_args.iter().find(|(k, _)| k == name_part) {
                     if !seen_named.insert(name_part.to_owned()) && !matches!(expr, Expr::Path(_) | Expr::Lit(_)) {
@@ -877,7 +887,8 @@ pub(crate) fn render_format_with_spec(
                 } else {
                     render(None, name_part, spec_part.unwrap_or(""))
                 };
-                let slime_spec = match spec_part {
+                let expr_str = slot.expr;
+                let slime_spec = match slot.spec.as_deref().or(spec_part) {
                     None | Some("") => "",
                     Some(s) if is_slime_fmt_spec(s) => s,
                     Some(s) => {
@@ -898,6 +909,7 @@ pub(crate) fn render_format_with_spec(
                 } else {
                     expr_str
                 };
+                out.push_str(slot.prefix);
                 out.push('{');
                 out.push_str(&sanitized_expr);
                 if !slime_spec.is_empty() {
