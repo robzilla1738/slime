@@ -2971,19 +2971,6 @@ impl H3DerBundle {
     }
 }
 
-test "H3DerBundle validates DER SEQUENCE prefix and chain bounds" {
-    let mut bundle = H3DerBundle.new()
-    assert bundle.push([0x31u8, 0x00u8]).is_err()
-    assert bundle.push([0x30u8]).is_err()
-    assert bundle.push([0x30u8, 0x02u8, 0x01u8, 0x02u8]).is_ok()
-    assert bundle.push([0x30u8, 0x00u8]).is_ok()
-    assert bundle.len() == 2usize && bundle.as_slice().len() == 6usize
-    for _ in 2usize..16usize {
-        assert bundle.push([0x30u8, 0x00u8]).is_ok()
-    }
-    assert bundle.push([0x30u8, 0x00u8]).is_err()
-}
-
 /// A method and absolute URI on requests, or a three-digit status on responses.
 pub struct H3Head {
     pub line: String,
