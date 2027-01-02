@@ -213,22 +213,22 @@ fn emit_i64_range_trap(mut code: Vec<u8>, mut ctx: WasmCtx, ty: str, lo: i64, hi
 }
 
 fn emit_operand(mut code: Vec<u8>, mut ctx: WasmCtx, f: MirFunc, oid: u32, target_ty: str) -> Result<(), String> {
-    let op = f.ops[oid.to_usize()]
-    match op.kind {
+    let oi = oid.to_usize()
+    match f.ops[oi].kind {
         .IntLit => {
-            let mag = parse_u64_lit(op.text.as_str())
-            let wide = is_wide_ty(target_ty) || is_wide_ty(op.suffix.as_str())
+            let mag = parse_u64_lit(f.ops[oi].text.as_str())
+            let wide = is_wide_ty(target_ty) || is_wide_ty(f.ops[oi].suffix.as_str())
             if wide { emit_i64_const(mut code, u64_as_i64(mag)) }
             else { emit_i32_const(mut code, u64_as_i64(mag).to_i32()) }
         }
-        .BoolLit => emit_i32_const(mut code, if op.bool_val { 1i32 } else { 0i32 }),
-        .CharLit => emit_i32_const(mut code, op.u32_val.to_i32()),
+        .BoolLit => emit_i32_const(mut code, if f.ops[oi].bool_val { 1i32 } else { 0i32 }),
+        .CharLit => emit_i32_const(mut code, f.ops[oi].u32_val.to_i32()),
         .StrLit => {
-            let (ptr, len) = intern_str(mut ctx, op.text.as_str())
+            let (ptr, len) = intern_str(mut ctx, f.ops[oi].text.as_str())
             let packed = (ptr.to_u64() << 32u32) | len.to_u64()
             emit_i64_const(mut code, u64_as_i64(packed))
         }
-        .Local => emit_local_get(mut code, op.u32_val),
+        .Local => emit_local_get(mut code, f.ops[oi].u32_val),
         .Unit => { if target_ty != "()" { emit_i32_const(mut code, 0i32) } }
         _ => return Err(String.from("wasm backend does not support this operand kind")),
     }
@@ -236,10 +236,10 @@ fn emit_operand(mut code: Vec<u8>, mut ctx: WasmCtx, f: MirFunc, oid: u32, targe
 }
 
 fn operand_ty(f: MirFunc, oid: u32) -> String {
-    let op = f.ops[oid.to_usize()]
-    match op.kind {
-        .Local => f.locals[op.u32_val.to_usize()].ty.clone(),
-        .IntLit => if op.suffix.len() > 0usize { op.suffix.clone() } else { String.from("i32") },
+    let oi = oid.to_usize()
+    match f.ops[oi].kind {
+        .Local => f.locals[f.ops[oi].u32_val.to_usize()].ty.clone(),
+        .IntLit => if f.ops[oi].suffix.len() > 0usize { f.ops[oi].suffix.clone() } else { String.from("i32") },
         .BoolLit => String.from("bool"),
         .CharLit => String.from("char"),
         .StrLit => String.from("str"),
@@ -582,7 +582,8 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
             match f.stmts[sti].kind {
                 .Assign => {
                     let dst = f.stmts[sti].dst.to_usize()
-                    let dst_ty = f.locals[dst].ty.as_str()
+                    let dst_ty_s = f.locals[dst].ty.clone()
+                    let dst_ty = dst_ty_s.as_str()
                     let rvi = f.stmts[sti].rval.to_usize()
                     let os = f.rvals[rvi].ops_start
                     let ol = f.rvals[rvi].ops_len
@@ -704,7 +705,8 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                             emit_local_set(mut body, rb + 3u32) // active
                         }
                         .MethodCall => {
-                            let mname = f.rvals[rvi].name.as_str()
+                            let mname_s = f.rvals[rvi].name.clone()
+                            let mname = mname_s.as_str()
                             let lid = f.ops[os.to_usize()].u32_val.to_usize()
                             let rb = range_base[lid]
                             if mname == "#range_more" {
@@ -733,7 +735,8 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                             }
                         }
                         .Call => {
-                            let cname = f.rvals[rvi].name.as_str()
+                            let cname_s = f.rvals[rvi].name.clone()
+                            let cname = cname_s.as_str()
                             if cname == "println" || cname == "print" {
                                 if ol > 0u32 {
                                     let at = operand_ty(f, os)
@@ -761,8 +764,8 @@ fn emit_func_body(m: MirModule, f: MirFunc, mut ctx: WasmCtx) -> Result<Vec<u8>,
                                     Some(tfi) => {
                                         let mut ai = 0u32
                                         while ai < ol {
-                                            let pty = m.funcs[tfi].locals[ai.to_usize()].ty.as_str()
-                                            emit_operand(mut body, mut ctx, f, os + ai, pty)?
+                                            let pty_s = m.funcs[tfi].locals[ai.to_usize()].ty.clone()
+                                            emit_operand(mut body, mut ctx, f, os + ai, pty_s.as_str())?
                                             ai += 1u32
                                         }
                                         body.push(0x10u8); push_uleb(mut body, (USER_FN_BASE + tfi.to_u32()).to_u64())
