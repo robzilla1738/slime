@@ -69,7 +69,7 @@ static uint64_t landlock_handled_fs(long abi) {
     return handled;
 }
 
-static void apply_landlock(const PathRule *rules, size_t count) {
+static long apply_landlock(const PathRule *rules, size_t count) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
         die(126, "prctl(PR_SET_NO_NEW_PRIVS) failed", strerror(errno));
     }
@@ -136,9 +136,10 @@ static void apply_landlock(const PathRule *rules, size_t count) {
         die(126, "landlock_restrict_self failed", strerror(saved));
     }
     close(ruleset_fd);
+    return abi;
 }
 
-static void apply_seccomp(void) {
+static void apply_seccomp(long landlock_abi) {
 #if !defined(__x86_64__) && !defined(__aarch64__)
     die(126, "unsupported seccomp architecture", NULL);
 #else
@@ -168,6 +169,16 @@ static void apply_seccomp(void) {
 #ifdef SYS_io_uring_setup
     DENY_NR(SYS_io_uring_setup);
 #endif
+    /* LANDLOCK_ACCESS_FS_TRUNCATE requires ABI >= 3 (Linux 6.2+). On older kernels,
+     * deny path-based truncate syscalls so --ro and out-of-scope files cannot be wiped. */
+    if (landlock_abi < 3) {
+#ifdef SYS_truncate
+        DENY_NR(SYS_truncate);
+#endif
+#ifdef SYS_truncate64
+        DENY_NR(SYS_truncate64);
+#endif
+    }
     DENY_NR(SYS_socket);
     DENY_NR(SYS_socketpair);
     DENY_NR(SYS_connect);
@@ -245,9 +256,9 @@ int main(int argc, char **argv) {
         die(2, "usage: slime-bindgen-sandbox [--ro PATH]... [--rw PATH]... -- PROGRAM [ARGS...]", NULL);
     }
 
-    apply_landlock(rules, count);
+    long landlock_abi = apply_landlock(rules, count);
     free(rules);
-    apply_seccomp();
+    apply_seccomp(landlock_abi);
 
     execvp(argv[cmd_idx], &argv[cmd_idx]);
     die(127, argv[cmd_idx], strerror(errno));

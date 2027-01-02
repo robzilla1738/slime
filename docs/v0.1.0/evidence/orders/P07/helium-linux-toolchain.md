@@ -6,6 +6,9 @@
 - **Commits:**
   - `6eb03edc` — proof-first tests (`tools/toolchain/tests/test_linux_toolchain.py`)
   - `09f7710b` — implementation (`tools/toolchain/slime_bindgen_sandbox.c`, `compiler.rs`, `stage.py`, `README.md`, and placing `probe.py` inside `--ro` in `test_linux_toolchain.py`)
+  - `4bbda0cf` — initial evidence (`docs/v0.1.0/evidence/orders/P07/helium-linux-toolchain.md`)
+  - `c9aa91b8` — fast-forwarded independent review tests (`tools/toolchain/tests/test_review_helium_linux_tc.py`) exposing `SYS_truncate` escape on Landlock ABI `< 3`
+  - Rework commit (HEAD) — `apply_landlock` returns `abi` and `apply_seccomp(long landlock_abi)` denies `SYS_truncate` (and `SYS_truncate64` when defined) with `EPERM` when `abi < 3`
 
 ## Environment & Tool Versions
 
@@ -30,7 +33,7 @@ Zero edits outside `tools/toolchain/` and this evidence file (`tools/dist/`, `cr
    - `slime-bindgen-sandbox [--ro PATH]... [--rw PATH]... -- PROGRAM [ARGS...]`
    - Calls `PR_SET_NO_NEW_PRIVS`, requires Landlock ABI `>= 1` (exits `126` fail-closed if unavailable or rejected), handles `EXECUTE`/`READ_*`/`WRITE_FILE`/`REMOVE_*`/`MAKE_*` (+ `REFER` on ABI `>= 2`, `TRUNCATE` on ABI `>= 3`).
    - Allows read/exec on `--ro`, read/write/create/remove/truncate (no `MAKE_CHAR`/`MAKE_BLOCK`/`MAKE_FIFO`/`MAKE_SOCK`) on `--rw`, and denies both reads and writes outside `--ro`/`--rw` with `EACCES`.
-   - Installs a seccomp-bpf filter (`AUDIT_ARCH_X86_64` / `AUDIT_ARCH_AARCH64`; kills mismatched arch; rejects x32 `nr >= 0x40000000`) denying `ptrace`, `io_uring_setup`, and all socket/network syscalls with `EPERM`, while keeping `execve`/`execveat` allowed so `clang`/`clang++`/`ld.lld` run confined across `exec`.
+   - Installs a seccomp-bpf filter (`AUDIT_ARCH_X86_64` / `AUDIT_ARCH_AARCH64`; kills mismatched arch; rejects x32 `nr >= 0x40000000`) denying `ptrace`, `io_uring_setup`, all socket/network syscalls, and (when Landlock ABI `< 3`) `SYS_truncate`/`SYS_truncate64` with `EPERM`, while keeping `execve`/`execveat` allowed so `clang`/`clang++`/`ld.lld` run confined across `exec`.
 4. **`tools/toolchain/README.md` & `tools/toolchain/tests/test_linux_toolchain.py`:** Documented Linux companion and launcher usage and added 3 end-to-end Linux tests.
 
 ## Reproducible Commands
@@ -86,6 +89,36 @@ python3 -B tools/toolchain/tests/review_mixed_objects.py "$TMP_MAC/prefix"
     - `bin/slime-bindgen-sandbox`: `16,816 B`
     - `libexec/slime/llvm`: `275,728,343 B` (`265M` disk; `libLLVM.so.23.1` `153,496,200 B`, `libclang-cpp.so.23.1` `64,211,744 B`, `libz3.so.4` `16,106,752 B`, `libzstd.so.1` `755,864 B`, `libLTO.so.23.1` `77,664 B`)
 - **macOS ARM64 regression check:** `py_compile`, `rustc -D warnings`, `stage.py` (`2,047` files staged), and `review_mixed_objects.py`: **PASS** (`MAC_COMPANION_OK`).
+
+## Review Rework: Landlock ABI `< 3` `truncate` Escape
+
+Independent review (`origin/v0.1.0/review/helium-p07-linux-tc` @ `c9aa91b8`) reproduced a real escape on `Linux 6.1.190+` (Landlock ABI `2`): `os.truncate` wiped `--ro` and out-of-scope files to 0 bytes because `LANDLOCK_ACCESS_FS_TRUNCATE` requires Landlock ABI `>= 3` (Linux 6.2+).
+
+- **Fix (`tools/toolchain/slime_bindgen_sandbox.c`):** `apply_landlock` now returns the queried Landlock ABI (`long`), and `apply_seccomp(long landlock_abi)` denies `SYS_truncate` (and `SYS_truncate64` when defined) with `SECCOMP_RET_ERRNO | EPERM` whenever `landlock_abi < 3`. `ftruncate` remains permitted for already-open writable descriptors inside `--rw` (needed by `clang`/`ld.lld`), while Landlock continues blocking write opens outside `--rw`.
+- **Reviewer test file (`tools/toolchain/tests/test_review_helium_linux_tc.py`):** Kept unmodified as fast-forwarded from `c9aa91b8`.
+
+Re-verification on Linux x86-64 E2B (`slime-linux-x64-v2`, `Linux 6.1.190+ x86_64`, Landlock ABI `2`, auto-killed):
+
+```sh
+clang -std=c11 -O2 -Wall -Wextra -Werror tools/toolchain/slime_bindgen_sandbox.c -o /tmp/sbx-check
+python3 -B tools/toolchain/tests/test_review_helium_linux_tc.py -v
+python3 -B tools/toolchain/tests/test_linux_toolchain.py -v
+python3 -B tools/toolchain/stage.py /tmp/p07-linux-prefix
+python3 -B tools/toolchain/tests/review_mixed_objects.py /tmp/p07-linux-prefix
+env -i HOME="$SBX_WORK" PATH="" LD_LIBRARY_PATH="" TMPDIR="$SBX_WORK/out" \
+  /tmp/p07-linux-prefix/bin/slime-bindgen-sandbox \
+  --ro /usr --ro /lib --ro /lib64 --ro /etc --ro /proc \
+  --ro /tmp/p07-linux-prefix --ro "$SBX_WORK/src" \
+  --rw "$SBX_WORK/out" --rw /dev/null -- \
+  /tmp/p07-linux-prefix/bin/slime-cc clang++ -std=c++20 "$SBX_WORK/src/hello.cc" -o "$SBX_WORK/out/hello"
+"$SBX_WORK/out/hello"
+```
+
+- `clang -std=c11 -O2 -Wall -Wextra -Werror`: PASS (0 warnings).
+- `test_review_helium_linux_tc.py`: **3/3 OK (`10.346s`)** (`test_relocated_spaces_symlink_chain_manifest_and_ld_library_path`, `test_sandbox_cli_edges_many_rules_and_exit_propagation`, `test_sandbox_fs_seccomp_and_inherited_socket_escapes`).
+- `test_linux_toolchain.py`: **3/3 OK (`1.585s`)**.
+- `stage.py` + `review_mixed_objects.py`: **Staged 348 files**, exit `0`; `bin/slime-bindgen-sandbox` unchanged at `16,816 B`.
+- Confined C++20 `std::span` compile/link/run: **`PASS CONFINED_CPP20_COMPILE_LINK_RUN`**.
 
 ## Open Items & Honest Disclosures
 
