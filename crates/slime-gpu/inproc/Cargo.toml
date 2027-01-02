@@ -1,0 +1,20 @@
+[package]
+name = "slime-gpu-inproc"
+version = "0.0.10"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "Optional in-process zero-RPC native GPU runtime loader implementing slime_gpu::GpuBackendDriver (isolates dlopen/dlsym outside slime-gpu's unsafe_code = forbid)."
+
+[workspace]
+
+[dependencies]
+slime-gpu = { path = ".." }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
