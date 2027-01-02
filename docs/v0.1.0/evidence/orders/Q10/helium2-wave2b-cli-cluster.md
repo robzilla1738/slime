@@ -112,3 +112,18 @@ cargo test --locked --offline -p slime-cli --bin slime -- commands::run::tests
 - **LLVM `.syms` emission (`crates/slime-llvm/src/profile/mcr.rs`):** Outside owned paths; end-to-end compiler-emitted `.syms` pairing depends on the companion `@wave2b-llvm` branch landing. Sidecar decoding and contract enforcement are verified directly in `helium2_wave2b_replay.rs`.
 - **Release binary size/speed comparison vs `cdc18ee3`:** Not separately benchmarked in this slice; all changes sit in CLI commands, `slime-cluster`, and `slime-replay`, with no changes to compiler codegen, runtime C libraries, or guarded hot paths.
 - **Windows / Linux / real GPU hardware:** Only macOS `arm64` (`CpuOracle` for T05/M04 GPU-oracle tests) was exercised locally.
+
+## Round 2 Review Fixes (post `89540e8c`)
+
+Fast-forward merged verbatim blind adversarial tests from `origin/v0.1.0/review/helium2-wave2b-cli-cluster` (`89540e8cd795215a6d24191561ad7dfef2b2ab8d`; all 3 `test_rev_delta_blind_*.rs` files untouched) and fixed the blocker plus both non-blocking notes:
+
+- `crates/slime-replay/src/multicore/native.rs`:
+  - Removed the `ev.dep_core.is_some()` guard on `ChanRecv`/`ChanTryRecv` so any `outcome == Ok && msg_id != 0` receive without a paired `ChanSend` reports `ReplayVerdict::Diverged` (`field: "msg_id"`).
+  - Removed the `if !self.ext_by_res_seq.is_empty()` guard on `ExternalEvent` so absent `.ext.json` / `external_inputs` entries fail closed with `Diverged` (`field: "external_input"`).
+- `crates/slime-cluster/src/mir_bridge.rs`:
+  - Selected the largest-`mem_bytes` node slot (tie-breaking on earliest index) for `shard_mir_compute_graph`'s `gather` stage instead of unconditionally pinning `slots[0]`.
+
+Round 2 verification:
+- `cargo clippy --locked --offline -p slime-replay -p slime-cluster -p slime-cli --all-targets -- -D warnings`: PASS (0 warnings, 0 errors).
+- `test_rev_delta_blind_replay` **3/3**, `test_rev_delta_blind_cluster` **4/4**, `test_rev_delta_blind_cli` **5/5** (**12/12 blind PASS**).
+- `helium2_wave2b_replay` 2/2, `w01_multicore_replay` 8/8, `w01_native_mcr` 1/1, `w01_review_adversarial` 18/18, `helium2_wave2b_cluster` 3/3, `w3e_mir_compute_graph` 2/2, `w01_native_mcr_e2e` 3/3.

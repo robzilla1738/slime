@@ -526,7 +526,7 @@ impl NativeSyncState {
                                 "channel recv sequence regressed before paired send",
                             ));
                         }
-                    } else if ev.dep_core.is_some() {
+                    } else {
                         return Err(mismatch_for(
                             ev,
                             "msg_id",
@@ -593,26 +593,24 @@ impl NativeSyncState {
                 self.last_clock.insert(key, ev.value);
             }
             SyncKind::ExternalEvent => {
-                if !self.ext_by_res_seq.is_empty() {
-                    let Some(&exp_digest) = self.ext_by_res_seq.get(&(ev.resource_id, ev.msg_id)) else {
+                let Some(&exp_digest) = self.ext_by_res_seq.get(&(ev.resource_id, ev.msg_id)) else {
+                    return Err(mismatch_for(
+                        ev,
+                        "external_input",
+                        format!("input (res={}, seq={})", ev.resource_id, ev.msg_id),
+                        "missing".to_owned(),
+                        "ExternalEvent referenced absent external_inputs entry",
+                    ));
+                };
+                if let SyncOutcome::PayloadDigest(got) = ev.outcome {
+                    if got != exp_digest {
                         return Err(mismatch_for(
                             ev,
-                            "external_input",
-                            format!("input (res={}, seq={})", ev.resource_id, ev.msg_id),
-                            "missing".to_owned(),
-                            "ExternalEvent referenced absent external_inputs entry",
+                            "external_payload_digest",
+                            format!("{exp_digest:#x}"),
+                            format!("{got:#x}"),
+                            "ExternalEvent payload digest diverged from external_inputs",
                         ));
-                    };
-                    if let SyncOutcome::PayloadDigest(got) = ev.outcome {
-                        if got != exp_digest {
-                            return Err(mismatch_for(
-                                ev,
-                                "external_payload_digest",
-                                format!("{exp_digest:#x}"),
-                                format!("{got:#x}"),
-                                "ExternalEvent payload digest diverged from external_inputs",
-                            ));
-                        }
                     }
                 }
             }

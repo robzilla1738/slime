@@ -626,7 +626,19 @@ pub fn shard_mir_compute_graph(
             }
             let gather_id = StageId(next_stage_id);
             next_stage_id += 1;
-            let (gnid, gdev) = slots[0];
+            let (gnid, gdev) = slots
+                .iter()
+                .enumerate()
+                .max_by_key(|(idx, (nid, _))| {
+                    let mem = cluster
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == *nid)
+                        .map_or(0, |n| n.mem_bytes);
+                    // Prefer the largest-capacity node; break ties in favor of the earliest slot.
+                    (mem, usize::MAX - *idx)
+                })
+                .map_or(slots[0], |(_, &slot)| slot);
             let total_bytes = total_count
                 .checked_mul(elem_bytes)
                 .ok_or_else(|| ClusterError::Overflow("gather bytes overflow".to_owned()))?;
