@@ -161,20 +161,21 @@ pub fn a(f: impl Fn(i32) -> i32) -> i32 { f(1) }
 pub fn b(f: &impl Fn(i32) -> i32) -> i32 { f(2) }
 pub fn c(f: impl FnOnce(i32) -> i32) -> i32 { f(3) }
 pub fn d(f: impl std::ops::Fn(i32) -> i32) -> i32 { f(4) }
+pub fn e(f: &mut impl FnMut(i32) -> i32) -> i32 { f(5) }
 "#;
     let opts = MigrateOptions::default();
     let res_ok = translate_source(ok, "fn_ok.rs", &opts).expect("translate fn_ok");
     assert_eq!(diags_with(&res_ok.diagnostics, "M_IMPL_TRAIT"), 0, "{:?}", res_ok.diagnostics);
     assert!(res_ok.slime_source.contains("take f: Fn(i32) -> i32"), "{}", res_ok.slime_source);
     assert!(res_ok.slime_source.contains("take f: FnOnce(i32) -> i32"), "{}", res_ok.slime_source);
+    assert!(res_ok.slime_source.contains("mut f: FnMut(i32) -> i32"), "{}", res_ok.slime_source);
 
     let must_flag = r#"
-pub fn m1(f: &mut impl FnMut(i32) -> i32) -> i32 { f(1) }
 pub fn m2(f: impl FnMut(i32) -> i32) -> i32 { f(1) }
 pub fn m3(f: impl Fn(i32) -> i32 + Send) -> i32 { f(1) }
 "#;
     let res_flag = translate_source(must_flag, "fn_flag.rs", &opts).expect("translate fn_flag");
-    assert_eq!(diags_with(&res_flag.diagnostics, "M_IMPL_TRAIT"), 3, "{:?}", res_flag.diagnostics);
+    assert_eq!(diags_with(&res_flag.diagnostics, "M_IMPL_TRAIT"), 2, "{:?}", res_flag.diagnostics);
 
     // Shadowed by local trait, non-std import, glob import, or shadowed `std`.
     for (name, src) in [
