@@ -171,4 +171,25 @@ for py in crates/slime-migrate/tests/*.py; do CARGO_TARGET_DIR="$TGT" SLIME_BIN=
    - `slime-syntax` has **1** error (`E0321: EMPTY`, `OnceLock<Token>`), `slime-stdlib` has **5** (`EMPTY` + `SOURCE_CACHE` + `STD_MODULE_COUNT`), `slime-hir` has **6** (same family), and `slime-mir` has **39** (`9 E0211` missing `std.error.Error`/`Display`/`PartialEq`/`Hash`, `10 E0324` unsupported block items, `20 E0321` const tables/edges).
    - `helium2-z01-lang` (`d7fdc865f7323893456cc833b82b6afd2434eb02`) landed on staging (`0b3658dd`) during finalization while this branch stayed strictly on base `64783de0`. A Phase 2 wiring pass on top of staging (`@once` lowering for `OnceLock`/`LazyLock` and `FnMut` closure params) is the direct next step to flip `slime-syntax`, `slime-stdlib`, and `slime-hir` to `slime_check_ok`.
 3. **Cross-OS proof:** verified on macOS arm64 only; Linux/Windows CI runs remain open after merge.
-4. **Release binary size delta:** `4,189,648` bytes measured for `da0fdeb0`; base `64783de0` release binary size was not separately built during this session, so the 1% size guard comparison remains to be checked against a base build if required.
+4. **Release binary size delta:** `4,189,648` bytes measured for `da0fdeb0` (Round 1); `4,259,568` bytes measured for Round 2 (`+69,920` bytes for the exact 914-range `rustc 1.100.1` Unicode `char::escape_debug` table in `debug_fmt_unicode.rs`). Base `64783de0` release binary size was not separately built during this session, so the 1% size guard comparison against base remains open if required.
+
+## Round 2 Fixes (`#461` / `#463`, on top of verbatim `15c8fd10`)
+
+Fast-forward merged `origin/v0.1.0/review/helium2-z01-migrate` (`15c8fd1047ca1296922172d856f327c2`, `crates/slime-migrate/tests/test_rev_beta_blind_z01_migrate.rs`, untouched) and fixed all 4 soundness blockers plus both review notes:
+
+1. **Single-evaluation `Debug` (`src/emit_expr/debug_fmt.rs`):** bound `({value})` once via `(match ({value}) { __dbg_t{N} => ... })` with a monotonic counter across tuples, tuple structs, named structs, `Option`, `Result`, and enums (and `(match ({value}) { _ => "{ty_name}" })` for unit/empty structs so side effects are never dropped).
+2. **Exact Unicode `Debug` escaping (`src/emit_expr/debug_fmt_unicode.rs`, `src/emit_expr/debug_fmt.rs`):** generated the exact 914 non-printable scalar ranges `>= 0x80` from `rustc 1.100.1` `char::escape_debug` (all ASCII `0..0x80` verified exact) and emitted `{prefix}__dbg_non_printable(code)` whenever `str`/`String`/`char` `{:?}` is used (also deduplicated via `fn __dbg_` in `dedup_shared_slime`).
+3. **Closure parameter shadowing (`src/emit_expr.rs`):** `infer_option_fn_ret` now honors explicit closure return types, resolves single-param identity closures in `map` (never `and_then`) against the receiver's inner payload type, and returns `None` if `cl.body` mentions any shadowed closure parameter (reusing `Self::collect_pat_bound_names`).
+4. **Removed unrelated free-fn fallback (`src/emit_expr.rs`):** deleted `.or_else(|| self.index.fn_ret(&second))` on 2-segment calls so unknown `other_crate::tag()` never borrows unrelated free `fn tag()`.
+5. **Defensive `.unsigned_abs()` (`src/emit_expr.rs`)** on both `max_exact: u128` cast-folding checks.
+6. **`is_pure_facade` guard (`src/lib.rs`):** `promote_descendant_mod_imports` now checks the same pure-facade predicate as `check_module_promotable_for_importer` before widening a private module to `pub mod`.
+
+### Round 2 Verification Results
+
+- **`SLIME-26` (`final_r2.json` sha256 `d300142df8f1457f33bac8ba5ce4456a54a76b2f4bcf1a871f29a01263b84e74`):** **`11,595 / 14,738 (78.67%)`** (`+509` vs `64783de0` `11,086`; `-7` vs Round 1 from honestly dropping the unsound free-fn fallback), `trusted_only=137`, `M_DEREF: 890`, `M_LOSSY_CAST: 688`, `M_CLONED_COPIED: 639`, `M_FORMAT_SPEC: 327`, `M_IMPL_TRAIT: 234`, `M_RAW_PTR: 229`, `M_TO_OWNED: 203`, `M_MUT_ITER: 184`, `M_BLOCK_IMPORT: 101`.
+- **Key crates unchanged:** `slime-syntax` `409/428 (95.56%, 1 E0321)`, `slime-stdlib` `5/7 (71.43%, 3 E0321, 2 E0320)`, `slime-hir` `182/232 (78.45%, 4 E0321, 2 E0320)`, `slime-mir` `1063/1315 (80.84%, 39 errs: 9 E0211, 10 E0324, 20 E0321; 0 E0212/E0210/E0203/E0202)`.
+- **Strict Clippy (`-p slime-migrate --all-targets -- -D warnings`):** **0 warnings, 0 errors.**
+- **Blind review tests (`test_rev_beta_blind_z01_migrate`, verbatim):** **`7 passed; 0 failed`** (`0.21s`).
+- **Full Rust suite (`cargo test --locked --offline -p slime-migrate --no-fail-fast`, temp `$CARGO_TARGET_DIR/debug/slime` symlink removed after):** **`ALL_TEST_RC=0`** (incl. `helium2_z01_migrate` **9/9**, `z01_closure2_rev_adversarial` **6/6**, `z01_round2_regressions` **7/7**).
+- **Python suite (`crates/slime-migrate/tests/*.py`, `CARGO_TARGET_DIR` + `SLIME_BIN` set):** **`PY_FAIL=0` (9/9 PASS)**.
+- **Round 2 live parity (`rustc` vs VM / JIT / Native, 14 lines incl. single-eval tuple/struct `Debug`, `\u{85}`/`\u{a0}`/`\u{200b}`/`\u{2028}`/`\u{feff}`/`é`/`中`/`\x07`, and closure-shadowed `Option::map`):** **`R2 PARITY EXACT`** (`p_native/p`: `102,896` bytes).

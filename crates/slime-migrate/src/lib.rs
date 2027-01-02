@@ -397,6 +397,7 @@ fn dedup_shared_slime(source: &str) -> String {
                 || trimmed.starts_with("pub trait RustAsText")
                 || trimmed.starts_with("impl RustAsText ")
                 || trimmed.starts_with("fn __migrate_utf8")
+                || trimmed.starts_with("fn __dbg_")
                 || trimmed.starts_with("fn __migrate_trunc"));
         if is_helper_header && trimmed.contains('{') {
             let mut block = String::new();
@@ -3131,9 +3132,14 @@ fn promote_descendant_mod_imports(
     res: &mut SiblingCycleResult,
 ) {
     let mut file_rel_by_mod = BTreeMap::new();
+    let mut file_parsed_by_mod = BTreeMap::new();
     for (rel, _, parsed, _) in files {
-        if rel.starts_with("src/") && parsed.is_some() {
-            file_rel_by_mod.insert(module_dot_path_for_rel(rel), rel.clone());
+        if rel.starts_with("src/") {
+            if let Some(pf) = parsed.as_ref() {
+                let md = module_dot_path_for_rel(rel);
+                file_rel_by_mod.insert(md.clone(), rel.clone());
+                file_parsed_by_mod.insert(md, pf);
+            }
         }
     }
     let mut record = |mod_dot: &str, raw: &str| {
@@ -3151,8 +3157,20 @@ fn promote_descendant_mod_imports(
         }
         let seg = rem.split('.').next().unwrap_or(rem);
         let target_mod = format!("{cur}.{seg}");
-        if let Some(anc_rel) = file_rel_by_mod.get(cur) {
-            if file_rel_by_mod.contains_key(&target_mod) {
+        if let (Some(anc_rel), Some(child_file)) = (
+            file_rel_by_mod.get(cur),
+            file_parsed_by_mod.get(&target_mod),
+        ) {
+            let is_pure_facade = child_file.items.iter().all(|it| match it {
+                syn::Item::Use(iu) => matches!(iu.vis, syn::Visibility::Public(_)),
+                syn::Item::Impl(_) => true,
+                syn::Item::Macro(m) => {
+                    m.mac.path.is_ident("macro_rules")
+                        && !m.attrs.iter().any(|a| a.path().is_ident("macro_export"))
+                }
+                _ => item_is_public(it),
+            });
+            if is_pure_facade {
                 res.extra_pub_mods
                     .entry(anc_rel.clone())
                     .or_default()

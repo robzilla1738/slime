@@ -1,6 +1,7 @@
 //! Rust expression, statement, and pattern emitter targeting Slime Edition 0.5 syntax.
 
 pub(crate) mod debug_fmt;
+mod debug_fmt_unicode;
 pub(crate) mod float_cast;
 pub(crate) mod utf8;
 mod mutable_iteration;
@@ -624,7 +625,6 @@ impl Emitter {
                             return owner
                                 .and_then(|o| self.index.method_ret(o, &second))
                                 .or_else(|| self.index.mod_fn_ret(&escape_ident(&first), &second))
-                                .or_else(|| self.index.fn_ret(&second))
                                 .map(str::to_owned);
                         }
                         let n = ep.path.segments.len();
@@ -950,17 +950,19 @@ impl Emitter {
                 } else if m == "and_then" && mc.args.len() == 1 {
                     let recv_ty = self.infer_simple_expr_type(&mc.receiver)?;
                     if recv_ty.starts_with("Option<") || recv_ty.starts_with("Result<") {
-                        self.infer_option_fn_ret(&mc.args[0])
+                        self.infer_option_fn_ret(&mc.args[0], None)
                     } else {
                         None
                     }
                 } else if m == "map" && mc.args.len() == 1 {
                     let recv_ty = self.infer_simple_expr_type(&mc.receiver)?;
                     if recv_ty.starts_with("Option<") {
-                        self.infer_option_fn_ret(&mc.args[0])
+                        let inner = extract_option_or_result_ok(&recv_ty);
+                        self.infer_option_fn_ret(&mc.args[0], inner)
                             .map(|t| format!("Option<{t}>"))
                     } else if recv_ty.starts_with("Result<") {
-                        self.infer_option_fn_ret(&mc.args[0])
+                        let inner = extract_option_or_result_ok(&recv_ty);
+                        self.infer_option_fn_ret(&mc.args[0], inner)
                             .map(|t| format!("Result<{t}, unknown>"))
                     } else {
                         None
@@ -2723,8 +2725,8 @@ impl Emitter {
                 }
                 if matches!(target.as_str(), "f32" | "f64") {
                     if let Some(val) = self.eval_exact_int_const(expr) {
-                        let max_exact: i128 = if target == "f32" { 1 << 24 } else { 1 << 53 };
-                        if val.abs() <= max_exact {
+                        let max_exact: u128 = if target == "f32" { 1 << 24 } else { 1 << 53 };
+                        if val.unsigned_abs() <= max_exact {
                             return format!("{wrapped}.to_{target}()");
                         }
                     }
@@ -4442,7 +4444,7 @@ impl Emitter {
         }
     }
 
-    fn infer_option_fn_ret(&self, arg: &Expr) -> Option<String> {
+    fn infer_option_fn_ret(&self, arg: &Expr, recv_inner: Option<&str>) -> Option<String> {
         match unwrap_parens(arg) {
             Expr::Path(ep) if ep.qself.is_none() => {
                 if ep.path.segments.len() == 1 {
@@ -4466,7 +4468,48 @@ impl Emitter {
                 }
                 None
             }
-            Expr::Closure(cl) => self.infer_simple_expr_type(&cl.body),
+            Expr::Closure(cl) => {
+                if let syn::ReturnType::Type(_, ret_ty) = &cl.output {
+                    return Some(translate_type(ret_ty, self.self_ty_name.as_deref()).text);
+                }
+                let mut shadowed = Vec::new();
+                for inp in &cl.inputs {
+                    Self::collect_pat_bound_names(inp, &mut shadowed);
+                }
+                if cl.inputs.len() == 1 {
+                    if let Expr::Path(ep) = unwrap_parens(&cl.body) {
+                        if ep.qself.is_none() && ep.path.segments.len() == 1 {
+                            let body_name = escape_ident(&ep.path.segments[0].ident.to_string());
+                            let (param_name, param_ty) = match &cl.inputs[0] {
+                                Pat::Ident(pi) => (Some(escape_ident(&pi.ident.to_string())), None),
+                                Pat::Type(pt) => {
+                                    let pn = match pt.pat.as_ref() {
+                                        Pat::Ident(pi) => Some(escape_ident(&pi.ident.to_string())),
+                                        _ => None,
+                                    };
+                                    (
+                                        pn,
+                                        Some(
+                                            translate_type(&pt.ty, self.self_ty_name.as_deref())
+                                                .text,
+                                        ),
+                                    )
+                                }
+                                _ => (None, None),
+                            };
+                            if param_name.as_deref() == Some(body_name.as_str()) {
+                                return param_ty.or_else(|| {
+                                    recv_inner.filter(|t| *t != "unknown").map(str::to_owned)
+                                });
+                            }
+                        }
+                    }
+                }
+                if !shadowed.is_empty() && expr_mentions_any_ident(&cl.body, &shadowed) {
+                    return None;
+                }
+                self.infer_simple_expr_type(&cl.body)
+            }
             _ => None,
         }
     }
@@ -4547,8 +4590,8 @@ impl Emitter {
                 let mid = translate_type(&inner_cast.ty, self.self_ty_name.as_deref()).text;
                 if is_concrete_int_ty(&mid) {
                     if let Some(disc) = self.eval_exact_int_const(unwrapped) {
-                        let max_exact: i128 = if target == "f32" { 1 << 24 } else { 1 << 53 };
-                        if disc.abs() <= max_exact {
+                        let max_exact: u128 = if target == "f32" { 1 << 24 } else { 1 << 53 };
+                        if disc.unsigned_abs() <= max_exact {
                             return Some(format!("{disc}.0{target}"));
                         }
                     }
@@ -5124,6 +5167,34 @@ fn lower_alt_radix_spec(spec: &str, ty: &str) -> Option<(&'static str, String)> 
         return Some((prefix, rad_ch.to_owned()));
     }
     Some((prefix, format!("0{inner_w}{rad_ch}")))
+}
+
+fn expr_mentions_any_ident(expr: &Expr, names: &[String]) -> bool {
+    struct IdentFinder<'a> {
+        names: &'a [String],
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for IdentFinder<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if self.found {
+                return;
+            }
+            if node.qself.is_none() && node.path.segments.len() == 1 {
+                let name = escape_ident(&node.path.segments[0].ident.to_string());
+                if self.names.iter().any(|n| n == &name) {
+                    self.found = true;
+                    return;
+                }
+            }
+            syn::visit::visit_expr_path(self, node);
+        }
+    }
+    let mut finder = IdentFinder {
+        names,
+        found: false,
+    };
+    syn::visit::Visit::visit_expr(&mut finder, expr);
+    finder.found
 }
 
 fn is_copy_scalar(ty: &str) -> bool {

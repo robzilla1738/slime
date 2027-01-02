@@ -16,7 +16,8 @@ impl Emitter {
     /// proven to format identically without custom `Debug` impls.
     pub(crate) fn render_debug_expr(&mut self, value: &str, ty: &str) -> Option<String> {
         let mut stack = Vec::new();
-        self.render_debug_expr_rec(value, ty, &mut stack)
+        let mut counter = 0usize;
+        self.render_debug_expr_rec(value, ty, &mut stack, &mut counter)
     }
 
     fn render_debug_expr_rec(
@@ -24,6 +25,7 @@ impl Emitter {
         value: &str,
         ty: &str,
         stack: &mut Vec<String>,
+        counter: &mut usize,
     ) -> Option<String> {
         let resolved = self.index.resolve_type_alias(ty).trim().to_owned();
         if matches!(
@@ -58,9 +60,12 @@ impl Emitter {
         }
         if let Some(inner) = resolved.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
             if !self.file_local_names.contains("Option") && !self.custom_string() {
-                let inner_expr = self.render_debug_expr_rec("__dbg_v", inner.trim(), stack)?;
+                let bind = format!("__dbg_v{}", *counter);
+                *counter += 1;
+                let inner_expr =
+                    self.render_debug_expr_rec(&bind, inner.trim(), stack, counter)?;
                 return Some(format!(
-                    "(match {value} {{ Some(__dbg_v) => \"Some({{{inner_expr}}})\", None => \"None\".to_string() }})"
+                    "(match ({value}) {{ Some({bind}) => \"Some({{{inner_expr}}})\", None => \"None\".to_string() }})"
                 ));
             }
         }
@@ -68,23 +73,37 @@ impl Emitter {
             if !self.file_local_names.contains("Result") && !self.custom_string() {
                 let parts = super::split_top_level_commas(inner);
                 if parts.len() == 2 && parts[0] != "unknown" && parts[1] != "unknown" {
-                    let ok_expr = self.render_debug_expr_rec("__dbg_ok", parts[0], stack)?;
-                    let err_expr = self.render_debug_expr_rec("__dbg_err", parts[1], stack)?;
+                    let ok_b = format!("__dbg_ok{}", *counter);
+                    *counter += 1;
+                    let err_b = format!("__dbg_err{}", *counter);
+                    *counter += 1;
+                    let ok_expr = self.render_debug_expr_rec(&ok_b, parts[0], stack, counter)?;
+                    let err_expr = self.render_debug_expr_rec(&err_b, parts[1], stack, counter)?;
                     return Some(format!(
-                        "(match {value} {{ Ok(__dbg_ok) => \"Ok({{{ok_expr}}})\", Err(__dbg_err) => \"Err({{{err_expr}}})\" }})"
+                        "(match ({value}) {{ Ok({ok_b}) => \"Ok({{{ok_expr}}})\", Err({err_b}) => \"Err({{{err_expr}}})\" }})"
                     ));
                 }
             }
         }
         if let Some(parts) = super::split_tuple_types(&resolved) {
             if !self.custom_string() && parts.len() <= 8 && !parts.is_empty() {
+                let bind = format!("__dbg_t{}", *counter);
+                *counter += 1;
                 let mut rendered = Vec::with_capacity(parts.len());
                 for (i, pty) in parts.iter().enumerate() {
-                    let expr = self.render_debug_expr_rec(&format!("({value}).{i}"), pty, stack)?;
+                    let expr = self.render_debug_expr_rec(
+                        &format!("{bind}.{i}"),
+                        pty,
+                        stack,
+                        counter,
+                    )?;
                     rendered.push(format!("{{{expr}}}"));
                 }
                 let comma = if parts.len() == 1 { "," } else { "" };
-                return Some(format!("\"({}{comma})\"", rendered.join(", ")));
+                return Some(format!(
+                    "(match ({value}) {{ {bind} => \"({}{comma})\" }})",
+                    rendered.join(", ")
+                ));
             }
         }
         if let Some(elem) = super::extract_elem_type(&resolved) {
@@ -142,7 +161,7 @@ impl Emitter {
         {
             if let Some(Some(def)) = self.index.debug_types.get(&resolved).cloned() {
                 stack.push(resolved.clone());
-                let helper = self.build_debug_type_expr(&resolved, &def, value, stack);
+                let helper = self.build_debug_type_expr(&resolved, &def, value, stack, counter);
                 stack.pop();
                 return helper;
             }
@@ -156,29 +175,47 @@ impl Emitter {
         def: &crate::index::DebugTypeDef,
         value: &str,
         stack: &mut Vec<String>,
+        counter: &mut usize,
     ) -> Option<String> {
         use crate::index::{DebugTypeDef, DebugVariantKind};
         match def {
-            DebugTypeDef::UnitStruct => Some(format!("\"{ty_name}\"")),
+            DebugTypeDef::UnitStruct => {
+                Some(format!("(match ({value}) {{ _ => \"{ty_name}\" }})"))
+            }
             DebugTypeDef::TupleStruct(fields) => {
+                let bind = format!("__dbg_t{}", *counter);
+                *counter += 1;
                 let mut parts = Vec::with_capacity(fields.len());
                 for (i, fty) in fields.iter().enumerate() {
-                    let expr = self.render_debug_expr_rec(&format!("({value}).{i}"), fty, stack)?;
+                    let expr =
+                        self.render_debug_expr_rec(&format!("{bind}.{i}"), fty, stack, counter)?;
                     parts.push(format!("{{{expr}}}"));
                 }
-                Some(format!("\"{ty_name}({})\"", parts.join(", ")))
+                Some(format!(
+                    "(match ({value}) {{ {bind} => \"{ty_name}({})\" }})",
+                    parts.join(", ")
+                ))
             }
             DebugTypeDef::NamedStruct(fields) => {
+                if fields.is_empty() {
+                    return Some(format!("(match ({value}) {{ _ => \"{ty_name}\" }})"));
+                }
+                let bind = format!("__dbg_t{}", *counter);
+                *counter += 1;
                 let mut parts = Vec::with_capacity(fields.len());
                 for (fname, fty) in fields {
-                    let expr = self.render_debug_expr_rec(&format!("({value}).{fname}"), fty, stack)?;
+                    let expr = self.render_debug_expr_rec(
+                        &format!("{bind}.{fname}"),
+                        fty,
+                        stack,
+                        counter,
+                    )?;
                     parts.push(format!("{fname}: {{{expr}}}"));
                 }
-                if parts.is_empty() {
-                    Some(format!("\"{ty_name}\""))
-                } else {
-                    Some(format!("\"{ty_name} {{{{ {} }}}}\"", parts.join(", ")))
-                }
+                Some(format!(
+                    "(match ({value}) {{ {bind} => \"{ty_name} {{{{ {} }}}}\" }})",
+                    parts.join(", ")
+                ))
             }
             DebugTypeDef::Enum(variants) => {
                 if variants.is_empty() || variants.len() > 64 {
@@ -193,9 +230,10 @@ impl Emitter {
                         DebugVariantKind::Tuple(fields) => {
                             let mut binds = Vec::new();
                             let mut parts = Vec::new();
-                            for (i, fty) in fields.iter().enumerate() {
-                                let b = format!("__df{i}");
-                                let expr = self.render_debug_expr_rec(&b, fty, stack)?;
+                            for fty in fields {
+                                let b = format!("__df{}", *counter);
+                                *counter += 1;
+                                let expr = self.render_debug_expr_rec(&b, fty, stack, counter)?;
                                 binds.push(b);
                                 parts.push(format!("{{{expr}}}"));
                             }
@@ -209,12 +247,15 @@ impl Emitter {
                             let mut binds = Vec::new();
                             let mut parts = Vec::new();
                             for (fname, fty) in fields {
-                                let expr = self.render_debug_expr_rec(fname, fty, stack)?;
+                                let expr =
+                                    self.render_debug_expr_rec(fname, fty, stack, counter)?;
                                 binds.push(fname.clone());
                                 parts.push(format!("{fname}: {{{expr}}}"));
                             }
                             if parts.is_empty() {
-                                arms.push(format!("{ty_name}.{vname} {{}} => \"{vname}\".to_string()"));
+                                arms.push(format!(
+                                    "{ty_name}.{vname} {{}} => \"{vname}\".to_string()"
+                                ));
                             } else {
                                 arms.push(format!(
                                     "{ty_name}.{vname} {{ {} }} => \"{vname} {{{{ {} }}}}\"",
@@ -225,7 +266,7 @@ impl Emitter {
                         }
                     }
                 }
-                Some(format!("(match {value} {{ {} }})", arms.join(", ")))
+                Some(format!("(match ({value}) {{ {} }})", arms.join(", ")))
             }
         }
     }
@@ -236,6 +277,19 @@ impl Emitter {
             return;
         }
         let prefix = self.text_prefix.clone();
+        if used.str_helper || used.char_helper {
+            let pat = super::debug_fmt_unicode::non_printable_match_pattern();
+            self.out.push_str(&format!(
+                r#"
+fn {prefix}__dbg_non_printable(code: u32) -> bool {{
+    match code {{
+        {pat} => true,
+        _ => false,
+    }}
+}}
+"#
+            ));
+        }
         if used.str_helper {
             self.out.push_str(&format!(
                 r#"
@@ -252,7 +306,7 @@ fn {prefix}__dbg_str(s: str) -> String {{
             '\0' => out.push_str("\\0"),
             _ => {{
                 let code = c.to_u32()
-                if code < 32u32 || code == 127u32 {{
+                if code < 32u32 || code == 127u32 || (code >= 0x80u32 && {prefix}__dbg_non_printable(code)) {{
                     out.push_str("\\u{{{{{{code:x}}}}}}")
                 }} else {{
                     out.push(c)
@@ -281,7 +335,7 @@ fn {prefix}__dbg_char(c: char) -> String {{
         '\0' => out.push_str("\\0"),
         _ => {{
             let code = c.to_u32()
-            if code < 32u32 || code == 127u32 {{
+            if code < 32u32 || code == 127u32 || (code >= 0x80u32 && {prefix}__dbg_non_printable(code)) {{
                 out.push_str("\\u{{{{{{code:x}}}}}}")
             }} else {{
                 out.push(c)
