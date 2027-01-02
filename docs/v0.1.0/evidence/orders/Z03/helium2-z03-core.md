@@ -109,3 +109,45 @@ On this macOS ARM64 host, Apple Clang 21 reports `AddressSanitizer: detect_leaks
 - Rust `slime` `build --release` and `test --backend native` could not be benchmarked directly against `stage2` on `01_hello_math.slime` (library without `main`) or `04_landing_flight.slime` (Rust `test` accepts `vm|jit` only).
 - Linux/Windows CI runs and true Linux LSan (`detect_leaks=1`) were not executed in this macOS-only slice; CI/cross-OS review should verify on Linux x86-64 and Windows.
 - `stage2` size grew `+4.57%` vs baseline `64783de0` due to Replay + parity additions; note this tracks the self-hosted compiler prototype (`slimec`), not the guarded Rust `slime` release binary.
+
+## Round 2 Fixes (`rev-eps` Blind Review `cea1f460`)
+
+Merged `origin/v0.1.0/review/helium2-z03-core` (`cea1f46016d746f5cb1038c105021cc97efcbaa8`) verbatim (`compiler/tests/test_rev_eps_blind_z03_core.py` untouched) and fixed all 4 blockers at root cause:
+
+1. **P0 leak in `Run.first(...)` on owning `@world` (`compiler/src/borrow.slime`):** `borrow.slime` treated `.first()`/`.get()` as collection payload `"view"` for all receivers except `table<`. Excluded `Run<` and `Tape<` because both return freshly allocated owned snapshots, fixing both `let (t, st) = r.first(...).expect(...)` and `match r.first(...) { Some(_) => {}, None => {} }` (and preventing the same bug on `Tape<OwningInput>.get`).
+2. **P0 C compile error on `Option<DiffWitness<T>> == None` (`compiler/src/backend_c.slime`):** added `DiffWitness<` to `structured_equality` and `compare_members` (field-wise `f_tick`, `f_left`, `f_right`).
+3. **P0 silent miscompile on `AtomicU64.swap` (`compiler/src/check.slime`):** enforced exact allowed method sets for both `AtomicU64` (`new`, `load`, `store`, `fetch_add`, `compare_exchange`) and `AtomicBool` (`new`, `load`, `store`, `swap`), emitting `E0310` on unknown static or instance methods (matching `crates/slime-lower/src/conc/channels.rs:320-360`).
+4. **P1 missing `[float; N]`/`[int; N]` refinement on `.Assign` (`compiler/src/check.slime`):** extended `.Assign` backward refinement via `refine_call_local` to `[float; N]` and `[int; N]` when array lengths match, preserving `E0301` on mismatched lengths.
+
+### Round 2 Verification Results
+
+```sh
+slime check compiler/src/main.slime
+# ok: package `slimec` (1 package(s) checked, 0 errors)
+
+SLIME="$SLIME" Z03_WORK=".z03_r2" bash compiler/tests/stage_bootstrap.sh
+# stage1_bytes=4745352 rust_build_sec=27.388
+# stage2_bytes=1544088 stage2_c_bytes=4675831 stage1_to_stage2_sec=13.137
+# stage3_bytes=1544088 stage3_c_bytes=4675831 stage2_to_stage3_sec=13.494
+# stage2.c sha256=d323883d36a767c00be52059ab0cfefeff6934973d7ca7bd5e3d52b7d13f5bfa
+# stage3.c sha256=d323883d36a767c00be52059ab0cfefeff6934973d7ca7bd5e3d52b7d13f5bfa
+# stage2   sha256=b8534b98c49f464a463d6f143e3a6bc80ccd6735bca0830dfdd19f1e8dc7d72a
+# stage3   sha256=b8534b98c49f464a463d6f143e3a6bc80ccd6735bca0830dfdd19f1e8dc7d72a
+# stage2_self_check={"modules":22,"diags":[]}
+# neg 20/20, diff 7/7, gen 25/25 (traps=3)
+# ALL Z03 BOOTSTRAP CHECKS PASSED
+
+python3 -B compiler/tests/test_rev_eps_blind_z03_core.py -v   # 9/9 OK (9.111s)
+python3 -B compiler/tests/helium2_z03_core.py -v              # 8/8 OK (18.243s)
+python3 -B compiler/tests/helium_wasm.py -v                   # 3/3 OK (3.507s)
+python3 -B compiler/tests/helium_z03_standalone.py -v         # 7/7 OK (1.330s)
+python3 -B compiler/tests/helium_z03_closures.py -v           # 7/7 OK (14.250s)
+python3 -B compiler/tests/test_review_helium_z03.py           # 11/11 OK (2.577s)
+python3 -B compiler/tests/test_review_helium_z03_standalone.py # 6/6 OK (2.090s)
+PYTHONPATH=compiler/tests python3 -B compiler/tests/native_console.py -v # 2/2 OK (0.184s)
+python3 -B compiler/tests/stage_testing.py -v                 # 8/8 OK (0.327s)
+bash compiler/tests/w4a_selfhost_checks.sh                    # ALL W4A SELFHOST CHECKS PASSED
+bash compiler/tests/w4a2_enums_for_checks.sh                  # pass=34 fail=0
+```
+
+Round 2 381-target corpus sweep: `CHECK 380/381` (only intentional invalid `packages/priority_queue/tests/invalid/src/lib.slime`), `VM TEST 377/377`, `NATIVE TEST 377/377`, `WASM BUILD 0/1` (`examples/v007_single_file_server.slime`: `Clock` unsupported). `stage2` binary size is unchanged from Round 1 (`1,544,088 B`).

@@ -2486,6 +2486,15 @@ fn check_block(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, bid: u32, exp
                 if lt == "Vec<unknown>" && rt.starts_with("Vec<") && !rt.contains("unknown") {
                     refine_call_local(ast, mut ctx, s_ex, rt.as_str())
                     lt = rt.clone()
+                } else if lt.starts_with("[") && lt.ends_with("]") && rt.starts_with("[") && rt.ends_with("]") {
+                    let le = array_elem_ty(lt.as_str())
+                    let re = array_elem_ty(rt.as_str())
+                    if ((le == "float" && is_float_ty(re.as_str())) || (le == "int" && is_int_ty(re.as_str()))) &&
+                       lt.len() > le.len() + 2usize && rt.len() > re.len() + 2usize &&
+                       lt.as_str()[le.len() + 1usize..lt.len() - 1usize] == rt.as_str()[re.len() + 1usize..rt.len() - 1usize] {
+                        refine_call_local(ast, mut ctx, s_ex, rt.as_str())
+                        lt = rt.clone()
+                    }
                 }
                 check_lifetime(ast, mut ctx, s_val)
                 if !tys_compatible(prog, lt.as_str(), rt.as_str()) {
@@ -3055,13 +3064,23 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 set_expr_ty(mut ctx, eid, "Option<str>")
                                 return String.from("Option<str>")
                             }
-                            if ns == "AtomicU64" && m == "new" && ell == 1u32 {
-                                set_expr_ty(mut ctx, eid, "AtomicU64")
-                                return String.from("AtomicU64")
+                            if ns == "AtomicU64" {
+                                if m == "new" && ell == 1u32 {
+                                    set_expr_ty(mut ctx, eid, "AtomicU64")
+                                    return String.from("AtomicU64")
+                                }
+                                ctx.diags.push(diag_new("E0310", "no method named on type `AtomicU64`", est, een))
+                                set_expr_ty(mut ctx, eid, "unknown")
+                                return String.from("unknown")
                             }
-                            if ns == "AtomicBool" && m == "new" && ell == 1u32 {
-                                set_expr_ty(mut ctx, eid, "AtomicBool")
-                                return String.from("AtomicBool")
+                            if ns == "AtomicBool" {
+                                if m == "new" && ell == 1u32 {
+                                    set_expr_ty(mut ctx, eid, "AtomicBool")
+                                    return String.from("AtomicBool")
+                                }
+                                ctx.diags.push(diag_new("E0310", "no method named on type `AtomicBool`", est, een))
+                                set_expr_ty(mut ctx, eid, "unknown")
+                                return String.from("unknown")
                             }
                             if ns == "Secret" && ell == 1u32 {
                                 if m == "new" {
@@ -3363,8 +3382,22 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                 }
             }
             check_package_effect(prog, mut ctx, base_ty.as_str(), est, een)
-            if base_ty == "AtomicBool" && m == "compare_exchange" {
-                ctx.diags.push(diag_new("E0310", "no method named `compare_exchange` found for type `AtomicBool`", est, een))
+            if base_ty == "AtomicU64" {
+                if m == "load" && ell == 0u32 { set_expr_ty(mut ctx, eid, "u64"); return String.from("u64") }
+                if m == "store" && ell == 1u32 { set_expr_ty(mut ctx, eid, "()"); return String.from("()") }
+                if m == "fetch_add" && ell == 1u32 { set_expr_ty(mut ctx, eid, "u64"); return String.from("u64") }
+                if m == "compare_exchange" && ell == 2u32 { set_expr_ty(mut ctx, eid, "u64"); return String.from("u64") }
+                let mut msg = String.from("no method named `"); msg.push_str(m); msg.push_str("` found for type `AtomicU64`")
+                ctx.diags.push(diag_new("E0310", msg.as_str(), est, een))
+                set_expr_ty(mut ctx, eid, "unknown")
+                return String.from("unknown")
+            }
+            if base_ty == "AtomicBool" {
+                if m == "load" && ell == 0u32 { set_expr_ty(mut ctx, eid, "bool"); return String.from("bool") }
+                if m == "store" && ell == 1u32 { set_expr_ty(mut ctx, eid, "()"); return String.from("()") }
+                if m == "swap" && ell == 1u32 { set_expr_ty(mut ctx, eid, "bool"); return String.from("bool") }
+                let mut msg = String.from("no method named `"); msg.push_str(m); msg.push_str("` found for type `AtomicBool`")
+                ctx.diags.push(diag_new("E0310", msg.as_str(), est, een))
                 set_expr_ty(mut ctx, eid, "unknown")
                 return String.from("unknown")
             }

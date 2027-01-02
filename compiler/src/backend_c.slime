@@ -2696,7 +2696,7 @@ fn emit_vector_call(prog: ResolvedProgram, ast: Ast, mut cg: Cg, ty: str, name: 
 
 fn structured_equality(prog: ResolvedProgram, ty: str) -> bool {
     if ty.starts_with("[") || ty.starts_with("Vec<") || ty.starts_with("Option<") ||
-       ty.starts_with("Result<") || (ty != "()" && ty.starts_with("(")) { return true }
+       ty.starts_with("Result<") || ty.starts_with("DiffWitness<") || (ty != "()" && ty.starts_with("(")) { return true }
     if is_copy_primitive(ty) || ty == "String" { return false }
     is_struct_ty(prog, base_type_head(ty)) || is_enum_ty(prog, ty)
 }
@@ -2853,6 +2853,13 @@ fn compare_members(prog: ResolvedProgram, mut queue: Vec<String>, mut body: Stri
             compare_field(prog, mut queue, mut body, walk, fields[0usize].as_str(), "ok")
         }
         body.push_str("  }\n")
+        return
+    }
+    if ty.starts_with("DiffWitness<") {
+        let obs = unwrap_gen(ty, "DiffWitness<")
+        compare_field(prog, mut queue, mut body, walk, "u32", "f_tick")
+        compare_field(prog, mut queue, mut body, walk, obs.as_str(), "f_left")
+        compare_field(prog, mut queue, mut body, walk, obs.as_str(), "f_right")
         return
     }
     if ty.starts_with("(") {
