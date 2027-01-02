@@ -595,20 +595,13 @@ fn buffer_retain_mut_wipes_tail_slots_for_zero_all_interleaved_and_empty() {
 #include <stdlib.h>
 #include <string.h>
 
-// Matches `%slime.Table = type {{ ptr, i32, i32, i32, i32, i32, ptr, ptr, ptr, i32, i32, i32 }}`.
+// Matches `%slime.Buffer = type {{ ptr, i32, i32, i32, i32 }}` (`tables.rs:712-716`, `module.rs:297,663`).
 typedef struct Buf {{
     uint32_t *data;
     int32_t len;
     int32_t cap;
-    int32_t f3;
-    int32_t f4;
-    int32_t f5;
-    void *p6;
-    void *p7;
-    void *p8;
-    int32_t f9;
-    int32_t f10;
-    int32_t secret;
+    int32_t tid;
+    int32_t flags;
 }} Buf;
 
 extern void run_retain(Buf *b, uint32_t mask);
@@ -620,7 +613,7 @@ void __slime_trap(int32_t code) {{ (void)code; abort(); }}
 int main(void) {{
     // Interleaved keep/drop: keep values with bit 0x10000 set.
     uint32_t slots1[5] = {{0x11111u, 0x0aaaau, 0x12222u, 0x0bbbbu, 0x0ccccu}};
-    Buf b1 = {{ slots1, 5, 5, 0, 0, 0, NULL, NULL, NULL, 0, 0, 1 }};
+    Buf b1 = {{ slots1, 5, 5, 0, 1 }};
     run_retain(&b1, 0x10000u);
     assert(b1.len == 2);
     assert(slots1[0] == 0x11111u && slots1[1] == 0x12222u);
@@ -632,14 +625,14 @@ int main(void) {{
 
     // Non-secret buffer inside a contains_secrets module must NOT wipe tail slots.
     uint32_t slots1b[3] = {{0x11111u, 0x0eeeeu, 0x0ffffu}};
-    Buf b1b = {{ slots1b, 3, 3, 0, 0, 0, NULL, NULL, NULL, 0, 0, 0 }};
+    Buf b1b = {{ slots1b, 3, 3, 0, 0 }};
     run_retain(&b1b, 0x10000u);
     assert(b1b.len == 1);
     assert(slots1b[0] == 0x11111u && slots1b[1] == 0x0eeeeu && slots1b[2] == 0x0ffffu);
 
     // Shrink to 0: every slot must be wiped in secret mode.
     uint32_t slots2[3] = {{0xd1d1u, 0xd2d2u, 0xd3d3u}};
-    Buf b2 = {{ slots2, 3, 3, 0, 0, 0, NULL, NULL, NULL, 0, 0, 1 }};
+    Buf b2 = {{ slots2, 3, 3, 0, 1 }};
     run_retain(&b2, 0x80000000u);
     assert(b2.len == 0);
     if ({expect_wiped}) {{
@@ -650,7 +643,7 @@ int main(void) {{
 
     // Keep all: no OOB wipe past len (sentinel at index 3 stays intact!).
     uint32_t slots3[4] = {{0x10001u, 0x10002u, 0x10003u, 0xdeadbeefu}};
-    Buf b3 = {{ slots3, 3, 3, 0, 0, 0, NULL, NULL, NULL, 0, 0, 1 }};
+    Buf b3 = {{ slots3, 3, 3, 0, 1 }};
     run_retain(&b3, 0x10000u);
     assert(b3.len == 3);
     assert(slots3[0] == 0x10001u && slots3[1] == 0x10002u && slots3[2] == 0x10003u);
@@ -658,7 +651,7 @@ int main(void) {{
 
     // Empty buffer: no crash, no OOB.
     uint32_t guard_slot[1] = {{0xcafebabeu}};
-    Buf b4 = {{ guard_slot, 0, 0, 0, 0, 0, NULL, NULL, NULL, 0, 0, 1 }};
+    Buf b4 = {{ guard_slot, 0, 0, 0, 1 }};
     run_retain(&b4, 0xffffffffu);
     assert(b4.len == 0 && guard_slot[0] == 0xcafebabeu);
 
