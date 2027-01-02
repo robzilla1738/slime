@@ -1608,7 +1608,13 @@ impl<'a> IndexBuilder<'a> {
                 let name = segments.join(".");
                 self.record_res(expr.span, res, &name);
             }
-            HirExprKind::EnumShorthand { args, .. } => {
+            HirExprKind::EnumShorthand { name, args } => {
+                if let Some(ty) = self.check.expr_types.get(&expr.id) {
+                    if let Some(e) = self.resolve_enum_ty(ty) {
+                        self.record_proj_dep(format!("enum_meta:{}", e.name));
+                        self.record_proj_dep(format!("variant:{}.{name}", e.name));
+                    }
+                }
                 if let Some(args) = args {
                     self.visit_call_args(args);
                 }
