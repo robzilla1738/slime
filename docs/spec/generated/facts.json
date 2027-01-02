@@ -7329,6 +7329,12 @@
       "layer": "Freestanding",
       "name": "forks",
       "path": "std/forks.slime"
+    },
+    {
+      "edition": "0.4",
+      "layer": "Freestanding",
+      "name": "crypto",
+      "path": "std/crypto/src/lib.slime"
     }
   ],
   "syntax_target_ids": [
