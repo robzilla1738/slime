@@ -10,10 +10,17 @@ fn main() -> Result<(), String> {
             println!("{}", root.join("slime-abi").display());
             Ok(())
         }
+        Some("--portable-include-dir") => {
+            println!("{}", root.join("include/slime-portable").display());
+            Ok(())
+        }
         Some(driver @ ("clang" | "clang++")) => {
             let error = compiler::bundled_command(&root, driver)?.args(args).exec();
             Err(format!("cannot execute bundled {driver}: {error}"))
         }
-        _ => Err("usage: slime-cc --abi-dir | slime-cc <clang|clang++> [arguments...]".into()),
+        _ => Err(
+            "usage: slime-cc --abi-dir | slime-cc --portable-include-dir | slime-cc <clang|clang++> [arguments...]"
+                .into(),
+        ),
     }
 }

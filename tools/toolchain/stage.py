@@ -203,6 +203,8 @@ def stage_linux(prefix, llvm, lld):
     (root / "slime-abi").mkdir()
     for file in ("slime_abi_v1.h", "slime_abi_v1.c"):
         shutil.copyfile(repo / "runtime/slime-rt-abi" / file, root / "slime-abi" / file)
+    shutil.copytree(repo / "tools/toolchain/portable", root / "include/slime-portable",
+                    copy_function=shutil.copyfile)
     (prefix / "bin").mkdir(exist_ok=True)
     subprocess.run(["rustc", "--edition=2021", "-Copt-level=s", "-Cstrip=symbols",
                     "--remap-path-prefix", f"{repo}=/src/slime",
@@ -233,6 +235,7 @@ def stage_linux(prefix, llvm, lld):
         f"{clang}\n{linker}\nSlime companion for Linux {arch}.\n"
         "ELF binaries copied unmodified; slime-cc prepends bundled lib/ to LD_LIBRARY_PATH.\n"
         f"{cpp_note}\n"
+        "Includes minimal portable freestanding C11 inttypes.h (slime-cc --portable-include-dir).\n"
         "No Linux kernel headers, glibc, or system development libraries included.\n")
     write_inventory(root)
 
@@ -266,6 +269,8 @@ def stage(prefix, llvm, lld):
     (root / "slime-abi").mkdir()
     for file in ("slime_abi_v1.h", "slime_abi_v1.c"):
         shutil.copyfile(repo / "runtime/slime-rt-abi" / file, root / "slime-abi" / file)
+    shutil.copytree(repo / "tools/toolchain/portable", root / "include/slime-portable",
+                    copy_function=shutil.copyfile)
     (prefix / "bin").mkdir(exist_ok=True)
     subprocess.run(["rustc", "--edition=2021", "-Copt-level=s", "-Cstrip=symbols",
                     "--remap-path-prefix", f"{repo}=/src/slime",
@@ -279,6 +284,7 @@ def stage(prefix, llvm, lld):
     (root / "licenses/CHANGES.txt").write_text(
         f"{clang}\n{linker}\nSlime companion for Darwin {platform.machine()}.\n"
         "Mach-O load paths and ad hoc signatures changed for relocation.\n"
+        "Includes minimal portable freestanding C11 inttypes.h (slime-cc --portable-include-dir).\n"
         "No Apple SDK, operating system libraries or development tools included.\n")
     write_inventory(root)
 

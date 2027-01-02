@@ -1855,7 +1855,7 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
         let params = f
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+            .map(|p| format!("{}: {}", sanitize_ident(&p.name), p.ty.to_slime()))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = if matches!(f.ret, CType::Void) {
@@ -1920,7 +1920,7 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
         let params = f
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+            .map(|p| format!("{}: {}", sanitize_ident(&p.name), p.ty.to_slime()))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = if matches!(f.ret, CType::Void) {
@@ -1968,6 +1968,72 @@ fn is_scalar_ctype(ty: &CType) -> bool {
     )
 }
 
+fn is_safe_field_ctype(
+    ty: &CType,
+    typedefs: &HashMap<&str, &CType>,
+    enum_names: &BTreeSet<&str>,
+    safe_structs: &BTreeSet<String>,
+) -> bool {
+    match resolve_ctype(ty, typedefs, 0) {
+        t if is_scalar_ctype(t) => true,
+        CType::Named(name) => enum_names.contains(name.as_str()) || safe_structs.contains(name),
+        CType::Array { elem, .. } => is_safe_field_ctype(elem, typedefs, enum_names, safe_structs),
+        _ => false,
+    }
+}
+
+fn collect_safe_value_structs(
+    bound: &BoundHeader,
+    typedefs: &HashMap<&str, &CType>,
+    enum_names: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let mut safe = BTreeSet::new();
+    for st in &bound.structs {
+        if !st.is_opaque && st.is_union && st.layout.is_some() {
+            safe.insert(st.name.clone());
+        }
+    }
+    loop {
+        let mut added = false;
+        for st in &bound.structs {
+            if st.is_opaque || st.is_union || st.layout.is_none() || safe.contains(&st.name) {
+                continue;
+            }
+            if st
+                .fields
+                .iter()
+                .all(|f| !f.is_bitfield && is_safe_field_ctype(&f.ty, typedefs, enum_names, &safe))
+            {
+                safe.insert(st.name.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    safe
+}
+
+fn safe_value_type_name(
+    orig: &CType,
+    resolved: &CType,
+    enum_names: &BTreeSet<&str>,
+    safe_structs: &BTreeSet<String>,
+) -> Option<String> {
+    if let CType::Named(name) = orig {
+        if enum_names.contains(name.as_str()) || safe_structs.contains(name) {
+            return Some(sanitize_ident(name));
+        }
+    }
+    match resolved {
+        t if is_scalar_ctype(t) => Some(t.to_slime()),
+        CType::Named(name) if enum_names.contains(name.as_str()) => Some(sanitize_ident(name)),
+        CType::Named(name) if safe_structs.contains(name) => Some(sanitize_ident(name)),
+        _ => None,
+    }
+}
+
 fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -1984,28 +2050,38 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
         .map(|td| (td.name.as_str(), &td.target))
         .collect();
     let enum_names: BTreeSet<&str> = bound.enums.iter().map(|e| e.name.as_str()).collect();
+    let safe_structs = collect_safe_value_structs(bound, &typedefs, &enum_names);
+    let const_names: BTreeSet<String> = bound
+        .constants
+        .iter()
+        .map(|c| sanitize_ident(&c.name))
+        .collect();
 
     let mut wrappers: Vec<(String, Vec<String>, Vec<String>, String)> = Vec::new();
+    let mut wrapper_names: BTreeSet<String> = BTreeSet::new();
     for f in &bound.functions {
         let ret_res = resolve_ctype(&f.ret, &typedefs, 0);
-        if !matches!(ret_res, CType::Void) && !is_scalar_ctype(ret_res) {
+        let ret_ty = if matches!(ret_res, CType::Void) {
+            Some(String::new())
+        } else {
+            safe_value_type_name(&f.ret, ret_res, &enum_names, &safe_structs)
+                .map(|ty| format!(" -> {ty}"))
+        };
+        let Some(ret) = ret_ty else {
             continue;
-        }
+        };
         let mut sig_params = Vec::with_capacity(f.params.len());
         let mut call_args = Vec::with_capacity(f.params.len());
         let mut supported = true;
         for p in &f.params {
             let pname = sanitize_ident(&p.name);
             let pr = resolve_ctype(&p.ty, &typedefs, 0);
+            if let Some(vty) = safe_value_type_name(&p.ty, pr, &enum_names, &safe_structs) {
+                sig_params.push(format!("{pname}: {vty}"));
+                call_args.push(pname);
+                continue;
+            }
             match pr {
-                t if is_scalar_ctype(t) => {
-                    sig_params.push(format!("{pname}: {}", t.to_slime()));
-                    call_args.push(pname);
-                }
-                CType::Named(en) if enum_names.contains(en.as_str()) => {
-                    sig_params.push(format!("{pname}: i32"));
-                    call_args.push(pname);
-                }
                 CType::Ptr { const_pointee, pointee } => {
                     let pt = resolve_ctype(pointee, &typedefs, 0);
                     match (const_pointee, pt) {
@@ -2041,14 +2117,61 @@ fn emit_safe_wrapper_source(bound: &BoundHeader) -> String {
             continue;
         }
         let fname = sanitize_ident(&f.name);
-        let ret = if matches!(ret_res, CType::Void) {
-            String::new()
-        } else {
-            format!(" -> {}", ret_res.to_slime())
-        };
+        wrapper_names.insert(fname.clone());
         wrappers.push((fname, sig_params, call_args, ret));
     }
 
+    let mut reexports: BTreeSet<String> = BTreeSet::new();
+    let struct_names: BTreeSet<String> = bound
+        .structs
+        .iter()
+        .map(|s| sanitize_ident(&s.name))
+        .collect();
+    let enum_sanitized: BTreeSet<String> = bound
+        .enums
+        .iter()
+        .map(|e| sanitize_ident(&e.name))
+        .collect();
+    for en in &bound.enums {
+        let ename = sanitize_ident(&en.name);
+        if !const_names.contains(&ename) && !wrapper_names.contains(&ename) {
+            reexports.insert(ename);
+        }
+        for (vname, _) in &en.variants {
+            let sv = sanitize_ident(vname);
+            if !const_names.contains(&sv) && !wrapper_names.contains(&sv) {
+                reexports.insert(sv);
+            }
+        }
+    }
+    for st in &bound.structs {
+        if safe_structs.contains(&st.name) {
+            let sname = sanitize_ident(&st.name);
+            if !const_names.contains(&sname) && !wrapper_names.contains(&sname) {
+                reexports.insert(sname);
+            }
+        }
+    }
+    for td in &bound.typedefs {
+        let name = sanitize_ident(&td.name);
+        if struct_names.contains(&name)
+            || enum_sanitized.contains(&name)
+            || const_names.contains(&name)
+            || wrapper_names.contains(&name)
+            || td.target.to_slime() == name
+        {
+            continue;
+        }
+        let resolved = resolve_ctype(&td.target, &typedefs, 0);
+        if safe_value_type_name(&td.target, resolved, &enum_names, &safe_structs).is_some() {
+            reexports.insert(name);
+        }
+    }
+
+    if !reexports.is_empty() {
+        let items: Vec<String> = reexports.into_iter().collect();
+        let _ = writeln!(out, "pub use raw.{{{}}}", items.join(", "));
+    }
     if !wrappers.is_empty() {
         let imports: Vec<String> = wrappers
             .iter()
@@ -3075,6 +3198,16 @@ fn is_slime_keyword(s: &str) -> bool {
             | "assert"
             | "where"
             | "uses"
+            | "needs"
+            | "defer"
+            | "errdefer"
+            | "export"
+            | "linear"
+            | "as"
+            | "async"
+            | "await"
+            | "move"
+            | "ref"
             | "with"
             | "self"
             | "Self"
