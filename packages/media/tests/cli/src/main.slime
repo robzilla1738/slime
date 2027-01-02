@@ -7,14 +7,14 @@ use media.png.{decode_apng, decode_png, probe_png, encode_png_rgba}
 use media.jpeg.{decode_jpeg, decode_jpeg_with_gpu, probe_jpeg}
 use media.webp.{decode_webp, decode_webp_animation, probe_webp}
 use media.av1.{decode_av1_ivf10, decode_mp4_av1_main10, decode_mp4_av1_main10_timed, decode_av1_main10, decode_av1_still, decode_av1_video, decode_av1_ivf}
-use media.avif.{decode_avif, decode_avif_animation, probe_avif}
+use media.avif.{decode_avif, decode_avif_with_gpu, decode_avif_animation, probe_avif}
 use media.svg.{render_svg}
 use media.opentype.{probe_font, shape_text, layout_text, read_glyph_outline, rasterize_glyph_outline, apply_gsub_single, apply_gsub_ligature, gpos_pair_adjust}
 use media.gpu.{composite_over_u8, convert_jpeg_ycbcr_packed_to_rgba}
 use media.wav.{decode_wav, probe_wav, encode_wav_pcm16}
 use media.flac.{decode_flac, probe_flac}
 use media.mp3.{decode_mp3, decode_mp3_gapless, probe_mp3}
-use media.opus.{decode_opus_ogg, decode_opus_chain, probe_opus_ogg}
+use media.opus.{decode_opus_ogg, decode_opus_ogg_serial, decode_opus_chain, probe_opus_ogg, probe_opus_ogg_serial}
 use media.hevc.{decode_hevc_video, decode_hevc_main10, decode_mp4_hevc_main10, decode_mp4_hevc_main10_timed}
 use media.h264.{decode_h264_idr, decode_h264_video}
 use media.vp8.{decode_vp8_ivf}
@@ -783,8 +783,9 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "avif-decode" {
-        match decode_avif(sl, lim) {
+    if cmd == "avif-decode" || cmd == "avif-decode-gpu" {
+        let result = if cmd == "avif-decode-gpu" { decode_avif_with_gpu(sl, lim) } else { decode_avif(sl, lim) }
+        match result {
             Ok(img) => {
                 if Process.arg_count() >= 4u32 && !write_all_bytes(Process.arg(3u32), img.pixels.as_slice()) { return 2i32 }
                 print_img_ok(img.width, img.height)
@@ -853,26 +854,39 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Err(e) => { print_err(e); return 1i32 }
         }
     }
-    if cmd == "font-glyph" && Process.arg_count() >= 4u32 {
-        let gid = parse_u64(Process.arg(3u32)).to_u16()
-        match read_glyph_outline(sl, gid, lim) {
-            Ok(g) => {
-                let mut s = String.from("OK contours=")
-                s.push_u64_dec(g.contour_ends.len().to_u64())
-                s.push_str(" points=")
-                s.push_u64_dec(g.points.len().to_u64())
-                if g.points.len() > 0usize {
-                    let p0 = g.points[0usize]
-                    s.push_str(" p0=(")
-                    if p0.x < 0i32 { s.push_str("-"); s.push_u64_dec(0i64.wrapping_sub(p0.x.to_i64()).to_u64()) } else { s.push_u64_dec(p0.x.to_u64()) }
-                    s.push_str(",")
-                    if p0.y < 0i32 { s.push_str("-"); s.push_u64_dec(0i64.wrapping_sub(p0.y.to_i64()).to_u64()) } else { s.push_u64_dec(p0.y.to_u64()) }
-                    s.push_str(")")
+    if cmd == "font-glyph" || cmd == "font-glyph-box" {
+        if Process.arg_count() >= 4u32 {
+            let gid = parse_u64(Process.arg(3u32)).to_u16()
+            match read_glyph_outline(sl, gid, lim) {
+                Ok(g) => {
+                    let mut s = String.from("OK contours=")
+                    s.push_u64_dec(g.contour_ends.len().to_u64())
+                    s.push_str(" points=")
+                    s.push_u64_dec(g.points.len().to_u64())
+                    if g.points.len() > 0usize {
+                        let p0 = g.points[0usize]
+                        s.push_str(" p0=(")
+                        append_signed(mut s, p0.x)
+                        s.push_str(",")
+                        append_signed(mut s, p0.y)
+                        s.push_str(")")
+                    }
+                    if cmd == "font-glyph-box" {
+                        s.push_str(" box=(")
+                        append_signed(mut s, g.x_min.to_i32())
+                        s.push_str(",")
+                        append_signed(mut s, g.y_min.to_i32())
+                        s.push_str(",")
+                        append_signed(mut s, g.x_max.to_i32())
+                        s.push_str(",")
+                        append_signed(mut s, g.y_max.to_i32())
+                        s.push_str(")")
+                    }
+                    println(s.as_str())
+                    return 0i32
                 }
-                println(s.as_str())
-                return 0i32
+                Err(e) => { print_err(e); return 1i32 }
             }
-            Err(e) => { print_err(e); return 1i32 }
         }
     }
     if cmd == "font-rasterize" && Process.arg_count() >= 6u32 {
@@ -1052,6 +1066,37 @@ fn run_cli() -> i32 uses { Process, Console, Fs } {
             Ok(pcm) => {
                 if !write_pcm_f32_le(Process.arg(3u32), pcm) { return 2i32 }
                 print_pcm_ok(pcm)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "opus-decode-serial" && Process.arg_count() >= 5u32 {
+        let ser = parse_u64(Process.arg(3u32)).to_u32()
+        match decode_opus_ogg_serial(sl, ser, lim) {
+            Ok(pcm) => {
+                if !write_pcm_f32_le(Process.arg(4u32), pcm) { return 2i32 }
+                print_pcm_ok(pcm)
+                return 0i32
+            }
+            Err(e) => { print_err(e); return 1i32 }
+        }
+    }
+    if cmd == "opus-probe-serial" && Process.arg_count() >= 4u32 {
+        let ser = parse_u64(Process.arg(3u32)).to_u32()
+        match probe_opus_ogg_serial(sl, ser, lim) {
+            Ok(info) => {
+                let mut s = String.from("OK serial=")
+                s.push_u64_dec(info.serial_number.to_u64())
+                s.push_str(" ch=")
+                s.push_u64_dec(info.head.channels.to_u64())
+                s.push_str(" sr=")
+                s.push_u64_dec(info.head.input_sample_rate.to_u64())
+                s.push_str(" pages=")
+                s.push_u64_dec(info.page_count.to_u64())
+                s.push_str(" pkts=")
+                s.push_u64_dec(info.packet_count.to_u64())
+                println(s.as_str())
                 return 0i32
             }
             Err(e) => { print_err(e); return 1i32 }

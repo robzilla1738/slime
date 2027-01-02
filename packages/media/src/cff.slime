@@ -1,0 +1,686 @@
+//! Bounded CFF v1 (`CFF `) parser and Type 2 CharString outline/bbox extractor.
+//! Supports name-keyed and CID-keyed (`FDArray`/`FDSelect` formats 0 and 3) fonts,
+//! local/global subroutines with depth & step budgets, and exact cubic Bezier bounds.
+
+use super.common.{
+    MediaError, MediaLimits, media_err,
+    checked_add_usize, read_u16_be, read_i16_be, read_u32_be,
+}
+
+@copy
+pub struct CffSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+struct CffDict {
+    charstrings: usize,
+    private_size: usize,
+    private_off: usize,
+    fd_array: usize,
+    fd_select: usize,
+    subrs_rel: usize,
+}
+
+fn read_offset(data: [u8], pos: usize, off_size: usize, end: usize) -> Result<usize, MediaError> {
+    if end.saturating_sub(pos) < off_size {
+        return Err(media_err(.Truncated, pos, 940u32))
+    }
+    let mut v = 0usize
+    let mut i = 0usize
+    while i < off_size {
+        v = (v << 8u32) | data[pos + i].to_usize()
+        i += 1usize
+    }
+    Ok(v)
+}
+
+fn read_cff_index(data: [u8], tbl_end: usize, pos: usize, max_items: usize) -> Result<(Vec<CffSpan>, usize), MediaError> {
+    if tbl_end.saturating_sub(pos) < 2usize {
+        return Err(media_err(.Truncated, pos, 941u32))
+    }
+    let count = read_u16_be(data, pos)?.to_usize()
+    if count == 0usize {
+        return Ok((Vec.new(), pos + 2usize))
+    }
+    if count > max_items {
+        return Err(media_err(.LimitExceeded, pos, 942u32))
+    }
+    if tbl_end.saturating_sub(pos) < 3usize {
+        return Err(media_err(.Truncated, pos + 2usize, 941u32))
+    }
+    let off_size = data[pos + 2usize].to_usize()
+    if off_size == 0usize || off_size > 4usize {
+        return Err(media_err(.InvalidHeader, pos + 2usize, 943u32))
+    }
+    let off_table_bytes = (count + 1usize) * off_size
+    let arr_start = checked_add_usize(pos, 3usize, pos)?
+    let data_base_plus1 = checked_add_usize(arr_start, off_table_bytes, pos)?
+    if data_base_plus1 > tbl_end {
+        return Err(media_err(.Truncated, arr_start, 944u32))
+    }
+    let data_base = data_base_plus1 - 1usize
+    let mut items: Vec<CffSpan> = Vec.with_capacity(count)
+    let mut prev = read_offset(data, arr_start, off_size, tbl_end)?
+    if prev != 1usize {
+        return Err(media_err(.InvalidData, arr_start, 945u32))
+    }
+    let mut i = 1usize
+    while i <= count {
+        let next = read_offset(data, arr_start + i * off_size, off_size, tbl_end)?
+        if next < prev {
+            return Err(media_err(.InvalidData, arr_start + i * off_size, 945u32))
+        }
+        let s = checked_add_usize(data_base, prev, pos)?
+        let e = checked_add_usize(data_base, next, pos)?
+        if e > tbl_end {
+            return Err(media_err(.Truncated, s, 944u32))
+        }
+        items.push(CffSpan { start: s, end: e })
+        prev = next
+        i += 1usize
+    }
+    let end_pos = checked_add_usize(data_base, prev, pos)?
+    Ok((items, end_pos))
+}
+
+fn decode_dict_int(data: [u8], pos: usize, end: usize) -> Result<(i64, usize, bool), MediaError> {
+    let b0 = data[pos].to_u32()
+    if b0 == 28u32 {
+        if end.saturating_sub(pos) < 3usize { return Err(media_err(.Truncated, pos, 946u32)) }
+        return Ok((read_i16_be(data, pos + 1usize)?.to_i64(), pos + 3usize, true))
+    }
+    if b0 == 29u32 {
+        if end.saturating_sub(pos) < 5usize { return Err(media_err(.Truncated, pos, 946u32)) }
+        let raw = read_u32_be(data, pos + 1usize)?.to_u64()
+        let val = if raw >= 2147483648u64 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+        return Ok((val, pos + 5usize, true))
+    }
+    if b0 == 30u32 {
+        let mut p = pos + 1usize
+        while p < end {
+            let nb = data[p]
+            p += 1usize
+            if (nb & 0x0fu8) == 0x0fu8 || (nb >> 4u32) == 0x0fu8 {
+                return Ok((0i64, p, true))
+            }
+        }
+        return Err(media_err(.Truncated, pos, 946u32))
+    }
+    if b0 >= 32u32 && b0 <= 246u32 {
+        return Ok((b0.to_i64() - 139i64, pos + 1usize, true))
+    }
+    if b0 >= 247u32 && b0 <= 250u32 {
+        if end.saturating_sub(pos) < 2usize { return Err(media_err(.Truncated, pos, 946u32)) }
+        let b1 = data[pos + 1usize].to_i64()
+        return Ok(((b0.to_i64() - 247i64) * 256i64 + b1 + 108i64, pos + 2usize, true))
+    }
+    if b0 >= 251u32 && b0 <= 254u32 {
+        if end.saturating_sub(pos) < 2usize { return Err(media_err(.Truncated, pos, 946u32)) }
+        let b1 = data[pos + 1usize].to_i64()
+        return Ok((-(b0.to_i64() - 251i64) * 256i64 - b1 - 108i64, pos + 2usize, true))
+    }
+    Ok((0i64, pos, false))
+}
+
+fn parse_cff_dict(data: [u8], span: CffSpan) -> Result<CffDict, MediaError> {
+    let mut out = CffDict {
+        charstrings: 0usize,
+        private_size: 0usize,
+        private_off: 0usize,
+        fd_array: 0usize,
+        fd_select: 0usize,
+        subrs_rel: 0usize,
+    }
+    let mut stack = [0i64; 48]
+    let mut sp = 0usize
+    let mut p = span.start
+    while p < span.end {
+        let (val, next, is_num) = decode_dict_int(data, p, span.end)?
+        if is_num {
+            if sp >= 48usize { return Err(media_err(.InvalidData, p, 947u32)) }
+            stack[sp] = val
+            sp += 1usize
+            p = next
+            continue
+        }
+        let op = data[p].to_u32()
+        p += 1usize
+        if op == 12u32 {
+            if p >= span.end { return Err(media_err(.Truncated, p, 946u32)) }
+            let op2 = data[p].to_u32()
+            p += 1usize
+            if op2 == 36u32 && sp >= 1usize && stack[0usize] >= 0i64 {
+                out.fd_array = stack[0usize].to_usize()
+            } else if op2 == 37u32 && sp >= 1usize && stack[0usize] >= 0i64 {
+                out.fd_select = stack[0usize].to_usize()
+            }
+        } else if op == 17u32 && sp >= 1usize && stack[0usize] >= 0i64 {
+            out.charstrings = stack[0usize].to_usize()
+        } else if op == 18u32 && sp >= 2usize && stack[0usize] >= 0i64 && stack[1usize] >= 0i64 {
+            out.private_size = stack[0usize].to_usize()
+            out.private_off = stack[1usize].to_usize()
+        } else if op == 19u32 && sp >= 1usize && stack[0usize] >= 0i64 {
+            out.subrs_rel = stack[0usize].to_usize()
+        }
+        sp = 0usize
+    }
+    Ok(out)
+}
+
+fn fd_index_for_gid(data: [u8], cff_off: usize, cff_end: usize, fd_select: usize, gid: u16) -> Result<usize, MediaError> {
+    let pos = checked_add_usize(cff_off, fd_select, cff_off)?
+    if pos >= cff_end { return Err(media_err(.Truncated, pos, 948u32)) }
+    let fmt = data[pos]
+    if fmt == 0u8 {
+        let at = checked_add_usize(pos + 1usize, gid.to_usize(), pos)?
+        if at >= cff_end { return Err(media_err(.Truncated, at, 948u32)) }
+        return Ok(data[at].to_usize())
+    }
+    if fmt == 3u8 {
+        if cff_end.saturating_sub(pos) < 5usize { return Err(media_err(.Truncated, pos, 948u32)) }
+        let nranges = read_u16_be(data, pos + 1usize)?.to_usize()
+        let need = checked_add_usize(3usize, nranges * 3usize + 2usize, pos)?
+        if cff_end.saturating_sub(pos) < need { return Err(media_err(.Truncated, pos, 948u32)) }
+        let mut i = 0usize
+        while i < nranges {
+            let rec = pos + 3usize + i * 3usize
+            let first = read_u16_be(data, rec)?
+            let fd = data[rec + 2usize].to_usize()
+            let sent = read_u16_be(data, rec + 3usize)?
+            if gid >= first && gid < sent {
+                return Ok(fd)
+            }
+            i += 1usize
+        }
+        return Err(media_err(.InvalidData, pos, 948u32))
+    }
+    Err(media_err(.UnsupportedFeature, pos, 949u32))
+}
+
+fn subr_bias(count: usize) -> i32 {
+    if count < 1240usize { 107i32 } else if count < 33900usize { 1131i32 } else { 32768i32 }
+}
+
+pub struct CffOutlineResult {
+    pub has_ink: bool,
+    pub x_min: f64,
+    pub y_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+    pub contour_ends: Vec<u16>,
+    pub xs: Vec<i32>,
+    pub ys: Vec<i32>,
+    pub on_curves: Vec<bool>,
+}
+
+struct CffState {
+    cx: f64,
+    cy: f64,
+    n_stems: usize,
+    has_started: bool,
+    in_contour: bool,
+    has_ink: bool,
+    x_min: f64,
+    y_min: f64,
+    x_max: f64,
+    y_max: f64,
+    steps: usize,
+    stack: [f64; 48],
+    sp: usize,
+    contour_ends: Vec<u16>,
+    xs: Vec<i32>,
+    ys: Vec<i32>,
+    on_curves: Vec<bool>,
+    record_points: bool,
+}
+
+impl CffState {
+    fn include_xy(mut self, x: f64, y: f64) {
+        if !self.has_ink {
+            self.has_ink = true
+            self.x_min = x
+            self.x_max = x
+            self.y_min = y
+            self.y_max = y
+        } else {
+            if x < self.x_min { self.x_min = x }
+            if x > self.x_max { self.x_max = x }
+            if y < self.y_min { self.y_min = y }
+            if y > self.y_max { self.y_max = y }
+        }
+    }
+
+    fn include_cubic_axis(mut self, p0: f64, p1: f64, p2: f64, p3: f64, is_x: bool) {
+        // Exact extrema of cubic Bezier B(t) occur at roots of B'(t) = 0 in (0, 1).
+        let a = -p0 + 3.0f64 * p1 - 3.0f64 * p2 + p3
+        let b = 2.0f64 * (p0 - 2.0f64 * p1 + p2)
+        let c = p1 - p0
+        let mut ts = [-1.0f64; 2]
+        if a.abs() < 0.000000001f64 {
+            if b.abs() > 0.000000001f64 {
+                ts[0usize] = -c / b
+            }
+        } else {
+            let disc = b * b - 4.0f64 * a * c
+            if disc >= 0.0f64 {
+                let s = disc.sqrt()
+                ts[0usize] = (-b + s) / (2.0f64 * a)
+                ts[1usize] = (-b - s) / (2.0f64 * a)
+            }
+        }
+        for i in 0usize..2usize {
+            let t = ts[i]
+            if t > 0.0f64 && t < 1.0f64 {
+                let u = 1.0f64 - t
+                let v = u * u * u * p0 + 3.0f64 * u * u * t * p1 + 3.0f64 * u * t * t * p2 + t * t * t * p3
+                if is_x {
+                    if v < self.x_min { self.x_min = v }
+                    if v > self.x_max { self.x_max = v }
+                } else {
+                    if v < self.y_min { self.y_min = v }
+                    if v > self.y_max { self.y_max = v }
+                }
+            }
+        }
+    }
+
+    fn emit_pt(mut self, x: f64, y: f64, on: bool, at: usize) -> Result<(), MediaError> {
+        if !self.record_points { return Ok(()) }
+        if self.xs.len() >= 65535usize { return Err(media_err(.LimitExceeded, at, 984u32)) }
+        self.xs.push(x.round().trunc_i32())
+        self.ys.push(y.round().trunc_i32())
+        self.on_curves.push(on)
+        Ok(())
+    }
+
+    fn close_contour(mut self) {
+        if self.in_contour && self.record_points && self.xs.len() > 0usize {
+            self.contour_ends.push((self.xs.len() - 1usize).to_u16())
+        }
+        self.in_contour = false
+    }
+
+    fn move_to(mut self, dx: f64, dy: f64, at: usize) -> Result<(), MediaError> {
+        self.close_contour()
+        let nx = self.cx + dx
+        let ny = self.cy + dy
+        self.cx = nx
+        self.cy = ny
+        self.has_started = true
+        self.in_contour = true
+        self.include_xy(nx, ny)
+        self.emit_pt(nx, ny, true, at)
+    }
+
+    fn line_to(mut self, dx: f64, dy: f64, at: usize) -> Result<(), MediaError> {
+        let nx = self.cx + dx
+        let ny = self.cy + dy
+        self.cx = nx
+        self.cy = ny
+        self.include_xy(nx, ny)
+        self.emit_pt(nx, ny, true, at)
+    }
+
+    fn curve_to(mut self, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64, at: usize) -> Result<(), MediaError> {
+        let p0x = self.cx
+        let p0y = self.cy
+        let p1x = p0x + dx1
+        let p1y = p0y + dy1
+        let p2x = p1x + dx2
+        let p2y = p1y + dy2
+        let p3x = p2x + dx3
+        let p3y = p2y + dy3
+        self.cx = p3x
+        self.cy = p3y
+        self.include_xy(p3x, p3y)
+        self.include_cubic_axis(p0x, p1x, p2x, p3x, true)
+        self.include_cubic_axis(p0y, p1y, p2y, p3y, false)
+        // Approximate cubic with midpoint off-curve entries when outline points are requested.
+        if self.record_points {
+            let steps = 4usize
+            for s in 1usize..=steps {
+                let t = s.to_f64() / steps.to_f64()
+                let u = 1.0f64 - t
+                let px = u * u * u * p0x + 3.0f64 * u * u * t * p1x + 3.0f64 * u * t * t * p2x + t * t * t * p3x
+                let py = u * u * u * p0y + 3.0f64 * u * u * t * p1y + 3.0f64 * u * t * t * p2y + t * t * t * p3y
+                self.emit_pt(px, py, true, at)?
+            }
+        }
+        Ok(())
+    }
+
+    fn shift_args(mut self, keep_from: usize) {
+        let rem = self.sp - keep_from
+        for i in 0usize..rem {
+            self.stack[i] = self.stack[keep_from + i]
+        }
+        self.sp = rem
+    }
+}
+
+fn eval_t2(
+    data: [u8],
+    span: CffSpan,
+    gsubrs: [CffSpan],
+    lsubrs: [CffSpan],
+    depth: usize,
+    limits: MediaLimits,
+    mut st: CffState,
+) -> Result<bool, MediaError> {
+    if depth > limits.max_depth {
+        return Err(media_err(.DepthExceeded, span.start, 960u32))
+    }
+    let mut p = span.start
+    while p < span.end {
+        st.steps += 1usize
+        if st.steps > 65536usize {
+            return Err(media_err(.LimitExceeded, p, 950u32))
+        }
+        let b0 = data[p].to_u32()
+        if b0 >= 32u32 && b0 <= 246u32 {
+            if st.sp >= 48usize { return Err(media_err(.InvalidData, p, 951u32)) }
+            st.stack[st.sp] = (b0.to_i32() - 139i32).to_f64()
+            st.sp += 1usize
+            p += 1usize
+            continue
+        }
+        if b0 >= 247u32 && b0 <= 250u32 {
+            if span.end.saturating_sub(p) < 2usize || st.sp >= 48usize { return Err(media_err(.Truncated, p, 951u32)) }
+            let b1 = data[p + 1usize].to_i32()
+            st.stack[st.sp] = ((b0.to_i32() - 247i32) * 256i32 + b1 + 108i32).to_f64()
+            st.sp += 1usize
+            p += 2usize
+            continue
+        }
+        if b0 >= 251u32 && b0 <= 254u32 {
+            if span.end.saturating_sub(p) < 2usize || st.sp >= 48usize { return Err(media_err(.Truncated, p, 951u32)) }
+            let b1 = data[p + 1usize].to_i32()
+            st.stack[st.sp] = (-(b0.to_i32() - 251i32) * 256i32 - b1 - 108i32).to_f64()
+            st.sp += 1usize
+            p += 2usize
+            continue
+        }
+        if b0 == 28u32 {
+            if span.end.saturating_sub(p) < 3usize || st.sp >= 48usize { return Err(media_err(.Truncated, p, 951u32)) }
+            st.stack[st.sp] = read_i16_be(data, p + 1usize)?.to_f64()
+            st.sp += 1usize
+            p += 3usize
+            continue
+        }
+        if b0 == 255u32 {
+            if span.end.saturating_sub(p) < 5usize || st.sp >= 48usize { return Err(media_err(.Truncated, p, 951u32)) }
+            let raw = read_u32_be(data, p + 1usize)?.to_u64()
+            let signed = if raw >= 2147483648u64 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+            st.stack[st.sp] = signed.to_f64() / 65536.0f64
+            st.sp += 1usize
+            p += 5usize
+            continue
+        }
+        p += 1usize
+        if b0 == 1u32 || b0 == 3u32 || b0 == 18u32 || b0 == 23u32 {
+            st.n_stems += st.sp / 2usize
+            st.sp = 0usize
+        } else if b0 == 19u32 || b0 == 20u32 {
+            st.n_stems += st.sp / 2usize
+            st.sp = 0usize
+            let mask_bytes = (st.n_stems + 7usize) / 8usize
+            if span.end.saturating_sub(p) < mask_bytes { return Err(media_err(.Truncated, p, 952u32)) }
+            p += mask_bytes
+        } else if b0 == 10u32 || b0 == 29u32 {
+            if st.sp < 1usize { return Err(media_err(.InvalidData, p, 953u32)) }
+            st.sp -= 1usize
+            let raw_idx = st.stack[st.sp].round().trunc_i32()
+            let is_global = b0 == 29u32
+            let count = if is_global { gsubrs.len() } else { lsubrs.len() }
+            let idx = raw_idx + subr_bias(count)
+            if idx < 0i32 || idx.to_usize() >= count {
+                return Err(media_err(.InvalidData, p, 953u32))
+            }
+            let target = if is_global { gsubrs[idx.to_usize()] } else { lsubrs[idx.to_usize()] }
+            let ended = eval_t2(data, target, gsubrs, lsubrs, depth + 1usize, limits, mut st)?
+            if ended { return Ok(true) }
+        } else if b0 == 11u32 {
+            return Ok(false)
+        } else if b0 == 14u32 {
+            st.close_contour()
+            return Ok(true)
+        } else if b0 == 21u32 {
+            let mut k = 0usize
+            if !st.has_started && (st.sp % 2usize) == 1usize { k = 1usize }
+            if st.sp.saturating_sub(k) < 2usize { return Err(media_err(.InvalidData, p, 954u32)) }
+            let dx = st.stack[k]; let dy = st.stack[k + 1usize]
+            st.move_to(dx, dy, p)?
+            st.sp = 0usize
+        } else if b0 == 22u32 {
+            let mut k = 0usize
+            if !st.has_started && st.sp > 1usize { k = 1usize }
+            if st.sp.saturating_sub(k) < 1usize { return Err(media_err(.InvalidData, p, 954u32)) }
+            let dx = st.stack[k]
+            st.move_to(dx, 0.0f64, p)?
+            st.sp = 0usize
+        } else if b0 == 4u32 {
+            let mut k = 0usize
+            if !st.has_started && st.sp > 1usize { k = 1usize }
+            if st.sp.saturating_sub(k) < 1usize { return Err(media_err(.InvalidData, p, 954u32)) }
+            let dy = st.stack[k]
+            st.move_to(0.0f64, dy, p)?
+            st.sp = 0usize
+        } else if b0 == 5u32 {
+            let mut k = 0usize
+            while k + 1usize < st.sp {
+                let dx = st.stack[k]; let dy = st.stack[k + 1usize]
+                st.line_to(dx, dy, p)?
+                k += 2usize
+            }
+            st.sp = 0usize
+        } else if b0 == 6u32 || b0 == 7u32 {
+            let mut horiz = b0 == 6u32
+            let mut k = 0usize
+            while k < st.sp {
+                let d = st.stack[k]
+                if horiz { st.line_to(d, 0.0f64, p)? }
+                else { st.line_to(0.0f64, d, p)? }
+                horiz = !horiz
+                k += 1usize
+            }
+            st.sp = 0usize
+        } else if b0 == 8u32 {
+            let mut k = 0usize
+            while k + 5usize < st.sp {
+                let d0 = st.stack[k]; let d1 = st.stack[k + 1usize]
+                let d2 = st.stack[k + 2usize]; let d3 = st.stack[k + 3usize]
+                let d4 = st.stack[k + 4usize]; let d5 = st.stack[k + 5usize]
+                st.curve_to(d0, d1, d2, d3, d4, d5, p)?
+                k += 6usize
+            }
+            st.sp = 0usize
+        } else if b0 == 24u32 {
+            let mut k = 0usize
+            while k + 7usize < st.sp {
+                let d0 = st.stack[k]; let d1 = st.stack[k + 1usize]
+                let d2 = st.stack[k + 2usize]; let d3 = st.stack[k + 3usize]
+                let d4 = st.stack[k + 4usize]; let d5 = st.stack[k + 5usize]
+                st.curve_to(d0, d1, d2, d3, d4, d5, p)?
+                k += 6usize
+            }
+            if k + 1usize < st.sp {
+                let dx = st.stack[k]; let dy = st.stack[k + 1usize]
+                st.line_to(dx, dy, p)?
+            }
+            st.sp = 0usize
+        } else if b0 == 25u32 {
+            let mut k = 0usize
+            while k + 7usize < st.sp {
+                let dx = st.stack[k]; let dy = st.stack[k + 1usize]
+                st.line_to(dx, dy, p)?
+                k += 2usize
+            }
+            if k + 5usize < st.sp {
+                let d0 = st.stack[k]; let d1 = st.stack[k + 1usize]
+                let d2 = st.stack[k + 2usize]; let d3 = st.stack[k + 3usize]
+                let d4 = st.stack[k + 4usize]; let d5 = st.stack[k + 5usize]
+                st.curve_to(d0, d1, d2, d3, d4, d5, p)?
+            }
+            st.sp = 0usize
+        } else if b0 == 26u32 {
+            let mut k = 0usize
+            let mut dx1 = 0.0f64
+            if (st.sp % 4usize) == 1usize && st.sp >= 1usize { dx1 = st.stack[0usize]; k = 1usize }
+            while k + 3usize < st.sp {
+                let d0 = st.stack[k]; let d1 = st.stack[k + 1usize]
+                let d2 = st.stack[k + 2usize]; let d3 = st.stack[k + 3usize]
+                st.curve_to(dx1, d0, d1, d2, 0.0f64, d3, p)?
+                dx1 = 0.0f64
+                k += 4usize
+            }
+            st.sp = 0usize
+        } else if b0 == 27u32 {
+            let mut k = 0usize
+            let mut dy1 = 0.0f64
+            if (st.sp % 4usize) == 1usize && st.sp >= 1usize { dy1 = st.stack[0usize]; k = 1usize }
+            while k + 3usize < st.sp {
+                let d0 = st.stack[k]; let d1 = st.stack[k + 1usize]
+                let d2 = st.stack[k + 2usize]; let d3 = st.stack[k + 3usize]
+                st.curve_to(d0, dy1, d1, d2, d3, 0.0f64, p)?
+                dy1 = 0.0f64
+                k += 4usize
+            }
+            st.sp = 0usize
+        } else if b0 == 30u32 || b0 == 31u32 {
+            let mut vert = b0 == 30u32
+            let mut k = 0usize
+            while k + 3usize < st.sp {
+                let d0 = st.stack[k]; let d1 = st.stack[k + 1usize]
+                let d2 = st.stack[k + 2usize]; let d3 = st.stack[k + 3usize]
+                let extra = if k + 5usize == st.sp { st.stack[k + 4usize] } else { 0.0f64 }
+                if vert {
+                    st.curve_to(0.0f64, d0, d1, d2, d3, extra, p)?
+                } else {
+                    st.curve_to(d0, 0.0f64, d1, d2, extra, d3, p)?
+                }
+                vert = !vert
+                k += if k + 5usize == st.sp { 5usize } else { 4usize }
+            }
+            st.sp = 0usize
+        } else if b0 == 12u32 {
+            if p >= span.end { return Err(media_err(.Truncated, p, 955u32)) }
+            let op2 = data[p].to_u32()
+            p += 1usize
+            let s = st.stack
+            if op2 == 34u32 && st.sp >= 7usize {
+                st.curve_to(s[0usize], 0.0f64, s[1usize], s[2usize], s[3usize], 0.0f64, p)?
+                st.curve_to(s[4usize], 0.0f64, s[5usize], -s[2usize], s[6usize], 0.0f64, p)?
+                st.sp = 0usize
+            } else if op2 == 35u32 && st.sp >= 12usize {
+                st.curve_to(s[0usize], s[1usize], s[2usize], s[3usize], s[4usize], s[5usize], p)?
+                st.curve_to(s[6usize], s[7usize], s[8usize], s[9usize], s[10usize], s[11usize], p)?
+                st.sp = 0usize
+            } else if op2 == 36u32 && st.sp >= 9usize {
+                st.curve_to(s[0usize], s[1usize], s[2usize], s[3usize], s[4usize], 0.0f64, p)?
+                st.curve_to(s[5usize], 0.0f64, s[6usize], s[7usize], s[8usize], -(s[1usize] + s[3usize] + s[7usize]), p)?
+                st.sp = 0usize
+            } else if op2 == 37u32 && st.sp >= 11usize {
+                let dx = s[0usize] + s[2usize] + s[4usize] + s[6usize] + s[8usize]
+                let dy = s[1usize] + s[3usize] + s[5usize] + s[7usize] + s[9usize]
+                let (dx6, dy6) = if dx.abs() > dy.abs() { (s[10usize], -dy) } else { (-dx, s[10usize]) }
+                st.curve_to(s[0usize], s[1usize], s[2usize], s[3usize], s[4usize], s[5usize], p)?
+                st.curve_to(s[6usize], s[7usize], s[8usize], s[9usize], dx6, dy6, p)?
+                st.sp = 0usize
+            } else {
+                st.sp = 0usize
+            }
+        } else {
+            return Err(media_err(.UnsupportedFeature, p - 1usize, 956u32))
+        }
+    }
+    Ok(false)
+}
+
+/// Evaluates a CFF v1 glyph's Type 2 CharString for exact bounds and optional flattened outline points.
+pub fn decode_cff_glyph(
+    data: [u8],
+    cff_off: usize,
+    cff_len: usize,
+    gid: u16,
+    record_points: bool,
+    limits: MediaLimits,
+) -> Result<CffOutlineResult, MediaError> {
+    let cff_end = checked_add_usize(cff_off, cff_len, cff_off)?
+    if cff_len < 4usize || cff_end > data.len() {
+        return Err(media_err(.Truncated, cff_off, 940u32))
+    }
+    if data[cff_off] != 1u8 || data[cff_off + 1usize] != 0u8 {
+        return Err(media_err(.UnsupportedFeature, cff_off, 940u32))
+    }
+    let hdr_size = data[cff_off + 2usize].to_usize()
+    if hdr_size < 4usize || hdr_size > cff_len {
+        return Err(media_err(.InvalidHeader, cff_off + 2usize, 940u32))
+    }
+    let off_size = data[cff_off + 3usize]
+    if off_size == 0u8 || off_size > 4u8 {
+        return Err(media_err(.InvalidHeader, cff_off + 3usize, 943u32))
+    }
+    let max_items = limits.max_font_glyphs.to_usize().max(limits.max_chunks)
+    let (_names, p1) = read_cff_index(data, cff_end, cff_off + hdr_size, max_items)?
+    let (top_dicts, p2) = read_cff_index(data, cff_end, p1, max_items)?
+    if top_dicts.len() == 0usize {
+        return Err(media_err(.InvalidHeader, p1, 941u32))
+    }
+    let (_strings, p3) = read_cff_index(data, cff_end, p2, max_items)?
+    let (gsubrs, _p4) = read_cff_index(data, cff_end, p3, max_items)?
+    let top = parse_cff_dict(data, top_dicts[0usize])?
+    if top.charstrings == 0usize {
+        return Err(media_err(.InvalidHeader, top_dicts[0usize].start, 941u32))
+    }
+    let cs_pos = checked_add_usize(cff_off, top.charstrings, cff_off)?
+    let (cstrings, _cs_end) = read_cff_index(data, cff_end, cs_pos, max_items)?
+    if gid.to_usize() >= cstrings.len() {
+        return Err(media_err(.InvalidData, cs_pos, 961u32))
+    }
+    let mut priv_size = top.private_size
+    let mut priv_off = top.private_off
+    if top.fd_array != 0usize && top.fd_select != 0usize {
+        let fd_idx = fd_index_for_gid(data, cff_off, cff_end, top.fd_select, gid)?
+        let fda_pos = checked_add_usize(cff_off, top.fd_array, cff_off)?
+        let (fdicts, _) = read_cff_index(data, cff_end, fda_pos, max_items)?
+        if fd_idx >= fdicts.len() {
+            return Err(media_err(.InvalidData, fda_pos, 948u32))
+        }
+        let fd = parse_cff_dict(data, fdicts[fd_idx])?
+        priv_size = fd.private_size
+        priv_off = fd.private_off
+    }
+    let mut lsubrs: Vec<CffSpan> = Vec.new()
+    if priv_size > 0usize && priv_off > 0usize {
+        let ps = checked_add_usize(cff_off, priv_off, cff_off)?
+        let pe = checked_add_usize(ps, priv_size, ps)?
+        if pe > cff_end { return Err(media_err(.Truncated, ps, 944u32)) }
+        let pdict = parse_cff_dict(data, CffSpan { start: ps, end: pe })?
+        if pdict.subrs_rel > 0usize {
+            let sub_pos = checked_add_usize(ps, pdict.subrs_rel, ps)?
+            let (ls, _) = read_cff_index(data, cff_end, sub_pos, max_items)?
+            lsubrs = ls
+        }
+    }
+    let mut st = CffState {
+        cx: 0.0f64, cy: 0.0f64, n_stems: 0usize, has_started: false, in_contour: false,
+        has_ink: false, x_min: 0.0f64, y_min: 0.0f64, x_max: 0.0f64, y_max: 0.0f64,
+        steps: 0usize, stack: [0.0f64; 48], sp: 0usize,
+        contour_ends: Vec.new(), xs: Vec.new(), ys: Vec.new(), on_curves: Vec.new(),
+        record_points: record_points,
+    }
+    let _ = eval_t2(data, cstrings[gid.to_usize()], gsubrs.as_slice(), lsubrs.as_slice(), 0usize, limits, mut st)?
+    st.close_contour()
+    Ok(CffOutlineResult {
+        has_ink: st.has_ink,
+        x_min: st.x_min,
+        y_min: st.y_min,
+        x_max: st.x_max,
+        y_max: st.y_max,
+        contour_ends: st.contour_ends,
+        xs: st.xs,
+        ys: st.ys,
+        on_curves: st.on_curves,
+    })
+}
