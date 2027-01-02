@@ -32,12 +32,14 @@ mod backend_c
 mod backend_wasm
 mod db
 mod lsp
+mod backend_llvm
+mod backend_gpu
 
 use token.{Diag, Edition, IntBase, push_json_str, unsigned_magnitude}
 use lexer.{lex_bytes, format_lex_json}
 use parser.{parse_bytes}
 use ast.{format_ast_json}
-use resolve.{resolve_check, resolve_entry}
+use resolve.{ResolvedProgram, resolve_check, resolve_entry}
 use check.{lift_closures}
 use specialize.{check_program}
 use borrow.{borrow_check_program}
@@ -48,6 +50,8 @@ use backend_c.{emit_c_program}
 use backend_wasm.{emit_wasm_module}
 use db.{db_check_entry_incremental, format_inc_stats_json}
 use lsp.{lsp_serve}
+use backend_llvm.{emit_llvm_module}
+use backend_gpu.{emit_gpu_shaders}
 
 fn print_diags_json(diags: [Diag]) -> String {
     let mut out = String.from("[")
@@ -88,7 +92,7 @@ fn bytes_to_str_lossy(src: [u8]) -> String {
 pub fn main() uses { Process, Fs, Console, Stdio } {
     let argc = Process.arg_count()
     if argc < 2u32 {
-        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|emit-wasm|build|lsp> [--edition 0.4|0.5] [--incremental] [--cache <path>] [--backend vm|native] [--target native|wasm] [-o <out>] [--rt <path>] <file>")
+        Console.eprintln("usage: slimec <lex|parse|resolve|check|mir|run|test|emit-c|emit-wasm|emit-llvm|build|lsp> [--edition 0.4|0.5] [--incremental] [--cache <path>] [--backend vm|native|c|llvm] [--target native|wasm] [--emit-shaders] [-o <out>] [--rt <path>] <file>")
         Process.exit(2)
         return
     }
@@ -100,24 +104,38 @@ pub fn main() uses { Process, Fs, Console, Stdio } {
     let mut incremental = false
     let mut rt_path = String.from("compiler/rt/slime_selfhost_rt.c")
     let mut target = String.from("native")
+    let mut build_backend = String.from("c")
+    let mut emit_shaders = false
     let mut filters: Vec<String> = Vec.new()
     let mut json = false
     let mut native = false
+    let mut llvm_test = false
     let mut seed = 0u64
     let mut cases = 64u64
     let mut idx = 2u32
     while idx < argc {
         let a = Process.arg(idx)
         if cmd == "test" && a == "--json" { json = true }
-        else if cmd == "test" && a == "--backend" && idx + 1u32 < argc {
+        else if a == "--emit-shaders" { emit_shaders = true }
+        else if a == "--backend" && idx + 1u32 < argc {
             idx += 1u32
             let backend = Process.arg(idx)
-            if backend != "vm" && backend != "native" {
-                Console.eprintln("test backend must be vm or native")
-                Process.exit(2)
-                return
+            if cmd == "test" {
+                if backend != "vm" && backend != "native" && backend != "c" && backend != "llvm" {
+                    Console.eprintln("test backend must be vm, native, c, or llvm")
+                    Process.exit(2)
+                    return
+                }
+                native = backend == "native" || backend == "c" || backend == "llvm"
+                llvm_test = backend == "llvm"
+            } else {
+                if backend != "vm" && backend != "native" && backend != "c" && backend != "llvm" {
+                    Console.eprintln("backend must be vm, native, c, or llvm")
+                    Process.exit(2)
+                    return
+                }
+                build_backend = backend
             }
-            native = backend == "native"
         }
         else if cmd == "test" && a == "--no-record" {
             // The stage VM keeps reports in memory.
@@ -350,20 +368,45 @@ pub fn main() uses { Process, Fs, Console, Stdio } {
                     Process.exit(2)
                     return
                 }
-                let Ok(bytes) = Fs.read_bytes(rt_path.as_str()) else {
-                    Console.eprintln("failed to read runtime C source")
-                    Process.exit(1)
-                    return
+                if llvm_test {
+                    match emit_llvm_module(mm, true) {
+                        Ok(ll_src) => compile_llvm(ll_src.as_str(), out_path.as_str())
+                        Err(msg) => {
+                            Console.eprintln(msg.as_str())
+                            Process.exit(1)
+                            return
+                        }
+                    }
+                } else {
+                    let Ok(bytes) = Fs.read_bytes(rt_path.as_str()) else {
+                        Console.eprintln("failed to read runtime C source")
+                        Process.exit(1)
+                        return
+                    }
+                    let rt = bytes_to_str_lossy(bytes.as_slice())
+                    let code = emit_c_program(res, take checked, rt.as_str(), true)
+                    compile_native(code.as_str(), out_path.as_str())
                 }
-                let rt = bytes_to_str_lossy(bytes.as_slice())
-                let code = emit_c_program(res, take checked, rt.as_str(), true)
-                compile_native(code.as_str(), out_path.as_str())
                 if !out_path.contains("/") { binary.push_str("./") }
                 binary.push_str(out_path.as_str())
             }
             let report = run_suite(mm, file_path.as_str(), filters.as_slice(), cases, seed, json, binary.as_str())
             print(report.text.as_str())
             if report.failed > 0usize { Process.exit(1) }
+            return
+        }
+        if build_backend == "llvm" {
+            let tmp_bin = if out_path.len() > 0usize { out_path.clone() } else { String.from(".slimec_llvm_run") }
+            match emit_llvm_module(mm, false) {
+                Ok(ll_src) => compile_llvm(ll_src.as_str(), tmp_bin.as_str())
+                Err(msg) => {
+                    Console.eprintln(msg.as_str())
+                    Process.exit(1)
+                    return
+                }
+            }
+            let rc = run_exec_and_forward(tmp_bin.as_str())
+            if rc != 0 { Process.exit(rc) }
             return
         }
         let vr = run_mir_main(mm)
@@ -374,7 +417,7 @@ pub fn main() uses { Process, Fs, Console, Stdio } {
         }
         return
     }
-    if cs == "emit-c" || cs == "emit-wasm" || cs == "build" {
+    if cs == "emit-c" || cs == "emit-wasm" || cs == "emit-llvm" || cs == "build" {
         let mut res = resolve_entry(file_path.as_str(), edition)
         if res.diags.len() > 0usize {
             Console.eprintln(print_diags_json(res.diags.as_slice()).as_str())
@@ -399,6 +442,10 @@ pub fn main() uses { Process, Fs, Console, Stdio } {
             Process.exit(1)
             return
         }
+        if cs == "build" && emit_shaders {
+            emit_shaders_cmd(res, file_path.as_str(), out_path.as_str(), edition)
+            return
+        }
         lift_closures(mut res, checked)
         let mm = lower_to_mir(res, checked)
         let vdiags = verify_mir(mm)
@@ -406,6 +453,33 @@ pub fn main() uses { Process, Fs, Console, Stdio } {
             Console.eprintln("MIR verification failed")
             Process.exit(1)
             return
+        }
+        if cs == "emit-llvm" || (cs == "build" && build_backend == "llvm") {
+            match emit_llvm_module(mm, false) {
+                Ok(ll_src) => {
+                    if cs == "emit-llvm" {
+                        if out_path.len() > 0usize {
+                            match Fs.write_atomic(out_path.as_str(), ll_src.as_bytes()) {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    Console.eprintln("failed to write LLVM IR output")
+                                    Process.exit(1)
+                                }
+                            }
+                        } else {
+                            print(ll_src.as_str())
+                        }
+                        return
+                    }
+                    compile_llvm(ll_src.as_str(), out_path.as_str())
+                    return
+                }
+                Err(msg) => {
+                    Console.eprintln(msg.as_str())
+                    Process.exit(1)
+                    return
+                }
+            }
         }
         if cs == "emit-wasm" || (cs == "build" && target == "wasm") {
             if out_path.len() == 0usize {
@@ -532,4 +606,185 @@ fn compile_native(c_src: str, out_path: str) uses { Process, Console, Fs } {
     }
     let _ = Process.child_pipe_free(pipe_h)
     let _ = Process.child_scope_close(scope, 1000u64)
+}
+
+// --- Z03 Backends (LLVM 23 IR & GPU Shaders) ---
+
+fn path_stem(p: str) -> str {
+    let b = p.as_bytes()
+    let mut slash = 0usize
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 47u8 { slash = i + 1usize }
+        i += 1usize
+    }
+    let mut dot = b.len()
+    i = slash
+    while i < b.len() {
+        if b[i] == 46u8 { dot = i }
+        i += 1usize
+    }
+    p[slash..dot]
+}
+
+fn path_dir_prefix(p: str) -> String {
+    let b = p.as_bytes()
+    let mut last = 0usize
+    let mut found = false
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 47u8 { last = i; found = true }
+        i += 1usize
+    }
+    if !found { return String.new() }
+    String.from(p[0usize..last + 1usize])
+}
+
+fn emit_shaders_cmd(res: ResolvedProgram, file_path: str, out_path: str, edition: Edition) uses { Fs, Console, Process } {
+    let stem = path_stem(file_path)
+    let prefix = if out_path.len() > 0usize {
+        if out_path.ends_with("/") {
+            let mut p = String.from(out_path)
+            p.push_str(stem)
+            p
+        } else {
+            String.from(out_path)
+        }
+    } else {
+        let mut p = path_dir_prefix(file_path)
+        p.push_str(stem)
+        p
+    }
+    let mut wgsl_path = prefix.clone(); wgsl_path.push_str(".wgsl")
+    let mut msl_path = prefix.clone(); msl_path.push_str(".msl")
+    let mut man_path = prefix.clone(); man_path.push_str(".shaders.json")
+    let wgsl_leaf = wgsl_path[path_dir_prefix(wgsl_path.as_str()).len()..wgsl_path.len()]
+    let msl_leaf = msl_path[path_dir_prefix(msl_path.as_str()).len()..msl_path.len()]
+    match emit_gpu_shaders(res, file_path, edition, wgsl_leaf, msl_leaf) {
+        Ok(bundle) => {
+            if match Fs.write_atomic(wgsl_path.as_str(), bundle.wgsl.as_bytes()) { Ok(_) => false, Err(_) => true } {
+                Console.eprintln("failed to write WGSL shader output"); Process.exit(1); return
+            }
+            if match Fs.write_atomic(msl_path.as_str(), bundle.msl.as_bytes()) { Ok(_) => false, Err(_) => true } {
+                Console.eprintln("failed to write MSL shader output"); Process.exit(1); return
+            }
+            if match Fs.write_atomic(man_path.as_str(), bundle.manifest.as_bytes()) { Ok(_) => false, Err(_) => true } {
+                Console.eprintln("failed to write shader manifest output"); Process.exit(1); return
+            }
+        }
+        Err(msg) => {
+            Console.eprintln(msg.as_str())
+            Process.exit(1)
+        }
+    }
+}
+
+fn find_llvm_tool(env_name: str, fallback_name: str, hb_v23: str, hb_def: str) -> String uses { Process, Fs } {
+    match Process.env(env_name) {
+        Some(v) => if v.len() > 0usize { return v },
+        None => {}
+    }
+    match Fs.exists(hb_v23) { Ok(true) => return String.from(hb_v23), _ => {} }
+    match Fs.exists(hb_def) { Ok(true) => return String.from(hb_def), _ => {} }
+    String.from(fallback_name)
+}
+
+fn compile_llvm(ll_src: str, out_path: str) uses { Process, Console, Fs } {
+    if out_path.len() == 0usize {
+        Console.eprintln("build requires -o <output>")
+        Process.exit(2)
+        return
+    }
+    let mut ll_path = String.from(out_path)
+    ll_path.push_str(".ll")
+    match Fs.write_atomic(ll_path.as_str(), ll_src.as_bytes()) {
+        Ok(_) => {}
+        Err(_) => {
+            Console.eprintln("failed to write intermediate LLVM IR file")
+            Process.exit(1)
+            return
+        }
+    }
+    let opt_bin = find_llvm_tool("SLIMEC_LLVM_OPT", "opt", "/opt/homebrew/opt/llvm@23/bin/opt", "/opt/homebrew/opt/llvm/bin/opt")
+    let cc_bin = find_llvm_tool("SLIMEC_LLVM_CLANG", "clang", "/opt/homebrew/opt/llvm@23/bin/clang", "/opt/homebrew/opt/llvm/bin/clang")
+    let scope = match Process.child_scope_open() {
+        Ok(s) => s,
+        Err(_) => { Console.eprintln("failed to open child process scope"); Process.exit(1); return }
+    }
+    // Gate every emitted .ll through LLVM verifier (`opt -passes=verify`).
+    let mut vargs: Vec<u8> = Vec.new()
+    push_arg_nul(mut vargs, "-passes=verify")
+    push_arg_nul(mut vargs, "-disable-output")
+    push_arg_nul(mut vargs, ll_path.as_str())
+    let vh = match Process.child_run_piped(scope, opt_bin.as_str(), vargs.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
+        Ok(h) => h,
+        Err(_) => {
+            Console.eprintln("failed to invoke LLVM opt verifier")
+            let _ = Process.child_scope_close(scope, 1000u64)
+            Process.exit(1)
+            return
+        }
+    }
+    let vec = Process.child_pipe_exit_code(vh)
+    if vec != 0 {
+        Console.eprintln("LLVM IR verification failed:")
+        let et = Process.child_pipe_stderr(vh)
+        if et.len() > 0usize { Console.eprintln(et.as_str()) }
+        let _ = Process.child_pipe_free(vh)
+        let _ = Process.child_scope_close(scope, 1000u64)
+        Process.exit(1)
+        return
+    }
+    let _ = Process.child_pipe_free(vh)
+
+    let mut cargs: Vec<u8> = Vec.new()
+    push_arg_nul(mut cargs, "-O2")
+    push_arg_nul(mut cargs, ll_path.as_str())
+    push_arg_nul(mut cargs, "-lm")
+    push_arg_nul(mut cargs, "-o")
+    push_arg_nul(mut cargs, out_path)
+    let ch = match Process.child_run_piped(scope, cc_bin.as_str(), cargs.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
+        Ok(h) => h,
+        Err(_) => {
+            Console.eprintln("failed to invoke LLVM clang")
+            let _ = Process.child_scope_close(scope, 1000u64)
+            Process.exit(1)
+            return
+        }
+    }
+    let cec = Process.child_pipe_exit_code(ch)
+    if cec != 0 {
+        Console.eprintln("LLVM clang compilation failed:")
+        let et = Process.child_pipe_stderr(ch)
+        if et.len() > 0usize { Console.eprintln(et.as_str()) }
+        let _ = Process.child_pipe_free(ch)
+        let _ = Process.child_scope_close(scope, 1000u64)
+        Process.exit(1)
+        return
+    }
+    let _ = Process.child_pipe_free(ch)
+    let _ = Process.child_scope_close(scope, 1000u64)
+}
+
+fn run_exec_and_forward(bin_path: str) -> i32 uses { Process, Console } {
+    let mut exec_p = String.new()
+    if !bin_path.contains("/") { exec_p.push_str("./") }
+    exec_p.push_str(bin_path)
+    let scope = match Process.child_scope_open() {
+        Ok(s) => s,
+        Err(_) => { Console.eprintln("failed to open child process scope"); return 1 }
+    }
+    let empty: Vec<u8> = Vec.new()
+    let ph = match Process.child_run_piped(scope, exec_p.as_str(), empty.as_slice(), "".as_bytes(), 120000u64, 1048576u64) {
+        Ok(h) => h,
+        Err(_) => { Console.eprintln("failed to execute LLVM-built binary"); let _ = Process.child_scope_close(scope, 1000u64); return 1 }
+    }
+    let out_txt = Process.child_pipe_stdout(ph)
+    let err_txt = Process.child_pipe_stderr(ph)
+    let rc = Process.child_pipe_exit_code(ph)
+    if out_txt.len() > 0usize { print(out_txt.as_str()) }
+    if err_txt.len() > 0usize { Console.eprintln(err_txt.as_str()) }
+    let _ = Process.child_pipe_free(ph)
+    let _ = Process.child_scope_close(scope, 1000u64)
+    rc
 }
