@@ -13,15 +13,20 @@ mod support;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
 use slime_check::{Edition, PointerWidth};
+#[cfg(target_os = "macos")]
 use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
 use slime_llvm::{emit_module, CodegenOptions, OptLevel, Target};
+#[cfg(target_os = "macos")]
 use slime_vm::{Value, Vm};
 
+#[cfg(target_os = "macos")]
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "macos")]
 fn metal_bin() -> PathBuf {
     if let Ok(p) = std::env::var("SLIME_GPU_METAL") {
         let pb = PathBuf::from(p);
@@ -32,7 +37,9 @@ fn metal_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.slime-local/targets/rev-w03-complete/slime_gpu_metal")
 }
 
+#[cfg(target_os = "macos")]
 struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+#[cfg(target_os = "macos")]
 impl EnvGuard {
     fn set(pairs: &[(&str, Option<&str>)]) -> Self {
         let prev = pairs
@@ -48,6 +55,7 @@ impl EnvGuard {
         Self(prev)
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (k, v) in self.0.drain(..).rev() {
@@ -92,12 +100,14 @@ fn build_native_harness(label: &str, src: &str, entry: &str) -> (PathBuf, PathBu
     (dir, bin)
 }
 
+#[cfg(target_os = "macos")]
 fn run_vm_fn(label: &str, src: &str, entry: &str) -> Result<Value, String> {
     let mir = support::compile_mir_opts(label, src, PointerWidth::W64, Edition::V05, None, false);
     let mut vm = Vm::new(&mir);
     vm.call_by_name(entry, vec![]).map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(target_os = "macos")]
 fn run_jit_fn(label: &str, src: &str, entry: &str) -> Result<Value, String> {
     let mir = support::compile_mir_opts(label, src, PointerWidth::W64, Edition::V05, None, false);
     let mut sess = LiveSession::new(
@@ -189,6 +199,7 @@ pub fn run_all() -> i32 {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn fork_gpu_padded_struct_exact_parity_across_vm_jit_native() {
     let rt = metal_bin();
@@ -268,6 +279,7 @@ pub fn run_pad() -> i32 {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn fork_gpu_subnormal_f32_auto_must_match_cpu() {
     let rt = metal_bin();
@@ -307,6 +319,7 @@ pub fn run_sub() -> i32 {
     eprintln!("subnormal_f32_auto: dispatched={} cpu={sub_cpu:#x} auto={sub_auto:#x}", after - before);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn fork_gpu_div0_trap_must_match_cpu() {
     let rt = metal_bin();
@@ -340,6 +353,7 @@ pub fn run_div0() -> i32 {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn fork_gpu_i32_overflow_trap_must_match_cpu() {
     let rt = metal_bin();
@@ -416,6 +430,7 @@ pub fn run_sig() -> i32 {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn fork_gpu_28_captures_auto_must_match_cpu() {
     let rt = metal_bin();

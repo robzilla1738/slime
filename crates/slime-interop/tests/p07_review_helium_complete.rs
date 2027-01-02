@@ -295,6 +295,8 @@ fn portable_inttypes_h_freestanding_and_matches_host() {
         parse_k_formats(&txt, &macros)
     };
     assert_eq!(port_map.len(), macros.len());
+    let mut pri_diffs = Vec::new();
+    let mut fast_diffs = Vec::new();
     for m in &macros {
         let pv = &port_map[m];
         let hv = &host_map[m];
@@ -304,12 +306,204 @@ fn portable_inttypes_h_freestanding_and_matches_host() {
                 pv == hv || (pv == &format!("l{suffix}") && hv == &format!("j{suffix}")),
                 "macro {m}: portable={pv:?} host={hv:?}"
             );
+        } else if matches!(&m[4..], "FAST16" | "FAST32") && pv != hv {
+            // Linux x86-64 glibc defines int_fast{16,32}_t as `long` (64-bit), whereas
+            // Clang freestanding <stdint.h> defines them via __INT_FAST{16,32}_TYPE__.
+            // Verify each header matches its own <stdint.h> under -Werror -Wformat and
+            // that the two <stdint.h> typedefs genuinely have different widths.
+            fast_diffs.push((m.clone(), pv.clone(), hv.clone()));
+        } else if m.starts_with("PRI")
+            && matches!(
+                &m[4..],
+                "8" | "16" | "LEAST8" | "LEAST16" | "FAST8" | "FAST16"
+            )
+            && pv != hv
+        {
+            // C11 §7.8.1 permits either exact length modifiers (Darwin/Clang builtins: "hhd"/"hd")
+            // or default-promoted modifiers (glibc: "d"/"i"/"o"/"u"/"x"/"X") for PRI*8/PRI*16.
+            // Verify runtime snprintf equivalence across edge values below instead of relaxing.
+            pri_diffs.push((m.clone(), pv.clone(), hv.clone()));
         } else {
             assert_eq!(pv, hv, "macro {m}: portable={pv:?} host={hv:?}");
         }
     }
+    if !pri_diffs.is_empty() {
+        verify_pri_runtime_equivalence(&dir, &pri_diffs);
+    }
+    if !fast_diffs.is_empty() {
+        verify_fast_width_format_match(&dir, &res_inc, &portable_dir, &fast_diffs);
+    }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn verify_fast_width_format_match(
+    dir: &std::path::Path,
+    res_inc: &std::path::Path,
+    portable_dir: &std::path::Path,
+    diffs: &[(String, String, String)],
+) {
+    let mut c = String::from(
+        "#include <stdint.h>\n#include <inttypes.h>\n\
+         __attribute__((format(printf, 3, 4))) extern int my_sn(char *, unsigned long, const char *, ...);\n\
+         __attribute__((format(scanf, 2, 3))) extern int my_sc(const char *, const char *, ...);\n\
+         int check_fmt(char *b) {\n  int n = 0;\n",
+    );
+    for (m, _, _) in diffs {
+        let is_signed =
+            m.starts_with("PRId") || m.starts_with("PRIi") || m.starts_with("SCNd") || m.starts_with("SCNi");
+        let bits = if m.ends_with("FAST16") { "16" } else { "32" };
+        let cty = if is_signed {
+            format!("int_fast{bits}_t")
+        } else {
+            format!("uint_fast{bits}_t")
+        };
+        if m.starts_with("PRI") {
+            c.push_str(&format!("  {{ {cty} v = ({cty})7; n += my_sn(b, 64, \"%\" {m}, v); }}\n"));
+        } else {
+            c.push_str(&format!("  {{ {cty} v = 0; n += my_sc(b, \"%\" {m}, &v); }}\n"));
+        }
+    }
+    c.push_str("  return n;\n}\n");
+    let src = dir.join("check_fast.c");
+    fs::write(&src, &c).unwrap();
+    // Both freestanding (Clang stdint + portable inttypes) and hosted (glibc stdint + host inttypes)
+    // must type-check every macro with -Wformat -Werror against their own typedefs.
+    let port_cc = Command::new("clang")
+        .args([
+            "-std=c11", "-ffreestanding", "-nostdinc", "-Wall", "-Wextra",
+            "-Werror", "-Wformat", "-fsyntax-only", "-isystem",
+        ])
+        .arg(res_inc)
+        .arg("-isystem")
+        .arg(portable_dir)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        port_cc.status.success(),
+        "freestanding FAST macro check failed: {}",
+        String::from_utf8_lossy(&port_cc.stderr)
+    );
+    let host_cc = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wformat", "-fsyntax-only"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        host_cc.status.success(),
+        "hosted FAST macro check failed: {}",
+        String::from_utf8_lossy(&host_cc.stderr)
+    );
+    // Confirm freestanding and hosted typedefs really differ in width (otherwise pv != hv is a bug).
+    let mut free_sizes = Vec::new();
+    for ty in ["int_fast16_t", "int_fast32_t", "uint_fast16_t", "uint_fast32_t"] {
+        let sz = [2usize, 4, 8]
+            .into_iter()
+            .find(|s| {
+                let t = dir.join("sa.c");
+                fs::write(&t, format!("#include <stdint.h>\n_Static_assert(sizeof({ty}) == {s}, \"w\");\n")).unwrap();
+                Command::new("clang")
+                    .args(["-std=c11", "-ffreestanding", "-nostdinc", "-fsyntax-only", "-isystem"])
+                    .arg(res_inc)
+                    .arg(&t)
+                    .status()
+                    .unwrap()
+                    .success()
+            })
+            .expect("freestanding fast type size");
+        free_sizes.push(sz);
+    }
+    let host_sz_src = dir.join("host_sz.c");
+    let host_sz_bin = dir.join("host_sz");
+    fs::write(
+        &host_sz_src,
+        "#include <stdint.h>\n#include <stdio.h>\n\
+         int main(void){printf(\"%zu %zu %zu %zu\",sizeof(int_fast16_t),sizeof(int_fast32_t),\
+         sizeof(uint_fast16_t),sizeof(uint_fast32_t));return 0;}\n",
+    )
+    .unwrap();
+    assert!(Command::new("clang").args(["-std=c11", "-o"]).arg(&host_sz_bin).arg(&host_sz_src).status().unwrap().success());
+    let host_out = String::from_utf8(Command::new(&host_sz_bin).output().unwrap().stdout).unwrap();
+    let host_sizes: Vec<usize> = host_out.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    for (m, pv, hv) in diffs {
+        let is_signed =
+            m.starts_with("PRId") || m.starts_with("PRIi") || m.starts_with("SCNd") || m.starts_with("SCNi");
+        let idx = match (is_signed, m.ends_with("FAST16")) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        assert_ne!(
+            free_sizes[idx], host_sizes[idx],
+            "macro {m} differs (portable={pv:?}, host={hv:?}) even though sizeof matches ({} B)",
+            free_sizes[idx]
+        );
+    }
+}
+
+fn verify_pri_runtime_equivalence(dir: &std::path::Path, diffs: &[(String, String, String)]) {
+    let mut c = String::from(
+        "#include <inttypes.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
+         int main(void) {\n  int fail = 0;\n  char a[64], b[64];\n  int na, nb;\n",
+    );
+    for (m, pv, hv) in diffs {
+        let is_signed = m.starts_with("PRId") || m.starts_with("PRIi");
+        let w = &m[4..];
+        let cty = match (is_signed, w) {
+            (true, "8") => "int8_t",
+            (true, "16") => "int16_t",
+            (true, "LEAST8") => "int_least8_t",
+            (true, "LEAST16") => "int_least16_t",
+            (true, "FAST8") => "int_fast8_t",
+            (true, "FAST16") => "int_fast16_t",
+            (false, "8") => "uint8_t",
+            (false, "16") => "uint16_t",
+            (false, "LEAST8") => "uint_least8_t",
+            (false, "LEAST16") => "uint_least16_t",
+            (false, "FAST8") => "uint_fast8_t",
+            (false, "FAST16") => "uint_fast16_t",
+            _ => unreachable!("unexpected PRI macro {m}"),
+        };
+        let vals: &[&str] = match (is_signed, w.ends_with('8')) {
+            (true, true) => &["INT8_MIN", "-1", "0", "42", "INT8_MAX"],
+            (true, false) => &["INT16_MIN", "-1", "0", "42", "INT16_MAX"],
+            (false, true) => &["0u", "1u", "127u", "UINT8_MAX"],
+            (false, false) => &["0u", "1u", "32767u", "UINT16_MAX"],
+        };
+        for v in vals {
+            c.push_str(&format!(
+                "  {{ {cty} v = ({cty})({v}); \
+                 na = snprintf(a, sizeof(a), \"%{pv}\", v); \
+                 nb = snprintf(b, sizeof(b), \"%{hv}\", v); \
+                 if (na < 0 || na != nb || strcmp(a, b) != 0) {{ \
+                   fprintf(stderr, \"MISMATCH {m} {v}: portable='%s' host='%s'\\n\", a, b); fail = 1; \
+                 }} }}\n"
+            ));
+        }
+    }
+    c.push_str("  return fail;\n}\n");
+    let src = dir.join("check_pri_equiv.c");
+    let bin = dir.join("check_pri_equiv");
+    fs::write(&src, &c).unwrap();
+    let cc = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "PRI equivalence compile failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "PRI equivalence runtime failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }
 
 fn join_c_string_literals(expr: &str) -> String {
