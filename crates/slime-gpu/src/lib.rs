@@ -15,6 +15,7 @@ pub mod hash;
 mod compute;
 pub mod ir;
 pub mod layout;
+pub mod mps_gemm;
 pub mod naga_emit;
 pub mod native_rt;
 pub mod ptx;
@@ -73,6 +74,10 @@ pub use layout::{
     FieldLayout, LayoutRule, MetalBindingEntry, ResourceBindingEntry, ShaderEntryName,
     StorageColumnEntry, StructLayout, TypeLayout, UniformBindingEntry, UniformLayout,
     VertexColumnEntry,
+};
+pub use mps_gemm::{
+    gemm_f32_cpu_oracle, gemm_f32_provider, GemmF32Output, GemmF32Request, GemmProvider,
+    GemmProviderUsed, MPS_GEMM_PROVIDER_ID,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
 pub use native_rt::NativeGpuDriver;
