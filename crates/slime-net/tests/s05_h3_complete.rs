@@ -12,9 +12,9 @@ use rcgen::{
 use slime_io::NetGrant;
 use slime_net::admission::{AdmissionBudget, TransportKind};
 use slime_net::rpc::{
-    CancellationToken, ClientConfig, Deadline, HandlerOutput, IdempotencyClass, ProviderEndpoint,
-    RpcV2Client, RpcV2Error, RpcV2Server, SchemaVersion, TcpRpcServer, TraceContext,
-    VersionedMessage,
+    now_unix_ms, CancellationToken, ClientConfig, Deadline, HandlerOutput, IdempotencyClass,
+    ProviderEndpoint, RpcV2Client, RpcV2Error, RpcV2Server, SchemaVersion, TcpRpcServer,
+    TraceContext, VersionedMessage,
 };
 use slime_net::secure_h3::{
     parse_der_cert_sequence, Client, Limits, Network, Provider, Server, MAX_CERT_CHAIN_LEN,
@@ -210,6 +210,12 @@ async fn multi_cert_chain_and_multiple_trust_anchors_succeed_and_fail_closed() {
 
     // Malformed / empty anchor entry inside multi-anchor slice MUST fail closed.
     assert!(Client::new(udp_loopback(), &[fx.root_der.clone(), Vec::new()], limits).is_err());
+}
+
+#[test]
+fn provider_multi_cert_chain_and_multiple_trust_anchors() {
+    let fx = build_chain_fixture();
+    let full_chain = [fx.leaf_der.clone(), fx.intermediate_der.clone()];
 
     // Provider concatenated-DER API and explicit chain/anchor APIs.
     let mut server = Provider::new(NetGrant::loopback(8), Duration::from_secs(5)).expect("provider");
@@ -323,7 +329,10 @@ async fn explicit_stream_deadlines_override_default_and_fail_closed() {
             .kind(),
         ErrorKind::TimedOut
     );
+}
 
+#[test]
+fn provider_explicit_stream_deadlines_override_default_and_fail_closed() {
     // Provider per-stream deadline API: zero/overflow fail closed; short timeout fires promptly.
     let id2 = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("cert2");
     let cert2 = id2.cert.der().to_vec();
@@ -389,9 +398,9 @@ async fn explicit_stream_deadlines_override_default_and_fail_closed() {
 #[test]
 fn shared_tcp_and_udp_admission_and_worker_budget() {
     let fx = build_chain_fixture();
-    let budget = AdmissionBudget::new(3, 2);
+    let budget = AdmissionBudget::new(4, 2);
     let net = Network::with_budget(
-        NetGrant::loopback(3),
+        NetGrant::loopback(4),
         Limits::new(Duration::from_secs(3), 4096, 4096).expect("limits"),
         budget.clone(),
     );
@@ -429,7 +438,7 @@ fn shared_tcp_and_udp_admission_and_worker_budget() {
     let snap = budget.snapshot();
     assert_eq!((snap.connections, snap.udp, snap.tcp), (2, 1, 1));
 
-    // 3rd slot (last) consumed by a second UDP listener -> budget now saturated at 3/3.
+    // Last 2 slots consumed by two more UDP listeners -> budget now saturated at 4/4.
     let h3_listener_2 = net
         .listen(
             SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -437,13 +446,20 @@ fn shared_tcp_and_udp_admission_and_worker_budget() {
             fx.leaf_key_der.clone(),
         )
         .expect("h3 listener 2");
-    assert_eq!(budget.snapshot().connections, 3);
+    let h3_listener_3 = net
+        .listen(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            &[fx.leaf_der.clone(), fx.intermediate_der.clone()],
+            fx.leaf_key_der.clone(),
+        )
+        .expect("h3 listener 3");
+    assert_eq!(budget.snapshot().connections, 4);
 
     // Both UDP and TCP MUST reject new admissions while saturated.
     assert_eq!(
         net.listen(
             SocketAddr::from(([127, 0, 0, 1], 0)),
-            &[fx.leaf_der.clone()],
+            std::slice::from_ref(&fx.leaf_der),
             fx.leaf_key_der.clone(),
         )
         .err()
@@ -451,30 +467,55 @@ fn shared_tcp_and_udp_admission_and_worker_budget() {
         .kind(),
         ErrorKind::WouldBlock
     );
-    let client = RpcV2Client::connect(
+    let client_no_retry = RpcV2Client::connect(
+        ProviderEndpoint::Remote(tcp_addr),
+        ClientConfig {
+            retry_policy: slime_net::rpc::RetryPolicy {
+                max_attempts: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .with_budget(budget.clone());
+    let client_retry = RpcV2Client::connect(
         ProviderEndpoint::Remote(tcp_addr),
         ClientConfig::default(),
     )
     .with_budget(budget.clone());
-    let call_rpc = || {
-        client.call(
+    let call_rpc = |c: &RpcV2Client| {
+        c.call(
             "echo",
             0,
             IdempotencyClass::IdempotentRead,
             None,
             None,
-            Deadline::after_ms(2000),
+            Deadline::after(now_unix_ms(), 2000),
             &CancellationToken::new(),
-            TraceContext::new_root(1, 1),
+            TraceContext::root(1, 1),
             VersionedMessage::new(SchemaVersion::new(1, 0)),
         )
     };
-    assert!(matches!(call_rpc(), Err(RpcV2Error::Overloaded)));
+    assert!(matches!(
+        call_rpc(&client_no_retry),
+        Err(RpcV2Error::RetryExhausted { attempts: 1, ref last_error })
+            if matches!(last_error.as_ref(), RpcV2Error::Overloaded)
+    ));
+    assert!(matches!(
+        call_rpc(&client_retry),
+        Err(RpcV2Error::RetryExhausted { attempts: 3, ref last_error })
+            if matches!(last_error.as_ref(), RpcV2Error::Overloaded)
+    ));
 
-    // Dropping the extra UDP listener releases 1 slot so TCP succeeds immediately!
+    // Freeing only 1 UDP slot allows the client dial (3/4), still leaving server accept saturated (4/4).
+    drop(h3_listener_3);
+    assert_eq!(budget.snapshot().connections, 3);
+    assert!(call_rpc(&client_no_retry).is_err());
+
+    // Freeing a 2nd UDP slot (2/4) gives both the TCP client and server accept room -> succeeds!
     drop(h3_listener_2);
     assert_eq!(budget.snapshot().connections, 2);
-    assert!(call_rpc().is_ok());
+    assert!(call_rpc(&client_no_retry).is_ok());
 
     // Dropping TCP server releases its TCP slot back to 1 UDP slot.
     tcp_server.shutdown();

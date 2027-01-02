@@ -2,9 +2,10 @@
 //! between capability calls. Stream handles preserve both directions so a
 //! response can start before the upload has finished.
 use super::{
-    invalid, BodyReader, BodyWriter, ClientSession, Limits, Listener, Network, PendingResponse,
-    Reply, ServerSession,
+    deadline_from_timeout, invalid, parse_der_cert_sequence, BodyReader, BodyWriter, ClientSession,
+    Limits, Listener, Network, PendingResponse, Reply, ServerSession, MAX_CERT_CHAIN_LEN,
 };
+use crate::admission::AdmissionBudget;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response};
 use slime_io::NetGrant;
 use std::sync::{Arc, Mutex};
@@ -124,8 +125,18 @@ impl Provider {
             _ => IoErrorKind::Io,
         }
     }
-    /// One reactor and one shared connection grant for the host.
+    /// One reactor and one connection grant for the host.
     pub fn new(grant: NetGrant, deadline: Duration) -> io::Result<Self> {
+        let cap = grant.max_connections;
+        Self::with_budget(grant, deadline, AdmissionBudget::new(cap, cap))
+    }
+
+    /// One reactor sharing an [`AdmissionBudget`] across HTTP/3 and TCP transports.
+    pub fn with_budget(
+        grant: NetGrant,
+        deadline: Duration,
+        budget: AdmissionBudget,
+    ) -> io::Result<Self> {
         let limits = Limits::new(deadline, MAX_FIELDS, Limits::default().body)?;
         let reactor = Builder::new_multi_thread()
             .worker_threads(1)
@@ -137,9 +148,14 @@ impl Provider {
                 next: 1,
             })),
             slots: Arc::new(Semaphore::new(MAX_HANDLES)),
-            network: Network::new(grant, limits),
+            network: Network::with_budget(grant, limits, budget),
             reactor: Arc::new(reactor),
         })
+    }
+
+    /// Inspect the shared connection and worker admission budget.
+    pub fn budget(&self) -> &AdmissionBudget {
+        self.network.budget()
     }
 
     fn registry(&self) -> io::Result<std::sync::MutexGuard<'_, Registry>> {
@@ -195,7 +211,7 @@ impl Provider {
         .map_err(|_| wrong())
     }
 
-    /// Start listening with a DER certificate and a DER private key.
+    /// Start listening with a DER certificate or concatenated DER chain and private key.
     pub fn listen(&mut self, addr: &str, cert: Vec<u8>, key: Vec<u8>) -> io::Result<u64> {
         let permit = self.reserve()?;
         if cert.len() > MAX_CREDENTIAL || key.len() > MAX_CREDENTIAL {
@@ -204,9 +220,39 @@ impl Provider {
         let addr = addr
             .parse()
             .map_err(|_| invalid("invalid listen address"))?;
+        self.network.check_listen(addr)?;
+        let chain = parse_der_cert_sequence(&cert)?;
         let listener = {
             let _guard = self.reactor.enter();
-            self.network.listen(addr, &[cert], key)?
+            self.network.listen(addr, &chain, key)?
+        };
+        self.insert(permit, Resource::Listener(Box::new(listener)))
+    }
+    /// Start listening with an explicit leaf-first DER certificate chain and private key.
+    pub fn listen_chain(
+        &mut self,
+        addr: &str,
+        chain: Vec<Vec<u8>>,
+        key: Vec<u8>,
+    ) -> io::Result<u64> {
+        let permit = self.reserve()?;
+        let total = chain
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+            .ok_or_else(|| invalid("credential too large"))?;
+        if total > MAX_CREDENTIAL || key.len() > MAX_CREDENTIAL {
+            return Err(invalid("credential too large"));
+        }
+        if chain.is_empty() || chain.len() > MAX_CERT_CHAIN_LEN {
+            return Err(invalid("invalid certificate chain length"));
+        }
+        let addr = addr
+            .parse()
+            .map_err(|_| invalid("invalid listen address"))?;
+        self.network.check_listen(addr)?;
+        let listener = {
+            let _guard = self.reactor.enter();
+            self.network.listen(addr, &chain, key)?
         };
         self.insert(permit, Resource::Listener(Box::new(listener)))
     }
@@ -227,7 +273,7 @@ impl Provider {
         let session = rt.block_on(l.accept())?;
         self.insert(permit, Resource::Server(Box::new(session)))
     }
-    /// Resolve and connect only through the host's grant. Never retry in cleartext.
+    /// Resolve and connect only through the host's grant using one or more concatenated DER anchors.
     pub fn connect(&mut self, authority: &str, anchor: Vec<u8>) -> io::Result<u64> {
         let permit = self.reserve()?;
         if anchor.len() > MAX_CREDENTIAL {
@@ -236,15 +282,47 @@ impl Provider {
         let authority = authority
             .parse()
             .map_err(|_| invalid("invalid HTTP/3 authority"))?;
+        self.network.check_connect_authority(&authority)?;
+        let anchors = parse_der_cert_sequence(&anchor)?;
         let session = self
             .reactor
-            .block_on(self.network.connect(authority, &[anchor]))?;
+            .block_on(self.network.connect(authority, &anchors))?;
+        self.insert(permit, Resource::Client(session))
+    }
+    /// Resolve and connect only through the host's grant using explicit DER trust anchors.
+    pub fn connect_anchors(&mut self, authority: &str, anchors: Vec<Vec<u8>>) -> io::Result<u64> {
+        let permit = self.reserve()?;
+        let total = anchors
+            .iter()
+            .try_fold(0usize, |acc, c| acc.checked_add(c.len()))
+            .ok_or_else(|| invalid("trust anchor too large"))?;
+        if total > MAX_CREDENTIAL {
+            return Err(invalid("trust anchor too large"));
+        }
+        if anchors.is_empty() || anchors.len() > MAX_CERT_CHAIN_LEN {
+            return Err(invalid("invalid trust anchor count"));
+        }
+        let authority = authority
+            .parse()
+            .map_err(|_| invalid("invalid HTTP/3 authority"))?;
+        self.network.check_connect_authority(&authority)?;
+        let session = self
+            .reactor
+            .block_on(self.network.connect(authority, &anchors))?;
         self.insert(permit, Resource::Client(session))
     }
 
-    /// Open a request against the authenticated authority, preserving repeated fields.
-    pub fn open(&mut self, id: u64, method: &str, path: &str, headers: &[u8]) -> io::Result<u64> {
+    /// Open a request with an explicit stream timeout, preserving repeated fields.
+    pub fn open_with_deadline(
+        &mut self,
+        id: u64,
+        method: &str,
+        path: &str,
+        headers: &[u8],
+        timeout: Duration,
+    ) -> io::Result<u64> {
         let permit = self.reserve()?;
+        let deadline = deadline_from_timeout(timeout)?;
         if !path.starts_with('/')
             || path.contains('#')
             || path.len() > MAX_FIELDS
@@ -262,7 +340,7 @@ impl Provider {
             .body(())
             .map_err(|_| invalid("invalid HTTP/3 request"))?;
         *request.headers_mut() = fields(headers, false)?;
-        let (writer, response) = rt.block_on(client.open(request))?;
+        let (writer, response) = rt.block_on(client.open_with_deadline(request, deadline))?;
         self.insert(
             permit,
             Resource::Exchange(Box::new(Exchange {
@@ -274,15 +352,21 @@ impl Provider {
         )
     }
 
-    /// Accept one request from the connection, leaving its body unread.
-    pub fn receive(&mut self, id: u64) -> io::Result<u64> {
+    /// Open a request against the authenticated authority, preserving repeated fields.
+    pub fn open(&mut self, id: u64, method: &str, path: &str, headers: &[u8]) -> io::Result<u64> {
+        self.open_with_deadline(id, method, path, headers, self.network.limits().duration())
+    }
+
+    /// Accept one request with an explicit stream timeout, leaving its body unread.
+    pub fn receive_with_deadline(&mut self, id: u64, timeout: Duration) -> io::Result<u64> {
         let permit = self.reserve()?;
+        let deadline = deadline_from_timeout(timeout)?;
         let rt = self.reactor.handle().clone();
         let Resource::Server(server) = &mut *self.get(id)? else {
             return Err(wrong());
         };
         let (req, reply) = rt
-            .block_on(server.open())?
+            .block_on(server.open_with_deadline(deadline))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "connection drained"))?;
         let head = encode(
             format!("{} {}\0", req.method(), req.uri()).into_bytes(),
@@ -297,6 +381,11 @@ impl Provider {
                 ..Default::default()
             })),
         )
+    }
+
+    /// Accept one request from the connection, leaving its body unread.
+    pub fn receive(&mut self, id: u64) -> io::Result<u64> {
+        self.receive_with_deadline(id, self.network.limits().duration())
     }
 
     /// Start the server's response, retaining the request reader.
