@@ -40,9 +40,14 @@ impl Emitter {
         let saved_once_inits = self.once_lock_inits.clone();
         let saved_once_rewrites = self.once_rewrites.clone();
         let saved_lazy_derefs = self.lazy_deref_names.clone();
+        let mut outer_forbidden = std::collections::BTreeSet::new();
+        for scope in &self.local_types {
+            outer_forbidden.extend(scope.keys().cloned());
+        }
         let block_once = crate::emit_item::once_static::collect_once_lock_inits_in_stmts(
             &block.stmts,
             &self.file_local_names,
+            &outer_forbidden,
             &self.index,
         );
         for (k, v) in block_once {

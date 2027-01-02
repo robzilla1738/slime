@@ -57,6 +57,8 @@ pub struct Emitter {
     pub(crate) in_const_expr: bool,
     /// Variants brought into scope by `use EnumName::*;` (`Variant -> EnumName.Variant`).
     pub(crate) enum_glob_variants: BTreeMap<String, String>,
+    /// Names explicitly bound by non-glob `use` items so later globs never override them.
+    pub(crate) enum_explicit_variants: BTreeSet<String>,
     /// Output Slime buffer.
     pub out: String,
     /// Current nesting depth (4 spaces per level).
@@ -175,6 +177,7 @@ impl Emitter {
             lazy_deref_names: BTreeSet::new(),
             in_const_expr: false,
             enum_glob_variants: BTreeMap::new(),
+            enum_explicit_variants: BTreeSet::new(),
             out: String::with_capacity(src.len()),
             indent: 0,
             comments: CommentCursor::scan(src),

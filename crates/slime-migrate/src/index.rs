@@ -86,23 +86,23 @@ pub struct CrateIndex {
 }
 
 impl CrateIndex {
-    fn index_call_modes(&mut self, owner: &str, sig: &syn::Signature) {
+    fn index_call_modes(
+        &mut self,
+        owner: &str,
+        sig: &syn::Signature,
+        shadowed_fn_traits: &BTreeSet<String>,
+    ) {
         let modes = sig.inputs.iter().map(|arg| match arg {
             syn::FnArg::Receiver(r) => r.reference.is_some() && r.mutability.is_some(),
             syn::FnArg::Typed(p) => matches!(&*p.ty, syn::Type::Reference(r) if r.mutability.is_some()),
         }).collect();
         let fn_mut_modes: Vec<bool> = sig.inputs.iter().map(|arg| match arg {
             syn::FnArg::Receiver(_) => false,
-            syn::FnArg::Typed(p) => {
-                let is_mut_pat = matches!(p.pat.as_ref(), syn::Pat::Ident(pi) if pi.mutability.is_some());
-                is_impl_fn_mut_ty(&p.ty, is_mut_pat)
-            }
+            syn::FnArg::Typed(p) => is_impl_fn_mut_ty(&p.ty, shadowed_fn_traits),
         }).collect();
         let key = (owner.to_owned(), escape_ident(&sig.ident.to_string()));
         insert_unambiguous_val(&mut self.call_modes, key.clone(), modes);
-        if fn_mut_modes.iter().any(|&b| b) {
-            insert_unambiguous_val(&mut self.fn_mut_params, key, fn_mut_modes);
-        }
+        insert_unambiguous_val(&mut self.fn_mut_params, key, fn_mut_modes);
     }
 
     /// Builds an index from a single parsed Rust file.
@@ -125,6 +125,7 @@ impl CrateIndex {
     fn collect_items(&mut self, items: &[Item], mod_leaf: Option<&str>) {
         use crate::emit_item::display;
         let paths = display::paths(items);
+        let shadowed_fn_traits = crate::emit_item::collect_shadowed_fn_traits(items, "", None);
         for item in items {
             match item {
                 Item::Mod(im) => {
@@ -137,9 +138,9 @@ impl CrateIndex {
                     let name = escape_ident(&func.sig.ident.to_string());
                     let ret = return_type_name(&func.sig.output, None);
                     let depth = return_safe_ref_depth(&func.sig.output);
-                    self.index_call_modes("", &func.sig);
+                    self.index_call_modes("", &func.sig, &shadowed_fn_traits);
                     if let Some(owner) = mod_leaf {
-                        self.index_call_modes(owner, &func.sig);
+                        self.index_call_modes(owner, &func.sig, &shadowed_fn_traits);
                     }
                     insert_unambiguous(&mut self.fn_rets, name.clone(), ret.clone());
                     insert_unambiguous_val(&mut self.fn_ret_ref_depths, name.clone(), depth);
@@ -195,7 +196,7 @@ impl CrateIndex {
                                 .or_default()
                                 .insert(mname.clone());
                             let ret = return_type_name(&tf.sig.output, Some(&tname));
-                            self.index_call_modes(&tname, &tf.sig);
+                            self.index_call_modes(&tname, &tf.sig, &shadowed_fn_traits);
                             let key = (tname.clone(), mname);
                             insert_unambiguous(&mut self.method_rets, key.clone(), ret);
                             insert_unambiguous_val(
@@ -467,7 +468,7 @@ impl CrateIndex {
                             ImplItem::Fn(mf) => {
                                 let mname = escape_ident(&mf.sig.ident.to_string());
                                 let ret = return_type_name(&mf.sig.output, Some(&target));
-                                self.index_call_modes(&target, &mf.sig);
+                                self.index_call_modes(&target, &mf.sig, &shadowed_fn_traits);
                                 let key = (target.clone(), mname);
                                 insert_unambiguous(&mut self.method_rets, key.clone(), ret);
                                 insert_unambiguous_val(
@@ -1455,7 +1456,7 @@ fn return_safe_ref_depth(output: &ReturnType) -> usize {
     }
 }
 
-fn is_impl_fn_mut_ty(ty: &syn::Type, is_mut_pat: bool) -> bool {
+fn is_impl_fn_mut_ty(ty: &syn::Type, shadowed_fn_traits: &BTreeSet<String>) -> bool {
     let mut inner = ty;
     loop {
         match inner {
@@ -1464,25 +1465,23 @@ fn is_impl_fn_mut_ty(ty: &syn::Type, is_mut_pat: bool) -> bool {
             _ => break,
         }
     }
-    let (is_mut_ref, it) = match inner {
-        syn::Type::Reference(tr) if tr.mutability.is_some() => {
-            let mut target = tr.elem.as_ref();
-            loop {
-                match target {
-                    syn::Type::Paren(p) => target = &p.elem,
-                    syn::Type::Group(g) => target = &g.elem,
-                    _ => break,
-                }
-            }
-            let syn::Type::ImplTrait(it) = target else {
-                return false;
-            };
-            (true, it)
-        }
-        syn::Type::ImplTrait(it) if is_mut_pat => (false, it),
-        _ => return false,
+    let syn::Type::Reference(tr) = inner else {
+        return false;
     };
-    let _ = is_mut_ref;
+    if tr.mutability.is_none() {
+        return false;
+    }
+    let mut target = tr.elem.as_ref();
+    loop {
+        match target {
+            syn::Type::Paren(p) => target = &p.elem,
+            syn::Type::Group(g) => target = &g.elem,
+            _ => break,
+        }
+    }
+    let syn::Type::ImplTrait(it) = target else {
+        return false;
+    };
     if it.bounds.len() != 1 {
         return false;
     }
@@ -1499,8 +1498,18 @@ fn is_impl_fn_mut_ty(ty: &syn::Type, is_mut_pat: bool) -> bool {
         .map(|s| s.ident.to_string())
         .collect::<Vec<_>>()
         .join("::");
-    matches!(
+    if !matches!(
         joined.as_str(),
         "FnMut" | "std::ops::FnMut" | "core::ops::FnMut"
-    )
+    ) {
+        return false;
+    }
+    let is_bare = tb.path.segments.len() == 1;
+    let root_seg = tb.path.segments.first().map(|s| s.ident.to_string());
+    !((is_bare
+        && (shadowed_fn_traits.contains("FnMut") || shadowed_fn_traits.contains("*")))
+        || (!is_bare
+            && root_seg
+                .as_deref()
+                .is_some_and(|r| shadowed_fn_traits.contains(r))))
 }

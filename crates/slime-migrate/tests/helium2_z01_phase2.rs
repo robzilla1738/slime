@@ -143,7 +143,7 @@ pub fn apply_ref_mut(f: &mut impl FnMut(i32) -> i32, a: i32, b: i32) -> i32 {
     f(a) + f(b)
 }
 
-pub fn apply_val_mut(mut f: impl FnMut(i32) -> i32, x: i32) -> i32 {
+pub fn by_val_mut_stays_flagged(mut f: impl FnMut(i32) -> i32, x: i32) -> i32 {
     f(x)
 }
 
@@ -153,7 +153,7 @@ pub fn caller_closures() -> i32 {
         acc += x;
         acc
     }, 3, 5);
-    let r2 = apply_val_mut(|x: i32| x + 1, 4);
+    let r2 = by_val_mut_stays_flagged(|x: i32| x + 1, 4);
     r1 + r2 + acc
 }
 
@@ -167,13 +167,8 @@ pub fn bad_send(f: &mut (impl FnMut(i32) -> i32 + Send), x: i32) -> i32 { f(x) }
         m.slime_source
     );
     assert!(
-        m.slime_source.contains("fn apply_val_mut(mut f: FnMut(i32) -> i32"),
-        "{}",
-        m.slime_source
-    );
-    assert!(
-        m.slime_source.contains("apply_val_mut(mut |x: i32|"),
-        "call site passing closure to mut FnMut must insert `mut `:\n{}",
+        !m.slime_source.contains("fn by_val_mut_stays_flagged(mut f: FnMut"),
+        "by-value `mut f: impl FnMut` must NOT lower to borrowing `mut f: FnMut`:\n{}",
         m.slime_source
     );
     let has = |item: &str, code: &str| {
@@ -182,7 +177,7 @@ pub fn bad_send(f: &mut (impl FnMut(i32) -> i32 + Send), x: i32) -> i32 { f(x) }
             .any(|d| d.item.as_deref() == Some(item) && d.code == code)
     };
     assert!(!has("apply_ref_mut", "M_IMPL_TRAIT"));
-    assert!(!has("apply_val_mut", "M_IMPL_TRAIT"));
+    assert!(has("by_val_mut_stays_flagged", "M_IMPL_TRAIT"));
     assert!(has("bad_unmut", "M_IMPL_TRAIT"));
     assert!(has("bad_send", "M_IMPL_TRAIT"));
 }

@@ -208,7 +208,7 @@ pub fn apply_ref_fn(f: &impl Fn(i32) -> i32, x: i32) -> i32 { f(x) }
 pub fn apply_once(f: impl FnOnce(i32) -> i32, x: i32) -> i32 { f(x) }
 pub fn apply_core(f: impl core::ops::Fn(i32) -> i32, x: i32) -> i32 { f(x) }
 pub fn apply_ref_mut(f: &mut impl FnMut(i32) -> i32, x: i32) -> i32 { f(x) }
-pub fn apply_by_val_mut(mut f: impl FnMut(i32) -> i32, x: i32) -> i32 { f(x) }
+pub fn by_val_mut_stays_flagged(mut f: impl FnMut(i32) -> i32, x: i32) -> i32 { f(x) }
 pub fn fn_mut_no_mut_stays_flagged(f: impl FnMut(i32) -> i32, x: i32) -> i32 { f(x) }
 pub fn ret_impl_stays_flagged() -> impl Fn(i32) -> i32 { |x| x + 1 }
 pub fn extra_bound_stays_flagged(f: impl Fn(i32) -> i32 + Send, x: i32) -> i32 { f(x) }
@@ -221,13 +221,13 @@ pub fn extra_bound_stays_flagged(f: impl Fn(i32) -> i32 + Send, x: i32) -> i32 {
             .map(|d| d.code.as_str())
             .collect()
     };
-    for clean in ["apply_fn", "apply_ref_fn", "apply_once", "apply_core", "apply_ref_mut", "apply_by_val_mut"] {
+    for clean in ["apply_fn", "apply_ref_fn", "apply_once", "apply_core", "apply_ref_mut"] {
         assert!(codes(clean).is_empty(), "{clean}: {:?}\n{}", codes(clean), tr.slime_source);
     }
     assert!(tr.slime_source.contains("fn apply_fn(take f: Fn(i32) -> i32"), "{}", tr.slime_source);
     assert!(tr.slime_source.contains("fn apply_ref_fn(take f: Fn(i32) -> i32"), "{}", tr.slime_source);
     assert!(tr.slime_source.contains("fn apply_ref_mut(mut f: FnMut(i32) -> i32"), "{}", tr.slime_source);
-    assert!(tr.slime_source.contains("fn apply_by_val_mut(mut f: FnMut(i32) -> i32"), "{}", tr.slime_source);
+    assert!(codes("by_val_mut_stays_flagged").contains(&"M_IMPL_TRAIT"));
     assert!(codes("fn_mut_no_mut_stays_flagged").contains(&"M_IMPL_TRAIT"));
     assert!(codes("ret_impl_stays_flagged").contains(&"M_IMPL_TRAIT"));
     assert!(codes("extra_bound_stays_flagged").contains(&"M_IMPL_TRAIT"));

@@ -41,7 +41,9 @@ pub(crate) fn plan_static_item<'a>(
         return None;
     }
     if let Some(inner_ty) = extract_once_lock_ty(&ist.ty, local_names) {
-        if !is_once_lock_new(&ist.expr, local_names) {
+        if !matches!(ist.vis, syn::Visibility::Inherited)
+            || !is_once_lock_new(&ist.expr, local_names)
+        {
             return None;
         }
         let init = once_lock_inits.get(&name).copied()?;
@@ -74,7 +76,9 @@ pub(crate) fn collect_once_lock_inits_in_items<'a>(
     let mut candidates: BTreeMap<String, &Type> = BTreeMap::new();
     for item in items {
         if let Item::Static(ist) = item {
-            if matches!(ist.mutability, syn::StaticMutability::Mut(_)) {
+            if matches!(ist.mutability, syn::StaticMutability::Mut(_))
+                || !matches!(ist.vis, syn::Visibility::Inherited)
+            {
                 continue;
             }
             if let Some(inner_ty) = extract_once_lock_ty(&ist.ty, local_names) {
@@ -96,7 +100,9 @@ pub(crate) fn collect_once_lock_inits_in_items<'a>(
         shadowed: Vec::new(),
     };
     for item in items {
-        if !matches!(item, Item::Static(_)) {
+        if let Item::Static(ist) = item {
+            scanner.visit_expr(&ist.expr);
+        } else {
             scanner.visit_item(item);
         }
     }
@@ -113,6 +119,7 @@ pub(crate) fn collect_once_lock_inits_in_items<'a>(
 pub(crate) fn collect_once_lock_inits_in_stmts<'a>(
     stmts: &'a [Stmt],
     local_names: &BTreeSet<String>,
+    outer_forbidden: &BTreeSet<String>,
     index: &CrateIndex,
 ) -> BTreeMap<String, &'a Expr> {
     let mut candidates: BTreeMap<String, &Type> = BTreeMap::new();
@@ -137,13 +144,13 @@ pub(crate) fn collect_once_lock_inits_in_stmts<'a>(
         candidates: candidates.keys().cloned().collect(),
         inits: BTreeMap::new(),
         disqualified: BTreeSet::new(),
-        shadowed: Vec::new(),
+        shadowed: if outer_forbidden.is_empty() {
+            Vec::new()
+        } else {
+            vec![outer_forbidden.clone()]
+        },
     };
-    for stmt in stmts {
-        if !matches!(stmt, Stmt::Item(Item::Static(_))) {
-            scanner.visit_stmt(stmt);
-        }
-    }
+    scanner.visit_stmts_in_order(stmts);
     scanner.finalize(candidates)
 }
 
@@ -157,6 +164,56 @@ struct OnceUseScanner<'a> {
 impl<'a> OnceUseScanner<'a> {
     fn is_shadowed(&self, name: &str) -> bool {
         self.shadowed.iter().any(|s| s.contains(name))
+    }
+
+    fn enclosing_locals(&self) -> BTreeSet<String> {
+        let mut all = BTreeSet::new();
+        for scope in &self.shadowed {
+            all.extend(scope.iter().cloned());
+        }
+        all
+    }
+
+    fn push_fn_params(&mut self, sig: &syn::Signature) {
+        let mut bound = BTreeSet::new();
+        for inp in &sig.inputs {
+            match inp {
+                syn::FnArg::Receiver(_) => {
+                    bound.insert("self".to_owned());
+                }
+                syn::FnArg::Typed(pt) => collect_pat_idents(&pt.pat, &mut bound),
+            }
+        }
+        self.shadowed.push(bound);
+    }
+
+    fn visit_stmts_in_order(&mut self, stmts: &'a [Stmt]) {
+        let mut scope = BTreeSet::new();
+        let mut pushes = 0usize;
+        for stmt in stmts {
+            if let Stmt::Local(loc) = stmt {
+                let mut added = BTreeSet::new();
+                collect_pat_idents(&loc.pat, &mut added);
+                if let Some(init) = &loc.init {
+                    self.visit_expr(&init.expr);
+                    if let Some((_, div)) = &init.diverge {
+                        self.visit_expr(div);
+                    }
+                }
+                scope.extend(added);
+                self.shadowed.push(scope.clone());
+                pushes += 1;
+                continue;
+            }
+            if let Stmt::Item(Item::Static(ist)) = stmt {
+                self.visit_expr(&ist.expr);
+                continue;
+            }
+            self.visit_stmt(stmt);
+        }
+        for _ in 0..pushes {
+            self.shadowed.pop();
+        }
     }
 
     fn record_init(&mut self, name: &str, body: &'a Expr) {
@@ -193,7 +250,12 @@ impl<'ast> Visit<'ast> for OnceUseScanner<'ast> {
                     if mc.method == "get_or_init" && mc.args.len() == 1 {
                         if let Expr::Closure(cl) = unwrap_parens(&mc.args[0]) {
                             if cl.inputs.is_empty() && cl.asyncness.is_none() {
-                                self.record_init(&name, &cl.body);
+                                let forbidden = self.enclosing_locals();
+                                if is_pure_static_init(&cl.body, &forbidden) {
+                                    self.record_init(&name, &cl.body);
+                                } else {
+                                    self.disqualified.insert(name);
+                                }
                                 self.visit_expr(&cl.body);
                                 return;
                             }
@@ -227,28 +289,79 @@ impl<'ast> Visit<'ast> for OnceUseScanner<'ast> {
         self.shadowed.pop();
     }
 
-    fn visit_block(&mut self, block: &'ast syn::Block) {
-        let mut scope = BTreeSet::new();
-        for stmt in &block.stmts {
-            if let Stmt::Local(loc) = stmt {
-                let mut added = BTreeSet::new();
-                collect_pat_idents(&loc.pat, &mut added);
-                if let Some(init) = &loc.init {
-                    self.visit_expr(&init.expr);
-                    if let Some((_, div)) = &init.diverge {
-                        self.visit_expr(div);
-                    }
-                }
-                scope.extend(added);
-                self.shadowed.push(scope.clone());
-                continue;
-            }
-            self.visit_stmt(stmt);
-        }
-        let pushes = block.stmts.iter().filter(|s| matches!(s, Stmt::Local(_))).count();
-        for _ in 0..pushes {
+    fn visit_item_fn(&mut self, func: &'ast syn::ItemFn) {
+        self.push_fn_params(&func.sig);
+        self.visit_block(&func.block);
+        self.shadowed.pop();
+    }
+
+    fn visit_impl_item_fn(&mut self, func: &'ast syn::ImplItemFn) {
+        self.push_fn_params(&func.sig);
+        self.visit_block(&func.block);
+        self.shadowed.pop();
+    }
+
+    fn visit_trait_item_fn(&mut self, func: &'ast syn::TraitItemFn) {
+        if let Some(block) = &func.default {
+            self.push_fn_params(&func.sig);
+            self.visit_block(block);
             self.shadowed.pop();
         }
+    }
+
+    fn visit_expr_for_loop(&mut self, fl: &'ast syn::ExprForLoop) {
+        self.visit_expr(&fl.expr);
+        let mut bound = BTreeSet::new();
+        collect_pat_idents(&fl.pat, &mut bound);
+        self.shadowed.push(bound);
+        self.visit_block(&fl.body);
+        self.shadowed.pop();
+    }
+
+    fn visit_expr_if(&mut self, ei: &'ast syn::ExprIf) {
+        if let Expr::Let(el) = unwrap_parens(&ei.cond) {
+            self.visit_expr(&el.expr);
+            let mut bound = BTreeSet::new();
+            collect_pat_idents(&el.pat, &mut bound);
+            self.shadowed.push(bound);
+            self.visit_block(&ei.then_branch);
+            self.shadowed.pop();
+        } else {
+            self.visit_expr(&ei.cond);
+            self.visit_block(&ei.then_branch);
+        }
+        if let Some((_, else_branch)) = &ei.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, ew: &'ast syn::ExprWhile) {
+        if let Expr::Let(el) = unwrap_parens(&ew.cond) {
+            self.visit_expr(&el.expr);
+            let mut bound = BTreeSet::new();
+            collect_pat_idents(&el.pat, &mut bound);
+            self.shadowed.push(bound);
+            self.visit_block(&ew.body);
+            self.shadowed.pop();
+        } else {
+            self.visit_expr(&ew.cond);
+            self.visit_block(&ew.body);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let mut bound = BTreeSet::new();
+        collect_pat_idents(&arm.pat, &mut bound);
+        self.shadowed.push(bound);
+        if let Some((_, guard)) = &arm.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&arm.body);
+        self.shadowed.pop();
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.visit_stmts_in_order(&block.stmts);
     }
 }
 
@@ -518,16 +631,138 @@ pub(crate) fn is_once_eligible_type(ty: &Type, index: &CrateIndex) -> bool {
             ) {
                 return false;
             }
-            // Allow only unambiguous non-generic workspace types known not to be views.
+            // Allow only unambiguous non-generic workspace types whose fields are
+            // transitively `@once`-eligible (cycle-safe, fail-closed on Mutex/Arc/etc.).
             matches!(&last.arguments, PathArguments::None)
-                && !index.view_types.contains(&leaf)
-                && (index.struct_fields.contains_key(&leaf)
-                    || index.tuple_struct_fields.contains_key(&leaf)
-                    || index.debug_types.contains_key(&leaf)
-                    || index.copy_types.contains_key(&leaf))
+                && is_once_eligible_slime_ty(&leaf, index, &mut BTreeSet::new())
         }
         _ => false,
     }
+}
+
+fn is_once_eligible_slime_ty(
+    raw: &str,
+    index: &CrateIndex,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    let ty = raw.trim();
+    if ty.is_empty()
+        || ty.starts_with('&')
+        || ty.starts_with('*')
+        || ty.starts_with("Fn")
+        || ty.starts_with("dyn ")
+        || ty == "()"
+    {
+        return false;
+    }
+    if let Some(inner) = ty.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let elems = split_top_level_ty_args(inner, ',');
+        return !elems.is_empty()
+            && elems
+                .iter()
+                .all(|e| is_once_eligible_slime_ty(e, index, visiting));
+    }
+    if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match inner.rsplit_once(';') {
+            Some((elem, _)) => is_once_eligible_slime_ty(elem, index, visiting),
+            None => false,
+        };
+    }
+    if let Some((head, rest)) = ty.split_once('<') {
+        let Some(inner) = rest.strip_suffix('>') else {
+            return false;
+        };
+        let leaf = head.trim().rsplit('.').next().unwrap_or(head.trim());
+        let leaf = leaf.rsplit("::").next().unwrap_or(leaf);
+        if !matches!(
+            leaf,
+            "Vec"
+                | "Option"
+                | "Result"
+                | "HashMap"
+                | "BTreeMap"
+                | "Map"
+                | "HashSet"
+                | "BTreeSet"
+                | "Set"
+        ) {
+            return false;
+        }
+        let args = split_top_level_ty_args(inner, ',');
+        return !args.is_empty()
+            && args
+                .iter()
+                .all(|a| is_once_eligible_slime_ty(a, index, visiting));
+    }
+    let leaf = ty.rsplit('.').next().unwrap_or(ty);
+    let leaf = leaf.rsplit("::").next().unwrap_or(leaf);
+    if matches!(
+        leaf,
+        "bool"
+            | "char"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "String"
+    ) {
+        return true;
+    }
+    if index.view_types.contains(leaf) {
+        return false;
+    }
+    let Some(Some(fields)) = index.copy_field_tys.get(leaf) else {
+        return false;
+    };
+    if !visiting.insert(leaf.to_owned()) {
+        return false;
+    }
+    let ok = fields
+        .iter()
+        .all(|f| is_once_eligible_slime_ty(f, index, visiting));
+    visiting.remove(leaf);
+    ok
+}
+
+fn split_top_level_ty_args(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            c if c == sep && angle == 0 && paren == 0 && bracket == 0 => {
+                let piece = s[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
 }
 
 fn is_simple_const_expr(expr: &Expr) -> bool {
@@ -563,6 +798,87 @@ impl PurityChecker<'_> {
     fn is_inner_bound(&self, name: &str) -> bool {
         self.inner_bound.iter().any(|s| s.contains(name))
     }
+
+    fn is_forbidden_ident(&self, raw: &str) -> bool {
+        let name = escape_ident(raw);
+        name == "self" || (!self.is_inner_bound(&name) && self.forbidden.contains(&name))
+    }
+
+    fn macro_tokens_safe(&self, tokens: proc_macro2::TokenStream, check_fmt: bool) -> bool {
+        for tt in tokens {
+            match tt {
+                proc_macro2::TokenTree::Group(g) => {
+                    if !self.macro_tokens_safe(g.stream(), check_fmt) {
+                        return false;
+                    }
+                }
+                proc_macro2::TokenTree::Ident(id) => {
+                    if self.is_forbidden_ident(&id.to_string()) {
+                        return false;
+                    }
+                }
+                proc_macro2::TokenTree::Literal(lit) if check_fmt => {
+                    let s = lit.to_string();
+                    if let Some(body) = extract_str_literal_body(&s) {
+                        if !self.fmt_placeholders_safe(body) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn fmt_placeholders_safe(&self, fmt: &str) -> bool {
+        let bytes = fmt.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                let spec = &fmt[start..end];
+                let arg = spec.split(':').next().unwrap_or("");
+                let ident_part = arg.split('.').next().unwrap_or("").trim();
+                if !ident_part.is_empty()
+                    && !ident_part.bytes().all(|b| b.is_ascii_digit())
+                    && self.is_forbidden_ident(ident_part)
+                {
+                    return false;
+                }
+                i = end.saturating_add(1);
+                continue;
+            }
+            if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+fn extract_str_literal_body(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        return rest.strip_suffix('"');
+    }
+    if let Some(rest) = raw.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after = &rest[hashes..];
+        let inner = after.strip_prefix('"')?;
+        let end_pat = format!("\"{}", "#".repeat(hashes));
+        return inner.strip_suffix(&end_pat);
+    }
+    None
 }
 
 impl<'ast> Visit<'ast> for PurityChecker<'_> {
@@ -585,6 +901,11 @@ impl<'ast> Visit<'ast> for PurityChecker<'_> {
                     leaf.as_deref(),
                     Some("vec" | "format" | "concat" | "include_str" | "include_bytes" | "env" | "cfg")
                 ) {
+                    self.ok = false;
+                    return;
+                }
+                let check_fmt = leaf.as_deref() == Some("format");
+                if !self.macro_tokens_safe(em.mac.tokens.clone(), check_fmt) {
                     self.ok = false;
                     return;
                 }

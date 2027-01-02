@@ -3038,7 +3038,7 @@ fn rewrite_extracted_use_imports(
         if let Some(inner) = tail.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
             let mut kept = Vec::new();
             let mut moved = Vec::new();
-            for raw in inner.split(',') {
+            for raw in split_top_level_commas(inner) {
                 let item = raw.trim();
                 if item.is_empty() {
                     continue;
@@ -3086,6 +3086,25 @@ fn rewrite_extracted_use_imports(
         }
     }
     out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn extract_reexported_inline_mods(
