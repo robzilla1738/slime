@@ -1173,6 +1173,11 @@ impl TsCtx {
                 }
                 if matches!(*op, "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") {
                     Some("bool".to_owned())
+                } else if *op == "+"
+                    && (matches!(self.infer_type(l).as_deref(), Some("str" | "String"))
+                        || matches!(self.infer_type(r).as_deref(), Some("str" | "String")))
+                {
+                    Some("String".to_owned())
                 } else {
                     self.infer_type(l).or_else(|| self.infer_type(r))
                 }
@@ -1419,6 +1424,19 @@ impl TsCtx {
                     let l = self.render_expr(lhs, None);
                     let r = self.render_expr(rhs, expected_ty);
                     return format!("match {l} {{ Some(_v) => _v, None => {r} }}");
+                }
+                if *op == "+" {
+                    let lt = self.infer_type(lhs);
+                    let rt = self.infer_type(rhs);
+                    if matches!(lt.as_deref(), Some("str" | "String"))
+                        || matches!(rt.as_deref(), Some("str" | "String"))
+                    {
+                        let l = self.render_expr(lhs, None);
+                        let r = self.render_expr(rhs, None);
+                        let la = self.next_tmp("sa");
+                        let rb = self.next_tmp("sb");
+                        return format!("{{ let {la} = {l}; let {rb} = {r}; \"{{{la}}}{{{rb}}}\" }}");
+                    }
                 }
                 if *op == "**" {
                     let l = self.render_expr(lhs, Some("f64"));

@@ -1198,20 +1198,38 @@ impl CCtx {
                 } else {
                     lt.as_deref()
                 };
-                // Stabilize side-effecting LHS array index (e.g. `arr[i++] &= 3`) once before RMW.
-                let (prefix, l) = if let Expr::Index(base, idx, _) = lhs.as_ref() {
-                    let b = self.render_expr(base, None);
-                    let idx_ty = self.infer_expr_type(idx);
-                    let idx_s = self.render_expr(idx, Some("usize"));
-                    let idx_expr = if idx_ty.as_deref() == Some("usize") {
-                        idx_s
-                    } else {
-                        format!("({idx_s}).to_usize()")
-                    };
-                    let itmp = format!("_c_idx_{}", self.tmp_id);
-                    self.tmp_id += 1;
-                    let pre = format!("let {itmp}: usize = {idx_expr}\n");
-                    (Some(pre), format!("{b}[{itmp}]"))
+                // Stabilize all nested LHS array indices (e.g. `m[i++][j++] &= 3`) once before RMW.
+                let (prefix, l) = if matches!(lhs.as_ref(), Expr::Index(..)) {
+                    let mut indices = Vec::new();
+                    let mut cur = lhs.as_ref();
+                    while let Expr::Index(base, idx, _) = cur {
+                        indices.push(idx.as_ref());
+                        cur = base.as_ref();
+                    }
+                    indices.reverse();
+                    if !matches!(cur, Expr::Ident(..) | Expr::Member { .. }) {
+                        self.em.diag(
+                            "M_C_INC_DEC_EXPR",
+                            lhs.line(),
+                            "compound assignment base expression may be evaluated multiple times",
+                        );
+                    }
+                    let mut pre = String::new();
+                    let mut place = self.render_expr(cur, None);
+                    for idx in indices {
+                        let idx_ty = self.infer_expr_type(idx);
+                        let idx_s = self.render_expr(idx, Some("usize"));
+                        let idx_expr = if idx_ty.as_deref() == Some("usize") {
+                            idx_s
+                        } else {
+                            format!("({idx_s}).to_usize()")
+                        };
+                        let itmp = format!("_c_idx_{}", self.tmp_id);
+                        self.tmp_id += 1;
+                        pre.push_str(&format!("let {itmp}: usize = {idx_expr}\n"));
+                        place.push_str(&format!("[{itmp}]"));
+                    }
+                    (Some(pre), place)
                 } else {
                     (None, self.render_expr(lhs, None))
                 };

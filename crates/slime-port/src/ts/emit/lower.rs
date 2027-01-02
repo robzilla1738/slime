@@ -146,15 +146,15 @@ impl TsCtx {
             sub_scope.insert(pname, tmp);
         }
         self.local_types.push(sup_types);
-        for st in &pctor.body {
-            let rewritten = subst_ts_stmt(st, &sub_scope);
-            if let Stmt::Expr(Expr::Binary("=", lhs, rhs, _), _) = &rewritten {
+        let rewritten_body = subst_ts_block(&pctor.body, &mut sub_scope);
+        for st in &rewritten_body {
+            if let Stmt::Expr(Expr::Binary("=", lhs, rhs, _), _) = st {
                 let ls = self.render_expr(lhs, None);
                 let l_ty = self.infer_type(lhs);
                 let rs = self.render_expr(rhs, l_ty.as_deref());
                 self.em.writeln(&format!("{ls} = {rs}"));
             } else {
-                self.emit_stmt(&rewritten);
+                self.emit_stmt(st);
             }
         }
         self.local_types.pop();
@@ -538,81 +538,188 @@ pub(super) fn ts_default_value(ty: &str) -> String {
     }
 }
 
-fn subst_ts_stmt(stmt: &Stmt, map: &BTreeMap<String, String>) -> Stmt {
+fn subst_ts_block(stmts: &[Stmt], map: &mut BTreeMap<String, String>) -> Vec<Stmt> {
+    stmts.iter().map(|s| subst_ts_stmt(s, map)).collect()
+}
+
+fn subst_ts_stmt(stmt: &Stmt, map: &mut BTreeMap<String, String>) -> Stmt {
     match stmt {
-        Stmt::ObjectBinding(fields, src, line) => Stmt::ObjectBinding(
-            fields.iter().map(|(k, d)| (k.clone(), d.as_ref().map(|e| subst_ts_expr(e, map)))).collect(),
-            subst_ts_expr(src, map),
-            *line,
-        ),
-        Stmt::ArrayBinding(names, src, line) => {
-            Stmt::ArrayBinding(names.clone(), subst_ts_expr(src, map), *line)
-        }
-        Stmt::Decls(ss) => Stmt::Decls(ss.iter().map(|s| subst_ts_stmt(s, map)).collect()),
-        Stmt::Var { is_const, name, ty, init, line } => Stmt::Var {
-            is_const: *is_const,
-            name: name.clone(),
-            ty: ty.clone(),
-            init: init.as_ref().map(|e| subst_ts_expr(e, map)),
-            line: *line,
-        },
-        Stmt::Block(ss, line) => {
-            Stmt::Block(ss.iter().map(|s| subst_ts_stmt(s, map)).collect(), *line)
-        }
-        Stmt::If { cond, then_s, else_s, line } => Stmt::If {
-            cond: subst_ts_expr(cond, map),
-            then_s: Box::new(subst_ts_stmt(then_s, map)),
-            else_s: else_s.as_deref().map(|e| Box::new(subst_ts_stmt(e, map))),
-            line: *line,
-        },
-        Stmt::While { cond, body, line } => Stmt::While {
-            cond: subst_ts_expr(cond, map),
-            body: Box::new(subst_ts_stmt(body, map)),
-            line: *line,
-        },
-        Stmt::DoWhile { body, cond, line } => Stmt::DoWhile {
-            body: Box::new(subst_ts_stmt(body, map)),
-            cond: subst_ts_expr(cond, map),
-            line: *line,
-        },
-        Stmt::For { init, cond, step, body, line } => Stmt::For {
-            init: init.as_deref().map(|s| Box::new(subst_ts_stmt(s, map))),
-            cond: cond.as_ref().map(|e| subst_ts_expr(e, map)),
-            step: step.as_ref().map(|e| subst_ts_expr(e, map)),
-            body: Box::new(subst_ts_stmt(body, map)),
-            line: *line,
-        },
-        Stmt::ForEach { is_in, var, iter, body, line } => Stmt::ForEach {
-            is_in: *is_in,
-            var: var.clone(),
-            iter: subst_ts_expr(iter, map),
-            body: Box::new(subst_ts_stmt(body, map)),
-            line: *line,
-        },
-        Stmt::Switch { expr, cases, line } => Stmt::Switch {
-            expr: subst_ts_expr(expr, map),
-            cases: cases
+        Stmt::ObjectBinding(fields, src, line) => {
+            let new_src = subst_ts_expr(src, map);
+            let new_fields = fields
                 .iter()
-                .map(|c| crate::ts::ast::SwitchCase {
-                    expr: c.expr.as_ref().map(|e| subst_ts_expr(e, map)),
-                    body: c.body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
+                .map(|(k, d)| (k.clone(), d.as_ref().map(|e| subst_ts_expr(e, map))))
+                .collect();
+            for (k, _) in fields {
+                map.remove(&safe_ident(k));
+            }
+            Stmt::ObjectBinding(new_fields, new_src, *line)
+        }
+        Stmt::ArrayBinding(names, src, line) => {
+            let new_src = subst_ts_expr(src, map);
+            for n in names.iter().flatten() {
+                map.remove(&safe_ident(n));
+            }
+            Stmt::ArrayBinding(names.clone(), new_src, *line)
+        }
+        Stmt::Decls(ss) => Stmt::Decls(subst_ts_block(ss, map)),
+        Stmt::Var { is_const, name, ty, init, line } => {
+            let new_init = init.as_ref().map(|e| subst_ts_expr(e, map));
+            map.remove(&safe_ident(name));
+            Stmt::Var {
+                is_const: *is_const,
+                name: name.clone(),
+                ty: ty.clone(),
+                init: new_init,
+                line: *line,
+            }
+        }
+        Stmt::Block(ss, line) => {
+            let mut inner = map.clone();
+            Stmt::Block(subst_ts_block(ss, &mut inner), *line)
+        }
+        Stmt::If { cond, then_s, else_s, line } => {
+            let new_cond = subst_ts_expr(cond, map);
+            let mut then_map = map.clone();
+            let mut else_map = map.clone();
+            Stmt::If {
+                cond: new_cond,
+                then_s: Box::new(subst_ts_stmt(then_s, &mut then_map)),
+                else_s: else_s.as_deref().map(|e| Box::new(subst_ts_stmt(e, &mut else_map))),
+                line: *line,
+            }
+        }
+        Stmt::While { cond, body, line } => {
+            let new_cond = subst_ts_expr(cond, map);
+            let mut inner = map.clone();
+            Stmt::While {
+                cond: new_cond,
+                body: Box::new(subst_ts_stmt(body, &mut inner)),
+                line: *line,
+            }
+        }
+        Stmt::DoWhile { body, cond, line } => {
+            let mut inner = map.clone();
+            let new_body = Box::new(subst_ts_stmt(body, &mut inner));
+            let new_cond = subst_ts_expr(cond, map);
+            Stmt::DoWhile { body: new_body, cond: new_cond, line: *line }
+        }
+        Stmt::For { init, cond, step, body, line } => {
+            let mut inner = map.clone();
+            let new_init = init.as_deref().map(|s| Box::new(subst_ts_stmt(s, &mut inner)));
+            let new_cond = cond.as_ref().map(|e| subst_ts_expr(e, &inner));
+            let new_step = step.as_ref().map(|e| subst_ts_expr(e, &inner));
+            let mut body_map = inner;
+            let new_body = Box::new(subst_ts_stmt(body, &mut body_map));
+            Stmt::For {
+                init: new_init,
+                cond: new_cond,
+                step: new_step,
+                body: new_body,
+                line: *line,
+            }
+        }
+        Stmt::ForEach { is_in, var, iter, body, line } => {
+            let new_iter = subst_ts_expr(iter, map);
+            let mut inner = map.clone();
+            inner.remove(&safe_ident(var));
+            Stmt::ForEach {
+                is_in: *is_in,
+                var: var.clone(),
+                iter: new_iter,
+                body: Box::new(subst_ts_stmt(body, &mut inner)),
+                line: *line,
+            }
+        }
+        Stmt::Switch { expr, cases, line } => {
+            let new_expr = subst_ts_expr(expr, map);
+            let new_cases = cases
+                .iter()
+                .map(|c| {
+                    let mut cmap = map.clone();
+                    crate::ts::ast::SwitchCase {
+                        expr: c.expr.as_ref().map(|e| subst_ts_expr(e, map)),
+                        body: subst_ts_block(&c.body, &mut cmap),
+                    }
                 })
-                .collect(),
-            line: *line,
-        },
-        Stmt::Try { try_body, catch_var, catch_body, finally_body, line } => Stmt::Try {
-            try_body: try_body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
-            catch_var: catch_var.clone(),
-            catch_body: catch_body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
-            finally_body: finally_body.iter().map(|s| subst_ts_stmt(s, map)).collect(),
-            line: *line,
-        },
+                .collect();
+            Stmt::Switch { expr: new_expr, cases: new_cases, line: *line }
+        }
+        Stmt::Try { try_body, catch_var, catch_body, finally_body, line } => {
+            let mut tmap = map.clone();
+            let mut cmap = map.clone();
+            if let Some(cv) = catch_var {
+                cmap.remove(&safe_ident(cv));
+            }
+            let mut fmap = map.clone();
+            Stmt::Try {
+                try_body: subst_ts_block(try_body, &mut tmap),
+                catch_var: catch_var.clone(),
+                catch_body: subst_ts_block(catch_body, &mut cmap),
+                finally_body: subst_ts_block(finally_body, &mut fmap),
+                line: *line,
+            }
+        }
         Stmt::Throw(e, line) => Stmt::Throw(subst_ts_expr(e, map), *line),
         Stmt::Return(e, line) => Stmt::Return(e.as_ref().map(|x| subst_ts_expr(x, map)), *line),
         Stmt::Break(line) => Stmt::Break(*line),
         Stmt::Continue(line) => Stmt::Continue(*line),
         Stmt::Expr(e, line) => Stmt::Expr(subst_ts_expr(e, map), *line),
     }
+}
+
+fn subst_template_raw(raw: &str, map: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut prev_non_ws: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if ch == q {
+                quote = None;
+                prev_non_ws = Some(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            if prev_non_ws != Some('.') {
+                if let Some(repl) = map.get(&safe_ident(&ident)) {
+                    out.push_str(repl);
+                } else {
+                    out.push_str(&ident);
+                }
+            } else {
+                out.push_str(&ident);
+            }
+            prev_non_ws = Some('a');
+            continue;
+        }
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 fn subst_ts_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
@@ -630,6 +737,16 @@ fn subst_ts_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
         Expr::Object(ps, line) => {
             Expr::Object(ps.iter().map(|(k, v)| (k.clone(), subst_ts_expr(v, map))).collect(), *line)
         }
+        Expr::Template(parts, line) => Expr::Template(
+            parts
+                .iter()
+                .map(|p| match p {
+                    TemplatePart::Text(t) => TemplatePart::Text(t.clone()),
+                    TemplatePart::Expr(raw) => TemplatePart::Expr(subst_template_raw(raw, map)),
+                })
+                .collect(),
+            *line,
+        ),
         Expr::Arrow { is_async, params, ret_ty, body, line } => {
             let mut inner = map.clone();
             for p in params {
@@ -639,7 +756,7 @@ fn subst_ts_expr(expr: &Expr, map: &BTreeMap<String, String>) -> Expr {
                 is_async: *is_async,
                 params: params.clone(),
                 ret_ty: ret_ty.clone(),
-                body: body.iter().map(|s| subst_ts_stmt(s, &inner)).collect(),
+                body: subst_ts_block(body, &mut inner),
                 line: *line,
             }
         }

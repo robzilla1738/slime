@@ -131,10 +131,11 @@ cargo test --locked --offline -p slime-port --test z02_w4c_multilang_parity -- -
   3. C `(int64_t)`/`(uint64_t)`/`trunc`/`truncf`, Go `int64`/`uint64`/`math.Trunc`, and TS `>>>` (IEEE-754 `ToUint32` mod `2^32`, `NaN`/`±Inf` safe) / `Math.trunc` no longer route through `.trunc_i32()`.
   4. Go `_go_atoi` performs checked signed decimal accumulation (handles `i64::MIN..=i64::MAX`, rejects overflow with `Err`) and `v, err := strconv.Atoi(s)` matches `Result` via `Ok`/`Err` (`42 -1 -1 -1`).
   5. TS `emit_super_ctor` substitutes parent constructor params recursively across all AST expressions (`subst_ts_stmt`/`subst_ts_expr`) while binding temp types in `local_types` (`Child.new(5.0).total()` == Node == `21`).
-  6. Go 3-index slices with `cap == hi` (`xs[:a:a]`) copy into an owned `Vec<T>` so `sub = append(sub, 999)` detaches without overwriting `xs[2]`.
-  - Blind suite status (verbatim, unmodified): **7/9 PASS**; the remaining 2 lines execute cleanly and match numerically on Slime VM/JIT/Native:
-    - `go_strconv_atoi_overflow_returns_err`: Slime passes both `_go_atoi` overflow assertions and prints `"42 -1 -1 -1"`, while the test's Go snippet (`return v` from `strconv.Atoi` `(int, error)` into `int64`) fails `go run` (stdout `""`).
-    - `go_large_float_to_int64_and_math_trunc_match_go`: Slime prints `"5000000000 5000000000"`, while Go's `fmt.Println` formats `float64(5000000000)` with `%g` (`"5e+09"`).
+  6. Go 3-index slices with `cap == hi` (`xs[:a:a]`) copy into an owned `Vec<T>` so `sub = append(sub, 999)` detaches without overwriting `xs[2]` (value-`Vec` trade-off: mutating `sub[0]` before `append` does not alias `xs[0]`).
+- **Round 3 blind review fixes (`origin/v0.1.0/review/helium2-z02-cgo-ts` @ `4a3e8d1a`):** Merged via `--no-ff` (`z02_review_delta_cgo_ts_adversarial.rs` untouched, **12/12 PASS**):
+  1. C compound assignment unwinds all nested `Expr::Index` layers from root outward (`m[i++][j++] &= 3` stabilizes every index once into `_c_idx_N: usize`; flags `M_C_INC_DEC_EXPR` if root base is non-ident/non-member).
+  2. TS `super` constructor substitution uses block-aware `subst_ts_block` (cloning map on block/branch entry and removing newly bound names for subsequent statements in scope).
+  3. TS `subst_ts_expr` rewrites identifiers inside `Expr::Template` `TemplatePart::Expr` tokens (skipping quoted strings and `.field` accesses); TS `+` concatenation emits `"{la}{rb}"` with inferred `String` type when either operand is `str`/`String` (fixing `super(who + "!")`).
 - The 60 external GitHub repos listed in `open20_manifest.json` are not cached offline; `open20_{c,go,ts}_summary.json` were intentionally left unmodified rather than fabricating results.
 - Real `runtime/` C files that rely on header-declared `typedef` pointer casts, `malloc`/`calloc`/`free`, raw pointer arithmetic, `->` ownership, and `goto` remain honestly flagged/unparsed.
 - Real Go stdlib `encoding/{hex,base64,base32}` and `math/bits/bits_tables.go` intentionally reject non-UTF-8 Go string literals pending raw-byte literal support.
