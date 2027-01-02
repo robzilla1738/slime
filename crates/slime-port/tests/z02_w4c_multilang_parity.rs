@@ -91,7 +91,8 @@ test "blood w4c constructs" {
         m.slime_source
     );
     assert!(m.slime_source.contains("match v"), "{}", m.slime_source);
-    assert!(m.slime_source.contains("while true"), "{}", m.slime_source);
+    // `bba011dd` lowers Blood `while true` directly to Slime's native `loop {`.
+    assert!(m.slime_source.contains("loop {"), "{}", m.slime_source);
     assert!(m.slime_source.contains("|y|"), "{}", m.slime_source);
     assert!(m.slime_source.contains("z if z > 10 =>"), "{}", m.slime_source);
     assert!(m.slime_source.contains("Some(v) if v > 10"), "{}", m.slime_source);
