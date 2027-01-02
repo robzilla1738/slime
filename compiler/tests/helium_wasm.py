@@ -124,6 +124,7 @@ class WasmBackend(unittest.TestCase):
             ("short_circuit", "pub fn main() { let x: i32 = 0i32; if x != 0i32 && (10i32 / x > 1i32) { println(1) } else { println(2) }; if x == 0i32 || (10i32 / x > 1i32) { println(3) } else { println(4) } }"),
             ("i64_min_fmt", "pub fn main() { let x: i64 = -9223372036854775807i64 - 1i64; println(x) }"),
             ("bool_and_for", "pub fn main() { let mut s = 0i32; for i in 1i32..=10i32 { s += i }; println(s); println(s == 55i32) }"),
+            ("high_u32_lit", "pub fn main() { let a: u32 = 2147483648u32; let b: u32 = 4294967295u32; println(a); println(b); println(a < b); println(b - a); println(~0u32 == b) }"),
         ]
         for name, src in cases:
             with self.subTest(name=name):
@@ -135,6 +136,7 @@ class WasmBackend(unittest.TestCase):
         self.assert_trap("i32_min_div", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(x / -1i32) }", 1)
         self.assert_trap("i32_min_rem", "pub fn main() { let x: i32 = -2147483647i32 - 1i32; println(x % -1i32) }", 1)
         self.assert_trap("u8_ov", "pub fn main() { let x: u8 = 255u8; println(x + 1u8) }", 1)
+        self.assert_trap("u32_max_ov", "pub fn main() { let x: u32 = 4294967295u32; println(x + 1u32) }", 1)
         self.assert_trap("i64_add_ov", "pub fn main() { let x: i64 = 9223372036854775807i64; println(x + 1i64) }", 1)
         self.assert_trap("div_zero", "pub fn main() { let x: i32 = 10i32; let d: i32 = 0i32; println(x / d) }", 2)
         self.assert_trap("assert_fail", "pub fn main() { assert(false) }", 6)
@@ -144,6 +146,11 @@ class WasmBackend(unittest.TestCase):
             r = self.compile_wasm(self.s2, p, Path(td) / "bad.wasm")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("E0301", r.stdout + r.stderr)
+            ps = Path(td) / "bad_shift.slime"
+            ps.write_text("pub fn main() { let s: usize = 2usize; println(1u32 << s) }")
+            rs = self.compile_wasm(self.s2, ps, Path(td) / "bad_shift.wasm")
+            self.assertNotEqual(rs.returncode, 0)
+            self.assertIn("E0301", rs.stdout + rs.stderr)
 
     def test_build_target_wasm_flag(self):
         with tempfile.TemporaryDirectory(dir=".") as td:
