@@ -108,6 +108,7 @@ bool slime_frame_register_on_cancel(
     slime_on_cancel_fn fn,
     void *ctx);
 bool slime_frame_disarm_on_cancel(slime_task_frame_t *frame, uint32_t resource_slot);
+void slime_frame_set_step_on_cancel(slime_task_frame_t *frame, bool enabled);
 bool slime_frame_write_bytes(slime_task_frame_t *frame, uint32_t offset, const void *src, size_t len);
 bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, void *dst, size_t len);
 

@@ -387,6 +387,10 @@ pub(super) fn emit_child_drive_native(
     let _ = writeln!(em.out, "  br i1 {is_cn}, label %{cn_lbl}, label %{chk_trap}");
     let _ = writeln!(em.out, "{cn_lbl}:");
     release_lock(em, false);
+    let fail_drops = em.worker.and_then(|w| w.drops(em.cur_block)).map(<[_]>::to_vec);
+    if let Some(ref drops) = fail_drops {
+        em.emit_call_failure_drops(drops)?;
+    }
     let _ = writeln!(em.out, "  ret i32 3");
     let _ = writeln!(em.out, "{chk_trap}:");
     let tc = em.next_tmp();
@@ -396,6 +400,9 @@ pub(super) fn emit_child_drive_native(
     let _ = writeln!(em.out, "  br i1 {is_tc}, label %{trap_lbl}, label %{ok_lbl}");
     let _ = writeln!(em.out, "{trap_lbl}:");
     release_lock(em, true);
+    if let Some(ref drops) = fail_drops {
+        em.emit_call_failure_drops(drops)?;
+    }
     let _ = writeln!(em.out, "  ret i32 0");
     let _ = writeln!(em.out, "{ok_lbl}:");
     release_lock(em, false);

@@ -16,6 +16,7 @@ pub(crate) fn emit_native_coro_decls(
     if plan.native_roots.is_empty() {
         return;
     }
+    let _ = writeln!(out, "declare void @slime_frame_set_step_on_cancel(ptr, i1)");
     if (plan.uses_chan_recv_wait || plan.uses_chan_send_wait || plan.uses_chan_select || plan.uses_net_wait)
         && !already_declared_now
     {
@@ -378,6 +379,8 @@ fn emit_task_wrapper(
             out,
             "  call i1 @slime_frame_register_on_cancel(ptr %tframe, i32 0, ptr @__slime_tlabel, ptr {oc}, ptr %ctx_p)"
         );
+    } else {
+        let _ = writeln!(out, "  call void @slime_frame_set_step_on_cancel(ptr %tframe, i1 true)");
     }
     if plan.needs_child_free.contains(&task_fn) {
         let _ = writeln!(

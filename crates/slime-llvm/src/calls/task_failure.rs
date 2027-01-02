@@ -381,16 +381,8 @@ impl FnEmitter<'_> {
         }
     }
 
-    pub(crate) fn worker_check(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
+    pub(crate) fn emit_call_failure_drops(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
         let block = BlockId(self.cur_block.expect("worker call in a MIR block"));
-        let err_code = self.next_tmp();
-        let failed = self.next_tmp();
-        let cleanup = self.next_lbl("worker_cleanup");
-        let ok = self.next_lbl("worker_continue");
-        let _ = writeln!(self.out, "  {err_code} = load i32, ptr %worker_failed");
-        let _ = writeln!(self.out, "  {failed} = icmp ne i32 {err_code}, 0");
-        let _ = writeln!(self.out, "  br i1 {failed}, label %{cleanup}, label %{ok}");
-        let _ = writeln!(self.out, "{cleanup}:");
         if let Some(glue) = self.f.call_cleanup.get(&block) {
             for &(local, id) in glue {
                 let f = &self.m.functions[id.index()];
@@ -422,6 +414,19 @@ impl FnEmitter<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn worker_check(&mut self, locals: &[LocalId]) -> Result<(), CodegenError> {
+        let err_code = self.next_tmp();
+        let failed = self.next_tmp();
+        let cleanup = self.next_lbl("worker_cleanup");
+        let ok = self.next_lbl("worker_continue");
+        let _ = writeln!(self.out, "  {err_code} = load i32, ptr %worker_failed");
+        let _ = writeln!(self.out, "  {failed} = icmp ne i32 {err_code}, 0");
+        let _ = writeln!(self.out, "  br i1 {failed}, label %{cleanup}, label %{ok}");
+        let _ = writeln!(self.out, "{cleanup}:");
+        self.emit_call_failure_drops(locals)?;
         // Preserve the original trap code already stored in %worker_failed by the callee.
         self.worker_return_zero();
         let _ = writeln!(self.out, "{ok}:");

@@ -489,17 +489,20 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "{try_lbl}:");
             // Re-evaluate live frame-backed operands on resume.
             let (lst_r, _) = em.eval_operand(&args[0])?;
-            let (cp_r, _) = em.eval_operand(&args[1])?;
+            let (cp_r, cp_ty) = em.eval_operand(&args[1])?;
             let (os_r, _) = em.eval_operand(&args[4])?;
             let (or_r, _) = em.eval_operand(&args[5])?;
             let (om_r, _) = em.eval_operand(&args[6])?;
+            let conns_is_buf = matches!(
+                &cp_ty,
+                Type::Ref { inner, .. } if matches!(
+                    inner.as_ref(),
+                    Type::Table(id) if em.m.table_types[id.index()].buffer.is_some()
+                )
+            );
             let sb = em.next_tmp();
             let ds = em.next_tmp();
             let dl = em.next_tmp();
-            let cols = em.next_tmp();
-            let cols_ok = em.next_tmp();
-            let load_c0 = em.next_lbl("nw_c0");
-            let have_c0 = em.next_lbl("nw_hc0");
             let cdata = em.next_tmp();
             let clen_p = em.next_tmp();
             let clen32 = em.next_tmp();
@@ -509,16 +512,27 @@ pub(super) fn emit_suspend_call(
             let _ = writeln!(em.out, "  {sb} = getelementptr i8, ptr %__slime_frame, i32 {ch_off}");
             let _ = writeln!(em.out, "  {ds} = getelementptr i8, ptr %__slime_frame, i32 {dl_off}");
             let _ = writeln!(em.out, "  {dl} = load i64, ptr {ds}, align 8");
-            let _ = writeln!(em.out, "  {cols} = load ptr, ptr {cp_r}, align 8");
-            let _ = writeln!(em.out, "  {cols_ok} = icmp ne ptr {cols}, null");
-            let _ = writeln!(em.out, "  br i1 {cols_ok}, label %{load_c0}, label %{have_c0}");
-            let _ = writeln!(em.out, "{load_c0}:");
-            let c0_val = em.next_tmp();
-            let _ = writeln!(em.out, "  {c0_val} = load ptr, ptr {cols}, align 8");
-            let _ = writeln!(em.out, "  br label %{have_c0}");
-            let _ = writeln!(em.out, "{have_c0}:");
-            let _ = writeln!(em.out, "  {cdata} = phi ptr [ null, %{try_lbl} ], [ {c0_val}, %{load_c0} ]");
-            let _ = writeln!(em.out, "  {clen_p} = getelementptr %slime.Table, ptr {cp_r}, i32 0, i32 1");
+            let rb_pred = if conns_is_buf {
+                let _ = writeln!(em.out, "  {cdata} = load ptr, ptr {cp_r}, align 8");
+                let _ = writeln!(em.out, "  {clen_p} = getelementptr %slime.Buffer, ptr {cp_r}, i32 0, i32 1");
+                try_lbl.clone()
+            } else {
+                let cols = em.next_tmp();
+                let cols_ok = em.next_tmp();
+                let load_c0 = em.next_lbl("nw_c0");
+                let have_c0 = em.next_lbl("nw_hc0");
+                let c0_val = em.next_tmp();
+                let _ = writeln!(em.out, "  {cols} = load ptr, ptr {cp_r}, align 8");
+                let _ = writeln!(em.out, "  {cols_ok} = icmp ne ptr {cols}, null");
+                let _ = writeln!(em.out, "  br i1 {cols_ok}, label %{load_c0}, label %{have_c0}");
+                let _ = writeln!(em.out, "{load_c0}:");
+                let _ = writeln!(em.out, "  {c0_val} = load ptr, ptr {cols}, align 8");
+                let _ = writeln!(em.out, "  br label %{have_c0}");
+                let _ = writeln!(em.out, "{have_c0}:");
+                let _ = writeln!(em.out, "  {cdata} = phi ptr [ null, %{try_lbl} ], [ {c0_val}, %{load_c0} ]");
+                let _ = writeln!(em.out, "  {clen_p} = getelementptr %slime.Table, ptr {cp_r}, i32 0, i32 1");
+                have_c0
+            };
             let _ = writeln!(em.out, "  {clen32} = load i32, ptr {clen_p}, align 4");
             let _ = writeln!(em.out, "  {clen} = zext i32 {clen32} to i64");
             let _ = writeln!(em.out, "  {stk_rb} = alloca [128 x i64], align 8");
@@ -542,7 +556,7 @@ pub(super) fn emit_suspend_call(
             let rbuf = em.next_tmp();
             let rcnt_p = em.next_tmp();
             let kind_p = em.next_tmp();
-            let _ = writeln!(em.out, "  {rbuf} = phi ptr [ {stk_rb}, %{have_c0} ], [ {hp_rb}, %{alloc_rb} ]");
+            let _ = writeln!(em.out, "  {rbuf} = phi ptr [ {stk_rb}, %{rb_pred} ], [ {hp_rb}, %{alloc_rb} ]");
             let _ = writeln!(em.out, "  {rcnt_p} = alloca i64, align 8");
             let _ = writeln!(em.out, "  store i64 0, ptr {rcnt_p}, align 8");
             let _ = writeln!(em.out, "  {kind_p} = alloca i32, align 4");

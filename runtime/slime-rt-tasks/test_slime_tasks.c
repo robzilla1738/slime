@@ -273,6 +273,50 @@ static void test_cancel_with_borrow(void) {
     slime_task_pool_destroy(pool);
 }
 
+typedef struct step_on_cancel_ctx_t {
+    slime_chan_t *ch;
+    int saw_rc;
+    int calls;
+} step_on_cancel_ctx_t;
+
+static slime_task_poll_t step_on_cancel_task(slime_task_frame_t *frame, void *ctx) {
+    step_on_cancel_ctx_t *s = ctx;
+    s->calls++;
+    if (frame->state_tag == 0) {
+        slime_frame_set_step_on_cancel(frame, true);
+        frame->state_tag = 1;
+    }
+    uint64_t val = 0;
+    int rc = slime_chan_poll_recv_wait(s->ch, frame->id, false, 0, 0, frame->cancelled != 0, &val);
+    if (rc == 0) return SLIME_POLL_PENDING;
+    s->saw_rc = rc;
+    return SLIME_POLL_COMPLETED;
+}
+
+static void test_step_on_cancel(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_chan_t *ch = slime_chan_create(pool, 1, sizeof(uint64_t), "soc");
+    slime_task_scope_t *pre = slime_task_scope_create(pool);
+    step_on_cancel_ctx_t c_pre = { ch, 0, 0 };
+    assert(slime_task_scope_spawn(pre, 0, "pre", step_on_cancel_task, &c_pre) != 0);
+    slime_task_scope_cancel_all(pre);
+    assert(slime_task_scope_join_all(pre, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(c_pre.calls == 0);
+    slime_task_scope_destroy(pre);
+
+    slime_task_scope_t *post = slime_task_scope_create(pool);
+    step_on_cancel_ctx_t c_post = { ch, 0, 0 };
+    slime_task_id_t id = slime_task_scope_spawn(post, 0, "post", step_on_cancel_task, &c_post);
+    assert(id != 0 && slime_task_pool_step_specific(pool, id));
+    assert(c_post.calls == 1 && slime_task_pool_parked_count(pool) == 1);
+    slime_task_scope_cancel_all(post);
+    assert(slime_task_scope_join_all(post, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(c_post.calls == 2 && c_post.saw_rc == -3 && !slime_chan_waiter_count(ch));
+    slime_task_scope_destroy(post);
+    slime_chan_destroy(ch);
+    slime_task_pool_destroy(pool);
+}
+
 static void test_cancel_unwind(void) {
     cancel_log_t log;
     memset(&log, 0, sizeof(log));
@@ -789,6 +833,7 @@ int main(void) {
     test_cross_pool_channel_blocking();
     test_par_for_pool_reuse_nested_and_concurrent();
     test_cancel_with_borrow();
+    test_step_on_cancel();
     test_100k_parked();
     test_par_for_bit_exact();
     test_par_for_auto_threads_and_leaf();

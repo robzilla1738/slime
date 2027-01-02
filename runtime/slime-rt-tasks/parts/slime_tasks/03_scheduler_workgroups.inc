@@ -315,6 +315,10 @@ bool slime_frame_disarm_on_cancel(slime_task_frame_t *frame, uint32_t resource_s
     }
     return false;
 }
+void slime_frame_set_step_on_cancel(slime_task_frame_t *frame, bool enabled) {
+    if (!frame) return;
+    ((st_task_entry_t *)((char *)frame - offsetof(st_task_entry_t, frame)))->step_on_cancel = enabled;
+}
 
 bool slime_frame_write_bytes(slime_task_frame_t *frame, uint32_t offset, const void *src, size_t len) {
     if (!frame || !src || offset > frame->byte_len || len > (size_t)(frame->byte_len - offset)) {
@@ -828,7 +832,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         }
     } else
 #endif
-    if (cancelled) {
+    if (cancelled && (!e->step_on_cancel || e->waiting_scope)) {
         st_mutex_lock(&pool->mu);
         slime_task_scope_t *ws = e->waiting_scope;
         bool is_sub = e->waiting_submit;

@@ -205,6 +205,7 @@ typedef struct st_task_entry_t {
     bool fiber_started;
     bool permit_reserved;
     bool waiting_submit;
+    bool step_on_cancel;
     uint8_t chan_wait;
     st_fiber_t *fiber;
     slime_lock_t *waiting_lock;
@@ -1376,6 +1377,10 @@ bool slime_frame_disarm_on_cancel(slime_task_frame_t *frame, uint32_t resource_s
     }
     return false;
 }
+void slime_frame_set_step_on_cancel(slime_task_frame_t *frame, bool enabled) {
+    if (!frame) return;
+    ((st_task_entry_t *)((char *)frame - offsetof(st_task_entry_t, frame)))->step_on_cancel = enabled;
+}
 
 bool slime_frame_write_bytes(slime_task_frame_t *frame, uint32_t offset, const void *src, size_t len) {
     if (!frame || !src || offset > frame->byte_len || len > (size_t)(frame->byte_len - offset)) {
@@ -1889,7 +1894,7 @@ static bool run_one_task(slime_task_pool_t *pool, slime_task_id_t tid, size_t wi
         }
     } else
 #endif
-    if (cancelled) {
+    if (cancelled && (!e->step_on_cancel || e->waiting_scope)) {
         st_mutex_lock(&pool->mu);
         slime_task_scope_t *ws = e->waiting_scope;
         bool is_sub = e->waiting_submit;
@@ -4203,6 +4208,9 @@ int slime_chan_poll_recv_wait_seq(
     }
     if (cancelled || (has_deadline && now_ns >= deadline_ns)) {
         remove_recv_locked(chan, task_id);
+        st_mutex_lock(&chan->pool->mu);
+        chan_clear_task_wait_locked(chan, task_id);
+        st_mutex_unlock(&chan->pool->mu);
         st_mutex_unlock(&chan->mu);
         return cancelled ? -3 : -2;
     }
