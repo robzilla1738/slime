@@ -77,11 +77,18 @@ fn type_size_align_inner(
         // Dense sequences have no generational slots or sparse-index metadata.
         // Their owner stores a data pointer and four 32-bit fields (length,
         // capacity, table ID, secret flag) on both targets.
-        Type::Table(id) if module.table_types.get(id.index())?.buffer.is_some() => match rule {
-            LayoutRule::Abi => Some((24, 8)),
-            LayoutRule::Wasm32Abi => Some((20, 4)),
-            LayoutRule::Std140 | LayoutRule::Std430 => None,
-        },
+        Type::Table(id)
+            if module
+                .table_types
+                .get(id.index())
+                .is_some_and(|def| def.buffer.is_some()) =>
+        {
+            match rule {
+                LayoutRule::Abi => Some((24, 8)),
+                LayoutRule::Wasm32Abi => Some((20, 4)),
+                LayoutRule::Std140 | LayoutRule::Std430 => None,
+            }
+        }
         Type::Table(_) => match rule {
             LayoutRule::Abi => Some((72, 8)),
             LayoutRule::Wasm32Abi => Some((48, 4)),
