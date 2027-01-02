@@ -1,7 +1,7 @@
-//! Normative ISO/IEC 11172-3 (MPEG-1 Layer III) static tables:
-//! scale-factor bands, partition counts, dequantization power table,
-//! Huffman codebooks (tables 0..31 + count1 A/B), stereo panning,
-//! antialiasing butterflies, IMDCT windows, DCT-II & polyphase synthesis windows.
+//! Normative ISO/IEC 11172-3 / 13818-3 (MPEG-1/2 Layers I, II & III) static tables:
+//! Layer I/II scale factors and quantizer rows, Layer III scale-factor bands, partition
+//! counts, dequantization power table, Huffman codebooks (tables 0..31 + count1 A/B),
+//! stereo panning, antialiasing butterflies, IMDCT windows, DCT-II & polyphase windows.
 
 pub const SCF_LONG: [u8; 184] = [
     6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 8u8, 10u8, 12u8, 14u8, 16u8, 20u8, 24u8, 28u8, 32u8, 38u8, 46u8, 52u8, 60u8, 68u8, 58u8, 54u8, 0u8,
@@ -294,3 +294,39 @@ pub const SYNTH_WIN: [f32; 240] = [
     -5.0f32, 6.0f32, -97.0f32, 111.0f32, 163.0f32, -127.0f32, -1498.0f32, 1634.0f32,
     185.0f32, 288.0f32, -9585.0f32, 9838.0f32, -8540.0f32, 11455.0f32, -62684.0f32, 65290.0f32,
 ]
+
+// ISO/IEC 11172-3 Table B.1 scale factors pre-multiplied by 0.5 to cancel SYNTH_WIN's 2x gain.
+pub const SCF_L12: [f32; 64] = [
+    1.000000000e+00f32, 7.937005260e-01f32, 6.299605249e-01f32, 5.000000000e-01f32, 3.968502630e-01f32, 3.149802625e-01f32, 2.500000000e-01f32, 1.984251315e-01f32,
+    1.574901312e-01f32, 1.250000000e-01f32, 9.921256575e-02f32, 7.874506562e-02f32, 6.250000000e-02f32, 4.960628287e-02f32, 3.937253281e-02f32, 3.125000000e-02f32,
+    2.480314144e-02f32, 1.968626640e-02f32, 1.562500000e-02f32, 1.240157072e-02f32, 9.843133202e-03f32, 7.812500000e-03f32, 6.200785359e-03f32, 4.921566601e-03f32,
+    3.906250000e-03f32, 3.100392680e-03f32, 2.460783301e-03f32, 1.953125000e-03f32, 1.550196340e-03f32, 1.230391650e-03f32, 9.765625000e-04f32, 7.750981699e-04f32,
+    6.151958251e-04f32, 4.882812500e-04f32, 3.875490850e-04f32, 3.075979126e-04f32, 2.441406250e-04f32, 1.937745425e-04f32, 1.537989563e-04f32, 1.220703125e-04f32,
+    9.688727124e-05f32, 7.689947814e-05f32, 6.103515625e-05f32, 4.844363562e-05f32, 3.844973907e-05f32, 3.051757812e-05f32, 2.422181781e-05f32, 1.922486954e-05f32,
+    1.525878906e-05f32, 1.211090890e-05f32, 9.612434768e-06f32, 7.629394531e-06f32, 6.055454452e-06f32, 4.806217384e-06f32, 3.814697266e-06f32, 3.027727226e-06f32,
+    2.403108692e-06f32, 1.907348633e-06f32, 1.513863613e-06f32, 1.201554346e-06f32, 9.536743164e-07f32, 7.569318065e-07f32, 6.007771730e-07f32, 0.0f32,
+]
+
+// ISO/IEC 11172-3 Table B.3 quantizer step counts, codeword bit widths, and grouping flags.
+pub const L2_Q_LEVELS: [u32; 18] = [
+    0u32, 3u32, 5u32, 7u32, 9u32, 15u32, 31u32, 63u32, 127u32, 255u32,
+    511u32, 1023u32, 2047u32, 4095u32, 8191u32, 16383u32, 32767u32, 65535u32,
+]
+pub const L2_Q_BITS: [u32; 18] = [
+    0u32, 5u32, 7u32, 3u32, 10u32, 4u32, 5u32, 6u32, 7u32, 8u32,
+    9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32,
+]
+pub const L2_Q_GROUP: [bool; 18] = [
+    false, true, true, false, true, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+]
+
+// ISO/IEC 11172-3 Tables B.2a/b/c/d and ISO/IEC 13818-3 LSF Table B.1 quantizer maps.
+pub const L2_Q_A0: [u8; 16] = [0u8, 1u8, 3u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8]
+pub const L2_Q_A1: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 17u8]
+pub const L2_Q_A2: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 17u8]
+pub const L2_Q_A3: [u8; 4] = [0u8, 1u8, 2u8, 17u8]
+pub const L2_Q_C0: [u8; 16] = [0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+pub const L2_Q_C1: [u8; 8] = [0u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+pub const L2_Q_LSF0: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+pub const L2_Q_LSF2: [u8; 4] = [0u8, 1u8, 2u8, 4u8]
