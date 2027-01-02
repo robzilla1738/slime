@@ -1,9 +1,10 @@
 //! Expand checked generic calls, including per-field descriptor dispatch.
-use crate.ast.{NO_NODE}
+use crate.ast.{ExprKind, NO_NODE}
 use crate.table_layout.{collect_widths}
+use crate.reflection.{split_array_ty}
 use crate.token.{Diag, diag_new}
 use crate.resolve.{ResolvedProgram, resolve_trait, resolve_type}
-use crate.check.{check_bodies, CheckResult, ReceiverCall, base_type_head, formal_type, infer_generic, method_leaf, ty_to_str}
+use crate.check.{check_bodies, CheckResult, ReceiverCall, base_type_head, formal_type, generic_inner, infer_generic, is_copy_primitive, method_leaf, ty_to_str}
 use crate.reflection.{Descriptor, expand_schema}
 use crate.instantiate.{Dispatch, GenericCall, Instance, Instances, concrete_type, expands_recursively}
 
@@ -12,15 +13,50 @@ pub fn check_program(prog: ResolvedProgram) -> CheckResult {
     let mut result = initial
     result.instances = build_instances(prog, calls.as_slice(), mut result.diags)
     bind_receivers(prog, mut result)
+    check_generic_repeats(prog, mut result)
     collect_widths(prog, mut result)
     result
 }
 
-// Select only the impl of the declared bound for this nominal type.
-// An unrelated inherent method or a different trait with the same member
-// cannot satisfy the contract.
-fn bound_target(prog: ResolvedProgram, site: ReceiverCall, caller: usize, ty: str, decl: usize) -> Option<(usize, usize)> {
-    let (mi, nominal) = resolve_type(prog, caller, base_type_head(ty))?
+fn is_copy_concrete(prog: ResolvedProgram, mod_id: usize, ty: str) -> bool {
+    if ty.starts_with("[") {
+        let (elem, width) = split_array_ty(ty)
+        return width.len() == 0usize || is_copy_concrete(prog, mod_id, elem.as_str())
+    }
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return is_copy_concrete(prog, mod_id, generic_inner(ty)) }
+    let (mi, item) = match resolve_type(prog, mod_id, base_type_head(ty)) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    prog.mods[mi].ast.items[item].is_copy
+}
+
+fn check_generic_repeats(prog: ResolvedProgram, mut checked: CheckResult) {
+    for bi in 0usize..checked.instances.bodies.len() {
+        let mi = checked.instances.bodies[bi].module_id
+        let item = checked.instances.bodies[bi].item_id
+        let off = checked.mod_type_offsets[mi].to_usize()
+        let ast_len = prog.mods[mi].ast.exprs.len()
+        for eu in 0usize..ast_len {
+            if !prog.mods[mi].ast.exprs[eu].bool_val { continue }
+            if !match prog.mods[mi].ast.exprs[eu].kind { .Array => true, _ => false } { continue }
+            let start = prog.mods[mi].ast.items[item].start
+            let end = prog.mods[mi].ast.items[item].end
+            let es = prog.mods[mi].ast.exprs[eu].start
+            let ee = prog.mods[mi].ast.exprs[eu].end
+            if es < start || ee > end { continue }
+            let (elem, width) = split_array_ty(checked.expr_types[off + eu].as_str())
+            if width == "0" || width == "1" || width.len() == 0usize { continue }
+            let actual = concrete_type(prog.mods[mi].ast, checked.instances, bi.to_u32(), elem.as_str())
+            if actual != elem && !is_copy_concrete(prog, mi, actual.as_str()) {
+                checked.diags.push(diag_new("E0407", "array repetition requires a Copy element", es, ee))
+            }
+        }
+    }
+}
+
+fn find_impl_in_mod(prog: ResolvedProgram, mi: usize, nominal: usize, site: ReceiverCall, decl: usize, ty: str) -> Option<(usize, usize)> {
     let name = prog.mods[mi].ast.items[nominal].name.clone()
     for item in 0usize..prog.mods[mi].ast.items.len() {
         let target = prog.mods[mi].ast.items[item].impl_ty
@@ -43,6 +79,29 @@ fn bound_target(prog: ResolvedProgram, site: ReceiverCall, caller: usize, ty: st
             let want = ty_to_str(prog.mods[site.module_id].ast, prog.mods[site.module_id].ast.items[site.item].ret_ty)
             if want != ret && !(want == "Self" && ret == ty) { return None }
             return Some((mi, item))
+        }
+    }
+    None
+}
+
+// Select only the impl of the declared bound for this nominal type.
+// An unrelated inherent method or a different trait with the same member
+// cannot satisfy the contract.
+fn bound_target(prog: ResolvedProgram, site: ReceiverCall, caller: usize, ty: str, decl: usize) -> Option<(usize, usize)> {
+    match resolve_type(prog, caller, base_type_head(ty)) {
+        Some((mi, nominal)) => return find_impl_in_mod(prog, mi, nominal, site, decl, ty),
+        None => {}
+    }
+    let head = base_type_head(ty)
+    for si in 0usize..prog.syms.len() {
+        if prog.syms[si].name.as_str() != head { continue }
+        let is_nom = match prog.syms[si].kind { .Struct => true, .Enum => true, _ => false }
+        if !is_nom { continue }
+        for mi in 0usize..prog.mods.len() {
+            if prog.mods[mi].name != prog.syms[si].mod_name { continue }
+            if let Some(hit) = find_impl_in_mod(prog, mi, prog.syms[si].item_id.to_usize(), site, decl, ty) {
+                return Some(hit)
+            }
         }
     }
     None

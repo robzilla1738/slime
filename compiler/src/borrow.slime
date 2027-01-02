@@ -119,6 +119,15 @@ fn copy_array_projection(prog: ResolvedProgram, checked: CheckResult, off: usize
     false
 }
 
+fn is_type_param(ctx: BorrowCtx, ty: str) -> bool {
+    let mut p = ctx.type_params.len()
+    while p > 0usize {
+        p -= 1usize
+        if ctx.type_params[p].0.as_str() == ty { return true }
+    }
+    false
+}
+
 fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
     let mut p = ctx.type_params.len()
     while p > 0usize {
@@ -1414,6 +1423,7 @@ fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: 
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
                 let (element, width) = split_array_ty(checked.expr_types[mod_off + eu].as_str())
                 if width != "0" && width != "1" && width.len() != 0usize &&
+                   !is_type_param(ctx, element.as_str()) &&
                    !is_copy_type_name(prog, ctx, element.as_str()) {
                     ctx.diags.push(diag_new("E0407", "array repetition requires a Copy element", est, een))
                 }

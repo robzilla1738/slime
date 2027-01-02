@@ -442,7 +442,7 @@ pub fn is_copy_primitive(t: str) -> bool {
     if t == "TableStats" { return true }
     if t.starts_with("Id<") { return true }
     if t.starts_with("fn<") { return true }
-    is_num_ty(t) || t == "bool" || t == "char" || t == "str" || t == "()" ||
+    is_num_ty(t) || t == "int" || t == "float" || t == "bool" || t == "char" || t == "str" || t == "()" ||
     t == "IoError" || t.starts_with("[") || is_vec_ty(t) || t == "mat2" || t == "mat3" || t == "mat4"
 }
 
@@ -1378,6 +1378,14 @@ fn check_method(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eu: usize, s
             if ret == "Self" {
                 if associated { return ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[item].impl_ty) }
                 return String.from(owner)
+            }
+            if associated && owner.contains(".") && !ret.contains(".") && !ret.contains("<") &&
+                resolve_type(prog, ctx.caller_mod, ret.as_str()).is_none() &&
+                resolve_type(prog, mi, ret.as_str()).is_some() {
+                let mut qualified = prog.mods[mi].name.clone()
+                qualified.push_str(".")
+                qualified.push_str(ret.as_str())
+                return qualified
             }
             ret
         }
@@ -2538,7 +2546,7 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     None => match constant_reference(prog, ctx.caller_mod, eu) {
                         Some((mi, item)) => { ty = bind_constant(prog, mi, item, mut ctx, eu) }
                         None => {
-                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
+                            if is_enum_name(prog, ns) || is_struct_name(prog, ns) || ns == "Fs" || ns == "Process" || ns == "Console" || ns == "Stdio" || ns == "Clock" || ns == "Net" || ns == "Tls" || ns == "SockAddr" || ns == "TcpListener" || ns == "TcpStream" || ns == "Tape" || ns == "Gpu" || ns == "Audio" || ns == "Http" || ns == "Db" || ns == "Vec" || ns == "Map" || ns == "Set" || ns == "String" || ns == "Some" || ns == "Ok" || ns == "Err" || ns == "IoError" || ns == "FmtError" || ns == "Chan" || ns == "AtomicBool" || ns == "AtomicU64" || ns == "Secret" || ns == "table" || ns == "columns" || ns == "mat4" || ns == "vec2" || ns == "vec3" || ns == "vec4" || ns == "vec2u" || ns == "vec3u" || ns == "vec4u" {
                                 ty = etext.clone()
                             } else {
                                 match resolve_function(prog, ctx.caller_mod, ns) {
@@ -2591,9 +2599,9 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
             }
         }
         .Binary => {
+            let is_shift = eu32 == 11u32 || eu32 == 12u32
             let lt = check_expr(prog, ast, mut ctx, ea, expected)
-            let wide_shift = lt == "u128" && (eu32 == 11u32 || eu32 == 12u32)
-            let rt = check_expr(prog, ast, mut ctx, eb, if wide_shift { "u32" } else { lt.as_str() })
+            let rt = check_expr(prog, ast, mut ctx, eb, if is_shift { "u32" } else { lt.as_str() })
             if is_float_vector(lt.as_str()) || is_float_vector(rt.as_str()) {
                 if lt == "float" { set_expr_ty(mut ctx, ea, "f32") }
                 if rt == "float" { set_expr_ty(mut ctx, eb, "f32") }
@@ -2601,16 +2609,13 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                     ctx.diags.push(diag_new("E_TYPE_MISMATCH", "vectors do not have an ordering", est, een))
                 }
             }
-            if wide_shift && rt != "unknown" && rt != "u32" {
-                ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
-            }
             if eu32 <= 7u32 { ty = String.from("bool") }
-            else if eu32 == 11u32 || eu32 == 12u32 {
+            else if is_shift {
                 if !is_int_ty(lt.as_str()) && lt.as_str() != "unknown" {
                     ctx.diags.push(diag_new("E0301", "shift left-hand side must be an integer", est, een))
                 }
-                if !is_int_ty(rt.as_str()) && rt.as_str() != "unknown" {
-                    ctx.diags.push(diag_new("E0301", "shift count must be an integer", est, een))
+                if rt.as_str() != "unknown" && rt.as_str() != "u32" && rt.as_str() != "u8" && rt.as_str() != "u16" && rt.as_str() != "usize" && rt.as_str() != "int" {
+                    ctx.diags.push(diag_new("E0301", "expected u32 shift count", est, een))
                 }
                 ty = if lt.as_str() != "unknown" { lt } else { rt }
             }
@@ -2915,6 +2920,27 @@ fn check_expr(prog: ResolvedProgram, ast: Ast, mut ctx: CheckCtx, eid: u32, expe
                                 }
                                 set_expr_ty(mut ctx, eid, "Option<str>")
                                 return String.from("Option<str>")
+                            }
+                            if ns == "AtomicU64" && m == "new" && ell == 1u32 {
+                                set_expr_ty(mut ctx, eid, "AtomicU64")
+                                return String.from("AtomicU64")
+                            }
+                            if ns == "Secret" && ell == 1u32 {
+                                if m == "new" {
+                                    let mut wrapped = String.from("Secret<")
+                                    wrapped.push_str(arg_tys[0usize].as_str())
+                                    wrapped.push_str(">")
+                                    set_expr_ty(mut ctx, eid, wrapped.as_str())
+                                    return wrapped
+                                }
+                                if m == "declassify_ct_bit" {
+                                    set_expr_ty(mut ctx, eid, "bool")
+                                    return String.from("bool")
+                                }
+                                if m == "declassify_ciphertext" {
+                                    set_expr_ty(mut ctx, eid, arg_tys[0usize].as_str())
+                                    return arg_tys[0usize].clone()
+                                }
                             }
                             if m == "from_bits" && (ns == "f32" || ns == "f64") {
                                 let target = if ns == "f32" { "u32" } else { "u64" }
