@@ -16,8 +16,8 @@ use slime_interop::abi::{
     AbiEnum, AbiEnumVariant, AbiFunc, AbiParam, AbiType, BudgetDecl, ExportModule,
 };
 use slime_interop::bind::{
-    emit_variadic_trampolines, format_variadic_wrapper_notes, BoundFunc, BoundHeader, BoundParam,
-    CType, LinearHandlePair, SkippedDecl, VariadicWrapperSpec,
+    bind_header, emit_variadic_trampolines, format_variadic_wrapper_notes, BindOptions, BoundFunc,
+    BoundHeader, BoundParam, CType, LinearHandlePair, SkippedDecl, VariadicWrapperSpec,
 };
 use slime_interop::c_sandbox::{emit_sandbox_shim, SandboxPolicy};
 use slime_interop::cpp_bind::{
@@ -166,6 +166,14 @@ fn go_option_none_skips_uninit_decode_and_enum_rejects_bad_tag_and_param_str_hel
                 ret: AbiType::Void,
                 no_alloc: true,
             },
+            AbiFunc {
+                name: "destroy_count".to_owned(),
+                export_symbol: "go_safe_destroy_count".to_owned(),
+                doc: None,
+                params: vec![],
+                ret: AbiType::I32,
+                no_alloc: true,
+            },
         ],
     };
 
@@ -222,6 +230,7 @@ void go_safe_res_destroy(Res h) {
     (void)h;
     g_destroys++;
 }
+int32_t go_safe_destroy_count(void) { return g_destroys; }
 "#;
         let pdir = dir.0.join("go_safe");
         fs::create_dir_all(&pdir).expect("mkdir");
@@ -249,6 +258,9 @@ func TestOptionNoneAndBadEnumTag(t *testing.T) {
     }
     runtime.GC()
     runtime.GC()
+    if got := DestroyCount(); got != 0 {
+        t.Fatalf("poisoned None handle triggered destroy %d times", got)
+    }
     ok := GetTok(false)
     if ok.Tag != TokNum || ok.Num != 7 {
         t.Fatalf("unexpected valid tok: %+v", ok)
@@ -287,7 +299,7 @@ func TestOptionNoneAndBadEnumTag(t *testing.T) {
             Command::new("go")
                 .args(["test", "-v", "./..."])
                 .current_dir(&dir.0)
-                .env("GODEBUG", "cgocheck=2")
+                .env("GOEXPERIMENT", "cgocheck2")
                 .env("DYLD_LIBRARY_PATH", &pdir)
                 .env("LD_LIBRARY_PATH", &pdir),
             "go test go_safe",
@@ -480,7 +492,7 @@ inline std::span<const int32_t> get_static_span() noexcept {
         bound.c_shim_cpp
     );
     assert!(
-        bound.c_shim_cpp.contains("std::string(") && bound.c_shim_cpp.contains("catch (...)"),
+        bound.c_shim_cpp.contains("slime_cpp_str_from_slice(") && bound.c_shim_cpp.contains("catch (...)"),
         "const std::string & must lower safely from (ptr, len) inside try/catch:\n{}",
         bound.c_shim_cpp
     );
@@ -585,4 +597,68 @@ fn sandbox_shim_rejects_case_collision_and_bindgen_confinement() {
         emit_sandbox_shim(&m, &SandboxPolicy::default()).is_err(),
         "ASCII-case op macro collision `foo` vs `Foo` must fail closed"
     );
+
+    let dir = TempDir::new("sb_bind");
+    let hdr = dir.0.join("simple.h");
+    fs::write(&hdr, "int add_one(int x);\n").expect("write hdr");
+    let mut opts = BindOptions::new(&hdr, "simple", dir.0.join("pkg"));
+    opts.sandbox_bindgen = true;
+    #[cfg(target_os = "macos")]
+    {
+        let bound = bind_header(&opts).expect("macOS sandbox-exec bind_header must succeed");
+        assert!(bound.header.functions.iter().any(|f| f.name == "add_one"));
+        // Verify the exact Seatbelt profile denies both TCP socket creation and file writes.
+        let probe = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                "(version 1)(allow default)(deny network*)(deny file-write* (subpath \"/\"))(allow file-write* (literal \"/dev/null\"))",
+                "python3",
+                "-c",
+                r#"import socket, sys
+blocked_w = False
+try:
+    open(sys.argv[1], 'w').write('x')
+except PermissionError:
+    blocked_w = True
+blocked_n = False
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(('127.0.0.1', 0))
+    finally:
+        s.close()
+except PermissionError:
+    blocked_n = True
+blocked_c = False
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.connect(('127.0.0.1', 1))
+    finally:
+        s.close()
+except PermissionError:
+    blocked_c = True
+assert blocked_w and blocked_n and blocked_c, (blocked_w, blocked_n, blocked_c)
+print('SEATBELT_BINDGEN_DENY_OK')
+"#,
+            ])
+            .arg(dir.0.join("denied.txt"))
+            .output()
+            .expect("run sandbox-exec probe");
+        assert!(
+            probe.status.success(),
+            "seatbelt probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&probe.stdout),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        assert!(String::from_utf8_lossy(&probe.stdout).contains("SEATBELT_BINDGEN_DENY_OK"));
+        assert!(!dir.0.join("denied.txt").exists());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            bind_header(&opts).is_err(),
+            "explicit sandbox_bindgen=true must fail closed when macOS sandbox-exec is unavailable"
+        );
+    }
 }

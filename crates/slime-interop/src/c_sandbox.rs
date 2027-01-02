@@ -1,7 +1,9 @@
 //! Sandboxed C library isolation configuration and RPC dispatch shim generator
 //! backed by `runtime/slime-rt-abi/slime_sandbox.{h,c}`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::process::{Command, Output};
 
 use crate::abi::{AbiError, ExportModule};
 use crate::c_emit::validate_c_names;
@@ -102,7 +104,15 @@ pub fn emit_sandbox_shim(
     };
     let _ = writeln!(out, "    lim.confine_flags = {cflags_expr};");
     out.push_str("    return lim;\n}\n\n");
+    let mut seen_ops = BTreeSet::new();
     for (idx, f) in module.functions.iter().enumerate() {
+        let upper = f.name.to_ascii_uppercase();
+        if !seen_ops.insert(upper) {
+            return Err(AbiError::InvalidIdent {
+                kind: "duplicate sandbox op macro (case-insensitive)",
+                name: f.name.clone(),
+            });
+        }
         let _ = writeln!(
             out,
             "#define SLIME_{mod_upper}_OP_{} {}u",
@@ -143,4 +153,48 @@ pub fn emit_sandbox_shim(
     }
     out.push_str("    default: return SLIME_ABI_ERR_INVALID_ARG;\n    }\n}\n");
     Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_BINDGEN_SEATBELT_PROFILE: &str =
+    "(version 1)(allow default)(deny network*)(deny file-write* (subpath \"/\"))(allow file-write* (literal \"/dev/null\"))";
+
+/// Runs a bindgen/preprocessor subprocess, optionally confined by the OS sandbox.
+///
+/// On macOS, `confine = true` wraps execution in `/usr/bin/sandbox-exec` denying
+/// all network access and all filesystem writes outside `/dev/null`.
+/// On platforms without a safe zero-`unsafe` built-in launcher, `confine = true`
+/// fails closed rather than silently running unconfined.
+pub(crate) fn run_confined_command(cmd: &mut Command, confine: bool) -> Result<Output, String> {
+    if !confine {
+        return cmd.output().map_err(|e| e.to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut wrapped = Command::new("/usr/bin/sandbox-exec");
+        wrapped
+            .arg("-p")
+            .arg(MACOS_BINDGEN_SEATBELT_PROFILE)
+            .arg(cmd.get_program())
+            .args(cmd.get_args());
+        if let Some(dir) = cmd.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(val) => {
+                    wrapped.env(k, val);
+                }
+                None => {
+                    wrapped.env_remove(k);
+                }
+            }
+        }
+        wrapped.output().map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cmd;
+        Err("OS bindgen sandbox confinement requires macOS sandbox-exec (Linux C runtime confinement lives in slime_sandbox.c Landlock/seccomp)".to_owned())
+    }
 }

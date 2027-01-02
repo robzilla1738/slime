@@ -40,6 +40,25 @@ pub struct CSharpPackageFiles {
     pub cs_src: String,
 }
 
+const MAX_CS_UNROLLED_ARRAY_LEN: usize = 4096;
+
+fn is_cs_fixed_elem(ty: &AbiType) -> bool {
+    matches!(
+        ty,
+        AbiType::Bool
+            | AbiType::I8
+            | AbiType::U8
+            | AbiType::I16
+            | AbiType::U16
+            | AbiType::I32
+            | AbiType::U32
+            | AbiType::I64
+            | AbiType::U64
+            | AbiType::F32
+            | AbiType::F64
+    )
+}
+
 fn validate_cs_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError> {
     fn check(module: &ExportModule, ty: &AbiType, visiting: &mut Vec<(u8, usize)>) -> Result<(), AbiError> {
         match ty {
@@ -97,7 +116,17 @@ fn validate_cs_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError>
                 visiting.pop();
                 Ok(())
             }
-            AbiType::Slice { elem, .. } | AbiType::Array(elem, _) => check(module, elem, visiting),
+            AbiType::Slice { elem, .. } => check(module, elem, visiting),
+            AbiType::Array(elem, len) => {
+                if *len > MAX_CS_UNROLLED_ARRAY_LEN && (!is_cs_fixed_elem(elem) || i32::try_from(*len).is_err()) {
+                    return Err(AbiError::InvalidSliceElement {
+                        detail: format!(
+                            "C# emitter cannot emit fixed array of length {len} for non-primitive element {elem:?}"
+                        ),
+                    });
+                }
+                check(module, elem, visiting)
+            }
             AbiType::Option(inner) => {
                 if matches!(inner.as_ref(), AbiType::Void) {
                     return Err(AbiError::InvalidSliceElement {
@@ -244,8 +273,12 @@ fn emit_cs_type_deps(
             out.push_str("[StructLayout(LayoutKind.Sequential)]\n");
             let _ = writeln!(out, "public struct {name} {{");
             let ety = cs_type(module, inner);
-            for i in 0..*len {
-                let _ = writeln!(out, "    public {ety} E{i};");
+            if *len > MAX_CS_UNROLLED_ARRAY_LEN {
+                let _ = writeln!(out, "    public unsafe fixed {ety} Data[{len}];");
+            } else {
+                for i in 0..*len {
+                    let _ = writeln!(out, "    public {ety} E{i};");
+                }
             }
             out.push_str("}\n\n");
         }
