@@ -45,4 +45,16 @@ bash build.sh
 
 The stage reads the linked Mach-O libraries recursively. It rewrites the copied files' load commands to use loader-relative paths and signs the copies ad hoc for local execution. It rejects unrecognized third-party dependencies and requires notices for LLVM, LLD, Slime and linked Z3 or Zstandard libraries. See `libexec/slime/llvm/licenses` for notices and the changes record. The file `slime-clang-v1` inventories the staged payload for native and Wasm cache identity.
 
-The companion targets the build machine's macOS architecture. Verification on a Mac without the host compiler installed, other operating systems, distribution review and signing for publication remain open.
+The companion targets the build machine's macOS or Linux architecture. Verification on a host without system libraries installed, Windows, distribution review and signing for publication remain open.
+
+## Linux companion and bindgen sandbox
+
+On Linux, `tools/toolchain/stage.py` copies unmodified LLVM/Clang/LLD 23 binaries alongside `libLLVM.so.*`, `libclang-cpp.so.*`, `libLTO.so.*`, and recognized `libz3`/`libzstd` libraries with their copyright notices (`LICENSE.TXT` or `/usr/share/doc/<pkg>/copyright`), writes `bin/ld` selecting `ld.lld`, and prepends the bundled `lib/` directory to `LD_LIBRARY_PATH` in `slime-cc` so relocated invocation works with an empty `PATH` and `LD_LIBRARY_PATH`.
+
+It also compiles `tools/toolchain/slime_bindgen_sandbox.c` into `bin/slime-bindgen-sandbox`, a standalone zero-dependency Landlock + seccomp-bpf launcher:
+
+```sh
+bin/slime-bindgen-sandbox --ro /usr --ro /lib --ro /lib64 --ro /etc --ro /proc --ro "$PREFIX" --ro "$HEADERS" --rw "$OUT" --rw /dev/null -- "$PREFIX/bin/slime-cc" clang -E "$HEADERS/api.h" -o "$OUT/api.i"
+```
+
+Paths outside `--ro` and `--rw` fail closed with `EACCES` (reads and writes), device/socket creation stays denied inside `--rw`, and network, `ptrace`, and `io_uring_setup` syscalls fail closed with `EPERM`. If Landlock or seccomp cannot be applied, the launcher exits non-zero before running the child command.
