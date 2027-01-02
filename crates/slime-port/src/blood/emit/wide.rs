@@ -32,6 +32,15 @@ impl BloodCtx<'_> {
         if multi.is_none() && matches!(pat, Pattern::Ident(_)) && self.defaults.contains_key(name) {
             return "_".into();
         }
+        if multi.is_none() && (name == "Malformed" || name == "std.Malformed") {
+            let is_std_malformed = matches!(pat, Pattern::Ident(s) if s == "std.Malformed")
+                || matches!(pat, Pattern::Record { path, fields, .. } if path.len() == 2 && path[0] == "std" && fields.is_empty())
+                || matches!(pat, Pattern::Variant { name, args, .. } if name == "std.Malformed" && args.is_empty())
+                || p == "std.Malformed";
+            if is_std_malformed {
+                return "_".into();
+            }
+        }
         let nested = if p.contains('{') {
             p.strip_prefix("std.").unwrap_or(&p)
         } else {
@@ -39,6 +48,11 @@ impl BloodCtx<'_> {
         };
         if multi.is_some_and(|list| list.contains(name)) {
             return format!(".From_{name}({nested})");
+        }
+        if matches!(name.as_str(), "Bad" | "std.json.Bad")
+            && multi.is_some_and(|list| list.iter().any(|e| e == "_BloodJsonBad"))
+        {
+            return format!(".From__BloodJsonBad({nested})");
         }
         p
     }
@@ -67,6 +81,8 @@ impl BloodCtx<'_> {
                 self.declare("not_found", "@copy\npub struct NotFound {}")
             }
             "std.Overflow" => self.declare("overflow", "@copy\npub struct Overflow {}"),
+            "std.sys.IoError" => self.declare_log_support(),
+            "crypto.Error" => self.declare_crypto_support(),
             _ => (),
         }
     }
