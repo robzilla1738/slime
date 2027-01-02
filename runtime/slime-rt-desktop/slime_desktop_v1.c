@@ -1675,8 +1675,8 @@ static slime_io_err_t sync_parent_dir(const char *path) {
 #if !defined(_WIN32)
     char *dir = parent_dir_dup(path);
     if (!dir) return SLIME_IO_ERR_NO_SPACE;
-    int dfd = open(dir, O_RDONLY); free(dir);
-    if (dfd < 0) return errno_to_io(errno);
+    int dfd = open(dir, O_RDONLY), open_err = errno; free(dir);
+    if (dfd < 0) return errno_to_io(open_err);
     int rc = fsync(dfd), saved = errno;
     if (close(dfd) != 0 && rc == 0) { rc = -1; saved = errno; }
     return (rc != 0 && saved != EINVAL && saved != ENOTSUP) ? errno_to_io(saved) : SLIME_IO_OK;
