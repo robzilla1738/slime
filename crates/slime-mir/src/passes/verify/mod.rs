@@ -684,16 +684,49 @@ fn is_borrowed_closure_env(module: &Module, sid: StructId) -> bool {
                 }
             }
         }
-        for b in &f.blocks {
-            for s in &b.stmts {
-                if let Statement::Assign { rvalue: Rvalue::Use(Operand::Copy(p) | Operand::Move(p)), place, .. } = s {
-                    if p.is_plain_local() && fat_temps.contains(&p.local) {
-                        if !place.is_plain_local() || !f.locals[place.local.index()].is_temporary {
-                            return false;
+        loop {
+            let mut changed = false;
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    match s {
+                        Statement::Assign { rvalue: Rvalue::Use(Operand::Copy(p) | Operand::Move(p)), place, .. } => {
+                            if p.is_plain_local() && fat_temps.contains(&p.local) {
+                                if !place.is_plain_local() || !f.locals[place.local.index()].is_temporary {
+                                    return false;
+                                }
+                                changed |= fat_temps.insert(place.local);
+                            }
                         }
-                        fat_temps.insert(place.local);
+                        Statement::Assign { rvalue: Rvalue::Aggregate { kind, operands }, place, .. } => {
+                            let touches_fat = operands.iter().any(|op| {
+                                matches!(op, Operand::Copy(p) | Operand::Move(p) if fat_temps.contains(&p.local))
+                            });
+                            if touches_fat {
+                                let is_fat_repack = matches!(kind, AggregateKind::Struct(s_id) if module.fat_ptr_structs.contains_key(s_id))
+                                    && operands.len() == 2
+                                    && operands.iter().enumerate().all(|(i, op)| {
+                                        matches!(
+                                            op,
+                                            Operand::Copy(p) | Operand::Move(p)
+                                                if fat_temps.contains(&p.local)
+                                                    && p.projections.as_slice() == [Projection::Field(i as u32)]
+                                        )
+                                    });
+                                if !is_fat_repack
+                                    || !place.is_plain_local()
+                                    || !f.locals[place.local.index()].is_temporary
+                                {
+                                    return false;
+                                }
+                                changed |= fat_temps.insert(place.local);
+                            }
+                        }
+                        _ => {}
                     }
                 }
+            }
+            if !changed {
+                break;
             }
         }
         for b in &f.blocks {

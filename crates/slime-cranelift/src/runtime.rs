@@ -137,7 +137,7 @@ pub struct JitHostState {
     pub(crate) tables: HashMap<u64, HostTable>,
     pub(crate) buffers: HashMap<u64, Buffer>,
     pub(crate) parent_inputs: Option<Arc<crate::conc::ScopedInputs>>,
-    pub(crate) once_views: HashMap<u32, Arc<crate::conc::OnceReadLayer>>,
+    pub(crate) once_views: HashMap<u64, Arc<crate::conc::OnceReadLayer>>,
     pub(crate) next_table_handle: u64,
     /// Live handle-free `columns<T>` instances keyed by non-zero handle IDs.
     pub(crate) columns: HashMap<u64, HostColumns>,

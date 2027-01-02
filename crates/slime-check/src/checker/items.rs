@@ -106,8 +106,13 @@ impl Checker<'_> {
     fn once_storage_rejection(
         hir: &HirModule,
         ty: &Ty,
-        visited: &mut HashSet<DefId>,
+        visited: &mut Vec<(DefId, Vec<Ty>)>,
+        depth: usize,
     ) -> Option<&'static str> {
+        if depth > 64 {
+            return Some("a recursively nested type");
+        }
+        let next = depth + 1;
         match ty {
             Ty::Unit | Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::String
             | Ty::Decimal | Ty::BigInt | Ty::IoError | Ty::DbError | Ty::FmtError
@@ -116,21 +121,25 @@ impl Checker<'_> {
             | Ty::Vec(..) | Ty::Mat(_) | Ty::Error | Ty::Never => None,
             Ty::Wrapping(t) | Ty::Saturating(t) | Ty::Option(t) | Ty::VecList(t)
             | Ty::Set(t) | Ty::Array(t, _) | Ty::Box(t) | Ty::Shared(t) | Ty::Weak(t)
-            | Ty::Owned(t) => Self::once_storage_rejection(hir, t, visited),
-            Ty::Result(a, b) | Ty::Map(a, b) => Self::once_storage_rejection(hir, a, visited)
-                .or_else(|| Self::once_storage_rejection(hir, b, visited)),
-            Ty::Tuple(ts) => ts.iter().find_map(|t| Self::once_storage_rejection(hir, t, visited)),
+            | Ty::Owned(t) => Self::once_storage_rejection(hir, t, visited, next),
+            Ty::Result(a, b) | Ty::Map(a, b) => Self::once_storage_rejection(hir, a, visited, next)
+                .or_else(|| Self::once_storage_rejection(hir, b, visited, next)),
+            Ty::Tuple(ts) => ts.iter().find_map(|t| Self::once_storage_rejection(hir, t, visited, next)),
             Ty::Named(did, args) => {
-                if !visited.insert(*did) {
+                if let Some(r) = args.iter().find_map(|a| Self::once_storage_rejection(hir, a, visited, next)) {
+                    return Some(r);
+                }
+                if visited.iter().any(|(d, a)| d == did && a == args) {
                     return None;
                 }
+                visited.push((*did, args.clone()));
                 if let Some(s) = hir.structs.get(did) {
                     if s.attrs.is_linear {
                         return Some("a `@linear` resource");
                     }
                     for f in &s.fields {
                         let fty = crate::ty::subst_ty(&resolve_hir_type(hir, &f.ty), args);
-                        if let Some(r) = Self::once_storage_rejection(hir, &fty, visited) {
+                        if let Some(r) = Self::once_storage_rejection(hir, &fty, visited, next) {
                             return Some(r);
                         }
                     }
@@ -144,7 +153,7 @@ impl Checker<'_> {
                             slime_hir::HirVariantKind::Tuple(ts) => {
                                 for t in ts {
                                     let pty = crate::ty::subst_ty(&resolve_hir_type(hir, t), args);
-                                    if let Some(r) = Self::once_storage_rejection(hir, &pty, visited) {
+                                    if let Some(r) = Self::once_storage_rejection(hir, &pty, visited, next) {
                                         return Some(r);
                                     }
                                 }
@@ -152,7 +161,7 @@ impl Checker<'_> {
                             slime_hir::HirVariantKind::Struct(fs) => {
                                 for f in fs {
                                     let pty = crate::ty::subst_ty(&resolve_hir_type(hir, &f.ty), args);
-                                    if let Some(r) = Self::once_storage_rejection(hir, &pty, visited) {
+                                    if let Some(r) = Self::once_storage_rejection(hir, &pty, visited, next) {
                                         return Some(r);
                                     }
                                 }
@@ -160,7 +169,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                args.iter().find_map(|a| Self::once_storage_rejection(hir, a, visited))
+                None
             }
             Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::StrSpan
             | Ty::ByteSpan | Ty::StrSpan64 | Ty::ColumnsView { .. } | Ty::Iter(_) => {
@@ -205,8 +214,8 @@ impl Checker<'_> {
                                 .with_primary(c.span, "provide an initializer expression"),
                         );
                     }
-                    let mut seen = HashSet::new();
-                    if let Some(reason) = Self::once_storage_rejection(hir, &expected, &mut seen) {
+                    let mut seen = Vec::new();
+                    if let Some(reason) = Self::once_storage_rejection(hir, &expected, &mut seen, 0) {
                         self.diagnostics.push(
                             Diagnostic::error(format!(
                                 "`@once const {}` cannot store {reason}",

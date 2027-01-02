@@ -259,7 +259,7 @@ pub(crate) extern "C" fn rt_table_contains(
         return err_code(TrapCode::Panic);
     };
     with_host_mut(ctx, |host| {
-        let Some(tbl) = host.tables.get(&tbl_handle) else {
+        let Some(tbl) = host.read_table(tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
         let has = tbl.instance.contains(h);

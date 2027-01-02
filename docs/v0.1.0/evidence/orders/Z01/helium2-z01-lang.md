@@ -89,6 +89,25 @@ python3 tools/spec_facts.py --check
 node tools/validate_editor.mjs
 ```
 
+## Round 2 review fixes (responding to `rev-gamma` blind suite `e37ed24e`)
+
+Merged `origin/v0.1.0/review/helium2-z01-lang` (`e37ed24e5bc691d3606256bfee7029a8e28de170`) fast-forward verbatim (`crates/slime-lower/tests/test_rev_gamma_blind_z01_lang.rs` untouched).
+
+1. **Generic `@once const` `E0330` bypass (`crates/slime-check/src/checker/items.rs`):** `once_storage_rejection` now validates generic `args` first, keys `visited` on `(DefId, Vec<Ty>)` instead of `DefId` alone, and bounds recursion depth at `64`, rejecting all `(Wrap<i64>, Wrap<Chan<i64> | AtomicU64 | Lock<i64> | str | @linear Token>)` instantiations with `E0330`.
+2. **Cranelift JIT `Shared<T>` inside `@once const` (`crates/slime-cranelift/src/{conc.rs, calls/rt.rs, runtime.rs}`):** `snapshot_once_into` recursively extracts `Shared<T>` handles (respecting enum discriminants via `SharedSlot` and aliasing via `seen_shared`) across root values, `Buffer` rows, `HostTable` rows, and `HostColumns` rows, snapshots nested collections into `OnceReadLayer.shared_layers`, publishes `shared_once_layers` on `JitSyncState`, and registers read-only `host.once_views` (keyed by `u64` — `u64::from(cell_id)` for `@once`, `ONCE_HANDLE_BIT | handle` for `Shared`) and `RegionKind::StaticLiteral` shadow entries on `rt_once_begin`, `rt_once_commit`, and `rt_shared_get` (never dropping `Shared<T>` support).
+3. **Read-only table/columns paths (`crates/slime-cranelift/src/iter/{table.rs, columns.rs}`):** switched `rt_table_contains` to `host.read_table`, and switched `rt_columns_with_at` when `!is_mut` to `host.read_table` / `host.read_columns`.
+4. **MIR `Rvalue::Aggregate` hardening (`crates/slime-mir/src/passes/verify/mod.rs`):** `is_borrowed_closure_env` now tracks `fat_temps` to a fixed point, permitting only exact two-field `FatPtr` struct repacks (`[Field(0), Field(1)]` from a `fat_temp` into a temporary local, which `slime-lower` emits for `FatPtrDrop`) and rejecting every other `Rvalue::Aggregate` containing a `fat_temp`.
+
+### Round 2 verification (all green)
+- `cargo test --locked --offline -p slime-lower --test test_rev_gamma_blind_z01_lang`: **10/10 passed** (`1.85s`).
+- `cargo test --locked --offline -p slime-lower --test helium2_z01_closures`: **2/2 passed** (`1.71s`).
+- `cargo test --locked --offline -p slime-lower --test helium2_z01_once`: **4/4 passed** (`1.29s`).
+- `cargo test --locked --offline -p slime-check --lib`: **31/31 passed** (`0.01s`).
+- `cargo test --locked --offline -p slime-mir --lib`: **31/31 passed** (`0.09s`).
+- `cargo test --locked --offline -p slime-cranelift --lib`: **23/23 passed** (`0.01s`).
+- `cargo test --locked --offline -p slime-llvm --test t10_shared_dyn_closures_llvm`: **2/2 passed** (`1.06s`).
+- Strict Clippy (`-D warnings`): **0 warnings / 0 errors** across `slime-check`, `slime-mir`, `slime-cranelift`, `slime-lower` (`--all-targets`) and `slime-cli --bin slime`.
+
 ## Notes for `slime-migrate` and open items
 
 - **For `z01-migrate` (`OnceLock<T>` mapping):** Rust `static NAME: OnceLock<T> = OnceLock::new();` with constant/pure `get_or_init(|| ...)` maps directly to module-level or block-local `@once const NAME: T = ...` (note non-`Copy` types evaluate as `view T` and cannot be passed to `take`/`mut`, used in match patterns, or read from `@gpu` / `@no_alloc`). A dynamic `.get_or_init(f)` method on a first-class mutable `OnceLock<T>` struct is not added by this change.

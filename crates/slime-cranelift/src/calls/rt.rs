@@ -338,34 +338,46 @@ pub(crate) extern "C" fn rt_shared_get(
     byte_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
-        let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, _, Some(buf))) = cells.get(&handle) else {
-            return TrapCode::StaleHandle as u32;
-        };
-        if byte_len == u32::MAX {
-            let ptr_val = buf.as_bytes().as_ptr() as u64;
-            return if write_raw_u64(out_ptr, ptr_val) {
-                0
-            } else {
-                TrapCode::Panic as u32
+        let (reg_outer, status) = {
+            let cells = host.sync.shared_cells.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, _, Some(buf))) = cells.get(&handle) else {
+                return TrapCode::StaleHandle as u32;
             };
+            if byte_len == u32::MAX {
+                let ptr_val = buf.as_bytes().as_ptr() as u64;
+                let reg_outer = (!buf.as_bytes().is_empty())
+                    .then(|| (ptr_val as usize, buf.as_bytes().len()));
+                let st = if write_raw_u64(out_ptr, ptr_val) { 0 } else { TrapCode::Panic as u32 };
+                (reg_outer, st)
+            } else {
+                let n = byte_len as usize;
+                let st = if n == 0 {
+                    0
+                } else if n > buf.as_bytes().len() {
+                    TrapCode::OutOfBounds as u32
+                } else if with_bytes_mut(out_ptr, n, |dst| {
+                    dst.copy_from_slice(&buf.as_bytes()[..n]);
+                })
+                .is_some()
+                {
+                    0
+                } else {
+                    TrapCode::Panic as u32
+                };
+                (None, st)
+            }
+        };
+        let layer = host
+            .sync
+            .shared_once_layers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .cloned();
+        if let Some(layer) = layer {
+            register_once_view(host, crate::conc::ONCE_HANDLE_BIT | handle, reg_outer, Some(layer));
         }
-        let n = byte_len as usize;
-        if n == 0 {
-            return 0;
-        }
-        if n > buf.as_bytes().len() {
-            return TrapCode::OutOfBounds as u32;
-        }
-        if with_bytes_mut(out_ptr, n, |dst| {
-            dst.copy_from_slice(&buf.as_bytes()[..n]);
-        })
-        .is_some()
-        {
-            0
-        } else {
-            TrapCode::Panic as u32
-        }
+        status
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
@@ -781,9 +793,31 @@ pub(crate) extern "C" fn rt_extern_unpack_slice(
     })
     .unwrap_or(TrapCode::Panic as u32)
 }
+fn register_once_layer_buffers(
+    host: &mut crate::runtime::JitHostState,
+    layer: &crate::conc::OnceReadLayer,
+) {
+    for buf in layer.buffers.values() {
+        let used = buf.len as usize * buf.stride;
+        if used > 0 {
+            host.shadow.register_heap(
+                None,
+                buf.data.as_bytes().as_ptr() as usize,
+                used,
+                RegionKind::StaticLiteral,
+                false,
+                true,
+            );
+        }
+    }
+    for sub in &layer.shared_layers {
+        register_once_layer_buffers(host, sub);
+    }
+}
+
 fn register_once_view(
     host: &mut crate::runtime::JitHostState,
-    cell_id: u32,
+    view_key: u64,
     reg_outer: Option<(usize, usize)>,
     layer: Option<std::sync::Arc<crate::conc::OnceReadLayer>>,
 ) {
@@ -791,20 +825,8 @@ fn register_once_view(
         host.shadow.register_heap(None, base, len, RegionKind::StaticLiteral, false, true);
     }
     if let Some(layer) = layer {
-        if host.once_views.insert(cell_id, std::sync::Arc::clone(&layer)).is_none() {
-            for buf in layer.buffers.values() {
-                let used = buf.len as usize * buf.stride;
-                if used > 0 {
-                    host.shadow.register_heap(
-                        None,
-                        buf.data.as_bytes().as_ptr() as usize,
-                        used,
-                        RegionKind::StaticLiteral,
-                        false,
-                        true,
-                    );
-                }
-            }
+        if host.once_views.insert(view_key, std::sync::Arc::clone(&layer)).is_none() {
+            register_once_layer_buffers(host, &layer);
         }
     }
 }
@@ -826,7 +848,7 @@ pub(crate) extern "C" fn rt_once_begin(
                     let layer = layer.clone();
                     let status = write_once_out(buf, out_ptr, byte_len);
                     drop(cells);
-                    register_once_view(host, cell_id, reg_outer, layer);
+                    register_once_view(host, u64::from(cell_id), reg_outer, layer);
                     return status;
                 }
                 Some(crate::conc::OnceEntry::Initializing(tid)) => {
@@ -895,7 +917,7 @@ pub(crate) extern "C" fn rt_once_commit(
         cells.insert(cell_id, crate::conc::OnceEntry::Ready(buf, layer.clone()));
         host.sync.once_cv.notify_all();
         drop(cells);
-        register_once_view(host, cell_id, reg_outer, layer);
+        register_once_view(host, u64::from(cell_id), reg_outer, layer);
         status
     })
     .unwrap_or(TrapCode::Panic as u32)

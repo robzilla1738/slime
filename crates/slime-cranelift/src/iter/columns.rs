@@ -923,9 +923,21 @@ pub(crate) extern "C" fn rt_columns_with_at(
         let (row, elem_ty, elem_size) = if let Some(id) = row_id {
             host.flush_table_borrows(Some(handle))?;
             host.drop_pending_for(handle, None);
-            let tbl = host.tables.get(&handle).ok_or(TrapCode::StaleHandle)?;
+            let tbl = if is_mut {
+                host.tables.get(&handle)
+            } else {
+                host.read_table(handle)
+            }
+            .ok_or(TrapCode::StaleHandle)?;
             let size = type_size_abi(&module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
             (tbl.instance.get(id)?, tbl.elem_ty.clone(), size as usize)
+        } else if !is_mut && handle & crate::conc::ONCE_HANDLE_BIT != 0 {
+            let cols = host.read_columns(handle).ok_or(TrapCode::StaleHandle)?;
+            if idx >= cols.instance.len() {
+                return Err(TrapCode::OutOfBounds);
+            }
+            let elem_size = type_size_abi(&module, &cols.elem_ty).map_err(|_| TrapCode::Panic)?;
+            (cols.instance.read_row(idx as usize), cols.elem_ty.clone(), elem_size as usize)
         } else {
             let mut cols = host.columns.remove(&handle).ok_or(TrapCode::StaleHandle)?;
             let mut can_st = 0;
