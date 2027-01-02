@@ -3,7 +3,7 @@
 - **Author:** `prov-gpu`
 - **Branch:** `v0.1.0/fix/helium2-prov-gpu` (pushed for independent review; not merged)
 - **Base:** `64783de04ca17ac8e088f3db6b5e6654b0c8f2bc` (`origin/v0.1.0/integration`)
-- **Code Commit:** `550f9f227e90cbeb0f1a9ed50507eb407c6214a1`
+- **Code Commits:** `550f9f227e90cbeb0f1a9ed50507eb407c6214a1` (Round 1), `1952cbdaca119be9667eda8b7538445782e06299` (Round 2 review fixes after ff-merging `origin/v0.1.0/review/helium2-prov-gpu` @ `f66a8e707761a6fe3e3bc5db718518488c0e00dd` verbatim)
 - **Machine:** macOS ARM64 (`Darwin 27.3.0 arm64`, Apple M5 Max / Metal 4); cross-checked on macOS mingw-w64 (`x86_64-w64-mingw32-gcc 16.2.0`), Rust `x86_64-pc-windows-msvc`, and E2B Linux x86-64 (`slime-linux-x64-v2`, `Ubuntu clang 23.1.8`, `gcc 13.3.0`)
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `Homebrew clang version 23.1.8`, `x86_64-w64-mingw32-gcc (GCC) 16.2.0`, `Python 3.15.3`
 - **Scope:** strictly `runtime/slime-rt-gpu/`, `crates/slime-gpu/`, and `docs/v0.1.0/evidence/orders/Q10/helium2-prov-gpu.md`. `crates/slime-gpu` retains `#![forbid(unsafe_code)]` (workspace lint); all `unsafe` FFI remains isolated inside `crates/slime-gpu/inproc/src/lib.rs`.
@@ -98,7 +98,28 @@ fi
 
 ## Still Open (Requires Missing Headers / Physical Hardware)
 
-- **Real `<vulkan/vulkan.h>` compile/link & Vulkan GPU execution:** neither macOS nor E2B `slime-linux-x64-v2` has `<vulkan/vulkan.h>` installed; `slime_gpu_vulkan.c` was compiled only in stub mode on both hosts (plus `test_spirv_bindings.py` host test). Real Vulkan header compilation with `-Wall -Wextra -Werror` and live ICD execution remain open.
+- **Real `<vulkan/vulkan.h>` compile/link & Vulkan GPU execution:** neither macOS nor E2B `slime-linux-x64-v2` has `<vulkan/vulkan.h>` installed; `slime_gpu_vulkan.c` was compiled only in stub mode on both hosts (plus `test_spirv_bindings.py` host C unit test covering `detect_spirv_bindings` and `spirv_has_fast_math`). Real Vulkan header compilation with `-Wall -Wextra -Werror` and live ICD execution remain open.
 - **Physical Windows D3D12 / DXR 1.1 execution:** `slime_gpu_d3d12.c` cross-compiled/linked cleanly via mingw-w64 and `slime-gpu-inproc` type-checked for `x86_64-pc-windows-msvc`, but live D3D12/DXR 1.1 adapter execution and `dxc` HLSL validation require a Windows GPU host.
 - **Physical NVIDIA PTX execution:** emitted PTX is validated structurally via `validate_ptx_text`, not executed via `ptxas`/CUDA on NVIDIA hardware.
-- **Note on `slime_gpu_vulkan.c` `g_math_mode`:** `do_math_mode` stores `g_math_mode` by address through `slime_gpu_parse_math_mode`; confirm zero `-Wunused-but-set-variable` warning when compiling with real `<vulkan/vulkan.h>` and `-O2 -Wall -Wextra -Werror`.
+
+## Round 2 Review Fixes (`1952cbdaca119be9667eda8b7538445782e06299`)
+
+Fast-forward merged `origin/v0.1.0/review/helium2-prov-gpu` (`f66a8e707761a6fe3e3bc5db718518488c0e00dd`; `crates/slime-gpu/tests/test_rev_alpha_blind_prov_gpu.rs` kept verbatim, unmodified) and fixed all 3 P1 blockers plus both non-blocking items from review:
+
+1. **P1 D3D12 honest `features_json` (`runtime/slime-rt-gpu/slime_gpu_d3d12.c`, `crates/slime-gpu/tests/g06_contracts_and_features.rs`):** Advertises only features executable under the current FXC `cs_5_0` + `max_texs = 0` compute path (`storage_atomics_u32`, `storage_atomics_i32`, `indirect_dispatch`, `async_readback`, `multi_queue`, and `timestamp_query` when `g_has_timestamps`). Removed `storage_textures`, `subgroups*`, `int64`, and `ray_query` from `features_json` (and removed unused `OPTIONS5` query) while retaining `OPTIONS1`/`ARCHITECTURE1` for real hardware `subgroup_size` and `device_class`. Updated `g06_contracts_and_features.rs` to check JSON-quoted `"\"<feat>\""` so `uint64_t` never false-matches `"int64"`, forbidding all unimplemented features.
+2. **P1 D3D12 `d3d_idle()` multi-queue drain (`runtime/slime-rt-gpu/slime_gpu_d3d12.c`):** Changed `d3d_idle()` to drain all `SLIME_GPU_MAX_QUEUES` compute queues plus `g_gfx_queue`. Also moved the `fslot < 0` check before `ID3D12CommandQueue_ExecuteCommandLists` in `submit_cmd()`.
+3. **P1 Vulkan `MATH_MODE` enforcement (`runtime/slime-rt-gpu/slime_gpu_vulkan.c`, `runtime/slime-rt-gpu/tests/test_spirv_bindings.py`):** `do_math_mode()` now rejects `"fast"` with `SLIME_GPU_ERR_UNSUPPORTED` (precompiled SPIR-V cannot gain fast-math at load time); under `"strict"`/`"safe"`, added `spirv_has_fast_math()` called from both `do_compile()` and `do_render_quad()` to reject SPIR-V containing nonzero `OpDecorate` (`71`) or `OpMemberDecorate` (`72`) `FPFastMathMode` (`40`) decorations (leaving `NoContraction` `42` and zero masks allowed). Extended `test_spirv_bindings.py` to compile and execute `spirv_has_fast_math()` with `clang -std=c11 -Wall -Wextra -Werror` across clean, `NoContraction`, zero-mask, `OpDecorate`, `OpMemberDecorate`, short-header, and truncated-instruction cases.
+4. **In-proc overflow check ordering (`crates/slime-gpu/inproc/src/lib.rs`):** Validated `tex_bpp(fmt)` and `w * h * bpp` overflow before calling `self.f_create_tex(...)` so no texture slot leaks on error.
+
+### Round 2 Observed Results
+
+- `check_contracts.py`: **EXIT 0**, **`46,361 / 46,397`** (`runtime/slime-rt-gpu/` total `1,437` lines: `d3d12=390`, `vulkan=452`, `metal=279`, `rpc_common=219`, `rt.h=60`, `metal_readback.h=37`; `-36` below ratchet, `-29` vs base `46,390`).
+- macOS Metal 4 `build.sh`: OK; `test_inproc_parity.py`: `OK: libslime_gpu_metal.dylib backend=metal device=Apple M5 Max`.
+- `test_spirv_bindings.py`: `test_spirv_bindings: OK (count=3, SB/UB/SI, set0 default, set1 ignored, b30 rejected, fast-math scanner OK)`.
+- `x86_64-w64-mingw32-gcc 16.2.0 -std=c11 -O2 -Wall -Wextra -Werror`: linked `slime_gpu_d3d12.exe` (`422K`) and `slime_gpu_d3d12.dll` (`388K`) with zero warnings.
+- `cargo clippy --locked --offline -p slime-gpu --all-targets -- -D warnings`: PASS.
+- `cargo test --locked --offline -p slime-gpu`: **`269 passed, 0 failed, 0 ignored across 46 binaries`** (incl. verbatim `test_rev_alpha_blind_prov_gpu` **8/8**, `g06_contracts_and_features` **8/8**, `g06_ptx_gaps` **4/4**, `y07_dxr_hlsl` **2/2**).
+- Note: on the first concurrent run of `w1c_native_rt_and_gpu` before `target/slime-rt-gpu` existed, two tests raced in `build.sh` (`ld: errno=17 (File exists)` — pre-existing test harness issue, untouched); rerunning `w1c_native_rt_and_gpu` passed **3/3** and the full `cargo test -p slime-gpu` passed **269/269**.
+- `cargo clippy --locked --offline --manifest-path crates/slime-gpu/inproc/Cargo.toml --all-targets -- -D warnings`: PASS.
+- `cargo test --locked --offline --manifest-path crates/slime-gpu/inproc/Cargo.toml` (3 consecutive default-parallel runs): **3/3 PASS** (`3/3` + `8/8` each).
+- `cargo check --locked --offline --manifest-path crates/slime-gpu/inproc/Cargo.toml --target x86_64-pc-windows-msvc`: PASS.
