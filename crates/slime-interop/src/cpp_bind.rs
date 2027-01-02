@@ -6,7 +6,7 @@
 //! `std::string_view`, `std::vector<T>`, `std::span<T>`) with zero-copy view
 //! lowering across an `extern "C"` exception-contained shim.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -486,22 +486,22 @@ fn parse_with_compiler(
     }
     shim.push('\n');
     shim.push_str("extern \"C\" {\n");
+    let mut used_c_syms = BTreeSet::new();
     for cls in &classes {
         let cname = sanitize_cpp_ident(&cls.name);
         let _ = writeln!(shim, "// class `{}` (template_inst={})", cls.name, cls.is_template_inst);
-        for (ci, ctor) in cls.ctors.iter().enumerate() {
-            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_new"), ci);
+        for ctor in &cls.ctors {
+            let sym = alloc_unique_symbol(&format!("slime_{pkg}_{cname}_new"), &mut used_c_syms);
             let c_args = build_shim_params(&ctor.params, None);
             let call_args = build_shim_call_args(&ctor.params);
             let guards = build_shim_guards(&ctor.params, false, "return nullptr;");
             emit_ctor_shim(&mut shim, &sym, &c_args, &cls.name, &call_args, &guards);
         }
-        let _ = writeln!(shim, "void slime_{pkg}_{cname}_destroy(void *ptr) noexcept {{ delete static_cast<{} *>(ptr); }}", cls.name);
-        let mut method_counts: HashMap<String, usize> = HashMap::new();
+        let dtor_sym = alloc_unique_symbol(&format!("slime_{pkg}_{cname}_destroy"), &mut used_c_syms);
+        let _ = writeln!(shim, "void {dtor_sym}(void *ptr) noexcept {{ delete static_cast<{} *>(ptr); }}", cls.name);
         for m in &cls.methods {
             let mname = sanitize_cpp_ident(&m.name);
-            let idx = *method_counts.entry(mname.clone()).and_modify(|n| *n += 1).or_insert(0);
-            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_{mname}"), idx);
+            let sym = alloc_unique_symbol(&format!("slime_{pkg}_{cname}_{mname}"), &mut used_c_syms);
             let ret_lowering = classify_cpp_ret(&m.ret_type);
             let (c_args, call_expr, check_self) = if m.is_static {
                 let c_args = build_shim_params(&m.params, None);
@@ -523,11 +523,9 @@ fn parse_with_compiler(
             emit_shim_wrapper(&mut shim, &sym, &c_args, &call_expr, m.is_noexcept && !force_try, &ret_lowering, &guards);
         }
     }
-    let mut fn_counts: HashMap<String, usize> = HashMap::new();
     for f in &functions {
         let fname = sanitize_cpp_ident(&f.name);
-        let idx = *fn_counts.entry(fname.clone()).and_modify(|n| *n += 1).or_insert(0);
-        let sym = indexed_symbol(&format!("slime_{pkg}_{fname}"), idx);
+        let sym = alloc_unique_symbol(&format!("slime_{pkg}_{fname}"), &mut used_c_syms);
         let ret_lowering = classify_cpp_ret(&f.ret_type);
         let c_args = build_shim_params(&f.params, None);
         let call_args = build_shim_call_args(&f.params);
@@ -545,21 +543,21 @@ fn parse_with_compiler(
         let _ = writeln!(slime, "pub struct {safe_name}Handle {{ _opaque: u8 }}");
     }
     slime.push_str("\nextern \"c\" {\n");
+    let mut used_slime_syms = BTreeSet::new();
     for cls in &classes {
         let cname = sanitize_cpp_ident(&cls.name);
-        for (ci, ctor) in cls.ctors.iter().enumerate() {
-            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_new"), ci);
+        for ctor in &cls.ctors {
+            let sym = alloc_unique_symbol(&format!("slime_{pkg}_{cname}_new"), &mut used_slime_syms);
             let zc = ctor.params.iter().filter(|p| p.zero_copy_view).count();
             let params_slime = build_slime_params(&ctor.params, None, &CppRetLowering::Void);
             let _ = writeln!(slime, "    // ctor noexcept={}, zero_copy_views={zc}", ctor.is_noexcept);
             let _ = writeln!(slime, "    pub fn {sym}({params_slime}) -> MutPtr<{cname}Handle>");
         }
-        let _ = writeln!(slime, "    pub fn slime_{pkg}_{cname}_destroy(ptr: MutPtr<{cname}Handle>)");
-        let mut method_counts: HashMap<String, usize> = HashMap::new();
+        let dtor_sym = alloc_unique_symbol(&format!("slime_{pkg}_{cname}_destroy"), &mut used_slime_syms);
+        let _ = writeln!(slime, "    pub fn {dtor_sym}(ptr: MutPtr<{cname}Handle>)");
         for m in &cls.methods {
             let mname = sanitize_cpp_ident(&m.name);
-            let idx = *method_counts.entry(mname.clone()).and_modify(|n| *n += 1).or_insert(0);
-            let sym = indexed_symbol(&format!("slime_{pkg}_{cname}_{mname}"), idx);
+            let sym = alloc_unique_symbol(&format!("slime_{pkg}_{cname}_{mname}"), &mut used_slime_syms);
             let zc = m.params.iter().filter(|p| p.zero_copy_view).count();
             let ret_lowering = classify_cpp_ret(&m.ret_type);
             let (params_slime, static_note) = if m.is_static {
@@ -574,11 +572,9 @@ fn parse_with_compiler(
             let _ = writeln!(slime, "    pub fn {sym}({params_slime}) -> i32");
         }
     }
-    let mut fn_counts: HashMap<String, usize> = HashMap::new();
     for f in &functions {
         let fname = sanitize_cpp_ident(&f.name);
-        let idx = *fn_counts.entry(fname.clone()).and_modify(|n| *n += 1).or_insert(0);
-        let sym = indexed_symbol(&format!("slime_{pkg}_{fname}"), idx);
+        let sym = alloc_unique_symbol(&format!("slime_{pkg}_{fname}"), &mut used_slime_syms);
         let zc = f.params.iter().filter(|p| p.zero_copy_view).count();
         let ret_lowering = classify_cpp_ret(&f.ret_type);
         let params_slime = build_slime_params(&f.params, None, &ret_lowering);
@@ -976,11 +972,17 @@ fn build_shim_call_args(params: &[CppParam]) -> String {
         .join(", ")
 }
 
-fn indexed_symbol(base: &str, idx: usize) -> String {
-    if idx == 0 {
-        base.to_owned()
-    } else {
-        format!("{base}_{idx}")
+fn alloc_unique_symbol(base: &str, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut idx = 1usize;
+    loop {
+        let cand = format!("{base}_{idx}");
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        idx += 1;
     }
 }
 

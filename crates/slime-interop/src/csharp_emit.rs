@@ -118,12 +118,19 @@ fn validate_cs_type(module: &ExportModule, ty: &AbiType) -> Result<(), AbiError>
             }
             AbiType::Slice { elem, .. } => check(module, elem, visiting),
             AbiType::Array(elem, len) => {
-                if *len > MAX_CS_UNROLLED_ARRAY_LEN && (!is_cs_fixed_elem(elem) || i32::try_from(*len).is_err()) {
-                    return Err(AbiError::InvalidSliceElement {
-                        detail: format!(
-                            "C# emitter cannot emit fixed array of length {len} for non-primitive element {elem:?}"
-                        ),
-                    });
+                if *len > MAX_CS_UNROLLED_ARRAY_LEN {
+                    if i32::try_from(*len).is_err() {
+                        return Err(AbiError::InvalidSliceElement {
+                            detail: format!("C# emitter fixed array length {len} exceeds i32::MAX"),
+                        });
+                    }
+                    if !is_cs_fixed_elem(elem) {
+                        return Err(AbiError::InvalidSliceElement {
+                            detail: format!(
+                                "C# emitter cannot emit fixed array of length {len} for non-primitive element {elem:?}"
+                            ),
+                        });
+                    }
                 }
                 check(module, elem, visiting)
             }

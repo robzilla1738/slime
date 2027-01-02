@@ -112,3 +112,9 @@ Observed E2B Linux results:
 - **Node/N-API vs WASM:** Node 26 runs the 1M-element zero-copy `Int32Array` kernel over `WebAssembly.Memory` (`adv_node_1m_zero_copy_and_memory_grow`, `p07_emit_all_8_ecosystems_and_run_every_available_host` both PASS). Native N-API addon packaging (separate from the WASM emitter) is not yet emitted by `ts_emit.rs`.
 - **macOS Seatbelt note:** On macOS ARM64, `(deny network*)` blocks `bind()` and `connect()` with `EPERM`, though `socket()` descriptor creation itself succeeds.
 - **`t13_live_sqlite3_bind_linear_e0221_and_dlopen_lifecycle`:** Requires `target/release/slime` built in the checkout (not built in this crate-scoped worktree).
+
+## Round 2 review fix (`#53` / `#55`, fast-forwarded `4052b47c`)
+
+- **`cpp_bind.rs`:** Replaced per-name `fn_counts`/`method_counts` with shared `alloc_unique_symbol(base, &mut used_syms)` across ctors, destructors, methods, and free functions in both `c_shim_cpp` and `slime_source`, eliminating `foo`/`foo_1` overload symbol collisions (`p07_review_helium_adversarial::cpp_bind_overload_name_collision_with_literal_suffix`).
+- **Polish (`#53`):** Added remaining Slime keywords (`uses`, `needs`, `take`, `defer`, `errdefer`, `test`, `capability`, `export`, `linear`, `copy`) to `bind.rs::is_c_or_slime_keyword`, and split `csharp_emit.rs` `Array` `i32::MAX` overflow vs non-primitive element diagnostics.
+- **Verification (macOS ARM64):** `p07_review_helium_adversarial` **6/6**, `p07_helium_closures` **6/6**, `p07_ecosystems_e2e` **8/8**, `w1g_p05_p07` **4/4**, `w1g_review_aspen_interop_adversarial` **3/3**, `cargo clippy --locked --offline -p slime-interop --all-targets -- -D warnings` **0 warnings, 0 errors**.

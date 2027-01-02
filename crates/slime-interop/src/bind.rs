@@ -2785,6 +2785,8 @@ fn is_c_or_slime_keyword(s: &str) -> bool {
             | "volatile" | "while" | "as" | "async" | "await" | "fn" | "impl" | "in" | "let"
             | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "self" | "Self"
             | "trait" | "true" | "false" | "type" | "use" | "where"
+            | "uses" | "needs" | "take" | "defer" | "errdefer" | "test"
+            | "capability" | "export" | "linear" | "copy"
     )
 }
 
