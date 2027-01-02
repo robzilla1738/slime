@@ -544,8 +544,9 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
     uint64_t deadline = span > UINT64_MAX - now ? UINT64_MAX : now + span;
     for (size_t i = 0; i < o->timer_count; i++)
         if (o->timers[i].deadline_ns < deadline) deadline = o->timers[i].deadline_ns;
-    int n;
-    for (;;) {
+    int n = 0;
+    if (deadline > now) { n = epoll_wait(o->reactor_fd, evs, cap, 0); if (n < 0 && errno != EINTR) return map_errno(errno); }
+    if (n <= 0) for (;;) {
         uint64_t remaining = deadline > now ? deadline - now : 0;
         n = epoll_wait(o->reactor_fd, evs, cap, (int)((remaining + 999999ULL) / 1000000ULL));
         if (n < 0 && errno != EINTR) return map_errno(errno);

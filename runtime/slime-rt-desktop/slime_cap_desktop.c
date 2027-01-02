@@ -345,13 +345,13 @@ int32_t slime_cap_desktop_clipboard_get(uint64_t win, uint8_t **out_ptr, uint64_
     char *buf = (char *)malloc(cap);
     if (!buf) return SLIME_IO_ERR_NO_SPACE;
     slime_io_err_t err = slime_desktop_clipboard_get(cap_desktop(), win, buf, cap, &got);
-    if (err == SLIME_IO_ERR_LIMIT_EXCEEDED && got > 0u && got <= (size_t)SLIME_DESKTOP_CLIPBOARD_MAX && cap <= got) {
+    for (int retry = 0; retry < 4 && err == SLIME_IO_ERR_LIMIT_EXCEEDED && got > 0u && got <= (size_t)SLIME_DESKTOP_CLIPBOARD_MAX && cap <= got; retry++) {
         if (got == SIZE_MAX) { free(buf); return SLIME_IO_ERR_NO_SPACE; }
         char *bigger = (char *)realloc(buf, got + 1u);
         if (!bigger) { free(buf); return SLIME_IO_ERR_NO_SPACE; }
-        buf = bigger; size_t again = 0u;
-        err = slime_desktop_clipboard_get(cap_desktop(), win, buf, got + 1u, &again);
-        if (err == SLIME_IO_OK && again <= got) got = again;
+        buf = bigger; cap = got + 1u; size_t again = 0u;
+        err = slime_desktop_clipboard_get(cap_desktop(), win, buf, cap, &again);
+        got = again;
     }
     if (err != SLIME_IO_OK) { free(buf); return (int32_t)err; }
     *out_ptr = (uint8_t *)buf; *out_len = (uint64_t)got;
@@ -381,7 +381,7 @@ static int32_t dialog_common(
     free(filt);
     if (err != SLIME_IO_OK) return (int32_t)err;
     const char *display = NULL;
-    size_t display_len;
+    size_t display_len = 0u;
     err = slime_desktop_file_display_name(cap_desktop(), fh, &display, &display_len);
     char *dup = err == SLIME_IO_OK && display ? strdup(display) : NULL;
     if (!dup) {
@@ -423,10 +423,10 @@ int32_t slime_cap_desktop_file_read(
     return SLIME_IO_OK;
 }
 
-int32_t slime_cap_desktop_file_write(
-    uint64_t fh, const uint8_t *ptr, uint64_t len, uint64_t *out_written
-) {
+int32_t slime_cap_desktop_file_write(uint64_t fh, const uint8_t *ptr, uint64_t len, uint64_t *out_written) {
     if (!out_written) return SLIME_IO_ERR_INVALID_INPUT;
+    *out_written = 0u;
+    if (len > (uint64_t)SIZE_MAX) return SLIME_IO_ERR_LIMIT_EXCEEDED;
     size_t written = 0u;
     slime_io_err_t err = slime_desktop_file_write(cap_desktop(), fh, ptr, (size_t)len, &written);
     *out_written = (uint64_t)written;

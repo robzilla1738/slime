@@ -3837,11 +3837,7 @@ static ST_NOINLINE void record_send_res_locked(slime_chan_t *c, slime_task_id_t 
     st_id_map_put(&c->sr_map, tid, idx);
 }
 
-static void note_peak_len(slime_chan_t *c) {
-    if (c->len > c->peak_len) {
-        c->peak_len = c->len;
-    }
-}
+static void note_peak_len(slime_chan_t *c) { if (c->len > c->peak_len) c->peak_len = c->len; }
 
 static uint64_t chan_ring_push_locked(slime_chan_t *chan, const void *item) {
     size_t tail = (chan->head + chan->len) % chan->cap;
@@ -3854,19 +3850,8 @@ static uint64_t chan_ring_push_locked(slime_chan_t *chan, const void *item) {
     return seq;
 }
 
-static void note_peak_sw(slime_chan_t *c) {
-    size_t total = c->sw_len + c->blk_send_len;
-    if (total > c->peak_send_waiters) {
-        c->peak_send_waiters = total;
-    }
-}
-
-static void note_peak_rw(slime_chan_t *c) {
-    size_t total = c->rw_len + c->blk_recv_len;
-    if (total > c->peak_recv_waiters) {
-        c->peak_recv_waiters = total;
-    }
-}
+static void note_peak_sw(slime_chan_t *c) { size_t t = c->sw_len + c->blk_send_len; if (t > c->peak_send_waiters) c->peak_send_waiters = t; }
+static void note_peak_rw(slime_chan_t *c) { size_t t = c->rw_len + c->blk_recv_len; if (t > c->peak_recv_waiters) c->peak_recv_waiters = t; }
 
 static void unlink_first_recv_locked(slime_chan_t *chan, slime_task_id_t tid) {
     remove_recv_idx_locked(chan, chan->rw_head);
@@ -3965,19 +3950,14 @@ static void chan_pop_ring_promote_locked(
     if (notify) chan_notify_locked(chan);
     if (*wake_sender) chan_signal_wake_locked(chan);
 }
-int slime_chan_poll_send_wait(
-    slime_chan_t *chan,
-    slime_task_id_t task_id,
-    const void *item,
-    bool has_deadline,
-    uint64_t deadline_ns,
-    uint64_t now_ns,
-    bool cancelled,
-    void *out_rejected) {
-    if (!chan || !item) {
-        return -1;
-    }
-    if (cancelled) return chan_reject_item(chan, out_rejected, item, -3);
+static void remove_send_clear_locked(slime_chan_t *chan, slime_task_id_t tid) {
+    uint32_t sidx = st_id_map_get(&chan->sw_map, tid);
+    if (sidx != UINT32_MAX) { free(chan->send_waiters[sidx].item); sw_unlink_node_locked(chan, sidx); }
+    st_mutex_lock(&chan->pool->mu); chan_clear_task_wait_locked(chan, tid); st_mutex_unlock(&chan->pool->mu);
+}
+int slime_chan_poll_send_wait(slime_chan_t *chan, slime_task_id_t task_id, const void *item, bool has_deadline, uint64_t deadline_ns, uint64_t now_ns, bool cancelled, void *out_rejected) {
+    if (!chan || !item) return -1;
+    if (cancelled) { st_mutex_lock(&chan->mu); remove_send_clear_locked(chan, task_id); st_mutex_unlock(&chan->mu); return chan_reject_item(chan, out_rejected, item, -3); }
     slime_task_id_t wake_recv = 0;
     st_wakes_t skipped_wakes = {0};
     uint64_t seq = 0;
@@ -4035,6 +4015,7 @@ int slime_chan_poll_send_wait(
     }
 
     if (has_deadline && now_ns >= deadline_ns) {
+        remove_send_clear_locked(chan, task_id);
         st_mutex_unlock(&chan->mu);
         publish_wakes(&skipped_wakes, chan->pool);
         return chan_reject_item(chan, out_rejected, item, -2);
@@ -4140,18 +4121,8 @@ int slime_chan_take_send_result(slime_chan_t *chan, slime_task_id_t task_id) {
     return slime_chan_take_send_wait_result(chan, task_id, NULL);
 }
 
-int slime_chan_poll_recv_wait_seq(
-    slime_chan_t *chan,
-    slime_task_id_t task_id,
-    bool has_deadline,
-    uint64_t deadline_ns,
-    uint64_t now_ns,
-    bool cancelled,
-    void *out_item,
-    uint64_t *out_deq_seq) {
-    if (!chan || !out_item) {
-        return -1;
-    }
+int slime_chan_poll_recv_wait_seq(slime_chan_t *chan, slime_task_id_t task_id, bool has_deadline, uint64_t deadline_ns, uint64_t now_ns, bool cancelled, void *out_item, uint64_t *out_deq_seq) {
+    if (!chan || !out_item) return -1;
     slime_task_id_t wake_sender = 0, wake_recv = 0;
     uint64_t rseq = 0, sseq = 0;
     SLIME_REC_TLS_FLUSH();
@@ -6474,7 +6445,8 @@ static st_thread_ret_t ST_THREAD_CALL io_poller_main(void *arg) {
         struct epoll_event evs[128];
         uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
         int timeout = deadline == UINT64_MAX ? -1 : ms > INT32_MAX ? INT32_MAX : (int)ms;
-        int nf = epoll_wait(pool->io_fd, evs, 128, timeout);
+        int nf = timeout != 0 ? epoll_wait(pool->io_fd, evs, 128, 0) : 0;
+        if (nf == 0) nf = epoll_wait(pool->io_fd, evs, 128, timeout);
 #endif
         if (nf <= 0) continue;
         st_wakes_t ready = {0};
