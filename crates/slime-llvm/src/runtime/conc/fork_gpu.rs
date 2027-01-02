@@ -423,10 +423,15 @@ chk_mode:
     );
     let _ = writeln!(out, "  %sm_p = getelementptr i8, ptr %st_buf, i64 {st_mode_off}");
     let _ = writeln!(out, "  %sm_raw = load {st_mode_ty}, ptr %sm_p, align 1");
-    let _ = writeln!(out, "  %sm_u32 = zext {st_mode_ty} %sm_raw to i32");
+    let sm_val = if st_mode_ty == "i32" {
+        "%sm_raw"
+    } else {
+        let _ = writeln!(out, "  %sm_u32 = zext {st_mode_ty} %sm_raw to i32");
+        "%sm_u32"
+    };
+    let _ = writeln!(out, "  %sm_fmt = and i32 {sm_val}, 61440");
     out.push_str(
-        r#"  %sm_fmt = and i32 %sm_u32, 61440
-  %is_reg = icmp eq i32 %sm_fmt, 32768
+        r#"  %is_reg = icmp eq i32 %sm_fmt, 32768
   br i1 %is_reg, label %chk_exec, label %bad_path
 chk_exec:
   %xrc = call i32 @access(ptr %rt, i32 1)
