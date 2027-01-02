@@ -95,4 +95,3 @@ xcrun swiftc -typecheck -warnings-as-errors -target arm64-apple-ios17.0-simulato
   - `python3 -B bench/v010/q08/tests/test_review_aspen_q08_adversarial.py`: **20/20 OK** (`1.491s`).
   - `python3 -B bench/v010/x09/test_native_cnn.py`: **1/1 OK** (`1.494s`).
   - `xcrun swiftc -parse` & `iPhoneSimulator27.3.sdk` `xcrun swiftc -typecheck -warnings-as-errors`: **PASS**.
-
