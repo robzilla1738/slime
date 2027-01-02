@@ -35,6 +35,7 @@ pub struct FnRecord {
 /// Active emission context shared across item, statement, and expression emitters.
 pub struct Emitter {
     pub(crate) text_bound: crate::emit_item::into_text::TextBound,
+    pub(crate) shadowed_fn_traits: BTreeSet<String>,
     pub(crate) hasher: crate::emit_item::hasher::Hasher,
     pub(crate) owned_iter: crate::emit_item::owned_iter::OwnedIter,
     pub(crate) text_parsers: BTreeMap<String, String>,
@@ -139,6 +140,7 @@ impl Emitter {
         };
         Self {
             text_bound: Default::default(),
+            shadowed_fn_traits: BTreeSet::new(),
             display_paths: BTreeSet::new(),
             text_parsers: BTreeMap::new(),
             owned_iter: Default::default(),

@@ -65,11 +65,39 @@ fn standard_trait_paths(items: &[Item], module: &str, name: &str) -> BTreeSet<St
     paths
 }
 
+fn collect_shadowed_fn_traits(items: &[Item]) -> BTreeSet<String> {
+    let mut names = crate::collect_file_local_names(items);
+    for item in items {
+        let Item::Use(import) = item else { continue };
+        let mut leaves = Vec::new();
+        crate::collect_use_leaves(&import.tree, Vec::new(), &mut leaves);
+        for leaf in leaves {
+            let (path, alias) = leaf.split_once(" as ").unwrap_or((&leaf, ""));
+            let local = if alias.is_empty() {
+                path.rsplit('.').next().unwrap_or("")
+            } else {
+                alias
+            };
+            match (local, path) {
+                ("Fn", "std.ops.Fn" | "core.ops.Fn")
+                | ("FnMut", "std.ops.FnMut" | "core.ops.FnMut")
+                | ("FnOnce", "std.ops.FnOnce" | "core.ops.FnOnce") => {}
+                ("Fn" | "FnMut" | "FnOnce" | "std" | "core" | "*", _) => {
+                    names.insert(local.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
 impl Emitter {
     /// Emits a full parsed Rust file, preserving inner docs, comments, and item ordering.
     pub fn emit_file(&mut self, file: &syn::File) {
         self.inline_scope = crate::parent_imports::InlineScope::new(&file.items);
         self.text_bound = into_text::TextBound::for_items(&file.items);
+        self.shadowed_fn_traits = collect_shadowed_fn_traits(&file.items);
         self.display_paths = display::paths(&file.items);
         self.text_parsers = from_str::adapters(&file.items);
         self.hasher = hasher::Hasher::for_items(&file.items);
@@ -648,6 +676,7 @@ impl Emitter {
             let parent_parsers = std::mem::replace(&mut self.text_parsers, from_str::adapters(items));
             let parent_display = std::mem::replace(&mut self.display_paths, display::paths(items));
             let parent_text = std::mem::replace(&mut self.text_bound, into_text::TextBound::for_items(items));
+            let parent_fn_shadows = std::mem::replace(&mut self.shadowed_fn_traits, collect_shadowed_fn_traits(items));
             let parent_casts = std::mem::take(&mut self.float_casts);
             let parent_helpers = std::mem::take(&mut self.text_helpers);
             let prev_test = self.in_test_context;
@@ -671,6 +700,7 @@ impl Emitter {
             self.hasher = parent_hasher;
             self.owned_iter = parent_iter;
             self.text_bound = parent_text;
+            self.shadowed_fn_traits = parent_fn_shadows;
             self.float_casts = parent_casts;
             self.text_helpers = parent_helpers;
             self.display_paths = parent_display;
@@ -1258,7 +1288,11 @@ impl Emitter {
                 }
                 FnArg::Typed(pt) => {
                     let mut is_local_mut = false;
-                    let mapped = translate_type(&pt.ty, self_ty);
+                    let impl_fn = self.translate_impl_fn_param(&pt.ty, self_ty);
+                    let (override_mode, mapped) = match impl_fn {
+                        Some((mode, m)) => (Some(mode), m),
+                        None => (None, translate_type(&pt.ty, self_ty)),
+                    };
                     if let Some((code, msg)) = mapped.note {
                         self.flag(code, line, msg);
                     }
@@ -1266,12 +1300,13 @@ impl Emitter {
                         Pat::Ident(pi) if pi.ident != "_" => {
                             is_local_mut = pi.mutability.is_some();
                             let nm = escape_ident(&pi.ident.to_string());
-                            let depth = if self.in_unsafe {
+                            let depth = if self.in_unsafe || override_mode.is_some() {
                                 0
                             } else {
                                 crate::emit_expr::safe_ref_depth_of_type(&pt.ty)
                             };
-                            let mutable = matches!(pt.ty.as_ref(), syn::Type::Reference(r) if r.mutability.is_some());
+                            let mutable = override_mode.is_none()
+                                && matches!(pt.ty.as_ref(), syn::Type::Reference(r) if r.mutability.is_some());
                             self.bind_reference(nm.clone(), mapped.text.clone(), depth, mutable);
                             nm
                         }
@@ -1287,11 +1322,15 @@ impl Emitter {
                             tmp
                         }
                     };
-                    let mode_prefix = match pt.ty.as_ref() {
-                        syn::Type::Reference(tr) if tr.mutability.is_some() => "mut ",
-                        syn::Type::Reference(_) => "",
-                        other if !is_known_copy_type(other) && !is_borrowed_type(other) => "take ",
-                        _ => "",
+                    let mode_prefix = if let Some(m) = override_mode {
+                        m
+                    } else {
+                        match pt.ty.as_ref() {
+                            syn::Type::Reference(tr) if tr.mutability.is_some() => "mut ",
+                            syn::Type::Reference(_) => "",
+                            other if !is_known_copy_type(other) && !is_borrowed_type(other) => "take ",
+                            _ => "",
+                        }
                     };
                     // In Rust, `mut x: T` (by value) mutates a local copy, not the caller's binding.
                     if is_local_mut && mode_prefix != "mut " && !pname.starts_with("_unused_") {
@@ -1324,6 +1363,107 @@ impl Emitter {
         self.out
             .push_str(&format!("fn {fname}{gens}({}){ret_str}{wc}", params.join(", ")));
         prelude
+    }
+
+    fn translate_impl_fn_param(
+        &self,
+        ty: &syn::Type,
+        self_ty: Option<&str>,
+    ) -> Option<(&'static str, crate::types::MappedType)> {
+        let mut inner = ty;
+        loop {
+            match inner {
+                syn::Type::Paren(p) => inner = &p.elem,
+                syn::Type::Group(g) => inner = &g.elem,
+                _ => break,
+            }
+        }
+        let (is_ref, is_mut_ref, it) = match inner {
+            syn::Type::Reference(tr) => {
+                let mut target = tr.elem.as_ref();
+                loop {
+                    match target {
+                        syn::Type::Paren(p) => target = &p.elem,
+                        syn::Type::Group(g) => target = &g.elem,
+                        _ => break,
+                    }
+                }
+                let syn::Type::ImplTrait(it) = target else {
+                    return None;
+                };
+                (true, tr.mutability.is_some(), it)
+            }
+            syn::Type::ImplTrait(it) => (false, false, it),
+            _ => return None,
+        };
+        if it.bounds.len() != 1 {
+            return None;
+        }
+        let syn::TypeParamBound::Trait(tb) = it.bounds.first()? else {
+            return None;
+        };
+        if tb.lifetimes.is_some() || !matches!(tb.modifier, syn::TraitBoundModifier::None) {
+            return None;
+        }
+        let path_str = tb
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
+        let kind = match path_str.as_str() {
+            "Fn" | "std::ops::Fn" | "core::ops::Fn" => "Fn",
+            "FnMut" | "std::ops::FnMut" | "core::ops::FnMut" => "FnMut",
+            "FnOnce" | "std::ops::FnOnce" | "core::ops::FnOnce" => "FnOnce",
+            _ => return None,
+        };
+        let is_bare = tb.path.segments.len() == 1;
+        let root_seg = tb.path.segments.first().map(|s| s.ident.to_string());
+        if (is_bare
+            && (self.shadowed_fn_traits.contains(kind)
+                || self.shadowed_fn_traits.contains("*")))
+            || (!is_bare
+                && root_seg
+                    .as_deref()
+                    .is_some_and(|r| self.shadowed_fn_traits.contains(r)))
+        {
+            return None;
+        }
+        let mode = match (kind, is_ref, is_mut_ref) {
+            ("Fn", false, false) | ("Fn", true, false) | ("FnOnce", false, false) => "take ",
+            _ => return None,
+        };
+        let last = tb.path.segments.last()?;
+        let syn::PathArguments::Parenthesized(pargs) = &last.arguments else {
+            return None;
+        };
+        let mut note = None;
+        let mut inputs = Vec::with_capacity(pargs.inputs.len());
+        for arg_ty in &pargs.inputs {
+            let mapped = translate_type(arg_ty, self_ty);
+            if note.is_none() {
+                note = mapped.note;
+            }
+            inputs.push(mapped.text);
+        }
+        let ret = match &pargs.output {
+            ReturnType::Default => String::new(),
+            ReturnType::Type(_, rty) => {
+                let mapped = translate_type(rty, self_ty);
+                if note.is_none() {
+                    note = mapped.note;
+                }
+                format!(" -> {}", mapped.text)
+            }
+        };
+        Some((
+            mode,
+            crate::types::MappedType {
+                text: format!("{kind}({}){ret}", inputs.join(", ")),
+                note,
+            },
+        ))
     }
 
     fn emit_vis(&mut self, vis: &Visibility) {
