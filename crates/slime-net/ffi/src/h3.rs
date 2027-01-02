@@ -2,9 +2,36 @@
 //! Each process has one immutable grant, runtime and registry. Operations
 //! reserve their own resources without holding a global lock across I/O.
 use super::slice_from_raw_checked;
-use slime_io::{IoErrorKind, NetGrant};
+use slime_io::{AdmissionBudget, ConnectionLease, IoErrorKind, NetGrant, TransportKind};
 use slime_net::secure_h3::{Limits, Provider, DEFAULT_TIMEOUT};
-use std::{io, ptr, sync::OnceLock, time::Duration};
+use std::{
+    collections::HashMap,
+    io, ptr,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlimeNetAdmissionSnapshot {
+    pub max_connections: u64,
+    pub max_workers: u64,
+    pub connections: u64,
+    pub tcp: u64,
+    pub udp: u64,
+    pub workers: u64,
+}
+
+struct LeaseTable {
+    items: HashMap<u64, ConnectionLease>,
+    next: u64,
+}
+
+struct SharedHost {
+    provider: Provider,
+    budget: AdmissionBudget,
+    leases: Arc<Mutex<LeaseTable>>,
+}
 
 fn parse_deadline_ms(raw: &str) -> io::Result<Duration> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -14,6 +41,25 @@ fn parse_deadline_ms(raw: &str) -> io::Result<Duration> {
     let duration = Duration::from_millis(ms);
     let _ = Limits::new(duration, 1, 1)?;
     Ok(duration)
+}
+
+fn parse_max_connections(raw: &str) -> io::Result<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let max = raw.parse::<usize>().map_err(|_| invalid())?;
+    if max == 0 || max > 256 {
+        return Err(invalid());
+    }
+    Ok(max)
+}
+
+fn configured_max_connections() -> io::Result<usize> {
+    match std::env::var("SLIME_H3_MAX_CONNECTIONS") {
+        Ok(raw) => parse_max_connections(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(256),
+        Err(_) => Err(invalid()),
+    }
 }
 
 fn configured_deadline() -> io::Result<Duration> {
@@ -30,20 +76,118 @@ fn stream_timeout(timeout_ms: u64) -> io::Result<Duration> {
     Ok(duration)
 }
 
-fn host() -> io::Result<Provider> {
-    static HOST: OnceLock<io::Result<Provider>> = OnceLock::new();
+fn shared_host() -> io::Result<&'static SharedHost> {
+    static HOST: OnceLock<io::Result<SharedHost>> = OnceLock::new();
     HOST.get_or_init(|| {
+        let max_connections = configured_max_connections()?;
         let grant = match std::env::var("SLIME_GRANT_NET") {
-            Ok(raw) => NetGrant::parse(&raw, 256)
+            Ok(raw) => NetGrant::parse(&raw, max_connections)
                 .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?,
             Err(std::env::VarError::NotPresent) => NetGrant::denied(),
             Err(_) => return Err(io::ErrorKind::PermissionDenied.into()),
         };
-        Provider::new(grant, configured_deadline()?)
+        let cap = grant.max_connections;
+        let budget = AdmissionBudget::new(cap, cap.min(4));
+        let provider = Provider::with_budget(grant, configured_deadline()?, budget.clone())?;
+        Ok(SharedHost {
+            provider,
+            budget,
+            leases: Arc::new(Mutex::new(LeaseTable {
+                items: HashMap::new(),
+                next: 1,
+            })),
+        })
     })
     .as_ref()
-    .cloned()
     .map_err(|e| e.kind().into())
+}
+
+fn host() -> io::Result<Provider> {
+    Ok(shared_host()?.provider.clone())
+}
+
+fn parse_transport_kind(raw: u32) -> io::Result<TransportKind> {
+    match raw {
+        0 => Ok(TransportKind::Tcp),
+        1 => Ok(TransportKind::Udp),
+        _ => Err(invalid()),
+    }
+}
+
+/// Reserve one connection slot from the process-wide `AdmissionBudget` shared
+/// with the HTTP/3 `Provider` (`kind`: `0` = TCP, `1` = UDP).
+///
+/// # Safety
+/// `out` must be aligned, writable, and non-null.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn slime_cap_net_h3_admission_acquire(kind: u32, out: *mut u64) -> u32 {
+    unsafe {
+        output_handle(out, || {
+            let transport = parse_transport_kind(kind)?;
+            let shared = shared_host()?;
+            let lease = shared.budget.try_reserve_connection(transport)?;
+            let mut table = shared
+                .leases
+                .lock()
+                .map_err(|_| io::Error::other("admission lease table unavailable"))?;
+            let id = table.next;
+            table.next = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("admission lease space exhausted"))?;
+            table.items.insert(id, lease);
+            Ok(id)
+        })
+    }
+}
+
+/// Release a connection slot previously returned by `slime_cap_net_h3_admission_acquire`.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn slime_cap_net_h3_admission_release(handle: u64) -> u32 {
+    finish_result((|| {
+        let shared = shared_host()?;
+        let lease = shared
+            .leases
+            .lock()
+            .map_err(|_| io::Error::other("admission lease table unavailable"))?
+            .items
+            .remove(&handle)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stale admission handle"))?;
+        drop(lease);
+        Ok(())
+    })())
+}
+
+/// Read a snapshot of the shared `AdmissionBudget` backing HTTP/3 and leased TCP/UDP slots.
+///
+/// # Safety
+/// `out` must be aligned, writable, and non-null.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub unsafe extern "C" fn slime_cap_net_h3_admission_snapshot(
+    out: *mut SlimeNetAdmissionSnapshot,
+) -> u32 {
+    if out.is_null() || !out.is_aligned() {
+        return IoErrorKind::InvalidInput as u32;
+    }
+    unsafe {
+        out.write(SlimeNetAdmissionSnapshot::default());
+    }
+    finish_result((|| {
+        let snap = shared_host()?.budget.snapshot();
+        unsafe {
+            out.write(SlimeNetAdmissionSnapshot {
+                max_connections: snap.max_connections as u64,
+                max_workers: snap.max_workers as u64,
+                connections: snap.connections as u64,
+                tcp: snap.tcp as u64,
+                udp: snap.udp as u64,
+                workers: snap.workers as u64,
+            });
+        }
+        Ok(())
+    })())
 }
 
 fn invalid() -> io::Error {
