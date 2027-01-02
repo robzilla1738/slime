@@ -380,7 +380,7 @@ struct Seed { n: u32 }
 pub fn run_sig() -> i32 {
     let w = Seed { n: 3u32 }
     let out = forks(w, 1024u64) |mut s, i| {
-        s.n + i.to_u32()
+        s.n.wrapping_add(i.to_u32())
     }
     (out[1023usize] % 100u32).to_i32()
 }
