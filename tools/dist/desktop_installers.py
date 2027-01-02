@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import plistlib
 import re
@@ -258,10 +259,32 @@ def parse_ar_members(deb_path: Path) -> list[tuple[str, bytes]]:
     return members
 
 
+ALLOWED_CONTROL_MEMBERS = frozenset({"control.tar.gz", "control.tar.xz", "control.tar.zst"})
+ALLOWED_DATA_MEMBERS = frozenset({"data.tar.gz", "data.tar.xz", "data.tar.zst"})
+
+
 def _open_deb_tar(name: str, data: bytes) -> tarfile.TarFile:
     if name.endswith(".gz"):
         return tarfile.open(fileobj=io.BytesIO(gzip.decompress(data)), mode="r:")
-    return tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+    if name.endswith(".xz"):
+        return tarfile.open(fileobj=io.BytesIO(lzma.decompress(data)), mode="r:")
+    if name.endswith(".zst"):
+        try:
+            from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        except ImportError:
+            _stdlib_zstd = None
+        if _stdlib_zstd is not None:
+            raw = _stdlib_zstd.decompress(data)
+        elif shutil.which("zstd"):
+            proc = subprocess.run(["zstd", "-dc"], input=data, capture_output=True)
+            if proc.returncode != 0:
+                msg = proc.stderr.decode("utf-8", "replace").strip()
+                raise tarfile.ReadError(f"zstd decompression failed for {name}: {msg}")
+            raw = proc.stdout
+        else:
+            raise tarfile.ReadError(f"cannot decompress {name}: neither Python compression.zstd nor zstd CLI is available")
+        return tarfile.open(fileobj=io.BytesIO(raw), mode="r:")
+    raise tarfile.ReadError(f"unsupported .deb tar member compression: {name}")
 
 
 def classify_installed_tree(root: Path, slug: str, app_rel_exe: str | None = None) -> dict[str, int]:
@@ -396,7 +419,12 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     errors: list[str] = []
     members = parse_ar_members(deb_path)
     names = [m[0] for m in members]
-    if names[:3] != ["debian-binary", "control.tar.gz", "data.tar.gz"]:
+    if (
+        len(names) < 3
+        or names[0] != "debian-binary"
+        or names[1] not in ALLOWED_CONTROL_MEMBERS
+        or names[2] not in ALLOWED_DATA_MEMBERS
+    ):
         errors.append(f"unexpected ar members: {names}")
     if not members or members[0][1] != b"2.0\n":
         errors.append("invalid debian-binary version")
@@ -408,58 +436,60 @@ def verify_deb(deb_path: Path, expected_id: str, expected_slug: str, expected_ve
     exe_mode: int | None = None
     launcher_text = ""
     needed_by_lib: dict[str, list[str]] = {}
-    with _open_deb_tar(members[1][0], members[1][1]) as ct:
-        member = ct.extractfile("./control") or ct.extractfile("control")
-        if member is None:
-            errors.append("missing control file in control.tar.gz")
-        else:
-            control_text = member.read().decode("utf-8", errors="replace")
+    if len(names) >= 2 and names[1] in ALLOWED_CONTROL_MEMBERS:
+        with _open_deb_tar(members[1][0], members[1][1]) as ct:
+            member = ct.extractfile("./control") or ct.extractfile("control")
+            if member is None:
+                errors.append(f"missing control file in {members[1][0]}")
+            else:
+                control_text = member.read().decode("utf-8", errors="replace")
     with tempfile.TemporaryDirectory(prefix="slime_vdeb_") as td:
         tmp = Path(td)
-        with _open_deb_tar(members[2][0], members[2][1]) as dt:
-            for info in dt.getmembers():
-                norm = info.name.lstrip("./")
-                data_names.add(norm)
-                lower = Path(norm).name.lower()
-                if any(lower.endswith(sfx) for sfx in DEBUG_SUFFIXES):
-                    errors.append(f"debug payload leaked into .deb: {norm}")
-                if norm == f"usr/bin/{expected_slug}":
-                    exe_mode = info.mode
-                    if info.isfile():
-                        extracted_bin = dt.extractfile(info)
-                        if extracted_bin is not None:
-                            raw_exe = extracted_bin.read()
-                            if raw_exe.startswith(b"#!"):
-                                launcher_text = raw_exe.decode("utf-8", errors="replace")
-                if info.isfile() and (
-                    norm in {f"usr/bin/{expected_slug}", f"usr/lib/{expected_slug}/{expected_slug}"}
-                    or norm.startswith(f"usr/lib/{expected_slug}/lib")
-                ):
-                    extracted = dt.extractfile(info)
-                    if extracted is not None:
-                        blob = extracted.read()
-                        if _elf_has_debug_sections(blob):
-                            errors.append(f"unstripped DWARF .debug_* section leaked in {norm}")
-                        host_hits = ensure_no_host_paths_bytes(blob)
-                        if host_hits:
-                            errors.append(f"host path leak {host_hits} in {norm}")
-                        dest = tmp / Path(norm).name
-                        dest.write_bytes(blob)
-                        deps = _elf_needed(dest)
-                        if deps:
-                            needed_by_lib[Path(norm).name] = deps
-            for cand in (f"usr/share/doc/{expected_slug}/copyright", f"./usr/share/doc/{expected_slug}/copyright"):
-                if cand in dt.getnames():
-                    f = dt.extractfile(cand)
-                    if f is not None:
-                        copyright_bytes = f.read()
-                    break
-            for cand in (f"usr/share/applications/{expected_id}.desktop", f"./usr/share/applications/{expected_id}.desktop"):
-                if cand in dt.getnames():
-                    f = dt.extractfile(cand)
-                    if f is not None:
-                        desktop_text = f.read().decode("utf-8", errors="replace")
-                    break
+        if len(names) >= 3 and names[2] in ALLOWED_DATA_MEMBERS:
+            with _open_deb_tar(members[2][0], members[2][1]) as dt:
+                for info in dt.getmembers():
+                    norm = info.name.lstrip("./")
+                    data_names.add(norm)
+                    lower = Path(norm).name.lower()
+                    if any(lower.endswith(sfx) for sfx in DEBUG_SUFFIXES):
+                        errors.append(f"debug payload leaked into .deb: {norm}")
+                    if norm == f"usr/bin/{expected_slug}":
+                        exe_mode = info.mode
+                        if info.isfile():
+                            extracted_bin = dt.extractfile(info)
+                            if extracted_bin is not None:
+                                raw_exe = extracted_bin.read()
+                                if raw_exe.startswith(b"#!"):
+                                    launcher_text = raw_exe.decode("utf-8", errors="replace")
+                    if info.isfile() and (
+                        norm in {f"usr/bin/{expected_slug}", f"usr/lib/{expected_slug}/{expected_slug}"}
+                        or norm.startswith(f"usr/lib/{expected_slug}/lib")
+                    ):
+                        extracted = dt.extractfile(info)
+                        if extracted is not None:
+                            blob = extracted.read()
+                            if _elf_has_debug_sections(blob):
+                                errors.append(f"unstripped DWARF .debug_* section leaked in {norm}")
+                            host_hits = ensure_no_host_paths_bytes(blob)
+                            if host_hits:
+                                errors.append(f"host path leak {host_hits} in {norm}")
+                            dest = tmp / Path(norm).name
+                            dest.write_bytes(blob)
+                            deps = _elf_needed(dest)
+                            if deps:
+                                needed_by_lib[Path(norm).name] = deps
+                for cand in (f"usr/share/doc/{expected_slug}/copyright", f"./usr/share/doc/{expected_slug}/copyright"):
+                    if cand in dt.getnames():
+                        f = dt.extractfile(cand)
+                        if f is not None:
+                            copyright_bytes = f.read()
+                        break
+                for cand in (f"usr/share/applications/{expected_id}.desktop", f"./usr/share/applications/{expected_id}.desktop"):
+                    if cand in dt.getnames():
+                        f = dt.extractfile(cand)
+                        if f is not None:
+                            desktop_text = f.read().decode("utf-8", errors="replace")
+                        break
 
     if f"Package: {expected_slug}\n" not in control_text:
         errors.append(f"control missing Package: {expected_slug}")
