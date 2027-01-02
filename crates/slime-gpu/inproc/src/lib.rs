@@ -13,10 +13,11 @@ use slime_gpu::{
     GpuErrorKind, GpuFeatureFlags, QueueId, TransferKind,
 };
 
-/// Handle to a live in-process zero-RPC native GPU runtime loaded via `dlopen`/`dlsym`.
+/// Handle to a live in-process zero-RPC native GPU runtime loaded via
+/// `dlopen`/`dlsym` (Unix) or `LoadLibraryA`/`GetProcAddress`/`FreeLibrary` (Windows).
 pub struct InprocGpuDriver {
-    #[cfg(unix)]
-    inner: unix::LoadedLib,
+    #[cfg(any(unix, windows))]
+    inner: native::LoadedLib,
     info: GpuDeviceInfo,
 }
 
@@ -24,18 +25,18 @@ impl InprocGpuDriver {
     /// Load a compiled `SLIME_GPU_LIB` shared library, initialize its GPU device,
     /// and parse its `PROBE` capability metadata.
     pub fn open(lib_path: &Path) -> Result<Self, GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            let (inner, probe_json) = unix::LoadedLib::open(lib_path)?;
+            let (inner, probe_json) = native::LoadedLib::open(lib_path)?;
             let info = parse_probe_json(&probe_json)?;
             Ok(Self { inner, info })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(GpuError::with_context(
                 GpuErrorKind::Unsupported,
                 lib_path.display().to_string(),
-                "in-process dynamic GPU loader currently supports Unix (macOS/Linux)",
+                "in-process dynamic GPU loader supports Unix (macOS/Linux) and Windows",
             ))
         }
     }
@@ -45,34 +46,86 @@ impl InprocGpuDriver {
         true
     }
 
-    /// Set Metal/native library math compilation mode (`"default"`, `"safe"`, or `"fast"`).
+    /// Set native library math compilation mode (`"default"`, `"strict"`, `"safe"`, or `"fast"`).
     pub fn set_math_mode(&mut self, mode: &str) -> Result<(), GpuError> {
-        if !matches!(mode, "default" | "safe" | "fast") {
+        if !matches!(mode, "default" | "strict" | "safe" | "fast") {
             return Err(GpuError::new(
                 GpuErrorKind::Unsupported,
-                format!("unsupported math mode `{mode}` (expected default, safe, or fast)"),
+                format!("unsupported math mode `{mode}` (expected default, strict, safe, or fast)"),
             ));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.math_mode(mode)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
     /// Inject a fault state (`"queue_fault"`, `"device_lost"`, or `"clear"`).
     pub fn inject_fault(&mut self, mode: &str) -> Result<(), GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.fault(mode)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = mode;
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
+        }
+    }
+
+    /// Create a real 2D storage texture on the device.
+    pub fn create_storage_texture(
+        &mut self,
+        tex_id: u32,
+        width: u32,
+        height: u32,
+        format: &str,
+    ) -> Result<(), GpuError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.inner.create_tex(tex_id, width, height, format)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (tex_id, width, height, format);
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
+        }
+    }
+
+    /// Read back raw texels from a 2D storage texture.
+    pub fn read_storage_texture(&mut self, tex_id: u32) -> Result<Vec<u8>, GpuError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.inner.read_tex(tex_id)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = tex_id;
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
+        }
+    }
+
+    /// Execute an offscreen render pass using vertex/fragment shaders.
+    pub fn render_quad(
+        &mut self,
+        width: u32,
+        height: u32,
+        vs_entry: &str,
+        fs_entry: &str,
+        shader_src: &str,
+    ) -> Result<Vec<u8>, GpuError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.inner.render_quad(width, height, vs_entry, fs_entry, shader_src.as_bytes())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (width, height, vs_entry, fs_entry, shader_src);
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
@@ -100,7 +153,7 @@ impl InprocGpuDriver {
                 (1u32, u64::from(args_buffer.id), offset, 0)
             }
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.dispatch(
                 is_ind,
@@ -113,10 +166,10 @@ impl InprocGpuDriver {
                 wait_fences,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (is_ind, g0, g1, g2, queue, pipeline_id, bindings, textures, wait_fences, async_mode);
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 }
@@ -127,50 +180,50 @@ impl GpuBackendDriver for InprocGpuDriver {
     }
 
     fn alloc_buffer(&mut self, driver_id: u32, desc: &BufferDesc) -> Result<(), GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.alloc(driver_id, desc.byte_size, desc.usage.0)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (driver_id, desc);
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
     fn release_buffer(&mut self, driver_id: u32) -> Result<(), GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.free(driver_id)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = driver_id;
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
     fn write_buffer(&mut self, driver_id: u32, offset: u64, data: &[u8]) -> Result<(), GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.write(driver_id, offset, data)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (driver_id, offset, data);
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
     fn read_buffer(&mut self, driver_id: u32, offset: u64, len: u64) -> Result<Vec<u8>, GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.read(driver_id, offset, len)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (driver_id, offset, len);
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
@@ -181,7 +234,7 @@ impl GpuBackendDriver for InprocGpuDriver {
         workgroup_size: [u32; 3],
         shader_bytes: &[u8],
     ) -> Result<CompiledPipelineInfo, GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.compile(pipeline_id, workgroup_size, entry_name, shader_bytes)?;
             Ok(CompiledPipelineInfo {
@@ -190,10 +243,10 @@ impl GpuBackendDriver for InprocGpuDriver {
                 workgroup_size,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (pipeline_id, entry_name, workgroup_size, shader_bytes);
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
@@ -219,26 +272,26 @@ impl GpuBackendDriver for InprocGpuDriver {
     }
 
     fn poll_fence(&mut self, fence: u64) -> Result<AsyncPollStatus<Option<u64>>, GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.poll(fence)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = fence;
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
     fn wait_fence(&mut self, fence: u64) -> Result<Option<u64>, GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.wait(fence)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = fence;
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
@@ -274,7 +327,7 @@ impl GpuBackendDriver for InprocGpuDriver {
                 "overlapping in-place buffer copy is not permitted",
             ));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.copy(
                 queue.0,
@@ -287,22 +340,22 @@ impl GpuBackendDriver for InprocGpuDriver {
                 wait_fences,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = async_mode;
             let _ = wait_fences;
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 
     fn recover_device(&mut self) -> Result<(), GpuError> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.inner.recover()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
-            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix"))
+            Err(GpuError::new(GpuErrorKind::Unsupported, "in-process GPU loader requires Unix or Windows"))
         }
     }
 }
@@ -320,22 +373,78 @@ fn parse_error_kind(code: &str) -> GpuErrorKind {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(unsafe_code)]
-mod unix {
-    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+mod native {
+    use std::ffi::{c_char, c_int, c_void, CString};
     use std::path::Path;
     use std::sync::{Condvar, Mutex};
 
     use super::{parse_error_kind, AsyncPollStatus, GpuError, GpuErrorKind};
 
-    const RTLD_NOW: c_int = 2;
+    #[cfg(unix)]
+    mod sys {
+        use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
-    extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> c_int;
-        fn dlerror() -> *const c_char;
+        const RTLD_NOW: c_int = 2;
+
+        extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
+            fn dlerror() -> *const c_char;
+        }
+
+        pub(super) unsafe fn open_lib(cpath: &CString) -> Result<*mut c_void, String> {
+            let handle = dlopen(cpath.as_ptr(), RTLD_NOW);
+            if handle.is_null() {
+                let p = dlerror();
+                let msg = if p.is_null() {
+                    "dlopen failed".to_string()
+                } else {
+                    CStr::from_ptr(p).to_string_lossy().into_owned()
+                };
+                return Err(msg);
+            }
+            Ok(handle)
+        }
+
+        pub(super) unsafe fn sym(handle: *mut c_void, name: &[u8]) -> *mut c_void {
+            dlsym(handle, name.as_ptr().cast::<c_char>())
+        }
+
+        pub(super) unsafe fn close_lib(handle: *mut c_void) {
+            let _ = dlclose(handle);
+        }
+    }
+
+    #[cfg(windows)]
+    mod sys {
+        use std::ffi::{c_char, c_void, CString};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+            fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+
+        pub(super) unsafe fn open_lib(cpath: &CString) -> Result<*mut c_void, String> {
+            let handle = LoadLibraryA(cpath.as_ptr());
+            if handle.is_null() {
+                return Err(format!("LoadLibraryA failed (Win32 error {})", GetLastError()));
+            }
+            Ok(handle)
+        }
+
+        pub(super) unsafe fn sym(handle: *mut c_void, name: &[u8]) -> *mut c_void {
+            GetProcAddress(handle, name.as_ptr().cast::<c_char>())
+        }
+
+        pub(super) unsafe fn close_lib(handle: *mut c_void) {
+            let _ = FreeLibrary(handle);
+        }
     }
 
     // Native C runtimes hold process-global device/resource tables; serialize active handles.
@@ -396,11 +505,19 @@ mod unix {
     ) -> c_int;
     type FnPoll = unsafe extern "C" fn(u64, *mut c_int, *mut u64, *mut c_char, usize) -> c_int;
     type FnWait = unsafe extern "C" fn(u64, *mut u64, *mut c_char, usize) -> c_int;
+    type FnCreateTex =
+        unsafe extern "C" fn(u32, u32, u32, *const c_char, *mut c_char, usize) -> c_int;
+    type FnReadTex =
+        unsafe extern "C" fn(u32, *mut u8, u64, *mut u64, *mut c_char, usize) -> c_int;
+    type FnRenderQuad = unsafe extern "C" fn(
+        u32, u32, *const c_char, *const c_char, *const u8, u32, *mut u8, u64, *mut u64, *mut c_char, usize,
+    ) -> c_int;
 
     pub(super) struct LoadedLib {
         handle: *mut c_void,
         _guard: SlotGuard,
         buf_sizes: std::collections::HashMap<u32, u64>,
+        tex_sizes: std::collections::HashMap<u32, u64>,
         device_lost: bool,
         f_shutdown: FnShutdown,
         f_math_mode: FnStr,
@@ -415,13 +532,16 @@ mod unix {
         f_copy: FnCopy,
         f_poll: FnPoll,
         f_wait: FnWait,
+        f_create_tex: FnCreateTex,
+        f_read_tex: FnReadTex,
+        f_render_quad: FnRenderQuad,
     }
 
     // Safety: all access to process-global runtime state is serialized by `SlotGuard` + `&mut self`.
     unsafe impl Send for LoadedLib {}
 
     unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, GpuError> {
-        let ptr = dlsym(handle, name.as_ptr().cast::<c_char>());
+        let ptr = sys::sym(handle, name);
         if ptr.is_null() {
             let label = std::str::from_utf8(&name[..name.len().saturating_sub(1)]).unwrap_or("?");
             return Err(GpuError::new(
@@ -430,6 +550,14 @@ mod unix {
             ));
         }
         Ok(std::mem::transmute_copy::<*mut c_void, T>(&ptr))
+    }
+
+    fn tex_bpp(fmt: &str) -> Option<u64> {
+        match fmt {
+            "r32uint" | "r32sint" | "r32float" | "rgba8unorm" => Some(4),
+            "rgba32float" => Some(16),
+            _ => None,
+        }
     }
 
     fn err_from_buf(err: &[u8; 512]) -> GpuError {
@@ -445,23 +573,10 @@ mod unix {
                 GpuError::new(GpuErrorKind::Unsupported, "library path contains interior NUL")
             })?;
             let guard = SlotGuard::acquire();
-            // Safety: `cpath` is NUL-terminated for the duration of `dlopen`.
-            let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
-            if handle.is_null() {
-                let msg = unsafe {
-                    let p = dlerror();
-                    if p.is_null() {
-                        "dlopen failed".to_string()
-                    } else {
-                        CStr::from_ptr(p).to_string_lossy().into_owned()
-                    }
-                };
-                return Err(GpuError::with_context(
-                    GpuErrorKind::Unsupported,
-                    lib_path.display().to_string(),
-                    msg,
-                ));
-            }
+            // Safety: `cpath` is NUL-terminated for the duration of dynamic library load.
+            let handle = unsafe { sys::open_lib(&cpath) }.map_err(|msg| {
+                GpuError::with_context(GpuErrorKind::Unsupported, lib_path.display().to_string(), msg)
+            })?;
             let init_res = (|| -> Result<(Self, String), GpuError> {
                 // Safety: signatures match `runtime/slime-rt-gpu/slime_gpu_rt.h`.
                 let f_init: FnInit = unsafe { load_sym(handle, b"slime_gpu_inproc_init\0")? };
@@ -478,6 +593,9 @@ mod unix {
                 let f_copy: FnCopy = unsafe { load_sym(handle, b"slime_gpu_inproc_copy\0")? };
                 let f_poll: FnPoll = unsafe { load_sym(handle, b"slime_gpu_inproc_poll\0")? };
                 let f_wait: FnWait = unsafe { load_sym(handle, b"slime_gpu_inproc_wait\0")? };
+                let f_create_tex: FnCreateTex = unsafe { load_sym(handle, b"slime_gpu_inproc_create_tex\0")? };
+                let f_read_tex: FnReadTex = unsafe { load_sym(handle, b"slime_gpu_inproc_read_tex\0")? };
+                let f_render_quad: FnRenderQuad = unsafe { load_sym(handle, b"slime_gpu_inproc_render_quad\0")? };
 
                 let mut probe = vec![0u8; 4096];
                 let mut err = [0u8; 512];
@@ -504,6 +622,7 @@ mod unix {
                         handle,
                         _guard: guard,
                         buf_sizes: std::collections::HashMap::new(),
+                        tex_sizes: std::collections::HashMap::new(),
                         device_lost: false,
                         f_shutdown,
                         f_math_mode,
@@ -518,13 +637,16 @@ mod unix {
                         f_copy,
                         f_poll,
                         f_wait,
+                        f_create_tex,
+                        f_read_tex,
+                        f_render_quad,
                     },
                     json,
                 ))
             })();
             if init_res.is_err() {
                 unsafe {
-                    let _ = dlclose(handle);
+                    sys::close_lib(handle);
                 }
             }
             init_res
@@ -561,6 +683,7 @@ mod unix {
             let rc = unsafe { (self.f_recover)(&mut epoch, err.as_mut_ptr().cast(), err.len()) };
             if rc == 0 {
                 self.buf_sizes.clear();
+                self.tex_sizes.clear();
                 self.device_lost = false;
                 Ok(())
             } else {
@@ -785,6 +908,126 @@ mod unix {
             let rc = unsafe { (self.f_wait)(fence, &mut gpu_ns, err.as_mut_ptr().cast(), err.len()) };
             if rc == 0 { Ok(Some(gpu_ns)) } else { Err(err_from_buf(&err)) }
         }
+
+        pub(super) fn create_tex(
+            &mut self,
+            id: u32,
+            w: u32,
+            h: u32,
+            fmt: &str,
+        ) -> Result<(), GpuError> {
+            let cfmt = CString::new(fmt)
+                .map_err(|_| GpuError::new(GpuErrorKind::Unsupported, "texture format contains NUL"))?;
+            let mut err = [0u8; 512];
+            let rc = unsafe {
+                (self.f_create_tex)(id, w, h, cfmt.as_ptr(), err.as_mut_ptr().cast(), err.len())
+            };
+            if rc != 0 {
+                return Err(err_from_buf(&err));
+            }
+            let bpp = tex_bpp(fmt).ok_or_else(|| {
+                GpuError::new(GpuErrorKind::Unsupported, format!("unsupported texture format `{fmt}`"))
+            })?;
+            let total = u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or_else(|| GpuError::new(GpuErrorKind::OutOfMemory, "texture byte size overflow"))?;
+            self.tex_sizes.entry(id).or_insert(total);
+            Ok(())
+        }
+
+        pub(super) fn read_tex(&mut self, id: u32) -> Result<Vec<u8>, GpuError> {
+            if self.device_lost {
+                return Err(GpuError::new(
+                    GpuErrorKind::DeviceLost,
+                    "device epoch is lost; call RECOVER",
+                ));
+            }
+            let Some(&cap) = self.tex_sizes.get(&id) else {
+                return Err(GpuError::new(GpuErrorKind::StaleHandle, "unknown texture id"));
+            };
+            let n = usize::try_from(cap)
+                .map_err(|_| GpuError::new(GpuErrorKind::OutOfMemory, "texture size overflows usize"))?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(n)
+                .map_err(|_| GpuError::new(GpuErrorKind::OutOfMemory, "texture readback allocation failed"))?;
+            buf.resize(n, 0);
+            let mut out_len = 0u64;
+            let mut err = [0u8; 512];
+            let rc = unsafe {
+                (self.f_read_tex)(id, buf.as_mut_ptr(), cap, &mut out_len, err.as_mut_ptr().cast(), err.len())
+            };
+            if rc != 0 {
+                return Err(err_from_buf(&err));
+            }
+            let got = usize::try_from(out_len)
+                .map_err(|_| GpuError::new(GpuErrorKind::QueueFault, "texture readback length overflows usize"))?;
+            buf.truncate(got.min(buf.len()));
+            Ok(buf)
+        }
+
+        pub(super) fn render_quad(
+            &mut self,
+            w: u32,
+            h: u32,
+            vs_entry: &str,
+            fs_entry: &str,
+            src: &[u8],
+        ) -> Result<Vec<u8>, GpuError> {
+            if self.device_lost {
+                return Err(GpuError::new(
+                    GpuErrorKind::DeviceLost,
+                    "device epoch is lost; call RECOVER",
+                ));
+            }
+            if w == 0 || h == 0 {
+                return Err(GpuError::new(
+                    GpuErrorKind::ShaderInvalid,
+                    "RENDER_QUAD dimensions must be non-zero",
+                ));
+            }
+            let cvs = CString::new(vs_entry)
+                .map_err(|_| GpuError::new(GpuErrorKind::ShaderInvalid, "vs entry contains NUL"))?;
+            let cfs = CString::new(fs_entry)
+                .map_err(|_| GpuError::new(GpuErrorKind::ShaderInvalid, "fs entry contains NUL"))?;
+            let slen = u32::try_from(src.len())
+                .map_err(|_| GpuError::new(GpuErrorKind::ShaderInvalid, "shader payload exceeds u32::MAX"))?;
+            let cap = u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| GpuError::new(GpuErrorKind::OutOfMemory, "RENDER_QUAD byte size overflow"))?;
+            let n = usize::try_from(cap)
+                .map_err(|_| GpuError::new(GpuErrorKind::OutOfMemory, "RENDER_QUAD size overflows usize"))?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(n)
+                .map_err(|_| GpuError::new(GpuErrorKind::OutOfMemory, "RENDER_QUAD allocation failed"))?;
+            buf.resize(n, 0);
+            let mut out_len = 0u64;
+            let mut err = [0u8; 512];
+            let sptr = if src.is_empty() { std::ptr::null() } else { src.as_ptr() };
+            let rc = unsafe {
+                (self.f_render_quad)(
+                    w,
+                    h,
+                    cvs.as_ptr(),
+                    cfs.as_ptr(),
+                    sptr,
+                    slen,
+                    buf.as_mut_ptr(),
+                    cap,
+                    &mut out_len,
+                    err.as_mut_ptr().cast(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(err_from_buf(&err));
+            }
+            let got = usize::try_from(out_len)
+                .map_err(|_| GpuError::new(GpuErrorKind::QueueFault, "RENDER_QUAD length overflows usize"))?;
+            buf.truncate(got.min(buf.len()));
+            Ok(buf)
+        }
     }
 
     impl Drop for LoadedLib {
@@ -792,7 +1035,7 @@ mod unix {
             // Safety: `self.handle` is still open and `_guard` serializes shutdown.
             unsafe {
                 (self.f_shutdown)();
-                let _ = dlclose(self.handle);
+                sys::close_lib(self.handle);
             }
         }
     }

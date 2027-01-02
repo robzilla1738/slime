@@ -884,6 +884,13 @@ fn round2_probe_spoof_ptx_reflection_naga_and_f16() {
         target: GpuPlace::global(GpuGlobalId(1)).index(r2_swz(0, 0)),
         value: GpuExpr::Math { func: GpuMathFn::Tan, args: vec![GpuExpr::Literal(GpuLiteral::F32(1.0))] },
     });
+    let ptx_tan = emit_ptx(&ptx_mod, "sm_80").unwrap();
+    validate_ptx_text(&ptx_tan, &["ptx_check"]).unwrap();
+    assert!(ptx_tan.contains("sin.approx.f32") && ptx_tan.contains("cos.approx.f32") && ptx_tan.contains("div.rn.f32"), "{ptx_tan}");
+    ptx_mod.functions[0].body.push(GpuStmt::Assign {
+        target: GpuPlace::global(GpuGlobalId(1)).index(r2_swz(0, 0)),
+        value: GpuExpr::Math { func: GpuMathFn::Asin, args: vec![GpuExpr::Literal(GpuLiteral::F32(0.5))] },
+    });
     assert_eq!(emit_ptx(&ptx_mod, "sm_80").unwrap_err().kind, GpuErrorKind::Unsupported);
 
     // 4. Naga: struct field `subgroup_size` must NOT prepend `enable subgroups;`;
@@ -968,18 +975,26 @@ fn g06_d3d12_probe_is_honest_and_ptx_lowers_fields_vectors_and_valid_opcodes() {
         .and_then(Path::parent)
         .expect("workspace root");
     let d3d_src = std::fs::read_to_string(root.join("runtime/slime-rt-gpu/slime_gpu_d3d12.c")).unwrap();
-    assert!(d3d_src.contains(".features_json = \"\","), "D3D12 PROBE must advertise zero features");
-    assert!(d3d_src.contains(".max_queues = 0,"), "D3D12 PROBE must advertise zero queues");
-    assert!(d3d_src.contains(".subgroup_size = 0,"), "D3D12 PROBE must advertise subgroup_size=0");
-    for fake in [
-        "storage_atomics_u32",
-        "storage_atomics_i32",
-        "storage_textures",
-        "indirect_dispatch",
-        "async_readback",
-        "timestamp_query",
-        "multi_queue",
+    for required in [
+        "D3D12_FEATURE_DATA_D3D12_OPTIONS1",
+        "D3D12_FEATURE_DATA_ARCHITECTURE1",
+        "D3D12_FEATURE_DATA_D3D12_OPTIONS5",
+        "ID3D12Device_CheckFeatureSupport",
+        ".max_queues = SLIME_GPU_MAX_QUEUES,",
+        ".subgroup_size = sg,",
+        "D3D12_QUERY_HEAP_TYPE_TIMESTAMP",
+        "GetTimestampFrequency",
+        "opts1.WaveOps",
+        "opts1.Int64ShaderOps",
+        "D3D12_RAYTRACING_TIER_1_1",
+        "do_create_tex",
+        "do_read_tex",
+        "do_render_quad",
+        "do_math_mode",
     ] {
+        assert!(d3d_src.contains(required), "D3D12 source missing real capability/feature `{required}`");
+    }
+    for fake in ["storage_atomics_f32", "matrix_units", "float64", "half_float"] {
         assert!(!d3d_src.contains(fake), "D3D12 source must not advertise unimplemented feature `{fake}`");
     }
 

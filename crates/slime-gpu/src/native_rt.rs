@@ -180,13 +180,13 @@ impl NativeGpuDriver {
         Ok((fence, gpu_ns))
     }
 
-    /// Set Metal/native library math compilation mode (`"default"`, `"safe"`, or `"fast"`).
+    /// Set Metal/native library math compilation mode (`"default"`, `"strict"`, `"safe"`, or `"fast"`).
     /// `"default"` preserves exact pure-u32 IEEE-754 RN shaders untouched.
     pub fn set_math_mode(&mut self, mode: &str) -> Result<(), GpuError> {
-        if !matches!(mode, "default" | "safe" | "fast") {
+        if !matches!(mode, "default" | "strict" | "safe" | "fast") {
             return Err(GpuError::new(
                 GpuErrorKind::Unsupported,
-                format!("unsupported math mode `{mode}` (expected default, safe, or fast)"),
+                format!("unsupported math mode `{mode}` (expected default, strict, safe, or fast)"),
             ));
         }
         let _ = self.send_cmd(&format!("MATH_MODE {mode}\n"), &[])?;

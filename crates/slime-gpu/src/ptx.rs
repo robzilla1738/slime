@@ -178,8 +178,14 @@ fn ptx_elem_bytes(module: &GpuModule, ty: &GpuType, rule: LayoutRule) -> Result<
                 }
                 Ok(2)
             }
-            GpuType::Vector { scalar: GpuScalar::F16, .. } => {
-                Err(ptx_err(GpuErrorKind::Unsupported, "PTX f16 vector arrays are not implemented"))
+            GpuType::Vector { size, scalar: GpuScalar::F16 } => {
+                if rule == LayoutRule::Std140 {
+                    return Err(ptx_err(GpuErrorKind::Unsupported, "PTX std140 f16 vector array layout differs from native 2-byte .f16 storage"));
+                }
+                Ok(match size {
+                    GpuVecSize::Bi => 4,
+                    GpuVecSize::Tri | GpuVecSize::Quad => 8,
+                })
             }
             GpuType::Scalar(s) | GpuType::Atomic(s) if rule == LayoutRule::Std430 => {
                 Ok(s.byte_size())
@@ -387,34 +393,33 @@ impl<'a> PtxFnEmitter<'a> {
                 Ok(PtxVal::scalar(dst, pty))
             }
             GpuType::Vector { size, scalar } => {
-                if *scalar == GpuScalar::F16 {
-                    return Err(ptx_err(GpuErrorKind::Unsupported, "PTX f16 vector loads are not implemented"));
-                }
                 let pty = ptx_ty_for_scalar(*scalar);
+                let mem_ty = ptx_raw_ty(pty);
+                let step = if *scalar == GpuScalar::F16 { 2 } else { 4 };
                 match size {
                     GpuVecSize::Bi => {
-                        let r0 = self.alloc_reg("rld", pty);
-                        let r1 = self.alloc_reg("rld", pty);
-                        let _ = writeln!(self.body, "    ld.{space}.v2.{pty} {{{r0}, {r1}}}, [{addr}];");
+                        let r0 = self.alloc_reg("rld", mem_ty);
+                        let r1 = self.alloc_reg("rld", mem_ty);
+                        let _ = writeln!(self.body, "    ld.{space}.v2.{mem_ty} {{{r0}, {r1}}}, [{addr}];");
                         Ok(PtxVal { regs: vec![r0, r1], ty: pty.into() })
                     }
                     GpuVecSize::Tri => {
-                        let r0 = self.alloc_reg("rld", pty);
-                        let r1 = self.alloc_reg("rld", pty);
-                        let r2 = self.alloc_reg("rld", pty);
-                        let _ = writeln!(self.body, "    ld.{space}.{pty} {r0}, [{addr}];");
-                        let _ = writeln!(self.body, "    ld.{space}.{pty} {r1}, [{addr}+4];");
-                        let _ = writeln!(self.body, "    ld.{space}.{pty} {r2}, [{addr}+8];");
+                        let r0 = self.alloc_reg("rld", mem_ty);
+                        let r1 = self.alloc_reg("rld", mem_ty);
+                        let r2 = self.alloc_reg("rld", mem_ty);
+                        let _ = writeln!(self.body, "    ld.{space}.{mem_ty} {r0}, [{addr}];");
+                        let _ = writeln!(self.body, "    ld.{space}.{mem_ty} {r1}, [{addr}+{step}];");
+                        let _ = writeln!(self.body, "    ld.{space}.{mem_ty} {r2}, [{addr}+{}];", step * 2);
                         Ok(PtxVal { regs: vec![r0, r1, r2], ty: pty.into() })
                     }
                     GpuVecSize::Quad => {
-                        let r0 = self.alloc_reg("rld", pty);
-                        let r1 = self.alloc_reg("rld", pty);
-                        let r2 = self.alloc_reg("rld", pty);
-                        let r3 = self.alloc_reg("rld", pty);
+                        let r0 = self.alloc_reg("rld", mem_ty);
+                        let r1 = self.alloc_reg("rld", mem_ty);
+                        let r2 = self.alloc_reg("rld", mem_ty);
+                        let r3 = self.alloc_reg("rld", mem_ty);
                         let _ = writeln!(
                             self.body,
-                            "    ld.{space}.v4.{pty} {{{r0}, {r1}, {r2}, {r3}}}, [{addr}];"
+                            "    ld.{space}.v4.{mem_ty} {{{r0}, {r1}, {r2}, {r3}}}, [{addr}];"
                         );
                         Ok(PtxVal { regs: vec![r0, r1, r2, r3], ty: pty.into() })
                     }
@@ -435,33 +440,35 @@ impl<'a> PtxFnEmitter<'a> {
                 Ok(())
             }
             GpuType::Vector { size, scalar } => {
-                if *scalar == GpuScalar::F16 {
-                    return Err(ptx_err(GpuErrorKind::Unsupported, "PTX f16 vector stores are not implemented"));
-                }
                 let pty = ptx_ty_for_scalar(*scalar);
+                let mem_ty = ptx_raw_ty(pty);
+                let step = if *scalar == GpuScalar::F16 { 2 } else { 4 };
                 let want = size.count() as usize;
                 if val.regs.len() != want {
                     return Err(ptx_err(GpuErrorKind::BackendEmit, format!("store lane mismatch: expected {want}, got {}", val.regs.len())));
                 }
                 match size {
                     GpuVecSize::Bi => {
-                        let r0 = self.materialize_reg(&val.regs[0], pty);
-                        let r1 = self.materialize_reg(&val.regs[1], pty);
-                        let _ = writeln!(self.body, "    st.{space}.v2.{pty} [{addr}], {{{r0}, {r1}}};");
+                        let r0 = self.materialize_reg(&val.regs[0], mem_ty);
+                        let r1 = self.materialize_reg(&val.regs[1], mem_ty);
+                        let _ = writeln!(self.body, "    st.{space}.v2.{mem_ty} [{addr}], {{{r0}, {r1}}};");
                     }
                     GpuVecSize::Tri => {
-                        let _ = writeln!(self.body, "    st.{space}.{pty} [{addr}], {};", val.regs[0]);
-                        let _ = writeln!(self.body, "    st.{space}.{pty} [{addr}+4], {};", val.regs[1]);
-                        let _ = writeln!(self.body, "    st.{space}.{pty} [{addr}+8], {};", val.regs[2]);
+                        let r0 = self.materialize_reg(&val.regs[0], mem_ty);
+                        let r1 = self.materialize_reg(&val.regs[1], mem_ty);
+                        let r2 = self.materialize_reg(&val.regs[2], mem_ty);
+                        let _ = writeln!(self.body, "    st.{space}.{mem_ty} [{addr}], {r0};");
+                        let _ = writeln!(self.body, "    st.{space}.{mem_ty} [{addr}+{step}], {r1};");
+                        let _ = writeln!(self.body, "    st.{space}.{mem_ty} [{addr}+{}], {r2};", step * 2);
                     }
                     GpuVecSize::Quad => {
-                        let r0 = self.materialize_reg(&val.regs[0], pty);
-                        let r1 = self.materialize_reg(&val.regs[1], pty);
-                        let r2 = self.materialize_reg(&val.regs[2], pty);
-                        let r3 = self.materialize_reg(&val.regs[3], pty);
+                        let r0 = self.materialize_reg(&val.regs[0], mem_ty);
+                        let r1 = self.materialize_reg(&val.regs[1], mem_ty);
+                        let r2 = self.materialize_reg(&val.regs[2], mem_ty);
+                        let r3 = self.materialize_reg(&val.regs[3], mem_ty);
                         let _ = writeln!(
                             self.body,
-                            "    st.{space}.v4.{pty} [{addr}], {{{r0}, {r1}, {r2}, {r3}}};"
+                            "    st.{space}.v4.{mem_ty} [{addr}], {{{r0}, {r1}, {r2}, {r3}}};"
                         );
                     }
                 }
@@ -671,15 +678,10 @@ impl<'a> PtxFnEmitter<'a> {
                             );
                         }
                         GpuAtomicOp::Sub => {
-                            if ptx_ty == "f32" {
-                                return Err(GpuError::with_context(
-                                    GpuErrorKind::Unsupported,
-                                    "ptx",
-                                    "PTX atomic sub on f32 is not implemented",
-                                ));
-                            }
                             let neg = self.alloc_reg("rng", ptx_ty);
-                            if ptx_ty == "s32" {
+                            if ptx_ty == "f32" {
+                                let _ = writeln!(self.body, "    neg.f32 {neg}, {val};");
+                            } else if ptx_ty == "s32" {
                                 let _ = writeln!(self.body, "    neg.s32 {neg}, {val};");
                             } else {
                                 let _ = writeln!(self.body, "    sub.u32 {neg}, 0, {val};");
@@ -1195,6 +1197,84 @@ impl<'a> PtxFnEmitter<'a> {
         self.local_regs.insert(id, PtxVal::scalar(reg, ty));
     }
 
+    fn emit_math_f32_scalar(
+        &mut self,
+        func: GpuMathFn,
+        a0: Option<&str>,
+        a1: Option<&str>,
+        a2: Option<&str>,
+        is_rcp_one: bool,
+        dst: &str,
+    ) -> Result<(), GpuError> {
+        match (func, a0, a1, a2) {
+            (GpuMathFn::Sqrt, Some(x), _, _) => { let _ = writeln!(self.body, "    sqrt.rn.f32 {dst}, {x};"); }
+            (GpuMathFn::InverseSqrt, Some(x), _, _) => { let _ = writeln!(self.body, "    rsqrt.approx.f32 {dst}, {x};"); }
+            (GpuMathFn::Fma, Some(x), Some(y), Some(z)) => { let _ = writeln!(self.body, "    fma.rn.f32 {dst}, {x}, {y}, {z};"); }
+            (GpuMathFn::Min, Some(x), Some(y), _) => { let _ = writeln!(self.body, "    min.f32 {dst}, {x}, {y};"); }
+            (GpuMathFn::Max, Some(x), Some(y), _) => { let _ = writeln!(self.body, "    max.f32 {dst}, {x}, {y};"); }
+            (GpuMathFn::Clamp, Some(x), Some(lo), Some(hi)) => {
+                let tmp = self.alloc_reg("rcl", "f32");
+                let _ = writeln!(self.body, "    max.f32 {tmp}, {x}, {lo};");
+                let _ = writeln!(self.body, "    min.f32 {dst}, {tmp}, {hi};");
+            }
+            (GpuMathFn::Mix, Some(a), Some(b), Some(t)) => {
+                let diff = self.alloc_reg("rmx", "f32");
+                let _ = writeln!(self.body, "    sub.f32 {diff}, {b}, {a};");
+                let _ = writeln!(self.body, "    fma.rn.f32 {dst}, {diff}, {t}, {a};");
+            }
+            (GpuMathFn::Floor, Some(x), _, _) => { let _ = writeln!(self.body, "    cvt.rmi.f32.f32 {dst}, {x};"); }
+            (GpuMathFn::Ceil, Some(x), _, _) => { let _ = writeln!(self.body, "    cvt.rpi.f32.f32 {dst}, {x};"); }
+            (GpuMathFn::Round, Some(x), _, _) => { let _ = writeln!(self.body, "    cvt.rni.f32.f32 {dst}, {x};"); }
+            (GpuMathFn::Fract, Some(x), _, _) => {
+                let fl = self.alloc_reg("rfr", "f32");
+                let _ = writeln!(self.body, "    cvt.rmi.f32.f32 {fl}, {x};");
+                let _ = writeln!(self.body, "    sub.f32 {dst}, {x}, {fl};");
+            }
+            (GpuMathFn::Exp2, Some(x), _, _) => { let _ = writeln!(self.body, "    ex2.approx.f32 {dst}, {x};"); }
+            (GpuMathFn::Log2, Some(x), _, _) => { let _ = writeln!(self.body, "    lg2.approx.f32 {dst}, {x};"); }
+            (GpuMathFn::Exp, Some(x), _, _) => {
+                let tmp = self.alloc_reg("rex", "f32");
+                let _ = writeln!(self.body, "    mul.f32 {tmp}, {x}, 0f3fb8aa3b;");
+                let _ = writeln!(self.body, "    ex2.approx.f32 {dst}, {tmp};");
+            }
+            (GpuMathFn::Log, Some(x), _, _) => {
+                let tmp = self.alloc_reg("rlg", "f32");
+                let _ = writeln!(self.body, "    lg2.approx.f32 {tmp}, {x};");
+                let _ = writeln!(self.body, "    mul.f32 {dst}, {tmp}, 0f3f317218;");
+            }
+            (GpuMathFn::Pow, Some(x), Some(y), _) => {
+                let l = self.alloc_reg("rpl", "f32");
+                let p = self.alloc_reg("rpp", "f32");
+                let _ = writeln!(self.body, "    lg2.approx.f32 {l}, {x};");
+                let _ = writeln!(self.body, "    mul.f32 {p}, {l}, {y};");
+                let _ = writeln!(self.body, "    ex2.approx.f32 {dst}, {p};");
+            }
+            (GpuMathFn::Abs, Some(x), _, _) => { let _ = writeln!(self.body, "    abs.f32 {dst}, {x};"); }
+            (GpuMathFn::Sin, Some(x), _, _) => { let _ = writeln!(self.body, "    sin.approx.f32 {dst}, {x};"); }
+            (GpuMathFn::Cos, Some(x), _, _) => { let _ = writeln!(self.body, "    cos.approx.f32 {dst}, {x};"); }
+            (GpuMathFn::Tan, Some(x), _, _) => {
+                let s = self.alloc_reg("rts", "f32");
+                let c = self.alloc_reg("rtc", "f32");
+                let _ = writeln!(self.body, "    sin.approx.f32 {s}, {x};");
+                let _ = writeln!(self.body, "    cos.approx.f32 {c}, {x};");
+                let _ = writeln!(self.body, "    div.rn.f32 {dst}, {s}, {c};");
+            }
+            (GpuMathFn::DivRn, Some(_), Some(y), _) if is_rcp_one => {
+                let _ = writeln!(self.body, "    rcp.rn.f32 {dst}, {y};");
+            }
+            (GpuMathFn::DivRn, Some(x), Some(y), _) => {
+                let _ = writeln!(self.body, "    div.rn.f32 {dst}, {x}, {y};");
+            }
+            _ => {
+                return Err(ptx_err(
+                    GpuErrorKind::Unsupported,
+                    format!("PTX math intrinsic `{func:?}` for `f32` is not implemented"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn emit_expr(&mut self, expr: &GpuExpr) -> Result<PtxVal, GpuError> {
         match expr {
             GpuExpr::Located { expr, .. } => self.emit_expr(expr),
@@ -1408,13 +1488,6 @@ impl<'a> PtxFnEmitter<'a> {
                         format!("PTX rem unsupported for scalar type `{lty}`"),
                     ));
                 }
-                if matches!(op, GpuBinaryOp::Div) && lty == "f16" {
-                    return Err(GpuError::with_context(
-                        GpuErrorKind::Unsupported,
-                        "ptx",
-                        "PTX f16 div is not implemented",
-                    ));
-                }
                 let mut regs = Vec::with_capacity(lv.regs.len());
                 for (l, r) in lv.regs.iter().zip(&rv.regs) {
                     let dst = self.alloc_reg("rbn", lty);
@@ -1429,7 +1502,15 @@ impl<'a> PtxFnEmitter<'a> {
                             }
                         }
                         GpuBinaryOp::Div => {
-                            if lty == "f32" {
+                            if lty == "f16" {
+                                let lf = self.alloc_reg("rdf", "f32");
+                                let rf = self.alloc_reg("rdf", "f32");
+                                let qf = self.alloc_reg("rdf", "f32");
+                                let _ = writeln!(self.body, "    cvt.f32.f16 {lf}, {l};");
+                                let _ = writeln!(self.body, "    cvt.f32.f16 {rf}, {r};");
+                                let _ = writeln!(self.body, "    div.rn.f32 {qf}, {lf}, {rf};");
+                                let _ = writeln!(self.body, "    cvt.rn.f16.f32 {dst}, {qf};");
+                            } else if lty == "f32" {
                                 let _ = writeln!(self.body, "    div.rn.f32 {dst}, {l}, {r};");
                             } else {
                                 let _ = writeln!(self.body, "    div.{lty} {dst}, {l}, {r};");
@@ -1488,85 +1569,93 @@ impl<'a> PtxFnEmitter<'a> {
                     vals.push(self.emit_expr(a)?);
                 }
                 let ty = vals.first().map(|v| v.ty.clone()).unwrap_or_else(|| "f32".into());
-                let a0 = vals.first().map(PtxVal::as_scalar).transpose()?;
-                let a1 = vals.get(1).map(PtxVal::as_scalar).transpose()?;
-                let a2 = vals.get(2).map(PtxVal::as_scalar).transpose()?;
-                let dst = self.alloc_reg("rm", &ty);
-                match (func, a0, a1, a2) {
-                    (GpuMathFn::Sqrt, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    sqrt.rn.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::InverseSqrt, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    rsqrt.approx.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Fma, Some(x), Some(y), Some(z)) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    fma.rn.f32 {dst}, {x}, {y}, {z};");
-                    }
-                    (GpuMathFn::Min, Some(x), Some(y), _) => {
-                        let _ = writeln!(self.body, "    min.{ty} {dst}, {x}, {y};");
-                    }
-                    (GpuMathFn::Max, Some(x), Some(y), _) => {
-                        let _ = writeln!(self.body, "    max.{ty} {dst}, {x}, {y};");
-                    }
-                    (GpuMathFn::Clamp, Some(x), Some(lo), Some(hi)) => {
-                        let tmp = self.alloc_reg("rcl", &ty);
-                        let _ = writeln!(self.body, "    max.{ty} {tmp}, {x}, {lo};");
-                        let _ = writeln!(self.body, "    min.{ty} {dst}, {tmp}, {hi};");
-                    }
-                    (GpuMathFn::Mix, Some(a), Some(b), Some(t)) if ty == "f32" => {
-                        let diff = self.alloc_reg("rmx", "f32");
-                        let _ = writeln!(self.body, "    sub.f32 {diff}, {b}, {a};");
-                        let _ = writeln!(self.body, "    fma.rn.f32 {dst}, {diff}, {t}, {a};");
-                    }
-                    (GpuMathFn::Floor, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    cvt.rmi.f32.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Ceil, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    cvt.rpi.f32.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Round, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    cvt.rni.f32.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Fract, Some(x), _, _) if ty == "f32" => {
-                        let fl = self.alloc_reg("rfr", "f32");
-                        let _ = writeln!(self.body, "    cvt.rmi.f32.f32 {fl}, {x};");
-                        let _ = writeln!(self.body, "    sub.f32 {dst}, {x}, {fl};");
-                    }
-                    (GpuMathFn::Exp2, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    ex2.approx.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Log2, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    lg2.approx.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Abs, Some(x), _, _) if ty != "u32" => {
-                        let _ = writeln!(self.body, "    abs.{ty} {dst}, {x};");
-                    }
-                    (GpuMathFn::CountOnes, Some(x), _, _) if matches!(ty.as_str(), "u32" | "s32") => {
-                        let _ = writeln!(self.body, "    popc.b32 {dst}, {x};");
-                    }
-                    (GpuMathFn::LeadingZeros, Some(x), _, _) if matches!(ty.as_str(), "u32" | "s32") => {
-                        let _ = writeln!(self.body, "    clz.b32 {dst}, {x};");
-                    }
-                    (GpuMathFn::TrailingZeros, Some(x), _, _) if matches!(ty.as_str(), "u32" | "s32") => {
-                        let rev = self.alloc_reg("rtz", "u32");
-                        let _ = writeln!(self.body, "    brev.b32 {rev}, {x};");
-                        let _ = writeln!(self.body, "    clz.b32 {dst}, {rev};");
-                    }
-                    (GpuMathFn::Sin, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    sin.approx.f32 {dst}, {x};");
-                    }
-                    (GpuMathFn::Cos, Some(x), _, _) if ty == "f32" => {
-                        let _ = writeln!(self.body, "    cos.approx.f32 {dst}, {x};");
-                    }
-                    _ => {
-                        return Err(GpuError::with_context(
+                let lanes = vals.iter().map(|v| v.regs.len()).max().unwrap_or(1);
+                for v in &vals {
+                    if v.regs.len() != 1 && v.regs.len() != lanes {
+                        return Err(ptx_err(
                             GpuErrorKind::Unsupported,
-                            "ptx",
-                            format!("PTX math intrinsic `{func:?}` for `{ty}` is not implemented"),
+                            format!("PTX math intrinsic `{func:?}` lane mismatch: {} vs {lanes}", v.regs.len()),
+                        ));
+                    }
+                    if v.ty != ty {
+                        return Err(ptx_err(
+                            GpuErrorKind::BackendEmit,
+                            format!("PTX math intrinsic `{func:?}` type mismatch: `{}` vs `{ty}`", v.ty),
                         ));
                     }
                 }
-                Ok(PtxVal::scalar(dst, &ty))
+                let is_rcp_one = matches!(
+                    args.first().map(unwrap_located),
+                    Some(GpuExpr::Literal(GpuLiteral::F32(v))) if *v == 1.0
+                ) || matches!(
+                    args.first().map(unwrap_located),
+                    Some(GpuExpr::Literal(GpuLiteral::F16(0x3c00)))
+                );
+                let lane_arg = |idx: usize, lane: usize| -> Option<&str> {
+                    vals.get(idx).and_then(|v| {
+                        if v.regs.len() == 1 { Some(v.regs[0].as_str()) } else { v.regs.get(lane).map(String::as_str) }
+                    })
+                };
+                let mut regs = Vec::with_capacity(lanes);
+                for lane in 0..lanes {
+                    let dst = self.alloc_reg("rm", &ty);
+                    match ty.as_str() {
+                        "f32" => {
+                            self.emit_math_f32_scalar(*func, lane_arg(0, lane), lane_arg(1, lane), lane_arg(2, lane), is_rcp_one, &dst)?;
+                        }
+                        "f16" => {
+                            let mut promoted = [None, None, None];
+                            for (i, slot) in promoted.iter_mut().enumerate() {
+                                if let Some(raw) = lane_arg(i, lane) {
+                                    let f = self.alloc_reg("rmh", "f32");
+                                    let _ = writeln!(self.body, "    cvt.f32.f16 {f}, {raw};");
+                                    *slot = Some(f);
+                                }
+                            }
+                            let res_f = self.alloc_reg("rmh", "f32");
+                            self.emit_math_f32_scalar(
+                                *func,
+                                promoted[0].as_deref(),
+                                promoted[1].as_deref(),
+                                promoted[2].as_deref(),
+                                is_rcp_one,
+                                &res_f,
+                            )?;
+                            let _ = writeln!(self.body, "    cvt.rn.f16.f32 {dst}, {res_f};");
+                        }
+                        "u32" | "s32" => match (func, lane_arg(0, lane), lane_arg(1, lane), lane_arg(2, lane)) {
+                            (GpuMathFn::Min, Some(x), Some(y), _) => { let _ = writeln!(self.body, "    min.{ty} {dst}, {x}, {y};"); }
+                            (GpuMathFn::Max, Some(x), Some(y), _) => { let _ = writeln!(self.body, "    max.{ty} {dst}, {x}, {y};"); }
+                            (GpuMathFn::Clamp, Some(x), Some(lo), Some(hi)) => {
+                                let tmp = self.alloc_reg("rcl", &ty);
+                                let _ = writeln!(self.body, "    max.{ty} {tmp}, {x}, {lo};");
+                                let _ = writeln!(self.body, "    min.{ty} {dst}, {tmp}, {hi};");
+                            }
+                            (GpuMathFn::Abs, Some(x), _, _) if ty == "s32" => { let _ = writeln!(self.body, "    abs.s32 {dst}, {x};"); }
+                            (GpuMathFn::CountOnes, Some(x), _, _) => { let _ = writeln!(self.body, "    popc.b32 {dst}, {x};"); }
+                            (GpuMathFn::LeadingZeros, Some(x), _, _) => { let _ = writeln!(self.body, "    clz.b32 {dst}, {x};"); }
+                            (GpuMathFn::TrailingZeros, Some(x), _, _) => {
+                                let rev = self.alloc_reg("rtz", "u32");
+                                let _ = writeln!(self.body, "    brev.b32 {rev}, {x};");
+                                let _ = writeln!(self.body, "    clz.b32 {dst}, {rev};");
+                            }
+                            _ => {
+                                return Err(ptx_err(
+                                    GpuErrorKind::Unsupported,
+                                    format!("PTX math intrinsic `{func:?}` for `{ty}` is not implemented"),
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Err(ptx_err(
+                                GpuErrorKind::Unsupported,
+                                format!("PTX math intrinsic `{func:?}` for `{ty}` is not implemented"),
+                            ));
+                        }
+                    }
+                    regs.push(dst);
+                }
+                Ok(PtxVal { regs, ty })
             }
             GpuExpr::Cast { expr, to } => {
                 let val = self.emit_expr(expr)?;
@@ -1604,15 +1693,28 @@ impl<'a> PtxFnEmitter<'a> {
                 let val = self.emit_expr(expr)?;
                 let v = val.as_scalar()?;
                 let to_ty = ptx_ty_for_scalar(*to);
-                if val.ty == "f16" || to_ty == "f16" {
-                    return Err(GpuError::with_context(
-                        GpuErrorKind::Unsupported,
-                        "ptx",
-                        "PTX 16-bit bitcast is not implemented",
-                    ));
-                }
                 let dst = self.alloc_reg("rbt", to_ty);
-                let _ = writeln!(self.body, "    mov.b32 {dst}, {v};");
+                match (val.ty.as_str(), to_ty) {
+                    ("f16", "f16") => {
+                        let _ = writeln!(self.body, "    mov.b16 {dst}, {v};");
+                    }
+                    ("f16", _) => {
+                        let vr = self.materialize_reg(v, "b16");
+                        let z = self.alloc_reg("rz", "b16");
+                        let _ = writeln!(self.body, "    mov.b16 {z}, 0;");
+                        let _ = writeln!(self.body, "    mov.b32 {dst}, {{{vr}, {z}}};");
+                    }
+                    (_, "f16") => {
+                        let vr = self.materialize_reg(v, &val.ty);
+                        let lo = self.alloc_reg("rlo", "b16");
+                        let hi = self.alloc_reg("rhi", "b16");
+                        let _ = writeln!(self.body, "    mov.b32 {{{lo}, {hi}}}, {vr};");
+                        let _ = writeln!(self.body, "    mov.b16 {dst}, {lo};");
+                    }
+                    _ => {
+                        let _ = writeln!(self.body, "    mov.b32 {dst}, {v};");
+                    }
+                }
                 Ok(PtxVal::scalar(dst, to_ty))
             }
             GpuExpr::Select { cond, then_val, else_val } => {
