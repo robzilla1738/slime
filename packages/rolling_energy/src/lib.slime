@@ -1,0 +1,41 @@
+//! Calculate the exact sum of squared signed 16-bit samples for every complete sliding window in linear time. Width must fit the input and lie in 1 through 17179869183. Supply one u64 per window. Check shape and capacity before writing. Return window count.
+
+@copy
+pub enum RollingEnergyError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn square(x: i16) -> u64 {
+    (x.to_i32()*x.to_i32()).to_u64()
+}
+
+@no_alloc
+pub fn energy(values: [i16], width: usize, mut dst: [u64]) -> Result<usize, RollingEnergyError> {
+    if width == 0usize || width > values.len() { return Err(.InvalidShape) }
+    if width.to_u64() > 17179869183u64 { return Err(.Overflow) }
+    let count = values.len()-width+1usize
+    if dst.len() < count { return Err(.Capacity) }
+    let mut total = 0u64
+    for i in 0usize..values.len() {
+        if i >= width { total -= square(values[i-width]) }
+        total += square(values[i])
+        if i+1usize >= width { dst[i+1usize-width] = total }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut out = [0u64; 2]
+    assert energy([3i16,-4i16,0i16],2usize,mut out)? == 2usize
+    assert out[0usize] == 25u64 && out[1usize] == 16u64
+}
+
+test "boundaries" {
+    let mut out = [1u64; 1]
+    assert energy([-32768i16; 4],4usize,mut out)? == 1usize
+    assert out[0usize] == 4294967296u64
+    assert energy([1i16],2usize,mut out).is_err()
+}

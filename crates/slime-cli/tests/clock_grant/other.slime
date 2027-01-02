@@ -1,0 +1,3 @@
+test "file access" uses { Fs } {
+    let _ = Fs.exists("nothing")
+}

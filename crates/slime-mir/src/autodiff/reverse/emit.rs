@@ -1162,6 +1162,8 @@ pub(super) fn remap_stmt_basic(
                 Rvalue::SliceOffset { base, sub } => Rvalue::SliceOffset { base: map_place(base, map_local), sub: map_place(sub, map_local) },
                 Rvalue::Len(p) => Rvalue::Len(map_place(p, map_local)),
                 Rvalue::TableLen { table } => Rvalue::TableLen { table: map_place(table, map_local) },
+                Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity { table: map_place(table, map_local) },
+                Rvalue::TableMetric { table, metric } => Rvalue::TableMetric { metric: *metric, table: map_place(table, map_local) },
                 Rvalue::BufferView { table, mutable } => Rvalue::BufferView { table: map_place(table, map_local), mutable: *mutable },
                 Rvalue::FreezeBuffer { table } => Rvalue::FreezeBuffer { table: map_place(table, map_local) },
                 Rvalue::TableContains { table, handle } => Rvalue::TableContains { table: map_place(table, map_local), handle: op_map(handle) },

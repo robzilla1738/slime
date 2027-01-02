@@ -1,0 +1,43 @@
+//! Quote one POSIX shell argument as a single-quoted byte string. An embedded apostrophe closes the quotes, emits an escaped apostrophe and resumes quoting. NUL is rejected. Returns bytes written, discarding the prefix on error is the caller’s responsibility.
+
+@copy
+pub enum ShellQuoteError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn quote(arg: [u8], mut dst: [u8]) -> Result<usize, ShellQuoteError> {
+    if dst.len() < 2usize { return Err(.Capacity) }
+    dst[0usize] = 39u8
+    let mut p = 1usize
+    for i in 0usize..arg.len() {
+        let ch = arg[i]
+        if ch == 0u8 { return Err(.InvalidInput) }
+        if ch == 39u8 {
+            if dst.len() - p < 5usize { return Err(.Capacity) }
+            dst[p] = 39u8
+            dst[p+1usize] = 92u8
+            dst[p+2usize] = 39u8
+            p += 3usize
+        }
+        if dst.len() - p < 2usize { return Err(.Capacity) }
+        dst[p] = ch
+        p += 1usize
+    }
+    dst[p] = 39u8
+    Ok(p + 1usize)
+}
+
+test "example" {
+    let mut out = [0u8; 8]
+    assert quote([97u8, 39u8, 98u8], mut out)? == 8usize
+    assert out[3usize] == 92u8
+}
+
+test "boundaries" {
+    let mut out = [0u8; 4]
+    assert quote([0u8], mut out).is_err()
+    assert quote([39u8], mut out).is_err()
+    assert quote([0u8; 0], mut out).is_ok()
+}

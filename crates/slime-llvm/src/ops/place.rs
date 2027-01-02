@@ -546,26 +546,40 @@ impl<'a> FnEmitter<'a> {
             }
             Operand::Copy(p) | Operand::Move(p) => {
                 let (ptr, ty, place_shape) = self.resolve_place_shaped(p, view::Access::Read, &mut None)?;
-                if is_zst(self.m, &ty, self.opts.target) {
-                    return Ok(("zeroinitializer".into(), ty));
-                }
-                let shape = place_shape
-                    .filter(|_| ty.is_int_or_int_array() || matches!(&ty, Type::Array(..) | Type::Tuple(_)));
-                let lty = shaped_storage_type(self.m, &ty, shape.as_ref());
-                let (_, al) = shaped_storage_layout(self.m, &ty, self.opts.target, shape.as_ref());
-                let alias_suffix = self.tbaa.alias_suffix_for_place(p);
-                let t = self.next_tmp();
-                let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}, align {}{alias_suffix}", al.max(1));
-                let val = match shape {
-                    Some(ref s) => self.convert_storage_shape(&t, &ty, s, true),
-                    None => t,
-                };
-                if matches!(op, Operand::Move(_)) && self.m.type_needs_drop(&ty) {
-                    let _ = writeln!(self.out, "  store {lty} zeroinitializer, ptr {ptr}, align {}{alias_suffix}", al.max(1));
-                }
+                let val = self.load_resolved(p, &ptr, &ty, place_shape, matches!(op, Operand::Move(_)));
                 Ok((val, ty))
             }
         }
+    }
+
+    /// Load through an already checked address. Swap must resolve each
+    /// projection once and snapshot both values before either store.
+    pub(crate) fn load_resolved(
+        &mut self,
+        p: &Place,
+        ptr: &str,
+        ty: &Type,
+        place_shape: Option<NarrowShape>,
+        moving: bool,
+    ) -> String {
+        if is_zst(self.m, ty, self.opts.target) {
+            return "zeroinitializer".into();
+        }
+        let shape = place_shape
+            .filter(|_| ty.is_int_or_int_array() || matches!(ty, Type::Array(..) | Type::Tuple(_)));
+        let lty = shaped_storage_type(self.m, ty, shape.as_ref());
+        let (_, al) = shaped_storage_layout(self.m, ty, self.opts.target, shape.as_ref());
+        let alias_suffix = self.tbaa.alias_suffix_for_place(p);
+        let t = self.next_tmp();
+        let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}, align {}{alias_suffix}", al.max(1));
+        let val = match shape {
+            Some(ref s) => self.convert_storage_shape(&t, ty, s, true),
+            None => t,
+        };
+        if moving && self.m.type_needs_drop(ty) {
+            let _ = writeln!(self.out, "  store {lty} zeroinitializer, ptr {ptr}, align {}{alias_suffix}", al.max(1));
+        }
+        val
     }
 
     pub(crate) fn store_place(&mut self, place: &Place, ptr: &str, ty: &Type, val: &str) {

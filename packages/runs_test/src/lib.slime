@@ -1,0 +1,36 @@
+//! Return the observed number of runs, longest run and count of ones for a binary sequence. These are the sample statistics for a runs test. Empty input returns three zeros. Reject bytes other than 0 and 1.
+
+@copy
+pub enum RunsTestError {
+    InvalidInput,
+}
+
+@no_alloc
+pub fn runs(data: [u8]) -> Result<(usize,usize,usize), RunsTestError> {
+    let mut count = 0usize
+    let mut best = 0usize
+    let mut length = 0usize
+    let mut ones = 0usize
+    for i in 0usize..data.len() {
+        if data[i] > 1u8 { return Err(.InvalidInput) }
+        if data[i] == 1u8 { ones += 1usize }
+        if i == 0usize || data[i] != data[i-1usize] {
+            count += 1usize
+            length = 0usize
+        }
+        length += 1usize
+        if length > best { best = length }
+    }
+    Ok((count,best,ones))
+}
+
+test "example" {
+    let (r,m,k) = runs([1u8,1u8,0u8,1u8,1u8,1u8])?
+    assert r == 3usize && m == 3usize && k == 5usize
+}
+
+test "boundaries" {
+    assert runs([0u8,2u8]).is_err()
+    let (r,m,k) = runs([0u8;9])?
+    assert r == 1usize && m == 9usize && k == 0usize
+}

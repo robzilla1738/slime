@@ -1,0 +1,43 @@
+//! Return the lowest starting byte offset among all lexicographically minimal rotations. Empty input returns zero. Useful for comparing cyclic samples or canonicalizing circular identifiers. Linear time, constant space.
+
+@no_alloc
+fn at(src: [u8], start: usize, offset: usize) -> u8 {
+    let tail = src.len() - start
+    if offset >= tail { return src[offset - tail] }
+    src[start + offset]
+}
+
+@no_alloc
+pub fn minimum(src: [u8]) -> usize {
+    let n = src.len()
+    let mut a = 0usize
+    let mut b = 1usize
+    let mut k = 0usize
+    // Each mismatch rules out k+1 rotations on the losing side.
+    while a < n && b < n && k < n {
+        let x = at(src, a, k)
+        let y = at(src, b, k)
+        if x == y { k += 1usize; continue }
+        if x > y {
+            if k >= n - a - 1usize { return b }
+            a += k + 1usize
+            if a == b { a += 1usize }
+        } else {
+            if k >= n - b - 1usize { return a }
+            b += k + 1usize
+            if b == a { b += 1usize }
+        }
+        k = 0usize
+    }
+    if a < b { a } else { b }
+}
+
+test "example" {
+    assert minimum([3u8, 2u8, 1u8, 3u8, 1u8]) == 2usize
+}
+
+test "periodic ties use first offset" {
+    assert minimum([2u8, 1u8, 2u8, 1u8]) == 1usize
+    assert minimum("".as_bytes()) == 0usize
+    assert minimum("bbba".as_bytes()) == 3usize
+}

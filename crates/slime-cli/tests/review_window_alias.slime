@@ -1,0 +1,14 @@
+// Two overlapping writes through a loan use the latest contents, leaving both ends intact.
+fn update(mut row: [u8]) {
+    row[1usize..5usize].fill(46u8)
+    row[3usize..6usize].fill(101u8)
+}
+
+pub fn main() -> i32 {
+    let mut row = [11u8, 9u8, 8u8, 7u8, 6u8, 5u8, 19u8]
+    update(mut row.as_mut_slice())
+    if row[0usize] != 11u8 || row[6usize] != 19u8 { return 1i32 }
+    if row[1usize] != 46u8 || row[2usize] != 46u8 { return 2i32 }
+    if row[3usize] != 101u8 || row[4usize] != 101u8 || row[5usize] != 101u8 { return 3i32 }
+    0i32
+}

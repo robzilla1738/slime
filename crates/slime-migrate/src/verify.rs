@@ -242,7 +242,7 @@ fn count_json_diagnostics(stdout: &str) -> usize {
     }
 }
 
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Str(String),
@@ -253,7 +253,7 @@ enum JsonVal {
 
 const MAX_JSON_DEPTH: usize = 64;
 
-fn parse_json_strict(input: &str) -> Result<JsonVal, ()> {
+pub(crate) fn parse_json_strict(input: &str) -> Result<JsonVal, ()> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,

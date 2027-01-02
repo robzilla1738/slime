@@ -1,0 +1,37 @@
+//! Compute the length of the longest common subsequence of two byte sequences. Matches may skip bytes. Supply at least the length of the second input plus one usize cells. Put the shorter input second to minimize scratch. Time is proportional to the product of the lengths.
+
+@copy
+pub enum LcsSequenceError {
+    Capacity,
+}
+
+@no_alloc
+pub fn common_length(a: [u8], b: [u8], mut row: [usize]) -> Result<usize, LcsSequenceError> {
+    if row.len() <= b.len() { return Err(.Capacity) }
+    for j in 0usize..b.len() + 1usize { row[j] = 0usize }
+    for i in 0usize..a.len() {
+        let mut diagonal = 0usize
+        for j in 0usize..b.len() {
+            let above = row[j + 1usize]
+            if a[i] == b[j] {
+                row[j + 1usize] = diagonal + 1usize
+            } else if row[j] > above {
+                row[j + 1usize] = row[j]
+            }
+            diagonal = above
+        }
+    }
+    Ok(row[b.len()])
+}
+
+test "example" {
+    let mut row = [0usize; 5]
+    assert common_length("banana".as_bytes(), "anba".as_bytes(), mut row)? == 3usize
+}
+
+test "short row remains untouched and scratch can be reused" {
+    let mut row = [99usize; 3]
+    assert common_length("a".as_bytes(), "aba".as_bytes(), mut row).is_err()
+    assert row[0usize] == 99usize
+    assert common_length("".as_bytes(), "ab".as_bytes(), mut row)? == 0usize
+}

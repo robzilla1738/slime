@@ -6,7 +6,7 @@ use std::hash::Hash;
 
 type Parameter = (DefId, usize);
 type Uses = HashMap<Parameter, Storage>;
-type Graph<'a, K> = BTreeMap<K, Vec<(K, &'a str)>>;
+type Graph<K, L> = BTreeMap<K, Vec<(K, L)>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 enum Storage {
@@ -41,7 +41,8 @@ fn walk(ty: &Ty, storage: Storage, uses: &Uses, visit: &mut dyn FnMut(&Ty, Stora
             child(a, Indirect);
             child(b, Indirect);
         }
-        Ty::Tape(t) => child(t, Unused),
+        Ty::Tape(t) | Ty::TypeRef(t) | Ty::View(t) | Ty::MutView(t)
+        | Ty::ColumnsView { elem: t, .. } => child(t, Unused),
         Ty::Run(a, b) => {
             child(a, Unused);
             child(b, Unused);
@@ -51,7 +52,7 @@ fn walk(ty: &Ty, storage: Storage, uses: &Uses, visit: &mut dyn FnMut(&Ty, Stora
             child(b, Unused);
             child(c, Unused);
         }
-        Ty::Fn { params, ret, .. } => {
+        Ty::Fn { params, ret, .. } | Ty::Closure { params, ret, .. } => {
             for (_, arg) in params {
                 child(arg, Unused);
             }
@@ -82,8 +83,8 @@ fn parameter_uses(fields: &[(DefId, &str, Ty)]) -> Uses {
     }
 }
 
-// Find a nonempty path, retaining field and variant names for diagnostics.
-fn path<'a, K: Copy + Ord + Hash>(graph: &Graph<'a, K>, from: K, to: K) -> Option<Vec<&'a str>> {
+// Find a nonempty path, retaining edge labels for diagnostics.
+fn path<K: Copy + Ord + Hash, L: Copy>(graph: &Graph<K, L>, from: K, to: K) -> Option<Vec<L>> {
     let mut pending = vec![from];
     let mut parents = HashMap::new();
     while let Some(node) = pending.pop() {
@@ -108,6 +109,43 @@ fn path<'a, K: Copy + Ord + Hash>(graph: &Graph<'a, K>, from: K, to: K) -> Optio
         }
     }
     None
+}
+
+/// Both nominal types and functions specialize on complete argument lists.
+/// Forwarding or permuting parameters preserves depth. A constructor adds a
+/// layer, but it only grows indefinitely if the wrapped parameter flows back.
+pub(crate) struct SpecializationFlow<L> {
+    edges: Graph<Parameter, ()>,
+    growing: Vec<(Parameter, Parameter, L)>,
+}
+
+impl<L: Copy> SpecializationFlow<L> {
+    pub(crate) fn new() -> Self {
+        Self { edges: Graph::new(), growing: Vec::new() }
+    }
+
+    pub(crate) fn record(&mut self, owner: DefId, target: DefId, args: &[Ty], label: L) {
+        let unused = Uses::new();
+        for (index, arg) in args.iter().enumerate() {
+            let dest = (target, index);
+            walk(arg, Storage::Unused, &unused, &mut |inner, _| {
+                if let Ty::TypeParam(param, _) = inner {
+                    let source = (owner, *param as usize);
+                    self.edges.entry(source).or_default().push((dest, ()));
+                    if !matches!(arg, Ty::TypeParam(..)) {
+                        self.growing.push((source, dest, label));
+                    }
+                }
+            });
+        }
+    }
+
+    pub(crate) fn unbounded(self) -> impl Iterator<Item = (DefId, L)> {
+        self.growing.into_iter().filter_map(move |(source, dest, label)| {
+            (source == dest || path(&self.edges, dest, source).is_some())
+                .then_some((source.0, label))
+        })
+    }
 }
 
 pub(crate) fn check(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
@@ -140,8 +178,7 @@ pub(crate) fn check(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
     fields.sort_by_key(|(id, _, _)| *id);
     let uses = parameter_uses(&fields);
     let mut inline = Graph::new();
-    let mut flow = Graph::new();
-    let mut growing = Vec::new();
+    let mut flow = SpecializationFlow::new();
     for (owner, label, ty) in &fields {
         walk(ty, Storage::Inline, &uses, &mut |t, mode| {
             let Ty::Named(target, args) = t else { return };
@@ -151,20 +188,7 @@ pub(crate) fn check(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
             if mode == Storage::Inline {
                 inline.entry(*owner).or_default().push((*target, *label));
             }
-            // Passing T through preserves its depth. Passing e.g. Option<T>
-            // adds a layer. Only a cycle carrying that layer can grow forever.
-            for (index, arg) in args.iter().enumerate() {
-                let dest = (*target, index);
-                walk(arg, Storage::Unused, &uses, &mut |inner, _| {
-                    if let Ty::TypeParam(param, _) = inner {
-                        let source = (*owner, *param as usize);
-                        flow.entry(source).or_default().push((dest, *label));
-                        if !matches!(arg, Ty::TypeParam(..)) {
-                            growing.push((source, dest, *label));
-                        }
-                    }
-                });
-            }
+            flow.record(*owner, *target, args, *label);
         });
     }
 
@@ -186,10 +210,8 @@ pub(crate) fn check(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
             );
         }
     }
-    for (source, dest, label) in growing {
-        let (owner, _) = source;
-        if !reported.contains(&owner) && path(&flow, dest, source).is_some() {
-            reported.insert(owner);
+    for (owner, label) in flow.unbounded() {
+        if reported.insert(owner) {
             let def = &hir.defs[owner.0 as usize];
             diagnostics.push(
                 Diagnostic::error(format!(

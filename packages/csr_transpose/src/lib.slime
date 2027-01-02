@@ -1,0 +1,55 @@
+//! Transpose a sparse matrix pattern in compressed sparse row format, preserving repeated entries. Supply nondecreasing row offsets from zero through the number of zero-based column indices and a column count. Output concatenates columns + 1 offsets and the sorted original row numbers. Returns slots written. Validates all inputs before writing. Linear in rows, columns and entries.
+
+@copy
+pub enum CsrTransposeError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn transpose(offsets: [usize], indices: [usize], columns: usize, mut out: [usize]) -> Result<usize, CsrTransposeError> {
+    if offsets.len() == 0usize || offsets[0usize] != 0usize || offsets[offsets.len() - 1usize] != indices.len() {
+        return Err(.InvalidShape)
+    }
+    if columns >= out.len() || indices.len() > out.len() - columns - 1usize { return Err(.Capacity) }
+    for i in 1usize..offsets.len() {
+        if offsets[i] < offsets[i - 1usize] { return Err(.InvalidInput) }
+    }
+    for i in 0usize..indices.len() {
+        if indices[i] >= columns { return Err(.InvalidInput) }
+    }
+    let base = columns + 1usize
+    for c in 0usize..base { out[c] = 0usize }
+    for i in 0usize..indices.len() { out[indices[i] + 1usize] += 1usize }
+    for c in 1usize..base { out[c] += out[c - 1usize] }
+    // Fill in reverse, turning each exclusive end into its start.
+    let mut row = offsets.len() - 1usize
+    while row > 0usize {
+        row -= 1usize
+        for i in offsets[row]..offsets[row + 1usize] {
+            let end = indices[i] + 1usize
+            out[end] -= 1usize
+            out[base + out[end]] = row
+        }
+    }
+    for c in 0usize..columns { out[c] = out[c + 1usize] }
+    out[columns] = indices.len()
+    Ok(base + indices.len())
+}
+
+test "example" {
+    let mut out = [0usize; 6]
+    assert transpose([0usize, 2usize, 3usize], [1usize, 0usize, 0usize], 2usize, mut out)? == 6usize
+    assert out[0usize] == 0usize && out[1usize] == 2usize && out[2usize] == 3usize
+    assert out[3usize] == 0usize && out[4usize] == 1usize && out[5usize] == 0usize
+}
+
+test "boundaries" {
+    let mut out = [8usize; 4]
+    assert transpose([0usize, 2usize, 1usize], [0usize], 2usize, mut out).is_err()
+    assert transpose([0usize, 1usize], [2usize], 2usize, mut out).is_err()
+    assert out[0usize] == 8usize
+    let empty: [usize; 0] = []
+    assert transpose([0usize], empty, 0usize, mut out)? == 1usize && out[0usize] == 0usize
+}

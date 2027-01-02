@@ -1,0 +1,368 @@
+//! Compile-time expansion shared by MIR and C. Descriptors live only while
+//! lowering one iteration, so neither backend allocates descriptor objects.
+
+use crate.instantiate.{Instances, concrete_type, specialize_type}
+use crate.ast.{Ast, ExprKind, ItemKind, NO_NODE}
+use crate.check.{schema_type, array_elem_ty, base_type_head, generic_inner, split_top_comma, is_copy_primitive, ty_to_str}
+
+pub struct Descriptor {
+    pub source: u32,
+    pub schema: String,
+    pub binding: String,
+    pub name: String,
+    pub ty: String,
+    pub index: u32,
+    pub start: u32,
+    pub count: u32,
+    pub variant: bool,
+    pub member: usize,
+}
+
+pub fn dispatch(instances: Instances, active: u32, slot: usize, stack: [Descriptor]) -> Option<usize> {
+    let mut i = 0usize
+    while i < instances.calls.len() {
+        if instances.calls[i].caller == active && instances.calls[i].slot == slot {
+            if instances.calls[i].source == NO_NODE { return Some(instances.calls[i].target.to_usize()) }
+            let mut j = stack.len()
+            while j > 0usize {
+                j -= 1usize
+                if stack[j].source == instances.calls[i].source && stack[j].index == instances.calls[i].index {
+                    return Some(instances.calls[i].target.to_usize())
+                }
+            }
+        }
+        i += 1usize
+    }
+    None
+}
+
+fn binding_index(stack: [Descriptor], name: str) -> Option<usize> {
+    let mut i = stack.len()
+    while i > 0usize {
+        i -= 1usize
+        if stack[i].binding.as_str() == name { return Some(i) }
+    }
+    None
+}
+
+pub fn split_array_ty(t: str) -> (String, String) {
+    let inner = t[1usize..t.len() - 1usize]
+    let b = inner.as_bytes()
+    let mut depth = 0u32
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i]
+        if c == 60u8 || c == 40u8 || c == 91u8 { depth += 1u32 }
+        else if c == 62u8 || c == 41u8 || c == 93u8 { if depth > 0u32 { depth -= 1u32 } }
+        else if c == 59u8 && depth == 0u32 {
+            return (String.from(inner[0usize..i]), String.from(inner[i + 1usize..b.len()]))
+        }
+        i += 1usize
+    }
+    (String.from(inner), String.new())
+}
+
+fn find_item(ast: Ast, name: str, variant: bool) -> Option<usize> {
+    let mut ti = 0usize
+    while ti < ast.top_items.len() {
+        let iu = ast.top_items[ti].to_usize()
+        let correct = match ast.items[iu].kind { .Struct => !variant, .Enum => variant, _ => false }
+        if correct && ast.items[iu].name.as_str() == name { return Some(iu) }
+        ti += 1usize
+    }
+    None
+}
+
+pub fn expand_schema(ast: Ast, eu: usize, stack: [Descriptor], instances: Instances, active: u32) -> Option<Vec<Descriptor>> {
+    let iter = ast.exprs[eu].a.to_usize()
+    if iter >= ast.exprs.len() || !match ast.exprs[iter].kind { .Field => true, _ => false } { return None }
+    let base = ast.exprs[iter].a.to_usize()
+    if base >= ast.exprs.len() { return None }
+    let variants = ast.exprs[iter].text == "variants"
+    let target_type = schema_type(ast, base)
+    let base_name = concrete_type(ast, instances, active, target_type.as_str())
+    let mut schema = base_name.clone()
+    let target = base_name.as_str()
+    let (first, count) = match binding_index(stack, target) {
+        Some(k) => {
+            if !stack[k].variant || variants { return None }
+            schema = stack[k].schema.clone()
+            (stack[k].start, stack[k].count)
+        }
+        None => match find_item(ast, base_type_head(target), variants) {
+            Some(i) => {
+                (ast.items[i].fields_start, ast.items[i].fields_len)
+            }
+            None => return None,
+        },
+    }
+    if count > 1024u32 { return None }
+    let owner = match find_item(ast, base_type_head(schema.as_str()), variants || schema != base_name) {
+        Some(i) => i,
+        None => return None,
+    }
+    let args = split_top_comma(generic_inner(schema.as_str()))
+    if args.len() != ast.items[owner].ty_params_len.to_usize() { return None }
+    let pat = ast.exprs[eu].u32_val.to_usize()
+    let mut out: Vec<Descriptor> = Vec.new()
+    // Consumers pop descriptors in declaration order.
+    let mut i = count
+    while i > 0u32 {
+        i -= 1u32
+        let k = (first + i).to_usize()
+        let binding = ast.pats[pat].name.clone()
+        if variants {
+            out.push(Descriptor {
+                source: eu.to_u32(), schema: schema.clone(),
+                binding: binding, name: ast.variants[k].name.clone(), ty: String.new(), index: i,
+                start: ast.variants[k].fields_start, count: ast.variants[k].fields_len, variant: true, member: k,
+            })
+        } else {
+            let raw = ty_to_str(ast, ast.fields[k].ty)
+            out.push(Descriptor {
+                source: eu.to_u32(), schema: schema.clone(),
+                binding: binding, name: ast.fields[k].name.clone(),
+                ty: specialize_type(ast, owner, args.as_slice(), raw.as_str()),
+                index: i, start: 0u32, count: 0u32, variant: false, member: k,
+            })
+        }
+    }
+    Some(out)
+}
+
+// Plan default construction once, then lower this typed shape through
+// the normal aggregate operations of each backend.
+@copy
+pub enum DefaultKind { Scalar, Collection, Struct, Variant, Tuple, Array }
+
+pub struct DefaultNode {
+    pub kind: DefaultKind,
+    pub ty: String,
+    pub name: String,
+    pub tag: u32,
+    pub labels: Vec<String>,
+    pub children: Vec<DefaultNode>,
+}
+
+fn empty_default(ty: str, kind: DefaultKind, name: str, tag: u32) -> DefaultNode {
+    DefaultNode { kind: kind, ty: String.from(ty), name: String.from(name), tag: tag,
+                  labels: Vec.new(), children: Vec.new() }
+}
+
+fn default_members(ast: Ast, mut stack: Vec<usize>, ty: str, item: usize, index: u32) -> Option<DefaultNode> {
+    let variant = index != NO_NODE
+    let vi = if variant { (ast.items[item].fields_start + index).to_usize() } else { 0usize }
+    let mut node = if variant { empty_default(ty, .Variant, ast.variants[vi].name.as_str(), index) }
+        else { empty_default(ty, .Struct, base_type_head(ty), 0u32) }
+    let start = if variant { ast.variants[vi].fields_start } else { ast.items[item].fields_start }
+    let count = if variant { ast.variants[vi].fields_len } else { ast.items[item].fields_len }
+    let args = split_top_comma(generic_inner(ty))
+    if args.len() != ast.items[item].ty_params_len.to_usize() { return None }
+    let mut i = 0u32
+    while i < count {
+        let slot = (start + i).to_usize()
+        let raw = ty_to_str(ast, ast.fields[slot].ty)
+        let field = specialize_type(ast, item, args.as_slice(), raw.as_str())
+        let child = default_value(ast, mut stack, field.as_str())?
+        node.children.push(take child)
+        node.labels.push(ast.fields[slot].name.clone())
+        i += 1u32
+    }
+    Some(node)
+}
+
+fn default_enum(ast: Ast, mut stack: Vec<usize>, ty: str, item: usize) -> Option<DefaultNode> {
+    let count = ast.items[item].fields_len
+    let mut i = 0u32
+    while i < count {
+        let v = (ast.items[item].fields_start + i).to_usize()
+        if !ast.variants[v].is_struct && !ast.variants[v].is_tuple {
+            return default_members(ast, mut stack, ty, item, i)
+        }
+        i += 1u32
+    }
+    i = 0u32
+    while i < count {
+        if let Some(result) = default_members(ast, mut stack, ty, item, i) { return Some(result) }
+        i += 1u32
+    }
+    None
+}
+
+fn default_value(ast: Ast, mut stack: Vec<usize>, ty: str) -> Option<DefaultNode> {
+    if ty == "()" || ty == "bool" || ty == "str" || ty == "i32" || ty == "u32" ||
+       ty == "i64" || ty == "u64" || ty == "f32" || ty == "f64" {
+        return Some(empty_default(ty, .Scalar, "", 0u32))
+    }
+    if ty == "String" || ty.starts_with("Vec<") || ty.starts_with("Map<") {
+        return Some(empty_default(ty, .Collection, base_type_head(ty), 0u32))
+    }
+    if ty.starts_with("Option<") { return Some(empty_default(ty, .Variant, "None", 0u32)) }
+    if ty.starts_with("[") {
+        let (element, length) = split_array_ty(ty)
+        if length.len() == 0usize { return None }
+        let mut array = empty_default(ty, .Array, length.as_str(), 0u32)
+        let value = default_value(ast, mut stack, element.as_str())?
+        array.children.push(take value)
+        return Some(array)
+    }
+    if ty.starts_with("(") {
+        let fields = split_top_comma(ty[1usize..ty.len() - 1usize])
+        let mut tuple = empty_default(ty, .Tuple, "", 0u32)
+        let mut i = 0usize
+        while i < fields.len() {
+            let child = default_value(ast, mut stack, fields[i].as_str())?
+            tuple.children.push(take child)
+            i += 1usize
+        }
+        return Some(tuple)
+    }
+    let base = base_type_head(ty)
+    let structure = find_item(ast, base, false)
+    let item = match structure { Some(k) => k, None => find_item(ast, base, true)? }
+    let mut i = 0usize
+    while i < stack.len() {
+        if stack[i] == item { return None }
+        i += 1usize
+    }
+    stack.push(item)
+    let result = if structure.is_some() { default_members(ast, mut stack, ty, item, NO_NODE) }
+        else { default_enum(ast, mut stack, ty, item) }
+    let _ = stack.pop()
+    result
+}
+
+pub fn descriptor_default(ast: Ast, eu: usize, descriptors: [Descriptor], result: str) -> Option<DefaultNode> {
+    if !result.starts_with("Option<") { return None }
+    let receiver = ast.exprs[eu].a.to_usize()
+    if receiver >= ast.exprs.len() || !match ast.exprs[receiver].kind { .Path => true, _ => false } { return None }
+    let k = binding_index(descriptors, ast.exprs[receiver].text.as_str())?
+    let target = generic_inner(result)
+    let mut stack: Vec<usize> = Vec.new()
+    let built: Option<DefaultNode> = if descriptors[k].variant {
+        if (ast.exprs[eu].text == "make_unit" && descriptors[k].count != 0u32) || descriptors[k].schema.as_str() != target {
+            None
+        } else {
+            let item = find_item(ast, base_type_head(target), true)?
+            stack.push(item)
+            default_members(ast, mut stack, target, item, descriptors[k].index)
+        }
+    } else if descriptors[k].ty.as_str() == target {
+        default_value(ast, mut stack, target)
+    } else { None }
+    if let Some(value) = built {
+        let mut some = empty_default(result, .Variant, "Some", 1u32)
+        some.children.push(take value)
+        return Some(some)
+    }
+    Some(empty_default(result, .Variant, "None", 0u32))
+}
+
+pub fn projection(ast: Ast, eu: usize, stack: [Descriptor]) -> String {
+    let child = ast.exprs[eu].b.to_usize()
+    if child < ast.exprs.len() {
+        match binding_index(stack, ast.exprs[child].text.as_str()) {
+            Some(i) => return stack[i].name.clone(),
+            None => {}
+        }
+    }
+    ast.exprs[eu].text.clone()
+}
+
+fn copy_field(ast: Ast, ty: str) -> bool {
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return copy_field(ast, generic_inner(ty)) }
+    let name = base_type_head(ty)
+    match find_item(ast, name, false) {
+        Some(i) => ast.items[i].is_copy,
+        None => match find_item(ast, name, true) { Some(i) => ast.items[i].is_copy, None => false },
+    }
+}
+
+// Only metadata reads and literals are constant here. A runtime operand on
+// the left of && or || may have effects even if the right side is known.
+fn metadata_literal(ast: Ast, eid: u32, stack: [Descriptor]) -> Option<(String, String)> {
+    let i = eid.to_usize()
+    match ast.exprs[i].kind {
+        .Field => property(ast, i, stack),
+        .Str => Some((String.from("str"), ast.exprs[i].text.clone())),
+        .RawStr => Some((String.from("str"), ast.exprs[i].text.clone())),
+        .Bool => Some((String.from("bool"), String.from(if ast.exprs[i].bool_val { "true" } else { "false" }))),
+        _ => None,
+    }
+}
+
+pub fn metadata_condition(ast: Ast, eid: u32, stack: [Descriptor]) -> Option<bool> {
+    let i = eid.to_usize()
+    let op = ast.exprs[i].u32_val
+    let a = ast.exprs[i].a
+    let b = ast.exprs[i].b
+    match ast.exprs[i].kind {
+        .Unary => {
+            if op != 1u32 { return None }
+            let value = metadata_condition(ast, a, stack)?
+            Some(!value)
+        },
+        .Binary => {
+            if op == 0u32 || op == 1u32 {
+                let left = metadata_condition(ast, a, stack)?
+                if left == (op == 0u32) { return Some(left) }
+                return metadata_condition(ast, b, stack)
+            }
+            if op != 2u32 && op != 3u32 { return None }
+            let (lt, lv) = metadata_literal(ast, a, stack)?
+            let (rt, rv) = metadata_literal(ast, b, stack)?
+            if lt != rt { return None }
+            Some((lv == rv) == (op == 2u32))
+        },
+        _ => {
+            let (ty, value) = metadata_literal(ast, eid, stack)?
+            if ty == "bool" { Some(value == "true") } else { None }
+        },
+    }
+}
+
+pub fn property(ast: Ast, eu: usize, stack: [Descriptor]) -> Option<(String, String)> {
+    let receiver = ast.exprs[eu].a.to_usize()
+    if receiver >= ast.exprs.len() || ast.exprs[eu].b != NO_NODE { return None }
+    let i = match binding_index(stack, ast.exprs[receiver].text.as_str()) {
+        Some(k) => k,
+        None => return None,
+    }
+    let field_name = ast.exprs[eu].text.clone()
+    let key = field_name.as_str()
+    if key == "name" { return Some((String.from("str"), stack[i].name.clone())) }
+    if key == "ty" { return Some((String.from("str"), stack[i].ty.clone())) }
+    if key == "index" || key == "field_count" {
+        let mut s = String.new()
+        let n = if key == "index" { stack[i].index } else { stack[i].count }
+        s.push_u64_dec(n.to_u64())
+        return Some((String.from(if stack[i].variant && key == "index" { "u32" } else { "usize" }), s))
+    }
+    let ty = stack[i].ty.as_str()
+    if key == "element_ty" || key == "key_ty" {
+        let mut value = String.new()
+        if key == "element_ty" && ty.starts_with("[") { value = array_elem_ty(ty) }
+        else if ty.starts_with("Map<") {
+            let parts = split_top_comma(generic_inner(ty))
+            if parts.len() == 2usize { value = parts[if key == "key_ty" { 0usize } else { 1usize }].clone() }
+        } else if key == "element_ty" && (ty.starts_with("Vec<") || ty.starts_with("Option<")) {
+            value = String.from(generic_inner(ty))
+        }
+        return Some((String.from("str"), value))
+    }
+    let flag = if stack[i].variant {
+        if key == "is_struct" { ast.variants[stack[i].member].is_struct }
+        else if key == "is_tuple" { ast.variants[stack[i].member].is_tuple }
+        else { return None }
+    } else if key == "is_pub" { ast.fields[stack[i].member].is_pub }
+        else if key == "is_vector" { ty.starts_with("Vec<") }
+        else if key == "is_array" { ty.starts_with("[") && ty.contains(";") }
+        else if key == "is_map" { ty.starts_with("Map<") }
+        else if key == "is_copy" { copy_field(ast, ty) }
+        else if key == "is_option" { ty.starts_with("Option<") }
+        else if key == "is_struct" || key == "is_enum" {
+            match find_item(ast, base_type_head(ty), key == "is_enum") { Some(_) => true, None => false }
+        } else { return None }
+    Some((String.from("bool"), String.from(if flag { "true" } else { "false" })))
+}

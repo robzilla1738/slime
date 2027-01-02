@@ -1,0 +1,14 @@
+fn sort_window(mut x: [u64], key: u64) {
+    let mut z: mut [u64] = x[1usize..5usize]
+    z.sort_by(|a,b| (a ^ key) < (b ^ key))
+}
+
+pub fn main() -> i32 {
+    let mut x = [88u64, 13u64, 11u64, 15u64, 12u64, 99u64]
+    let start = heap_allocs()
+    sort_window(mut x, 3u64)
+    if x[0usize] != 88u64 || x[5usize] != 99u64 { return 1i32 }
+    if x[1usize] != 11u64 || x[2usize] != 15u64 || x[3usize] != 13u64 || x[4usize] != 12u64 { return 2i32 }
+    if heap_allocs() != start { return 3i32 }
+    0i32
+}

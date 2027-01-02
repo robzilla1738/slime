@@ -1,0 +1,164 @@
+//! H.264 §8.5.9 and §8.5.13, 8x8 luma with intra and inter scaling matrices.
+
+use super.common.{MediaError, media_err}
+
+use super.nal.{Bits}
+use super.avc_cabac.{SCAN}
+use super.avc_tables.{SCAN8}
+
+// H.264 tables 7-3 and 7-4, default weights in raster order.
+const DEFAULT4: [[u8; 16]; 2] = [
+    [6u8,13u8,20u8,28u8, 13u8,20u8,28u8,32u8, 20u8,28u8,32u8,37u8, 28u8,32u8,37u8,42u8],
+    [10u8,14u8,20u8,24u8, 14u8,20u8,24u8,27u8, 20u8,24u8,27u8,30u8, 24u8,27u8,30u8,34u8],
+]
+const DEFAULT8: [[u8; 64]; 2] = [
+    [
+        6u8,10u8,13u8,16u8,18u8,23u8,25u8,27u8,
+        10u8,11u8,16u8,18u8,23u8,25u8,27u8,29u8,
+        13u8,16u8,18u8,23u8,25u8,27u8,29u8,31u8,
+        16u8,18u8,23u8,25u8,27u8,29u8,31u8,33u8,
+        18u8,23u8,25u8,27u8,29u8,31u8,33u8,36u8,
+        23u8,25u8,27u8,29u8,31u8,33u8,36u8,38u8,
+        25u8,27u8,29u8,31u8,33u8,36u8,38u8,40u8,
+        27u8,29u8,31u8,33u8,36u8,38u8,40u8,42u8,
+    ],
+    [
+        9u8,13u8,15u8,17u8,19u8,21u8,22u8,24u8,
+        13u8,13u8,17u8,19u8,21u8,22u8,24u8,25u8,
+        15u8,17u8,19u8,21u8,22u8,24u8,25u8,27u8,
+        17u8,19u8,21u8,22u8,24u8,25u8,27u8,28u8,
+        19u8,21u8,22u8,24u8,25u8,27u8,28u8,30u8,
+        21u8,22u8,24u8,25u8,27u8,28u8,30u8,32u8,
+        22u8,24u8,25u8,27u8,28u8,30u8,32u8,33u8,
+        24u8,25u8,27u8,28u8,30u8,32u8,33u8,35u8,
+    ],
+]
+
+@copy
+pub struct Scaling {
+    present: bool,
+    pub small: [[u8; 16]; 6],
+    pub large: [[u8; 64]; 2],
+}
+
+impl Scaling {
+    pub fn flat() -> Scaling {
+        Scaling { present: false, small: [[16u8; 16]; 6], large: [[16u8; 64]; 2] }
+    }
+
+    fn default_list(mut self, index: usize) {
+        if index < 6usize { self.small[index] = DEFAULT4[index / 3usize] }
+        else { self.large[index - 6usize] = DEFAULT8[index - 6usize] }
+    }
+
+    fn read_list(mut self, mut b: Bits, index: usize) -> Result<(), MediaError> {
+        let count = if index < 6usize { 16usize } else { 64usize }
+        let mut last = 8i32
+        let mut next = 8i32
+        for i in 0usize..count {
+            if next != 0i32 {
+                let delta = b.se()
+                if b.failed || delta < -128i32 || delta > 127i32 {
+                    return Err(media_err(.InvalidHeader, b.pos / 8usize, 2072u32))
+                }
+                next = (last + delta + 256i32) % 256i32
+                if i == 0usize && next == 0i32 { self.default_list(index); return Ok(()) }
+                if next != 0i32 { last = next }
+            }
+            if index < 6usize { self.small[index][SCAN[i]] = last.to_u8() }
+            else { self.large[index - 6usize][SCAN8[i]] = last.to_u8() }
+        }
+        Ok(())
+    }
+
+    pub fn read(mut self, mut b: Bits, transform8: bool) -> Result<(), MediaError> {
+        if !b.flag() { return Ok(()) }
+        let count = if transform8 { 8usize } else { 6usize }
+        for i in 0usize..count {
+            if b.flag() { self.read_list(mut b, i)? }
+            else if i < 6usize && i % 3usize != 0usize {
+                // Missing chroma lists copy the preceding component's weights.
+                self.small[i] = self.small[i - 1usize]
+            } else if !self.present {
+                // Rule A selects a default. Under rule B the existing SPS
+                // weights of each luma list remain in place.
+                self.default_list(i)
+            }
+        }
+        self.present = true
+        Ok(())
+    }
+}
+
+// Select a column of the inverse quantization matrix by 4x4 periodicity.
+const COLUMN: [usize; 16] = [
+    0usize, 3usize, 4usize, 3usize,
+    3usize, 1usize, 5usize, 1usize,
+    4usize, 5usize, 2usize, 5usize,
+    3usize, 1usize, 5usize, 1usize,
+]
+const LEVEL: [i64; 36] = [
+    20i64, 18i64, 32i64, 19i64, 25i64, 24i64,
+    22i64, 19i64, 35i64, 21i64, 28i64, 26i64,
+    26i64, 23i64, 42i64, 24i64, 33i64, 31i64,
+    28i64, 25i64, 45i64, 26i64, 35i64, 33i64,
+    32i64, 28i64, 51i64, 30i64, 40i64, 38i64,
+    36i64, 32i64, 58i64, 34i64, 46i64, 43i64,
+]
+
+fn butterfly(mut block: [i64; 64], i: usize, step: usize) {
+    let d0 = block[i]
+    let d1 = block[i + step]
+    let d2 = block[i + 2usize * step]
+    let d3 = block[i + 3usize * step]
+    let d4 = block[i + 4usize * step]
+    let d5 = block[i + 5usize * step]
+    let d6 = block[i + 6usize * step]
+    let d7 = block[i + 7usize * step]
+    let e0 = d0 + d4
+    let e1 = d5 - d3 - d7 - (d7 >> 1u32)
+    let e2 = d0 - d4
+    let e3 = d1 + d7 - d3 - (d3 >> 1u32)
+    let e4 = (d2 >> 1u32) - d6
+    let e5 = d7 - d1 + d5 + (d5 >> 1u32)
+    let e6 = d2 + (d6 >> 1u32)
+    let e7 = d3 + d5 + d1 + (d1 >> 1u32)
+    let f0 = e0 + e6
+    let f1 = e1 + (e7 >> 2u32)
+    let f2 = e2 + e4
+    let f3 = e3 + (e5 >> 2u32)
+    let f4 = e2 - e4
+    let f5 = (e3 >> 2u32) - e5
+    let f6 = e0 - e6
+    let f7 = e7 - (e1 >> 2u32)
+    block[i] = f0 + f7
+    block[i + step] = f2 + f5
+    block[i + 2usize * step] = f4 + f3
+    block[i + 3usize * step] = f6 + f1
+    block[i + 4usize * step] = f6 - f1
+    block[i + 5usize * step] = f4 - f3
+    block[i + 6usize * step] = f2 - f5
+    block[i + 7usize * step] = f0 - f7
+}
+
+pub fn add8(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, qp: i32,
+            mut block: [i64; 64], weights: [u8; 64]) -> Result<(), MediaError> {
+    let row = (qp % 6i32).to_usize() * 6usize
+    for i in 0usize..64usize {
+        let factor = LEVEL[row + COLUMN[i / 8usize % 4usize * 4usize + i % 4usize]]
+        let level = block[i] * factor * weights[i].to_i64()
+        let value = ((level << (qp / 6i32).to_u32()) + 32i64) >> 6u32
+        if value < -32768i64 || value > 32767i64 {
+            return Err(media_err(.InvalidData, y * stride + x, 2003u32))
+        }
+        block[i] = value
+    }
+    for i in 0usize..8usize { butterfly(mut block, i * 8usize, 1usize) }
+    for i in 0usize..8usize { butterfly(mut block, i, 8usize) }
+    for i in 0usize..64usize {
+        let pos = (y + i / 8usize) * stride + x + i % 8usize
+        let value = plane[pos].to_i64() + ((block[i] + 32i64) >> 6u32)
+        plane[pos] = if value < 0i64 { 0u8 } else if value > 255i64 { 255u8 } else { value.to_u8() }
+    }
+    Ok(())
+}

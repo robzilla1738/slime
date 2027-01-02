@@ -1,0 +1,241 @@
+//! AV1 §7.10.4 and §7.11.3.5–8. Estimate an affine model from motion
+//! samples, then resample each 8x8 prediction by two shear filters.
+use super.av1_samples.{read_sample}
+use super.av1_inter_tables.{WARP}
+
+@copy
+pub struct Warp {
+    pub valid: bool,
+    xx: i64,
+    xy: i64,
+    yx: i64,
+    yy: i64,
+    tx: i64,
+    ty: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+@copy
+struct Point {
+    x: i64,
+    y: i64,
+    dx: i64,
+    dy: i64,
+}
+
+@copy
+pub struct Samples {
+    values: [Point; 8],
+    pub count: usize,
+    scanned: usize,
+    center: Point,
+    threshold: i64,
+}
+
+fn abs(x: i64) -> i64 { if x < 0i64 { -x } else { x } }
+
+fn clamp(x: i64, low: i64, high: i64) -> i64 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+fn point(x: usize, y: usize, w: usize, h: usize, dx: i32, dy: i32) -> Point {
+    Point { x: (x * 4usize + w * 2usize - 1usize).to_i64(),
+            y: (y * 4usize + h * 2usize - 1usize).to_i64(),
+            dx: dx.to_i64(), dy: dy.to_i64() }
+}
+
+fn round(value: i64, bits: u32) -> i64 {
+    if bits == 0u32 { return value }
+    let magnitude = (abs(value) + (1i64 << (bits - 1u32))) >> bits
+    if value < 0i64 { -magnitude } else { magnitude }
+}
+
+// AV1's 257-entry Div_Lut is exactly round(2^22 / (256 + f)).
+// Resolve the multiplier once per determinant, keeping its specified precision.
+@copy
+struct Divisor {
+    factor: i64,
+    shift: u32,
+}
+
+fn divisor(d: i64, precision: u32) -> Divisor {
+    let mut n = 0u32
+    let mut top = 1i64
+    while 2i64 * top <= abs(d) { n += 1u32; top *= 2i64 }
+    let e = abs(d) - top
+    let f = if n > 8u32 { round(e, n - 8u32) } else { e << (8u32 - n) }
+    let q = f + 256i64
+    let mut factor = (4194304i64 + q / 2i64) / q
+    if d < 0i64 { factor = -factor }
+    let shift = n + 14u32
+    if shift < precision { return Divisor { factor: factor << (precision - shift), shift: 0u32 } }
+    Divisor { factor: factor, shift: shift - precision }
+}
+
+fn product(a: i64, b: i64) -> i64 { ((a * b) >> 2u32) + a + b }
+
+fn coefficient(value: i64, div: Divisor, diag: i64) -> i64 {
+    clamp(round(value * div.factor, div.shift), diag - 8191i64, diag + 8191i64)
+}
+
+fn reduce(value: i64) -> i64 { round(clamp(value, -32768i64, 32767i64), 6u32) * 64i64 }
+
+impl Samples {
+    pub fn new(x: usize, y: usize, w: usize, h: usize, dx: i32, dy: i32) -> Samples {
+        let center = point(x, y, w, h, dx, dy)
+        let side = if w > h { w } else { h }
+        Samples { values: [center; 8], count: 0usize, scanned: 0usize, center: center,
+                  threshold: clamp(side.to_i64() * 4i64, 16i64, 112i64) }
+    }
+
+    pub fn append(mut self, x: usize, y: usize, w: usize, h: usize, dx: i32, dy: i32) {
+        if self.scanned == 8usize { return }
+        let v = point(x - x % w, y - y % h, w, h, dx, dy)
+        let valid = abs(v.dx - self.center.dx) + abs(v.dy - self.center.dy) <= self.threshold
+        if valid || self.scanned == 0usize { self.values[self.count] = v }
+        if valid { self.count += 1usize }
+        self.scanned += 1usize
+    }
+
+    pub fn finish(mut self) {
+        if self.count == 0usize && self.scanned > 0usize { self.count = 1usize }
+    }
+
+    pub fn fit(self) -> Warp {
+        let mut model = Warp.none()
+        let mut xx = 0i64
+        let mut xy = 0i64
+        let mut yy = 0i64
+        let mut bx = 0i64
+        let mut by = 0i64
+        let mut cx = 0i64
+        let mut cy = 0i64
+        for i in 0usize..self.count {
+            let v = self.values[i]
+            let x = (v.x - self.center.x) * 8i64
+            let y = (v.y - self.center.y) * 8i64
+            let u = x + v.dx - self.center.dx
+            let t = y + v.dy - self.center.dy
+            if abs(x - u) >= 256i64 || abs(y - t) >= 256i64 { continue }
+            xx += product(x, x) + 8i64
+            xy += product(x, y) + 4i64
+            yy += product(y, y) + 8i64
+            bx += product(x, u) + 8i64
+            by += product(y, u) + 4i64
+            cx += product(x, t) + 4i64
+            cy += product(y, t) + 8i64
+        }
+        let det = xx * yy - xy * xy
+        if det == 0i64 { return model }
+        let scale = divisor(det, 16u32)
+        model.xx = coefficient(yy * bx - xy * by, scale, 65536i64)
+        model.xy = coefficient(xx * by - xy * bx, scale, 0i64)
+        model.yx = coefficient(yy * cx - xy * cy, scale, 0i64)
+        model.yy = coefficient(xx * cy - xy * cx, scale, 65536i64)
+        let x0 = self.center.x
+        let y0 = self.center.y
+        model.tx = clamp(self.center.dx * 8192i64 - x0 * (model.xx - 65536i64) - y0 * model.xy, -8388608i64, 8388607i64)
+        model.ty = clamp(self.center.dy * 8192i64 - x0 * model.yx - y0 * (model.yy - 65536i64), -8388608i64, 8388607i64)
+        shear(model)
+    }
+}
+
+fn shear(raw: Warp) -> Warp {
+    let mut model = raw
+    let div = divisor(model.xx, 0u32)
+    model.a = reduce(model.xx - 65536i64)
+    model.b = reduce(model.xy)
+    model.c = reduce(round(model.yx * 65536i64 * div.factor, div.shift))
+    model.d = reduce(model.yy - 65536i64 - round(model.xy * model.yx * div.factor, div.shift))
+    model.valid = 4i64 * abs(model.a) + 7i64 * abs(model.b) < 65536i64 &&
+                  4i64 * abs(model.c) + 4i64 * abs(model.d) < 65536i64
+    model
+}
+
+// Six signed fixed-point parameters per reference slot. A block's
+// translational candidate is evaluated at its own center, even when
+// its global predictor came from an adjacent block.
+@copy
+pub struct Global {
+    pub kind: u8,
+    pub params: [i32; 6],
+}
+
+impl Global {
+    pub fn identity() -> Global {
+        Global { kind: 0u8, params: [0i32, 0i32, 65536i32, 0i32, 0i32, 65536i32] }
+    }
+
+    pub fn warp(self) -> Warp {
+        if self.kind < 2u8 { return Warp.none() }
+        let mut model = Warp.none()
+        model.tx = self.params[0usize].to_i64()
+        model.ty = self.params[1usize].to_i64()
+        model.xx = self.params[2usize].to_i64()
+        model.xy = self.params[3usize].to_i64()
+        model.yx = self.params[4usize].to_i64()
+        model.yy = self.params[5usize].to_i64()
+        shear(model)
+    }
+
+    pub fn projected(self, x: usize, y: usize, high: bool, integer: bool) -> (i32, i32) {
+        if self.kind == 0u8 { return (0i32, 0i32) }
+        let dx = self.params[0usize].to_i64() +
+                 (self.params[2usize].to_i64() - 65536i64) * x.to_i64() + self.params[3usize].to_i64() * y.to_i64()
+        let dy = self.params[1usize].to_i64() + self.params[4usize].to_i64() * x.to_i64() +
+                 (self.params[5usize].to_i64() - 65536i64) * y.to_i64()
+        (precision(dx, high, integer), precision(dy, high, integer))
+    }
+}
+
+fn precision(value: i64, high: bool, integer: bool) -> i32 {
+    let n = if high { round(value, 13u32) } else { 2i64 * round(value, 14u32) }
+    if !integer { return n.to_i32() }
+    let v = (abs(n) + 3i64) / 8i64 * 8i64
+    if n < 0i64 { -v.to_i32() } else { v.to_i32() }
+}
+
+fn kernel(phase: i64) -> usize { (((phase + 512i64) >> 10u32) + 64i64).to_usize() * 8usize }
+
+impl Warp {
+    pub fn none() -> Warp {
+        Warp { valid: false, xx: 65536i64, xy: 0i64, yx: 0i64, yy: 65536i64, tx: 0i64, ty: 0i64,
+               a: 0i64, b: 0i64, c: 0i64, d: 0i64 }
+    }
+
+    pub fn block(self, src: [u8], extra: u32, offset: usize, w: usize, h: usize, x: usize, y: usize, sub: usize) -> [i32; 64] {
+        let mid_x = ((x + 4usize) * sub).to_i64()
+        let mid_y = ((y + 4usize) * sub).to_i64()
+        let shift = (sub - 1usize).to_u32()
+        let dx = (self.xx * mid_x + self.xy * mid_y + self.tx) >> shift
+        let dy = (self.yx * mid_x + self.yy * mid_y + self.ty) >> shift
+        let mut rows = [0i32; 120]
+        for j in 0usize..15usize {
+            let v = j.to_i64() - 7i64
+            let row = clamp((dy >> 16u32) + v, 0i64, h.to_i64() - 1i64).to_usize()
+            for i in 0usize..8usize {
+                let u = i.to_i64() - 4i64
+                let base = kernel((dx & 65535i64) + self.a * u + self.b * v)
+                let mut sum = 0i32
+                for k in 0usize..8usize {
+                    let col = clamp((dx >> 16u32) + u - 3i64 + k.to_i64(), 0i64, w.to_i64() - 1i64).to_usize()
+                    sum += WARP[base + k] * read_sample(src, offset + row * w + col, extra)
+                }
+                rows[j * 8usize + i] = (sum + 4i32) >> 3u32
+            }
+        }
+        let mut pixels = [0i32; 64]
+        for j in 0usize..8usize {
+            for i in 0usize..8usize {
+                let base = kernel((dy & 65535i64) + self.c * (i.to_i64() - 4i64) + self.d * (j.to_i64() - 4i64))
+                let mut sum = 0i32
+                for k in 0usize..8usize { sum += WARP[base + k] * rows[(j + k) * 8usize + i] }
+                pixels[j * 8usize + i] = sum
+            }
+        }
+        pixels
+    }
+}

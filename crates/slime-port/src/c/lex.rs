@@ -55,6 +55,10 @@ pub struct LexOutput {
 
 /// Tokenizes C source text, capturing comments and `#define` directives.
 pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
+    scan(src, |_, _, _| {})
+}
+
+pub(super) fn scan(src: &str, mut directive_at: impl FnMut(usize, usize, &str)) -> Result<LexOutput, (usize, String)> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -99,6 +103,7 @@ pub fn tokenize(src: &str) -> Result<LexOutput, (usize, String)> {
                 directive.push(ch);
                 i += ch.len_utf8();
             }
+            directive_at(start_line, line, directive.trim());
             if let Some(def) = parse_define(directive.trim(), start_line) {
                 defines.push(def);
             }
@@ -389,7 +394,7 @@ fn parse_define(trimmed: &str, line: usize) -> Option<CDefine> {
     }
 }
 
-fn strip_inline_comment(s: &str) -> &str {
+pub(super) fn strip_inline_comment(s: &str) -> &str {
     let s = s.split("//").next().unwrap_or(s);
     if let Some(idx) = s.find("/*") {
         s[..idx].trim()

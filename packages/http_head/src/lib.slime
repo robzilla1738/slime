@@ -46,13 +46,16 @@ pub fn parse_status_code(line: [u8]) -> Option<u32> {
         }
     }
     if s1 + 4usize > end { return None }
+    if s1 + 4usize < end && line[s1 + 4usize] != 32u8 { return None }
     let d0 = line[s1 + 1usize]
     let d1 = line[s1 + 2usize]
     let d2 = line[s1 + 3usize]
     if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
         return None
     }
-    Some((d0 - 48u8).to_u32() * 100u32 + (d1 - 48u8).to_u32() * 10u32 + (d2 - 48u8).to_u32())
+    let code = (d0 - 48u8).to_u32() * 100u32 + (d1 - 48u8).to_u32() * 10u32 + (d2 - 48u8).to_u32()
+    if code < 100u32 || code > 599u32 { return None }
+    Some(code)
 }
 
 @no_alloc

@@ -522,16 +522,25 @@ pub(crate) fn check_stmt(
                     check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
                     if track_loans {
                         let is_view = matches!(rvalue, Rvalue::BufferView { .. });
-                        new_borrows.push(ActiveBorrow {
-                            borrower: place.local,
-                            borrower_path: Vec::new(),
-                            target: target.clone(),
-                            mutable: *mutable,
-                            is_view,
-                            range: None,
-                            col_fields: None,
-                            span: *span,
-                        });
+                        // Indexing a shared slice addresses its backing storage,
+                        // never the copyable header. Replacing that header (for
+                        // example on the next loop iteration) leaves the item
+                        // in place. A borrow of the header itself is different.
+                        let through_shared_slice = !*mutable
+                            && matches!(target.projections.first(), Some(Projection::Index(_)))
+                            && matches!(func.locals[target.local.index()].ty, Type::Slice { mutable: false, .. });
+                        if !through_shared_slice {
+                            new_borrows.push(ActiveBorrow {
+                                borrower: place.local,
+                                borrower_path: Vec::new(),
+                                target: target.clone(),
+                                mutable: *mutable,
+                                is_view,
+                                range: None,
+                                col_fields: None,
+                                span: *span,
+                            });
+                        }
                         // Follow inherited origins to the root owner. The new
                         // borrow's own mutability determines what access it grants
                         // through every inherited origin; an ancestor's exclusive
@@ -548,9 +557,22 @@ pub(crate) fn check_stmt(
                         start: operand_bound(start, state.indices, state.single_def),
                         end: operand_bound(end, state.indices, state.single_def),
                     };
+                    let shared_header = !*mutable && matches!(
+                        place_type(module, func, source),
+                        Ok((Type::Slice { mutable: false, .. }, _))
+                    );
                     let inherited: Vec<_> = state.projected_loans(source).map(|(loan, _)| loan.clone()).collect();
                     check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
                     for loan in &inherited {
+                        // Narrowing an already shared slice grants no new access
+                        // to its backing storage. Its parent was checked when the
+                        // shared loan was created. Re-acquiring that root here
+                        // would conflict with the very mutable view that lent it.
+                        // Keep checking the source itself and propagate every
+                        // inherited obligation below, including the original view.
+                        if shared_header && loan.is_view && !loan.mutable {
+                            continue;
+                        }
                         let sub_range = compose_borrow_range(loan.range, range);
                         check_borrow_exclusivity_excluding(
                             func,
@@ -569,10 +591,6 @@ pub(crate) fn check_stmt(
                         // subrange keeps its original storage loans below. For
                         // external or static storage there may be no local loan
                         // at all. Rebinding the header cannot mutate that storage.
-                        let shared_header = !*mutable && matches!(
-                            place_type(module, func, source),
-                            Ok((Type::Slice { mutable: false, .. }, _))
-                        );
                         if !shared_header && source.local != place.local {
                             new_borrows.push(ActiveBorrow {
                                 borrower: place.local,
@@ -612,6 +630,8 @@ pub(crate) fn check_stmt(
                 }
                 Rvalue::Len(p)
                 | Rvalue::TableLen { table: p }
+                | Rvalue::BufferCapacity { table: p }
+                | Rvalue::TableMetric { table: p, .. }
                 | Rvalue::ColumnsLen { columns: p }
                 | Rvalue::ColumnsCap { columns: p }
                 | Rvalue::ColumnsViewLen { view: p } => {
@@ -631,6 +651,21 @@ pub(crate) fn check_stmt(
                     check_place_initialized(func, table, state, *span, diags);
                     check_read_exclusivity(func, table, false, state, *span, diags);
                     check_operand(module, func, handle, state, *span, diags);
+                    if destination.is_some() && place_type(module, func, place)
+                        .is_ok_and(|(ty, _)| matches!(ty, Type::Ref { mutable: false, .. }))
+                    {
+                        new_borrows.push(ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            target: table.clone(),
+                            mutable: false,
+                            is_view: true,
+                            range: None,
+                            col_fields: None,
+                            span: *span,
+                        });
+                        state.inherit_loans(place.local, table, false, true, &mut new_borrows);
+                    }
                     if destination.is_some()
                         && place_type(module, func, place)
                             .is_ok_and(|(ty, _)| can_hold_borrow(module, &ty, &mut BTreeSet::new()))

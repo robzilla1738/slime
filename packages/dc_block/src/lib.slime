@@ -1,0 +1,37 @@
+//! Remove DC offset from a mono PCM block using the first difference plus the previous output times a Q15 feedback coefficient from 0 to 32767. Start with zero history, truncate feedback toward zero and saturate each output to i16. Returns samples written.
+
+@copy
+pub enum DcBlockError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn remove(src: [i16], feedback: u32, mut dst: [i16]) -> Result<usize, DcBlockError> {
+    if feedback >= 32768u32 { return Err(.InvalidInput) }
+    if dst.len() < src.len() { return Err(.Capacity) }
+    let mut last_in = 0i32
+    let mut last_out = 0i32
+    for i in 0usize..src.len() {
+        let x = src[i].to_i32()
+        let y = x-last_in + (last_out*feedback.to_i32())/32768i32
+        last_in = x
+        last_out = if y > 32767i32 { 32767i32 } else if y < -32768i32 { -32768i32 } else { y }
+        dst[i] = last_out.to_i16()
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut out = [0i16; 4]
+    assert remove([16i16; 4], 16384u32, mut out)? == 4usize
+    assert out[0usize] == 16i16 && out[3usize] == 2i16
+}
+
+test "boundaries" {
+    let mut y = [0i16; 3]
+    assert remove([0i16], 32768u32, mut y).is_err()
+    assert remove([0i16; 4], 1u32, mut y).is_err()
+    assert remove([-32768i16,32767i16,-32768i16], 0u32, mut y)? == 3usize
+    assert y[1usize] == 32767i16 && y[2usize] == -32768i16
+}

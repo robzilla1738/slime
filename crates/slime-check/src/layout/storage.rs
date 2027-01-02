@@ -221,7 +221,7 @@ impl Checker<'_> {
         mut_fields: Option<&[String]>,
         mut_span: Span,
     ) {
-        self.check_task_write(place, mut_span);
+        self.check_captured_write(place, mut_span);
         for (&holder, info) in &mut self.borrowed_views {
             if (info.invalidated_at.is_none() || !info.fields.is_empty())
                 && info.sources.iter().any(|source| source.overlaps(place))
@@ -540,14 +540,19 @@ impl Checker<'_> {
     }
 
     pub(crate) fn views_alias(&self, a: LocalId, b: LocalId) -> bool {
-        if a == b {
-            return true;
+        self.places_alias(&PlacePath::local(a), &PlacePath::local(b))
+    }
+
+    pub(crate) fn places_alias(&self, a: &PlacePath, b: &PlacePath) -> bool {
+        if a.root == b.root {
+            return a.overlaps(b);
         }
-        // Aliases through other bindings still require a root-level check.
-        match (self.borrowed_views.get(&a), self.borrowed_views.get(&b)) {
-            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| p.root == q.root)),
-            (Some(x), None) => x.sources.iter().any(|p| p.root == b),
-            (None, Some(y)) => y.sources.iter().any(|p| p.root == a),
+        // A bound view can have several origins after a control-flow join.
+        // Never project coordinates relative to that binding onto its origin.
+        match (self.borrowed_views.get(&a.root), self.borrowed_views.get(&b.root)) {
+            (Some(x), Some(y)) => x.sources.iter().any(|p| y.sources.iter().any(|q| p.same_storage(q))),
+            (Some(x), None) => x.sources.iter().any(|p| p.same_storage(b)),
+            (None, Some(y)) => y.sources.iter().any(|p| p.same_storage(a)),
             (None, None) => false,
         }
     }

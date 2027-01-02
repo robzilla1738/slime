@@ -1,0 +1,31 @@
+enum Layer { Leaf(u64), Nest(Vec<Layer>) }
+
+fn fold(depth: usize) -> Layer {
+    let mut value = Layer.Leaf(42u64)
+    for i in 0usize..depth {
+        let mut next: Vec<Layer> = Vec.new()
+        next.push(take value)
+        value = .Nest(next)
+    }
+    value
+}
+
+pub fn main() -> i32 {
+    let mut value = fold(2000usize)
+    for i in 0usize..2000usize {
+        let .Nest(inner) = value else { return 1i32 }
+        let mut items = inner
+        if items.len() != 1usize { return 2i32 }
+        value = items.pop().unwrap()
+    }
+    let .Leaf(n) = value else { return 3i32 }
+    if n != 42u64 { return 4i32 }
+    let mut bytes: Vec<u8> = Vec.new()
+    bytes.push(9u8)
+    bytes.push(241u8)
+    bytes.push(213u8)
+    if bytes.remove(0usize).unwrap() != 9u8 { return 5i32 }
+    if bytes.swap_remove(0usize).unwrap() != 241u8 { return 6i32 }
+    if bytes.pop().unwrap() != 213u8 { return 7i32 }
+    0i32
+}

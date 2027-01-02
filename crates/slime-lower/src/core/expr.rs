@@ -2,6 +2,56 @@ use super::*;
 
 impl<'a> MirLowerCtx<'a> {
 
+    // MIR place operands are read when their enclosing instruction executes.
+    // Save the value now if a later expression could change the source first.
+    pub(super) fn capture_value(&self, bc: &mut BodyCtx, value: Operand, span: MirSpan) -> Operand {
+        match &value {
+            Operand::Copy(p) | Operand::Move(p)
+                if !p.is_plain_local() || !bc.func.locals[p.local.index()].is_temporary =>
+            {
+                self.freeze_call_operand(bc, value, span)
+            }
+            _ => value,
+        }
+    }
+
+    pub(super) fn may_change_place(expr: &HirExpr) -> bool {
+        !matches!(expr.kind, HirExprKind::Literal(_)) && !Self::is_pure_place_read(expr)
+    }
+
+    pub(super) fn lower_ordered_values<'e>(
+        &mut self,
+        bc: &mut BodyCtx,
+        elems: impl DoubleEndedIterator<Item = &'e HirExpr> + ExactSizeIterator + Clone,
+        targets: Option<&[Type]>,
+    ) -> Vec<Operand> {
+        let last_effect = elems.clone().rposition(Self::may_change_place).unwrap_or(0);
+        elems.enumerate().map(|(i, expr)| {
+            let span = Self::mir_span(expr.span);
+            let value = if let Some(types) = targets {
+                self.lower_aggregate_value(bc, expr, &types[i], span)
+            } else {
+                self.lower_expr(bc, expr)
+            };
+            if i < last_effect { self.capture_value(bc, value, span) } else { value }
+        }).collect()
+    }
+
+    fn lower_aggregate_value(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        ty: &Type,
+        span: MirSpan,
+    ) -> Operand {
+        let value = self.lower_expr_coerced(bc, expr, ty, span);
+        // A reference or slice in a payload borrows its backing local.
+        if !matches!(ty, Type::Slice { .. } | Type::Ref { .. }) {
+            t10::mark_moved_expr(bc, expr);
+        }
+        value
+    }
+
     pub(crate) fn lower_expr_coerced(
         &mut self,
         bc: &mut BodyCtx,
@@ -56,15 +106,7 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Tuple(elems) => {
                 if let Type::Tuple(ts) = target_ty {
                     if ts.len() == elems.len() {
-                        let ops: Vec<Operand> = elems
-                            .iter()
-                            .zip(ts)
-                            .map(|(e, t)| {
-                                let op = self.lower_expr_coerced(bc, e, t, Self::mir_span(e.span));
-                                t10::mark_moved_expr(bc, e);
-                                op
-                            })
-                            .collect();
+                        let ops = self.lower_ordered_values(bc, elems.iter(), Some(ts));
                         let tmp = bc.new_temp(target_ty.clone(), span);
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
@@ -349,8 +391,25 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     }
                 }
-                let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
-                let init_op = if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
+                let mut ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
+                // A local [T] annotation describes the element type. The
+                // exclusive borrow comes from as_mut_slice, just as for an
+                // inferred binding. Preserve it before coercion can turn
+                // the operand into a shared view. A mutable binding alone
+                // never upgrades a shared source.
+                if let Some(Type::Slice { mutable, .. }) = &mut ann_ty {
+                    if *is_mut && self.check.is_exclusive_slice_init(self.hir, init) {
+                        *mutable = true;
+                    }
+                }
+                let exclusive_range = matches!(init.kind, HirExprKind::Index { .. })
+                    && self.check.is_exclusive_slice_init(self.hir, init);
+                let init_op = if exclusive_range {
+                    let window = self.range_argument(bc, init, true, &mut HashMap::new())
+                        .expect("checked mutable range");
+                    ann_ty = Some(self.place_ty(&bc.func, &window));
+                    Operand::Move(window)
+                } else if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
                     && ann_ty.as_ref().is_some_and(Type::is_slice)
                 {
                     Operand::Copy(self.as_view(bc, init, false, span))
@@ -375,10 +434,10 @@ impl<'a> MirLowerCtx<'a> {
                 };
                 let init_ty = ann_ty.unwrap_or_else(|| self.operand_ty(&bc.func, &init_op));
                 let init_op = self.shared_slice_operand(bc, init_op, &init_ty, span);
-                // An irrefutable pattern can inspect a borrowed enum without
-                // materializing (and consuming) the complete discriminated value.
+                // As in match, both the discriminant and successful bindings
+                // must refer to the same borrowed element. Evaluate indices once.
                 if let Operand::Move(place) = &init_op {
-                    if place.projections.contains(&Projection::Deref)
+                    if place.projections.iter().any(|p| matches!(p, Projection::Deref | Projection::Index(_)))
                         && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. })
                     {
                         if let Some(fallback) = else_branch {
@@ -835,9 +894,15 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         for (step, projected) in steps.into_iter().rev() {
+            // Field and index access auto-dereference the current base.
+            // Leave a final reference intact when the caller needs the loan itself.
+            let mut ty = self.place_ty(&bc.func, &place);
+            while let Type::Ref { inner, .. } = ty {
+                place = place.deref();
+                ty = *inner;
+            }
             match step {
                 Step::Field(i) => {
-                    let ty = self.place_ty(&bc.func, &place);
                     if let Type::ColumnsView { mutable: vmut, elem_type, fields } = ty {
                         let span = Self::mir_span(projected.span);
                         let &fi = fields.get(i as usize)?;
@@ -871,6 +936,9 @@ impl<'a> MirLowerCtx<'a> {
                     place = place.downcast(vi).field(i);
                 }
                 Step::Index(base_expr, index) => {
+                    if matches!(ty, Type::ColumnsView { .. }) {
+                        return None;
+                    }
                     let span = Self::mir_span(index.span);
                     if let Some(map_ty) = self.check.expr_types.get(&base_expr.id).cloned() {
                         let inner_map = match &map_ty {
@@ -889,7 +957,7 @@ impl<'a> MirLowerCtx<'a> {
                         rvalue: Rvalue::Use(op),
                         span,
                     });
-                    if let Type::Table(id) = self.place_ty(&bc.func, &place) {
+                    if let Type::Table(id) = ty {
                         if self.module.table_types[id.index()].buffer.is_some() {
                             place = Place::local(self.buffer_view(bc, place, mutable, span));
                         }
@@ -926,6 +994,7 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Named(did, _) => {
                 self.hir.structs.get(did)?.fields.iter().position(|f| f.name == field)
             }
+            Ty::TableStats => Ty::TABLE_STATS_FIELDS.iter().position(|f| *f == field),
             Ty::ColumnsView { fields, .. } => fields.iter().position(|f| f == field),
             Ty::Vec(_, _) => match field {
                 "x" | "r" => Some(0),
@@ -1130,40 +1199,23 @@ impl<'a> MirLowerCtx<'a> {
         bc: &mut BodyCtx,
         declared: &[slime_hir::HirField],
         fields: &[(String, HirExpr, SrcSpan)],
-        record: Option<StructId>,
+        aggregate: AggregateKind,
         rest: Option<&HirExpr>,
     ) -> Vec<Operand> {
+        let field_type = |module: &Module, index: usize| match aggregate {
+            AggregateKind::Struct(sid) => module.structs[sid.index()].fields[index].ty.clone(),
+            AggregateKind::Enum { enum_id, variant } => {
+                module.enums[enum_id.index()].variants[variant as usize].payload[index].clone()
+            }
+            _ => unreachable!("named fields require a struct or enum variant"),
+        };
         let mut slots = vec![None; declared.len()];
         for (name, expr, _) in fields {
             let Some(index) = declared.iter().position(|f| f.name == *name) else { continue };
-            let field_fat_ty = record.and_then(|sid| {
-                let fty = self.module.structs[sid.index()].fields[index].ty.clone();
-                matches!(fty, Type::Struct(fs) if self.module.fat_ptr_structs.contains_key(&fs)).then_some(fty)
-            });
-            let mut value = if let Some(ref fty) = field_fat_ty {
-                let v = self.lower_expr_coerced(bc, expr, fty, Self::mir_span(expr.span));
-                t10::mark_moved_expr(bc, expr);
-                v
-            } else {
-                let v = self.lower_expr(bc, expr);
-                if record.is_some_and(|sid| t10::t10_owned_contains(&self.module, &self.module.structs[sid.index()].fields[index].ty)) {
-                    t10::mark_moved_expr(bc, expr);
-                }
-                v
-            };
+            let ty = field_type(&self.module, index);
+            let mut value = self.lower_aggregate_value(bc, expr, &ty, Self::mir_span(expr.span));
             if bc.terminated { return Vec::new(); }
-            // Place operands are lazy reads. Freeze the value before a later
-            // initializer can mutate its source or move another field.
-            if matches!(&value, Operand::Copy(p) | Operand::Move(p)
-                if !p.is_plain_local() || !bc.func.locals[p.local.index()].is_temporary)
-            {
-                let span = Self::mir_span(expr.span);
-                let temp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(temp), rvalue: Rvalue::Use(value), span,
-                });
-                value = self.read_place_op(&bc.func, Place::local(temp));
-            }
+            value = self.capture_value(bc, value, Self::mir_span(expr.span));
             slots[index] = Some(value);
         }
         let base_local = if let Some(rest_expr) = rest {
@@ -1196,11 +1248,10 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 self.read_place_op(&bc.func, bp.field(index as u32))
             } else if let Some(expr) = &field.default {
-                self.lower_expr(bc, expr)
-            } else if let Some(sid) = record {
-                default_const_for_type(&self.module.structs[sid.index()].fields[index].ty)
+                let ty = field_type(&self.module, index);
+                self.lower_expr_coerced(bc, expr, &ty, Self::mir_span(expr.span))
             } else {
-                default_const_for_type(&self.lower_hir_type(&field.ty))
+                default_const_for_type(&field_type(&self.module, index))
             };
             if bc.terminated { return Vec::new(); }
             operands.push(value);

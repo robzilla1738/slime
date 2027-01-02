@@ -37,6 +37,7 @@ pub(super) fn apply_where_clause(
                     if !gp.bounds.contains(&seg.ident.name) {
                         gp.bounds.push(seg.ident.name.clone());
                         gp.bound_ids.push(None);
+                        gp.bound_args.push(Vec::new());
                     }
                 }
             }
@@ -52,6 +53,9 @@ pub(super) fn apply_where_clause_resolved(
     let Some(wc) = where_clause else {
         return;
     };
+    ctx.type_param_scopes.push(generics.iter().map(|p| {
+        (p.name.clone(), (p.index, p.is_const))
+    }).collect());
     for pred in &wc.predicates {
         let slime_syntax::ast::WherePredicate::TypeBound { ty, bounds, .. } = pred else {
             continue;
@@ -77,6 +81,7 @@ pub(super) fn apply_where_clause_resolved(
                     if !gp.bounds.contains(&name) {
                         gp.bounds.push(name.clone());
                         gp.bound_ids.push(bid);
+                        gp.bound_args.push(ctx.bound_arguments(bp, bid));
                     }
                     if let Some(sig) = fn_sig {
                         gp.fn_bounds.push((name, sig));
@@ -85,4 +90,5 @@ pub(super) fn apply_where_clause_resolved(
             }
         }
     }
+    ctx.type_param_scopes.pop();
 }

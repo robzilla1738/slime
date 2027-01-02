@@ -1,0 +1,35 @@
+//! Compute the exact ROC area as twice the number of winning pairs divided by twice the number of positive-negative pairs. Ties count half. Pass nonempty i32 scores by class. Higher scores indicate positives. Reject denominator overflow. Constant space, one comparison per pair.
+
+@copy
+pub enum RankAucError {
+    Overflow,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn wins(positive: [i32], negative: [i32]) -> Result<(u64,u64), RankAucError> {
+    if positive.len() == 0usize || negative.len() == 0usize { return Err(.InvalidInput) }
+    let n = positive.len().to_u64()
+    let m = negative.len().to_u64()
+    if n > 9223372036854775807u64/m { return Err(.Overflow) }
+    let mut count = 0u64
+    for i in 0usize..positive.len() {
+        for j in 0usize..negative.len() {
+            if positive[i] > negative[j] { count += 2u64 }
+            else if positive[i] == negative[j] { count += 1u64 }
+        }
+    }
+    Ok((count,2u64*n*m))
+}
+
+test "example" {
+    let (a,b) = wins([4i32,3i32],[3i32,2i32])?
+    assert a == 7u64 && b == 8u64
+}
+
+test "boundaries" {
+    let (a,b) = wins([5i32;3],[5i32;2])?
+    assert a == 6u64 && b == 12u64
+    let (x,y) = wins([-4i32],[4i32])?
+    assert x == 0u64 && y == 2u64
+}

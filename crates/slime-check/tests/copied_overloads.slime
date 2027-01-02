@@ -1,0 +1,17 @@
+struct Pair { a: u64, b: u32 }
+trait Lookup<T> { fn read(self) -> view T }
+impl Lookup<u32> for Pair { fn read(self) -> view u32 { self.b } }
+impl Lookup<u64> for Pair { fn read(self) -> view u64 { self.a } }
+fn read64<C: Lookup<u64>>(obj: C) -> u64 { obj.read().copied() }
+fn read32<C>(obj: C) -> u32 where C: Lookup<u32> { obj.read().copied() }
+fn copy<T: Copy>(value: view T) -> T { value.copied() }
+fn twice(value: mut u64) -> u64 { value.copied() + value.copied() }
+pub fn main() -> i32 {
+    let pair = Pair { a: 42000000000u64, b: 7u32 }
+    if read64(pair) != 42000000000u64 { return 1i32 }
+    if read32(pair) != 7u32 { return 2i32 }
+    let mut x = 4u64
+    if twice(mut x) != 8u64 { return 3i32 }
+    if copy(x) != 4u64 { return 4i32 }
+    0i32
+}

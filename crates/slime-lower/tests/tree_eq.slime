@@ -1,0 +1,25 @@
+struct Pair { key: Value, value: Value }
+enum Value { Nil, Count(u64), Array(Vec<Value>), Map(Vec<Pair>) }
+fn example(n:u64) -> Value {
+    let mut data: Vec<Value> = Vec.new()
+    data.push(.Nil)
+    data.push(.Count(n))
+    let mut pairs: Vec<Pair> = Vec.new()
+    pairs.push(Pair { key:.Count(9u64), value:.Array(data) })
+    .Map(pairs)
+}
+
+fn equal(a: Value, b: Value) -> bool { a == b }
+
+pub fn main() -> i32 {
+    let left = example(3u64)
+    let right = example(3u64)
+    let other = example(4u64)
+    let before = heap_allocs()
+    if !equal(left, right) { return 1i32 }
+    if left == other { return 2i32 }
+    if left != right { return 3i32 }
+    if left == Value.Nil { return 4i32 }
+    if heap_allocs() != before { return 5i32 }
+    0i32
+}

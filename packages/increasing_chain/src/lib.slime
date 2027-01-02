@@ -1,0 +1,49 @@
+//! Find a longest strictly increasing subsequence in O(n log n) time. Return its length and read that prefix of out as zero-based source indices. Both buffers require n cells. Equal values replace the current tail.
+
+@copy
+pub enum IncreasingChainError {
+    Capacity,
+}
+
+@no_alloc
+pub fn longest(data: [u32], mut out: [usize], mut prev: [usize]) -> Result<usize, IncreasingChainError> {
+    let n = data.len()
+    if out.len() < n || prev.len() < n { return Err(.Capacity) }
+    let mut size = 0usize
+    for i in 0usize..n {
+        let mut lo = 0usize
+        let mut hi = size
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize
+            if data[out[mid]] < data[i] { lo = mid + 1usize } else { hi = mid }
+        }
+        prev[i] = if lo > 0usize { out[lo - 1usize] } else { n }
+        out[lo] = i
+        if lo == size { size += 1usize }
+    }
+    if size > 0usize {
+        let mut tail = out[size - 1usize]
+        let mut j = size
+        while j > 0usize {
+            j -= 1usize
+            out[j] = tail
+            tail = prev[tail]
+        }
+    }
+    Ok(size)
+}
+
+test "example" {
+    let mut out = [0usize; 5]
+    let mut prev = [0usize; 5]
+    assert longest([5u32,2u32,1u32,3u32,4u32], mut out, mut prev)? == 3usize
+    assert out[0usize] == 2usize && out[2usize] == 4usize
+}
+
+test "equal values do not extend a chain" {
+    let mut out = [7usize; 2]
+    let mut prev = [7usize; 2]
+    assert longest([4u32,4u32], mut out, mut prev)? == 1usize
+    assert out[0usize] == 1usize
+    assert longest([4u32,4u32,4u32], mut out, mut prev).is_err()
+}

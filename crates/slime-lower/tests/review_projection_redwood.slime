@@ -1,0 +1,32 @@
+struct Cell {
+    label: String,
+    samples: [(i32, i32); 2],
+}
+
+fn read_cell(cell: Cell, index: usize) -> i32 {
+    cell.samples[index].1 * 10i32 + cell.samples[index].0
+}
+
+pub fn aggregate_rows() -> i32 {
+    let mut cells: Vec<Cell> = Vec.new()
+    cells.push(Cell { label: String.from("first"), samples: [(2i32, 3i32), (4i32, 5i32)] })
+    cells.push(Cell { label: String.from("last"), samples: [(6i32, 7i32), (8i32, 9i32)] })
+    if read_cell(cells[1usize], 1usize) != 98i32 { return 1i32 }
+    if read_cell(cells[0usize], 1usize) != 54i32 { return 2i32 }
+    if read_cell(cells[1usize], 0usize) != 76i32 { return 3i32 }
+    if cells[1usize].label.as_str() != "last" { return 4i32 }
+    let tail = cells.get(1usize).unwrap()
+    let head = cells.get(0usize).unwrap()
+    let rows = (0i32, [tail, head])
+    if read_cell(rows.1[1usize], 0usize) != 32i32 { return 5i32 }
+    if read_cell(rows.1[0usize], 1usize) != 98i32 { return 6i32 }
+    if read_cell(rows.1[0usize], 0usize) != 76i32 { return 7i32 }
+    let mut labels: Vec<String> = Vec.new()
+    labels.push(String.from("first"))
+    labels.push(String.from("last"))
+    let names = (3usize, [labels.get(1usize).unwrap(), labels.get(0usize).unwrap()])
+    if names.1[1usize].len() != 5usize { return 8i32 }
+    if names.1[0usize].len() != 4usize { return 9i32 }
+    if names.1[0usize].as_str() != "last" { return 10i32 }
+    0i32
+}

@@ -1,0 +1,65 @@
+//! Read or write the canonical 16-byte WAVE integer PCM format payload.
+
+@copy
+pub enum WaveFormatError { InvalidData, Capacity, Overflow }
+
+@no_alloc
+fn sizes(ch: u16, rate: u32, bits: u16) -> Result<(u32,u32), WaveFormatError> {
+    if ch == 0u16 || rate == 0u32 || bits == 0u16 || bits > 32u16 || bits % 8u16 != 0u16 {
+        return Err(.InvalidData)
+    }
+    let align = ch.to_u32() * (bits / 8u16).to_u32()
+    if align > 65535u32 || rate > 4294967295u32 / align { return Err(.Overflow) }
+    Ok((align, rate * align))
+}
+
+@no_alloc
+fn put(mut dst: [u8], at: usize, n: usize, value: u32) {
+    for i in 0usize..n { dst[at + i] = ((value >> (8usize * i).to_u32()) & 255u32).to_u8() }
+}
+
+@no_alloc
+fn read(src: [u8], at: usize, n: usize) -> u32 {
+    let mut value = 0u32
+    for i in 0usize..n { value = (value << 8u32) | src[at + n - 1usize - i].to_u32() }
+    value
+}
+
+@no_alloc
+pub fn pcm_format(ch: u16, rate: u32, bits: u16, mut dst: [u8]) -> Result<usize, WaveFormatError> {
+    let (align, bytes) = sizes(ch, rate, bits)?
+    if dst.len() < 16usize { return Err(.Capacity) }
+    put(mut dst, 0usize, 2usize, 1u32)
+    put(mut dst, 2usize, 2usize, ch.to_u32())
+    put(mut dst, 4usize, 4usize, rate)
+    put(mut dst, 8usize, 4usize, bytes)
+    put(mut dst, 12usize, 2usize, align)
+    put(mut dst, 14usize, 2usize, bits.to_u32())
+    Ok(16usize)
+}
+
+@no_alloc
+pub fn parse_pcm(src: [u8]) -> Result<(u16,u32,u16), WaveFormatError> {
+    if src.len() != 16usize || read(src,0usize,2usize) != 1u32 { return Err(.InvalidData) }
+    let ch = read(src,2usize,2usize).to_u16()
+    let rate = read(src,4usize,4usize)
+    let bits = read(src,14usize,2usize).to_u16()
+    let (align, bytes) = sizes(ch, rate, bits)?
+    if read(src,8usize,4usize) != bytes || read(src,12usize,2usize) != align { return Err(.InvalidData) }
+    Ok((ch,rate,bits))
+}
+
+test "example" {
+    let mut fmt = [0u8; 16]
+    assert pcm_format(2u16,48000u32,24u16,mut fmt)? == 16usize
+    let (ch,rate,bits) = parse_pcm(fmt)?
+    assert ch == 2u16 && rate == 48000u32 && bits == 24u16
+}
+
+test "boundaries" {
+    let mut fmt = [11u8; 16]
+    assert pcm_format(2u16,4294967295u32,16u16,mut fmt).is_err() && fmt[0usize] == 11u8
+    pcm_format(1u16,44100u32,8u16,mut fmt)?
+    fmt[12usize] = 2u8
+    assert parse_pcm(fmt).is_err()
+}

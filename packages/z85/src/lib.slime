@@ -1,0 +1,82 @@
+//! Convert four-byte groups to five printable ZeroMQ Z85 characters and back. Use complete groups with no padding or whitespace. Reject values outside the unsigned 32-bit range. Both functions return the number of output elements written. An error may leave a partial prefix.
+
+@copy
+pub enum Z85Error {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn symbol(index: u32) -> u8 {
+    if index < 10u32 { return (index+48u32).to_u8() }
+    if index < 36u32 { return (index+87u32).to_u8() }
+    if index < 62u32 { return (index+29u32).to_u8() }
+    // .-:+=^!/*?&<>()[]{}@%$#
+    let punctuation = [
+        46u8, 45u8, 58u8, 43u8, 61u8, 94u8, 33u8, 47u8,
+        42u8, 63u8, 38u8, 60u8, 62u8, 40u8, 41u8, 91u8,
+        93u8, 123u8, 125u8, 64u8, 37u8, 36u8, 35u8,
+    ]
+    punctuation[index.to_usize()-62usize]
+}
+
+@no_alloc
+fn value(c: u8) -> Result<u32, Z85Error> {
+    if c >= 48u8 && c <= 57u8 { return Ok(c.to_u32() - 48u32) }
+    if c >= 97u8 && c <= 122u8 { return Ok(c.to_u32() - 87u32) }
+    if c >= 65u8 && c <= 90u8 { return Ok(c.to_u32() - 29u32) }
+    for i in 62u32..85u32 { if symbol(i) == c { return Ok(i) } }
+    Err(.InvalidInput)
+}
+
+@no_alloc
+pub fn encode(src: [u8], mut dst: [u8]) -> Result<usize, Z85Error> {
+    if src.len() % 4usize != 0usize { return Err(.InvalidShape) }
+    let n = src.len() / 4usize
+    if dst.len() / 5usize < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let mut v = 0u32
+        for j in 0usize..4usize { v = (v << 8u32) | src[4usize*i+j].to_u32() }
+        for j in 0usize..5usize {
+            dst[5usize*i + 4usize - j] = symbol(v % 85u32)
+            v = v / 85u32
+        }
+    }
+    Ok(5usize*n)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u8]) -> Result<usize, Z85Error> {
+    if src.len() % 5usize != 0usize { return Err(.InvalidShape) }
+    let n = src.len() / 5usize
+    if dst.len() / 4usize < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let mut v = 0u64
+        for j in 0usize..5usize {
+            let digit = value(src[5usize*i+j])?
+            v = v * 85u64 + digit.to_u64()
+        }
+        if v > 4294967295u64 { return Err(.Overflow) }
+        for j in 0usize..4usize {
+            dst[4usize*i+3usize-j] = (v & 255u64).to_u8()
+            v = v >> 8u32
+        }
+    }
+    Ok(4usize*n)
+}
+
+test "example" {
+    let mut buf = [0u8; 5]
+    assert encode([134u8,79u8,210u8,111u8], mut buf)? == 5usize
+    let mut out = [0u8; 4]
+    assert decode(buf, mut out)? == 4usize && buf[0usize] == 72u8
+}
+
+test "reject malformed or short buffers" {
+    let mut out = [0u8; 5]
+    assert encode([0u8], mut out).is_err()
+    assert decode([35u8; 5], mut out).is_err()
+    assert decode([32u8; 5], mut out).is_err()
+}

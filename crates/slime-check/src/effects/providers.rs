@@ -282,129 +282,17 @@ fn collect_callable_caps(
 /// Checks whether `target` span lies lexically inside the body of a `with { cap: ... } { ... }`
 /// expression within `block`.
 pub(crate) fn block_provides_cap_at(block: &HirBlock, cap: &str, target: Span) -> bool {
-    for stmt in &block.stmts {
-        let hit = match &stmt.kind {
-            HirStmtKind::Let {
-                init, else_branch, ..
-            } => {
-                expr_provides_cap_at(init, cap, target)
-                    || else_branch
-                        .as_deref()
-                        .is_some_and(|eb| block_provides_cap_at(eb, cap, target))
-            }
-            HirStmtKind::Assign {
-                target: lhs, value, ..
-            } => expr_provides_cap_at(lhs, cap, target) || expr_provides_cap_at(value, cap, target),
-            HirStmtKind::Expr { expr, .. }
-            | HirStmtKind::Defer { body: expr }
-            | HirStmtKind::ErrDefer { body: expr } => expr_provides_cap_at(expr, cap, target),
-            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
-        };
-        if hit {
-            return true;
-        }
-    }
-    block
-        .tail
-        .as_deref()
-        .is_some_and(|t| expr_provides_cap_at(t, cap, target))
-}
-
-fn expr_provides_cap_at(expr: &HirExpr, cap: &str, target: Span) -> bool {
-    match &expr.kind {
-        HirExprKind::Provide { providers, body } => {
-            let covers_target = body.span.file == target.file
-                && body.span.start <= target.start
-                && target.end <= body.span.end;
-            if covers_target {
-                for p in providers {
-                    let provided = parse_cap_binding(p)
-                        .map(|(name, _)| name.to_owned())
-                        .or_else(|| super::extract_provider_cap(p));
-                    if provided.as_deref() == Some(cap) {
-                        return true;
-                    }
-                }
-            }
-            for p in providers {
-                if expr_provides_cap_at(p, cap, target) {
-                    return true;
-                }
-            }
-            block_provides_cap_at(body, cap, target)
-        }
-        HirExprKind::Block(b) | HirExprKind::Loop { body: b, .. } | HirExprKind::ComptimeFor { body: b, .. } => {
-            block_provides_cap_at(b, cap, target)
-        }
-        HirExprKind::When { then_branch, else_branch, .. } => {
-            block_provides_cap_at(then_branch, cap, target)
-                || else_branch.as_deref().is_some_and(|e| expr_provides_cap_at(e, cap, target))
-        }
-        HirExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            expr_provides_cap_at(cond, cap, target)
-                || block_provides_cap_at(then_branch, cap, target)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(|eb| expr_provides_cap_at(eb, cap, target))
-        }
-        HirExprKind::While { cond, body, .. } => {
-            expr_provides_cap_at(cond, cap, target) || block_provides_cap_at(body, cap, target)
-        }
-        HirExprKind::For { iter, body, .. } => {
-            expr_provides_cap_at(iter, cap, target) || block_provides_cap_at(body, cap, target)
-        }
-        HirExprKind::Match { scrutinee, arms } => {
-            expr_provides_cap_at(scrutinee, cap, target)
-                || arms.iter().any(|a| {
-                    a.guard
-                        .as_ref()
-                        .is_some_and(|g| expr_provides_cap_at(g, cap, target))
-                        || expr_provides_cap_at(&a.body, cap, target)
-                })
-        }
-        HirExprKind::Call { callee, args, .. } => {
-            expr_provides_cap_at(callee, cap, target)
-                || args
-                    .iter()
-                    .any(|a| expr_provides_cap_at(&a.value, cap, target))
-        }
-        HirExprKind::MethodCall { base, args, .. } => {
-            expr_provides_cap_at(base, cap, target)
-                || args
-                    .iter()
-                    .any(|a| expr_provides_cap_at(&a.value, cap, target))
-        }
-        HirExprKind::Binary { lhs, rhs, .. }
-        | HirExprKind::Index {
-            base: lhs,
-            index: rhs,
-        } => expr_provides_cap_at(lhs, cap, target) || expr_provides_cap_at(rhs, cap, target),
-        HirExprKind::Unary { expr: e, .. }
-        | HirExprKind::Try(e)
-        | HirExprKind::Field { base: e, .. }
-        | HirExprKind::FieldProject { base: e, .. }
-        | HirExprKind::TypeApply { expr: e, .. }
-        | HirExprKind::Closure { body: e, .. }
-        | HirExprKind::Return(Some(e))
-        | HirExprKind::Break { value: Some(e), .. }
-        | HirExprKind::Yield(e) => expr_provides_cap_at(e, cap, target),
-        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
-            es.iter().any(|e| expr_provides_cap_at(e, cap, target))
-        }
-        HirExprKind::StructLit { fields, rest, .. } => {
-            fields
-                .iter()
-                .any(|(_, e, _)| expr_provides_cap_at(e, cap, target))
-                || rest
-                    .as_deref()
-                    .is_some_and(|r| expr_provides_cap_at(r, cap, target))
-        }
-        _ => false,
-    }
+    block.any_provider_scope(|providers, body| {
+        body.span.file == target.file
+            && body.span.start <= target.start
+            && target.end <= body.span.end
+            && providers.iter().any(|p| {
+                let provided = parse_cap_binding(p)
+                    .map(|(name, _)| name.to_owned())
+                    .or_else(|| super::extract_provider_cap(p));
+                provided.as_deref() == Some(cap)
+            })
+    })
 }
 
 /// Validates every `with { Cap: provider } { body }` binding across the module:
@@ -577,6 +465,23 @@ fn check_expr_providers(
             for (k, v) in entries {
                 check_expr_providers(checker, k, scope, diags);
                 check_expr_providers(checker, v, scope, diags);
+            }
+        }
+        HirExprKind::Range { start, end, .. } => {
+            for e in start.iter().chain(end) {
+                check_expr_providers(checker, e, scope, diags);
+            }
+        }
+        HirExprKind::FormatString { parts } => {
+            for part in parts {
+                if let slime_hir::HirFormatPart::Expr { expr, .. } = part {
+                    check_expr_providers(checker, expr, scope, diags);
+                }
+            }
+        }
+        HirExprKind::EnumShorthand { args, .. } => {
+            for arg in args.iter().flatten() {
+                check_expr_providers(checker, &arg.value, scope, diags);
             }
         }
         HirExprKind::Assert { cond, message } => {

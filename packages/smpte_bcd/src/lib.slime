@@ -1,0 +1,41 @@
+//! Convert packed non-drop timecodes to absolute frame counts within a day.
+
+@copy
+pub enum SmpteBcdError { InvalidData, Capacity }
+
+@no_alloc
+fn time(src: [u8], at: usize, fps: u8) -> Result<u32, SmpteBcdError> {
+    let bounds = [24u8,60u8,60u8,fps]
+    let mut value = 0u32
+    for j in 0usize..4usize {
+        let b = src[at + j]
+        let digit = b / 16u8 * 10u8 + b % 16u8
+        if b % 16u8 >= 10u8 || digit >= bounds[j] { return Err(.InvalidData) }
+        value = value * bounds[j].to_u32() + digit.to_u32()
+    }
+    Ok(value)
+}
+
+@no_alloc
+pub fn frames(src: [u8], fps: u8, mut dst: [u32]) -> Result<usize, SmpteBcdError> {
+    if fps == 0u8 || fps > 30u8 || src.len() % 4usize != 0usize { return Err(.InvalidData) }
+    let count = src.len() / 4usize
+    if dst.len() < count { return Err(.Capacity) }
+    for i in 0usize..count { time(src, 4usize * i, fps)? }
+    for i in 0usize..count { dst[i] = time(src, 4usize * i, fps)? }
+    Ok(count)
+}
+
+test "example" {
+    let mut dst = [0u32; 1]
+    assert frames([0u8,1u8,0x10u8,0x23u8],24u8,mut dst)? == 1usize
+    assert dst[0usize] == 1703u32
+}
+
+test "boundaries" {
+    let mut out = [77u32; 2]
+    assert frames([0u8,0u8,0u8,0u8,0u8,0u8,0x1au8,0u8],25u8,mut out).is_err()
+    assert frames([0x24u8,0u8,0u8,0u8],25u8,mut out).is_err()
+    assert frames([0u8,0u8,0u8,0x24u8],24u8,mut out).is_err()
+    assert out[0usize] == 77u32
+}

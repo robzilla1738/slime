@@ -1,0 +1,12 @@
+struct Boxed<T> { item: T }
+impl<T: Copy> Boxed<T> {
+    fn get(self) -> T { self.item }
+}
+
+fn main() {
+    let number = Boxed { item: 39i32 }
+    let flag = Boxed { item: false }
+    println(number.get() + 3i32)
+    println(flag.get())
+    println(number.get())
+}

@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    if _blood_unicode_version() != "18.0.0" { return 1i32 }
+    if _blood_fold_char(0x03c2u32) != 0x03c3u32 { return 2i32 }
+    if _blood_lower_char(0x0130u32) != 105u32 { return 3i32 }
+    if _blood_upper_char(0x00dfu32) != 0x00dfu32 { return 4i32 }
+    if _blood_upper_char(0x10428u32) != 0x10400u32 { return 5i32 }
+    if _blood_lower_char(0x10ffffu32) != 0x10ffffu32 { return 6i32 }
+    0i32
+}

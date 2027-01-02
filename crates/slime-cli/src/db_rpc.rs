@@ -332,7 +332,7 @@ fn ensure_helper_binary() -> Result<PathBuf, String> {
         std::process::id(),
         if cfg!(windows) { ".exe" } else { "" }
     ));
-    let mut cmd = Command::new("clang");
+    let mut cmd = slime_llvm::compiler::command("clang")?;
     cmd.args(["-std=c11", "-O2", "-I"]).arg(&dir);
     if cfg!(windows) {
         crate::runtime_helper::stage_win32_compat(&dir)?;

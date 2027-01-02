@@ -269,6 +269,7 @@ struct ScopeChild {
     ctx_arg: u64,
     inputs: Option<Arc<ScopedInputs>>,
     caps: crate::trampoline::ScopedCapsSlot,
+    step_scopes: Vec<Arc<AtomicU64>>,
     result: Mutex<ChildResult>,
     wait_slot: Arc<TaskWaitSlot>,
     tid: AtomicU64,
@@ -345,6 +346,9 @@ impl JitHostState {
 pub(crate) type SharedCell = (Arc<AtomicU64>, Arc<AtomicU64>, Option<AlignedBuf>);
 
 pub(crate) struct JitSyncState {
+    // A test and all its workers consume one budget. Separate instances never share it.
+    steps_remaining: AtomicU64,
+    steps_exceeded: AtomicBool,
     next_id: AtomicU64,
     pub(super) release_log: OnceLock<Arc<Mutex<crate::runtime::ReleaseLog>>>,
     pool: OnceLock<TaskPool>,
@@ -353,6 +357,7 @@ pub(crate) struct JitSyncState {
     atomic_u64s: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     atomic_bools: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     chans: Mutex<HashMap<u64, ChanEntry>>,
+    typed_handles: Mutex<slime_mir::handles::Handles<ChanItem, Vec<u8>>>,
     locks: Mutex<HashMap<u64, LockEntry>>,
     scopes: Mutex<HashMap<u64, Arc<ScopeRuntime>>>,
     task_waits: Mutex<HashMap<TaskId, Arc<TaskWaitSlot>>>,
@@ -366,8 +371,34 @@ pub(crate) struct JitSyncState {
 }
 
 impl JitSyncState {
+    pub(crate) fn start_step_budget(&self, limit: Option<u64>) {
+        self.steps_remaining.store(limit.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.steps_exceeded.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn charge_step(&self) -> bool {
+        if self.steps_remaining.load(Ordering::Relaxed) == u64::MAX {
+            return true;
+        }
+        if self.steps_remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            return true;
+        }
+        self.steps_exceeded.store(true, Ordering::Relaxed);
+        false
+    }
+
+    pub(crate) fn mark_step_failure(&self) {
+        self.steps_exceeded.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn step_limit_exceeded(&self) -> bool {
+        self.steps_exceeded.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            steps_remaining: AtomicU64::new(u64::MAX),
+            steps_exceeded: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             release_log: OnceLock::new(),
             pool: OnceLock::new(),
@@ -376,6 +407,7 @@ impl JitSyncState {
             atomic_u64s: Mutex::new(HashMap::new()),
             atomic_bools: Mutex::new(HashMap::new()),
             chans: Mutex::new(HashMap::new()),
+            typed_handles: Mutex::default(),
             locks: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             task_waits: Mutex::new(HashMap::new()),
@@ -485,35 +517,39 @@ impl JitHostState {
         }
     }
 
+    /// The fair lock owns its ticket queue. A repeated poll by the same
+    /// task keeps the original ticket. Finishing the task cleans up its
+    /// wait-graph registration, including the queued ticket on cancellation.
+    fn poll_lock(&mut self, handle: u64, lock: &SharedLock, task: TaskId) -> Result<bool, TrapCode> {
+        if self.task_cancelled()
+            || self.parking_fiber().is_some_and(|f| f.is_cancelled())
+            || lock.is_owned_by(task)
+        {
+            return Err(TrapCode::Panic);
+        }
+        match lock.poll_acquire_checked(task) {
+            Ok(true) => {
+                self.held_locks.push((handle, task));
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(slime_tasks::TaskError::LockPoisoned(info)) => {
+                self.record_rt_trap_ops(TrapOperandKind::None, handle, 0, Some(info.to_string()));
+                Err(TrapCode::from_u32(info.trap_code).unwrap_or(TrapCode::Panic))
+            }
+            Err(_) => Err(TrapCode::Panic),
+        }
+    }
+
     fn lock_acquire(&mut self, handle: u64) -> Result<(SharedLock, TaskId), TrapCode> {
         let (lock, notify) = self.sync.lock_entry(handle)?;
         let task = self.task_id();
-        if lock.is_owned_by(task) {
-            return Err(TrapCode::Panic);
-        }
         let on_fiber = self.parking_fiber().is_some();
         let wait_label = format!("Lock.acquire(lock #{handle})");
         loop {
-            if self.task_cancelled() || self.parking_fiber().is_some_and(|f| f.is_cancelled()) {
-                return Err(TrapCode::Panic);
-            }
             let seen = if on_fiber { 0 } else { notify.gen() };
-            match lock.poll_acquire_checked(task) {
-                Ok(true) => {
-                    self.held_locks.push((handle, task));
-                    return Ok((lock, task));
-                }
-                Ok(false) => {}
-                Err(slime_tasks::TaskError::LockPoisoned(info)) => {
-                    self.record_rt_trap_ops(
-                        TrapOperandKind::None,
-                        handle,
-                        0,
-                        Some(info.to_string()),
-                    );
-                    return Err(TrapCode::from_u32(info.trap_code).unwrap_or(TrapCode::Panic));
-                }
-                Err(_) => return Err(TrapCode::Panic),
+            if self.poll_lock(handle, &lock, task)? {
+                return Ok((lock, task));
             }
             if on_fiber {
                 self.yield_fiber_wait(&wait_label, false, false);
@@ -591,6 +627,8 @@ impl JitHostState {
         self.coro_exec = None;
         self.caps_slot = crate::trampoline::ScopedCapsSlot::default();
         self.alloc_count = 0;
+        self.alloc_bytes = 0;
+        self.buffer_copies = 0;
         self.free_count = 0;
         self.drop_count = 0;
         self.stdout.clear();
@@ -762,6 +800,7 @@ mod atomics;
 mod channels;
 pub(crate) mod coro;
 mod intrinsics;
+mod handles;
 mod locks;
 mod par_handles;
 mod scope;
@@ -770,6 +809,7 @@ mod tests;
 
 pub(crate) use atomics::*;
 pub(crate) use channels::*;
+pub(crate) use handles::*;
 pub(crate) use locks::*;
 pub(crate) use scope::*;
 

@@ -1,0 +1,49 @@
+//! Compute the Manhattan distance to the nearest zero in two linear sweeps. Supply a nonempty row-major mask, width and one usize per pixel. Without a zero seed the operation fails before writing.
+
+@copy
+pub enum DistanceGridError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn relax(mut dst: [usize], i: usize, prev: usize) {
+    if dst[prev] < dst[i] { dst[i] = dst[prev] + 1usize }
+}
+
+@no_alloc
+pub fn manhattan(src: [u8], w: usize, mut dst: [usize]) -> Result<(), DistanceGridError> {
+    if w == 0usize || src.len() == 0usize || src.len() % w != 0usize { return Err(.InvalidShape) }
+    if dst.len() != src.len() { return Err(.Capacity) }
+
+    let mut has_seed = false
+    for i in 0usize..src.len() {
+        if src[i] == 0u8 { has_seed = true; break }
+    }
+    if !has_seed { return Err(.InvalidInput) }
+    for i in 0usize..src.len() {
+        dst[i] = if src[i] == 0u8 { 0usize } else { src.len() }
+        if i >= w { relax(mut dst, i, i - w) }
+        if i % w != 0usize { relax(mut dst, i, i - 1usize) }
+    }
+    let mut i = src.len()
+    while i > 0usize {
+        i -= 1usize
+        if i < src.len() - w { relax(mut dst, i, i + w) }
+        if i % w < w - 1usize { relax(mut dst, i, i + 1usize) }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0usize; 6]
+    manhattan([1u8, 1u8, 0u8, 1u8, 1u8, 1u8], 3usize, mut out)?
+    assert out[3usize] == 3usize && out[5usize] == 1usize
+}
+
+test "missing seed leaves output intact" {
+    let mut out = [9usize; 2]
+    assert manhattan([1u8; 2], 1usize, mut out).is_err()
+    assert out[0usize] == 9usize
+}

@@ -1,0 +1,21 @@
+pub struct Grade<T> { pub value:T }
+pub trait Lookup<T> {
+    fn read(self) -> view T
+}
+impl<T> Lookup<T> for Grade<T> {
+    fn read(self) -> view T { self.value }
+}
+pub fn score<P:Lookup<u64>>(owner:P)->u64 {
+    owner.read().copied() + 7u64
+}
+test "borrowed grade" {
+    let value:Grade<u64> = Grade { value:35u64 }
+    assert score(value)==42u64
+    assert value.read().copied()==35u64
+}
+pub fn main() -> i32 {
+    let owner: Grade<u64> = Grade { value: 35u64 }
+    if score(owner) != 42u64 { return 1i32 }
+    if owner.read().copied() != 35u64 { return 2i32 }
+    0i32
+}

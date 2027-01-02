@@ -197,7 +197,13 @@ impl Formatter {
                 }
                 self.out.push_str(if *inclusive { "..=" } else { ".." });
                 if let Some(e) = end {
-                    self.fmt_child_bp(e, 8, ctx, true);
+                    if needs_range_end_parens(e) {
+                        self.out.push('(');
+                        self.fmt_expr(e, ExprCtx::Normal);
+                        self.out.push(')');
+                    } else {
+                        self.fmt_child_bp(e, 8, ctx, true);
+                    }
                 }
             }
             ExprKind::Try { expr: inner } => {
@@ -649,6 +655,37 @@ impl Formatter {
         }
     }
 
+}
+
+fn needs_range_end_parens(expr: &Expr) -> bool {
+    // Match `starts_expr_after_range()` in `forms/expression/mod.rs`: any range
+    // endpoint whose leftmost token cannot start after `..`/`..=` needs parens.
+    match &expr.kind {
+        ExprKind::Block(_)
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::For { .. }
+        | ExprKind::While { .. }
+        | ExprKind::Loop { .. }
+        | ExprKind::Break { .. }
+        | ExprKind::Continue { .. }
+        | ExprKind::Yield { .. }
+        | ExprKind::Return { .. }
+        | ExprKind::Assert { .. }
+        | ExprKind::Closure { .. }
+        | ExprKind::Provide { .. }
+        | ExprKind::ComptimeFor { .. }
+        | ExprKind::When { .. } => true,
+        ExprKind::Binary { lhs, .. } => needs_range_end_parens(lhs),
+        ExprKind::Try { expr: inner }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::FieldProject { base: inner, .. }
+        | ExprKind::MethodCall { base: inner, .. }
+        | ExprKind::TypeApply { expr: inner, .. }
+        | ExprKind::Call { callee: inner, .. }
+        | ExprKind::Index { base: inner, .. } => needs_range_end_parens(inner),
+        _ => false,
+    }
 }
 
 fn expr_prec(expr: &Expr) -> u8 {

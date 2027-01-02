@@ -88,7 +88,11 @@ fn compile_cr_math_objects_with_cc(
     let mut cr_objs = Vec::with_capacity(cr_sources.len());
     for src in &cr_sources {
         let obj = src.with_extension("o");
-        let mut cc = Command::new(cc_program);
+        let mut cc = if cc_program == "clang" {
+            crate::compiler::command("clang").map_err(CodegenError::new)?
+        } else {
+            Command::new(cc_program)
+        };
         if cc_program == "clang" {
             if let Some(triple) = target_triple {
                 cc.arg("-target").arg(triple);
@@ -267,8 +271,9 @@ fn compile_native_inner(
     let uses_cap_desktop = has_prefix("slime_cap_desktop_");
     let uses_desktop_a11y = has_prefix("slime_cap_desktop_a11y_");
     let uses_desktop_menu = has_prefix("slime_cap_desktop_menu_");
+    let uses_h3 = has_prefix("slime_cap_net_h3_");
     let uses_http_ffi =
-        uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
+        uses_h3 || uses_cap_http || uses_cap_ws || has_prefix("slime_http_v1_") || has_prefix("slime_ws_v1_");
     // Erase unreachable recording/checkpoint machinery in pure programs that
     // use no recordable effect, task sync primitive, or harness recorder hook.
     let uses_recordable_effect = uses_cap_net
@@ -858,11 +863,22 @@ fn compile_native_inner(
         }
     }
     if uses_http_ffi {
-        let lib_path = ensure_net_ffi_staticlib(&tmp)?;
+        let lib_path = if uses_h3 {
+            discovery::ensure_net_archive(&tmp, true)?
+        } else {
+            ensure_net_ffi_staticlib(&tmp)?
+        };
         cap_link_args.push(lib_path.display().to_string());
         if is_win {
             for lib in ["ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"] {
                 cap_link_args.push(format!("-l{lib}"));
+            }
+        } else if uses_h3 {
+            // `libslime_net_h3_ffi.a` embeds tokio/aws-lc-rs after `-lm` on the link line.
+            cap_link_args.push("-lm".to_owned());
+            if !is_apple {
+                cap_link_args.push("-lpthread".to_owned());
+                cap_link_args.push("-ldl".to_owned());
             }
         }
     }
@@ -939,7 +955,7 @@ fn compile_native_inner(
         }
     };
 
-    let mut clang_cmd = Command::new("clang");
+    let mut clang_cmd = crate::compiler::command("clang").map_err(CodegenError::new)?;
     clang_cmd.envs(sanitize_env_for_repro());
     clang_cmd.args(repro_c_flags(&tmp, debug));
     if is_cross {
@@ -1014,10 +1030,10 @@ fn compile_native_inner(
         && !debug
         && options.opt_level != crate::emit::OptLevel::O0
         && !matches!(options.pgo, crate::profile::PgoMode::Generate)
-        && command_exists("opt");
+        && (Path::new(clang_cmd.get_program()).is_absolute() || command_exists("opt"));
     if release_merge {
         let merged_ll = tmp.join("module.merged.ll");
-        let opt_out = Command::new("opt")
+        let opt_out = crate::compiler::command("opt").map_err(CodegenError::new)?
             .envs(sanitize_env_for_repro())
             .args(["-passes=mergefunc", "-S"])
             .arg(&ll_path)

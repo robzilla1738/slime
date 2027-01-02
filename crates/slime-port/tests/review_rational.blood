@@ -1,0 +1,9 @@
+namespace rational.tests
+
+test "review reciprocal product with opposite signs and large numerator" {
+    let a = rational.Rational.from_ratio(9223372036854775807, -17)?
+    let b = rational.Rational.from_ratio(17, 9223372036854775807)?
+    assert a.mul(b) == rational.Rational.from_i64(-1)
+    assert a.add(a.neg()).is_zero()
+    assert a.div(a)?.is_one()
+}

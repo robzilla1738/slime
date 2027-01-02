@@ -10,7 +10,7 @@ tracked as open on D05 (`money: an outside cryptography audit`).
 | Component | Path | Backing Implementation | Audit Status |
 | --- | --- | --- | --- |
 | Native C provider | `native/crypto_openssl/slime_crypto_openssl.c` | OpenSSL `libcrypto` (EVP / `EVP_MAC` / `EVP_KDF` / `RAND_bytes` / `CRYPTO_memcmp` / `OPENSSL_cleanse`) | Calls long-audited OpenSSL; Slime wrapper awaits outside audit |
-| Pure Slime library | `std/crypto/src/lib.slime` | Portable `@no_alloc` RFC/FIPS implementations (5x26-bit Poly1305, 16-limb `i64` Curve25519/Edwards25519) | Cross-checked vs OpenSSL vectors; awaits outside audit (NOT claimed formally verified) |
+| Pure Slime library | `std/crypto/src/lib.slime` | Portable `@no_alloc` RFC/FIPS implementations (5x26-bit Poly1305, 10-limb radix-2^25.5 `i64` Curve25519/Edwards25519) | Cross-checked vs OpenSSL vectors; awaits outside audit (NOT claimed formally verified) |
 | Static secret checker | `crates/slime-check/src/secret/` | Post-typecheck HIR taint and interprocedural constant-time analyzer | Unit/adversarial tested; awaits outside review |
 
 ## 2. Allowed Surface (No Bad Choices)
@@ -91,7 +91,7 @@ parameters, caller-selected tag truncation, and early-exit equality.
    OpenSSL 3.x and 4.x builds, including error paths?
 2. Are all non-canonical and small-order encodings on Curve25519/Edwards25519
    rejected consistently between `slime_crypto_openssl.c` and `std/crypto/src/lib.slime`?
-3. Does the pure Slime 16-limb `gf` arithmetic have any limb-overflow edge case
+3. Does the pure Slime 10-limb radix-2^25.5 `gf` arithmetic have any limb-overflow edge case
    across all inputs (including malformed/high-bit field elements)?
 4. Are there soundness gaps in `crates/slime-check/src/secret/` (alias paths,
    closures, trait objects, `extern "c"`, recursive functions, implicit flows)?

@@ -7,6 +7,7 @@ pub mod blood;
 pub mod c;
 pub mod common;
 pub mod go;
+mod package;
 pub mod ts;
 
 pub use common::{FnPortRecord, SourceComment};
@@ -166,6 +167,8 @@ pub struct PortOptions {
     pub translate_tests: bool,
     /// Emit `slime.toml` when porting a package directory.
     pub emit_slime_toml: bool,
+    /// Opt in to process-local symbolic address salts for C entry points.
+    pub c_opaque_addresses: bool,
     /// Override package name (otherwise inferred from manifest or directory name).
     pub package_name: Option<String>,
     /// Optional `slime` binary used to run Z01's shared `check_with_slime`.
@@ -179,6 +182,7 @@ impl Default for PortOptions {
         Self {
             translate_tests: true,
             emit_slime_toml: true,
+            c_opaque_addresses: false,
             package_name: None,
             verify_with_slime: None,
             run_slime_tests: true,
@@ -447,126 +451,86 @@ pub fn port_package(
         ..PortPackageReport::default()
     };
 
-    fs::create_dir_all(out_dir.join("src"))?;
-    let mut emitted_paths: Vec<(PathBuf, String, bool)> = Vec::new();
-    let mut has_main = false;
-
+    report.files_total = files.len();
+    let mut package = package::Package::default();
+    let mut ts_package = ts::Package::default();
+    let mut c_files = Vec::new();
+    let mut c_headers = c::Headers::default();
+    let mut go_groups = go::Packages::default();
+    let mut blood_package = blood::Package::default();
     for rel in &files {
-        let abs = src_dir.join(rel);
-        let Ok(text) = fs::read_to_string(&abs) else {
-            report.parse_errors += 1;
-            continue;
-        };
+        let text = fs::read_to_string(src_dir.join(rel))?;
         let label = rel.to_string_lossy().replace('\\', "/");
         let is_test = lang.is_test_file(rel);
-        report.files_total += 1;
-
-        match port_source(lang, &text, &label, is_test) {
-            Ok(module) => {
-                report.prod_fns_total += module.prod_fn_count();
-                report.prod_fns_clean += module.clean_prod_fn_count();
-                report.test_fns_total += module.test_fn_count();
-                report.test_fns_clean += module.clean_test_fn_count();
-                report.comments_total += module.comments_total;
-                report.comments_emitted += module.comments_emitted;
-                report.result_conversions += module.result_conversions;
-                report.uses_trusted |= module.uses_trusted;
-                report.obligations_count += module.obligations.len();
-                for cap in &module.capabilities {
-                    report.capabilities.insert(cap.clone());
-                }
-                for d in &module.diagnostics {
-                    *report.diag_counts.entry(d.code.clone()).or_insert(0) += 1;
-                }
-                for f in &module.functions {
-                    if !f.is_test {
-                        for code in &f.diag_codes {
-                            *report.dirty_prod_by_diag.entry(code.clone()).or_insert(0) += 1;
-                        }
-                    }
-                }
-                let mod_has_main = module.functions.iter().any(|f| f.name == "main");
-                let dest_rel = target_slime_rel_path(rel, mod_has_main && files.len() == 1, mod_has_main);
-                if dest_rel == Path::new("src/main.slime") {
-                    has_main = true;
-                }
-                let dest_abs = out_dir.join(&dest_rel);
-                if let Some(parent) = dest_abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&dest_abs, &module.slime_source)?;
-                emitted_paths.push((dest_rel, label, is_test));
-            }
-            Err(_) => {
-                report.parse_errors += 1;
-            }
+        let result = match lang {
+            SourceLang::Go => go_groups.push(rel.parent().unwrap_or(Path::new("")), &text, &label),
+            SourceLang::TypeScript => ts_package.push(&text, &label, is_test),
+            SourceLang::Blood => blood_package.push(&text, &label, is_test),
+            SourceLang::C => c::prepare(src_dir, &mut c_headers, &text, &label, is_test)
+                .map(|file| c_files.push(file)),
+        };
+        match result {
+            Ok(()) => {}
+            Err(PortError::Parse { .. }) => report.parse_errors += 1,
+            Err(other) => return Err(other),
         }
     }
-
-    if !has_main && !out_dir.join("src/lib.slime").exists() {
-        let mut root_src = String::new();
-        let mut mod_names = BTreeSet::new();
-        for (dest_rel, _, _) in &emitted_paths {
-            let Ok(under_src) = dest_rel.strip_prefix("src") else {
-                continue;
-            };
-            let parts: Vec<String> = under_src
-                .with_extension("")
-                .components()
-                .map(|c| sanitize_pkg_name(&c.as_os_str().to_string_lossy()))
-                .collect();
-            if parts.len() == 1 && parts[0] != "lib" && parts[0] != "main" {
-                mod_names.insert(parts[0].clone());
-            }
-        }
-        for name in mod_names {
-            root_src.push_str(&format!("pub mod {name}\n"));
-        }
-        fs::write(out_dir.join("src/lib.slime"), root_src)?;
+    let needs_text = ts_package.needs_regex();
+    for (path, module) in ts_package.emit() {
+        package.add_file(&path, module, &mut report)?;
     }
+    package.separate_programs = c_files.iter().filter(|f| f.has_main()).count() > 1;
+    let linked = c::link(c_files, opts.c_opaque_addresses).collect::<Vec<_>>();
+    let c_caps = linked.iter().flat_map(|(module, _)| module.capabilities.iter().cloned()).collect();
+    for (module, unit) in linked {
+        let source = module.source_path.clone();
+        let path = package.add_file(Path::new(&source), module, &mut report)?;
+        if package.separate_programs && opts.emit_slime_toml {
+            package.write_program(out_dir, &final_name, &path, &unit, &c_caps)?;
+        }
+        package.link_c(path, &unit);
+    }
+    if lang == SourceLang::Go {
+        for (dir, module) in go_groups.emit(src_dir) {
+            package.add_file(&dir, module, &mut report)?;
+        }
+    }
+    if lang == SourceLang::Blood {
+        for (path, module) in blood_package.emit(src_dir)? {
+            package.add_file(&path, module, &mut report)?;
+        }
+    }
+    for (path, module) in c_headers.emit() {
+        package.add_file(&path, module, &mut report)?;
+    }
+    let has_main = package.write(out_dir)?;
 
     if opts.emit_slime_toml {
-        let toml = render_slime_toml(
+        let mut toml = render_slime_toml(
             &final_name,
             &report.version,
             has_main,
             report.uses_trusted,
             &report.capabilities,
         );
+        if needs_text {
+            toml.push_str(&ts::text_dependency(out_dir)?);
+        }
         fs::write(out_dir.join("slime.toml"), toml)?;
     }
 
     if let Some(slime_bin) = &opts.verify_with_slime {
-        report.slime_check = Some(check_with_slime(
-            slime_bin,
-            out_dir,
-            opts.run_slime_tests,
-            report.uses_trusted,
-        ));
+        report.slime_check = Some(if report.files_total == 0 || report.parse_errors != 0 {
+            SlimeCheckOutcome {
+                summary: format!("incomplete translation: {} files, {} parse errors", report.files_total, report.parse_errors),
+                ..SlimeCheckOutcome::default()
+            }
+        } else {
+            check_with_slime(slime_bin, out_dir, opts.run_slime_tests, report.uses_trusted)
+        });
     }
 
     Ok(report)
-}
-
-fn target_slime_rel_path(rel: &Path, single_main: bool, has_main: bool) -> PathBuf {
-    if single_main {
-        return PathBuf::from("src/main.slime");
-    }
-    let stem = rel
-        .with_extension("")
-        .components()
-        .map(|c| sanitize_pkg_name(&c.as_os_str().to_string_lossy()))
-        .collect::<Vec<_>>();
-    if stem.len() == 1 && matches!(stem[0].as_str(), "main" | "lib" | "mod" | "index") {
-        let leaf = if has_main && stem[0] == "main" { "main" } else { "lib" };
-        return PathBuf::from(format!("src/{leaf}.slime"));
-    }
-    let mut path = PathBuf::from("src");
-    for seg in stem {
-        path.push(seg);
-    }
-    path.set_extension("slime");
-    path
 }
 
 fn collect_source_files(
@@ -576,7 +540,7 @@ fn collect_source_files(
     include_tests: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), PortError> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();

@@ -63,11 +63,20 @@ fn all_mir_ops_have_unique_complete_metadata() {
     assert_eq!(BINOP_TABLE.len(), 42);
     assert_eq!(UNOP_TABLE.len(), 22);
     assert_eq!(CAST_TABLE.len(), 34);
-    assert_eq!(RVALUE_TABLE.len(), 35);
+    // Preserve dense-buffer capacity at its existing index. Read metadata
+    // for generational tables through a separate operation.
+    assert_eq!(RVALUE_TABLE.len(), 37);
+    assert_eq!(RVALUE_TABLE.get(35).map(|op| op.id), Some("rvalue.buffer_capacity"));
+    assert_eq!(RVALUE_TABLE.get(36).map(|op| op.id), Some("rvalue.table_metric"));
     assert_eq!(STATEMENT_TABLE.len(), 28);
     assert_eq!(TERMINATOR_TABLE.len(), 7);
-    assert_eq!(INTRINSIC_TABLE.len(), 59);
-    assert_eq!(count, 227);
+    assert_eq!(INTRINSIC_TABLE.len(), 64);
+    assert_eq!(INTRINSIC_TABLE[59].id, "intrinsic.heap_allocs");
+    assert_eq!(INTRINSIC_TABLE[60].id, "intrinsic.heap_bytes");
+    assert_eq!(INTRINSIC_TABLE[61].id, "intrinsic.vm_steps");
+    assert_eq!(INTRINSIC_TABLE[62].id, "intrinsic.buffer_copies");
+    assert_eq!(INTRINSIC_TABLE[63].id, "intrinsic.handle_slot");
+    assert_eq!(count, 234);
     assert_eq!(simple_count, 73, "24 BinOp + 19 UnOp + 30 CastKind generated as simple ops");
 }
 

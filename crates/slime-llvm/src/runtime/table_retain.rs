@@ -150,12 +150,14 @@ pub(crate) fn emit_table_retain_mut(
     let hdr_tbaa = em.tbaa.hdr_suffix();
     let cols_tbaa = em.tbaa.cols_suffix();
     let cb = &em.m.functions[callback.index()];
+    let indexed = cb.table_callback_handle().is_some();
+    let id_source = indexed.then_some(tptr.as_str());
     let dirty = if needs_drop {
         vec![true; col_tys.len()]
     } else {
         dirty_columns(em.m, cb, &elem_ty, col_tys.len())
     };
-    let all_dead_pure = !needs_drop && callback_is_table_pure(cb);
+    let all_dead_pure = !indexed && !needs_drop && callback_is_table_pure(cb);
     let cb_name = cb.name.clone();
 
     let mut extra_vals = Vec::with_capacity(extra_args.len());
@@ -219,7 +221,7 @@ pub(crate) fn emit_table_retain_mut(
         "  {r_p} = phi i32 [ 0, %{l_setup} ], [ {r_next_p}, %{l_pre_latch} ]"
     );
     emit_load_row_to_buf(em, &row, &r_p);
-    let keep_p = emit_callback_call(em, &cb_name, &row_buf, &extra_vals);
+    let keep_p = emit_callback_call(em, &cb_name, &row_buf, &extra_vals, id_source, &r_p);
     let _ = writeln!(
         em.out,
         "  br i1 {keep_p}, label %{l_pre_keep}, label %{}",
@@ -288,7 +290,7 @@ pub(crate) fn emit_table_retain_mut(
             "  {r_a} = phi i32 [ {first}, %{incoming} ], [ {r_a_next}, %{l_ad_next} ]"
         );
         let ad_loaded = emit_load_row_to_buf(em, &row, &r_a);
-        let keep_a = emit_callback_call(em, &cb_name, &row_buf, &extra_vals);
+        let keep_a = emit_callback_call(em, &cb_name, &row_buf, &extra_vals, id_source, &r_a);
         let _ = writeln!(em.out, "  br i1 {keep_a}, label %{l_ad_found}, label %{l_ad_next}");
 
         let _ = writeln!(em.out, "{l_ad_next}:");
@@ -588,7 +590,7 @@ pub(crate) fn emit_table_retain_mut(
         meta
     };
     let compact = retain_compact::Compaction {
-        row: &row, meta: &c_meta, callback: &cb_name, args: &extra_vals,
+        row: &row, meta: &c_meta, callback: &cb_name, args: &extra_vals, id_source,
         drop_ty: needs_drop.then_some(&elem_ty),
     };
     // Bound speculative store traffic. Wide rows keep the scalar compactor.
@@ -780,9 +782,18 @@ fn emit_callback_call(
     cb_name: &str,
     row_buf: &str,
     extra_vals: &[String],
+    id_source: Option<&str>,
+    read: &str,
 ) -> String {
     let keep = em.next_tmp();
-    let mut call_args = Vec::with_capacity(1 + extra_vals.len());
+    let mut call_args = Vec::with_capacity(2 + extra_vals.len());
+    // The read cursor still identifies the original row until the survivor
+    // is copied to the write cursor and its slot mapping is updated.
+    if let Some(table) = id_source {
+        let handle = em.next_tmp();
+        let _ = writeln!(em.out, "  {handle} = call %slime.Handle @__slime_tbl_handle_at(ptr {table}, i32 {read})");
+        call_args.push(format!("%slime.Handle {handle}"));
+    }
     call_args.push(format!("ptr {row_buf}"));
     call_args.extend(extra_vals.iter().cloned());
     let _ = writeln!(em.out, "  {keep} = call i1 @{cb_name}({})", call_args.join(", "));
@@ -931,7 +942,7 @@ pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
     if def.fields.len() != col_count {
         return vec![true; col_count];
     }
-    let Some(row_local) = cb.param_locals().first().map(|l| l.id) else {
+    let Some(row_local) = cb.param_locals().get(usize::from(cb.table_callback_handle().is_some())).map(|l| l.id) else {
         return vec![true; col_count];
     };
     let all_dirty = || vec![true; col_count];
@@ -979,6 +990,8 @@ pub(crate) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                         Rvalue::Borrow { place: p, .. }
                         | Rvalue::Subslice { place: p, .. }
                         | Rvalue::TableLen { table: p }
+                        | Rvalue::BufferCapacity { table: p }
+                        | Rvalue::TableMetric { table: p, .. }
                         | Rvalue::BufferView { table: p, .. }
                         | Rvalue::FreezeBuffer { table: p } => p.local != row_local
                             && !p.projections.iter().any(|pr| matches!(pr, Projection::Index(l) if *l == row_local)),
@@ -1192,7 +1205,7 @@ fn emit_buffer_retain_mut(
     let len_p = em.next_tmp();
     let orig_len = em.next_tmp();
     let non_empty = em.next_tmp();
-    let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Table, ptr {tptr}, i32 0, i32 1");
+    let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Buffer, ptr {tptr}, i32 0, i32 1");
     let _ = writeln!(em.out, "  {orig_len} = load i32, ptr {len_p}");
     let _ = writeln!(em.out, "  {non_empty} = icmp ne i32 {orig_len}, 0");
     let l_pre = em.next_lbl("bret_pre");

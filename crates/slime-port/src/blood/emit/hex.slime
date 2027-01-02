@@ -1,0 +1,56 @@
+fn _blood_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b-48u8 }
+    let lower = b | 32u8
+    if lower >= 97u8 && lower <= 102u8 { return lower-87u8 }
+    255u8
+}
+
+fn _blood_push_hex(mut out: Vec<u8>, text: str) -> Result<u64, Malformed> {
+    let bytes = text.as_bytes()
+    if (bytes.len() & 1usize) != 0usize { return Err(Malformed { at: bytes.len().to_u64() }) }
+    let start = out.len()
+    for i in 0usize..(bytes.len()/2usize) {
+        let pos = i*2usize
+        let hi = _blood_nibble(bytes[pos])
+        let lo = _blood_nibble(bytes[pos+1usize])
+        if hi > 15u8 || lo > 15u8 {
+            out.truncate(start)
+            let bad = if hi > 15u8 { pos } else { pos+1usize }
+            return Err(Malformed { at: bad.to_u64() })
+        }
+        out.push((hi << 4u32) | lo)
+    }
+    Ok((out.len()-start).to_u64())
+}
+
+fn _blood_hex_decode(text: str, mut out: [u8]) -> Result<u64, Malformed> {
+    let bytes = text.as_bytes()
+    if (bytes.len() & 1usize) != 0usize { return Err(Malformed { at: bytes.len().to_u64() }) }
+    let count = bytes.len()/2usize
+    if out.len() < count { return Err(Malformed { at: out.len().to_u64()*2u64 }) }
+    for i in 0usize..count {
+        let pos = i*2usize
+        let hi = _blood_nibble(bytes[pos])
+        let lo = _blood_nibble(bytes[pos + 1usize])
+        if hi > 15u8 { return Err(Malformed { at: pos.to_u64() }) }
+        if lo > 15u8 { return Err(Malformed { at: pos.to_u64()+1u64 }) }
+        out[i] = (hi << 4u32) | lo
+    }
+    Ok(count.to_u64())
+}
+
+fn _blood_append_hex(mut out: String, bytes:[u8], count:u64) {
+    assert count <= bytes.len().to_u64()
+    let hex = "0123456789abcdef".as_bytes()
+    for i in 0usize..count.to_usize() {
+        let byte = bytes[i]
+        assert out.push_scalar(hex[(byte >> 4u32).to_usize()].to_u32())
+        assert out.push_scalar(hex[(byte & 15u8).to_usize()].to_u32())
+    }
+}
+
+fn _blood_hex_string(bytes:[u8]) -> String {
+    let mut out = String.with_capacity(bytes.len()*2usize)
+    _blood_append_hex(mut out, bytes, bytes.len().to_u64())
+    out
+}

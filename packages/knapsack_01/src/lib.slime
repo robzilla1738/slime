@@ -1,0 +1,40 @@
+//! Select items at most once under an integer weight limit and return the greatest total value. Weights and values must have equal lengths. Zero-weight items are allowed. Supply limit plus one scratch cells. Time is proportional to item count times the number of cells.
+
+@copy
+pub enum Knapsack01Error {
+    Overflow,
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn maximize(weights: [u32], values: [u32], limit: usize, mut best: [u64]) -> Result<u64, Knapsack01Error> {
+    if weights.len() != values.len() { return Err(.InvalidShape) }
+    if best.len() <= limit { return Err(.Capacity) }
+    let end = limit + 1usize
+    for i in 0usize..end { best[i] = 0u64 }
+    for i in 0usize..weights.len() {
+        let w = weights[i].to_usize()
+        let reward = values[i].to_u64()
+        // Descending capacities prevent the current item from being reused.
+        let mut j = end
+        while j > w {
+            j -= 1usize
+            let old = best[j - w]
+            if reward > 18446744073709551615u64 - old { return Err(.Overflow) }
+            if old + reward > best[j] { best[j] = old + reward }
+        }
+    }
+    Ok(best[limit])
+}
+
+test "example" {
+    let mut work = [0u64; 6]
+    assert maximize([2u32, 3u32, 4u32], [3u32, 4u32, 5u32], 5usize, mut work)? == 7u64
+}
+
+test "a free item contributes only once" {
+    let mut work = [5u64; 1]
+    assert maximize([0u32, 0u32], [4u32, 2u32], 0usize, mut work)? == 6u64
+    assert maximize([0u32], [3u32], 1usize, mut work).is_err()
+}

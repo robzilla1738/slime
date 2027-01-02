@@ -3,52 +3,179 @@
 //! - E0401: use after move of non-copy value (`take`, move-assign, move-call)
 //! - E0402: mutation of immutable binding (`x = ...`, `x.f = ...`, `mut x`)
 //! - E0403: moving or mutating an owner while a derived view is still used later
-//! - E0404: moving an outer non-copy binding inside a loop
+//! - E0404: a loop backedge reaches a moved outer non-copy binding
 //! - E0405: duplicate `mut` argument aliasing the same binding in a single call
 //! - E0406: call-site missing `mut` when callee parameter requires `mut`
 
-use crate.token.{Diag, diag_new}
+use crate.reflection.{split_array_ty}
+use crate.token.{Diag, diag_new, unsigned_magnitude}
 use crate.ast.{
     Ast, ExprKind, ItemKind, NO_NODE, ParamMode, PatKind, StmtKind,
 }
-use crate.resolve.{ResolvedProgram}
-use crate.check.{CheckResult, is_copy_primitive, ty_to_str}
+use crate.resolve.{ResolvedProgram, resolve_function, resolve_type, expand_use_paths, split_use_leaf}
+use crate.check.{CheckResult, array_elem_ty, base_type_head, generic_inner, is_copy_primitive, is_exchange, mutates_receiver, receiver_call, split_top_comma, ty_to_str, wrapped_method}
+
+@copy
+enum MoveReason { Ordinary, Taken, Extracted }
 
 struct LocalState {
     name: String,
     is_mut: bool,
+    is_mut_view: bool,
     is_copy: bool,
     moved: bool,
+    move_reason: MoveReason,
     scope_depth: u32,
-    loop_depth: u32,
+    copied_array: bool,
+    payload_view: String,
+    view_owners: Vec<usize>,
     view_of: String,
     last_use_pos: u32,
 }
 
+struct LoopState {
+    table: u32,
+    label: String,
+    entry: Vec<bool>,
+    exits: Vec<bool>,
+}
+
+@copy
+struct DeferredRead {
+    local: usize,
+    start: u32,
+    end: u32,
+}
+
+@copy
+struct CaptureLoan {
+    local: usize,
+    start: u32,
+    end: u32,
+    exclusive: bool,
+}
+
+@copy
+struct ViewLoan {
+    expr: u32,
+    owner: usize,
+}
+
 struct BorrowCtx {
+    payload_views: Vec<String>,
+    table_params: Vec<bool>,
+    transfers: Vec<(usize, usize, usize)>,
+    item: usize,
+    view_loans: Vec<ViewLoan>,
+    loans: Vec<CaptureLoan>,
+    capture_limit: usize,
+    deferred_reads: Vec<DeferredRead>,
     locals: Vec<LocalState>,
+    type_params: Vec<(String, bool)>,
     cur_mod: String,
+    mod_index: usize,
     scope_depth: u32,
-    loop_depth: u32,
+    loops: Vec<LoopState>,
     diags: Vec<Diag>,
 }
 
-fn is_copy_type_name(prog: ResolvedProgram, ty: str) -> bool {
-    if is_copy_primitive(ty) { return true }
-    let mut i = 0usize
-    while i < prog.syms.len() {
-        if prog.syms[i].name.as_str() == ty {
-            let mut mi = 0usize
-            while mi < prog.mods.len() {
-                if prog.mods[mi].name.as_str() == prog.syms[i].mod_name.as_str() {
-                    return prog.mods[mi].ast.items[prog.syms[i].item_id.to_usize()].is_copy
-                }
-                mi += 1usize
-            }
+fn collect_copy_bounds(ast: Ast, mut ctx: BorrowCtx, item: usize) {
+    let start = ast.items[item].ty_params_start
+    let end = start + ast.items[item].ty_params_len
+    let mut slot = start
+    while slot < end {
+        let mut copy = false
+        let mut i = 0usize
+        while i < ast.copy_params.len() {
+            if ast.copy_params[i] == slot { copy = true; break }
+            i += 1usize
         }
-        i += 1usize
+        ctx.type_params.push((ast.strs[slot.to_usize()].clone(), copy))
+        slot += 1u32
+    }
+}
+
+/// A fixed array in an @copy carrier requires a Copy element at every
+/// instantiation. This does not give an unbounded parameter a blanket Copy
+/// bound for unrelated Vec or slice projections.
+fn copy_array_projection(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, element: str) -> bool {
+    if !match ast.exprs[eu].kind { .Index => true, _ => false } { return false }
+    let field = ast.exprs[eu].a.to_usize()
+    if !match ast.exprs[field].kind { .Field => true, _ => false } { return false }
+    let array = checked.expr_types[off + field].clone()
+    if !array.starts_with("[") || !array.contains(";") || array_elem_ty(array.as_str()).as_str() != element { return false }
+    let owner = checked.expr_types[off + ast.exprs[field].a.to_usize()].clone()
+    let (mi, item) = match resolve_type(prog, ctx.mod_index, base_type_head(owner.as_str())) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    if !prog.mods[mi].ast.items[item].is_copy { return false }
+    let mut p = ctx.type_params.len()
+    while p > 0usize {
+        p -= 1usize
+        if ctx.type_params[p].0.as_str() == element { return true }
+    }
+    ctx.diags.push(diag_new("E_COPY_INVALID", "non-Copy element in a Copy array field", ast.exprs[eu].start, ast.exprs[eu].end))
+    false
+}
+
+fn is_type_param(ctx: BorrowCtx, ty: str) -> bool {
+    let mut p = ctx.type_params.len()
+    while p > 0usize {
+        p -= 1usize
+        if ctx.type_params[p].0.as_str() == ty { return true }
     }
     false
+}
+
+fn is_copy_type_name(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
+    let mut p = ctx.type_params.len()
+    while p > 0usize {
+        p -= 1usize
+        if ctx.type_params[p].0.as_str() == ty { return ctx.type_params[p].1 }
+    }
+    if ty.starts_with("[") {
+        let (element, width) = split_array_ty(ty)
+        return width.len() == 0usize || is_copy_type_name(prog, ctx, element.as_str())
+    }
+    if ty.starts_with("(") && ty.ends_with(")") {
+        let fields = split_top_comma(ty[1usize..ty.len() - 1usize])
+        for i in 0usize..fields.len() {
+            if !is_copy_type_name(prog, ctx, fields[i].as_str()) { return false }
+        }
+        return true
+    }
+    if is_copy_primitive(ty) { return true }
+    if ty.starts_with("Option<") { return is_copy_type_name(prog, ctx, generic_inner(ty)) }
+    if ty.starts_with("Result<") {
+        let pair = split_top_comma(generic_inner(ty))
+        return pair.len() == 2usize && is_copy_type_name(prog, ctx, pair[0usize].as_str()) &&
+            is_copy_type_name(prog, ctx, pair[1usize].as_str())
+    }
+    let (mi, item) = match resolve_type(prog, ctx.mod_index, base_type_head(ty)) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    if !prog.mods[mi].ast.items[item].is_copy { return false }
+    let args = split_top_comma(generic_inner(ty))
+    if args.len() != prog.mods[mi].ast.items[item].ty_params_len.to_usize() { return false }
+    let mut k = 0usize
+    while k < args.len() {
+        let param = prog.mods[mi].ast.items[item].ty_params_start.to_usize() + k
+        if !prog.mods[mi].ast.strs[param].starts_with("const ") && !is_copy_type_name(prog, ctx, args[k].as_str()) { return false }
+        k += 1usize
+    }
+    true
+}
+
+/// Slices remain views even if their elements are themselves fixed arrays.
+/// Only a fixed array of independent Copy elements detaches from the owner.
+fn detached_element(prog: ResolvedProgram, ctx: BorrowCtx, ty: str) -> bool {
+    if ty == "str" || ty == "unknown" { return false }
+    if !ty.starts_with("[") { return true }
+    let elem = array_elem_ty(ty)
+    elem.len() + 2usize < ty.len() && is_copy_type_name(prog, ctx, elem.as_str()) &&
+        detached_element(prog, ctx, elem.as_str())
 }
 
 fn find_local(ctx: BorrowCtx, name: str) -> Option<usize> {
@@ -71,29 +198,364 @@ fn root_ident_of_expr(ast: Ast, eid: u32) -> Option<String> {
     }
 }
 
-fn view_owner_of_init(ast: Ast, eid: u32) -> String {
+fn view_owner_of_init(ast: Ast, checked: CheckResult, mod_off: usize, ctx: BorrowCtx, eid: u32) -> String {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return String.new() }
     let eu = eid.to_usize()
-    match ast.exprs[eu].kind {
+    let source = checked.view_sources[mod_off + eu]
+    if source != NO_NODE {
+        let owner = view_owner_of_init(ast, checked, mod_off, ctx, source)
+        if owner.len() != 0usize { return owner }
+        match root_ident_of_expr(ast, source) {
+            Some(name) => return name,
+            None => {}
+        }
+        if match ast.exprs[source.to_usize()].kind { .Array => true, _ => false } {
+            return String.from("#temporary")
+        }
+        return String.new()
+    }
+    if match ast.exprs[eu].kind { .Call => true, _ => false } &&
+        ast.exprs[eu].list_len == 1u32 && ast.exprs[ast.exprs[eu].a.to_usize()].text == "Some" {
+        let payload = ast.call_args[ast.exprs[eu].list_start.to_usize()].value
+        return view_owner_of_init(ast, checked, mod_off, ctx, payload)
+    }
+    let base = match ast.exprs[eu].kind {
         .MethodCall => {
-            let ms = ast.exprs[eu].text.clone()
-            let m = ms.as_str()
-            if m == "as_str" || m == "as_bytes" || m == "as_slice" || m == "as_view" {
-                match root_ident_of_expr(ast, ast.exprs[eu].a) {
-                    Some(r) => return r,
-                    None => {}
+            let m = ast.exprs[eu].text.clone()
+            if m != "unwrap" && m != "as_str" && m != "as_bytes" && m != "as_slice" && m != "as_view" { return String.new() }
+            ast.exprs[eu].a
+        }
+        .Index => ast.exprs[eu].a,
+        .Path => eid,
+        _ => return String.new(),
+    }
+    if base == NO_NODE { return String.new() }
+    let bu = base.to_usize()
+    let ty = checked.expr_types[mod_off + bu].clone()
+    let view = ty == "Option<str>" || ty == "str" || (ty.starts_with("[") && !ty.contains(";"))
+    if view && match ast.exprs[bu].kind { .Path => true, _ => false } {
+        // Rebinding a view does not mutate its referent. Keep the original
+        // owner alive through copies and sub-slices of that view.
+        match find_local(ctx, ast.exprs[bu].text.as_str()) {
+            Some(li) => return ctx.locals[li].view_of.clone(),
+            None => return String.new(),
+        }
+    }
+    if base == eid { return String.new() }
+    match root_ident_of_expr(ast, base) {
+        Some(name) => name,
+        None => view_owner_of_init(ast, checked, mod_off, ctx, base),
+    }
+}
+
+// Record the complete set of possible loans as each expression finishes.
+// Use lexical binding indices so shadowing cannot transfer an active loan.
+// The child expression is recorded while block and pattern aliases still exist.
+fn add_owner(mut result: Vec<usize>, owner: usize) {
+    for i in 0usize..result.len() { if result[i] == owner { return } }
+    result.push(owner)
+}
+
+fn collect_owners(ctx: BorrowCtx, eid: u32, mut result: Vec<usize>) {
+    if eid == NO_NODE { return }
+    for i in 0usize..ctx.view_loans.len() {
+        if ctx.view_loans[i].expr == eid { add_owner(mut result, ctx.view_loans[i].owner) }
+    }
+}
+
+fn view_owners(ctx: BorrowCtx, eid: u32) -> Vec<usize> {
+    let mut owners: Vec<usize> = Vec.new()
+    collect_owners(ctx, eid, mut owners)
+    owners
+}
+
+fn projects(ctx: BorrowCtx, off: usize, eid: u32) -> bool {
+    eid != NO_NODE && ctx.payload_views[off + eid.to_usize()].len() != 0usize
+}
+
+fn reject_transfer(ast: Ast, mut ctx: BorrowCtx, off: usize, eid: u32) {
+    if projects(ctx, off, eid) {
+        let eu = eid.to_usize()
+        ctx.diags.push(diag_new("E0301", "an owned value is required here, found a borrowed collection payload", ast.exprs[eu].start, ast.exprs[eu].end))
+    }
+}
+
+fn empty_payload(ast: Ast, id: u32) -> bool {
+    if id == NO_NODE { return false }
+    let eu = id.to_usize()
+    match ast.exprs[eu].kind {
+        .Path => ast.exprs[eu].text == "None",
+        .Block => empty_payload(ast, ast.blocks[ast.exprs[eu].a.to_usize()].tail),
+        _ => false,
+    }
+}
+
+/// A branch can select any one of several views. Its result carries all
+/// possible owners and one consistent ownership mode on every live path.
+fn join_payload(ast: Ast, mut ctx: BorrowCtx, off: usize, first: u32, next: u32) -> u32 {
+    if next == NO_NODE || expr_always_diverges(ast, next) || empty_payload(ast, next) { return first }
+    if first == NO_NODE { return next }
+    if ctx.payload_views[off + first.to_usize()] != ctx.payload_views[off + next.to_usize()] {
+        let eu = next.to_usize()
+        ctx.diags.push(diag_new("E0301", "cannot join owned and borrowed collection payloads", ast.exprs[eu].start, ast.exprs[eu].end))
+    }
+    first
+}
+
+/// The empty layout owns its contents. A view aliases an existing owner.
+/// Tuples list each member independently so an owning sibling is still
+/// dropped. Arrays and optionals wrap one homogeneous layout.
+fn projection_layout(ctx: BorrowCtx, off: usize, id: u32) -> String {
+    if id == NO_NODE { return String.new() }
+    ctx.payload_views[off + id.to_usize()].clone()
+}
+
+fn wrap_layout(layout: str, left: str, right: str) -> String {
+    if layout.len() == 0usize || layout == "view" { return String.from(layout) }
+    let mut out = String.from(left)
+    out.push_str(layout)
+    out.push_str(right)
+    out
+}
+
+fn unwrap_layout(layout: str) -> String {
+    if layout.len() == 0usize || layout == "view" { return String.from(layout) }
+    String.from(layout[1usize..layout.len() - 1usize])
+}
+
+fn tuple_layout(ast: Ast, ctx: BorrowCtx, off: usize, eu: usize) -> String {
+    let start = ast.exprs[eu].list_start.to_usize()
+    let count = ast.exprs[eu].list_len.to_usize()
+    let mut has_view = false
+    for i in 0usize..count {
+        if projects(ctx, off, ast.expr_ids[start + i]) { has_view = true; break }
+    }
+    if !has_view { return String.new() }
+    let mut out = String.from("(")
+    for i in 0usize..count {
+        if i != 0usize { out.push_str(",") }
+        let part = ctx.payload_views[off + ast.expr_ids[start + i].to_usize()].clone()
+        out.push_str(if part.len() == 0usize { "own" } else { part.as_str() })
+    }
+    out.push_str(")")
+    out
+}
+
+fn field_layout(layout: str, name: str) -> String {
+    if !layout.starts_with("(") { return String.from(layout) }
+    let parts = split_top_comma(layout[1usize..layout.len() - 1usize])
+    for i in 0usize..parts.len() {
+        let mut key = String.new()
+        key.push_u64_dec(i.to_u64())
+        if key.as_str() == name && parts[i] != "own" { return parts[i].clone() }
+    }
+    String.new()
+}
+
+fn payload_view(prog: ResolvedProgram, ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eu: usize) -> String {
+    let base = ast.exprs[eu].a
+    match ast.exprs[eu].kind {
+        .Path => match find_local(ctx, ast.exprs[eu].text.as_str()) {
+            Some(index) => ctx.locals[index].payload_view.clone(),
+            None => String.new(),
+        },
+        .MethodCall => {
+            let op = ast.exprs[eu].text.clone()
+            if op == "unwrap" || op == "expect" { return unwrap_layout(ctx.payload_views[off + base.to_usize()].as_str()) }
+            if op != "get" && op != "first" && op != "last" && op != "get_mut" { return String.new() }
+            // Table reads produce independent snapshots. Map and vector
+            // lookups retain a view into the original collection.
+            if checked.expr_types[off + base.to_usize()].starts_with("table<") { return String.new() }
+            if checked.module_calls[off + eu] || receiver_call(checked, off + eu).is_some() { return String.new() }
+            let ty = checked.expr_types[off + eu].clone()
+            if ty.starts_with("Option<") && !is_copy_type_name(prog, ctx, generic_inner(ty.as_str())) {
+                return String.from("view")
+            }
+            String.new()
+        }
+        .Call => {
+            if ast.exprs[eu].list_len != 1u32 || ast.exprs[base.to_usize()].text != "Some" { return String.new() }
+            let id = ast.call_args[ast.exprs[eu].list_start.to_usize()].value
+            wrap_layout(ctx.payload_views[off + id.to_usize()].as_str(), "<", ">")
+        }
+        .Try => unwrap_layout(ctx.payload_views[off + base.to_usize()].as_str()),
+        .Field => {
+            if !projects(ctx, off, base) || is_copy_type_name(prog, ctx, checked.expr_types[off + eu].as_str()) { return String.new() }
+            field_layout(ctx.payload_views[off + base.to_usize()].as_str(), ast.exprs[eu].text.as_str())
+        }
+        .Tuple => tuple_layout(ast, ctx, off, eu),
+        .Array => {
+            let mut element = NO_NODE
+            if ast.exprs[eu].bool_val { element = base }
+            else {
+                let start = ast.exprs[eu].list_start.to_usize()
+                for i in 0usize..ast.exprs[eu].list_len.to_usize() {
+                    element = join_payload(ast, mut ctx, off, element, ast.expr_ids[start + i])
                 }
             }
+            wrap_layout(projection_layout(ctx, off, element).as_str(), "[", "]")
         }
-        .Index => {
-            match root_ident_of_expr(ast, ast.exprs[eu].a) {
-                Some(r) => return r,
+        .Index => unwrap_layout(ctx.payload_views[off + base.to_usize()].as_str()),
+        .Block => projection_layout(ctx, off, ast.blocks[base.to_usize()].tail),
+        .If => {
+            let branch = join_payload(ast, mut ctx, off, NO_NODE, ast.exprs[eu].b)
+            let value = join_payload(ast, mut ctx, off, branch, ast.exprs[eu].c)
+            projection_layout(ctx, off, value)
+        }
+        .Match => {
+            let mut value = NO_NODE
+            let start = ast.exprs[eu].list_start.to_usize()
+            for i in 0usize..ast.exprs[eu].list_len.to_usize() {
+                value = join_payload(ast, mut ctx, off, value, ast.match_arms[start + i].body)
+            }
+            projection_layout(ctx, off, value)
+        }
+        _ => String.new(),
+    }
+}
+
+fn record_view_loans(prog: ResolvedProgram, ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32) {
+    let eu = eid.to_usize()
+    let ty = checked.expr_types[off + eu].clone()
+    let shape = payload_view(prog, ast, checked, off, mut ctx, eu)
+    let projected = shape.len() != 0usize
+    ctx.payload_views[off + eu] = shape
+    if !projected && ty != "Option<str>" && ty != "str" && ty != "[u8]" && ty != "unknown" { return }
+    let mut owners: Vec<usize> = Vec.new()
+    let source = checked.view_sources[off + eu]
+    if source != NO_NODE {
+        collect_owners(ctx, source, mut owners)
+        if owners.len() == 0usize && ty == "Option<str>" {
+            let root = view_owner_of_init(ast, checked, off, ctx, eid)
+            match find_local(ctx, root.as_str()) {
+                Some(index) => add_owner(mut owners, index),
+                None => { if root == "#temporary" { add_owner(mut owners, NO_NODE.to_usize()) } }
+            }
+        }
+    } else {
+        let base = ast.exprs[eu].a
+        match ast.exprs[eu].kind {
+            .Path => match find_local(ctx, ast.exprs[eu].text.as_str()) {
+                Some(index) => {
+                    for i in 0usize..ctx.locals[index].view_owners.len() {
+                        add_owner(mut owners, ctx.locals[index].view_owners[i])
+                    }
+                }
+                None => {}
+            },
+            .Block => collect_owners(ctx, ast.blocks[base.to_usize()].tail, mut owners),
+            .If => {
+                collect_owners(ctx, ast.exprs[eu].b, mut owners)
+                collect_owners(ctx, ast.exprs[eu].c, mut owners)
+            }
+            .Match => {
+                let start = ast.exprs[eu].list_start.to_usize()
+                for i in 0usize..ast.exprs[eu].list_len.to_usize() {
+                    collect_owners(ctx, ast.match_arms[start + i].body, mut owners)
+                }
+            }
+            .Field => collect_owners(ctx, base, mut owners),
+            .Try => collect_owners(ctx, base, mut owners),
+            .Index => collect_owners(ctx, base, mut owners),
+            .Tuple | .Array => {
+                if ast.exprs[eu].bool_val { collect_owners(ctx, base, mut owners) }
+                else {
+                    let start = ast.exprs[eu].list_start.to_usize()
+                    for i in 0usize..ast.exprs[eu].list_len.to_usize() {
+                        collect_owners(ctx, ast.expr_ids[start + i], mut owners)
+                    }
+                }
+            }
+            .MethodCall => {
+                if projected || ast.exprs[eu].text == "unwrap" || ast.exprs[eu].text == "expect" || ast.exprs[eu].text == "as_str" {
+                    collect_owners(ctx, base, mut owners)
+                    if projected && owners.len() == 0usize {
+                        match root_ident_of_expr(ast, base) {
+                            Some(name) => match find_local(ctx, name.as_str()) {
+                                Some(index) => add_owner(mut owners, index),
+                                None => {}
+                            },
+                            None => add_owner(mut owners, NO_NODE.to_usize()),
+                        }
+                    }
+                }
+            }
+            .Call => {
+                if ast.exprs[eu].list_len == 1u32 && ast.exprs[base.to_usize()].text == "Some" {
+                    collect_owners(ctx, ast.call_args[ast.exprs[eu].list_start.to_usize()].value, mut owners)
+                }
+            }
+            _ => {}
+        }
+        if ty == "[u8]" && owners.len() == 0usize {
+            let root = view_owner_of_init(ast, checked, off, ctx, eid)
+            match find_local(ctx, root.as_str()) {
+                Some(index) => add_owner(mut owners, index),
                 None => {}
             }
         }
-        _ => {}
     }
-    String.new()
+    for i in 0usize..owners.len() {
+        ctx.view_loans.push(ViewLoan { expr: eid, owner: owners[i] })
+    }
+}
+
+fn check_view_escape(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, depth: u32) {
+    if eid == NO_NODE || checked.expr_types[off + eid.to_usize()] == "[u8]" { return }
+    if depth == 2u32 && projects(ctx, off, eid) {
+        reject_transfer(ast, mut ctx, off, eid)
+        return
+    }
+    for i in 0usize..ctx.view_loans.len() {
+        if ctx.view_loans[i].expr != eid { continue }
+        let index = ctx.view_loans[i].owner
+        if index >= ctx.locals.len() || ctx.locals[index].scope_depth >= depth || (depth == 2u32 && ctx.locals[index].copied_array) {
+            let eu = eid.to_usize()
+            ctx.diags.push(diag_new("E_BORROW_ESCAPE", "returned view outlives its backing storage", ast.exprs[eu].start, ast.exprs[eu].end))
+            return
+        }
+    }
+}
+
+/// Project only the borrowed members through nested tuples and optionals.
+/// Owned siblings do not keep the borrowed collection alive.
+fn bind_view_pattern(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, pid: u32,
+                      shape: str, use_map: [(String, u32)]) {
+    let pu = pid.to_usize()
+    let first = ast.pats[pu].kids_start.to_usize()
+    if ast.pats[pu].kids_len == 1u32 && (ast.pats[pu].name == "Some" || ast.pats[pu].name == ".Some") {
+        let payload = unwrap_layout(shape)
+        bind_view_pattern(ast, checked, off, mut ctx, eid, ast.pat_ids[first], payload.as_str(), use_map)
+        return
+    }
+    if match ast.pats[pu].kind { .Tuple => true, _ => false } {
+        for i in 0usize..ast.pats[pu].kids_len.to_usize() {
+            let mut field = String.new()
+            field.push_u64_dec(i.to_u64())
+            let part = field_layout(shape, field.as_str())
+            if part.len() != 0usize {
+                bind_view_pattern(ast, checked, off, mut ctx, eid, ast.pat_ids[first + i], part.as_str(), use_map)
+            }
+        }
+        return
+    }
+    if !match ast.pats[pu].kind { .Ident => true, _ => false } { return }
+    let owner = view_owner_of_init(ast, checked, off, ctx, eid)
+    let loans = view_owners(ctx, eid)
+    let name = ast.pats[pu].name.clone()
+    ctx.locals.push(LocalState {
+        name: name.clone(), is_mut: ast.pats[pu].is_mut, is_mut_view: false, is_copy: shape.len() == 0usize,
+        moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
+        copied_array: false, payload_view: String.from(shape),
+        view_owners: loans, view_of: owner, last_use_pos: lookup_last_use(use_map, name.as_str()),
+    })
+}
+
+fn bind_view_payload(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eid: u32, pid: u32, use_map: [(String, u32)]) {
+    if pid == NO_NODE || ast.pats[pid.to_usize()].kids_len == 0u32 { return }
+    let shape = projection_layout(ctx, off, eid)
+    if shape.len() == 0usize && checked.expr_types[off + eid.to_usize()] != "Option<str>" { return }
+    bind_view_pattern(ast, checked, off, mut ctx, eid, pid, shape.as_str(), use_map)
 }
 
 fn compute_last_use_pos_expr(ast: Ast, eid: u32, mut use_pos: Vec<(String, u32)>) {
@@ -216,35 +678,80 @@ fn lookup_last_use(use_pos: [(String, u32)], name: str) -> u32 {
     0u32
 }
 
-fn has_live_view(ctx: BorrowCtx, owner: str, at_pos: u32) -> bool {
+fn view_conflict(ctx: BorrowCtx, owner: str, at_pos: u32) -> String {
+    let Some(target) = find_local(ctx, owner) else { return String.new() }
+    for i in 0usize..ctx.locals.len() {
+        if ctx.locals[i].last_use_pos <= at_pos { continue }
+        for j in 0usize..ctx.locals[i].view_owners.len() {
+            if ctx.locals[i].view_owners[j] == target { return String.from("E_ALIAS_CONFLICT") }
+        }
+        if ctx.locals[i].view_owners.len() == 0usize && ctx.locals[i].view_of.as_str() == owner {
+            return String.from("E0403")
+        }
+    }
+    String.new()
+}
+
+fn conflicts(ctx: BorrowCtx, local: usize, write: bool, position: u32) -> bool {
     let mut i = 0usize
-    while i < ctx.locals.len() {
-        if ctx.locals[i].view_of.as_str() == owner && ctx.locals[i].last_use_pos > at_pos { return true }
+    while i < ctx.loans.len() {
+        let loan = ctx.loans[i]
+        if local == loan.local && (write || loan.exclusive) && position >= loan.start && position < loan.end {
+            return true
+        }
         i += 1usize
     }
     false
 }
 
+fn check_loan(mut ctx: BorrowCtx, idx: usize, write: bool, start: u32, end: u32) {
+    if conflicts(ctx, idx, write, start) {
+        ctx.diags.push(diag_new("E0404", "access conflicts with a live closure borrow", start, end))
+    }
+}
+
+fn transfers_table(ctx: BorrowCtx, mi: usize, item: usize, index: usize) -> bool {
+    let mut i = 0usize
+    while i < ctx.transfers.len() {
+        if ctx.transfers[i].0 == mi && ctx.transfers[i].1 == item && ctx.transfers[i].2 == index { return true }
+        i += 1usize
+    }
+    false
+}
+
+fn owns_storage(ty: str) -> bool {
+    ty.starts_with("table<") || ty.starts_with("Map<") || ty.starts_with("Set<")
+}
+
+fn move_table_result(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, id: u32) {
+    let u = id.to_usize()
+    if id != NO_NODE && match ast.exprs[u].kind { .Path => true, _ => false } &&
+       owns_storage(checked.expr_types[off + u].as_str()) {
+        check_move_or_mut(mut ctx, ast.exprs[u].text.as_str(), true, ast.exprs[u].start, ast.exprs[u].end)
+    }
+}
+
 fn check_move_or_mut(mut ctx: BorrowCtx, name: str, is_move: bool, start: u32, end: u32) {
-    if has_live_view(ctx, name, end) {
+    let conflict = view_conflict(ctx, name, end)
+    if conflict.len() != 0usize {
         let mut msg = String.from("cannot move or mutate `")
         msg.push_str(name); msg.push_str("` while a borrowed view of it is still used later")
-        ctx.diags.push(diag_new("E0403", msg.as_str(), start, end))
+        ctx.diags.push(diag_new(conflict.as_str(), msg.as_str(), start, end))
     }
     match find_local(ctx, name) {
         Some(idx) => {
+            check_loan(mut ctx, idx, true, start, end)
             if ctx.locals[idx].moved {
                 let mut msg = String.from("use of moved value `")
                 msg.push_str(name); msg.push_str("`")
                 ctx.diags.push(diag_new("E0401", msg.as_str(), start, end))
             }
             if is_move && !ctx.locals[idx].is_copy {
-                if ctx.loop_depth > ctx.locals[idx].loop_depth {
-                    let mut msg = String.from("cannot move outer non-copy binding `")
-                    msg.push_str(name); msg.push_str("` inside a loop")
-                    ctx.diags.push(diag_new("E0404", msg.as_str(), start, end))
+                if idx < ctx.table_params.len() && ctx.table_params[idx] && !transfers_table(ctx, ctx.mod_index, ctx.item, idx) {
+                    ctx.transfers.push((ctx.mod_index, ctx.item, idx))
                 }
                 ctx.locals[idx].moved = true
+                ctx.locals[idx].move_reason = if idx < ctx.capture_limit { MoveReason.Taken } else { MoveReason.Ordinary }
             }
         }
         None => {}
@@ -271,6 +778,22 @@ fn merge_moved(mut ctx: BorrowCtx, other: [bool]) {
     }
 }
 
+fn block_diverges(ast: Ast, bid: usize) -> bool {
+    if bid >= ast.blocks.len() { return false }
+    let tail = ast.blocks[bid].tail
+    if tail != NO_NODE && expr_always_diverges(ast, tail) { return true }
+    let s0 = ast.blocks[bid].stmts_start.to_usize()
+    let sl = ast.blocks[bid].stmts_len.to_usize()
+    if sl > 0usize {
+        let last_s = ast.stmt_ids[s0 + sl - 1usize].to_usize()
+        match ast.stmts[last_s].kind {
+            .Expr => return expr_always_diverges(ast, ast.stmts[last_s].expr),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return false }
     let eu = eid.to_usize()
@@ -278,23 +801,9 @@ fn expr_always_diverges(ast: Ast, eid: u32) -> bool {
         .Return => true,
         .Break => true,
         .Continue => true,
-        .Loop => true,
-        .Block => {
-            let bid = ast.exprs[eu].a.to_usize()
-            if bid >= ast.blocks.len() { return false }
-            let tail = ast.blocks[bid].tail
-            if tail != NO_NODE && expr_always_diverges(ast, tail) { return true }
-            let s0 = ast.blocks[bid].stmts_start.to_usize()
-            let sl = ast.blocks[bid].stmts_len.to_usize()
-            if sl > 0usize {
-                let last_s = ast.stmt_ids[s0 + sl - 1usize].to_usize()
-                match ast.stmts[last_s].kind {
-                    .Expr => return expr_always_diverges(ast, ast.stmts[last_s].expr),
-                    _ => {}
-                }
-            }
-            false
-        }
+        // An inner loop may exit through break and reach the next statement.
+        .Loop => false,
+        .Block => block_diverges(ast, ast.exprs[eu].a.to_usize()),
         .If => {
             ast.exprs[eu].c != NO_NODE && expr_always_diverges(ast, ast.exprs[eu].b) && expr_always_diverges(ast, ast.exprs[eu].c)
         }
@@ -311,7 +820,8 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
     // First look strictly inside `cur_mod` for a `.Fn` symbol.
     let mut i = 0usize
     while i < prog.syms.len() {
-        if prog.syms[i].name.as_str() == cname.as_str() && prog.syms[i].mod_name.as_str() == cur_mod {
+        let free_fn = match prog.syms[i].kind { .Fn => true, _ => false }
+        if free_fn && prog.syms[i].name.as_str() == cname.as_str() && prog.syms[i].mod_name.as_str() == cur_mod {
             let mut mi = 0usize
             while mi < prog.mods.len() {
                 if prog.mods[mi].name.as_str() == cur_mod {
@@ -343,7 +853,7 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
             let paths = expand_use_paths(ast.items[iu].name.as_str())
             let mut pi = 0usize
             while pi < paths.len() {
-                let (src_mod, leaf) = split_use_leaf(paths[pi].as_str(), cur_mod)
+                let (src_mod, leaf) = split_use_leaf(prog, paths[pi].as_str(), cur_mod)
                 if leaf.as_str() == cname.as_str() {
                     return fn_param_is_mut(prog, src_mod.as_str(), cname.as_str(), arg_idx)
                 }
@@ -359,7 +869,8 @@ fn callee_requires_mut(prog: ResolvedProgram, cur_mod: str, ast: Ast, callee_eid
 fn fn_param_is_mut(prog: ResolvedProgram, mod_nm: str, fname: str, arg_idx: usize) -> bool {
     let mut si = 0usize
     while si < prog.syms.len() {
-        if prog.syms[si].name.as_str() == fname && prog.syms[si].mod_name.as_str() == mod_nm {
+        let free_fn = match prog.syms[si].kind { .Fn => true, _ => false }
+        if free_fn && prog.syms[si].name.as_str() == fname && prog.syms[si].mod_name.as_str() == mod_nm {
             let mut mi = 0usize
             while mi < prog.mods.len() {
                 if prog.mods[mi].name.as_str() == mod_nm {
@@ -384,75 +895,359 @@ fn fn_param_is_mut(prog: ResolvedProgram, mod_nm: str, fname: str, arg_idx: usiz
     false
 }
 
-/// Expands a parsed `use` path such as `crate.a.{b, c.{d}}` into full dotted
-/// paths (`crate.a.b`, `crate.a.c.d`).
-fn expand_use_paths(path: str) -> Vec<String> {
-    let mut out: Vec<String> = Vec.new()
-    let b = path.as_bytes()
-    let mut open = b.len()
-    let mut k = 0usize
-    while k < b.len() { if b[k] == 123u8 { open = k; break }; k += 1usize }
-    if open == b.len() {
-        out.push(String.from(path))
-        return out
+/// Keep paths as AST projections, from the leaf back to the root. Unknown
+/// indices can coincide, but distinct fields beyond an index still cannot.
+fn append_place_path(ast: Ast, eid: u32, mut path: Vec<usize>) {
+    let mut eu = eid.to_usize()
+    loop {
+        path.push(eu)
+        if !match ast.exprs[eu].kind { .Field => true, .Index => true, _ => false } { break }
+        eu = ast.exprs[eu].a.to_usize()
     }
-    let prefix = path[0usize..open]
-    let mut close = b.len()
-    let mut depth = 0u32
-    k = open
-    while k < b.len() {
-        if b[k] == 123u8 { depth += 1u32 }
-        else if b[k] == 125u8 && depth > 0u32 {
-            depth -= 1u32
-            if depth == 0u32 { close = k; break }
-        }
-        k += 1usize
-    }
-    if close == b.len() { return out }
-    let mut part_s = open + 1usize
-    depth = 0u32
-    k = open + 1usize
-    while k <= close {
-        let at_end = k == close
-        let ch = if at_end { 44u8 } else { b[k] }
-        if ch == 123u8 { depth += 1u32 }
-        else if ch == 125u8 && depth > 0u32 { depth -= 1u32 }
-        else if ch == 44u8 && depth == 0u32 {
-            let part = path[part_s..k]
-            if part.len() > 0usize {
-                let mut full = String.from(prefix)
-                full.push_str(part)
-                let sub = expand_use_paths(full.as_str())
-                let mut si = 0usize
-                while si < sub.len() { out.push(sub[si].clone()); si += 1usize }
-            }
-            part_s = k + 1usize
-        }
-        k += 1usize
-    }
-    out
 }
 
-/// Splits `crate.m.leaf` into (`m`, `leaf`); `crate.leaf` and `self.leaf` map to the owning module.
-fn split_use_leaf(path: str, cur_mod: str) -> (String, String) {
-    let b = path.as_bytes()
-    let mut last = b.len()
-    let mut prev = b.len()
-    let mut k = 0usize
-    while k < b.len() {
-        if b[k] == 46u8 { prev = last; last = k }
-        k += 1usize
+fn literal_index(ast: Ast, eid: u32) -> Option<u64> {
+    let eu = eid.to_usize()
+    if !match ast.exprs[eu].kind { .Int => true, _ => false } { return None }
+    unsigned_magnitude(ast.exprs[eu].base, ast.exprs[eu].text.as_str())
+}
+
+fn places_overlap(ast: Ast, lhs: [usize], rhs: [usize]) -> bool {
+    let mut i = 1usize
+    while i <= lhs.len() && i <= rhs.len() {
+        let a = lhs[lhs.len() - i]
+        let b = rhs[rhs.len() - i]
+        match ast.exprs[a].kind {
+            .Path => { if ast.exprs[a].text != ast.exprs[b].text { return false } }
+            .Field => {
+                if !match ast.exprs[b].kind { .Field => true, _ => false } { return true }
+                if ast.exprs[a].b == NO_NODE && ast.exprs[b].b == NO_NODE &&
+                    ast.exprs[a].text != ast.exprs[b].text { return false }
+            }
+            .Index => {
+                if !match ast.exprs[b].kind { .Index => true, _ => false } { return true }
+                match literal_index(ast, ast.exprs[a].b) {
+                    Some(x) => match literal_index(ast, ast.exprs[b].b) {
+                        Some(y) => { if x != y { return false } }
+                        None => {}
+                    },
+                    None => {}
+                }
+            }
+            _ => return true,
+        }
+        i += 1usize
     }
-    if last == b.len() { return (String.from(cur_mod), String.from(path)) }
-    let leaf = String.from(path[last + 1usize..b.len()])
-    let ms = if prev == b.len() { 0usize } else { prev + 1usize }
-    let m = path[ms..last]
-    if m == "self" { return (String.from(cur_mod), leaf) }
-    (String.from(m), leaf)
+    // Equal places and prefixes overlap.
+    true
+}
+
+fn borrow_call(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
+    let ea = ast.exprs[eu].a
+    let els = ast.exprs[eu].list_start
+    let ell = ast.exprs[eu].list_len
+    let site = receiver_call(checked, mod_off + eu)
+    let has_self = match site { Some(i) => checked.receivers[i].has_self, None => false }
+    if !checked.module_calls[mod_off + eu] && !match site { Some(_) => true, None => false } {
+        borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+    }
+    let mut projections: Vec<usize> = Vec.new()
+    let mut starts: Vec<usize> = Vec.new()
+    let mut ai = els.to_usize()
+    let ae = ai + ell.to_usize()
+    let mut arg_idx = 0usize
+    while ai < ae || (arg_idx == 0usize && has_self) {
+        let receiver = arg_idx == 0usize && has_self
+        let av = if receiver { ea } else { ast.call_args[ai].value }
+        let ast_s = if receiver { ast.exprs[ea.to_usize()].start } else { ast.call_args[ai].start }
+        let ast_e = if receiver { ast.exprs[ea.to_usize()].end } else { ast.call_args[ai].end }
+        let am = if receiver {
+            match site { Some(i) => checked.receivers[i].mode, None => ParamMode.Read }
+        } else { ast.call_args[ai].mode }
+        if receiver && !match am { .Read => true, _ => false } {
+            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+        }
+        match am {
+            .Mut => match root_ident_of_expr(ast, av) {
+                Some(rn) => {
+                    let start = projections.len()
+                    append_place_path(ast, av, mut projections)
+                    starts.push(start)
+                    let mut di = 0usize
+                    while di + 1usize < starts.len() {
+                        if places_overlap(ast, projections[start..], projections[starts[di]..starts[di + 1usize]]) {
+                            let mut msg = String.from("cannot pass `")
+                            msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
+                            let code = if is_exchange(checked, mod_off + eu) { "E0404" } else { "E0405" }
+                            ctx.diags.push(diag_new(code, msg.as_str(), ast_s, ast_e))
+                        }
+                        di += 1usize
+                    }
+                    match find_local(ctx, rn.as_str()) {
+                        Some(li) => {
+                            if !ctx.locals[li].is_mut {
+                                let mut msg = String.from("cannot borrow immutable binding `")
+                                msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
+                                ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
+                            }
+                        }
+                        None => {}
+                    }
+                    check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
+                }
+                None => {}
+            },
+            .Take => match root_ident_of_expr(ast, av) {
+                Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
+                None => {}
+            },
+            .Read => {
+                let requires_mut = match site {
+                    Some(i) => {
+                        let mi = checked.receivers[i].module_id
+                        let item = checked.receivers[i].item
+                        let param = prog.mods[mi].ast.items[item].params_start.to_usize() + arg_idx
+                        arg_idx < prog.mods[mi].ast.items[item].params_len.to_usize() &&
+                            match prog.mods[mi].ast.params[param].mode { .Mut => true, _ => false }
+                    }
+                    None => if checked.module_calls[mod_off + eu] {
+                        fn_param_is_mut(prog, ast.exprs[ea.to_usize()].text.as_str(), ast.exprs[eu].text.as_str(), arg_idx)
+                    } else { callee_requires_mut(prog, ctx.cur_mod.as_str(), ast, ea, arg_idx) },
+                }
+                if requires_mut {
+                    ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
+                }
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+                if owns_storage(checked.expr_types[mod_off + av.to_usize()].as_str()) {
+                    let target = match site {
+                        Some(i) => Some((checked.receivers[i].module_id, checked.receivers[i].item)),
+                        None => {
+                            let mut name = ast.exprs[ea.to_usize()].text.clone()
+                            if checked.module_calls[mod_off + eu] {
+                                name.push_str("."); name.push_str(ast.exprs[eu].text.as_str())
+                            }
+                            resolve_function(prog, ctx.mod_index, name.as_str())
+                        }
+                    }
+                    if let Some((mi, item)) = target {
+                        if transfers_table(ctx, mi, item, arg_idx) {
+                            move_table_result(ast, checked, mod_off, mut ctx, av)
+                        }
+                    }
+                }
+            }
+        }
+        arg_idx += 1usize
+        if !receiver { ai += 1usize }
+    }
+}
+
+fn loop_edge(mut ctx: BorrowCtx, label: str, exits: bool, start: u32, end: u32) {
+    let mut frame = ctx.loops.len()
+    while frame > 0usize {
+        frame -= 1usize
+        if label.len() != 0usize && ctx.loops[frame].label.as_str() != label { continue }
+        let mut li = 0usize
+        while li < ctx.loops[frame].entry.len() {
+            if ctx.locals[li].moved {
+                if exits { ctx.loops[frame].exits[li] = true }
+                else if !ctx.loops[frame].entry[li] {
+                    let mut msg = String.from("loop repeats after moving outer binding `")
+                    msg.push_str(ctx.locals[li].name.as_str())
+                    msg.push_str("` without reinitialization")
+                    ctx.diags.push(diag_new("E0404", msg.as_str(), start, end))
+                }
+            }
+            li += 1usize
+        }
+        return
+    }
+}
+
+fn check_table_callback(ast: Ast, checked: CheckResult, off: usize, mut ctx: BorrowCtx, eu: usize) {
+    let n = ast.exprs[eu].list_len
+    if n == 0u32 { return }
+    let arg = ast.call_args[(ast.exprs[eu].list_start + n - 1u32).to_usize()].value
+    if arg == NO_NODE { return }
+    let callback = checked.closure_ids[off + arg.to_usize()]
+    if callback == NO_NODE { return }
+    let Some(owner) = root_ident_of_expr(ast, ast.exprs[eu].a) else { return }
+    let id = callback.to_usize()
+    let mut i = 0usize
+    while i < checked.lambdas[id].captures.len() {
+        if checked.lambdas[id].captures[i].name == owner {
+            ctx.diags.push(diag_new("E0404", "table callback cannot capture the mutating receiver", ast.exprs[eu].start, ast.exprs[eu].end))
+            return
+        }
+        i += 1usize
+    }
+}
+
+fn check_table_access(ast: Ast, mut ctx: BorrowCtx, eid: u32, start: u32, end: u32) {
+    let Some(name) = root_ident_of_expr(ast, eid) else { return }
+    let Some(target) = find_local(ctx, name.as_str()) else { return }
+    if !ctx.locals[target].is_mut {
+        ctx.diags.push(diag_new("E0402", "table update requires a mutable binding", start, end))
+    }
+    for i in 0usize..ctx.loops.len() {
+        if ctx.loops[i].table == NO_NODE { continue }
+        let mut active: Vec<usize> = Vec.new()
+        let mut place: Vec<usize> = Vec.new()
+        append_place_path(ast, ctx.loops[i].table, mut active)
+        append_place_path(ast, eid, mut place)
+        if places_overlap(ast, active.as_slice(), place.as_slice()) {
+            ctx.diags.push(diag_new("E0403", "cannot update a table during mutable iteration", start, end))
+            return
+        }
+    }
+}
+
+fn borrow_loop(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
+    let ea = ast.exprs[eu].a
+    let plain = match ast.exprs[eu].kind { .Loop => true, _ => false }
+    let counted = match ast.exprs[eu].kind { .For => true, _ => false }
+    let block = if plain { ea } else { ast.exprs[eu].b }
+    if counted { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+    let entry = snapshot_moved(ctx)
+    if !plain && !counted { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+    let exits = snapshot_moved(ctx)
+    let mut table = NO_NODE
+    if counted && checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
+        let pat = ast.exprs[eu].u32_val.to_usize()
+        if ast.pats[pat].kids_len == 2u32 {
+            let row = ast.pat_ids[ast.pats[pat].kids_start.to_usize() + 1usize].to_usize()
+            if ast.pats[row].is_mut {
+                table = ea
+                check_table_access(ast, mut ctx, table, ast.exprs[eu].start, ast.exprs[eu].end)
+            }
+        }
+    }
+    ctx.loops.push(LoopState { table: table, label: ast.exprs[eu].text.clone(), entry: entry, exits: exits })
+    let mark = ctx.locals.len()
+    if !plain && !counted && ast.exprs[eu].bool_val {
+        bind_view_payload(ast, checked, mod_off, mut ctx, ea, ast.exprs[eu].u32_val, use_pos)
+    }
+    borrow_block(prog, checked, mod_off, ast, mut ctx, block, use_pos)
+    while ctx.locals.len() > mark { let _ = ctx.locals.pop() }
+    if !block_diverges(ast, block.to_usize()) {
+        loop_edge(mut ctx, "", false, ast.exprs[eu].start, ast.exprs[eu].end)
+    }
+    match ctx.loops.pop() {
+        Some(state) => restore_moved(mut ctx, state.exits.as_slice()),
+        None => { assert false }
+    }
+}
+
+/// A branch ending in return cannot reach uses after the merge. A break
+/// or continue may still lead to them, so these keep the enclosing lifetime.
+fn exits_function(ast: Ast, eid: u32) -> bool {
+    if eid == NO_NODE { return false }
+    let eu = eid.to_usize()
+    match ast.exprs[eu].kind {
+        .Return => true,
+        .Block => {
+            let block = ast.exprs[eu].a.to_usize()
+            if ast.blocks[block].tail != NO_NODE { return exits_function(ast, ast.blocks[block].tail) }
+            if ast.blocks[block].stmts_len == 0u32 { return false }
+            let end = ast.blocks[block].stmts_start + ast.blocks[block].stmts_len
+            let last = ast.stmt_ids[end.to_usize() - 1usize].to_usize()
+            match ast.stmts[last].kind {
+                .Expr => exits_function(ast, ast.stmts[last].expr),
+                _ => false,
+            }
+        }
+        .If => exits_function(ast, ast.exprs[eu].b) && exits_function(ast, ast.exprs[eu].c),
+        _ => false,
+    }
+}
+
+fn borrow_branch(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
+    if !exits_function(ast, eid) {
+        borrow_expr(prog, checked, off, ast, mut ctx, eid, use_pos)
+        return
+    }
+    let mut branch_uses: Vec<(String, u32)> = Vec.new()
+    compute_last_use_pos_expr(ast, eid, mut branch_uses)
+    let mut saved: Vec<u32> = Vec.new()
+    let mut i = 0usize
+    while i < ctx.locals.len() {
+        let pos = ctx.locals[i].last_use_pos
+        let last = lookup_last_use(branch_uses.as_slice(), ctx.locals[i].name.as_str())
+        saved.push(pos)
+        ctx.locals[i].last_use_pos = last
+        i += 1usize
+    }
+    borrow_expr(prog, checked, off, ast, mut ctx, eid, branch_uses.as_slice())
+    i = 0usize
+    while i < saved.len() { ctx.locals[i].last_use_pos = saved[i]; i += 1usize }
+}
+
+fn consume_wrapped(ast: Ast, mut ctx: BorrowCtx, id: u32, conversion: bool) {
+    let e = id.to_usize()
+    if !match ast.exprs[e].kind { .Path => true, _ => false } { return }
+    let name = ast.exprs[e].text.clone()
+    match find_local(ctx, name.as_str()) {
+        Some(i) => {
+            if ctx.locals[i].is_copy || ctx.locals[i].moved { return }
+            check_move_or_mut(mut ctx, name.as_str(), true, ast.exprs[e].start, ast.exprs[e].end)
+            ctx.locals[i].move_reason = if conversion { MoveReason.Taken } else { MoveReason.Extracted }
+        }
+        None => {}
+    }
+}
+
+fn borrow_closure(prog: ResolvedProgram, checked: CheckResult, off: usize, ast: Ast, mut ctx: BorrowCtx, eu: usize, use_pos: [(String, u32)]) {
+    let raw = checked.closure_ids[off + eu]
+    if raw == NO_NODE { return }
+    let id = raw.to_usize()
+    let start = ast.exprs[eu].start
+    let end = ast.exprs[eu].end
+    let finish = checked.lambdas[id].last_use
+    let mut i = 0usize
+    while i < checked.lambdas[id].captures.len() {
+        let write = checked.lambdas[id].captures[i].writable
+        let name = checked.lambdas[id].captures[i].name.clone()
+        match find_local(ctx, name.as_str()) {
+            Some(index) => {
+                if conflicts(ctx, index, write, start) {
+                    ctx.diags.push(diag_new("E_ALIAS_CONFLICT", "overlapping closure captures", start, end))
+                }
+                if finish > end && (write || !checked.lambdas[id].captures[i].copyable) {
+                    ctx.loans.push(CaptureLoan { local: index, start: end, end: finish, exclusive: write })
+                }
+            }
+            None => {}
+        }
+        i += 1usize
+    }
+    // Resolve parameter shadows inside the closure, independently of
+    // bindings in its creator and any nested scope.
+    let mark = ctx.locals.len()
+    let params = split_top_comma(generic_inner(checked.expr_types[off + eu].as_str()))
+    i = 0usize
+    while i < ast.exprs[eu].list_len.to_usize() && i + 1usize < params.len() {
+        let name = ast.strs[ast.exprs[eu].list_start.to_usize() + i].clone()
+        let ty = params[i + 1usize].clone()
+        let copy = is_copy_type_name(prog, ctx, ty.as_str())
+        ctx.locals.push(LocalState {
+            name: name, is_mut: ty.starts_with("mut "), is_mut_view: false, is_copy: copy,
+            moved: false, move_reason: .Ordinary, scope_depth: ctx.scope_depth,
+            copied_array: false,
+            payload_view: String.new(), view_owners: Vec.new(), view_of: String.new(), last_use_pos: end,
+        })
+        i += 1usize
+    }
+    borrow_expr(prog, checked, off, ast, mut ctx, ast.exprs[eu].a, use_pos)
+    while ctx.locals.len() > mark { let _ = ctx.locals.pop() }
 }
 
 fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     if eid == NO_NODE || eid.to_usize() >= ast.exprs.len() { return }
+    visit_expr(prog, checked, mod_off, ast, mut ctx, eid, use_pos)
+    record_view_loans(prog, ast, checked, mod_off, mut ctx, eid)
+}
+
+fn visit_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
     let eu = eid.to_usize()
     let ea = ast.exprs[eu].a
     let eb = ast.exprs[eu].b
@@ -467,10 +1262,16 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
             let nm = ast.exprs[eu].text.clone()
             match find_local(ctx, nm.as_str()) {
                 Some(idx) => {
+                    check_loan(mut ctx, idx, false, est, een)
                     if ctx.locals[idx].moved {
                         let mut msg = String.from("use of moved value `")
                         msg.push_str(nm.as_str()); msg.push_str("`")
-                        ctx.diags.push(diag_new("E0401", msg.as_str(), est, een))
+                        let code = match ctx.locals[idx].move_reason {
+                            .Taken => "E0407", .Extracted => "E_USE_AFTER_MOVE", .Ordinary => "E0401",
+                        }
+                        ctx.diags.push(diag_new(code, msg.as_str(), est, een))
+                    } else if idx < ctx.capture_limit && !ctx.locals[idx].is_copy {
+                        ctx.deferred_reads.push(DeferredRead { local: idx, start: est, end: een })
                     }
                 }
                 None => {}
@@ -479,61 +1280,31 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         .Unary => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
         .Binary => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
         .Range => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
-        .Call => {
-            borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
-            let mut mut_roots: Vec<String> = Vec.new()
-            let mut ai = els.to_usize()
-            let ae = ai + ell.to_usize()
-            let mut arg_idx = 0usize
-            while ai < ae {
-                let am = ast.call_args[ai].mode
-                let av = ast.call_args[ai].value
-                let ast_s = ast.call_args[ai].start
-                let ast_e = ast.call_args[ai].end
-                match am {
-                    .Mut => match root_ident_of_expr(ast, av) {
-                        Some(rn) => {
-                            let mut di = 0usize
-                            while di < mut_roots.len() {
-                                if mut_roots[di].as_str() == rn.as_str() {
-                                    let mut msg = String.from("cannot pass `")
-                                    msg.push_str(rn.as_str()); msg.push_str("` as `mut` more than once in the same call")
-                                    ctx.diags.push(diag_new("E0405", msg.as_str(), ast_s, ast_e))
-                                }
-                                di += 1usize
-                            }
-                            mut_roots.push(rn.clone())
-                            match find_local(ctx, rn.as_str()) {
-                                Some(li) => {
-                                    if !ctx.locals[li].is_mut {
-                                        let mut msg = String.from("cannot borrow immutable binding `")
-                                        msg.push_str(rn.as_str()); msg.push_str("` as `mut`")
-                                        ctx.diags.push(diag_new("E0402", msg.as_str(), ast_s, ast_e))
-                                    }
-                                }
-                                None => {}
-                            }
-                            check_move_or_mut(mut ctx, rn.as_str(), false, ast_s, ast_e)
-                        }
-                        None => {}
-                    },
-                    .Take => match root_ident_of_expr(ast, av) {
-                        Some(rn) => { check_move_or_mut(mut ctx, rn.as_str(), true, ast_s, ast_e) }
-                        None => {}
-                    },
-                    .Read => {
-                        if callee_requires_mut(prog, ctx.cur_mod.as_str(), ast, ea, arg_idx) {
-                            ctx.diags.push(diag_new("E0406", "call site must mark argument `mut` for `mut` parameter", ast_s, ast_e))
-                        }
-                        borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
-                    }
-                }
-                arg_idx += 1usize
-                ai += 1usize
-            }
-        }
+        .Call => { borrow_call(prog, checked, mod_off, ast, mut ctx, eu, use_pos) }
         .MethodCall => {
+            if checked.module_calls[mod_off + eu] || match receiver_call(checked, mod_off + eu) { Some(_) => true, None => false } {
+                borrow_call(prog, checked, mod_off, ast, mut ctx, eu, use_pos)
+                return
+            }
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+            let method = ast.exprs[eu].text.clone()
+            let input = checked.expr_types[mod_off + ea.to_usize()].clone()
+            let inserts = method == "insert" && (input.starts_with("Map<") || input.starts_with("Set<"))
+            if mutates_receiver(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str()) {
+                if checked.expr_types[mod_off + ea.to_usize()].starts_with("table<") {
+                    check_table_access(ast, mut ctx, ea, est, een)
+                    check_table_callback(ast, checked, mod_off, mut ctx, eu)
+                }
+                match root_ident_of_expr(ast, ea) {
+                    Some(name) => check_move_or_mut(mut ctx, name.as_str(), false, est, een),
+                    None => {}
+                }
+            }
+            let wrapped = wrapped_method(checked.expr_types[mod_off + ea.to_usize()].as_str(), method.as_str())
+            if wrapped && !method.starts_with("is_") {
+                if method == "unwrap_or" || method == "ok_or" { reject_transfer(ast, mut ctx, mod_off, ea) }
+                consume_wrapped(ast, mut ctx, ea, method == "ok_or" || method == "ok" || method == "err")
+            }
             let mut ai = els.to_usize()
             let ae = ai + ell.to_usize()
             while ai < ae {
@@ -560,7 +1331,16 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                         }
                         None => {}
                     },
-                    .Read => { borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos) }
+                    .Read => {
+                        borrow_expr(prog, checked, mod_off, ast, mut ctx, av, use_pos)
+                        if inserts || method == "push" || method == "insert" || method == "unwrap_or" || method == "ok_or" {
+                            reject_transfer(ast, mut ctx, mod_off, av)
+                        }
+                        if inserts { consume_wrapped(ast, mut ctx, av, false) }
+                        if wrapped && (method == "unwrap_or" || method == "ok_or") {
+                            consume_wrapped(ast, mut ctx, av, method == "ok_or")
+                        }
+                    }
                 }
                 ai += 1usize
             }
@@ -572,12 +1352,15 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
         .If => {
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
             let before = snapshot_moved(ctx)
-            borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
+            let mark = ctx.locals.len()
+            if ebool { bind_view_payload(ast, checked, mod_off, mut ctx, ea, ast.exprs[eu].u32_val, use_pos) }
+            borrow_branch(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
+            while ctx.locals.len() > mark { let _ = ctx.locals.pop() }
             let after_then = snapshot_moved(ctx)
             let then_div = expr_always_diverges(ast, eb)
             restore_moved(mut ctx, before.as_slice())
             let else_div = ec != NO_NODE && expr_always_diverges(ast, ec)
-            if ec != NO_NODE { borrow_expr(prog, checked, mod_off, ast, mut ctx, ec, use_pos) }
+            if ec != NO_NODE { borrow_branch(prog, checked, mod_off, ast, mut ctx, ec, use_pos) }
             if then_div && !else_div {
                 // Only `else` (or fallthrough) continues past this `if`.
             } else if !then_div && else_div {
@@ -597,9 +1380,13 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
                 restore_moved(mut ctx, before.as_slice())
                 let ag = ast.match_arms[ai].guard
                 let ab = ast.match_arms[ai].body
+                let mark = ctx.locals.len()
+                bind_view_payload(ast, checked, mod_off, mut ctx, ea, ast.match_arms[ai].pat, use_pos)
                 if ag != NO_NODE { borrow_expr(prog, checked, mod_off, ast, mut ctx, ag, use_pos) }
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, ab, use_pos)
+                while ctx.locals.len() > mark { let _ = ctx.locals.pop() }
                 if !expr_always_diverges(ast, ab) {
+                    if !any_live { merged = snapshot_moved(ctx) }
                     any_live = true
                     let mut mi = 0usize
                     while mi < ctx.locals.len() && mi < merged.len() {
@@ -612,25 +1399,35 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
             if any_live { restore_moved(mut ctx, merged.as_slice()) }
             else { restore_moved(mut ctx, before.as_slice()) }
         }
-        .Loop => { ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, ea, use_pos); ctx.loop_depth -= 1u32 }
-        .While => {
+        .Loop => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
+        .While => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
+        .For => borrow_loop(prog, checked, mod_off, ast, mut ctx, eu, use_pos),
+        .Continue => loop_edge(mut ctx, ast.exprs[eu].text.as_str(), false, est, een),
+        .Return => {
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
-            ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, eb, use_pos); ctx.loop_depth -= 1u32
+            move_table_result(ast, checked, mod_off, mut ctx, ea)
+            check_view_escape(ast, checked, mod_off, mut ctx, ea, 2u32)
         }
-        .For => {
+        .Break => {
             borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
-            ctx.loop_depth += 1u32; borrow_block(prog, checked, mod_off, ast, mut ctx, eb, use_pos); ctx.loop_depth -= 1u32
+            loop_edge(mut ctx, ast.exprs[eu].text.as_str(), true, est, een)
         }
-        .Return => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
-        .Break => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
         .Assert => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
         .Tuple => {
             let mut i = 0u32
             while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
         }
         .Array => {
-            if ebool { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos); borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos) }
-            else {
+            if ebool {
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos)
+                borrow_expr(prog, checked, mod_off, ast, mut ctx, eb, use_pos)
+                let (element, width) = split_array_ty(checked.expr_types[mod_off + eu].as_str())
+                if width != "0" && width != "1" && width.len() != 0usize &&
+                   !is_type_param(ctx, element.as_str()) &&
+                   !is_copy_type_name(prog, ctx, element.as_str()) {
+                    ctx.diags.push(diag_new("E0407", "array repetition requires a Copy element", est, een))
+                }
+            } else {
                 let mut i = 0u32
                 while i < ell { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.expr_ids[(els + i).to_usize()], use_pos); i += 1u32 }
             }
@@ -640,15 +1437,27 @@ fn borrow_expr(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast:
             let fe = fi + ell.to_usize()
             while fi < fe { borrow_expr(prog, checked, mod_off, ast, mut ctx, ast.field_inits[fi].value, use_pos); fi += 1usize }
         }
-        .Closure => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
+        .Closure => { borrow_closure(prog, checked, mod_off, ast, mut ctx, eu, use_pos) }
         .TypeApply => { borrow_expr(prog, checked, mod_off, ast, mut ctx, ea, use_pos) }
         _ => {}
     }
 }
 
+/// A deferred take reserves its value immediately. A read keeps the
+/// lexical binding live through the exit of the registering scope.
+fn borrow_cleanup(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast,
+                  mut ctx: BorrowCtx, eid: u32, use_pos: [(String, u32)]) {
+    let old = ctx.capture_limit
+    ctx.capture_limit = ctx.locals.len()
+    borrow_expr(prog, checked, mod_off, ast, mut ctx, eid, use_pos)
+    ctx.capture_limit = old
+}
+
 fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: Ast, mut ctx: BorrowCtx, bid: u32, use_pos: [(String, u32)]) {
     if bid == NO_NODE || bid.to_usize() >= ast.blocks.len() { return }
+    let first_read = ctx.deferred_reads.len()
     ctx.scope_depth += 1u32
+    let first_loan = ctx.loans.len()
     let bu = bid.to_usize()
     let mut si = ast.blocks[bu].stmts_start.to_usize()
     let se = si + ast.blocks[bu].stmts_len.to_usize()
@@ -666,7 +1475,7 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
         match ast.stmts[su].kind {
             .Let => {
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos)
-                let view_owner = view_owner_of_init(ast, s_ex)
+                let view_owner = view_owner_of_init(ast, checked, mod_off, ctx, s_ex)
                 let init_u = s_ex.to_usize()
                 let init_k = ast.exprs[init_u].kind
                 match init_k {
@@ -699,41 +1508,75 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                                 .Int => true, .Float => true, .Bool => true, .Char => true, .Str => true,
                                 _ => view_owner.len() > 0usize,
                             }
-                        } else { is_copy_type_name(prog, ty_name.as_str()) }
+                        } else {
+                            is_copy_type_name(prog, ctx, ty_name.as_str()) ||
+                                copy_array_projection(prog, checked, mod_off, ast, mut ctx, init_u, ty_name.as_str())
+                        }
+                        if !copy_flag && match init_k { .Index => true, _ => false } &&
+                            (ty_name == "String" || ty_name.starts_with("Vec<") || owns_storage(ty_name.as_str()) ||
+                             resolve_type(prog, ctx.mod_index, base_type_head(ty_name.as_str())).is_some()) {
+                            ctx.diags.push(diag_new("E0401", "cannot move a non-Copy element out of a collection by indexing", s_st, s_en))
+                        }
                         let is_idx_copy = match init_k {
-                            .Index => copy_flag && ty_name.as_str() != "unknown" && ty_name.as_str() != "str" && !ty_name.starts_with("["),
+                            .Index => copy_flag && detached_element(prog, ctx, ty_name.as_str()),
                             _ => false,
                         }
+                        let owners = view_owners(ctx, s_ex)
                         let final_view_of = if is_idx_copy { String.new() } else { view_owner }
                         let lu = lookup_last_use(use_pos, pnm.as_str())
                         ctx.locals.push(LocalState {
-                            name: pnm, is_mut: s_mut, is_copy: copy_flag, moved: false,
-                            scope_depth: ctx.scope_depth, loop_depth: ctx.loop_depth,
+                            name: pnm, is_mut: s_mut, is_mut_view: false, is_copy: copy_flag, moved: false, move_reason: .Ordinary,
+                            scope_depth: ctx.scope_depth,
+                            copied_array: false,
+                            payload_view: projection_layout(ctx, mod_off, s_ex), view_owners: owners,
                             view_of: final_view_of, last_use_pos: lu,
                         })
                     }
                     _ => {}
                 }
                 if s_else != NO_NODE { borrow_block(prog, checked, mod_off, ast, mut ctx, s_else, use_pos) }
+                bind_view_payload(ast, checked, mod_off, mut ctx, s_ex, s_pat, use_pos)
             }
             .Assign => {
                 borrow_expr(prog, checked, mod_off, ast, mut ctx, s_val, use_pos)
                 match root_ident_of_expr(ast, s_ex) {
                     Some(rn) => match find_local(ctx, rn.as_str()) {
                         Some(li) => {
-                            if !ctx.locals[li].is_mut {
+                            let projection = match ast.exprs[s_ex.to_usize()].kind { .Index => true, .Field => true, _ => false }
+                            if !ctx.locals[li].is_mut && !(projection && ctx.locals[li].is_mut_view) {
                                 let mut msg = String.from("cannot assign to immutable binding `")
                                 msg.push_str(rn.as_str()); msg.push_str("`")
                                 ctx.diags.push(diag_new("E0402", msg.as_str(), s_st, s_en))
                             }
                             match ast.exprs[s_ex.to_usize()].kind {
                                 .Path => {
-                                    if has_live_view(ctx, rn.as_str(), s_en) {
-                                        ctx.diags.push(diag_new("E0403", "cannot mutate owner while a derived view is still used later", s_st, s_en))
+                                    if ctx.locals[li].payload_view.len() != 0usize {
+                                        ctx.payload_views[mod_off + s_ex.to_usize()] = ctx.locals[li].payload_view.clone()
+                                        if ctx.locals[li].payload_view != ctx.payload_views[mod_off + s_val.to_usize()] && !empty_payload(ast, s_val) {
+                                            ctx.diags.push(diag_new("E0301", "an owned value cannot replace a collection view", s_st, s_en))
+                                        }
+                                    } else { reject_transfer(ast, mut ctx, mod_off, s_val) }
+                                    check_loan(mut ctx, li, true, s_st, s_en)
+                                    let conflict = view_conflict(ctx, rn.as_str(), s_en)
+                                    if conflict.len() != 0usize {
+                                        ctx.diags.push(diag_new(conflict.as_str(), "cannot mutate owner while a derived view is still used later", s_st, s_en))
                                     }
                                     ctx.locals[li].moved = false
+                                    ctx.locals[li].move_reason = .Ordinary
+                                    let owners = view_owners(ctx, s_val)
+                                    if owners.len() != 0usize || ctx.locals[li].view_owners.len() != 0usize {
+                                        let owner = view_owner_of_init(ast, checked, mod_off, ctx, s_val)
+                                        let limit = ctx.locals[li].scope_depth + 1u32
+                                        check_view_escape(ast, checked, mod_off, mut ctx, s_val, limit)
+                                        ctx.locals[li].view_of = owner
+                                        if ctx.locals[li].scope_depth == ctx.scope_depth { ctx.locals[li].view_owners.clear() }
+                                        for i in 0usize..owners.len() { add_owner(mut ctx.locals[li].view_owners, owners[i]) }
+                                    }
                                 }
-                                _ => { check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en) }
+                                _ => {
+                                    reject_transfer(ast, mut ctx, mod_off, s_val)
+                                    check_move_or_mut(mut ctx, rn.as_str(), false, s_st, s_en)
+                                }
                             }
                         }
                         None => {}
@@ -742,13 +1585,32 @@ fn borrow_block(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast
                 }
             }
             .Expr => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
-            .Defer => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
-            .ErrDefer => { borrow_expr(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            .Defer => { borrow_cleanup(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
+            .ErrDefer => { borrow_cleanup(prog, checked, mod_off, ast, mut ctx, s_ex, use_pos) }
             _ => {}
         }
         si += 1usize
     }
     borrow_expr(prog, checked, mod_off, ast, mut ctx, tail, use_pos)
+    move_table_result(ast, checked, mod_off, mut ctx, tail)
+    let depth = ctx.scope_depth
+    check_view_escape(ast, checked, mod_off, mut ctx, tail, depth)
+    // A nested guard can capture both an outer registration's locals
+    // and its own block's locals. Forward only the former to that scope.
+    let mut read = first_read
+    let mut kept = first_read
+    while read < ctx.deferred_reads.len() {
+        let captured = ctx.deferred_reads[read]
+        if captured.local < ctx.capture_limit {
+            ctx.deferred_reads[kept] = captured
+            kept += 1usize
+        } else if ctx.locals[captured.local].moved {
+            ctx.diags.push(diag_new("E_USE_AFTER_MOVE", "deferred read of a moved value", captured.start, captured.end))
+        }
+        read += 1usize
+    }
+    while ctx.deferred_reads.len() > kept { let _ = ctx.deferred_reads.pop() }
+    while ctx.loans.len() > first_loan { let _ = ctx.loans.pop() }
     while ctx.locals.len() > 0usize {
         let last = ctx.locals.len() - 1usize
         if ctx.locals[last].scope_depth >= ctx.scope_depth { let _ = ctx.locals.pop() } else { break }
@@ -760,8 +1622,13 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
     let body = ast.items[iu].body
     if body == NO_NODE { return }
     ctx.locals.clear()
+    ctx.view_loans.clear()
+    ctx.table_params.clear()
+    ctx.item = iu
+    ctx.type_params.clear()
+    collect_copy_bounds(ast, mut ctx, iu)
     ctx.scope_depth = 1u32
-    ctx.loop_depth = 0u32
+    ctx.loops.clear()
     let mut use_pos: Vec<(String, u32)> = Vec.new()
     compute_last_use_pos_block(ast, body, mut use_pos)
     let mut pi = ast.items[iu].params_start.to_usize()
@@ -774,21 +1641,41 @@ fn borrow_fn(prog: ResolvedProgram, checked: CheckResult, mod_off: usize, ast: A
         } else {
             ty_to_str(ast, ast.params[pi].ty)
         }
+        ctx.table_params.push(owns_storage(ty_name.as_str()))
+        let tid = ast.params[pi].ty
+        let writable = tid != NO_NODE && match ast.tys[tid.to_usize()].kind { .MutView => true, _ => false }
+        let copy = is_copy_type_name(prog, ctx, ty_name.as_str())
         ctx.locals.push(LocalState {
-            name: pnm.clone(), is_mut: is_mut, is_copy: is_copy_type_name(prog, ty_name.as_str()),
-            moved: false, scope_depth: 1u32, loop_depth: 0u32,
-            view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
+            name: pnm.clone(), is_mut: is_mut, is_mut_view: writable, is_copy: copy,
+            moved: false, move_reason: .Ordinary, scope_depth: 1u32,
+            copied_array: !is_mut && ty_name.starts_with("[") && ty_name.contains(";"),
+            payload_view: String.new(), view_owners: Vec.new(), view_of: String.new(), last_use_pos: lookup_last_use(use_pos.as_slice(), pnm.as_str()),
         })
         pi += 1usize
     }
     borrow_block(prog, checked, mod_off, ast, mut ctx, body, use_pos.as_slice())
 }
 
-pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<Diag> {
-    let mut ctx = BorrowCtx { locals: Vec.new(), cur_mod: String.new(), scope_depth: 0u32, loop_depth: 0u32, diags: Vec.new() }
+pub fn borrow_check_program(prog: ResolvedProgram, mut checked: CheckResult) -> Vec<Diag> {
+    let mut ctx = BorrowCtx { payload_views: Vec.new(), table_params: Vec.new(), transfers: Vec.new(), item: 0usize, view_loans: Vec.new(), loans: Vec.new(), capture_limit: 0usize, deferred_reads: Vec.new(), locals: Vec.new(), type_params: Vec.new(), mod_index: 0usize, cur_mod: String.new(), scope_depth: 0u32, loops: Vec.new(), diags: Vec.new() }
+    for i in 0usize..checked.expr_types.len() { ctx.payload_views.push(String.new()) }
+    // Inferred ownership transfers propagate through mutually recursive
+    // functions. Each pass adds at least one new parameter or terminates.
+    loop {
+        let previous = ctx.transfers.len()
+        ctx.diags.clear()
+        borrow_modules(prog, checked, mut ctx)
+        if previous == ctx.transfers.len() { break }
+    }
+    checked.payload_views = ctx.payload_views
+    ctx.diags
+}
+
+fn borrow_modules(prog: ResolvedProgram, checked: CheckResult, mut ctx: BorrowCtx) {
     let mut mi = 0usize
     while mi < prog.mods.len() {
         ctx.cur_mod = prog.mods[mi].name.clone()
+        ctx.mod_index = mi
         let mod_off = if mi < checked.mod_type_offsets.len() { checked.mod_type_offsets[mi].to_usize() } else { 0usize }
         let mut ti = 0usize
         while ti < prog.mods[mi].ast.top_items.len() {
@@ -797,7 +1684,7 @@ pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<
                 .Fn => { borrow_fn(prog, checked, mod_off, prog.mods[mi].ast, mut ctx, iu, "") }
                 .Test => { borrow_fn(prog, checked, mod_off, prog.mods[mi].ast, mut ctx, iu, "") }
                 .Impl => {
-                    let owner = prog.mods[mi].ast.items[iu].name.clone()
+                    let owner = ty_to_str(prog.mods[mi].ast, prog.mods[mi].ast.items[iu].impl_ty)
                     let mut ii = prog.mods[mi].ast.items[iu].items_start.to_usize()
                     let ie = ii + prog.mods[mi].ast.items[iu].items_len.to_usize()
                     while ii < ie {
@@ -815,5 +1702,4 @@ pub fn borrow_check_program(prog: ResolvedProgram, checked: CheckResult) -> Vec<
         }
         mi += 1usize
     }
-    ctx.diags
 }

@@ -1,0 +1,98 @@
+//! Maintain nonnegative event counts with logarithmic point updates, prefix totals and half-open interval queries. Start with zero-filled storage. Failed updates preserve every cell.
+
+@copy
+pub enum FenwickTreeError {
+    Index,
+    Overflow,
+    InvalidTree,
+}
+
+@no_alloc
+pub fn increment(mut tree: [u64], index: usize, amount: u64) -> Result<(), FenwickTreeError> {
+    if index >= tree.len() { return Err(.Index) }
+    // Check every affected aggregate before changing the first one.
+    let mut pos = index
+    while pos < tree.len() {
+        if amount > 18446744073709551615u64 - tree[pos] { return Err(.Overflow) }
+        pos = pos | (pos + 1usize)
+    }
+    pos = index
+    while pos < tree.len() {
+        tree[pos] += amount
+        pos = pos | (pos + 1usize)
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn prefix_sum(tree: [u64], end: usize) -> Result<u64, FenwickTreeError> {
+    range_sum(tree, 0usize, end)
+}
+
+@no_alloc
+pub fn range_sum(tree: [u64], start: usize, end: usize) -> Result<u64, FenwickTreeError> {
+    if start > end || end > tree.len() { return Err(.Index) }
+    let mut pos = end
+    let mut total = 0u64
+    while pos > start {
+        let base = pos & (pos - 1usize)
+        let mut value = tree[pos - 1usize]
+        // Only the leftmost block can straddle start. Subtract its excluded
+        // prefix locally so an unrelated earlier block cannot overflow.
+        if base < start {
+            let mut left = start
+            while left > base {
+                let excluded = tree[left - 1usize]
+                if excluded > value { return Err(.InvalidTree) }
+                value -= excluded
+                left = left & (left - 1usize)
+            }
+        }
+        if value > 18446744073709551615u64 - total { return Err(.Overflow) }
+        total += value
+        pos = base
+    }
+    Ok(total)
+}
+
+test "public operations and failure boundaries" {
+    let mut tree = [0u64; 7]
+    increment(mut tree, 1usize, 7u64)?
+    increment(mut tree, 3usize, 2u64)?
+    increment(mut tree, 6usize, 5u64)?
+    assert prefix_sum(tree, 7usize)? == 14u64
+    assert range_sum(tree, 2usize, 7usize)? == 7u64
+    assert increment(mut tree, 0usize, 18446744073709551615u64).is_err()
+    assert prefix_sum(tree, 1usize)? == 0u64
+    assert range_sum(tree, 5usize, 2usize).is_err()
+}
+
+test "every prefix matches accumulated inserts" {
+    let mut tree = [0u64; 113]
+    let mut expected = 0u64
+    for i in 0usize..tree.len() {
+        increment(mut tree, i, i.to_u64())?
+        expected += i.to_u64()
+        assert prefix_sum(tree, i + 1usize)? == expected
+        let mut subtotal = 0u64
+        let mut left = i + 1usize
+        while left > 0usize {
+            left -= 1usize
+            subtotal += left.to_u64()
+            assert range_sum(tree, left, i + 1usize)? == subtotal
+        }
+    }
+}
+
+test "a representable interval can follow an overflowing prefix" {
+    let mut tree = [0u64; 13]
+    increment(mut tree, 7usize, 18446744073709551615u64)?
+    increment(mut tree, 8usize, 13u64)?
+    increment(mut tree, 11usize, 21u64)?
+    increment(mut tree, 12usize, 4u64)?
+    assert prefix_sum(tree, 13usize).is_err()
+    assert range_sum(tree, 8usize, 9usize)? == 13u64
+    assert range_sum(tree, 9usize, 9usize)? == 0u64
+    assert range_sum(tree, 9usize, 13usize)? == 25u64
+    assert range_sum(tree, 7usize, 13usize).is_err()
+}

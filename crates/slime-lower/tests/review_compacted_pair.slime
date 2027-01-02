@@ -1,0 +1,27 @@
+@copy
+struct Item { n: i32 }
+fn main() -> i32 {
+    let mut t = table.<Item>.with_capacity(4usize)
+    let a = t.insert(Item { n: 1i32 })
+    let b = t.insert(Item { n: 2i32 })
+    let c = t.insert(Item { n: 3i32 })
+    let d = t.insert(Item { n: 4i32 })
+    t.retain_id_mut(|id, mut row| {
+        row.n += 11i32
+        id == a || id == d
+    })
+    assert t.get(b).is_none() && t.get(c).is_none()
+    assert t.len() == 2usize
+    let x = t.pair_mut(d, a, |mut p, mut q| {
+        p.n += q.n
+        p.n-q.n
+    })
+    assert x == Some(15i32)
+    assert t.get(d).expect("d").n == 27i32
+    t.clear()
+    t.reserve(8usize)
+    let e = t.insert(Item { n: 5i32 })
+    assert t.get(a).is_none() && t.get(d).is_none()
+    assert t.get(e).expect("new").n == 5i32
+    0i32
+}

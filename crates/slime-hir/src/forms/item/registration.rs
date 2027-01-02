@@ -120,6 +120,9 @@ impl<'a> LowerCtx<'a> {
                         item.span,
                         hash,
                     );
+                    if let StructBody::Tuple(fields) = &s.body {
+                        self.tuple_structs.insert(id, fields.len());
+                    }
                     self.register_symbol(&s.name.name, id, s.name.span);
                 }
                 ItemKind::Enum(e) => {
@@ -274,6 +277,7 @@ impl<'a> LowerCtx<'a> {
         std_ctx.defs = std::mem::take(&mut self.defs);
         std_ctx.items = std::mem::take(&mut self.items);
         std_ctx.structs = std::mem::take(&mut self.structs);
+        std_ctx.tuple_structs = std::mem::take(&mut self.tuple_structs);
         std_ctx.enums = std::mem::take(&mut self.enums);
         std_ctx.fns = std::mem::take(&mut self.fns);
         std_ctx.traits = std::mem::take(&mut self.traits);
@@ -339,6 +343,7 @@ impl<'a> LowerCtx<'a> {
         self.defs = std_ctx.defs;
         self.items = std_ctx.items;
         self.structs = std_ctx.structs;
+        self.tuple_structs = std_ctx.tuple_structs;
         self.enums = std_ctx.enums;
         self.fns = std_ctx.fns;
         self.traits = std_ctx.traits;

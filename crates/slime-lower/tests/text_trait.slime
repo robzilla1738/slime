@@ -1,0 +1,13 @@
+trait IntoText { fn into_text(take self) -> String }
+impl IntoText for str { fn into_text(take self) -> String { self.to_string() } }
+impl IntoText for String { fn into_text(take self) -> String { self } }
+fn collect<T: IntoText>(take x: T) -> String { x.into_text() }
+pub fn main() -> i32 {
+    let text = "beta".to_string()
+    let a = collect("abc")
+    let count = heap_allocs()
+    let b = collect(text)
+    if count != heap_allocs() { return 1i32 }
+    assert a.as_str() == "abc" && b.as_str() == "beta"
+    0i32
+}

@@ -115,22 +115,26 @@ pub struct SwitchCase {
     pub body: Vec<Stmt>,
 }
 
+/// One Go var spec, whose initializers all run before its names enter scope.
+#[derive(Clone, Debug)]
+pub struct VarSpec {
+    /// Identifiers in declaration order, including blank targets.
+    pub names: Vec<String>,
+    /// Explicit type shared by the declared variables.
+    pub ty: Option<GoType>,
+    /// Initializers or one tuple-returning call, empty for zero initialization.
+    pub values: Vec<Expr>,
+    /// Declaration line.
+    pub line: usize,
+}
+
 /// Go statement node.
 #[derive(Clone, Debug)]
 pub enum Stmt {
     /// Short variable declaration `a, b := exprs`.
     ShortVar(Vec<String>, Vec<Expr>, usize),
-    /// `var name [Type] [= expr]`.
-    Var {
-        /// Variable name.
-        name: String,
-        /// Optional type.
-        ty: Option<GoType>,
-        /// Optional initializer.
-        init: Option<Expr>,
-        /// Line number.
-        line: usize,
-    },
+    /// One or more local var specs in their enclosing scope.
+    Var(Vec<VarSpec>),
     /// Assignment `lhs op= rhs`.
     Assign {
         /// Left-hand targets.

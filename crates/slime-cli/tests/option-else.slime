@@ -1,0 +1,10 @@
+fn eq(value: Option<String>, s: str) -> bool {
+    match value { .Some(text) => text.as_str() == s, .None => false }
+}
+pub fn main() -> i32 {
+    let token: Option<String> = Some(String.from("hello"))
+    assert eq(token,"hello")
+    let .Some(body) = token else { return 1i32 }
+    assert body.len() == 5usize
+    0i32
+}

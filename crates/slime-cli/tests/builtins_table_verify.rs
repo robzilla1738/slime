@@ -209,7 +209,6 @@ fn every_builtin_example_runs_on_every_claimed_target() {
         ("Input", "axis"),
         ("f32", "to_i32"),
         ("Vec", "try_push"),
-        ("table", "stats"),
     ] {
         assert!(
             !methods_for_type(recv).contains(&bogus),

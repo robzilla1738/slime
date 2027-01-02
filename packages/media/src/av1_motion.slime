@@ -1,0 +1,590 @@
+//! AV1 spatial and temporal motion-vector prediction and intra block copy constraints.
+//! Displacements are integral for intra copy and eighth-pel for video. Dimensions use 4x4 units.
+use super.av1_warp.{Samples}
+
+@copy
+pub struct Motion {
+    pub global: bool,
+    pub overlap: bool,
+    pub second: u8,
+    pub sx: i32,
+    pub sy: i32,
+    pub blend: u8,
+    pub masked: bool,
+    pub invert: bool,
+    pub distance: u8,
+    pub wedge: u8,
+    pub skip_mode: bool,
+    pub dx: i32,
+    pub dy: i32,
+    pub w: u8,
+    pub h: u8,
+    pub tx_type: u8,
+    pub reference: u8,
+    pub fresh: bool,
+    pub filters: [u8; 2],
+}
+
+// Only the lower-right 4x4 of each 8x8 contributes to a later frame.
+// Retain its vector and the distance to its source, with zero for a hole.
+@copy
+pub struct Sample {
+    dx: i16,
+    dy: i16,
+    age: u8,
+}
+
+fn empty() -> Sample { Sample { dx: 0i16, dy: 0i16, age: 0u8 } }
+
+pub struct Field {
+    affine: [bool; 8],
+    future: [bool; 8],
+    range: usize,
+    temporal: Vec<Sample>,
+    ages: [usize; 7],
+    high: bool,
+    integer: bool,
+    cols: usize,
+    rows: usize,
+    sb: usize,
+    cells: Vec<Motion>,
+}
+
+fn min(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
+fn clamp(value: i32, pos: usize, length: usize, total: usize, scale: i32) -> i32 {
+    let low = (-4i32 * (pos + length).to_i32() - 16i32) * scale
+    let high = (4i32 * (total - pos).to_i32() + 16i32) * scale
+    if value < low { low } else if value > high { high } else { value }
+}
+
+pub struct Candidates {
+    origin: Motion,
+    affine: bool,
+    other_affine: bool,
+    pub list: [Motion; 8],
+    weights: [usize; 8],
+    pub count: usize,
+    pub new_ctx: usize,
+    pub zero_ctx: usize,
+    pub ref_ctx: usize,
+    reference: u8,
+    second: u8,
+    found: bool,
+    fresh: bool,
+    close: usize,
+}
+
+impl Candidates {
+    fn add(mut self, input: Motion, weight: usize) {
+        let mut v = input
+        if self.second == 0u8 && input.second != 0u8 {
+            v = component(input, self.reference == input.second)
+        }
+        if v.second != self.second { return }
+        if v.reference != self.reference || (v.reference == 0u8 && v.dx == 0i32 && v.dy == 0i32) { return }
+        if v.global && (v.second != 0u8 || min(v.w.to_usize(), v.h.to_usize()) >= 2usize) {
+            if self.affine { v.dx = self.origin.dx; v.dy = self.origin.dy }
+            if self.other_affine { v.sx = self.origin.sx; v.sy = self.origin.sy }
+        }
+        self.found = true
+        self.fresh = self.fresh || v.fresh
+        for i in 0usize..self.count {
+            if same_motion(v, self.list[i]) {
+                self.weights[i] += weight
+                return
+            }
+        }
+        if self.count < 8usize {
+            self.list[self.count] = v
+            self.weights[self.count] = weight
+            self.count += 1usize
+        }
+    }
+}
+
+impl Field {
+    pub fn new(cols: usize, rows: usize, sb: usize, active: bool) -> Field {
+        let mut cells: Vec<Motion> = Vec.new()
+        if active {
+            cells = Vec.with_capacity(cols * rows)
+            for i in 0usize..(cols * rows) {
+                cells.push(blank(1usize, 1usize))
+            }
+        }
+        Field { affine: [false; 8], range: 256usize, future: [false; 8], cols: cols, rows: rows, sb: sb, cells: cells, temporal: Vec.new(),
+                ages: [0usize; 7], high: false, integer: false }
+    }
+
+    pub fn record(mut self, x: usize, y: usize, v: Motion) {
+        for row in y..min(self.rows, y + v.h.to_usize()) {
+            for col in x..min(self.cols, x + v.w.to_usize()) {
+                self.cells[row * self.cols + col] = v
+            }
+        }
+    }
+
+    pub fn set_type(mut self, x: usize, y: usize, width: usize, height: usize, kind: usize) {
+        for row in y..min(self.rows, y + height) {
+            for col in x..min(self.cols, x + width) {
+                let index = row * self.cols + col
+                let mut v = self.cells[index]
+                v.tx_type = kind.to_u8()
+                self.cells[index] = v
+            }
+        }
+    }
+
+    pub fn get_type(self, x: usize, y: usize) -> usize {
+        self.cells[y * self.cols + x].tx_type.to_usize()
+    }
+
+    fn scan(self, mut candidates: Candidates, x: usize, y: usize, length: usize, distance: usize, vertical: bool) {
+        let mut offset = if vertical { x } else { y }
+        let mut start = if vertical { y } else { x }
+        if distance > 1usize {
+            start += 1usize - start % 2usize
+            offset += offset % 2usize
+        }
+        if offset < distance { return }
+        offset -= distance
+        let mut i = 0usize
+        while i < min(16usize, length) {
+            let col = if vertical { offset } else { start + i }
+            let row = if vertical { start + i } else { offset }
+            if col >= self.cols || row >= self.rows { break }
+            let v = self.cells[row * self.cols + col]
+            let mut step = min(length, if vertical { v.h.to_usize() } else { v.w.to_usize() })
+            if distance > 1usize && step < 2usize { step = 2usize }
+            if length >= 16usize && step < 4usize { step = 4usize }
+            candidates.add(v, 2usize * step)
+            i += step
+        }
+    }
+
+    pub fn predict(self, x: usize, y: usize, w: usize, h: usize) -> Motion {
+        let mut v = blank(w, h)
+        let mut c = candidates(v)
+        self.scan(mut c, x, y, w, 1usize, false)
+        self.scan(mut c, x, y, h, 1usize, true)
+        if y > 0usize && x + w < self.cols && w <= 16usize && h <= 16usize {
+            c.add(self.cells[(y - 1usize) * self.cols + x + w], 4usize)
+        }
+        let nearest = c.count
+        if x > 0usize && y > 0usize { c.add(self.cells[(y - 1usize) * self.cols + x - 1usize], 4usize) }
+        self.scan(mut c, x, y, w, 3usize, false)
+        self.scan(mut c, x, y, h, 3usize, true)
+        if h > 1usize { self.scan(mut c, x, y, w, 5usize, false) }
+        if w > 1usize { self.scan(mut c, x, y, h, 5usize, true) }
+        if c.count == 0usize {
+            if y < self.sb { v.dx = -(4i32 * self.sb.to_i32() + 256i32) }
+            else { v.dy = -4i32 * self.sb.to_i32() }
+        } else {
+            let end = if nearest > 0usize { nearest } else { c.count }
+            let mut best = 0usize
+            for i in 1usize..end {
+                if c.weights[i] > c.weights[best] { best = i }
+            }
+            v.dx = clamp(c.list[best].dx, x, w, self.cols, 1i32)
+            v.dy = clamp(c.list[best].dy, y, h, self.rows, 1i32)
+        }
+        v
+    }
+
+    // Check the entire source and AV1's four-block decode delay, including
+    // the larger chroma footprint of sub-8x8 blocks.
+    pub fn valid(self, v: Motion, x: usize, y: usize, subsampled: bool) -> bool {
+        let sx = 4i32 * x.to_i32() + v.dx
+        let sy = 4i32 * y.to_i32() + v.dy
+        let endx = sx + v.w.to_i32() * 4i32
+        let endy = sy + v.h.to_i32() * 4i32
+        if sx < 0i32 || sy < 0i32 || endx > 4i32 * self.cols.to_i32() || endy > 4i32 * self.rows.to_i32() { return false }
+        if subsampled && ((v.w == 1u8 && sx < 4i32) || (v.h == 1u8 && sy < 4i32)) { return false }
+        let row = y / self.sb
+        let col = x / 16usize
+        let src_row = (endy.to_usize() - 1usize) / (self.sb * 4usize)
+        let src_col = (endx.to_usize() - 1usize) / 64usize
+        let stride = (self.cols + 15usize) / 16usize
+        if src_row > row || src_row * stride + src_col + 4usize >= row * stride + col { return false }
+        let gradient = if self.sb == 16usize { 5usize } else { 6usize }
+        src_col + 4usize < col + gradient * (row - src_row)
+    }
+}
+
+pub fn blank(w: usize, h: usize) -> Motion {
+    Motion { overlap: false, masked: false, invert: false, distance: 0u8, global: false, blend: 0u8, wedge: 0u8, second: 0u8, sx: 0i32, sy: 0i32, skip_mode: false, dx: 0i32, dy: 0i32, w: w.to_u8(), h: h.to_u8(), tx_type: 0u8,
+             reference: 0u8, fresh: false, filters: [0u8; 2] }
+}
+
+fn candidates(seed: Motion) -> Candidates {
+    Candidates { origin: seed, affine: false, other_affine: false, list: [seed; 8], weights: [0usize; 8], count: 0usize, reference: seed.reference, second: seed.second,
+                 found: false, fresh: false, close: 0usize, zero_ctx: 0usize, new_ctx: 0usize, ref_ctx: 0usize }
+}
+
+fn plus(flag: bool) -> usize { if flag { 1usize } else { 0usize } }
+
+impl Candidates {
+    fn sort(mut self, begin: usize, end: usize) {
+        for i in begin..end {
+            let mut j = i
+            while j > begin && self.weights[j] > self.weights[j - 1usize] {
+                let mv = self.list[j]
+                let weight = self.weights[j]
+                self.list[j] = self.list[j - 1usize]
+                self.weights[j] = self.weights[j - 1usize]
+                self.list[j - 1usize] = mv
+                self.weights[j - 1usize] = weight
+                j -= 1usize
+            }
+        }
+    }
+
+    pub fn drl(self, index: usize) -> usize {
+        if index >= self.close { 2usize } else if index + 1usize == self.close { 1usize } else { 0usize }
+    }
+}
+
+impl Field {
+    pub fn at(self, x: usize, y: usize) -> Motion { self.cells[y * self.cols + x] }
+
+    // §7.10.2. Locate references separately by direction. A match counts
+    // even when another neighbor already contributed the same vector.
+    pub fn stack(self, x: usize, y: usize, target: Motion) -> Candidates {
+        let w = target.w.to_usize()
+        let h = target.h.to_usize()
+        let mut c = candidates(target)
+        c.affine = self.affine[target.reference.to_usize()]
+        c.other_affine = self.affine[target.second.to_usize()]
+        self.scan(mut c, x, y, w, 1usize, false)
+        let above = c.found
+        c.found = false
+        self.scan(mut c, x, y, h, 1usize, true)
+        let left = c.found
+        c.found = above
+        if y > 0usize && x + w < self.cols && w <= 16usize && h <= 16usize {
+            c.add(self.at(x + w, y - 1usize), 4usize)
+        }
+        let top = c.found
+        self.extend(mut c, x, y, w, h, top, left)
+        c
+    }
+
+    fn extend(self, mut c: Candidates, x: usize, y: usize, w: usize, h: usize, top: bool, left: bool) {
+        let near = plus(top) + plus(left)
+        let new_count = plus(c.fresh)
+        c.close = c.count
+        if self.temporal.len() > 0usize { self.scan_time(mut c, x, y, w, h) }
+        c.found = top
+        if x > 0usize && y > 0usize { c.add(self.at(x - 1usize, y - 1usize), 4usize) }
+        self.scan(mut c, x, y, w, 3usize, false)
+        let top3 = c.found
+        c.found = left
+        self.scan(mut c, x, y, h, 3usize, true)
+        let left3 = c.found
+        c.found = top3
+        if h > 1usize { self.scan(mut c, x, y, w, 5usize, false) }
+        let above = c.found
+        c.found = left3
+        if w > 1usize { self.scan(mut c, x, y, h, 5usize, true) }
+        let total = plus(above) + plus(c.found)
+        c.new_ctx = if near == 0usize { min(total, 1usize) } else { 1usize + 2usize * near - new_count }
+        c.ref_ctx = if near == 2usize { 5usize } else { 2usize * near + total }
+        let close = c.close
+        let count = c.count
+        c.sort(0usize, close)
+        c.sort(close, count)
+        let mut first = extras()
+        let mut second = extras()
+        let limit = min(16usize, min(min(w, self.cols - x), min(h, self.rows - y)))
+        for pass in 0usize..2usize {
+            if (pass == 0usize && y == 0usize) || (pass == 1usize && x == 0usize) { continue }
+            let mut i = 0usize
+            while i < limit && c.count < 2usize {
+                let v = if pass == 0usize { self.at(x + i, y - 1usize) } else { self.at(x - 1usize, y + i) }
+                for list in 0usize..2usize {
+                    let part = component(v, list != 0usize)
+                    if part.reference == 0u8 { continue }
+                    if c.second != 0u8 {
+                        first.append(part, c.reference, self.future)
+                        second.append(part, c.second, self.future)
+                    } else {
+                        // §7.10.2.13 checks the two-candidate threshold between
+                        // neighbors. Both lists of one neighbor may qualify.
+                        let signed = signed_mv(part, c.reference, self.future)
+                        c.add(signed, 2usize)
+                    }
+                }
+                i += if pass == 0usize { v.w.to_usize() } else { v.h.to_usize() }
+            }
+        }
+        if c.second != 0u8 && c.count < 2usize { Field.fill(mut c, first, second) }
+        for i in 0usize..c.count {
+            c.list[i].sx = clamp(c.list[i].sx, x, w, self.cols, 8i32)
+            c.list[i].sy = clamp(c.list[i].sy, y, h, self.rows, 8i32)
+            c.list[i].dx = clamp(c.list[i].dx, x, w, self.cols, 8i32)
+            c.list[i].dy = clamp(c.list[i].dy, y, h, self.rows, 8i32)
+        }
+    }
+}
+
+// AV1 §7.9.3. Div_Mult[n] is floor(2^14/n). Inputs are limited to
+// 4095 * 31 * 16384 so the signed product fits in an i32.
+fn project(value: i16, distance: usize, age: u8) -> i32 {
+    let scale = 16384i32 / age.to_i32()
+    let product = value.to_i32() * min(distance, 31usize).to_i32() * scale
+    let mag = if product < 0i32 { -product } else { product }
+    let rounded = (mag + 8192i32) / 16384i32
+    let clipped = if rounded > 16383i32 { 16383i32 } else { rounded }
+    if product < 0i32 { -clipped } else { clipped }
+}
+
+// The standard restricts the displaced row to its 64x64
+// region and permits an extra 64 samples horizontally on either side.
+fn position(origin: usize, delta: i32, size: usize, margin: i32) -> i32 {
+    let dest = origin.to_i32() - delta / 64i32
+    let start = (origin / 8usize * 8usize).to_i32()
+    if dest < 0i32 || dest >= size.to_i32() || dest < start - margin || dest >= start + 8i32 + margin {
+        return -1i32
+    }
+    dest
+}
+
+impl Field {
+    pub fn save(self, ages: [usize; 7]) -> Vec<Sample> {
+        let mut out: Vec<Sample> = Vec.with_capacity(self.cols * self.rows / 4usize)
+        for row in 0usize..(self.rows / 2usize) {
+            for col in 0usize..(self.cols / 2usize) {
+                let v = self.at(col * 2usize + 1usize, row * 2usize + 1usize)
+                let mut sample = empty()
+                // The last qualifying list wins. A vector with an
+                // unusable source distance still replaces the first.
+                for list in 0usize..2usize {
+                    let part = component(v, list == 1usize)
+                    let reference = part.reference.to_usize()
+                    if reference == 0usize || self.future[reference] { continue }
+                    let age = ages[reference - 1usize]
+                    if age == 0usize || part.dx < -4095i32 || part.dx > 4095i32 ||
+                       part.dy < -4095i32 || part.dy > 4095i32 { continue }
+                    sample = if age <= 31usize && age < self.range / 2usize {
+                        Sample { dx: part.dx.to_i16(), dy: part.dy.to_i16(), age: age.to_u8() }
+                    } else { empty() }
+                }
+                out.push(sample)
+            }
+        }
+        out
+    }
+
+    pub fn prepare(mut self, ages: [usize; 7], high: bool, integer: bool) {
+        self.ages = ages
+        self.high = high
+        self.integer = integer
+        let count = self.cols * self.rows / 4usize
+        self.temporal = Vec.with_capacity(count)
+        for i in 0usize..count { self.temporal.push(empty()) }
+    }
+
+    // The position is independent of the destination reference. Store one
+    // field, then scale on demand for the selected reference at each block.
+    pub fn overlay(mut self, saved: [Sample], distance: usize) {
+        let future = distance > self.range / 2usize
+        let magnitude = if future { self.range - distance } else { distance }
+        if magnitude > 31usize || saved.len() != self.temporal.len() { return }
+        let sign = if future { -1i32 } else { 1i32 }
+        let width = self.cols / 2usize
+        for i in 0usize..saved.len() {
+            let v = saved[i]
+            if v.age == 0u8 { continue }
+            let x = position(i % width, sign * project(v.dx, magnitude, v.age), width, 8i32)
+            let y = position(i / width, sign * project(v.dy, magnitude, v.age), self.rows / 2usize, 0i32)
+            if x >= 0i32 && y >= 0i32 { self.temporal[y.to_usize() * width + x.to_usize()] = v }
+        }
+    }
+
+    fn lower(self, value: i32) -> i32 {
+        if self.high { return value }
+        if !self.integer { return value / 2i32 * 2i32 }
+        if value < 0i32 { -((-value + 3i32) / 8i32 * 8i32) } else { (value + 3i32) / 8i32 * 8i32 }
+    }
+
+    fn sample(self, mut c: Candidates, x: usize, y: usize, origin: bool) {
+        if x >= self.cols || y >= self.rows { return }
+        if origin { c.zero_ctx = 1usize }
+        let v = self.temporal[(y / 2usize) * (self.cols / 2usize) + x / 2usize]
+        if v.age == 0u8 { return }
+        let mut mv = blank(2usize, 2usize)
+        mv.reference = c.reference
+        mv.second = c.second
+        for list in 0usize..2usize {
+            let reference = if list == 0usize { c.reference } else { c.second }
+            if reference == 0u8 { continue }
+            let age = self.ages[reference.to_usize() - 1usize]
+            let negative = age >= self.range / 2usize
+            let distance = if negative { self.range - age } else { age }
+            let sign = if negative { -1i32 } else { 1i32 }
+            let dx = self.lower(project(v.dx, distance, v.age) * sign)
+            let dy = self.lower(project(v.dy, distance, v.age) * sign)
+            if list == 0usize { mv.dx = dx; mv.dy = dy }
+            else { mv.sx = dx; mv.sy = dy }
+        }
+        if origin && close(mv.dx, c.origin.dx) && close(mv.dy, c.origin.dy) &&
+           close(mv.sx, c.origin.sx) && close(mv.sy, c.origin.sy) {
+            c.zero_ctx = 0usize
+        }
+        c.add(mv, 2usize)
+    }
+
+    fn scan_time(self, mut c: Candidates, x: usize, y: usize, w: usize, h: usize) {
+        let mut j = 0usize
+        while j < min(h, 16usize) {
+            let mut i = 0usize
+            while i < min(w, 16usize) {
+                self.sample(mut c, x + i, y + j, i == 0usize && j == 0usize)
+                i += if w >= 16usize { 4usize } else { 2usize }
+            }
+            j += if h >= 16usize { 4usize } else { 2usize }
+        }
+        if w < 2usize || h < 2usize || w >= 16usize || h >= 16usize { return }
+        let bottom = (y % 16usize) + h
+        let right = (x % 16usize) + w
+        if bottom < 16usize && x % 16usize >= 2usize { self.sample(mut c, x - 2usize, y + h, false) }
+        if right < 16usize {
+            if bottom < 16usize { self.sample(mut c, x + w, y + h, false) }
+            if bottom - 2usize < 16usize { self.sample(mut c, x + w, y + h - 2usize, false) }
+        }
+    }
+}
+
+// For a missing compound candidate, prioritize matching references in
+// each list, then references with the appropriate sign, then global zero.
+@copy
+struct Extra {
+    same: [Motion; 2],
+    other: [Motion; 2],
+    count: usize,
+    alt: usize,
+}
+
+fn extras() -> Extra {
+    Extra { same: [blank(1usize, 1usize); 2], other: [blank(1usize, 1usize); 2], count: 0usize, alt: 0usize }
+}
+
+impl Extra {
+    fn append(mut self, v: Motion, reference: u8, future: [bool; 8]) {
+        if v.reference == reference && self.count < 2usize {
+            self.same[self.count] = v
+            self.count += 1usize
+        } else if self.alt < 2usize {
+            self.other[self.alt] = signed_mv(v, reference, future)
+            self.alt += 1usize
+        }
+    }
+
+    fn get(self, i: usize) -> Motion {
+        if i < self.count { self.same[i] } else { self.other[i - self.count] }
+    }
+}
+
+fn signed_mv(v: Motion, target: u8, future: [bool; 8]) -> Motion {
+    let mut mv = v
+    mv.global = false
+    if future[v.reference.to_usize()] != future[target.to_usize()] { mv.dx = -v.dx; mv.dy = -v.dy }
+    mv.reference = target
+    mv.second = 0u8
+    mv.sx = 0i32
+    mv.sy = 0i32
+    mv
+}
+
+fn component(v: Motion, second: bool) -> Motion {
+    let mut mv = v
+    if second { mv.reference = v.second; mv.dx = v.sx; mv.dy = v.sy }
+    mv.second = 0u8
+    mv.sx = 0i32
+    mv.sy = 0i32
+    mv
+}
+
+fn close(a: i32, b: i32) -> bool { a - b > -16i32 && a - b < 16i32 }
+
+fn same_motion(a: Motion, b: Motion) -> bool {
+    a.dx == b.dx && a.dy == b.dy && a.sx == b.sx && a.sy == b.sy
+}
+
+impl Field {
+    pub fn set_affine(mut self, reference: usize) { self.affine[reference] = true }
+
+    pub fn set_bias(mut self, future: [bool; 8], range: usize) {
+        self.future = future
+        self.range = range
+    }
+
+    fn fill(mut c: Candidates, first: Extra, second: Extra) {
+        for i in 0usize..2usize {
+            if c.count == 2usize { break }
+            let mut v = first.get(i)
+            let s = second.get(i)
+            if i >= first.count + first.alt { v.dx = c.origin.dx; v.dy = c.origin.dy }
+            v.sx = if i < second.count + second.alt { s.dx } else { c.origin.sx }
+            v.sy = if i < second.count + second.alt { s.dy } else { c.origin.sy }
+            if i == 0usize && c.count == 1usize && same_motion(v, c.list[0usize]) { continue }
+            c.list[c.count] = v
+            c.weights[c.count] = 2usize
+            c.count += 1usize
+        }
+    }
+
+    pub fn overlap(self, x: usize, y: usize, w: usize, h: usize) -> bool {
+        if y > 0usize {
+            for i in 0usize..(min(w, self.cols - x) / 2usize) {
+                if self.at(x + 2usize * i + 1usize, y - 1usize).reference != 0u8 { return true }
+            }
+        }
+        if x > 0usize {
+            for j in 0usize..(min(h, self.rows - y) / 2usize) {
+                if self.at(x - 1usize, y + 2usize * j + 1usize).reference != 0u8 { return true }
+            }
+        }
+        false
+    }
+
+    fn collect(self, mut samples: Samples, x: usize, y: usize, reference: u8) {
+        let v = self.at(x, y)
+        if v.reference == reference && v.second == 0u8 && v.blend == 0u8 {
+            samples.append(x, y, v.w.to_usize(), v.h.to_usize(), v.dx, v.dy)
+        }
+    }
+
+    pub fn warp_samples(self, x: usize, y: usize, w: usize, h: usize, mv: Motion) -> Samples {
+        let mut samples = Samples.new(x, y, w, h, mv.dx, mv.dy)
+        let mut corner = true
+        let mut right = true
+        if y > 0usize {
+            let span = self.at(x, y - 1usize).w.to_usize()
+            if w <= span {
+                if x % span != 0usize { corner = false }
+                if span - x % span > w { right = false }
+            }
+            let mut i = x
+            while i < min(x + w, self.cols) {
+                self.collect(mut samples, i, y - 1usize, mv.reference)
+                i += min(w, self.at(i, y - 1usize).w.to_usize())
+            }
+        }
+        if x > 0usize {
+            let span = self.at(x - 1usize, y).h.to_usize()
+            if h <= span && y % span != 0usize { corner = false }
+            let mut j = y
+            while j < min(y + h, self.rows) {
+                self.collect(mut samples, x - 1usize, j, mv.reference)
+                j += min(h, self.at(x - 1usize, j).h.to_usize())
+            }
+        }
+        if corner && x > 0usize && y > 0usize { self.collect(mut samples, x - 1usize, y - 1usize, mv.reference) }
+        if right && w <= 16usize && h <= 16usize && y > 0usize && x + w < self.cols {
+            self.collect(mut samples, x + w, y - 1usize, mv.reference)
+        }
+        samples.finish()
+        samples
+    }
+}

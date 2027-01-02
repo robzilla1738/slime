@@ -98,9 +98,11 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
-        MirIntrinsic::ChanNew { .. } => {
+        MirIntrinsic::ChanNew { elem_ty } => {
+            let size = type_size_abi(self.mir_module, elem_ty)?;
+            let width = self.fb.ins().iconst(types::I32, i64::from(size));
             let cap = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
-            let st = self.call_helper(Helper::ChanNew, &[self.ctx_ptr, cap, self.ret_ptr])?;
+            let st = self.call_helper(Helper::ChanNew, &[self.ctx_ptr, cap, width, self.ret_ptr])?;
             emit_stub_check_status(self.fb, st);
         }
 
@@ -245,6 +247,13 @@ impl<'a, 'b, 'f> IntrinsicStub<'a, 'b, 'f> {
             emit_stub_check_status(self.fb, st);
         }
 
+        MirIntrinsic::HandleSlot { .. } => {
+            let fid = self.fb.ins().iconst(types::I32, i64::from(self.mir_func.id.0));
+            let key = self.fb.ins().load(types::I64, MemFlagsData::new(), self.args_ptr, 0);
+            let slot = self.fb.ins().load(self.ptr_ty, MemFlagsData::new(), self.args_ptr, 8);
+            let status = self.call_helper(Helper::HandleSlot, &[self.ctx_ptr, fid, key, slot, self.ret_ptr])?;
+            emit_stub_check_status(self.fb, status);
+        }
         MirIntrinsic::LockNew { elem_ty } => {
             let sz = type_size_abi(self.mir_module, elem_ty)?;
             let src_ptr = if is_direct_arg_type(elem_ty) {

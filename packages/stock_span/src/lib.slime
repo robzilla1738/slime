@@ -1,0 +1,33 @@
+//! Compute the length of the consecutive run ending at each observation whose values do not exceed the current one. Equal values count. Supply n output and n scratch cells. Each index enters and leaves the stack at most once.
+
+@copy
+pub enum StockSpanError {
+    Capacity,
+}
+
+@no_alloc
+pub fn spans(data: [u32], mut out: [usize], mut stack: [usize]) -> Result<(), StockSpanError> {
+    if out.len() < data.len() || stack.len() < data.len() { return Err(.Capacity) }
+    let mut top = 0usize
+    for i in 0usize..data.len() {
+        while top > 0usize && data[stack[top - 1usize]] <= data[i] { top -= 1usize }
+        out[i] = if top == 0usize { i + 1usize } else { i - stack[top - 1usize] }
+        stack[top] = i
+        top += 1usize
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0usize; 4]
+    let mut work = [0usize; 4]
+    spans([9u32,3u32,3u32,6u32], mut out, mut work)?
+    assert out[2usize] == 2usize && out[3usize] == 3usize
+}
+
+test "short scratch is rejected before changing output" {
+    let mut out = [8usize; 2]
+    let mut work = [0usize; 1]
+    assert spans([1u32, 0u32], mut out, mut work).is_err()
+    assert out[0usize] == 8usize
+}

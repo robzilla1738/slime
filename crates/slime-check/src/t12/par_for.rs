@@ -63,7 +63,7 @@ impl Checker<'_> {
             span: body.span,
         };
         let mut muts = Vec::new();
-        collect_expr_mut_free_locals(&body_expr, &bound, &mut muts);
+        collect_expr_mut_free_locals(&|e| self.is_mut_receiver(e), &body_expr, &bound, &mut muts);
         let mut disjoint_writes: Vec<(LocalId, Span)> = Vec::new();
         if !muts.is_empty() {
             let mut analysis = ParDisjointAnalysis {
@@ -287,10 +287,7 @@ impl ParDisjointAnalysis {
                     nb.extend(newly);
                 }
                 HirStmtKind::Assign { target, value, .. } => {
-                    if let Some((base_id, sp)) = self.is_disjoint_index(target, idx_shadowed, &nb) {
-                        if !self.targets.iter().any(|(id, _)| *id == base_id) {
-                            self.targets.push((base_id, sp));
-                        }
+                    if self.register_index(target, &nb, idx_shadowed) {
                         self.visit_expr(value, &nb, idx_shadowed);
                     } else {
                         if let Some((lid, sp)) = place_root_in_expr(target) {
@@ -312,6 +309,29 @@ impl ParDisjointAnalysis {
         }
         if let Some(tail) = &block.tail {
             self.visit_expr(tail, &nb, idx_shadowed);
+        }
+    }
+
+    fn register_index(&mut self, place: &HirExpr, bound: &HashSet<LocalId>, shadowed: bool) -> bool {
+        let Some((id, span)) = self.is_disjoint_index(place, shadowed, bound) else {
+            return false;
+        };
+        if !self.targets.iter().any(|(target, _)| *target == id) {
+            self.targets.push((id, span));
+        }
+        true
+    }
+
+    fn visit_args(&mut self, args: &[slime_hir::HirCallArg], bound: &HashSet<LocalId>, shadowed: bool) {
+        for arg in args {
+            if arg.mode == slime_syntax::ast::ArgMode::Mut && !self.register_index(&arg.value, bound, shadowed) {
+                if let Some((lid, sp)) = place_root_in_expr(&arg.value) {
+                    if !bound.contains(&lid) {
+                        self.reject(lid, sp, "mutable call arguments cannot be proved disjoint");
+                    }
+                }
+            }
+            self.visit_expr(&arg.value, bound, shadowed);
         }
     }
 
@@ -340,16 +360,7 @@ impl ParDisjointAnalysis {
             }
             HirExprKind::Call { callee, args, .. } => {
                 self.visit_expr(callee, bound, idx_shadowed);
-                for a in args {
-                    if a.mode == slime_syntax::ast::ArgMode::Mut {
-                        if let Some((lid, sp)) = place_root_in_expr(&a.value) {
-                            if !bound.contains(&lid) {
-                                self.reject(lid, sp, "mutable call arguments cannot be proved disjoint");
-                            }
-                        }
-                    }
-                    self.visit_expr(&a.value, bound, idx_shadowed);
-                }
+                self.visit_args(args, bound, idx_shadowed);
             }
             HirExprKind::MethodCall { base, method, args, .. } => {
                 if is_builtin_mutating_method(method) {
@@ -360,16 +371,7 @@ impl ParDisjointAnalysis {
                     }
                 }
                 self.visit_expr(base, bound, idx_shadowed);
-                for a in args {
-                    if a.mode == slime_syntax::ast::ArgMode::Mut {
-                        if let Some((lid, sp)) = place_root_in_expr(&a.value) {
-                            if !bound.contains(&lid) {
-                                self.reject(lid, sp, "mutable call arguments cannot be proved disjoint");
-                            }
-                        }
-                    }
-                    self.visit_expr(&a.value, bound, idx_shadowed);
-                }
+                self.visit_args(args, bound, idx_shadowed);
             }
             HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
                 for e in es { self.visit_expr(e, bound, idx_shadowed); }

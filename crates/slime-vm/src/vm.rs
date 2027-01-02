@@ -151,6 +151,8 @@ impl CollectionTrace {
 #[derive(Default)]
 pub(crate) struct Releases {
     pub(crate) collections: u64,
+    // A zero-capacity owner still appears in logical release traces.
+    pub(crate) backed_collections: u64,
     pub(crate) ids: Vec<CollectionId>,
     pub(crate) heap_ids: Vec<u64>,
 }
@@ -212,8 +214,9 @@ impl Releases {
                     }
                 }
                 Item::Val(value) => match value {
-                    Value::Table(TableInstance { columns, collection_id, .. })
-                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                    Value::Table(TableInstance { columns, capacity, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, capacity, collection_id, .. }) => {
+                        self.backed_collections += u64::from(*capacity != 0);
                         stack.push(Item::Collection(*collection_id));
                         Self::push_columns(columns, &[], &mut |v| stack.push(Item::Val(v)));
                     }
@@ -276,8 +279,9 @@ impl Releases {
                     }
                 }
                 Item::Val(value) => match value {
-                    Value::Table(TableInstance { columns, collection_id, .. })
-                    | Value::Columns(ColumnsInstance { columns, collection_id, .. }) => {
+                    Value::Table(TableInstance { columns, capacity, collection_id, .. })
+                    | Value::Columns(ColumnsInstance { columns, capacity, collection_id, .. }) => {
+                        self.backed_collections += u64::from(capacity != 0);
                         stack.push(Item::Collection(collection_id));
                         let mut generic: Vec<Vec<Value>> = columns
                             .into_iter()
@@ -363,6 +367,7 @@ pub struct VmImage<'m> {
     literals: LiteralPool,
     step: Option<FuncId>,
     needs_parking: bool,
+    function_budgets: bool,
 }
 
 impl<'m> VmImage<'m> {
@@ -380,6 +385,7 @@ impl<'m> VmImage<'m> {
             literals: cache.literals.clone(),
             step: cache.step,
             needs_parking: cache.needs_parking,
+            function_budgets: module.has_function_budgets(),
         }
     }
 
@@ -413,12 +419,17 @@ pub struct Vm<'m> {
     // The public module reference can be replaced. Only reuse preflight for
     // the exact immutable module checked when constructing the image.
     pub(crate) checked_module: &'m Module,
+    function_budgets: bool,
     pub(crate) needs_parking: bool,
     pub config: VmConfig,
     pub globals: Vec<Value>,
     pub tick: u64,
     pub steps: u64,
     pub alloc_count: u64,
+    /// Sum of successful allocation requests in the current VM execution.
+    pub alloc_bytes: u64,
+    /// Nonempty owned buffer copies performed in this execution context.
+    pub buffer_copies: u64,
     pub free_count: u64,
     pub drop_count: u64,
     pub(crate) max_memory_bytes: u64,
@@ -442,6 +453,7 @@ pub struct Vm<'m> {
     pub(crate) atomic_u64s: HashMap<u64, Arc<AtomicU64>>,
     pub(crate) atomic_bools: HashMap<u64, Arc<AtomicBool>>,
     pub(crate) chans: HashMap<u64, VmChan>,
+    pub(crate) handles: slime_mir::handles::Handles<Value>,
     pub(crate) locks: HashMap<u64, VmLock>,
     pub(crate) poisoned_locks: HashMap<u64, slime_mir::containment::LockPoisonError>,
     pub(crate) task_schedule: Option<crate::TaskSchedule>,
@@ -472,6 +484,7 @@ impl<'m> Vm<'m> {
         Self {
             literals: image.literals.clone(),
             checked_module: module,
+            function_budgets: image.function_budgets,
             needs_parking: image.needs_parking,
             module,
             config,
@@ -479,6 +492,8 @@ impl<'m> Vm<'m> {
             tick: 0,
             steps: 0,
             alloc_count: 0,
+            alloc_bytes: 0,
+            buffer_copies: 0,
             free_count: 0,
             drop_count: 0,
             max_memory_bytes: u64::MAX,
@@ -501,6 +516,7 @@ impl<'m> Vm<'m> {
             atomic_u64s: HashMap::new(),
             atomic_bools: HashMap::new(),
             chans: HashMap::new(),
+            handles: Default::default(),
             locks: HashMap::new(),
             poisoned_locks: HashMap::new(),
             task_schedule: None,
@@ -624,8 +640,12 @@ impl<'m> Vm<'m> {
     ) -> Result<Result<Value, ParkRequest>, VmError> {
         let (dst, next, span) = site;
         match intr {
+            MirIntrinsic::VmSteps => Ok(Ok(Value::U64(self.steps))),
+            MirIntrinsic::BufferCopies => Ok(Ok(Value::U64(self.buffer_copies))),
+            MirIntrinsic::HeapBytes => Ok(Ok(Value::U64(self.alloc_bytes))),
+            MirIntrinsic::HeapAllocs => Ok(Ok(Value::U64(self.alloc_count))),
             intr @ (MirIntrinsic::ExternCall { .. } | MirIntrinsic::FatPtrCall { .. } | MirIntrinsic::FatPtrDrop { .. } | MirIntrinsic::FatPtrMake { .. } | MirIntrinsic::SharedClone { .. } | MirIntrinsic::SharedDrop { .. } | MirIntrinsic::SharedGet { .. } | MirIntrinsic::SharedNew { .. } | MirIntrinsic::SharedRefCount { .. } | MirIntrinsic::WeakClone { .. } | MirIntrinsic::WeakDowngrade { .. } | MirIntrinsic::WeakDrop { .. } | MirIntrinsic::WeakStrongCount { .. } | MirIntrinsic::WeakUpgrade { .. } | MirIntrinsic::WeakWeakCount { .. }) => self.exec_calls_intrinsic(intr, args, ret_is_ref, span, caps, tracer).map(Ok),
-            intr @ (MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
+            intr @ (MirIntrinsic::HandleSlot { .. } | MirIntrinsic::AtomicBoolDrop | MirIntrinsic::AtomicBoolLoad | MirIntrinsic::AtomicBoolNew | MirIntrinsic::AtomicBoolStore | MirIntrinsic::AtomicBoolSwap | MirIntrinsic::AtomicU64CompareExchange | MirIntrinsic::AtomicU64Drop | MirIntrinsic::AtomicU64FetchAdd | MirIntrinsic::AtomicU64Load | MirIntrinsic::AtomicU64New | MirIntrinsic::AtomicU64Store | MirIntrinsic::ChanClose | MirIntrinsic::ChanDrop | MirIntrinsic::ChanNew { .. } | MirIntrinsic::ChanNewRendezvous { .. } | MirIntrinsic::ChanRecv { .. } | MirIntrinsic::ChanRecvState { .. } | MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSelectWait | MirIntrinsic::ChanSend { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::ChanStat | MirIntrinsic::ChanTryRecv { .. } | MirIntrinsic::ChanTrySendOwned { .. } | MirIntrinsic::LockAcquire | MirIntrinsic::LockDrop | MirIntrinsic::LockNew { .. } | MirIntrinsic::LockRelease | MirIntrinsic::LockWith { .. } | MirIntrinsic::NetWait { .. } | MirIntrinsic::ParForReduce { .. } | MirIntrinsic::TaskScopeCancel | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeNew | MirIntrinsic::TaskScopeRun { .. } | MirIntrinsic::TaskScopeSetDeadline | MirIntrinsic::TaskScopeSetLimit | MirIntrinsic::TaskScopeStat | MirIntrinsic::TaskSpawn { .. }) => self.exec_conc_intrinsic(intr, args, dst, next, span, caps, tracer),
             intr @ (MirIntrinsic::FAcosF32 | MirIntrinsic::FAcosF64 | MirIntrinsic::FAsinF32 | MirIntrinsic::FAsinF64 | MirIntrinsic::SecretMarkBuf) => self.exec_numeric_intrinsic(intr, args, span, caps, tracer).map(Ok),
         }
     }
@@ -836,6 +856,20 @@ impl<'m> Vm<'m> {
             let cur_depth = self.frames.len();
             if cur_depth <= target_depth {
                 return Ok(StepOutcome::Returned(Value::Unit));
+            }
+            if self.function_budgets || !std::ptr::eq(self.checked_module, self.module) {
+                // Invocation is the first step of the frame and survives replay.
+                // A recursive child cannot reset an ancestor's limit.
+                for frame in &self.frames {
+                    let owner = &self.module.functions[frame.func_id.index()];
+                    if owner.step_budget.is_some_and(|limit| self.steps.saturating_sub(frame.invocation) >= limit) {
+                        return Err(VmError::Trap {
+                            code: TrapCode::Panic,
+                            message: format!("function step limit exceeded in {}", owner.name),
+                            span: owner.span,
+                        });
+                    }
+                }
             }
             let frame_idx = cur_depth - 1;
             let (func_id, block_id, stmt_idx) = {
@@ -1210,7 +1244,7 @@ impl<'m> Vm<'m> {
         span: Span,
     ) -> Result<Value, VmError> {
         match rv {
-            rv @ (Rvalue::BufferView { .. } | Rvalue::ColumnsCap { .. } | Rvalue::ColumnsGetAt { .. } | Rvalue::ColumnsIntoTable { .. } | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsNew { .. } | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsTryPush { .. } | Rvalue::ColumnsViewField { .. } | Rvalue::ColumnsViewLen { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::Len { .. } | Rvalue::SliceOffset { .. } | Rvalue::Subslice { .. } | Rvalue::TableContains { .. } | Rvalue::TableGet { .. } | Rvalue::TableGetAt { .. } | Rvalue::TableGetMut { .. } | Rvalue::TableHandleAt { .. } | Rvalue::TableInsert { .. } | Rvalue::TableIntoColumns { .. } | Rvalue::TableLen { .. } | Rvalue::TableNew { .. } | Rvalue::TableTryInsert { .. }) => self.eval_collection_rvalue(frame_idx, rv, span),
+            rv @ (Rvalue::BufferView { .. } | Rvalue::ColumnsCap { .. } | Rvalue::ColumnsGetAt { .. } | Rvalue::ColumnsIntoTable { .. } | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsNew { .. } | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsTryPush { .. } | Rvalue::ColumnsViewField { .. } | Rvalue::ColumnsViewLen { .. } | Rvalue::FreezeBuffer { .. } | Rvalue::Len { .. } | Rvalue::SliceOffset { .. } | Rvalue::Subslice { .. } | Rvalue::TableContains { .. } | Rvalue::TableGet { .. } | Rvalue::TableGetAt { .. } | Rvalue::TableGetMut { .. } | Rvalue::TableHandleAt { .. } | Rvalue::TableInsert { .. } | Rvalue::TableIntoColumns { .. } | Rvalue::TableLen { .. } | Rvalue::BufferCapacity { .. } | Rvalue::TableMetric { .. } | Rvalue::TableNew { .. } | Rvalue::TableTryInsert { .. }) => self.eval_collection_rvalue(frame_idx, rv, span),
             Rvalue::Use(op) => self.eval_operand(frame_idx, op, span),
             Rvalue::Borrow { place, .. } => {
                 let target = self.make_ref_target(frame_idx, place, span)?;
@@ -1324,7 +1358,7 @@ impl<'m> Vm<'m> {
                     ));
                 }
                 self.charge_memory(total, span)?;
-                self.alloc_count += 1;
+                self.record_alloc(u64::from(n).saturating_mul(slime_mir::layout::allocation_width(self.module, ty).max(1)));
                 let init = if n <= 1 {
                     default_value(self.module, ty)
                 } else {
@@ -1511,3 +1545,11 @@ pub(crate) fn trap(code: TrapCode, msg: &str, span: Span) -> VmError {
 
 #[cfg(test)]
 mod tests;
+
+impl Vm<'_> {
+    /// Cumulative requests are independent of the live-memory quota.
+    pub(crate) fn record_alloc(&mut self, bytes: u64) {
+        self.alloc_count += 1;
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+    }
+}

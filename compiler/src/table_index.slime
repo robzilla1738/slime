@@ -1,0 +1,116 @@
+//! Generational table metadata. A slot maps to its live dense position or
+//! links to the next reusable slot. The reverse map shares the same storage
+//! but is indexed by dense position, independent of the forward map.
+
+const END: u32 = 4294967295u32
+
+@copy
+struct Slot {
+    generation: u32,
+    dense: u32,
+    next: u32,
+    reverse: u32,
+}
+
+pub struct TableIndex {
+    pub capacity: u32,
+    pub growth: u32,
+    pub retired: u32,
+    pub slot_capacity: u32,
+    pub arena: u32,
+    first: u32,
+    last: u32,
+    slots: Vec<Slot>,
+}
+
+pub fn empty_table() -> TableIndex {
+    TableIndex { capacity: 0u32, growth: 0u32, retired: 0u32, slot_capacity: 0u32, arena: 0u32, first: END, last: END, slots: Vec.new() }
+}
+
+pub fn copy_table(index: TableIndex) -> TableIndex {
+    let mut copy = TableIndex {
+        growth: index.growth, retired: index.retired, slot_capacity: index.slot_capacity,
+        capacity: index.capacity, arena: index.arena, first: index.first, last: index.last,
+        slots: Vec.with_capacity(index.slot_capacity.to_usize()),
+    }
+    for i in 0usize..index.slots.len() { copy.slots.push(index.slots[i]) }
+    copy
+}
+
+pub fn table_lookup(index: TableIndex, arena: u32, slot: u32, generation: u32) -> Option<usize> {
+    if index.arena != arena || slot.to_usize() >= index.slots.len() { return None }
+    let entry = index.slots[slot.to_usize()]
+    if entry.dense == END || entry.generation != generation { return None }
+    Some(entry.dense.to_usize())
+}
+
+pub fn table_id(index: TableIndex, dense: usize) -> (u32, u32) {
+    let slot = index.slots[dense].reverse
+    (slot, index.slots[slot.to_usize()].generation)
+}
+
+pub fn table_holes(index: TableIndex, len: usize) -> usize {
+    index.slots.len() - len - index.retired.to_usize()
+}
+
+pub fn table_reserve(mut index: TableIndex, need: u32) -> bool {
+    if need > END - index.retired { return false }
+    let slots = need + index.retired
+    if slots > index.slot_capacity {
+        index.slots.reserve(slots.to_usize() - index.slots.len())
+        index.slot_capacity = slots
+    }
+    if need > index.capacity {
+        index.capacity = need
+        index.growth += 1u32
+    }
+    true
+}
+
+pub fn table_insert(mut index: TableIndex, dense: usize, fixed: bool) -> bool {
+    if dense >= index.capacity.to_usize() || (index.first == END && index.slots.len() >= index.slot_capacity.to_usize()) {
+        if fixed || dense >= END.to_usize() { return false }
+        let need = if dense < index.capacity.to_usize() { dense.to_u32() + 1u32 }
+            else if dense == 0usize { 4u32 }
+            else if dense > (END / 2u32).to_usize() { return false }
+            else { dense.to_u32() * 2u32 }
+        if !table_reserve(mut index, need) { return false }
+    }
+    let mut slot = index.first
+    if slot != END {
+        index.first = index.slots[slot.to_usize()].next
+        if index.first == END { index.last = END }
+    } else {
+        slot = index.slots.len().to_u32()
+        index.slots.push(Slot { generation: 1u32, dense: END, next: END, reverse: END })
+    }
+    index.slots[slot.to_usize()].dense = dense.to_u32()
+    index.slots[dense].reverse = slot
+    true
+}
+
+fn relocate(mut index: TableIndex, dst: usize, src: usize) {
+    let moved = index.slots[src].reverse
+    index.slots[dst].reverse = moved
+    index.slots[moved.to_usize()].dense = dst.to_u32()
+}
+
+pub fn table_remove(mut index: TableIndex, dense: usize, count: usize, swap: bool) {
+    let slot = index.slots[dense].reverse
+    let s = slot.to_usize()
+    index.slots[s].dense = END
+    // An exhausted generation is never reused, even after clear.
+    if index.slots[s].generation < END {
+        index.slots[s].generation += 1u32
+        index.slots[s].next = END
+        if index.last == END { index.first = slot }
+        else { index.slots[index.last.to_usize()].next = slot }
+        index.last = slot
+    } else { index.retired += 1u32 }
+    let last = count - 1usize
+    if swap {
+        if dense != last { relocate(mut index, dense, last) }
+    } else {
+        for i in dense..last { relocate(mut index, i, i + 1usize) }
+    }
+}

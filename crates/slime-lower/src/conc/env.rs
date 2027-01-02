@@ -1,4 +1,5 @@
 use super::*;
+use crate::mir_lower::core::types::{insert_field_shape, insert_local_shape};
 
 impl<'a> MirLowerCtx<'a> {
 
@@ -57,6 +58,15 @@ impl<'a> MirLowerCtx<'a> {
             span,
         });
         self.synth_counter += 1;
+        // A slice carries only a pointer and length. Its stride is a MIR
+        // fact, which must cross the environment along with the pointer.
+        for (index, capture) in caps.iter().enumerate() {
+            if let Operand::Copy(place) | Operand::Move(place) = &capture.op {
+                if let Some(shape) = bc.func.place_narrow_shape(&self.module, place) {
+                    insert_field_shape(&mut self.module, env_sid, index, shape);
+                }
+            }
+        }
         if has_view {
             self.module.view_structs.insert(env_sid);
         }
@@ -68,8 +78,8 @@ impl<'a> MirLowerCtx<'a> {
         // the environment so field projection and reborrowing start at the
         // referent in the worker, including for nested spawns.
         let fields = caps.iter().map(|c| {
-            let implicit_ref = !matches!(c.ty, Type::Slice { mutable: true, .. })
-                && c.hl.is_some_and(|hl| bc.is_ref_param.get(&bc.locals[&hl]).copied().unwrap_or(false));
+            let implicit_ref = !matches!(c.ty, Type::Slice { .. } | Type::ColumnsView { .. })
+                && c.hl.and_then(|hl| bc.locals.get(&hl)).is_some_and(|ml| bc.is_ref_param.get(ml) == Some(&true));
             EnvField { hl: c.hl, ty: c.ty.clone(), implicit_ref }
         }).collect();
         let ops: Vec<Operand> = caps.into_iter().map(|c| c.op).collect();
@@ -165,6 +175,9 @@ impl<'a> MirLowerCtx<'a> {
                 _ => self.read_place_op(&bc.func, fp),
             };
             let ml = bc.value_local(op, fty.clone(), span);
+            if let Some(shape) = self.module.field_narrow_shape(env.env_sid, fi) {
+                insert_local_shape(&mut bc.func, ml, shape);
+            }
             if env.clock_field == Some(fi) {
                 bc.fixed_clock = Some(ml);
                 bc.func.needs.caps.remove("Clock");

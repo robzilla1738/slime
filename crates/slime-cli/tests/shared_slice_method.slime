@@ -1,0 +1,11 @@
+struct Fake { n: i32 }
+impl Fake {
+    fn as_mut_slice(self, row: [u64]) -> [u64] from row { row }
+}
+fn update(mut row: [u64]) { row[0usize] = 3u64 }
+fn main() {
+    let src = [7u64]
+    let obj = Fake { n: 0i32 }
+    let mut row: [u64] = obj.as_mut_slice(src)
+    update(mut row)
+}

@@ -1,0 +1,694 @@
+//! H.265 progressive 8-bit and 10-bit 4:2:0 I/P/B pictures in Annex B and MP4.
+//! ITU-T H.265 (08/2021), clauses 7.3.8, 8.4 and 8.5.
+use super.common.{MediaError, MediaLimits, media_err, read_u16_be}
+use super.mp4.{Span, Track, Mp4Timeline, HVC1, timed_track, hevc_track}
+use super.nal.{cabac_end, Bits, NalStream, rbsp, picture_order, display_order}
+use super.hevc_header.{Sequence, ShortSet, Params, Lists, video_params, sequence, params, slice_header}
+use super.hevc_cabac.{Cabac, SPLIT_CU, PART, BYPASS, PREV, CHROMA, SPLIT_TU, CBF_Y, CBF_C, DELTA_QP}
+use super.hevc_cabac.{CU_SKIP, PRED_MODE}
+use super.hevc_motion.{Cell, Motion, Picture, zero, compensate, motion, continuous}
+use super.hevc_filter.{Boundary, FilterRow, Offsets, deblock, read_offsets, apply_offsets}
+use super.hevc_intra.{Plane}
+use super.hevc_transform.{Scaling, residual}
+
+pub struct HevcVideo {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    pub pixels: Vec<u8>,
+}
+
+struct Frame {
+    seq: Sequence,
+    p: Params,
+    y: Plane,
+    u: Plane,
+    v: Plane,
+    grid: Vec<Cell>,
+    rows: Vec<FilterRow>,
+    offsets: Vec<Offsets>,
+    qp: i32,
+    delta_seen: bool,
+}
+
+fn luma_mode(mut r: Cabac, left: usize, above: usize, predicted: bool) -> usize {
+    let mut choices = [0usize, 1usize, 26usize]
+    if left != above {
+        choices[0usize] = left
+        choices[1usize] = above
+        if left != 0usize && above != 0usize { choices[2usize] = 0usize }
+        else if left != 1usize && above != 1usize { choices[2usize] = 1usize }
+    } else if left > 1usize {
+        choices[0usize] = left
+        choices[1usize] = 2usize + (left + 29usize) % 32usize
+        choices[2usize] = 2usize + (left - 1usize) % 32usize
+    }
+    if predicted {
+        let i = if !r.bypass() { 0usize } else if !r.bypass() { 1usize } else { 2usize }
+        return choices[i]
+    }
+    let mut mode = r.raw(5usize)
+    for i in 0usize..3usize {
+        for j in (i + 1usize)..3usize {
+            if choices[i] > choices[j] {
+                let tmp = choices[i]
+                choices[i] = choices[j]
+                choices[j] = tmp
+            }
+        }
+        if mode >= choices[i] { mode += 1usize }
+    }
+    mode
+}
+
+fn delta_qp(mut r: Cabac, span: i32) -> Result<i32, MediaError> {
+    if !r.bin(DELTA_QP) { return Ok(0i32) }
+    let mut value = 1usize
+    while value < 5usize && r.bin(DELTA_QP + 1usize) { value += 1usize }
+    if value == 5usize {
+        let mut bits = 0usize
+        while r.bypass() {
+            bits += 1usize
+            if bits > 4usize { return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1961u32)) }
+        }
+        value += (1usize << bits.to_u32()) - 1usize + r.raw(bits)
+    }
+    let signed = if r.bypass() { -value.to_i32() } else { value.to_i32() }
+    if signed < -(span / 2i32) || signed >= span / 2i32 { return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1962u32)) }
+    Ok(signed)
+}
+
+fn chroma_qp(qp: i32, offset: i32) -> usize {
+    if qp < -offset { return 0usize }
+    if qp < 30i32 { return (qp + offset).to_usize() }
+    mapped_chroma(qp) + offset.to_usize()
+}
+
+fn mapped_chroma(qp: i32) -> usize {
+    if qp >= 57i32 { return 51usize }
+    if qp > 43i32 { return (qp - 6i32).to_usize() }
+    let mapped = [29usize, 30usize, 31usize, 32usize, 33usize, 33usize, 34usize,
+                  34usize, 35usize, 35usize, 36usize, 36usize, 37usize, 37usize]
+    mapped[qp.to_usize() - 30usize]
+}
+
+fn block(mut r: Cabac, mut plane: Plane, x: usize, y: usize, log: usize, mode: usize,
+         scaling: [Scaling], channel: usize, coded: bool, qp: usize, p: Params, strong: bool, bypass: bool, inter: bool) -> Result<(), MediaError> {
+    let mut values = [0i32; 1024]
+    if coded {
+        residual(mut r, scaling, log, channel, mode, p.hide, bypass, p.skip, inter, qp, plane.extra, mut values)?
+    }
+    let n = 1usize << log.to_u32()
+    if !inter {
+        plane.reconstruct(x, y, n, mode, channel != 0usize, strong, mut values)
+    } else if coded {
+        for j in 0usize..n {
+            for i in 0usize..n {
+                let at = (y + j) * plane.width + x + i
+                let sum = plane.read(at) + values[j * n + i]
+                plane.write(at, sum)
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Frame {
+    fn create(seq: Sequence, p: Params) -> Frame {
+        let w = seq.width
+        let h = seq.height
+        let mut grid: Vec<Cell> = Vec.with_capacity(w * h / 16usize)
+        for i in 0usize..(w * h / 16usize) {
+            grid.push(Cell { depth: 0u8, mode: 1u8, qp: p.qp, bypass: false, left: false, top: false,
+                             skipped: false, mv: zero(false), coded: false, transform_top: false, transform_left: false })
+        }
+        Frame { seq: seq, p: p, y: Plane.create(w, h, seq.extra), u: Plane.create(w / 2usize, h / 2usize, seq.extra),
+                v: Plane.create(w / 2usize, h / 2usize, seq.extra), grid: grid, rows: Vec.new(), offsets: Vec.new(), qp: p.qp, delta_seen: false }
+    }
+
+    fn at(self, x: usize, y: usize) -> usize { y / 4usize * (self.seq.width / 4usize) + x / 4usize }
+
+    fn prediction(mut self, mut r: Cabac, x: usize, y: usize, log: usize, parts: bool, bypass: bool) -> usize {
+        let count = if parts { 4usize } else { 1usize }
+        let mut flags = [false; 4]
+        for i in 0usize..count { flags[i] = r.bin(PREV) }
+        let ctu = 1usize << self.seq.ctu.to_u32()
+        let n = (1usize << log.to_u32()) / (if parts { 2usize } else { 1usize })
+        for i in 0usize..count {
+            let px = x + i % 2usize * n
+            let py = y + i / 2usize * n
+            let a = if px == 0usize { 1usize } else { self.grid[self.at(px - 1usize, py)].mode.to_usize() }
+            let b = if py % ctu == 0usize { 1usize } else { self.grid[self.at(px, py - 1usize)].mode.to_usize() }
+            let mode = luma_mode(mut r, a, b, flags[i])
+            for row in 0usize..(n / 4usize) {
+                let index = self.at(px, py + 4usize * row)
+                for col in 0usize..(n / 4usize) {
+                    self.grid[index + col].mode = mode.to_u8()
+                    self.grid[index + col].depth = (self.seq.ctu - log).to_u8()
+                    self.grid[index + col].bypass = bypass
+                }
+            }
+        }
+        let luma = self.grid[self.at(x, y)].mode.to_usize()
+        if !r.bin(CHROMA) { return luma }
+        let modes = [0usize, 26usize, 10usize, 1usize]
+        let chosen = modes[r.raw(2usize)]
+        if chosen == luma { 34usize } else { chosen }
+    }
+
+    fn transform(mut self, mut r: Cabac, scaling: [Scaling], x: usize, y: usize, log: usize, depth: usize,
+                 parts: bool, color: usize, parent_u: bool, parent_v: bool, bypass: bool) -> Result<(), MediaError> {
+        let inter = self.grid[self.at(x, y)].mv.available
+        let max_depth = if inter { self.seq.inter_depth } else { self.seq.depth + (if parts { 1usize } else { 0usize }) }
+        let forced = parts && depth == 0usize && (!inter || max_depth == 0usize)
+        let split = log > self.seq.max_tu || forced ||
+                    (log > self.seq.min_tu && depth < max_depth && r.bin(SPLIT_TU + 5usize - log))
+        let u = parent_u && (log == 2usize || r.bin(CBF_C + depth))
+        let v = parent_v && (log == 2usize || r.bin(CBF_C + depth))
+        let n = 1usize << log.to_u32()
+        if split {
+            for i in 0usize..4usize {
+                self.transform(mut r, scaling, x + (i % 2usize) * (n / 2usize), y + (i / 2usize) * (n / 2usize),
+                               log - 1usize, depth + 1usize, parts, color, u, v, bypass)?
+            }
+            return Ok(())
+        }
+        let coded = (inter && depth == 0usize && !u && !v) || r.bin(if depth == 0usize { CBF_Y + 1usize } else { CBF_Y })
+        // QP stays signed for prediction and deblocking. Only inverse
+        // quantization uses the bit-depth-adjusted nonnegative index.
+        let offset = 6i32 * self.seq.extra.to_i32()
+        if (coded || u || v) && self.p.delta && !self.delta_seen {
+            let span = 52i32 + offset
+            self.qp = (self.qp + offset + delta_qp(mut r, span)? + span) % span - offset
+            self.delta_seen = true
+        }
+        let first = self.at(x, y)
+        let stride = self.seq.width / 4usize
+        for i in 0usize..(n / 4usize) {
+            self.grid[first + i].top = true
+            self.grid[first + i * stride].left = true
+            self.grid[first + i].transform_top = true
+            self.grid[first + i * stride].transform_left = true
+            for j in 0usize..(n / 4usize) { self.grid[first + i * stride + j].coded = coded }
+        }
+        let mode = self.grid[first].mode.to_usize()
+        block(mut r, mut self.y, x, y, log, mode, scaling, 0usize, coded, (self.qp + offset).to_usize(), self.p, self.seq.strong, bypass, inter)?
+        if log == 2usize && (x % 8usize != 4usize || y % 8usize != 4usize) { return Ok(()) }
+        let cx = x / 8usize * 4usize
+        let cy = y / 8usize * 4usize
+        let c = if log == 2usize { 2usize } else { log - 1usize }
+        block(mut r, mut self.u, cx, cy, c, color, scaling, 1usize, u, chroma_qp(self.qp + self.p.cb, offset), self.p, false, bypass, inter)?
+        block(mut r, mut self.v, cx, cy, c, color, scaling, 2usize, v, chroma_qp(self.qp + self.p.cr, offset), self.p, false, bypass, inter)
+    }
+
+    fn coding(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, x: usize, y: usize, log: usize) -> Result<(), MediaError> {
+        if x >= self.seq.width || y >= self.seq.height { return Ok(()) }
+        let n = 1usize << log.to_u32()
+        let mut split = x + n > self.seq.width || y + n > self.seq.height
+        if !split && log > self.seq.min_cu {
+            let mut context = SPLIT_CU
+            let depth = (self.seq.ctu - log).to_u8()
+            if x > 0usize && self.grid[self.at(x - 1usize, y)].depth > depth { context += 1usize }
+            if y > self.seq.slice_top && self.grid[self.at(x, y - 1usize)].depth > depth { context += 1usize }
+            split = r.bin(context)
+        }
+        let group = self.p.delta && (log == self.p.group || (log > self.p.group && !split))
+        if group {
+            let ctu = 1usize << self.seq.ctu.to_u32()
+            let a = if x % ctu == 0usize { self.qp } else { self.grid[self.at(x - 1usize, y)].qp }
+            let b = if y % ctu == 0usize { self.qp } else { self.grid[self.at(x, y - 1usize)].qp }
+            self.qp = (a + b + 1i32) >> 1u32
+            self.delta_seen = false
+        }
+        if split {
+            if log <= self.seq.min_cu { return Err(media_err(.InvalidDimensions, r.bits.pos / 8usize, 1963u32)) }
+            for i in 0usize..4usize {
+                self.coding(mut r, scaling, refs, lists, x + i % 2usize * (n / 2usize), y + i / 2usize * (n / 2usize), log - 1usize)?
+            }
+        } else {
+            let bypass = self.p.bypass && r.bin(BYPASS)
+            let mut context = CU_SKIP
+            if x > 0usize && self.grid[self.at(x - 1usize, y)].skipped { context += 1usize }
+            if y > self.seq.slice_top && self.grid[self.at(x, y - 1usize)].skipped { context += 1usize }
+            let skip = self.p.table != 0usize && r.bin(context)
+            if self.p.table == 0usize || (!skip && r.bin(PRED_MODE)) {
+                let parts = log == self.seq.min_cu && !r.bin(PART)
+                let color = self.prediction(mut r, x, y, log, parts, bypass)
+                self.transform(mut r, scaling, x, y, log, 0usize, parts, color, true, true, bypass)?
+            } else {
+                let (coded, parts) = motion(mut r, mut self.grid.as_mut_slice(), refs, lists,
+                                            self.seq, self.p, x, y, log, skip, bypass)?
+                compensate(mut self.y, refs, lists, self.grid.as_slice(), x, y, n, 0usize)
+                compensate(mut self.u, refs, lists, self.grid.as_slice(), x, y, n, 1usize)
+                compensate(mut self.v, refs, lists, self.grid.as_slice(), x, y, n, 2usize)
+                if coded { self.transform(mut r, scaling, x, y, log, 0usize, parts, 1usize, true, true, bypass)? }
+            }
+        }
+        // A delta first signaled by a later coding unit does not change
+        // the QP of earlier, zero-residual units in the same group.
+        if !split {
+            for row in 0usize..(n / 4usize) {
+                if y + row * 4usize >= self.seq.height { break }
+                let pos = self.at(x, y + row * 4usize)
+                for col in 0usize..(n / 4usize) {
+                    if x + col * 4usize >= self.seq.width { break }
+                    self.grid[pos + col].qp = self.qp
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn filter(mut self, vertical: bool) {
+        let step = if vertical { 1usize } else { self.seq.width / 4usize }
+        for row in 0usize..(self.seq.height / 4usize) {
+            let y = row * 4usize
+            let n = 1usize << self.seq.ctu.to_u32()
+            let filter = self.rows[y / n]
+            if !filter.deblock || (!vertical && y % n == 0usize && !filter.above) { continue }
+            for col in 0usize..(self.seq.width / 4usize) {
+                let x = col * 4usize
+                let edge = if vertical { x } else { y }
+                if edge == 0usize || edge % 8usize != 0usize { continue }
+                let index = self.at(x, y)
+                let q = self.grid[index]
+                if (vertical && !q.left) || (!vertical && !q.top) { continue }
+                let p = self.grid[index - step]
+                let qp = (p.qp + q.qp + 1i32) >> 1u32
+                let mut e = Boundary { x: x, y: y, vertical: vertical, filter_p: !p.bypass, filter_q: !q.bypass }
+                let strong = !q.mv.available || !p.mv.available
+                if !strong {
+                    let transform_edge = if vertical { q.transform_left } else { q.transform_top }
+                    if !(transform_edge && (p.coded || q.coded)) && continuous(p.mv, q.mv) {
+                        continue
+                    }
+                }
+                let tc = qp + filter.tc - (if strong { 0i32 } else { 2i32 })
+                deblock(mut self.y, e, tc, qp + filter.beta, false)
+                if strong && edge % 16usize == 0usize && x % 8usize == 0usize && y % 8usize == 0usize {
+                    e.x = x / 2usize
+                    e.y = y / 2usize
+                    let u = chroma_qp(qp + self.p.filter_cb, 0i32).to_i32()
+                    let v = chroma_qp(qp + self.p.filter_cr, 0i32).to_i32()
+                    deblock(mut self.u, e, u + filter.tc, 0i32, true)
+                    deblock(mut self.v, e, v + filter.tc, 0i32, true)
+                }
+            }
+        }
+    }
+
+    fn decode(mut self, mut r: Cabac, scaling: [Scaling], refs: [Picture], lists: Lists, entries: [usize]) -> Result<(), MediaError> {
+        let first = self.rows.len()
+        let offset_start = self.offsets.len()
+        self.qp = self.p.qp
+        self.delta_seen = false
+        let n = 1usize << self.seq.ctu.to_u32()
+        let log = self.seq.ctu
+        let cols = (self.seq.width + n - 1usize) / n
+        let rows = (self.seq.height + n - 1usize) / n
+        if r.bits.failed { return Err(media_err(.Truncated, r.bits.pos / 8usize, 1980u32)) }
+        let mut start = (r.bits.pos - 9usize) / 8usize
+        self.seq.slice_top = first * n
+        self.y.slice_top = first * n
+        self.u.slice_top = first * n / 2usize
+        self.v.slice_top = first * n / 2usize
+        for i in (first * cols)..(cols * rows) {
+            if self.seq.sao {
+                let prior = self.offsets.as_slice()[offset_start..self.offsets.len()]
+                let item = read_offsets(mut r, prior, cols, self.p.sao_y, self.p.sao_c, self.seq.extra)
+                self.offsets.push(item)
+            }
+            self.coding(mut r, scaling, refs, lists, (i % cols) * n, (i / cols) * n, log)?
+            if self.p.wavefront && i % cols == 1usize { r.synchronize() }
+            let last = r.end()
+            if r.bits.failed || (last && (i + 1usize) % cols != 0usize) ||
+               (!last && i + 1usize == cols * rows) {
+                return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1965u32))
+            }
+            if (i + 1usize) % cols != 0usize { continue }
+            let index = i / cols - first
+            self.rows.push(FilterRow { above: index > 0usize || self.p.across, deblock: self.p.deblock,
+                                       tc: self.p.tc, beta: self.p.beta })
+            if last {
+                if self.p.wavefront && index != entries.len() {
+                    return Err(media_err(.InvalidHeader, r.bits.pos / 8usize, 1976u32))
+                }
+                break
+            }
+            if self.p.wavefront {
+                if index >= entries.len() || !r.restart(start, entries[index]) {
+                    return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1979u32))
+                }
+                start = (r.bits.pos - 9usize) / 8usize
+                self.qp = self.p.qp
+            }
+        }
+        // In 9.3.4.3.5 the last bit shifted into the arithmetic decoder
+        // doubles as rbsp_stop_one_bit. Only alignment zeros may follow.
+        if r.bits.pos != r.bits.data_end() + 1usize || r.bits.bytes[r.bits.bytes.len() - 1usize] == 0u8 {
+            return Err(media_err(.InvalidData, r.bits.pos / 8usize, 1975u32))
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) {
+        let n = 1usize << self.seq.ctu.to_u32()
+        self.filter(true)
+        self.filter(false)
+        if self.seq.sao {
+            apply_offsets(mut self.y, self.grid.as_slice(), self.offsets.as_slice(), self.rows.as_slice(), n, 0usize)
+            apply_offsets(mut self.u, self.grid.as_slice(), self.offsets.as_slice(), self.rows.as_slice(), n / 2usize, 1usize)
+            apply_offsets(mut self.v, self.grid.as_slice(), self.offsets.as_slice(), self.rows.as_slice(), n / 2usize, 2usize)
+        }
+    }
+}
+
+fn crop(plane: Plane, seq: Sequence, sub: usize, mut out: Vec<u8>) {
+    let bytes = if seq.extra == 0u32 { 1usize } else { 2usize }
+    for row in 0usize..(seq.visible_h / sub) {
+        let pos = (seq.top / sub + row) * plane.width + seq.left / sub
+        for i in 0usize..(seq.visible_w / sub * bytes) { out.push(plane.pixels[pos * bytes + i]) }
+    }
+}
+
+struct State {
+    extra: u32,
+    refs: Vec<Picture>,
+    previous: i64,
+    poc_bits: u32,
+    orders: Vec<i64>,
+    indexed: bool,
+    video: Option<u32>,
+    current: Option<Sequence>,
+    sets: Vec<ShortSet>,
+    sps_scaling: Vec<Scaling>,
+    pps_scaling: Vec<Scaling>,
+    settings: Option<Params>,
+    pending: bool,
+}
+
+impl State {
+    fn create(extra: u32) -> State {
+        State { extra: extra, refs: Vec.new(), previous: 0i64, poc_bits: 0u32, orders: Vec.new(), indexed: false,
+                video: None, current: None, sets: Vec.new(), sps_scaling: Vec.new(), pps_scaling: Vec.new(), settings: None, pending: false }
+    }
+
+    fn resolve(mut self, mut lists: Lists, seq: Sequence, order: i64, at: usize) -> Result<(), MediaError> {
+        // A picture absent from the RPS can never be referenced later.
+        // Recycle those slots without copying any sample buffers.
+        for i in 0usize..self.refs.len() {
+            if !self.refs[i].active { continue }
+            let dist = order - self.refs[i].order
+            if dist == 0i64 { return Err(media_err(.InvalidData, at, 2019u32)) }
+            let mut retain = false
+            for j in 0usize..lists.total {
+                if dist == lists.kept[j].to_i64() { retain = true }
+            }
+            self.refs[i].active = retain
+        }
+        for list in 0usize..2usize {
+            for j in 0usize..lists.count[list] {
+                let target = order - lists.distance[list][j].to_i64()
+                let mut slot = 0usize
+                while slot < self.refs.len() {
+                    if self.refs[slot].active && self.refs[slot].order == target { break }
+                    slot += 1usize
+                }
+                if slot == self.refs.len() || self.refs[slot].y.width != seq.width ||
+                   self.refs[slot].y.height != seq.height || self.poc_bits != seq.poc_bits {
+                    return Err(media_err(.InvalidData, at, 2019u32))
+                }
+                lists.slots[list][j] = slot
+            }
+        }
+        Ok(())
+    }
+
+    fn retain(mut self, take frame: Frame, order: i64) -> Result<(), MediaError> {
+        let mut slot = 0usize
+        while slot < self.refs.len() && self.refs[slot].active { slot += 1usize }
+        if slot >= 16usize { return Err(media_err(.InvalidData, 0usize, 2044u32)) }
+        // Temporal MV derivation only addresses the top-left of each
+        // 16x16 block. Discard all other coding and filter metadata.
+        let width = (frame.seq.width + 15usize) / 16usize
+        let height = (frame.seq.height + 15usize) / 16usize
+        let mut field: Vec<Motion> = Vec.with_capacity(width * height)
+        for y in 0usize..height {
+            for x in 0usize..width { field.push(frame.grid[y * frame.seq.width + x * 4usize].mv) }
+        }
+        let picture = Picture { active: true, order: order, y: frame.y, u: frame.u, v: frame.v, field: field }
+        if slot == self.refs.len() { self.refs.push(picture) } else { self.refs[slot] = picture }
+        Ok(())
+    }
+
+    fn consume(mut self, data: [u8], mut stream: NalStream, span: Span, limits: MediaLimits, mut output: HevcVideo) -> Result<(), MediaError> {
+        let at = span.start
+        if span.end - at < 3usize || (data[at] & 129u8) != 0u8 || data[at + 1usize] != 1u8 {
+            return Err(media_err(.InvalidHeader, at, 1967u32))
+        }
+        let kind = data[at] / 2u8
+        if kind >= 35u8 && kind <= 40u8 { return Ok(()) }
+        let idr = kind == 19u8 || kind == 20u8
+        let end = if kind <= 21u8 { cabac_end(data, at + 2usize, span.end) } else { span.end }
+        let mut b = rbsp(data, at + 2usize, end)?
+        if kind == 32u8 {
+            self.video = Some(video_params(mut b)?)
+            self.current = None
+            self.settings = None
+            self.pending = true
+            return Ok(())
+        }
+        if kind == 33u8 {
+            let id = match self.video { Some(v) => v, None => return Err(media_err(.InvalidData, at, 1968u32)) }
+            let header = sequence(mut b, id, limits, mut self.sets, mut self.sps_scaling)?
+            if header.extra != self.extra { return Err(media_err(.UnsupportedFeature, at, 1944u32)) }
+            self.current = Some(header)
+            self.settings = None
+            self.pending = true
+            return Ok(())
+        }
+        let seq = match self.current { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1969u32)) }
+        if kind == 34u8 {
+            self.settings = Some(params(mut b, seq, self.sps_scaling.len() > 0usize, mut self.pps_scaling)?)
+            self.pending = true
+            return Ok(())
+        }
+        let cra = kind == 21u8
+        let leading = kind >= 6u8 && kind <= 9u8
+        if !idr && !cra && kind > 1u8 && !leading {
+            return Err(media_err(.UnsupportedFeature, at, 1970u32))
+        }
+        let pps = match self.settings { Some(value) => value, None => return Err(media_err(.InvalidData, at, 1971u32)) }
+        let mut lists = Lists.empty()
+        let (p, entries) = slice_header(mut b, seq, pps, idr, cra, 0usize, self.sets.as_slice(), mut lists)?
+        let order = if idr { 0i64 } else { picture_order(self.previous, p.poc.to_i32(), seq.poc_bits) }
+        if idr {
+            self.refs.clear()
+            self.orders.clear()
+        } else {
+            self.resolve(mut lists, seq, order, at)?
+        }
+        let retained = idr || cra || kind % 2u8 != 0u8
+        if retained && !leading {
+            self.previous = order
+            self.poc_bits = seq.poc_bits
+        }
+        if output.width > 0u32 &&
+           (output.width.to_usize() != seq.visible_w || output.height.to_usize() != seq.visible_h) {
+            return Err(media_err(.InvalidDimensions, at, 1972u32))
+        }
+        let divisor = if self.extra == 0u32 { 2usize } else { 1usize }
+        let frame_bytes = seq.visible_w * seq.visible_h * 3usize / divisor
+        if output.frame_count >= limits.max_frames ||
+           frame_bytes > limits.max_output_bytes - output.pixels.len() {
+            return Err(media_err(.LimitExceeded, at, 1973u32))
+        }
+        let mut r = Cabac.start(take b, p.qp, p.table)
+        let mut frame = Frame.create(seq, p)
+        let scaling = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
+                      else { self.pps_scaling.as_slice() }
+        frame.decode(mut r, scaling, self.refs.as_slice(), lists, entries.as_slice())?
+        // Keep prediction state and the loop filter separate. Slices do
+        // not share entropy contexts or spatial predictors. Their edges may
+        // still be deblocked after the last slice of the picture arrives.
+        let n = 1usize << seq.ctu.to_u32()
+        while frame.rows.len() * n < seq.height {
+            if stream.pos >= stream.end { return Err(media_err(.Truncated, stream.pos, 2077u32)) }
+            let next = stream.unit(data)?
+            let pos = next.start
+            if next.end - pos < 3usize || data[pos] != data[at] || data[pos + 1usize] != 1u8 {
+                return Err(media_err(.InvalidHeader, pos, 2078u32))
+            }
+            let mut bits = rbsp(data, pos + 2usize, cabac_end(data, pos + 2usize, next.end))?
+            let mut more = Lists.empty()
+            let (params, offsets) = slice_header(mut bits, seq, pps, idr, cra, frame.rows.len(),
+                                                 self.sets.as_slice(), mut more)?
+            if params.poc != p.poc || !more.same_set(lists) {
+                return Err(media_err(.InvalidHeader, pos, 2079u32))
+            }
+            if !idr { self.resolve(mut more, seq, order, pos)? }
+            let mut entropy = Cabac.start(take bits, params.qp, params.table)
+            frame.p = params
+            let matrices = if self.pps_scaling.len() == 0usize { self.sps_scaling.as_slice() }
+                           else { self.pps_scaling.as_slice() }
+            frame.decode(mut entropy, matrices, self.refs.as_slice(), more, offsets.as_slice())?
+        }
+        frame.finish()
+        crop(frame.y, seq, 1usize, mut output.pixels)
+        crop(frame.u, seq, 2usize, mut output.pixels)
+        crop(frame.v, seq, 2usize, mut output.pixels)
+        if !self.indexed {
+            display_order(mut output.pixels, mut self.orders, order, frame_bytes)?
+        }
+        if retained { self.retain(take frame, order)? }
+        output.width = seq.visible_w.to_u32()
+        output.height = seq.visible_h.to_u32()
+        output.frame_count += 1usize
+        self.pending = false
+        Ok(())
+    }
+
+    // Parse the arrays in HEVCDecoderConfigurationRecord. Their NAL
+    // lengths are 16-bit even when media samples use another width.
+    fn configure(mut self, data: [u8], mut stream: NalStream, limits: MediaLimits,
+                 in_band: bool, mut output: HevcVideo) -> Result<(), MediaError> {
+        let start = stream.pos
+        let bit_depth = 248u8 + self.extra.to_u8()
+        if stream.end - start < 23usize || data[start] != 1u8 || data[start + 13usize] < 240u8 ||
+           data[start + 15usize] < 252u8 || data[start + 16usize] != 253u8 ||
+           data[start + 17usize] != bit_depth || data[start + 18usize] != bit_depth {
+            return Err(media_err(.UnsupportedFeature, start, 1981u32))
+        }
+        let width = (data[start + 21usize] & 3u8).to_usize() + 1usize
+        if width == 3usize { return Err(media_err(.InvalidData, start, 1982u32)) }
+        let arrays = data[start + 22usize].to_usize()
+        stream.pos = start + 23usize
+        let mut prior = 0u8
+        for i in 0usize..arrays {
+            let pos = stream.pos
+            if stream.end - pos < 3usize { return Err(media_err(.Truncated, pos, 1983u32)) }
+            let header = data[pos]
+            let kind = header & 63u8
+            let count = read_u16_be(data, pos + 1usize)?.to_usize()
+            if header & 64u8 != 0u8 || kind <= prior || kind < 32u8 ||
+               (kind > 34u8 && kind != 39u8 && kind != 40u8) {
+                return Err(media_err(.InvalidHeader, pos, 1984u32))
+            }
+            if kind <= 34u8 && (count > 1usize || (!in_band && (header < 128u8 || count == 0usize))) {
+                return Err(media_err(.UnsupportedFeature, pos, 1985u32))
+            }
+            prior = kind
+            stream.pos += 3usize
+            for j in 0usize..count {
+                let span = stream.unit(data)?
+                if data[span.start] / 2u8 != kind { return Err(media_err(.InvalidData, span.start, 1986u32)) }
+                self.consume(data, mut stream, span, limits, mut output)?
+            }
+        }
+        if stream.pos != stream.end || (!in_band && self.settings.is_none()) {
+            return Err(media_err(.InvalidHeader, stream.pos, 1987u32))
+        }
+        stream.length_bytes = width
+        Ok(())
+    }
+}
+
+/// Decode progressive I, P and B pictures, with independent row-aligned
+/// slices. Output is tightly packed planar I420 in display order.
+pub fn decode_hevc_video(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    annex_b(data, limits, 0u32)
+}
+
+/// Decode progressive Main10 Annex B pictures into planar 4:2:0 in
+/// display order. Each sample is a right-aligned little-endian u16.
+pub fn decode_hevc_main10(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    annex_b(data, limits, 2u32)
+}
+
+fn annex_b(data: [u8], limits: MediaLimits, extra: u32) -> Result<HevcVideo, MediaError> {
+    if data.len() > limits.max_input_bytes { return Err(media_err(.LimitExceeded, 0usize, 1966u32)) }
+    let mut stream = NalStream { pos: 0usize, end: data.len(), limit: limits.max_chunks, length_bytes: 0usize,
+                                 chunks: 0usize, kind: 0u8 }
+    let mut state = State.create(extra)
+    let mut output = HevcVideo { width: 0u32, height: 0u32, frame_count: 0usize, pixels: Vec.new() }
+    while stream.pos < data.len() {
+        let span = stream.unit(data)?
+        state.consume(data, mut stream, span, limits, mut output)?
+    }
+    if state.pending || output.frame_count == 0usize { return Err(media_err(.Truncated, stream.pos, 1974u32)) }
+    Ok(output)
+}
+
+/// Decode one I/P/B picture in decode order per indexed hvc1 or hev1 sample. hvc1 uses
+/// only the track parameter sets. hev1 can refresh them in each sample.
+pub fn decode_mp4_hevc(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    decode_track(data, hevc_track(data, limits)?, limits, 0u32)
+}
+
+/// Decode indexed 10-bit hvc1 and hev1 samples in decode order.
+pub fn decode_mp4_hevc_main10(data: [u8], limits: MediaLimits) -> Result<HevcVideo, MediaError> {
+    decode_track(data, hevc_track(data, limits)?, limits, 2u32)
+}
+
+/// Return pictures and timestamps in presentation order, on the raw media clock.
+pub fn decode_mp4_hevc_timed(data: [u8], limits: MediaLimits) -> Result<(HevcVideo, Mp4Timeline), MediaError> {
+    timed(data, limits, 0u32)
+}
+
+/// Present 10-bit MP4 samples and their timestamps in presentation order.
+pub fn decode_mp4_hevc_main10_timed(data: [u8], limits: MediaLimits) -> Result<(HevcVideo, Mp4Timeline), MediaError> {
+    timed(data, limits, 2u32)
+}
+
+fn timed(data: [u8], limits: MediaLimits, extra: u32) -> Result<(HevcVideo, Mp4Timeline), MediaError> {
+    let (track, times, budget) = timed_track(data, HVC1, limits)?
+    let mut frames = decode_track(data, track, budget, extra)?
+    let count = frames.frame_count
+    times.present(mut frames.pixels, count)?
+    Ok((frames, times))
+}
+
+fn decode_track(data: [u8], track: Track, limits: MediaLimits, extra: u32) -> Result<HevcVideo, MediaError> {
+    let mut stream = NalStream { pos: track.config.start, end: track.config.end, limit: limits.max_chunks,
+                                 length_bytes: 2usize, chunks: 0usize, kind: 0u8 }
+    let mut state = State.create(extra)
+    let mut output = HevcVideo { width: track.width, height: track.height, frame_count: 0usize, pixels: Vec.new() }
+    state.indexed = true
+    let multi = !track.sample_descs.is_empty()
+    let mut cur_desc = 0usize
+    let mut cur_in_band = track.in_band
+    if !multi {
+        state.configure(data, mut stream, limits, cur_in_band, mut output)?
+    } else {
+        cur_desc = track.configs.len()
+    }
+    for i in 0usize..track.samples.len() {
+        if multi {
+            let want = track.sample_descs[i].to_usize()
+            if want >= track.configs.len() { return Err(media_err(.InvalidData, track.samples[i].start, 1988u32)) }
+            if want != cur_desc {
+                stream.pos = track.configs[want].start
+                stream.end = track.configs[want].end
+                stream.length_bytes = 2usize
+                cur_in_band = track.in_bands[want]
+                state.configure(data, mut stream, limits, cur_in_band, mut output)?
+                cur_desc = want
+            }
+        }
+        stream.pos = track.samples[i].start
+        stream.end = track.samples[i].end
+        while stream.pos < stream.end {
+            let unit = stream.unit(data)?
+            let kind = data[unit.start] / 2u8
+            if (kind >= 32u8 && kind <= 34u8 && !cur_in_band) ||
+               (kind <= 34u8 && output.frame_count != i) {
+                return Err(media_err(.InvalidData, unit.start, 1988u32))
+            }
+            state.consume(data, mut stream, unit, limits, mut output)?
+        }
+        if output.frame_count != i + 1usize || state.pending {
+            return Err(media_err(.Truncated, stream.pos, 1989u32))
+        }
+    }
+    Ok(output)
+}

@@ -1,0 +1,227 @@
+//! H.265 clause 8.7. Intra edges have boundary strength 2. Vertical edges
+//! precede horizontal edges, then adaptive offsets use the deblocked samples.
+use super.hevc_intra.{Plane}
+use super.hevc_cabac.{Cabac, SAO_MERGE, SAO_TYPE}
+
+use super.hevc_motion.{Cell}
+
+const TC: [i32; 36] = [1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 2i32, 2i32, 2i32,
+                       2i32, 3i32, 3i32, 3i32, 3i32, 4i32, 4i32, 4i32, 5i32, 5i32, 6i32, 6i32,
+                       7i32, 8i32, 9i32, 10i32, 11i32, 13i32, 14i32, 16i32, 18i32, 20i32, 22i32, 24i32]
+
+fn abs(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
+fn trim(d: i32, t: i32) -> i32 { if d > t { t } else if d < -t { -t } else { d } }
+
+fn threshold(q: i32) -> i32 {
+    if q < 18i32 { 0i32 } else if q >= 53i32 { 24i32 } else { TC[(q - 18i32).to_usize()] }
+}
+
+fn beta(q: i32) -> i32 {
+    if q < 16i32 { 0i32 } else if q < 28i32 { q - 10i32 }
+    else if q >= 51i32 { 64i32 } else { 2i32 * (q - 19i32) }
+}
+
+@copy
+pub struct Boundary {
+    pub x: usize,
+    pub y: usize,
+    pub vertical: bool,
+    pub filter_p: bool,
+    pub filter_q: bool,
+}
+
+fn samples(plane: Plane, at: usize, step: usize, before: bool) -> [i32; 4] {
+    let mut values = [0i32; 4]
+    for i in 0usize..4usize {
+        let index = if before { at - (i + 1usize) * step } else { at + i * step }
+        values[i] = plane.read(index)
+    }
+    values
+}
+
+fn curvature(p: [i32; 4]) -> i32 { abs(p[2usize] - 2i32 * p[1usize] + p[0usize]) }
+
+fn strong(p: [i32; 4], q: [i32; 4], b: i32, t: i32) -> bool {
+    2i32 * (curvature(p) + curvature(q)) < (b >> 2u32) &&
+    abs(p[3usize] - p[0usize]) + abs(q[0usize] - q[3usize]) < (b >> 3u32) &&
+    abs(p[0usize] - q[0usize]) < ((5i32 * t + 1i32) >> 1u32)
+}
+
+fn full(p: [i32; 4], q: [i32; 4], t: i32) -> [i32; 3] {
+    let a = (p[2usize] + 2i32 * (p[1usize] + p[0usize] + q[0usize]) + q[1usize] + 4i32) >> 3u32
+    let b = (p[2usize] + p[1usize] + p[0usize] + q[0usize] + 2i32) >> 2u32
+    let c = (2i32 * p[3usize] + 3i32 * p[2usize] + p[1usize] + p[0usize] + q[0usize] + 4i32) >> 3u32
+    [trim(a - p[0usize], t), trim(b - p[1usize], t), trim(c - p[2usize], t)]
+}
+
+fn secondary(p: [i32; 4], delta: i32, t: i32) -> i32 {
+    trim((((p[2usize] + p[0usize] + 1i32) >> 1u32) - p[1usize] + delta) >> 1u32, t / 2i32)
+}
+
+pub fn deblock(mut plane: Plane, e: Boundary, qp: i32, beta_qp: i32, color: bool) {
+    let t = threshold(qp + 2i32) << plane.extra
+    if t == 0i32 || (!e.filter_p && !e.filter_q) { return }
+    let b = beta(beta_qp) << plane.extra
+    let step = if e.vertical { 1usize } else { plane.width }
+    let stride = if e.vertical { plane.width } else { 1usize }
+    let first = e.y * plane.width + e.x
+    let mut heavy = false
+    let mut extra_p = false
+    let mut extra_q = false
+    if !color {
+        let last = first + 3usize * stride
+        let p0 = samples(plane, first, step, true)
+        let q0 = samples(plane, first, step, false)
+        let p3 = samples(plane, last, step, true)
+        let q3 = samples(plane, last, step, false)
+        let dp = curvature(p0) + curvature(p3)
+        let dq = curvature(q0) + curvature(q3)
+        if dp + dq >= b { return }
+        heavy = strong(p0, q0, b, t) && strong(p3, q3, b, t)
+        extra_p = dp < ((b + b / 2i32) >> 3u32)
+        extra_q = dq < ((b + b / 2i32) >> 3u32)
+    }
+    for i in 0usize..4usize {
+        let at = first + i * stride
+        let p = samples(plane, at, step, true)
+        let q = samples(plane, at, step, false)
+        let mut left = [0i32; 3]
+        let mut right = [0i32; 3]
+        let diff = q[0usize] - p[0usize]
+        if color {
+            left[0usize] = trim((4i32 * diff + p[1usize] - q[1usize] + 4i32) >> 3u32, t)
+            right[0usize] = -left[0usize]
+        } else if heavy {
+            left = full(p, q, 2i32 * t)
+            right = full(q, p, 2i32 * t)
+        } else {
+            let delta = (9i32 * diff - 3i32 * (q[1usize] - p[1usize]) + 8i32) >> 4u32
+            if abs(delta) >= t * 10i32 { continue }
+            left[0usize] = trim(delta, t)
+            right[0usize] = -left[0usize]
+            if extra_p { left[1usize] = secondary(p, left[0usize], t) }
+            if extra_q { right[1usize] = secondary(q, right[0usize], t) }
+        }
+        for k in 0usize..3usize {
+            if e.filter_p { plane.write(at - (k + 1usize) * step, p[k] + left[k]) }
+            if e.filter_q { plane.write(at + k * step, q[k] + right[k]) }
+        }
+    }
+}
+
+// The lower slice signals whether filtering is allowed across its
+// upper boundary. Internal CTU rows always permit their upper edge.
+@copy
+pub struct FilterRow {
+    pub above: bool,
+    pub deblock: bool,
+    pub tc: i32,
+    pub beta: i32,
+}
+
+@copy
+struct Offset {
+    kind: usize,
+    start: usize,
+    values: [i32; 4],
+}
+
+@copy
+pub struct Offsets {
+    y: Offset,
+    u: Offset,
+    v: Offset,
+}
+
+fn offset(mut r: Cabac, enabled: bool, shared: Option<Offset>, limit: i32) -> Offset {
+    let mut out = Offset { kind: 0usize, start: 0usize, values: [0i32; 4] }
+    if !enabled { return out }
+    if let Some(other) = shared {
+        out.kind = other.kind
+        out.start = other.start
+    } else if r.bin(SAO_TYPE) {
+        out.kind = 1usize + r.raw(1usize)
+    }
+    if out.kind == 0usize { return out }
+    for i in 0usize..4usize {
+        let mut value = 0i32
+        while value < limit && r.bypass() { value += 1i32 }
+        out.values[i] = value
+    }
+    if out.kind == 1usize {
+        for i in 0usize..4usize {
+            if out.values[i] != 0i32 && r.bypass() { out.values[i] = -out.values[i] }
+        }
+        out.start = r.raw(5usize)
+    } else {
+        out.values[2usize] = -out.values[2usize]
+        out.values[3usize] = -out.values[3usize]
+        if shared.is_none() { out.start = r.raw(2usize) }
+    }
+    out
+}
+
+pub fn read_offsets(mut r: Cabac, previous: [Offsets], cols: usize, luma: bool, color: bool, extra: u32) -> Offsets {
+    let i = previous.len()
+    if (luma || color) && i % cols != 0usize && r.bin(SAO_MERGE) { return previous[i - 1usize] }
+    if (luma || color) && i >= cols && r.bin(SAO_MERGE) { return previous[i - cols] }
+    let limit = (8i32 << extra) - 1i32
+    let y = offset(mut r, luma, None, limit)
+    let u = offset(mut r, color, None, limit)
+    let v = offset(mut r, color, Some(u), limit)
+    Offsets { y: y, u: u, v: v }
+}
+
+fn sign(v: i32) -> i32 { if v > 0i32 { 1i32 } else if v < 0i32 { -1i32 } else { 0i32 } }
+
+fn adjust(plane: Plane, saved: [i32], x: usize, y: usize, a: Offset, vertical: bool) -> i32 {
+    let w = plane.width
+    let row = (y % 2usize) * w
+    let value = saved[row + x]
+    let mut index = 0usize
+    if a.kind == 1usize {
+        index = ((value >> (3u32 + plane.extra)).to_usize() + 32usize - a.start) % 32usize
+        if index >= 4usize { return value }
+    } else if a.kind == 2usize {
+        if a.start != 1usize && (x == 0usize || x + 1usize == w) { return value }
+        if a.start != 0usize && !vertical { return value }
+        let mut p = 0i32
+        let mut q = 0i32
+        if a.start == 0usize {
+            p = saved[row + x - 1usize]
+            q = saved[row + x + 1usize]
+        } else {
+            let left = if a.start == 1usize { x } else if a.start == 2usize { x - 1usize } else { x + 1usize }
+            let right = x * 2usize - left
+            p = saved[w - row + left]
+            q = plane.read((y + 1usize) * w + right)
+        }
+        let category = sign(value - p) + sign(value - q)
+        if category == 0i32 { return value }
+        index = if category < 0i32 { (category + 2i32).to_usize() } else { (category + 1i32).to_usize() }
+    } else { return value }
+    value + a.values[index]
+}
+
+// Keep only two rows of pre-offset samples. The row below has not yet
+// been modified. Classifying against filtered neighbors causes visible drift.
+pub fn apply_offsets(mut plane: Plane, grid: [Cell], offsets: [Offsets], rows: [FilterRow], n: usize, component: usize) {
+    let mut saved: Vec<i32> = Vec.new()
+    for i in 0usize..(plane.width * 2usize) { saved.push(0i32) }
+    let cols = (plane.width + n - 1usize) / n
+    let step = if component == 0usize { 4usize } else { 2usize }
+    for y in 0usize..plane.height {
+        let above = y > 0usize && (y % n != 0usize || rows[y / n].above)
+        let below = y + 1usize < plane.height && ((y + 1usize) % n != 0usize || rows[(y + 1usize) / n].above)
+        let pos = y * plane.width
+        let row = (y % 2usize) * plane.width
+        for x in 0usize..plane.width { saved[row + x] = plane.read(pos + x) }
+        for x in 0usize..plane.width {
+            if grid[y / step * (plane.width / step) + x / step].bypass { continue }
+            let set = offsets[y / n * cols + x / n]
+            let item = if component == 0usize { set.y } else if component == 1usize { set.u } else { set.v }
+            let value = adjust(plane, saved.as_slice(), x, y, item, above && below)
+            plane.write(pos + x, value)
+        }
+    }
+}

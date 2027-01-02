@@ -1,0 +1,11 @@
+struct Note { name: String }
+pub fn main() -> i32 {
+    let mut notes = table.<Note>.with_capacity(1usize)
+    let key = notes.insert(Note { name: String.from("first") })
+    for i in 0usize..9usize {
+        if notes.try_insert(Note { name: String.from("spare") }).is_ok() { return 1i32 }
+    }
+    let Some(row) = notes.remove(key) else { return 2i32 }
+    if row.name.as_str() != "first" { return 3i32 }
+    0i32
+}

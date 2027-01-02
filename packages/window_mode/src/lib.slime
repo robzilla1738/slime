@@ -1,0 +1,39 @@
+//! Find the most frequent byte in each complete sliding window, resolving ties to the smallest byte. Width must be positive and fit the input. Supply one output byte per window. Return bytes written. Check shape and capacity first.
+
+@copy
+pub enum WindowModeError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn modes(values: [u8], width: usize, mut dst: [u8]) -> Result<usize, WindowModeError> {
+    if width == 0usize || width > values.len() { return Err(.InvalidShape) }
+    let count = values.len()-width+1usize
+    if count > dst.len() { return Err(.Capacity) }
+    let mut bins = [0usize; 256]
+    for i in 0usize..values.len() {
+        if i >= width { bins[values[i-width].to_usize()] -= 1usize }
+        bins[values[i].to_usize()] += 1usize
+        if i+1usize >= width {
+            let mut best = 0usize
+            for k in 1usize..256usize {
+                if bins[k] > bins[best] { best = k }
+            }
+            dst[i+1usize-width] = best.to_u8()
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut dst = [0u8; 2]
+    assert modes([7u8,2u8,7u8,4u8],3usize,mut dst)? == 2usize
+    assert dst[0usize] == 7u8 && dst[1usize] == 2u8
+}
+
+test "boundaries" {
+    let mut dst = [0u8; 1]
+    assert modes([255u8],0usize,mut dst).is_err()
+    assert modes([255u8],1usize,mut dst)? == 1usize && dst[0usize] == 255u8
+}

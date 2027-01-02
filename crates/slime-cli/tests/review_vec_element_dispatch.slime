@@ -1,0 +1,18 @@
+trait Append {
+    fn add(mut self, n: u32)
+}
+impl Append for Vec<u32> {
+    fn add(mut self, n: u32) { self.push(n + 3u32) }
+}
+impl Append for Vec<u64> {
+    fn add(mut self, n: u32) { self.push(n.to_u64() + 7u64) }
+}
+pub fn main() -> i32 {
+    let mut xs: Vec<u32> = Vec.new()
+    let mut ys: Vec<u64> = Vec.new()
+    xs.add(11u32)
+    ys.add(11u32)
+    if xs.pop().unwrap() != 14u32 { return 1i32 }
+    if ys.pop().unwrap() != 18u64 { return 2i32 }
+    0i32
+}

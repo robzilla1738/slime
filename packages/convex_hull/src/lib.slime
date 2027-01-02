@@ -1,0 +1,66 @@
+//! Jarvis march on flat x,y pairs of i16 pixels. Emit original point indices in counterclockwise order from the lexicographic minimum, excluding collinear interiors and the repeated closing vertex. Earliest duplicate wins. Returns the count. Odd inputs fail and a short destination may contain a prefix.
+
+@copy
+pub enum ConvexHullError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+fn turn(p: [i16], a: usize, b: usize, c: usize) -> i64 {
+    let x = p[a * 2usize].to_i64()
+    let y = p[a * 2usize + 1usize].to_i64()
+    return (p[b * 2usize].to_i64() - x) * (p[c * 2usize + 1usize].to_i64() - y)
+        - (p[c * 2usize].to_i64() - x) * (p[b * 2usize + 1usize].to_i64() - y)
+}
+
+@no_alloc
+fn dot(p: [i16], a: usize, b: usize, c: usize) -> i64 {
+    let x = p[a * 2usize].to_i64()
+    let y = p[a * 2usize + 1usize].to_i64()
+    return (p[b * 2usize].to_i64() - x) * (p[c * 2usize].to_i64() - x)
+        + (p[b * 2usize + 1usize].to_i64() - y) * (p[c * 2usize + 1usize].to_i64() - y)
+}
+
+@no_alloc
+pub fn wrap(p: [i16], mut dst: [usize]) -> Result<usize, ConvexHullError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    if n == 0usize { return Ok(0usize) }
+    let mut first = 0usize
+    for k in 1usize..n {
+        let x = p[k * 2usize]
+        let y = p[k * 2usize + 1usize]
+        if x < p[first * 2usize] || (x == p[first * 2usize] && y < p[first * 2usize + 1usize]) { first = k }
+    }
+    let mut count = 0usize
+    let mut i = first
+    loop {
+        if count == dst.len() { return Err(.Capacity) }
+        dst[count] = i
+        count += 1usize
+        let mut next = i
+        for j in 0usize..n {
+            let cross = turn(p, i, next, j)
+            if cross < 0i64 || (cross == 0i64 && dot(p, i, j, j) > dot(p, i, next, next)) {
+                next = j
+            }
+        }
+        if next == first { break }
+        i = next
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut ids = [0usize; 3]
+    assert wrap([1i16,0i16, 0i16,1i16, 0i16,0i16], mut ids)? == 3usize
+    assert ids[0usize] == 2usize && ids[1usize] == 0usize
+}
+
+test "boundaries" {
+    let mut ids = [0usize; 2]
+    assert wrap([0i16,0i16, 1i16,1i16, 2i16,2i16, 2i16,2i16], mut ids)? == 2usize
+    assert ids[1usize] == 2usize
+    assert wrap([1i16], mut ids).is_err()
+}

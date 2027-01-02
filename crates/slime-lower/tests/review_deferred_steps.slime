@@ -1,0 +1,20 @@
+fn finish(n: usize) {
+    let mut count = 0usize
+    for i in 0usize..n { count += i + 1usize }
+    assert count >= n
+}
+
+@budget(steps <= 120)
+fn cleanup(n: usize, early: bool) -> i32 {
+    defer { finish(n) }
+    if early { return 5i32 }
+    7i32
+}
+
+pub fn main() -> i32 {
+    for _i in 0usize..500usize {
+        if cleanup(1usize, true) != 5i32 { return 1i32 }
+        if cleanup(2usize, false) != 7i32 { return 2i32 }
+    }
+    0i32
+}

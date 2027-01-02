@@ -204,6 +204,7 @@ static void flush_archive_locked(void) {
     if (s_rec_mode == 1 && !s_rec_failed) return;
     for (size_t i = 0; i < SLIME_REC_MAX_CONNS; ++i) {
         const rec_conn_t *c = &s_conns[i];
+        if (c->ws[0].have || c->ws[1].have) mark_incomplete_locked("truncated_ws_frame", 0);
         if (c->overlapping_tail || (c->pipelined && c->active))
             mark_incomplete_locked("incomplete_http_pipeline", 0);
     }
@@ -732,7 +733,7 @@ static void on_exit_flush(void) {
     clear_prefixes_locked();
 #endif
     free(s_frames); s_frames = NULL; s_frames_len = s_frames_cap = 0u;
-    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) { free(s_conns[i].rx); free(s_conns[i].tx); memset(&s_conns[i], 0, sizeof(s_conns[i])); }
+    for (size_t i = 0; i < SLIME_REC_MAX_CONNS; i++) { free(s_conns[i].rx.data); free(s_conns[i].tx.data); memset(&s_conns[i], 0, sizeof(s_conns[i])); }
 #ifdef SLIME_RECORD_HEAP
     s_window_count = 0; heap_clear_locked();
 #endif

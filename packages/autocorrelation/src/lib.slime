@@ -1,0 +1,42 @@
+//! Compute raw, uncentered sample autocorrelation for signed PCM. Output length requests consecutive lags starting at zero and must not exceed input length. Integer products accumulate in signed 64 bits. Discard output on accumulation overflow.
+
+@copy
+pub enum AutocorrelationError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn sum_product(acc: i64, a: i16, b: i16) -> Result<i64, AutocorrelationError> {
+    let term = a.to_i64() * b.to_i64()
+    if term > 0i64 && acc > 9223372036854775807i64 - term { return Err(.InvalidInput) }
+    if term < 0i64 && acc < (-9223372036854775807i64 - 1i64) - term { return Err(.InvalidInput) }
+    Ok(acc + term)
+}
+
+@no_alloc
+pub fn lags(src: [i16], mut out: [i64]) -> Result<(), AutocorrelationError> {
+    if out.len() > src.len() { return Err(.InvalidShape) }
+    for lag in 0usize..out.len() {
+        let mut sum = 0i64
+        for i in lag..src.len() {
+            sum = sum_product(sum, src[i - lag], src[i])?
+        }
+        out[lag] = sum
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut sums = [0i64; 3]
+    lags([3i16, -1i16, 2i16], mut sums)?
+    assert sums[0usize] == 14i64 && sums[1usize] == -5i64 && sums[2usize] == 6i64
+}
+
+test "lag bound and accumulation limits" {
+    let mut out = [0i64; 3]
+    assert lags([1i16], mut out).is_err()
+    assert sum_product(9223372036854775807i64, 1i16, 1i16).is_err()
+    assert sum_product(-9223372036854775807i64, -2i16, 1i16).is_err()
+}

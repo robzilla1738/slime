@@ -1,0 +1,83 @@
+//! Validate a polygon boundary of flat i16 x,y points closed implicitly. Require at least three vertices. Reject repeated vertices, backtracking, crossings and nonadjacent edge contact. Allow forward collinear subdivisions. Odd input returns an error.
+
+@copy
+pub enum PolygonSimpleError {
+    InvalidShape,
+}
+
+@no_alloc
+fn side(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+@no_alloc
+fn separate(a: i64, b: i64, c: i64, d: i64) -> bool {
+    (a < c && a < d && b < c && b < d) || (c < a && c < b && d < a && d < b)
+}
+
+@no_alloc
+fn hit(p: [i16], i: usize, j: usize, x: i16, y: i16, u: i16, v: i16) -> bool {
+    let ax = p[i * 2usize].to_i64()
+    let ay = p[i * 2usize + 1usize].to_i64()
+    let bx = p[j * 2usize].to_i64()
+    let by = p[j * 2usize + 1usize].to_i64()
+    let cx = x.to_i64()
+    let cy = y.to_i64()
+    let dx = u.to_i64()
+    let dy = v.to_i64()
+    if separate(ax, bx, cx, dx) || separate(ay, by, cy, dy) { return false }
+    let a = side(ax, ay, bx, by, cx, cy)
+    let b = side(ax, ay, bx, by, dx, dy)
+    if (a > 0i64 && b > 0i64) || (a < 0i64 && b < 0i64) { return false }
+    let c = side(cx, cy, dx, dy, ax, ay)
+    let d = side(cx, cy, dx, dy, bx, by)
+    c == 0i64 || d == 0i64 || (c < 0i64) != (d < 0i64)
+}
+
+@no_alloc
+fn turn(p: [i16], a: usize, b: usize, c: usize) -> i64 {
+    let x = p[a * 2usize].to_i64()
+    let y = p[a * 2usize + 1usize].to_i64()
+    return (p[b * 2usize].to_i64() - x) * (p[c * 2usize + 1usize].to_i64() - y)
+        - (p[c * 2usize].to_i64() - x) * (p[b * 2usize + 1usize].to_i64() - y)
+}
+
+@no_alloc
+fn dot(p: [i16], a: usize, b: usize, c: usize) -> i64 {
+    let x = p[a * 2usize].to_i64()
+    let y = p[a * 2usize + 1usize].to_i64()
+    return (p[b * 2usize].to_i64() - x) * (p[c * 2usize].to_i64() - x)
+        + (p[b * 2usize + 1usize].to_i64() - y) * (p[c * 2usize + 1usize].to_i64() - y)
+}
+
+@no_alloc
+pub fn simple(p: [i16]) -> Result<bool, PolygonSimpleError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    if n < 3usize { return Ok(false) }
+    for i in 0usize..n {
+        let j = (i + 1usize) % n
+        let k = (j + 1usize) % n
+        if dot(p, i, j, j) == 0i64 { return Ok(false) }
+        if turn(p, i, j, k) == 0i64 && dot(p, j, i, k) > 0i64 { return Ok(false) }
+        for a in (i + 2usize)..n {
+            let b = (a + 1usize) % n
+            if b == i { continue }
+            if hit(p, i, j, p[2usize * a], p[2usize * a + 1usize], p[2usize * b], p[2usize * b + 1usize]) {
+                return Ok(false)
+            }
+        }
+    }
+    Ok(true)
+}
+
+test "example" {
+    assert simple([0i16,0i16, 4i16,0i16, 4i16,4i16, 0i16,4i16])?
+    assert !simple([0i16,0i16, 4i16,4i16, 0i16,4i16, 4i16,0i16])?
+}
+
+test "boundaries" {
+    assert !simple([0i16,0i16, 2i16,0i16, 1i16,0i16, 0i16,1i16])?
+    assert !simple([0i16,0i16])?
+    assert simple([0i16,0i16, 1i16,0i16, 2i16,0i16, 0i16,1i16])?
+}

@@ -1,5 +1,15 @@
 use super::super::*;
 
+/// Keep one counter immediately after the reserved reverse indices.
+/// This preserves the public table header and never aliases a live index.
+/// Both constructor paths provide %db (index bytes) and %cap64 (row count).
+pub(super) fn emit_new_reverse_index(out: &mut String) {
+    let _ = writeln!(out, "  %d2s_bytes = add i64 %db, 4");
+    let _ = writeln!(out, "  %d2s = call ptr @__slime_alloc(i64 %d2s_bytes)");
+    let _ = writeln!(out, "  %initial_growth = getelementptr i32, ptr %d2s, i64 %cap64");
+    let _ = writeln!(out, "  store i32 0, ptr %initial_growth");
+}
+
 pub(crate) fn emit_helper_trap(out: &mut String, trap_mode: TrapMode, code: TrapCode, v0: &str, v1: &str) {
     if trap_mode == TrapMode::TrapSite {
         let _ = writeln!(
@@ -338,7 +348,7 @@ pub(crate) fn emit_drop_helpers(
                             let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
                             let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
                         }
-                        let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
+                        let _ = writeln!(self.out, "  store %slime.Buffer zeroinitializer, ptr {ptr}");
                         return;
                     }
                     if self.m.type_needs_drop(&def.elem_ty) {
@@ -351,8 +361,7 @@ pub(crate) fn emit_drop_helpers(
                             let data = self.nt();
                             let nonnull = self.nt();
                             let live = if def.buffer.is_some() {
-                                let _ = writeln!(self.out, "  {hdr} = load %slime.Table, ptr {ptr}");
-                                let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
+                                let _ = writeln!(self.out, "  {hdr} = call %slime.Table @__slime_drop_take_buffer(ptr {ptr})");
                                 let _ = writeln!(self.out, "  {data} = extractvalue %slime.Table {hdr}, 0");
                                 let _ = writeln!(self.out, "  {nonnull} = icmp ne ptr {data}, null");
                                 nonnull
@@ -549,7 +558,13 @@ pub(crate) fn emit_drop_helpers(
         de.emit_ty("%row", &elem_ty);
         let _ = writeln!(de.out, "  ret void\n}}");
 
-        let hdr_ty = if is_col { "%slime.Columns" } else { "%slime.Table" };
+        let hdr_ty = if is_col {
+            "%slime.Columns"
+        } else if def.buffer.is_some() {
+            "%slime.Buffer"
+        } else {
+            "%slime.Table"
+        };
         let cols = if is_col {
             layouts.columns(m, id, target).len()
         } else {
@@ -585,7 +600,7 @@ pub(crate) fn emit_drop_helpers(
                 let _ = writeln!(de.out, "  %data = load ptr, ptr %t");
                 let _ = writeln!(de.out, "  call void @__slime_free(ptr %data)");
             }
-            let _ = writeln!(de.out, "  store %slime.Table zeroinitializer, ptr %t");
+            let _ = writeln!(de.out, "  store %slime.Buffer zeroinitializer, ptr %t");
         } else if is_col {
             let _ = writeln!(de.out, "  call void @__slime_col_drop(ptr %t, i32 {cols})");
         } else {
@@ -687,6 +702,26 @@ pub(crate) fn emit_drop_helpers(
 
     // Shared worklist helpers for recursive drop SCCs (uses __slime_alloc /
     // __slime_memcpy / __slime_free so freestanding wasm32 stays libc-free).
+    // The recursive drop worklist can hold either owner. Widen only the
+    // temporary work item, never read or clear a Table-sized region in a row.
+    // Its first five fields match Buffer, including the wipe-on-drop flag.
+    out.push_str("define internal %slime.Table @__slime_drop_take_buffer(ptr %src) nounwind #0 {
+entry:
+  %buf = load %slime.Buffer, ptr %src
+  store %slime.Buffer zeroinitializer, ptr %src
+  %data = extractvalue %slime.Buffer %buf, 0
+  %len = extractvalue %slime.Buffer %buf, 1
+  %cap = extractvalue %slime.Buffer %buf, 2
+  %tid = extractvalue %slime.Buffer %buf, 3
+  %flags = extractvalue %slime.Buffer %buf, 4
+  %a = insertvalue %slime.Table zeroinitializer, ptr %data, 0
+  %b = insertvalue %slime.Table %a, i32 %len, 1
+  %c = insertvalue %slime.Table %b, i32 %cap, 2
+  %d = insertvalue %slime.Table %c, i32 %tid, 3
+  %e = insertvalue %slime.Table %d, i32 %flags, 4
+  ret %slime.Table %e
+}
+");
     let _ = writeln!(out, "%slime.DropNode = type {{ i32, %slime.Table }}");
     let _ = writeln!(out, "%slime.DropWl = type {{ ptr, i64, i64 }}");
     let _ = writeln!(
@@ -915,8 +950,12 @@ pub(crate) fn emit_drop_helpers(
                 let _ = writeln!(out, "  %h2 = insertvalue %slime.Table %h1, i32 %c2, 2");
                 let _ = writeln!(out, "  call void @__slime_drop_drain_scc_{scc_id}(ptr %wl, i32 {m_idx}, %slime.Table %h2)");
             } else {
-                let _ = writeln!(out, "  %hdr = load %slime.Table, ptr %t");
-                let _ = writeln!(out, "  store %slime.Table zeroinitializer, ptr %t");
+                if m.table_types[id as usize].buffer.is_some() {
+                    let _ = writeln!(out, "  %hdr = call %slime.Table @__slime_drop_take_buffer(ptr %t)");
+                } else {
+                    let _ = writeln!(out, "  %hdr = load %slime.Table, ptr %t");
+                    let _ = writeln!(out, "  store %slime.Table zeroinitializer, ptr %t");
+                }
                 let _ = writeln!(out, "  call void @__slime_drop_drain_scc_{scc_id}(ptr %wl, i32 {m_idx}, %slime.Table %hdr)");
             }
             let _ = writeln!(out, "  ret void\n}}");

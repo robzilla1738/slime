@@ -852,6 +852,8 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
             Rvalue::ReadGlobal(gid) => format!("Assign(ReadGlobal({}))", gid.0),
             Rvalue::TableNew { .. } => "Assign(TableNew)".to_owned(),
             Rvalue::TableLen { .. } => "Assign(TableLen)".to_owned(),
+            Rvalue::TableMetric { metric, .. } => format!("Assign(TableMetric::{metric:?})"),
+            Rvalue::BufferCapacity { .. } => "Assign(BufferCapacity)".to_owned(),
             Rvalue::BufferView { .. } => "Assign(BufferView)".to_owned(),
             Rvalue::FreezeBuffer { .. } => "Assign(FreezeBuffer)".to_owned(),
             Rvalue::TableContains { .. } => "Assign(TableContains)".to_owned(),
@@ -1219,7 +1221,7 @@ fn analyze_llvm_in_dir(
     fs::write(&ll_path, ir_text).map_err(|e| format!("failed to write IR: {e}"))?;
 
     // Emit post-optimization LLVM IR with pass remarks.
-    let mut opt_cmd = ProcessCommand::new("clang");
+    let mut opt_cmd = slime_llvm::compiler::command("clang")?;
     if is_web {
         opt_cmd.args(["--target=wasm32-unknown-unknown", "-mcpu=generic", "-fno-ident"]);
         if simd128 {
@@ -1443,7 +1445,7 @@ fn read_wasm_stack_usage(
 ) -> Option<u32> {
     let ll = tmp.join(format!("{stem}.ll"));
     let obj = tmp.join(format!("{stem}.su.o"));
-    let mut cmd = ProcessCommand::new("clang");
+    let mut cmd = slime_llvm::compiler::command("clang").ok()?;
     cmd.args(["--target=wasm32-unknown-unknown", "-mcpu=generic", "-fno-ident"])
         .arg(opts.opt_level.as_flag());
     if simd128 {
@@ -1533,7 +1535,7 @@ fn inspect_native_artifact(
     export_symbol: Option<&str>,
 ) -> Result<(String, bool, u64, u64, &'static str, Option<u32>, Vec<String>, AsmSymbols), String> {
     let obj_path = tmp.join(format!("lib{stem}.o"));
-    let mut cc = ProcessCommand::new("clang");
+    let mut cc = slime_llvm::compiler::command("clang")?;
     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
         cc.arg(flag);
     }

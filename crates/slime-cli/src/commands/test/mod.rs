@@ -11,9 +11,10 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         HelpBlock { order: 60, text: r##"  test TEST.slimecase --offline --candidate PATH [--json]"## },
         HelpBlock { order: 61, text: r##"  test TEST.slime --offline --candidate PATH [--json]"## },
         HelpBlock { order: 63, text: r##"  test <file|pkg> [--sims N] [--watch] [--plan|--reuse|--all [--fresh]] [--filter PAT]... [--backend vm|jit] [--max-steps N] [--jobs N] [--jit-verify] [--gpu-oracle]
-                  [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
+                  [--fuzz-cases N] [--seed S] [--allow-clock] [--locked] [--offline] [--json]
                                                  Run tests in VM/JIT, GPU oracle, and `forall` properties
                                                  --sims N requires N additional sibling orders per selected plain VM test
+                                                 --allow-clock grants system time to tests without a clock fixture
                                                  --plan predicts reuse and runs all requested tests
                                                  --reuse accepts eligible local VM passes"## },
     ],
@@ -31,6 +32,7 @@ pub(crate) const COMMAND: CommandSpec = CommandSpec {
         OptionSpec { flags: &[r##"--jit-verify"##], value: None, help: r##"Enable Cranelift shadow verifier"## },
         OptionSpec { flags: &[r##"--gpu-oracle"##], value: None, help: r##"Run GPU shader oracle"## },
         OptionSpec { flags: &[r##"--fuzz-cases"##], value: Some(r##"N"##), help: r##"Seeded cases per forall property test"## },
+        OptionSpec { flags: &[r##"--allow-clock"##], value: None, help: r##"Allow system Clock calls in tests without a clock fixture"## },
         OptionSpec { flags: &[r##"--seed"##], value: Some(r##"S"##), help: r##"PRNG seed"## },
         OptionSpec { flags: &[r##"--locked"##], value: None, help: r##"Enforce slime.lock verification"## },
         OptionSpec { flags: &[r##"--offline"##], value: None, help: r##"Forbid network/non-local fetches"## },
@@ -78,6 +80,7 @@ pub(crate) fn test_plan_render(file: &str, offline: bool) -> Result<(i32, String
         0,
         None,
         true,
+        false,
         crate::test_plan::Mode::Observe,
         true,
         start,
@@ -90,7 +93,7 @@ fn can_plan(mode: Mode, sims: usize, gpu_oracle: bool, filter: &[String], save_r
     mode != Mode::Full && sims == 0 && !gpu_oracle && filter.is_empty() && save_run.is_none()
 }
 
-/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
+/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--allow-clock] [--locked] [--offline] [--json]`
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_test(
     sims: usize,
@@ -107,13 +110,14 @@ pub fn cmd_test(
     offline: bool,
     save_run: Option<&str>,
     no_record: bool,
+    allow_clock: bool,
     plan: crate::test_plan::Mode,
     watch: bool,
     json: bool,
 ) -> Result<i32, String> {
     let execute = |program: &mut TestProgram, start, summary: &mut String| {
         run_tests(sims, program, file, filter, max_steps, jobs, backend, jit_verify, gpu_oracle, fuzz_cases,
-                  seed, save_run, no_record, plan, json, start, summary)
+                  seed, save_run, no_record, allow_clock, plan, json, start, summary)
     };
     let planning = can_plan(plan, sims, gpu_oracle, filter, save_run);
     let compile = || crate::test_plan::prepare(planning, || {
@@ -255,6 +259,7 @@ fn run_tests(
     seed: u64,
     save_run: Option<&str>,
     no_record: bool,
+    allow_clock: bool,
     plan: crate::test_plan::Mode,
     json: bool,
     total_start: Instant,
@@ -316,8 +321,8 @@ fn run_tests(
     use crate::test_plan::{Mode, Plan};
     let plan_backend_tag = match (backend, effective_verify) {
         (TestBackend::Vm, _) => "vm-v2",
-        (TestBackend::Jit, false) => "jit-v2",
-        (TestBackend::Jit, true) => "jit-verify-v2",
+        (TestBackend::Jit, false) => "jit-v3",
+        (TestBackend::Jit, true) => "jit-verify-v3",
     };
     let can_plan = can_plan(plan, sims, gpu_oracle, filter, save_run);
     // Opening the store invalidates prior verdicts before execution. An
@@ -391,6 +396,7 @@ fn run_tests(
         observed.lockfile = lockfile.as_ref();
         let mut test_output = String::new();
         let mut test_trap = None;
+        let mut cap_trace = Vec::new();
         let mut alternative_failed = false;
         let mut jit_ms = None;
         let is_jit = backend == TestBackend::Jit && !mir.forall_tests.contains_key(fn_name);
@@ -415,7 +421,7 @@ fn run_tests(
                 }
                 let jit_res = ensure_jit();
                 let batch_start = Instant::now();
-                batch = crate::jit_tests::batch(jit_res, &image, sources, &tests[i..i + count])?;
+                batch = crate::jit_tests::batch(jit_res, &image, sources, &tests[i..i + count], allow_clock)?;
                 run_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
             }
             let result = batch.pop_front().ok_or("missing JIT test result")?;
@@ -424,11 +430,12 @@ fn run_tests(
                 print!("{}", result.stdout);
             }
             test_trap = result.trap;
+            cap_trace = result.cap_trace;
             test_output = result.stdout;
             (result.message, String::new())
         } else if let Some(params) = mir.forall_tests.get(fn_name) {
             let outcome = crate::prop_test::run_forall_test(
-                &image, sources, file, test_name, fn_name, params, fuzz_cases, seed, max_steps,
+                &image, sources, file, test_name, fn_name, params, fuzz_cases, seed, max_steps, allow_clock,
             );
             let fields = crate::prop_test::forall_outcome_json_fields(&outcome);
             (outcome.error, fields)
@@ -438,7 +445,7 @@ fn run_tests(
             let mut replay = fixture.as_ref().map(|tape| tape.replay());
             let mut sandbox = TestCaps {
                 replay: slime_replay::ReplayCapabilityProvider::from_image(&image),
-                host: crate::cap_providers::HostCapabilities::test_sandbox(),
+                host: crate::cap_providers::HostCapabilities::test_providers(allow_clock),
             };
             let caps: &mut dyn slime_vm::CapabilityProvider = match &mut replay {
                 Some(provider) => provider,
@@ -491,6 +498,9 @@ fn run_tests(
                 }
             };
             let msg = replay.as_ref().and_then(|provider| provider.finish().err()).or(msg);
+            if msg.is_some() && !no_record {
+                cap_trace.extend_from_slice(sandbox.host.recorded_calls());
+            }
             let fields = simulation.map(|orders| format!(",{}", orders.fields())).unwrap_or_default();
             (msg, fields)
         };
@@ -550,7 +560,7 @@ fn run_tests(
                     line: 0,
                     col: 0,
                     stdout: &test_output,
-                    cap_trace: &[],
+                    cap_trace: &cap_trace,
                 }) {
                     Ok(p) => {
                         let _ = write!(extra_json, r#","recording":"{}""#, json_escape(&p.to_string_lossy()));
@@ -807,6 +817,7 @@ fn parse_test(args: &[String]) -> Result<TestArgs, String> {
     let mut offline = false;
     let mut save_run = None;
     let mut no_record = false;
+    let mut allow_clock = false;
     let mut plan = Mode::Full;
     let mut all = false;
     let mut fresh = false;
@@ -853,6 +864,7 @@ fn parse_test(args: &[String]) -> Result<TestArgs, String> {
             "--jit-verify" => jit_verify = true,
             "--gpu-oracle" => gpu_oracle = true,
             "--locked" => locked = true,
+            "--allow-clock" => allow_clock = true,
             "--offline" => offline = true,
             "--save-run" => {
                 if let Some(next) = args.get(i + 1) {
@@ -924,6 +936,7 @@ fn parse_test(args: &[String]) -> Result<TestArgs, String> {
         offline,
         save_run,
         no_record,
+        allow_clock,
         plan,
         watch,
         json,
@@ -945,6 +958,7 @@ struct TestArgs {
     offline: bool,
     save_run: Option<String>,
     no_record: bool,
+    allow_clock: bool,
     plan: crate::test_plan::Mode,
     watch: bool,
     json: bool,
@@ -974,7 +988,7 @@ pub(crate) fn run(raw: &[String]) -> Result<i32, CliError> {
     cmd_test(
         a.sims, &a.file, &a.filter, a.max_steps, a.jobs, a.backend, a.jit_verify,
         a.gpu_oracle, a.fuzz_cases, a.seed, a.locked, a.offline, a.save_run.as_deref(),
-        a.no_record, a.plan, a.watch, a.json,
+        a.no_record, a.allow_clock, a.plan, a.watch, a.json,
     ).map_err(CliError::runtime)
 }
 

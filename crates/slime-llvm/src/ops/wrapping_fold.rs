@@ -124,7 +124,7 @@ fn visit(block: &BasicBlock, mut record: impl FnMut(LocalId)) -> Option<()> {
                 operand(lhs, &mut place);
                 operand(rhs, &mut place);
             }
-            Rvalue::Len(p) | Rvalue::TableLen { table: p } | Rvalue::ColumnsLen { columns: p } => {
+            Rvalue::Len(p) | Rvalue::TableLen { table: p } | Rvalue::BufferCapacity { table: p } | Rvalue::TableMetric { table: p, .. } | Rvalue::ColumnsLen { columns: p } => {
                 place(p)
             }
             Rvalue::TableGetAt {

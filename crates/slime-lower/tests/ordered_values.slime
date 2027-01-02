@@ -1,0 +1,19 @@
+struct Log { flag: u64 }
+impl Log {
+  fn step(mut self, current:u64) -> u64 { self.flag = 2u64; current }
+}
+fn toggle(mut item: Log, enabled: bool) -> bool {
+    item.flag = 0u64
+    enabled
+}
+pub fn main() -> i32 {
+    let mut item = Log { flag: 7u64 }
+    assert item.step(item.flag + 1u64) == 8u64
+    assert toggle(mut item, item.flag == 2u64)
+    assert item.flag == 0u64
+    item.flag = 7u64
+    assert toggle(mut item, (item.flag & 4u64) != 0u64)
+    item.flag = 11u64
+    assert item.step(item.flag.to_u32().to_u64()) == 11u64
+    0i32
+}

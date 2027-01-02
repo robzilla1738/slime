@@ -1,0 +1,17 @@
+namespace merkle
+
+test "UTF8 empty and uneven leaves match an independent SHA256 tree" {
+    let expected = Digest.from_hex("613500d24092c2888fab9ce83d43f7e9990f56bb323008e631b0d5756ad714b0")?
+    let stream = RootHasher.new(.Sha256)
+    let first: [u8] = "é"
+    let empty: [u8] = ""
+    let last: [u8] = "abc"
+    stream.push_leaf(first)
+    stream.push_leaf(empty)
+    stream.push_leaf(last)
+    assert stream.len() == 3u64
+    assert stream.root() == expected
+    assert root_from_strs(.Sha256, ["é", "", "abc"]) == expected
+    stream.reset()
+    assert stream.is_empty()
+}

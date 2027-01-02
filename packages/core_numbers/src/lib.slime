@@ -1,0 +1,55 @@
+//! Compute the largest k for which each vertex belongs to a k-core. Return the graph degeneracy. The second output gives the vertex peeling order. Uses quadratic time. Use a flat row-major n by n byte matrix with n positive. Zero means no edge. Supply symmetric weights and a zero diagonal. Provide at least n slots per vector and n squared per matrix.
+
+@copy
+pub enum CoreNumbersError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn decompose(edges: [u8], n: usize, mut out: [usize], mut order: [usize]) -> Result<usize, CoreNumbersError> {
+    if n == 0usize || edges.len() / n != n || edges.len() % n != 0usize { return Err(.InvalidShape) }
+    for i in 0usize..n {
+        if edges[i * n + i] != 0u8 { return Err(.InvalidInput) }
+        for j in 0usize..i {
+            if edges[i * n + j] != edges[j * n + i] { return Err(.InvalidInput) }
+        }
+    }
+    if out.len() < n || order.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        order[i] = i
+        out[i] = 0usize
+        for j in 0usize..n { if edges[i * n + j] != 0u8 { out[i] += 1usize } }
+    }
+    let mut peak = 0usize
+    for i in 0usize..n {
+        let mut best = i
+        for j in i..n { if out[order[j]] < out[order[best]] { best = j } }
+        let v = order[best]
+        order[best] = order[i]
+        order[i] = v
+        peak = out[v]
+        for j in (i + 1usize)..n {
+            let u = order[j]
+            if edges[v * n + u] != 0u8 && out[u] > peak { out[u] -= 1usize }
+        }
+    }
+    Ok(peak)
+}
+
+test "example" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    let mut work = [0usize; 3]
+    assert decompose(graph, 3usize, mut out, mut work)? == 1usize
+    assert out[1usize] == 1usize
+}
+
+test "invalid matrix leaves output untouched" {
+    let graph = [0u8, 1u8, 0u8, 1u8, 0u8, 2u8, 0u8, 2u8, 0u8]
+    let mut out = [0usize; 3]
+    let mut work = [0usize; 3]
+    assert decompose(graph, 4usize, mut out, mut work).is_err()
+    assert out[0usize] == 0usize
+}

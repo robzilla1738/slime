@@ -1,0 +1,50 @@
+//! Compute full linear convolution with signed integer taps in causal order. Include the zero-padded tail. For nonempty input and taps reserve at least input length plus tap count minus one samples. Returns the output count. Discard output on signed 64-bit accumulation overflow.
+
+@copy
+pub enum FirFilterError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn sum_product(acc: i64, a: i16, b: i16) -> Result<i64, FirFilterError> {
+    let term = a.to_i64() * b.to_i64()
+    if term > 0i64 && acc > 9223372036854775807i64 - term { return Err(.InvalidInput) }
+    if term < 0i64 && acc < (-9223372036854775807i64 - 1i64) - term { return Err(.InvalidInput) }
+    Ok(acc + term)
+}
+
+@no_alloc
+pub fn filter(src: [i16], taps: [i16], mut out: [i64]) -> Result<usize, FirFilterError> {
+    if taps.len() == 0usize { return Err(.InvalidShape) }
+    if src.len() == 0usize { return Ok(0usize) }
+    let tail = taps.len() - 1usize
+    if out.len() < src.len() || out.len() - src.len() < tail { return Err(.Capacity) }
+    let count = src.len() + tail
+    for i in 0usize..count {
+        let mut sum = 0i64
+        let start = if i < src.len() { 0usize } else { i - src.len() + 1usize }
+        let end = if i < taps.len() { i + 1usize } else { taps.len() }
+        for j in start..end {
+            sum = sum_product(sum, src[i - j], taps[j])?
+        }
+        out[i] = sum
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut y = [0i64; 4]
+    assert filter([3i16, 2i16, 1i16], [1i16, -1i16], mut y)? == 4usize
+    assert y[0usize] == 3i64 && y[1usize] == -1i64
+    assert y[2usize] == -1i64 && y[3usize] == -1i64
+}
+
+test "short output and accumulation overflow" {
+    let mut out = [3i64; 2]
+    assert filter([2i16; 2], [1i16; 2], mut out).is_err()
+    assert out[0usize] == 3i64
+    assert sum_product(9223372036854775807i64, 1i16, 1i16).is_err()
+    assert sum_product(-9223372036854775807i64, 2i16, -1i16).is_err()
+}

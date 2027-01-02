@@ -1,0 +1,24 @@
+use std.math.fused_mul_add_f64
+use std.math.cbrt_f64
+
+test "power-of-eight subnormals have exact signed roots" {
+    // 2^-1059 is representable as bit 15. Its cube root is 2^-353.
+    let x = f64.from_bits(32768u64)
+    let exact = 670u64 << 52u32
+    assert cbrt_f64(x).to_bits() == exact
+    assert cbrt_f64(-x).to_bits() == (exact | 0x8000000000000000u64)
+    // 5*2^338 and its cube are both exactly representable.
+    let big = f64.from_bits((2043u64 << 52u32) | (61u64 << 46u32))
+    assert cbrt_f64(big).to_bits() == ((1363u64 << 52u32) | (1u64 << 50u32))
+}
+
+test "fused multiplication cancels before overflowing or rounding" {
+    let max = f64.from_bits(0x7fefffffffffffffu64)
+    assert fused_mul_add_f64(max, -1.5f64, max).to_bits() == (-max * 0.5f64).to_bits()
+    // Midpoints either side of the least normal magnitude round to even.
+    let tick = f64.from_bits(1u64)
+    let normal = f64.from_bits(0x0010000000000000u64)
+    assert fused_mul_add_f64(tick, -0.5f64, normal).to_bits() == normal.to_bits()
+    assert fused_mul_add_f64(tick, 0.5f64, normal).to_bits() == normal.to_bits()
+    assert fused_mul_add_f64(-tick, 0.25f64, 0.0f64).to_bits() == 0x8000000000000000u64
+}

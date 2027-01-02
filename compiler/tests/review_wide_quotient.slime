@@ -1,0 +1,13 @@
+fn main() {
+    let top = 1u128 << 127u32
+    let a = top + (1u128 << 64u32) + 43u128
+    let b = (1u128 << 63u32) + 7u128
+    let q = a / b
+    let r = a % b
+    assert q == 18446744073709551604u128
+    assert r == 127u128
+    assert q * b + r == a
+    assert top.wrapping_mul(3u128) == top
+    assert top.checked_add(top).is_none()
+    print("ok")
+}

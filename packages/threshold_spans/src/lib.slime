@@ -1,0 +1,47 @@
+//! Find maximal consecutive spans at or above an inclusive threshold. Keep runs of at least the positive minimum length. Write half-open start and end pairs in order. Return the number of indices written. Detect short output before writing.
+
+@copy
+pub enum ThresholdSpansError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn excursions(values: [i32], threshold: i32, minimum: usize, mut dst: [usize]) -> Result<usize, ThresholdSpansError> {
+    if minimum == 0usize { return Err(.InvalidInput) }
+    let mut size = 0usize
+    for pass in 0usize..2usize {
+        size = 0usize
+        let mut i = 0usize
+        while i < values.len() {
+            if values[i] < threshold {
+                i += 1usize
+            } else {
+                let start = i
+                while i < values.len() && values[i] >= threshold { i += 1usize }
+                if i-start >= minimum {
+                    if dst.len()-size < 2usize { return Err(.Capacity) }
+                    if pass == 1usize {
+                        dst[size] = start
+                        dst[size+1usize] = i
+                    }
+                    size += 2usize
+                }
+            }
+        }
+    }
+    Ok(size)
+}
+
+test "example" {
+    let mut out = [0usize; 2]
+    assert excursions([3i32,1i32,2i32,3i32],2i32,2usize,mut out)? == 2usize
+    assert out[0usize] == 2usize && out[1usize] == 4usize
+}
+
+test "boundaries" {
+    let mut dst = [7usize; 1]
+    assert excursions([0i32],0i32,1usize,mut dst).is_err()
+    assert dst[0usize] == 7usize
+    assert excursions([0i32],0i32,2usize,mut dst)? == 0usize
+}

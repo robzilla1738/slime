@@ -430,6 +430,14 @@ extern "c" {
     // errors: returns 1 ok/available, 0 pending/empty/full, -1 closed, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking; invalid args return negative; never unwinds
     // threads: any thread (channel internal mutex); channel lifetime managed by caller
     pub fn slime_chan_poll_recv(chan: MutPtr<slime_chan_t>, task_id: u64, out_item: MutPtr<u8>) -> i32
+    // ownership: chans=borrowed_in (read-only array of caller-owned channel pointers valid for this call; callee does not free)
+    // errors: returns ready index (>=0), -1 all closed/empty, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking, or SLIME_CHAN_PENDING(-5); never unwinds
+    // threads: any thread (channel internal mutex); channel lifetimes managed by caller
+    pub fn slime_chan_poll_select(chans: Ptr<MutPtr<slime_chan_t>>, count: usize, task_id: u64, has_deadline: bool, deadline_ns: u64, now_ns: u64, cancelled: bool) -> i32
+    // ownership: chans=borrowed_in (read-only array of caller-owned channel pointers valid for this call; callee does not free)
+    // errors: no error return; removes any select registrations for task_id; never unwinds
+    // threads: any thread (channel internal mutex); channel lifetimes managed by caller
+    pub fn slime_chan_select_disarm(chans: Ptr<MutPtr<slime_chan_t>>, count: usize, task_id: u64)
     // ownership: chan=borrowed_opaque (caller-owned channel/wait context borrowed for this call; callee does not free; channel operations lock internally); out_item=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns 1 ok/available, 0 pending/empty/full, -1 closed, -2 timed out, -3 cancelled, SLIME_CHAN_NO_MEMORY(-4) before parking; invalid args return negative; never unwinds
     // threads: any thread (channel internal mutex); channel lifetime managed by caller
@@ -502,6 +510,10 @@ extern "c" {
     // errors: returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds
     // threads: owning task/fiber thread only (frame is not shared)
     pub fn slime_frame_disarm_on_cancel(frame: MutPtr<slime_task_frame_t>, resource_slot: u32) -> bool
+    // ownership: frame=borrowed_opaque (scheduler-owned slime_task_frame_t passed to step; callee does not free)
+    // errors: no error return; NULL frame is ignored; never unwinds
+    // threads: owning task/fiber thread only (frame is not shared)
+    pub fn slime_frame_set_step_on_cancel(frame: MutPtr<slime_task_frame_t>, enabled: bool)
     // ownership: frame=borrowed_in (read-only pointer to slime_task_frame_t; caller retains ownership for the call); dst=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns true on success/valid state, false on invalid argument, capacity/limit failure or unavailable state; no error code; never unwinds
     // threads: owning task/fiber thread only (frame bytes not shared)
@@ -602,6 +614,26 @@ extern "c" {
     // errors: no error return; invalid arguments are ignored or handled per header; never unwinds
     // threads: owner thread only after join_all; no concurrent calls on scope
     pub fn slime_task_scope_destroy(scope: MutPtr<slime_task_scope_t>)
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free)
+    // errors: returns true when armed or expired immediately, false on invalid scope, duplicate deadline, zero deadline, or poller init failure; never unwinds
+    // threads: any thread (pool internal mutex); destroy scope only after join_all or poll_join >= 0
+    pub fn slime_task_scope_arm_deadline(scope: MutPtr<slime_task_scope_t>, deadline_ns: u64) -> bool
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=owned_to_callback_on_admission (on rejection or pending ownership stays with submitter; once admitted step or discard owns task_ctx exactly once); discard=callback/context retained until task completes or is discarded; out_tid=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
+    // errors: returns 1 admitted (*out_tid set), 0 rejected/cancelled (*out_tid=0), SLIME_SCOPE_PENDING(-1) while waiting on submitters, or -4 on OOM; never unwinds
+    // threads: any thread (pool mutex); destroy/join on owner thread after no concurrent calls
+    pub fn slime_task_scope_poll_spawn(scope: MutPtr<slime_task_scope_t>, waiter_tid: u64, frame_bytes: u32, call_site: Ptr<u8>, step: Ptr<u8>, task_ctx: MutPtr<u8>, arg6: Ptr<u8>, use_fiber: bool, out_tid: MutPtr<u64>) -> i32
+    // ownership: fds=borrowed_in (read-only array of count descriptors); events=borrowed_in (read-only array of count event masks); out_revents=borrowed_out (optional caller-owned array of count revents)
+    // errors: returns 0 ready, SLIME_IO_PENDING(-5) armed, -2 timed out/cancelled, -3 descriptor cancelled, -1 error, or 1 unsupported platform/deterministic pool; never unwinds
+    // threads: owning task/fiber thread only (pool mutex then io_mu)
+    pub fn slime_task_poll_fds(tid: u64, fds: Ptr<i32>, events: Ptr<i16>, out_revents: MutPtr<i16>, count: usize, deadline_ns: u64) -> i32
+    // ownership: no pointer parameters or return; all values passed by value
+    // errors: no error return; disarms and frees any pending async fd wait for tid; never unwinds
+    // threads: owning task/fiber thread only (pool mutex then io_mu)
+    pub fn slime_task_poll_fds_cancel(tid: u64)
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); out_trap_task=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_trap_msg=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API)
+    // errors: returns slime_scope_status_t (0..3), SLIME_SCOPE_PENDING(-1) while waiting, or -4 on allocation failure; never unwinds
+    // threads: any thread (pool mutex); destroy scope only after status >= 0
+    pub fn slime_task_scope_poll_join(scope: MutPtr<slime_task_scope_t>, waiter_tid: u64, out_trap_task: MutPtr<u64>, out_trap_msg: MutPtr<Ptr<u8>>) -> i32
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); out_trap_task=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_trap_msg=owned_out_transfer (callee allocates/writes; caller owns and releases via matching free/destroy API); out_deadlock=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns slime_scope_status_t: OK(0), TRAPPED(1 with out_trap_task/out_trap_msg), DEADLOCK(2 with out_deadlock), ERR(3 pending external input); never unwinds
     // threads: owner thread/driver thread only; joins all scope tasks before return
@@ -626,6 +658,10 @@ extern "c" {
     // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
     pub fn slime_task_scope_spawn(scope: MutPtr<slime_task_scope_t>, frame_bytes: u32, call_site: Ptr<u8>, step: Ptr<u8>, task_ctx: MutPtr<u8>) -> u64
+    // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=owned_to_callback_on_admission (on rejection ownership stays with submitter; once admitted step or discard owns task_ctx exactly once); discard=callback/context retained until task completes or is discarded; guarded spawn transfers task_ctx ownership on admission
+    // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
+    // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
+    pub fn slime_task_scope_spawn_guarded(scope: MutPtr<slime_task_scope_t>, frame_bytes: u32, call_site: Ptr<u8>, step: Ptr<u8>, task_ctx: MutPtr<u8>, arg5: Ptr<u8>) -> u64
     // ownership: scope=borrowed_opaque (caller-owned slime_task_scope_t borrowed for this call; callee does not free); call_site=borrowed_cstr_in (NUL-terminated read-only string valid for this call; caller retains ownership); task_ctx=borrowed_opaque_ctx (caller-owned opaque context; callee neither inspects nor frees)
     // errors: returns NULL/0 on invalid args or allocation failure; spawn rejection returns 0 and leaves task_ctx with submitter (guarded spawn discards exactly once after admission); never unwinds
     // threads: any thread (pool/scope internal mutex); destroy/join on owner thread after no concurrent calls
@@ -910,6 +946,10 @@ extern "c" {
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
     pub fn slime_cap_net_tcpstream_write(h: u64, buf: Ptr<u8>, len: u64, dl: u64, out_n: MutPtr<u64>) -> u32
+    // ownership: conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); out_kind=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_fds=borrowed_out (optional caller-owned array of descriptors); out_events=borrowed_out (optional caller-owned array of event masks); out_fd_count=borrowed_out (optional caller-owned scalar); out_ready_flag=borrowed_out (caller-owned scalar written for this call; caller keeps ownership)
+    // errors: returns SLIME_IO_OK(0) or SLIME_IO_ERR_* code (invalid input, stale handle, closed, io error); never unwinds
+    // threads: any thread (acquires slot locks internally and releases before return)
+    pub fn slime_cap_net_wait_probe(listener: u64, conns: Ptr<u64>, conn_count: u64, out_kind: MutPtr<u32>, out_stream: MutPtr<u64>, out_ready_indices: MutPtr<u64>, ready_cap: u64, out_ready_count: MutPtr<u64>, out_fds: MutPtr<i32>, out_events: MutPtr<i16>, fds_cap: u64, out_fd_count: MutPtr<u64>, out_ready_flag: MutPtr<i32>) -> u32
     // ownership: conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); chan=borrowed_opaque (caller-owned channel/wait context borrowed for this call; callee does not free; channel operations lock internally); chan_wake_fd=callback invoked only during this call; context borrowed_caller_opaque; chan_wake_arm=callback invoked only during this call; context borrowed_caller_opaque; chan_wake_disarm=callback invoked only during this call; context borrowed_caller_opaque; chan_try_recv=callback invoked only during this call; context borrowed_caller_opaque; out_kind=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_msg=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns uint32_t cast of SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (capability provider uses pthread_once and internal locks; process startup state)
@@ -1266,6 +1306,10 @@ extern "c" {
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net/listener/stream internal mutex); destroy only after concurrent calls stop
     pub fn slime_net_v1_tcp_write(net: MutPtr<slime_net_v1_t>, stream: u64, buf: Ptr<u8>, len: usize, deadline_ns: u64, out_written: MutPtr<usize>) -> i32
+    // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); out_kind=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar written for this call; caller keeps ownership); out_fds=borrowed_out (optional caller-owned array of descriptors); out_events=borrowed_out (optional caller-owned array of event masks); out_fd_count=borrowed_out (optional caller-owned scalar); out_ready_flag=borrowed_out (caller-owned scalar written for this call; caller keeps ownership)
+    // errors: returns SLIME_IO_OK(0) or SLIME_IO_ERR_* code (invalid input, stale handle, closed, io error); never unwinds
+    // threads: any thread (acquires slot locks internally and releases before return)
+    pub fn slime_net_v1_wait_probe(net: MutPtr<slime_net_v1_t>, listener: u64, conns: Ptr<u64>, conn_count: usize, out_kind: MutPtr<u32>, out_stream: MutPtr<u64>, out_ready_indices: MutPtr<u64>, ready_cap: usize, out_ready_count: MutPtr<usize>, out_fds: MutPtr<i32>, out_events: MutPtr<i16>, fds_cap: usize, out_fd_count: MutPtr<usize>, out_ready_flag: MutPtr<i32>) -> i32
     // ownership: net=borrowed_opaque (caller-owned slime_net_v1_t borrowed for this call; callee does not free); conns=borrowed_in (read-only pointer to uint64_t; caller retains ownership for the call); chan=borrowed_in (read-only pointer to slime_wait_chan_t; caller retains ownership for the call); out_kind=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_stream=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_ready_indices=borrowed_out (caller-owned storage written for this call; caller keeps ownership); out_ready_count=borrowed_out (caller-owned scalar/storage written for this call; caller keeps ownership); out_msg=borrowed_out (caller-owned storage written for this call; caller keeps ownership)
     // errors: returns SLIME_IO_OK(0) or slime_io_err_t (1 NOT_FOUND,2 ALREADY_EXISTS,3 PERMISSION_DENIED,4 WOULD_BLOCK,5 CONN_REFUSED,6 CONN_RESET,7 NO_SPACE,8 IO,9 INVALID_INPUT,10 NOT_SUPPORTED,11 TIMED_OUT,12 CANCELLED,13 EOF,14 LIMIT_EXCEEDED,15 CLOSED,16 STALE_HANDLE,17 PATH_ESCAPE,255 OTHER); never unwinds
     // threads: any thread (net internal locks; parks caller fiber when task hook active)

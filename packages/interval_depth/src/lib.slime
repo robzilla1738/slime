@@ -1,0 +1,47 @@
+//! Count active half-open intervals at nondecreasing i32 query times. Supply separately sorted starts and ends, with start[i] strictly less than end[i]. Equal timestamps end before new starts. Returns query count. Validates order, feasibility and capacity before a linear sweep.
+
+@copy
+pub enum IntervalDepthError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn sorted(values: [i32]) -> bool {
+    for i in 1usize..values.len() {
+        if values[i] < values[i - 1usize] { return false }
+    }
+    true
+}
+
+@no_alloc
+pub fn depth(starts: [i32], ends: [i32], times: [i32], mut out: [usize]) -> Result<usize, IntervalDepthError> {
+    if starts.len() != ends.len() { return Err(.InvalidShape) }
+    if times.len() > out.len() { return Err(.Capacity) }
+    if !sorted(starts) || !sorted(ends) || !sorted(times) { return Err(.InvalidInput) }
+    for i in 0usize..starts.len() {
+        if starts[i] >= ends[i] { return Err(.InvalidInput) }
+    }
+    let mut entered = 0usize
+    let mut exited = 0usize
+    for i in 0usize..times.len() {
+        while entered < starts.len() && starts[entered] <= times[i] { entered += 1usize }
+        while exited < ends.len() && ends[exited] <= times[i] { exited += 1usize }
+        out[i] = entered - exited
+    }
+    Ok(times.len())
+}
+
+test "example" {
+    let mut active = [0usize; 3]
+    assert depth([0i32, 1i32], [2i32, 4i32], [1i32, 2i32, 4i32], mut active)? == 3usize
+    assert active[0usize] == 2usize && active[1usize] == 1usize && active[2usize] == 0usize
+}
+
+test "boundaries" {
+    let mut out = [9usize; 2]
+    assert depth([1i32], [1i32], [1i32], mut out).is_err()
+    assert depth([1i32], [3i32], [2i32, 1i32], mut out).is_err()
+    assert out[0usize] == 9usize
+}

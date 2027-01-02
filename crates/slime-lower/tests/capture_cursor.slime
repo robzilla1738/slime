@@ -1,0 +1,21 @@
+@copy
+view struct Cursor { src:[u8], at:usize }
+impl Cursor {
+    fn consume(mut self) -> Result<u64,u64> {
+        self.at += 1usize
+        Ok(self.at.to_u64())
+    }
+}
+fn count(mut current:Cursor)->u64 {
+    let mut inner = || -> Result<u64,u64> { Ok(current.consume()?+current.consume()?) }
+    inner().unwrap()
+}
+
+pub fn main() -> i32 {
+    let data = [6u8,8u8,0u8]
+    let mut cur = Cursor { src: data, at: 0usize }
+    if count(mut cur) != 3u64 { return 1i32 }
+    if cur.at != 2usize { return 2i32 }
+    if count(mut cur) != 7u64 || cur.at != 4usize { return 3i32 }
+    0i32
+}

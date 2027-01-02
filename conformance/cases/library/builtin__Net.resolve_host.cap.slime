@@ -1,0 +1,6 @@
+pub fn main() uses { Net } {
+    match Net.resolve_host("127.0.0.1") {
+        Ok(addr) => { assert addr.ip() == 2130706433u32 && addr.port() == 0u32 },
+        Err(_) => { assert false },
+    }
+}

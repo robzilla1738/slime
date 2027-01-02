@@ -1,0 +1,55 @@
+//! Detect grayscale edges with two Sobel kernels and saturated absolute gradient sum. Supply a nonempty row-major image, width and equal-sized destination. Borders replicate.
+
+@copy
+pub enum SobelEdgesError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn neighbor(p: usize, offset: usize, limit: usize) -> usize {
+    if offset == 0usize && p > 0usize { return p - 1usize }
+    if offset == 2usize && p + 1usize < limit { return p + 1usize }
+    p
+}
+
+@no_alloc
+fn magnitude(a: i32) -> i32 {
+    if a < 0i32 { -a } else { a }
+}
+
+@no_alloc
+pub fn edges(src: [u8], w: usize, mut dst: [u8]) -> Result<(), SobelEdgesError> {
+    if w == 0usize || src.len() == 0usize || src.len() % w != 0usize { return Err(.InvalidShape) }
+    if dst.len() != src.len() { return Err(.Capacity) }
+    let h = src.len() / w
+    let weights = [1i32, 2i32, 1i32]
+    for y in 0usize..h {
+        for x in 0usize..w {
+            let mut dx = 0i32
+            let mut dy = 0i32
+            for k in 0usize..3usize {
+                let row = neighbor(y, k, h) * w
+                let col = neighbor(x, k, w)
+                dx += weights[k] * (src[row + neighbor(x, 2usize, w)].to_i32() - src[row + neighbor(x, 0usize, w)].to_i32())
+                dy += weights[k] * (src[neighbor(y, 2usize, h) * w + col].to_i32() - src[neighbor(y, 0usize, h) * w + col].to_i32())
+            }
+            let strength = magnitude(dx) + magnitude(dy)
+            dst[y * w + x] = if strength > 255i32 { 255u8 } else { strength.to_u8() }
+        }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut out = [0u8; 4]
+    edges([0u8, 0u8, 24u8, 24u8], 4usize, mut out)?
+    assert out[0usize] == 0u8 && out[1usize] == 96u8 && out[2usize] == 96u8
+}
+
+test "reject partial rows before writing" {
+    let mut dst = [9u8; 3]
+    assert edges([1u8, 2u8, 3u8], 2usize, mut dst).is_err()
+    assert dst[0usize] == 9u8
+}

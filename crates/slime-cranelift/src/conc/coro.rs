@@ -1,10 +1,10 @@
 //! Stackless heap-frame coroutine analysis, layout, and runtime support for Cranelift JIT (`S04`).
 //!
-//! Zero `unsafe` code lives in this module. Eligible `TaskSpawn` (`discard: None`)
-//! roots and their transitive suspending callees calling `ChanRecvWait` / `ChanSendWait`
+//! Zero `unsafe` code lives in this module. Eligible `TaskSpawn`
+//! roots and their transitive suspending callees calling `ChanRecvWait`, `ChanSendWait`, array-backed select, `NetWait`, locks or nested scopes
 //! run directly on `slime-tasks`'s poll loop using compact heap-allocated [`CoroFrame`]s
 //! instead of `256 KiB` `mmap` OS fiber stacks. Unsupported shapes (indirect calls,
-//! `ChanSelectWait`, `NetWait`, `LockAcquire`/`LockWith`, `TaskScopeJoin`/`TaskScopeRun`,
+//! unbounded select pointers,
 //! `ParForReduce`, `CapabilityCall`, `--jit-verify`, hot-swapped epochs) fall back cleanly
 //! to [`crate::trampoline::fiber::TaskFiber`].
 
@@ -19,7 +19,7 @@ use slime_mir::{
 use slime_tasks::{monotonic_now_ns, Chan, RecvWaitState, SendWaitOutcome, SendWaitState, TaskId};
 
 use super::{
-    channels::{attach_chan_item, detach_chan_item},
+    channels::{attach_chan_item, detach_chan_item, PendingNetWait, SelectWait},
     ChanItem,
 };
 use crate::layout::{is_direct_arg_type, type_size_align_abi};
@@ -47,6 +47,11 @@ pub(crate) struct CoroFrameLayout {
 pub(crate) enum CoroSuspendKind {
     ChanRecvWait,
     ChanSendWait,
+    Select { capacity: u32 },
+    NetWait,
+    LockAcquire,
+    LockWith(FuncId),
+    Scope(FuncId),
     CoroCall(FuncId),
 }
 
@@ -68,7 +73,11 @@ pub(crate) struct CoroTable {
     pub(crate) _pinned: Vec<Arc<PinnedCodeGen>>,
 }
 
-pub(crate) enum PendingChanWait {
+pub(crate) enum PendingWait {
+    Join(u64),
+    Callback(Box<super::locks::CallbackLease>),
+    Select(Box<SelectWait>),
+    Net(Box<PendingNetWait>),
     Recv {
         ch: Arc<Chan<ChanItem>>,
         tid: TaskId,
@@ -84,7 +93,7 @@ pub(crate) struct CoroFrame {
     pub(crate) state: u32,
     pub(crate) bytes: AlignedBuf,
     pub(crate) child: Option<Box<CoroFrame>>,
-    pub(crate) wait: Option<PendingChanWait>,
+    pub(crate) wait: Option<PendingWait>,
     live_bytes: Arc<AtomicU64>,
     tracked_len: u64,
 }
@@ -121,10 +130,14 @@ impl CoroFrame {
         }
         if let Some(wait) = self.wait.take() {
             match wait {
-                PendingChanWait::Recv { ch, tid, .. } => {
+                PendingWait::Join(_) => {}
+                PendingWait::Callback(lease) => drop(lease),
+                PendingWait::Select(wait) => drop(wait),
+                PendingWait::Net(wait) => drop(wait),
+                PendingWait::Recv { ch, tid, .. } => {
                     let _ = ch.cancel_recv_waiter(tid);
                 }
-                PendingChanWait::Send { ch, tid, .. } => {
+                PendingWait::Send { ch, tid, .. } => {
                     let _ = ch.cancel_send_waiter(tid);
                 }
             }
@@ -150,10 +163,24 @@ pub(crate) struct CoroExecState {
     pub(crate) live_bytes: Arc<AtomicU64>,
 }
 
+/// Source select lowers to an immutable reference to a fixed u64 array.
+/// A scalar pointer has no known array bound for the poll helper.
+fn select_capacity(f: &Function) -> Option<u32> {
+    use slime_mir::Type;
+    let [handles, count, deadline] = f.param_locals() else { return None };
+    let Type::Ref { mutable: false, inner } = &handles.ty else { return None };
+    let Type::Array(elem, n) = inner.as_ref() else { return None };
+    (elem.as_ref() == &Type::U64 && count.ty == Type::U64 && deadline.ty == Type::U64)
+        .then_some(*n)
+}
+
 fn is_pollable_wait_intrinsic(intr: &MirIntrinsic) -> bool {
     matches!(
         intr,
-        MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. }
+        MirIntrinsic::ChanRecvWait { .. } | MirIntrinsic::ChanSendWait { .. } | MirIntrinsic::LockAcquire
+            | MirIntrinsic::NetWait { .. }
+            | MirIntrinsic::TaskScopeJoin | MirIntrinsic::TaskScopeRun { .. }
+            | MirIntrinsic::TaskSpawn { .. }
     )
 }
 
@@ -162,10 +189,23 @@ fn is_coro_safe_intrinsic(intr: &MirIntrinsic) -> bool {
         intr,
         MirIntrinsic::ChanRecvWait { .. }
             | MirIntrinsic::ChanSendWait { .. }
+            | MirIntrinsic::TaskScopeNew
+            | MirIntrinsic::TaskScopeSetLimit
+            | MirIntrinsic::TaskScopeSetDeadline
+            | MirIntrinsic::TaskScopeCancel
+            | MirIntrinsic::TaskScopeStat
+            | MirIntrinsic::HandleSlot { .. }
+            | MirIntrinsic::LockNew { .. }
+            | MirIntrinsic::LockRelease
+            | MirIntrinsic::LockDrop
             | MirIntrinsic::SharedNew { .. }
             | MirIntrinsic::SharedClone { .. }
             | MirIntrinsic::SharedGet { .. }
             | MirIntrinsic::SharedDrop { .. }
+            | MirIntrinsic::HeapAllocs
+            | MirIntrinsic::VmSteps
+            | MirIntrinsic::BufferCopies
+            | MirIntrinsic::HeapBytes
             | MirIntrinsic::SharedRefCount { .. }
             | MirIntrinsic::WeakDowngrade { .. }
             | MirIntrinsic::WeakClone { .. }
@@ -217,7 +257,9 @@ impl CoroPlan {
                 continue;
             }
             if let Some(intr) = &f.intrinsic {
-                if is_pollable_wait_intrinsic(intr) {
+                if is_pollable_wait_intrinsic(intr)
+                    || (matches!(intr, MirIntrinsic::ChanSelectWait) && select_capacity(f).is_some())
+                {
                     queue.push_back(f.id);
                 } else if !is_coro_safe_intrinsic(intr) {
                     disqualified.insert(f.id);
@@ -233,25 +275,41 @@ impl CoroPlan {
                 if let Terminator::Call { callee, .. } = &b.terminator {
                     match callee {
                         Operand::FuncRef(cid) => {
-                            callers.entry(*cid).or_default().push(f.id);
-                            callees.entry(f.id).or_default().push(*cid);
+                            // The wrapper is a runtime operation, but its body is
+                            // a real child call and can itself park or be ineligible.
+                            let target = match &module.functions.get(cid.index())?.intrinsic {
+                                Some(MirIntrinsic::LockWith { callback, elem_ty }) => {
+                                    let wrapper = &module.functions[cid.index()];
+                                    let body = module.functions.get(callback.index())?;
+                                    let [value, extra] = body.param_locals() else { return None };
+                                    let valid_ref = matches!(&value.ty, slime_mir::Type::Ref {
+                                        mutable: true, inner
+                                    } if inner.as_ref() == elem_ty);
+                                    if body.intrinsic.is_some() || !valid_ref || extra.ty != slime_mir::Type::U64
+                                        || body.ret_ty != wrapper.ret_ty
+                                        || wrapper.param_count != 2
+                                        || wrapper.param_locals().iter().any(|p| p.ty != slime_mir::Type::U64)
+                                    {
+                                        disqualified.insert(f.id);
+                                        continue;
+                                    }
+                                    // The outer ticket can park even if its body
+                                    // has no suspension points. Give the callback
+                                    // a frame entry so the same acquire, unwind
+                                    // and release path covers both cases.
+                                    if coro_fns.insert(*callback) {
+                                        queue.push_back(*callback);
+                                    }
+                                    *callback
+                                }
+                                _ => *cid,
+                            };
+                            callers.entry(target).or_default().push(f.id);
+                            callees.entry(f.id).or_default().push(target);
                         }
                         Operand::Copy(_) | Operand::Move(_) | Operand::Const(_) => {
                             disqualified.insert(f.id);
                         }
-                    }
-                }
-            }
-        }
-
-        // Propagate disqualification backward along direct call edges.
-        let mut bad_q: VecDeque<FuncId> = disqualified.iter().copied().collect();
-        while let Some(bad) = bad_q.pop_front() {
-            if let Some(cs) = callers.get(&bad) {
-                for &caller in cs {
-                    let cf = &module.functions[caller.index()];
-                    if cf.intrinsic.is_none() && disqualified.insert(caller) {
-                        bad_q.push_back(caller);
                     }
                 }
             }
@@ -272,25 +330,41 @@ impl CoroPlan {
             }
         }
 
-        // Keep only `TaskSpawn { discard: None }` roots whose body is eligible and `param_count <= 1`.
-        let mut roots = BTreeSet::new();
-        for f in &module.functions {
-            if let Some(MirIntrinsic::TaskSpawn {
-                task_fn,
-                discard: None,
-                ..
-            }) = &f.intrinsic
-            {
-                let tf = &module.functions[task_fn.index()];
-                if coro_fns.contains(task_fn)
-                    && tf.param_count <= 1
-                    && tf
-                        .param_locals()
-                        .first()
-                        .is_none_or(|p| is_direct_arg_type(&p.ty))
-                {
-                    roots.insert(*task_fn);
+        // Propagate disqualification backward along direct call edges.
+        let mut bad_q: VecDeque<FuncId> = disqualified.iter().copied().collect();
+        while let Some(bad) = bad_q.pop_front() {
+            if let Some(cs) = callers.get(&bad) {
+                for &caller in cs {
+                    let cf = &module.functions[caller.index()];
+                    if cf.intrinsic.is_none() && disqualified.insert(caller) {
+                        bad_q.push_back(caller);
+                    }
                 }
+            }
+        }
+
+        coro_fns.retain(|fid| !disqualified.contains(fid));
+
+        // A discard hook runs at scope finalization, outside the worker frame.
+        let mut roots = BTreeSet::new();
+        let mut add_root = |id: FuncId| {
+            let tf = &module.functions[id.index()];
+            if coro_fns.contains(&id)
+                && tf.param_count <= 1
+                && tf.param_locals().first().is_none_or(|p| is_direct_arg_type(&p.ty))
+            {
+                roots.insert(id);
+            }
+        };
+        for f in &module.functions {
+            match &f.intrinsic {
+                Some(MirIntrinsic::TaskSpawn { task_fn, .. }) => add_root(*task_fn),
+                Some(MirIntrinsic::TaskScopeRun { tasks, .. }) => {
+                    for &id in tasks {
+                        add_root(id);
+                    }
+                }
+                _ => {}
             }
         }
         if roots.is_empty() {
@@ -348,6 +422,16 @@ fn collect_suspend_blocks(
             let kind = match module.functions.get(cid.index())?.intrinsic.as_ref() {
                 Some(MirIntrinsic::ChanRecvWait { .. }) => Some(CoroSuspendKind::ChanRecvWait),
                 Some(MirIntrinsic::ChanSendWait { .. }) => Some(CoroSuspendKind::ChanSendWait),
+                Some(MirIntrinsic::LockAcquire) => Some(CoroSuspendKind::LockAcquire),
+                Some(MirIntrinsic::TaskSpawn { .. } | MirIntrinsic::TaskScopeJoin
+                    | MirIntrinsic::TaskScopeRun { .. }) => Some(CoroSuspendKind::Scope(*cid)),
+                Some(MirIntrinsic::LockWith { callback, .. }) if coro_fns.contains(callback) => {
+                    Some(CoroSuspendKind::LockWith(*callback))
+                }
+                Some(MirIntrinsic::ChanSelectWait) => Some(CoroSuspendKind::Select {
+                    capacity: select_capacity(module.functions.get(cid.index())?)?,
+                }),
+                Some(MirIntrinsic::NetWait { .. }) => Some(CoroSuspendKind::NetWait),
                 None if coro_fns.contains(cid) => Some(CoroSuspendKind::CoroCall(*cid)),
                 _ => None,
             };
@@ -412,6 +496,8 @@ fn collect_rvalue_uses(rv: &Rvalue, uses: &mut HashSet<LocalId>, addr_taken: &mu
         Rvalue::EnumTag(p)
         | Rvalue::Len(p)
         | Rvalue::TableLen { table: p }
+        | Rvalue::BufferCapacity { table: p }
+        | Rvalue::TableMetric { table: p, .. }
         | Rvalue::BufferView { table: p, .. }
         | Rvalue::FreezeBuffer { table: p }
         | Rvalue::TableIntoColumns { table: p }
@@ -633,6 +719,8 @@ fn compute_frame_layout(
         if matches!(
             kind,
             CoroSuspendKind::ChanRecvWait | CoroSuspendKind::ChanSendWait
+                | CoroSuspendKind::Scope(_) | CoroSuspendKind::Select { .. }
+                | CoroSuspendKind::NetWait | CoroSuspendKind::LockAcquire | CoroSuspendKind::LockWith(_)
         ) {
             if let Terminator::Call { args, .. } = &func.blocks[bi].terminator {
                 for a in args {
@@ -693,6 +781,81 @@ pub(crate) extern "C" fn rt_coro_get_state(ctx: *mut JitContext) -> u32 {
             .map_or(0, |f| f.state)
     })
     .unwrap_or(0)
+}
+
+/// Park on the existing FIFO ticket queue. The owning host remains pinned
+/// while holding a lock, including across a subsequent channel suspension.
+pub(crate) extern "C" fn rt_coro_poll_lock(
+    ctx: *mut JitContext,
+    handle: u64,
+    state_id: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let tid = host.task_id();
+        let slot = host.wait_slot_for(tid);
+        let acquired = host.sync.lock_entry(handle)
+            .and_then(|(lock, _)| host.poll_lock(handle, &lock, tid));
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        if matches!(acquired, Ok(false)) {
+            if let Some(slot) = slot {
+                slot.begin(&format!("Lock.acquire(lock #{handle})"), false, false);
+            }
+            frame.state = state_id;
+            return CORO_PENDING;
+        }
+        if let Some(slot) = slot { slot.end(); }
+        frame.state = 0;
+        acquired.map_or_else(|trap| trap as u32, |_| 0)
+    }).unwrap_or(TrapCode::Panic as u32)
+}
+
+/// Preserve arm order and the deadline across spurious wakes. Dropping a
+/// completed or cancelled selection releases its wake registrations.
+pub(crate) extern "C" fn rt_coro_poll_select_wait(
+    ctx: *mut JitContext,
+    chans_ptr: *const u8,
+    count: u64,
+    capacity: u32,
+    deadline_ns: u64,
+    state_id: u32,
+    out_rc: *mut u8,
+) -> u32 {
+    if count > u64::from(capacity) {
+        return TrapCode::Panic as u32;
+    }
+    with_host_mut(ctx, |host| {
+        let tid = host.task_id();
+        let cancelled = host.task_cancelled();
+        let slot = host.wait_slot_for(tid);
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        let selection = match frame.wait.take() {
+            Some(PendingWait::Select(wait)) => wait,
+            Some(_) => return TrapCode::Panic as u32,
+            None => match SelectWait::new(host, chans_ptr, count, deadline_ns, Some(tid)) {
+                Ok(wait) => Box::new(wait),
+                Err(code) => return code,
+            },
+        };
+        let Some(frame) = host.coro_exec.as_mut().and_then(|ex| ex.cur_frame.as_mut()) else {
+            return TrapCode::Panic as u32;
+        };
+        if let Some(code) = selection.poll(cancelled) {
+            if let Some(slot) = slot { slot.end(); }
+            frame.state = 0;
+            if write_raw_u32(out_rc, code as u32) { 0 } else { TrapCode::Panic as u32 }
+        } else {
+            if let Some(slot) = slot {
+                slot.begin(&format!("select({count} chans)"), deadline_ns != u64::MAX, false);
+            }
+            frame.wait = Some(PendingWait::Select(selection));
+            frame.state = state_id;
+            CORO_PENDING
+        }
+    }).unwrap_or(TrapCode::Panic as u32)
 }
 
 /// Non-blocking stackless poll for `MirIntrinsic::ChanRecvWait`.
@@ -756,7 +919,7 @@ pub(crate) extern "C" fn rt_coro_poll_recv_wait(
                     .and_then(|ex| ex.cur_frame.as_mut())
                 {
                     frame.state = state_id;
-                    frame.wait = Some(PendingChanWait::Recv { ch, tid });
+                    frame.wait = Some(PendingWait::Recv { ch, tid });
                 }
             });
             return CORO_PENDING;
@@ -809,7 +972,7 @@ pub(crate) extern "C" fn rt_coro_poll_send_wait(
         return TrapCode::Panic as u32;
     };
 
-    let (code, rejected) = if let Some(PendingChanWait::Send { ch, tid: wtid }) = pending {
+    let (code, rejected) = if let Some(PendingWait::Send { ch, tid: wtid }) = pending {
         let outcome = if cancelled {
             if let Some(v) = ch.cancel_send_waiter(wtid) {
                 Some(SendWaitOutcome::Cancelled(v))
@@ -840,7 +1003,7 @@ pub(crate) extern "C" fn rt_coro_poll_send_wait(
                         .and_then(|ex| ex.cur_frame.as_mut())
                     {
                         frame.state = state_id;
-                        frame.wait = Some(PendingChanWait::Send {
+                        frame.wait = Some(PendingWait::Send {
                             ch,
                             tid: wtid,
                         });
@@ -901,7 +1064,7 @@ pub(crate) extern "C" fn rt_coro_poll_send_wait(
                         .and_then(|ex| ex.cur_frame.as_mut())
                     {
                         frame.state = state_id;
-                        frame.wait = Some(PendingChanWait::Send { ch, tid });
+                        frame.wait = Some(PendingWait::Send { ch, tid });
                     }
                 });
                 return CORO_PENDING;
@@ -1007,6 +1170,7 @@ pub(crate) extern "C" fn rt_coro_call_child(
     let st = crate::trampoline::call_coro_child(ctx, &table.dispatch, slot_id, child_fid, &mut tmp_ret);
     if st == 0
         && ret_sz > 0
+        && !ret_ptr.is_null()
         && with_bytes_mut(ret_ptr, ret_sz, |dst| dst.copy_from_slice(&tmp_ret[..ret_sz])).is_none()
     {
         let _ = with_host_mut(ctx, |host| {

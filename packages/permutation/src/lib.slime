@@ -1,0 +1,87 @@
+//! Rank and unrank permutations of zero-based indices in lexicographic order. Reject duplicates, out-of-range elements and ranks outside the factorial domain. Supports up to 20 items because 21 factorial exceeds u64.
+
+@copy
+pub enum PermutationError {
+    TooLarge,
+    InvalidOrder,
+    RankOutOfBounds,
+}
+
+@no_alloc
+fn factorial(n: usize) -> u64 {
+    let mut product = 1u64
+    for i in 1usize..n + 1usize { product *= i.to_u64() }
+    product
+}
+
+@no_alloc
+pub fn rank(order: [usize]) -> Result<u64, PermutationError> {
+    if order.len() > 20usize { return Err(.TooLarge) }
+    let mut result = 0u64
+    for i in 0usize..order.len() {
+        if order[i] >= order.len() { return Err(.InvalidOrder) }
+        let mut digit = 0u64
+        for j in i + 1usize..order.len() {
+            if order[j] == order[i] { return Err(.InvalidOrder) }
+            if order[j] < order[i] { digit += 1u64 }
+        }
+        result = result * (order.len() - i).to_u64() + digit
+    }
+    Ok(result)
+}
+
+@no_alloc
+pub fn unrank(value: u64, mut order: [usize]) -> Result<(), PermutationError> {
+    if order.len() > 20usize { return Err(.TooLarge) }
+    let mut scale = factorial(order.len())
+    if value >= scale { return Err(.RankOutOfBounds) }
+    let mut used = [false; 20]
+    let mut rest = value
+    for i in 0usize..order.len() {
+        scale /= (order.len() - i).to_u64()
+        let mut digit = rest / scale
+        rest %= scale
+        for j in 0usize..order.len() {
+            if used[j] { continue }
+            if digit == 0u64 {
+                order[i] = j
+                used[j] = true
+                break
+            }
+            digit -= 1u64
+        }
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn next_permutation(mut order: [usize]) -> Result<bool, PermutationError> {
+    let current = rank(order)?
+    if current + 1u64 == factorial(order.len()) { return Ok(false) }
+    unrank(current + 1u64, mut order)?
+    Ok(true)
+}
+
+test "public operations and failure boundaries" {
+    let mut order = [0usize; 4]
+    unrank(13u64, mut order)?
+    assert order[0usize] == 2usize && order[1usize] == 0usize
+    assert order[2usize] == 3usize && order[3usize] == 1usize
+    assert rank(order)? == 13u64
+    assert next_permutation(mut order)?
+    assert rank(order)? == 14u64
+    assert unrank(24u64, mut order).is_err()
+    assert rank([0usize, 1usize, 0usize]).is_err()
+}
+
+test "complete six-item order and largest supported rank" {
+    let mut order = [0usize; 6]
+    for i in 0usize..720usize {
+        unrank(i.to_u64(), mut order)?
+        assert rank(order)? == i.to_u64()
+    }
+    assert !next_permutation(mut order)?
+    let mut big = [0usize; 20]
+    unrank(2432902008176639999u64, mut big)?
+    assert big[0usize] == 19usize && big[19usize] == 0usize
+}

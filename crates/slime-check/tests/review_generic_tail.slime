@@ -1,0 +1,17 @@
+trait PixelRow { fn mark(mut self, i: usize, value:u16) }
+impl PixelRow for [u16] {
+    fn mark(mut self, i: usize, value:u16) { self[i] = value }
+}
+fn draw<R: PixelRow>(mut dst: R, i: usize) {
+    dst.mark(i, 65534u16)
+}
+fn tail(mut row: [u16], from: usize) {
+    draw(mut row[from..row.len()], 1usize)
+}
+pub fn main() -> i32 {
+    let mut data = [12u16, 7u16, 0u16, 87u16, 254u16, 7u16]
+    tail(mut data[1usize..5usize], 1usize)
+    if data[3usize] != 65534u16 { return 1i32 }
+    if data[0usize] != 12u16 || data[2usize] != 0u16 || data[4usize] != 254u16 { return 2i32 }
+    0i32
+}

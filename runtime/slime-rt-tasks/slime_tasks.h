@@ -108,6 +108,7 @@ bool slime_frame_register_on_cancel(
     slime_on_cancel_fn fn,
     void *ctx);
 bool slime_frame_disarm_on_cancel(slime_task_frame_t *frame, uint32_t resource_slot);
+void slime_frame_set_step_on_cancel(slime_task_frame_t *frame, bool enabled);
 bool slime_frame_write_bytes(slime_task_frame_t *frame, uint32_t offset, const void *src, size_t len);
 bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, void *dst, size_t len);
 
@@ -252,6 +253,13 @@ int slime_task_wait_fds(const int *fds, const short *events, short *out_revents,
  * slime_task_cancel_fd cannot miss waking this waiter. */
 int slime_task_wait_fds_closing(const int *fds, const short *events, short *out_revents,
                                 size_t count, uint64_t deadline_ns, const void *closing);
+/* Non-blocking descriptor polling for compact tasks (macOS/Linux; returns 1 on
+ * unsupported platforms/deterministic pools). Returns 0 ready, -5 pending,
+ * -2 timed out/cancelled, -3 closed/cancelled via slime_task_cancel_fd, -1 error. */
+#define SLIME_IO_PENDING (-5)
+int slime_task_poll_fds(slime_task_id_t tid, const int *fds, const short *events,
+                        short *out_revents, size_t count, uint64_t deadline_ns);
+void slime_task_poll_fds_cancel(slime_task_id_t tid);
 slime_task_id_t slime_task_scope_spawn(
     slime_task_scope_t *scope,
     uint32_t frame_bytes,
@@ -274,9 +282,27 @@ slime_task_id_t slime_task_scope_spawn_fiber_guarded(
     slime_task_step_fn step,
     void *task_ctx,
     void (*discard)(void *));
+/* Spawn a compact non-fiber guarded task; on admission, step or discard owns task_ctx once. */
+slime_task_id_t slime_task_scope_spawn_guarded(
+    slime_task_scope_t *scope, uint32_t frame_bytes, const char *call_site,
+    slime_task_step_fn step, void *task_ctx, void (*discard)(void *));
 void slime_task_scope_cancel_all(slime_task_scope_t *scope);
 void slime_task_scope_set_dl(slime_task_scope_t *scope, uint64_t dl, bool to);
+/* Arm a fiber-free monotonic deadline on `scope` via the pool's timer loop. */
+bool slime_task_scope_arm_deadline(slime_task_scope_t *scope, uint64_t deadline_ns);
+/* Non-blocking bounded spawn for compact tasks: 1 admitted (*out_tid set),
+ * 0 rejected/cancelled (*out_tid=0), -1 pending (waiting on submitters), -4 OOM. */
+int slime_task_scope_poll_spawn(
+    slime_task_scope_t *scope, slime_task_id_t waiter_tid, uint32_t frame_bytes,
+    const char *call_site, slime_task_step_fn step, void *task_ctx,
+    void (*discard)(void *), bool use_fiber, slime_task_id_t *out_tid);
 uint64_t slime_task_scope_stat(slime_task_scope_t *scope, uint64_t field);
+/* Non-blocking scope join poll for compact tasks: returns SLIME_SCOPE_* (0..3),
+ * SLIME_SCOPE_PENDING (-1) after registering waiter_tid, or -4 on OOM. */
+#define SLIME_SCOPE_PENDING (-1)
+int slime_task_scope_poll_join(
+    slime_task_scope_t *scope, slime_task_id_t waiter_tid,
+    slime_task_id_t *out_trap_task, const char **out_trap_msg);
 /* In deterministic mode SLIME_SCOPE_ERR can mean pending external input.
  * Resume or cancel those tasks and join again before destroying their scope. */
 slime_scope_status_t slime_task_scope_join_all(
@@ -318,6 +344,13 @@ void slime_chan_destroy(slime_chan_t *chan);
  * The channel stays open. A failed change of deadline preserves the prior
  * registration. A failed send leaves the payload with its caller. */
 #define SLIME_CHAN_NO_MEMORY (-4)
+#define SLIME_CHAN_PENDING (-5)
+/* Multi-channel non-consuming select poll for compact tasks: returns ready index (>=0),
+ * -1 all closed/empty, -2 timed out, -3 cancelled, -4 OOM, or SLIME_CHAN_PENDING (-5). */
+int slime_chan_poll_select(
+    slime_chan_t *const *chans, size_t count, slime_task_id_t task_id,
+    bool has_deadline, uint64_t deadline_ns, uint64_t now_ns, bool cancelled);
+void slime_chan_select_disarm(slime_chan_t *const *chans, size_t count, slime_task_id_t task_id);
 /* Returns 1 = sent, 0 = parked (check slime_chan_take_send_result on wake), -1 = closed. */
 int slime_chan_poll_send(slime_chan_t *chan, slime_task_id_t task_id, const void *item);
 /* Returns 1 = send completed, 0 = still parked, -1 = closed, -2 = timed out, -3 = cancelled. */

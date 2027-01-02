@@ -1,0 +1,37 @@
+//! Extend a sampled 16-bit counter to u64 ticks, starting at its first reading. Require forward steps smaller than half the modulus, including across rollover. Equal samples are valid. Return count. Ambiguous steps or overflow leave the validated prefix. Short output fails before writing.
+
+@copy
+pub enum ClockUnwrapError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn unwrap_ticks(ticks: [u16], mut dst: [u64]) -> Result<usize, ClockUnwrapError> {
+    if dst.len() < ticks.len() { return Err(.Capacity) }
+    if ticks.len() == 0usize { return Ok(0usize) }
+    let mut count = ticks[0usize].to_u64()
+    dst[0usize] = count
+    for i in 1usize..ticks.len() {
+        let delta = (65536u64 + ticks[i].to_u64() - ticks[i - 1usize].to_u64()) % 65536u64
+        if delta >= 32768u64 { return Err(.InvalidInput) }
+        if count > 18446744073709551615u64 - delta { return Err(.Overflow) }
+        count += delta
+        dst[i] = count
+    }
+    Ok(ticks.len())
+}
+
+test "example" {
+    let mut dst = [0u64; 3]
+    assert unwrap_ticks([65535u16,0u16,7u16],mut dst)? == 3usize
+    assert dst[2usize] == 65543u64
+}
+
+test "boundaries" {
+    let mut out = [0u64; 2]
+    assert unwrap_ticks([0u16,32768u16],mut out).is_err()
+    assert unwrap_ticks([1u16,0u16],mut out).is_err()
+    assert unwrap_ticks([7u16,7u16],mut out)? == 2usize
+}

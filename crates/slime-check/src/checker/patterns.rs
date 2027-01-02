@@ -11,9 +11,9 @@ impl Checker<'_> {
     ) -> Ty {
         // Indexed patterns inspect an element in place. Non-copy payloads
         // are shared borrows, which MIR verifies cannot escape as owners.
-        if matches!(scrutinee.kind, HirExprKind::Index { .. }) {
-            self.borrowed_place_exprs.insert(scrutinee.id);
-        }
+        // A field selected from an indexed row stays in that same place.
+        // The checker propagates non_copy_index_ids through field accesses.
+        self.borrowed_place_exprs.insert(scrutinee.id);
         let previous = self.split_scrutinee.replace(scrutinee.id);
         let sc_ty = self.check_expr(scrutinee, None);
         self.split_scrutinee = previous;
@@ -23,10 +23,38 @@ impl Checker<'_> {
             _ => None,
         };
         let sc_resolved = self.tctx.resolve(&sc_ty);
+        // Only a direct built-in sum parameter can transfer an owned
+        // payload. A projected field, indexed row or view stays borrowed.
+        let source = match (&scrutinee.kind, &sc_resolved) {
+            (HirExprKind::Path { res: Resolution::Local(local), .. }, Ty::Option(_) | Ty::Result(..)) =>
+                self.sum_bindings.get(local).copied().or_else(|| {
+                    let f = self.hir.fns.get(&self.current_fn_id?)?;
+                    f.params.iter().position(|p| p.local == *local && p.mode == ParamMode::Read)
+                }),
+            _ => None,
+        };
         let scrutinee_aliases = self.view_alias_places(scrutinee);
-        let indexed = matches!(scrutinee.kind, HirExprKind::Index { .. });
-        if !indexed && matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
-            self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+        let indexed = self.non_copy_index_ids.contains(&scrutinee.id)
+            || matches!(scrutinee.kind, HirExprKind::Index { .. });
+        // Lowering also inspects non-owning parameters in place through a dereference.
+        // A take parameter belongs to this frame and cannot lend its payload back.
+        let borrowed = indexed || self.place_root_local(scrutinee).is_some_and(|root| {
+            self.current_fn_id
+                .and_then(|id| self.hir.fns.get(&id))
+                .is_some_and(|f| f.params.iter().any(|p| p.local == root && p.mode != ParamMode::Take))
+        });
+        if let Ty::Named(id, _) = &sc_resolved {
+            if !borrowed && self.hir.enums.contains_key(id) {
+                // Discriminant-only matches never bind a payload. The original
+                // storage is still owned on both success and mismatch.
+                let mut bindings = HashSet::new();
+                for arm in arms {
+                    collect_pat_locals(&arm.pattern, &mut bindings);
+                }
+                if !bindings.is_empty() || self.hir.def(*id).is_some_and(|d| d.attrs.is_linear) {
+                    self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+                }
+            }
         }
         let mut out_ty = expected
             .cloned()
@@ -40,6 +68,11 @@ impl Checker<'_> {
             let prev_match_arm = self.in_match_arm;
             self.in_match_arm = true;
             self.bind_pattern(&arm.pattern, &sc_resolved);
+            if let Some(index) = source {
+                let mut locals = HashSet::new();
+                collect_pat_locals(&arm.pattern, &mut locals);
+                self.sum_bindings.extend(locals.into_iter().map(|local| (local, index)));
+            }
             self.in_match_arm = prev_match_arm;
             let depth = self.split_owners.len();
             if let Some((owner, mutable)) = split {
@@ -71,9 +104,9 @@ impl Checker<'_> {
                     self.record_borrowed_view_pattern(&arm.pattern, &owners, None);
                 }
             }
-            // Matching an indexed row borrows non-Copy payloads in place.
+            // Matching borrowed storage binds non-Copy payloads in place.
             // Even a binding typed String can be an alias of the collection.
-            if indexed {
+            if borrowed {
                 if let Some(place) = self.extract_place_path(scrutinee) {
                     let mut bound = HashSet::new();
                     collect_pat_locals(&arm.pattern, &mut bound);
@@ -128,6 +161,8 @@ impl Checker<'_> {
             }
         }
         self.view_branches.end(&mut self.borrowed_views);
+        // Only reachable arm exits contribute a type at the join.
+        let diverges = merged_moved.is_none();
         self.moved_locals = merged_moved.unwrap_or(before_moved);
         let ty = self.tctx.zonk(&sc_resolved, true);
         if let Some(diagnostic) = check_match_exhaustiveness(
@@ -135,7 +170,7 @@ impl Checker<'_> {
         ) {
             self.diagnostics.push(diagnostic);
         }
-        out_ty
+        if diverges { Ty::Never } else { out_ty }
     }
 
     pub(crate) fn bind_positional<'t>(&mut self, span: Span, patterns: &[HirPattern], types: impl ExactSizeIterator<Item = &'t Ty>) {
@@ -280,6 +315,11 @@ impl Checker<'_> {
             HirPatternKind::Path(..) | HirPatternKind::TupleStruct { .. }
             | HirPatternKind::Struct { .. } | HirPatternKind::EnumShorthand { .. } => {
                 self.bind_constructor(pat, &resolved);
+                // MIR erases all three to u32. Preserve the namespace for
+                // shorthand constructors in nested patterns.
+                if matches!(resolved, Ty::IoError | Ty::DbError | Ty::FmtError) {
+                    self.expr_types.insert(pat.id, resolved);
+                }
             }
             HirPatternKind::Literal { lit: lit @ Literal::Int { suffix, .. }, negated } => {
                 let pattern_ty = suffix.as_deref().and_then(IntTy::from_suffix)

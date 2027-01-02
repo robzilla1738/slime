@@ -153,12 +153,103 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         self.builder.append_block_param(after_blk, types::I32);
 
         let emit_poll = |this: &mut Self, is_resume: bool| -> Result<(), String> {
+            // Re-evaluating a moved operand on resume must not zero its spilled
+            // frame slot during the initial poll (e.g. `&mut` out-refs in NetWait,
+            // ChanRecvWait, ChanSendWait). Consumed value args remain `!is_resume`.
+            let read_arg = |this: &mut Self, op: &Operand| -> Result<cranelift_codegen::ir::Value, String> {
+                let copy = match op {
+                    Operand::Move(p) => Operand::Copy(p.clone()),
+                    other => other.clone(),
+                };
+                Ok(this.eval_operand_scalar(&copy, *span)?.0)
+            };
             let sid_v = this.builder.ins().iconst(types::I32, i64::from(state_id));
             let ret_addr = match ret_slot {
                 Some(slot) => this.builder.ins().stack_addr(this.ptr_ty, slot, 0),
                 None => this.builder.ins().iconst(this.ptr_ty, 0),
             };
             let status = match kind {
+                CoroSuspendKind::Scope(id) => {
+                    let [first, rest @ ..] = args.as_slice() else {
+                        return Err("missing task scope argument".into());
+                    };
+                    let arg = read_arg(this, first)?;
+                    let extra = if let Some(second) = rest.first() {
+                        read_arg(this, second)?
+                    } else {
+                        this.builder.ins().iconst(types::I64, 0)
+                    };
+                    let fid = this.builder.ins().iconst(types::I32, i64::from(id.0));
+                    let call = this.runtime_call(
+                        Helper::CoroPollScope,
+                        &[this.ctx_ptr, fid, arg, extra, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::LockWith(callback) => {
+                    let handle = read_arg(this, &args[0])?;
+                    let extra = read_arg(this, &args[1])?;
+                    let fid = this.builder.ins().iconst(types::I32, i64::from(callback.0));
+                    let call = this.runtime_call(
+                        Helper::CoroPollLockWith,
+                        &[this.ctx_ptr, handle, fid, extra, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::LockAcquire => {
+                    let handle = read_arg(this, &args[0])?;
+                    let call = this.runtime_call(
+                        Helper::CoroPollLock, &[this.ctx_ptr, handle, sid_v],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::Select { capacity } => {
+                    let handles = read_arg(this, &args[0])?;
+                    let count = read_arg(this, &args[1])?;
+                    let dl = read_arg(this, &args[2])?;
+                    let bound = this.builder.ins().iconst(types::I32, i64::from(capacity));
+                    let call = this.runtime_call(
+                        Helper::CoroPollSelectWait,
+                        &[this.ctx_ptr, handles, count, bound, dl, sid_v, ret_addr],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
+                CoroSuspendKind::NetWait => {
+                    let Operand::FuncRef(fid) = callee else {
+                        return Err("coro NetWait must be FuncRef".into());
+                    };
+                    let Some(MirIntrinsic::NetWait { elem_ty }) =
+                        this.module.functions[fid.index()].intrinsic.clone()
+                    else {
+                        return Err("expected NetWait intrinsic".into());
+                    };
+                    let sz = type_size_abi(this.module, &elem_ty)?;
+                    let listener = read_arg(this, &args[0])?;
+                    let conns_ptr = read_arg(this, &args[1])?;
+                    let chan = read_arg(this, &args[2])?;
+                    let dl = read_arg(this, &args[3])?;
+                    let out_stream = read_arg(this, &args[4])?;
+                    let out_ready = read_arg(this, &args[5])?;
+                    let out_msg = read_arg(this, &args[6])?;
+                    let sz_v = this.builder.ins().iconst(types::I32, i64::from(sz));
+                    let call = this.runtime_call(
+                        Helper::CoroPollNetWait,
+                        &[
+                            this.ctx_ptr,
+                            listener,
+                            conns_ptr,
+                            chan,
+                            dl,
+                            out_stream,
+                            out_ready,
+                            out_msg,
+                            sz_v,
+                            sid_v,
+                            ret_addr,
+                        ],
+                    )?;
+                    this.builder.inst_results(call)[0]
+                }
                 CoroSuspendKind::ChanRecvWait => {
                     let Operand::FuncRef(fid) = callee else {
                         return Err("coro ChanRecvWait must be FuncRef".into());
@@ -169,9 +260,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         return Err("expected ChanRecvWait intrinsic".into());
                     };
                     let sz = type_size_abi(this.module, &elem_ty)?;
-                    let (h, _) = this.eval_operand_scalar(&args[0], *span)?;
-                    let (dl, _) = this.eval_operand_scalar(&args[1], *span)?;
-                    let (dst_ptr, _) = this.eval_operand_scalar(&args[2], *span)?;
+                    let h = read_arg(this, &args[0])?;
+                    let dl = read_arg(this, &args[1])?;
+                    let dst_ptr = read_arg(this, &args[2])?;
                     let sz_v = this.builder.ins().iconst(types::I32, i64::from(sz));
                     let call = this.runtime_call(
                         Helper::CoroPollRecvWait,
@@ -189,7 +280,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         return Err("expected ChanSendWait intrinsic".into());
                     };
                     let sz = type_size_abi(this.module, &elem_ty)?;
-                    let (h, _) = this.eval_operand_scalar(&args[0], *span)?;
+                    let h = read_arg(this, &args[0])?;
                     let src_ptr = if is_resume {
                         this.builder.ins().iconst(this.ptr_ty, 0)
                     } else if is_direct_arg_type(&elem_ty) {
@@ -200,8 +291,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     } else {
                         this.eval_operand_scalar(&args[1], *span)?.0
                     };
-                    let (dl, _) = this.eval_operand_scalar(&args[2], *span)?;
-                    let (rej_ptr, _) = this.eval_operand_scalar(&args[3], *span)?;
+                    let dl = read_arg(this, &args[2])?;
+                    let rej_ptr = read_arg(this, &args[3])?;
                     let sz_v = this.builder.ins().iconst(types::I32, i64::from(sz));
                     let ty_fid = if type_contains_table(this.module, &elem_ty) {
                         fid.0

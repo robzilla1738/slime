@@ -1,0 +1,58 @@
+//! Convert signed 16-bit PCM to and from G.711 µ-law bytes.
+
+@copy
+pub enum MulawError { Capacity }
+
+@no_alloc
+pub fn encode(src: [i16], mut dst: [u8]) -> Result<usize, MulawError> {
+    if dst.len() < src.len() { return Err(.Capacity) }
+    for i in 0usize..src.len() {
+        let value = src[i].to_i32() >> 2u32
+        let magnitude = if value < 0i32 { -value } else { value }
+        let mask = if value < 0i32 { 127u32 } else { 255u32 }
+        let mut biased = magnitude.to_u32() + 33u32
+        if biased > 8191u32 { biased = 8191u32 }
+        let mut exponent = 0u32
+        while biased >= 64u32 {
+            biased = biased >> 1u32
+            exponent += 1u32
+        }
+        dst[i] = (mask ^ (exponent * 16u32 + (biased / 2u32) % 16u32)).to_u8()
+    }
+    Ok(src.len())
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [i16]) -> Result<usize, MulawError> {
+    if dst.len() < src.len() { return Err(.Capacity) }
+    for i in 0usize..src.len() {
+        let code = 255u32 - src[i].to_u32()
+        let biased = 132i32 + 8i32 * (code % 16u32).to_i32()
+        let sample = (biased << ((code >> 4u32) & 7u32)) - 132i32
+        dst[i] = if code >= 128u32 { (-sample).to_i16() } else { sample.to_i16() }
+    }
+    Ok(src.len())
+}
+
+test "example" {
+    let mut codes = [0u8; 3]
+    assert encode([-32768i16, 0i16, 32767i16], mut codes)? == 3usize
+    assert codes[0usize] == 0u8 && codes[1usize] == 255u8 && codes[2usize] == 128u8
+    let mut pcm = [0i16; 3]
+    decode(codes, mut pcm)?
+    assert pcm[0usize] == -32124i16 && pcm[2usize] == 32124i16
+}
+
+test "boundaries" {
+    let mut codes = [0u8; 256]
+    for i in 0usize..256usize { codes[i] = i.to_u8() }
+    let mut pcm = [0i16; 256]
+    decode(codes, mut pcm)?
+    assert pcm[127usize] == 0i16 && pcm[255usize] == 0i16
+    encode(pcm, mut codes)?
+    for i in 0usize..256usize {
+        if i != 127usize { assert codes[i] == i.to_u8() }
+    }
+    let mut small = [42i16; 1]
+    assert decode(codes, mut small).is_err() && small[0usize] == 42i16
+}

@@ -150,6 +150,8 @@ fn local_escapes(f: &Function, ptr_local: LocalId, def_bi: usize, def_si: usize)
                                 Rvalue::EnumTag(p)
                                 | Rvalue::Len(p)
                                 | Rvalue::TableLen { table: p }
+                                | Rvalue::BufferCapacity { table: p }
+                                | Rvalue::TableMetric { table: p, .. }
                                 | Rvalue::BufferView { table: p, .. }
                                 | Rvalue::FreezeBuffer { table: p }
                                 | Rvalue::ColumnsLen { columns: p }

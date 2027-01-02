@@ -1,0 +1,5 @@
+pub fn main() {
+    let data = [194u8, 162u8]
+    assert str.view_utf8(data) == Some("¢")
+    assert str.view_utf8(data[1usize..2usize]).is_none()
+}

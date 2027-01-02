@@ -1,0 +1,47 @@
+//! Find neighbors within one or two directed edges. Exclude self and return the number of distinct ordered pairs. Output entries are zero or one. Cubic worst-case time. Use a flat row-major n by n byte matrix with n positive. Zero means no edge. Other values indicate directed edges. Provide at least n slots per vector and n squared per matrix.
+
+@copy
+pub enum GraphSquareError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn two_hops(edges: [u8], n: usize, mut out: [u8]) -> Result<usize, GraphSquareError> {
+    if n == 0usize || edges.len() / n != n || edges.len() % n != 0usize { return Err(.InvalidShape) }
+    if out.len() < edges.len() { return Err(.Capacity) }
+    let mut count = 0usize
+    for i in 0usize..n {
+        for j in 0usize..n {
+            let mut found = false
+            if i != j {
+                found = edges[i * n + j] != 0u8
+                if !found {
+                    for k in 0usize..n {
+                        if edges[i * n + k] != 0u8 && edges[k * n + j] != 0u8 {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+            if found { count += 1usize }
+            out[i * n + j] = if found { 1u8 } else { 0u8 }
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let graph = [0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let mut out = [0u8; 9]
+    assert two_hops(graph, 3usize, mut out)? == 3usize
+    assert out[2usize] == 1u8 && out[0usize] == 0u8
+}
+
+test "invalid matrix leaves output untouched" {
+    let graph = [0u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    let mut out = [0u8; 9]
+    assert two_hops(graph, 4usize, mut out).is_err()
+    assert out[0usize] == 0u8
+}

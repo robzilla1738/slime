@@ -873,6 +873,19 @@ impl FileIndex {
 
     /// Computes context-aware completions at `offset` given the file source text.
     pub fn completions_at(&self, source: &str, offset: u32) -> Vec<CompletionItem> {
+        let mut collector = CompletionCollector::new(None, None);
+        let _ = self.collect_completions_at(source, offset, &mut collector);
+        collector.finish()
+    }
+
+    /// Populates `collector` with context-aware completions at `offset`.
+    /// Returns `true` when `collector` reached its early-stop bound.
+    pub(crate) fn collect_completions_at<'a>(
+        &'a self,
+        source: &str,
+        offset: u32,
+        collector: &mut CompletionCollector<'a>,
+    ) -> bool {
         let mut off = (offset as usize).min(source.len());
         while off > 0 && !source.is_char_boundary(off) {
             off -= 1;
@@ -896,22 +909,32 @@ impl FileIndex {
                     self.push_member_completions(recv_name, &mut items);
                 }
                 if !items.is_empty() {
-                    return dedup_completions(items);
+                    let mut member_items = dedup_completions(items);
+                    if let Some(lim) = collector.limit {
+                        if member_items.len() > lim {
+                            if let Some(pre) = collector.prefix {
+                                member_items.retain(|it| label_starts_with_ci(&it.label, pre));
+                            }
+                            member_items.truncate(lim);
+                        }
+                    }
+                    collector.items = member_items;
+                    return true;
                 }
             }
         }
 
-        let mut items = Vec::new();
-
         // In-scope locals & parameters (innermost scopes first).
-        for (scope_span, locals) in self.navigation.at(offset).flat_map(|rows| rows.scopes.iter().rev()) {
+        for (scope_span, locals) in self
+            .navigation
+            .at(offset)
+            .flat_map(|rows| rows.scopes.iter().rev())
+        {
             if span_contains(*scope_span, offset) {
                 for (name, ty) in locals {
-                    items.push(CompletionItem {
-                        label: name.clone(),
-                        kind: CompletionKind::Variable,
-                        detail: Some(ty.clone()),
-                    });
+                    if collector.push(name, CompletionKind::Variable, || Some(ty.clone())) {
+                        return true;
+                    }
                 }
             }
         }
@@ -931,20 +954,16 @@ impl FileIndex {
                 SymbolKind::Variable => CompletionKind::Variable,
                 SymbolKind::Test => continue,
             };
-            items.push(CompletionItem {
-                label: sym.name.clone(),
-                kind,
-                detail: sym.detail.clone(),
-            });
+            if collector.push(&sym.name, kind, || sym.detail.clone()) {
+                return true;
+            }
         }
 
         // Keywords.
         for kw in SLIME_KEYWORDS {
-            items.push(CompletionItem {
-                label: kw.to_string(),
-                kind: CompletionKind::Keyword,
-                detail: None,
-            });
+            if collector.push(kw, CompletionKind::Keyword, || None) {
+                return true;
+            }
         }
 
         // Key built-in types & prelude functions.
@@ -974,14 +993,12 @@ impl FileIndex {
             ("clamp", "fn(x, lo, hi)"),
             ("simulate", "fn(init, tape, ticks:, params:)"),
         ] {
-            items.push(CompletionItem {
-                label: name.to_string(),
-                kind: CompletionKind::Type,
-                detail: Some(detail.to_string()),
-            });
+            if collector.push(name, CompletionKind::Type, || Some(detail.to_string())) {
+                return true;
+            }
         }
 
-        dedup_completions(items)
+        false
     }
 
     /// Computes all transitive tests affected by changes to `changed_keys`.
@@ -1591,7 +1608,13 @@ impl<'a> IndexBuilder<'a> {
                 let name = segments.join(".");
                 self.record_res(expr.span, res, &name);
             }
-            HirExprKind::EnumShorthand { args, .. } => {
+            HirExprKind::EnumShorthand { name, args } => {
+                if let Some(ty) = self.check.expr_types.get(&expr.id) {
+                    if let Some(e) = self.resolve_enum_ty(ty) {
+                        self.record_proj_dep(format!("enum_meta:{}", e.name));
+                        self.record_proj_dep(format!("variant:{}.{name}", e.name));
+                    }
+                }
                 if let Some(args) = args {
                     self.visit_call_args(args);
                 }
@@ -2475,6 +2498,96 @@ fn format_hir_type(_hir: &HirModule, ty: &HirType) -> String {
         }
         HirTypeKind::Infer => "_".to_string(),
         HirTypeKind::Error => "<error>".to_string(),
+    }
+}
+
+pub(crate) fn label_starts_with_ci(label: &str, prefix: &str) -> bool {
+    label.len() >= prefix.len()
+        && label.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Deduplicating completion accumulator that enforces the `> limit` prefix-filter
+/// contract lazily without cloning discarded candidates on huge workspaces.
+pub(crate) struct CompletionCollector<'a> {
+    seen: HashSet<&'a str>,
+    prefix: Option<&'a str>,
+    limit: Option<usize>,
+    overflowed: bool,
+    items: Vec<CompletionItem>,
+}
+
+impl<'a> CompletionCollector<'a> {
+    pub(crate) fn new(prefix: Option<&'a str>, limit: Option<usize>) -> Self {
+        let cap = limit.map_or(0, |n| n.min(256));
+        Self {
+            seen: HashSet::with_capacity(cap),
+            prefix,
+            limit,
+            overflowed: false,
+            items: Vec::with_capacity(cap),
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        label: &'a str,
+        kind: CompletionKind,
+        detail: impl FnOnce() -> Option<String>,
+    ) -> bool {
+        let Some(lim) = self.limit else {
+            if self.seen.insert(label) {
+                self.items.push(CompletionItem {
+                    label: label.to_string(),
+                    kind,
+                    detail: detail(),
+                });
+            }
+            return false;
+        };
+        if self.overflowed {
+            if let Some(pre) = self.prefix {
+                if !label_starts_with_ci(label, pre) {
+                    return false;
+                }
+            }
+            if !self.seen.insert(label) {
+                return false;
+            }
+            self.items.push(CompletionItem {
+                label: label.to_string(),
+                kind,
+                detail: detail(),
+            });
+            return self.items.len() >= lim;
+        }
+        if !self.seen.insert(label) {
+            return false;
+        }
+        if self.items.len() < lim {
+            self.items.push(CompletionItem {
+                label: label.to_string(),
+                kind,
+                detail: detail(),
+            });
+            return self.prefix.is_none() && self.items.len() == lim;
+        }
+        self.overflowed = true;
+        if let Some(pre) = self.prefix {
+            self.items.retain(|it| label_starts_with_ci(&it.label, pre));
+            if label_starts_with_ci(label, pre) && self.items.len() < lim {
+                self.items.push(CompletionItem {
+                    label: label.to_string(),
+                    kind,
+                    detail: detail(),
+                });
+            }
+            return self.items.len() >= lim;
+        }
+        true
+    }
+
+    pub(crate) fn finish(self) -> Vec<CompletionItem> {
+        self.items
     }
 }
 

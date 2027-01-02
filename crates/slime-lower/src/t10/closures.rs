@@ -425,8 +425,7 @@ impl<'a> MirLowerCtx<'a> {
         }
         let mut free_hls: Vec<HirLocal> = Vec::new();
         collect_free_locals_expr(body, &bound, &mut free_hls);
-        let mut mut_free_hls: Vec<HirLocal> = Vec::new();
-        collect_mut_free_locals_expr(body, &bound, &mut mut_free_hls);
+        let mut_free_hls = self.check.mutable_captures(self.hir, body, &bound);
 
         // Pack captured outer locals into a dedicated env struct (Copy values snapshot, owned values move).
         let mut env_fields: Vec<FieldDef> = Vec::new();

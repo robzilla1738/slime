@@ -1,0 +1,18 @@
+fn main() {
+    let mut store: Map<i32, i32> = Map.new()
+    for i in 0i32..60i32 { store.insert(i * 64i32, i) }
+    for i in 0i32..30i32 { let _ = store.remove(i * 128i32) }
+    for i in 0i32..30i32 {
+        store.insert(i * 128i32, 100i32 + i)
+        store.insert(i * 128i32 + 64i32, i)
+    }
+    let mut order = 0i32
+    for key, value in store {
+        let i = if order < 30i32 { order } else { order - 30i32 }
+        let k = if order < 30i32 { i * 128i32 + 64i32 } else { i * 128i32 }
+        let v = if order < 30i32 { i } else { i + 100i32 }
+        assert key == k && value == v
+        order += 1i32
+    }
+    println(order)
+}

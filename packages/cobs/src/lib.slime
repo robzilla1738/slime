@@ -1,0 +1,88 @@
+//! Consistent Overhead Byte Stuffing for serial packets. Pass a single frame without its trailing zero delimiter. Empty input encodes to a single code byte. Decoding accepts a final full block with or without a redundant empty block.
+
+@copy
+pub enum CobsError {
+    BufferTooSmall,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode_cobs(src: [u8], mut dst: [u8]) -> Result<usize, CobsError> {
+    if dst.len() == 0usize { return Err(.BufferTooSmall) }
+    let mut block = 0usize
+    let mut pos = 1usize
+    for i in 0usize..src.len() {
+        if pos == dst.len() { return Err(.BufferTooSmall) }
+        if src[i] == 0u8 {
+            dst[block] = (pos - block).to_u8()
+            block = pos
+            pos += 1usize
+        } else {
+            dst[pos] = src[i]
+            pos += 1usize
+            if pos - block == 255usize {
+                dst[block] = 255u8
+                if i + 1usize == src.len() { return Ok(pos) }
+                if pos == dst.len() { return Err(.BufferTooSmall) }
+                block = pos
+                pos += 1usize
+            }
+        }
+    }
+    dst[block] = (pos - block).to_u8()
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode_cobs(src: [u8], mut dst: [u8]) -> Result<usize, CobsError> {
+    if src.len() == 0usize { return Err(.InvalidInput) }
+    let mut i = 0usize
+    let mut pos = 0usize
+    while i < src.len() {
+        let code = src[i].to_usize()
+        if code == 0usize || code > src.len() - i { return Err(.InvalidInput) }
+        let end = i + code
+        i += 1usize
+        while i < end {
+            if src[i] == 0u8 { return Err(.InvalidInput) }
+            if pos == dst.len() { return Err(.BufferTooSmall) }
+            dst[pos] = src[i]
+            pos += 1usize
+            i += 1usize
+        }
+        if code != 255usize && i < src.len() {
+            if pos == dst.len() { return Err(.BufferTooSmall) }
+            dst[pos] = 0u8
+            pos += 1usize
+        }
+    }
+    Ok(pos)
+}
+
+test "full block before zero needs two more codes" {
+    let mut data = [1u8; 255]
+    data[254usize] = 0u8
+    let mut wire = [0u8; 257]
+    assert encode_cobs(data, mut wire)? == 257usize
+    assert wire[0usize] == 255u8 && wire[255usize] == 1u8 && wire[256usize] == 1u8
+    assert decode_cobs(wire, mut data)? == 255usize
+    assert data[254usize] == 0u8
+}
+
+test "seeded round trips across increasing capacities" {
+    let mut input = [0u8; 256]
+    let mut encoded = [0u8; 768]
+    let mut output = [0u8; 256]
+    let mut state = 117u32
+    let sizes = [0usize, 1usize, 2usize, 3usize, 4usize, 15usize, 32usize, 63usize, 128usize, 255usize, 256usize]
+    for case_idx in 0usize..sizes.len() {
+        let size = sizes[case_idx]
+        for i in 0usize..size {
+            state = (state * 25173u32 + 13849u32) % 65536u32
+            input[i] = (state >> 8u32).to_u8()
+        }
+        let n = encode_cobs(input[0usize..size], mut encoded)?
+        assert decode_cobs(encoded[0usize..n], mut output)? == size
+        for i in 0usize..size { assert output[i] == input[i] }
+    }
+}

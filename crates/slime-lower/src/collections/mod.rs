@@ -4,6 +4,7 @@
 //! capacities with deterministic 32-bit FNV-1a + Murmur3 hashing across all targets.
 use super::*;
 pub(crate) mod storage;
+mod utf8;
 pub(crate) mod methods;
 
 pub(crate) type BufferTypes =
@@ -21,6 +22,10 @@ pub(crate) struct Rows {
 }
 
 impl Rows {
+    pub(super) fn new_table(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
+        let (_, table_id) = ctx.ensure_table_type(elem.clone());
+        Self { at, elem, table_id }
+    }
     fn new_buffer(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
         let (_, table_id) = ctx.buffer_for_elem(elem.clone());
         Self { at, elem, table_id }
@@ -100,22 +105,7 @@ impl Rows {
         s: MirSpan,
     ) {
         if ctx.module.type_needs_drop(&self.elem) {
-            let dead = b.new_temp(self.elem.clone(), s);
-            let handle = b.value(
-                Type::Handle(self.table_id),
-                Rvalue::TableHandleAt {
-                    table: self.at.clone(),
-                    dense_index: index,
-                },
-                s,
-            );
-            b.emit(Statement::TableTake {
-                table: self.at.clone(),
-                handle,
-                swap,
-                dst: Place::local(dead),
-                span: s,
-            });
+            let dead = self.take_row(b, index, swap, s);
             b.emit(Statement::Drop {
                 place: Place::local(dead),
                 span: s,
@@ -123,6 +113,27 @@ impl Rows {
         } else {
             self.remove_raw(b, index, swap, s);
         }
+    }
+    // Transfer the row directly. A read followed by removal would deep
+    // clone recursive values on the VM before dropping the original.
+    fn take_row(&self, b: &mut BodyCtx, index: Operand, swap: bool, s: MirSpan) -> LocalId {
+        let dst = b.new_temp(self.elem.clone(), s);
+        let handle = b.value(
+            Type::Handle(self.table_id),
+            Rvalue::TableHandleAt {
+                table: self.at.clone(),
+                dense_index: index,
+            },
+            s,
+        );
+        b.emit(Statement::TableTake {
+            table: self.at.clone(),
+            handle,
+            swap,
+            dst: Place::local(dst),
+            span: s,
+        });
+        dst
     }
     fn take_remove(
         &self,
@@ -132,11 +143,10 @@ impl Rows {
         swap: bool,
         s: MirSpan,
     ) -> Operand {
-        let val = self.get(ctx, b, index.clone(), s);
-        self.remove_raw(b, index, swap, s);
-        val
+        let row = self.take_row(b, index, swap, s);
+        ctx.read_place_op(&b.func, Place::local(row))
     }
-    fn clear(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, s: MirSpan) {
+    pub(super) fn clear(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, s: MirSpan) {
         let n = self.len(b, s);
         b.dense_loop(n, s, |b, _| {
             let len = self.len(b, s);

@@ -1,0 +1,35 @@
+trait Load<P> {
+    fn measure(data: [Self], idx: usize, extra: P) -> P
+}
+
+impl Load<u64> for i32 {
+    fn measure(data: [i32], idx: usize, extra: u64) -> u64 {
+        data[idx].to_u64() + extra
+    }
+}
+
+impl Load<bool> for i32 {
+    fn measure(data: [i32], idx: usize, extra: bool) -> bool {
+        (data[idx] > 0i32) && extra
+    }
+}
+
+@copy
+struct Count { value: u32 }
+
+impl Load<u64> for Count {
+    fn measure(data: [Count], idx: usize, extra: u64) -> u64 {
+        data[idx].value.to_u64() * extra
+    }
+}
+
+fn apply<T: Copy + Sync + Load<P>, P: Sync>(data: [T], extra: P) -> P {
+    T.measure(data, 1usize, extra)
+}
+
+pub fn main() -> i32 {
+    if apply.<i32, u64>([3i32, 7i32], 4u64) != 11u64 { return 1 }
+    if !apply.<i32, bool>([2i32, 8i32], true) { return 2 }
+    if apply.<Count, u64>([Count { value: 2u32 }, Count { value: 9u32 }], 5u64) != 45u64 { return 3 }
+    0
+}

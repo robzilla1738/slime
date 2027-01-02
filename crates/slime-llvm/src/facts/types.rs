@@ -21,6 +21,8 @@ pub(crate) fn module_uses_tables(m: &Module) -> bool {
                             | Rvalue::BufferView { .. }
                             | Rvalue::FreezeBuffer { .. }
                             | Rvalue::TableLen { .. }
+                            | Rvalue::BufferCapacity { .. }
+                            | Rvalue::TableMetric { .. }
                             | Rvalue::TableContains { .. }
                             | Rvalue::TableInsert { .. }
                             | Rvalue::TableTryInsert { .. }
@@ -219,6 +221,8 @@ pub(crate) fn collect_used_table_elem_types(
             Rvalue::BufferView { table, .. }
             | Rvalue::FreezeBuffer { table }
             | Rvalue::TableLen { table }
+            | Rvalue::BufferCapacity { table }
+            | Rvalue::TableMetric { table, .. }
             | Rvalue::TableContains { table, .. }
             | Rvalue::TableInsert { table, .. }
             | Rvalue::TableTryInsert { table, .. }
@@ -495,6 +499,8 @@ pub(crate) fn collect_funcrefs_in_rvalue(rv: &Rvalue, out: &mut std::collections
         | Rvalue::SliceOffset { .. }
         | Rvalue::ReadGlobal(_)
         | Rvalue::TableLen { .. }
+        | Rvalue::BufferCapacity { .. }
+        | Rvalue::TableMetric { .. }
         | Rvalue::BufferView { .. }
         | Rvalue::FreezeBuffer { .. }
         | Rvalue::ColumnsLen { .. }

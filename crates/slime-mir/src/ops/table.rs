@@ -441,6 +441,8 @@ complex_ops!(
         (32, Rvalue::ColumnsIntoTable { .. }, "rvalue.columns_into_table", "(Columns<E>, TableId) -> Table<E>", &[TrapCode::OutOfMemory, TrapCode::GenerationExhausted], EFF_ALLOC, "Move columns store into generational table.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (33, Rvalue::Alloc { .. }, "rvalue.alloc", "(Type, U32) -> &mut T", &[TrapCode::OutOfMemory, TrapCode::IntegerOverflow], EFF_ALLOC, "Explicit heap allocation returning owned mutable ref.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
         (34, Rvalue::HandleParts(_), "rvalue.handle_parts", "Handle<T> -> (U32, U32, U32)", &[], OpEffects::PURE, "Extract (table_id, slot, generation) from a generational handle.", BackendSupportMatrix::ALL, "l03_recursive_structures"),
+        (35, Rvalue::BufferCapacity { .. }, "rvalue.buffer_capacity", "Buffer<E> -> U32", &[], OpEffects::PURE, "Read the allocated capacity of a dense vector or string in elements.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
+        (36, Rvalue::TableMetric { .. }, "rvalue.table_metric", "Table<E> -> U32", &[], OpEffects::PURE, "Read capacity, reusable or retired slots, or growth count.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
     ]
 );
 
@@ -468,7 +470,7 @@ complex_ops!(
         (15, Statement::ColumnsRemove { .. }, "stmt.columns_remove", "(mut Columns<E>, U32, Option<mut E>)", &[TrapCode::OutOfBounds], EFF_WRITE, "Order-preserving remove from columns store.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (16, Statement::ColumnsSwapRemove { .. }, "stmt.columns_swap_remove", "(mut Columns<E>, U32, Option<mut E>)", &[TrapCode::OutOfBounds], EFF_WRITE, "O(1) swap-remove from columns store.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (17, Statement::ColumnsRetainMut { .. }, "stmt.columns_retain_mut", "(mut Columns<E>, FuncId, Vec<Operand>)", &[], EFF_WRITE, "Filter columns rows in place preserving survivor order.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
-        (18, Statement::ColumnsWithAt { .. }, "stmt.columns_with_at", "(Columns<E>, U32, bool, FuncId, Vec<Operand>, Option<mut R>)", &[TrapCode::OutOfBounds], EFF_WRITE, "Scoped borrow callback over one columns row.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
+        (18, Statement::ColumnsWithAt { .. }, "stmt.columns_with_at", "((Columns<E>, U32) | (Table<E>, Handle<E>), bool, FuncId, Vec<Operand>, Option<mut R>)", &[TrapCode::OutOfBounds, TrapCode::StaleHandle], EFF_WRITE, "Scoped borrow callback over one SoA row.", BackendSupportMatrix::ALL, "conformance::feature.types_collections"),
         (19, Statement::Swap { .. }, "stmt.swap", "(mut Place<T>, mut Place<T>)", &[TrapCode::OutOfBounds], EFF_WRITE, "Swap contents of two matching mutable places.", BackendSupportMatrix::ALL, "conformance::feature.ownership_move_copy"),
         (20, Statement::CapabilityCall { .. }, "stmt.capability_call", "(cap, method, args, dst)", &[TrapCode::MissingCapability, TrapCode::Panic], EFF_CAP, "Dispatch explicit capability operation.", PARTIAL_LLVM_CAP, "conformance::feature.caps_uses_with"),
         (21, Statement::Print { .. }, "stmt.print", "(PrintFormat, Option<Operand>, bool)", &[], EFF_WRITE_NO_TRAP, "Format scalar or text to stdout/host print sink.", BackendSupportMatrix::ALL, "conformance::library.builtin.builtin.println.free"),
@@ -562,6 +564,11 @@ complex_ops!(
         (56, MirIntrinsic::ChanSelectWait, "intrinsic.chan_select_wait", "(&U64, U64, U64) -> I32", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_SUSPEND, "Wait across channels for readiness, close, deadline, or cancellation.", BackendSupportMatrix::ALL, "s07_select"),
         (57, MirIntrinsic::SecretMarkBuf, "intrinsic.secret_mark_buf", "(&mut Table) -> ()", &[], EFF_WRITE_NO_TRAP, "Mark a heap buffer as carrying secret bytes for volatile zeroing on free/realloc/remove.", BackendSupportMatrix::ALL, "d05_secret_closure"),
         (58, MirIntrinsic::TaskScopeStat, "intrinsic.task_scope_stat", "(U64, U64) -> U64", &[TrapCode::StaleHandle, TrapCode::Panic], EFF_TRAP, "Read task scope snapshot field (active/parked/completed/cancelled/is_cancelled/is_timed_out/limit/deadline_ns).", BackendSupportMatrix::ALL, "s07_task_scope_inspect"),
+        (59, MirIntrinsic::HeapAllocs, "intrinsic.heap_allocs", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe runtime heap allocation count in program order.", BackendSupportMatrix::ALL, "heap_allocs"),
+        (60, MirIntrinsic::HeapBytes, "intrinsic.heap_bytes", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe successful heap allocation bytes in program order.", BackendSupportMatrix::ALL, "heap_bytes"),
+        (61, MirIntrinsic::VmSteps, "intrinsic.vm_steps", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe interpreter steps in program order or zero in compiled code.", BackendSupportMatrix::ALL, "vm_steps"),
+        (62, MirIntrinsic::BufferCopies, "intrinsic.buffer_copies", "() -> U64", &[], EFF_WRITE_NO_TRAP, "Observe independent buffer copies in program order.", BackendSupportMatrix::ALL, "buffer_copies"),
+        (63, MirIntrinsic::HandleSlot { .. }, "intrinsic.handle_slot", "(U64, mut Option<T>) -> U64", &[], EFF_ALLOC, "Transfer a typed owned value through a checked, exclusive slot.", BackendSupportMatrix::ALL, "typed_handles"),
     ]
 );
 

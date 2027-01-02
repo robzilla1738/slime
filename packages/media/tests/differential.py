@@ -453,14 +453,26 @@ def test_webp(cli: str, tmp: Path) -> None:
     run_cli(cli, tmp, ["webp-decode", str(wp_pal), str(opal)])
     assert opal.read_bytes() == pal_im.tobytes(), "WebP VP8L palette mismatch"
 
-    # Lossy VP8: probe succeeds, decode explicitly returns UnsupportedCodec
+    # Lossy VP8: decoded by pure-Slime RFC 6386 keyframe decoder (compare against dwebp -nofancy / PIL).
     wp_lossy = tmp / "wp_lossy.webp"
     run(["cwebp", "-quiet", "-q", "80", str(src), "-o", str(wp_lossy)])
     res = run_cli(cli, tmp, ["webp-probe", str(wp_lossy)])
     assert b"OK 43x31" in res.stdout
-    check_expect_err(cli, ["webp-decode", "wp_lossy.webp", "x"], "UnsupportedCodec", "webp lossy", cwd=tmp)
+    olossy = tmp / "wp_lossy.rgba"
+    res_d = run_cli(cli, tmp, ["webp-decode", str(wp_lossy), str(olossy)])
+    assert res_d.returncode == 0 and b"OK 43x31" in res_d.stdout, (res_d.stdout, res_d.stderr)
+    got_lossy = olossy.read_bytes()
+    if shutil.which("dwebp"):
+        ref_png = tmp / "wp_lossy_ref.png"
+        run(["dwebp", "-quiet", "-nofancy", str(wp_lossy), "-o", str(ref_png)])
+        ref_lossy = Image.open(ref_png).convert("RGBA").tobytes()
+    else:
+        ref_lossy = Image.open(wp_lossy).convert("RGBA").tobytes()
+    assert len(got_lossy) == len(ref_lossy) == 43 * 31 * 4
+    mae = sum(abs(a - b) for a, b in zip(got_lossy, ref_lossy)) / len(ref_lossy)
+    assert mae < 2.0, f"WebP VP8 lossy MAE={mae:.3f}"
 
-    print("PASS webp (VP8L lossless byte-exact gradient+alpha+palette vs PIL/cwebp, VP8 probed + honest UnsupportedCodec)")
+    print(f"PASS webp (VP8L lossless byte-exact gradient+alpha+palette vs PIL/cwebp, VP8 keyframe MAE={mae:.3f})")
 
 
 def test_svg(cli: str, tmp: Path) -> None:
@@ -590,6 +602,22 @@ def test_wav_and_flac(cli: str, tmp: Path) -> None:
     print("PASS wav & flac (PCM16, float32 NaN/Inf sanitized, roundtrip, real ffmpeg FLAC exact match, CRC-16 check)")
 
 
+def check_red_avif(cli: str, tmp: Path) -> None:
+    """Compare a 64x48 red still to the external decoder before color conversion."""
+    probe = run_cli(cli, tmp, ["avif-probe", "t.avif"])
+    assert b"OK 64x48" in probe.stdout, probe.stdout
+    ff = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp / "t.avif"), "-frames:v", "1"]
+    reference = run(ff + ["-c:v", "rawvideo", "-f", "rawvideo", "-"]).stdout
+    run(ff + ["-c:v", "copy", "-f", "obu", str(tmp / "red.obu")])
+    run_cli(cli, tmp, ["av1-still", "red.obu", "red.planes"])
+    assert reference and reference == (tmp / "red.planes").read_bytes()
+    run_cli(cli, tmp, ["avif-decode", "t.avif", "red.rgba"])
+    pixels = (tmp / "red.rgba").read_bytes()
+    assert len(pixels) == 64 * 48 * 4
+    assert min(pixels[0::4]) > 220 and max(pixels[1::4]) < 32 and max(pixels[2::4]) < 32
+    assert min(pixels[3::4]) == 255
+
+
 def test_mp3_opus_video(cli: str, tmp: Path) -> None:
     if not shutil.which("ffmpeg"):
         print("SKIP mp3/opus/video (ffmpeg missing)")
@@ -634,10 +662,8 @@ def test_mp3_opus_video(cli: str, tmp: Path) -> None:
         avif = tmp / "t.avif"
         r = run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x48:d=0.04", "-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", str(avif)], check=False)
         if r.returncode == 0 and avif.exists():
-            ra = run_cli(cli, tmp, ["avif-probe", str(avif)])
-            assert b"OK 64x48" in ra.stdout, ra.stdout
-            check_expect_err(cli, ["avif-decode", "t.avif"], "UnsupportedCodec", "avif decode", cwd=tmp)
-            print("PASS avif (real ffmpeg libaom-av1 probed + OBUs parsed + honest UnsupportedCodec)")
+            check_red_avif(cli, tmp)
+            print("PASS avif (libaom-av1 planes matched FFmpeg, verified red RGBA output)")
 
     # Extra adversarial AVIF/MP4/WebM/AVI/Opus/MP3/SVG checks
     def box(tag: bytes, body: bytes) -> bytes:
@@ -663,7 +689,8 @@ def test_mp3_opus_video(cli: str, tmp: Path) -> None:
     avif_syn.write_bytes(ftyp + meta + box(b"mdat", obu_seq))
     ra_syn = run_cli(cli, tmp, ["avif-probe", "syn.avif"])
     assert b"OK 32x24 obus=1 seq=1" in ra_syn.stdout, ra_syn.stdout
-    check_expect_err(cli, ["avif-decode", "syn.avif"], "UnsupportedCodec", "avif syn decode", cwd=tmp)
+    # AV1 decoding is implemented; this synthetic 3-byte zeroed sequence-header-only OBU has no valid header/frame.
+    check_expect_err(cli, ["avif-decode", "syn.avif"], "InvalidData", "avif syn decode", cwd=tmp)
 
     # MP4 64-bit overflow box + depth bomb
     bad_mp4 = tmp / "bad64.mp4"

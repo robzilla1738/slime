@@ -215,7 +215,7 @@ impl<'a> WrapperGen<'a> {
                 let l32 = self.tmp();
                 let l64 = self.tmp();
                 let _ = writeln!(self.body, "  {dp} = load ptr, ptr {ptr}");
-                let _ = writeln!(self.body, "  {lp} = getelementptr %slime.Table, ptr {ptr}, i32 0, i32 1");
+                let _ = writeln!(self.body, "  {lp} = getelementptr %slime.Buffer, ptr {ptr}, i32 0, i32 1");
                 let _ = writeln!(self.body, "  {l32} = load i32, ptr {lp}");
                 let _ = writeln!(self.body, "  {l64} = zext i32 {l32} to i64");
                 let _ = writeln!(self.body, "  call void @__slime_cli_fmt_bytes(i32 {is_err}, ptr {dp}, i64 {l64})");

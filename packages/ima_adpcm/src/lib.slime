@@ -1,0 +1,53 @@
+//! Decode one mono IMA ADPCM payload to signed 16-bit PCM.
+
+@copy
+pub enum ImaError { InvalidIndex, Capacity }
+
+const STEP: [i32; 89] = [
+    7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,
+    66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,
+    371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,
+    1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,
+    5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,
+    18500,20350,22385,24623,27086,29794,32767,
+]
+
+@no_alloc
+pub fn decode(src: [u8], predictor: i16, index: u8, mut dst: [i16]) -> Result<usize, ImaError> {
+    if index > 88u8 { return Err(.InvalidIndex) }
+    if src.len() > dst.len() / 2usize { return Err(.Capacity) }
+    let mut level = index.to_i32()
+    let mut value = predictor.to_i32()
+    for i in 0usize..(src.len() * 2usize) {
+        let code = (src[i / 2usize] >> ((i % 2usize) * 4usize).to_u32()) & 15u8
+        let step = STEP[level.to_usize()]
+        let mut delta = step / 8i32
+        if code & 4u8 != 0u8 { delta += step }
+        if code & 2u8 != 0u8 { delta += step / 2i32 }
+        if code & 1u8 != 0u8 { delta += step / 4i32 }
+        if code >= 8u8 { value -= delta } else { value += delta }
+        value = value.clamp(-32768i32, 32767i32)
+        dst[i] = value.to_i16()
+        let magnitude = (code & 7u8).to_i32()
+        if magnitude < 4i32 { level -= 1i32 } else { level += 2i32 * (magnitude - 3i32) }
+        level = level.clamp(0i32, 88i32)
+    }
+    Ok(src.len() * 2usize)
+}
+
+test "example" {
+    let mut pcm = [0i16; 2]
+    assert decode([0x07u8], 0i16, 0u8, mut pcm)? == 2usize
+    assert pcm[0usize] == 11i16 && pcm[1usize] == 13i16
+}
+
+test "boundaries" {
+    let mut pcm = [99i16; 2]
+    assert decode([1u8], 0i16, 89u8, mut pcm).is_err()
+    assert decode([1u8, 2u8], 0i16, 1u8, mut pcm).is_err()
+    assert pcm[0usize] == 99i16
+    decode([0x77u8], 30000i16, 88u8, mut pcm)?
+    assert pcm[0usize] == 32767i16 && pcm[1usize] == 32767i16
+    decode([0xffu8], -30000i16, 88u8, mut pcm)?
+    assert pcm[0usize] == -32768i16 && pcm[1usize] == -32768i16
+}

@@ -85,7 +85,7 @@ fn recorded_heap_only_instruments_known_slime_helpers() {
 #[test]
 fn recorded_heap_tracks_requested_process_bytes_and_preserves_malloc_abi() {
     let mut ir = String::from("declare void @__slime_trap(i32)\n");
-    crate::emit::emit_native_allocator(&mut ir, false);
+    crate::emit::emit_native_allocator(&mut ir, false, Default::default());
     assert!(!ir.contains("slime_runtime_record_"));
     ir.push_str(
         r#"

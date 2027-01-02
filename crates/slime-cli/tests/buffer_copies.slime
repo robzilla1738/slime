@@ -1,0 +1,16 @@
+pub fn main() -> i32 {
+    let before = buffer_copies()
+    let mut a: Vec<u32> = Vec.with_capacity(8usize)
+    a.push(42u32)
+    let empty: Vec<u8> = Vec.new()
+    let blank = empty.clone()
+    if blank.len()!=0usize || buffer_copies()!=before { return 1i32 }
+    let mut b = a.clone()
+    b[0usize] = 5u32
+    if a[0usize]!=42u32 || b[0usize]!=5u32 || buffer_copies()!=before+1u64 { return 2i32 }
+    let mut outer: Vec<Vec<u32>> = Vec.new()
+    outer.push(take b)
+    let second = outer.clone()
+    if second[0usize][0usize]!=5u32 || buffer_copies()!=before+3u64 { return 3i32 }
+    0i32
+}

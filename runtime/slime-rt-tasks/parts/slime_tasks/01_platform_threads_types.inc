@@ -200,10 +200,14 @@ typedef struct st_task_entry_t {
     bool use_fiber;
     bool fiber_started;
     bool permit_reserved;
+    bool waiting_submit;
+    bool step_on_cancel;
     uint8_t chan_wait;
     st_fiber_t *fiber;
     slime_lock_t *waiting_lock;
     slime_chan_t *waiting_chan;
+    slime_task_scope_t *waiting_scope;
+    struct st_io_wait_t *io_wait;
     slime_task_frame_t frame;
     slime_task_step_fn step;
     void *task_ctx;
@@ -249,6 +253,7 @@ typedef struct st_scope_waiter_t {
     slime_task_id_t tid;
     struct st_scope_waiter_t *next;
     bool notified;
+    bool heap;
 } st_scope_waiter_t;
 
 struct slime_task_scope_t {
@@ -265,7 +270,8 @@ struct slime_task_scope_t {
     bool closed_world;
     bool deadlocked;
     bool cancelled;
-    bool has_trap, timed_out;
+    bool has_trap, timed_out, dl_active;
+    struct slime_task_scope_t *dl_prev, *dl_next;
     slime_task_id_t trap_task;
     const char *trap_msg;
     uint8_t *trap_bytes;
@@ -325,3 +331,4 @@ struct slime_task_pool_t {
 
     slime_chan_t *first_chan;
     slime_chan_t *last_chan;
+    slime_task_scope_t *dl_scopes;

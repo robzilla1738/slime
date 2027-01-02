@@ -1,0 +1,40 @@
+//! Convert u32 audio block sizes into cumulative end times in u64 nanoseconds. Carry fractional nanoseconds across blocks and round each endpoint down. Positive u32 sample rate. Return count. An overflow leaves completed timestamps, other errors write nothing.
+
+@copy
+pub enum SampleClockError {
+    Overflow,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn boundaries(sizes: [u32], rate: u32, mut dst: [u64]) -> Result<usize, SampleClockError> {
+    if rate == 0u32 { return Err(.InvalidInput) }
+    if dst.len() < sizes.len() { return Err(.Capacity) }
+    let mut carry = 0u64
+    let mut total = 0u64
+    for i in 0usize..sizes.len() {
+        let scaled = sizes[i].to_u64() * 1000000000u64 + carry
+        let delta = scaled / rate.to_u64()
+        if total > 18446744073709551615u64 - delta { return Err(.Overflow) }
+        carry = scaled % rate.to_u64()
+        total += delta
+        dst[i] = total
+    }
+    Ok(sizes.len())
+}
+
+test "example" {
+    let mut dst = [0u64; 3]
+    assert boundaries([1u32,1u32,1u32],3u32,mut dst)? == 3usize
+    assert dst[0usize] == 333333333u64 && dst[2usize] == 1000000000u64
+}
+
+test "boundaries" {
+    let mut out = [0u64; 5]
+    let sizes = [4294967295u32; 5]
+    assert boundaries(sizes,0u32,mut out).is_err()
+    assert boundaries(sizes,1u32,mut out).is_err()
+    assert boundaries(sizes,4294967295u32,mut out)? == 5usize
+    assert out[4usize] == 5000000000u64
+}

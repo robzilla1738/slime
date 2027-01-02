@@ -3666,6 +3666,20 @@ impl SlimeDb {
         entry.index.completions_at(&entry.text, offset)
     }
 
+    pub(crate) fn collect_completions_into<'a>(
+        &'a self,
+        file: FileId,
+        offset: u32,
+        collector: &mut crate::index::CompletionCollector<'a>,
+    ) -> bool {
+        let Some(entry) = self.files.get(&file) else {
+            return true;
+        };
+        entry
+            .index
+            .collect_completions_at(&entry.text, offset, collector)
+    }
+
     /// Returns all test names registered in `file`.
     pub fn all_tests(&self, file: FileId) -> Vec<String> {
         self.files

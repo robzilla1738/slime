@@ -22,7 +22,12 @@ pub struct ProtoTag {
 
 @no_alloc
 pub fn zigzag_encode_i64(v: i64) -> u64 {
-    ((v << 1u32) ^ (v >> 63u32)).to_u64()
+    if v < 0i64 {
+        let m = 0i64.wrapping_sub(v).wrapping_sub(1i64)
+        (m.to_u64() << 1u32) | 1u64
+    } else {
+        v.to_u64() << 1u32
+    }
 }
 
 @no_alloc
@@ -40,7 +45,7 @@ pub fn encode_varint(v_in: u64, mut out: [u8], pos_in: usize) -> Result<usize, P
             out[pos] = (v).to_u8()
             return Ok(pos + 1usize)
         }
-        out[pos] = (((v).to_u8()) & 127u8) | 128u8
+        out[pos] = ((v & 127u64).to_u8()) | 128u8
         v = v >> 7u32
         pos = pos + 1usize
     }
@@ -109,7 +114,7 @@ pub fn decode_fixed32(src: [u8], pos: usize) -> Result<(u32, usize), ProtoError>
 @no_alloc
 pub fn encode_fixed64(v: u64, mut out: [u8], pos: usize) -> Result<usize, ProtoError> {
     if pos + 8usize > out.len() { return Err(ProtoError.BufferFull) }
-    for k in 0usize..8usize { out[pos + k] = (v >> (k * 8usize).to_u32()).to_u8() }
+    for k in 0usize..8usize { out[pos + k] = ((v >> (k * 8usize).to_u32()) & 255u64).to_u8() }
     Ok(pos + 8usize)
 }
 
@@ -182,4 +187,27 @@ test "rejects field zero and overlong varints" {
     assert encode_tag(0u32, WIRE_VARINT, mut buf, 0usize).is_err()
     let bad: [u8; 10] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
     assert decode_varint(bad, 0usize).is_err()
+}
+
+test "zigzag covers full i64 and u64 boundaries without trapping" {
+    let i64_min = -9223372036854775807i64 - 1i64
+    let i64_max = 9223372036854775807i64
+    let u64_max = 18446744073709551615u64
+    let cases: [(i64, u64); 10] = [
+        (0i64, 0u64),
+        (-1i64, 1u64),
+        (1i64, 2u64),
+        (-2i64, 3u64),
+        (4611686018427387903i64, 9223372036854775806u64),
+        (-4611686018427387904i64, 9223372036854775807u64),
+        (4611686018427387904i64, 9223372036854775808u64),
+        (-4611686018427387905i64, 9223372036854775809u64),
+        (i64_max, u64_max - 1u64),
+        (i64_min, u64_max),
+    ]
+    for i in 0usize..10usize {
+        let (s, u) = cases[i]
+        assert zigzag_encode_i64(s) == u
+        assert zigzag_decode_i64(u) == s
+    }
 }

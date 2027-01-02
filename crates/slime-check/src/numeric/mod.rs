@@ -325,6 +325,22 @@ impl Checker<'_> {
                 Ty::Bool
             }
             BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    if let (Ty::VecList(a), Ty::VecList(b) | Ty::Array(b, _) | Ty::Slice(b))
+                        | (Ty::Array(a, _) | Ty::Slice(a), Ty::VecList(b)) = (&l, &r)
+                    {
+                        if !self.tctx.unify(a, b) {
+                            self.type_mismatch(span, a, b);
+                        } else if !derive::supports_partial_eq(self.hir, &self.tctx.resolve(a)) {
+                            self.diagnostics.push(
+                                Diagnostic::error("vector elements must support equality")
+                                    .with_code("E0302")
+                                    .with_primary(span, "element type does not implement PartialEq"),
+                            );
+                        }
+                        return Ty::Bool;
+                    }
+                }
                 if matches!(
                     (&l, &r),
                     (Ty::String, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::String)

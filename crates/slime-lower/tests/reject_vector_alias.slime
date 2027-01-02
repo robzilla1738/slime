@@ -1,0 +1,9 @@
+fn change(mut v:Vec<u32>)->Vec<u32> {
+    for i in 1u32..255u32 {v.push(i)}
+    Vec.new()
+}
+pub fn main()->i32 {
+    let mut v:Vec<u32> = [0u32]
+    if v == change(mut v) { return 1i32 }
+    0i32
+}

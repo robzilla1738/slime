@@ -3,7 +3,6 @@
 //! Never relaxes checked integer overflow or IEEE-754 floating-point semantics:
 //! only selects legal hardware instruction sets and canonical ABI datalayouts.
 
-use std::process::Command;
 use std::sync::OnceLock;
 
 use crate::emit::{CodegenError, Target};
@@ -331,12 +330,14 @@ pub fn canonical_datalayout(target: Target, triple: &str) -> Option<&'static str
             "riscv32",
             "linux" | "android" | "freebsd" | "none",
             "gnu" | "musl" | "android" | "freebsd" | "elf" | "",
-        ) => "riscv32-unknown-linux-gnu",
+        )
+        | ("riscv32", "", "elf") => "riscv32-unknown-linux-gnu",
         (
             "arm32" | "thumb",
             "linux" | "android" | "freebsd" | "none",
             "gnu" | "musl" | "android" | "freebsd" | "eabi" | "eabihf" | "elf" | "",
-        ) => "armv7-unknown-linux-gnueabihf",
+        )
+        | ("arm32" | "thumb", "", "eabi" | "eabihf") => "armv7-unknown-linux-gnueabihf",
         ("wasm32", "" | "wasi", "unknown" | "wasip1" | "wasip2" | "") => "wasm32-unknown-unknown",
         ("wasm64", "" | "wasi", "unknown" | "wasip1" | "wasip2" | "") => "wasm64-unknown-unknown",
         _ => return None,
@@ -351,7 +352,11 @@ fn probe_clang_target(triple: &str, cpu_flag: Option<&str>, simd128: bool) -> (S
     use std::io::Write;
     use std::process::Stdio;
 
-    let mut cmd = Command::new("clang");
+    let Ok(mut cmd) = crate::compiler::command("clang") else {
+        // This optional probe cannot emit an artifact. The driver reports
+        // the configuration error before compiling or linking anything.
+        return (default_cpu_name(triple).to_owned(), Vec::new());
+    };
     cmd.args(["-target", triple]);
     if let Some(flag) = cpu_flag {
         cmd.arg(flag);
@@ -462,5 +467,66 @@ pub fn resolve_target_cpu(
         requested: requested.as_str().to_owned(),
         cpu,
         features,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::targets::{lookup_target, validate_link_mode, LinkMode};
+
+    #[test]
+    fn canonical_datalayout_covers_tier2_tier3_and_bare_triples() {
+        let cases = [
+            ("x86_64-unknown-freebsd", "x86_64-unknown-freebsd"),
+            ("x86_64-unknown-freebsd15.0", "x86_64-unknown-freebsd"),
+            ("aarch64-unknown-freebsd", "aarch64-unknown-freebsd"),
+            ("aarch64-unknown-freebsd14.0", "aarch64-unknown-freebsd"),
+            ("armv7-unknown-freebsd-eabihf", "armv7-unknown-linux-gnueabihf"),
+            ("x86_64-linux-android", "x86_64-linux-android"),
+            ("x86_64-linux-android24", "x86_64-linux-android"),
+            ("aarch64-linux-android", "aarch64-linux-android"),
+            ("aarch64-linux-android35", "aarch64-linux-android"),
+            ("armv7-linux-androideabi", "armv7-linux-androideabi"),
+            ("armv7a-linux-androideabi24", "armv7-linux-androideabi"),
+            ("riscv32-unknown-linux-gnu", "riscv32-unknown-linux-gnu"),
+            ("riscv32-unknown-linux-musl", "riscv32-unknown-linux-gnu"),
+            ("riscv32-unknown-none-elf", "riscv32-unknown-none-elf"),
+            ("riscv32-unknown-elf", "riscv32-unknown-none-elf"),
+            ("armv7-unknown-linux-gnueabihf", "armv7-unknown-linux-gnueabihf"),
+            ("armv7-unknown-linux-musleabihf", "armv7-unknown-linux-musleabihf"),
+            ("armv7-unknown-unknown-eabi", "armv7-unknown-linux-gnueabihf"),
+            ("thumbv7em-none-eabihf", "thumbv7em-none-eabihf"),
+            ("thumbv7em-unknown-eabi", "thumbv7em-none-eabihf"),
+            ("thumbv7m-none-eabi", "thumbv6m-none-eabi"),
+            ("thumbv6m-none-eabi", "thumbv6m-none-eabi"),
+            ("wasm64-unknown-unknown", "wasm64-unknown-unknown"),
+            ("wasm64-unknown-wasip1", "wasm64-unknown-unknown"),
+            ("wasm64-unknown-wasip2", "wasm64-unknown-unknown"),
+            ("wasm64-wasi", "wasm64-unknown-unknown"),
+        ];
+        for (triple, canonical_id) in cases {
+            let expected = lookup_target(canonical_id)
+                .expect("registered canonical target")
+                .data_layout;
+            assert_eq!(
+                canonical_datalayout(Target::Native, triple),
+                Some(expected),
+                "unexpected datalayout for {triple}"
+            );
+        }
+        // Verify link-mode rules stay intact for Tier 2/3 descriptors.
+        let freebsd = lookup_target("x86_64-unknown-freebsd").expect("freebsd");
+        assert!(validate_link_mode(freebsd, LinkMode::Dynamic).is_ok());
+        assert!(validate_link_mode(freebsd, LinkMode::Static).is_ok());
+        let android = lookup_target("aarch64-linux-android").expect("android");
+        assert!(validate_link_mode(android, LinkMode::Dynamic).is_ok());
+        assert!(validate_link_mode(android, LinkMode::Static).is_err());
+        let thumb = lookup_target("thumbv7em-none-eabihf").expect("thumb");
+        assert!(validate_link_mode(thumb, LinkMode::Static).is_ok());
+        assert!(validate_link_mode(thumb, LinkMode::Dynamic).is_err());
+        let wasm64 = lookup_target("wasm64-unknown-unknown").expect("wasm64");
+        assert!(validate_link_mode(wasm64, LinkMode::Static).is_ok());
+        assert!(validate_link_mode(wasm64, LinkMode::Dynamic).is_err());
     }
 }

@@ -230,7 +230,11 @@ impl Checker<'_> {
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
                 ))
             }
-            Ty::Slice(_) | Ty::ColumnsView { .. } | Ty::Fn { .. } | Ty::Tape(_) | Ty::Run(_, _) | Ty::Branch(_, _, _) => {
+            // A slice field contains a shared descriptor. The containing
+            // view or enum retains its source loans on each copy. Writable
+            // borrows instead require uniqueness even inside a variant.
+            Ty::Slice(_) => None,
+            Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::Fn { .. } | Ty::Tape(_) | Ty::Run(_, _) | Ty::Branch(_, _, _) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` is not `Copy`", ty.display(self.hir)),

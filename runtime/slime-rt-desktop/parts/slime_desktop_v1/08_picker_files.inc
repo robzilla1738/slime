@@ -748,6 +748,11 @@ static slime_io_err_t open_dialog_common(
         f->name = dup_cstr(ctx->replay_save_name ? ctx->replay_save_name : "");
         if (!f->name) return SLIME_IO_ERR_NO_SPACE;
         ctx->has_replay_save = 0;
+    } else if (ctx->kind == SLIME_DESKTOP_BACKEND_HEADLESS &&
+               (ctx->options & SLIME_DESKTOP_FLAG_VIRTUAL_PICKER)) {
+        /* Queued responses take priority. Only copy a display name. Never
+         * populate f->path or register a grant from an application hint. */
+        f->name = dup_cstr(path_basename(default_name ? default_name : ""));
     } else {
 #if defined(SLIME_HAS_SDL3)
         if (!ctx->sdl_ready) return SLIME_IO_ERR_CANCELLED;

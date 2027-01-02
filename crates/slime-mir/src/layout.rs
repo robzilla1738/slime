@@ -74,6 +74,21 @@ fn type_size_align_inner(
             LayoutRule::Wasm32Abi => Some((8, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
+        // Dense sequences have no generational slots or sparse-index metadata.
+        // Their owner stores a data pointer and four 32-bit fields (length,
+        // capacity, table ID, secret flag) on both targets.
+        Type::Table(id)
+            if module
+                .table_types
+                .get(id.index())
+                .is_some_and(|def| def.buffer.is_some()) =>
+        {
+            match rule {
+                LayoutRule::Abi => Some((24, 8)),
+                LayoutRule::Wasm32Abi => Some((20, 4)),
+                LayoutRule::Std140 | LayoutRule::Std430 => None,
+            }
+        }
         Type::Table(_) => match rule {
             LayoutRule::Abi => Some((72, 8)),
             LayoutRule::Wasm32Abi => Some((48, 4)),
@@ -1454,4 +1469,31 @@ pub fn derive_layout_observability(
     }
 
     obs
+}
+
+/// Width of an allocated value in the portable ABI. Opaque handles occupy a word.
+pub fn allocation_width(module: &Module, ty: &Type) -> u64 {
+    u64::from(type_size_align(module, ty, LayoutRule::Abi).map_or(8, |(size, _)| size))
+}
+
+/// Total requested slab size on construction or replacement. Dense buffers pack
+/// narrow elements, while stable tables also allocate slots and a dense index.
+pub fn table_requested_bytes(module: &Module, table_id: u32, capacity: u32) -> u64 {
+    let elem = module.tables[table_id as usize].elem_type;
+    let ty = &module.table_types[elem.index()];
+    let row = if ty.buffer.is_some() {
+        let shape = module.buffer_narrow_shape(elem);
+        let stride = shaped_size_align(module, &ty.elem_ty, LayoutRule::Abi, shape.as_ref())
+            .and_then(|(size, align)| checked_align_up(size, align));
+        u64::from(stride.unwrap_or(8).max(1))
+    } else {
+        let payload = match &ty.elem_ty {
+            Type::Struct(id) => module.structs[id.index()].fields.iter()
+                .map(|f| allocation_width(module, &f.ty))
+                .fold(0, u64::saturating_add),
+            other => allocation_width(module, other),
+        };
+        payload.saturating_add(u64::from(STABLE_SLOT_BYTES + STABLE_D2S_BYTES_PER_ROW))
+    };
+    row.saturating_mul(u64::from(capacity))
 }

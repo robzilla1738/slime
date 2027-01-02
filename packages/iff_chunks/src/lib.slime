@@ -1,0 +1,55 @@
+//! Index a big-endian IFF chunk stream without copying its payloads.
+
+@copy
+pub enum IffChunksError { InvalidData, Capacity }
+
+@no_alloc
+fn word(src: [u8], at: usize) -> u32 {
+    let mut value = 0u32
+    for i in 0usize..4usize { value = (value << 8u32) | src[at + i].to_u32() }
+    value
+}
+
+@no_alloc
+fn entry(src: [u8], pos: usize) -> Result<(usize,usize,usize), IffChunksError> {
+    if src.len() - pos < 8usize { return Err(.InvalidData) }
+    let start = pos + 8usize
+    let size = word(src, pos + 4usize).to_usize()
+    let pad = size % 2usize
+    if size > src.len() - start || pad > src.len() - start - size { return Err(.InvalidData) }
+    Ok((start,size,start + size + pad))
+}
+
+@no_alloc
+pub fn chunks(src: [u8], mut dst: [usize]) -> Result<usize, IffChunksError> {
+    let mut pos = 0usize
+    let mut count = 0usize
+    while pos < src.len() {
+        let (_, _, next) = entry(src, pos)?
+        if dst.len() - count < 2usize { return Err(.Capacity) }
+        count += 2usize
+        pos = next
+    }
+    pos = 0usize
+    for i in 0usize..(count / 2usize) {
+        let (start, length, next) = entry(src, pos)?
+        dst[2usize * i] = start
+        dst[2usize * i + 1usize] = length
+        pos = next
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut spans = [0usize; 2]
+    let src = [78u8,65u8,77u8,69u8,0u8,0u8,0u8,1u8,97u8,0u8]
+    assert chunks(src,mut spans)? == 2usize
+    assert spans[0usize] == 8usize && spans[1usize] == 1usize
+}
+
+test "boundaries" {
+    let mut spans = [19usize; 4]
+    assert chunks([65u8,65u8,65u8,65u8,0u8,0u8,0u8,1u8,42u8],mut spans).is_err()
+    assert chunks([255u8;8],mut spans).is_err()
+    assert chunks([0u8;9],mut spans).is_err() && spans[0usize] == 19usize
+}

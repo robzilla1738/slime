@@ -1,0 +1,42 @@
+//! Read consecutive 0x8100 and 0x88a8 VLAN headers after the two Ethernet addresses. Write raw tag control words in wire order and return their count. The low twelve bits hold the VLAN ID. Require the final type or length field. Truncation and short output leave the completed prefix.
+
+@copy
+pub enum VlanStackError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn word(data: [u8], i: usize) -> u16 {
+    data[i].to_u16() * 256u16 + data[i+1usize].to_u16()
+}
+
+@no_alloc
+pub fn tags(frame: [u8], mut dst: [u16]) -> Result<usize, VlanStackError> {
+    if frame.len() < 14usize { return Err(.InvalidInput) }
+    let mut i = 12usize
+    let mut n = 0usize
+    while frame.len()-i >= 2usize {
+        let tag = word(frame,i)
+        if tag != 0x8100u16 && tag != 0x88a8u16 { return Ok(n) }
+        if frame.len()-i < 4usize { return Err(.InvalidInput) }
+        if n >= dst.len() { return Err(.Capacity) }
+        dst[n] = word(frame,i+2usize)
+        n += 1usize
+        i += 4usize
+    }
+    Err(.InvalidInput)
+}
+
+test "example" {
+    let mut out = [0u16; 1]
+    let frame = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,129u8,0u8,0u8,42u8,8u8,0u8]
+    assert tags(frame,mut out)? == 1usize
+    assert out[0usize] == 42u16
+}
+
+test "boundaries" {
+    let mut out = [0u16; 1]
+    assert tags([0u8; 14],mut out)? == 0usize
+    assert tags([0u8; 13],mut out).is_err()
+}

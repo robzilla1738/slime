@@ -249,7 +249,7 @@ impl<'a> Parser<'a> {
                     line,
                 }));
             }
-            let (ty, _, _) = self.parse_decl_specs()?;
+            let (mut ty, _, _) = self.parse_decl_specs()?;
             // Skip function-pointer typedef `typedef ret (*name)(args);`.
             if self.check_sym("(") && matches!(self.peek(1).map(|t| &t.kind), Some(TokKind::Sym("*"))) {
                 let name = self.peek(2).and_then(|t| match &t.kind {
@@ -262,6 +262,7 @@ impl<'a> Parser<'a> {
                 self.skip_to_semi();
                 return Ok(None);
             }
+            ty.ptr_depth += self.parse_ptr_stars();
             let alias = self.expect_ident().unwrap_or_default();
             if !alias.is_empty() {
                 self.typedef_names.insert(alias.clone());
@@ -340,6 +341,7 @@ impl<'a> Parser<'a> {
         };
         self.skip_to_semi();
         Ok(Some(Item::Global {
+            is_static,
             name,
             ty: base_ty,
             init,
@@ -547,6 +549,25 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let (base_ty, _, _) = self.parse_decl_specs()?;
+            if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
+                let nested = self.parse_struct_body()?;
+                let ptr_depth = self.parse_ptr_stars();
+                if let TokKind::Ident(fname) = &self.cur().kind {
+                    let fname = fname.clone();
+                    self.pos += 1;
+                    let mut fty = base_ty;
+                    fty.ptr_depth += ptr_depth;
+                    fty.array_dims = self.parse_array_dims();
+                    fields.push((fname, fty));
+                } else {
+                    for (n, mut fty) in nested {
+                        fty.is_union |= base_ty.is_union;
+                        fields.push((n, fty));
+                    }
+                }
+                self.skip_to_semi();
+                continue;
+            }
             loop {
                 let mut fty = base_ty.clone();
                 fty.ptr_depth += self.parse_ptr_stars();
@@ -586,6 +607,9 @@ impl<'a> Parser<'a> {
             };
             vars.push((vname, val));
             if !self.eat_sym(",") {
+                break;
+            }
+            if self.check_sym("}") {
                 break;
             }
         }
@@ -801,6 +825,11 @@ impl<'a> Parser<'a> {
 
     fn parse_local_decl(&mut self, line: usize) -> Result<Stmt, (usize, String)> {
         let (mut base_ty, _, _) = self.parse_decl_specs()?;
+        if base_ty.is_enum && self.check_sym("{") {
+            let variants = self.parse_enum_body()?;
+            self.expect_sym(";")?;
+            return Ok(Stmt::Enum(variants, line));
+        }
         if (base_ty.is_struct || base_ty.is_union) && self.check_sym("{") {
             let _fields = self.parse_struct_body()?;
             if base_ty.base.is_empty() {
@@ -848,7 +877,7 @@ impl<'a> Parser<'a> {
         if decls.len() == 1 {
             Ok(decls.into_iter().next().unwrap_or(Stmt::Empty(line)))
         } else {
-            Ok(Stmt::Block(decls, line))
+            Ok(Stmt::Declarations(decls))
         }
     }
 
@@ -970,38 +999,13 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Expr, (usize, String)> {
         let line = self.line();
         if self.eat_kw("sizeof") {
-            let mut raw = String::new();
+            let start = self.pos;
             if self.check_sym("(") {
-                let start = self.pos;
                 self.skip_balanced("(", ")");
-                let mut prev_word = false;
-                for t in &self.toks[start..self.pos] {
-                    match &t.kind {
-                        TokKind::Ident(s) | TokKind::Int(s) => {
-                            if prev_word {
-                                raw.push(' ');
-                            }
-                            raw.push_str(s);
-                            prev_word = true;
-                        }
-                        TokKind::Sym(s) => {
-                            if *s == "*" && prev_word {
-                                raw.push(' ');
-                            }
-                            raw.push_str(s);
-                            prev_word = false;
-                        }
-                        _ => {}
-                    }
-                }
             } else {
-                let e = self.parse_unary()?;
-                raw = match e {
-                    Expr::Ident(name, _) => name,
-                    other => format!("{other:?}"),
-                };
+                let _ = self.parse_unary()?;
             }
-            return Ok(Expr::Sizeof(raw, line));
+            return Ok(Expr::Sizeof(format_sizeof_tokens(&self.toks[start..self.pos]), line));
         }
         // C cast `(type)expr`.
         if self.check_sym("(") && self.looks_like_cast() {
@@ -1063,7 +1067,7 @@ impl<'a> Parser<'a> {
                                     | TokKind::Float(_)
                                     | TokKind::Char(_)
                                     | TokKind::Str(_)
-                                    | TokKind::Sym("(" | "-" | "+" | "!" | "~" | "*" | "&")
+                                    | TokKind::Sym("(" | "{" | "-" | "+" | "!" | "~" | "*" | "&")
                             )
                         );
                     }
@@ -1141,12 +1145,14 @@ impl<'a> Parser<'a> {
         if self.eat_sym("{") {
             let mut elems = Vec::new();
             while !self.is_eof() && !self.check_sym("}") {
-                // Skip optional designated initializer `.field = `.
                 if self.eat_sym(".") {
-                    let _ = self.expect_ident();
-                    self.eat_sym("=");
+                    let line = self.line();
+                    let name = self.expect_ident()?;
+                    self.expect_sym("=")?;
+                    elems.push(Expr::Designated(name, Box::new(self.parse_assign_expr()?), line));
+                } else {
+                    elems.push(self.parse_assign_expr()?);
                 }
-                elems.push(self.parse_assign_expr()?);
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1183,4 +1189,67 @@ impl<'a> Parser<'a> {
             other => Err((line, format!("expected C expression, got {other:?}"))),
         }
     }
+}
+
+/// Parse a complete brace macro as an initializer, never a source file.
+pub(super) fn initializer(body: &str) -> Option<Vec<Expr>> {
+    let lexed = super::lex::tokenize(body).ok()?;
+    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new() };
+    let Expr::InitList(values, _) = parser.parse_assign_expr().ok()? else { return None };
+    parser.is_eof().then_some(values)
+}
+
+/// Parse a `sizeof(...)` operand as a C expression for LP64 layout evaluation.
+pub(super) fn parse_sizeof_expr(raw: &str) -> Option<Expr> {
+    let lexed = super::lex::tokenize(raw).ok()?;
+    let mut parser = Parser { toks: &lexed.tokens, pos: 0, typedef_names: BTreeSet::new() };
+    let expr = parser.parse_unary().ok()?;
+    parser.is_eof().then_some(expr)
+}
+
+fn format_sizeof_tokens(toks: &[Token]) -> String {
+    let mut raw = String::new();
+    let mut prev_word = false;
+    for t in toks {
+        match &t.kind {
+            TokKind::Ident(s) | TokKind::Int(s) | TokKind::Float(s) => {
+                if prev_word {
+                    raw.push(' ');
+                }
+                raw.push_str(s);
+                prev_word = true;
+            }
+            TokKind::Str(s) => {
+                raw.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => raw.push_str("\\\""),
+                        '\\' => raw.push_str("\\\\"),
+                        '\n' => raw.push_str("\\n"),
+                        '\r' => raw.push_str("\\r"),
+                        '\t' => raw.push_str("\\t"),
+                        '\0' => raw.push_str("\\0"),
+                        c => raw.push(c),
+                    }
+                }
+                raw.push('"');
+                prev_word = false;
+            }
+            TokKind::Char(s) => {
+                raw.push('\'');
+                raw.push_str(s);
+                raw.push('\'');
+                prev_word = false;
+            }
+            TokKind::Sym(s) => {
+                if *s == "*" && prev_word {
+                    raw.push(' ');
+                }
+                raw.push_str(s);
+                prev_word = false;
+            }
+            TokKind::Eof => {}
+        }
+    }
+    raw
 }

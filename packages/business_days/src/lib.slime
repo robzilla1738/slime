@@ -1,0 +1,67 @@
+//! Count working days in each flat half-open start,end pair of i32 days since 1970-01-01. Pass a u8 weekday mask (Monday bit 0 through Sunday bit 6) and strictly increasing i32 holiday days. Return count of i64 results. Reject invalid masks, holidays or ranges. Invalid ranges may leave earlier results.
+
+@copy
+pub enum BusinessDaysError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn work(day: i64, mask: u8) -> bool {
+    let weekday = ((day + 3i64) % 7i64 + 7i64) % 7i64
+    (mask.to_u32() & (1u32 << weekday.to_u32())) != 0u32
+}
+
+@no_alloc
+fn lower_bound(values: [i32], query: i32) -> usize {
+    let mut lo = 0usize
+    let mut hi = values.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        if values[mid] < query { lo = mid + 1usize } else { hi = mid }
+    }
+    lo
+}
+
+@no_alloc
+pub fn counts(spans: [i32], mask: u8, holidays: [i32], mut dst: [i64]) -> Result<usize, BusinessDaysError> {
+    if spans.len() % 2usize != 0usize || mask >= 128u8 { return Err(.InvalidInput) }
+    for i in 1usize..holidays.len() {
+        if holidays[i] <= holidays[i - 1usize] { return Err(.InvalidInput) }
+    }
+    let n = spans.len() / 2usize
+    if dst.len() < n { return Err(.Capacity) }
+    let mut weekly = 0i64
+    for d in 0i64..7i64 { if work(d,mask) { weekly += 1i64 } }
+    for i in 0usize..n {
+        let start = spans[i * 2usize]
+        let end = spans[i * 2usize + 1usize]
+        if end < start { return Err(.InvalidInput) }
+        let length = end.to_i64() - start.to_i64()
+        let mut total = (length / 7i64) * weekly
+        for j in 0i64..(length % 7i64) {
+            if work(start.to_i64() + j,mask) { total += 1i64 }
+        }
+        let mut pos = lower_bound(holidays,start)
+        while pos < holidays.len() && holidays[pos] < end {
+            if work(holidays[pos].to_i64(),mask) { total -= 1i64 }
+            pos += 1usize
+        }
+        dst[i] = total
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut out = [0i64; 1]
+    assert counts([0i32,7i32],31u8,[1i32,2i32],mut out)? == 1usize
+    assert out[0usize] == 4i64
+}
+
+test "boundaries" {
+    let mut out = [0i64; 1]
+    assert counts([-7i32,0i32],127u8,[-7i32,0i32],mut out)? == 1usize
+    assert out[0usize] == 6i64
+    assert counts([1i32,1i32],1u8,[1i32,1i32],mut out).is_err()
+    assert counts([2i32,1i32],1u8,[1i32],mut out).is_err()
+}

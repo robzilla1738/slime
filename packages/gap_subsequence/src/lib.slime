@@ -1,0 +1,55 @@
+//! Find every start admitting a possibly noncontiguous match in byte order, with its earliest exclusive end. Writes start and end pairs in ascending start order. Reject empty patterns. A reverse dynamic scan needs one scratch cell per pattern byte and O(input length times pattern length) time. Returns written slots. Output stays intact if short.
+
+@copy
+pub enum GapSubsequenceError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn align(data: [u8], pattern: [u8], mut scratch: [usize], mut dst: [usize]) -> Result<usize, GapSubsequenceError> {
+    if pattern.len() == 0usize { return Err(.InvalidInput) }
+    if scratch.len() < pattern.len() { return Err(.Capacity) }
+    let mut used = 0usize
+    let mut pos = 0usize
+    for pass in 0usize..2usize {
+        for j in 0usize..pattern.len() { scratch[j] = 0usize }
+        let mut i = data.len()
+        while i > 0usize {
+            i -= 1usize
+            for j in 0usize..pattern.len() {
+                if pattern[j] == data[i] {
+                    scratch[j] = if j + 1usize == pattern.len() { i + 1usize } else { scratch[j + 1usize] }
+                }
+            }
+            if data[i] == pattern[0usize] && scratch[0usize] != 0usize {
+                if pass == 0usize {
+                    if dst.len() - used < 2usize { return Err(.Capacity) }
+                    used += 2usize
+                } else {
+                    pos -= 2usize
+                    dst[pos] = i
+                    dst[pos + 1usize] = scratch[0usize]
+                }
+            }
+        }
+        pos = used
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut out = [0usize; 4]
+    let mut scratch = [0usize; 2]
+    assert align("aabba".as_bytes(), "ab".as_bytes(), mut scratch, mut out)? == 4usize
+    assert out[0usize] == 0usize && out[1usize] == 3usize && out[2usize] == 1usize && out[3usize] == 3usize
+}
+
+test "boundaries" {
+    let mut out = [7usize; 2]
+    let mut scratch = [0usize; 2]
+    assert align([1u8], "".as_bytes(), mut scratch, mut out).is_err()
+    assert align([1u8, 1u8, 1u8], [1u8, 1u8], mut scratch, mut out).is_err()
+    assert out[0usize] == 7usize
+    assert align([1u8], [1u8, 1u8], mut scratch, mut out)? == 0usize
+}

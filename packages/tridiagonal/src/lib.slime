@@ -1,0 +1,64 @@
+//! Solve a real tridiagonal linear system without pivoting. For n positive, pass the lower diagonal (n−1), main diagonal (n), upper diagonal (n−1), right side (n) and two n-element buffers for solution and scratch. A zero pivot is an error. Use well-conditioned systems such as strictly diagonally dominant matrices. Use finite binary64 inputs. Invalid data and arithmetic overflow return errors. Scratch and output buffers may change before an error.
+
+@copy
+pub enum TridiagonalError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+fn finite(x: f64) -> bool {
+    (x.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+}
+
+@no_alloc
+pub fn solve(lower: [f64], diagonal: [f64], upper: [f64], rhs: [f64], mut x: [f64], mut work: [f64]) -> Result<(), TridiagonalError> {
+    let n = diagonal.len()
+    if n == 0usize || rhs.len() != n || lower.len() != n-1usize || upper.len() != n-1usize {
+        return Err(.InvalidShape)
+    }
+    if x.len() < n || work.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let mut pivot = diagonal[i]
+        let mut value = rhs[i]
+        if !finite(pivot) || !finite(value) { return Err(.InvalidInput) }
+        if i > 0usize {
+            let j = i-1usize
+            if !finite(lower[j]) { return Err(.InvalidInput) }
+            pivot -= lower[j]*work[j]
+            value -= lower[j]*x[j]
+        }
+        if !finite(pivot) { return Err(.Overflow) }
+        if pivot == 0.0f64 { return Err(.InvalidInput) }
+        if i+1usize < n {
+            if !finite(upper[i]) { return Err(.InvalidInput) }
+            work[i] = upper[i]/pivot
+            if !finite(work[i]) { return Err(.Overflow) }
+        }
+        x[i] = value/pivot
+        if !finite(x[i]) { return Err(.Overflow) }
+    }
+    let mut i = n-1usize
+    while i > 0usize {
+        i -= 1usize
+        x[i] -= work[i]*x[i+1usize]
+        if !finite(x[i]) { return Err(.Overflow) }
+    }
+    Ok(())
+}
+
+test "example" {
+    let mut x = [0.0f64; 2]
+    let mut work = [0.0f64; 2]
+    solve([1.0f64], [2.0f64,2.0f64], [1.0f64], [4.0f64,5.0f64], mut x, mut work)?
+    assert x[0usize] == 1.0f64 && x[1usize] == 2.0f64
+}
+
+test "invalid inputs and bounds" {
+    let mut x = [0.0f64; 2]
+    let mut work = [0.0f64; 2]
+    assert solve([1.0f64],[1.0f64,1.0f64],[1.0f64],[2.0f64,2.0f64],mut x,mut work).is_err()
+    assert solve([0.0f64],[1.0f64],[1.0f64],[2.0f64],mut x,mut work).is_err()
+}

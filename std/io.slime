@@ -996,6 +996,203 @@ fn pow10_exact_f64(k: i32) -> f64 {
 /// malformed exponents, and finite overflow to infinity.
 @no_alloc
 pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    parse_decimal_token(bytes, start, end, .Strict, false)
+}
+
+/// Parses a finite decimal with optional sign and optional integer digits
+/// before a decimal fraction. Accepts +3, .5 and -.5e2. A decimal point
+/// must have a digit after it. Error offsets refer to the original input.
+@no_alloc
+pub fn parse_signed_decimal_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    parse_decimal_token(bytes, start, end, .Signed, false)
+}
+
+/// Parses the signed decimal grammar directly at binary32 precision.
+/// No intermediate binary64 rounding is applied to the input.
+@no_alloc
+pub fn parse_signed_f32_slice(bytes: [u8], start: usize, end: usize) -> Result<f32, NumParseError> {
+    let value = parse_decimal_token(bytes, start, end, .Signed, true)?
+    Ok(value.to_f32())
+}
+
+// A decimal midpoint between two binary64 values is a 54-bit integer
+// times a power of two, with exponent >= -1075. Thus it has fewer than
+// 800 significant decimal digits. Beyond that prefix, a nonzero tail
+// only changes an exact tie. The largest denominator is 10^1123, so 128
+// little-endian base-2^32 words leave room for normalization and carry.
+@no_alloc
+fn decimal_mul_add(mut a: [u32], used: usize, factor: u64, add: u64) -> usize {
+    let mut carry = add
+    for i in 0usize..used {
+        let x = a[i].to_u64() * factor + carry
+        a[i] = (x & 0xffffffffu64).to_u32()
+        carry = x >> 32u32
+    }
+    if carry == 0u64 { return used }
+    a[used] = carry.to_u32()
+    used + 1usize
+}
+
+@no_alloc
+fn decimal_scale(mut a: [u32], used: usize, exponent: i32) -> usize {
+    let mut rem = exponent
+    let mut n = used
+    while rem >= 9i32 {
+        n = decimal_mul_add(mut a, n, 1000000000u64, 0u64)
+        rem -= 9i32
+    }
+    if rem > 0i32 {
+        n = decimal_mul_add(mut a, n, pow10_u64_small(rem.to_u32()), 0u64)
+    }
+    n
+}
+
+@no_alloc
+fn decimal_ge(a: [u32], n: usize, b: [u32], m: usize) -> bool {
+    if n != m { return n > m }
+    let mut i = n
+    while i > 0usize {
+        i -= 1usize
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    true
+}
+
+@no_alloc
+fn decimal_subtract(mut a: [u32], n: usize, b: [u32], m: usize) -> usize {
+    let mut borrow = 0u64
+    for i in 0usize..n {
+        let digit = if i < m { b[i].to_u64() } else { 0u64 }
+        let x = 0x100000000u64 + a[i].to_u64() - digit - borrow
+        borrow = 1u64 - (x >> 32u32)
+        a[i] = (x & 0xffffffffu64).to_u32()
+    }
+    let mut used = n
+    while used > 0usize && a[used - 1usize] == 0u32 { used -= 1usize }
+    used
+}
+
+// Generate exactly the significand bits that fit the destination, plus
+// one guard bit. The remaining fraction and decimal tail decide the tie.
+@no_alloc
+fn decimal_bits(bytes: [u8], first: usize, end: usize, order: i32, narrow: bool) -> u64 {
+    let mut a = [0u32; 128]
+    let mut b = [0u32; 128]
+    let mut n = 0usize
+    let mut m = 1usize
+    b[0usize] = 1u32
+    let mut count = 0i32
+    let mut tail = false
+    for i in first..end {
+        if bytes[i] == 46u8 { continue }
+        let d = ascii_digit_u64(bytes[i])
+        if count < 800i32 {
+            n = decimal_mul_add(mut a, n, 10u64, d)
+            count += 1i32
+        } else if d != 0u64 {
+            tail = true
+            break
+        }
+    }
+    let scale = order + 1i32 - count
+    if scale > 0i32 { n = decimal_scale(mut a, n, scale) }
+    if scale < 0i32 { m = decimal_scale(mut b, m, -scale) }
+
+    let mut e = 0i32
+    while decimal_ge(a, n, b, m) {
+        let shift = if n > m + 1usize { 31u32 } else { 1u32 }
+        m = decimal_mul_add(mut b, m, 1u64 << shift, 0u64)
+        e += shift.to_i32()
+    }
+    while !decimal_ge(a, n, b, m) {
+        let shift = if m > n + 1usize { 31u32 } else { 1u32 }
+        n = decimal_mul_add(mut a, n, 1u64 << shift, 0u64)
+        e -= shift.to_i32()
+    }
+
+    let bias = if narrow { 127i32 } else { 1023i32 }
+    let width = if narrow { 23i32 } else { 52i32 }
+    let mut bits = width + 1i32
+    if e < 1i32 - bias {
+        bits -= 1i32 - bias - e
+        if bits < 0i32 { return 0u64 }
+        e = 1i32 - bias
+    }
+    if e > bias { return (2i32 * bias + 1i32).to_u64() << width.to_u32() }
+    let mut sig = 0u64
+    while bits > 0i32 {
+        sig = sig << 1u32
+        if decimal_ge(a, n, b, m) {
+            sig += 1u64
+            n = decimal_subtract(mut a, n, b, m)
+        }
+        n = decimal_mul_add(mut a, n, 2u64, 0u64)
+        bits -= 1i32
+    }
+    if decimal_ge(a, n, b, m) && (tail || (sig & 1u64) != 0u64 || !decimal_ge(b, m, a, n)) {
+        sig += 1u64
+    }
+    ((e + bias - 1i32).to_u64() << width.to_u32()) + sig
+}
+
+@no_alloc
+fn decimal_magnitude(bytes: [u8], first: usize, end: usize, mantissa: u64, digits: i64,
+                     order: i64, narrow: bool, start: usize) -> Result<f64, NumParseError> {
+    if digits == 0i64 || order < -324i64 || (narrow && order < -46i64) { return Ok(0.0f64) }
+    if order > 308i64 || (narrow && order > 38i64) {
+        return Err(NumParseError { offset: start, kind: .Overflow })
+    }
+    // When both operands are exact one hardware operation rounds once.
+    let scale = order + 1i64 - digits
+    if digits <= 18i64 && scale >= -22i64 && scale <= 22i64 && mantissa <= 9007199254740992u64 {
+        let factor = pow10_exact_f64(if scale < 0i64 { (-scale).to_i32() } else { scale.to_i32() })
+        let x = u64_to_f64(mantissa)
+        if !narrow {
+            return Ok(if scale < 0i64 { x / factor } else { x * factor })
+        }
+        if scale >= -10i64 && scale <= 10i64 && mantissa <= 16777216u64 {
+            let r = if scale < 0i64 { x.to_f32() / factor.to_f32() } else { x.to_f32() * factor.to_f32() }
+            return Ok(r.to_f64())
+        }
+    }
+    let encoded = decimal_bits(bytes, first, end, order.to_i32(), narrow)
+    let value = if narrow { f32.from_bits(encoded.to_u32()).to_f64() } else { f64.from_bits(encoded) }
+    if !is_finite_f64(value) {
+        return Err(NumParseError { offset: start, kind: .Overflow })
+    }
+    Ok(value)
+}
+
+/// Parses an IEEE token at binary32 precision. Accepts an optional sign,
+/// a trailing decimal point, and case-insensitive nan, inf and infinity.
+/// Overflow produces a signed infinity. Whitespace is not consumed.
+@no_alloc
+pub fn parse_ieee_f32_slice(bytes: [u8], start: usize, end: usize) -> Result<f32, NumParseError> {
+    let value = parse_decimal_token(bytes, start, end, .Ieee, true)?
+    Ok(value.to_f32())
+}
+
+/// As parse_ieee_f32_slice, with direct binary64 rounding.
+@no_alloc
+pub fn parse_ieee_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    parse_decimal_token(bytes, start, end, .Ieee, false)
+}
+
+enum DecimalGrammar { Strict, Signed, Ieee }
+
+@no_alloc
+fn decimal_word(bytes: [u8], pos: usize, end: usize, word: str) -> bool {
+    if end - pos != word.len() { return false }
+    let expected = word.as_bytes()
+    for i in 0usize..expected.len() {
+        if (bytes[pos + i] | 32u8) != expected[i] { return false }
+    }
+    true
+}
+
+@no_alloc
+fn parse_decimal_token(bytes: [u8], start: usize, end: usize, grammar: DecimalGrammar, narrow: bool) -> Result<f64, NumParseError> {
+    let signed_fraction = grammar != .Strict
     if start >= end || end > bytes.len() {
         return Err(NumParseError { offset: start, kind: .Empty })
     }
@@ -1009,166 +1206,80 @@ pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, Num
         return Err(NumParseError { offset: start, kind: .InvalidDigit })
     }
 
-    // Must have at least one integer digit.
+    if signed_fraction && !neg && bytes[pos] == 43u8 {
+        pos += 1usize
+        if pos == end { return Err(NumParseError { offset: pos, kind: .InvalidDigit }) }
+    }
+    if grammar == .Ieee {
+        if decimal_word(bytes, pos, end, "nan") {
+            let nan = f64.from_bits(0x7ff8000000000000u64)
+            return Ok(if neg { -nan } else { nan })
+        }
+        if decimal_word(bytes, pos, end, "inf") || decimal_word(bytes, pos, end, "infinity") {
+            let inf = f64.from_bits(0x7ff0000000000000u64)
+            return Ok(if neg { -inf } else { inf })
+        }
+    }
     let first_d = ascii_digit_u64(bytes[pos])
-    if first_d >= 10u64 {
+    if first_d >= 10u64 && !(signed_fraction && bytes[pos] == 46u8) {
         return Err(NumParseError { offset: pos, kind: .InvalidDigit })
     }
 
     let mut mantissa = 0u64
-    let mut sig_digits = 0u32
-    let mut rounded_extra = false
-    let mut dec_exp = 0
-
-    // Integer digits.
+    let mut digits = 0i64
+    let mut fraction = 0i64
+    let mut first = pos
+    let mut point = false
     while pos < end {
         let d = ascii_digit_u64(bytes[pos])
-        if d >= 10u64 {
+        if d < 10u64 {
+            if point { fraction += 1i64 }
+            if d != 0u64 || digits > 0i64 {
+                if digits == 0i64 { first = pos }
+                if digits < 18i64 { mantissa = mantissa * 10u64 + d }
+                digits += 1i64
+            }
+        } else if !point && bytes[pos] == 46u8 {
+            point = true
+            if (grammar != .Ieee || first_d >= 10u64) &&
+                (pos + 1usize >= end || ascii_digit_u64(bytes[pos + 1usize]) >= 10u64) {
+                return Err(NumParseError { offset: pos + 1usize, kind: .InvalidDigit })
+            }
+        } else {
             break
         }
-        if sig_digits == 0u32 && d == 0u64 {
-            // Skip leading zeros.
-            pos = pos + 1usize
-            continue
-        }
-        if sig_digits < 18u32 {
-            mantissa = mantissa * 10u64 + d
-            sig_digits = sig_digits + 1u32
-        } else {
-            if !rounded_extra {
-                if d >= 5u64 {
-                    mantissa = mantissa + 1u64
-                }
-                rounded_extra = true
-            }
-            if dec_exp < 10000 {
-                dec_exp = dec_exp + 1
-            }
-        }
-        pos = pos + 1usize
+        pos += 1usize
     }
-
-    // Optional fractional part.
-    if pos < end && bytes[pos] == 46u8 {
-        pos = pos + 1usize
-        if pos >= end || ascii_digit_u64(bytes[pos]) >= 10u64 {
-            return Err(NumParseError { offset: pos, kind: .InvalidDigit })
-        }
-        while pos < end {
-            let d = ascii_digit_u64(bytes[pos])
-            if d >= 10u64 {
-                break
-            }
-            if sig_digits == 0u32 && d == 0u64 {
-                if dec_exp > -10000 {
-                    dec_exp = dec_exp - 1
-                }
-                pos = pos + 1usize
-                continue
-            }
-            if sig_digits < 18u32 {
-                mantissa = mantissa * 10u64 + d
-                sig_digits = sig_digits + 1u32
-                if dec_exp > -10000 {
-                    dec_exp = dec_exp - 1
-                }
-            } else if !rounded_extra {
-                if d >= 5u64 {
-                    mantissa = mantissa + 1u64
-                }
-                rounded_extra = true
-            }
-            pos = pos + 1usize
-        }
-    }
-
-    // Optional exponent part.
+    let limit = pos
+    let mut order = digits - fraction - 1i64
     if pos < end && (bytes[pos] == 101u8 || bytes[pos] == 69u8) {
-        pos = pos + 1usize
-        if pos >= end {
-            return Err(NumParseError { offset: pos, kind: .InvalidExponent })
-        }
-        let mut exp_neg = false
-        if bytes[pos] == 45u8 {
-            exp_neg = true
-            pos = pos + 1usize
-        } else if bytes[pos] == 43u8 {
-            pos = pos + 1usize
-        }
+        pos += 1usize
+        let minus = pos < end && bytes[pos] == 45u8
+        if minus || (pos < end && bytes[pos] == 43u8) { pos += 1usize }
         if pos >= end || ascii_digit_u64(bytes[pos]) >= 10u64 {
             return Err(NumParseError { offset: pos, kind: .InvalidExponent })
         }
-        let mut exp_val = 0
+        let mut exponent = 0i64
         while pos < end {
             let d = ascii_digit_i64(bytes[pos])
-            if d < 0i64 {
-                break
-            }
-            if exp_val < 10000 {
-                let d32 = match i64_to_i32_checked(d) {
-                    Ok(x) => x,
-                    Err(_) => 0,
-                }
-                exp_val = exp_val * 10 + d32
-            }
-            pos = pos + 1usize
+            if d < 0i64 { break }
+            // Once the exponent exceeds any slice length its sign decides the range.
+            if exponent < 10000000000i64 { exponent = exponent * 10i64 + d }
+            pos += 1usize
         }
-        if exp_neg {
-            dec_exp = dec_exp - exp_val
-        } else {
-            dec_exp = dec_exp + exp_val
-        }
+        if minus { order -= exponent } else { order += exponent }
     }
-
-    // Must consume the entire slice.
     if pos != end {
         return Err(NumParseError { offset: pos, kind: .InvalidDigit })
     }
-
-    // Zero preserves negative zero sign.
-    if mantissa == 0u64 {
-        let z = 0.0f64
-        if neg {
-            return Ok(-z)
-        }
-        return Ok(z)
+    let val = match decimal_magnitude(bytes, first, limit, mantissa, digits, order, narrow, start) {
+        Ok(magnitude) => magnitude,
+        Err(err) => {
+            if grammar != .Ieee || err.kind != .Overflow { return Err(err) }
+            f64.from_bits(0x7ff0000000000000u64)
+        },
     }
-
-    let mut val = u64_to_f64(mantissa)
-    if dec_exp > 0 {
-        let mut rem_exp = dec_exp
-        while rem_exp >= 22 {
-            val = val * 10000000000000000000000.0f64
-            if !is_finite_f64(val) {
-                return Err(NumParseError { offset: start, kind: .Overflow })
-            }
-            rem_exp = rem_exp - 22
-        }
-        if rem_exp > 0 {
-            val = val * pow10_exact_f64(rem_exp)
-            if !is_finite_f64(val) {
-                return Err(NumParseError { offset: start, kind: .Overflow })
-            }
-        }
-    } else if dec_exp < 0 {
-        let mut rem_exp = -dec_exp
-        while rem_exp >= 22 {
-            val = val / 10000000000000000000000.0f64
-            if val == 0.0f64 {
-                break
-            }
-            rem_exp = rem_exp - 22
-        }
-        if rem_exp > 0 && val != 0.0f64 {
-            val = val / pow10_exact_f64(rem_exp)
-        }
-    }
-
-    if neg {
-        Ok(-val)
-    } else {
-        Ok(val)
-    }
+    if neg { Ok(-val) } else { Ok(val) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,6 +1399,172 @@ fn pow10_u64_small(n: u32) -> u64 {
         _ => 1000000000u64,
     }
 }
+
+// A binary64 value and the midpoints to its neighbors share an exact
+// power of two. For a negative power, multiply by 5^(-power) and keep
+// the common decimal scale implicit. At most 55 bits times 5^1076
+// needs 769 decimal digits. Each limb stores nine digits.
+@no_alloc
+fn shortest_expand(coefficient: u64, power: i32, mut limbs: [u32]) -> usize {
+    let mut n = 0usize
+    let mut value = coefficient
+    while value > 0u64 {
+        limbs[n] = (value%1000000000u64).to_u32()
+        value = value/1000000000u64
+        n += 1usize
+    }
+    let mut left = if power < 0i32 { -power } else { power }
+    let chunk = if power < 0i32 { 12i32 } else { 29i32 }
+    let base = if power < 0i32 { 5u64 } else { 2u64 }
+    while left > 0i32 {
+        let mut factor = if power < 0i32 { 244140625u64 } else { 536870912u64 }
+        if left < chunk {
+            factor = 1u64
+            while left > 0i32 { factor *= base; left -= 1i32 }
+        } else { left -= chunk }
+        let mut carry = 0u64
+        for i in 0usize..n {
+            let product = limbs[i].to_u64()*factor+carry
+            limbs[i] = (product%1000000000u64).to_u32()
+            carry = product/1000000000u64
+        }
+        if carry != 0u64 {
+            limbs[n] = carry.to_u32()
+            n += 1usize
+        }
+    }
+    n
+}
+
+@copy
+struct DecimalPrefix {
+    whole: u64,
+    sticky: bool,
+}
+
+// Scale all three endpoints to the same 18-digit grid. Digit 18
+// resolves nearest rounding at 17 significant digits. Retain whether
+// any discarded digit is nonzero to distinguish exact ties.
+@no_alloc
+fn shortest_prefix(limbs: [u32], n: usize, digits: usize) -> DecimalPrefix {
+    let skip = if digits > 18usize { digits-18usize } else { 0usize }
+    let low = skip/9usize
+    let unit = pow10_u64_small((skip%9usize).to_u32())
+    let mut value = 0u64
+    let mut i = n
+    while i > low+1usize {
+        i -= 1usize
+        value = value*1000000000u64+limbs[i].to_u64()
+    }
+    value = value*(1000000000u64/unit)+limbs[low].to_u64()/unit
+    let mut sticky = limbs[low].to_u64()%unit != 0u64
+    for j in 0usize..low {
+        if limbs[j] != 0u32 { sticky = true; break }
+    }
+    let mut pos = digits
+    while pos < 18usize { value *= 10u64; pos += 1usize }
+    DecimalPrefix { whole: value, sticky: sticky }
+}
+
+@no_alloc
+fn shortest_digits(m: u64, power: i32, asymmetric: bool) -> (u64, i32) {
+    let mut limbs = [0u32; 86]
+    let center = 4u64*m
+    let n = shortest_expand(center, power, mut limbs)
+    let digits = (n-1usize)*9usize + u64_decimal_len(limbs[n-1usize].to_u64())
+    let mid = shortest_prefix(limbs, n, digits)
+    let gap = if asymmetric { 1u64 } else { 2u64 }
+    let nl = shortest_expand(center-gap, power, mut limbs)
+    let low = shortest_prefix(limbs, nl, digits)
+    let nh = shortest_expand(center+2u64, power, mut limbs)
+    let high = shortest_prefix(limbs, nh, digits)
+    let scale = if power < 0i32 { power } else { 0i32 }
+    let exponent = digits.to_i32()-1i32+scale
+    let even = m%2u64 == 0u64
+    let mut step = 100000000000000000u64
+    let mut precision = 10u64
+    loop {
+        let q = mid.whole/step
+        let lower = q*step
+        let upper = lower+step
+        let down = lower > low.whole || (lower == low.whole && !low.sticky && even)
+        let up = upper < high.whole || (upper == high.whole && (high.sticky || even))
+        if down || up {
+            let remainder = mid.whole-lower
+            let closer = remainder > step/2u64 ||
+                (remainder == step/2u64 && (mid.sticky || q%2u64 != 0u64))
+            if up && (!down || closer) {
+                if q+1u64 == precision { return (1u64, exponent+1i32) }
+                return (q+1u64, exponent)
+            }
+            return (q, exponent)
+        }
+        // Every finite binary64 has a round-trip decimal of at most 17 digits.
+        step = step/10u64
+        precision *= 10u64
+    }
+}
+
+/// Write the shortest round-trip decimal, preferring the nearest value
+/// and even final digit on ties. Use plain notation for exponents -5
+/// through 15, including a decimal point for integers. Return byte count.
+/// Signed zero is preserved. Errors leave the caller's buffer untouched.
+@no_alloc
+pub fn fmt_f64_shortest(value: f64, mut dst: [u8], dst_start: usize) -> Result<usize, FmtError> {
+    let bits = value.to_bits()
+    let exponent = ((bits >> 52u32) & 2047u64).to_i32()
+    if exponent == 2047i32 { return Err(.NonFinite) }
+    let fraction = bits & 0x000fffffffffffffu64
+    let mut digits = 0u64
+    let mut order = 0i32
+    if exponent != 0i32 || fraction != 0u64 {
+        let significand = if exponent == 0i32 { fraction } else { fraction+4503599627370496u64 }
+        let power = if exponent == 0i32 { -1076i32 } else { exponent-1077i32 }
+        let (d, e) = shortest_digits(significand, power, exponent > 1i32 && fraction == 0u64)
+        digits = d
+        order = e
+    }
+    let mut text = [0u8; 17]
+    let n = fmt_u64(digits, mut text, 0usize)?
+    let mut buf = [0u8; 25]
+    let mut pos = 0usize
+    if bits >> 63u32 != 0u64 { buf[0usize] = 45u8; pos = 1usize }
+    if order < -5i32 || order >= 16i32 {
+        buf[pos] = text[0usize]
+        pos += 1usize
+        if n > 1usize {
+            buf[pos] = 46u8
+            pos += 1usize
+            for i in 1usize..n { buf[pos] = text[i]; pos += 1usize }
+        }
+        buf[pos] = 101u8
+        buf[pos+1usize] = if order < 0i32 { 45u8 } else { 43u8 }
+        pos += 2usize
+        let magnitude = if order < 0i32 { -order } else { order }
+        let count = fmt_u64(magnitude.to_u64(), mut buf, pos)?
+        pos += count
+    } else if order < 0i32 {
+        buf[pos] = 48u8
+        buf[pos+1usize] = 46u8
+        pos += 2usize
+        for j in 1usize..(-order).to_usize() { buf[pos] = 48u8; pos += 1usize }
+        for i in 0usize..n { buf[pos] = text[i]; pos += 1usize }
+    } else {
+        let point = order.to_usize()+1usize
+        for i in 0usize..point {
+            buf[pos] = if i < n { text[i] } else { 48u8 }
+            pos += 1usize
+        }
+        buf[pos] = 46u8
+        pos += 1usize
+        if point >= n { buf[pos] = 48u8; pos += 1usize }
+        else { for i in point..n { buf[pos] = text[i]; pos += 1usize } }
+    }
+    if dst_start > dst.len() || dst.len()-dst_start < pos { return Err(.BufferTooSmall) }
+    for i in 0usize..pos { dst[dst_start+i] = buf[i] }
+    Ok(pos)
+}
+
 
 /// Formats finite `value` in fixed-point decimal with `frac_digits` (`0..=9`) places
 /// into `dst[dst_start..]`. Preserves `-0.0` (formats `"-0.0"` for `frac_digits == 1`).

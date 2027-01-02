@@ -12,6 +12,7 @@ pub mod embed;
 mod calls;
 mod conc;
 pub mod ffi;
+pub mod fork_gpu;
 mod gpu;
 pub mod gpu_oracle;
 pub mod limits;

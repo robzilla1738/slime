@@ -1,0 +1,30 @@
+// Last-element swaps must respect storage stride even when the MIR value
+// travels in a wider register. Also cover an odd length and identical indices.
+pub fn main() -> i32 {
+    let mut control: Vec<u32> = Vec.with_capacity(4usize)
+    for i in 0u32..4u32 { control.push(i) }
+    control.reverse()
+    if control[0usize] != 3u32 || control[2usize] != 1u32 { return 1i32 }
+    let mut digits: Vec<u8> = Vec.with_capacity(69usize)
+    for i in 0usize..22usize { digits.push(i.to_u8()) }
+    digits.reverse()
+    for i in 0usize..22usize {
+        if digits[i] != (21usize - i).to_u8() {
+            return i.to_i32() * 100i32 + digits[i].to_i32()
+        }
+    }
+    let mut words: Vec<i16> = Vec.with_capacity(9usize)
+    for i in 0usize..9usize { words.push(i.to_i16() - 5i16) }
+    words.reverse()
+    words.swap(1usize, 1usize)
+    for i in 0usize..9usize {
+        if words[i] != 3i16 - i.to_i16() { return 3i32 }
+    }
+    let mut exact: Vec<u8> = Vec.with_capacity(3usize)
+    exact.push(11u8)
+    exact.push(12u8)
+    exact.push(13u8)
+    exact.swap(1usize, 2usize)
+    if exact[0usize] != 11u8 || exact[1usize] != 13u8 || exact[2usize] != 12u8 { return 4i32 }
+    0i32
+}

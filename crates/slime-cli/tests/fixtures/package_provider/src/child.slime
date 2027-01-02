@@ -1,0 +1,7 @@
+capability Tasks {}
+struct Pool {}
+fn calc(n: usize) -> usize uses { Tasks } { n * n }
+test "scope" {
+    let pool = Pool {}
+    with { Tasks: pool } { assert calc(3usize) == 9usize }
+}

@@ -1,0 +1,77 @@
+//! Store groups of four u32 values in minimal little-endian widths. Each group starts with one control byte holding four two-bit widths minus one, low pair first. Encoding returns bytes written. Decoding rejects redundant high zeros and returns the number of integers. Discard partial output on error.
+
+@copy
+pub enum GroupVarintError {
+    InvalidShape,
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn encode(src: [u32], mut dst: [u8]) -> Result<usize, GroupVarintError> {
+    if src.len()%4usize != 0usize { return Err(.InvalidShape) }
+    let mut pos = 0usize
+    for group in 0usize..(src.len()/4usize) {
+        if pos == dst.len() { return Err(.Capacity) }
+        let header = pos
+        pos += 1usize
+        let mut control = 0u32
+        for i in 0usize..4usize {
+            let mut value = src[group*4usize+i]
+            let start = pos
+            loop {
+                if pos == dst.len() { return Err(.Capacity) }
+                dst[pos] = (value & 255u32).to_u8()
+                pos += 1usize
+                value = value >> 8u32
+                if value == 0u32 { break }
+            }
+            control = control | ((pos-start-1usize).to_u32() << (2u32*i.to_u32()))
+        }
+        dst[header] = control.to_u8()
+    }
+    Ok(pos)
+}
+
+@no_alloc
+pub fn decode(src: [u8], mut dst: [u32]) -> Result<usize, GroupVarintError> {
+    let mut pos = 0usize
+    let mut count = 0usize
+    while pos < src.len() {
+        let mut control = src[pos].to_u32()
+        pos += 1usize
+        if dst.len()-count < 4usize { return Err(.Capacity) }
+        for i in 0usize..4usize {
+            let width = (control & 3u32).to_usize()+1usize
+            if width > src.len()-pos { return Err(.InvalidInput) }
+            if width > 1usize && src[pos+width-1usize] == 0u8 { return Err(.InvalidInput) }
+            let mut value = 0u32
+            for j in 0usize..width {
+                value = value | (src[pos+j].to_u32() << (j.to_u32()*8u32))
+            }
+            dst[count] = value
+            pos += width
+            count += 1usize
+            control = control >> 2u32
+        }
+    }
+    Ok(count)
+}
+
+test "example" {
+    let mut buf = [0u8; 6]
+    let mut out = [0u32; 4]
+    assert encode([0u32,256u32,2u32,3u32], mut buf)? == 6usize
+    assert buf[0usize] == 4u8
+    assert decode(buf, mut out)? == 4usize
+    assert out[1usize] == 256u32
+}
+
+test "boundaries" {
+    let mut buf = [0u8; 5]
+    let mut out = [0u32; 4]
+    assert encode([1u32], mut buf).is_err()
+    assert encode([256u32; 4], mut buf).is_err()
+    assert decode([1u8,0u8,0u8,0u8,0u8,0u8], mut out).is_err()
+    assert decode([0u8; 4], mut out).is_err()
+}

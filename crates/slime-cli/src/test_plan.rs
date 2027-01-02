@@ -106,8 +106,8 @@ impl Plan {
     ) -> io::Result<Self> {
         let store_dir = match backend_tag {
             "vm-v2" => "tests-v2",
-            "jit-v2" => "tests-jit-v2",
-            "jit-verify-v2" => "tests-jit-verify-v2",
+            "jit-v3" => "tests-jit-v3",
+            "jit-verify-v3" => "tests-jit-verify-v3",
             other => {
                 return Err(io::Error::other(format!(
                     "unsupported test verdict backend tag `{other}`"
@@ -920,6 +920,8 @@ fn classify(f: &slime_mir::Function, module: Option<&Module>) -> Result<Body, &'
                     rvalue:
                         Rvalue::TableNew { .. }
                         | Rvalue::TableLen { .. }
+                        | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::TableContains { .. }
                         | Rvalue::TableInsert { .. }
                         | Rvalue::TableTryInsert { .. }

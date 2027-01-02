@@ -1,0 +1,43 @@
+//! Assign flat i16 x,y points to Euclidean nearest sites (also flat i16 pairs). Emit one site index per point and return the count. Ties favor the first site. At least one site is required. Shape and capacity errors leave output untouched.
+
+@copy
+pub enum NearestSiteError {
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn assign(p: [i16], sites: [i16], mut dst: [usize]) -> Result<usize, NearestSiteError> {
+    if p.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    let n = p.len() / 2usize
+    if sites.len() == 0usize || sites.len() % 2usize != 0usize { return Err(.InvalidShape) }
+    if dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let mut best = 2i64 * 65535i64 * 65535i64 + 1i64
+        let mut owner = 0usize
+        for j in 0usize..(sites.len() / 2usize) {
+            let dx = p[i * 2usize].to_i64() - sites[j * 2usize].to_i64()
+            let dy = p[i * 2usize + 1usize].to_i64() - sites[j * 2usize + 1usize].to_i64()
+            let dist = dx * dx + dy * dy
+            if dist < best {
+                best = dist
+                owner = j
+            }
+        }
+        dst[i] = owner
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut owners = [0usize; 2]
+    assert assign([3i16,4i16, 0i16,1i16], [0i16,0i16, 3i16,3i16], mut owners)? == 2usize
+    assert owners[0usize] == 1usize && owners[1usize] == 0usize
+}
+
+test "boundaries" {
+    let mut out = [7usize; 1]
+    assert assign([1i16,0i16], [0i16,0i16, 2i16,0i16], mut out)? == 1usize
+    assert out[0usize] == 0usize
+    assert assign([0i16,0i16], [2i16], mut out).is_err()
+}

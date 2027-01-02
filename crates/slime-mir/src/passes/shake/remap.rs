@@ -159,6 +159,11 @@ pub(super) fn rebuild_module(
             ret: remap_ty(&ext.ret),
         });
     }
+    for &eid in &module.view_enums {
+        if let Some(&new) = enum_map.get(&eid) {
+            out.view_enums.insert(new);
+        }
+    }
     for &eid in &module.linear_enums {
         if let Some(&new) = enum_map.get(&eid) {
             out.linear_enums.insert(new);
@@ -243,6 +248,9 @@ pub(super) fn rebuild_module(
     }
     for &old in &live_tables {
         let td = &module.tables[old.index()];
+        if module.is_buffer_copy(old) {
+            out.buffer_copy_tables.insert(tt_map[&td.elem_type], table_map[&old]);
+        }
         out.tables.push(TableDef {
             id: table_map[&old],
             name: td.name.clone(),
@@ -283,6 +291,9 @@ pub(super) fn rebuild_module(
         }
         if let Some(fixture) = module.provider_tests.get(&f.name) {
             out.provider_tests.insert(f.name.clone(), fixture.clone());
+        }
+        if let Some(&limit) = module.test_step_limits.get(&f.name) {
+            out.test_step_limits.insert(f.name.clone(), limit);
         }
         if let Some(expected) = module.release_tests.get(&f.name) {
             out.release_tests.insert(f.name.clone(), expected.clone());
@@ -496,6 +507,12 @@ pub(super) fn rebuild_module(
                                     table: table.clone(), mutable: *mutable,
                                 },
                                 Rvalue::FreezeBuffer { table } => Rvalue::FreezeBuffer {
+                                    table: table.clone(),
+                                },
+                                Rvalue::TableMetric { table, metric } => Rvalue::TableMetric { metric: *metric,
+                                    table: table.clone(),
+                                },
+                                Rvalue::BufferCapacity { table } => Rvalue::BufferCapacity {
                                     table: table.clone(),
                                 },
                                 Rvalue::TableLen { table } => Rvalue::TableLen {
@@ -885,6 +902,31 @@ pub(super) fn rebuild_module(
         .cpu_gpu_fns
         .iter()
         .filter_map(|r| func_map.get(r).copied())
+        .collect();
+    out.fork_gpu_kernels = module
+        .fork_gpu_kernels
+        .iter()
+        .filter_map(|k| {
+            let map_leaf = *func_map.get(&k.map_leaf)?;
+            let merge = *func_map.get(&k.merge)?;
+            let env_struct = *struct_map.get(&k.env_struct)?;
+            let kernel_fn = k.kernel_fn.and_then(|id| func_map.get(&id).copied());
+            Some(crate::ForkGpuKernel {
+                map_leaf,
+                merge,
+                kernel_fn,
+                env_struct,
+                world_field: k.world_field,
+                out_view_field: k.out_view_field,
+                capture_fields: k.capture_fields.clone(),
+                msl_source: k.msl_source.clone(),
+                msl_entry: k.msl_entry.clone(),
+                workgroup_x: k.workgroup_x,
+                world_bytes: k.world_bytes,
+                capture_bytes: k.capture_bytes.clone(),
+                out_bytes: k.out_bytes,
+            })
+        })
         .collect();
 
     let stats = ShakeStats {

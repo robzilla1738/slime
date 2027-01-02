@@ -1,0 +1,26 @@
+// Nested range offsets, empty and singleton windows, and a packed lookup key.
+@copy
+struct Record { slot: u8, value: u64 }
+
+fn rank(mut rows: [Record], from_i: usize, until: usize, weights: [u8]) {
+    let mut window: mut [Record] = rows[from_i..until]
+    window.sort_by(|a, b| weights[a.slot.to_usize()] < weights[b.slot.to_usize()])
+}
+
+pub fn main() -> i32 {
+    let mut records: Vec<Record> = Vec.with_capacity(9usize)
+    for i in 0usize..9usize {
+        records.push(Record { slot:i.to_u8(), value:i.to_u64() + 9000000000u64 })
+    }
+    let weights = [255u8,254u8,5u8,19u8,1u8,17u8,9u8,0u8,1u8]
+    rank(mut records[1usize..8usize],1usize,6usize,weights)
+    rank(mut records[1usize..8usize],4usize,4usize,weights)
+    rank(mut records[1usize..8usize],6usize,7usize,weights)
+    let expected = [0u8,1u8,4u8,2u8,6u8,5u8,3u8,7u8,8u8]
+    for i in 0usize..9usize {
+        let slot = expected[i]
+        if records[i].slot != slot { return i.to_i32()+1i32 }
+        if records[i].value != slot.to_u64()+9000000000u64 { return i.to_i32()+11i32 }
+    }
+    0i32
+}

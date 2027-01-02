@@ -1,0 +1,45 @@
+//! Return cumulative gains at each rank. Sort scores descending with stable input-order ties. Provide matching unsigned rewards and a scratch index and output slot per sample. Write sorted original indices to order and cumulative u64 totals to dst. Return count. Overflow leaves the completed prefix.
+
+@copy
+pub enum CumulativeGainError {
+    Overflow,
+    InvalidShape,
+    Capacity,
+}
+
+@no_alloc
+pub fn gains(scores: [i32], rewards: [u32], mut order: [usize], mut dst: [u64]) -> Result<usize, CumulativeGainError> {
+    let n = scores.len()
+    if rewards.len() != n { return Err(.InvalidShape) }
+    if order.len() < n || dst.len() < n { return Err(.Capacity) }
+    for i in 0usize..n {
+        let mut j = i
+        while j > 0usize && scores[order[j-1usize]] < scores[i] {
+            order[j] = order[j-1usize]
+            j -= 1usize
+        }
+        order[j] = i
+    }
+    let mut total = 0u64
+    for i in 0usize..n {
+        let reward = rewards[order[i]].to_u64()
+        if total > 18446744073709551615u64-reward { return Err(.Overflow) }
+        total += reward
+        dst[i] = total
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut order = [0usize;3]
+    let mut dst = [0u64;3]
+    assert gains([2i32,4i32,2i32],[8u32,1u32,3u32],mut order,mut dst)? == 3usize
+    assert dst[1usize] == 9u64 && order[2usize] == 2usize
+}
+
+test "boundaries" {
+    let mut order = [0usize;1]
+    let mut dst = [0u64;1]
+    assert gains([1i32],[0u32;2],mut order,mut dst).is_err()
+    assert gains([1i32;2],[0u32;2],mut order,mut dst).is_err()
+}

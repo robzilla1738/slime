@@ -253,7 +253,16 @@ impl<'a> LowerCtx<'a> {
                         self.self_type_stack.push(Some(def_id));
                         let fields = match &s.body {
                             StructBody::Named(fs) => fs.iter().map(|f| self.lower_field(f)).collect(),
-                            StructBody::Tuple(_) | StructBody::Unit => Vec::new(),
+                            StructBody::Tuple(fields) => fields.iter().enumerate().map(|(i, field)| HirField {
+                                name: i.to_string(),
+                                vis: field.vis,
+                                attrs: validate_attrs(&field.attrs, false, &mut self.diagnostics),
+                                ty: self.lower_type(&field.ty),
+                                refinement: None,
+                                default: None,
+                                span: field.span,
+                            }).collect(),
+                            StructBody::Unit => Vec::new(),
                         };
                         self.self_type_stack.pop();
                         self.type_param_scopes.pop();
@@ -484,8 +493,15 @@ impl<'a> LowerCtx<'a> {
                         }
                     });
                     self.self_type_stack.push(declared);
-                    self.self_builtin_target
-                        .push(builtin_owner.map(|_| imp.target.clone()));
+                    // Both implicit receivers and explicit Self refer to the
+                    // applied impl target, including renamed parameters.
+                    let applied = matches!(
+                        &target.kind,
+                        HirTypeKind::Named { res: Resolution::Def(_), args, .. } if !args.is_empty()
+                    );
+                    self.self_impl_target.push(
+                        (builtin_owner.is_some() || applied).then(|| imp.target.clone()),
+                    );
 
                     let mids = impl_method_ids
                         .get(impl_cursor)
@@ -566,7 +582,7 @@ impl<'a> LowerCtx<'a> {
                             _ => None,
                         })
                         .unwrap_or_default();
-                    self.self_builtin_target.pop();
+                    self.self_impl_target.pop();
                     self.self_type_stack.pop();
                     self.type_param_scopes.pop();
                     let impl_attrs = validate_attrs(&item.attrs, false, &mut DiagnosticBag::new());

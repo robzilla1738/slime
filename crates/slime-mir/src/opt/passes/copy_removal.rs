@@ -121,6 +121,8 @@ fn propagate_in_function(module: &Module, f: &mut Function) -> bool {
                         | Rvalue::Len(_)
                         | Rvalue::ReadGlobal(_)
                         | Rvalue::TableLen { .. }
+                        | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::BufferView { .. }
                         | Rvalue::FreezeBuffer { .. }
                         | Rvalue::ColumnsLen { .. }

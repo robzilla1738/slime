@@ -1,0 +1,42 @@
+//! Partition a byte stream into maximal constant runs. Writes alternating byte and run length as machine words without splitting long runs. Returns slots used. A linear counting pass ensures output stays untouched if too small.
+
+@copy
+pub enum ByteRunsError {
+    Capacity,
+}
+
+@no_alloc
+pub fn partition(data: [u8], mut dst: [usize]) -> Result<usize, ByteRunsError> {
+    let mut used = 0usize
+    for pass in 0usize..2usize {
+        used = 0usize
+        let mut i = 0usize
+        while i < data.len() {
+            if dst.len() - used < 2usize { return Err(.Capacity) }
+            let start = i
+            let byte = data[i]
+            i += 1usize
+            while i < data.len() && data[i] == byte { i += 1usize }
+            if pass == 1usize {
+                dst[used] = byte.to_usize()
+                dst[used + 1usize] = i - start
+            }
+            used += 2usize
+        }
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut dst = [0usize; 4]
+    assert partition("xxxzz".as_bytes(), mut dst)? == 4usize
+    assert dst[0usize] == 120usize && dst[1usize] == 3usize && dst[3usize] == 2usize
+}
+
+test "boundaries" {
+    let mut out = [9usize; 2]
+    assert partition([1u8, 2u8], mut out).is_err()
+    assert out[0usize] == 9usize
+    assert partition([255u8; 512], mut out)? == 2usize
+    assert out[1usize] == 512usize
+}

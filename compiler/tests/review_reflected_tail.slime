@@ -1,0 +1,16 @@
+struct Mixed { first: i32, live: bool, last: u64 }
+fn equal_fields<T>(a: T, b: T) -> bool {
+    comptime for field in T.fields {
+        if a.(field) != b.(field) { return false }
+    }
+    true
+}
+pub fn main() -> i32 {
+    let first = Mixed { first: -7i32, live: true, last: 9u64 }
+    let high = Mixed { first: -7i32, live: true, last: 4294967305u64 }
+    let second = Mixed { first: -7i32, live: false, last: 9u64 }
+    if !equal_fields(first, first) { return 1i32 }
+    if equal_fields(first, high) { return 2i32 }
+    if equal_fields(second, first) { return 3i32 }
+    0i32
+}

@@ -2,6 +2,28 @@ use super::*;
 
 
 impl Checker<'_> {
+    pub(crate) fn is_fork_capture(&self, id: LocalId) -> bool {
+        self.fork_scope.is_some_and(|(start, _)| self.in_scope_locals[..start].contains(&id))
+    }
+
+    // Use the same resolved places as task loans, including custom mutating
+    // methods. A local exclusive view can still point into the parent.
+    pub(crate) fn check_fork_write(&mut self, place: &PlacePath, span: Span) {
+        let borrowed = self.borrowed_views.get(&place.root)
+            .filter(|_| !self.is_shared_binding(place.root))
+            .is_some_and(|view| view.sources.iter().any(|p| self.is_fork_capture(p.root)));
+        if self.is_fork_capture(place.root) || borrowed {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`forks` cannot modify or consume captured storage `{}`", place.display(self.hir)
+                ))
+                .with_code("E0421")
+                .with_primary(span, "each copy must be independent")
+                .with_help("modify the step's world or a local copy instead"),
+            );
+        }
+    }
+
     // Moving an owner requires exclusive access even if its containing local
     // stays initialized. Follow only result paths, never conditions or reads.
     pub(crate) fn record_move(&mut self, expr: &HirExpr, ty: &Ty) {
@@ -30,8 +52,9 @@ impl Checker<'_> {
                     if !matches!(ty, Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::Fn { .. })
                         && !self.copy_proven(&ty)
                     {
+                        self.record_sum_transfer(place.root);
                         self.move_access_exprs.insert(expr.id);
-                        self.check_task_write(&place, expr.span);
+                        self.check_captured_write(&place, expr.span);
                     }
                 }
             }
@@ -46,6 +69,7 @@ impl Checker<'_> {
         {
             if segments.len() == 1 && !self.copy_proven(&self.tctx.zonk(ty, true)) {
                 self.move_access_exprs.insert(expr.id);
+                self.record_sum_transfer(*lid);
                 self.invalidate_borrowed_views(*lid, expr.span);
                 self.moved_locals.insert(*lid, expr.span);
             }

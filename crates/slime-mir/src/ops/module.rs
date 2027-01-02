@@ -98,6 +98,37 @@ pub struct ComptimeStats {
     pub expanded_items: u64,
 }
 
+/// Metadata for automatic runtime GPU dispatch of a GPU-eligible `forks(...)` call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ForkGpuKernel {
+    /// Worker leaf function emitted by `emit_par_for_reduce`.
+    pub map_leaf: FuncId,
+    /// Reduction merge function emitted by `emit_par_for_reduce`.
+    pub merge: FuncId,
+    /// Validated pointwise MIR element function (`__fork_gpu_*`), cleared if shaken post-MSL compile.
+    pub kernel_fn: Option<FuncId>,
+    /// Packed `env` struct holding captures, snapshot world, and output slice.
+    pub env_struct: StructId,
+    /// Field index of the snapshot world value inside `env_struct`.
+    pub world_field: u32,
+    /// Field index of the output `BufferView` slice inside `env_struct`.
+    pub out_view_field: u32,
+    /// Field indices of plain/scalar captures inside `env_struct`, in kernel param order.
+    pub capture_fields: Vec<u32>,
+    /// Pre-compiled MSL source with `#pragma clang fp contract(off)` for `MTLMathModeSafe`.
+    pub msl_source: String,
+    /// Metal entry-point function name inside `msl_source`.
+    pub msl_entry: String,
+    /// 1D compute workgroup X size.
+    pub workgroup_x: u32,
+    /// Exact little-endian ABI byte size of the snapshot world (`Abi == Std430`).
+    pub world_bytes: u32,
+    /// Exact little-endian ABI byte sizes of each capture (`Abi == Std430`).
+    pub capture_bytes: Vec<u32>,
+    /// Exact little-endian ABI byte size of each output element (`Abi == Std430`).
+    pub out_bytes: u32,
+}
+
 /// A typed CFG MIR module.
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -118,6 +149,9 @@ pub struct Module {
     pub linear_structs: std::collections::BTreeSet<StructId>,
     /// Structs declared with `view struct` (allowed to carry shared borrowed views).
     pub view_structs: std::collections::BTreeSet<StructId>,
+    /// Source enums with checked, shared slice payloads. All uses retain
+    /// the source loans and remain subject to storage and return checks.
+    pub view_enums: std::collections::BTreeSet<EnumId>,
     /// Compiler-generated self-owning `Owned<V>` structs (`[value: V, buf: Buffer<u8>]`)
     /// whose internal buffer loans are absorbed inside the struct value.
     pub owned_structs: std::collections::BTreeSet<StructId>,
@@ -144,6 +178,9 @@ pub struct Module {
     pub enums: Vec<EnumDef>,
     pub table_types: Vec<TableTypeDef>,
     pub tables: Vec<TableDef>,
+    /// A separate construction site distinguishes owned copies from fresh
+    /// storage without changing the element type, stride or buffer ABI.
+    pub buffer_copy_tables: std::collections::BTreeMap<ElemTypeId, TableId>,
     pub func_sigs: Vec<FuncSig>,
     pub globals: Vec<GlobalDef>,
     pub functions: Vec<Function>,
@@ -154,6 +191,8 @@ pub struct Module {
     pub forall_tests: std::collections::BTreeMap<String, Vec<ForallParam>>,
     /// Recorded provider fixtures keyed by generated test symbol.
     pub provider_tests: std::collections::BTreeMap<String, String>,
+    /// Nonzero test step limits keyed by symbol, stable under function renumbering.
+    pub test_step_limits: std::collections::BTreeMap<String, u64>,
     /// Expected collection release histories keyed by generated test symbol.
     pub release_tests: std::collections::BTreeMap<String, String>,
     /// Test roots receive the same implicit Console grant as main. Use IDs because
@@ -167,6 +206,8 @@ pub struct Module {
     pub shared_structs: std::collections::BTreeMap<StructId, Type>,
     /// Dual-target `@cpu_gpu` functions checked against the target GPU profile by `check_gpu_for_target`.
     pub cpu_gpu_fns: std::collections::BTreeSet<FuncId>,
+    /// Pre-compiled GPU dispatch metadata for pure GPU-eligible `forks(...)` calls (empty = zero cost).
+    pub fork_gpu_kernels: Vec<ForkGpuKernel>,
     /// Validated `@lanes` SIMD kernel metadata keyed by `FuncId` (empty = zero cost).
     pub lanes_metadata: std::collections::BTreeMap<FuncId, crate::simd::LanesMetadata>,
     /// Fat-pointer trait-object / stored-closure structs (`{ data: u64, vtable: u64 }`).
@@ -184,6 +225,11 @@ pub struct Module {
 }
 
 impl Module {
+    /// Meter ordinary callees too, since their callers may have active limits.
+    pub fn has_function_budgets(&self) -> bool {
+        self.functions.iter().any(|f| f.step_budget.is_some())
+    }
+
     /// Logical paths paired with the actual bytes consumed by each embed site.
     pub fn asset_inputs(&self) -> impl Iterator<Item = (Span, &std::path::Path, &[u8])> {
         self.functions.iter()
@@ -209,6 +255,7 @@ impl Module {
             structs: Vec::new(),
             linear_structs: Default::default(),
             view_structs: Default::default(),
+            view_enums: Default::default(),
             owned_structs: Default::default(),
             linear_enums: Default::default(),
             unpacked_linear_temps: Default::default(),
@@ -220,12 +267,14 @@ impl Module {
             enums: Vec::new(),
             table_types: Vec::new(),
             tables: Vec::new(),
+            buffer_copy_tables: Default::default(),
             func_sigs: Vec::new(),
             globals: Vec::new(),
             functions: Vec::new(),
             specializations: Default::default(),
             forall_tests: Default::default(),
             provider_tests: Default::default(),
+            test_step_limits: Default::default(),
             release_tests: Default::default(),
             test_roots: Default::default(),
             entry_points: Vec::new(),
@@ -234,6 +283,7 @@ impl Module {
             budget_frame_ms: None,
             shared_structs: Default::default(),
             cpu_gpu_fns: Default::default(),
+            fork_gpu_kernels: Vec::new(),
             lanes_metadata: Default::default(),
             fat_ptr_structs: Default::default(),
             vtables: Vec::new(),
@@ -300,6 +350,10 @@ impl Module {
             elem_ty,
         });
         id
+    }
+
+    pub fn is_buffer_copy(&self, id: TableId) -> bool {
+        self.tables.get(id.index()).is_some_and(|t| self.buffer_copy_tables.get(&t.elem_type) == Some(&id))
     }
 
     pub fn add_table(&mut self, name: impl Into<String>, elem_type: ElemTypeId) -> TableId {

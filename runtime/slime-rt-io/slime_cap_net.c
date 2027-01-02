@@ -188,3 +188,15 @@ uint32_t slime_cap_net_wait(uint64_t listener, const uint64_t *conns, uint64_t c
 #endif
     return (uint32_t)rc;
 }
+uint32_t slime_cap_net_wait_probe(uint64_t listener, const uint64_t *conns, uint64_t conn_count,
+    uint32_t *out_kind, uint64_t *out_stream, uint64_t *out_ready_indices, uint64_t ready_cap,
+    uint64_t *out_ready_count, int *out_fds, short *out_events, uint64_t fds_cap,
+    uint64_t *out_fd_count, int *out_ready_flag) {
+    size_t rn = 0, fn = 0;
+    slime_io_err_t rc = slime_net_v1_wait_probe(cap_net(), listener, conns, (size_t)conn_count,
+        out_kind, out_stream, out_ready_indices, (size_t)ready_cap, &rn,
+        out_fds, out_events, (size_t)fds_cap, &fn, out_ready_flag);
+    if (out_ready_count) *out_ready_count = (uint64_t)rn;
+    if (out_fd_count) *out_fd_count = (uint64_t)fn;
+    return (uint32_t)rc;
+}

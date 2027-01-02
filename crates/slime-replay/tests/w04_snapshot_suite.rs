@@ -470,6 +470,7 @@ fn sample_full_snapshot() -> ProgramSnapshot {
         fat_cell_vtables: BTreeMap::new(),
         atomics,
         chans,
+        typed_handles: Default::default(),
         locks,
         task_scopes: BTreeMap::new(),
         scheduler: Some(PortableScheduler {

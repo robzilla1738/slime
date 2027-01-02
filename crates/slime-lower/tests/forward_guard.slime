@@ -1,0 +1,32 @@
+@copy
+view struct Cursor { src:[u8], at:usize }
+@copy
+enum Kind { Number(u64), Raw([u8]) }
+impl Cursor {
+    fn read_at(mut self, n:usize) -> Result<[u8], u64> from self {
+        let i = self.at
+        if i >= self.src.len() { return Err(2u64) }
+        self.at += n
+        Ok(self.src[i..self.at])
+    }
+    fn read(mut self) -> Result<[u8], u64> from self {
+        let at = self.at
+        if at >= self.src.len() { return Err(at.to_u64()) }
+        let b = self.src[at]
+        if b < 4u8 || b > 11u8 { return Err(at.to_u64()) }
+        Ok(self.read_at(1usize)?)
+    }
+    fn next(mut self) -> Result<Kind, u64> from self {
+        Ok(.Raw(self.read_at(1usize)?))
+    }
+}
+
+pub fn main() -> i32 {
+    let data = [6u8,8u8,0u8]
+    let mut cur = Cursor { src: data, at: 0usize }
+    if cur.read().unwrap()[0usize] != 6u8 { return 1i32 }
+    let .Raw(bytes) = cur.next().unwrap() else { return 2i32 }
+    if bytes[0usize] != 8u8 { return 3i32 }
+    if !cur.read().is_err() || cur.at != 2usize { return 4i32 }
+    0i32
+}

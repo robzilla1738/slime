@@ -1,0 +1,32 @@
+@copy
+enum Kind { Left, Right }
+
+struct Slot { name: String, kind: Kind }
+struct Index { flags: u8, phase: u8 }
+
+fn slots() -> Vec<Slot> {
+    let mut v: Vec<Slot> = Vec.new()
+    v.push(Slot { name: String.from("left"), kind: .Left })
+    v.push(Slot { name: String.from("right"), kind: .Right })
+    v
+}
+
+fn consume(mut x: Index, sum: u64, active: bool) -> bool {
+    x.phase = 0u8
+    x.flags = 0u8
+    active && sum == 23u64
+}
+
+fn read(mut x: Index) {
+    assert consume(mut x, x.phase.to_u64() + x.flags.to_u64(), (x.flags & 4u8) != 0u8)
+    assert x.flags == 0u8 && x.phase == 0u8
+}
+pub fn main() -> i32 {
+    let mut x = Index { flags: 12u8, phase: 11u8 }
+    read(mut x)
+    for i in 0usize..2usize {
+        let keep = match slots()[i].kind { .Right => true, _ => false }
+        assert keep == (i == 1usize)
+    }
+    0i32
+}

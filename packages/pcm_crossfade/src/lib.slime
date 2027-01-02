@@ -1,0 +1,41 @@
+//! Crossfade equal-length interleaved PCM buffers linearly by frame.
+
+@copy
+pub enum FadeError { InvalidShape, Capacity }
+
+@no_alloc
+pub fn mix(a: [i16], b: [i16], channels: usize, mut dst: [i16]) -> Result<usize, FadeError> {
+    if channels == 0usize || a.len() != b.len() || a.len() % channels != 0usize {
+        return Err(.InvalidShape)
+    }
+    let count = a.len() / channels
+    if count < 2usize || count > 4294967295usize { return Err(.InvalidShape) }
+    if dst.len() < a.len() { return Err(.Capacity) }
+    let last = (count - 1usize).to_i64()
+    for frame in 0usize..count {
+        let incoming = frame.to_i64()
+        for c in 0usize..channels {
+            let i = frame * channels + c
+            let sum = a[i].to_i64() * (last - incoming) + b[i].to_i64() * incoming
+            let rounded = if sum < 0i64 { sum - last / 2i64 } else { sum + last / 2i64 }
+            dst[i] = (rounded / last).to_i16()
+        }
+    }
+    Ok(a.len())
+}
+
+test "example" {
+    let mut pcm = [0i16; 3]
+    assert mix([80i16; 3], [-21i16; 3], 1usize, mut pcm)? == 3usize
+    assert pcm[0usize] == 80i16 && pcm[1usize] == 30i16 && pcm[2usize] == -21i16
+}
+
+test "boundaries" {
+    let mut dst = [1i16; 3]
+    assert mix([0i16; 3], [0i16; 3], 0usize, mut dst).is_err()
+    assert mix([0i16; 3], [0i16; 3], 2usize, mut dst).is_err()
+    assert mix([0i16; 4], [0i16; 4], 2usize, mut dst).is_err()
+    assert dst[0usize] == 1i16
+    mix([-32768i16; 3], [32767i16; 3], 1usize, mut dst)?
+    assert dst[1usize] == -1i16
+}

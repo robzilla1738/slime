@@ -1,0 +1,13 @@
+namespace cbor
+
+test "review reordered map with chunked UTF8 and embedded binary zero" {
+    let wire = hex_bytes("a2617a5f4200ff4101ff017f62cebb6141ff")
+    let want = hex_bytes("a20163cebb41617a4300ff01")
+    let value = decode(wire.view_of())?
+    let result = encode_deterministic(value)?
+    assert result.len() == want.len()
+    for i in 0u64..want.len() {
+        assert result[i] == want[i]
+    }
+    validate(result.view_of(), Options.deterministic())?
+}

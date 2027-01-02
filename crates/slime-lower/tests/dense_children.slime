@@ -1,0 +1,32 @@
+struct Row { left: Vec<u16>, right: String, tag: u32 }
+enum Slot { Absent, Present { row: Row } }
+
+fn row(i: u32) -> Slot {
+    let mut a: Vec<u16> = Vec.new()
+    a.push((i + 32769u32).to_u16())
+    Slot.Present { row: Row { left: a, right: String.from("abc"), tag: i } }
+}
+
+fn valid(rows: [Slot]) -> bool {
+    for i in 0usize..rows.len() {
+        match rows[i] {
+            .Absent => { return false },
+            .Present { row } => {
+                if row.tag != i.to_u32() || row.left[0usize].to_u32() != i.to_u32() + 32769u32 { return false }
+                if row.right.as_str() != "abc" { return false }
+            },
+        }
+    }
+    true
+}
+
+pub fn main() -> i32 {
+    let mut rows: Vec<Slot> = Vec.with_capacity(1usize)
+    for i in 0u32..41u32 { rows.push(row(i)) }
+    if !valid(rows.as_slice()) { return 1 }
+    rows.truncate(17usize)
+    if !valid(rows.as_slice()) { return 2 }
+    rows.push(row(17u32))
+    if !valid(rows.as_slice()) { return 3 }
+    0
+}

@@ -1,0 +1,18 @@
+struct Owned { label: String }
+pub fn main() -> i32 {
+    let mut list: Vec<Option<Owned>> = Vec.new()
+    list.push(None)
+    list.push(Some(Owned { label: String.from("arc") }))
+    for outer in 0usize..2usize {
+        let mut n = 0usize
+        for i in 0usize..list.len() {
+            let .Some(edge) = list[i] else { continue }
+            n += edge.label.len()
+        }
+        if n != 3usize { return 1i32 }
+    }
+    let .Some(last) = list[1usize] else { return 2i32 }
+    if last.label.as_str() != "arc" { return 3i32 }
+    list.clear()
+    0i32
+}

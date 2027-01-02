@@ -1,0 +1,37 @@
+//! Concatenate all length-prefixed character strings in one DNS TXT record's RDATA. Preserve arbitrary bytes, including NUL. Return bytes written. Require at least one string. Truncation and short output leave complete earlier strings.
+
+@copy
+pub enum DnsTxtError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn join_text(data: [u8], mut dst: [u8]) -> Result<usize, DnsTxtError> {
+    if data.len() == 0usize { return Err(.InvalidInput) }
+    let mut i = 0usize
+    let mut used = 0usize
+    while i < data.len() {
+        let n = data[i].to_usize()
+        i += 1usize
+        if n > data.len()-i { return Err(.InvalidInput) }
+        if n > dst.len()-used { return Err(.Capacity) }
+        for j in 0usize..n { dst[used+j] = data[i+j] }
+        used += n
+        i += n
+    }
+    Ok(used)
+}
+
+test "example" {
+    let mut dst = [0u8; 3]
+    assert join_text([1u8,65u8,2u8,66u8,67u8],mut dst)? == 3usize
+    assert dst[2usize] == 67u8
+}
+
+test "boundaries" {
+    let mut out = [0u8; 1]
+    assert join_text([0u8,0u8],mut out)? == 0usize
+    assert join_text([1u8],mut out).is_err()
+    assert join_text([2u8,1u8,2u8],mut out).is_err()
+}

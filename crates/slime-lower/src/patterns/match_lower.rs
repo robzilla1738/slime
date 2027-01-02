@@ -19,6 +19,12 @@ impl<'a> MirLowerCtx<'a> {
             Operand::Move(place) if place.projections.iter().any(|p| {
                 matches!(p, Projection::Deref | Projection::Index(_))
             }) => (place, true),
+            // Inspect the discriminant in place. Moving an entire enum
+            // field up front partially consumes the parent even on an
+            // arm that only copies a scalar. Bind payloads in the chosen
+            // arm so the move checker sees exactly which field moved.
+            Operand::Move(place) if matches!(sc_ty, Type::Enum(_))
+                && !self.module.is_type_linear(&sc_ty) => (place, false),
             op => {
                 let tmp = bc.new_temp(sc_ty.clone(), span);
                 if self.module.is_type_linear(&sc_ty) {
@@ -56,8 +62,8 @@ impl<'a> MirLowerCtx<'a> {
             }
             let next_bb = bc.func.add_block();
             self.require_pattern(bc, scrutinee_place.clone(), &sc_ty, &arm.pattern, next_bb);
-            // A failing guard must leave a linear payload for subsequent arms.
-            let defer_move = !borrowed && arm.guard.is_some() && self.module.is_type_linear(&sc_ty);
+            // A failing guard must leave an owned payload for subsequent arms.
+            let defer_move = !borrowed && arm.guard.is_some() && !self.module.is_type_copy(&sc_ty);
             let saved = defer_move.then(|| (bc.locals.clone(), bc.is_ref_param.clone()));
             bc.owned_scopes.push(Vec::new());
             bc.scope_drop_locals.push((bc.loop_stack.len(), Vec::new()));

@@ -1,0 +1,9 @@
+fn identity<T>(value: T) -> T { value }
+fn forward<U>(value: U) -> U { identity(identity(value)) }
+
+pub fn main() {
+    println(forward(127i32))
+    println(forward(18446744073709551615u64))
+    println(forward(false))
+    println(forward(1i32))
+}

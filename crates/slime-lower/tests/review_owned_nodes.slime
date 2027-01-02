@@ -1,0 +1,26 @@
+enum Branch { Tip(String), Pair(Box<Branch>, Box<Branch>) }
+struct Route { index: usize, tree: Branch }
+
+fn walk(node: Branch) -> usize {
+    match node {
+        .Tip(text) => text.len(),
+        .Pair(l, r) => 3usize * walk(l) + walk(r),
+    }
+}
+
+pub fn main() -> i32 {
+    let mut routes: Vec<Route> = Vec.new()
+    routes.push(Route { index: 9usize, tree: .Tip(String.from("untouched")) })
+    routes.push(Route { index: 11usize, tree: .Pair(Box.new(Branch.Tip(String.from("abc"))), Box.new(Branch.Tip(String.from("xy")))) })
+    let start = heap_allocs()
+    for idx in 0usize..2usize {
+        let n = match routes[idx].tree {
+            .Tip(text) => text.len(),
+            .Pair(l, r) => walk(r) + 3usize * walk(l),
+        }
+        if n != routes[idx].index { return 1i32 }
+        if walk(routes[idx].tree) != n { return 2i32 }
+    }
+    if start != heap_allocs() { return 3i32 }
+    0i32
+}

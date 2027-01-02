@@ -1,0 +1,15 @@
+namespace bitmap
+
+test "Flip across containers then remove the two interior endpoints" {
+    let r = Roaring.from_range(65534u64, 65538u64)?
+    r.flip_range(65535u64, 65537u64)
+    assert r.len() == 2u64
+    assert r.contains(65534u32)
+    assert r.contains(65537u32)
+    assert !r.contains(65535u32)
+    assert !r.contains(65536u32)
+    assert r.container_count() == 2u64
+    assert r.remove(65537u32)
+    assert r.container_count() == 1u64
+    assert r.rank(65537u32) == 1u64
+}

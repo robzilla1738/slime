@@ -1,5 +1,74 @@
 use super::*;
 
+/// Qualified variant constructors carry the loans of their arguments.
+/// The receiver in `Kind.Data(bytes)` names a type, never the storage.
+pub(crate) fn variant_inputs<'a>(
+    hir: &slime_hir::HirModule,
+    types: &crate::checker::HirIdMap<Ty>,
+    expr: &'a HirExpr,
+) -> Option<&'a [HirCallArg]> {
+    match &expr.kind {
+        HirExprKind::Call { callee, args, .. }
+            if matches!(callee_resolution(callee), Some(Resolution::Variant(..))) => Some(args),
+        HirExprKind::MethodCall { base, method, args, .. } => {
+            let Ty::TypeRef(receiver) = types.get(&base.id)? else { return None };
+            let Ty::Named(id, _) = receiver.as_ref() else { return None };
+            hir.enums.get(id)?.variants.iter().any(|v| v.name == *method).then_some(args)
+        }
+        _ => None,
+    }
+}
+
+// An array expression keeps its own type in HIR even when a constructor
+// borrows it as a slice. Inspect the destination slot before deciding that
+// the argument cannot carry a loan. Other fields might own their arrays.
+fn constructor_slot(
+    hir: &slime_hir::HirModule,
+    expr: &HirExpr,
+    owner: Option<&Ty>,
+    index: usize,
+    label: Option<&str>,
+) -> Option<Ty> {
+    let name = match &expr.kind {
+        HirExprKind::EnumShorthand { name, .. } => Some(name),
+        HirExprKind::MethodCall { method, .. } => Some(method),
+        _ => None,
+    };
+    let (id, args) = match owner? {
+        Ty::Option(t) => return Some(t.as_ref().clone()),
+        Ty::Result(ok, err) => return match name?.as_str() {
+            "Ok" => Some(ok.as_ref().clone()),
+            "Err" => Some(err.as_ref().clone()),
+            _ => None,
+        },
+        Ty::Named(id, args) => (id, args),
+        _ => return None,
+    };
+    let named = |fields: &[slime_hir::HirField]| {
+        let label = label?;
+        fields.iter().find(|field| field.name == label).map(|f| resolve_hir_type(hir, &f.ty))
+    };
+    let ty = if let Some(record) = hir.structs.get(id) {
+        named(&record.fields)?
+    } else {
+        let variants = &hir.enums.get(id)?.variants;
+        let variant = match &expr.kind {
+            HirExprKind::StructLit { res: Resolution::Variant(_, i), .. } => variants.get(*i)?,
+            HirExprKind::Call { callee, .. } => {
+                let Resolution::Variant(_, i) = callee_resolution(callee)? else { return None };
+                variants.get(*i)?
+            }
+            _ => variants.iter().find(|v| Some(&v.name) == name)?,
+        };
+        match &variant.kind {
+            slime_hir::HirVariantKind::Tuple(types) => resolve_hir_type(hir, types.get(index)?),
+            slime_hir::HirVariantKind::Struct(fields) => named(fields)?,
+            slime_hir::HirVariantKind::Unit => return None,
+        }
+    };
+    Some(subst_ty(&ty, args))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_expr_view_origins(
     hir: &slime_hir::HirModule,
@@ -13,6 +82,29 @@ pub(crate) fn collect_expr_view_origins(
     temps: &mut Vec<Span>,
 ) {
     if expected_ty.is_some_and(|t| !contains_return_view_in(hir, t)) {
+        return;
+    }
+    // A loan reaching an owned collection returned by a call ends at this
+    // temporary. Its inputs do not give the returned allocation a lifetime.
+    if matches!(expr.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. })
+        && matches!(expr_types.get(&expr.id), Some(Ty::String | Ty::VecList(_) | Ty::Map(..) | Ty::Box(_)))
+    {
+        temps.push(expr.span);
+        return;
+    }
+    let owner = expected_ty.or_else(|| expr_types.get(&expr.id));
+    let constructor = match &expr.kind {
+        HirExprKind::EnumShorthand { args: Some(args), .. } => Some(args.as_slice()),
+        _ => variant_inputs(hir, expr_types, expr),
+    };
+    if let Some(args) = constructor {
+        for (index, arg) in args.iter().enumerate() {
+            let slot = constructor_slot(hir, expr, owner, index, arg.label.as_deref());
+            let ty = slot.as_ref().or_else(|| expr_types.get(&arg.value.id));
+            if ty.map_or(true, |t| contains_return_view_in(hir, t)) {
+                collect_expr_view_origins(hir, &arg.value, slot.as_ref(), expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+            }
+        }
         return;
     }
     match &expr.kind {
@@ -175,7 +267,7 @@ pub(crate) fn collect_expr_view_origins(
                     if !is_generic_std {
                         let slots = call_arg_param_indices(sig, true, args);
                         let gen = if sig.return_loans.is_empty() {
-                            let mut arg_exprs = vec![(0, base.as_ref())];
+                            let mut arg_exprs = if sig.has_receiver { vec![(0, base.as_ref())] } else { Vec::new() };
                             arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                             generic_ret_borrowed_params(
                                 hir,
@@ -188,7 +280,7 @@ pub(crate) fn collect_expr_view_origins(
                         } else {
                             Vec::new()
                         };
-                        if sig.return_loans.borrows_param(0) || gen.contains(&0) {
+                        if sig.has_receiver && (sig.return_loans.borrows_param(0) || gen.contains(&0)) {
                             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
                         for (arg_index, param_index) in slots {
@@ -222,20 +314,15 @@ pub(crate) fn collect_expr_view_origins(
             if matches!(expected_ty, Some(Ty::View(_) | Ty::MutView(_))) {
                 temps.push(expr.span);
             } else {
-                for (_, fexpr, _) in fields {
-                    if expr_types.get(&fexpr.id).map_or(true, |t| contains_return_view_in(hir, t)) {
-                        collect_expr_view_origins(hir, fexpr, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                for (index, (name, fexpr, _)) in fields.iter().enumerate() {
+                    let slot = constructor_slot(hir, expr, owner, index, Some(name));
+                    let ty = slot.as_ref().or_else(|| expr_types.get(&fexpr.id));
+                    if ty.map_or(true, |t| contains_return_view_in(hir, t)) {
+                        collect_expr_view_origins(hir, fexpr, slot.as_ref(), expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                     }
                 }
                 if let Some(r) = rest {
                     collect_expr_view_origins(hir, r, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
-                }
-            }
-        }
-        HirExprKind::EnumShorthand { args: Some(args), .. } => {
-            for arg in args {
-                if expr_types.get(&arg.value.id).map_or(true, |t| contains_return_view_in(hir, t)) {
-                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
         }
@@ -263,6 +350,7 @@ pub(crate) fn collection_return_loan(
         | (Ty::MapEntry(..), "or_insert" | "or_insert_with") => Some(true),
         (Ty::Option(_), "as_view")
         | (Ty::Array(..) | Ty::VecList(_) | Ty::Slice(_), "as_slice")
+        | (Ty::Slice(_), "as_utf8")
         | (Ty::String, "as_str")
         | (Ty::Owned(_), "view" | "raw" | "raw_str")
         | (Ty::String | Ty::Str | Ty::VecList(_) | Ty::Slice(_), "slice")
@@ -507,6 +595,7 @@ pub(crate) type LoanSnapshot = loan_flow::Changes<Vec<Loan>>;
 /// last read or write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_caller_loans(
+    tctx: &crate::ty::TypeCtx,
     hir: &slime_hir::HirModule,
     params: &[HirParam],
     local_types: &HashMap<LocalId, Ty>,
@@ -558,6 +647,7 @@ pub(crate) fn check_caller_loans(
         }
     }
     let mut analyzer = LoanAnalyzer {
+        tctx,
         hir,
         local_types,
         expr_types,
@@ -637,6 +727,7 @@ impl<'a> LoanNames<'a> {
 }
 
 pub(crate) struct LoanAnalyzer<'a> {
+    pub(crate) tctx: &'a crate::ty::TypeCtx,
     pub(crate) hir: &'a slime_hir::HirModule,
     pub(crate) local_types: &'a HashMap<LocalId, Ty>,
     pub(crate) expr_types: &'a crate::checker::HirIdMap<Ty>,
@@ -760,7 +851,7 @@ impl<'a> LoanAnalyzer<'a> {
                 // but does not borrow sibling collections of the same owner.
                 fields: place.projs.iter().map_while(|proj| match proj {
                     PlaceProj::Field(name) => Some(name.clone()),
-                    PlaceProj::Index(_) | PlaceProj::Range { .. } => None,
+                    PlaceProj::Temporary | PlaceProj::Index(_) | PlaceProj::Range { .. } => None,
                 }).collect(),
                 mutable,
                 origin,
@@ -778,6 +869,12 @@ impl<'a> LoanAnalyzer<'a> {
     }
 
     pub(crate) fn collect_expr_loans(&self, expr: &HirExpr, out: &mut Vec<Loan>, include_self_view: bool) {
+        if let Some(args) = variant_inputs(self.hir, self.expr_types, expr) {
+            for arg in args {
+                self.collect_expr_loans(&arg.value, out, include_self_view);
+            }
+            return;
+        }
         if self.projected_loans(expr, &[], out) {
             return;
         }
@@ -828,6 +925,10 @@ impl<'a> LoanAnalyzer<'a> {
             }
             HirExprKind::Index { base, index } => {
                 if matches!(index.kind, HirExprKind::Range { .. })
+                    && matches!(self.expr_types.get(&expr.id), Some(Ty::MutView(inner)) if matches!(**inner, Ty::Slice(_)))
+                {
+                    self.add_place_loan(base, true, expr.span, out);
+                } else if matches!(index.kind, HirExprKind::Range { .. })
                     && matches!(self.expr_types.get(&base.id), Some(Ty::String))
                 {
                     self.add_place_loan(base, false, expr.span, out);
@@ -846,7 +947,17 @@ impl<'a> LoanAnalyzer<'a> {
                         .expr_types
                         .get(&expr.id)
                         .is_some_and(|t| contains_return_view_in(self.hir, t));
-                self.collect_expr_loans(base, out, keep_self);
+                // A parameter can supply its own backing storage without
+                // a recorded upstream loan. Borrow only the selected field.
+                // Reborrowed records must still follow their original owners.
+                if keep_self
+                    && matches!(self.expr_types.get(&expr.id), Some(Ty::Str | Ty::Slice(_)))
+                    && extract_place_path(expr).is_some_and(|(root, _)| !self.loans_by_local.contains_key(&root))
+                {
+                    self.add_place_loan(expr, false, expr.span, out);
+                } else {
+                    self.collect_expr_loans(base, out, keep_self);
+                }
             }
             HirExprKind::Try(base) | HirExprKind::TypeApply { expr: base, .. } => {
                 self.collect_expr_loans(base, out, include_self_view);
@@ -998,7 +1109,7 @@ impl<'a> LoanAnalyzer<'a> {
                     if let Some(sig) = self.fn_sigs.get(&mid) {
                         if !sig.return_loans.is_empty() {
                             loans_from_sig = true;
-                            if sig.return_loans.borrows_param(0) {
+                            if sig.has_receiver && sig.return_loans.borrows_param(0) {
                                 self.add_place_loan(
                                     base,
                                     sig.return_loans.borrows_mut(0),
@@ -1018,7 +1129,7 @@ impl<'a> LoanAnalyzer<'a> {
                             }
                         } else {
                             let slots = call_arg_param_indices(sig, true, args);
-                            let mut arg_exprs = vec![(0, base.as_ref())];
+                            let mut arg_exprs = if sig.has_receiver { vec![(0, base.as_ref())] } else { Vec::new() };
                             arg_exprs.extend(slots.iter().map(|&(ai, pi)| (pi, &args[ai].value)));
                             let gen = generic_ret_borrowed_params(
                                 self.hir,
@@ -1034,7 +1145,7 @@ impl<'a> LoanAnalyzer<'a> {
                                     .expr_types
                                     .get(&expr.id)
                                     .is_some_and(|t| contains_mut_view_in(self.hir, t));
-                                if gen.contains(&0) {
+                                if sig.has_receiver && gen.contains(&0) {
                                     let is_mut = ret_mut
                                         && (sig.params[0].1 == ParamMode::Mut
                                             || contains_mut_view_in(self.hir, &sig.params[0].2));

@@ -608,6 +608,8 @@ fn stmt_may_trap(stmt: &Statement) -> bool {
                         | Rvalue::TableInsert { .. }
                         | Rvalue::TableTryInsert { .. }
                         | Rvalue::TableLen { .. }
+                        | Rvalue::BufferCapacity { .. }
+                        | Rvalue::TableMetric { .. }
                         | Rvalue::TableContains { .. }
                         | Rvalue::TableNew { .. }
                         | Rvalue::TableIntoColumns { .. }

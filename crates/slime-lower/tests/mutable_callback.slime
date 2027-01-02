@@ -1,0 +1,28 @@
+fn invoke(data: [u8], step: fn([u8], mut u64)) -> u64 {
+    let mut acc = 1u64
+    step(data, mut acc)
+    step(data, mut acc)
+    acc
+}
+
+fn update(mut left: u32, mut right: u32, action: fn(mut u32, mut u32)) {
+    action(mut left, mut right)
+}
+
+pub fn main() -> i32 {
+    let bias = 7u64
+    let start = heap_allocs()
+    let total = invoke([2u8, 11u8], |src, mut acc| {
+        acc = acc + src[0usize].to_u64() + src[1usize].to_u64() + bias
+    })
+    if total != 41u64 { return 1i32 }
+    let mut left = 1u32
+    let mut right = 5u32
+    update(mut left, mut right, |mut a, mut b| {
+        a += b
+        b += a
+    })
+    if left != 6u32 || right != 11u32 { return 2i32 }
+    if start != heap_allocs() { return 3i32 }
+    0i32
+}

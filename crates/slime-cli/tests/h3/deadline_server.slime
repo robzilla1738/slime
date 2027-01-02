@@ -1,0 +1,47 @@
+use std.http.{H3Listener, H3Fields}
+
+fn serve() -> Result<i32, IoError> uses { Fs, Net } {
+    let cert = Fs.read_bytes("cert.der")?
+    let key = Fs.read_bytes("identity.der")?
+    let listener = H3Listener.listen("127.0.0.1:0", cert.as_slice(), key.as_slice())?
+    let addr = listener.address()?
+    Fs.write_atomic("bound", addr.as_str().as_bytes())?
+    let session = listener.accept()?
+    match session.receive_with_deadline(0u64) {
+        Err(IoError.InvalidInput) => {},
+        _ => { return Ok(21i32) },
+    }
+    match session.receive_with_deadline(18446744073709551615u64) {
+        Err(IoError.InvalidInput) => {},
+        _ => { return Ok(22i32) },
+    }
+    let req = session.receive_with_deadline(5000u64)?
+    let head = req.head()?
+    if head.fields.get("x-dl", 0usize).is_none() { return Ok(1i32) }
+    // Client is blocked in req.response() with the connection open and no second stream:
+    // receive_with_deadline(150ms) must deterministically return TimedOut.
+    match session.receive_with_deadline(150u64) {
+        Err(IoError.TimedOut) => {},
+        _ => { return Ok(23i32) },
+    }
+    let fields = H3Fields.new()
+    req.respond(200u32, fields)?
+    loop {
+        match req.read()? {
+            Some(chunk) => { req.write(chunk.as_slice())? },
+            None => { break },
+        }
+    }
+    let trailers = req.trailers()?
+    req.finish(trailers)?
+    req.close()?
+    // Wait for the client to finish reading and close the session (matches typed_server.slime).
+    let _ = session.receive()
+    session.close()?
+    listener.close()?
+    Ok(0i32)
+}
+
+pub fn main() -> i32 uses { Fs, Net } {
+    match serve() { Ok(n) => n, Err(_) => 10i32 }
+}

@@ -1,0 +1,21 @@
+namespace graph
+
+test "Parallel zero-cost detour survives freezing and ignores a disconnected vertex" {
+    let g = DiGraph.with_capacity<u64, u64>(5, 6)
+    for i in 0..5 { let _ = g.add_node(i)? }
+    let a = NodeId.from_u32(0)
+    let b = NodeId.from_u32(1)
+    let c = NodeId.from_u32(2)
+    let d = NodeId.from_u32(3)
+    let z = NodeId.from_u32(4)
+    let _ = g.add_edge(a, b, 9)?
+    let _ = g.add_edge(a, b, 0)?
+    let _ = g.add_edge(b, c, 2)?
+    let _ = g.add_edge(c, b, 0)?
+    let _ = g.add_edge(c, d, 3)?
+    let _ = g.add_edge(a, d, 6)?
+    assert g.dijkstra_u64_to(a, d)? is .Some(path) && path.cost == 5
+    assert g.dijkstra_u64_to(a, z)? is .None
+    let frozen = g.to_csr()
+    assert frozen.dijkstra_u64_to(a, d)? is .Some(other) && other.cost == 5
+}

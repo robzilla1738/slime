@@ -1,0 +1,25 @@
+// Append to emit/ucd18.slime to exercise scalar mappings and empty pages.
+fn check(code: u32, fold: u32, lower: u32, upper: u32) {
+    assert _blood_fold_char(code) == fold
+    assert _blood_lower_char(code) == lower
+    assert _blood_upper_char(code) == upper
+    assert _blood_fold_char(fold) == fold
+    assert _blood_upper_char(upper) == upper
+    assert _blood_lower_char(lower) == lower
+}
+pub fn main() -> i32 {
+    let start = heap_allocs()
+    check(0x0130u32, 0x0130u32, 0x69u32, 0x0130u32)
+    check(0x0131u32, 0x0131u32, 0x0131u32, 0x49u32)
+    check(0x3C2u32, 0x3C3u32, 0x3C2u32, 0x3A3u32)
+    check(0x1E9Eu32, 0xDFu32, 0xDFu32, 0x1E9Eu32)
+    check(0x212Au32, 0x6Bu32, 0x6Bu32, 0x212Au32)
+    check(0xAB70u32, 0x13A0u32, 0xAB70u32, 0x13A0u32)
+    check(0x10427u32, 0x1044Fu32, 0x1044Fu32, 0x10427u32)
+    check(0xFF3Au32, 0xFF5Au32, 0xFF5Au32, 0xFF3Au32)
+    check(0x007Fu32, 0x007Fu32, 0x007Fu32, 0x007Fu32)
+    check(0x0080u32, 0x0080u32, 0x0080u32, 0x0080u32)
+    check(0x10FFFFu32, 0x10FFFFu32, 0x10FFFFu32, 0x10FFFFu32)
+    assert heap_allocs() == start
+    0i32
+}

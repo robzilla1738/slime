@@ -519,6 +519,10 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// Public snapshot field order shared by type checking and lowering.
+    pub const TABLE_STATS_FIELDS: [&'static str; 6] =
+        ["len", "capacity", "holes", "retired_slots", "growth_count", "bytes_used"];
+
     /// Stable I/O and database discriminants from contracts/v007_ops.toml.
     /// Field access, constant lowering and formatting share this mapping.
     pub fn error_variants(&self) -> &'static [(u32, &'static str)] {
@@ -706,6 +710,15 @@ impl Ty {
             BuiltinSym::FmtError => Self::FmtError,
             _ => return None,
         })
+    }
+
+    /// An ordinary read argument of this type borrows its existing storage.
+    /// This includes named non-Copy enums even when all payloads are scalars.
+    /// The checker and the calling convention must agree on these loans.
+    pub fn read_by_reference(&self, hir: &HirModule) -> bool {
+        matches!(self, Self::VecList(_) | Self::Map(..) | Self::Set(_) | Self::String)
+            || matches!(self, Self::Named(id, _) if
+                (hir.structs.contains_key(id) || hir.enums.contains_key(id)) && !self.is_copy(hir))
     }
 
     /// Returns `true` if `self` is guaranteed `Copy` in Slime v0.1.

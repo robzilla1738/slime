@@ -1,0 +1,39 @@
+//! Segment sorted u64 event ticks into sessions separated by gaps strictly greater than a u64 timeout. Emit flat usize start,end index pairs with exclusive ends. Return the number of indices written, twice the sessions. Descending input or insufficient capacity can leave a prefix of complete pairs.
+
+@copy
+pub enum SessionGapsError {
+    Capacity,
+    InvalidInput,
+}
+
+@no_alloc
+pub fn sessions(ticks: [u64], timeout: u64, mut dst: [usize]) -> Result<usize, SessionGapsError> {
+    let mut n = 0usize
+    let mut start = 0usize
+    for i in 0usize..ticks.len() {
+        let next = i + 1usize
+        if next < ticks.len() {
+            if ticks[next] < ticks[i] { return Err(.InvalidInput) }
+            if ticks[next] - ticks[i] <= timeout { continue }
+        }
+        if dst.len() - n < 2usize { return Err(.Capacity) }
+        dst[n] = start
+        dst[n + 1usize] = next
+        n += 2usize
+        start = next
+    }
+    Ok(n)
+}
+
+test "example" {
+    let mut spans = [0usize; 4]
+    assert sessions([7u64,10u64,14u64],3u64,mut spans)? == 4usize
+    assert spans[1usize] == 2usize && spans[2usize] == 2usize
+}
+
+test "boundaries" {
+    let mut out = [0usize; 2]
+    assert sessions([0u64,18446744073709551615u64],18446744073709551615u64,mut out)? == 2usize
+    assert sessions([1u64,0u64],1u64,mut out).is_err()
+    assert sessions([9u64,9u64],0u64,mut out)? == 2usize
+}

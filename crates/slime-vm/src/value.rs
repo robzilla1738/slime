@@ -354,7 +354,7 @@ impl ColumnData {
 /// Complete SoA `table<T>` runtime instance with dense columns, slot map,
 /// reverse index, generation counters (never reusing wrapped generations),
 /// and deterministic FIFO free list.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TableInstance {
     pub table_id: u32,
     pub arena_id: u32,
@@ -367,12 +367,50 @@ pub struct TableInstance {
     pub free_list: VecDeque<u32>,
     pub capacity: u32,
     pub alloc_events: u64,
+    /// Strict increases of row capacity since construction.
+    pub(crate) growth_count: u32,
     /// Cached immutable byte snapshot created by `Rvalue::FreezeBuffer` for `Owned<V>`.
     /// Cloning preserves `Arc::as_ptr` provenance across moves in the VM.
     pub frozen: Option<std::sync::Arc<[u8]>>,
 }
 
+impl Clone for TableInstance {
+    fn clone(&self) -> Self {
+        // Preserve pre-reserved slot and index capacities so `try_reserve` does
+        // not report a spurious reallocation on the next insert after cloning.
+        let mut slots = Vec::with_capacity(self.slots.capacity());
+        slots.extend(self.slots.iter().cloned());
+        let mut dense_to_slot = Vec::with_capacity(self.dense_to_slot.capacity());
+        dense_to_slot.extend_from_slice(&self.dense_to_slot);
+        Self {
+            table_id: self.table_id,
+            arena_id: self.arena_id,
+            struct_id: self.struct_id,
+            col_names: self.col_names.clone(),
+            collection_id: self.collection_id,
+            columns: self.columns.clone(),
+            slots,
+            dense_to_slot,
+            free_list: self.free_list.clone(),
+            capacity: self.capacity,
+            alloc_events: self.alloc_events,
+            growth_count: self.growth_count,
+            frozen: self.frozen.clone(),
+        }
+    }
+}
+
 impl TableInstance {
+    pub fn metric(&self, metric: slime_mir::TableMetric) -> u32 {
+        use slime_mir::TableMetric;
+        match metric {
+            TableMetric::Capacity => self.capacity,
+            TableMetric::Holes => self.free_list.len() as u32,
+            TableMetric::Retired => (self.slots.len() - self.free_list.len()) as u32 - self.len(),
+            TableMetric::Growth => self.growth_count,
+        }
+    }
+
     pub fn try_new(
         table_id: u32,
         struct_id: Option<StructId>,
@@ -413,6 +451,7 @@ impl TableInstance {
             free_list: VecDeque::new(),
             capacity,
             alloc_events: if capacity > 0 { 1 } else { 0 },
+            growth_count: 0,
             frozen: None,
         })
     }
@@ -439,6 +478,13 @@ impl TableInstance {
             .len()
             .checked_add(additional)
             .ok_or(TrapCode::IntegerOverflow)?;
+        let fresh = (additional as usize).saturating_sub(self.free_list.len());
+        let required = self.slots.len().checked_add(fresh)
+            .filter(|n| *n <= u32::MAX as usize).ok_or(TrapCode::IntegerOverflow)?;
+        let grew_slots = required > self.slots.capacity();
+        if grew_slots {
+            self.slots.try_reserve_exact(fresh).map_err(|_| TrapCode::OutOfMemory)?;
+        }
         if needed > self.capacity {
             let grow = (needed - self.len()) as usize;
             let has_heap = !self.columns.iter().all(ColumnData::is_zst);
@@ -449,12 +495,13 @@ impl TableInstance {
                 .try_reserve(grow)
                 .map_err(|_| TrapCode::OutOfMemory)?;
             self.capacity = needed;
+            self.growth_count += 1;
             if has_heap || !self.dense_to_slot.is_empty() || needed > 0 {
                 self.alloc_events += 1;
             }
             Ok(true)
         } else {
-            Ok(false)
+            Ok(grew_slots)
         }
     }
 
@@ -483,9 +530,27 @@ impl TableInstance {
     }
 
     pub fn write_row(&mut self, dense_idx: usize, val: Value) -> Result<(), TrapCode> {
+        self.replace_row(dense_idx, val, drop)
+    }
+
+    /// Move previous owner fields out for destruction. Callback writebacks
+    /// use write_row because they preserve the same logical storage.
+    pub(crate) fn replace_row(
+        &mut self,
+        dense_idx: usize,
+        val: Value,
+        mut discard: impl FnMut(Value),
+    ) -> Result<(), TrapCode> {
+        if dense_idx >= self.len() as usize {
+            return Err(TrapCode::OutOfBounds);
+        }
         let parts = self.split_row(val)?;
         for (col, v) in self.columns.iter_mut().zip(parts) {
-            col.set(dense_idx, v)?;
+            if let ColumnData::Generic(values) = col {
+                discard(std::mem::replace(&mut values[dense_idx], v));
+            } else {
+                col.set(dense_idx, v)?;
+            }
         }
         Ok(())
     }
@@ -493,25 +558,13 @@ impl TableInstance {
     /// Inserts a row, returning `(HandleValue, did_allocate)`.
     pub fn insert(&mut self, val: Value) -> Result<(HandleValue, bool), TrapCode> {
         let parts = self.split_row(val)?;
-        let mut did_alloc = false;
         let len = self.len();
-        if len >= self.capacity {
-            let new_cap = if self.capacity == 0 {
-                4
-            } else {
-                self.capacity.checked_mul(2).ok_or(TrapCode::OutOfMemory)?
-            };
-            let grow = (new_cap - len) as usize;
-            for col in &mut self.columns {
-                col.try_reserve(grow)?;
-            }
-            self.dense_to_slot
-                .try_reserve(grow)
-                .map_err(|_| TrapCode::OutOfMemory)?;
-            self.capacity = new_cap;
-            self.alloc_events += 1;
-            did_alloc = true;
-        }
+        let additional = if len >= self.capacity {
+            if len == 0 { 4 } else { len }
+        } else {
+            1
+        };
+        let did_alloc = self.try_reserve(additional)?;
 
         let dense_idx = len;
         for (col, v) in self.columns.iter_mut().zip(parts) {
@@ -525,7 +578,6 @@ impl TableInstance {
             entry.alive = true;
             (free_slot, entry.gen)
         } else {
-            self.slots.try_reserve(1).map_err(|_| TrapCode::OutOfMemory)?;
             let slot_idx = self.slots.len() as u32;
             self.slots.push(SlotEntry {
                 gen: 1,
@@ -546,18 +598,20 @@ impl TableInstance {
         ))
     }
 
+    pub(crate) fn has_spare_row(&self) -> bool {
+        self.len() < self.capacity
+            && (!self.free_list.is_empty()
+                || self.slots.len() < self.slots.capacity().max(self.capacity as usize))
+    }
+
     /// Fixed-capacity, zero-allocation insert. Returns `Ok(Some(handle))` on success,
     /// or `Ok(None)` if dense columns or preallocated slots are full (never grows/allocates).
     pub fn try_insert(&mut self, val: Value) -> Result<Option<HandleValue>, TrapCode> {
-        let len = self.len();
-        if len >= self.capacity {
-            return Ok(None);
-        }
-        if self.free_list.is_empty() && (self.slots.len() as u32) >= self.capacity {
+        if !self.has_spare_row() {
             return Ok(None);
         }
         let parts = self.split_row(val)?;
-        let dense_idx = len;
+        let dense_idx = self.len();
         for (col, v) in self.columns.iter_mut().zip(parts) {
             col.push(v)?;
         }
@@ -1088,6 +1142,7 @@ impl ColumnsInstance {
             free_list: VecDeque::new(),
             capacity: cap,
             alloc_events: if cap > 0 { 1 } else { 0 },
+            growth_count: 0,
             frozen: None,
         }
     }

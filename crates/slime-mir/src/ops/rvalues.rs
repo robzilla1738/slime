@@ -42,6 +42,16 @@ pub enum AggregateKind {
     Mat4,
 }
 
+/// Per-table counters. The numeric discriminants are the stable JIT ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum TableMetric {
+    Capacity = 0,
+    Holes = 1,
+    Retired = 2,
+    Growth = 3,
+}
+
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Rvalue {
     Use(Operand),
@@ -63,6 +73,10 @@ pub enum Rvalue {
     /// Allocates a new SoA table (counts as an allocation site for `@no_alloc`).
     TableNew { table_id: TableId, capacity: Operand },
     TableLen { table: Place },
+    /// Allocated element slots in a dense vector or string buffer.
+    BufferCapacity { table: Place },
+    /// Read one counter from a generational table, never a dense buffer.
+    TableMetric { table: Place, metric: TableMetric },
     /// A scoped, zero-copy view of a contiguous collection.
     BufferView { table: Place, mutable: bool },
     /// Immutable backing view of an `Owned<V>` buffer (stable provenance across moves).
@@ -167,6 +181,8 @@ pub enum Statement {
         extra_args: Vec<Operand>,
         span: Span,
     },
+    /// Scoped SoA row access. Use a dense u32 for columns and a typed
+    /// generational handle for a table. Writeback preserves row ownership.
     ColumnsWithAt {
         columns: Place,
         index: Operand,

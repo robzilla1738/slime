@@ -1,0 +1,20 @@
+namespace kmeans
+
+test "given centers keep labels under one and four workers" {
+    let values: [f64] = [0.0, 1.0, 9.0, 10.0]
+    let centers: [f64] = [0.0, 10.0]
+    let one = provide { std.tasks.PoolTasks } {
+        fit_from(values, 1u64, centers, Options { k: 2u64, init: .Given, max_iter: 0u64, threads: 1u64 })?
+    }
+    let four = provide { std.tasks.PoolTasks } {
+        fit_from(values, 1u64, centers, Options { k: 2u64, init: .Given, max_iter: 0u64, threads: 4u64 })?
+    }
+    assert one.labels == four.labels
+    assert one.labels.len() == 4u64
+    assert one.labels[0u64] == 0u32
+    assert one.labels[1u64] == 0u32
+    assert one.labels[2u64] == 1u32
+    assert one.labels[3u64] == 1u32
+    assert one.counts[0u64] == 2u64
+    assert one.counts[1u64] == 2u64
+}
